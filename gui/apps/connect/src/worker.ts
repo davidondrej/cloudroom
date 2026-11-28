@@ -454,7 +454,8 @@ async function removeMachine(request: Request, env: Env, owner: Server): Promise
   return json({ ok: true });
 }
 
-/** A user's VPS gets its address once the website confirms its token (ADR 0319). The website saves the handle first. */
+/** A user's VPS gets its address once the website confirms its token (ADR 0319). The website saves the handle first,
+ *  on the VPS that token belongs to: an account may have several. */
 async function vpsRegister(request: Request, env: Env): Promise<Response> {
   const token = bearer(request);
   if (!/^[a-f0-9]{64}$/.test(token)) return json({ error: "Unknown VPS." }, 401);
@@ -478,8 +479,8 @@ async function vpsRegister(request: Request, env: Env): Promise<Response> {
   if (userId === null) {
     return json({ error: "Cloudroom could not verify this VPS. Try again soon." }, 503);
   }
-  const { credential, replacedHandle } = await registerVps(env.DB, userId, handle, name);
-  if (replacedHandle) await controlAll(env, [replacedHandle], "close");
+  const { credential, replacedHandles } = await registerVps(env.DB, userId, token, handle, name);
+  if (replacedHandles.length) await controlAll(env, replacedHandles, "close");
   // A disconnect or re-pair while this ran (#2754) must not leave a live relay row, so it is checked again.
   const again = await verify(true);
   if (again !== userId) {
