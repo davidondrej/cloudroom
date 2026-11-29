@@ -1018,7 +1018,7 @@ the server, so no client older than this field is served.
 **Kept experimental (2026-08-22).** a sunset member: its only consumer is the ACP plugin's reader of the deprecated `customAcpAgents` array, and it is deleted with that window (`LEGACY_CUSTOM_AGENTS_REMOVED_IN`). A bare data-directory path does not stabilize.
 
 **What it does.** The server's data directory — the one holding `config.json`,
-`bb.db` and `plugins/<id>/`. Added because a plugin cannot compute it: a dev
+`cloudroom.db` and `plugins/<id>/`. Added because a plugin cannot compute it: a dev
 server derives its data dir from its repo root and instance id
 (`~/.bb-dev/<instance>`), so the ACP plugin's own `~/.bb` fallback made a dev
 server read the production `config.json` while the server read another one.

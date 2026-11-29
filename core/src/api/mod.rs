@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 pub fn router(manager: Arc<Manager>, token: String) -> Router {
     Router::new()
@@ -1783,7 +1783,16 @@ async fn stream(
     if after > session.last_sequence {
         return Err(session::Error::Conflict("cursor exceeds session history"));
     }
+    // Readers that never show forms (the phone proxy, history replays) say so, so they don't count as showing one (#915).
+    let forms = !headers.contains_key("x-cloudroom-no-forms");
     let (sender, receiver) = tokio::sync::mpsc::channel(32);
+    let shown = manager.clone();
+    let open = forms.then(|| crate::secrets::Stream::open(manager.clone(), id.clone()));
+    // Newer apps also show the card that asks which computer runs a Mac command (#232).
+    let picks = forms
+        .then(|| crate::mac::PickStream::open(manager.clone(), id.clone(), &headers))
+        .flatten();
+    let shows_picks = picks.is_some();
     tokio::spawn(async move {
         loop {
             if manager.is_stopping() {
@@ -1793,12 +1802,20 @@ async fn stream(
                 Ok(records) if !records.is_empty() => {
                     for record in records {
                         let sequence = record.sequence;
+                        let secret = ((forms && record.kind == "secret_request")
+                            || (shows_picks && record.kind == "computer_pick"))
+                            .then(|| {
+                                record.data["id"]
+                                    .as_str()
+                                    .map(|id| (record.kind == "computer_pick", id.to_owned()))
+                            })
+                            .flatten();
                         let event = Event::default()
                             .id(sequence.to_string())
                             .event("record")
                             .data(serde_json::to_string(&record).expect("record serialization"));
                         tokio::select! {
-                            result = sender.send(Ok::<_, Infallible>(event)) => if result.is_err() { return; },
+                            result = sender.send((event, secret)) => if result.is_err() { return; },
                             _ = changed.wait_for(|_| manager.is_stopping()) => return,
                         }
                         after = sequence;
@@ -1812,5 +1829,17 @@ async fn stream(
             }
         }
     });
-    Ok(Sse::new(ReceiverStream::new(receiver)).keep_alive(KeepAlive::default()))
+    // A secret request or computer pick counts as sent once the connection takes its record, not when it is queued.
+    let events = ReceiverStream::new(receiver).map(
+        move |(event, secret): (Event, Option<(bool, String)>)| {
+            let _ = (&open, &picks); // Counted as open until the connection drops this stream.
+            match secret {
+                Some((true, id)) => shown.mac.pick.sent(&id),
+                Some((false, id)) => shown.secrets.sent(&id),
+                None => {}
+            }
+            Ok::<_, Infallible>(event)
+        },
+    );
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
 }

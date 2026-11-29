@@ -398,15 +398,32 @@ function ompCommandResult(
 const OMP_COMPACTION_FAILURE_PATTERN = /\bcompaction failed\b/i;
 const OMP_COMPACTION_NOOP_PATTERN =
   /\b(?:nothing to compact|already compacted)\b/i;
+const ANTIGRAVITY_COMPACTION_NOOP_PATTERN =
+  /\b(?:nothing to compact|no (?:conversation |prior |previous )?history to compact|no messages to compact)\b/i;
+const ANTIGRAVITY_COMPACTION_FAILURE_PATTERN =
+  /\b(?:not compacted|compaction failed)\b/i;
 
 export function compactionOutcomeForEndTurn(
   dialect: AcpDialect,
   agentMessage: string,
 ): AcpCompactionOutcome {
+  const text = agentMessage.trim();
+  if (dialect.id === "antigravity" && text.length > 0) {
+    const rest = text.replace(/^\s*⚠?\s*/u, "");
+    if (
+      dialect.limitNotices?.some((notice) => rest.startsWith(notice)) ||
+      ANTIGRAVITY_COMPACTION_FAILURE_PATTERN.test(text)
+    ) {
+      return { status: "failed", error: text };
+    }
+    if (ANTIGRAVITY_COMPACTION_NOOP_PATTERN.test(text)) {
+      return { status: "skipped", detail: text };
+    }
+    return { status: "completed" };
+  }
   if (dialect.id !== "omp") {
     return { status: "completed" };
   }
-  const text = agentMessage.trim();
   if (!OMP_COMPACTION_FAILURE_PATTERN.test(text)) {
     return { status: "completed" };
   }

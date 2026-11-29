@@ -55,6 +55,9 @@ const MIGRATABLE_LEGACY_ENTRY_NAMES = new Set([
   "bb.db",
   "bb.db-shm",
   "bb.db-wal",
+  "cloudroom.db",
+  "cloudroom.db-shm",
+  "cloudroom.db-wal",
   "host-id",
   "logs",
   "replays",
@@ -86,7 +89,8 @@ async function isDirectoryEmpty(pathToCheck: string): Promise<boolean> {
 
 function isMigratableLegacyEntryName(entryName: string): boolean {
   return (
-    MIGRATABLE_LEGACY_ENTRY_NAMES.has(entryName) || /^bb\.db\./u.test(entryName)
+    MIGRATABLE_LEGACY_ENTRY_NAMES.has(entryName) ||
+    /^(?:bb|cloudroom)\.db\./u.test(entryName)
   );
 }
 

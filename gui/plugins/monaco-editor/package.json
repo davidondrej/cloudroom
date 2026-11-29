@@ -1,34 +1,11 @@
 {
   "name": "bb-plugin-monaco-editor",
-  "version": "0.1.0",
-  "author": {
-    "name": "BB",
-    "url": "https://github.com/get-bb/bb"
-  },
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Edit files in Cloudroom with the Monaco editor instead of the read-only preview.",
-  "license": "Apache-2.0",
-  "homepage": "https://github.com/get-bb/bb#readme",
-  "bugs": {
-    "url": "https://github.com/get-bb/bb/issues"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/get-bb/bb.git",
-    "directory": "plugins/monaco"
-  },
-  "files": [
-    "dist",
-    "server.ts",
-    "app.tsx",
-    "components",
-    "lib",
-    "README.md"
-  ],
+  "description": "Edit text and code files directly inside Cloudroom with Monaco.",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.91"
+    "bb": ">=0.0"
   },
   "bb": {
     "name": "File Editor",
@@ -40,7 +17,8 @@
     "app": "./app.tsx"
   },
   "keywords": [
-    "bb-plugin"
+    "cloudroom-plugin",
+    "editor"
   ],
   "scripts": {
     "test": "vitest run --config vitest.config.ts",

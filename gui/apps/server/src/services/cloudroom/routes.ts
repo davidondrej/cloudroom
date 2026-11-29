@@ -540,19 +540,47 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const choice = await cloudSkills(deps);
     const inCloud = skillInCloud(choice);
     const skills = (await macSkills()).map(({ name, description }) => ({ name, description, cloud: inCloud(name) }));
-    const { sandboxes } = cloudroom(deps);
-    return { auto: choice.auto, skills, issue: sandboxes.configIssue, leftOut: sandboxes.configLeftOut, copiedAt: await sandboxes.configCopiedAt() };
+    const service = cloudroom(deps);
+    const { sandboxes } = service;
+    const [copiedAt, me, devBlocked] = await Promise.all([
+      sandboxes.configCopiedAt(),
+      sandboxes.computerIdentity(),
+      service.devProdSyncBlocked(),
+    ]);
+    return {
+      auto: choice.auto,
+      skills,
+      issue: sandboxes.configIssue,
+      leftOut: sandboxes.configLeftOut,
+      copiedAt,
+      owner: sandboxes.configOwner,
+      computerId: me?.id ?? null,
+      devBlocked,
+    };
   };
   let skillChange = Promise.resolve();
   app.get("/api/v1/cloudroom/account/skills", async (context) => context.json(await skillList()));
   app.post("/api/v1/cloudroom/account/skills", async (context) => {
+    if (await cloudroom(deps).devProdSyncBlocked()) {
+      throw new ApiError(409, "cloud_skills_dev_blocked", "Dev builds don't sync skills to production cloudroom.dev. Point to a local website or set CLOUDROOM_DEV_SYNC=1.");
+    }
     const input = z.union([
       z.object({ names: z.array(z.string().min(1)).min(1).max(1000), cloud: z.boolean() }).strict(),
       z.object({ auto: z.boolean() }).strict(),
+      z.object({ claim: z.literal(true) }).strict(),
     ]).parse(await context.req.json());
     // One change at a time, so quick clicks never overwrite each other.
     const change = skillChange.then(async () => {
       const choice = await cloudSkills(deps);
+      if ("claim" in input) {
+        try {
+          await cloudroom(deps).sandboxes.copyMacConfig(skillInCloud(choice), true, true);
+        } catch (error) {
+          const status = error instanceof CloudroomError && error.status ? 400 : 503;
+          throw new ApiError(status, "cloud_skills_claim", error instanceof Error ? error.message : String(error));
+        }
+        return;
+      }
       if ("auto" in input) {
         // Skills already on this Mac keep their place; only skills added later follow the new setting.
         const inCloud = skillInCloud(choice);

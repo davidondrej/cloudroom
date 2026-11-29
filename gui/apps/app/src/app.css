@@ -897,7 +897,9 @@
   will-change: auto;
 }
 
-/* A frozen spinner or shimmer looks like a hung agent, and an unfocused window is often
+/* Opt-in unfocused throttling (ADR 20261128-224732): main.tsx only sets
+   [data-window-blurred] when the user enables slow background animations.
+   A frozen spinner or shimmer looks like a hung agent, and an unfocused window is often
    still in plain view on a second monitor (#832). Keep them moving at about 4 frames a
    second: same cycle, fewer steps, so they don't jump when focus changes. */
 [data-window-blurred] .animate-spin {

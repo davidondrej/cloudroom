@@ -133,21 +133,26 @@ function ResourceScrollPage({
 export function useOpenPlugin(): (
   pluginId: string,
   marketplace?: string,
+  query?: string,
 ) => void {
   const navigate = useNavigate();
   const location = useLocation();
   const listQuery = usePluginList({ enabled: true });
   const plugins = listQuery.data?.plugins;
   return useCallback(
-    (pluginId: string, marketplace?: string) => {
+    (pluginId: string, marketplace?: string, query?: string) => {
       if (plugins?.some((plugin) => plugin.id === pluginId)) {
         navigate(getPluginConfigurationRoutePath({ pluginId }));
         return;
       }
       // On the Plugins page, the way back keeps the list's search and filter.
-      const search = new URLSearchParams(
-        isPluginsRoutePath(location.pathname) ? location.search : "",
-      );
+      const onPluginsPage = isPluginsRoutePath(location.pathname);
+      const search = new URLSearchParams(onPluginsPage ? location.search : "");
+      // The list passes its typed search: the URL write for it may not have rendered yet.
+      if (onPluginsPage && query !== undefined) {
+        if (query === "") search.delete("query");
+        else search.set("query", query);
+      }
       if (marketplace === undefined) search.delete(LISTING_MARKETPLACE_PARAM);
       else search.set(LISTING_MARKETPLACE_PARAM, marketplace);
       navigate({
@@ -443,9 +448,9 @@ export function PluginsView({ pluginId }: { pluginId?: string } = {}) {
         <Suspense fallback={<ResourceBodyFallback />}>
           <ResourceScrollPage fillViewport>
             <PluginsOverview
-              onOpenPlugin={(nextPluginId, trigger, marketplace) => {
+              onOpenPlugin={(nextPluginId, trigger, marketplace, query) => {
                 focusReturnRef.current = trigger;
-                openPlugin(nextPluginId, marketplace);
+                openPlugin(nextPluginId, marketplace, query);
               }}
             />
           </ResourceScrollPage>

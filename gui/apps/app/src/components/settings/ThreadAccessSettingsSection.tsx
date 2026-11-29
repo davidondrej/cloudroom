@@ -35,7 +35,7 @@ export function ThreadAccessSettingsSection() {
       <h2 className="text-base font-semibold text-foreground">Thread access</h2>
       <Card
         icon="MessageSquare"
-        title="Agents reach your other threads"
+        title="Cloud agents reach your other threads"
         description="Local and Cloud, never another account's. Threads always reach their own subagents."
         action={
           <DropdownMenu>

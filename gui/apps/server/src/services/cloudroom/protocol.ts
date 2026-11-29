@@ -86,6 +86,12 @@ export function trustedWebsite(value: string): boolean {
   return url !== null && (value === HOSTED_WEBSITE || isLoopback(url) || value === configuredWebsite());
 }
 
+/** Dev copies never auto-sync local skills, MCPs, or logins with production cloudroom.dev (like connect-relay.ts).
+ *  Sync still runs against a local dev website, or when CLOUDROOM_DEV_SYNC=1 is set explicitly. */
+export function devProdSyncBlocked(isDevelopment: boolean, website: string | null | undefined): boolean {
+  return isDevelopment && (website === HOSTED_WEBSITE || website === "https://cloudroom.dev") && process.env.CLOUDROOM_DEV_SYNC !== "1";
+}
+
 export const accountSchema = z.object({ id: z.string().uuid(), email: z.string().email() }).strict();
 export const connectionSchema = z.object({
   url: z.string().url(),

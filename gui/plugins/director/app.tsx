@@ -20,15 +20,25 @@ function Row() {
   const [error, setError] = useState<string | null>(null);
   const [settings, setSettings] = useState(false);
 
-  // The sidebar mounts and unmounts on its own; the same pass keeps the countdown fresh.
+  // The sidebar remounts its slot on its own (Settings swaps it out), so follow it the moment it changes,
+  // not on the next tick, or the row vanishes for up to 2 seconds. The tick only keeps the countdown fresh.
   useEffect(() => {
-    const look = () => {
-      setSlot(document.querySelector(SLOT));
-      redraw((count) => count + 1);
+    let current: Element | null = null;
+    const find = () => {
+      if (current?.isConnected) return;
+      const next = document.querySelector(SLOT);
+      if (next === current) return;
+      current = next;
+      setSlot(next);
     };
-    look();
-    const timer = window.setInterval(look, 2_000);
-    return () => window.clearInterval(timer);
+    find();
+    const observer = new MutationObserver(find);
+    observer.observe(document.body, { childList: true, subtree: true });
+    const timer = window.setInterval(() => redraw((count) => count + 1), 2_000);
+    return () => {
+      observer.disconnect();
+      window.clearInterval(timer);
+    };
   }, []);
 
   const threadId = view?.threadId ?? null;

@@ -132,6 +132,8 @@ pub struct Previews {
     /// A hosted Cloud sandbox: the website names each one's Core `room-…` (CLOUDROOM_INSTANCE). Only these move their
     /// pairing on their own; VMs and self-hosted servers, which may use tunnels too, keep theirs (#608).
     sandbox: bool,
+    /// The computer the user picked in the chat (mac::pick, #232). Only it may pair while set. In memory only.
+    pinned: Mutex<Option<String>>,
 }
 #[derive(Debug)]
 pub struct Failure(StatusCode, String);
@@ -242,6 +244,7 @@ impl Previews {
             reported: Mutex::default(),
             reset: Mutex::new(Instant::now()),
             reserved: Mutex::default(),
+            pinned: Mutex::default(),
             sandbox: config
                 .instance
                 .as_deref()
@@ -267,7 +270,7 @@ impl Previews {
         next: &str,
         may_free: impl FnOnce(&str, Option<Instant>) -> bool,
     ) -> bool {
-        if !self.sandbox {
+        if !self.sandbox || self.pinned().is_some_and(|p| p != next) {
             return false;
         }
         let mut saved = self.saved.lock().unwrap();
@@ -313,6 +316,29 @@ impl Previews {
             .filter(|(device, _, _)| *device == holder)
             .map(|(_, at, _)| *at);
         self.sandbox.then_some((holder, at))
+    }
+    pub(crate) fn pinned(&self) -> Option<String> {
+        self.pinned.lock().unwrap().clone()
+    }
+    /// Pins the computer the user picked, or clears the pin, and frees the pairing from any other device so the picked
+    /// one pairs on its next try. Returns the device it was freed from. The user's pick is the confirmation that
+    /// replacing a pairing needs (docs/scopes/local-access.md), so this applies to VMs too.
+    pub(crate) fn pin(&self, device: Option<&str>) -> Option<String> {
+        *self.pinned.lock().unwrap() = device.map(str::to_owned);
+        let device = device?;
+        let mut saved = self.saved.lock().unwrap();
+        let holder = saved.devices.keys().next().cloned()?;
+        if holder == device {
+            return None;
+        }
+        let mut after = saved.clone();
+        after.devices.remove(&holder);
+        self.save(&after).ok()?;
+        *saved = after;
+        *self.reserved.lock().unwrap() = None;
+        self.clear_reports();
+        let _ = self.disconnect(|live| live.device == holder);
+        Some(holder)
     }
     /// Runs `attach` only while `device` is paired, with the registry locked against `release_for`.
     pub(crate) fn while_paired(&self, device: &str, attach: impl FnOnce()) -> bool {
@@ -549,14 +575,21 @@ impl Previews {
             return Err(conflict("This preview device already has a different key"));
         }
         if !saved.devices.contains_key(&device.device) {
-            let reserved = self
-                .reserved
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|(next, at)| {
-                    *next != device.device && at.elapsed() < Duration::from_secs(10)
-                });
+            let pinned = self.pinned();
+            if pinned.as_ref().is_some_and(|p| *p != device.device) {
+                return Err(conflict(
+                    "The user picked another of their computers for this sandbox",
+                ));
+            }
+            let reserved = pinned.is_none()
+                && self
+                    .reserved
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|(next, at)| {
+                        *next != device.device && at.elapsed() < Duration::from_secs(10)
+                    });
             if !saved.devices.is_empty() || reserved {
                 return Err(conflict(
                     "Previews are paired with another Mac; disconnect its previews first",

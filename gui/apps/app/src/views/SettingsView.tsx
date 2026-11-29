@@ -57,6 +57,7 @@ import {
 import { useHostDaemon, useLocalHostDaemonAccess } from "@/hooks/useHostDaemon";
 import { useAppThemePreview } from "@/hooks/useAppThemePreview";
 import { useBrandMark } from "@/hooks/useBrandMark";
+import { useSlowBackgroundAnimations } from "@/hooks/useSlowBackgroundAnimations";
 import {
   useCloudIconStyle,
   type CloudIconStyle,
@@ -555,6 +556,23 @@ function BrandMarkSetting() {
   );
 }
 
+function SlowBackgroundAnimationsSetting() {
+  const [slowBackgroundAnimations, setSlowBackgroundAnimations] =
+    useSlowBackgroundAnimations();
+  return (
+    <SettingsWithControl
+      label="Slow animations when unfocused"
+      description="Save CPU on slower devices by throttling spinners and pausing decorative animations when Cloudroom is not in focus."
+    >
+      <Switch
+        checked={slowBackgroundAnimations}
+        onCheckedChange={setSlowBackgroundAnimations}
+        aria-label="Slow animations when unfocused"
+      />
+    </SettingsWithControl>
+  );
+}
+
 const DIRECTORY_TARGET_PREFERENCE: LocalOpenTargetPreferenceDefinition = {
   capability: "openDirectory",
   emptyDescription: "No local app can open directories.",
@@ -1010,6 +1028,7 @@ export function AppearanceSettingsSection({
         />
         <CloudIconSetting />
         <SplitDimmingSetting />
+        <SlowBackgroundAnimationsSetting />
         <SidebarFooterSettings />
         <SettingsWithControl
           label="Question cards"

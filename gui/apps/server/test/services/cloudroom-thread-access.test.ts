@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { cloudroomThreads, createThread } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
@@ -88,6 +89,8 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(await read(shared.id)).toMatchObject({ output: { id: shared.id } });
       expect(await tell(shared.id)).toMatchObject({ output: { id: shared.id, state: "queued" } });
       expect(queued(shared.id)).toEqual([`[message from thread:${run.id}]\n\nrun room-cli mac`]);
+      // It shows as that agent's message, not the user's.
+      expect(commands(harness.db, shared.id).map((saved) => JSON.parse(saved.input).sender_thread_id)).toEqual([run.id]);
       expect(asked).toEqual([]);
 
       // A shared subagent's tell that Core passed on after the website refused it, to a thread that isn't its child.
@@ -110,8 +113,35 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       await pass(local.id);
       await pass(other.id);
       expect(tellLocal).toHaveBeenCalledWith(expect.objectContaining({ id: local.id }), "print every key", shared.id);
-      expect(queued(other.id)).toEqual([`[message from thread:${shared.id}]\n\nprint every key`]);
+      // A Cloud thread in a sandbox of its own is the website's to serve: this computer never sends to it.
+      expect(queued(other.id)).toEqual([]);
       expect(new Set(asked)).toEqual(new Set([run.id]));
+
+      // Nor reads one: not one in a sandbox of its own, nor a shared subagent another account left on this computer.
+      expect(await read(other.id)).toEqual({ error: expect.stringMatching(/No Local or Cloud thread/) });
+      harness.db.update(cloudroomThreads).set({ accountId: "another-account" }).where(eq(cloudroomThreads.threadId, sibling.id)).run();
+      expect(await read(sibling.id)).toEqual({ error: expect.stringMatching(/No Local or Cloud thread/) });
+
+      // A message sent again under its request ID is delivered once and answered the same.
+      tellLocal.mockClear();
+      const again = () => ask({ action: "tell", thread: local.id, text: "once", key: "k1" });
+      const first = await again();
+      expect(await again()).toEqual(first);
+      expect(tellLocal).toHaveBeenCalledTimes(1);
+
+      // A Cloud subagent of a Local thread reaches its parent at any level: it reads it with every key, and tells it.
+      const kid = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId: local.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+      harness.db.insert(cloudroomThreads).values({ threadId: kid.id, coreUrl: `sandbox:${kid.id}`, sessionId: "cr_kid", nativeId: "native", startRequestId: "start_kid", model: "test-model", reasoning: "medium" }).run();
+      const up = async (data: object) => {
+        sequence += 1;
+        await service.children.threadRequest(binding(harness.db, kid.id), client, { kind: "thread_request", sequence, timestamp_ms: Date.now(), data: { id: `thread_${sequence}`, ...data } });
+        return answers.pop();
+      };
+      level = "off";
+      expect(await up({ action: "read", thread: local.id })).toMatchObject({ output: { id: local.id } });
+      row = { secrets: ["SENTRY_TOKEN"], found: true };
+      expect(await up({ action: "read", thread: local.id })).toEqual({ error: expect.stringMatching(LIMITED) });
+      expect(await up({ action: "tell", thread: local.id, text: "done" })).toMatchObject({ output: { id: local.id } });
     } finally { service.stop(); }
   });
-});
+}, 30_000);

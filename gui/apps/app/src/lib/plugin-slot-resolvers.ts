@@ -334,9 +334,10 @@ export function resolveFileOpenerReplacement(args: {
 }
 
 /** Plugins and renderers whose requests show as a card at the end of the chat instead of in place of the composer:
- *  paid GPU sessions (docs/scopes/gpus.md) and browser control setup (docs/scopes/computer-use.md). The chat box stays where it is. */
+ *  paid GPU sessions (docs/scopes/gpus.md), browser control setup (docs/scopes/computer-use.md), and which computer runs
+ *  a Cloud agent's Mac command (docs/scopes/local-access.md). The chat box stays where it is. */
 const CHAT_CARD_PLUGINS = new Set(["gpu"]);
-const CHAT_CARD_RENDERERS = new Set(["computer-use:computer-use-browser-setup"]);
+const CHAT_CARD_RENDERERS = new Set(["computer-use:computer-use-browser-setup", "connect:computer-pick"]);
 export const isChatCardPluginInteraction = (
   pluginId: string | undefined,
   rendererId?: string,

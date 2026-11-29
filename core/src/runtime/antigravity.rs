@@ -108,6 +108,31 @@ pub(super) fn quota_error(reply: &str) -> Option<String> {
     ))
 }
 
+/// Real `agy acp` compaction ends silently (`end_turn`, no text). A quota notice or an empty-chat reply means nothing
+/// was compacted.
+pub(super) fn compaction_rejected(reply: &str) -> bool {
+    let text = reply.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if quota_error(text).is_some() {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "nothing to compact",
+        "no history to compact",
+        "no conversation history to compact",
+        "no prior history to compact",
+        "no previous history to compact",
+        "no messages to compact",
+        "not compacted",
+        "compaction failed",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
 /// Seconds in a duration like "124h22m23s", "1h 24m" or "0s".
 fn duration(text: &str) -> Option<u64> {
     let (mut seconds, mut number) = (0u64, None::<u64>);

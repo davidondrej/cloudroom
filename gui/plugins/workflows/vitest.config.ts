@@ -1,16 +1,7 @@
-import {
-  defineWorkspaceTestConfig,
-  sharedWorkerProjects,
-} from "../../vitest.shared.js";
+import { defineConfig } from "vitest/config";
 
-export default defineWorkspaceTestConfig({
+export default defineConfig({
   test: {
-    environment: "node",
-    testTimeout: 15_000,
-    projects: sharedWorkerProjects({
-      pkgDir: __dirname,
-      name: "bb-plugin-workflows",
-      include: ["src/**/*.test.{ts,tsx}"],
-    }),
+    include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
   },
 });

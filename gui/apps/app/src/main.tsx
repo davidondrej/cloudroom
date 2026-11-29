@@ -22,6 +22,10 @@ import { appToast } from "./components/ui/app-toast";
 import { registerProviderCliInstallQueryClient } from "./components/provider-cli/provider-cli-install-store";
 import { initializeCloudIconStyle } from "./hooks/useCloudIconStyle";
 import { initializeCorners } from "./hooks/useCorners";
+import {
+  getSlowBackgroundAnimations,
+  subscribeSlowBackgroundAnimations,
+} from "./hooks/useSlowBackgroundAnimations";
 import { initializePreferredTheme } from "./hooks/useTheme";
 import { initializeFavicon } from "./lib/favicon-color-preference";
 import { installForeignDomMutationGuard } from "./lib/foreign-dom-mutation-guard";
@@ -57,17 +61,21 @@ document.documentElement.toggleAttribute(
   isFirefoxAndroid(navigator),
 );
 
-// Pause looping animations only when Electron and the page both say the
-// window is unfocused. Either signal alone can be wrong: the page loses focus
-// to the in-app browser view, and Electron's state can disagree with the page.
+// Throttle/pause unfocused animations only when the user opts in (ADR 20261128-224732)
+// and both Electron and the page say the window is unfocused. Either signal alone can
+// be wrong: the page loses focus to the in-app browser view, and Electron's state can
+// disagree with the page.
 const desktopApi = getRoomDesktopInfo();
 let nativeFocused: boolean | undefined;
 const updateWindowBlurred = () => {
   document.documentElement.toggleAttribute(
     "data-window-blurred",
-    nativeFocused === false && !document.hasFocus(),
+    getSlowBackgroundAnimations() &&
+      nativeFocused === false &&
+      !document.hasFocus(),
   );
 };
+subscribeSlowBackgroundAnimations(updateWindowBlurred);
 const setNativeFocused = ({ isFocused }: { isFocused?: boolean }) => {
   nativeFocused = isFocused;
   updateWindowBlurred();

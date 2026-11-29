@@ -947,6 +947,12 @@ export class CloudroomClient {
     });
   }
 
+  /** Answers the card that asks which of the user's computers runs a Mac command: a computer's short ID, or null for
+   *  Don't run. `remember` keeps that computer for the rest of the sandbox's commands. */
+  async answerComputerPick(sessionId: string, id: string, computer: string | null, remember: boolean): Promise<void> {
+    await this.#json(`${sessionPath(sessionId)}/computer/${encodeURIComponent(id)}`, { computer, remember });
+  }
+
   /** Answers an agent's request for a child in its own sandbox: the child thread started, or why it could not. A
    *  thread request (ADR 0286) gets its `output`. */
   async answerChild(sessionId: string, id: string, answer: { thread: string } | { error: string } | { output: unknown }): Promise<void> {
@@ -1025,6 +1031,7 @@ export class CloudroomClient {
     for await (const [item, chars, count] of this.#stream(sessionId, {
       after,
       signal: replaySignal,
+      noForms: true, // A replay never shows a secret form, so Core must not count it as shown (#915).
     })) {
       if (item.sequence <= cursor)
         throw new CloudroomError("Cloudroom history is out of order");
@@ -1056,13 +1063,16 @@ export class CloudroomClient {
   /** Yields each record with its JSON text's length and value count (0 and 1 for a stub). */
   async *#stream(
     sessionId: string,
-    options: { after?: number; signal: AbortSignal; onConnected?: () => void | Promise<void> },
+    options: { after?: number; signal: AbortSignal; onConnected?: () => void | Promise<void>; noForms?: boolean },
   ): AsyncGenerator<[SessionRecord, number, number]> {
     const cursor = sequence(options.after ?? 0);
     const response = await this.#request(
       `${sessionPath(sessionId)}/stream?after=${cursor}`,
       undefined,
       options.signal,
+      undefined,
+      // Apps that show forms also show the card that asks which computer runs a Mac command (core/src/mac/pick.rs).
+      options.noForms ? { "X-Cloudroom-No-Forms": "1" } : { "X-Cloudroom-Computer-Pick": "1" },
     );
     if (!response.headers.get("content-type")?.includes("text/event-stream")) {
       await response.body?.cancel();

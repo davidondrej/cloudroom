@@ -1,8 +1,11 @@
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
-import { TasksAppShell } from "./shell/app-shell.js";
-import { TasksSidebarAccessory } from "./shell/sidebar-accessory.js";
-import { TasksNavigationPanel } from "./shell/navigation-panel.js";
-import { TaskDirectiveCard, TaskEmbedPanel } from "./views/embed/index.js";
+import {
+  TaskDirectiveCard,
+  TaskEmbedPanel,
+  TasksAppShell,
+  TasksNavigationPanel,
+  TasksSidebarAccessory,
+} from "./src/ui/shell.js";
 
 export default definePluginApp((app) => {
   app.slots.navPanel({
@@ -29,5 +32,8 @@ export default definePluginApp((app) => {
     icon: "ListTodo",
     component: TaskEmbedPanel,
   });
-  app.slots.messageDirective({ id: "task", component: TaskDirectiveCard });
+  app.slots.messageDirective({
+    id: "task",
+    component: TaskDirectiveCard,
+  });
 });

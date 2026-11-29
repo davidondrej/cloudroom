@@ -1,41 +1,30 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
-import { z } from "zod";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { createTasksHandlers, registerTaskMentions } from "./src/api.js";
+import { AttachmentService } from "./src/attachments.js";
+import { registerTasksCli } from "./src/cli.js";
+import { delegationRpcContract, pingRpcContract, tasksRpcContract, TASKS_VERSION } from "./src/contract.js";
+import { createDelegationHandlers, registerLifecycle } from "./src/delegate.js";
+import { TasksDb } from "./src/store.js";
 
-import { createStore, registerTasksApi } from "./api";
-import { registerAttachments } from "./attachments";
-import { registerTasksCli } from "./cli";
-import { registerDelegation } from "./delegate";
-import { registerLifecycle } from "./lifecycle";
-import { registerMentions } from "./mentions";
+export const TASKS_PLUGIN_VERSION = TASKS_VERSION;
 
-const TASKS_PLUGIN_NAME = "Tasks";
-export const TASKS_PLUGIN_VERSION = "0.1.2";
+export default async function registerTasksPlugin(api: BbPluginApi): Promise<void> {
+  api.log.info(`Tasks ${TASKS_VERSION} loaded`);
 
-const tasksRpcContract = defineRpcContract({
-  ping: {
-    input: z.null(),
-    output: z.object({ ok: z.literal(true), version: z.string() }),
-  },
-});
+  const store = new TasksDb(api.storage.database());
+  const attachments = new AttachmentService(api, store);
+  attachments.registerRoutes();
 
-function statusPayload() {
-  return { name: TASKS_PLUGIN_NAME, version: TASKS_PLUGIN_VERSION };
-}
+  const domain = createTasksHandlers(api, store, attachments);
+  const delegation = createDelegationHandlers(api, store);
 
-export default async function plugin(room: BbPluginApi) {
-  room.log.info(`${TASKS_PLUGIN_NAME} ${TASKS_PLUGIN_VERSION} loaded`);
-
-  const store = createStore(room);
-  registerTasksApi(room, store);
-  registerAttachments(room, store.tasks);
-  registerTasksCli(room, store, statusPayload());
-  registerDelegation(room, store);
-  registerMentions(room, store);
-  await registerLifecycle(room, store);
-
-  room.rpc.register(tasksRpcContract, {
-    ping(): { ok: true; version: string } {
-      return { ok: true, version: TASKS_PLUGIN_VERSION };
-    },
+  api.rpc.register(tasksRpcContract, domain);
+  api.rpc.register(delegationRpcContract, delegation);
+  api.rpc.register(pingRpcContract, {
+    ping: () => ({ ok: true as const, version: TASKS_VERSION }),
   });
+
+  registerTaskMentions(api, store);
+  registerTasksCli(api, store, domain, delegation, attachments);
+  await registerLifecycle(api, store);
 }

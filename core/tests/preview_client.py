@@ -351,6 +351,7 @@ class WindowsPathTests(unittest.TestCase):
         self.assertEqual(env['MSYSTEM'], 'MINGW64')
         self.assertEqual(env['CHERE_INVOKING'], '1')
         self.assertEqual(env['CLOUDROOM_COMMAND'], 'echo hi')
+        self.assertEqual(env['ROOM_PYTHON'], sys.executable)
         for stripped in ('NODE_ENV', 'ELECTRON_RUN_AS_NODE', 'ROOM_CLI', 'ROOM_DATA_DIR',
                          'BB_SERVER_PORT', 'BB_SERVER_HEADERS', 'CLOUDROOM_SERVER_URL',
                          'CLOUDROOM_ROOM_CLI', 'CLOUDROOM_PREVIEW_START'):

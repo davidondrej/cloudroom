@@ -982,6 +982,7 @@ impl Handle {
             Kind::Codex => codex::compact(self).await,
             Kind::Pi => pi::compact(self).await,
             Kind::Claude => claude::compact(self).await,
+            Kind::Antigravity => cursor::compact(self).await,
             Kind::Cursor
             | Kind::Fx
             | Kind::OpenCode
@@ -989,7 +990,6 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
-            | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

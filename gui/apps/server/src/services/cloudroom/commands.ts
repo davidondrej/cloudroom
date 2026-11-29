@@ -173,6 +173,7 @@ class CloudroomService {
   preload(threadIds: string[]) { return this.rt.preload(threadIds); }
 
   // Account & logins
+  devProdSyncBlocked() { return this.auth.devProdSyncBlocked(); }
   configure(raw: unknown, account?: CloudroomAccount, signal?: AbortSignal, websiteUrl?: string, sandboxToken?: string) { return this.auth.configure(raw, account, signal, websiteUrl, sandboxToken); }
   disconnect(refused?: string) { return this.auth.disconnect(refused); }
   copyLoginsNow() { return this.auth.copyLoginsNow(); }

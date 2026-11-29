@@ -33,6 +33,7 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud env list|set NAME|unset NAME`
 - `room-cli cloud repo add|remove OWNER/NAME`
 - `room-cli cloud setup set`
+- `room-cli cloud commit-email [email|private]`
 - `room-cli cloud auto-delete [30|90|180|365|never]`
 - `room-cli cloud thread-access [off|read|full]`
 

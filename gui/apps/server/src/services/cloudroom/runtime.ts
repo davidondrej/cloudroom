@@ -1,9 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { getHost } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID, type ThreadEventType } from "@cloudroom/domain";
+import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import { ApiError } from "../../errors.js";
+import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { macClaudeSignedIn } from "./claude-token.js";
 import { CloudroomClient, CloudroomConnectionError, CloudroomError, UPLOAD_PART, type VmRun, type VmRunResult } from "./client.js";
 import { CloudSync, type SyncHost } from "./cloud-sync.js";
@@ -12,7 +16,8 @@ import { CodexAccounts } from "./codex-accounts.js";
 import { uploadInParts } from "./fork.js";
 import { CloudGitError, savedWorkspacePath } from "./git.js";
 import { GpuApprovals } from "./gpu.js";
-import { CloudHostBridge, createKeyedLock } from "./host-bridge.js";
+import { ComputerPicks } from "./computer-picks.js";
+import { CloudHostBridge, createKeyedLock, TELEMETRY_ID_FILE_NAME } from "./host-bridge.js";
 import { noteWake } from "./previews.js";
 import { cloudRepository, workspaceName, type ProjectCopyJob } from "./project-copy.js";
 import {
@@ -140,6 +145,7 @@ export class CloudRuntime implements SyncHost {
 
   readonly secrets: CloudSecrets;
   readonly gpuApprovals: GpuApprovals;
+  readonly computerPicks: ComputerPicks;
   readonly sandboxes: SandboxDirectory;
   readonly codexAccounts: CodexAccounts;
   readonly threadStates: CloudThreadStates;
@@ -161,10 +167,20 @@ export class CloudRuntime implements SyncHost {
     this.secrets = new CloudSecrets(host.deps, (threadId) => this.ownsTurn(threadId, binding(host.db, threadId)?.turnId ?? ""));
     this.threadStates = new CloudThreadStates(join(host.config.dataDir, "cloudroom-thread-state.json"));
     this.sync = new CloudSync(host.deps, this);
-    this.sandboxes = new SandboxDirectory(async () => sandboxAccountOf(await this.savedConnection()), (thread) => {
-      void noteWake(host.deps, thread).catch(() => {});
-      this.hooks.onWakeNoted?.();
-    }, join(host.config.dataDir, "cloudroom-skills-copied.json"));
+    this.sandboxes = new SandboxDirectory(
+      async () => sandboxAccountOf(await this.savedConnection()),
+      (thread) => {
+        void noteWake(host.deps, thread).catch(() => {});
+        this.hooks.onWakeNoted?.();
+      },
+      join(host.config.dataDir, "cloudroom-skills-copied.json"),
+      async () => {
+        const id = await readOrCreateSecretFile({ bytes: 16, dataDir: host.config.dataDir, encoding: "hex", fileName: TELEMETRY_ID_FILE_NAME });
+        const hostId = readPrimaryHostIdFromDataDir({ dataDir: host.config.dataDir });
+        const raw = (hostId && getHost(host.db, hostId)?.name) || hostname().replace(/\.local$/i, "") || "This computer";
+        return { id, name: raw.trim().slice(0, 120) || "This computer" };
+      },
+    );
     // A website that lists threads brings runs through the one adoption path (cloud-sync.ts); an older one, as before.
     // The minute's awake answer repeats the last week's runs, so only a run new here, once per app run, asks for a list.
     this.sandboxes.onRuns = (runs) => void this.sandboxes.followsThreads().catch(() => null).then((follows) => {
@@ -194,6 +210,7 @@ export class CloudRuntime implements SyncHost {
       return skip;
     };
     this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body));
+    this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId);
     this.codexAccounts = new CodexAccounts(
       (body, account) => this.sandboxes.codexAccounts(body, account),
       () => this.sandboxes.account(),

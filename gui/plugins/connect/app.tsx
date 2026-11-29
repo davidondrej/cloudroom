@@ -7,6 +7,7 @@ import {
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import type { connectRpcContract } from "./src/rpc.js";
+import { COMPUTER_PICK_RENDERER_ID, ComputerPickCard } from "./computer-pick.js";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
@@ -968,6 +969,8 @@ function ConnectSettingsSection() {
 }
 
 export default definePluginApp((app) => {
+  // Which computer runs a Cloud agent's Mac command, asked in the chat (computer-pick.tsx).
+  app.slots.pendingInteraction({ id: COMPUTER_PICK_RENDERER_ID, component: ComputerPickCard });
   app.slots.settingsSection({
     id: "remote-access",
     component: ConnectSettingsSection,

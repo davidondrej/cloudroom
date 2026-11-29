@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 176
+
+Pick the computer that runs it (2026-11-29)
+
+### Changes
+
+- With two or more computers online, the chat asks which one should run a Cloud agent's command.
+- Cloud commits now use your private GitHub email by default, with a Commit email setting for a work address.
+- Antigravity threads can compact their chat, and the Cloud context meter now updates live for Antigravity and other ACP agents.
+- Five built-in plugins were rebuilt, plugin search is faster, and animations stay smooth when the window is not focused.
+- Security fixes.
+
 ## 175
 
 Scan first, then steer (2026-11-28)

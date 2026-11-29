@@ -106,11 +106,12 @@ WINDOWS_STRIP_PREFIXES = ('BB_', 'ROOM_')
 
 def windows_job_env(command, base=None):
     """Environment for a Windows Mac job (#958). Drops the Electron server's own variables (the helper inherits them on
-    Windows because there is no launchd/systemd), including NODE_ENV=production, BB_*, and ROOM_*."""
+    Windows because there is no launchd/systemd), including NODE_ENV=production, BB_*, and ROOM_*. ROOM_PYTHON comes back
+    as this helper's own Python, the app's, which the browser-harness starters in the app's bin folder run (#782)."""
     source = os.environ if base is None else base
     env = {key: value for key, value in source.items()
            if key.upper() not in WINDOWS_STRIP_ENV and not key.upper().startswith(WINDOWS_STRIP_PREFIXES)}
-    env.update(MSYSTEM='MINGW64', CHERE_INVOKING='1', CLOUDROOM_COMMAND=command)
+    env.update(MSYSTEM='MINGW64', CHERE_INVOKING='1', CLOUDROOM_COMMAND=command, ROOM_PYTHON=sys.executable)
     return env
 
 

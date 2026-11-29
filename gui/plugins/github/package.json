@@ -1,33 +1,11 @@
 {
   "name": "bb-plugin-github",
-  "version": "0.2.1",
-  "author": {
-    "name": "BB",
-    "url": "https://github.com/get-bb/bb"
-  },
-  "description": "Browse GitHub issues and pull requests in Cloudroom, then send them to agents.",
+  "version": "0.2.0",
   "private": true,
-  "license": "Apache-2.0",
-  "homepage": "https://github.com/get-bb/bb#readme",
-  "bugs": {
-    "url": "https://github.com/get-bb/bb/issues"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/get-bb/bb.git",
-    "directory": "plugins/github"
-  },
   "type": "module",
-  "files": [
-    "dist",
-    "server.ts",
-    "app.tsx",
-    "components",
-    "README.md"
-  ],
+  "description": "Browse GitHub issues and pull requests in Cloudroom and hand them off to agents.",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.10"
+    "bb": ">=0.0"
   },
   "bb": {
     "name": "GitHub",
@@ -39,13 +17,18 @@
     "app": "./app.tsx"
   },
   "keywords": [
-    "bb-plugin"
+    "cloudroom-plugin",
+    "github"
   ],
   "scripts": {
     "build": "node --conditions=source --import tsx ../../scripts/build-official-plugins.mjs github",
     "typecheck": "bun check",
     "test": "vitest run --config vitest.config.ts",
     "prepare:bundled": "bb-plugin-build prepare-bundled"
+  },
+  "dependencies": {
+    "@cloudroom/shared-ui": "workspace:*",
+    "zod": "^4.3.6"
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
@@ -61,9 +44,5 @@
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vaul": "^1.1.2",
     "vitest": "^4.1.1"
-  },
-  "dependencies": {
-    "@cloudroom/shared-ui": "workspace:*",
-    "zod": "^4.3.6"
   }
 }

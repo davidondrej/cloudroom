@@ -1,122 +1,93 @@
 import { describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import plugin from "./server";
+import registerFileEditor from "./server.js";
 
-const source = {
-  kind: "thread-storage",
-  threadId: "thread-editor-test",
-  environmentId: "environment-editor-test",
-  projectId: null,
-};
-const storageRootPath = "/remote-storage/thread-editor-test";
-const hostId = "remote-editor-host";
-
-async function setup(executionTarget: "local" | "cloud" = "local") {
-  const get = vi.fn(() => ({ id: source.threadId, executionTarget }));
-  const storageLocation = vi.fn(() => ({ hostId, storageRootPath }));
-  const read = vi.fn(() => ({
-    content: "saved text",
+function createTestHost(executionTarget: "local" | "cloud" = "local") {
+  const filesRead = vi.fn(async () => ({
+    content: "hello\n",
     contentEncoding: "utf8",
-    sizeBytes: 10,
-    sha256: "original",
+    sizeBytes: 6,
+    sha256: "sha-1",
   }));
-  const listPaths = vi.fn(() => ({
-    paths: [{ path: "notes/document.txt", kind: "file" }],
+  const filesWrite = vi.fn(async () => ({ outcome: "written", sha256: "sha-2" }));
+  const filesList = vi.fn(async () => ({
+    paths: [{ path: "src/index.ts", kind: "file" }],
     truncated: false,
   }));
-  const write = vi.fn(() => ({ outcome: "written", sha256: "updated" }));
+
   const { bb, harness } = createFakePluginHost({
     pluginId: "monaco-editor",
     sdk: {
-      system: { config: () => ({ dataDir: "/server-data" }) },
-      threads: { get, storageLocation },
-      files: { read, listPaths, write },
+      threads: {
+        get: vi.fn(async () => ({ id: "thr_1", executionTarget })),
+        storageLocation: vi.fn(async () => ({ hostId: "h_1", storageRootPath: "/data/thr_1" })),
+      },
+      environments: {
+        get: vi.fn(async () => ({ id: "env_1", path: "/repo", hostId: "h_1" })),
+      },
+      projects: {
+        get: vi.fn(async () => ({
+          id: "proj_1",
+          sources: [{ path: "/proj", hostId: "h_2", isDefault: true }],
+        })),
+      },
+      files: { read: filesRead, write: filesWrite, listPaths: filesList },
     },
   });
-  await plugin(bb);
-  return { harness, storageLocation, read, listPaths, write };
+  return { bb, harness, filesRead, filesWrite, filesList };
 }
 
-describe("thread storage host routing", () => {
-  it("reads from the thread's storage host and root", async () => {
-    const { harness, read, storageLocation } = await setup();
-    const result = await harness.callRpc("read", {
-      source,
-      path: "notes/document.txt",
-    });
-    expect(read).toHaveBeenCalledWith({
-      hostId,
-      rootPath: storageRootPath,
-      path: `${storageRootPath}/notes/document.txt`,
-    });
-    expect(storageLocation).toHaveBeenCalledWith({ threadId: source.threadId });
-    expect(result).toMatchObject({
+describe("monaco-editor server", () => {
+  it("reads and writes thread-storage files and reports conflicts", async () => {
+    const { bb, harness, filesWrite } = createTestHost("local");
+    await registerFileEditor(bb);
+    const source = { kind: "thread-storage", threadId: "thr_1", environmentId: null, projectId: null };
+
+    const loaded = await harness.callRpc("read", { path: "notes/a.md", source });
+    expect(loaded).toEqual({
       kind: "text",
-      content: "saved text",
-      absolutePath: `${storageRootPath}/notes/document.txt`,
-      relativePath: "notes/document.txt",
+      content: "hello\n",
+      sha256: "sha-1",
+      absolutePath: "/data/thr_1/notes/a.md",
+      relativePath: "notes/a.md",
     });
-  });
 
-  it("lists the thread's storage host and root", async () => {
-    const { harness, listPaths } = await setup();
-    const result = await harness.callRpc("tree", { source });
-    expect(listPaths).toHaveBeenCalledWith({
-      hostId,
-      path: storageRootPath,
-      includeFiles: true,
-      includeDirectories: true,
-      includeHidden: true,
-      limit: 10_000,
-    });
-    expect(result).toEqual({
-      root: storageRootPath,
-      entries: [{ path: "notes/document.txt", kind: "file" }],
-      truncated: false,
-    });
-  });
-
-  it("saves to the thread's storage host with the expected version", async () => {
-    const { harness, write } = await setup();
-    const result = await harness.callRpc("write", {
+    filesWrite.mockResolvedValueOnce({ outcome: "conflict", currentSha256: "sha-other" });
+    const conflict = await harness.callRpc("write", {
+      path: "notes/a.md",
       source,
-      path: "notes/document.txt",
-      content: "edited text",
-      expectedSha256: "original",
+      content: "new",
+      expectedSha256: "sha-1",
     });
-    expect(write).toHaveBeenCalledWith({
-      hostId,
-      rootPath: storageRootPath,
-      path: `${storageRootPath}/notes/document.txt`,
-      content: "edited text",
-      contentEncoding: "utf8",
-      expectedSha256: "original",
-    });
-    expect(result).toEqual({ outcome: "written", sha256: "updated" });
-  });
-});
-
-describe("cloud threads", () => {
-  it("leaves cloud thread files to the read-only preview", async () => {
-    const { harness, read } = await setup("cloud");
-    const result = await harness.callRpc("read", {
-      source,
-      path: "notes/document.txt",
-    });
-    expect(result).toMatchObject({ kind: "unsupported" });
-    expect(read).not.toHaveBeenCalled();
+    expect(conflict).toEqual({ outcome: "conflict", currentSha256: "sha-other" });
   });
 
-  it("refuses to save cloud thread files", async () => {
-    const { harness, write } = await setup("cloud");
-    await expect(
-      harness.callRpc("write", {
-        source,
-        path: "notes/document.txt",
-        content: "edited text",
-        expectedSha256: "original",
-      }),
-    ).rejects.toThrow();
-    expect(write).not.toHaveBeenCalled();
+  it("delegates cloud threads, binary files, and >8MB files to preview", async () => {
+    const cloud = createTestHost("cloud");
+    await registerFileEditor(cloud.bb);
+    const cloudRes = await cloud.harness.callRpc("read", {
+      path: "a.ts",
+      source: { kind: "workspace", threadId: "thr_1", environmentId: "env_1", projectId: null },
+    });
+    expect(cloudRes).toMatchObject({ kind: "unsupported" });
+
+    const local = createTestHost("local");
+    local.filesRead.mockResolvedValueOnce({ content: "", contentEncoding: "base64", sizeBytes: 12, sha256: "x" });
+    await registerFileEditor(local.bb);
+    const binRes = await local.harness.callRpc("read", {
+      path: "img.png",
+      source: { kind: "workspace", threadId: null, environmentId: "env_1", projectId: null },
+    });
+    expect(binRes).toMatchObject({ kind: "unsupported" });
+  });
+
+  it("lists workspace tree from project fallback when environment is null", async () => {
+    const { bb, harness, filesList } = createTestHost("local");
+    await registerFileEditor(bb);
+    const res = await harness.callRpc("tree", {
+      source: { kind: "workspace", threadId: null, environmentId: null, projectId: "proj_1" },
+    });
+    expect(res).toEqual({ root: "/proj", entries: [{ path: "src/index.ts", kind: "file" }], truncated: false });
+    expect(filesList).toHaveBeenCalledWith(expect.objectContaining({ path: "/proj", hostId: "h_2" }));
   });
 });

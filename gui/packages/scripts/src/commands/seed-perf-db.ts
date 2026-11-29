@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createConnection, migrate } from "@cloudroom/db";
 import {
+  LEGACY_SQLITE_DATABASE_FILE_NAME,
   resolveDataDirDatabasePath,
   resolveProdDataDir,
 } from "@cloudroom/config/runtime";
@@ -144,8 +145,13 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
   mkdirSync(dataDir, { recursive: true });
   const databasePath = resolveDataDirDatabasePath({ dataDir });
   if (args.reset) {
-    for (const suffix of ["", "-shm", "-wal"]) {
-      rmSync(`${databasePath}${suffix}`, { force: true });
+    for (const dbFile of [
+      databasePath,
+      join(dataDir, LEGACY_SQLITE_DATABASE_FILE_NAME),
+    ]) {
+      for (const suffix of ["", "-shm", "-wal", "-journal"]) {
+        rmSync(`${dbFile}${suffix}`, { force: true });
+      }
     }
     rmSync(join(dataDir, "auth.json"), { force: true });
     log(dim("●"), "removed the existing database file and host credentials");

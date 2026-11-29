@@ -58,7 +58,9 @@ describe("checkPluginUpdates", () => {
       "incompatible",
     ]);
     expect(entries[1]?.candidate?.version).toBe("1.7.0");
-    expect(entries[2]?.blocked?.reasons).toEqual(["requires Cloudroom >= 0.15"]);
+    expect(entries[2]?.blocked?.reasons).toEqual([
+      "requires Cloudroom >= 0.15",
+    ]);
   });
 
   it("throws on a malformed 2xx body", async () => {
@@ -161,6 +163,7 @@ describe("plugin catalog queries", () => {
           icon: "CheckList",
           iconUrl: null,
           iconTinted: false,
+          tags: [],
           screenshots: [],
           overview: "# Todoist\n\nLong-form text.\n",
           collections: [],

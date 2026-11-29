@@ -42,9 +42,9 @@ export function threadMessages(
 export function threadMessageRows(
   db: DbQueryConnection,
   threadId: string,
-  range: { after?: number; before?: number } = {},
+  range: { after?: number; before?: number; newest?: number } = {},
 ): { type: string; data: string }[] {
-  return db
+  const query = db
     .select({ type: events.type, data: events.data })
     .from(events)
     .where(
@@ -66,8 +66,8 @@ export function threadMessageRows(
         ),
       ),
     )
-    .orderBy(asc(events.sequence))
-    .all();
+    .orderBy(range.newest ? desc(events.sequence) : asc(events.sequence));
+  return range.newest ? query.limit(range.newest).all().reverse() : query.all();
 }
 
 /** The latest turn's effort in `threadMessageRows`, so a harness switch needs no second read (#2692). */

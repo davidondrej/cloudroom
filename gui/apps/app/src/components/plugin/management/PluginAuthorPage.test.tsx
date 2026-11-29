@@ -69,6 +69,7 @@ const BETA = catalogEntry("Beta", {
   },
   categoryId: "security",
   category: "Security",
+  tags: ["agent-interaction"],
   publishedAt: "2026-08-20T00:00:00Z",
   installs: 50,
 });
@@ -243,7 +244,12 @@ describe("PluginAuthorPage", () => {
     await waitFor(() => expect(cardOrder()).toEqual(["Open Beta details"]));
     const beta = screen.getByRole("button", { name: "Open Beta details" });
     fireEvent.click(beta);
-    expect(onOpenPlugin).toHaveBeenCalledWith("Beta", beta, "bb-community");
+    expect(onOpenPlugin).toHaveBeenCalledWith(
+      "Beta",
+      beta,
+      "bb-community",
+      "Beta",
+    );
     expect(screen.getByTestId("location").textContent).toContain("query=Beta");
   });
 

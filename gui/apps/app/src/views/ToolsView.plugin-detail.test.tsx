@@ -857,6 +857,30 @@ describe("Cloudroom Official plugin detail routing", () => {
         "/plugins/github",
       );
     });
+
+    // A listing opened before the typed search reaches the URL keeps it.
+    fireEvent.click(screen.getByRole("button", { name: "Browse plugins" }));
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: "Search plugins" }),
+      { target: { value: "git" } },
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open GitHub details" }),
+    );
+    expect(await screen.findByText("GitHub", { selector: "h1" })).toBeTruthy();
+    expect(screen.getByTestId("route-search").textContent).toBe(
+      "?query=git&marketplace=bb-official",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Browse plugins" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("route-search").textContent).toBe(
+        "?query=git",
+      );
+    });
+    expect(
+      screen.getByRole<HTMLInputElement>("textbox", { name: "Search plugins" })
+        .value,
+    ).toBe("git");
   });
 
   it.each([

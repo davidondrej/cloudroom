@@ -451,6 +451,7 @@ export class CloudStream {
     }
     if (move && move.success) this.rt.host.hooks.moveRequest?.(saved.threadId, move.data.project);
     if (record.kind === "secret_request") this.rt.secrets.follow(client, saved.threadId, record);
+    if (record.kind === "computer_pick") this.rt.computerPicks.follow(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);
     this.rt.setConnectionIssue(saved.threadId, "replay");
     if (record.kind === "rewind") this.rt.host.notifyThread(saved.threadId, ["history-rewritten"]);

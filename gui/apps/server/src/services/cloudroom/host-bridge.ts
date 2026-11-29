@@ -45,7 +45,7 @@ import { inferThreadMetadata, queueThreadTitle } from "../threads/thread-metadat
 import { assertValidParentThread, isParentNotifiableChildThread } from "../threads/thread-parent.js";
 import { buildThreadStatusChangeMetadata } from "../threads/thread-runtime-display.js";
 import { deriveTitleFallback, shouldGenerateThreadTitle } from "../threads/title-generation.js";
-import { threadMessages, type ThreadMessage } from "../threads/thread-transcript.js";
+import { messagesFromRows, threadMessageRows, type ThreadMessage } from "../threads/thread-transcript.js";
 import { cloudPromptLimit, hashedRequestId } from "./protocol.js";
 import { binding, type Command } from "./store.js";
 
@@ -65,6 +65,7 @@ export interface HostHooks {
 }
 
 export { createKeyedLock };
+export { TELEMETRY_ID_FILE_NAME } from "../system/telemetry.js";
 
 /** Threads made by importing old chats. They are not agents the user started (ADR 20261102-073449). */
 export const importedThreadIds = async (deps: Pick<AppDeps, "config">): Promise<string[]> => [
@@ -133,11 +134,10 @@ export class CloudHostBridge {
     return Boolean(findLastCompletedRootStoredTurn(this.deps.db, { threadId }));
   }
 
-  /** A thread's user messages and agent replies from its last `limit` events, for another thread's agent (ADR 0286). */
+  /** A thread's newest `limit` user messages and agent replies, for another thread's agent (ADR 0286). */
   recentMessages(threadId: string, limit: number): { messages: ThreadMessage[]; cut: boolean } {
-    const last = this.deps.db.select({ sequence: max(events.sequence) }).from(events).where(eq(events.threadId, threadId)).get()?.sequence ?? 0;
-    const after = Math.max(0, last - limit);
-    return { messages: threadMessages(this.deps.db, threadId, after ? { after } : {}), cut: after > 0 };
+    const rows = threadMessageRows(this.deps.db, threadId, { newest: limit + 1 });
+    return { messages: messagesFromRows(rows.slice(-limit)), cut: rows.length > limit };
   }
 
   /** The visible Local threads whose title holds `search`, newest first. */

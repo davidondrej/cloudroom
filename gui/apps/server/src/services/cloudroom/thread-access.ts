@@ -6,14 +6,14 @@ export type ThreadAccess = z.infer<typeof threadAccessSchema>;
 export const threadAccessSettingSchema = z.object({ level: threadAccessSchema });
 
 export const THREAD_REQUEST_MS = 20_000;
-export const THREAD_EVENTS = 20_000;
+export const THREAD_MESSAGES = 2_000;
 export const SEARCH_LIMIT = 50;
 const id = z.string().min(1).max(80);
 const thread = z.string().regex(/^thr_[A-Za-z0-9_-]{1,60}$/);
 export const threadRequestSchema = z.discriminatedUnion("action", [
   z.object({ id, action: z.literal("read"), thread, all: z.boolean().default(false) }),
   z.object({ id, action: z.literal("tell"), thread, text: z.string().min(1).max(262_144), key: z.string().max(64).optional() }),
-  z.object({ id, action: z.literal("search"), search: z.string().min(1).max(200), archived: z.boolean().default(false) }),
+  z.object({ id, action: z.literal("search"), search: z.string().min(1).transform((words) => words.slice(0, 200)), archived: z.boolean().default(false) }),
 ]);
 export type ThreadRequest = z.infer<typeof threadRequestSchema>;
 

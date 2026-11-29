@@ -676,18 +676,27 @@ export async function macGithubAccount(): Promise<{ login: string | null } | nul
   const yaml = await readFile(ghHostsPath(), "utf8").catch(() => "");
   return { login: parseGhHostsUser(yaml) };
 }
-/** The GitHub login sandboxes receive. Agents commit as the user, with the Mac's Git identity. */
+/** The GitHub login sandboxes receive. Agents commit with this computer's Git name, and with the GitHub account's
+ *  private email, never this computer's: the website uses that one only to remove it from older sandboxes. */
 export async function sandboxGithubLogin(token: string): Promise<string> {
   const [name, email] = await Promise.all([output("git", ["config", "--global", "user.name"]), output("git", ["config", "--global", "user.email"])]);
   return JSON.stringify({ token, ...(name ? { name } : {}), ...(email ? { email } : {}) });
 }
 
+export const skillsSourceSchema = z.object({ id: z.string(), name: z.string() });
+export type SkillsSource = z.infer<typeof skillsSourceSchema>;
+const configUploadReplySchema = z.union([
+  z.object({ skipped: z.literal(true), owner: skillsSourceSchema }),
+  z.object({ url: z.string().url(), owner: skillsSourceSchema.optional() }),
+]);
 const environmentSchema = z.object({
   variables: z.array(z.object({ name: z.string(), hint: z.string() })), setup: z.string(),
   repos: z.array(z.string()).default([]), mcp: z.array(z.string()).default([]), available: z.array(z.string()).optional(), pushed: z.record(z.string(), z.number()).optional(), ids: z.record(z.string(), z.number()).optional(), login: z.string().optional(),
   loops: z.record(z.string(), z.number()).optional(),
   repoSync: z.array(z.object({ repo: z.string(), branch: z.string(), every: z.number(), on: z.boolean() })).default([]),
   branches: z.array(z.string()).optional(),
+  commitEmail: z.string().default(""),
+  skillsSource: skillsSourceSchema.optional(),
 });
 export type CloudEnvironment = z.infer<typeof environmentSchema>;
 export const cloudEnvironmentRequestSchema = z.discriminatedUnion("action", [
@@ -695,6 +704,7 @@ export const cloudEnvironmentRequestSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("set"), variables: z.record(z.string(), z.string()) }),
   z.object({ action: z.literal("remove"), name: z.string().min(1) }),
   z.object({ action: z.literal("setup"), setup: z.string() }),
+  z.object({ action: z.literal("commitEmail"), email: z.string().max(1000) }),
   z.object({ action: z.literal("addRepo"), repo: z.string().min(1) }),
   z.object({ action: z.literal("removeRepo"), repo: z.string().min(1) }),
   z.object({ action: z.literal("githubRepos") }),
@@ -977,7 +987,15 @@ export class SandboxDirectory {
   /** Gets the token the website refused as signed out, so the app signs out too and asks to sign in again. */
   onSignedOut: (token: string) => void = () => {};
   /** `woke` runs after each wake, so the Mac helper lists the new sandbox now instead of at its next minute check. */
-  constructor(readonly account: () => Promise<SandboxAccount | null>, private readonly woke: (thread: string) => void = () => {}, private readonly copiedFile = "") {}
+  constructor(
+    readonly account: () => Promise<SandboxAccount | null>,
+    private readonly woke: (thread: string) => void = () => {},
+    private readonly copiedFile = "",
+    private readonly computer: () => Promise<SkillsSource | null> = async () => null,
+  ) {}
+
+  /** This computer's stable identity for single-owner Cloud skills sync, or null when unavailable. */
+  computerIdentity(): Promise<SkillsSource | null> { return this.computer().catch(() => null); }
 
   /** Aborted by each reset (#1940): requests sent before an account switch or sign-out never fill the next one's state. */
   private session = new AbortController();
@@ -1593,6 +1611,7 @@ export class SandboxDirectory {
     this.configDigest = "";
     this.configIssue = null;
     this.configLeftOut = [];
+    this.configOwner = null;
     // The next sign-in asks again whether the website lists threads, instead of keeping an old "no" for an hour.
     this.threadsSupport = null;
     this.threadsFailed = 0;
@@ -1762,6 +1781,7 @@ export class SandboxDirectory {
   async environment(request: CloudEnvironmentRequest | McpChange): Promise<CloudEnvironment> {
     const environment = environmentSchema.parse(await this.call(request, "environment"));
     this.mcpNames = environment.mcp;
+    if (environment.skillsSource) this.configOwner = environment.skillsSource;
     return environment;
   }
 
@@ -2160,6 +2180,8 @@ export class SandboxDirectory {
   configIssue: string | null = null;
   /** Dependency and cache folders the last good upload left out, as `skill/folder`. */
   configLeftOut: string[] = [];
+  /** The computer that currently owns Cloud skills for this account, learned from upload replies or environment(). */
+  configOwner: SkillsSource | null = null;
   /** When this computer last copied skills and instructions to the signed-in account. Saved, so after a restart Settings
    *  still shows how old the cloud's copy is while uploads keep failing (#214). */
   async configCopiedAt(): Promise<number | null> {
@@ -2172,10 +2194,11 @@ export class SandboxDirectory {
     return saved && saved.userId === account?.userId ? saved.at : null;
   }
   /** Uploads this Mac's skills and instructions when they change, then pushes them to awake sandboxes. At most once a minute,
-   *  unless the user just changed which skills the cloud gets. `inCloud` picks the skills by name. */
-  copyMacConfig(inCloud: (name: string) => boolean, force = false): Promise<void> {
+   *  unless the user just changed which skills the cloud gets. `inCloud` picks the skills by name; `claim` explicitly moves
+   *  Cloud skills ownership to this computer (docs/scopes/skills.md). */
+  copyMacConfig(inCloud: (name: string) => boolean, force = false, claim = false): Promise<void> {
     // One upload at a time, so an older skill choice never lands after a newer one.
-    const run = this.configRun.then(() => this.uploadConfig(inCloud, force)).catch((error: unknown) => {
+    const run = this.configRun.then(() => this.uploadConfig(inCloud, force, claim)).catch((error: unknown) => {
       this.configIssue = error instanceof Error ? error.message : String(error);
       throw error;
     });
@@ -2183,9 +2206,14 @@ export class SandboxDirectory {
     return run;
   }
 
-  private async uploadConfig(inCloud: (name: string) => boolean, force: boolean): Promise<void> {
-    if (!force && Date.now() - this.configAt < RECHECK_MS) return;
+  private async uploadConfig(inCloud: (name: string) => boolean, force: boolean, claim: boolean): Promise<void> {
+    if (!force && !claim && Date.now() - this.configAt < RECHECK_MS) return;
     this.configAt = Date.now();
+    const me = await this.computerIdentity();
+    if (!claim && this.configOwner && me && this.configOwner.id !== me.id) {
+      this.configIssue = null;
+      return;
+    }
     const home = homedir();
     const collect = async () => {
       const instructionPaths = (await Promise.all(
@@ -2284,15 +2312,30 @@ export class SandboxDirectory {
     const leftOut = fallbackReason ? [] : [...new Set(picked.keptSkills.flatMap(entry => entry.leftOut.map(name => `${entry.name}/${name}`)))];
     const prevIssue = this.configIssue;
     const digest = contentDigest(tar);
-    if (digest === this.configDigest) {
+    if (digest === this.configDigest && !claim) {
       this.configIssue = issue;
       this.configLeftOut = leftOut;
       if (issue && issue !== prevIssue) throw new CloudroomError(issue);
       return;
     }
-    const { url } = z.object({ url: z.string().url() }).parse(await this.call({ action: "upload" }, "config"));
-    const response = await fetch(url, { method: "PUT", redirect: "error", headers: { "Content-Type": "application/gzip", "x-upsert": "true" }, body, signal: AbortSignal.timeout(120_000) });
+    const uploadBody = { action: "upload", ...(me ? { computer: me } : {}), ...(claim ? { claim: true } : {}) };
+    const rawReply = await this.call(uploadBody, "config").catch(async (error: unknown) => {
+      // Older websites reject extra keys with 400; fall back once on regular uploads so newer apps keep working.
+      if (me && !claim && error instanceof CloudroomError && error.status === 400) {
+        return this.call({ action: "upload" }, "config");
+      }
+      throw error;
+    });
+    const reply = configUploadReplySchema.parse(rawReply);
+    if ("skipped" in reply) {
+      this.configOwner = reply.owner;
+      this.configIssue = null;
+      return;
+    }
+    const response = await fetch(reply.url, { method: "PUT", redirect: "error", headers: { "Content-Type": "application/gzip", "x-upsert": "true" }, body, signal: AbortSignal.timeout(120_000) });
     if (!response.ok) throw new CloudroomError(`Your skills could not be copied to cloud sandboxes (HTTP ${response.status}).`);
+    if (reply.owner) this.configOwner = reply.owner;
+    else if (claim && me) this.configOwner = me;
     this.configDigest = digest;
     this.configIssue = issue;
     this.configLeftOut = leftOut;

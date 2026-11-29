@@ -8,6 +8,7 @@ import {
 } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
+import { installWindowsBrowserHarness } from "./browser-harness-windows.js";
 
 // browser-harness for Local threads (ADR 0190). Agents run `browser-harness` exactly as upstream
 // documents. The first run installs a pinned copy into Cloudroom's data folder; every run drives the
@@ -77,8 +78,9 @@ path = sys.argv[1]
 src = open(path, encoding="utf-8").read()
 enable_old = '        await asyncio.gather(*(enable_one(d) for d in ("Page", "DOM", "Runtime", "Network")))'
 enable_new = '''        # Cloudroom (focus emulation): keep hidden tabs painting and taking input without raising the window.
+        # Omit Runtime.enable: nothing listens to Runtime.* events, Runtime.evaluate works without it, and enabling it leaks to bot detectors.
         await asyncio.gather(
-            *(enable_one(d) for d in ("Page", "DOM", "Runtime", "Network")),
+            *(enable_one(d) for d in ("Page", "DOM", "Network")),
             _silent(asyncio.wait_for(
                 self.cdp.send_raw("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=session_id),
                 timeout=4,
@@ -95,6 +97,10 @@ if src.count(enable_old) == 1 and src.count(old_tab) == 1:
     open(tmp, "w", encoding="utf-8").write(src.replace(enable_old, enable_new, 1).replace(old_tab, old_tab_new, 1))
     os.replace(tmp, path)
 PY
+fi
+# Upgrade existing Local installs that already had the focus-emulation patch with Runtime.enable still on.
+if [ -f "$py" ] && grep -qsF '("Page", "DOM", "Runtime", "Network")' "$py"; then
+  sed 's|("Page", "DOM", "Runtime", "Network")|("Page", "DOM", "Network")|g' "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
 fi
 # 0.1.13 lets a macOS TCC PermissionError on one browser's DevToolsActivePort crash before checking other profiles
 # or probing ports 9222/9223 (browser-harness #867). Skip locked folders, keep probing fallbacks, and re-raise the
@@ -265,6 +271,38 @@ if src.count(ret) == 1:
     os.replace(path + ".tmp%d" % os.getpid(), path)
 PY
 fi
+# 0.1.13 click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
+# which behavioral WAFs flag as robotic. Move along a short curve first and hold briefly. Swapped in by rename.
+if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (click approach)' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+old = '''    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
+    cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=clicks)'''
+new = '''    # Cloudroom (click approach): short curved mouseMoved trail + brief press dwell so clicks aren't zero-motion.
+    _rng = __import__("random")
+    _prev = globals().get("_cloudroom_last_mouse")
+    _sx, _sy = _prev if _prev else (max(1.0, x + _rng.uniform(-140, 140)), max(1.0, y + _rng.uniform(-90, 90)))
+    _cx = (_sx + x) / 2 + _rng.uniform(-25, 25)
+    _cy = (_sy + y) / 2 + _rng.uniform(-25, 25)
+    for _i in range(1, 6):
+        _t = _i / 5
+        _u = 1 - _t
+        _mx = max(0.0, round(_u * _u * _sx + 2 * _u * _t * _cx + _t * _t * x, 1)) if _i < 5 else x
+        _my = max(0.0, round(_u * _u * _sy + 2 * _u * _t * _cy + _t * _t * y, 1)) if _i < 5 else y
+        cdp("Input.dispatchMouseEvent", type="mouseMoved", x=_mx, y=_my)
+        time.sleep(_rng.uniform(0.004, 0.010))
+    globals()["_cloudroom_last_mouse"] = (x, y)
+    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
+    time.sleep(_rng.uniform(0.035, 0.065))
+    cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=clicks)'''
+if src.count(old) == 1:
+    tmp = f"{path}.tmp{os.getpid()}"
+    open(tmp, "w", encoding="utf-8").write(src.replace(old, new, 1))
+    os.replace(tmp, path)
+PY
+fi
 
 # 0.1.13 retries a daemon that exits at startup three times, then reports only "didn't come up", so the
 # daemon's own reason (such as Chrome's remote debugging being off) never reached the agent. Add a fixed
@@ -427,7 +465,8 @@ exec "$venv/bin/browser-harness" "$@"
 export async function installBrowserHarnessShim(
   dataDir: string,
 ): Promise<string | undefined> {
-  if (process.platform === "win32") return undefined;
+  if (process.platform === "win32")
+    return installWindowsBrowserHarness(dataDir);
   const bin = join(dataDir, "bin");
   const file = join(bin, "browser-harness");
   await mkdir(bin, { recursive: true });

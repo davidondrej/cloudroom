@@ -111,13 +111,23 @@ function useScansShown(data: Activation | undefined, onScreen = true) {
   return { wanted, plan, agents: wanted ? agents.data : undefined, state: wanted ? state.data : undefined, failed: wanted && (agents.isError || state.isError) };
 }
 
-function ScanDoor({ kind, label, title, cta, color, onClick, disabled, children }: { kind: ScanKind; label: string; title: ReactNode; cta: string; color: string; onClick: () => void; disabled: boolean; children: ReactNode }) {
+// What leaves the computer, shown before the click (user report, 2026-11-28): the readers are Cloud threads.
+const NOTES: Record<ScanKind, (free: boolean) => string> = {
+  workflow: () => "Reads your chats in the cloud.",
+  cyber: (free) => `Clones up to ${free ? 3 : 8} repos to the cloud.`,
+};
+
+function ScanDoor({ kind, label, title, note, cta, color, onClick, disabled, children }: { kind: ScanKind; label: string; title: ReactNode; note: string; cta: string; color: string; onClick: () => void; disabled: boolean; children: ReactNode }) {
   return (
     <button type="button" disabled={disabled} onClick={onClick}
-      className="relative flex h-[176px] cursor-pointer flex-col items-start overflow-hidden rounded-[10px] bg-[#0c0c0c] px-4 pt-[24px] text-left text-[#F5F0E1] ring-1 ring-[#F5F0E1]/15 outline-none ring-inset hover:ring-[#F5F0E1]/30 focus-visible:ring-2 focus-visible:ring-[#F5F0E1]/60 disabled:cursor-default">
+      className="relative flex h-[196px] cursor-pointer flex-col items-start overflow-hidden rounded-[10px] bg-[#0c0c0c] px-4 pt-[24px] text-left text-[#F5F0E1] ring-1 ring-[#F5F0E1]/15 outline-none ring-inset hover:ring-[#F5F0E1]/30 focus-visible:ring-2 focus-visible:ring-[#F5F0E1]/60 disabled:cursor-default">
       <span aria-hidden className="pointer-events-none absolute -right-[30px] -bottom-[22px] flex origin-bottom-right -rotate-[14deg] gap-[3px]">{children}</span>
       <span className="relative block font-mono text-[10px] tracking-[0.16em] uppercase" style={{ color }}>{label}</span>
       <span className="relative mt-2 block text-[27px] leading-[1.05] font-extrabold tracking-[-0.045em]">{title}</span>
+      <span className="relative mt-2 flex max-w-[300px] items-start gap-1.5 text-[11.5px] leading-snug text-[#F5F0E1]/55">
+        <Icon name="Cloud" className="mt-px size-3 shrink-0" aria-hidden />
+        {note}
+      </span>
       <span className={cn("absolute bottom-4 left-4 flex h-8 items-center gap-[7px] rounded-[7px] px-3.5 text-[13px] font-semibold text-[#0a0a0a]", kind === "workflow" ? "bg-[#8C8C8C]" : "bg-[#BFFF00]")}>
         {cta}<Icon name="ArrowRight" className="size-3.5" aria-hidden />
       </span>
@@ -164,7 +174,7 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
     <section aria-label="One-click scans" className="mt-8 px-3.5 max-md:hidden">
       <div className={cn("grid gap-3", top ? "grid-cols-2" : "grid-cols-1")}>
         {top ? (
-          <ScanDoor kind="workflow" label="Workflow · Scan" title={<>See how you<br />actually work.</>} {...door("workflow", "Scan my workflow")} color={BLUE} disabled={starting !== null}>
+          <ScanDoor kind="workflow" label="Workflow · Scan" title={<>See how you<br />actually work.</>} note={NOTES.workflow(free)} {...door("workflow", "Scan my workflow")} color={BLUE} disabled={starting !== null}>
             {Array.from({ length: Math.ceil(days.length / 7) }, (_, week) => (
               <span key={week} className="flex flex-col gap-[3px]">
                 {days.slice(week * 7, week * 7 + 7).map((count, day) => (
@@ -174,7 +184,7 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
             ))}
           </ScanDoor>
         ) : null}
-        <ScanDoor kind="cyber" label="Cyber · Scan" title={<>Find what's<br />exposed.</>} {...door("cyber", "Cyber scan")} color={RED} disabled={starting !== null}>
+        <ScanDoor kind="cyber" label="Cyber · Scan" title={<>Find what's<br />exposed.</>} note={NOTES.cyber(free)} {...door("cyber", "Cyber scan")} color={RED} disabled={starting !== null}>
           {RISK.map((week, index) => (
             <span key={index} className="flex flex-col gap-[3px]">
               {week.map((color, day) => <span key={day} className="size-[15px] rounded-[2.5px]" style={color ? { background: color, opacity: 0.6 + 0.05 * index } : { background: CELL_OFF }} />)}

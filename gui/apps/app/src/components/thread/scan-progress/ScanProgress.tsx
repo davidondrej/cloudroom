@@ -41,12 +41,12 @@ const WAITING_TEXT: Record<Scan["kind"], [string, string, string]> = {
   workflow: [
     "Finding your chats",
     "Looking through 13 weeks on this computer",
-    "Secrets are masked before anything leaves it",
+    "Your chats are read in the cloud",
   ],
   cyber: [
     "Checking your computer",
     "And every repo active in the last 30 days",
-    "Read-only checks. Secrets never leave it",
+    "Repos are cloned to the cloud",
   ],
 };
 

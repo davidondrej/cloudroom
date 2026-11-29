@@ -18,7 +18,9 @@ VM credentials without stopping remote agents or erasing local history.
 The SDK equivalents are `sdk.cloudroom.signIn`, `.status`, `.cancel`, and `.logout`.
 `room-cli cloud env list|set|unset`, `cloud repo add|remove`, and `cloud setup set`
 manage the API keys, repos, and setup script every new cloud sandbox gets; values
-come from stdin. `room-cli cloud auto-delete [days|never]` shows or sets how long
+come from stdin. `room-cli cloud commit-email [email|private]` shows or sets the email
+cloud agents commit with; `private` is the GitHub account's private address, the default.
+`room-cli cloud auto-delete [days|never]` shows or sets how long
 unused cloud threads are kept. `room-cli cloud thread-access [off|read|full]` shows or
 sets whether Cloud agents may read or message the user's other threads.
 Existing cloud threads keep their account, core URL, and project bindings.

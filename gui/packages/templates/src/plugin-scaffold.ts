@@ -872,7 +872,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   const { showDone } = await settings.get();
 
-  // Namespaced key-value storage in bb.db (JSON values, up to 256KB each).
+  // Namespaced key-value storage in cloudroom.db (JSON values, up to 256KB each).
   // For bigger or relational data use bb.storage.database().
   async function readTodos(): Promise<Todo[]> {
     return (await bb.storage.kv.get<Todo[]>("todos")) ?? [];
@@ -1304,7 +1304,7 @@ Add \`--json\` to any command when the output drives code.
 
 ## Rules
 
-- Change the list only through \`room-cli ${id}\`. Do not edit bb.db or the plugin's
+- Change the list only through \`room-cli ${id}\`. Do not edit cloudroom.db or the plugin's
   storage directly.
 - A non-zero exit with "No todo with id" means the id is stale: run
   \`room-cli ${id} list\` again.

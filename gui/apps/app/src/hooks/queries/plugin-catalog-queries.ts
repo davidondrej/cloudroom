@@ -219,6 +219,7 @@ export interface PluginCatalogSearchEntry {
   iconTinted: boolean;
   categoryId?: string;
   category?: string;
+  tags?: readonly string[];
   screenshots: string[];
   overview?: string;
   collections: PluginCatalogCollectionMembership[];
@@ -250,6 +251,7 @@ function toPluginCatalogSearchEntry(
     iconTinted: data.iconTinted,
     ...(data.categoryId === undefined ? {} : { categoryId: data.categoryId }),
     ...(data.category === undefined ? {} : { category: data.category }),
+    tags: data.tags,
     screenshots: data.screenshots,
     ...(data.overview === undefined ? {} : { overview: data.overview }),
     collections: data.collections,

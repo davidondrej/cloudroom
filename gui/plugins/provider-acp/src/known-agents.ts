@@ -45,11 +45,13 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
       scriptUrl: "https://antigravity.google/cli/install.sh",
       powershellUrl: "https://antigravity.google/cli/install.ps1",
     },
-    // `agy acp` was added in 1.5.0.
-    minimumVersion: "1.5.0",
+    // `agy acp` landed in 1.5.0; ACP `/compact` requires 1.5.5+.
+    minimumVersion: "1.5.5",
     // Shown before it's installed: the picker offers Install, then Sign in (ADR 20261121-142131).
     dialect: "antigravity",
     providerUsage: true,
+    // agy acp (1.5.5+) advertises `compact` and compacts context on a bare `/compact` prompt.
+    supportsManualCompaction: true,
     // Antigravity has no fast mode; its old /fast only skipped planning and was removed in 1.1.0.
     supportsServiceTier: false,
     // agy 1.5.14 doesn't advertise session/fork; Cloudroom forks it as text (ADR 20261121-141157).

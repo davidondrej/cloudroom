@@ -2277,3 +2277,20 @@ it("never takes the website's copy of an untitled Cloud thread's fallback as its
     expect(getThread(harness.db, thread.id)?.title).toBe("Rename broken");
   } finally { service.stop(); website.close(); await harness.cleanup(); }
 });
+
+it("blocks dev builds from auto-syncing with production cloudroom.dev unless CLOUDROOM_DEV_SYNC=1", async () => {
+  const { devProdSyncBlocked, HOSTED_WEBSITE } = await import("../../src/services/cloudroom/protocol.js");
+  const saved = process.env.CLOUDROOM_DEV_SYNC;
+  delete process.env.CLOUDROOM_DEV_SYNC;
+  try {
+    expect(devProdSyncBlocked(true, HOSTED_WEBSITE)).toBe(true);
+    expect(devProdSyncBlocked(true, "https://cloudroom.dev")).toBe(true);
+    expect(devProdSyncBlocked(true, "http://127.0.0.1:3000")).toBe(false);
+    expect(devProdSyncBlocked(false, HOSTED_WEBSITE)).toBe(false);
+    process.env.CLOUDROOM_DEV_SYNC = "1";
+    expect(devProdSyncBlocked(true, HOSTED_WEBSITE)).toBe(false);
+  } finally {
+    if (saved === undefined) delete process.env.CLOUDROOM_DEV_SYNC;
+    else process.env.CLOUDROOM_DEV_SYNC = saved;
+  }
+});

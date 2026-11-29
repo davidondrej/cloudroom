@@ -18,6 +18,7 @@ const searchResult = {
   iconUrl: null,
   iconTinted: false,
   category: "Developer tools",
+  tags: [],
   screenshots: [],
   collections: [],
   source: "builtin:linear",

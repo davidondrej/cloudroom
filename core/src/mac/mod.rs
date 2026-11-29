@@ -38,7 +38,9 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 
+mod pick;
 mod transfer;
+pub(crate) use pick::Stream as PickStream;
 
 pub(crate) const SOCKET: &str = "/run/cloudroom/mac.sock";
 /// Raw bytes per stdin, stdout, or stderr. Hex doubles this on the wire.
@@ -205,6 +207,8 @@ pub struct Mac {
     waiting: AtomicUsize,
     /// When the last one ended: a big copy's next piece, or a retry, starts a moment later (`GRACE`).
     ended: Mutex<Option<Instant>>,
+    /// The user's computers that could run commands here, and their pick in the chat (#232).
+    pub(crate) pick: pick::Picks,
 }
 impl Default for Mac {
     fn default() -> Self {
@@ -227,6 +231,7 @@ impl Default for Mac {
             last_ran: Mutex::default(),
             waiting: AtomicUsize::default(),
             ended: Mutex::default(),
+            pick: pick::Picks::default(),
         }
     }
 }
@@ -512,6 +517,7 @@ pub fn routes() -> Router<Arc<Manager>> {
             post(report).layer(DefaultBodyLimit::max(BODY)),
         )
         .route("/v1/mac/jobs/{id}/stdin", get(job_stdin))
+        .merge(pick::routes())
         .route(
             "/v1/vm/run",
             post(vm_run).layer(DefaultBodyLimit::max(BODY)),
@@ -552,6 +558,8 @@ async fn stream(
         !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
     });
     let device = input.device;
+    // Only helpers with Mac access on ask for jobs, so this computer could run this sandbox's commands (#232).
+    m.mac.pick.seen(&device, name, input.os.as_deref());
     // Attached with the registry locked, so `release_for` sees this stream or the stream sees the release (#608).
     let attached = m.previews.while_paired(&device, || {
         *m.mac.kept_out.lock().unwrap() = None;
@@ -738,11 +746,14 @@ fn naming(m: &Manager, message: String) -> String {
 }
 type Events = mpsc::Sender<std::result::Result<Event, Infallible>>;
 /// The connected helper: generation, device, boot, fetch, and its job stream. A new thread or a dropped helper gets
-/// up to 30 s for it to connect; otherwise None at once.
-async fn attach(mac: &Mac) -> Option<(u64, String, Option<String>, bool, Events)> {
+/// up to 30 s for it to connect, a computer the user just picked `at_least` that; otherwise None at once.
+async fn attach(
+    mac: &Mac,
+    at_least: Duration,
+) -> Option<(u64, String, Option<String>, bool, Events)> {
     let mut changed = mac.changed.subscribe();
     let fresh = mac.since.lock().unwrap().elapsed() < FRESH;
-    let wait = Instant::now() + if fresh { ATTACH } else { Duration::ZERO };
+    let wait = Instant::now() + at_least.max(if fresh { ATTACH } else { Duration::ZERO });
     loop {
         if let Some(h) = mac.helper.lock().unwrap().as_ref() {
             return Some((
@@ -778,8 +789,10 @@ async fn local_run(
             "This sandbox is going to sleep, so the command did not run. Try again.",
         ));
     };
+    // Two or more computers could run it: the user picks one in the chat (#232).
+    let picked = pick::choose(&m, peer, &run).await?.unwrap_or_default();
     let mut changed = mac.changed.subscribe();
-    let Some((generation, device, boot, fetch, events)) = attach(mac).await else {
+    let Some((generation, device, boot, fetch, events)) = attach(mac, picked).await else {
         return Err(refused(&m, started));
     };
     // After attach, so a Windows helper still connecting is caught and an offline one gets the usual refusal (#2783).
@@ -932,7 +945,7 @@ async fn local_status(
     local_auth(&m, peer)?;
     let mac = &m.mac;
     let mut changed = mac.changed.subscribe();
-    let connected = match attach(mac).await {
+    let connected = match attach(mac, Duration::ZERO).await {
         Some((generation, _, _, true, events)) => {
             let asked = Instant::now();
             let id = mac.job_id();

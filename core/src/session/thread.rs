@@ -102,7 +102,7 @@ const REPEAT_NOTE: &str =
     "Not sent again: this request ID's message was already taken. The state is that message's.";
 const PAUSED_NOTE: &str = "Queued, paused by a Stop. It sends when that thread is resumed.";
 const FORK_NOTE: &str = "Forked this thread at its last finished turn: a new thread with this conversation and your code (commits and uncommitted changes, without gitignored files or dependencies; nested Git repos arrive empty or without history), on its own branch where the project uses Git. It runs on its own and doesn't report back to you; it doesn't see your later edits.";
-const TOP_NOTE: &str = "Started as a top-level thread in its own sandbox, from the project's Git repo (push your work first) and .env files. It is not your child: it doesn't report back, and you can't tell, stop or read it. It shows in the user's sidebar within a minute.";
+const TOP_NOTE: &str = "Started as a top-level thread in its own sandbox, from the project's Git repo (push your work first) and .env files. It is not your child: it doesn't report back, and you can't stop it. Read it with `room-cli thread log ID` and message it with `room-cli thread tell ID TEXT` when the user's Thread access allows. It shows in the user's sidebar within a minute.";
 /// How long `spawn --top-level` keeps retrying a start the website could not finish (say, a slow wake).
 const LAUNCH_RETRY: Duration = Duration::from_secs(240);
 /// How long a spawn waits for the website to name a child it starts in a sandbox of its own. It stays under Claude
@@ -1199,8 +1199,10 @@ async fn search(
             "Other threads are found through Cloudroom's website, which this Cloudroom doesn't use.",
         ));
     };
+    // The website and the app take up to 200 characters of it.
+    let words: String = query.search.trim().chars().take(200).collect();
     let archived = if query.include_archived { "1" } else { "0" };
-    let ask = [("search", query.search.as_str()), ("archived", archived)];
+    let ask = [("search", words.as_str()), ("archived", archived)];
     let mut answer = match api.get("threads", &ask).await {
         Err(super::history::ApiError::Status(404, _)) => {
             return Err(fail(
@@ -1210,7 +1212,7 @@ async fn search(
         }
         answer => answer.map_err(|error| website_failure(error, "search the user's threads"))?,
     };
-    let local = json!({"action":"search","search":query.search,"archived":query.include_archived});
+    let local = json!({"action":"search","search":words,"archived":query.include_archived});
     match ask_local(&m, &caller, local, LOCAL_SEARCH_WAIT).await {
         Ok(Json(local)) => {
             let found = local["threads"].as_array().cloned().unwrap_or_default();
