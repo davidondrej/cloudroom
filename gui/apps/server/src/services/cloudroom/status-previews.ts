@@ -17,6 +17,7 @@ import { clearUnsentMinutes, markMinutesSent, unsentMinutes } from "./time-in-ap
 export interface StatusPreviewHooks {
   syncLogins: () => Promise<void>;
   uploadMacConfig: () => Promise<void>;
+  devProdSyncBlocked: () => Promise<boolean>;
 }
 
 /** Manages Cloud status snapshots, sandbox warming, onboarding milestones, Mac access reporting, and previews. */
@@ -252,6 +253,9 @@ export class CloudStatusPreviews {
         const capabilities = await this.rt.savedCapabilities();
         // The preview helper reaches every awake sandbox through the website (docs/scopes/sandboxes.md).
         if (capabilities) void this.ensurePreviews(capabilities);
+        const owner = this.rt.sandboxes.configOwner;
+        const me = owner ? await this.rt.sandboxes.computerIdentity() : null;
+        const skillsOwnedBy = owner && me && owner.id !== me.id && !(await this.hooks.devProdSyncBlocked()) ? owner : null;
         return {
           ready: true, account: saved.account, projectId, storage: null, harnesses: capabilities?.harnesses ?? null, sync: null,
           previews: capabilities?.previews ? await this.previews() : null,
@@ -260,7 +264,7 @@ export class CloudStatusPreviews {
           steer: capabilities?.steer ?? false, rewind: capabilities?.rewind ?? false, attachments: capabilities?.attachments ?? false,
           compact: capabilities?.compact ?? false, queue_edit: capabilities?.queue_edit ?? false, queue_cancel: capabilities?.queue_cancel ?? false,
           queue_reorder: capabilities?.queue_reorder ?? false, error: null, cloudQueue: this.rt.sandboxes.cloudQueue(), cloudCapacity: this.rt.sandboxes.cloudCapacity(), cloudLimit: this.rt.sandboxes.cloudLimit(), cloudPaused: this.rt.sandboxes.cloudPaused(), usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
-          plan: this.rt.sandboxes.currentPlan(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(),
+          plan: this.rt.sandboxes.currentPlan(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(), skillsOwnedBy,
         };
       }
       const connection = await this.rt.connection();

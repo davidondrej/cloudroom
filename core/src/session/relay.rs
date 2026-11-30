@@ -4,7 +4,9 @@
 //! takes it, and stays awake for it.
 use super::{
     Local, Manager, Session, SessionState,
-    children::{NOTICE_REPLY_CHARS, changed_or_due, notice, notice_ids, steered, untold},
+    children::{
+        NOTICE_REPLY_CHARS, changed_or_due, notice, notice_ids, steered, taken_before, untold,
+    },
     history::ApiError,
     thread::{
         Failure, NO_PARENT, archive_under, compact_note, deliver, fail, random_key, record, retire,
@@ -488,6 +490,9 @@ async fn receive(
     if !m.local.lock().unwrap().sessions.contains_key(&id) {
         return Err(fail(StatusCode::NOT_FOUND, "Unknown session"));
     }
+    let report = input.action == "report";
+    // A retry an earlier session of this thread already took, before a switch or project move (answered below).
+    let earlier = taken_before(&m.local.lock().unwrap(), &id, &request, report);
     let text = match input.action.as_str() {
         "tell" => input
             .text
@@ -503,9 +508,17 @@ async fn receive(
                 _ => "error",
             };
             let now = crate::observability::now_ms();
-            note_unless(&m, &id, &child, known, |s| {
-                holds_archive(s, &child, &request, now)
-            });
+            // A retry this thread already took leaves what the parent heard of the child since, say the newer turn its
+            // tell started, so `thread wait --children` still waits for that one (#1579).
+            let took = |s: &Session| {
+                s.receipts.contains_key(&request)
+                    || s.receipts.contains_key(&format!("{request}_steer"))
+            };
+            if earlier.is_none() {
+                note_unless(&m, &id, &child, known, |s| {
+                    holds_archive(s, &child, &request, now) || took(s)
+                });
+            }
             notice(&child, input.title, state, input.error, input.reply)
         }
         // Then its agent exits with everything it started, like `thread stop` in one sandbox (#607), Codex aside.
@@ -570,6 +583,18 @@ async fn receive(
         prompt["sender_thread_id"] = json!(sender);
     }
     let queue = input.action == "tell" && request.ends_with(QUEUE);
+    // A retry an earlier session of this thread already took isn't sent again; one still being steered there is
+    // retried, as below.
+    match earlier {
+        Some((_, true)) => {
+            return Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Not confirmed yet. Retry.",
+            ));
+        }
+        Some((state, false)) => return Ok(Json(json!({"id":id,"state":state,"repeat":true}))),
+        None => {}
+    }
     // A full or unmeasured disk refuses a tell, also where the user's own message would wait (#606), so its sender
     // hears why (web/lib/mobile.ts, #309) instead of waiting on a paused agent. A retry of one already accepted
     // gets its receipt from `deliver`, so its sender never sends it twice.
@@ -582,7 +607,6 @@ async fn receive(
         return Err(session_failure(refused));
     }
     // Its own child's report restarts a lost agent too, as its parent's tell does: it waits for that child.
-    let report = input.action == "report";
     if report || from.is_none() {
         revive(&m, &id, &request, None, !report);
     }

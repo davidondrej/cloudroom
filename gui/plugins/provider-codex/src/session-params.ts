@@ -858,7 +858,14 @@ export function buildPrivateDataDenyConfig(
   envVars: Record<string, string> | undefined,
   platform: NodeJS.Platform = process.platform,
 ): { [key in string]?: JsonValue } {
-  const paths = platform === "win32" ? [] : privateDataPaths(envVars?.ROOM_DATA_DIR);
+  // The data folder's real path: Codex also hides a symlinked path's target,
+  // and its Linux sandbox fails to start when it hides the same file twice
+  // (Fedora Atomic's `/home` -> `var/home`).
+  const dataDir = envVars?.ROOM_DATA_DIR?.trim();
+  const paths =
+    platform === "win32" || !dataDir
+      ? []
+      : privateDataPaths(realpathDirectoryIfPresent(dataDir) ?? dataDir);
   if (paths.length === 0) return {};
   return {
     default_permissions: CLOUDROOM_PERMISSION_PROFILE,

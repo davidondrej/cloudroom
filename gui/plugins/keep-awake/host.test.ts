@@ -41,6 +41,11 @@ it("picks the helper for each OS", () => {
   expect(keepAwakeCommand("win32", 7, true)?.[1].at(-1)).toContain("SetThreadExecutionState(2147483651)");
   expect(linux("ubuntu:GNOME", [GNOME, SYSTEMD])).toBe(GNOME);
   expect(linux("KDE", [GNOME, SYSTEMD])).toBe(SYSTEMD);
+  // Never a sleep lock: it would stop lid close and Suspend.
+  expect(keepAwakeCommand("linux", 7, false, { XDG_CURRENT_DESKTOP: "KDE" }, () => true)?.[1]).toEqual([
+    "--what=idle", "--who=Cloudroom", "--why=Keep Awake is on in Cloudroom", "--mode=block",
+    "tail", "--pid=7", "-f", "/dev/null",
+  ]);
   expect(linux("ubuntu:GNOME", [])).toBeNull();
   expect(keepAwakeCommand("freebsd", 7, false)).toBeNull();
 });

@@ -63,6 +63,13 @@ export class AppErrorBoundary extends Component<
             >
               Reload Cloudroom
             </button>
+            <button
+              type="button"
+              className="mt-2 w-full cursor-pointer rounded-md border border-border px-3 py-2 text-sm text-foreground"
+              onClick={() => window.location.assign("/")}
+            >
+              Back to threads
+            </button>
           </div>
         </div>
       );

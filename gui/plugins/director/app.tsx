@@ -197,8 +197,14 @@ function Settings() {
       </Field>
 
       <Field title="Agent" hint="The harness, model and effort the Director runs on. Changing the harness starts a new Director thread.">
-        <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
-        <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
+        {view.resolvingAgent ? (
+          <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>
+        ) : (
+          <>
+            <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
+            <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
+          </>
+        )}
       </Field>
 
       <Field

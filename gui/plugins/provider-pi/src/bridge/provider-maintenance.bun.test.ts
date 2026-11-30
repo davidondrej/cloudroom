@@ -6,7 +6,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const probeState = vi.hoisted(() => ({
   bunBin: "",
   executablePath: "",
+  piDevVersion: "0.85.0",
 }));
+
+vi.stubGlobal(
+  "fetch",
+  vi.fn(async () =>
+    Response.json({ ok: true, version: probeState.piDevVersion }),
+  ),
+);
 
 vi.mock("@get-bb/plugin-sdk/provider-bridge", async (importOriginal) => {
   const original =
@@ -44,7 +52,7 @@ afterEach(async () => {
   );
 });
 
-describe("Pi provider maintenance with a Bun-managed executable", () => {
+describe("Pi provider update", () => {
   it("updates with pi update, falling back to Bun when the resolved Pi command wraps Bun's global binary", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "bb-pi-bun-update-"));
     temporaryDirectories.push(root);
@@ -80,5 +88,37 @@ describe("Pi provider maintenance with a Bun-managed executable", () => {
         args: ["add", "-g", "@earendil-works/pi-coding-agent@latest"],
       },
     });
+  });
+
+  it("updates Pi's own install with pi update, to pi.dev's version, with no npm fallback", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "bb-pi-managed-update-"));
+    temporaryDirectories.push(root);
+    probeState.bunBin = path.join(root, ".bun", "bin");
+    probeState.piDevVersion = "0.86.0";
+    probeState.executablePath = path.join(root, ".pi", "agent", "bin", "pi");
+    await mkdir(path.dirname(probeState.executablePath), { recursive: true });
+    await writeFile(
+      probeState.executablePath,
+      "#!/bin/sh\nprintf '0.84.0\\n'\n",
+      {
+        mode: 0o755,
+      },
+    );
+    await chmod(probeState.executablePath, 0o755);
+
+    const status = await getPiProviderInstallationStatus();
+    const run = await getPiProviderInstallationRun("update");
+
+    expect(status).toMatchObject({
+      installSource: "external",
+      latestVersion: "0.86.0",
+      installAction: { kind: "update", command: "pi update" },
+    });
+    expect(run).toMatchObject({
+      available: true,
+      command: { command: probeState.executablePath, args: ["update"] },
+      verification: { kind: "version_at_least", version: "0.86.0" },
+    });
+    expect(run).not.toHaveProperty("fallback");
   });
 });

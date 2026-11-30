@@ -586,6 +586,51 @@ fn continued_from<'a>(local: &'a Local, session: &Session) -> Option<&'a str> {
     (gone || old.close_request.is_some()).then_some(from.as_str())
 }
 
+/// How a session that `id` took over from, at any depth, took the relayed message `request`, and true while a steer of
+/// it there is still unconfirmed (the sender retries): the website retries in the thread's session now, so after a
+/// switch or project move it reaches one with no record of it (#1579). That holds from the switch on, before Core
+/// closes the old session: the website may name this one first, and the old one takes no message meanwhile
+/// (`SWITCHING`); a failed switch closes this one, which the website never named. A tell counts as `deliver` counts it
+/// in one session: any copy but a failed steer. A report counts once it reached the agent (`steered`) or the user
+/// stopped or removed it; one that failed or was lost is delivered again here, so the parent still hears of the turn.
+pub(super) fn taken_before(
+    local: &Local,
+    id: &str,
+    request: &str,
+    report: bool,
+) -> Option<(String, bool)> {
+    let mut session = local.sessions.get(id)?;
+    // Bounded, in case saved history ever holds a loop.
+    for _ in 0..local.sessions.len() {
+        let old = local
+            .sessions
+            .get(session.continued.as_ref()?["from"].as_str()?)?;
+        if let Some(r) = old.receipts.get(request) {
+            let lost = matches!(
+                r.state.as_str(),
+                "failed" | "unknown" | "unknown_after_restart"
+            );
+            if !report || !lost || old.prompts.get(request).is_some_and(|p| p.cancelled) {
+                return Some((r.state.clone(), false));
+            }
+        }
+        if let Some(s) = old.receipts.get(&format!("{request}_steer"))
+            && if report {
+                steered(old, s)
+            } else {
+                s.state != "failed"
+            }
+        {
+            return Some((
+                s.state.clone(),
+                s.state == "accepted" && old.handle.is_some(),
+            ));
+        }
+        session = old;
+    }
+    None
+}
+
 /// Any thread above a child may use it, so no grandchild outlives the threads above it.
 /// A side chat may use the child threads of the thread it was forked from, like its own,
 /// and a session the child threads of the sessions it continued once they closed (#1296).
@@ -1736,7 +1781,26 @@ mod tests {
         let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
         local.append("other", "receipt", start, None).unwrap();
         let use_kid = |local: &Local, caller| may_use(local, caller, &local.sessions["kid"]);
+        // A relayed report the session a switch replaced took counts for the one continuing it once it got there, or
+        // the user stopped or removed it, also before that one closes; a tell in any copy (#1579).
+        for (request, state) in [
+            ("n_ran", "completed"),
+            ("n_failed", "failed"),
+            ("n_stopped", "interrupted"),
+            ("n_removed", "accepted"),
+        ] {
+            let r = json!({"request_id":request,"command":"prompt","state":state,"input":{}});
+            local.append("a", "receipt", r, None).unwrap();
+        }
+        let cancel = json!({"request_id":"c1","command":"cancel","state":"completed","input":{"target_request_id":"n_removed"}});
+        local.append("a", "receipt", cancel, None).unwrap();
         assert!(!use_kid(&local, "b"), "a is still live");
+        let ran = Some(("completed".to_owned(), false));
+        assert_eq!(
+            taken_before(&local, "c", "n_ran", true),
+            ran,
+            "a is still live"
+        );
         for id in ["a", "b"] {
             local
                 .append(id, "state", json!({"state":"closed"}), None)
@@ -1744,6 +1808,16 @@ mod tests {
         }
         drop(local);
         let local = Local::open(&dir).unwrap();
+        for (request, report, taken) in [
+            ("n_ran", true, Some("completed")),
+            ("n_failed", true, None),
+            ("n_failed", false, Some("failed")),
+            ("n_stopped", true, Some("interrupted")),
+            ("n_removed", true, Some("accepted")),
+        ] {
+            let found = taken_before(&local, "c", request, report);
+            assert_eq!(found, taken.map(|s| (s.to_owned(), false)), "{request}");
+        }
         for (caller, allowed) in [
             ("a", true),
             ("b", true),

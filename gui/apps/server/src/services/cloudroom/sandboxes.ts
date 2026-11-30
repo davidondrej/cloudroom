@@ -612,8 +612,9 @@ export async function cursorKeyRejected(apiKey: string): Promise<boolean> {
 const output = async (command: string, args: string[]) => {
   try { return (await promisify(execFile)(command, args, { timeout: 10_000, windowsHide: true })).stdout.trim(); } catch { return ""; }
 };
-/** `reposUrl` comes with a login that reaches only the repos its owner picked: GitHub's page for changing them. */
-export const githubAccountSchema = z.object({ login: z.string(), name: z.string().nullable(), avatarUrl: z.string().nullable(), reposUrl: z.string().startsWith("https://github.com/").optional() });
+/** `reposUrl` comes with a login that reaches only the repos its owner picked: GitHub's page for changing them.
+ *  `missingWorkflowScope`: a classic `gh` login that can't push GitHub Actions workflow changes (#623). */
+export const githubAccountSchema = z.object({ login: z.string(), name: z.string().nullable(), avatarUrl: z.string().nullable(), reposUrl: z.string().startsWith("https://github.com/").optional(), missingWorkflowScope: z.boolean().optional() });
 export type GithubAccount = z.infer<typeof githubAccountSchema>;
 /** This Mac's GitHub CLI token, or "" when `gh` is missing or signed out. */
 export const macGithubToken = () => output("gh", ["auth", "token", "--hostname", "github.com"]);

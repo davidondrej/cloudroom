@@ -29,8 +29,14 @@ export type Listed = { id: string; model: string; displayName: string; defaultRe
 /** High effort, the Director's default, when the model has it; Codex defaults to Low. */
 const effort = (model: Listed): ReasoningLevel => (model.supportedReasoningEfforts.some(({ reasoningEffort }) => reasoningEffort === "high") ? "high" : model.defaultReasoningEffort);
 
-/** "anthropic/claude-opus-5.5-fast" reads as Opus 5.5; a model outside every family reads as null. */
+const SMALL_VARIANT = /(?:^|[-_.:/\s])(mini|nano|lite)(?:$|[-_.:/\s])/i;
+const LOW_VARIANT = /(?:^|[-_.:/\s])(low|fast|batch)(?:$|[-_.:/\s])/i;
+/** Harnesses whose health check verifies a real login, not just an installed binary. */
+const VERIFIED_AUTH = new Set(["claude-code", "codex", "acp-antigravity", "acp-cursor", "pi"]);
+
+/** "anthropic/claude-opus-5.5-fast" reads as Opus 5.5; a model outside every family (or a mini/nano/lite variant) reads as null. */
 function read(model: string): { family: Family; version: number } | null {
+  if (SMALL_VARIANT.test(model)) return null;
   for (const family of FAMILIES) {
     const match = family.pattern.exec(model);
     if (match) return { family, version: Number(match[1]) + Number(match[2] ?? 0) / 10 };
@@ -80,26 +86,37 @@ export function checkModel(agent: { providerId: string; model: string }, lists: 
   return { problem, name: listed?.displayName ?? agent.model, picks };
 }
 
-/** Pick the strongest default harness + model from authenticated harnesses (home frontier -> any frontier -> older frontier -> harness default). */
+/** Pick the strongest default harness + model from authenticated harnesses (verified auth first, then home frontier -> any frontier -> older frontier -> harness default). */
 export function pickDefaultAgent(readyProviders: readonly string[], lists: ReadonlyMap<string, readonly Listed[]>): z.infer<typeof agentSchema> | null {
   const ready = readyProviders.filter((id) => (lists.get(id)?.length ?? 0) > 0);
   if (ready.length === 0) return null;
   const newest = newestVersions(lists);
-  const candidates = ready.flatMap((providerId, rank) =>
-    (lists.get(providerId) ?? []).flatMap((item) => {
+  const candidates = ready.flatMap((providerId, rank) => {
+    const verified = VERIFIED_AUTH.has(providerId);
+    return (lists.get(providerId) ?? []).flatMap((item) => {
       const model = item.model || item.id;
       const known = read(model);
       if (!known) return [];
       const atBar = known.version >= (newest.get(known.family) ?? 0);
       const isHome = providerId === known.family.home;
       const tier = atBar && known.family.pick && isHome ? 0 : atBar && known.family.pick ? 1 : atBar ? 2 : 3;
-      return [{ providerId, model, item, tier, family: FAMILIES.indexOf(known.family), isHome, rank, version: known.version }];
-    }),
+      return [{ providerId, model, item, verified, tier, family: FAMILIES.indexOf(known.family), isHome, rank, version: known.version, low: LOW_VARIANT.test(model) }];
+    });
+  });
+  candidates.sort(
+    (a, b) =>
+      Number(b.verified) - Number(a.verified) ||
+      a.tier - b.tier ||
+      a.family - b.family ||
+      Number(b.isHome) - Number(a.isHome) ||
+      a.rank - b.rank ||
+      b.version - a.version ||
+      Number(a.low) - Number(b.low) ||
+      a.model.length - b.model.length,
   );
-  candidates.sort((a, b) => a.tier - b.tier || a.family - b.family || Number(b.isHome) - Number(a.isHome) || a.rank - b.rank || b.version - a.version || a.model.length - b.model.length);
   const picked = candidates[0];
   if (picked) return { providerId: picked.providerId, model: picked.model, reasoningLevel: effort(picked.item) };
-  const providerId = ready[0]!;
+  const providerId = ready.find((id) => VERIFIED_AUTH.has(id)) ?? ready[0]!;
   const models = lists.get(providerId)!;
   const fallback = models.find((item) => item.isDefault) ?? models[0]!;
   return { providerId, model: fallback.model || fallback.id, reasoningLevel: effort(fallback) };

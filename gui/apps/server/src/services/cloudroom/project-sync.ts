@@ -9,6 +9,7 @@ import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
 import { cloudroom } from "./commands.js";
 import { cloudRepository, localProjectPath, workspaceId, workspaceName } from "./project-copy.js";
 import { packedEnv } from "./project-loops.js";
+import { devProdSyncBlocked } from "./protocol.js";
 import type { SandboxDirectory } from "./sandboxes.js";
 
 type Deps = Pick<AppDeps, "db" | "hub" | "config">;
@@ -68,7 +69,7 @@ function buildMetadataPayload(
 export function syncAllProjectsToCloud(deps: Deps, sandboxes: ProjectSender): void {
   void (async () => {
     const account = await sandboxes.account().catch(() => null);
-    if (!account) return;
+    if (!account || devProdSyncBlocked(deps.config.isDevelopment, account.website)) return;
     const projects = listPublicProjects(deps.db);
     if (!projects.length) return;
     const start = startSettingsFor(deps);
@@ -91,7 +92,7 @@ export function syncProjectToCloud(deps: Deps, projectId: string | null | undefi
   void (async () => {
     const target = sandboxes ?? cloudroom(deps as AppDeps).sandboxes;
     const account = await target.account().catch(() => null);
-    if (!account) return;
+    if (!account || devProdSyncBlocked(deps.config.isDevelopment, account.website)) return;
     const project = listPublicProjects(deps.db).find((row) => row.id === projectId);
     if (!project) return;
     const payload = buildMetadataPayload(deps, project, startSettingsFor(deps));
@@ -109,7 +110,7 @@ export function syncProjectWithEnvToCloud(deps: Deps, projectId: string | null |
   void (async () => {
     const target = sandboxes ?? cloudroom(deps as AppDeps).sandboxes;
     const account = await target.account().catch(() => null);
-    if (!account) return;
+    if (!account || devProdSyncBlocked(deps.config.isDevelopment, account.website)) return;
     const project = listPublicProjects(deps.db).find((row) => row.id === projectId);
     if (!project) return;
     const base = buildMetadataPayload(deps, project, startSettingsFor(deps));
@@ -130,7 +131,7 @@ export function deleteProjectFromCloud(deps: Deps, projectId: string, sandboxes?
   void (async () => {
     const target = sandboxes ?? cloudroom(deps as AppDeps).sandboxes;
     const account = await target.account().catch(() => null);
-    if (!account) return;
+    if (!account || devProdSyncBlocked(deps.config.isDevelopment, account.website)) return;
     sentDigests.delete(digestKey(account.userId, projectId, false));
     sentDigests.delete(digestKey(account.userId, projectId, true));
     await target.projects({ action: "delete", project_id: projectId });

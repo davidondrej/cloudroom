@@ -19,10 +19,14 @@ import {
   experimental_resolveExecutablePath as resolveExecutablePath,
   experimental_versionFrom as versionFrom,
 } from "@get-bb/plugin-sdk/provider-bridge";
+import { z } from "zod";
 import { resolvePiLaunch } from "./rpc-child.js";
 
 export const PI_MINIMUM_SUPPORTED_VERSION = "0.84.0";
 export const PI_NPM_PACKAGE = "@earendil-works/pi-coding-agent";
+const PI_SELF_UPDATE_MINIMUM_VERSION = "0.84.0";
+const PI_LATEST_VERSION_URL = "https://pi.dev/api/latest-version";
+const LATEST_VERSION_TIMEOUT_MS = 5_000;
 const VERSION_PROBE_TIMEOUT_MS = 15_000;
 const INSTALL_GATE_TTL_MS = 30_000;
 
@@ -120,20 +124,56 @@ async function isBunManagedPi(executablePath: string | null): Promise<boolean> {
   );
 }
 
-async function piGlobalInstallCommand(
-  executablePath: string | null,
-): Promise<ProviderInstallationCommand> {
-  return (await isBunManagedPi(executablePath))
-    ? bunGlobalInstallCommand(PI_NPM_PACKAGE)
-    : npmGlobalInstallCommand(PI_NPM_PACKAGE);
+/** Bun's or npm's global install, and whether it owns the copy Cloudroom runs. */
+async function piGlobalInstall(
+  status: Pick<
+    ProviderInstallationStatus,
+    "executablePath" | "installSource" | "npmGlobalPackageVersion"
+  >,
+): Promise<{ command: ProviderInstallationCommand; ownsPi: boolean }> {
+  if (await isBunManagedPi(status.executablePath)) {
+    return { command: bunGlobalInstallCommand(PI_NPM_PACKAGE), ownsPi: true };
+  }
+  return {
+    command: npmGlobalInstallCommand(PI_NPM_PACKAGE),
+    // Pi's own installer can link into npm's bin folder (~/.local/bin), so npm must also list it.
+    ownsPi:
+      status.installSource === "npmGlobal" &&
+      status.npmGlobalPackageVersion !== null,
+  };
 }
 
 /**
  * `pi update` updates the copy Cloudroom runs, however it was installed: Pi's
  * own installer, npm (its own prefix), pnpm, or Bun. A global `npm install`
- * can update a different copy (#121). Pi before 0.84.0 may prompt, so those
- * keep the global install.
+ * can update a different copy (#121). Older Pi may prompt, so it keeps the
+ * global install.
  */
+function piSelfUpdates(currentVersion: string | null): boolean {
+  return (
+    currentVersion !== null &&
+    compareVersions(currentVersion, PI_SELF_UPDATE_MINIMUM_VERSION) >= 0
+  );
+}
+
+/** The version `pi update` installs: pi.dev's, else npm's. */
+async function piLatestVersion(): Promise<string | null> {
+  try {
+    const response = await fetch(PI_LATEST_VERSION_URL, {
+      signal: AbortSignal.timeout(LATEST_VERSION_TIMEOUT_MS),
+    });
+    if (response.ok) {
+      const latest = versionFrom(
+        z.object({ version: z.string() }).parse(await response.json()).version,
+      );
+      if (latest !== null) return latest;
+    }
+  } catch {
+    // Offline, blocked, or a changed reply: ask npm instead.
+  }
+  return npmLatestVersion(PI_NPM_PACKAGE);
+}
+
 function piSelfUpdateCommand(
   executablePath: string | null,
 ): ProviderInstallationCommand {
@@ -190,11 +230,16 @@ export async function getPiProviderInstallationStatus(): Promise<ProviderInstall
     await Promise.all([
       resolveExecutablePath(launch.command),
       probePiVersion(),
-      npmLatestVersion(PI_NPM_PACKAGE),
+      piLatestVersion(),
       probeNpmGlobalPackage(PI_NPM_PACKAGE),
     ]);
   const currentVersion = probe.version;
   const installed = resolvedExecutable !== null || currentVersion !== null;
+  const installSource = npmGlobalInstallSource({
+    installed,
+    executablePath: resolvedExecutable,
+    npmBin: npmGlobal.npmBin,
+  });
   const needsUpdate =
     installed &&
     currentVersion !== null &&
@@ -215,9 +260,15 @@ export async function getPiProviderInstallationStatus(): Promise<ProviderInstall
       : {
           kind: actionKind,
           label: actionKind === "install" ? "Install" : "Update",
-          command: (actionKind === "update" && !versionUnsupported
+          command: (actionKind === "update" && piSelfUpdates(currentVersion)
             ? piSelfUpdateCommand(resolvedExecutable)
-            : await piGlobalInstallCommand(resolvedExecutable)
+            : (
+                await piGlobalInstall({
+                  executablePath: resolvedExecutable,
+                  installSource,
+                  npmGlobalPackageVersion: npmGlobal.npmGlobalPackageVersion,
+                })
+              ).command
           ).displayCommand,
         };
 
@@ -225,11 +276,7 @@ export async function getPiProviderInstallationStatus(): Promise<ProviderInstall
     executableName: "pi",
     executablePath: resolvedExecutable,
     installed,
-    installSource: npmGlobalInstallSource({
-      installed,
-      executablePath: resolvedExecutable,
-      npmBin: npmGlobal.npmBin,
-    }),
+    installSource,
     currentVersion,
     latestVersion,
     minimumSupportedVersion: PI_MINIMUM_SUPPORTED_VERSION,
@@ -248,17 +295,18 @@ export async function getPiProviderInstallationRun(
   if (status.installAction?.kind !== action) {
     return installationRunUnavailable("Pi", action, status);
   }
-  const globalInstall = await piGlobalInstallCommand(status.executablePath);
+  const verification = installationVerification(status, action);
+  const globalInstall = await piGlobalInstall(status);
+  if (action === "install" || !piSelfUpdates(status.currentVersion)) {
+    return { available: true, command: globalInstall.command, verification };
+  }
   return {
     available: true,
-    verification: installationVerification(status, action),
-    ...(action === "update" && !status.versionUnsupported
-      ? {
-          command: piSelfUpdateCommand(status.executablePath),
-          // Pi refuses some layouts, e.g. Bun on Windows: keep the old path.
-          fallback: globalInstall,
-        }
-      : { command: globalInstall }),
+    command: piSelfUpdateCommand(status.executablePath),
+    verification,
+    // Only a global install that owns this copy can repair a failed `pi update`
+    // (e.g. Bun on Windows, which Pi won't update). Others would add a second Pi.
+    ...(globalInstall.ownsPi ? { fallback: globalInstall.command } : {}),
   };
 }
 

@@ -33,6 +33,7 @@ import {
   restartProviderModels,
   useProviderCliFix,
 } from "@/components/pickers/ModelUnavailable";
+import { ModelReasoningPicker } from "@/components/pickers/ModelReasoningPicker";
 import {
   CLOUDROOM_AGENT_ID,
   usePlanLimitAgents,
@@ -373,39 +374,13 @@ export function PlanLimitRow({
             </SplitButton>
           ) : null}
           {primary ? (
-            <SplitButton
-              logo={primary}
-              label={`Continue with ${primary.name}`}
-              onClick={() => switchTo(primary)}
-              menuLabel="Continue with"
-              moreLabel="Other agents"
-            >
-              {agents.map((agent) => (
-                <MenuRow
-                  key={agent.providerId}
-                  logo={agent}
-                  label={agent.name}
-                  detail={
-                    agent.resetsAt === null
-                      ? agent.modelLabel
-                      : (formatUsageReset(agent.resetsAt) ?? "At its limit")
-                  }
-                  disabled={agent.resetsAt !== null}
-                  onSelect={() => switchTo(agent)}
-                />
-              ))}
-              {self ? (
-                <>
-                  <DropdownMenuSeparator />
-                  <MenuRow
-                    logo={self}
-                    label={name}
-                    detail={refusal ? "Refused" : (reset ?? "At its limit")}
-                    disabled
-                  />
-                </>
-              ) : null}
-            </SplitButton>
+            <ContinuePicker
+              key={primary.providerId}
+              primary={primary}
+              agents={agents.filter((agent) => agent.resetsAt === null)}
+              environmentId={environmentId}
+              onPick={switchTo}
+            />
           ) : null}
           {offersAgent ? (
             <Button
@@ -870,6 +845,61 @@ function SplitButton({
         </DropdownMenuContent>
       </DropdownMenu>
     </div>
+  );
+}
+
+/** "Continue with <agent>" opens the composer's model picker on that agent: every other agent is a tab, each on its
+ *  matching model, and picking a model switches the thread. */
+function ContinuePicker({
+  primary,
+  agents,
+  environmentId,
+  onPick,
+}: {
+  primary: PlanLimitAgent;
+  agents: PlanLimitAgent[];
+  environmentId: string | null;
+  onPick: (agent: PlanLimitAgent) => void;
+}) {
+  const [providerId, setProviderId] = useState(primary.providerId);
+  const agent =
+    agents.find((candidate) => candidate.providerId === providerId) ?? primary;
+  return (
+    <ModelReasoningPicker
+      customTrigger={
+        <Button type="button" size="sm" variant="outline">
+          <LogoIcon logo={primary} className="size-3.5" />
+          Continue with {primary.name}
+          <Icon name="ChevronDown" className="size-3.5" aria-hidden />
+        </Button>
+      }
+      providerOptions={agents.map((option) => ({
+        value: option.providerId,
+        label: option.name,
+        icon: option.icon,
+      }))}
+      providerRouting={environmentId ? { environmentId } : {}}
+      selectedProviderId={agent.providerId}
+      onSelectedProviderChange={setProviderId}
+      hasMultipleProviders={agents.length > 1}
+      modelValue={agent.model}
+      modelOptions={agent.models.map((choice) => ({
+        value: choice.model,
+        label: choice.modelLabel,
+      }))}
+      onModelChange={(model) => {
+        const choice = agent.models.find((option) => option.model === model);
+        if (choice) onPick({ ...agent, ...choice });
+      }}
+      reasoningValue={agent.reasoningLevel}
+      reasoningOptions={[]}
+      onReasoningChange={() => {}}
+      serviceTier={undefined}
+      onServiceTierChange={() => {}}
+      showServiceTiers={false}
+      commandShortcutsEnabled={false}
+      modal={false}
+    />
   );
 }
 

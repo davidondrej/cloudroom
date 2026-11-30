@@ -816,10 +816,27 @@ class RecoveryTests(unittest.TestCase):
             # Two switches in a row: the note's inline tail stays within its 8 KB, the file keeps the long message.
             self.service.request("POST", "/v1/sessions/cr_next/prompts", {"request_id": "app_0123456789ab_long", "text": "y" * 12000}, 202)
             self.wait(lambda: self.service.session("cr_next")["receipts"]["app_0123456789ab_long"]["state"] == "completed", "long turn")
+            # #1579: a child's report the website retries after its answer was lost goes to the thread's session now.
+            report = {"request_id": "n_kid", "action": "report", "child": "thr_kid", "state": "completed", "reply": "done"}
+            self.service.request("POST", "/v1/sessions/cr_next/relay", report)
+            self.wait(lambda: self.service.session("cr_next")["receipts"].get("n_kid", {}).get("state") == "completed", "report")
+            # A relayed tell whose turn a crash cut off may have run, so its retry never runs again, there or later.
+            tell = {"request_id": "t_cut", "action": "tell", "text": "crash"}
+            self.service.request("POST", "/v1/sessions/cr_next/relay", tell)
+            self.wait(lambda: (self.repo / "crash-ready").exists(), "crash gate")
+            (self.repo / "release-crash").touch()
+            cut = lambda s: s["state"] == "idle" and s["receipts"]["t_cut"]["state"] == "unknown_after_restart"
+            self.wait(lambda: cut(self.service.session("cr_next")), "cut tell")
+            (self.repo / "release-crash").unlink(); (self.repo / "crash-ready").unlink()
             # An agent switch keeps the thread's IDs; a project move takes the destination project's (#199).
             for source, target, move in [("cr_next", "tail1", {}), ("cr_tail1", "tail2", {"workspace": "proj_b", "project_id": "proj_b"})]:
                 api.row_session = source
                 self.service.request("POST", "/v1/sessions", {"request_id": target, "continue_from": source, "harness": "codex", **move}, 202)
+            # Two switches later, that session has it from the one it continued, so the retry doesn't run it again.
+            for retry in [report, tell]:
+                self.assertTrue(self.service.request("POST", "/v1/sessions/cr_tail2/relay", retry)["repeat"])
+                self.assertNotIn(retry["request_id"], self.service.session("cr_tail2")["receipts"])
+            self.assertNotIn("thr_kid", self.service.session("cr_tail2").get("child_states", {}))
             ids = lambda s: [self.service.session("cr_" + s)["receipts"][s]["input"].get(k) for k in ("thread_id", "project_id")]
             self.assertEqual([ids("next"), ids("tail1"), ids("tail2")], [["thr_fixture", "proj_a"], ["thr_fixture", "proj_a"], ["thr_fixture", "proj_b"]])
             note = (self.state / "notes" / "cr_tail2").read_text()
@@ -1427,6 +1444,9 @@ for line in sys.stdin:
         self.seed([("receipt", {"request_id": "done", "command": "prompt", "input": {}, "state": "completed"}),
                    ("child_state", {"child": "thr_gone", "state": "archived", "late": ["n_late"]}),
                    ("child_state", {"child": "thr_live", "state": "running"}),
+                   # #1579: this thread took this report already, and the child runs a newer turn since.
+                   ("receipt", {"request_id": "n_busy", "command": "prompt", "input": {}, "state": "completed"}),
+                   ("child_state", {"child": "thr_busy", "state": "running"}),
                    # A start the website hasn't named yet holds back only a child no session here knows.
                    ("child_start", {"request_id": "unnamed", "body": {}})])
         # An earlier session of this thread, closed by a harness switch, still has a turn to report.
@@ -1436,7 +1456,7 @@ for line in sys.stdin:
             (self.state / f"{n:020}.record").write_text(json.dumps({"sequence": n, "session_id": "cr_old", "kind": kind, "data": data}))
         self.start(); self.ready()
         for child, request, known in [("thr_gone", "n_late", "archived"), ("thr_gone", "n_new", "replied"),
-                                      ("thr_live", "n_live", "replied")]:
+                                      ("thr_live", "n_live", "replied"), ("thr_busy", "n_busy", "running")]:
             report = {"request_id": request, "action": "report", "child": child, "state": "completed"}
             self.service.request("POST", "/v1/sessions/cr_seed/relay", report)
             self.assertEqual(self.status()["child_states"][child], known)

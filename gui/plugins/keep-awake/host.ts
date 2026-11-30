@@ -51,8 +51,10 @@ export function keepAwakeCommand(
     const args = ["--app-id", "Cloudroom", "--reason", REASON, "--inhibit", "idle"];
     return [GNOME_INHIBIT, [...args, ...untilPidExits]];
   }
+  // Elsewhere, a logind idle lock stops idle sleep and screen off (KDE, Sway,
+  // Hyprland). Never take a sleep lock: it makes lid close and Suspend fail.
   if (!exists(SYSTEMD_INHIBIT)) return null;
-  const args = ["--what=idle:sleep", "--who=Cloudroom", `--why=${REASON}`, "--mode=block"];
+  const args = ["--what=idle", "--who=Cloudroom", `--why=${REASON}`, "--mode=block"];
   return [SYSTEMD_INHIBIT, [...args, ...untilPidExits]];
 }
 

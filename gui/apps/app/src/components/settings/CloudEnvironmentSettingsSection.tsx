@@ -295,6 +295,12 @@ function GithubCard({ synced }: { synced: number }) {
             )}
           </div>
         )}
+        {connected && user?.missingWorkflowScope && (
+          <div className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs">
+            <Icon name="AlertTriangle" className="mt-px size-3.5 shrink-0 text-warning-text" aria-hidden />
+            <p className="text-foreground">Can't push GitHub Actions workflow changes. This login is missing GitHub's <code className="font-mono">workflow</code> permission. Click <span className="font-medium">Switch to GitHub App</span> to fix it.</p>
+          </div>
+        )}
         {problem && <p role="alert" className="text-xs text-destructive-text">{problem}</p>}
       </div>
       <RepoSyncLine synced={synced} />

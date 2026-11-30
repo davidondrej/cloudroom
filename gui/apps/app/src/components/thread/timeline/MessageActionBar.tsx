@@ -101,6 +101,7 @@ const ACTION_ROW_GAP_PX = 8;
 const OVERFLOW_TRIGGER_GAP_PX = 4;
 const OVERFLOW_TRIGGER_TIGHTEN_CLASS = "-ml-1";
 const EXPANDED_ROW_COMFORT_PX = 16;
+const TOUCH_TIME_FALLBACK_WIDTH_PX = 112;
 
 function actionRowWidth(count: number, actionWidth: number): number {
   return count <= 0 ? 0 : count * actionWidth + (count - 1) * ACTION_ROW_GAP_PX;
@@ -196,12 +197,14 @@ const resolveMessageColumn = (node: HTMLElement): Element | null =>
 interface MobileMessageOverflowPopoverProps {
   actions: readonly MessageOverflowAction[];
   alignment: MessageActionBarProps["alignment"];
+  createdAt?: number;
   triggerClassName?: string;
 }
 
 function MobileMessageOverflowPopover({
   actions,
   alignment,
+  createdAt,
   triggerClassName,
 }: MobileMessageOverflowPopoverProps) {
   const [open, setOpen] = useState(false);
@@ -242,6 +245,9 @@ function MobileMessageOverflowPopover({
           onOpenAutoFocus={(event) => event.preventDefault()}
           onCloseAutoFocus={(event) => event.preventDefault()}
         >
+          {createdAt === undefined ? null : (
+            <TouchMessageTime createdAt={createdAt} className="px-2 py-1" />
+          )}
           {actions.map((action) => (
             <button
               key={action.key ?? action.label}
@@ -282,10 +288,10 @@ const ACTION_BUTTON_CLASS =
 const HOVER_REVEAL_CLASS =
   "opacity-0 transition-opacity group-hover/message:opacity-100 group-focus-within/message:opacity-100";
 const MOBILE_INLINE_ACTION_CLASS =
-  "max-md:pointer-coarse:size-7 max-md:pointer-coarse:opacity-100 max-md:pointer-coarse:disabled:opacity-40 max-md:pointer-coarse:[&_[data-icon-root]]:size-4";
+  "max-md:pointer-coarse:size-7 max-md:pointer-coarse:shrink-0 max-md:pointer-coarse:opacity-100 max-md:pointer-coarse:disabled:opacity-40 max-md:pointer-coarse:[&_[data-icon-root]]:size-4";
 const MOBILE_OVERFLOW_ACTION_CLASS = "max-md:pointer-coarse:hidden";
 const MOBILE_OVERFLOW_TRIGGER_CLASS =
-  "hidden size-7 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground max-md:pointer-coarse:inline-flex max-md:pointer-coarse:[&_[data-icon-root]]:size-4";
+  "hidden size-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground max-md:pointer-coarse:inline-flex max-md:pointer-coarse:[&_[data-icon-root]]:size-4";
 const ACTION_TOOLTIP_SIDE = "bottom";
 const MENU_CONTENT_WIDTH_CLASS = "max-w-[min(16rem,calc(100vw-1rem))]";
 const MOBILE_OVERFLOW_CONTENT_CLASS =
@@ -301,6 +307,49 @@ const BUBBLE_ALIGN_INSET_PX = 13;
 const PROSE_ALIGN_INSET_PX = -4;
 const OVERFLOW_TRIGGER_TIGHTEN_PX = 4;
 
+function formatFullMessageTime(date: Date): string {
+  return date.toLocaleString(undefined, {
+    dateStyle: "full",
+    timeStyle: "medium",
+  });
+}
+
+function formatMessageTime(date: Date): string {
+  const isToday = date.toDateString() === new Date().toDateString();
+  return date.toLocaleString(undefined, {
+    ...(isToday ? {} : { month: "short", day: "numeric" }),
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+// Touch has no hover, so the send time sits in whichever action row or menu
+// is open. It never shrinks: actions move into the overflow instead.
+function TouchMessageTime({
+  createdAt,
+  className,
+  measureRef,
+}: {
+  createdAt: number;
+  className?: string;
+  measureRef?: (node: HTMLElement | null) => void;
+}) {
+  const date = new Date(createdAt);
+  return (
+    <time
+      ref={measureRef}
+      dateTime={date.toISOString()}
+      title={formatFullMessageTime(date)}
+      className={cn(
+        "shrink-0 whitespace-nowrap text-xs tabular-nums text-muted-foreground/60",
+        className,
+      )}
+    >
+      {formatMessageTime(date)}
+    </time>
+  );
+}
+
 function MessageTimestamp({
   createdAt,
   style,
@@ -311,7 +360,6 @@ function MessageTimestamp({
   collisionBoundary: HTMLElement | undefined;
 }) {
   const date = new Date(createdAt);
-  const isToday = date.toDateString() === new Date().toDateString();
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -323,21 +371,14 @@ function MessageTimestamp({
           )}
           style={style}
         >
-          {date.toLocaleString(undefined, {
-            ...(isToday ? {} : { month: "short", day: "numeric" }),
-            hour: "numeric",
-            minute: "2-digit",
-          })}
+          {formatMessageTime(date)}
         </time>
       </TooltipTrigger>
       <TooltipContent
         side={ACTION_TOOLTIP_SIDE}
         collisionBoundary={collisionBoundary}
       >
-        {date.toLocaleString(undefined, {
-          dateStyle: "full",
-          timeStyle: "medium",
-        })}
+        {formatFullMessageTime(date)}
       </TooltipContent>
     </Tooltip>
   );
@@ -442,6 +483,10 @@ export function MessageActionBar({
   const { measureRef, width: availableWidth } = useMeasuredWidth({
     enabled: !(useMobileOverflowPopover && mobileActionDisplay === "overflow"),
   });
+  const { measureRef: measureTimeRef, width: measuredTimeWidth } =
+    useMeasuredWidth({
+      enabled: useMobileOverflowPopover && createdAt !== undefined,
+    });
   const sharedColumnWidth = useContext(MessageColumnWidthContext);
   const editBlockedReason = useContext(MessageEditBlockedContext);
   const { measureRef: measureColumnRef, width: ownColumnWidth } =
@@ -586,18 +631,47 @@ export function MessageActionBar({
   );
 
   if (useMobileOverflowPopover) {
+    const inlineRowWidth =
+      createdAt !== undefined && columnWidth !== undefined
+        ? Math.max(availableWidth ?? 0, columnWidth - EXPANDED_ROW_COMFORT_PX)
+        : availableWidth;
+    // The inline row shows the time only if it still leaves room for ⋯.
+    const rowTimeReserve =
+      createdAt === undefined
+        ? 0
+        : (measuredTimeWidth ?? TOUCH_TIME_FALLBACK_WIDTH_PX) +
+          ACTION_ROW_GAP_PX;
+    const showRowTime =
+      mobileActionDisplay === "inline" &&
+      createdAt !== undefined &&
+      (inlineRowWidth === undefined ||
+        inlineRowWidth - rowTimeReserve >= TOUCH_ACTION_WIDTH_PX);
     const layout =
       mobileActionDisplay === "overflow"
         ? { inlineCount: 0, overflowCount: actions.length }
         : computeMessageActionRowLayout({
             actionCount: actions.length,
-            availableWidth,
+            availableWidth: !showRowTime
+              ? availableWidth
+              : inlineRowWidth === undefined
+                ? undefined
+                : inlineRowWidth - rowTimeReserve,
             actionWidth: TOUCH_ACTION_WIDTH_PX,
           });
+    // The hidden copy below measures the time before the first tap, so one
+    // tap on ⋯ always does the same thing.
     const canExpandInline =
       columnWidth !== undefined &&
-      actionRowWidth(actions.length, TOUCH_ACTION_WIDTH_PX) <=
+      actionRowWidth(actions.length, TOUCH_ACTION_WIDTH_PX) + rowTimeReserve <=
         columnWidth - EXPANDED_ROW_COMFORT_PX;
+    const touchTime =
+      createdAt === undefined ? null : (
+        <TouchMessageTime
+          createdAt={createdAt}
+          className={alignment === "end" ? "order-first" : undefined}
+          measureRef={measureTimeRef}
+        />
+      );
     if (expanded && canExpandInline) {
       return (
         <div ref={slotRef} className={cn(slotClass, "h-7")}>
@@ -615,13 +689,17 @@ export function MessageActionBar({
               actions={actions}
               onCopied={() => setCopiedFromRow(true)}
             />
+            {touchTime}
           </div>
         </div>
       );
     }
     return (
       <div ref={slotRef} className={cn(slotClass, "h-7")}>
-        <div className={rowClass}>
+        <div
+          className={rowClass}
+          style={showRowTime ? { maxWidth: inlineRowWidth } : undefined}
+        >
           {layout.inlineCount > 0 ? (
             <MobileInlineActions
               actions={actions.slice(0, layout.inlineCount)}
@@ -652,6 +730,7 @@ export function MessageActionBar({
               <MobileMessageOverflowPopover
                 actions={actions.slice(layout.inlineCount)}
                 alignment={alignment}
+                createdAt={createdAt}
                 triggerClassName={
                   layout.inlineCount > 0
                     ? OVERFLOW_TRIGGER_TIGHTEN_CLASS
@@ -660,6 +739,18 @@ export function MessageActionBar({
               />
             )
           ) : null}
+          {showRowTime ? (
+            touchTime
+          ) : createdAt === undefined ? null : (
+            <span
+              ref={measureTimeRef}
+              aria-hidden="true"
+              data-touch-time-measure=""
+              className="invisible absolute whitespace-nowrap text-xs tabular-nums"
+            >
+              {formatMessageTime(new Date(createdAt))}
+            </span>
+          )}
         </div>
       </div>
     );

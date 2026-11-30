@@ -95,6 +95,14 @@ function serveMac(ws: ClientWebSocket): void {
       send({ type: "ws-open-ack", streamId: frame.streamId, protocol: null });
       return;
     }
+    if (frame.path === "/hang-html") {
+      return;
+    }
+    if (frame.path === "/assets/edge-only-bundle.js" || frame.path === "/assets/missing.js") {
+      send({ type: "resp-head", streamId: frame.streamId, status: 404, headers: [["content-type", "text/plain"]] });
+      send({ type: "body-end", streamId: frame.streamId });
+      return;
+    }
     if (asked["if-none-match"]) {
       send({ type: "resp-head", streamId: frame.streamId, status: 304, headers: [["etag", asked["if-none-match"]]] });
       send({ type: "body-end", streamId: frame.streamId });
@@ -171,6 +179,9 @@ beforeAll(async () => {
             status: 200,
             headers: { "content-type": "application/javascript" },
           });
+        }
+        if (pathname === "/assets/missing.js") {
+          return new MiniflareResponse("Not found", { status: 404 });
         }
         return new MiniflareResponse(`asset:${pathname}`);
       },
@@ -1344,6 +1355,46 @@ describe("Cloudroom Connect relay", () => {
       new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`events socket stayed open after revoke (readyState=${eventsWs.readyState})`)), 1000)),
     ]);
   });
+
+  it("falls back to edge ASSETS when an online Mac returns 404 for a content-hashed /assets/* file", async () => {
+    const cookie = await signInPhone();
+    edgeHtml = true;
+    try {
+      const fallbackJs = await fetchRelay(`https://${handle}.${BASE}/assets/edge-only-bundle.js`, {
+        headers: { cookie },
+      });
+      expect(fallbackJs.status).toBe(200);
+      expect(fallbackJs.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
+      expect(await fallbackJs.text()).toContain("edge");
+
+      // Truly missing assets (404 on both Mac and edge) stay 404, never serving HTML even with Accept: text/html.
+      const missing = await fetchRelay(`https://${handle}.${BASE}/assets/missing.js`, {
+        headers: { ...HTML, cookie },
+      });
+      expect(missing.status).toBe(404);
+      expect(missing.headers.get("x-cloudroom-edge-fallback")).toBeNull();
+    } finally {
+      edgeHtml = false;
+    }
+  });
+
+  it("falls back to edge HTML after 5s when a zombie Mac socket hangs on a static HTML route", async () => {
+    const cookie = await signInPhone();
+    edgeHtml = true;
+    try {
+      const startedAt = Date.now();
+      const response = await fetchRelay(`https://${handle}.${BASE}/hang-html`, {
+        headers: { ...HTML, cookie },
+      });
+      const elapsedMs = Date.now() - startedAt;
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
+      expect(await response.text()).toContain("Edge PWA");
+      expect(elapsedMs).toBeLessThan(12_000);
+    } finally {
+      edgeHtml = false;
+    }
+  }, 15_000);
 
   it("serves edge PWA via / (not /index.html 307) only while the Mac is offline, and keeps /api/* at 503", async () => {
     const cookie = await signInPhone();

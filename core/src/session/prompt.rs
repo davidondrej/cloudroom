@@ -183,6 +183,28 @@ pub fn add_session_note(state_dir: &Path, session: &str, note: &str) {
     let _ = fs::create_dir_all(path.parent().unwrap()).and_then(|_| fs::write(&path, note));
 }
 
+fn ended_tasks_path(state_dir: &Path, session: &str) -> std::path::PathBuf {
+    state_dir.join("ended-tasks").join(session)
+}
+
+/// The note on the background tasks a Claude's exit or a sandbox stop may have ended, for the next Claude's start note
+/// (#2268). On disk, so a fresh Core after a sleep or restart still says it. `None` removes it.
+pub fn set_ended_tasks(state_dir: &Path, session: &str, note: Option<&str>) {
+    let path = ended_tasks_path(state_dir, session);
+    let _ = match note {
+        Some(note) => {
+            fs::create_dir_all(path.parent().unwrap()).and_then(|_| fs::write(&path, note))
+        }
+        None => fs::remove_file(&path),
+    };
+}
+
+pub fn ended_tasks(state_dir: &Path, session: &str) -> Option<String> {
+    fs::read_to_string(ended_tasks_path(state_dir, session))
+        .ok()
+        .filter(|note| !note.trim().is_empty())
+}
+
 fn history_copy(state_dir: &Path, session: &str) -> std::path::PathBuf {
     state_dir.join("histories").join(session)
 }

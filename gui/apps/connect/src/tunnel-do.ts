@@ -26,6 +26,8 @@ const TUNNEL_TAG = "tunnel";
 const PHONE_EVENT_TAG = "phone-event";
 const PHONE_SESSION_ID_HEADER = "x-cloudroom-phone-session-id";
 const RESP_HEAD_TIMEOUT_MS = 30_000;
+/** Static app shell and assets have an edge fallback, so fail a zombie lid-close socket in 5 s instead of 30 s. */
+const APP_SHELL_HEAD_TIMEOUT_MS = 5_000;
 /** The Mac pings every 10s. A sleeping Mac's socket can still look open for minutes, so a silent one is gone. */
 const HEARTBEAT_STALE_MS = 30_000;
 /** From protocol 2 the Mac pings every 4s, so a dead tunnel is spotted sooner. */
@@ -78,6 +80,28 @@ function forwardableHeaders(headers: Headers): HeaderPair[] {
     if (!HOP_HEADERS.has(name.toLowerCase())) pairs.push([name, value]);
   });
   return pairs;
+}
+
+function isStaticAppRequest(request: Request, url: URL, target: string | undefined): boolean {
+  if (target !== undefined) return false;
+  if (request.method !== "GET" && request.method !== "HEAD") return false;
+  let path: string;
+  try {
+    path = decodeURI(url.pathname);
+  } catch {
+    return false;
+  }
+  return !(
+    path === "/api" ||
+    path.startsWith("/api/") ||
+    path === "/internal" ||
+    path.startsWith("/internal/") ||
+    path === "/health" ||
+    path === "/ws" ||
+    path.startsWith("/ws/") ||
+    path === "/install.sh" ||
+    path.startsWith("/install/")
+  );
 }
 
 function readTunnelTarget(headers: Headers): string | undefined {
@@ -552,8 +576,11 @@ export class TunnelDO {
       ...(target !== undefined ? { target } : {}),
     };
 
+    const headTimeoutMs = isStaticAppRequest(request, url, target)
+      ? APP_SHELL_HEAD_TIMEOUT_MS
+      : RESP_HEAD_TIMEOUT_MS;
     const responsePromise = new Promise<Response>((resolve) => {
-      const deadline = Date.now() + RESP_HEAD_TIMEOUT_MS;
+      const deadline = Date.now() + headTimeoutMs;
       this.pendingHttp.set(streamId, {
         resolve,
         writer: null,

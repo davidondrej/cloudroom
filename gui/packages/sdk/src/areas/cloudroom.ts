@@ -70,6 +70,8 @@ export interface CloudroomStatus {
   burning?: Record<string, { credits: number; subagents: number }>;
   /** The switch in Settings → General → DeepAPI. Null hides it. */
   deepapi?: { enabled: boolean } | null;
+  /** Set when another computer owns this account's Cloud skills, so this computer can show a one-time notice. */
+  skillsOwnedBy?: CloudSkillsSource | null;
 }
 
 export interface CloudroomCodexAuth {
@@ -104,6 +106,8 @@ export interface CloudroomGithubAccount {
   avatarUrl: string | null;
   /** Set when the login reaches only the repos its owner picked: GitHub's page for changing them. */
   reposUrl?: string;
+  /** A classic `gh` login without the `workflow` scope: it can't push GitHub Actions workflow changes (#623). */
+  missingWorkflowScope?: boolean;
 }
 
 /** The single computer whose skills and global instructions sync to Cloud. */

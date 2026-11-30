@@ -20,6 +20,9 @@ import { AppToaster } from "./components/AppToaster";
 import { HumanClickRequests } from "./components/plugin/HumanClickRequests";
 import { isFirefoxAndroid } from "./components/layout/useMobileVisualViewportHeight";
 import { appToast } from "./components/ui/app-toast";
+import { useCloudroomAccount } from "./hooks/queries/cloudroom-queries";
+import { useThisComputer } from "./hooks/useHostDaemon";
+import { sdk } from "./lib/sdk";
 import { registerProviderCliInstallQueryClient } from "./components/provider-cli/provider-cli-install-store";
 import { initializeCloudIconStyle } from "./hooks/useCloudIconStyle";
 import { initializeCorners } from "./hooks/useCorners";
@@ -119,6 +122,54 @@ function CloudModeNotice() {
   return null;
 }
 
+const SKILLS_OWNER_NOTICE_KEY = "cloudroom:skills-owner-notice";
+const SKILLS_OWNER_TOAST_ID = "cloudroom-skills-owner";
+
+function SkillsOwnerNotice() {
+  const { data } = useCloudroomAccount();
+  const here = useThisComputer();
+  const accountId = data?.account?.id ?? null;
+  const owner = data?.skillsOwnedBy ?? null;
+  useEffect(() => {
+    if (!accountId || !owner) {
+      appToast.dismiss(SKILLS_OWNER_TOAST_ID);
+      return;
+    }
+    const key = `${accountId}:${owner.id}`;
+    try {
+      if (localStorage.getItem(SKILLS_OWNER_NOTICE_KEY) === key) return;
+      localStorage.setItem(SKILLS_OWNER_NOTICE_KEY, key);
+    } catch {
+      // Ignore storage access errors in restricted environments.
+    }
+    appToast.message(`Cloud skills are synced from ${owner.name}`, {
+      id: SKILLS_OWNER_TOAST_ID,
+      duration: 15_000,
+      description: `Skills on ${here} won’t overwrite them.`,
+      action: {
+        label: `Use ${here}`,
+        onClick: () => {
+          void sdk.cloudroom.setCloudSkills({ claim: true }).then(
+            (next) => {
+              void appQueryClient.invalidateQueries({ queryKey: ["cloudroom-account"] });
+              void appQueryClient.invalidateQueries({ queryKey: ["cloudroom-environment"] });
+              void appQueryClient.invalidateQueries({ queryKey: ["cloudroom-cloud-skills"] });
+              if (next.issue) appToast.warning(`Cloud skills switched to ${here}`, { description: next.issue });
+              else appToast.success(`Cloud skills now sync from ${here}`);
+            },
+            (error: unknown) => {
+              appToast.error("Could not switch Cloud skills", {
+                description: error instanceof Error ? error.message : String(error),
+              });
+            },
+          );
+        },
+      },
+    });
+  }, [accountId, owner, here]);
+  return null;
+}
+
 function render() {
   root.render(
     <StrictMode>
@@ -131,7 +182,13 @@ function render() {
               <CloudModeNotice />
             ) : (
               // Only the desktop app on this computer can answer, so a phone or another Mac never asks.
-              !isPhoneRelay() && !viewingOtherMac() && <HumanClickRequests />
+              !isPhoneRelay() &&
+              !viewingOtherMac() && (
+                <>
+                  <HumanClickRequests />
+                  <SkillsOwnerNotice />
+                </>
+              )
             )}
           </AppBrowserRouter>
         </QueryClientProvider>

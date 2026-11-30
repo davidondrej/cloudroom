@@ -396,12 +396,11 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
                 .await?;
         }
     }
-    handle
-        .call(
-            "bootstrap",
-            json!({"text":"Automatic Cloudroom note: this session has started or resumed. Messages after this note come from the user."}),
-        )
-        .await?;
+    let mut text = "Automatic Cloudroom note: this session has started or resumed. Messages after this note come from the user.".to_owned();
+    if let Some(note) = &handle.start_note {
+        text = format!("{text}\n{note}");
+    }
+    handle.call("bootstrap", json!({ "text": text })).await?;
     let id = handle.native()?;
     let path = transcript(&handle.profile, &id)?;
     let file = validate(&handle.profile, &path, &id, handle.file_identity)?;
@@ -1031,9 +1030,24 @@ impl Adapter for Protocol {
         }
         // Claude's whole list of background tasks, sent on each change. A count of processes can miss them (#1216).
         if kind == "system" && value["subtype"] == "background_tasks_changed" {
-            let mut tasks = value["tasks"].as_array().into_iter().flatten();
-            let running = tasks.any(|task| task["task_type"] == "local_bash");
-            events.push(Event::Background { running });
+            // Shell commands and command Monitors are `local_bash`, which alone keeps the agent awake. Every Monitor
+            // ends with Claude's process, so restart notes name them all, by ID only (#2268).
+            let tasks: Vec<_> = value["tasks"].as_array().into_iter().flatten().collect();
+            let bash = tasks.iter().any(|task| task["task_type"] == "local_bash");
+            let tasks = (tasks.into_iter())
+                .filter(|t| {
+                    matches!(
+                        t["task_type"].as_str(),
+                        Some("local_bash" | "monitor_ws" | "monitor_mcp")
+                    )
+                })
+                .map(|task| task["task_id"].as_str().unwrap_or_default().to_owned())
+                .collect();
+            events.push(Event::Background {
+                bash,
+                tasks,
+                closing: self.closing,
+            });
         }
         if kind == "system" && value["subtype"] == "compact_boundary" {
             self.compacted = true;
@@ -1929,18 +1943,35 @@ mod tests {
             provider: None,
         };
         let mut claude = Protocol::new(&profile, "s".into(), None, None).unwrap();
-        for (tasks, running) in [
-            (json!([{"task_id":"b1","task_type":"local_bash"}]), true),
-            (json!([]), false),
-            (json!([{"task_id":"m1","task_type":"monitor"}]), false),
+        for (tasks, running, ids) in [
+            (
+                json!([{"task_id":"b1","task_type":"local_bash"}]),
+                true,
+                vec!["b1"],
+            ),
+            (json!([]), false, vec![]),
+            (
+                json!([{"task_id":"m1","task_type":"monitor_ws"}]),
+                false,
+                vec!["m1"],
+            ),
+            (
+                json!([{"task_id":"a1","task_type":"local_agent"}]),
+                false,
+                vec![],
+            ),
         ] {
             let frame = json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks});
             let events = claude.receive(&frame, frame.to_string(), &mut Progress::default());
             let found = events.unwrap().into_iter().find_map(|event| match event {
-                Event::Background { running } => Some(running),
+                Event::Background { bash, tasks, .. } => Some((bash, tasks)),
                 _ => None,
             });
-            assert_eq!(found, Some(running), "{tasks}");
+            assert_eq!(
+                found,
+                Some((running, ids.into_iter().map(String::from).collect())),
+                "{tasks}"
+            );
         }
     }
 }

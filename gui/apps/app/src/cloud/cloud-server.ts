@@ -1,4 +1,8 @@
-import { COMPUTER, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import {
+  COMPUTER,
+  PERSONAL_PROJECT_ID,
+  PROMPT_HISTORY_ENTRY_LIMIT,
+} from "@cloudroom/domain";
 import { appToast } from "@/components/ui/app-toast";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import { appQueryClient } from "@/lib/app-query-client";
@@ -15,8 +19,10 @@ import {
 import { macOnline, markMacOff, SAVED_API, startupMac } from "./cloud-mode";
 import {
   CloudThreadEvents,
+  cloudPromptHistory,
   cloudTimeline,
   cloudTurnDetails,
+  type CloudQueuedPrompt,
   type CompletedTurnDisplay,
 } from "./cloud-timeline";
 
@@ -24,6 +30,7 @@ type Change = "events-appended" | "status-changed" | "queue-changed";
 type Outgoing = { requestId: string; text: string; at: number; after: number };
 
 type Json = Record<string, unknown>;
+type CloudQueuedRow = Json & CloudQueuedPrompt;
 type ThreadEntry = Json & {
   id: string;
   projectId: string;
@@ -471,7 +478,7 @@ class CloudThread {
       : null;
   }
 
-  queued(): Json[] {
+  queued(): CloudQueuedRow[] {
     this.outbox = this.outbox.filter(
       (item) => Date.now() - item.at < OUTBOX_MS,
     );
@@ -502,7 +509,7 @@ class CloudThread {
     );
   }
 
-  private row(id: string, text: string, at: number): Json {
+  private row(id: string, text: string, at: number): CloudQueuedRow {
     return {
       id,
       initiator: "user",
@@ -525,6 +532,7 @@ class CloudThread {
 
   private add(records: Parameters<CloudThreadEvents["add"]>[0]) {
     const waiting = this.events.waitingVersion;
+    const startedBefore = this.started;
     if (this.events.add(records)) this.announce();
     const before = this.outbox.length;
     const log = this.events.promptLog;
@@ -545,7 +553,11 @@ class CloudThread {
       if (match !== -1) this.outbox.splice(match, 1);
     }
     this.started = this.events.promptLog.length;
-    if (this.outbox.length !== before || this.events.waitingVersion !== waiting)
+    if (
+      this.outbox.length !== before ||
+      this.events.waitingVersion !== waiting ||
+      this.started !== startedBefore
+    )
       this.changed(this.id, ["queue-changed"]);
   }
 
@@ -1295,10 +1307,11 @@ class CloudServer {
     const cache = await this.savedCache();
     const saved = await cache?.match(request).catch(() => undefined);
     if (saved) return saved;
+    const expectedMac = await startupMac();
     const network = this.network(request)
       .then((response) => {
         const mac = response.headers.get("x-cloudroom-mac");
-        return response.ok && (mac === null || mac === startupMac())
+        return response.ok && (mac === null || mac === expectedMac)
           ? response
           : null;
       })
@@ -1307,14 +1320,20 @@ class CloudServer {
   }
 
   private savedCache(): Promise<Cache | null> {
-    this.macCache ??= this.openSavedCache();
+    if (!this.macCache) {
+      const pending = this.openSavedCache().then((cache) => {
+        if (cache === null && this.macCache === pending) this.macCache = null;
+        return cache;
+      });
+      this.macCache = pending;
+    }
     return this.macCache;
   }
 
   private macCache: Promise<Cache | null> | null = null;
 
   private async openSavedCache(): Promise<Cache | null> {
-    const mac = startupMac();
+    const mac = await startupMac();
     if (typeof caches === "undefined" || mac === null) return null;
     return caches.open(`${SAVED_API}:${mac}`).catch(() => null);
   }
@@ -1610,6 +1629,16 @@ class CloudServer {
     }
     if (rest === "/queued-messages")
       return json(this.threads.get(id)?.queued() ?? []);
+    if (rest === "/prompt-history") {
+      const thread = this.thread(id);
+      await thread.loaded().catch(() => undefined);
+      const rawLimit = Number(url.searchParams.get("limit"));
+      const limit =
+        Number.isInteger(rawLimit) && rawLimit > 0
+          ? Math.min(rawLimit, PROMPT_HISTORY_ENTRY_LIMIT)
+          : PROMPT_HISTORY_ENTRY_LIMIT;
+      return json(cloudPromptHistory(thread.events, thread.queued(), limit));
+    }
     if (rest === "/interactions") return json([]);
     if (rest === "/tabs")
       return json(

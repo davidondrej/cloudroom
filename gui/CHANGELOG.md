@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 178
+
+Codex is back on Linux (2026-11-30)
+
+### Changes
+
+- On Linux, Codex runs again on systems like Fedora Atomic, and Keep Awake never stops the lid or Suspend from sleeping the laptop.
+- At a plan limit, Continue with another agent now lets you pick its model too.
+- Settings warns when your Cloud GitHub login can't push GitHub Actions workflow changes, and Switch to GitHub App fixes it.
+- Up Arrow brings back your past prompts in Cloud threads.
+- Security fixes.
+
 ## 177
 
 Stalled subagents now speak up (2026-11-30)

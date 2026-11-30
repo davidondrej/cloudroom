@@ -74,9 +74,9 @@ builtin plugin: use its autosaving page under Settings → Installed plugins or 
 keep-awake hosts all`, or name individual host ids after `room-cli keep-awake hosts`.
 The default, `working`, prevents idle sleep while a Local thread runs and for 10
 minutes after; `always` also keeps the screen on while Cloudroom runs. Closing the lid or
-choosing Sleep still sleeps the Mac. On GNOME it uses
-`gnome-session-inhibit`, and the lid and Suspend still work. On other Linux
-desktops it uses `systemd-inhibit`.
+choosing Sleep still sleeps the Mac. On Linux it uses `gnome-session-inhibit` on
+GNOME and a `systemd-inhibit` idle lock elsewhere, and the lid and Suspend still
+work.
 
 Settings → Keyboard also includes `showKeyboardHints`, which defaults to true.
 Turn it off to hide the delayed shortcut badges shown while holding Command or

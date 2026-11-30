@@ -580,9 +580,15 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const change = skillChange.then(async () => {
       const choice = await cloudSkills(deps);
       if ("claim" in input) {
+        const sandboxes = cloudroom(deps).sandboxes;
+        const me = await sandboxes.computerIdentity();
+        const wasOwner = Boolean(me && sandboxes.configOwner?.id === me.id);
         try {
-          await cloudroom(deps).sandboxes.copyMacConfig(skillInCloud(choice), true, true);
+          await sandboxes.copyMacConfig(skillInCloud(choice), true, true);
         } catch (error) {
+          // If ownership already moved and the bundle uploaded (only a skipped-skill warning or awake push failed),
+          // return 200 with skillList() so Settings reflects the new owner and displays `issue` cleanly.
+          if (!wasOwner && me && sandboxes.configOwner?.id === me.id) return;
           const status = error instanceof CloudroomError && error.status ? 400 : 503;
           throw new ApiError(status, "cloud_skills_claim", error instanceof Error ? error.message : String(error));
         }

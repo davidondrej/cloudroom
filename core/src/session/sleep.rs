@@ -12,6 +12,22 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// a longer job that the process count also misses then sleeps as before.
 const BASH_TRUST_MS: u64 = 60 * 60 * 1000;
 
+pub(super) fn tasks_note(tasks: &[String], stopped: bool) -> Option<String> {
+    if tasks.is_empty() {
+        return None;
+    }
+    let ended = if stopped {
+        "may have stopped"
+    } else {
+        "may have stopped (their state is unknown)"
+    };
+    Some(format!(
+        "Your Claude Code process was restarted. These background tasks (shell commands or Monitors) it last listed \
+         as running {ended}: {}. Check whether each is still running before you start it again.",
+        tasks.join(", ")
+    ))
+}
+
 /// The running harness and its workload size when it became ready.
 #[derive(Clone, Copy)]
 pub(super) struct Awake {
@@ -36,6 +52,27 @@ impl Session {
         if let Some(awake) = &mut self.awake {
             awake.bash = running.then(now_ms);
         }
+    }
+
+    /// Once Core asked the process to stop (a release, a credits stop, Core's own shutdown), Claude kills its tasks one
+    /// by one and lists the rest each time; keep them all, since they end with the process.
+    pub(super) fn list_tasks(&mut self, tasks: Vec<String>, closing: bool) {
+        if !(self.releasing || closing) {
+            self.background_tasks = tasks;
+            return;
+        }
+        for task in tasks {
+            if !self.background_tasks.contains(&task) {
+                self.background_tasks.push(task);
+            }
+        }
+    }
+
+    /// The tasks Claude listed usually end with its process, and a resumed Claude can't tell (#2268). Taken once, for
+    /// the note the next Claude starts with. `stopped`: Core confirmed the process's workload stopped, which without
+    /// cgroups can still miss a command running as another user, so the note never says a task ended for sure.
+    pub(super) fn ended_tasks_note(&mut self, stopped: bool) -> Option<String> {
+        tasks_note(&std::mem::take(&mut self.background_tasks), stopped)
     }
 
     fn listed_bash(&self, now: u64) -> bool {
@@ -240,6 +277,10 @@ impl Manager {
         let mut local = self.local.lock().unwrap();
         if !hold {
             local.draining = false;
+            // The stop was called off: a running Claude keeps the tasks the drain's note named (#2268).
+            for s in (local.sessions.values()).filter(|s| s.ready && s.handle.is_some()) {
+                prompt::set_ended_tasks(&self.config.state_dir, &s.session_id, None);
+            }
             return json!({"drained": false});
         }
         // Closed sessions keep their close request forever, but nothing of theirs is running.
@@ -286,6 +327,12 @@ impl Manager {
             return json!({"drained":false,"reason":"report_held"});
         }
         local.draining = true;
+        // Only `local_bash` keeps the sandbox awake, so other Monitors may still be listed: they stop with it (#2268).
+        for s in (local.sessions.values()).filter(|s| s.handle.is_some()) {
+            if let Some(note) = tasks_note(&s.background_tasks, true) {
+                prompt::set_ended_tasks(&self.config.state_dir, &s.session_id, Some(&note));
+            }
+        }
         // The sandbox stops next, so its next start replays almost nothing.
         local.save_snapshot();
         // Saved with the website's sleep event, to tell busy sandboxes from idle ones: counts only, never content.
@@ -579,5 +626,36 @@ mod tests {
         }
         session.background_bash(false);
         assert!(!session.listed_bash(at));
+    }
+
+    #[test]
+    fn tasks_listed_when_claude_exits_are_named_once() {
+        let mut session = Session::default();
+        session.list_tasks(vec!["b1".into(), "m2".into()], false);
+        let note = session.ended_tasks_note(true).unwrap();
+        assert!(note.contains("may have stopped: b1, m2."), "{note}");
+        assert_eq!(session.ended_tasks_note(true), None);
+        session.list_tasks(vec!["b3".into()], false);
+        session.list_tasks(Vec::new(), false);
+        assert_eq!(session.ended_tasks_note(false), None);
+        // Stopping, Claude may clear its list first; the tasks still end with it, maybe unconfirmed.
+        session.list_tasks(vec!["b4".into(), "b5".into(), "m6".into()], false);
+        session.releasing = true;
+        session.list_tasks(vec!["b5".into(), "m6".into()], false);
+        session.list_tasks(vec!["m6".into()], false);
+        session.list_tasks(Vec::new(), false);
+        let note = session.ended_tasks_note(false).unwrap();
+        assert!(note.contains("unknown): b4, b5, m6."), "{note}");
+        // A shutdown Core asked for without a release, like a credits stop, keeps them too.
+        session.releasing = false;
+        session.list_tasks(vec!["b7".into(), "b8".into()], false);
+        session.list_tasks(vec!["b8".into()], true);
+        session.list_tasks(Vec::new(), true);
+        assert!(
+            session
+                .ended_tasks_note(true)
+                .unwrap()
+                .contains(": b7, b8.")
+        );
     }
 }

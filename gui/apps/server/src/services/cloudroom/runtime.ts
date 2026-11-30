@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { z } from "zod";
 import { getHost } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID, type ThreadEventType } from "@cloudroom/domain";
-import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import { ApiError } from "../../errors.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { macClaudeSignedIn } from "./claude-token.js";
@@ -17,7 +16,7 @@ import { uploadInParts } from "./fork.js";
 import { CloudGitError, savedWorkspacePath } from "./git.js";
 import { GpuApprovals } from "./gpu.js";
 import { ComputerPicks } from "./computer-picks.js";
-import { CloudHostBridge, createKeyedLock, TELEMETRY_ID_FILE_NAME } from "./host-bridge.js";
+import { CloudHostBridge, createKeyedLock } from "./host-bridge.js";
 import { noteWake } from "./previews.js";
 import { cloudRepository, workspaceName, type ProjectCopyJob } from "./project-copy.js";
 import {
@@ -184,7 +183,7 @@ export class CloudRuntime implements SyncHost {
       },
       join(host.config.dataDir, "cloudroom-skills-copied.json"),
       async () => {
-        const id = await readOrCreateSecretFile({ bytes: 16, dataDir: host.config.dataDir, encoding: "hex", fileName: TELEMETRY_ID_FILE_NAME });
+        const id = await this.me();
         const hostId = readPrimaryHostIdFromDataDir({ dataDir: host.config.dataDir });
         const raw = (hostId && getHost(host.db, hostId)?.name) || hostname().replace(/\.local$/i, "") || "This computer";
         return { id, name: raw.trim().slice(0, 120) || "This computer" };

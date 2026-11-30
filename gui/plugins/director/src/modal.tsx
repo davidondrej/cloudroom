@@ -98,12 +98,15 @@ function Look({ config, save }: Ready) {
   );
 }
 
-const Agent = ({ view, config, save }: Ready) => (
-  <>
-    <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
-    <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
-  </>
-);
+const Agent = ({ view, config, save }: Ready) =>
+  view.resolvingAgent ? (
+    <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>
+  ) : (
+    <>
+      <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
+      <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
+    </>
+  );
 
 const Role = (props: Ready) => (
   <Prompt key={props.config.role} value={props.config.role} fallback={props.view.defaults.role} rows={7} max={4096} className={`resize-none rounded-xl ${QUIET_INPUT}`} reset="secondary" onSave={(role) => props.save({ role })} />

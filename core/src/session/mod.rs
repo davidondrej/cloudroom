@@ -267,6 +267,9 @@ pub struct Session {
     guarded_turn: bool,
     #[serde(skip)]
     awake: Option<sleep::Awake>,
+    // The background Bash and Monitor tasks the running Claude lists, by ID (#2268).
+    #[serde(skip)]
+    background_tasks: Vec<String>,
     // The harness was asked to exit so this idle session can sleep.
     #[serde(skip)]
     releasing: bool,
@@ -1744,6 +1747,8 @@ impl Manager {
         }
         if taken {
             let _ = self.command(from, random_request(), "close", json!({}));
+            // Even when the close is refused (a lost agent): the old session never starts a Claude again (#2268).
+            prompt::set_ended_tasks(&self.config.state_dir, from, None);
         } else {
             self.close_when_started(id.to_owned());
         }
@@ -2634,6 +2639,7 @@ impl Manager {
                     let data = json!({"state":SessionState::Closing,"request_id":session.current_request,"turn_id":session.current_turn});
                     local.append(id, "state", data, None)?;
                     local.fail_pending(id)?;
+                    prompt::set_ended_tasks(&self.config.state_dir, id, None);
                     if handle.is_none() {
                         local.append(id, "state", json!({"state":SessionState::Closed}), None)?;
                         local.finish_receipt(id, &request, "completed")?;
@@ -3440,6 +3446,9 @@ impl Manager {
                 } else {
                     handle
                 };
+                // Cleared only once this Claude starts, so a failed start's retry still says it (#2268).
+                let ended = prompt::ended_tasks(&self.config.state_dir, &id);
+                let handle = handle.with_start_note(ended);
                 local.sessions.get_mut(&id).unwrap().handle = Some(handle.clone());
                 local.append(&id, "harness", json!({"pid":handle.pid()}), None)?;
                 (handle, events, native, fresh)
@@ -3456,6 +3465,7 @@ impl Manager {
                 return Err(io::Error::other("resumed harness exited"));
             }
             local.sessions.get_mut(&id).unwrap().ready = true;
+            prompt::set_ended_tasks(&self.config.state_dir, &id, None);
             local.sessions.get_mut(&id).unwrap().awaken();
             local.append(
                 &id,
@@ -3653,8 +3663,14 @@ impl Manager {
                     self.append_usage(&mut local, id, usage);
                 }
             }
-            runtime::Event::Background { running } => {
-                local.sessions.get_mut(id).unwrap().background_bash(running);
+            runtime::Event::Background {
+                bash,
+                tasks,
+                closing,
+            } => {
+                let session = local.sessions.get_mut(id).unwrap();
+                session.background_bash(bash);
+                session.list_tasks(tasks, closing);
             }
             runtime::Event::Compacted { status } => {
                 if let Some(request) = local.sessions[id].compact_request.clone() {
@@ -3831,6 +3847,20 @@ impl Manager {
                     expected,
                     details,
                 );
+                // Its background tasks end with it; the next Claude's start note says which, once (#2268). A rewind's
+                // replacement has started already, so it says nothing. A started Claude that lists none leaves no note,
+                // not even a drain's; one that never started keeps the note it was to start with.
+                let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
+                let started = session.ready || session.releasing;
+                match session.ended_tasks_note(cleaned_up) {
+                    Some(note)
+                        if session.close_request.is_none() && session.rewind_request.is_none() =>
+                    {
+                        prompt::set_ended_tasks(&self.config.state_dir, id, Some(&note));
+                    }
+                    None if started => prompt::set_ended_tasks(&self.config.state_dir, id, None),
+                    _ => {}
+                }
                 // An unconfirmed steer dies with its agent: its late answer is dropped (`same_process`). Settling it
                 // lets a child notice it carried fall back to the queue, even across a rewind (#1579).
                 let steers: Vec<_> = (local.sessions[id].receipts.values())

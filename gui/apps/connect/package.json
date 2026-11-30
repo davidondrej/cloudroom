@@ -4,7 +4,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "wrangler dev --assets ../app/public",
     "stage:assets": "pnpm --filter @cloudroom/app build && node scripts/stage-assets.mjs",
     "deploy": "pnpm run stage:assets && wrangler deploy --assets .edge-assets",
     "test": "vitest run --config vitest.config.ts",

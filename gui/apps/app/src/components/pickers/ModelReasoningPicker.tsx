@@ -7,6 +7,7 @@ import {
   useState,
   type ComponentType,
   type KeyboardEventHandler,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import type {
@@ -246,6 +247,8 @@ interface ModelReasoningPickerProps {
   onSelectModel?: (selection: ModelReasoningPickerSelection) => void;
   /** A caller's own choice after the harnesses (Loops: Jev, which runs no agent). Picking it closes the picker. */
   extraChoice?: ExtraChoice;
+  /** The caller's own button opens the picker, with no model and effort split (the plan-limit card). */
+  customTrigger?: ReactElement;
 }
 
 interface ExtraChoice {
@@ -289,6 +292,7 @@ export function ModelReasoningPicker({
   lockModelSelection = false,
   onSelectModel,
   extraChoice,
+  customTrigger,
 }: ModelReasoningPickerProps) {
   const showUltraEfforts = useAtomValue(showUltraEffortsAtom);
   const reasoningOptions = useMemo(
@@ -1101,9 +1105,9 @@ export function ModelReasoningPicker({
     activeModelOptions.length + activeMoreModelOptions.length >
       MODEL_SEARCH_MIN_OPTIONS;
 
-  return renderSplit(
+  const popover = (
     <Popover open={open} onOpenChange={setOpen} modal={modal}>
-      <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+      <PopoverTrigger asChild>{customTrigger ?? trigger}</PopoverTrigger>
       <PopoverContent
         align={align}
         sideOffset={isCompactViewport ? undefined : 6}
@@ -1354,8 +1358,9 @@ export function ModelReasoningPicker({
           </div>
         </div>
       </PopoverContent>
-    </Popover>,
+    </Popover>
   );
+  return customTrigger ? popover : renderSplit(popover);
 }
 
 /** One bolt for Fast, two for Ultra Fast. */

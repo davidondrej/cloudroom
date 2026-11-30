@@ -28,17 +28,22 @@ import { reasoningLevelLabel } from "@/lib/reasoning-labels";
 
 type ProviderIconComponent = ComponentType<{ className?: string }>;
 
-export interface PlanLimitAgent {
-  providerId: string;
-  name: string;
-  icon: ProviderIconComponent;
-  tint: CSSProperties | undefined;
+export interface PlanLimitModel {
   model: string;
   modelLabel: string;
   reasoningLevel: ReasoningLevel;
   reasoningLabel: string;
+}
+
+export interface PlanLimitAgent extends PlanLimitModel {
+  providerId: string;
+  name: string;
+  icon: ProviderIconComponent;
+  tint: CSSProperties | undefined;
   /** Set while this agent is at its own limit. */
   resetsAt: string | null;
+  /** Every model of this agent, for its own menu. */
+  models: PlanLimitModel[];
 }
 
 /** The id of the timeline's last row, when a plan limit stopped that turn. */
@@ -148,6 +153,7 @@ export function usePlanLimitAgents(threadId: string) {
     return "plan limit";
   })();
   const paired = (id: string) => sameLevelModel("", providerId, id) !== null;
+  const sameAs = (agent: PlanLimitAgent) => baseModel(agent.model) === baseModel(currentModel);
   const agents = others
     .flatMap((provider, index): PlanLimitAgent[] => {
       const catalog = catalogs[index]?.data;
@@ -158,38 +164,52 @@ export function usePlanLimitAgents(threadId: string) {
       ) {
         return [];
       }
-      const pick = resolveModelCatalogSelection({
-        models: catalog.models,
-        selectedOnlyModels: catalog.selectedOnlyModels,
-        selectedModel:
+      const option = (selectedModel: string): PlanLimitModel | null => {
+        const pick = resolveModelCatalogSelection({
+          models: catalog.models,
+          selectedOnlyModels: catalog.selectedOnlyModels,
+          selectedModel,
+          preferredReasoningLevel: currentReasoning,
+          provider,
+          catalogIsVerified: true,
+          formatModelLabel: (name) => name,
+        });
+        if (!pick.selectedModel) return null;
+        const label = pick.activeModel?.displayName || pick.selectedModel;
+        return {
+          model: pick.selectedModel,
+          modelLabel: stripModelBrandPrefix(label, provider.strings?.brandPrefix),
+          reasoningLevel: pick.reasoningLevel,
+          reasoningLabel: reasoningLevelLabel(pick.reasoningLevel, provider),
+        };
+      };
+      // The same model when this agent has it (Opus 5.5 in Cursor or Antigravity), else the Claude ↔ Codex pair.
+      const same = catalog.models.find(
+        (entry) => baseModel(entry.model) === baseModel(currentModel),
+      )?.model;
+      const pick = option(
+        same ??
           sameLevelModel(currentModel, providerId, provider.id, catalog.models) ??
           "",
-        preferredReasoningLevel: currentReasoning,
-        provider,
-        catalogIsVerified: true,
-        formatModelLabel: (name) => name,
-      });
-      if (!pick.selectedModel) return [];
-      const label = pick.activeModel?.displayName || pick.selectedModel;
+      );
+      if (!pick) return [];
       return [
         {
           providerId: provider.id,
           name: provider.displayName,
           icon: providerIcon(provider),
           tint: getProviderIconTintStyle(provider),
-          model: pick.selectedModel,
-          modelLabel: stripModelBrandPrefix(
-            label,
-            provider.strings?.brandPrefix,
-          ),
-          reasoningLevel: pick.reasoningLevel,
-          reasoningLabel: reasoningLevelLabel(pick.reasoningLevel, provider),
-          resetsAt: resetOf(provider.id, pick.selectedModel),
+          ...pick,
+          resetsAt: resetOf(provider.id, pick.model),
+          models: catalog.models.flatMap((entry) => option(entry.model) ?? []),
         },
       ];
     })
+    // The Claude ↔ Codex pair first, then agents with the same model.
     .sort(
-      (a, b) => Number(paired(b.providerId)) - Number(paired(a.providerId)),
+      (a, b) =>
+        Number(paired(b.providerId)) - Number(paired(a.providerId)) ||
+        Number(sameAs(b)) - Number(sameAs(a)),
     );
   const ownIndex = others.findIndex(
     (provider) => provider.id === CLOUDROOM_AGENT_ID,
@@ -227,6 +247,11 @@ export function usePlanLimitAgents(threadId: string) {
       ? (planAgents.find((agent) => agent.resetsAt === null) ?? null)
       : null,
   };
+}
+
+/** "claude-opus-5-5[1m]" and "claude-opus-5-5" are the same model. */
+function baseModel(model: string): string {
+  return model.toLowerCase().replace(/\[1m\]$/u, "");
 }
 
 function providerIcon(provider: ProviderInfo): ProviderIconComponent {

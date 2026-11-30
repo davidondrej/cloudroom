@@ -19,6 +19,9 @@ export async function openMacOnPhone(handle: string): Promise<void> {
 
 export const SAVED_API = "cloudroom-api";
 const SHELL = "cloudroom-shell";
+const MAC_KEY = "/__cloudroom-mac";
+// Above the relay's 8 s GAP_HOLD_MS so a brief tunnel reconnect doesn't falsely flip to Mac-off mode.
+const PROBE_TIMEOUT_MS = 9_500;
 const SAVE_AFTER_MS = 5000;
 const CONFIRM_OFFLINE_MS = 5000;
 const ASSETS = "cloudroom-assets";
@@ -41,14 +44,26 @@ export const tunnelTimedOut = (response: Response) =>
 let bootMac: string | null | undefined;
 const nativeFetch = window.fetch.bind(window);
 
-export const startupMac = () => bootMac ?? null;
+export async function startupMac(): Promise<string | null> {
+  if (bootMac) return bootMac;
+  if (!isPhoneApp()) return window.location.hostname;
+  if (typeof caches === "undefined") return null;
+  const known = await caches
+    .open(SHELL)
+    .then((shell) => shell.match(MAC_KEY))
+    .catch(() => undefined);
+  const mac = (await known?.text().catch(() => ""))?.trim();
+  return mac || null;
+}
 
 type ProbeResult =
   | { kind: "response"; response: Response }
   | { kind: "timeout" }
   | { kind: "error" };
 
-const probeMac = async (timeoutMs = 4000): Promise<ProbeResult> => {
+const probeMac = async (
+  timeoutMs = PROBE_TIMEOUT_MS,
+): Promise<ProbeResult> => {
   try {
     const response = await nativeFetch("/api/v1/system/version", {
       cache: "no-store",

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { CloudThreadEvents, type CloudRecord } from "./cloud-timeline";
+import {
+  CloudThreadEvents,
+  cloudPromptHistory,
+  type CloudRecord,
+} from "./cloud-timeline";
 
 type Input = Omit<CloudRecord, "sequence" | "timestamp_ms">;
 
@@ -79,6 +83,77 @@ describe("Cloud thread items on the phone", () => {
       "item/started agentMessage t1:pi:3",
       "item/completed agentMessage t1:pi:3 Hello",
       "item/started toolCall t1:tool pending bash",
+    ]);
+  });
+
+  it("builds newest-first prompt history from cloud events and queued prompts", () => {
+    const feed = new CloudThreadEvents("thr_test");
+    const records: Input[] = [
+      {
+        kind: "receipt",
+        data: {
+          request_id: "t1",
+          command: "prompt",
+          state: "accepted",
+          input: {
+            text: "First prompt\n<cloudroom_custom_instructions>secret</cloudroom_custom_instructions>",
+          },
+        },
+      },
+      { kind: "state", data: { state: "starting_turn", request_id: "t1" } },
+      {
+        kind: "receipt",
+        data: {
+          request_id: "t2",
+          command: "prompt",
+          state: "accepted",
+          input: { text: "Second prompt" },
+        },
+      },
+      { kind: "state", data: { state: "starting_turn", request_id: "t2" } },
+      {
+        kind: "receipt",
+        data: {
+          request_id: "t_handoff",
+          command: "prompt",
+          state: "accepted",
+          input: { text: "Hidden handoff", teleport_handoff: true },
+        },
+      },
+      {
+        kind: "state",
+        data: { state: "starting_turn", request_id: "t_handoff" },
+      },
+    ];
+    feed.add(
+      records.map((record, index) => ({
+        ...record,
+        sequence: index + 1,
+        timestamp_ms: 1_700_000_000_000 + index * 1000,
+      })),
+    );
+
+    const history = cloudPromptHistory(
+      feed,
+      [
+        {
+          id: "q_dup",
+          createdAt: 1_700_000_004_000,
+          content: [{ type: "text", text: "Second prompt", mentions: [] }],
+        },
+        {
+          id: "q_new",
+          createdAt: 1_700_000_010_000,
+          content: [{ type: "text", text: "Queued prompt", mentions: [] }],
+        },
+      ],
+      10,
+    );
+
+    expect(history.map((entry) => entry.input)).toEqual([
+      [{ type: "text", text: "Queued prompt", mentions: [] }],
+      [{ type: "text", text: "Second prompt", mentions: [] }],
+      [{ type: "text", text: "First prompt", mentions: [] }],
     ]);
   });
 });

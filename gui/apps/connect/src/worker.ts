@@ -861,8 +861,8 @@ async function visitor(
   return forward(request, env, ctx, server, target, session?.isPhone ?? false);
 }
 
-/** Serves the Cloudflare-hosted PWA static shell/assets ONLY while the user's Mac is offline.
- *  When the Mac is online this is never called, so Mac-online keeps serving directly from the Mac. */
+/** Serves the Cloudflare-hosted PWA static shell/assets while the user's Mac is offline or slow to answer,
+ *  or when an online Mac returns 404 for a content-hashed `/assets/*` bundle from an edge-served build. */
 async function edgeAppFallback(
   request: Request,
   pathname: string,
@@ -870,8 +870,15 @@ async function edgeAppFallback(
   server: Server,
 ): Promise<Response | null> {
   if (!env.ASSETS || (request.method !== "GET" && request.method !== "HEAD")) return null;
-  const origin = new URL(request.url).origin;
+  if (EDGE_STATIC_PATHS.test(pathname) || PUBLIC_APP_FILES.test(pathname)) {
+    const asset = await env.ASSETS.fetch(request).catch(() => null);
+    if (!asset?.ok) return null;
+    const response = new Response(asset.body, asset);
+    response.headers.set(EDGE_FALLBACK_HEADER, "edge");
+    return response;
+  }
   if (wantsHtml(request)) {
+    const origin = new URL(request.url).origin;
     // Request "/" rather than "/index.html": Cloudflare Workers Static Assets redirects /index.html -> / (307).
     const asset = await env.ASSETS.fetch(new Request(`${origin}/`, { method: request.method })).catch(() => null);
     if (!asset?.ok || !(asset.headers.get("content-type") ?? "").startsWith("text/html")) return null;
@@ -880,13 +887,6 @@ async function edgeAppFallback(
     response.headers.set(EDGE_FALLBACK_HEADER, "edge");
     response.headers.set(MAC_HEADER, server.handle);
     response.headers.set("cache-control", "no-store");
-    return response;
-  }
-  if (EDGE_STATIC_PATHS.test(pathname) || PUBLIC_APP_FILES.test(pathname)) {
-    const asset = await env.ASSETS.fetch(request).catch(() => null);
-    if (!asset?.ok) return null;
-    const response = new Response(asset.body, asset);
-    response.headers.set(EDGE_FALLBACK_HEADER, "edge");
     return response;
   }
   return null;
@@ -957,9 +957,13 @@ async function forward(
       ).response;
   const offline = response.status === 503 && response.headers.get(TUNNEL_OFFLINE_HEADER) === "1";
   const timedOut = response.status === 504 && response.headers.get(TUNNEL_ERROR_HEADER) === "1";
-  if ((offline || timedOut) && target === null && !bypassCache) {
+  const missingAsset = response.status === 404 && pathname.startsWith("/assets/");
+  if ((offline || timedOut || missingAsset) && target === null && !bypassCache) {
     const fallback = await edgeAppFallback(request, pathname, env, server);
-    if (fallback) return fallback;
+    if (fallback) {
+      void response.body?.cancel().catch(() => {});
+      return fallback;
+    }
   }
   if (response.status >= 502 && response.status <= 504) {
     console.log({

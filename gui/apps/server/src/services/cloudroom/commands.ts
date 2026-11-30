@@ -92,6 +92,7 @@ class CloudroomService {
     this.statusPreviews = new CloudStatusPreviews(this.rt, {
       syncLogins: () => this.auth.syncLogins(),
       uploadMacConfig: () => this.auth.uploadMacConfig(),
+      devProdSyncBlocked: () => this.auth.devProdSyncBlocked(),
     });
     this.transfers = new CloudTransfers(this.rt, {
       deliver: (threadId) => this.delivery.deliver(threadId),

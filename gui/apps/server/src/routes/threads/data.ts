@@ -99,7 +99,10 @@ import {
   getTurnErrorText,
   listThreadEventRows,
 } from "../../services/threads/thread-data.js";
-import { listThreadPromptHistory } from "../../services/prompt-history.js";
+import {
+  listCloudThreadPromptHistory,
+  listThreadPromptHistory,
+} from "../../services/prompt-history.js";
 import { tryResolveExistingThreadExecutionPlan } from "../../services/threads/thread-execution-plan.js";
 import {
   parseBoundedPositiveOptionalInteger,
@@ -640,13 +643,23 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
 
   get(routes.promptHistory, (context, query) => {
     const threadId = context.req.param("id");
-    requirePublicThread(deps.db, threadId);
+    const thread = requirePublicThread(deps.db, threadId);
     const limit = parseBoundedPositiveOptionalInteger({
       defaultValue: PROMPT_HISTORY_ENTRY_LIMIT,
       max: PROMPT_HISTORY_ENTRY_LIMIT,
       name: "limit",
       value: query.limit,
     });
+
+    if (isCloudThread(thread)) {
+      return context.json(
+        listCloudThreadPromptHistory(deps, {
+          threadId,
+          limit,
+          queuedMessages: cloudroom(deps).queue(threadId),
+        }),
+      );
+    }
 
     return context.json(
       listThreadPromptHistory(deps, {

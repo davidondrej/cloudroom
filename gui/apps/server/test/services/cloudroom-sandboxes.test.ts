@@ -1661,7 +1661,7 @@ it("restores active status when a sandbox stream reconnects mid-turn after aslee
   }
 }, 15_000);
 
-it("skips skills upload when another computer owns Cloud skills, stops retrying, and transfers ownership on claim", async () => {
+it("skips skills upload when another computer owns Cloud skills, stops retrying, exposes skillsOwnedBy, and transfers ownership cleanly on claim", async () => {
   const home = await mkdtemp(join(tmpdir(), "cloudroom-skills-owner-"));
   const savedHome = process.env.HOME;
   process.env.HOME = home;
@@ -1669,7 +1669,8 @@ it("skips skills upload when another computer owns Cloud skills, stops retrying,
   await writeFile(join(home, ".agents/skills/demo/SKILL.md"), "---\nname: demo\ndescription: Demo skill\n---\nHello\n");
   const harness = await createTestAppHarness();
   const service = cloudroom(harness.deps);
-  let owner = { id: "b".repeat(32), name: "David's MacBook Pro" };
+  let owner = { id: "b".repeat(12), name: "David's MacBook Pro" };
+  let failPush = false;
   const calls: { action: string; computer?: { id: string; name: string }; claim?: boolean }[] = [];
   let puts = 0;
   let websiteUrl = "";
@@ -1685,7 +1686,7 @@ it("skips skills upload when another computer owns Cloud skills, stops retrying,
     const input = await body(req);
     if (req.url === "/api/desktop/config") {
       calls.push({ action: input.action, computer: input.computer, claim: input.claim });
-      if (input.action === "push") return json({ ok: true });
+      if (input.action === "push") return failPush ? json({ error: "sandbox busy" }, 503) : json({ ok: true });
       if (input.claim === true && input.computer) {
         owner = input.computer;
         return json({ url: `${websiteUrl}/r2/config.tgz`, owner });
@@ -1706,27 +1707,84 @@ it("skips skills upload when another computer owns Cloud skills, stops retrying,
     expect(calls.map((c) => c.action)).toEqual(["upload"]);
     expect(service.sandboxes.configOwner).toEqual(owner);
     expect(service.sandboxes.configIssue).toBeNull();
+    const skippedStatus = (await (await harness.app.request("/api/v1/cloudroom/account")).json()) as { skillsOwnedBy: { id: string; name: string } | null };
+    expect(skippedStatus.skillsOwnedBy).toEqual(owner);
 
     // Subsequent upload attempt short-circuits locally without calling the website again.
     await service.sandboxes.copyMacConfig(() => true, true);
     expect(calls.length).toBe(1);
     expect(puts).toBe(0);
 
-    // Explicit claim transfers ownership, uploads the bundle, and pushes to awake sandboxes.
+    // Explicit claim transfers ownership and uploads; even if awake push fails, route returns 200 with owner + issue.
+    failPush = true;
     const claimed = await harness.app.request("/api/v1/cloudroom/account/skills", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ claim: true }),
     });
     expect(claimed.status).toBe(200);
-    const payload = (await claimed.json()) as { owner: { id: string; name: string } | null; computerId: string | null; devBlocked: boolean };
-    expect(payload.computerId).toBeTruthy();
+    const payload = (await claimed.json()) as { owner: { id: string; name: string } | null; computerId: string | null; devBlocked: boolean; issue: string | null };
+    expect(payload.computerId).toMatch(/^[a-f0-9]{12}$/);
     expect(payload.owner?.id).toBe(payload.computerId);
     expect(payload.devBlocked).toBe(false);
+    expect(payload.issue).toContain("awake sandboxes could not get them yet");
     expect(puts).toBe(1);
     expect(calls.slice(1).map((c) => ({ action: c.action, claim: c.claim }))).toEqual([
       { action: "upload", claim: true },
       { action: "push", claim: undefined },
+    ]);
+    const ownedStatus = (await (await harness.app.request("/api/v1/cloudroom/account")).json()) as { skillsOwnedBy: { id: string; name: string } | null };
+    expect(ownedStatus.skillsOwnedBy).toBeNull();
+  } finally {
+    service.stop();
+    websiteServer.close();
+    await harness.cleanup();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("falls back once to legacy upload when an older website rejects computer identity with 400", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cloudroom-skills-legacy-"));
+  const savedHome = process.env.HOME;
+  process.env.HOME = home;
+  await mkdir(join(home, ".agents/skills/demo"), { recursive: true });
+  await writeFile(join(home, ".agents/skills/demo/SKILL.md"), "---\nname: demo\ndescription: Demo skill\n---\nHello\n");
+  const harness = await createTestAppHarness();
+  const service = cloudroom(harness.deps);
+  const configBodies: Record<string, unknown>[] = [];
+  let puts = 0;
+  let websiteUrl = "";
+  const websiteServer = createServer(async (req, res) => {
+    const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    if (req.method === "PUT" && req.url === "/r2/config.tgz") {
+      for await (const _chunk of req) { /* drain */ }
+      puts += 1;
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+    const input = await body(req);
+    if (req.url === "/api/desktop/config") {
+      configBodies.push(input);
+      if (input.action === "push") return json({ ok: true });
+      if (Object.keys(input).length !== 1) return json({ error: "Invalid config request." }, 400);
+      return json({ url: `${websiteUrl}/r2/config.tgz` });
+    }
+    if (req.url === "/api/desktop/logins") return json({ claude: false, codex: false, pi: false, github: false });
+    if (input.action === "threads") return json({ error: "Invalid sandbox request." }, 400);
+    if (input.action === "awake") return json({ sandboxes: [] });
+    return json({ ok: true });
+  });
+  websiteUrl = await listen(websiteServer);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "legacy@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    await service.sandboxes.copyMacConfig(() => true, true);
+    expect(puts).toBe(1);
+    expect(configBodies.map((entry) => Object.keys(entry).sort())).toEqual([
+      ["action", "computer"],
+      ["action"],
+      ["action"],
     ]);
   } finally {
     service.stop();

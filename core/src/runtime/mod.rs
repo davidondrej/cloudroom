@@ -344,9 +344,12 @@ pub enum Event {
     Compacted {
         status: String,
     },
-    /// Whether Claude lists a background Bash task as running (#1216).
+    /// Whether Claude lists a background Bash task as running (#1216), and its Bash and Monitor task IDs (#2268).
     Background {
-        running: bool,
+        bash: bool,
+        tasks: Vec<String>,
+        /// Core asked this process to stop: Claude is killing its tasks, which all end with it.
+        closing: bool,
     },
     Exited {
         reason: &'static str,
@@ -515,6 +518,8 @@ pub struct Handle {
     login: Option<u64>,
     /// Claude's cloud MCP sign-ins when it started; it connects MCP servers only then.
     mcp_login: Option<u64>,
+    /// Added to Claude's "started or resumed" note: the background tasks the last process's exit ended (#2268).
+    start_note: Option<String>,
 }
 impl Handle {
     pub fn spawn(
@@ -798,6 +803,7 @@ impl Handle {
                 controls: Arc::new(tokio::sync::Mutex::new(())),
                 login,
                 mcp_login,
+                start_note: None,
                 resume,
                 session_file,
                 context_file,
@@ -807,6 +813,10 @@ impl Handle {
     }
     pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
         self.reasoning = reasoning;
+        self
+    }
+    pub fn with_start_note(mut self, note: Option<String>) -> Self {
+        self.start_note = note;
         self
     }
     pub(super) fn remember_baseline(&self, level: &str) {

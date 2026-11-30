@@ -1720,14 +1720,15 @@ describe("ThreadTimelineRows shared message column width", () => {
       fireEvent.click(trigger);
     };
 
-    reportListWidth(131);
+    // +120 leaves room for the unmeasured send time and its gap.
+    reportListWidth(131 + 120);
     clickTrigger();
     expect(document.body.querySelector('[data-side="top"]')).not.toBeNull();
     expect(
       earlierMessage.querySelector('[aria-label="Copy message"]'),
     ).toBeNull();
 
-    reportListWidth(132);
+    reportListWidth(132 + 120);
     clickTrigger();
     expect(document.body.querySelector('[data-side="top"]')).toBeNull();
     expect(
