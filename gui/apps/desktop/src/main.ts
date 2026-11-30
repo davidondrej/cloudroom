@@ -916,10 +916,10 @@ function buildMenuServerItems(connectServers: ConnectServerRef[]): Array<{
   return items;
 }
 
-// The app's Settings → Updates route; loading views (data: URLs) stay as they are.
-function settingsUpdatesWindowUrl(): string | null {
+// The app's Settings → General route (About / updates); loading views (data: URLs) stay as they are.
+function settingsWindowUrl(): string | null {
   return currentWindowUrl !== null && routeFromUrl(currentWindowUrl) !== null
-    ? applyRoute(currentWindowUrl, "/settings/updates")
+    ? applyRoute(currentWindowUrl, "/settings")
     : currentWindowUrl;
 }
 
@@ -946,9 +946,9 @@ function refreshApplicationMenu(): void {
       });
       const browserWindow = getFocusedApplicationWindow();
       if (browserWindow === null) {
-        // Mac keeps running with every window closed. Settings → Updates checks when it loads.
+        // Mac keeps running with every window closed. Open Settings so the user sees the update status.
         void createApplicationWindow({
-          initialUrl: settingsUpdatesWindowUrl(),
+          initialUrl: settingsWindowUrl(),
           stateKey: null,
         });
         return;

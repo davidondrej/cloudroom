@@ -423,16 +423,19 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             "Claude Fast mode is disabled",
         ));
     }
-    let expand = || {
+    let expand = |fallback| {
         let reader = handle.clone();
         let payload = input.clone();
-        tokio::task::spawn_blocking(move || super::claude_skills::expand(&reader, &payload))
+        tokio::task::spawn_blocking(move || {
+            super::claude_skills::expand(&reader, &payload, fallback)
+        })
     };
-    let (mut text, mut warnings) = expand().await.map_err(io::Error::other)??;
+    let (mut text, mut warnings) = expand(false).await.map_err(io::Error::other)??;
     // A new thread's first message can arrive before its project lands, so a project skill can look missing.
+    // Only the retry loads a same-named copy of another origin, for a tag picked in another project (#3113).
     if !warnings.is_empty() {
         crate::workspace::files::settle(&handle.repository, SKILL_WAIT).await;
-        (text, warnings) = expand().await.map_err(io::Error::other)??;
+        (text, warnings) = expand(true).await.map_err(io::Error::other)??;
     }
     // A model picked since the last prompt runs from this one on, in the same session, as Local's Claude does.
     if let Some(model) = input["model"].as_str()
@@ -838,7 +841,14 @@ impl Adapter for Protocol {
         }
         Ok(())
     }
-    fn encode(&mut self, id: u64, method: &str, params: Value, request: Option<&str>) -> Value {
+    fn encode(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        request: Option<&str>,
+        _: &mut Progress,
+    ) -> Value {
         if matches!(
             method,
             "prompt" | "steer" | "bootstrap" | "notice" | "compact"
@@ -1223,6 +1233,8 @@ impl Adapter for Protocol {
             }
         }
         if kind == "assistant"
+            && value["parent_tool_use_id"].is_null()
+            && value["isReplay"] != true
             && let Some(tokens) = prompt_tokens(&value["message"]["usage"])
             && tokens > 0
         {
@@ -1397,9 +1409,11 @@ impl Adapter for Protocol {
                     }
                     if call.kind == "compact" {
                         let completed = self.compacted && value["is_error"] != true;
-                        // The usage snapshot after compaction must show the smaller context.
-                        if completed && self.context.is_some() {
-                            state.last_usage = usage(value, self.context);
+                        // The usage snapshot after compaction must clear or show the smaller context.
+                        if completed {
+                            let previous_window =
+                                state.last_usage["contextUsage"]["contextWindow"].as_u64();
+                            state.last_usage = usage(value, self.context, previous_window);
                         }
                         events.push(Event::Compacted {
                             status: if completed { "completed" } else { "failed" }.into(),
@@ -1413,7 +1427,8 @@ impl Adapter for Protocol {
                     .as_ref()
                     .is_some_and(|(id, _)| ids.contains(id.as_str()))
             {
-                state.last_usage = usage(value, self.context);
+                let previous_window = state.last_usage["contextUsage"]["contextWindow"].as_u64();
+                state.last_usage = usage(value, self.context, previous_window);
                 data["usage"] = state.last_usage.clone();
                 let status = if self.interrupting {
                     "interrupted"
@@ -1598,7 +1613,10 @@ fn prompt_tokens(usage: &Value) -> Option<u64> {
     })
 }
 
-fn usage(value: &Value, context: Option<u64>) -> Value {
+const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
+const LARGE_CONTEXT_WINDOW: u64 = 1_000_000;
+
+fn usage(value: &Value, context: Option<u64>, fallback_window: Option<u64>) -> Value {
     let mut input = 0u64;
     let mut output = 0u64;
     let mut read = 0u64;
@@ -1616,9 +1634,17 @@ fn usage(value: &Value, context: Option<u64>) -> Value {
         // Helper models (such as Haiku) share this map; the conversation model has the largest window.
         window = window.max(model["contextWindow"].as_u64());
     }
+    let mut window = window.or(fallback_window);
+    if let Some(tokens) = context
+        && window.map_or(tokens > DEFAULT_CONTEXT_WINDOW, |size| {
+            tokens > size && size < LARGE_CONTEXT_WINDOW
+        })
+    {
+        window = Some(LARGE_CONTEXT_WINDOW);
+    }
     let last = &value["usage"];
     let used = prompt_tokens(last).unwrap_or(0);
-    json!({"contextUsage":{"tokens":context.unwrap_or(used),"contextWindow":window},"tokens":{"input":input,"output":output,"cacheRead":read,"cacheWrite":write,"total":input+output+read+write},"lastUsage":{"input":last["input_tokens"],"output":last["output_tokens"],"cacheRead":last["cache_read_input_tokens"],"cacheWrite":last["cache_creation_input_tokens"],"totalTokens":used+last["output_tokens"].as_u64().unwrap_or(0)},"estimated_cost_usd":value["total_cost_usd"]})
+    json!({"contextUsage":{"tokens":context,"contextWindow":window},"tokens":{"input":input,"output":output,"cacheRead":read,"cacheWrite":write,"total":input+output+read+write},"lastUsage":{"input":last["input_tokens"],"output":last["output_tokens"],"cacheRead":last["cache_read_input_tokens"],"cacheWrite":last["cache_creation_input_tokens"],"totalTokens":used+last["output_tokens"].as_u64().unwrap_or(0)},"estimated_cost_usd":value["total_cost_usd"]})
 }
 
 struct Capture {

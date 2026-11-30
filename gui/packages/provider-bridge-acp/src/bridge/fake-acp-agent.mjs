@@ -23,6 +23,11 @@
  *                            → make `--list-models` fail with this stderr
  * - FAKE_ACP_MODEL_CONFIG=1  → advertise a model configOptions select
  * - FAKE_ACP_MODELS_FIELD=1  → advertise legacy ACP models state
+ * - FAKE_ACP_MODELS_FIELD=current-only
+ *                            → advertise legacy models state with only the
+ *                              current model id and an empty list (Hermes)
+ * - FAKE_ACP_DEFAULT_MODEL   → stdout for `<args> config get model`,
+ *                              Hermes' own command for its default model
  * - FAKE_ACP_THOUGHT_LEVEL_CONFIG=1
  *                            → advertise per-model effort configOptions
  * - FAKE_ACP_INITIAL_FAST    → set the initial Fast mode value
@@ -98,6 +103,7 @@ const usageOnLoad = process.env.FAKE_ACP_USAGE_ON_LOAD === "1";
 const usageSessionId = process.env.FAKE_ACP_USAGE_SESSION_ID;
 const modelConfig = process.env.FAKE_ACP_MODEL_CONFIG === "1";
 const modelsField = process.env.FAKE_ACP_MODELS_FIELD === "1";
+const currentModelOnly = process.env.FAKE_ACP_MODELS_FIELD === "current-only";
 const closedStreamFile = process.env.FAKE_ACP_CLOSED_STREAM_FILE;
 let closedStreamPrompts =
   closedStreamFile !== undefined && !existsSync(closedStreamFile) ? 0 : -1;
@@ -131,6 +137,10 @@ const ignoreCancel = process.env.FAKE_ACP_IGNORE_CANCEL === "1";
 // `--list-models` is the agent's own model-list mode: the bridge derives its
 // list command from the launch spec's agent binary plus `modelCli.listArgs`,
 // so a list command can only ever be this binary.
+if (process.argv.slice(-3).join(" ") === "config get model") {
+  process.stdout.write(`${process.env.FAKE_ACP_DEFAULT_MODEL ?? ""}\n`);
+  process.exit(0);
+}
 if (process.argv.includes("--list-models")) {
   if (process.env.FAKE_ACP_MODEL_LIST_STDERR) {
     process.stderr.write(`${process.env.FAKE_ACP_MODEL_LIST_STDERR}\n`);
@@ -356,6 +366,8 @@ function configState() {
         name: model.name,
       })),
     };
+  } else if (currentModelOnly) {
+    state.models = { currentModelId: "codex:gpt-current", availableModels: [] };
   }
   return state;
 }

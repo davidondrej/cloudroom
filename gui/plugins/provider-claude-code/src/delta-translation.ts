@@ -74,6 +74,7 @@ import {
   extractToolResults,
   extractToolUses,
   getNestedParentToolUseId,
+  inferClaudeContextWindowFromUsage,
   resolveClaudeModelContextWindowHint,
 } from "./sdk-extraction.js";
 import { claudeCodeVisibilityMetadata } from "./visibility.js";
@@ -849,10 +850,17 @@ export function createClaudeDeltaTranslator(
       const requestContextTokens = extractClaudeRequestContextTokens(message);
       if (requestContextTokens !== null) {
         state.latestRequestContextTokens = requestContextTokens;
+        const modelContextWindow = inferClaudeContextWindowFromUsage(
+          state.selectedModelContextWindow,
+          requestContextTokens,
+        );
+        if (modelContextWindow !== null) {
+          state.selectedModelContextWindow = modelContextWindow;
+        }
         deltas.push({
           kind: "contextWindow",
           used: requestContextTokens,
-          size: state.selectedModelContextWindow,
+          size: modelContextWindow,
           estimated: true,
           attach: "open",
         });
@@ -1128,7 +1136,9 @@ export function createClaudeDeltaTranslator(
         kind: "usage",
         total: state.cumulativeTokens,
         last: tokenUsage.last,
-        modelContextWindow: tokenUsage.modelContextWindow,
+        modelContextWindow:
+          contextWindowUsage?.modelContextWindow ??
+          tokenUsage.modelContextWindow,
       });
     }
 

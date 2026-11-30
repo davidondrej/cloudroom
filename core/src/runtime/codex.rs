@@ -423,7 +423,14 @@ impl Protocol {
     }
 }
 impl Adapter for Protocol {
-    fn encode(&mut self, id: u64, method: &str, params: Value, request: Option<&str>) -> Value {
+    fn encode(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        request: Option<&str>,
+        _: &mut Progress,
+    ) -> Value {
         if request.is_some() {
             self.prompt_id = Some(id);
             // Each turn hears about credits again, so a guarded turn is stopped even if an earlier one saw them.

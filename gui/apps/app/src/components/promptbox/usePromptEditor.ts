@@ -440,7 +440,6 @@ export function usePromptEditor(
       },
       onCreate({ editor: created }) {
         doc.ref.current = created;
-        doc.agreed.current = initial.value;
       },
       onSelectionUpdate({ editor: moved, transaction }) {
         if (transaction.docChanged) return;
@@ -513,20 +512,25 @@ export function usePromptEditor(
   useLayoutEffect(() => {
     if (!editor) return;
     const applied = appliedProps.current;
-    if (
-      applied?.editor === editor &&
-      applied.text === text &&
-      applied.mentions === mentions
-    ) {
+    const sameEditor = applied?.editor === editor;
+    if (sameEditor && applied.text === text && applied.mentions === mentions) {
       return;
     }
     appliedProps.current = { editor, text, mentions };
     const next = { text, mentions };
-    if (arePromptEditorValuesEqual(doc.agreed.current, next)) return;
+    // A new editor (e.g. after a hidden thread is shown again) starts from the
+    // draft it was first mounted with, so it always takes the current draft.
+    if (sameEditor && arePromptEditorValuesEqual(doc.agreed.current, next))
+      return;
     doc.silently(() => {
-      editor.commands.setContent(
-        promptEditorContentFromValue(next, { richTextMarkdown: richText }),
-      );
+      // A new editor's first sync is not an edit: Undo must not bring back its stale start.
+      editor
+        .chain()
+        .setMeta("addToHistory", sameEditor)
+        .setContent(
+          promptEditorContentFromValue(next, { richTextMarkdown: richText }),
+        )
+        .run();
       doc.agreed.current = next;
     });
     latest.current.onValueReplaced(editor);

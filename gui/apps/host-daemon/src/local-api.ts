@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
+import path from "node:path";
 import {
   CALLER_PROOF_REQUIRED_MESSAGE,
   CALLER_PROOF_STATUS_HEADER,
@@ -38,9 +40,11 @@ import {
   WorkspaceOpenTargetError,
 } from "@cloudroom/local-open-targets";
 import { resolvePortableCommand } from "@cloudroom/process-utils";
-import { Hono } from "hono";
+import { Hono, type MiddlewareHandler } from "hono";
 import { cors } from "hono/cors";
 import { HTTPException } from "hono/http-exception";
+import { z } from "zod";
+import { BROWSER_HARNESS_DAEMON_ENV } from "./browser-harness-windows.js";
 import { isFsErrorWithCode } from "./fs-errors.js";
 import type { HostDaemonLocalApiConfig } from "./local-api-config.js";
 import { resolveHostPlatform } from "./host-platform.js";
@@ -63,6 +67,7 @@ interface StartLocalApiServerOptions {
   listWorkspaceOpenTargets?: WorkspaceOpenTargetListHandler;
   openInTarget?: OpenInTargetHandler;
   shellEnv?: () => NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
 }
 
 export interface LocalApiServer {
@@ -79,6 +84,11 @@ interface ResolveOpenPathInTargetArgs {
   configLoader: ClientConfigLoader;
   request: OpenInTargetRequest;
 }
+
+const browserHarnessDaemonRequestSchema = z.object({
+  python: z.string().refine((value) => path.isAbsolute(value)),
+  env: z.record(z.string(), z.string()),
+});
 
 const CLIENT_CONFIG_CACHE_TTL_MS = 1_000;
 const EMPTY_CLIENT_CONFIG: ClientConfig = { servers: {} };
@@ -280,7 +290,7 @@ export async function startLocalApiServer(
       ? c.json({ error: "Caller proof failed" }, 403)
       : c.json({ token });
   });
-  app.use("/open-in-target", async (c, next) => {
+  const requireCallerProof: MiddlewareHandler = async (c, next) => {
     const token = c.req.header(CALLER_TOKEN_HEADER);
     if (!callerProofs.verify(token)) {
       return c.json({ message: CALLER_PROOF_REQUIRED_MESSAGE }, 401, {
@@ -289,10 +299,73 @@ export async function startLocalApiServer(
       });
     }
     await next();
+  };
+  app.use("/open-in-target", requireCallerProof);
+  const platform = resolveHostPlatform(options.platform);
+  // Only Windows needs it, and only browser-harness calls it: urllib sends no Origin, a browser page always does.
+  app.use("/browser-harness/daemon", async (c, next) => {
+    if (platform !== "win32") return c.notFound();
+    if (c.req.header("origin") !== undefined) {
+      return c.json({ error: "Not from a browser" }, 403);
+    }
+    await next();
+  });
+  app.use("/browser-harness/daemon", requireCallerProof);
+
+  // Windows (#3134): Antigravity runs each command in a Job Object that ends every process the command started, so
+  // browser-harness's daemon, and the Chrome connection the user allowed, died after each call. The launcher asks here
+  // instead. Only a python.exe inside the data folder's browser-harness install runs. Not detached, so on Windows the
+  // daemon ends with this host daemon, or sooner when the launcher stops it after 2 idle hours.
+  app.post("/browser-harness/daemon", async (c) => {
+    const body = browserHarnessDaemonRequestSchema.safeParse(
+      await c.req.json().catch(() => null),
+    );
+    // The real file, so a link named python.exe in there can't point anywhere else.
+    const [home, real] = body.success
+      ? await Promise.all(
+          [path.join(options.dataDir, "browser-harness"), body.data.python].map(
+            (file) => fs.realpath(file).catch(() => null),
+          ),
+        )
+      : [];
+    const inside = home && real && path.relative(home, real);
+    if (
+      !body.success ||
+      !inside ||
+      ![body.data.python, inside].every(
+        (file) => path.basename(file).toLowerCase() === "python.exe",
+      ) ||
+      inside.split(path.sep)[0] === ".." ||
+      path.isAbsolute(inside)
+    ) {
+      return c.json({ error: "Not browser-harness's own Python" }, 400);
+    }
+    // This daemon's env, with browser-harness's own keys only from the request: a caller's PYTHONPATH, LD_PRELOAD or
+    // PATH never reach the new process, and -I ignores Python's own env vars, the script folder and user site.
+    const own = (key: string) =>
+      /^(BU|BH)_/i.test(key) ||
+      BROWSER_HARNESS_DAEMON_ENV.has(key.toUpperCase());
+    const env = Object.fromEntries([
+      ...Object.entries(process.env).filter(([key]) => !own(key)),
+      ...Object.entries(body.data.env).filter(([key]) =>
+        BROWSER_HARNESS_DAEMON_ENV.has(key.toUpperCase()),
+      ),
+    ]);
+    const args = ["-I", "-X", "utf8", "-m", "browser_harness.daemon"];
+    const daemon = spawn(body.data.python, args, {
+      env,
+      // A daemon that dies at startup is retried by the launcher itself, so its stderr reaches the daemon's log.
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    daemon.on("error", () => undefined); // A failed start has no pid, answered below.
+    daemon.unref();
+    return daemon.pid === undefined
+      ? c.json({ error: "Could not start browser-harness's daemon" }, 500)
+      : c.json({ pid: daemon.pid });
   });
 
   const { get, post } = typedRoutes<HostDaemonLocalSchema>(app);
-  const platform = resolveHostPlatform();
   let gitFound = platform !== "win32";
   const gitMissing = () => {
     gitFound ||=

@@ -6,6 +6,7 @@ import type { PluginThreadEventEmitter } from "./plugin-service.js";
 const pendingThreadEvents = new Map<string, ReturnType<typeof setTimeout>>();
 
 let emitter: PluginThreadEventEmitter | undefined;
+let onThreadIdle: ((threadId: string) => void) | undefined;
 
 export function setPluginThreadEventEmitter(
   next: PluginThreadEventEmitter | undefined,
@@ -13,6 +14,12 @@ export function setPluginThreadEventEmitter(
   for (const timer of pendingThreadEvents.values()) clearTimeout(timer);
   pendingThreadEvents.clear();
   emitter = next;
+}
+
+export function setThreadIdleListener(
+  next: ((threadId: string) => void) | undefined,
+): void {
+  onThreadIdle = next;
 }
 
 export function emitPluginThreadCreated(thread: Thread): void {
@@ -114,6 +121,7 @@ export function emitPluginThreadStatusEntered(thread: Thread): void {
     emitter?.emitThreadActive(thread);
   } else if (thread.status === "idle") {
     emitter?.emitThreadIdle(thread);
+    onThreadIdle?.(thread.id);
   } else if (thread.status === "error") {
     emitter?.emitThreadFailed(thread);
   }

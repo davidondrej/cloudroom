@@ -459,6 +459,8 @@ async function repairClaudePlaceholder(command: string): Promise<boolean> {
     cwd: packageDir,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
     timeout: CLAUDE_REPAIR_TIMEOUT_MS,
+    // Every installation check runs this while the placeholder stays (#3070).
+    windowsHide: true,
   }).catch(() => {});
   return (await claudePlaceholder(command)) !== null;
 }

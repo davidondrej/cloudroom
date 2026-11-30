@@ -14,11 +14,21 @@ import { arrayMove } from "@/lib/sortable";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { invalidateHostProviderCliStatus } from "@/hooks/cache-owners/provider-cli-status-cache-owner";
 import { COMPUTER, COMPUTER_TITLE, type AppSettings, type CompletedTurnDisplay, type ProviderInfo } from "@cloudroom/domain";
+import {
+  UPDATE_STATE_PRESENTATION,
+  type UpdateState,
+} from "@cloudroom/domain/update-state";
 import type { ProviderCliStatus } from "@cloudroom/host-daemon-contract";
 import type { SystemProviderState } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { COARSE_POINTER_ICON_SIZE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
-import { Icon } from "@cloudroom/shared-ui/icon";
+import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@cloudroom/shared-ui/tooltip";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -63,7 +73,6 @@ import {
   openCodexConnection,
   useCloudLogin,
 } from "@/components/CodexConnectionPanel";
-import { RowStateControl, RowVersions } from "./UpdatesSettingsSection";
 import {
   cloudCanRunHarness,
   useCloudroomAccount,
@@ -423,6 +432,87 @@ function useCliJob(hostId: string | null, providerId: string) {
     failure: jobKey === null ? null : (failuresByJobKey.get(jobKey) ?? null),
     startInstall,
   };
+}
+
+function shortVersion(version: string): string {
+  return /^v?\d+(?:\.\d+)*/.exec(version)?.[0] ?? version;
+}
+
+function RowVersions({
+  current,
+  latest,
+}: {
+  current: string | null;
+  latest: string | null;
+}) {
+  if (current === null) return null;
+  const shown = shortVersion(current);
+  const next = latest === null ? null : shortVersion(latest);
+  const upgrade = next !== null && next !== shown;
+  return (
+    <span
+      data-version-metadata
+      title={upgrade ? `${current} → ${latest}` : current}
+      className="min-w-0 shrink truncate text-2xs text-muted-foreground"
+    >
+      {shown}
+      {upgrade ? (
+        <>
+          <span className="px-1">→</span>
+          <span className="font-semibold text-version-upgrade">{next}</span>
+        </>
+      ) : null}
+    </span>
+  );
+}
+
+function RowStateControl({
+  state,
+  live = false,
+}: {
+  state: UpdateState;
+  live?: boolean;
+}) {
+  const presentation = UPDATE_STATE_PRESENTATION[state];
+  const icon = presentation.icon as IconName | null;
+  if (icon === null) {
+    return <span className="flex h-7 shrink-0 items-center" />;
+  }
+  const spin = presentation.inFlight === true;
+  const mark = (
+    <span
+      role={live ? "status" : undefined}
+      aria-live={live ? "polite" : undefined}
+      data-update-state={state}
+      className="flex size-7 shrink-0 items-center justify-center"
+    >
+      <Icon
+        aria-hidden
+        name={icon}
+        className={cn(
+          "size-4",
+          spin && "animate-spin",
+          presentation.tone === "muted" &&
+            (state === "up-to-date" ? "text-input" : "text-subtle-foreground"),
+          presentation.tone === "error" && "text-destructive",
+        )}
+      />
+      <span className="sr-only">{presentation.label}</span>
+    </span>
+  );
+  if (presentation.inFlight === true) {
+    return <span className="flex min-w-0 items-center gap-1.5">{mark}</span>;
+  }
+  return (
+    <span className="flex min-w-0 items-center gap-1.5">
+      <TooltipProvider delayDuration={250}>
+        <Tooltip>
+          <TooltipTrigger asChild>{mark}</TooltipTrigger>
+          <TooltipContent>{presentation.label}</TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
+    </span>
+  );
 }
 
 function UpdateStatus({

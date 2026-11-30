@@ -368,7 +368,17 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...payload,
       origin: payload.origin,
     });
-    return context.json(toThreadResponseFromThread(deps, { thread }), 201);
+    // Only the spawn says where a Cloud thread runs: create already read it,
+    // so reads that poll never pay for it (#3106).
+    return context.json(
+      {
+        ...toThreadResponseFromThread(deps, { thread }),
+        ...(thread.cloudDestination
+          ? { cloudDestination: thread.cloudDestination }
+          : {}),
+      },
+      201,
+    );
   });
 
   post(routes.fork, async (context, payload) => {

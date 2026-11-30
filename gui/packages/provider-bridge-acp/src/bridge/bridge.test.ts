@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -11,7 +12,8 @@ import {
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStandaloneBuiltinCompactCommandInput } from "@cloudroom/domain";
 import type { DynamicTool, ReasoningLevel } from "@cloudroom/domain";
@@ -1179,8 +1181,60 @@ describe("acp bridge", () => {
     const modelListId = sendModelList();
 
     expect((await waitForResponse(modelListId)).result).toMatchObject({
-      models: [{ id: "acp-default", isDefault: true }],
+      models: [
+        { id: "acp-default", displayName: "Agent default", isDefault: true },
+      ],
       selectedOnlyModels: [],
+    });
+  });
+
+  it("names the agent's current model when session discovery reports it with an empty list", async () => {
+    const modelListId = sendModelList({
+      envVars: { FAKE_ACP_MODELS_FIELD: "current-only" },
+    });
+
+    expect((await waitForResponse(modelListId)).result).toMatchObject({
+      models: [
+        {
+          id: "acp-default",
+          displayName: "codex:gpt-current",
+          isDefault: true,
+        },
+      ],
+      selectedOnlyModels: [],
+    });
+  });
+
+  it("names Hermes' configured default model when session discovery finds no list", async () => {
+    const hermes = {
+      dialectId: "hermes",
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH, "acp"] },
+    };
+    const named = await waitForResponse(
+      sendModelList({
+        ...hermes,
+        envVars: {
+          FAKE_ACP_DEFAULT_MODEL:
+            "default: anthropic/claude-opus-4.6\nprovider: auto",
+        },
+      }),
+    );
+    expect(named.result).toMatchObject({
+      models: [
+        {
+          id: "acp-default",
+          displayName: "anthropic/claude-opus-4.6",
+          isDefault: true,
+        },
+      ],
+    });
+
+    // No configured model: the label stays "Agent default".
+    const unnamed = await waitForResponse(
+      sendModelList({ ...hermes, envVars: { FAKE_ACP_DEFAULT_MODEL: "" } }),
+    );
+    expect(unnamed.result).toMatchObject({
+      models: [{ id: "acp-default", displayName: "Agent default" }],
     });
   });
 
@@ -3766,6 +3820,63 @@ describe("acp bridge", () => {
     });
     expect(threadEventsOfType("provider/warning")).toHaveLength(0);
     startedProviderThreadIds.push(first.providerThreadId);
+  });
+
+  it("restores an Antigravity session where the thread is now, not in the folder saved in it (#3060)", async () => {
+    const id = "6c13c1c5-13cd-465f-8ae6-6bbabb1faac6";
+    const home = join(workspaceDir, "home");
+    const file = join(
+      home,
+      ".gemini",
+      "antigravity-cli",
+      "conversations",
+      `${id}.db`,
+    );
+    mkdirSync(dirname(file), { recursive: true });
+    // agy's saved workspace, where its commands run: field 1 holds the folder, field 7 lists it.
+    const field = (key: number, value: Buffer) =>
+      Buffer.concat([Buffer.from([key, value.length]), value]);
+    const workspace = (uri: string) =>
+      Buffer.concat([
+        field(0x0a, field(0x0a, Buffer.from(uri))),
+        field(0x3a, Buffer.from(uri)),
+      ]);
+    const db = new DatabaseSync(file);
+    db.exec(
+      'CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT "main",`data` blob,PRIMARY KEY (`id`)); CREATE TABLE trajectory_meta (cascade_id text)',
+    );
+    db.prepare("INSERT INTO trajectory_meta VALUES (?)").run(id);
+    db.prepare("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)").run(
+      workspace("file:///old/checkout"),
+    );
+    db.close();
+
+    const resumeId = sendRequest("thread/resume", {
+      threadId: "thread-agy-switched",
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: executionOptions({
+        providerOptions: {
+          acpDialect: "antigravity",
+          acpLaunchSpec: acpLaunchSpec({
+            envVars: { FAKE_ACP_LOAD_SESSION: "1", HOME: home },
+          }),
+        },
+      }),
+      providerThreadId: id,
+    });
+    expect((await waitForResponse(resumeId)).result).toMatchObject({
+      providerThreadId: id,
+      sessionRestorable: true,
+    });
+    startedProviderThreadIds.push(id);
+    const saved = new DatabaseSync(file, { readOnly: true });
+    const blob = Buffer.from(
+      saved.prepare("SELECT data FROM trajectory_metadata_blob").get()!
+        .data as Uint8Array,
+    );
+    saved.close();
+    expect(blob).toEqual(workspace(pathToFileURL(workspaceDir).href));
   });
 
   it("Stop ends a reopen whose session/load never answers, for any agent", async () => {

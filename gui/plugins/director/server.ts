@@ -97,6 +97,8 @@ const stateSchema = z.object({
   scanPending: z.object({ scannedThreads: z.number().int().nonnegative(), at: z.number() }).nullable().default(null),
   /** Tracks auto-compaction checks, in-flight compactions, and failures so compaction never loops or wedges. */
   compact: compactStateSchema.nullable().default(null),
+  /** True when an agent switch in settings is waiting for a busy Director turn to finish. */
+  pendingAgentSync: z.boolean().default(false),
 });
 type State = z.infer<typeof stateSchema>;
 /** The website's answer, kept so a ping needs no network. It belongs to one account. */
@@ -120,6 +122,8 @@ const viewSchema = z.object({
   modelCheck: modelCheckSchema.nullable(),
   /** True while probing authenticated harnesses for an initial default agent. */
   resolvingAgent: z.boolean().default(false),
+  /** True when a harness switch is queued until the Director's current turn finishes. */
+  switchingAgent: z.boolean().default(false),
   /** Recent scan proposals shown as inline cards in the Director's thread. */
   scans: scansMapSchema,
   /** False once the Director's harness is known not to support manual context compaction. */
@@ -174,7 +178,7 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
   }
   let config = configSchema.catch(DEFAULTS).parse({ ...DEFAULTS, ...stored });
   let state: State = stateSchema
-    .catch({ threadId: null, role: null, spawnRole: null, seen: {}, nextAt: Date.now() + FIRST_PING_MS, last: null, subject: null, spentTurn: null, scanPending: null, compact: null })
+    .catch({ threadId: null, role: null, spawnRole: null, seen: {}, nextAt: Date.now() + FIRST_PING_MS, last: null, subject: null, spentTurn: null, scanPending: null, compact: null, pendingAgentSync: false })
     .parse(await kv.get<unknown>("state"));
   let scans: Record<string, ScanRecord> = scansMapSchema.catch({}).parse((await kv.get<unknown>("scans")) ?? {});
   // One-time marker: auto-pick an authenticated harness until resolved (auto or manual) or a Director thread exists.
@@ -265,12 +269,11 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
   // Know the account and its meter before the first Director turn.
   void learned();
 
-  /** The Director's thread, or null when it is gone or runs on another harness than the settings say. */
+  /** The Director's thread, or null when none exists or it was archived or deleted. */
   async function director() {
     if (state.threadId === null) return null;
     const thread = await room.sdk.threads.get({ threadId: state.threadId }).catch(() => null);
-    const live = thread !== null && thread.archivedAt === null && thread.deletedAt === null;
-    return live && thread.providerId === config.agent.providerId ? thread : null;
+    return thread !== null && thread.archivedAt === null && thread.deletedAt === null ? thread : null;
   }
   /** Names the Director's current turn: when its previous turn ended. */
   const currentTurn = async () => (await director())?.latestAttentionAt ?? null;
@@ -285,14 +288,129 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
   const runInTurn = (job: () => Promise<unknown>) =>
     void inTurn(job).catch((error) => room.log.warn(`Director task failed: ${message(error)}`));
 
+  const sameAgentCore = (a: Config["agent"], b: Config["agent"]) =>
+    a.providerId === b.providerId && a.model === b.model && a.reasoningLevel === b.reasoningLevel;
+  /** Non-zero while `apply()` is pushing a settings agent change, so composer sync never overwrites it. */
+  let syncingAgent = 0;
+
+  /** Apply `target` to the live Director thread in place (ADR 0211). Returns the state patch to commit.
+   *  Call inside `inTurn`. Defers a harness switch while the Director is mid-turn. */
+  async function syncThreadAgent(
+    live: Awaited<ReturnType<typeof director>>,
+    target: Config["agent"],
+    targetRole: string,
+  ): Promise<{ deferred: boolean; statePatch: Partial<State> }> {
+    if (live === null) {
+      return { deferred: false, statePatch: state.pendingAgentSync ? { pendingAgentSync: false } : {} };
+    }
+    const providerChanged = live.providerId !== target.providerId;
+    if (providerChanged && live.status !== "idle" && live.status !== "error") {
+      return { deferred: true, statePatch: { pendingAgentSync: true } };
+    }
+    const current = await room.sdk.threads.defaultExecutionOptions({ threadId: live.id }).catch(() => null);
+    const modelChanged = providerChanged || current?.model !== target.model;
+    const effortChanged = providerChanged || current?.reasoningLevel !== target.reasoningLevel;
+    if (!providerChanged && !modelChanged && !effortChanged) {
+      return { deferred: false, statePatch: state.pendingAgentSync ? { pendingAgentSync: false } : {} };
+    }
+    // Refresh the account meter before a harness switch so the new session's instructions match.
+    if (providerChanged) await learned();
+    const update = providerChanged
+      ? { threadId: live.id, providerId: target.providerId, model: target.model, reasoningLevel: target.reasoningLevel }
+      : {
+          threadId: live.id,
+          ...(modelChanged ? { model: target.model } : {}),
+          ...(effortChanged ? { reasoningLevel: target.reasoningLevel } : {}),
+        };
+    try {
+      await room.sdk.threads.update(update);
+    } catch (error) {
+      if (providerChanged && /wait until the agent finishes|thread_busy/i.test(message(error))) {
+        return { deferred: true, statePatch: { pendingAgentSync: true } };
+      }
+      throw error;
+    }
+    // After a harness switch, the new harness's first turn runs `room.agents.configure` with the current role
+    // and starts a fresh native session, so reset role tracking and auto-compact's checked turn marker.
+    const statePatch: Partial<State> = {
+      pendingAgentSync: false,
+      ...(providerChanged
+        ? {
+            role: targetRole,
+            spawnRole: targetRole,
+            compact: {
+              threadId: live.id,
+              attentionAt: live.latestAttentionAt,
+              pending: false,
+              wasRead: false,
+              failures: 0,
+              failedAttentionAt: null,
+            },
+          }
+        : {}),
+    };
+    return { deferred: false, statePatch };
+  }
+
+  /** Pull model, effort, or harness changes made in the Director chat composer back into plugin config. Call inside `inTurn`. */
+  async function adoptThreadAgent(live: Awaited<ReturnType<typeof director>>): Promise<void> {
+    if (live === null || syncingAgent > 0 || state.pendingAgentSync) return;
+    const opts = await room.sdk.threads.defaultExecutionOptions({ threadId: live.id }).catch(() => null);
+    if (!opts?.model) return;
+    const parsedLevel = reasoningLevelSchema.safeParse(opts.reasoningLevel);
+    const reasoningLevel = parsedLevel.success ? parsedLevel.data : config.agent.reasoningLevel;
+    const providerChanged = live.providerId !== config.agent.providerId;
+    if (!providerChanged && opts.model === config.agent.model && reasoningLevel === config.agent.reasoningLevel) return;
+    if (syncingAgent > 0 || state.pendingAgentSync || state.threadId !== live.id) return;
+    const nextAgent: Config["agent"] = {
+      providerId: live.providerId,
+      model: opts.model,
+      reasoningLevel,
+      ...(providerChanged || config.agent.serviceTier === undefined ? {} : { serviceTier: config.agent.serviceTier }),
+    };
+    needsAgent = false;
+    config = { ...config, agent: nextAgent };
+    await saveConfig();
+    await kv.set("agentSet", true);
+    if (providerChanged) {
+      await setState({
+        role: config.role,
+        spawnRole: config.role,
+        compact: {
+          threadId: live.id,
+          attentionAt: live.latestAttentionAt,
+          pending: false,
+          wasRead: false,
+          failures: 0,
+          failedAttentionAt: null,
+        },
+      });
+    } else {
+      room.realtime.publish(CHANGED, { at: Date.now() });
+    }
+  }
+
+  /** Flush a queued agent switch onto `live`, returning the refreshed thread. Call inside `inTurn`. */
+  async function flushPendingAgentSync<T extends Awaited<ReturnType<typeof director>>>(live: T): Promise<{ live: T; deferred: boolean }> {
+    if (live === null || (!state.pendingAgentSync && live.providerId === config.agent.providerId)) return { live, deferred: false };
+    const { deferred, statePatch } = await syncThreadAgent(live, config.agent, config.role);
+    if (Object.keys(statePatch).length > 0) await setState(statePatch);
+    return { live: (deferred ? live : ((await director()) ?? live)) as T, deferred };
+  }
+
   /** Send to the Director's thread, starting it first if there is none. Call it inside `inTurn`. */
   async function say(text: string): Promise<string> {
     await ensureAgent(true);
     if (needsAgent) throw new Error("Sign in to an agent harness first (Settings → Agents).");
-    const { model, reasoningLevel, serviceTier } = config.agent;
     const { role } = config;
-    const live = await director();
+    let live = await director();
     if (live !== null) {
+      if (state.pendingAgentSync || live.providerId !== config.agent.providerId) {
+        const synced = await flushPendingAgentSync(live);
+        if (synced.deferred) throw new Error("The Director is still working. Wait for its current turn to finish.");
+        live = synced.live;
+      }
+      const { model, reasoningLevel, serviceTier } = config.agent;
       const input = state.role === role ? text : roleChange(role) + text;
       await room.sdk.threads.send({ threadId: live.id, mode: "auto", model, reasoningLevel, serviceTier, input: [{ type: "text", text: input, mentions: [] }] });
       if (state.role !== role) await setState({ role });
@@ -321,6 +439,7 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
       role,
       spawnRole: role,
       subject: null,
+      pendingAgentSync: false,
       compact: { threadId: spawned.id, attentionAt: spawned.latestAttentionAt, pending: false, wasRead: false, failures: 0, failedAttentionAt: null },
     });
     return spawned.id;
@@ -509,12 +628,19 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
       setState({ ...change, nextAt: now + config.minutes * 60_000, last: { at: now, text } });
     try {
       await inTurn(async () => {
-        const live = await director();
+        let live = await director();
         if (live !== null && live.status !== "idle" && live.status !== "error") {
           if (state.compact?.threadId === live.id && state.compact.pending) {
             return setState({ nextAt: now + FIRST_PING_MS, last: { at: now, text: "Waiting for auto-compact to finish" } });
           }
           return done("Skipped: the Director was still working");
+        }
+        if (live !== null) {
+          if (state.pendingAgentSync) {
+            ({ live } = await flushPendingAgentSync(live));
+          } else {
+            await adoptThreadAgent(live);
+          }
         }
         // Catch-up: if the Director is idle above the auto-compact threshold (e.g. after a restart), compact first
         // and retry the ping shortly on fresh context.
@@ -572,32 +698,48 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
       waiting: waiting(known, live),
       modelCheck: pickingAgent !== null ? null : modelCheck(),
       resolvingAgent: pickingAgent !== null,
+      switchingAgent: state.pendingAgentSync && live !== null,
       scans,
       supportsAutoCompact: !unsupportedCompact.has(config.agent.providerId),
     };
   }
 
   async function apply(patch: Partial<Config>, fromCli = false): Promise<void> {
-      // Ignore picker auto-normalization on the unresolved Claude Code fallback so it never locks `agentSet`.
-      const ignoreFallback = !fromCli && needsAgent && patch.agent !== undefined && patch.agent.providerId === DEFAULTS.agent.providerId;
-      const { agent: patchAgent, ...restPatch } = patch;
-      const next = configSchema.parse({ ...config, ...(ignoreFallback ? restPatch : patch) });
-      const pickedAgent = !ignoreFallback && patchAgent !== undefined;
-      if (pickedAgent) needsAgent = false;
-      const sooner = Date.now() + next.minutes * 60_000;
-      const turnedOn = next.ping && !config.ping;
-      const compactChanged = next.autoCompact !== config.autoCompact || next.autoCompactPercent !== config.autoCompactPercent;
-      const tighterCompact = next.autoCompact && (!config.autoCompact || next.autoCompactPercent < config.autoCompactPercent);
-      config = next;
-      await saveConfig();
-      if (pickedAgent) await kv.set("agentSet", true);
-      // Turning the timer on pings soon. A shorter interval applies now, not after the old one runs out.
-      const resetFailures = compactChanged && state.compact && state.compact.failures > 0
-        ? { compact: { ...state.compact, failures: 0, failedAttentionAt: null } }
-        : {};
-      await setState({ ...resetFailures, nextAt: turnedOn ? Date.now() + FIRST_PING_MS : Math.min(state.nextAt, sooner) });
-      // Turning auto-compact on or lowering the threshold compacts right away if the Director is already over it.
-      if (tighterCompact) runInTurn(async () => maybeAutoCompact(await director(), { force: true }));
+    const hasAgent = patch.agent !== undefined;
+    if (hasAgent) syncingAgent++;
+    try {
+      await inTurn(async () => {
+        // Ignore picker auto-normalization on the unresolved Claude Code fallback so it never locks `agentSet`.
+        const ignoreFallback = !fromCli && needsAgent && patch.agent !== undefined && patch.agent.providerId === DEFAULTS.agent.providerId;
+        const { agent: patchAgent, ...restPatch } = patch;
+        const pickedAgent = !ignoreFallback && patchAgent !== undefined;
+        const effectivePatch = ignoreFallback ? restPatch : patch;
+        const next = configSchema.parse({ ...config, ...effectivePatch });
+        const agentCoreChanged = pickedAgent && (!sameAgentCore(config.agent, next.agent) || fromCli);
+        let agentStatePatch: Partial<State> = {};
+        if (agentCoreChanged) {
+          const synced = await syncThreadAgent(await director(), next.agent, next.role);
+          agentStatePatch = synced.statePatch;
+        }
+        if (pickedAgent) needsAgent = false;
+        const sooner = Date.now() + next.minutes * 60_000;
+        const turnedOn = next.ping && !config.ping;
+        const compactChanged = next.autoCompact !== config.autoCompact || next.autoCompactPercent !== config.autoCompactPercent;
+        const tighterCompact = next.autoCompact && (!config.autoCompact || next.autoCompactPercent < config.autoCompactPercent);
+        config = next;
+        await saveConfig();
+        if (pickedAgent) await kv.set("agentSet", true);
+        // Turning the timer on pings soon. A shorter interval applies now, not after the old one runs out.
+        const resetFailures = compactChanged && state.compact && state.compact.failures > 0
+          ? { compact: { ...state.compact, failures: 0, failedAttentionAt: null } }
+          : {};
+        await setState({ ...resetFailures, ...agentStatePatch, nextAt: turnedOn ? Date.now() + FIRST_PING_MS : Math.min(state.nextAt, sooner) });
+        // Turning auto-compact on or lowering the threshold compacts right away if the Director is already over it.
+        if (tighterCompact) runInTurn(async () => maybeAutoCompact(await director(), { force: true }));
+      });
+    } finally {
+      if (hasAgent) syncingAgent--;
+    }
   }
   /** Fast 1-turn scan of recent threads; must run inside `inTurn`. Returns null when fewer than 5 user threads exist. */
   async function startScan(firstOpen: boolean): Promise<{ threadId: string; scannedThreads: number } | null> {
@@ -672,7 +814,18 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
     });
   const open = () =>
     inTurn(async () => {
-      const live = await director();
+      let live = await director();
+      if (live !== null) {
+        if (state.pendingAgentSync && (live.status === "idle" || live.status === "error")) {
+          // Never block opening the Director thread if a deferred harness switch fails.
+          ({ live } = await flushPendingAgentSync(live).catch((error) => {
+            room.log.warn(`Deferred Director agent switch failed: ${message(error)}`);
+            return { live };
+          }));
+        } else if (!state.pendingAgentSync) {
+          await adoptThreadAgent(live);
+        }
+      }
       // A first-time user gets the initial thread scan (or plain intro if they have <5 threads), unless the Director is busy.
       const intro = live === null || live.status === "idle" || live.status === "error" ? await welcomeText(live?.id ?? null) : null;
       if (intro === null) return { threadId: live?.id ?? (await say(INTRO)) };
@@ -691,7 +844,7 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
   const fresh = () =>
     inTurn(async () => {
       if (state.threadId !== null) await room.sdk.threads.archive({ threadId: state.threadId }).catch(() => {});
-      await setState({ threadId: null, role: null, spawnRole: null, subject: null, scanPending: null, compact: null });
+      await setState({ threadId: null, role: null, spawnRole: null, subject: null, scanPending: null, compact: null, pendingAgentSync: false });
     });
   const count = (lessons: unknown[]) => `${lessons.length} lesson${lessons.length === 1 ? "" : "s"}`;
   const taught = (known: Learned) => `${Math.min(known.reviewed, known.goal)} of ${known.goal} turns taught`;
@@ -799,7 +952,7 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
     // A model belongs to one harness, so a new harness needs its model too.
     provider: (value) => {
       const [providerId = "", model = ""] = value.split(/\s+/);
-      return { agent: { ...config.agent, providerId, model } };
+      return { agent: { providerId, model, reasoningLevel: config.agent.reasoningLevel } };
     },
     model: (model) => ({ agent: { ...config.agent, model } }),
     effort: (value) => ({ agent: { ...config.agent, reasoningLevel: value as Config["agent"]["reasoningLevel"] } }),
@@ -894,18 +1047,32 @@ Settings:
         const patch = SETTINGS[key](rest.join(" "));
         const next = configSchema.safeParse({ ...config, ...patch });
         if (!next.success) return { exitCode: 2, stderr: `Not a valid value for ${key}.\n${USAGE}` };
-        await apply(patch, true);
+        try {
+          await apply(patch, true);
+        } catch (error) {
+          return { exitCode: 1, stderr: `${message(error)}\n` };
+        }
       } else return { exitCode: 2, stderr: USAGE };
       return status();
     },
   });
 
   // The row's unread dot follows the Director ending a turn, finished or failed.
-  // An idle turn also checks whether the Director's context crossed the auto-compact threshold.
+  // An idle turn also applies any deferred harness switch, syncs composer picks, and checks auto-compact.
   room.events.on("thread.idle", ({ thread }) => {
     if (thread.id !== state.threadId) return;
     room.realtime.publish(CHANGED, { at: Date.now() });
-    runInTurn(async () => maybeAutoCompact(await director()));
+    runInTurn(async () => {
+      let live = await director();
+      const pendingCompact = live !== null && state.compact?.threadId === live.id && state.compact.pending;
+      if (pendingCompact) await maybeAutoCompact(live);
+      if (state.pendingAgentSync) {
+        ({ live } = await flushPendingAgentSync(live));
+      } else {
+        await adoptThreadAgent(live);
+      }
+      if (!pendingCompact) await maybeAutoCompact(live);
+    });
   });
   room.events.on("thread.failed", ({ thread }) => {
     if (thread.id !== state.threadId) return;
@@ -924,7 +1091,16 @@ Settings:
           },
         });
       }
+      const live = await director();
+      if (state.pendingAgentSync) await flushPendingAgentSync(live);
+      else await adoptThreadAgent(live);
     });
+  });
+  // Two-way sync: changing model, effort, or harness in the Director chat composer updates plugin settings too.
+  room.events.on("experimental_thread.events", ({ thread }) => {
+    if (thread.id !== state.threadId || syncingAgent > 0 || state.pendingAgentSync) return;
+    if (thread.status !== "idle" && thread.status !== "error" && thread.providerId === config.agent.providerId) return;
+    runInTurn(async () => adoptThreadAgent(await director()));
   });
 
   room.background.service("ping", {

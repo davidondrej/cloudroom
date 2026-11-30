@@ -1,9 +1,4 @@
 import { prependOlderTimelineRows } from "@cloudroom/client-core";
-import { Command } from "commander";
-import {
-  formatThreadTimelineText,
-  type ThreadTimelineTextFormat,
-} from "@cloudroom/thread-view";
 import {
   describeThreadInterruption,
   resolveEnvironmentMergeBaseBranch,
@@ -13,7 +8,6 @@ import {
   type ThreadEventRow,
   type ThreadGitDiffResponse,
   type ThreadPullRequest,
-  type ThreadTimelinePendingTodos,
   type WorkspaceStatus,
 } from "@cloudroom/domain";
 import {
@@ -22,252 +16,399 @@ import {
   type BbSdk,
   type CloudroomThreadCredits,
 } from "@cloudroom/sdk";
-import type {
-  EnvironmentDiffQuery,
-  ThreadTimelineResponse,
+import {
+  THREAD_EVENT_LIST_PAGE_SIZE,
+  type EnvironmentDiffQuery,
+  type ThreadTimelineResponse,
 } from "@cloudroom/server-contract";
-import { THREAD_EVENT_LIST_PAGE_SIZE } from "@cloudroom/server-contract";
+import {
+  formatThreadTimelineText,
+  type ThreadTimelineTextFormat,
+} from "@cloudroom/thread-view";
+import { Command } from "commander";
 import { action } from "../../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
+import {
+  fetchEnvironmentInfo,
+  printEnvironmentInfo,
+  type ThreadEnvironmentInfo,
+} from "../environment-helpers.js";
 import {
   getErrorMessage,
   outputJson,
   requireThreadIdOrSelf,
 } from "../helpers.js";
-import {
-  type ThreadEnvironmentInfo,
-  fetchEnvironmentInfo,
-  printEnvironmentInfo,
-} from "../environment-helpers.js";
-import { fetchThreadPendingTodos, printPendingTodos } from "./pending-todos.js";
 import { cloudIssue, cloudIssueText, type CloudIssue } from "./helpers.js";
+import { fetchThreadPendingTodos, printPendingTodos } from "./pending-todos.js";
 
-interface ThreadShowCommandOptions {
-  self?: boolean;
-  workStatus?: boolean;
-  gitDiff?: boolean;
-  diffTarget?: string;
-  diffSha?: string;
+const DEFAULT_JSON_EVENT_LIMIT = 100;
+const MAX_TIMELINE_SEGMENTS = 100;
+// Bound optional interruption (#1159), PR/detail (#2446), and 7-day Cloud Credits (#2223) lookups so `thread show` stays responsive.
+const INTERRUPTION_TIMEOUT_MS = 3_000;
+const PR_LOOKUP_TIMEOUT_MS = 10_000;
+const DETAIL_TIMEOUT_MS = 10_000;
+const CREDITS_TIMEOUT_MS = 30_000;
+
+interface ShowFlags {
+  credits?: boolean;
   diffMergeBase?: string;
+  diffSha?: string;
+  diffTarget?: string;
+  gitDiff?: boolean;
   json?: boolean;
   pr?: boolean;
-  credits?: boolean;
+  self?: boolean;
+  workStatus?: boolean;
 }
 
-interface ThreadLogCommandOptions {
-  self?: boolean;
-  json?: boolean;
-  format?: string;
-  limit?: string;
+interface LogFlags {
   afterSeq?: string;
   all?: boolean;
-}
-
-const THREAD_LOG_DEFAULT_EVENT_LIMIT = 100;
-const THREAD_SHOW_INTERRUPTION_TIMEOUT_MS = 3_000;
-// The GitHub lookup can take 10-20 s on a busy host; past this, show prints the rest (#2446).
-const THREAD_SHOW_PULL_REQUEST_TIMEOUT_MS = 10_000;
-// Once the thread is read, the rest is detail: past this, show prints the thread with its status anyway, well under a
-// caller's 30 s budget and Connect's 30 s deadline (#2446).
-const THREAD_SHOW_DETAIL_TIMEOUT_MS = 10_000;
-const THREAD_SHOW_CREDITS_TIMEOUT_MS = 30_000;
-const THREAD_LOG_TIMELINE_SEGMENT_LIMIT_MAX = 100;
-
-interface ThreadOutputCommandOptions {
+  format?: string;
   json?: boolean;
+  limit?: string;
   self?: boolean;
 }
 
-interface ThreadStatusPayload {
-  thread: Thread;
-}
+type ExecutionSummary = { model: string; reasoningLevel: string } | null;
 
-type ThreadShowEnvironmentJsonPayload = Environment & {
-  pullRequest: ThreadShowPullRequestPayload;
-};
-
-type ThreadExecution = { model: string; reasoningLevel: string } | null;
-
-interface ThreadShowJsonPayload extends ThreadStatusPayload {
-  execution: ThreadExecution;
-  /** Why a Cloud thread's start or messages aren't going through; absent when nothing is wrong and for Local threads. */
-  cloud?: CloudIssue;
-  environment: ThreadShowEnvironmentJsonPayload | null;
-  pendingTodos: ThreadTimelinePendingTodos | null;
-  workStatus?: WorkspaceStatus | null;
-  gitDiff?: ThreadGitDiffResponse | null;
-  lastError?: string | null;
-  /** The recorded stop, when the last turn was interrupted (#1159). */
-  lastInterruption?: SystemThreadInterruptedEventData;
-  /** With --credits only. */
-  credits?: FetchedCredits;
-}
-
-interface ThreadShowPullRequestPayload {
-  status: "available" | "none" | "unavailable" | "skipped";
-  pullRequest: ThreadPullRequest | null;
+interface PullRequestOutcome {
   message?: string;
+  pullRequest: ThreadPullRequest | null;
+  status: "available" | "none" | "unavailable" | "skipped";
 }
 
-type FetchedWorkStatus =
+type WorkStatusOutcome =
   | { available: true; status: WorkspaceStatus }
   | { available: false; message: string };
 
-type FetchedGitDiff =
+type GitDiffOutcome =
   | { available: true; diff: ThreadGitDiffResponse }
   | { available: false; message: string };
 
-type FetchedPullRequest = ThreadShowPullRequestPayload;
-
-type FetchedCredits =
+type CreditsOutcome =
   | ({ status: "available" } & CloudroomThreadCredits & { credits: number })
   | { status: "unavailable"; message: string };
 
-const SKIPPED_PULL_REQUEST: FetchedPullRequest = {
-  status: "skipped",
-  pullRequest: null,
-};
+const PR_SKIPPED: PullRequestOutcome = { status: "skipped", pullRequest: null };
 
-type CliEnvironmentDiffQuery =
-  | { target: "uncommitted" }
-  | { mergeBaseBranch?: string; target: "branch_committed" }
-  | { mergeBaseBranch?: string; target: "all" }
-  | { sha: string; target: "commit" };
-
-async function fetchExecution(
+async function loadExecutionInfo(
   sdk: BbSdk,
   thread: Thread,
   signal: AbortSignal,
-): Promise<{ execution: ThreadExecution; cloud: CloudIssue | null }> {
+): Promise<{ cloud: CloudIssue | null; execution: ExecutionSummary }> {
   try {
     if (thread.executionTarget === "cloud") {
-      const status = await sdk.cloudroom.threadStatus(thread.id, signal);
-      return { execution: status && { model: status.model, reasoningLevel: status.reasoning }, cloud: cloudIssue(status) };
+      const st = await sdk.cloudroom.threadStatus(thread.id, signal);
+      return {
+        execution: st ? { model: st.model, reasoningLevel: st.reasoning } : null,
+        cloud: cloudIssue(st),
+      };
     }
-    const options = await sdk.threads.defaultExecutionOptions({
+    const opts = await sdk.threads.defaultExecutionOptions({
       threadId: thread.id,
       signal,
     });
-    return { execution: options && { model: options.model, reasoningLevel: options.reasoningLevel }, cloud: null };
-  } catch (error) {
-    if (error instanceof BbRequestTimeoutError) throw error;
+    return {
+      execution: opts
+        ? { model: opts.model, reasoningLevel: opts.reasoningLevel }
+        : null,
+      cloud: null,
+    };
+  } catch (err) {
+    if (err instanceof BbRequestTimeoutError) throw err;
     return { execution: null, cloud: null };
   }
 }
 
-/** The thread's Cloud Credits, last 7 days, for a coordinator checking its children (#2223). Never 0 when unknown. */
-async function fetchCredits(
+async function loadCredits(
   sdk: BbSdk,
   threadId: string,
-): Promise<FetchedCredits> {
+): Promise<CreditsOutcome> {
   try {
-    // The thread was just read, so a failure here is the website's: show the rest anyway.
-    const found = await sdk.cloudroom.threadCredits(
+    const res = await sdk.cloudroom.threadCredits(
       threadId,
-      AbortSignal.timeout(THREAD_SHOW_CREDITS_TIMEOUT_MS),
+      AbortSignal.timeout(CREDITS_TIMEOUT_MS),
     );
-    return found.credits === null
-      ? {
-          status: "unavailable",
-          message:
-            "Not available yet. Check room-cli cloud status, then try again.",
-        }
-      : { status: "available", ...found, credits: found.credits };
-  } catch (error) {
-    return { status: "unavailable", message: getErrorMessage(error) };
-  }
-}
-
-async function fetchWorkStatus(args: {
-  environmentId: string;
-  mergeBaseBranch: string;
-  sdk: BbSdk;
-}): Promise<FetchedWorkStatus> {
-  const environmentStatus = await args.sdk.environments.status({
-    environmentId: args.environmentId,
-    mergeBaseBranch: args.mergeBaseBranch,
-  });
-  if (environmentStatus.outcome === "available") {
-    return { available: true, status: environmentStatus.workspace };
-  }
-  if (environmentStatus.outcome === "not_applicable") {
-    return { available: false, message: environmentStatus.message };
-  }
-  return { available: false, message: environmentStatus.failure.message };
-}
-
-async function fetchGitDiff(args: {
-  environmentId: string;
-  query: EnvironmentDiffQuery;
-  sdk: BbSdk;
-}): Promise<FetchedGitDiff> {
-  const environmentDiff = await args.sdk.environments.diff({
-    environmentId: args.environmentId,
-    ...args.query,
-  });
-  if (environmentDiff.outcome === "available") {
-    return { available: true, diff: environmentDiff.diff };
-  }
-  if (environmentDiff.outcome === "not_applicable") {
-    return { available: false, message: environmentDiff.message };
-  }
-  return { available: false, message: environmentDiff.failure.message };
-}
-
-async function fetchPullRequest(args: {
-  environmentId: string;
-  sdk: BbSdk;
-}): Promise<FetchedPullRequest> {
-  try {
-    const response = await args.sdk.environments.pullRequest({
-      environmentId: args.environmentId,
-      signal: AbortSignal.timeout(THREAD_SHOW_PULL_REQUEST_TIMEOUT_MS),
-    });
-    if (response.outcome === "available") {
-      return {
-        status: "available",
-        pullRequest: response.pullRequest,
-      };
-    }
-    if (response.outcome === "unavailable") {
+    if (res.credits === null) {
       return {
         status: "unavailable",
-        pullRequest: null,
-        message: response.message,
+        message:
+          "Not available yet. Check room-cli cloud status, then try again.",
       };
     }
-    return {
-      status: "none",
-      pullRequest: null,
-    };
+    return { status: "available", ...res, credits: res.credits };
+  } catch (err) {
+    return { status: "unavailable", message: getErrorMessage(err) };
+  }
+}
+
+async function loadWorkStatus(
+  sdk: BbSdk,
+  environmentId: string,
+  mergeBaseBranch: string,
+): Promise<WorkStatusOutcome> {
+  const res = await sdk.environments.status({
+    environmentId,
+    mergeBaseBranch,
+  });
+  if (res.outcome === "available") {
+    return { available: true, status: res.workspace };
+  }
+  return {
+    available: false,
+    message: res.outcome === "not_applicable" ? res.message : res.failure.message,
+  };
+}
+
+async function loadGitDiff(
+  sdk: BbSdk,
+  environmentId: string,
+  query: EnvironmentDiffQuery,
+): Promise<GitDiffOutcome> {
+  const res = await sdk.environments.diff({ environmentId, ...query });
+  if (res.outcome === "available") {
+    return { available: true, diff: res.diff };
+  }
+  return {
+    available: false,
+    message: res.outcome === "not_applicable" ? res.message : res.failure.message,
+  };
+}
+
+async function loadPullRequest(
+  sdk: BbSdk,
+  environmentId: string,
+): Promise<PullRequestOutcome> {
+  try {
+    const res = await sdk.environments.pullRequest({
+      environmentId,
+      signal: AbortSignal.timeout(PR_LOOKUP_TIMEOUT_MS),
+    });
+    if (res.outcome === "available") {
+      return { status: "available", pullRequest: res.pullRequest };
+    }
+    if (res.outcome === "unavailable") {
+      return { status: "unavailable", pullRequest: null, message: res.message };
+    }
+    return { status: "none", pullRequest: null };
   } catch (err) {
     if (err instanceof BbRequestTimeoutError) throw err;
+    const isTimeout = err instanceof Error && err.name === "TimeoutError";
     return {
       status: "unavailable",
       pullRequest: null,
-      message:
-        err instanceof Error && err.name === "TimeoutError"
-          ? `No answer within ${THREAD_SHOW_PULL_REQUEST_TIMEOUT_MS / 1000} seconds; --no-pr skips the lookup.`
-          : getErrorMessage(err),
+      message: isTimeout
+        ? `No answer within ${PR_LOOKUP_TIMEOUT_MS / 1000} seconds; --no-pr skips the lookup.`
+        : getErrorMessage(err),
     };
   }
 }
 
-function threadShowEnvironmentJson(
-  environment: Environment | null,
-  pullRequest: FetchedPullRequest | null,
-): ThreadShowEnvironmentJsonPayload | null {
-  if (!environment) {
-    return null;
+function buildDiffQuery(
+  opts: ShowFlags,
+  getMergeBase: (override?: string) => Promise<string>,
+): Promise<EnvironmentDiffQuery> {
+  const target = (opts.diffTarget ?? "all").trim();
+  if (target === "uncommitted") {
+    return Promise.resolve({ target: "uncommitted" });
   }
-  return {
-    ...environment,
-    pullRequest: pullRequest ?? {
-      status: "unavailable",
-      pullRequest: null,
-      message: "Pull request lookup was not run.",
-    },
-  };
+  if (target === "branch_committed" || target === "all") {
+    return getMergeBase(opts.diffMergeBase).then((mergeBaseBranch) => ({
+      target,
+      mergeBaseBranch,
+    }));
+  }
+  if (target === "commit") {
+    if (!opts.diffSha) {
+      throw new Error(
+        "--diff-sha is required when --diff-target commit is used",
+      );
+    }
+    return Promise.resolve({ target: "commit", sha: opts.diffSha });
+  }
+  throw new Error(
+    "Unsupported --diff-target. Use uncommitted, branch_committed, all, or commit.",
+  );
+}
+
+function renderPullRequest(prState: PullRequestOutcome | null): void {
+  if (!prState || prState.status === "skipped") return;
+  if (prState.status === "unavailable") {
+    console.log("    Pull request: unavailable");
+    if (prState.message) console.log(`      ${prState.message}`);
+    return;
+  }
+  if (prState.status === "none" || !prState.pullRequest) {
+    console.log("    Pull request: none");
+    return;
+  }
+  const pr = prState.pullRequest;
+  console.log(`    Pull request: #${pr.number} ${pr.state} - ${pr.title}`);
+  console.log(`    URL:          ${pr.url}`);
+  console.log(`    Branch:       ${pr.headRefName} -> ${pr.baseRefName}`);
+  console.log(`    Attention:    ${pr.attention}`);
+  console.log(
+    `    Checks:       ${pr.checks.state} (${pr.checks.passedCount} passed, ${pr.checks.failedCount} failed, ${pr.checks.pendingCount} pending, ${pr.checks.totalCount} total)`,
+  );
+  console.log(
+    `    Review:       ${pr.review.state} (${pr.review.reviewRequestCount} requested)`,
+  );
+  console.log(`    Merge:        ${pr.mergeability.state}`);
+}
+
+function renderThreadHeader(
+  thread: Thread,
+  execution: ExecutionSummary,
+  envInfo: ThreadEnvironmentInfo | null,
+  prState: PullRequestOutcome | null,
+  cloudNote: string | null,
+): void {
+  console.log(`Thread: @thread:${thread.id}`);
+  console.log(`  Status: ${thread.status}`);
+  if (cloudNote) console.log(`  Cloud: ${cloudNote}`);
+  if (thread.title) console.log(`  Title: ${thread.title}`);
+  if (thread.purpose) {
+    console.log(
+      `  Purpose: ${thread.purpose.text} (${thread.purpose.percent}% done)`,
+    );
+  }
+  console.log(`  Project: ${thread.projectId}`);
+  if (execution) {
+    console.log(
+      `  Model: ${execution.model} (effort: ${execution.reasoningLevel})`,
+    );
+  }
+  if (thread.parentThreadId) console.log(`  Parent: ${thread.parentThreadId}`);
+  if (thread.archivedAt !== null) {
+    console.log(`  Archived: ${new Date(thread.archivedAt).toLocaleString()}`);
+  }
+  if (thread.pinnedAt !== null) {
+    console.log(`  Pinned: ${new Date(thread.pinnedAt).toLocaleString()}`);
+  }
+  if (envInfo) {
+    printEnvironmentInfo(envInfo);
+    renderPullRequest(prState);
+  } else if (thread.environmentId) {
+    console.log(`  Environment: ${thread.environmentId}`);
+    renderPullRequest(prState);
+  }
+  console.log(`  Created: ${new Date(thread.createdAt).toLocaleString()}`);
+  console.log(`  Updated: ${new Date(thread.updatedAt).toLocaleString()}`);
+}
+
+function renderWorkStatus(ws: WorkStatusOutcome): void {
+  console.log("");
+  if (!ws.available) {
+    console.log(`Work status: ${ws.message}`);
+    return;
+  }
+  const s = ws.status;
+  console.log("Work status:");
+  console.log(`  State:    ${s.workingTree.state}`);
+  if (s.branch.currentBranch) console.log(`  Branch:   ${s.branch.currentBranch}`);
+  console.log(`  Changed files: ${s.workingTree.files.length}`);
+  if (s.workingTree.lineStatsComplete) {
+    console.log(`  Insertions:    +${s.workingTree.insertions}`);
+    console.log(`  Deletions:     -${s.workingTree.deletions}`);
+  } else {
+    console.log("  Line stats: unavailable for untracked files");
+  }
+  if (s.mergeBase) {
+    console.log(`  Merge base:   ${s.mergeBase.mergeBaseBranch}`);
+    console.log(
+      `  Ahead: ${s.mergeBase.aheadCount}  Behind: ${s.mergeBase.behindCount}`,
+    );
+  }
+}
+
+function renderGitDiff(diffOutcome: GitDiffOutcome): void {
+  console.log("");
+  if (!diffOutcome.available) {
+    console.log(`Git diff: ${diffOutcome.message}`);
+    return;
+  }
+  const d = diffOutcome.diff;
+  console.log("Git diff:");
+  if (d.files.trim()) console.log(`  Files:\n${d.files.trimEnd()}`);
+  if (d.shortstat.trim()) console.log(`  Summary: ${d.shortstat.trim()}`);
+  if (d.diff) {
+    console.log("");
+    console.log(d.diff);
+  }
+  if (d.truncated) console.log("  (diff truncated)");
+}
+
+function parseLogLimit<D extends number | null>(
+  raw: string | undefined,
+  fallback: D,
+): number | D {
+  if (raw === undefined) return fallback;
+  const n = /^\d+$/u.test(raw) ? Number(raw) : 0;
+  if (n < 1) throw new Error("--limit must be a positive integer.");
+  return n;
+}
+
+function resolveLogFormat(opts: LogFlags): ThreadTimelineTextFormat {
+  if (opts.json) return "json";
+  const fmt = (opts.format ?? "minimal").trim().toLowerCase();
+  if (fmt === "json" || fmt === "verbose") return fmt;
+  return "minimal";
+}
+
+async function fetchEventChunk(
+  sdk: BbSdk,
+  threadId: string,
+  limit: number,
+  afterSeq: string | undefined,
+): Promise<{ pageSize: number; rows: ThreadEventRow[] }> {
+  let size = limit;
+  while (true) {
+    try {
+      const rows = await sdk.threads.events.list({
+        threadId,
+        limit: String(size),
+        ...(afterSeq !== undefined ? { afterSeq } : {}),
+      });
+      return { pageSize: size, rows };
+    } catch (err) {
+      const tooLarge =
+        err instanceof BbHttpError &&
+        err.status === 413 &&
+        err.code === "event_data_too_large";
+      if (!tooLarge || size === 1) throw err;
+      size = Math.max(1, Math.ceil(size / 2));
+    }
+  }
+}
+
+async function fetchEvents(
+  sdk: BbSdk,
+  threadId: string,
+  limit: number | null,
+  afterSeq: string | undefined,
+): Promise<{ hasMore: boolean; rows: ThreadEventRow[] }> {
+  const rows: ThreadEventRow[] = [];
+  let cursor = afterSeq;
+  let batchSize = THREAD_EVENT_LIST_PAGE_SIZE;
+  const target = limit !== null ? limit + 1 : null;
+
+  while (target === null || rows.length < target) {
+    const reqSize =
+      target !== null ? Math.min(batchSize, target - rows.length) : batchSize;
+    const chunk = await fetchEventChunk(sdk, threadId, reqSize, cursor);
+    rows.push(...chunk.rows);
+    const tail = chunk.rows.at(-1);
+    if (!tail || chunk.rows.length < chunk.pageSize) {
+      break;
+    }
+    cursor = String(tail.seq);
+    batchSize = Math.min(THREAD_EVENT_LIST_PAGE_SIZE, chunk.pageSize * 2);
+  }
+
+  if (limit === null) return { rows, hasMore: false };
+  const hasMore = rows.length > limit;
+  return { rows: hasMore ? rows.slice(0, limit) : rows, hasMore };
 }
 
 export function registerShowCommand(
@@ -297,120 +438,71 @@ export function registerShowCommand(
       "Merge base branch for --diff-target branch_committed or all",
     )
     .action(
-      action(async (id: string | undefined, opts: ThreadShowCommandOptions) => {
+      action(async (id: string | undefined, opts: ShowFlags) => {
         const threadId = requireThreadIdOrSelf(id, opts);
         const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
         const thread = await sdk.threads.get({ threadId });
 
-        const statusPayload: ThreadStatusPayload = { thread };
-        let environment: Environment | null | undefined;
-        const getEnvironment = async (signal?: AbortSignal) => {
-          if (!thread.environmentId) {
-            return null;
+        let cachedEnv: Environment | null | undefined;
+        const getEnv = async (signal?: AbortSignal): Promise<Environment | null> => {
+          if (!thread.environmentId) return null;
+          if (cachedEnv === undefined) {
+            cachedEnv = await sdk.environments.get({
+              environmentId: thread.environmentId,
+              signal,
+            });
           }
-          if (environment !== undefined) {
-            return environment;
-          }
-          environment = await sdk.environments.get({
-            environmentId: thread.environmentId,
-            signal,
-          });
-          return environment;
+          return cachedEnv;
         };
-        const requireMergeBaseBranch = async (override?: string) => {
-          const environment = await getEnvironment();
-          const mergeBaseBranch =
-            override ?? resolveEnvironmentMergeBaseBranch(environment);
-          if (!mergeBaseBranch) {
+
+        const resolveMergeBase = async (override?: string): Promise<string> => {
+          const branch =
+            override ?? resolveEnvironmentMergeBaseBranch(await getEnv());
+          if (!branch) {
             throw new Error(
               "Thread environment does not have a merge base branch",
             );
           }
-          return mergeBaseBranch;
+          return branch;
         };
 
-        let fetchedWorkStatus: FetchedWorkStatus | undefined;
+        let workStatus: WorkStatusOutcome | undefined;
         if (opts.workStatus && thread.environmentId) {
-          const mergeBaseBranch = await requireMergeBaseBranch();
-          fetchedWorkStatus = await fetchWorkStatus({
-            environmentId: thread.environmentId,
-            mergeBaseBranch,
+          workStatus = await loadWorkStatus(
             sdk,
-          });
+            thread.environmentId,
+            await resolveMergeBase(),
+          );
         }
 
-        let fetchedGitDiff: FetchedGitDiff | undefined;
+        let gitDiff: GitDiffOutcome | undefined;
         if (opts.gitDiff && thread.environmentId) {
-          const diffTarget = (opts.diffTarget ?? "all").trim();
-          const query: CliEnvironmentDiffQuery = (() => {
-            switch (diffTarget) {
-              case "uncommitted":
-                return { target: "uncommitted" };
-              case "branch_committed":
-                return {
-                  target: "branch_committed",
-                  mergeBaseBranch: opts.diffMergeBase,
-                };
-              case "all":
-                return {
-                  target: "all",
-                  mergeBaseBranch: opts.diffMergeBase,
-                };
-              case "commit":
-                if (!opts.diffSha) {
-                  throw new Error(
-                    "--diff-sha is required when --diff-target commit is used",
-                  );
-                }
-                return {
-                  target: "commit",
-                  sha: opts.diffSha,
-                };
-              default:
-                throw new Error(
-                  "Unsupported --diff-target. Use uncommitted, branch_committed, all, or commit.",
-                );
-            }
-          })();
-          const resolvedQuery: EnvironmentDiffQuery =
-            query.target === "branch_committed" || query.target === "all"
-              ? {
-                  target: query.target,
-                  mergeBaseBranch: await requireMergeBaseBranch(
-                    query.mergeBaseBranch,
-                  ),
-                }
-              : query;
-          fetchedGitDiff = await fetchGitDiff({
-            environmentId: thread.environmentId,
-            query: resolvedQuery,
-            sdk,
-          });
+          const query = await buildDiffQuery(opts, resolveMergeBase);
+          gitDiff = await loadGitDiff(sdk, thread.environmentId, query);
         }
 
-        const environmentId = thread.environmentId;
-        const detail = AbortSignal.timeout(THREAD_SHOW_DETAIL_TIMEOUT_MS);
+        const envId = thread.environmentId;
+        const detail = AbortSignal.timeout(DETAIL_TIMEOUT_MS);
         const [
-          fetchedPullRequest,
-          environmentInfo,
+          prOutcome,
+          envInfo,
           pendingTodos,
-          { execution, cloud },
+          execInfo,
           output,
           credits,
-          jsonEnvironment,
+          jsonEnv,
         ] = await Promise.all([
-          !environmentId
+          !envId
             ? null
             : opts.pr === false
-              ? SKIPPED_PULL_REQUEST
-              : fetchPullRequest({ environmentId, sdk }),
-          environmentId && !opts.json
-            ? fetchEnvironmentInfo({ environmentId, sdk, signal: detail })
+              ? PR_SKIPPED
+              : loadPullRequest(sdk, envId),
+          envId && !opts.json
+            ? fetchEnvironmentInfo({ environmentId: envId, sdk, signal: detail })
             : null,
           fetchThreadPendingTodos({ sdk, threadId, signal: detail }),
-          fetchExecution(sdk, thread, detail),
-          // Why a thread failed, an active thread's stall warning (#977), or why an idle one was stopped (#1159):
-          // optional, so a slow or failed lookup never fails `show` (#2446).
+          loadExecutionInfo(sdk, thread, detail),
+          // Optional error (#2446), active stall warning (#977), or idle interruption (#1159).
           thread.status === "error" ||
           thread.status === "active" ||
           thread.status === "idle"
@@ -419,119 +511,94 @@ export function registerShowCommand(
                   threadId,
                   signal:
                     thread.status === "idle"
-                      ? AbortSignal.timeout(THREAD_SHOW_INTERRUPTION_TIMEOUT_MS)
+                      ? AbortSignal.timeout(INTERRUPTION_TIMEOUT_MS)
                       : detail,
                 })
                 .catch(() => null)
             : null,
-          // One website read, so only when asked: coordinators run `show` often.
-          opts.credits ? fetchCredits(sdk, threadId) : null,
-          // The thread is known: a failed environment read leaves it out instead of failing show (#2446).
+          opts.credits ? loadCredits(sdk, threadId) : null,
           opts.json
-            ? getEnvironment(detail).catch((error: unknown) => {
-                if (error instanceof BbRequestTimeoutError) throw error;
+            ? getEnv(detail).catch((err: unknown) => {
+                if (err instanceof BbRequestTimeoutError) throw err;
                 return null;
               })
             : null,
         ]);
-        const lastError = thread.status === "idle" ? null : (output?.error ?? null);
-        const lastInterruption = thread.status === "active" ? null : (output?.interruption ?? null);
+
+        const lastError =
+          thread.status === "idle" ? null : (output?.error ?? null);
+        const lastInterruption: SystemThreadInterruptedEventData | null =
+          thread.status === "active" ? null : (output?.interruption ?? null);
 
         if (opts.json) {
-          const jsonPayload: ThreadShowJsonPayload = {
-            ...statusPayload,
-            execution,
-            ...(cloud ? { cloud } : {}),
-            environment: threadShowEnvironmentJson(
-              jsonEnvironment,
-              fetchedPullRequest,
-            ),
+          const payload: Record<string, unknown> = {
+            thread,
+            execution: execInfo.execution,
+            ...(execInfo.cloud ? { cloud: execInfo.cloud } : {}),
+            environment: jsonEnv
+              ? {
+                  ...jsonEnv,
+                  pullRequest: prOutcome ?? {
+                    status: "unavailable",
+                    pullRequest: null,
+                    message: "Pull request lookup was not run.",
+                  },
+                }
+              : null,
             pendingTodos,
             ...(thread.status === "error" || lastError ? { lastError } : {}),
             ...(lastInterruption ? { lastInterruption } : {}),
             ...(credits ? { credits } : {}),
           };
-          if (fetchedWorkStatus !== undefined) {
-            jsonPayload.workStatus = fetchedWorkStatus.available
-              ? fetchedWorkStatus.status
-              : null;
+          if (workStatus !== undefined) {
+            payload.workStatus = workStatus.available ? workStatus.status : null;
           }
-          if (fetchedGitDiff !== undefined) {
-            jsonPayload.gitDiff = fetchedGitDiff.available
-              ? fetchedGitDiff.diff
-              : null;
+          if (gitDiff !== undefined) {
+            payload.gitDiff = gitDiff.available ? gitDiff.diff : null;
           }
-          outputJson(opts, jsonPayload);
+          outputJson(opts, payload);
           return;
         }
 
-        // An errored thread prints its own error below; without one, the Cloud error is the only reason (#2513).
-        const cloudNote = cloudIssueText(cloud && thread.status === "error" && lastError ? { ...cloud, error: null } : cloud);
-        printThreadStatus(statusPayload, execution, environmentInfo, fetchedPullRequest, cloudNote);
-        if (credits?.status === "unavailable")
+        // Suppress duplicate Cloud error text when an errored thread already prints its own lastError (#2513).
+        const effectiveCloud =
+          execInfo.cloud && thread.status === "error" && lastError
+            ? { ...execInfo.cloud, error: null }
+            : execInfo.cloud;
+        renderThreadHeader(
+          thread,
+          execInfo.execution,
+          envInfo,
+          prOutcome,
+          cloudIssueText(effectiveCloud),
+        );
+
+        if (credits?.status === "unavailable") {
           console.log(`  Cloud Credits: unavailable (${credits.message})`);
-        else if (credits) {
+        } else if (credits) {
           console.log(
             `  Cloud Credits: ${credits.credits} in the last 7 days${credits.pending ? " (breakdown not ready yet)" : ""}`,
           );
-          for (const row of credits.rows)
-            console.log(`    ${String(row.credits).padStart(6)}  ${row.name}`);
+          for (const r of credits.rows) {
+            console.log(`    ${String(r.credits).padStart(6)}  ${r.name}`);
+          }
         }
-        if (lastError) console.log(`  ${thread.status === "error" ? "Error" : "Warning"}: ${lastError}`);
-        if (lastInterruption) console.log(`  Interrupted: ${describeThreadInterruption(lastInterruption)}`);
+
+        // Active threads may carry a stall/delivery warning in output.error (#977).
+        if (lastError) {
+          console.log(
+            `  ${thread.status === "error" ? "Error" : "Warning"}: ${lastError}`,
+          );
+        }
+        if (lastInterruption) {
+          console.log(
+            `  Interrupted: ${describeThreadInterruption(lastInterruption)}`,
+          );
+        }
 
         printPendingTodos(pendingTodos);
-
-        if (fetchedWorkStatus !== undefined) {
-          if (fetchedWorkStatus.available) {
-            const ws = fetchedWorkStatus.status;
-            console.log("");
-            console.log("Work status:");
-            console.log(`  State:    ${ws.workingTree.state}`);
-            if (ws.branch.currentBranch) {
-              console.log(`  Branch:   ${ws.branch.currentBranch}`);
-            }
-            console.log(`  Changed files: ${ws.workingTree.files.length}`);
-            if (ws.workingTree.lineStatsComplete) {
-              console.log(`  Insertions:    +${ws.workingTree.insertions}`);
-              console.log(`  Deletions:     -${ws.workingTree.deletions}`);
-            } else {
-              console.log("  Line stats: unavailable for untracked files");
-            }
-            if (ws.mergeBase) {
-              console.log(`  Merge base:   ${ws.mergeBase.mergeBaseBranch}`);
-              console.log(
-                `  Ahead: ${ws.mergeBase.aheadCount}  Behind: ${ws.mergeBase.behindCount}`,
-              );
-            }
-          } else {
-            console.log("");
-            console.log(`Work status: ${fetchedWorkStatus.message}`);
-          }
-        }
-
-        if (fetchedGitDiff) {
-          console.log("");
-          if (fetchedGitDiff.available) {
-            const gitDiff = fetchedGitDiff.diff;
-            console.log("Git diff:");
-            if (gitDiff.files.trim().length > 0) {
-              console.log(`  Files:\n${gitDiff.files.trimEnd()}`);
-            }
-            if (gitDiff.shortstat.trim().length > 0) {
-              console.log(`  Summary: ${gitDiff.shortstat.trim()}`);
-            }
-            if (gitDiff.diff) {
-              console.log("");
-              console.log(gitDiff.diff);
-            }
-            if (gitDiff.truncated) {
-              console.log("  (diff truncated)");
-            }
-          } else {
-            console.log(`Git diff: ${fetchedGitDiff.message}`);
-          }
-        }
+        if (workStatus) renderWorkStatus(workStatus);
+        if (gitDiff) renderGitDiff(gitDiff);
       }),
     );
 
@@ -550,7 +617,7 @@ export function registerShowCommand(
     )
     .option(
       "--limit <count>",
-      `Maximum entries to print: events for json (oldest first, default ${THREAD_LOG_DEFAULT_EVENT_LIMIT}); user-message turns for minimal/verbose (newest first, default 20, max ${THREAD_LOG_TIMELINE_SEGMENT_LIMIT_MAX})`,
+      `Maximum entries to print: events for json (oldest first, default ${DEFAULT_JSON_EVENT_LIMIT}); user-message turns for minimal/verbose (newest first, default 20, max ${MAX_TIMELINE_SEGMENTS})`,
     )
     .option(
       "--after-seq <seq>",
@@ -561,86 +628,80 @@ export function registerShowCommand(
       "Print the whole thread by paging through every entry (cannot be combined with --limit)",
     )
     .action(
-      action(async (id: string | undefined, opts: ThreadLogCommandOptions) => {
+      action(async (id: string | undefined, opts: LogFlags) => {
         const threadId = requireThreadIdOrSelf(id, opts);
         const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
-        const format = resolveThreadTimelineTextFormat(opts);
+        const fmt = resolveLogFormat(opts);
 
         if (opts.all && opts.limit !== undefined) {
           throw new Error("--all cannot be combined with --limit");
         }
-        if (format !== "json" && opts.afterSeq !== undefined) {
+        if (fmt !== "json" && opts.afterSeq !== undefined) {
           throw new Error("--after-seq is only supported with --format json");
         }
 
-        if (format === "json") {
-          const events = opts.all
-            ? await listAllThreadLogEvents(sdk, threadId, opts.afterSeq)
-            : await listThreadLogEventsPage(sdk, {
-                threadId,
-                limit: parseThreadLogLimit(
-                  opts.limit,
-                  THREAD_LOG_DEFAULT_EVENT_LIMIT,
-                ),
-                afterSeq: opts.afterSeq,
-              });
-          console.log(JSON.stringify(events.rows, null, 2));
-          if (events.hasMore) {
-            const lastSeq = events.rows[events.rows.length - 1]?.seq;
+        if (fmt === "json") {
+          const page = await fetchEvents(
+            sdk,
+            threadId,
+            opts.all ? null : parseLogLimit(opts.limit, DEFAULT_JSON_EVENT_LIMIT),
+            opts.afterSeq,
+          );
+          console.log(JSON.stringify(page.rows, null, 2));
+          if (page.hasMore) {
+            const lastSeq = page.rows.at(-1)?.seq;
+            const afterNote =
+              opts.afterSeq === undefined ? "" : ` after seq ${opts.afterSeq}`;
             console.error(
-              `Showing the oldest ${events.rows.length} events${
-                opts.afterSeq === undefined ? "" : ` after seq ${opts.afterSeq}`
-              }; more exist. Use --after-seq ${lastSeq} for the next page or --all for the whole thread.`,
+              `Showing the oldest ${page.rows.length} events${afterNote}; more exist. Use --after-seq ${lastSeq} for the next page or --all for the whole thread.`,
             );
           }
           return;
         }
 
-        const segmentLimit = opts.all
-          ? THREAD_LOG_TIMELINE_SEGMENT_LIMIT_MAX
-          : parseThreadLogLimit(opts.limit, null);
-        if (
-          segmentLimit !== null &&
-          segmentLimit > THREAD_LOG_TIMELINE_SEGMENT_LIMIT_MAX
-        ) {
+        const segLimit = opts.all
+          ? MAX_TIMELINE_SEGMENTS
+          : parseLogLimit(opts.limit, null);
+        if (segLimit !== null && segLimit > MAX_TIMELINE_SEGMENTS) {
           throw new Error(
-            `--limit must be at most ${THREAD_LOG_TIMELINE_SEGMENT_LIMIT_MAX} for minimal/verbose formats; use --all for the whole thread.`,
+            `--limit must be at most ${MAX_TIMELINE_SEGMENTS} for minimal/verbose formats; use --all for the whole thread.`,
           );
         }
-        const timelineQuery = {
+
+        const baseQuery = {
           threadId,
-          ...(format === "verbose"
-            ? { includeNestedRows: "true" as const }
-            : {}),
-          ...(segmentLimit === null
-            ? {}
-            : { segmentLimit: String(segmentLimit) }),
+          ...(fmt === "verbose" ? { includeNestedRows: "true" as const } : {}),
+          ...(segLimit !== null ? { segmentLimit: String(segLimit) } : {}),
         };
-        const timeline: ThreadTimelineResponse =
-          await sdk.threads.timeline(timelineQuery);
-        let rows = timeline.rows;
-        let page = timeline.timelinePage;
-        while (opts.all && page.hasOlderRows && page.olderCursor !== null) {
+        const firstPage: ThreadTimelineResponse =
+          await sdk.threads.timeline(baseQuery);
+        let rows = firstPage.rows;
+        let pageInfo = firstPage.timelinePage;
+
+        while (opts.all && pageInfo.hasOlderRows && pageInfo.olderCursor) {
           const older: ThreadTimelineResponse = await sdk.threads.timeline({
-            ...timelineQuery,
-            beforeAnchorSeq: String(page.olderCursor.anchorSeq),
-            beforeAnchorId: page.olderCursor.anchorId,
+            ...baseQuery,
+            beforeAnchorSeq: String(pageInfo.olderCursor.anchorSeq),
+            beforeAnchorId: pageInfo.olderCursor.anchorId,
           });
           rows = prependOlderTimelineRows({
             olderRows: older.rows,
             loadedRows: rows,
           });
-          page = older.timelinePage;
+          pageInfo = older.timelinePage;
         }
-        const color = process.stdout.isTTY === true && !process.env.NO_COLOR;
-        const text = formatThreadTimelineText(rows, {
-          verbose: format === "verbose",
-          color,
+
+        const rendered = formatThreadTimelineText(rows, {
+          verbose: fmt === "verbose",
+          color: process.stdout.isTTY === true && !process.env.NO_COLOR,
         });
-        const notice = page.hasOlderRows
-          ? `(Showing the newest ${page.returnedSegmentCount} user-message turns; older history omitted. Use --limit <n> (max ${THREAD_LOG_TIMELINE_SEGMENT_LIMIT_MAX}) or --all to see more.)`
-          : null;
-        console.log(notice === null ? text : `${text}\n\n${notice}`);
+        if (pageInfo.hasOlderRows) {
+          console.log(
+            `${rendered}\n\n(Showing the newest ${pageInfo.returnedSegmentCount} user-message turns; older history omitted. Use --limit <n> (max ${MAX_TIMELINE_SEGMENTS}) or --all to see more.)`,
+          );
+          return;
+        }
+        console.log(rendered);
       }),
     );
 
@@ -651,226 +712,23 @@ export function registerShowCommand(
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
-        async (id: string | undefined, opts: ThreadOutputCommandOptions) => {
+        async (
+          id: string | undefined,
+          opts: { json?: boolean; self?: boolean },
+        ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
-          const result = await sdk.threads.output({ threadId });
-          if (outputJson(opts, result)) return;
-          if (result.output) {
-            console.log(result.output);
-          } else {
-            console.log("(no output)");
-          }
-          if (result.partialOutput) {
+          const res = await createCliRoomSdk(
+            getUrl(),
+            CLI_READ_TIMEOUT_MS,
+          ).threads.output({ threadId });
+          if (outputJson(opts, res)) return;
+          console.log(res.output || "(no output)");
+          if (res.partialOutput) {
             console.log(
-              `\n(Still writing a newer message:)\n${result.partialOutput}`,
+              `\n(Still writing a newer message:)\n${res.partialOutput}`,
             );
           }
         },
       ),
     );
-}
-
-function printThreadStatus(
-  payload: ThreadStatusPayload,
-  execution: ThreadExecution,
-  environmentInfo: ThreadEnvironmentInfo | null,
-  pullRequest: FetchedPullRequest | null,
-  cloudNote: string | null,
-): void {
-  const { thread } = payload;
-  console.log(`Thread: @thread:${thread.id}`);
-  console.log(`  Status: ${thread.status}`);
-  if (cloudNote) console.log(`  Cloud: ${cloudNote}`);
-  if (thread.title) {
-    console.log(`  Title: ${thread.title}`);
-  }
-  if (thread.purpose) {
-    console.log(`  Purpose: ${thread.purpose.text} (${thread.purpose.percent}% done)`);
-  }
-  console.log(`  Project: ${thread.projectId}`);
-  if (execution) {
-    console.log(`  Model: ${execution.model} (effort: ${execution.reasoningLevel})`);
-  }
-  if (thread.parentThreadId) {
-    console.log(`  Parent: ${thread.parentThreadId}`);
-  }
-  if (thread.archivedAt !== null) {
-    console.log(`  Archived: ${new Date(thread.archivedAt).toLocaleString()}`);
-  }
-  if (thread.pinnedAt !== null) {
-    console.log(`  Pinned: ${new Date(thread.pinnedAt).toLocaleString()}`);
-  }
-  if (environmentInfo) {
-    printEnvironmentInfo(environmentInfo);
-    printEnvironmentPullRequest(pullRequest);
-  } else if (thread.environmentId) {
-    console.log(`  Environment: ${thread.environmentId}`);
-    printEnvironmentPullRequest(pullRequest);
-  }
-  console.log(`  Created: ${new Date(thread.createdAt).toLocaleString()}`);
-  console.log(`  Updated: ${new Date(thread.updatedAt).toLocaleString()}`);
-}
-
-function printEnvironmentPullRequest(
-  pullRequest: FetchedPullRequest | null,
-): void {
-  if (!pullRequest || pullRequest.status === "skipped") {
-    return;
-  }
-
-  if (pullRequest.status === "unavailable") {
-    console.log("    Pull request: unavailable");
-    if (pullRequest.message) {
-      console.log(`      ${pullRequest.message}`);
-    }
-    return;
-  }
-
-  if (pullRequest.status === "none") {
-    console.log("    Pull request: none");
-    return;
-  }
-
-  const pr = pullRequest.pullRequest;
-  if (!pr) {
-    console.log("    Pull request: none");
-    return;
-  }
-  console.log(`    Pull request: #${pr.number} ${pr.state} - ${pr.title}`);
-  console.log(`    URL:          ${pr.url}`);
-  console.log(`    Branch:       ${pr.headRefName} -> ${pr.baseRefName}`);
-  console.log(`    Attention:    ${pr.attention}`);
-  console.log(
-    `    Checks:       ${pr.checks.state} (${pr.checks.passedCount} passed, ` +
-      `${pr.checks.failedCount} failed, ${pr.checks.pendingCount} pending, ` +
-      `${pr.checks.totalCount} total)`,
-  );
-  console.log(
-    `    Review:       ${pr.review.state} (${pr.review.reviewRequestCount} requested)`,
-  );
-  console.log(`    Merge:        ${pr.mergeability.state}`);
-}
-
-function parseThreadLogLimit<TDefault extends number | null>(
-  value: string | undefined,
-  defaultLimit: TDefault,
-): number | TDefault {
-  if (value === undefined) return defaultLimit;
-  if (!/^\d+$/u.test(value) || Number(value) < 1) {
-    throw new Error("--limit must be a positive integer.");
-  }
-  return Number(value);
-}
-
-interface ThreadLogEventsPage {
-  rows: ThreadEventRow[];
-  hasMore: boolean;
-}
-
-interface ThreadLogEventBatch {
-  pageSize: number;
-  rows: ThreadEventRow[];
-}
-
-async function listThreadLogEventBatch(
-  sdk: BbSdk,
-  args: {
-    threadId: string;
-    limit: number;
-    afterSeq: string | undefined;
-  },
-): Promise<ThreadLogEventBatch> {
-  let pageSize = args.limit;
-  for (;;) {
-    try {
-      const rows = await sdk.threads.events.list({
-        threadId: args.threadId,
-        limit: String(pageSize),
-        ...(args.afterSeq === undefined ? {} : { afterSeq: args.afterSeq }),
-      });
-      return { pageSize, rows };
-    } catch (error) {
-      if (
-        !(error instanceof BbHttpError) ||
-        error.status !== 413 ||
-        error.code !== "event_data_too_large" ||
-        pageSize === 1
-      ) {
-        throw error;
-      }
-      pageSize = Math.max(1, Math.ceil(pageSize / 2));
-    }
-  }
-}
-
-function growThreadLogEventPageSize(pageSize: number): number {
-  return Math.min(THREAD_EVENT_LIST_PAGE_SIZE, pageSize * 2);
-}
-
-async function listThreadLogEventsPage(
-  sdk: BbSdk,
-  args: { threadId: string; limit: number; afterSeq: string | undefined },
-): Promise<ThreadLogEventsPage> {
-  const requestedRows = args.limit + 1;
-  const rows: ThreadEventRow[] = [];
-  let cursor = args.afterSeq;
-  let pageSize = THREAD_EVENT_LIST_PAGE_SIZE;
-  while (rows.length < requestedRows) {
-    const requestedPageSize = Math.min(pageSize, requestedRows - rows.length);
-    const page = await listThreadLogEventBatch(sdk, {
-      threadId: args.threadId,
-      limit: requestedPageSize,
-      afterSeq: cursor,
-    });
-    rows.push(...page.rows);
-    const last = page.rows.at(-1);
-    if (!last || page.rows.length < page.pageSize) {
-      break;
-    }
-    cursor = String(last.seq);
-    pageSize = growThreadLogEventPageSize(page.pageSize);
-  }
-  const hasMore = rows.length > args.limit;
-  return { rows: hasMore ? rows.slice(0, args.limit) : rows, hasMore };
-}
-
-async function listAllThreadLogEvents(
-  sdk: BbSdk,
-  threadId: string,
-  afterSeq: string | undefined,
-): Promise<ThreadLogEventsPage> {
-  const rows: ThreadEventRow[] = [];
-  let cursor = afterSeq;
-  let pageSize = THREAD_EVENT_LIST_PAGE_SIZE;
-  for (;;) {
-    const page = await listThreadLogEventBatch(sdk, {
-      threadId,
-      limit: pageSize,
-      afterSeq: cursor,
-    });
-    rows.push(...page.rows);
-    const last = page.rows.at(-1);
-    if (last === undefined || page.rows.length < page.pageSize) {
-      return { rows, hasMore: false };
-    }
-    cursor = String(last.seq);
-    pageSize = growThreadLogEventPageSize(page.pageSize);
-  }
-}
-
-function resolveThreadTimelineTextFormat(
-  opts: ThreadLogCommandOptions,
-): ThreadTimelineTextFormat {
-  if (opts.json) {
-    return "json";
-  }
-  const normalized = (opts.format ?? "minimal").trim().toLowerCase();
-  if (normalized === "json") {
-    return "json";
-  }
-  if (normalized === "verbose") {
-    return "verbose";
-  }
-  return "minimal";
 }

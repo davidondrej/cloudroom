@@ -244,7 +244,10 @@ Each provider row also shows its login on this Mac and in the Cloud (Log in or
 Connect when missing), its CLI version, the Auto-update switch
 (`providerAutoUpdate`), and its update status.
 With Auto-update on, Cloudroom checks connected machines on startup, on
-reconnect, and every two minutes. It installs updates as soon as it finds them,
+reconnect, and every two minutes. A check skips an agent that answered in the
+last 30 minutes: each answer can run npm and `claude doctor` on the machine.
+Opening Settings → Updates still asks the machine right away. Cloudroom
+installs updates as soon as it finds them,
 even while threads run. Settings shows progress. A failed update retries
 on the first check at least two minutes later. After two failures, the sidebar
 offers Retry and automatic checks retry that version hourly. Standalone Codex and native Claude Code use their

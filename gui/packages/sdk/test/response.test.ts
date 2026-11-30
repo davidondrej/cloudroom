@@ -5,7 +5,7 @@ import {
   DEFAULT_ROOM_REQUEST_TIMEOUT_MS,
   readJsonResponse,
   readVoidResponse,
-} from "../src/response.js";
+} from "../src/http.js";
 import { createNodeTransport } from "../src/node.js";
 
 const REQUEST_TIMEOUT_ERROR_NAME = "BbRequestTimeoutError";

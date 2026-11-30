@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { z } from "zod";
 import { createRoomSdk } from "../src/core.js";
-import { createHttpTransport } from "../src/transport-http.js";
+import { createHttpTransport } from "../src/http.js";
 
 it("discovers published methods with filters and calls using a copied response schema", async () => {
   const requests: string[] = [];

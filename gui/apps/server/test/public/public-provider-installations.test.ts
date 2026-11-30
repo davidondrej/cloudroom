@@ -1,4 +1,10 @@
-import { getHost, heartbeatSession, updateHost } from "@cloudroom/db";
+import {
+  getAppSettings,
+  getHost,
+  heartbeatSession,
+  setAppSettings,
+  updateHost,
+} from "@cloudroom/db";
 import { setPluginMachineProviderBridge } from "../../src/services/plugins/plugin-machine-provider-registry.js";
 import type {
   HostDaemonOnlineRpcRequestMessage,
@@ -17,6 +23,11 @@ import {
   aggregateProviderInstallations,
   PROVIDER_INSTALLATION_STATUS_TIMEOUT_MS,
 } from "../../src/services/system/provider-installations.js";
+import {
+  PROVIDER_AUTO_UPDATE_INTERVAL_MS,
+  PROVIDER_AUTO_UPDATE_RECHECK_MS,
+  runProviderAutoUpdates,
+} from "../../src/services/system/provider-auto-update.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
 import { seedHostSession } from "../helpers/seed.js";
@@ -554,6 +565,138 @@ describe("public provider installation routes", () => {
       expect(await installResponse.text()).toContain('"success":true');
       expect(await listProviderIds()).toContain("installable-agent");
       expect(providerHealthRequests()).toHaveLength(2);
+    });
+  });
+
+  // Each status read can make the host run npm and `claude doctor` (#3070).
+  const upToDate = {
+    ...installationStatus("claude-code"),
+    latestVersion: "1.0.0",
+    installAction: null,
+    needsUpdate: false,
+  };
+  async function withAutoUpdateSweep(
+    status: Omit<ProviderCliStatusResponse[string], "displayName">,
+    run: (
+      sweepAt: (minutes: number) => Promise<string[]>,
+      setAutoUpdate: (providers: string[]) => Promise<() => string[]>,
+    ) => Promise<void>,
+  ) {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "provider-auto-update-host",
+      });
+      setAppSettings(harness.db, {
+        ...getAppSettings(harness.db),
+        providerAutoUpdate: ["claude-code"],
+      });
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: (request) =>
+          request.command.type === "provider.installation.status"
+            ? { ok: true, result: status }
+            : {
+                ok: true,
+                result: {
+                  events: [
+                    {
+                      type: "completed",
+                      provider: "claude-code",
+                      exitCode: 1,
+                      signal: null,
+                      success: false,
+                    },
+                  ],
+                },
+              },
+      });
+      // An update notifies once when it starts and once when it ends.
+      let notices = 0;
+      const stop = harness.hub.onChangedMessage((message) => {
+        if (
+          message.entity === "host" &&
+          message.changes.includes("provider-cli-status-changed")
+        )
+          notices++;
+      });
+      const sentSince = (seen: number) => () =>
+        responder.requests.slice(seen).map((request) => request.command.type);
+      const start = Date.now();
+      let clock = start;
+      vi.spyOn(Date, "now").mockImplementation(() => clock);
+      try {
+        await run(
+          async (minutes) => {
+            clock = start + minutes * 60_000;
+            heartbeatSession(harness.db, session.id, clock + 60_000);
+            const [seen, noticed] = [responder.requests.length, notices];
+            await runProviderAutoUpdates(harness.deps);
+            await vi.waitFor(() => expect(notices - noticed).not.toBe(1));
+            return sentSince(seen)();
+          },
+          async (providers) => {
+            const sent = sentSince(responder.requests.length);
+            const put = await harness.app.request(`${API}/settings/general`, {
+              method: "PUT",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                ...getAppSettings(harness.db),
+                providerAutoUpdate: providers,
+              }),
+            });
+            expect(put.status).toBe(200);
+            return sent;
+          },
+        );
+      } finally {
+        stop();
+        vi.restoreAllMocks();
+      }
+    });
+  }
+
+  it("re-reads an up-to-date provider at most every 30 minutes in the background", async () => {
+    await withAutoUpdateSweep(upToDate, async (sweepAt) => {
+      expect(await sweepAt(0)).toEqual(["provider.installation.status"]);
+      expect(await sweepAt(2)).toEqual([]);
+      const recheck = PROVIDER_AUTO_UPDATE_RECHECK_MS / 60_000;
+      expect(await sweepAt(recheck - 1)).toEqual([]);
+      expect(await sweepAt(recheck)).toEqual(["provider.installation.status"]);
+    });
+  });
+
+  it("still retries a failed background update after two minutes", async () => {
+    await withAutoUpdateSweep(
+      installationStatus("claude-code"),
+      async (sweepAt) => {
+        expect(await sweepAt(0)).toEqual([
+          "provider.installation.status",
+          "provider.installation.run",
+        ]);
+        expect(
+          await sweepAt(PROVIDER_AUTO_UPDATE_INTERVAL_MS / 60_000 + 1),
+        ).toEqual([
+          "provider.installation.status",
+          "provider.installation.run",
+        ]);
+      },
+    );
+  });
+
+  it("checks a provider at once when its auto-update is turned back on", async () => {
+    const status = { ...upToDate };
+    await withAutoUpdateSweep(status, async (sweepAt, setAutoUpdate) => {
+      expect(await sweepAt(0)).toEqual(["provider.installation.status"]);
+      await setAutoUpdate([]);
+      Object.assign(status, installationStatus("claude-code"));
+      const sent = await setAutoUpdate(["claude-code"]);
+      await vi.waitFor(() =>
+        expect(sent()).toEqual([
+          "provider.installation.status",
+          "provider.installation.run",
+        ]),
+      );
     });
   });
 });

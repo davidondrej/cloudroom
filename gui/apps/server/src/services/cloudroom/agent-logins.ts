@@ -58,11 +58,30 @@ export function disconnectAgent(deps: AppDeps, plugins: PluginService, providerI
         await clearAccounts(providerId).catch((error: unknown) => {
           throw new ApiError(502, "agent_accounts_not_removed", `The Cloud login is removed, but the added accounts are not: ${message(error)} Try again.`);
         });
-        await signOut(agent.signOut);
+        await signOut(agent.signOut, "The Cloud login and added accounts are removed");
         await markLogin(deps, agent.login, "signed-out");
       });
     }
     if (settings) saveSettings(deps, settings);
+  });
+}
+
+/** Remove "This Mac" only (Accounts page): signs the CLI out on this computer. Codex also loses Cloud's copy of this
+ *  computer's login, so the sync can't copy it back. Added accounts, and the Claude login Cloud follows, stay. */
+export function signOutMac(deps: AppDeps, providerId: string): Promise<void> {
+  return oneAtATime(async () => {
+    requireAgent(deps, providerId);
+    const agent = AGENTS[providerId];
+    if (!agent?.signOut) throw new ApiError(400, "agent_not_disconnectable", "Only Claude Code and Codex can be signed out here.");
+    const sandboxes = cloudroom(deps).sandboxes;
+    await sandboxes.withLogins(async () => {
+      if (agent.login === "codex" && await sandboxes.account()) {
+        await sandboxes.removeLogin("codex").catch((error: unknown) => {
+          throw new ApiError(503, "agent_disconnect_unavailable", `Nothing changed. Cloud's copy of this login could not be removed: ${message(error)}`);
+        });
+      }
+      await signOut(agent.signOut!, agent.login === "codex" ? "Cloud's copy of this login is removed" : "Nothing else changed");
+    });
   });
 }
 
@@ -91,9 +110,9 @@ function accountsClearer(plugins: PluginService): (provider: string) => Promise<
   };
 }
 
-async function signOut({ command: [command, ...args], signedIn, withoutCli }: SignOut): Promise<void> {
+async function signOut({ command: [command, ...args], signedIn, withoutCli }: SignOut, done: string): Promise<void> {
   const executable = findCliExecutable(command);
-  const failed = (detail: string) => new ApiError(502, "agent_sign_out_failed", `The Cloud login and added accounts are removed, but \`${[command, ...args].join(" ")}\` failed on this computer: ${detail}`);
+  const failed = (detail: string) => new ApiError(502, "agent_sign_out_failed", `${done}, but \`${[command, ...args].join(" ")}\` failed on this computer: ${detail}`);
   if (executable) await execPortableFile(executable, args, { timeoutMs: 30_000, maxBuffer: 64 * 1024 }).catch((error: unknown) => { throw failed(message(error)); });
   else await withoutCli?.();
   if (await signedIn()) throw failed("it is still signed in.");

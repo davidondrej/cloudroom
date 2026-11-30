@@ -270,7 +270,8 @@ describe("thread runtime config", () => {
     );
   });
 
-  it("starts an agent run with this computer's own binary only on this computer (#1884)", async () => {
+  it("starts an agent run only on machines where its command can exist (#1884, #3111)", async () => {
+    const windowsCommand = "C:\\Users\\me\\AppData\\Roaming\\npm\\my-agent.cmd";
     await withTestHarness(
       {
         extraProviders: [
@@ -280,10 +281,15 @@ describe("thread runtime config", () => {
             command: process.execPath,
             args: ["/Users/me/shim.mjs"],
           }),
+          await configuredAcpProvider({
+            id: "win",
+            displayName: "My Agent",
+            command: windowsCommand,
+          }),
         ],
       },
       async (harness) => {
-        const start = (hostId: string) => {
+        const start = (hostId: string, providerId = "acp-shim") => {
           const { project } = seedProjectWithSource(harness.deps, { hostId });
           const environment = seedEnvironment(harness.deps, {
             hostId,
@@ -302,25 +308,36 @@ describe("thread runtime config", () => {
             permissionEscalation: "ask",
             input: textInput("hello"),
             projectId: project.id,
-            providerId: "acp-shim",
+            providerId,
             requestId: encodeClientTurnRequestIdNumber({ value: 1 }),
             syncGeneratedTitle: false,
             thread: seedThread(harness.deps, {
               projectId: project.id,
               environmentId: environment.id,
-              providerId: "acp-shim",
+              providerId,
             }),
           });
         };
         const { host } = seedHostSession(harness.deps, { id: "host-mac" });
         seedPrimaryHost(harness.deps, host.id);
-        seedHostSession(harness.deps, { id: "host-linux", name: "linux-box" });
+        seedHostSession(harness.deps, {
+          id: "host-linux",
+          name: "linux-box",
+          platform: "linux",
+        });
+        seedHostSession(harness.deps, { id: "host-win", platform: "win32" });
 
         expect(
           (await start("host-mac")).bridgeLaunch.providerOptions,
         ).toMatchObject({ acpLaunchSpec: { command: process.execPath } });
         await expect(start("host-linux")).rejects.toThrow(
           `can't start on linux-box: its plugin (provider-acp) runs the agent with this computer's Cloudroom app (${process.execPath}), which only exists here. Use provider "acp-devin" there instead.`,
+        );
+        expect(
+          (await start("host-win", "acp-win")).bridgeLaunch.providerOptions,
+        ).toMatchObject({ acpLaunchSpec: { command: windowsCommand } });
+        await expect(start("host-linux", "acp-win")).rejects.toThrow(
+          `My Agent (provider "acp-win") can't start on linux-box: it launches from the Windows path ${windowsCommand}, which only works on Windows. Change that path to one that exists on linux-box or to a command on its PATH (for a custom agent: ACP providers → Custom agents), or start it on a Windows computer.`,
         );
       },
     );

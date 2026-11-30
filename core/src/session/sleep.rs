@@ -3,6 +3,10 @@ use super::*;
 
 /// ADR 0031: stop the harness after 30 minutes without active work.
 const IDLE_SLEEP_MS: u64 = 30 * 60 * 1000;
+/// Agents loaded side by side (a self-hosted Core, side chats, a parent beside shared children) share one machine's
+/// memory, so an idle one frees its agent after 10 minutes (#607). Most prompt caches are gone by then; resuming takes
+/// about a second. Alone, 30 minutes stays: that stop frees memory nobody needs, and costs Claude Code's 1-hour cache.
+const CROWDED_IDLE_SLEEP_MS: u64 = 10 * 60 * 1000;
 /// A child in its parent's sandbox shares its memory, so a finished one frees its agent soon (#339).
 /// Its reply is already saved for the parent; its next message resumes it.
 const SHARED_IDLE_SLEEP_MS: u64 = 30 * 1000;
@@ -136,9 +140,11 @@ impl Session {
                 .any(|r| r.command == "start" && r.input["parent_session"].is_string())
     }
 
-    fn idle_limit(&self) -> u64 {
+    fn idle_limit(&self, crowded: bool) -> u64 {
         if self.shared_child() {
             SHARED_IDLE_SLEEP_MS
+        } else if crowded {
+            CROWDED_IDLE_SLEEP_MS
         } else {
             IDLE_SLEEP_MS
         }
@@ -155,7 +161,7 @@ impl Session {
             || (self.state != SessionState::Sleeping
                 && self
                     .last_activity
-                    .is_none_or(|at| now.saturating_sub(at) < self.idle_limit()))
+                    .is_none_or(|at| now.saturating_sub(at) < self.idle_limit(false)))
     }
 }
 
@@ -413,6 +419,7 @@ impl Manager {
                     .filter(|s| s.handle.is_some())
                     .map(|s| s.session_id.clone())
                     .collect();
+                let crowded = ids.len() > 1;
                 for id in ids {
                     let session = local.sessions.get_mut(&id).unwrap();
                     let pid = session.handle.as_ref().map(|h| h.pid());
@@ -420,8 +427,8 @@ impl Manager {
                         session.awaken();
                         continue;
                     }
-                    let due =
-                        session.sleep_pending() || session.idle_ms(now) >= session.idle_limit();
+                    let due = session.sleep_pending()
+                        || session.idle_ms(now) >= session.idle_limit(crowded);
                     if due && local.can_sleep(&id) {
                         manager.release(&mut local, &id);
                     }

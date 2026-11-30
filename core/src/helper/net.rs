@@ -115,19 +115,42 @@ pub(super) fn network_error(error: reqwest::Error) -> Error {
 
 /// HTTPS settings. reqwest reads the macOS proxy setting only when a client is built, so the helper rebuilds it while
 /// it can't connect: turning off a VPN or proxy then needs no restart (#109). Certificates are Mozilla's list (as
-/// client.py's cacert.pem), never the Keychain.
+/// client.py's cacert.pem) plus the app's extra CA (`trusting`), never the Keychain.
 pub(super) struct Net {
     pub client: reqwest::Client,
     route: &'static str,
     at: Instant,
 }
 
+/// A client that also trusts a self-hosted Core's private CA: the app's NODE_EXTRA_CA_CERTS file, as client.py's tls()
+/// (#3118). Like Node, a missing or invalid file is skipped, and the client keeps every other setting.
+pub(super) fn trusting(
+    extra: Option<&str>,
+    builder: impl Fn() -> reqwest::ClientBuilder,
+) -> reqwest::Client {
+    extra
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|pem| reqwest::Certificate::from_pem_bundle(&pem).ok())
+        .and_then(|roots| {
+            // rustls checks each root only here, so a bad one fails the build.
+            roots
+                .into_iter()
+                .fold(builder(), |builder, root| {
+                    builder.add_root_certificate(root)
+                })
+                .build()
+                .ok()
+        })
+        .or_else(|| builder().build().ok())
+        .unwrap_or_default()
+}
+
 fn network() -> Net {
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default();
+    let client = trusting(super::extra_ca().as_deref(), || {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .redirect(reqwest::redirect::Policy::none())
+    });
     // Diagnostics only: whether macOS sends HTTPS through a proxy, which the app's Node code ignores.
     let proxied = std::process::Command::new("/usr/sbin/scutil")
         .arg("--proxy")
@@ -174,13 +197,13 @@ pub(super) struct Shared {
 
 impl Shared {
     pub(super) fn new(folder: PathBuf) -> Shared {
-        let direct = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
+        let direct = trusting(super::extra_ca().as_deref(), || {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(10))
+        });
         Shared {
             folder,
             net: RwLock::new(network()),

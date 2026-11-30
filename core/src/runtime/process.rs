@@ -175,10 +175,10 @@ impl Process {
                         if let Some(request) = &call.request {
                             if state.request.is_some() && !state.finished && !state.auto { let _ = call.reply.map(|r| r.send(Err(io::Error::new(io::ErrorKind::InvalidInput, "harness is busy")))); continue; }
                             state = Progress { native: state.native.clone(), model: state.model.clone(), request: Some(request.clone()), ..Progress::default() };
-                            progress.send_replace(state.clone());
                         }
                         next += 1;
-                        let frame = adapter.encode(next, &call.method, call.params, call.request.as_deref());
+                        let frame = adapter.encode(next, &call.method, call.params, call.request.as_deref(), &mut state);
+                        progress.send_replace(state.clone());
                         if write(input.as_mut().unwrap(), &frame).await.is_err() { break "harness stdin closed"; }
                         if let Some(reply) = call.reply {
                             if call.dispatch_only { let _ = reply.send(Ok(Value::Null)); }
@@ -205,13 +205,15 @@ impl Process {
                         if let Some((id, result)) = adapter.response(&value) && let Some(reply) = pending.remove(&id) { let _ = reply.send(result); }
                     }
                     _ = tick.tick() => {
+                        let ended = adapter.tick(&mut state);
+                        if !ended.is_empty() { progress.send_replace(state.clone()); }
                         let records = match adapter.capture() {
-                            Ok(r) => { capture_error = None; r }
+                            Ok(r) => { capture_error = None; ended.into_iter().chain(r).collect() }
                             Err(e) => {
                                 let error = e.to_string();
                                 if capture_error.as_ref() != Some(&error) { eprintln!("Native history capture failed: {error}"); }
                                 capture_error = Some(error);
-                                continue;
+                                ended
                             }
                         };
                         let mut disconnected = false;
@@ -409,6 +411,13 @@ impl Process {
             .ok_or_else(|| io::Error::other("workload containment unavailable"))?
             .freeze(paused)
             .await
+    }
+    /// Ends what is left of this exited harness's workload, again (F#2015).
+    pub async fn clear(&self) -> io::Result<()> {
+        match &self.group {
+            Some(group) => group.stop().await,
+            None => Ok(()),
+        }
     }
     pub fn top_writer(&self) -> io::Result<Option<linux::Writer>> {
         self.group

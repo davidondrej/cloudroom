@@ -27,16 +27,20 @@ function readRange(fd: number, start: number, end: number): Buffer {
   return buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, start));
 }
 
-export function readProcessLogTail(logPath: string): string {
+export function readProcessLogTail(
+  logPath: string,
+  maxBytes = 16_384,
+  maxLines = 40,
+): string {
   let fd: number | undefined;
   try {
     fd = openSync(logPath, "r");
     const size = fstatSync(fd).size;
-    return readRange(fd, Math.max(0, size - 16_384), size)
+    return readRange(fd, Math.max(0, size - maxBytes), size)
       .toString("utf8")
       .trimEnd()
       .split(/\r?\n/u)
-      .slice(-40)
+      .slice(-maxLines)
       .join("\n");
   } catch {
     return "";

@@ -8,6 +8,7 @@ import {
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
+import { CloudroomError } from "../cloudroom/client.js";
 import { cloudroom } from "../cloudroom/commands.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import {
@@ -311,6 +312,32 @@ export function assertValidVoiceAudioFile(file: File): void {
   }
 }
 
+function isPrimaryUnconfigured(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.body.code === "not_configured" ||
+      error.body.code === AI_SERVICE_ERROR_CODES.auth_required)
+  );
+}
+
+/** Surface weekly-cap and plan errors from the website instead of hiding them behind a Codex login error (ADR 20261201-000830). */
+function userFacingBackupError(error: unknown): ApiError | null {
+  if (
+    error instanceof CloudroomError &&
+    (error.status === 403 || error.status === 429) &&
+    error.code !== "r2_upload_failed" &&
+    error.message.trim().length > 0
+  ) {
+    return new ApiError(
+      error.status,
+      error.code ?? (error.status === 429 ? "rate_limited" : "forbidden"),
+      error.message,
+      false,
+    );
+  }
+  return null;
+}
+
 export async function transcribeVoiceInput(
   deps: LoggedWorkSessionDeps,
   args: TranscribeVoiceInputArgs,
@@ -326,29 +353,33 @@ export async function transcribeVoiceInput(
       "Voice transcription returned an empty result.",
     );
   } catch (error) {
+    let backupError: unknown = null;
     const backup =
       args.file.size <= BACKUP_VOICE_MAX_BYTES
         ? await cloudroom(deps)
             .sandboxes.transcribe(args.file)
-            .catch((backupError: unknown) => {
+            .catch((err: unknown) => {
+              backupError = err;
               deps.logger.warn(
-                runtimeErrorLogFields(deps.config, backupError),
+                runtimeErrorLogFields(deps.config, err),
                 "Backup voice transcription failed",
               );
               return null;
             })
         : null;
-    if (backup === null) throw error;
+    if (backup === null) {
+      if (isPrimaryUnconfigured(error)) {
+        const surfaced = userFacingBackupError(backupError);
+        if (surfaced) throw surfaced;
+      }
+      throw error;
+    }
     deps.logger.info(
       runtimeErrorLogFields(deps.config, error),
       "Voice transcription used the Cloudroom backup",
     );
     // Warn only when the main service is set up and failed: signed out or off, the backup is the normal route.
-    const mainSetUp = !(
-      error instanceof ApiError &&
-      (error.body.code === "not_configured" ||
-        error.body.code === AI_SERVICE_ERROR_CODES.auth_required)
-    );
+    const mainSetUp = !isPrimaryUnconfigured(error);
     return {
       text: backup,
       source: "backup",

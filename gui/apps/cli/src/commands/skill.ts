@@ -1,11 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { Command } from "commander";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
-import type { RegistryRanking, RegistrySkill } from "@cloudroom/server-contract";
 import type { SkillsRegistryArea } from "@cloudroom/sdk";
+import type { RegistryRanking, RegistrySkill } from "@cloudroom/server-contract";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
-import { resolveMachineId, selectMachines } from "./machine.js";
 import type { ContextSnapshot } from "../context-env.js";
 import { renderBorderlessTable } from "../table.js";
 import {
@@ -14,52 +13,18 @@ import {
   outputJson,
   type JsonOutputOptions,
 } from "./helpers.js";
+import { resolveMachineId, selectMachines } from "./machine.js";
 
-interface SkillWorkspaceOptions extends JsonOutputOptions {
+const ENRICH_PARALLELISM = 6;
+const ENRICH_ROW_CAP = 48;
+
+interface WorkspaceFlags extends JsonOutputOptions {
   environment?: string;
   project?: string;
 }
 
-interface SkillDeleteOptions extends SkillWorkspaceOptions {
-  yes?: boolean;
-}
-
-interface SkillUpdateOptions extends SkillWorkspaceOptions {
-  file: string;
-  revision: string;
-}
-
-interface SkillInstallCliSkillsOptions extends JsonOutputOptions {
-  machine: string[];
-}
-
-interface SkillSearchOptions extends JsonOutputOptions {
-  page?: string;
-  perPage?: string;
-}
-
-function projectId(
-  options: SkillWorkspaceOptions,
-  context: ContextSnapshot,
-): string {
-  return options.project ?? context.projectId ?? PERSONAL_PROJECT_ID;
-}
-
-function environmentId(options: SkillWorkspaceOptions): string | null {
-  return options.environment ?? null;
-}
-
-function parseNonnegativeInteger(value: string | undefined, fallback: number) {
-  if (value === undefined) return fallback;
-  const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new Error(`Expected a nonnegative integer, received "${value}".`);
-  }
-  return parsed;
-}
-
-function addWorkspaceOptions(command: Command): Command {
-  return command
+function attachWorkspaceFlags(cmd: Command): Command {
+  return cmd
     .option(
       "--project <id>",
       "Project ID (defaults to ROOM_PROJECT_ID or personal)",
@@ -68,93 +33,98 @@ function addWorkspaceOptions(command: Command): Command {
     .option("--json", "Print machine-readable JSON output");
 }
 
-const REGISTRY_ENRICH_CONCURRENCY = 6;
-const REGISTRY_ENRICH_LIMIT = 48;
-
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  limit: number,
-  run: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results: R[] = new Array(items.length);
-  let next = 0;
-  const workers = Array.from(
-    { length: Math.max(1, Math.min(limit, items.length)) },
-    async () => {
-      while (next < items.length) {
-        const index = next++;
-        results[index] = await run(items[index]!);
-      }
-    },
-  );
-  await Promise.all(workers);
-  return results;
+function resolveWorkspaceTarget(
+  opts: WorkspaceFlags,
+  ctx: ContextSnapshot,
+): { environmentId: string | null; projectId: string } {
+  return {
+    projectId: opts.project ?? ctx.projectId ?? PERSONAL_PROJECT_ID,
+    environmentId: opts.environment ?? null,
+  };
 }
 
-async function enrichRegistryStars(
-  registry: SkillsRegistryArea,
-  skills: readonly RegistrySkill[],
-): Promise<RegistrySkill[]> {
-  const sources = [
-    ...new Map(
-      skills
-        .filter((skill) => skill.stars === null)
-        .map((skill) => [skill.source.toLowerCase(), skill.source]),
-    ).entries(),
-  ].slice(0, REGISTRY_ENRICH_LIMIT);
-  const starsBySource = new Map(
-    await mapWithConcurrency(
-      sources,
-      REGISTRY_ENRICH_CONCURRENCY,
-      async ([sourceKey, source]) => {
-        const stars = await registry
-          .repositoryStars({ source })
-          .then((result) => result.stars)
-          .catch(() => null);
-        return [sourceKey, stars] as const;
-      },
-    ),
+function parseNonNegInt(raw: string | undefined, defaultValue: number): number {
+  if (raw === undefined) return defaultValue;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`Expected a nonnegative integer, received "${raw}".`);
+  }
+  return n;
+}
+
+async function runBoundedPool<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const output: R[] = new Array(items.length);
+  let cursor = 0;
+  const slots = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: slots }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        output[idx] = await worker(items[idx]!);
+      }
+    }),
   );
-  return skills.map((skill) => {
-    if (skill.stars !== null) return skill;
-    const stars = starsBySource.get(skill.source.toLowerCase());
-    return stars === null || stars === undefined ? skill : { ...skill, stars };
+  return output;
+}
+
+async function fillMissingStars(
+  registry: SkillsRegistryArea,
+  items: readonly RegistrySkill[],
+): Promise<RegistrySkill[]> {
+  const uniqueSources = new Map<string, string>();
+  for (const s of items) {
+    if (s.stars !== null) continue;
+    const key = s.source.toLowerCase();
+    if (!uniqueSources.has(key)) uniqueSources.set(key, s.source);
+    if (uniqueSources.size >= ENRICH_ROW_CAP) break;
+  }
+  const pairs = [...uniqueSources.entries()];
+  const fetched = await runBoundedPool(
+    pairs,
+    ENRICH_PARALLELISM,
+    async ([key, source]) => {
+      const stars = await registry
+        .repositoryStars({ source })
+        .then((r) => r.stars)
+        .catch(() => null);
+      return [key, stars] as const;
+    },
+  );
+  const starMap = new Map(fetched);
+  return items.map((s) => {
+    if (s.stars !== null) return s;
+    const count = starMap.get(s.source.toLowerCase());
+    return count !== undefined && count !== null ? { ...s, stars: count } : s;
   });
 }
 
-interface EnrichedRegistrySkill extends RegistrySkill {
-  lifetimeInstalls: number | null;
-}
-
-async function enrichRegistryEntries(
+async function fillSummariesAndInstalls(
   registry: SkillsRegistryArea,
-  skills: readonly RegistrySkill[],
+  items: readonly RegistrySkill[],
   ranking: RegistryRanking,
-): Promise<EnrichedRegistrySkill[]> {
-  const needsLifetimeInstalls = ranking === "trending";
-  const missing = skills
-    .filter((skill) => skill.summary === null || needsLifetimeInstalls)
-    .slice(0, REGISTRY_ENRICH_LIMIT);
-  const entryById = new Map(
-    await mapWithConcurrency(
-      missing,
-      REGISTRY_ENRICH_CONCURRENCY,
-      async (skill) => {
-        const entry = await registry
-          .get({ registrySkillId: skill.id })
-          .catch(() => null);
-        return [skill.id, entry] as const;
-      },
-    ),
+): Promise<(RegistrySkill & { lifetimeInstalls: number | null })[]> {
+  const isTrending = ranking === "trending";
+  const toFetch = items
+    .filter((s) => s.summary === null || isTrending)
+    .slice(0, ENRICH_ROW_CAP);
+  const details = new Map(
+    await runBoundedPool(toFetch, ENRICH_PARALLELISM, async (s) => {
+      const entry = await registry
+        .get({ registrySkillId: s.id })
+        .catch(() => null);
+      return [s.id, entry] as const;
+    }),
   );
-  return skills.map((skill) => {
-    const entry = entryById.get(skill.id) ?? null;
+  return items.map((s) => {
+    const detail = details.get(s.id) ?? null;
     return {
-      ...skill,
-      summary: entry?.summary ?? skill.summary,
-      lifetimeInstalls: needsLifetimeInstalls
-        ? (entry?.installs ?? null)
-        : skill.installs,
+      ...s,
+      summary: detail?.summary ?? s.summary,
+      lifetimeInstalls: isTrending ? (detail?.installs ?? null) : s.installs,
     };
   });
 }
@@ -168,15 +138,14 @@ export function registerSkillCommands(
     .command("skill")
     .description("List, inspect, edit, install, and remove skills");
 
-  addWorkspaceOptions(skill.command("list"))
+  attachWorkspaceFlags(skill.command("list"))
     .description("List installed and discovered skills")
     .action(
-      action(async (options: SkillWorkspaceOptions) => {
-        const result = await createCliRoomSdk(getUrl()).skills.list({
-          projectId: projectId(options, getContext()),
-          environmentId: environmentId(options),
-        });
-        if (outputJson(options, result)) return;
+      action(async (opts: WorkspaceFlags) => {
+        const res = await createCliRoomSdk(getUrl()).skills.list(
+          resolveWorkspaceTarget(opts, getContext()),
+        );
+        if (outputJson(opts, res)) return;
         console.log(
           renderBorderlessTable(
             {
@@ -184,57 +153,50 @@ export function registerSkillCommands(
               colWidths: [72, 24, 18, 14, 10, 48],
               trimTrailingWhitespace: true,
             },
-            result.skills.map((entry) => [
-              entry.id,
-              entry.name,
-              entry.scope,
-              entry.provider ?? "cloudroom",
-              entry.manageable ? "yes" : "no",
-              entry.filePath,
+            res.skills.map((s) => [
+              s.id,
+              s.name,
+              s.scope,
+              s.provider ?? "cloudroom",
+              s.manageable ? "yes" : "no",
+              s.filePath,
             ]),
           ),
         );
       }),
     );
 
-  addWorkspaceOptions(skill.command("show <skill-id>"))
+  attachWorkspaceFlags(skill.command("show <skill-id>"))
     .description("Print an installed skill file")
     .option("--path <path>", "Skill-relative file path", "SKILL.md")
     .action(
-      action(
-        async (
-          skillId: string,
-          options: SkillWorkspaceOptions & { path: string },
-        ) => {
-          const result = await createCliRoomSdk(getUrl()).skills.getContent({
-            projectId: projectId(options, getContext()),
-            environmentId: environmentId(options),
-            skillId,
-            path: options.path,
-          });
-          if (outputJson(options, result)) return;
-          console.error(`Revision: ${result.revision}`);
-          process.stdout.write(result.content);
-        },
-      ),
-    );
-
-  addWorkspaceOptions(skill.command("files <skill-id>"))
-    .description("List files included in an installed skill")
-    .action(
-      action(async (skillId: string, options: SkillWorkspaceOptions) => {
-        const result = await createCliRoomSdk(getUrl()).skills.listFiles({
-          projectId: projectId(options, getContext()),
-          environmentId: environmentId(options),
+      action(async (skillId: string, opts: WorkspaceFlags & { path: string }) => {
+        const res = await createCliRoomSdk(getUrl()).skills.getContent({
+          ...resolveWorkspaceTarget(opts, getContext()),
           skillId,
+          path: opts.path,
         });
-        if (outputJson(options, result)) return;
-        for (const path of result.files) console.log(path);
-        if (result.truncated) console.error("File list truncated.");
+        if (outputJson(opts, res)) return;
+        console.error(`Revision: ${res.revision}`);
+        process.stdout.write(res.content);
       }),
     );
 
-  addWorkspaceOptions(skill.command("update <skill-id>"))
+  attachWorkspaceFlags(skill.command("files <skill-id>"))
+    .description("List files included in an installed skill")
+    .action(
+      action(async (skillId: string, opts: WorkspaceFlags) => {
+        const res = await createCliRoomSdk(getUrl()).skills.listFiles({
+          ...resolveWorkspaceTarget(opts, getContext()),
+          skillId,
+        });
+        if (outputJson(opts, res)) return;
+        for (const f of res.files) console.log(f);
+        if (res.truncated) console.error("File list truncated.");
+      }),
+    );
+
+  attachWorkspaceFlags(skill.command("update <skill-id>"))
     .description("Replace an editable skill's SKILL.md from a local file")
     .requiredOption("--file <path>", "Local SKILL.md to upload")
     .requiredOption(
@@ -242,41 +204,47 @@ export function registerSkillCommands(
       "Revision returned by room-cli skill show --json",
     )
     .action(
-      action(async (skillId: string, options: SkillUpdateOptions) => {
-        const result = await createCliRoomSdk(getUrl()).skills.update({
-          projectId: projectId(options, getContext()),
-          environmentId: environmentId(options),
-          skillId,
-          content: await readFile(options.file, "utf8"),
-          revision: options.revision,
-        });
-        if (outputJson(options, result)) return;
-        console.log(`Updated ${result.filePath}`);
-      }),
+      action(
+        async (
+          skillId: string,
+          opts: WorkspaceFlags & { file: string; revision: string },
+        ) => {
+          const content = await readFile(opts.file, "utf8");
+          const res = await createCliRoomSdk(getUrl()).skills.update({
+            ...resolveWorkspaceTarget(opts, getContext()),
+            skillId,
+            content,
+            revision: opts.revision,
+          });
+          if (outputJson(opts, res)) return;
+          console.log(`Updated ${res.filePath}`);
+        },
+      ),
     );
 
-  addWorkspaceOptions(skill.command("delete <skill-id>"))
+  attachWorkspaceFlags(skill.command("delete <skill-id>"))
     .description("Delete an editable user-owned skill")
     .option("--yes", "Skip the confirmation prompt")
     .action(
-      action(async (skillId: string, options: SkillDeleteOptions) => {
-        if (
-          !options.yes &&
-          !(await confirmDestructiveAction(
-            `Delete ${skillId}? This cannot be undone.`,
-          ))
-        ) {
-          console.log("Aborted.");
-          return;
-        }
-        const result = await createCliRoomSdk(getUrl()).skills.remove({
-          projectId: projectId(options, getContext()),
-          environmentId: environmentId(options),
-          skillId,
-        });
-        if (outputJson(options, result)) return;
-        console.log(`Deleted ${result.deletedPath}`);
-      }),
+      action(
+        async (skillId: string, opts: WorkspaceFlags & { yes?: boolean }) => {
+          if (
+            !opts.yes &&
+            !(await confirmDestructiveAction(
+              `Delete ${skillId}? This cannot be undone.`,
+            ))
+          ) {
+            console.log("Aborted.");
+            return;
+          }
+          const res = await createCliRoomSdk(getUrl()).skills.remove({
+            ...resolveWorkspaceTarget(opts, getContext()),
+            skillId,
+          });
+          if (outputJson(opts, res)) return;
+          console.log(`Deleted ${res.deletedPath}`);
+        },
+      ),
     );
 
   skill
@@ -287,55 +255,57 @@ export function registerSkillCommands(
     .option("--page <number>", "Zero-based result page", "0")
     .option(
       "--per-page <number>",
-      `Results per page; above ${REGISTRY_ENRICH_LIMIT} leaves lifetime install counts unresolved`,
+      `Results per page; above ${ENRICH_ROW_CAP} leaves lifetime install counts unresolved`,
       "24",
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (query: string | undefined, options: SkillSearchOptions) => {
-        const registry = createCliRoomSdk(getUrl()).skills.registry;
-        const result = await registry.search({
-          query,
-          page: parseNonnegativeInteger(options.page, 0),
-          perPage: parseNonnegativeInteger(options.perPage, 24),
-        });
-        const enrichedSkills = await enrichRegistryEntries(
-          registry,
-          await enrichRegistryStars(registry, result.skills),
-          result.ranking,
-        );
-        const enrichedResult = { ...result, skills: enrichedSkills };
-        const unresolvedCount = enrichedSkills.filter(
-          (entry) => entry.lifetimeInstalls === null,
-        ).length;
-        if (unresolvedCount > 0) {
-          console.error(
-            `Lifetime install counts unresolved for ${unresolvedCount} of ` +
-              `${enrichedSkills.length} skills — a detail page could not be ` +
-              `fetched, or the page exceeds the ${REGISTRY_ENRICH_LIMIT}-row ` +
-              `enrichment cap. Those rows carry lifetimeInstalls: null and ` +
-              `print as "—"; installs still counts the ranking's window.`,
+      action(
+        async (
+          query: string | undefined,
+          opts: JsonOutputOptions & { page?: string; perPage?: string },
+        ) => {
+          const registry = createCliRoomSdk(getUrl()).skills.registry;
+          const raw = await registry.search({
+            query,
+            page: parseNonNegInt(opts.page, 0),
+            perPage: parseNonNegInt(opts.perPage, 24),
+          });
+          const withStars = await fillMissingStars(registry, raw.skills);
+          const enriched = await fillSummariesAndInstalls(
+            registry,
+            withStars,
+            raw.ranking,
           );
-        }
-        if (outputJson(options, enrichedResult)) return;
-        console.log(
-          renderBorderlessTable(
-            {
-              head: ["ID", "INSTALLS", "STARS", "SUMMARY"],
-              colWidths: [48, 12, 10, 48],
-              trimTrailingWhitespace: true,
-            },
-            enrichedResult.skills.map((entry) => [
-              entry.id,
-              entry.lifetimeInstalls === null
-                ? "—"
-                : String(entry.lifetimeInstalls),
-              entry.stars === null ? "—" : String(entry.stars),
-              entry.summary ?? "",
-            ]),
-          ),
-        );
-      }),
+          const payload = { ...raw, skills: enriched };
+
+          const missingCount = enriched.filter(
+            (s) => s.lifetimeInstalls === null,
+          ).length;
+          if (missingCount > 0) {
+            console.error(
+              `Lifetime install counts unresolved for ${missingCount} of ${enriched.length} skills — a detail page could not be fetched, or the page exceeds the ${ENRICH_ROW_CAP}-row enrichment cap. Those rows carry lifetimeInstalls: null and print as "—"; installs still counts the ranking's window.`,
+            );
+          }
+
+          if (outputJson(opts, payload)) return;
+          console.log(
+            renderBorderlessTable(
+              {
+                head: ["ID", "INSTALLS", "STARS", "SUMMARY"],
+                colWidths: [48, 12, 10, 48],
+                trimTrailingWhitespace: true,
+              },
+              enriched.map((s) => [
+                s.id,
+                s.lifetimeInstalls === null ? "—" : String(s.lifetimeInstalls),
+                s.stars === null ? "—" : String(s.stars),
+                s.summary ?? "",
+              ]),
+            ),
+          );
+        },
+      ),
     );
 
   skill
@@ -345,50 +315,48 @@ export function registerSkillCommands(
     .description("Show registry metadata and the bounded file preview")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (registrySkillId: string, options: JsonOutputOptions) => {
+      action(async (registrySkillId: string, opts: JsonOutputOptions) => {
         const registry = createCliRoomSdk(getUrl()).skills.registry;
-        const skillEntry = await registry.get({ registrySkillId });
-        const [detail, [enrichedSkillEntry]] = await Promise.all([
-          registry.detail({
-            source: skillEntry.source,
-            skillId: skillEntry.skillId,
-          }),
-          enrichRegistryStars(registry, [skillEntry]),
+        const entry = await registry.get({ registrySkillId });
+        const [detail, [enriched]] = await Promise.all([
+          registry.detail({ source: entry.source, skillId: entry.skillId }),
+          fillMissingStars(registry, [entry]),
         ]);
-        const result = { skill: enrichedSkillEntry ?? skillEntry, detail };
-        if (outputJson(options, result)) return;
-        console.log(`Name: ${result.skill.name}`);
-        console.log(`ID: ${result.skill.id}`);
-        console.log(`Source: ${result.skill.source}`);
-        console.log(`Installs: ${result.skill.installs}`);
-        console.log(`Stars: ${result.skill.stars ?? "—"}`);
-        console.log(`URL: ${result.skill.url}`);
-        if (result.skill.summary)
-          console.log(`Summary: ${result.skill.summary}`);
+        const item = enriched ?? entry;
+        if (outputJson(opts, { skill: item, detail })) return;
+        console.log(`Name: ${item.name}`);
+        console.log(`ID: ${item.id}`);
+        console.log(`Source: ${item.source}`);
+        console.log(`Installs: ${item.installs}`);
+        console.log(`Stars: ${item.stars ?? "—"}`);
+        console.log(`URL: ${item.url}`);
+        if (item.summary) console.log(`Summary: ${item.summary}`);
         console.log(`Revision: ${detail.hash ?? "unknown"}`);
         if (detail.files === null) {
           console.log("Files: unavailable");
           return;
         }
-        for (const file of detail.files) {
-          console.log(`\n--- ${file.path} ---`);
-          process.stdout.write(file.contents);
-          if (!file.contents.endsWith("\n")) process.stdout.write("\n");
+        for (const f of detail.files) {
+          console.log(`\n--- ${f.path} ---`);
+          process.stdout.write(f.contents);
+          if (!f.contents.endsWith("\n")) process.stdout.write("\n");
         }
       }),
     );
 
   skill
     .command("install <registry-skill-id>")
-    .description("Install a canonical skills.sh entry into cloudroom user skills")
+    .description(
+      "Install a canonical skills.sh entry into cloudroom user skills",
+    )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (registrySkillId: string, options: JsonOutputOptions) => {
-        const result = await createCliRoomSdk(getUrl()).skills.registry.install({
+      action(async (registrySkillId: string, opts: JsonOutputOptions) => {
+        const res = await createCliRoomSdk(getUrl()).skills.registry.install({
           registrySkillId,
         });
-        if (outputJson(options, result)) return;
-        console.log(`Installed ${result.filePath}`);
+        if (outputJson(opts, res)) return;
+        console.log(`Installed ${res.filePath}`);
       }),
     );
 
@@ -405,17 +373,19 @@ export function registerSkillCommands(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (options: SkillInstallCliSkillsOptions) => {
+      action(async (opts: JsonOutputOptions & { machine: string[] }) => {
         const sdk = createCliRoomSdk(getUrl());
-        const hosts = options.machine.length > 0 ? await sdk.hosts.list() : [];
         const hostIds =
-          options.machine.length > 0
-            ? options.machine.map((target) => resolveMachineId(hosts, target))
-            : undefined;
-        const result = await sdk.system.cliSkillsStatus(
-          hostIds === undefined ? {} : { hostIds },
+          opts.machine.length > 0
+            ? (() => sdk.hosts.list())().then((hosts) =>
+                opts.machine.map((m) => resolveMachineId(hosts, m)),
+              )
+            : Promise.resolve(undefined);
+        const ids = await hostIds;
+        const res = await sdk.system.cliSkillsStatus(
+          ids !== undefined ? { hostIds: ids } : {},
         );
-        if (outputJson(options, result)) return;
+        if (outputJson(opts, res)) return;
         console.log(
           renderBorderlessTable(
             {
@@ -423,10 +393,7 @@ export function registerSkillCommands(
               colWidths: [32, 16],
               trimTrailingWhitespace: true,
             },
-            result.machines.map((machine) => [
-              machine.hostName,
-              machine.status,
-            ]),
+            res.machines.map((m) => [m.hostName, m.status]),
           ),
         );
       }),
@@ -445,32 +412,32 @@ export function registerSkillCommands(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (options: SkillInstallCliSkillsOptions) => {
+      action(async (opts: JsonOutputOptions & { machine: string[] }) => {
         const sdk = createCliRoomSdk(getUrl());
         const hosts = await sdk.hosts.list();
         const hostIds =
-          options.machine.length > 0
-            ? options.machine.map((target) => resolveMachineId(hosts, target))
+          opts.machine.length > 0
+            ? opts.machine.map((m) => resolveMachineId(hosts, m))
             : selectMachines(hosts, "persistent")
-                .filter((host) => host.status === "connected")
-                .map((host) => host.id);
+                .filter((h) => h.status === "connected")
+                .map((h) => h.id);
         if (hostIds.length === 0) {
           throw new Error("No connected machine to install the skills onto.");
         }
-        const result = await sdk.system.installCliSkills({ hostIds });
-        if (outputJson(options, result)) return;
-        for (const entry of result.results) {
-          if (!entry.ok) {
-            console.error(`${entry.hostName}: ${entry.errorMessage}`);
+        const res = await sdk.system.installCliSkills({ hostIds });
+        if (outputJson(opts, res)) return;
+        for (const item of res.results) {
+          if (!item.ok) {
+            console.error(`${item.hostName}: ${item.errorMessage}`);
             continue;
           }
-          for (const installation of entry.installations) {
+          for (const inst of item.installations) {
             console.log(
-              `${entry.hostName}: installed ${installation.name} to ${installation.path}`,
+              `${item.hostName}: installed ${inst.name} to ${inst.path}`,
             );
           }
         }
-        if (result.results.some((entry) => !entry.ok)) {
+        if (res.results.some((r) => !r.ok)) {
           throw new Error("The install failed on at least one machine.");
         }
       }),

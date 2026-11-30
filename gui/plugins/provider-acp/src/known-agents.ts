@@ -285,6 +285,7 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
       powershellArgs: ["-NonInteractive"],
     },
     visibility: "installed",
+    dialect: "hermes",
     fork: "tip",
     reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
     launch: {

@@ -310,6 +310,12 @@ fn escape_xml(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// The app's extra CA for a self-hosted Core (#3118). Absolute, as launchd starts the helper in another folder.
+fn extra_ca() -> Option<String> {
+    let path = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|path| !path.is_empty())?;
+    std::path::absolute(path).ok()?.to_str().map(str::to_owned)
+}
+
 /// Starts the helper as a LaunchAgent, or stops it and waits until it let go of its folder.
 fn launch(folder: &Path, stop: bool) -> Result<()> {
     if !cfg!(target_os = "macos") {
@@ -357,11 +363,28 @@ fn launch(folder: &Path, stop: bool) -> Result<()> {
     ];
     // Not ProcessType Background: macOS then throttles the helper's CPU and network, and on a busy Mac it misses
     // Core's Mac job deadlines (30 s to attach, 10 s to answer), so cloud agents see 'Mac unavailable'.
-    let mut environment = String::new();
+    let mut environment = Vec::new();
     if let Some(launcher) = text(&config, "launcher") {
         arguments.splice(0..0, [launcher.to_owned(), "-e".into(), LAUNCHER.into()]);
-        environment = "\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>ELECTRON_RUN_AS_NODE</key>\n\t\t<string>1</string>\n\t</dict>\n".into();
+        environment.push(("ELECTRON_RUN_AS_NODE", "1".to_owned()));
     }
+    if let Some(extra) = extra_ca() {
+        environment.push(("NODE_EXTRA_CA_CERTS", extra));
+    }
+    let environment = if environment.is_empty() {
+        String::new()
+    } else {
+        let entries: String = environment
+            .iter()
+            .map(|(name, value)| {
+                format!(
+                    "\t\t<key>{name}</key>\n\t\t<string>{}</string>\n",
+                    escape_xml(value)
+                )
+            })
+            .collect();
+        format!("\t<key>EnvironmentVariables</key>\n\t<dict>\n{entries}\t</dict>\n")
+    };
     let arguments: String = arguments
         .iter()
         .map(|argument| format!("\t\t<string>{}</string>\n", escape_xml(argument)))
@@ -497,6 +520,8 @@ fn configure(folder: &Path, connection_file: &Path, setup: Setup) -> Result<()> 
     let server_url = std::env::var("CLOUDROOM_SERVER_URL")
         .ok()
         .filter(|url| !url.is_empty());
+    // The LaunchAgent's extra CA (#3118): saved, so a changed or cleared one rewrites the LaunchAgent.
+    let extra = extra_ca();
     let program_text = program.to_string_lossy().into_owned();
     let unchanged = old["binding"] == binding
         && text(&old, "connectionFile") == connection_file.to_str()
@@ -508,6 +533,7 @@ fn configure(folder: &Path, connection_file: &Path, setup: Setup) -> Result<()> 
         && old["website"].as_str() == website.as_deref()
         && old["shellPath"].as_str() == shell_path.as_deref()
         && old["serverUrl"].as_str() == server_url.as_deref()
+        && old["extraCaCerts"].as_str() == extra.as_deref()
         && old["program"].as_str() == Some(program_text.as_str());
     if setup.activate
         && !setup.restart
@@ -551,6 +577,9 @@ fn configure(folder: &Path, connection_file: &Path, setup: Setup) -> Result<()> 
     }
     if let Some(url) = server_url {
         config.insert("serverUrl".into(), json!(url));
+    }
+    if let Some(extra) = extra {
+        config.insert("extraCaCerts".into(), json!(extra));
     }
     save(&folder.join("config.json"), &Value::Object(config))?;
     net::identity(folder)?;

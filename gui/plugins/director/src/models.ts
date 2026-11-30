@@ -79,7 +79,7 @@ export function checkModel(agent: { providerId: string; model: string }, lists: 
   const picks = FAMILIES.filter(({ pick }) => pick).flatMap((family) => {
     for (const providerId of [family.home, agent.providerId]) {
       const [best] = (lists.get(providerId) ?? []).filter(({ id }) => isNewest(id, family)).sort((a, b) => a.id.length - b.id.length);
-      if (best) return [{ name: best.displayName, agent: { providerId, model: best.id, reasoningLevel: effort(best) } }];
+      if (best) return [{ name: best.displayName, agent: { providerId, model: best.model || best.id, reasoningLevel: effort(best) } }];
     }
     return [];
   });

@@ -1696,6 +1696,7 @@ impl Jobs {
                     &data,
                     text(&core.config, "shellPath"),
                     text(&core.config, "serverUrl"),
+                    core.thread.as_deref(),
                 )
                 .await
             }
@@ -1712,6 +1713,7 @@ impl Jobs {
 
     /// Runs one approved job from `core` as this user, through the login shell, and returns its result. `sandboxed` runs
     /// it read-only, and everything it starts ends with it or with that core's stream.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run(
         &self,
         job: &Value,
@@ -1720,6 +1722,7 @@ impl Jobs {
         data: &Path,
         saved_path: Option<&str>,
         server: Option<&str>,
+        thread: Option<&str>,
     ) -> Value {
         let id = job["id"].as_str().unwrap_or_default().to_owned();
         // Never the job's ID, which a sandbox can pick.
@@ -1759,6 +1762,14 @@ impl Jobs {
                 format!("set -gx ROOM_SERVER_URL {}; ", quote(server))
             } else {
                 format!("export ROOM_SERVER_URL={}; ", quote(server))
+            };
+        }
+        // Export the website-verified thread ID so browser-harness isolates per-thread daemons and lights up the sidebar.
+        if let Some(thread) = thread.filter(|thread| !thread.is_empty()) {
+            path += &if fish {
+                format!("set -gx ROOM_THREAD_ID {}; ", quote(thread))
+            } else {
+                format!("export ROOM_THREAD_ID={}; ", quote(thread))
             };
         }
         let raw = job["command"].as_str().unwrap_or_default();

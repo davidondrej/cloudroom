@@ -278,6 +278,9 @@ export function useThreadCreationOptions(
   const threadResetKeyRef = useRef<string | number | null | undefined>(
     resetKey,
   );
+  const prevNextThreadSelectionsRef = useRef<ThreadPromptSelections | null>(
+    null,
+  );
   const usesLocalThreadSelections = scope !== "new-thread";
   const usesStoredCreateSelections = scope === "new-thread";
   const nextThreadSelections = useMemo(
@@ -684,11 +687,51 @@ export function useThreadCreationOptions(
     if (!usesLocalThreadSelections) return;
     if (threadResetKeyRef.current !== resetKey) {
       threadResetKeyRef.current = resetKey;
+      prevNextThreadSelectionsRef.current = nextThreadSelections;
       touchedThreadFieldsRef.current = new Set();
       localProviderSelectionsRef.current = new Map();
       setLocalProvidersUsingDefaults(new Set());
       setThreadSelections(nextThreadSelections);
       return;
+    }
+    const prev = prevNextThreadSelectionsRef.current;
+    prevNextThreadSelectionsRef.current = nextThreadSelections;
+    // A confirmed server-side change (e.g. Director modal, CLI, or another device) overrides prior composer picks.
+    if (prev !== null) {
+      if (
+        prev.selectedProviderId &&
+        nextThreadSelections.selectedProviderId &&
+        prev.selectedProviderId !== nextThreadSelections.selectedProviderId
+      ) {
+        touchedThreadFieldsRef.current.delete("selectedProviderId");
+        touchedThreadFieldsRef.current.delete("selectedModel");
+        touchedThreadFieldsRef.current.delete("reasoningLevel");
+        localProviderSelectionsRef.current.delete(
+          nextThreadSelections.selectedProviderId,
+        );
+        setLocalProvidersUsingDefaults((current) => {
+          if (!current.has(nextThreadSelections.selectedProviderId)) {
+            return current;
+          }
+          const next = new Set(current);
+          next.delete(nextThreadSelections.selectedProviderId);
+          return next;
+        });
+      }
+      if (
+        prev.selectedModel &&
+        nextThreadSelections.selectedModel &&
+        prev.selectedModel !== nextThreadSelections.selectedModel
+      ) {
+        touchedThreadFieldsRef.current.delete("selectedModel");
+      }
+      if (
+        prev.reasoningLevel &&
+        nextThreadSelections.reasoningLevel &&
+        prev.reasoningLevel !== nextThreadSelections.reasoningLevel
+      ) {
+        touchedThreadFieldsRef.current.delete("reasoningLevel");
+      }
     }
     setThreadSelections((currentSelections) =>
       syncUntouchedThreadPromptSelections({

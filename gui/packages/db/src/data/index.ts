@@ -308,6 +308,7 @@ export {
   listContextWindowUsageRows,
   listContextWindowUsageHistory,
   countContextCompactions,
+  hasOpenTurnContextCompaction,
   hasTurnContextCompaction,
   latestContextResetSequence,
   listEvents,

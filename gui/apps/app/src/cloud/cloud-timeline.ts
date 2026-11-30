@@ -68,15 +68,26 @@ function promptInput(input: Data) {
         : part,
     )
     .filter((part) => part.type !== "text" || text(part.text).trim());
-  return content.length
-    ? content
-    : [
-        {
-          type: "text",
-          text: text(input.text).replace(HIDDEN, ""),
-          mentions: [],
-        },
-      ];
+  if (content.length) return content;
+  const out: Data[] = [];
+  const cleaned = text(input.text).replace(HIDDEN, "");
+  if (cleaned.trim()) {
+    out.push({ type: "text", text: cleaned, mentions: [] });
+  }
+  const attachments = Array.isArray(input.attachments)
+    ? input.attachments.map(object)
+    : [];
+  for (const att of attachments) {
+    const path = text(att.path);
+    if (!path) continue;
+    const name = text(att.name);
+    out.push(
+      att.kind === "image"
+        ? { type: "localImage", path }
+        : { type: "localFile", path, ...(name ? { name } : {}) },
+    );
+  }
+  return out.length ? out : [{ type: "text", text: cleaned, mentions: [] }];
 }
 
 export const promptText = (input: Data) =>
@@ -155,6 +166,9 @@ export class CloudThreadEvents {
   }
 
   private project(record: CloudRecord): unknown[] {
+    if (record.kind === "secret_request" || record.kind === "gpu_request") {
+      return [];
+    }
     const data = object(record.data);
     const piText = record.kind === "text_delta" && !data.item_id;
     const out: unknown[] =

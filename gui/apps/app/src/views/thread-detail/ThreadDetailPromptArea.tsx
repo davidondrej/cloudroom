@@ -2457,8 +2457,8 @@ export function ThreadDetailPromptArea({
   const slotCards = shouldHideComposer ? null : (
     <>
       {!isCloud && !teleporting && canTeleport && <TryCloudCard threadId={thread.id} active={thread.status === "active"} attached={cardsOnInput} onMove={startTeleport} />}
-      <SkillSuggestionCard threadId={thread.id} idle={runtimeDisplayStatus === "idle" && !isStopRequested} turnKey={thread.updatedAt} attached={cardsOnInput}
-        onUse={(prompt) => { setBottomComposerText(prompt, []); focusBottomPluginComposer(); }} />
+      <SkillSuggestionCard threadId={thread.id} idle={runtimeDisplayStatus === "idle" && !isStopRequested && currentPromptDraft.text.trim() === ""} turnKey={thread.updatedAt} attached={cardsOnInput}
+        onUse={(prompt) => { setBottomComposerText(prompt, []); void handleSend(); }} />
       <BuildNextCard working={runtimeDisplayStatus === "active" && !isStopRequested && !pendingInteractionNode} attached={cardsOnInput} />
       <StarCard active={thread.status === "active"} attached={cardsOnInput} />
       <DesktopUpdateCard attached={cardsOnInput} />

@@ -2,7 +2,10 @@ import type { ReasoningLevel } from "@cloudroom/domain";
 import type { DeltaItemShape } from "@cloudroom/provider-bridge-protocol";
 import { basename } from "node:path";
 import { z } from "zod";
-import { prepareAntigravityLaunch } from "./antigravity.js";
+import {
+  moveAntigravitySession,
+  prepareAntigravityLaunch,
+} from "./antigravity.js";
 import type { AcpContextEstimateTuning } from "./context-estimate.js";
 import {
   readCursorSessionContextUsage,
@@ -62,6 +65,12 @@ export interface AcpDialect {
     command: string,
     env: Record<string, string | undefined>,
   ): Promise<void>;
+  // Runs before a saved session restores in `cwd`, the thread's folder now, which may not be where it last ran.
+  prepareRestore?(
+    sessionId: string,
+    cwd: string,
+    env: Record<string, string | undefined>,
+  ): void;
   openSession?(opening: AcpSessionOpening): Promise<string>;
   sessionMcpServers?: false;
   hidesModel?(id: string): boolean;
@@ -72,6 +81,10 @@ export interface AcpDialect {
     launchArgs: readonly string[],
     sessionId: string,
   ): string[] | undefined;
+  // Args, from the launch's, that print the model the agent runs when Cloudroom picks none, and how to read that
+  // output. When model discovery finds no list, the picker names that model instead of "Agent default".
+  defaultModelArgs?(launchArgs: readonly string[]): string[] | undefined;
+  defaultModelName?(stdout: string): string | undefined;
   emptyTurnError?: string;
   toolIdentity?(event: AcpToolCallUpdateEvent): AcpToolIdentity | undefined;
   classifyToolCall?(
@@ -544,6 +557,7 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   id: "antigravity",
   maintenance: ANTIGRAVITY_ACP_MAINTENANCE,
   prepareLaunch: prepareAntigravityLaunch,
+  prepareRestore: moveAntigravitySession,
   defaultReasoningLevel: "high",
   // agy reports its quota as a plain reply ("⚠ Individual quota reached. … Resets in 24m24s."), not an error, so
   // the Accounts plugin never saw the limit and its switch kept offering spent accounts.
@@ -562,6 +576,31 @@ export const AGENT_ZERO_ACP_DIALECT: AcpDialect = {
   lateTextMs: 500,
 };
 
+// Hermes keeps its default model in config.yaml, as `model: <name>` or under `model.default`. Swapping the `acp`
+// subcommand keeps `--profile` on the same profile.
+const MODEL_NAME_PATTERN = /^\S{1,200}$/;
+export const HERMES_ACP_DIALECT: AcpDialect = {
+  id: "hermes",
+  defaultModelArgs: (launchArgs) => {
+    const acp = launchArgs.lastIndexOf("acp");
+    return acp < 0
+      ? undefined
+      : [...launchArgs.slice(0, acp), "config", "get", "model"];
+  },
+  defaultModelName: (stdout) => {
+    const lines = stdout.trim().split(/\r?\n/);
+    const name =
+      lines.find((line) => line.startsWith("default: "))?.slice(9) ??
+      (lines.length === 1 ? lines[0] : undefined);
+    const trimmed = name?.trim().replace(/^(["'])(.*)\1$/, "$2");
+    return trimmed !== undefined &&
+      MODEL_NAME_PATTERN.test(trimmed) &&
+      !["null", "~", "{}", "[]"].includes(trimmed)
+      ? trimmed
+      : undefined;
+  },
+};
+
 const DIALECTS_BY_ID: ReadonlyMap<string, AcpDialect> = new Map([
   [CURSOR_ACP_DIALECT.id, CURSOR_ACP_DIALECT],
   [GROK_ACP_DIALECT.id, GROK_ACP_DIALECT],
@@ -572,6 +611,7 @@ const DIALECTS_BY_ID: ReadonlyMap<string, AcpDialect> = new Map([
   [KIMI_ACP_DIALECT.id, KIMI_ACP_DIALECT],
   [ANTIGRAVITY_ACP_DIALECT.id, ANTIGRAVITY_ACP_DIALECT],
   [AGENT_ZERO_ACP_DIALECT.id, AGENT_ZERO_ACP_DIALECT],
+  [HERMES_ACP_DIALECT.id, HERMES_ACP_DIALECT],
 ]);
 
 const DIALECT_IDS_BY_COMMAND: Readonly<Record<string, string>> = {
@@ -584,6 +624,7 @@ const DIALECT_IDS_BY_COMMAND: Readonly<Record<string, string>> = {
   kimi: KIMI_ACP_DIALECT.id,
   agy: ANTIGRAVITY_ACP_DIALECT.id,
   a0: AGENT_ZERO_ACP_DIALECT.id,
+  hermes: HERMES_ACP_DIALECT.id,
 };
 
 export function resolveAcpDialect(launch: {

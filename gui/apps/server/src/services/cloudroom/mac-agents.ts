@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execPortableFile, findCliExecutable, findCliOnPath, hermesHome } from "@cloudroom/process-utils";
+import { AGY_NO_AUTO_UPDATE } from "@cloudroom/process-utils/antigravity-status";
 import { macAgentZeroLogin, macCursorLogin, macKimiLogin, macOpenclawLogin, macOpencodeLogin, macVariables } from "./sandboxes.js";
 
 const read = (path: string) => readFile(path, "utf8").catch(() => "");
@@ -28,7 +29,7 @@ const AGENTS: [id: string, cli: string, signedIn: () => Promise<boolean>][] = [
   // agy keeps its sign-in in the Keychain, so ask agy: signed out, `agy models` fails with "Please sign in".
   ["acp-antigravity", "agy", async () => {
     const agy = findCliExecutable("agy");
-    return agy !== null && await execPortableFile(agy, ["models"], { timeoutMs: 15_000, env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" } }).then(() => true, () => false);
+    return agy !== null && await execPortableFile(agy, ["models"], { timeoutMs: 15_000, env: { ...process.env, ...AGY_NO_AUTO_UPDATE } }).then(() => true, () => false);
   }],
   ["acp-agent-zero", "a0", async () => (await macAgentZeroLogin()) !== null],
   // Droid keeps its sign-in encrypted in ~/.factory (unlocked through the Keychain on macOS); an API key may live only in the login shell.

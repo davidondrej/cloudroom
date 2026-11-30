@@ -68,7 +68,10 @@ import {
   restartSystemModelDiscovery,
 } from "../services/system/execution-options.js";
 import { getProviderStates } from "../services/system/provider-states.js";
-import { runProviderAutoUpdates } from "../services/system/provider-auto-update.js";
+import {
+  forgetProviderChecks,
+  runProviderAutoUpdates,
+} from "../services/system/provider-auto-update.js";
 import { getProviderUsageLimits } from "../services/system/usage-limits.js";
 import {
   listCustomThemeNames,
@@ -324,11 +327,11 @@ export function registerSystemRoutes(
         deps.hub.notifyHost(hostId, ["provider-cli-status-changed"]);
       }
     }
-    if (
-      updatedSettings.providerAutoUpdate.some(
-        (provider) => !current.providerAutoUpdate.includes(provider),
-      )
-    ) {
+    const enabled = updatedSettings.providerAutoUpdate.filter(
+      (provider) => !current.providerAutoUpdate.includes(provider),
+    );
+    if (enabled.length) {
+      forgetProviderChecks(deps, enabled);
       void runProviderAutoUpdates(deps);
     }
     return context.json(compatibleGeneralSettings());

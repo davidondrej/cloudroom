@@ -16,12 +16,8 @@ import {
   builtInThemes,
   defaultAppSettings,
   defaultAppTheme,
-  defaultExperiments,
-  experimentKeys,
   managedBranchPrefixSchema,
   type AppTheme,
-  type ExperimentKey,
-  type Experiments,
   type FaviconColorPreference,
   type PluginThemeMeta,
 } from "@cloudroom/domain";
@@ -101,8 +97,7 @@ import {
   ThreadNamingSettingsSection,
   ThreadPurposeSettingsSection,
 } from "@/components/settings/ThreadNamingSettingsSection";
-import { CommunitySettingsSection } from "@/components/settings/CommunitySettingsSection";
-import { UpdatesSettingsSection } from "@/components/settings/UpdatesSettingsSection";
+import { AboutSettingsSection } from "@/components/settings/AboutSettingsSection";
 import { KeyboardSettingsSection } from "@/components/settings/KeyboardSettingsSection";
 import { BrowserSettingsSection } from "@/components/settings/BrowserSettingsSection";
 import { AdvancedMachineSettings, MachinesSettingsSection } from "@/components/settings/MachinesSettingsSection";
@@ -118,7 +113,6 @@ import { MarketplacesSettingsSection } from "@/components/settings/MarketplacesS
 import {
   useUpdateGeneralSettings,
   useUpdateAppearance,
-  useUpdateExperiments,
 } from "@/hooks/mutations/settings-mutations";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { WorktreeDiskUse } from "@/components/layout/LowDiskBanner";
@@ -249,12 +243,6 @@ function appPaletteLabel(
     pluginThemes.find((entry) => entry.id === appearance.themeId)?.name ??
     appearance.themeId
   );
-}
-
-interface ExperimentsSettingsSectionProps {
-  disabled: boolean;
-  experiments: Experiments;
-  onExperimentChange: (key: ExperimentKey, enabled: boolean) => void;
 }
 
 const THEME_PREFERENCE_OPTIONS: ReadonlyArray<ThemePreferenceOption> = [
@@ -1223,7 +1211,7 @@ export function PrivacySettingsSection({
           label="Share usage data and setup errors"
           description={
             telemetryAllowed
-              ? "Send app starts, thread, message, and skill counts, reply times, Local token totals, active days and minutes, plugin installs, scrubbed turn errors (with startup step times when a new Codex thread times out starting) and crash logs, setup summaries, and short letters-only settings searches that find nothing. Failures are saved with your account. Never your prompts, code, or other tools' auth files. Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy."
+              ? "Send app starts, thread, message, and skill counts, reply times, Local token totals, active days and minutes, plugin installs, scrubbed turn errors (with startup step times when a new Codex thread times out starting, or, when Cloudroom's background process dies during a Local turn, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs, setup summaries, and short letters-only settings searches that find nothing. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy."
               : "Turned off by environment variable (CLOUDROOM_TELEMETRY, BB_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server. Details: cloudroom.dev/privacy."
           }
         >
@@ -1270,72 +1258,6 @@ export function PrivacySettingsSection({
             aria-label={DIAGNOSTIC_EVENTS_SETTING_LABEL}
           />
         </SettingsWithControl>
-      </div>
-    </SettingsSection>
-  );
-}
-
-const EXPERIMENT_DEFINITIONS: Record<
-  Exclude<ExperimentKey, "mobileApp">,
-  { label: string; description: string }
-> = {
-  changelogPreview: {
-    label: "Changelog preview",
-    description:
-      "Show the latest release notes as a compact preview on the Updates page.",
-  },
-  hideLaptopHints: {
-    label: "Hide Cloud suggestions",
-    description:
-      "Stop suggesting Cloud when your Mac is low on battery, memory, or disk, or the internet is patchy.",
-  },
-  multiMachinePicker: {
-    label: "Multi-machine picker",
-    description:
-      "Use searchable, target-first environment and machine pickers when many machines are available.",
-  },
-  sidebarProgressiveDisclosure: {
-    label: "Sidebar progressive disclosure",
-    description:
-      "In By project and By machine, show the first five groups in the current sort order, keep attention groups visible, and reveal ten more per click. Manually is unchanged.",
-  },
-  timelineWindowing: {
-    label: "Timeline windowing",
-    description:
-      "Mount only nearby rows in long timelines and expanded timeline details.",
-  },
-};
-export function ExperimentsSettingsSection({
-  disabled,
-  experiments,
-  onExperimentChange,
-}: ExperimentsSettingsSectionProps) {
-  return (
-    <SettingsSection
-      title="Experiments"
-      description="Early features that are off by default. Opt in to try them."
-    >
-      <div className="space-y-5">
-        {experimentKeys.map((experimentKey) => {
-          if (experimentKey === "mobileApp") return null;
-          const definition = EXPERIMENT_DEFINITIONS[experimentKey];
-          return (
-            <SettingsWithControl
-              key={experimentKey}
-              label={definition.label}
-              description={definition.description}
-            >
-              <Switch
-                checked={experiments[experimentKey]}
-                disabled={disabled}
-                onCheckedChange={(enabled) =>
-                  onExperimentChange(experimentKey, enabled)
-                }
-                aria-label={definition.label}
-              />
-            </SettingsWithControl>
-          );
-        })}
       </div>
     </SettingsSection>
   );
@@ -1417,8 +1339,6 @@ export function SettingsView() {
     useNavigateToThreadAfterCreatePreference();
   const [richTextEditing, setRichTextEditing] = useRichTextEditingPreference();
   const [desktopBrowserAvailable] = useState(isDesktopBrowserAvailable);
-  const experiments = systemConfigQuery.data?.experiments ?? defaultExperiments;
-  const updateExperimentsMutation = useUpdateExperiments();
   const generalSettings =
     systemConfigQuery.data?.generalSettings ?? defaultAppSettings;
   const updateGeneralSettingsMutation = useUpdateGeneralSettings();
@@ -1561,25 +1481,6 @@ export function SettingsView() {
     content = <ReferralsSettingsSection />;
   } else if (activeSection === "machines") {
     content = <MachinesSettingsPage />;
-  } else if (activeSection === "updates") {
-    content = (
-      <UpdatesSettingsSection
-        showChangelogPreview={experiments.changelogPreview}
-      />
-    );
-  } else if (activeSection === "experiments") {
-    content = (
-      <ExperimentsSettingsSection
-        disabled={
-          systemConfigQuery.data === undefined ||
-          updateExperimentsMutation.isPending
-        }
-        experiments={experiments}
-        onExperimentChange={(key, enabled) =>
-          updateExperimentsMutation.mutate({ ...experiments, [key]: enabled })
-        }
-      />
-    );
   } else if (activeSection === "command-guard") {
     content = (
       <SettingsSection title="Command Guard" description="For Codex and Pi (Local and Cloud), plus Local Claude Code. Start a new session after changing this setting. This is not a sandbox; running commands and personal guards are unchanged.">
@@ -1612,8 +1513,6 @@ export function SettingsView() {
     content = <FeaturePromptsSettingsSection />;
   } else if (activeSection === "marketplaces") {
     content = <MarketplacesSettingsSection />;
-  } else if (activeSection === "community") {
-    content = <CommunitySettingsSection />;
   } else if (activeSection === "archived") {
     content = <ArchivedThreadsSettingsSection />;
   } else if (activeSection === "import") {
@@ -1702,6 +1601,7 @@ export function SettingsView() {
             })
           }
         />
+        <AboutSettingsSection />
       </>
     );
   }

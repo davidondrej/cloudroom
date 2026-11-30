@@ -1,3 +1,4 @@
+import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,14 @@ import {
   setAppSettings,
 } from "@cloudroom/db";
 import { defaultAppSettings } from "@cloudroom/domain";
-import { seedEvent, seedThreadFixture } from "../helpers/seed.js";
+import { HOST_DAEMON_EXIT_FILE } from "@cloudroom/config/child-process-exit";
+import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
+import { internalAuthHeaders } from "../helpers/commands.js";
+import {
+  seedEvent,
+  seedThreadFixture,
+  seedThreadRuntimeState,
+} from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
 import { DEFAULTS } from "@cloudroom/config/defaults";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -183,6 +191,109 @@ describe("telemetry service", () => {
       }
     });
   });
+
+  // The same daemon reconnecting ends nothing. A new one ends the turn, and says how the old one died only from a
+  // note bb-app wrote after the old one's last session opened (#2742).
+  it.each([
+    { label: "its own", stale: false },
+    { label: "an older daemon's", stale: true },
+  ])(
+    "adds how the host daemon died to a host-disconnect failure only from $label exit note",
+    async ({ stale }) => {
+      await withTestHarness(
+        { seedFirstPartyProviders: false },
+        async (harness) => {
+          const { environment, host, session, thread } = seedThreadFixture(
+            harness,
+            { thread: { status: "active" } },
+          );
+          seedThreadRuntimeState(harness.deps, {
+            environmentId: environment.id,
+            providerThreadId: "provider-1",
+            threadId: thread.id,
+          });
+          const telemetry = await createTelemetryService({
+            appSurface: "desktop",
+            appVersion: "1.2.3",
+            dataDir,
+            enabled: true,
+            telemetryEnabled: true,
+            logger: harness.deps.logger,
+          });
+          const stop = installAuthFailureTelemetry({
+            db: harness.db,
+            logger: harness.deps.logger,
+            telemetry,
+          });
+          const openSession = (
+            instanceId: string,
+            activeThreads: { threadId: string }[],
+          ) =>
+            harness.app.request("/internal/session/open", {
+              method: "POST",
+              headers: internalAuthHeaders(harness, { hostId: host.id }),
+              body: JSON.stringify({
+                hostId: host.id,
+                instanceId,
+                hostName: host.name,
+                hasMachineCredential: false,
+                platform: "darwin",
+                dataDir: "/tmp/host-daemon-exit",
+                localApiPort: null,
+                protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+                activeThreads,
+              }),
+            });
+          try {
+            expect(
+              (await openSession(session.instanceId, [{ threadId: thread.id }]))
+                .status,
+            ).toBe(201);
+            mkdirSync(join(harness.deps.config.dataDir, "logs"), {
+              recursive: true,
+            });
+            const exit = {
+              hostId: host.id,
+              exitedAt: stale ? session.createdAt - 1 : Date.now(),
+              code: null,
+              signal: "SIGKILL",
+              reason: null,
+              uptimeS: 600,
+              freeMb: 120,
+              totalMb: 16_384,
+            };
+            writeFileSync(
+              join(harness.deps.config.dataDir, "logs", HOST_DAEMON_EXIT_FILE),
+              JSON.stringify(exit),
+            );
+            expect((await openSession("instance-restarted", [])).status).toBe(
+              201,
+            );
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            const [batch] = await batches(telemetry);
+            expect(batch?.events).toHaveLength(1);
+            const properties = batch?.events[0]?.properties;
+            expect(properties).toMatchObject({
+              error_category: "host-disconnected",
+            });
+            expect(properties?.daemon_exit_signal).toBe(
+              stale ? undefined : "SIGKILL",
+            );
+            if (!stale)
+              expect(properties).toMatchObject({
+                daemon_exit_code: null,
+                daemon_exit_reason: null,
+                daemon_uptime_s: 600,
+                free_mem_mb: 120,
+                total_mem_mb: 16_384,
+              });
+          } finally {
+            stop();
+          }
+        },
+      );
+    },
+  );
 
   it.each([
     {

@@ -6,7 +6,7 @@ import { expect, it, vi } from "vitest";
 import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroomCommands, cloudroomThreads, createThread, getProject, replaceProjectGitRemoteUrl, setProjectGithubRepo } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { copyProject, envRefusal, githubRepository, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, projectRemote, refreshProjectRemote } from "../../src/services/cloudroom/project-copy.js";
+import { copyProject, envRefusal, githubRepository, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, projectRemote, refreshProjectRemote, repoPlace } from "../../src/services/cloudroom/project-copy.js";
 import { parseGhHostsLogin } from "../../src/services/cloudroom/sandboxes.js";
 import { redactSecrets } from "../../src/services/cloudroom/shares.js";
 import { projectCopyProgress, saveProjectCopyProgress } from "../../src/services/cloudroom/store.js";
@@ -356,6 +356,38 @@ it("explicitRetry surfaces non-login clone errors instead of quietly completing,
     expect(projectCopyProgress(deps.db, thread.id)?.phase).toBe("complete");
   } finally {
     service.stop();
+    rmSync(root, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
+it.skipIf(process.platform !== "linux")("Teleport to Cloud puts a monorepo package's staged, unstaged and .env files under its folder in the clone (#626)", async () => {
+  const harness = await createTestAppHarness();
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-monorepo-copy-"));
+  const sh = (folder: string, script: string) => spawnSync("bash", ["-c", `git() { command git -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }; ${script}`], { cwd: join(root, folder), encoding: "utf8" });
+  const client = {
+    workspace: async (folder: string) => ({ path: join(root, folder) }),
+    alive: async () => {},
+    runOnVm: async ({ command, stdin }: { command: string; stdin?: string }, _signal?: AbortSignal, bytes?: Uint8Array) => {
+      const result = spawnSync("bash", ["-c", command], { cwd: root, input: bytes ?? Buffer.from(stdin ?? "", "hex") });
+      return { code: result.status ?? 1, stdout: result.stdout.toString("hex"), stderr: result.stderr.toString("hex") };
+    },
+  } as unknown as CloudroomClient;
+  const pkg = join(root, "mac/gems/pkg");
+  try {
+    mkdirSync(join(pkg, "lib"), { recursive: true });
+    sh("mac", "git init -q && echo .env > .gitignore && echo a > gems/pkg/lib/x.rb && echo a > gems/pkg/lib/y.rb && git add . && git commit -qm init");
+    sh(".", "git clone -q mac cloud && echo copying > cloud.cloudroom-files");
+    sh("mac/gems/pkg", "echo staged > lib/x.rb && git add lib/x.rb && echo unstaged > lib/y.rb && echo S=1 > .env");
+    expect((await localFiles(pkg, "changed")).sort()).toEqual([".env", "lib/x.rb", "lib/y.rb"]);
+    const prefix = (await repoPlace(pkg))?.prefix;
+    expect(prefix).toBe("gems/pkg/");
+
+    await new Promise<void>((resolve, reject) => copyProject(harness.deps, client, { threadId: "thr_mono", workspace: "cloud", key: "cloud", localPath: pkg, repository: "https://github.com/acme/app", clone: true, copyAll: false, teleport: true, prefix }, (error) => (error ? reject(new Error(String(error))) : resolve())));
+    expect(sh("cloud", "cat gems/pkg/lib/x.rb gems/pkg/lib/y.rb gems/pkg/.env; ls lib .env 2>&1 >/dev/null | wc -l").stdout).toBe("staged\nunstaged\nS=1\n2\n");
+    // The .env commit guard lists the file at its repo path (#2824).
+    expect(readFileSync(join(root, "cloud/.git/cloudroom-env-files"), "utf8")).toBe("gems/pkg/.env\0");
+  } finally {
     rmSync(root, { recursive: true, force: true });
     await harness.cleanup();
   }

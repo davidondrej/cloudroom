@@ -65,6 +65,31 @@ describe("selected Claude skills", () => {
     expect((output[0] as { text: string }).text).toContain("Do plain for it.");
   });
 
+  it("loads the user copy when a project tag from another project or environment has no copy here", async () => {
+    const resource = {
+      kind: "command",
+      source: "skill",
+      name: "plain",
+      origin: "project",
+    };
+    const input = [
+      {
+        type: "text",
+        text: "/plain it",
+        mentions: [{ start: 0, end: 6, resource }],
+      } as PromptInput,
+    ];
+    const output = await expandClaudeSkillInput(input, options);
+    expect((output[0] as { text: string }).text).toContain("Do plain for it.");
+    const project = join(home, "project", ".claude", "skills", "plain");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, "SKILL.md"), "Project plain for $ARGUMENTS.\n");
+    const own = await expandClaudeSkillInput(input, options);
+    expect((own[0] as { text: string }).text).toContain(
+      "Project plain for it.",
+    );
+  });
+
   it("loads plain skills and refuses settings skills later in the message", async () => {
     const output = await expandClaudeSkillInput(
       tagged("/plain the tests", "plain"),

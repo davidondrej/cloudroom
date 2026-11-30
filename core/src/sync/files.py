@@ -155,6 +155,70 @@ def swap(fd, first, second, second_fd=None):
         raise OSError(ctypes.get_errno(), 'atomic exchange failed')
 
 
+def move_antigravity_workspace(blob, to):
+    """agy runs commands in the first workspace saved in its conversation: `trajectory_metadata_blob`, a protobuf whose
+    field 7 lists workspace URIs and field 1 holds workspaces (folder URI 1, git root URI 2). Moves that first folder,
+    and URIs under it, to `to`. Mirrors moveAntigravityWorkspace in the GUI's teleport-local.ts."""
+    target, root = PurePosixPath(to).as_uri().encode(), None
+    def move(uri, folder=True):
+        nonlocal root
+        if not uri.startswith(b'file://'):
+            return uri
+        root = root or (folder and uri[7:].strip(b'/') and b'file://' + uri[7:].rstrip(b'/'))  # never all of /
+        return target + uri[len(root):] if root and (uri == root or uri.startswith(root + b'/')) else uri
+    def encode(value):
+        out = bytearray()
+        while value > 127:
+            out.append(value & 127 | 128); value >>= 7
+        return bytes(out) + bytes([value])
+    def rewrite(data, change):
+        parts, copied, at = [], 0, 0
+        def varint():
+            nonlocal at
+            value = shift = 0
+            while True:
+                if at >= len(data) or shift > 63:
+                    raise ValueError('invalid protobuf')
+                at += 1; value |= (data[at - 1] & 127) << shift; shift += 7
+                if data[at - 1] < 128:
+                    return value
+        while at < len(data):
+            start, key = at, varint()
+            if key & 7 == 0: varint()
+            elif key & 7 in (1, 5): at += 8 if key & 7 == 1 else 4
+            elif key & 7 != 2: raise ValueError('invalid protobuf')
+            length = varint() if key & 7 == 2 else 0
+            value, at = data[at:at + length], at + length
+            if at > len(data):
+                raise ValueError('invalid protobuf')
+            mapped = change(key >> 3, value) if key & 7 == 2 else value
+            if mapped != value:
+                parts += [data[copied:start], encode(key), encode(len(mapped)), mapped]; copied = at
+        return b''.join(parts + [data[copied:]])
+    return rewrite(blob, lambda field, value: move(value) if field == 7 else rewrite(value, lambda inner, uri: move(uri, inner == 1) if inner in (1, 2) else uri) if field == 1 else value)
+
+
+def move_antigravity_conversation(path, to):
+    """Writes the moved workspace only into exactly the layout agy 1.5 makes, like moveAntigravityConversation in the GUI.
+    Anything else stays as it came. No triggers or foreign keys, so the update changes this one row. True if it did."""
+    import sqlite3
+    with contextlib.closing(sqlite3.connect('file:' + path + '?mode=rw', uri=True, isolation_level=None)) as db:
+        db.execute('PRAGMA trusted_schema=OFF'); db.execute('PRAGMA foreign_keys=OFF')
+        if (db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='trajectory_metadata_blob'").fetchone()
+                != ('CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT "main",`data` blob,PRIMARY KEY (`id`))',)
+                or db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' LIMIT 1").fetchone()
+                or db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='trajectory_metadata_blob' COLLATE NOCASE AND sql IS NOT NULL LIMIT 1").fetchone()
+                or db.execute("SELECT 1 FROM sqlite_master m, pragma_foreign_key_list(m.name) WHERE m.type='table' LIMIT 1").fetchone()):
+            return False
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main' AND typeof(data)='blob' AND length(data) <= 1048576").fetchone()
+        moved = row and move_antigravity_workspace(row[0], to)
+        if moved and moved != row[0]:
+            db.execute("UPDATE trajectory_metadata_blob SET data=? WHERE id='main'", (moved,))
+        db.execute('COMMIT')
+        return bool(moved) and moved != row[0]
+
+
 class Tree:
     def __init__(self, root, kind='skills', filename=None, create=False):
         self.root, self.kind, self.filename = Path(root), kind, filename
@@ -295,6 +359,15 @@ class Tree:
                         db.execute('PRAGMA trusted_schema=OFF')
                         if name != native['id'] + '.db' or not db.execute('SELECT 1 FROM trajectory_meta WHERE cascade_id=? LIMIT 1', (native['id'],)).fetchone():
                             raise ValueError('Antigravity conversation identity mismatch')
+                        # Its saved workspace is still the source folder, where agy would run every command (#3100).
+                        with contextlib.suppress(sqlite3.Error, ValueError):  # Else the copy installs as it came.
+                            if move_antigravity_conversation(base + temporary, native['cwd']):
+                                digest = hashlib.sha256()  # What gets installed, for the unchanged-copy check below.
+                                with os.fdopen(os.open(temporary, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), 'rb') as staged:
+                                    while chunk := staged.read(CHUNK):
+                                        digest.update(chunk)
+                        if any(os.path.lexists(base + temporary + suffix) for suffix in ('-wal', '-journal')):
+                            raise OSError('unfinished Antigravity conversation copy')  # Its pages are still in there.
                         if os.path.lexists(base + name):
                             # Let SQLite recover committed WAL pages and roll back a hot journal. Changing
                             # out of WAL mode requires exclusive access. Never unlink the sidecars ourselves.
@@ -322,7 +395,7 @@ class Tree:
                                     os.link(name, f'{name}.before-teleport-{uuid.uuid4().hex}', src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                                     os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
                                     os.fsync(fd)
-                            return
+                            return {'path': str(self.root / relative)}
                 try:
                     os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 except FileExistsError:
@@ -347,8 +420,9 @@ class Tree:
                         os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
                 os.fsync(fd)
             finally:
-                try: os.unlink(temporary, dir_fd=fd)
-                except FileNotFoundError: pass
+                for suffix in ('', '-wal', '-shm', '-journal'):  # SQLite's own files beside a moved Antigravity copy
+                    try: os.unlink(temporary + suffix, dir_fd=fd)
+                    except FileNotFoundError: pass
             if native and native['harness'] == 'claude-code':
                 # Core refuses a Claude ID found in two project folders, so older copies are set aside.
                 with directory(self.root) as root:

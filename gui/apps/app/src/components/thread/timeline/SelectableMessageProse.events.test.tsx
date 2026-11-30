@@ -206,7 +206,7 @@ describe("SelectableMessageProse", () => {
     );
   });
 
-  it("includes the pointer release point and side when a pointer selection starts in the message", async () => {
+  it("anchors below the selected text rect when dragging top-to-bottom", async () => {
     const onSelect = vi.fn();
     const { getByText } = render(
       <SelectableMessageProse onSelect={onSelect}>
@@ -227,12 +227,18 @@ describe("SelectableMessageProse", () => {
     await waitFor(() =>
       expect(onSelect).toHaveBeenCalledWith(
         expect.objectContaining({
-          anchorPoint: { x: 42, y: 84 },
           anchorSide: "bottom",
+          rect: expect.objectContaining({
+            left: 10,
+            top: 20,
+            width: 30,
+            height: 8,
+          }),
           text: "answer text",
         }),
       ),
     );
+    expect(onSelect.mock.calls[0]?.[0]?.anchorPoint).toBeUndefined();
   });
 
   it("reports a selection that updates after pointer release", async () => {

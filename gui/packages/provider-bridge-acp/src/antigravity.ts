@@ -1,6 +1,8 @@
+import { lstatSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { moveAntigravityConversation } from "@cloudroom/process-utils/antigravity-status";
 
 const HOOK_NAME = "cloudroom-timers";
 const DENY = JSON.stringify({
@@ -108,6 +110,32 @@ export async function addAntigravitySkillFolders(
     }
     return added.length === 0 ? null : { ...config, entries: [...entries, ...added] };
   });
+}
+
+/**
+ * agy runs commands in the first workspace saved in its conversation and ignores the cwd that session/load names (agy
+ * 1.5.12). So before a thread that switched folders restores, that workspace moves to its folder, like Teleport to
+ * Local does (#2453). Only agy's own conversation file for this session; anything else, or an error, leaves it as is.
+ */
+export function moveAntigravitySession(
+  sessionId: string,
+  cwd: string,
+  env: Record<string, string | undefined>,
+): void {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sessionId)) return;
+  const file = join(
+    env.HOME || homedir(),
+    ".gemini",
+    "antigravity-cli",
+    "conversations",
+    `${sessionId}.db`,
+  );
+  try {
+    if (lstatSync(file).isFile())
+      moveAntigravityConversation(file, sessionId, undefined, cwd);
+  } catch {
+    // Its commands then still run in the old folder (#3060), as before.
+  }
 }
 
 /** Runs before every `agy acp` launch. */

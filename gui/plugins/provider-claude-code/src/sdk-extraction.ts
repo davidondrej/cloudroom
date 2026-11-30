@@ -301,17 +301,39 @@ export function extractClaudeResultTokenUsage(
   };
 }
 
+export function inferClaudeContextWindowFromUsage(
+  modelContextWindow: number | null,
+  usedTokens: number | null,
+): number | null {
+  if (usedTokens === null) {
+    return modelContextWindow;
+  }
+  if (
+    modelContextWindow === null
+      ? usedTokens > DEFAULT_CLAUDE_CONTEXT_WINDOW
+      : usedTokens > modelContextWindow &&
+        modelContextWindow < LARGE_CLAUDE_CONTEXT_WINDOW
+  ) {
+    return LARGE_CLAUDE_CONTEXT_WINDOW;
+  }
+  return modelContextWindow;
+}
+
 export function extractClaudeContextWindowUsage(
   args: ClaudeContextWindowUsageArgs,
 ): ThreadEventContextWindowUsage | undefined {
   const parsedModelUsage = claudeModelUsageSchema.safeParse(
     args.message.modelUsage,
   );
-  const modelContextWindow = parsedModelUsage.success
+  const reportedModelContextWindow = parsedModelUsage.success
     ? (extractModelContextWindow(parsedModelUsage.data) ??
       args.fallbackModelContextWindow)
     : args.fallbackModelContextWindow;
   const usedTokens = args.latestRequestContextTokens ?? null;
+  const modelContextWindow = inferClaudeContextWindowFromUsage(
+    reportedModelContextWindow,
+    usedTokens,
+  );
 
   if (usedTokens === null && modelContextWindow === null) {
     return undefined;

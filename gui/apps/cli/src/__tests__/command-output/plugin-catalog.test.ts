@@ -82,6 +82,7 @@ const installedPlugin = {
   sourceDisplay: "builtin · linear",
   updateState: {},
   enabled: true,
+  alwaysEnabled: false,
   description: "Linear issue tools",
   name: "Linear",
   screenshots: [],

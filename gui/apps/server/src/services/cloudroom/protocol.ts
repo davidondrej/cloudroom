@@ -482,9 +482,9 @@ export function refusal(error: unknown): { code: string | null; message: string 
   return { code, message: publicError(error) };
 }
 
-/** A sandbox put to sleep or stopped answers at its saved address with a 404 (Upstash, Vercel removed) or 410 (Vercel
- *  stopped) and no Cloudroom code: the address is stale, not a refusal (feedback #596). A codeless 401 is the same: every
- *  wake starts Core with a new token, so after a sleep (say, the dashboard's Restart) the saved token is stale. */
+/** A sandbox put to sleep or stopped answers at its saved address with a 404 or 410 and no Cloudroom code: the address
+ *  is stale, not a refusal (feedback #596). A codeless 401 is the same: every wake starts Core with a new token, so after
+ *  a sleep (say, the dashboard's Restart) the saved token is stale. */
 export function staleSandboxAddress(error: unknown): boolean {
   return error instanceof CloudroomError && (error.status === 404 || error.status === 410 || error.status === 401) && !error.code;
 }

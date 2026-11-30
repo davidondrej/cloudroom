@@ -43,6 +43,21 @@ export interface CloudListeners {
   open: () => void;
 }
 
+export interface CloudAttachmentRef {
+  id: string;
+  name: string;
+  kind: "image" | "file";
+  path: string;
+}
+
+export interface CloudAttachChunkParams {
+  requestId: string;
+  name: string;
+  kind: "image" | "file";
+  offset?: number;
+  total?: number;
+}
+
 export interface CloudApi {
   threads(): Promise<CloudThreadSummary[]>;
   projects(): Promise<CloudProjectSummary[]>;
@@ -52,7 +67,22 @@ export interface CloudApi {
     text: string,
     requestId?: string,
     surface?: string,
+    attachments?: readonly CloudAttachmentRef[],
+    serviceTier?: string,
   ): Promise<void>;
+  attachChunk(
+    threadId: string,
+    params: CloudAttachChunkParams,
+    bytes: Uint8Array,
+  ): Promise<Record<string, unknown>>;
+  answerSecret(
+    threadId: string,
+    body: { id: string; values: Record<string, string> | null; reason?: string },
+  ): Promise<void>;
+  automations<T = Record<string, unknown>>(
+    body: Record<string, unknown>,
+  ): Promise<T>;
+  gpu<T = Record<string, unknown>>(body: Record<string, unknown>): Promise<T>;
   stop(threadId: string): Promise<void>;
   archive(
     threadId: string,
@@ -87,6 +117,7 @@ export interface CloudCreate {
   service_tier?: string;
   target?: string;
   base_branch?: string;
+  defer_prompt?: boolean;
   /** Set only while usage data is on: the website then counts the message as sent from this surface. */
   surface?: string;
 }
@@ -143,13 +174,51 @@ export const cloudApi: CloudApi = {
     request<CloudHistory>(`threads/${threadId}?after=${after}`, {
       signal: AbortSignal.timeout(HISTORY_TIMEOUT_MS),
     }),
-  send: async (threadId, text, requestId, surface) =>
+  send: async (threadId, text, requestId, surface, attachments, serviceTier) =>
     void (await post(threadId, {
       action: "send",
       text,
       request_id: requestId,
       surface,
+      ...(attachments?.length ? { attachments } : {}),
+      ...(serviceTier ? { service_tier: serviceTier } : {}),
     })),
+  attachChunk: (threadId, params, bytes) => {
+    const query = new URLSearchParams({
+      request_id: params.requestId,
+      name: params.name,
+      kind: params.kind,
+      ...(params.offset !== undefined && params.total !== undefined
+        ? { offset: String(params.offset), total: String(params.total) }
+        : {}),
+    });
+    return request<Record<string, unknown>>(
+      `threads/${threadId}/attachments?${query}`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: bytes as unknown as BodyInit,
+      },
+    );
+  },
+  answerSecret: async (threadId, body) =>
+    void (await request<{ ok: true }>(`threads/${threadId}/secrets`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    })),
+  automations: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+    request<T>("automations", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  gpu: <T = Record<string, unknown>>(body: Record<string, unknown>) =>
+    request<T>("gpu", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }),
   stop: async (threadId) => void (await post(threadId, { action: "stop" })),
   archive: (threadId, includeLive = true) =>
     request<{
@@ -183,7 +252,7 @@ export const cloudApi: CloudApi = {
     void (await request<{ ok: true }>("warm", { method: "POST" })),
   listen(threadId, after, listeners) {
     const source = new EventSource(
-      `/__cloud/threads/${threadId}/stream?after=${after}`,
+      `/__cloud/threads/${threadId}/stream?after=${after}&forms=1`,
     );
     source.onopen = listeners.open;
     source.onmessage = (event) =>

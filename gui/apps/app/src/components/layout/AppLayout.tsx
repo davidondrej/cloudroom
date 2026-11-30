@@ -5,6 +5,7 @@ import {
 } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { atom, useAtom, useAtomValue, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { Link, matchPath, useLocation, useNavigate } from "react-router";
@@ -41,6 +42,7 @@ import {
 import { LowDiskBanner } from "./LowDiskBanner";
 import { CloudLoginBanner } from "./CloudLoginBanner";
 import { ProviderLoginListener } from "@/components/settings/ProviderLoginButton";
+import { runAppUpdateCheck } from "@/components/settings/app-update-check-store";
 import { CloudPausedBanner } from "./CloudPausedBanner";
 import { OtherMacStatus } from "./OtherMacStatus";
 import { resourceRouteLabelAtom } from "./resourceRouteLabelAtom";
@@ -97,7 +99,6 @@ import { useServerUpdateReload } from "@/hooks/useServerUpdateReload";
 import {
   getLegacyProjectComposeRoutePath,
   getSettingsProjectRoutePath,
-  getSettingsRoutePath,
   getRootComposeRoutePath,
   getThreadRoutePath,
   isProjectlessProjectId,
@@ -606,9 +607,13 @@ export function AppLayout({ children }: AppLayoutProps) {
     void navigate(`${SETTINGS_ROUTE_PATH}/servers`);
     return true;
   });
-  // Settings → Updates checks when it loads. While it's open, its own handler checks instead.
+  const queryClient = useQueryClient();
   useAppCommandHandler("settings.checkForUpdates", () => {
-    void navigate(getSettingsRoutePath("updates"));
+    runAppUpdateCheck({
+      desktopApi: getRoomDesktopInfo(),
+      queryClient,
+      notifyResult: true,
+    });
     return true;
   });
   useServerDaemonLogsCommand();

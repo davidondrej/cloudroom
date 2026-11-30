@@ -511,7 +511,12 @@ describe("provider retry plugin", () => {
   });
 
   it("reports pending retries from the queue rather than private state", async () => {
-    const host = createHost([queuedRetry()]);
+    // A failed row is skipped by core's due sweep, so status must say why it
+    // is still listed past its time rather than "retrying" a past instant.
+    const host = createHost([
+      queuedRetry(),
+      queuedRetry({ id: "queued_2", sendAt: NOW_MS, failureReason: "offline" }),
+    ]);
     await plugin(host.bb);
 
     const status = await host.harness.runCli(["status", THREAD_ID, "--json"]);
@@ -522,9 +527,23 @@ describe("provider retry plugin", () => {
           id: "queued_1",
           threadId: THREAD_ID,
           sendAt: RESET_AT_MS + RESET_BUFFER_MS,
+          failureReason: null,
+        },
+        {
+          id: "queued_2",
+          threadId: THREAD_ID,
+          sendAt: NOW_MS,
+          failureReason: "offline",
         },
       ],
     });
+    const text = await host.harness.runCli(["status", THREAD_ID]);
+    // The hint names the failed row itself: `provider-retry retry` would pick
+    // the thread's first retry, which is queued_1 here.
+    expect(text.stdout).toBe(
+      `${THREAD_ID}\tqueued_1\tretrying ${new Date(RESET_AT_MS + RESET_BUFFER_MS).toISOString()}\n` +
+        `${THREAD_ID}\tqueued_2\tfailed, \`room-cli thread queue send ${THREAD_ID} queued_2\` sends it again: offline\n`,
+    );
     // Scoped to the thread the user asked about; a retry is identified by its
     // payload, not by a wait this plugin owns.
     expect(

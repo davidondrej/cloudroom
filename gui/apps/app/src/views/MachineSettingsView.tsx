@@ -47,7 +47,12 @@ import {
   useSystemConfig,
   useSystemProviders,
 } from "@/hooks/queries/system-queries";
-import { isProviderCliUpdateIssue } from "@/components/provider-cli/provider-cli-install";
+import {
+  hasProviderCliAction,
+  isProviderCliUpdateIssue,
+  useProviderCliInstallRunner,
+} from "@/components/provider-cli/provider-cli-install";
+import { providerCliJobKey } from "@/components/provider-cli/provider-cli-install-store";
 import { useUpdateInventory } from "@/hooks/useUpdateInventory";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import {
@@ -288,9 +293,19 @@ export function MachineSettingsView() {
   const machine = updateInventory.machines.find(
     (candidate) => candidate.host.id === hostId,
   );
-  const updateIssueCount = (machine?.issues ?? []).filter(
+  const updateIssues = (machine?.issues ?? []).filter(
     isProviderCliUpdateIssue,
-  ).length;
+  );
+  const updateIssueCount = updateIssues.length;
+  const actionableUpdateIssues = updateIssues.filter(hasProviderCliAction);
+  const { runningJobKey, queuedJobKeys, startInstall } =
+    useProviderCliInstallRunner();
+  const updatingRemoteClis =
+    host !== null &&
+    actionableUpdateIssues.some((issue) => {
+      const key = providerCliJobKey(host.id, issue.provider);
+      return runningJobKey === key || queuedJobKeys.has(key);
+    });
   const providerRoster = useSystemProviders().data;
   const installedProviders = useMemo(() => {
     const status = machine?.providerStatus;
@@ -453,20 +468,47 @@ export function MachineSettingsView() {
                     <span>None installed</span>
                   )}
                   {updateIssueCount > 0 ? (
-                    <Link
-                      to={getSettingsRoutePath(
-                        hostId === localDaemonHostId ? "providers" : "updates",
-                      )}
-                      className="shrink-0 rounded outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-                    >
+                    hostId === localDaemonHostId ? (
+                      <Link
+                        to={getSettingsRoutePath("providers")}
+                        className="shrink-0 rounded outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                      >
+                        <Pill
+                          variant="outline"
+                          size="sm"
+                          className="border-attention/50 bg-surface-attention text-warning-text transition-colors hover:border-attention hover:text-foreground"
+                        >
+                          {updateIssueCount} to fix
+                        </Pill>
+                      </Link>
+                    ) : actionableUpdateIssues.length > 0 ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-xs"
+                        disabled={updatingRemoteClis}
+                        onClick={() => {
+                          for (const issue of actionableUpdateIssues) {
+                            startInstall({ hostId: host.id, issue });
+                          }
+                        }}
+                      >
+                        {updatingRemoteClis
+                          ? "Updating…"
+                          : actionableUpdateIssues.length === 1
+                            ? "Update"
+                            : `Update all (${actionableUpdateIssues.length})`}
+                      </Button>
+                    ) : (
                       <Pill
                         variant="outline"
                         size="sm"
-                        className="border-attention/50 bg-surface-attention text-warning-text transition-colors hover:border-attention hover:text-foreground"
+                        className="border-attention/50 bg-surface-attention text-warning-text"
                       >
-                        {updateIssueCount} to fix
+                        {updateIssueCount} to update manually
                       </Pill>
-                    </Link>
+                    )
                   ) : null}
                 </>
               )}

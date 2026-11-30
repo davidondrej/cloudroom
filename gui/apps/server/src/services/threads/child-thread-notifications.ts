@@ -183,7 +183,12 @@ const retriedChildThreadTurnItems =
  */
 const heldChildThreadTurnItems = new Map<
   string,
-  { item: ChildThreadTurnNotificationBatchItem; parentThreadId: string }
+  {
+    item: ChildThreadTurnNotificationBatchItem;
+    parentThreadId: string;
+    /** One release timer, restarted by each finished command. */
+    timer?: ReturnType<typeof setTimeout>;
+  }
 >();
 /** Long enough for a harness that wakes on a finished command to start its turn. */
 const HELD_CHILD_THREAD_REPORT_RELEASE_MS = 5_000;
@@ -203,10 +208,11 @@ const CHILD_THREAD_CONTINUED_GUIDANCE =
   "Don't start a replacement; it will report again when it finishes.";
 const CHILD_THREAD_BATCH_CONTINUED_GUIDANCE =
   "Don't start replacements for threads that continued; they will report again when they finish.";
-/** The last report each child's parent got (#1395): its reply's hash (null for none), where its turn started, and whether work still ran. */
+/** The last report each child's parent got (#1395): its reply's hash (null for none), where its turn started, and whether work still ran or it failed. */
 const lastChildReports = new Map<
   string,
   {
+    failed: boolean;
     parentThreadId: string;
     reply: string | null;
     since: number;
@@ -1100,10 +1106,14 @@ export function rememberChildReport(
         .get()?.sequence
     : undefined;
   lastChildReports.set(report.childThreadId, {
+    failed: report.turnStatus === "failed",
     parentThreadId: report.parentThreadId,
     reply: replyKey(report),
-    // From the reported turn's start, so a message steered into it counts too.
-    since: started ?? 0,
+    // From the reported turn's start, so a message steered into it counts
+    // too; without one, from now, never from the spawn prompt.
+    since:
+      started ??
+      getLatestThreadSequence(db, { threadId: report.childThreadId }),
     waiting: Boolean(report.waiting),
   });
 }
@@ -1148,7 +1158,8 @@ export function hasChildMovedOn(
 /**
  * A queued child report its parent no longer needs: a newer queued report
  * covers each of its children, or it only says a child failed that runs again
- * and reports when that turn ends (F#5952, F#6180).
+ * or completed a turn since (F#5952, F#6180). That failure was never heard, so
+ * it is forgotten: a retry that fails alike still reports.
  */
 export function isStaleChildReport(
   db: DbConnection,
@@ -1157,19 +1168,52 @@ export function isStaleChildReport(
 ): boolean {
   const children = Object.entries(notice.childReport?.sequences ?? {});
   if (children.length === 0) return false;
-  const failed =
+  const [failed, at] =
     notice.kind === "child-failed" && children.length === 1
-      ? children[0]![0]
-      : null;
-  if (failed && readRunningChildThreads(db, [failed]).has(failed)) return true;
+      ? children[0]!
+      : [];
+  if (
+    failed !== undefined &&
+    (readRunningChildThreads(db, [failed]).has(failed) ||
+      hasCompletedTurnSince(db, failed, at!))
+  ) {
+    if (lastChildReports.get(failed)?.failed) lastChildReports.delete(failed);
+    toldChildThreadFailures.delete(failed);
+    return true;
+  }
   const newest = new Map<string, number>();
   for (const queued of listQueuedThreadMessages(db, row.threadId)) {
-    if (queued.id === row.id) continue;
+    // A row that failed to send never goes by itself, so it covers nothing.
+    if (queued.id === row.id || queued.failureReason !== null) continue;
     for (const [id, sequence] of queuedChildReportSequences(queued))
       newest.set(id, Math.max(newest.get(id) ?? sequence, sequence));
   }
   return children.every(
     ([id, sequence]) => (newest.get(id) ?? sequence) > sequence,
+  );
+}
+
+/** Whether the child completed a turn after event `sequence`. */
+function hasCompletedTurnSince(
+  db: DbConnection,
+  threadId: string,
+  sequence: number,
+): boolean {
+  return (
+    db
+      .select({ sequence: events.sequence })
+      .from(events)
+      .where(
+        and(
+          eq(events.threadId, threadId),
+          eq(events.type, "turn/completed"),
+          isNull(events.parentToolCallId),
+          sql`${events.sequence} > ${sequence}`,
+          sql`json_extract(${events.data}, '$.status') = 'completed'`,
+        ),
+      )
+      .limit(1)
+      .get() !== undefined
   );
 }
 
@@ -1339,7 +1383,7 @@ function queueChildThreadTurnNotificationBatchItem(
   args: QueueChildThreadTurnNotificationArgs,
 ): void {
   if (isReplayedChildThreadTurnEnd(args)) return;
-  heldChildThreadTurnItems.delete(args.childThread.id); // This turn is newer.
+  dropHeldChildThreadReport(args.childThread.id); // This turn is newer.
   const item: ChildThreadTurnNotificationBatchItem = {
     ...getChildThreadRunningTaskCounts(deps, args),
     childThread: args.childThread,
@@ -1401,18 +1445,32 @@ export function releaseHeldChildThreadReport(
 ): void {
   const held = heldChildThreadTurnItems.get(childThreadId);
   if (!held) return;
-  setTimeout(() => {
+  clearTimeout(held.timer);
+  held.timer = setTimeout(() => {
     try {
-      if (heldChildThreadTurnItems.get(childThreadId) !== held) return;
-      if (getThread(deps.db, childThreadId)?.status !== "idle") return;
+      const child = getThread(deps.db, childThreadId);
+      if (
+        heldChildThreadTurnItems.get(childThreadId) !== held ||
+        child?.status !== "idle"
+      )
+        return;
       const counts = getChildThreadRunningTaskCounts(deps, held.item);
       if (counts.activeWorkflowCount + counts.activeBackgroundCommandCount > 0)
         return;
       heldChildThreadTurnItems.delete(childThreadId);
-      addChildThreadTurnNotificationBatchItem(deps, held.parentThreadId, {
-        ...held.item,
-        ...counts,
-      });
+      const { parentThreadId } = held;
+      const item = { ...held.item, ...counts };
+      // Archived, removed, moved, or hidden since, or now a repeat: not news.
+      if (
+        child.archivedAt !== null ||
+        child.deletedAt !== null ||
+        child.parentThreadId !== parentThreadId ||
+        !isParentNotifiableChildThread(child) ||
+        isQuietChildThread(deps, { ...item, parentThreadId }) ||
+        isRepeatedChildReport(deps.db, childTurnReport(parentThreadId, item))
+      )
+        return;
+      addChildThreadTurnNotificationBatchItem(deps, parentThreadId, item);
     } catch (error) {
       deps.logger.error(
         { childThreadId, err: error },
@@ -1420,6 +1478,11 @@ export function releaseHeldChildThreadReport(
       );
     }
   }, HELD_CHILD_THREAD_REPORT_RELEASE_MS).unref();
+}
+
+function dropHeldChildThreadReport(childThreadId: string): void {
+  clearTimeout(heldChildThreadTurnItems.get(childThreadId)?.timer);
+  heldChildThreadTurnItems.delete(childThreadId);
 }
 
 /** Adds a child's newest report to its parent's batch, replacing its older one. */

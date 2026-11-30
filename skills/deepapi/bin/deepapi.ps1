@@ -44,7 +44,7 @@ function Fail-Usage([string]$Message = "") {
 function Assert-Client {
   if ([string]::IsNullOrWhiteSpace($env:DEEPAPI_API_KEY)) {
     if (-not [string]::IsNullOrWhiteSpace($env:ROOM_THREAD_ID) -or -not [string]::IsNullOrWhiteSpace($env:ROOM_PROJECT_ID)) {
-      Fail-Usage "DEEPAPI_API_KEY is missing (DeepAPI is off in Cloudroom Settings -> General; use your built-in tools)"
+      Fail-Usage "DEEPAPI_API_KEY is missing: DeepAPI is not set up on the computer running this thread (Cloudroom sets it up in Cloud threads and on the computer running the Cloudroom app, while Settings -> General -> DeepAPI is on); use your built-in tools"
     }
     Fail-Usage "DEEPAPI_API_KEY is missing. Run the setup prompt from https://deepapi.co/docs"
   }

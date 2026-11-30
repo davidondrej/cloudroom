@@ -1,24 +1,42 @@
 import { watch } from "node:fs";
-import { homedir } from "node:os";
 import { access, readFile, realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { Command } from "commander";
 import { z } from "zod";
-import { derivePluginId, jsonValueSchema } from "@cloudroom/domain";
-import { pluginCliCall, RESERVED_BB_CLI_COMMANDS } from "@cloudroom/domain/plugin-cli";
+import {
+  parseDataDirEnvValue,
+  resolveProdDataDir,
+} from "@cloudroom/config/runtime";
+import {
+  derivePluginId,
+  jsonValueSchema,
+  PLUGIN_SDK_NPM_VERSION,
+  PLUGIN_SDK_VERSION,
+} from "@cloudroom/domain";
+import {
+  pluginCliCall,
+  RESERVED_BB_CLI_COMMANDS,
+} from "@cloudroom/domain/plugin-cli";
+import {
+  buildPluginApp,
+  buildPluginHost,
+  buildPluginServer,
+  createPluginDevLoop,
+  PLUGIN_TOOLCHAIN_PINS,
+  resolvePluginBuildToolchain,
+  type PluginBuildToolchain,
+} from "@cloudroom/plugin-build";
+import { BbHttpError, pluginMutationResponseSchema } from "@cloudroom/sdk";
 import type {
-  InstalledPlugin as PluginEntry,
+  InstalledPlugin,
   PluginApplyUpdateResult,
   PluginCatalogInstallPlan,
   PluginCatalogResolvedSource,
-  PluginCatalogSearchResult,
-  PluginUpdateCheckEntry as PluginUpdateResult,
+  PluginUpdateCheckEntry,
 } from "@cloudroom/server-contract";
-import { PLUGIN_SDK_NPM_VERSION, PLUGIN_SDK_VERSION } from "@cloudroom/domain";
-import { BbHttpError, pluginMutationResponseSchema } from "@cloudroom/sdk";
-import { parseDataDirEnvValue, resolveProdDataDir } from "@cloudroom/config/runtime";
 import {
   migratePluginToPackageLayout,
   resolvePluginSdkLayout,
@@ -29,80 +47,22 @@ import {
 } from "@cloudroom/templates/plugin-scaffold";
 import { action } from "../action.js";
 import { cliFetch, createCliRoomSdk } from "../client.js";
-import {
-  buildPluginApp,
-  buildPluginHost,
-  buildPluginServer,
-  createPluginDevLoop,
-  PLUGIN_TOOLCHAIN_PINS,
-  resolvePluginBuildToolchain,
-  type PluginBuildToolchain,
-} from "@cloudroom/plugin-build";
 import { exitWhenIdle, runPluginCliCommand } from "../plugin-cli-proxy.js";
-import { resolveRoomCliVersion } from "../version.js";
-
-import { outputJson, type JsonOutputOptions } from "./helpers.js";
 import { renderBorderlessTable } from "../table.js";
+import { resolveRoomCliVersion } from "../version.js";
+import {
+  getErrorMessage,
+  outputJson,
+  type JsonOutputOptions,
+} from "./helpers.js";
 
-interface NewPluginTarget {
-  packageName: string;
-  directoryName: string;
-}
+const PLUGIN_NAME_RE =
+  /^(?:@[a-z0-9][a-z0-9-]*\/)?bb-plugin-[a-z0-9][a-z0-9-]*$/;
+const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*$/;
+const QUALIFIED_CATALOG_RE = /^([a-z0-9][a-z0-9-]*)@([a-z0-9][a-z0-9-]*)$/u;
+const NEGATIVE_NUM_RE = /^-(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
-export function resolveNewPluginTarget(name: string): NewPluginTarget | null {
-  const packageName = name.startsWith("@")
-    ? name
-    : name.startsWith("bb-plugin-")
-      ? name
-      : `bb-plugin-${name}`;
-  if (
-    !/^(?:@[a-z0-9][a-z0-9-]*\/)?bb-plugin-[a-z0-9][a-z0-9-]*$/.test(
-      packageName,
-    )
-  ) {
-    return null;
-  }
-  const pluginId = derivePluginId(packageName);
-  if (RESERVED_BB_CLI_COMMANDS.includes(pluginId)) return null;
-  return {
-    packageName,
-    directoryName: `bb-plugin-${pluginId}`,
-  };
-}
-
-function toolchainBaseDir(): string {
-  const configured = process.env.ROOM_DATA_DIR;
-  const dataDir =
-    configured === undefined || configured.trim().length === 0
-      ? resolveProdDataDir({ homeDir: homedir() })
-      : parseDataDirEnvValue({ homeDir: homedir(), rawDataDir: configured });
-  return join(dataDir, "plugins");
-}
-
-async function cliBuildToolchain(): Promise<PluginBuildToolchain> {
-  return resolvePluginBuildToolchain(toolchainBaseDir(), {
-    onFetchStart: () => {
-      const pins = Object.entries(PLUGIN_TOOLCHAIN_PINS)
-        .map(([name, version]) => `${name}@${version}`)
-        .join(", ");
-      console.log("Downloading the plugin build toolchain (one time)…");
-      console.log(`  ${pins}`);
-    },
-    onFetchDone: (elapsedMs) => {
-      console.log(`Toolchain ready (${(elapsedMs / 1000).toFixed(1)}s)`);
-    },
-  });
-}
-
-async function searchCatalog(
-  baseUrl: string,
-  query: string,
-): Promise<PluginCatalogSearchResult[]> {
-  return (await createCliRoomSdk(baseUrl).plugins.catalog.search({ query }))
-    .results;
-}
-
-const pluginSettingDescriptorSchema = z.object({
+const settingDescriptorSchema = z.object({
   type: z.enum(["string", "number", "boolean", "select", "project"]),
   label: z.string(),
   description: z.string().optional(),
@@ -110,29 +70,27 @@ const pluginSettingDescriptorSchema = z.object({
   default: z.union([z.string(), z.number().finite(), z.boolean()]).optional(),
   options: z.array(z.string()).optional(),
 });
-const negativeNumberValuePattern =
-  /^-(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
-const pluginSettingsResultSchema = z.object({
+const settingsReplySchema = z.object({
   ok: z.boolean(),
   error: z.string().optional(),
-  schema: z.record(z.string(), pluginSettingDescriptorSchema).optional(),
+  schema: z.record(z.string(), settingDescriptorSchema).optional(),
   values: z.record(z.string(), z.unknown()).optional(),
 });
-const pluginTokenResultSchema = z.object({
+const tokenReplySchema = z.object({
   ok: z.boolean(),
   error: z.string().optional(),
   token: z.string().optional(),
 });
-const pluginLogsResultSchema = z.object({
+const logsReplySchema = z.object({
   ok: z.boolean(),
   error: z.string().optional(),
   lines: z.array(z.string()).optional(),
 });
-const pluginPackageSummarySchema = z.object({
+const pkgMetaSchema = z.object({
   name: z.string().optional(),
   version: z.string().optional(),
 });
-const pluginManifestSchema = z.object({
+const manifestSchema = z.object({
   bb: z
     .object({
       server: z.unknown().optional(),
@@ -141,106 +99,79 @@ const pluginManifestSchema = z.object({
     })
     .optional(),
 });
-const secretSettingValueSchema = z.object({ set: z.boolean().optional() });
+const secretFlagSchema = z.object({ set: z.boolean().optional() });
+const scaffoldDepsSchema = z.object({
+  dependencies: z.record(z.string(), z.string()).default({}),
+  devDependencies: z.record(z.string(), z.string()).default({}),
+});
 
-async function readPluginManifest(
+type SettingDescriptor = z.infer<typeof settingDescriptorSchema>;
+type SettingsReply = z.infer<typeof settingsReplySchema>;
+
+const UPDATE_LABELS: Record<PluginUpdateCheckEntry["outcome"], string> = {
+  current: "current",
+  "update-available": "update available",
+  pinned: "pinned",
+  incompatible: "incompatible",
+  unavailable: "unavailable",
+};
+
+export function resolveNewPluginTarget(
+  name: string,
+): { directoryName: string; packageName: string } | null {
+  const pkg = name.startsWith("@")
+    ? name
+    : name.startsWith("bb-plugin-")
+      ? name
+      : `bb-plugin-${name}`;
+  if (!PLUGIN_NAME_RE.test(pkg)) return null;
+  const id = derivePluginId(pkg);
+  if (RESERVED_BB_CLI_COMMANDS.includes(id)) return null;
+  return { packageName: pkg, directoryName: `bb-plugin-${id}` };
+}
+
+function getToolchainRoot(): string {
+  const raw = process.env.ROOM_DATA_DIR;
+  const homeDir = homedir();
+  const dataDir =
+    raw && raw.trim()
+      ? parseDataDirEnvValue({ homeDir, rawDataDir: raw })
+      : resolveProdDataDir({ homeDir });
+  return join(dataDir, "plugins");
+}
+
+function loadBuildToolchain(): Promise<PluginBuildToolchain> {
+  return resolvePluginBuildToolchain(getToolchainRoot(), {
+    onFetchStart: () => {
+      const pins = Object.entries(PLUGIN_TOOLCHAIN_PINS)
+        .map(([k, v]) => `${k}@${v}`)
+        .join(", ");
+      console.log("Downloading the plugin build toolchain (one time)…");
+      console.log(`  ${pins}`);
+    },
+    onFetchDone: (ms) => {
+      console.log(`Toolchain ready (${(ms / 1000).toFixed(1)}s)`);
+    },
+  });
+}
+
+async function readManifestFile(
   rootDir: string,
-): Promise<z.infer<typeof pluginManifestSchema> | null> {
+): Promise<z.infer<typeof manifestSchema> | null> {
   try {
-    const raw: unknown = JSON.parse(
+    const parsed: unknown = JSON.parse(
       await readFile(join(rootDir, "package.json"), "utf8"),
     );
-    return pluginManifestSchema.parse(raw);
+    return manifestSchema.parse(parsed);
   } catch {
     return null;
   }
 }
 
-async function refreshPluginTypes(
+async function assertValidPluginDir(
   rootDir: string,
-  hasApp: boolean,
-): Promise<void> {
-  const layout = await resolvePluginSdkLayout(rootDir);
-  if (layout.kind === "package") {
-    warnIfSdkPinIsStale(layout.pin);
-    return;
-  }
-  let files: Awaited<ReturnType<typeof syncPluginTypes>>;
-  try {
-    files = await syncPluginTypes({ rootDir, app: hasApp });
-  } catch (error) {
-    console.warn(
-      `Could not refresh types/ — ${error instanceof Error ? error.message : String(error)}`,
-    );
-    return;
-  }
-  const written = files.filter((file) => file.outcome === "written");
-  if (written.length > 0) {
-    console.log(
-      `Refreshed SDK declarations: ${written.map((file) => file.path).join(", ")}`,
-    );
-  }
-  console.log(
-    "This plugin vendors types/ — `room-cli plugin migrate` switches it to the @get-bb/plugin-sdk npm package.",
-  );
-}
-
-const EXACT_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*$/;
-
-function warnIfSdkPinIsStale(pin: string | null): void {
-  if (pin === null || !EXACT_VERSION_PATTERN.test(pin)) return;
-  if (pin === PLUGIN_SDK_NPM_VERSION) return;
-  console.warn(
-    `This plugin pins @get-bb/plugin-sdk ${pin}; this Cloudroom pins ${PLUGIN_SDK_NPM_VERSION} — \`room-cli plugin types\` updates the pin.`,
-  );
-}
-
-function printMigrationPlan(plan: PluginPackageLayoutMigration): void {
-  if (plan.pin !== null) {
-    console.log(
-      `  package.json   devDependencies "@get-bb/plugin-sdk": ${plan.pin.from ?? "(none)"} → ${plan.pin.to}`,
-    );
-  }
-  if (plan.movedFromDependencies) {
-    console.log(
-      '  package.json   move "@get-bb/plugin-sdk" from dependencies to devDependencies',
-    );
-  }
-  if (plan.enginesFloor !== null) {
-    console.log(
-      `  package.json   engines.bbPluginSdk: ${plan.enginesFloor.from ?? "(none)"} → ${plan.enginesFloor.to}`,
-    );
-  }
-  for (const key of plan.removedPathMaps) {
-    console.log(`  tsconfig.json  remove compilerOptions.paths "${key}"`);
-  }
-  for (const entry of plan.removedIncludes) {
-    console.log(`  tsconfig.json  remove include entry "${entry}"`);
-  }
-  for (const file of plan.deletedFiles) {
-    console.log(`  delete         ${file}`);
-  }
-  if (plan.removedTypesDir) {
-    console.log("  delete         types/ (empty after the deletions above)");
-  }
-  for (const file of plan.rewrittenImports) {
-    console.log(
-      `  rewrite        ${file.path} (${file.imports} import${file.imports === 1 ? "" : "s"} of "@bb/plugin-sdk" → "@get-bb/plugin-sdk")`,
-    );
-  }
-}
-
-function samePlan(
-  approved: PluginPackageLayoutMigration,
-  current: PluginPackageLayoutMigration,
-): boolean {
-  return JSON.stringify(approved) === JSON.stringify(current);
-}
-
-async function requirePluginManifest(
-  rootDir: string,
-): Promise<z.infer<typeof pluginManifestSchema>> {
-  const manifest = await readPluginManifest(rootDir);
+): Promise<z.infer<typeof manifestSchema>> {
+  const manifest = await readManifestFile(rootDir);
   if (!manifest) {
     console.error(
       `No readable package.json in ${rootDir} — run from a plugin directory or pass its path.`,
@@ -256,59 +187,78 @@ async function requirePluginManifest(
   return manifest;
 }
 
-const scaffoldPackageSchema = z.object({
-  dependencies: z.record(z.string(), z.string()).default({}),
-  devDependencies: z.record(z.string(), z.string()).default({}),
-});
+function checkStaleSdkPin(pin: string | null): void {
+  if (!pin || !EXACT_SEMVER_RE.test(pin) || pin === PLUGIN_SDK_NPM_VERSION) {
+    return;
+  }
+  console.warn(
+    `This plugin pins @get-bb/plugin-sdk ${pin}; this Cloudroom pins ${PLUGIN_SDK_NPM_VERSION} — \`room-cli plugin types\` updates the pin.`,
+  );
+}
 
-async function unresolvedScaffoldPackages(
-  targetDir: string,
-): Promise<string | null> {
-  let declared: string[];
+async function syncTypesIfVendored(
+  rootDir: string,
+  hasApp: boolean,
+): Promise<void> {
+  const layout = await resolvePluginSdkLayout(rootDir);
+  if (layout.kind === "package") {
+    checkStaleSdkPin(layout.pin);
+    return;
+  }
+  let synced: Awaited<ReturnType<typeof syncPluginTypes>>;
   try {
-    const manifest = scaffoldPackageSchema.parse(
-      JSON.parse(await readFile(join(targetDir, "package.json"), "utf8")),
+    synced = await syncPluginTypes({ rootDir, app: hasApp });
+  } catch (err) {
+    console.warn(`Could not refresh types/ — ${getErrorMessage(err)}`);
+    return;
+  }
+  const written = synced.filter((f) => f.outcome === "written");
+  if (written.length > 0) {
+    console.log(
+      `Refreshed SDK declarations: ${written.map((f) => f.path).join(", ")}`,
     );
-    declared = [
-      ...Object.keys(manifest.dependencies),
-      ...Object.keys(manifest.devDependencies),
-    ];
-  } catch {
-    return "the generated package.json could not be read back";
   }
-  const missing: string[] = [];
-  for (const name of declared) {
-    if (!(await isPackageInstalled(targetDir, name))) {
-      missing.push(name);
-    }
-  }
-  return missing.length === 0
-    ? null
-    : `${missing.sort().join(", ")} missing from node_modules`;
+  console.log(
+    "This plugin vendors types/ — `room-cli plugin migrate` switches it to the @get-bb/plugin-sdk npm package.",
+  );
 }
 
-async function isPackageInstalled(
-  targetDir: string,
-  name: string,
-): Promise<boolean> {
-  const segments = name.split("/");
-  let dir = targetDir;
-  for (;;) {
-    try {
-      await access(join(dir, "node_modules", ...segments));
-      return true;
-    } catch {
-      const parent = dirname(dir);
-      if (parent === dir) return false;
-      dir = parent;
-    }
+async function runNpm(
+  args: readonly string[],
+  opts: { cwd?: string; killSignal?: NodeJS.Signals; timeout?: number },
+): Promise<{ stderr: string; stdout: string }> {
+  const { exec, execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  if (process.platform === "win32") {
+    return promisify(exec)(["npm", ...args].join(" "), opts);
   }
+  return promisify(execFile)("npm", [...args], opts);
 }
 
-async function warnIfSdkVersionUnpublished(): Promise<void> {
-  const status = await probeSdkVersionPublished();
-  if (status === "published") return;
-  if (status === "unknown") {
+async function checkNpmSdkPublished(): Promise<void> {
+  let state: "published" | "missing" | "unknown";
+  try {
+    const { stdout } = await runNpm(
+      ["view", `@get-bb/plugin-sdk@${PLUGIN_SDK_NPM_VERSION}`, "version", "--json"],
+      { timeout: 5_000, killSignal: "SIGKILL" },
+    );
+    state = stdout.trim() ? "published" : "missing";
+  } catch (err) {
+    const combined = [
+      (err as { stderr?: unknown }).stderr,
+      (err as { stdout?: unknown }).stdout,
+      err instanceof Error ? err.message : "",
+    ]
+      .filter((v): v is string => typeof v === "string")
+      .join("\n");
+    state =
+      combined.includes("E404") || combined.includes("404 Not Found")
+        ? "missing"
+        : "unknown";
+  }
+
+  if (state === "published") return;
+  if (state === "unknown") {
     console.warn(
       `Warning: could not reach the npm registry to verify that @get-bb/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — is published.`,
     );
@@ -329,82 +279,81 @@ async function warnIfSdkVersionUnpublished(): Promise<void> {
   console.warn("  devDependency at the tarball:");
   console.warn("    (cd <bb-repo>/packages/plugin-sdk && npm pack)");
   console.warn(
-    '    npm pkg set devDependencies.@get-bb/plugin-sdk="file:/abs/path/to/get-bb-plugin-sdk-' +
-      `${PLUGIN_SDK_VERSION}.tgz"`,
+    `    npm pkg set devDependencies.@get-bb/plugin-sdk="file:/abs/path/to/get-bb-plugin-sdk-${PLUGIN_SDK_VERSION}.tgz"`,
   );
 }
 
-async function execNpm(
-  args: readonly string[],
-  options: { cwd?: string; timeout?: number; killSignal?: NodeJS.Signals },
-): Promise<{ stdout: string; stderr: string }> {
-  const { exec, execFile } = await import("node:child_process");
-  const { promisify } = await import("node:util");
-  if (process.platform === "win32") {
-    return promisify(exec)(["npm", ...args].join(" "), options);
+async function hasPackageInNodeModules(
+  startDir: string,
+  pkgName: string,
+): Promise<boolean> {
+  const parts = pkgName.split("/");
+  let dir = startDir;
+  while (true) {
+    try {
+      await access(join(dir, "node_modules", ...parts));
+      return true;
+    } catch {
+      const up = dirname(dir);
+      if (up === dir) return false;
+      dir = up;
+    }
   }
-  return promisify(execFile)("npm", [...args], options);
 }
 
-async function probeSdkVersionPublished(): Promise<
-  "published" | "missing" | "unknown"
-> {
+async function verifyScaffoldDeps(targetDir: string): Promise<string | null> {
+  let names: string[];
   try {
-    const { stdout } = await execNpm(
-      ["view", `@get-bb/plugin-sdk@${PLUGIN_SDK_NPM_VERSION}`, "version", "--json"],
-      { timeout: 5_000, killSignal: "SIGKILL" },
+    const parsed = scaffoldDepsSchema.parse(
+      JSON.parse(await readFile(join(targetDir, "package.json"), "utf8")),
     );
-    return stdout.trim().length === 0 ? "missing" : "published";
-  } catch (error) {
-    const detail = [
-      (error as { stderr?: unknown }).stderr,
-      (error as { stdout?: unknown }).stdout,
-      error instanceof Error ? error.message : "",
-    ]
-      .map((part) => (typeof part === "string" ? part : ""))
-      .join("\n");
-    return detail.includes("E404") || detail.includes("404 Not Found")
-      ? "missing"
-      : "unknown";
+    names = [
+      ...Object.keys(parsed.dependencies),
+      ...Object.keys(parsed.devDependencies),
+    ];
+  } catch {
+    return "the generated package.json could not be read back";
   }
+  const missing: string[] = [];
+  for (const name of names) {
+    if (!(await hasPackageInNodeModules(targetDir, name))) missing.push(name);
+  }
+  return missing.length === 0
+    ? null
+    : `${missing.sort().join(", ")} missing from node_modules`;
 }
 
-const NPM_FAILURE_DETAIL_LINES = 8;
-
-function npmOutputTail(output: unknown): string {
-  if (typeof output !== "string") return "";
-  return output.trim().split("\n").slice(-NPM_FAILURE_DETAIL_LINES).join("\n");
-}
-
-function npmFailureDetail(cause: unknown): string {
-  if (typeof cause !== "object" || cause === null) return "";
-  const stderr = "stderr" in cause ? npmOutputTail(cause.stderr) : "";
-  const stdout = "stdout" in cause ? npmOutputTail(cause.stdout) : "";
-  const text = stderr || stdout;
-  if (text === "") return "";
-  return `\n${text
+function formatNpmTail(cause: unknown): string {
+  if (!cause || typeof cause !== "object") return "";
+  const pick = (field: "stderr" | "stdout") => {
+    const raw = field in cause ? (cause as Record<string, unknown>)[field] : "";
+    return typeof raw === "string"
+      ? raw.trim().split("\n").slice(-8).join("\n")
+      : "";
+  };
+  const snippet = pick("stderr") || pick("stdout");
+  if (!snippet) return "";
+  return `\n${snippet
     .split("\n")
-    .map((line) => `  ${line}`)
+    .map((l) => `  ${l}`)
     .join("\n")}`;
 }
 
-async function installScaffoldDependencies(
-  targetDir: string,
-): Promise<boolean> {
+async function runScaffoldNpmInstall(targetDir: string): Promise<boolean> {
   try {
-    await execNpm(["install", "--include=dev", "--no-fund", "--no-audit"], {
+    await runNpm(["install", "--include=dev", "--no-fund", "--no-audit"], {
       cwd: targetDir,
     });
-  } catch (cause) {
+  } catch (err) {
     console.warn(
-      `Could not run npm install — run it in the plugin directory before \`room-cli plugin build\`.${npmFailureDetail(cause)}`,
+      `Could not run npm install — run it in the plugin directory before \`room-cli plugin build\`.${formatNpmTail(err)}`,
     );
     return false;
   }
-  const problem = await unresolvedScaffoldPackages(targetDir);
-  if (problem !== null) {
+  const gap = await verifyScaffoldDeps(targetDir);
+  if (gap !== null) {
     console.warn(
-      `npm install reported success but ${problem} — run \`npm install --include=dev\` in the plugin directory before \`room-cli plugin build\`.`,
+      `npm install reported success but ${gap} — run \`npm install --include=dev\` in the plugin directory before \`room-cli plugin build\`.`,
     );
     return false;
   }
@@ -412,108 +361,177 @@ async function installScaffoldDependencies(
   return true;
 }
 
-type PluginSettingDescriptor = z.infer<typeof pluginSettingDescriptorSchema>;
-type PluginSettingsResult = z.infer<typeof pluginSettingsResultSchema>;
-
-async function callPlugins(
+async function requestPluginsApi(
   baseUrl: string,
-  path: string,
+  suffix: string,
   method: "GET" | "POST" | "PUT" | "DELETE",
   body?: unknown,
 ): Promise<unknown> {
-  const response = await cliFetch(`${baseUrl}/api/v1/plugins${path}`, {
+  const res = await cliFetch(`${baseUrl}/api/v1/plugins${suffix}`, {
     method,
-    ...(body === undefined
-      ? {}
-      : {
+    ...(body !== undefined
+      ? {
           headers: { "content-type": "application/json" },
           body: JSON.stringify(body),
-        }),
+        }
+      : {}),
   });
-  const text = await response.text();
-  let parsed: unknown;
+  const text = await res.text();
+  let data: unknown;
   try {
-    parsed = text ? JSON.parse(text) : {};
+    data = text ? JSON.parse(text) : {};
   } catch {
     throw new Error(
-      `Unexpected response from /api/v1/plugins${path} (${response.status}): ${text.slice(0, 200)}`,
+      `Unexpected response from /api/v1/plugins${suffix} (${res.status}): ${text.slice(0, 200)}`,
     );
   }
-  if (!response.ok && ![400, 404, 422].includes(response.status)) {
-    throw new Error(`/api/v1/plugins${path} failed: HTTP ${response.status}`);
+  if (!res.ok && res.status !== 400 && res.status !== 404 && res.status !== 422) {
+    throw new Error(`/api/v1/plugins${suffix} failed: HTTP ${res.status}`);
   }
-  return parsed;
+  return data;
 }
 
-const UPDATE_STATUS_LABELS: Record<PluginUpdateResult["outcome"], string> = {
-  current: "current",
-  "update-available": "update available",
-  pinned: "pinned",
-  incompatible: "incompatible",
-  unavailable: "unavailable",
-};
-
-function blockedSummary(result: PluginUpdateResult): string {
-  if (!result.blocked) return "—";
-  return `${result.blocked.version}: ${result.blocked.reasons.join("; ")}`;
+function failExit(res: { error?: string }): never {
+  console.error(res.error ?? "Command failed");
+  process.exit(1);
 }
 
-function updateDetail(result: PluginUpdateResult): string {
-  return result.detail ?? result.blocked?.reasons.join("; ") ?? "";
+function emitMutationJson(
+  opts: JsonOutputOptions,
+  res: { ok: boolean },
+): boolean {
+  if (!outputJson(opts, res)) return false;
+  if (!res.ok) process.exit(1);
+  return true;
 }
 
-async function confirmPluginAction(
+async function requireConfirmation(
   prompt: string,
-  refusal: string,
-  yes: boolean,
+  nonTtyError: string,
+  skip: boolean,
 ): Promise<void> {
-  if (yes) return;
+  if (skip) return;
   if (!process.stdin.isTTY) {
-    console.error(refusal);
+    console.error(nonTtyError);
     process.exit(1);
   }
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  const answer = (await rl.question(`${prompt} [y/N] `)).trim().toLowerCase();
+  const ans = (await rl.question(`${prompt} [y/N] `)).trim().toLowerCase();
   rl.close();
-  if (answer !== "y" && answer !== "yes") {
+  if (ans !== "y" && ans !== "yes") {
     console.log("Aborted.");
     process.exit(1);
   }
 }
 
-function outputMutationJson(
-  opts: JsonOutputOptions,
-  result: { ok: boolean },
-): boolean {
-  if (!outputJson(opts, result)) return false;
-  if (!result.ok) process.exit(1);
-  return true;
-}
-
-function formatMs(ms: number): string {
+function fmtDuration(ms: number): string {
   return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
 }
 
-function formatAbsoluteDate(value: number): string {
-  const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toISOString() : String(value);
+function fmtIso(ts: number): string {
+  const d = new Date(ts);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : String(ts);
 }
 
-function dualInterpretationError(source: string): string {
-  return (
-    `Could not resolve "${source}" as either a catalog plugin or a path on disk. ` +
-    "Use a Git repository URL, path:<path>, npm:<package>, git:<url>[@<ref>], or " +
-    "git:<url>@<semver-range> to choose an interpretation explicitly."
-  );
+function renderPluginSummary(p: InstalledPlugin): void {
+  const state = p.enabled ? p.status : "disabled";
+  const detail = p.statusDetail ? `  (${p.statusDetail})` : "";
+  console.log(`${p.id}@${p.version}  ${state}${detail}`);
+  console.log(`  source: ${p.source}`);
+  if (p.handlerStats && p.handlerStats.count > 0) {
+    const errs =
+      p.handlerStats.errorCount > 0
+        ? `, ${p.handlerStats.errorCount} errors`
+        : "";
+    console.log(
+      `  handlers: ${p.handlerStats.count} calls / ${fmtDuration(p.handlerStats.totalMs)} total / ${fmtDuration(p.handlerStats.maxMs)} max${errs}`,
+    );
+  }
+  for (const svc of p.services ?? []) {
+    console.log(`  service ${svc.name}: ${svc.state}`);
+  }
+  for (const sched of p.schedules ?? []) {
+    const last = sched.lastStatus ? `, last: ${sched.lastStatus}` : "";
+    const err = sched.lastError ? ` (${sched.lastError})` : "";
+    console.log(
+      `  schedule ${sched.name} (${sched.cron}): next ${new Date(sched.nextRunAt).toISOString()}${last}${err}`,
+    );
+  }
+  if (p.cliCommand) {
+    const clash = RESERVED_BB_CLI_COMMANDS.includes(p.cliCommand.name)
+      ? ` (core command "room-cli ${p.cliCommand.name}" takes precedence)`
+      : "";
+    console.log(
+      `  command: ${pluginCliCall(p.id, p.cliCommand.name)} — ${p.cliCommand.summary}${clash}`,
+    );
+  }
 }
 
-function withGitTagPrefix(source: string, tagPrefix: string): string {
+function renderSettings(res: SettingsReply): void {
+  const schema = res.schema ?? {};
+  const values = res.values ?? {};
+  const keys = Object.keys(schema);
+  if (keys.length === 0) {
+    console.log("This plugin declares no settings.");
+    return;
+  }
+  for (const k of keys) {
+    const desc = schema[k];
+    if (!desc) continue;
+    const tags = [
+      desc.type,
+      ...(desc.secret ? ["secret"] : []),
+      ...(desc.options ? [`options: ${desc.options.join("|")}`] : []),
+    ].join(", ");
+    let valText: string;
+    if (desc.secret) {
+      const parsed = secretFlagSchema.safeParse(values[k]);
+      valText = parsed.success && parsed.data.set ? "[set]" : "[not set]";
+    } else {
+      valText = values[k] === undefined ? "(unset)" : JSON.stringify(values[k]);
+    }
+    console.log(`${k} = ${valText}  (${tags})`);
+    console.log(
+      `  ${desc.label}${desc.description ? ` — ${desc.description}` : ""}`,
+    );
+  }
+}
+
+function coerceSettingValue(
+  desc: SettingDescriptor,
+  key: string,
+  raw: string,
+): string | number | boolean {
+  if (desc.type === "boolean") {
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    console.error(`Setting "${key}" is a boolean — pass true or false.`);
+    process.exit(1);
+  }
+  if (desc.type === "select" && !desc.options?.includes(raw)) {
+    console.error(
+      `Setting "${key}" must be one of: ${desc.options?.join(", ") ?? ""}`,
+    );
+    process.exit(1);
+  }
+  if (desc.type === "number") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = undefined;
+    }
+    if (typeof parsed === "number" && Number.isFinite(parsed)) return parsed;
+    console.error(`Setting "${key}" is a number — pass a finite number.`);
+    process.exit(1);
+  }
+  return raw;
+}
+
+function applyTagPrefix(source: string, prefix: string): string {
   const at = source.lastIndexOf("@");
-  const spec = at <= 0 ? "" : source.slice(at + 1);
-  if (
-    (!source.startsWith("git:") && !/^https?:\/\//iu.test(source)) ||
-    spec.length === 0
-  ) {
+  const spec = at > 0 ? source.slice(at + 1) : "";
+  if ((!source.startsWith("git:") && !/^https?:\/\//iu.test(source)) || !spec) {
     throw new Error(
       "--tag-prefix applies to a git: source with a semver range, such as git:github.com/acme/repo@^1.2.0.",
     );
@@ -523,137 +541,103 @@ function withGitTagPrefix(source: string, tagPrefix: string): string {
       `Use --tag-prefix or an explicit "${spec.split(":")[0] ?? ""}:" spec, not both.`,
     );
   }
-  return `${source.slice(0, at)}@semver:${tagPrefix}:${spec}`;
+  return `${source.slice(0, at)}@semver:${prefix}:${spec}`;
 }
 
-function hasPathSyntax(source: string): boolean {
-  return (
-    source.includes("/") ||
-    source.includes("\\") ||
-    source.startsWith(".") ||
-    source.startsWith("~")
-  );
-}
-
-async function existsOnDisk(source: string): Promise<boolean> {
-  try {
-    await access(resolve(source));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-type InstallIntent =
+type InstallTarget =
   | { kind: "source"; source: string; summary: string }
   | { kind: "catalog"; plan: PluginCatalogInstallPlan };
 
-const QUALIFIED_ENTRY_PATTERN = /^([a-z0-9][a-z0-9-]*)@([a-z0-9][a-z0-9-]*)$/u;
-
-function installPlan(
-  baseUrl: string,
-  args: { entryId: string; marketplace?: string },
-): Promise<PluginCatalogInstallPlan> {
-  return createCliRoomSdk(baseUrl).plugins.catalog.installPlan(args);
-}
-
-async function resolveInstallIntent(
+async function resolveInstallTarget(
   baseUrl: string,
   input: string,
-): Promise<InstallIntent> {
+): Promise<InstallTarget> {
   if (
-    ["path:", "npm:", "git:", "builtin:"].some((prefix) =>
-      input.startsWith(prefix),
-    )
+    input.startsWith("path:") ||
+    input.startsWith("npm:") ||
+    input.startsWith("git:") ||
+    input.startsWith("builtin:")
   ) {
     if (input.startsWith("path:")) {
-      const path = resolve(input.slice(5));
-      return {
-        kind: "source",
-        source: `path:${path}`,
-        summary: `Installing ${path}`,
-      };
+      const abs = resolve(input.slice(5));
+      return { kind: "source", source: `path:${abs}`, summary: `Installing ${abs}` };
     }
     return { kind: "source", source: input, summary: `Installing ${input}` };
   }
   if (/^https?:\/\//iu.test(input)) {
     return { kind: "source", source: input, summary: `Installing ${input}` };
   }
-  if (hasPathSyntax(input)) {
-    const path = resolve(input);
-    return {
-      kind: "source",
-      source: `path:${path}`,
-      summary: `Installing ${path}`,
-    };
+  if (
+    input.includes("/") ||
+    input.includes("\\") ||
+    input.startsWith(".") ||
+    input.startsWith("~")
+  ) {
+    const abs = resolve(input);
+    return { kind: "source", source: `path:${abs}`, summary: `Installing ${abs}` };
   }
 
-  const qualified = QUALIFIED_ENTRY_PATTERN.exec(input);
-  if (qualified !== null) {
-    const [, entryId, marketplace] = qualified;
+  const sdk = createCliRoomSdk(baseUrl);
+  const qualified = QUALIFIED_CATALOG_RE.exec(input);
+  if (qualified) {
     return {
       kind: "catalog",
-      plan: await installPlan(baseUrl, {
-        entryId: entryId ?? "",
-        marketplace: marketplace ?? "",
+      plan: await sdk.plugins.catalog.installPlan({
+        entryId: qualified[1] ?? "",
+        marketplace: qualified[2] ?? "",
       }),
     };
   }
   if (!input.includes("@")) {
-    const listed = (await searchCatalog(baseUrl, input)).some(
-      (candidate) => candidate.entryId === input,
-    );
-    if (listed) {
+    const { results } = await sdk.plugins.catalog.search({ query: input });
+    if (results.some((r) => r.entryId === input)) {
       return {
         kind: "catalog",
-        plan: await installPlan(baseUrl, { entryId: input }),
+        plan: await sdk.plugins.catalog.installPlan({ entryId: input }),
       };
     }
   }
-  if (!(await existsOnDisk(input)))
-    throw new Error(dualInterpretationError(input));
 
-  const path = resolve(input);
-  return {
-    kind: "source",
-    source: `path:${path}`,
-    summary: `Installing ${path}`,
-  };
+  const onDisk = await access(resolve(input))
+    .then(() => true)
+    .catch(() => false);
+  if (!onDisk) {
+    throw new Error(
+      `Could not resolve "${input}" as either a catalog plugin or a path on disk. Use a Git repository URL, path:<path>, npm:<package>, git:<url>[@<ref>], or git:<url>@<semver-range> to choose an interpretation explicitly.`,
+    );
+  }
+  const abs = resolve(input);
+  return { kind: "source", source: `path:${abs}`, summary: `Installing ${abs}` };
 }
 
-function resolvedSourceLines(source: PluginCatalogResolvedSource): string[] {
-  if (source.kind === "npm") {
-    const spec = source.range ?? source.tag ?? "latest";
+function formatCatalogSource(src: PluginCatalogResolvedSource): string[] {
+  if (src.kind === "npm") {
     return [
-      `  npm package: ${source.package}@${spec}`,
-      ...(source.registry === undefined
-        ? []
-        : [`  registry: ${source.registry}`]),
+      `  npm package: ${src.package}@${src.range ?? src.tag ?? "latest"}`,
+      ...(src.registry !== undefined ? [`  registry: ${src.registry}`] : []),
     ];
   }
-  const lines = [`  git repository: ${source.url}`];
-  if (source.subdir !== undefined) {
-    lines.push(`  subdirectory: ${source.subdir}`);
+  const lines = [`  git repository: ${src.url}`];
+  if (src.subdir !== undefined) lines.push(`  subdirectory: ${src.subdir}`);
+  if (src.ref !== undefined) lines.push(`  ref: ${src.ref}`);
+  if (src.range !== undefined) {
+    const tagNote =
+      src.tagPrefix !== undefined ? ` (tags ${src.tagPrefix}vX.Y.Z)` : "";
+    lines.push(`  semver range: ${src.range}${tagNote}`);
   }
-  if (source.ref !== undefined) lines.push(`  ref: ${source.ref}`);
-  if (source.range !== undefined) {
-    const prefix =
-      source.tagPrefix === undefined ? "" : ` (tags ${source.tagPrefix}vX.Y.Z)`;
-    lines.push(`  semver range: ${source.range}${prefix}`);
+  if (src.resolvedTag !== undefined) {
+    lines.push(`  resolves to tag: ${src.resolvedTag}`);
   }
-  if (source.resolvedTag !== undefined) {
-    lines.push(`  resolves to tag: ${source.resolvedTag}`);
+  if (src.resolvedCommit !== undefined) {
+    lines.push(`  resolves to commit: ${src.resolvedCommit}`);
   }
-  if (source.resolvedCommit !== undefined) {
-    lines.push(`  resolves to commit: ${source.resolvedCommit}`);
-  }
-  if (source.unresolvedReason !== undefined) {
-    lines.push(`  not resolved right now: ${source.unresolvedReason}`);
+  if (src.unresolvedReason !== undefined) {
+    lines.push(`  not resolved right now: ${src.unresolvedReason}`);
   }
   return lines;
 }
 
-function installPlanSummary(plan: PluginCatalogInstallPlan): string {
+function describeInstallPlan(plan: PluginCatalogInstallPlan): string {
   if (plan.kind === "bundled") {
     return `Installing ${plan.displayName}, bundled with Cloudroom (${plan.source})`;
   }
@@ -661,125 +645,53 @@ function installPlanSummary(plan: PluginCatalogInstallPlan): string {
     return `Installing ${plan.displayName} from the ${plan.marketplaceDisplayName} marketplace, reviewed by BB (${plan.source})`;
   }
   const author =
-    plan.author.url === null
-      ? plan.author.name
-      : `${plan.author.name} (${plan.author.url})`;
+    plan.author.url !== null
+      ? `${plan.author.name} (${plan.author.url})`
+      : plan.author.name;
   return [
     `Installing ${plan.displayName} (${plan.entryId}@${plan.marketplace})`,
     `  marketplace: ${plan.marketplaceDisplayName} — a third-party marketplace, not reviewed by Cloudroom`,
     `  author: ${author}`,
-    ...resolvedSourceLines(plan.resolvedSource),
+    ...formatCatalogSource(plan.resolvedSource),
   ].join("\n");
 }
 
-function printPlugin(plugin: PluginEntry): void {
-  const state = plugin.enabled ? plugin.status : "disabled";
-  const detail = plugin.statusDetail ? `  (${plugin.statusDetail})` : "";
-  console.log(`${plugin.id}@${plugin.version}  ${state}${detail}`);
-  console.log(`  source: ${plugin.source}`);
-  const stats = plugin.handlerStats;
-  if (stats && stats.count > 0) {
-    const errors = stats.errorCount > 0 ? `, ${stats.errorCount} errors` : "";
+function renderMigrationSteps(plan: PluginPackageLayoutMigration): void {
+  if (plan.pin) {
     console.log(
-      `  handlers: ${stats.count} calls / ${formatMs(stats.totalMs)} total / ${formatMs(stats.maxMs)} max${errors}`,
+      `  package.json   devDependencies "@get-bb/plugin-sdk": ${plan.pin.from ?? "(none)"} → ${plan.pin.to}`,
     );
   }
-  for (const service of plugin.services ?? []) {
-    console.log(`  service ${service.name}: ${service.state}`);
-  }
-  for (const schedule of plugin.schedules ?? []) {
-    const last = schedule.lastStatus ? `, last: ${schedule.lastStatus}` : "";
-    const error = schedule.lastError ? ` (${schedule.lastError})` : "";
+  if (plan.movedFromDependencies) {
     console.log(
-      `  schedule ${schedule.name} (${schedule.cron}): next ${new Date(schedule.nextRunAt).toISOString()}${last}${error}`,
+      '  package.json   move "@get-bb/plugin-sdk" from dependencies to devDependencies',
     );
   }
-  if (plugin.cliCommand) {
-    const collisionNote = RESERVED_BB_CLI_COMMANDS.includes(
-      plugin.cliCommand.name,
-    )
-      ? ` (core command "room-cli ${plugin.cliCommand.name}" takes precedence)`
-      : "";
+  if (plan.enginesFloor) {
     console.log(
-      `  command: ${pluginCliCall(plugin.id, plugin.cliCommand.name)} — ${plugin.cliCommand.summary}${collisionNote}`,
+      `  package.json   engines.bbPluginSdk: ${plan.enginesFloor.from ?? "(none)"} → ${plan.enginesFloor.to}`,
+    );
+  }
+  for (const k of plan.removedPathMaps) {
+    console.log(`  tsconfig.json  remove compilerOptions.paths "${k}"`);
+  }
+  for (const inc of plan.removedIncludes) {
+    console.log(`  tsconfig.json  remove include entry "${inc}"`);
+  }
+  for (const f of plan.deletedFiles) console.log(`  delete         ${f}`);
+  if (plan.removedTypesDir) {
+    console.log("  delete         types/ (empty after the deletions above)");
+  }
+  for (const f of plan.rewrittenImports) {
+    console.log(
+      `  rewrite        ${f.path} (${f.imports} import${f.imports === 1 ? "" : "s"} of "@bb/plugin-sdk" → "@get-bb/plugin-sdk")`,
     );
   }
 }
 
-function exitWithError(result: { error?: string }): never {
-  console.error(result.error ?? "Command failed");
-  process.exit(1);
-}
-
-function sdkErrorMessage(error: unknown): string {
-  if (error instanceof BbHttpError) {
-    return error.message.replace(/^HTTP \d+: /u, "");
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
-function printSettings(result: PluginSettingsResult): void {
-  const schema = result.schema ?? {};
-  const values = result.values ?? {};
-  const keys = Object.keys(schema);
-  if (keys.length === 0) {
-    console.log("This plugin declares no settings.");
-    return;
-  }
-  for (const key of keys) {
-    const descriptor = schema[key];
-    if (!descriptor) continue;
-    const meta = [
-      descriptor.type,
-      ...(descriptor.secret ? ["secret"] : []),
-      ...(descriptor.options
-        ? [`options: ${descriptor.options.join("|")}`]
-        : []),
-    ].join(", ");
-    let display: string;
-    if (descriptor.secret) {
-      const value = secretSettingValueSchema.safeParse(values[key]);
-      display = value.success && value.data.set ? "[set]" : "[not set]";
-    } else {
-      const value = values[key];
-      display = value === undefined ? "(unset)" : JSON.stringify(value);
-    }
-    console.log(`${key} = ${display}  (${meta})`);
-    console.log(
-      `  ${descriptor.label}${descriptor.description ? ` — ${descriptor.description}` : ""}`,
-    );
-  }
-}
-
-function parseSettingValue(
-  descriptor: PluginSettingDescriptor,
-  key: string,
-  raw: string,
-): string | number | boolean {
-  if (descriptor.type === "boolean") {
-    if (raw === "true") return true;
-    if (raw === "false") return false;
-    console.error(`Setting "${key}" is a boolean — pass true or false.`);
-    process.exit(1);
-  }
-  if (descriptor.type === "select" && !descriptor.options?.includes(raw)) {
-    console.error(
-      `Setting "${key}" must be one of: ${descriptor.options?.join(", ") ?? ""}`,
-    );
-    process.exit(1);
-  }
-  if (descriptor.type === "number") {
-    let value: unknown;
-    try {
-      value = JSON.parse(raw);
-    } catch {
-      value = undefined;
-    }
-    if (typeof value === "number" && Number.isFinite(value)) return value;
-    console.error(`Setting "${key}" is a number — pass a finite number.`);
-    process.exit(1);
-  }
-  return raw;
+function stripHttpPrefix(err: unknown): string {
+  if (err instanceof BbHttpError) return err.message.replace(/^HTTP \d+: /u, "");
+  return getErrorMessage(err);
 }
 
 export function registerPluginCommands(
@@ -791,9 +703,20 @@ export function registerPluginCommands(
     .description("Manage Cloudroom plugins")
     .enablePositionalOptions();
 
+  registerPluginRpcSubcommands(plugin, getUrl);
+  registerPluginCatalogSubcommands(plugin, getUrl);
+  registerPluginAuthoringSubcommands(plugin, getUrl);
+  registerPluginRuntimeSubcommands(plugin, program, getUrl);
+}
+
+function registerPluginRpcSubcommands(
+  plugin: Command,
+  getUrl: () => string,
+): void {
   const rpc = plugin
     .command("rpc")
     .description("Inspect discoverable plugin RPC methods");
+
   rpc
     .command("list [plugin-id]")
     .option("--method <name>", "Filter by exact method name")
@@ -807,18 +730,17 @@ export function registerPluginCommands(
           const methods = await createCliRoomSdk(
             getUrl(),
           ).plugins.experimental_discoverRpc({ pluginId, method: opts.method });
-          if (opts.json) {
-            outputJson(opts, methods);
-            return;
-          }
+          if (outputJson(opts, methods)) return;
           if (methods.length === 0) console.log("No discoverable RPC methods.");
-          for (const method of methods)
+          for (const m of methods) {
             console.log(
-              `${method.pluginId}  ${method.method}  ${method.methodDescription ?? method.registrationDescription ?? ""}`,
+              `${m.pluginId}  ${m.method}  ${m.methodDescription ?? m.registrationDescription ?? ""}`,
             );
+          }
         },
       ),
     );
+
   rpc
     .command("call <plugin-id> <method>")
     .description("Call a plugin RPC method with server-side schema validation")
@@ -835,22 +757,19 @@ export function registerPluginCommands(
           opts: JsonOutputOptions & { inputFile?: string },
         ) => {
           const input =
-            opts.inputFile === undefined
-              ? null
-              : jsonValueSchema.parse(
+            opts.inputFile !== undefined
+              ? jsonValueSchema.parse(
                   JSON.parse(await readFile(opts.inputFile, "utf8")),
-                );
-          const result = await createCliRoomSdk(getUrl()).plugins.callRpc({
+                )
+              : null;
+          const res = await createCliRoomSdk(getUrl()).plugins.callRpc({
             pluginId,
             method,
             input,
             outputSchema: jsonValueSchema,
           });
-          if (opts.json) {
-            outputJson(opts, result);
-            return;
-          }
-          console.log(JSON.stringify(result, null, 2));
+          if (outputJson(opts, res)) return;
+          console.log(JSON.stringify(res, null, 2));
         },
       ),
     );
@@ -868,30 +787,29 @@ export function registerPluginCommands(
           const methods = await createCliRoomSdk(
             getUrl(),
           ).plugins.experimental_discoverRpc({ pluginId, method });
-          if (opts.json) {
-            outputJson(opts, methods);
-            return;
-          }
+          if (outputJson(opts, methods)) return;
           if (methods.length === 0) console.log("No discoverable RPC methods.");
-          for (const method of methods) {
-            console.log(`${method.pluginId} · ${method.method}`);
-            if (method.registrationDescription !== null)
-              console.log(method.registrationDescription);
-            if (method.methodDescription !== null)
-              console.log(method.methodDescription);
-            console.log(
-              "Input schema:",
-              JSON.stringify(method.inputSchema, null, 2),
-            );
+          for (const m of methods) {
+            console.log(`${m.pluginId} · ${m.method}`);
+            if (m.registrationDescription !== null) {
+              console.log(m.registrationDescription);
+            }
+            if (m.methodDescription !== null) console.log(m.methodDescription);
+            console.log("Input schema:", JSON.stringify(m.inputSchema, null, 2));
             console.log(
               "Output schema:",
-              JSON.stringify(method.outputSchema, null, 2),
+              JSON.stringify(m.outputSchema, null, 2),
             );
           }
         },
       ),
     );
+}
 
+function registerPluginCatalogSubcommands(
+  plugin: Command,
+  getUrl: () => string,
+): void {
   plugin
     .command("search <query>")
     .description(
@@ -900,30 +818,25 @@ export function registerPluginCommands(
     .option("--json", "Output JSON")
     .action(
       action(async (query: string, opts: JsonOutputOptions) => {
-        const results = await searchCatalog(getUrl(), query);
-        if (opts.json) {
-          outputJson(opts, results);
-          return;
-        }
-        const showMarketplace = results.some((result) => !result.official);
-        const showInstalls = results.some((result) => result.installs !== null);
-        const rows = results.map((result) => [
-          result.displayName,
-          result.description,
-          result.category ?? "Uncategorized",
-          ...(showMarketplace ? [result.marketplaceDisplayName] : []),
+        const { results } = await createCliRoomSdk(
+          getUrl(),
+        ).plugins.catalog.search({ query });
+        if (outputJson(opts, results)) return;
+        const showMp = results.some((r) => !r.official);
+        const showInstalls = results.some((r) => r.installs !== null);
+        const rows = results.map((r) => [
+          r.displayName,
+          r.description,
+          r.category ?? "Uncategorized",
+          ...(showMp ? [r.marketplaceDisplayName] : []),
           ...(showInstalls
-            ? [
-                result.installs === null
-                  ? ""
-                  : result.installs.toLocaleString("en-US"),
-              ]
+            ? [r.installs === null ? "" : r.installs.toLocaleString("en-US")]
             : []),
-          result.installed
+          r.installed
             ? "✓ installed"
-            : result.compatible
+            : r.compatible
               ? "compatible"
-              : `requires newer Cloudroom${result.incompatibleReason ? `: ${result.incompatibleReason}` : ""}`,
+              : `requires newer Cloudroom${r.incompatibleReason ? `: ${r.incompatibleReason}` : ""}`,
         ]);
         console.log(
           renderBorderlessTable(
@@ -932,17 +845,17 @@ export function registerPluginCommands(
                 "Name",
                 "Description",
                 "Category",
-                ...(showMarketplace ? ["Marketplace"] : []),
+                ...(showMp ? ["Marketplace"] : []),
                 ...(showInstalls ? ["Installs"] : []),
                 "Status",
               ],
               colWidths: [
-                showMarketplace ? 22 : 24,
-                showMarketplace ? 30 : 38,
+                showMp ? 22 : 24,
+                showMp ? 30 : 38,
                 24,
-                ...(showMarketplace ? [22] : []),
+                ...(showMp ? [22] : []),
                 ...(showInstalls ? [10] : []),
-                showMarketplace ? 34 : 40,
+                showMp ? 34 : 40,
               ],
               trimTrailingWhitespace: true,
             },
@@ -958,18 +871,13 @@ export function registerPluginCommands(
     .option("--json", "Output JSON")
     .action(
       action(async (opts: JsonOutputOptions) => {
-        const result = await createCliRoomSdk(getUrl()).plugins.list();
-        if (opts.json) {
-          outputJson(opts, result);
-          return;
-        }
-        if (result.plugins.length === 0) {
+        const res = await createCliRoomSdk(getUrl()).plugins.list();
+        if (outputJson(opts, res)) return;
+        if (res.plugins.length === 0) {
           console.log("No plugins installed.");
           return;
         }
-        for (const entry of result.plugins) {
-          printPlugin(entry);
-        }
+        for (const p of res.plugins) renderPluginSummary(p);
       }),
     );
 
@@ -979,46 +887,39 @@ export function registerPluginCommands(
     .option("--json", "Output JSON")
     .action(
       action(async (id: string, opts: JsonOutputOptions) => {
-        const source = await createCliRoomSdk(getUrl()).plugins.getSource({
+        const src = await createCliRoomSdk(getUrl()).plugins.getSource({
           pluginId: id,
         });
-        if (opts.json) {
-          outputJson(opts, source);
-          return;
+        if (outputJson(opts, src)) return;
+        console.log(id);
+        console.log(`  requested: ${src.requested}`);
+        console.log(`  resolved: ${src.resolved}`);
+        if (src.subdirectory !== undefined) {
+          console.log(`  subdirectory: ${src.subdirectory}`);
         }
-        console.log(`${id}`);
-        console.log(`  requested: ${source.requested}`);
-        console.log(`  resolved: ${source.resolved}`);
-        if (source.subdirectory !== undefined) {
-          console.log(`  subdirectory: ${source.subdirectory}`);
+        if (src.range !== undefined) console.log(`  range: ${src.range}`);
+        if (src.tagPrefix !== undefined) {
+          console.log(`  tag prefix: ${src.tagPrefix}`);
         }
-        if (source.range !== undefined) console.log(`  range: ${source.range}`);
-        if (source.tagPrefix !== undefined) {
-          console.log(`  tag prefix: ${source.tagPrefix}`);
+        if (src.resolvedTag !== undefined) {
+          console.log(`  tag: ${src.resolvedTag}`);
         }
-        if (source.resolvedTag !== undefined) {
-          console.log(`  tag: ${source.resolvedTag}`);
+        if (src.registry) console.log(`  registry: ${src.registry}`);
+        if (src.integrity) console.log(`  integrity: ${src.integrity}`);
+        if (src.engines.bb) console.log(`  engines.bb: ${src.engines.bb}`);
+        if (src.engines.bbPluginSdk) {
+          console.log(`  engines.bbPluginSdk: ${src.engines.bbPluginSdk}`);
         }
-        if (source.registry) console.log(`  registry: ${source.registry}`);
-        if (source.integrity) console.log(`  integrity: ${source.integrity}`);
-        if (source.engines.bb) {
-          console.log(`  engines.bb: ${source.engines.bb}`);
+        if (src.installedAt !== undefined) {
+          console.log(`  installed: ${fmtIso(src.installedAt)}`);
         }
-        if (source.engines.bbPluginSdk) {
-          console.log(`  engines.bbPluginSdk: ${source.engines.bbPluginSdk}`);
-        }
-        if (source.installedAt !== undefined) {
-          console.log(`  installed: ${formatAbsoluteDate(source.installedAt)}`);
-        }
-        if (source.history.length === 0) {
+        if (src.history.length === 0) {
           console.log("  history: none");
           return;
         }
         console.log("  history:");
-        for (const entry of source.history) {
-          console.log(
-            `    ${entry.version}  ${formatAbsoluteDate(entry.activatedAt)}`,
-          );
+        for (const h of src.history) {
+          console.log(`    ${h.version}  ${fmtIso(h.activatedAt)}`);
         }
       }),
     );
@@ -1050,10 +951,10 @@ export function registerPluginCommands(
         async (
           source: string,
           opts: JsonOutputOptions & {
-            yes?: boolean;
-            subdirectory?: string;
             plugin?: string;
+            subdirectory?: string;
             tagPrefix?: string;
+            yes?: boolean;
           },
         ) => {
           if (opts.subdirectory !== undefined && opts.plugin !== undefined) {
@@ -1061,51 +962,55 @@ export function registerPluginCommands(
               "Use --subdirectory or --plugin, not both: --plugin resolves a name from .bb/plugins.json to a subdirectory.",
             );
           }
-          const requested =
-            opts.tagPrefix === undefined
-              ? source
-              : withGitTagPrefix(source, opts.tagPrefix);
-          const intent = await resolveInstallIntent(getUrl(), requested);
-          if (intent.kind === "catalog" && opts.tagPrefix !== undefined) {
+          const url = getUrl();
+          const adjusted =
+            opts.tagPrefix !== undefined
+              ? applyTagPrefix(source, opts.tagPrefix)
+              : source;
+          const target = await resolveInstallTarget(url, adjusted);
+          if (target.kind === "catalog" && opts.tagPrefix !== undefined) {
             throw new Error(
               `"${source}" is a catalog entry; --tag-prefix applies to git: sources only.`,
             );
           }
           if (
-            intent.kind === "catalog" &&
+            target.kind === "catalog" &&
             (opts.subdirectory !== undefined || opts.plugin !== undefined)
           ) {
             throw new Error(
               `"${source}" is a catalog entry; --subdirectory and --plugin apply to git: and path: repositories only.`,
             );
           }
+
           let summary =
-            intent.kind === "source"
-              ? intent.summary
-              : installPlanSummary(intent.plan);
-          if (intent.kind === "source" && intent.source.startsWith("path:")) {
-            const path = intent.source.slice(5);
+            target.kind === "source"
+              ? target.summary
+              : describeInstallPlan(target.plan);
+
+          if (target.kind === "source" && target.source.startsWith("path:")) {
+            const dir = target.source.slice(5);
             try {
-              const raw: unknown = JSON.parse(
-                await readFile(join(path, "package.json"), "utf8"),
+              const pkg = pkgMetaSchema.parse(
+                JSON.parse(await readFile(join(dir, "package.json"), "utf8")),
               );
-              const pkg = pluginPackageSummarySchema.parse(raw);
-              if (pkg.name !== undefined) {
-                summary = `Installing ${pkg.name}@${pkg.version ?? "?"} from ${path}`;
-                const pluginId = derivePluginId(pkg.name);
-                const { plugins } =
-                  await createCliRoomSdk(getUrl()).plugins.list();
-                const installed = plugins.find((p) => p.id === pluginId);
+              if (pkg.name) {
+                summary = `Installing ${pkg.name}@${pkg.version ?? "?"} from ${dir}`;
+                const pid = derivePluginId(pkg.name);
+                const { plugins } = await createCliRoomSdk(url).plugins.list();
+                const existing = plugins.find((p) => p.id === pid);
                 if (
-                  installed !== undefined &&
-                  installed.source.startsWith("path:") &&
-                  installed.rootDir !== path
+                  existing &&
+                  existing.source.startsWith("path:") &&
+                  existing.rootDir !== dir
                 ) {
-                  summary = `${summary}\nThis moves "${pluginId}" from ${installed.rootDir}; its settings, secrets, and schedules are kept.`;
+                  summary += `\nThis moves "${pid}" from ${existing.rootDir}; its settings, secrets, and schedules are kept.`;
                 }
               }
-            } catch {}
+            } catch {
+              // Keep generic summary if package.json is missing or unreadable.
+            }
           }
+
           if (opts.subdirectory !== undefined) {
             summary = `${summary} (subdirectory ${opts.subdirectory})`;
           }
@@ -1115,42 +1020,40 @@ export function registerPluginCommands(
           if (!opts.json) {
             console.log(summary);
             console.log(
-              "Plugins are full-trust code running inside the Cloudroom server. " +
-                "They can read all local Cloudroom data, including other plugins' secrets.",
+              "Plugins are full-trust code running inside the Cloudroom server. They can read all local Cloudroom data, including other plugins' secrets.",
             );
           }
-          await confirmPluginAction(
+          await requireConfirmation(
             "Install?",
             "Refusing to install without confirmation — re-run with --yes.",
             opts.yes === true,
           );
-          const plugin =
-            intent.kind === "source"
-              ? await createCliRoomSdk(getUrl()).plugins.install({
-                  source: intent.source,
-                  ...(opts.subdirectory === undefined
-                    ? {}
-                    : { subdirectory: opts.subdirectory }),
-                  ...(opts.plugin === undefined ? {} : { plugin: opts.plugin }),
+
+          const sdk = createCliRoomSdk(url);
+          const installed =
+            target.kind === "source"
+              ? await sdk.plugins.install({
+                  source: target.source,
+                  ...(opts.subdirectory !== undefined
+                    ? { subdirectory: opts.subdirectory }
+                    : {}),
+                  ...(opts.plugin !== undefined ? { plugin: opts.plugin } : {}),
                 })
-              : await createCliRoomSdk(getUrl()).plugins.catalog.install(
-                  intent.plan.kind === "marketplace"
+              : await sdk.plugins.catalog.install(
+                  target.plan.kind === "marketplace"
                     ? {
-                        entryId: intent.plan.entryId,
-                        marketplace: intent.plan.marketplace,
-                        ...(intent.plan.official
-                          ? {}
-                          : { confirmedSource: intent.plan.resolvedSource }),
+                        entryId: target.plan.entryId,
+                        marketplace: target.plan.marketplace,
+                        ...(!target.plan.official
+                          ? { confirmedSource: target.plan.resolvedSource }
+                          : {}),
                       }
-                    : { entryId: intent.plan.entryId },
+                    : { entryId: target.plan.entryId },
                 );
-          const result = { ok: true as const, plugin };
-          if (opts.json) {
-            outputJson(opts, result);
-            return;
-          }
+
+          if (outputJson(opts, { ok: true as const, plugin: installed })) return;
           console.log("Installed:");
-          printPlugin(plugin);
+          renderPluginSummary(installed);
         },
       ),
     );
@@ -1161,18 +1064,8 @@ export function registerPluginCommands(
     .option("--json", "Output the raw update results as JSON")
     .action(
       action(async (opts: JsonOutputOptions) => {
-        const results = await createCliRoomSdk(getUrl()).plugins.checkUpdates();
-        if (opts.json) {
-          outputJson(opts, results);
-          return;
-        }
-        const rows = results.map((result) => [
-          result.id,
-          result.installed.display,
-          result.candidate?.display ?? "—",
-          blockedSummary(result),
-          `${UPDATE_STATUS_LABELS[result.outcome]}${result.devMode ? " [dev build]" : ""}`,
-        ]);
+        const rows = await createCliRoomSdk(getUrl()).plugins.checkUpdates();
+        if (outputJson(opts, rows)) return;
         console.log(
           renderBorderlessTable(
             {
@@ -1186,7 +1079,15 @@ export function registerPluginCommands(
               colWidths: [22, 20, 22, 42, 54],
               trimTrailingWhitespace: true,
             },
-            rows,
+            rows.map((r) => [
+              r.id,
+              r.installed.display,
+              r.candidate?.display ?? "—",
+              r.blocked
+                ? `${r.blocked.version}: ${r.blocked.reasons.join("; ")}`
+                : "—",
+              `${UPDATE_LABELS[r.outcome]}${r.devMode ? " [dev build]" : ""}`,
+            ]),
           ),
         );
       }),
@@ -1204,84 +1105,82 @@ export function registerPluginCommands(
       action(
         async (
           id: string | undefined,
-          opts: {
-            all?: boolean;
-            yes?: boolean;
-          },
+          opts: { all?: boolean; yes?: boolean },
         ) => {
           if ((id === undefined) === !opts.all) {
             console.error("Specify exactly one plugin id or --all.");
             process.exit(1);
           }
           const sdk = createCliRoomSdk(getUrl());
-          const results = await sdk.plugins.checkUpdates(
-            id === undefined ? {} : { pluginId: id },
+          const checks = await sdk.plugins.checkUpdates(
+            id !== undefined ? { pluginId: id } : {},
           );
-          const sources = new Map<string, string>();
-          if (results.some((result) => result.outcome === "update-available")) {
-            const list = await sdk.plugins.list();
-            for (const entry of list.plugins)
-              sources.set(entry.id, entry.sourceDisplay);
+          const sourceByPlugin = new Map<string, string>();
+          if (checks.some((c) => c.outcome === "update-available")) {
+            const { plugins } = await sdk.plugins.list();
+            for (const p of plugins) sourceByPlugin.set(p.id, p.sourceDisplay);
           }
 
-          for (const result of results) {
-            const source = sources.get(result.id) ?? "unknown source";
-            const detail = updateDetail(result);
-            const shouldAttempt = result.outcome === "update-available";
-
-            if (!shouldAttempt) {
-              if (result.outcome === "pinned") {
+          for (const check of checks) {
+            const detail =
+              check.detail ?? check.blocked?.reasons.join("; ") ?? "";
+            if (check.outcome !== "update-available") {
+              if (check.outcome === "pinned") {
                 console.log(
-                  `${result.id}: skipped — pinned${detail ? ` (${detail})` : ""}; remove and reinstall with a tracking npm range, git branch, or git semver range to receive updates (remove deletes the plugin's settings, secrets, and schedules). A local path plugin updates with \`room-cli plugin reload\`; move it with \`room-cli plugin install path:<new directory>\`.`,
+                  `${check.id}: skipped — pinned${detail ? ` (${detail})` : ""}; remove and reinstall with a tracking npm range, git branch, or git semver range to receive updates (remove deletes the plugin's settings, secrets, and schedules). A local path plugin updates with \`room-cli plugin reload\`; move it with \`room-cli plugin install path:<new directory>\`.`,
                 );
-              } else if (result.outcome === "incompatible") {
+              } else if (check.outcome === "incompatible") {
                 console.log(
-                  `${result.id}: skipped — incompatible${detail ? `: ${detail}` : "."}`,
+                  `${check.id}: skipped — incompatible${detail ? `: ${detail}` : "."}`,
                 );
-              } else if (result.outcome === "unavailable") {
+              } else if (check.outcome === "unavailable") {
                 console.log(
-                  `${result.id}: skipped — unavailable${detail ? `: ${detail}` : "."}`,
+                  `${check.id}: skipped — unavailable${detail ? `: ${detail}` : "."}`,
                 );
               } else {
                 console.log(
-                  `${result.id}: current (${result.installed.display}).`,
+                  `${check.id}: current (${check.installed.display}).`,
                 );
               }
               continue;
             }
 
-            const target = result.candidate?.display ?? "latest compatible";
+            const targetVer = check.candidate?.display ?? "latest compatible";
+            const srcLabel = sourceByPlugin.get(check.id) ?? "unknown source";
             console.log(
-              `${result.id}: ${result.installed.display} → ${target} from ${source}. Plugins are full-trust code.`,
+              `${check.id}: ${check.installed.display} → ${targetVer} from ${srcLabel}. Plugins are full-trust code.`,
             );
-            await confirmPluginAction(
+            await requireConfirmation(
               "Update and activate?",
               "Refusing to update without confirmation — re-run with --yes.",
               opts.yes === true,
             );
 
-            let mutation: PluginApplyUpdateResult;
+            let applied: PluginApplyUpdateResult;
             try {
-              mutation = await sdk.plugins.applyUpdate({
-                pluginId: result.id,
-              });
-            } catch (error) {
-              exitWithError({ error: sdkErrorMessage(error) });
+              applied = await sdk.plugins.applyUpdate({ pluginId: check.id });
+            } catch (err) {
+              failExit({ error: stripHttpPrefix(err) });
             }
-            if (mutation.applied) {
+            if (applied.applied) {
               console.log(
-                `${result.id}: updated and activated ${mutation.from.display} → ${mutation.to?.display ?? target}.`,
+                `${check.id}: updated and activated ${applied.from.display} → ${applied.to?.display ?? targetVer}.`,
               );
             } else {
               console.log(
-                `${result.id}: ${mutation.outcome}${mutation.detail ? ` — ${mutation.detail}` : ""}`,
+                `${check.id}: ${applied.outcome}${applied.detail ? ` — ${applied.detail}` : ""}`,
               );
             }
           }
         },
       ),
     );
+}
 
+function registerPluginAuthoringSubcommands(
+  plugin: Command,
+  getUrl: () => string,
+): void {
   plugin
     .command("new <name>")
     .description(
@@ -1290,27 +1189,24 @@ export function registerPluginCommands(
     .action(
       action(async (name: string) => {
         const target = resolveNewPluginTarget(name);
-        if (target === null) {
+        if (!target) {
           console.error(
             `Invalid or reserved plugin name "${name}" — use a non-core name, bb-plugin-name, or @scope/bb-plugin-name.`,
           );
           process.exit(1);
         }
-        const { directoryName, packageName } = target;
-        const targetDir = resolve(process.cwd(), directoryName);
+        const targetDir = resolve(process.cwd(), target.directoryName);
         await scaffoldPlugin({
           targetDir,
-          packageName,
+          packageName: target.packageName,
           bbVersion: resolveRoomCliVersion(),
         });
-        console.log(`Created ${directoryName}/ (${packageName}).`);
-        await warnIfSdkVersionUnpublished();
-        const installed = await installScaffoldDependencies(targetDir);
+        console.log(`Created ${target.directoryName}/ (${target.packageName}).`);
+        await checkNpmSdkPublished();
+        const depsInstalled = await runScaffoldNpmInstall(targetDir);
         console.log("Next steps:");
-        console.log(`  cd ${directoryName}`);
-        if (!installed) {
-          console.log("  npm install --include=dev");
-        }
+        console.log(`  cd ${target.directoryName}`);
+        if (!depsInstalled) console.log("  npm install --include=dev");
         console.log("  room-cli plugin install .");
       }),
     );
@@ -1325,36 +1221,37 @@ export function registerPluginCommands(
       "Report whether the SDK surface is current; write nothing",
     )
     .action(
-      action(async (path: string | undefined, opts: { check?: boolean }) => {
-        const rootDir = resolve(process.cwd(), path ?? ".");
-        const manifest = await requirePluginManifest(rootDir);
+      action(async (dirArg: string | undefined, opts: { check?: boolean }) => {
+        const rootDir = resolve(process.cwd(), dirArg ?? ".");
+        const manifest = await assertValidPluginDir(rootDir);
         const hasApp = typeof manifest.bb?.app === "string";
         const layout = await resolvePluginSdkLayout(rootDir);
+
         if (layout.kind === "package") {
           if (opts.check) {
             console.log(
               `This plugin uses the npm package @get-bb/plugin-sdk; pin is ${layout.pin ?? "not declared"}, host is ${PLUGIN_SDK_VERSION}.`,
             );
-            const pending = await setPluginSdkPin({
+            const diff = await setPluginSdkPin({
               rootDir,
               sdkVersion: PLUGIN_SDK_NPM_VERSION,
               app: hasApp,
               dryRun: true,
             });
-            if (pending === null) {
+            if (!diff) {
               console.log(
                 "The declarations are in node_modules/@get-bb/plugin-sdk/bundled-types/ — read them for exact signatures.",
               );
               return;
             }
-            if (pending.pin !== null || pending.movedFromDependencies) {
+            if (diff.pin !== null || diff.movedFromDependencies) {
               console.error(
-                pending.pin === null
+                diff.pin === null
                   ? 'Move "@get-bb/plugin-sdk" from dependencies to devDependencies — cloudroom provides its runtime (`room-cli plugin types` does it for you).'
                   : `Set "@get-bb/plugin-sdk" to ${PLUGIN_SDK_NPM_VERSION} in devDependencies and re-run npm install (\`room-cli plugin types\` does it for you).`,
               );
             }
-            for (const shim of pending.shimmedTypePins) {
+            for (const shim of diff.shimmedTypePins) {
               console.error(
                 shim.movedFromDependencies
                   ? `Move "${shim.name}" from dependencies to devDependencies at ${shim.to} — cloudroom shims it at runtime and never bundles it (\`room-cli plugin types\` does it for you).`
@@ -1363,12 +1260,13 @@ export function registerPluginCommands(
             }
             process.exit(1);
           }
-          const changed = await setPluginSdkPin({
+
+          const updated = await setPluginSdkPin({
             rootDir,
             sdkVersion: PLUGIN_SDK_NPM_VERSION,
             app: hasApp,
           });
-          if (changed === null) {
+          if (!updated) {
             console.log(
               `@get-bb/plugin-sdk is already pinned to ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins${hasApp ? ", and the runtime-shimmed packages are at this Cloudroom's versions" : ""}.`,
             );
@@ -1377,37 +1275,36 @@ export function registerPluginCommands(
             );
             return;
           }
-          if (changed.pin !== null) {
+          if (updated.pin) {
             console.log(
-              `@get-bb/plugin-sdk: ${changed.pin.from ?? "(not declared)"} → ${changed.pin.to} in devDependencies.`,
+              `@get-bb/plugin-sdk: ${updated.pin.from ?? "(not declared)"} → ${updated.pin.to} in devDependencies.`,
             );
           }
-          if (changed.movedFromDependencies) {
+          if (updated.movedFromDependencies) {
             console.log(
               "Moved @get-bb/plugin-sdk from dependencies to devDependencies.",
             );
           }
-          for (const shim of changed.shimmedTypePins) {
+          for (const shim of updated.shimmedTypePins) {
             console.log(
               `${shim.name}: ${shim.from ?? "(not declared)"} → ${shim.to} in devDependencies${shim.movedFromDependencies ? " (moved from dependencies)" : ""}.`,
             );
           }
-          await warnIfSdkVersionUnpublished();
+          await checkNpmSdkPublished();
           console.log(
             "Run `npm install` in the plugin directory to install the pinned declarations.",
           );
           return;
         }
+
         const files = await syncPluginTypes({
           rootDir,
           app: hasApp,
-          check: opts.check ?? false,
+          check: opts.check === true,
         });
-        for (const file of files) {
-          console.log(`${file.path} ${file.outcome}`);
-        }
+        for (const f of files) console.log(`${f.path} ${f.outcome}`);
         if (opts.check) {
-          if (files.some((file) => file.outcome === "stale")) {
+          if (files.some((f) => f.outcome === "stale")) {
             console.error(
               "Declarations are out of date — run `room-cli plugin types` to refresh them.",
             );
@@ -1428,17 +1325,20 @@ export function registerPluginCommands(
     )
     .option("--yes", "Skip the confirmation prompt")
     .action(
-      action(async (path: string | undefined, opts: { yes?: boolean }) => {
-        const rootDir = resolve(process.cwd(), path ?? ".");
-        await requirePluginManifest(rootDir);
+      action(async (dirArg: string | undefined, opts: { yes?: boolean }) => {
+        const rootDir = resolve(process.cwd(), dirArg ?? ".");
+        await assertValidPluginDir(rootDir);
         const layout = await resolvePluginSdkLayout(rootDir);
-        const plan = await migratePluginToPackageLayout({
+        const common = {
           rootDir,
           sdkVersion: PLUGIN_SDK_VERSION,
           npmVersion: PLUGIN_SDK_NPM_VERSION,
+        };
+        const preview = await migratePluginToPackageLayout({
+          ...common,
           dryRun: true,
         });
-        if (!plan.changed) {
+        if (!preview.changed) {
           console.log(
             `Already migrated: this plugin uses the @get-bb/plugin-sdk npm package (pin ${layout.pin ?? "not declared"}).`,
           );
@@ -1449,36 +1349,30 @@ export function registerPluginCommands(
             ? `${rootDir} vendors its SDK declarations. Migrating to the @get-bb/plugin-sdk npm package will:`
             : `${rootDir} is missing part of the @get-bb/plugin-sdk npm package layout. Completing the migration will:`,
         );
-        printMigrationPlan(plan);
-        await confirmPluginAction(
+        renderMigrationSteps(preview);
+        await requireConfirmation(
           "Apply these changes?",
           "Refusing to migrate without confirmation — re-run with --yes to apply the plan above.",
-          opts.yes ?? false,
+          opts.yes === true,
         );
-        const confirmedPlan = await migratePluginToPackageLayout({
-          rootDir,
-          sdkVersion: PLUGIN_SDK_VERSION,
-          npmVersion: PLUGIN_SDK_NPM_VERSION,
+        const recheck = await migratePluginToPackageLayout({
+          ...common,
           dryRun: true,
         });
-        if (!samePlan(plan, confirmedPlan)) {
+        if (JSON.stringify(preview) !== JSON.stringify(recheck)) {
           console.error(
             "The plugin changed while awaiting confirmation — nothing was written. Re-run `room-cli plugin migrate` to see the current plan.",
           );
           process.exit(1);
         }
-        const applied = await migratePluginToPackageLayout({
-          rootDir,
-          sdkVersion: PLUGIN_SDK_VERSION,
-          npmVersion: PLUGIN_SDK_NPM_VERSION,
-        });
+        const applied = await migratePluginToPackageLayout(common);
         console.log("Migrated to the @get-bb/plugin-sdk npm package.");
-        if (plan.removedTypesDir && !applied.removedTypesDir) {
+        if (preview.removedTypesDir && !applied.removedTypesDir) {
           console.warn(
             `Warning: ${join(rootDir, "types")} still exists — a file appeared in it during the migration, so it was left in place along with the tsconfig "types" include.`,
           );
         }
-        await warnIfSdkVersionUnpublished();
+        await checkNpmSdkPublished();
         console.log(
           "Run `npm install` in the plugin directory to install the pinned declarations.",
         );
@@ -1491,28 +1385,28 @@ export function registerPluginCommands(
       "Compile the plugin into dist/: the bb.server backend bundle (server.js, server.meta.json), plus, when declared, the bb.app frontend bundle (app.js, app.css, app.meta.json) and the self-contained bb.host daemon bundle (host.js, host.js.map, host.meta.json) — which carries the plugin's host RPC entry, its provider bridge, or both; each *.meta.json stamps SDK/identity metadata; no server required",
     )
     .action(
-      action(async (path: string | undefined) => {
-        const rootDir = resolve(process.cwd(), path ?? ".");
-        const roomVersion = resolveRoomCliVersion();
-        const manifest = await readPluginManifest(rootDir);
+      action(async (dirArg: string | undefined) => {
+        const rootDir = resolve(process.cwd(), dirArg ?? ".");
+        const version = resolveRoomCliVersion();
+        const manifest = await readManifestFile(rootDir);
         const hasApp = typeof manifest?.bb?.app === "string";
         const hasHost = typeof manifest?.bb?.host === "string";
         if (typeof manifest?.bb?.server === "string") {
-          await refreshPluginTypes(rootDir, hasApp);
+          await syncTypesIfVendored(rootDir, hasApp);
         }
-        const toolchain = await cliBuildToolchain();
-        const server = await buildPluginServer(rootDir, roomVersion, toolchain);
-        const files = [server.jsPath, server.mapPath, server.metaPath];
+        const tc = await loadBuildToolchain();
+        const serverOut = await buildPluginServer(rootDir, version, tc);
+        const outputs = [serverOut.jsPath, serverOut.mapPath, serverOut.metaPath];
         if (hasApp) {
-          const app = await buildPluginApp(rootDir, roomVersion, toolchain);
-          files.push(app.jsPath, app.cssPath, app.metaPath);
+          const appOut = await buildPluginApp(rootDir, version, tc);
+          outputs.push(appOut.jsPath, appOut.cssPath, appOut.metaPath);
         }
         if (hasHost) {
-          const host = await buildPluginHost(rootDir, roomVersion, toolchain);
-          files.push(host.jsPath, host.mapPath, host.metaPath);
+          const hostOut = await buildPluginHost(rootDir, version, tc);
+          outputs.push(hostOut.jsPath, hostOut.mapPath, hostOut.metaPath);
         }
-        for (const file of files) {
-          console.log(relative(process.cwd(), file));
+        for (const outPath of outputs) {
+          console.log(relative(process.cwd(), outPath));
         }
       }),
     );
@@ -1523,41 +1417,39 @@ export function registerPluginCommands(
       "Watch a plugin's sources: rebuild its frontend (unminified, for readable stack traces), host, and provider-bridge bundles when declared, then reload it on every change (Ctrl+C to stop)",
     )
     .action(
-      action(async (path: string | undefined) => {
-        const rootDir = resolve(process.cwd(), path ?? ".");
-        const manifest = await requirePluginManifest(rootDir);
+      action(async (dirArg: string | undefined) => {
+        const rootDir = resolve(process.cwd(), dirArg ?? ".");
+        const manifest = await assertValidPluginDir(rootDir);
         const hasApp = typeof manifest.bb?.app === "string";
         const hasHost = typeof manifest.bb?.host === "string";
-        await refreshPluginTypes(rootDir, hasApp);
+        await syncTypesIfVendored(rootDir, hasApp);
+
         const realDir = await realpath(rootDir).catch(() => rootDir);
-        const list = await createCliRoomSdk(getUrl()).plugins.list();
-        const entry = list.plugins.find(
-          (candidate) =>
-            candidate.rootDir === rootDir || candidate.rootDir === realDir,
+        const { plugins } = await createCliRoomSdk(getUrl()).plugins.list();
+        const installed = plugins.find(
+          (p) => p.rootDir === rootDir || p.rootDir === realDir,
         );
-        if (!entry) {
+        if (!installed) {
           console.error(
-            `This directory is not installed as a plugin — run \`room-cli plugin install ${path ?? "."}\` first, then re-run \`room-cli plugin dev\`.`,
+            `This directory is not installed as a plugin — run \`room-cli plugin install ${dirArg ?? "."}\` first, then re-run \`room-cli plugin dev\`.`,
           );
           process.exit(1);
         }
-        const loop = createPluginDevLoop({
-          pluginId: entry.id,
-          // Re-read per cycle: a plugin can add or drop bb.app/bb.host while
-          // being watched, and a stale snapshot would demand a build that can
-          // never succeed again.
+
+        const devLoop = createPluginDevLoop({
+          pluginId: installed.id,
           targets: async () => {
-            const current = await requirePluginManifest(rootDir);
+            const latest = await assertValidPluginDir(rootDir);
             return {
-              hasApp: typeof current.bb?.app === "string",
-              hasHost: typeof current.bb?.host === "string",
+              hasApp: typeof latest.bb?.app === "string",
+              hasHost: typeof latest.bb?.host === "string",
             };
           },
           buildApp: async () => {
             await buildPluginApp(
               rootDir,
               resolveRoomCliVersion(),
-              await cliBuildToolchain(),
+              await loadBuildToolchain(),
               { minify: false },
             );
           },
@@ -1565,93 +1457,104 @@ export function registerPluginCommands(
             await buildPluginHost(
               rootDir,
               resolveRoomCliVersion(),
-              await cliBuildToolchain(),
+              await loadBuildToolchain(),
             );
           },
           reloadPlugin: async () => {
-            const result = pluginMutationResponseSchema.parse(
-              await callPlugins(
+            const reply = pluginMutationResponseSchema.parse(
+              await requestPluginsApi(
                 getUrl(),
-                `/reload?id=${encodeURIComponent(entry.id)}`,
+                `/reload?id=${encodeURIComponent(installed.id)}`,
                 "POST",
               ),
             );
-            if (!result.ok) throw new Error(result.error ?? "reload failed");
+            if (!reply.ok) throw new Error(reply.error ?? "reload failed");
           },
           log: (line) => console.log(line),
         });
-        const watcher = watch(
-          rootDir,
-          { recursive: true },
-          (_event, filename) => {
-            if (typeof filename === "string" && filename.length > 0) {
-              loop.handleChange(filename);
-            }
-          },
-        );
+
+        const watcher = watch(rootDir, { recursive: true }, (_evt, file) => {
+          if (typeof file === "string" && file.length > 0) {
+            devLoop.handleChange(file);
+          }
+        });
+
+        const rebuildTargets = [
+          hasApp ? "frontend" : null,
+          hasHost ? "host" : null,
+        ].filter(Boolean);
+        const modeNote =
+          rebuildTargets.length > 0
+            ? ` (${rebuildTargets.join(" + ")} rebuild + reload on change)`
+            : " (reload on change)";
         console.log(
-          `Watching ${rootDir} for plugin "${entry.id}"${hasApp || hasHost ? ` (${[hasApp ? "frontend" : null, hasHost ? "host" : null].filter(Boolean).join(" + ")} rebuild + reload on change)` : " (reload on change)"} — Ctrl+C to stop.`,
+          `Watching ${rootDir} for plugin "${installed.id}"${modeNote} — Ctrl+C to stop.`,
         );
-        await new Promise<void>((resolveDone) => {
-          const stop = (): void => {
+
+        await new Promise<void>((done) => {
+          const shutdown = () => {
             watcher.close();
-            loop.dispose();
-            resolveDone();
+            devLoop.dispose();
+            done();
           };
-          process.once("SIGINT", stop);
-          process.once("SIGTERM", stop);
+          process.once("SIGINT", shutdown);
+          process.once("SIGTERM", shutdown);
         });
       }),
     );
+}
 
+function registerPluginRuntimeSubcommands(
+  plugin: Command,
+  program: Command,
+  getUrl: () => string,
+): void {
   plugin
     .command("reload [id]")
     .description("Reload one plugin, or all plugins")
     .option("--json", "Output JSON")
     .action(
       action(async (id: string | undefined, opts: JsonOutputOptions) => {
-        const query = id ? `?id=${encodeURIComponent(id)}` : "";
-        const response = pluginMutationResponseSchema.parse(
-          await callPlugins(getUrl(), `/reload${query}`, "POST"),
+        const qs = id ? `?id=${encodeURIComponent(id)}` : "";
+        const reply = pluginMutationResponseSchema.parse(
+          await requestPluginsApi(getUrl(), `/reload${qs}`, "POST"),
         );
-        const result =
+        const finalRes =
           id !== undefined &&
-          response.ok &&
-          !response.plugins?.some((entry) => entry.id === id)
+          reply.ok &&
+          !reply.plugins?.some((p) => p.id === id)
             ? { ok: false as const, error: `unknown plugin "${id}"` }
-            : response;
-        if (outputMutationJson(opts, result)) return;
-        const reloaded =
+            : reply;
+        if (emitMutationJson(opts, finalRes)) return;
+        const shown =
           id === undefined
-            ? (result.plugins ?? [])
-            : (result.plugins ?? []).filter((entry) => entry.id === id);
-        for (const entry of reloaded) {
-          printPlugin(entry);
-        }
-        if (!result.ok) exitWithError(result);
+            ? (finalRes.plugins ?? [])
+            : (finalRes.plugins ?? []).filter((p) => p.id === id);
+        for (const p of shown) renderPluginSummary(p);
+        if (!finalRes.ok) failExit(finalRes);
       }),
     );
 
-  for (const [name, description] of [
+  for (const [verb, desc] of [
     ["enable", "Enable an installed plugin"],
     ["disable", "Disable an installed plugin (its code is unloaded)"],
   ] as const) {
     plugin
-      .command(`${name} <id>`)
-      .description(description)
+      .command(`${verb} <id>`)
+      .description(desc)
       .option("--json", "Output JSON")
       .action(
         action(async (id: string, opts: JsonOutputOptions) => {
-          const result = pluginMutationResponseSchema.parse(
-            await callPlugins(
+          const reply = pluginMutationResponseSchema.parse(
+            await requestPluginsApi(
               getUrl(),
-              `/${encodeURIComponent(id)}/${name}`,
+              `/${encodeURIComponent(id)}/${verb}`,
               "POST",
             ),
           );
-          if (outputMutationJson(opts, result)) return;
-          if (!result.ok || !result.plugin) exitWithError(result);
-          printPlugin(result.plugin);
+          if (emitMutationJson(opts, reply)) return;
+          if (!reply.ok || !reply.plugin) failExit(reply);
+          renderPluginSummary(reply.plugin);
         }),
       );
   }
@@ -1665,24 +1568,24 @@ export function registerPluginCommands(
     .action(
       action(async (state: string | undefined, opts: JsonOutputOptions) => {
         if (state !== undefined && state !== "on" && state !== "off") {
-          exitWithError({ error: `expected "on" or "off", got "${state}"` });
+          failExit({ error: `expected "on" or "off", got "${state}"` });
         }
-        const plugins = createCliRoomSdk(getUrl()).plugins;
-        const updated =
-          state === undefined
-            ? null
-            : await plugins.experimental_setSafeMode({
-                enabled: state === "on",
-              });
-        const result = updated ?? (await plugins.experimental_getSafeMode());
-        const problems = updated?.problems ?? [];
+        const api = createCliRoomSdk(getUrl()).plugins;
+        const toggled =
+          state !== undefined
+            ? await api.experimental_setSafeMode({ enabled: state === "on" })
+            : null;
+        const current = toggled ?? (await api.experimental_getSafeMode());
+        const issues = toggled?.problems ?? [];
         if (opts.json) {
-          outputJson(opts, result);
+          outputJson(opts, current);
         } else {
-          console.log(`Plugin safe mode is ${result.enabled ? "on" : "off"}.`);
-          for (const problem of problems) console.error(problem);
+          console.log(
+            `Plugin safe mode is ${current.enabled ? "on" : "off"}.`,
+          );
+          for (const p of issues) console.error(p);
         }
-        if (problems.length > 0) process.exit(1);
+        if (issues.length > 0) process.exit(1);
       }),
     );
 
@@ -1698,90 +1601,85 @@ export function registerPluginCommands(
       action(
         async (
           id: string,
-          actionName: string | undefined,
+          op: string | undefined,
           key: string | undefined,
           value: string | undefined,
           opts: JsonOutputOptions,
-          command: Command,
+          cmd: Command,
         ) => {
           const rawArgs = (program as Command & { rawArgs: string[] }).rawArgs;
-          const terminatorIndex = rawArgs.indexOf("--");
-          const valueIsOption =
+          const dashDash = rawArgs.indexOf("--");
+          const valueLooksLikeFlag =
             value?.startsWith("-") === true &&
-            (terminatorIndex < 0 ||
-              terminatorIndex > rawArgs.lastIndexOf(value));
-          const valueIsUnknownOption =
-            valueIsOption &&
-            (actionName !== "set" || !negativeNumberValuePattern.test(value));
-          const unknownOption =
-            [id, actionName, key, ...command.args.slice(4)].find((argument) =>
-              argument?.startsWith("-"),
-            ) ?? (valueIsUnknownOption ? value : undefined);
-          if (unknownOption !== undefined)
-            command.error(`error: unknown option '${unknownOption}'`);
-          const expectedArgumentCount = actionName === "unset" ? 3 : 4;
-          if (command.args.length > expectedArgumentCount)
-            command.error(
-              `error: too many arguments for 'config'. Expected ${expectedArgumentCount} arguments but got ${command.args.length}.`,
+            (dashDash < 0 || dashDash > rawArgs.lastIndexOf(value));
+          const badValueFlag =
+            valueLooksLikeFlag &&
+            (op !== "set" || !NEGATIVE_NUM_RE.test(value));
+          const strayFlag =
+            [id, op, key, ...cmd.args.slice(4)].find((a) =>
+              a?.startsWith("-"),
+            ) ?? (badValueFlag ? value : undefined);
+          if (strayFlag !== undefined) {
+            cmd.error(`error: unknown option '${strayFlag}'`);
+          }
+          const maxArgs = op === "unset" ? 3 : 4;
+          if (cmd.args.length > maxArgs) {
+            cmd.error(
+              `error: too many arguments for 'config'. Expected ${maxArgs} arguments but got ${cmd.args.length}.`,
             );
-          const settingsPath = `/${encodeURIComponent(id)}/settings`;
-          if (actionName === undefined) {
-            const result = pluginSettingsResultSchema.parse(
-              await callPlugins(getUrl(), settingsPath, "GET"),
+          }
+
+          const path = `/${encodeURIComponent(id)}/settings`;
+          if (op === undefined) {
+            const reply = settingsReplySchema.parse(
+              await requestPluginsApi(getUrl(), path, "GET"),
             );
-            if (outputMutationJson(opts, result)) return;
-            if (!result.ok) exitWithError(result);
-            printSettings(result);
+            if (emitMutationJson(opts, reply)) return;
+            if (!reply.ok) failExit(reply);
+            renderSettings(reply);
             return;
           }
-          if (actionName !== "set" && actionName !== "unset") {
-            console.error(
-              `Unknown action "${actionName}" — use "set" or "unset".`,
-            );
+          if (op !== "set" && op !== "unset") {
+            console.error(`Unknown action "${op}" — use "set" or "unset".`);
             process.exit(1);
           }
-          if (
-            key === undefined ||
-            (actionName === "set" && value === undefined)
-          ) {
+          if (!key || (op === "set" && value === undefined)) {
             console.error(
-              actionName === "set"
+              op === "set"
                 ? "Usage: room-cli plugin config <id> set <key> <value>"
                 : "Usage: room-cli plugin config <id> unset <key>",
             );
             process.exit(1);
           }
-          let parsedValue: string | number | boolean | null = null;
-          if (actionName === "set") {
-            if (value === undefined) {
-              console.error("Usage: room-cli plugin config <id> set <key> <value>");
-              process.exit(1);
-            }
-            const current = pluginSettingsResultSchema.parse(
-              await callPlugins(getUrl(), settingsPath, "GET"),
+
+          let nextValue: string | number | boolean | null = null;
+          if (op === "set") {
+            const current = settingsReplySchema.parse(
+              await requestPluginsApi(getUrl(), path, "GET"),
             );
-            if (!current.ok || !current.schema) exitWithError(current);
-            const descriptor = current.schema[key];
-            if (!descriptor) {
+            if (!current.ok || !current.schema) failExit(current);
+            const desc = current.schema[key];
+            if (!desc) {
               const known = Object.keys(current.schema).join(", ");
               console.error(
                 `Unknown setting "${key}"${known ? ` — known settings: ${known}` : ""}`,
               );
               process.exit(1);
             }
-            if (valueIsOption && descriptor.type !== "number") {
-              command.error(`error: unknown option '${value}'`);
+            if (valueLooksLikeFlag && desc.type !== "number") {
+              cmd.error(`error: unknown option '${value}'`);
             }
-            parsedValue = parseSettingValue(descriptor, key, value);
+            nextValue = coerceSettingValue(desc, key, value!);
           }
-          const result = pluginSettingsResultSchema.parse(
-            await callPlugins(getUrl(), settingsPath, "PUT", {
-              values: { [key]: parsedValue },
+
+          const saved = settingsReplySchema.parse(
+            await requestPluginsApi(getUrl(), path, "PUT", {
+              values: { [key]: nextValue },
             }),
           );
-          if (outputMutationJson(opts, result)) return;
-          if (!result.ok) exitWithError(result);
-          printSettings(result);
+          if (emitMutationJson(opts, saved)) return;
+          if (!saved.ok) failExit(saved);
+          renderSettings(saved);
         },
       ),
     );
@@ -1796,17 +1694,17 @@ export function registerPluginCommands(
     .action(
       action(
         async (id: string, opts: JsonOutputOptions & { rotate?: boolean }) => {
-          const result = pluginTokenResultSchema.parse(
-            await callPlugins(
+          const reply = tokenReplySchema.parse(
+            await requestPluginsApi(
               getUrl(),
               `/${encodeURIComponent(id)}/token`,
               "POST",
               opts.rotate ? { rotate: true } : {},
             ),
           );
-          if (outputMutationJson(opts, result)) return;
-          if (!result.ok || !result.token) exitWithError(result);
-          console.log(result.token);
+          if (emitMutationJson(opts, reply)) return;
+          if (!reply.ok || !reply.token) failExit(reply);
+          console.log(reply.token);
         },
       ),
     );
@@ -1831,34 +1729,35 @@ export function registerPluginCommands(
     .option("-n, --lines <count>", "Number of lines to show", "100")
     .option("-f, --follow", "Poll for new lines every second (Ctrl+C to stop)")
     .action(
-      action(async (id: string, opts: { lines: string; follow?: boolean }) => {
-        const requested = Number.parseInt(opts.lines, 10);
-        const tail =
-          Number.isFinite(requested) && requested > 0 ? requested : 100;
-        const fetchTail = async (count: number): Promise<string[]> => {
-          const result = pluginLogsResultSchema.parse(
-            await callPlugins(
-              getUrl(),
-              `/${encodeURIComponent(id)}/logs?tail=${count}`,
-              "GET",
-            ),
-          );
-          if (!result.ok || !result.lines) exitWithError(result);
-          return result.lines;
-        };
-        let lines = await fetchTail(tail);
-        for (const line of lines) console.log(line);
-        if (!opts.follow) return;
-        for (;;) {
-          await sleep(1000);
-          const next = await fetchTail(1000);
-          const lastPrinted = lines.at(-1);
-          const startAfter =
-            lastPrinted === undefined ? -1 : next.lastIndexOf(lastPrinted);
-          for (const line of next.slice(startAfter + 1)) console.log(line);
-          lines = next;
-        }
-      }),
+      action(
+        async (id: string, opts: { follow?: boolean; lines: string }) => {
+          const n = Number.parseInt(opts.lines, 10);
+          const initial = Number.isFinite(n) && n > 0 ? n : 100;
+          const readTail = async (count: number): Promise<string[]> => {
+            const reply = logsReplySchema.parse(
+              await requestPluginsApi(
+                getUrl(),
+                `/${encodeURIComponent(id)}/logs?tail=${count}`,
+                "GET",
+              ),
+            );
+            if (!reply.ok || !reply.lines) failExit(reply);
+            return reply.lines;
+          };
+          let shown = await readTail(initial);
+          for (const line of shown) console.log(line);
+          if (!opts.follow) return;
+          while (true) {
+            await delay(1000);
+            const latest = await readTail(1000);
+            const anchor = shown.at(-1);
+            const offset =
+              anchor === undefined ? -1 : latest.lastIndexOf(anchor);
+            for (const line of latest.slice(offset + 1)) console.log(line);
+            shown = latest;
+          }
+        },
+      ),
     );
 
   plugin
@@ -1869,11 +1768,15 @@ export function registerPluginCommands(
     .option("--json", "Output JSON")
     .action(
       action(async (id: string, opts: JsonOutputOptions) => {
-        const result = pluginMutationResponseSchema.parse(
-          await callPlugins(getUrl(), `/${encodeURIComponent(id)}`, "DELETE"),
+        const reply = pluginMutationResponseSchema.parse(
+          await requestPluginsApi(
+            getUrl(),
+            `/${encodeURIComponent(id)}`,
+            "DELETE",
+          ),
         );
-        if (outputMutationJson(opts, result)) return;
-        if (!result.ok) exitWithError(result);
+        if (emitMutationJson(opts, reply)) return;
+        if (!reply.ok) failExit(reply);
         console.log(`Removed ${id}.`);
       }),
     );

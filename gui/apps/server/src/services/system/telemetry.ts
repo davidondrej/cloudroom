@@ -154,6 +154,14 @@ export type TelemetryEvent =
         started_by?: string;
         /** A Cloud prompt Cloud refused (auth-failure-telemetry.ts): Core's code, this computer's logins, and the default agent. */
         cloud_code?: string | null; local_logins?: string; default_agent?: string;
+        /** `host-disconnected` after the host daemon died (#2742): its exit code or signal, the reason it left
+         *  (`uncaughtException`, `memory`, or its logged shutdown reason like `SIGTERM`), uptime, and free and total memory. */
+        daemon_exit_code?: number | null;
+        daemon_exit_signal?: string | null;
+        daemon_exit_reason?: string | null;
+        daemon_uptime_s?: number;
+        free_mem_mb?: number;
+        total_mem_mb?: number;
       };
     }
   /** A thread a plan limit stopped runs again (plan-limit-telemetry.ts): how long it waited, and what got it going. */

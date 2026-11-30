@@ -115,6 +115,11 @@ it("reports storage before models and preserves transiently blocked messages thr
     const response = await request("/threads", input);
     expect(response.status).toBe(201);
     const thread = await response.json();
+    // #3106: the response and the agent's prompt say it runs on the user's own Core server, with no virtual desktop.
+    expect(thread.cloudDestination).toBe("vm");
+    expect(JSON.parse(command(harness.db, `first_${thread.id}`)!.input).system_prompt).toContain("It has no virtual desktop");
+    // Only the spawn says so: a read, which `thread wait` repeats, never looks it up.
+    expect(await (await request(`/threads/${thread.id}`)).json()).not.toHaveProperty("cloudDestination");
     await expect.poll(() => prompts.length).toBe(1);
     rejectPrompt = true;
     await request(`/threads/${thread.id}/send`, { requestId: "storage-follow", mode: "auto", input: [{ type: "text", text: "Keep this follow-up", mentions: [] }] });

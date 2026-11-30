@@ -358,7 +358,7 @@ export function turnStartedBeforeBoot(
  * The provider's own account of the failure, when the failure happened inside
  * a provider turn at all: its turn id and its classification.
  */
-function loadProviderError(
+export function loadProviderError(
   db: DbConnection,
   args: { threadId: string; failed: FailedTurnRecord },
 ): { turnId: string | null; errorInfo: ProviderErrorInfo | null } | null {

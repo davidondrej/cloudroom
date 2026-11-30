@@ -22,7 +22,7 @@ Installed on `PATH` (`~/.deepapi/deepapi` on macOS/Linux, `~/.deepapi/deepapi.cm
 - `deepapi balance` · `deepapi requests [ID]` · `deepapi help [endpoint-or-slug|all]`
 - `deepapi call METHOD /v1/path '<json>'` — any other endpoint (auto-polls async jobs; `--no-poll` returns immediately)
 
-Inside Cloudroom (your instructions say you are working inside Cloudroom, or `ROOM_THREAD_ID` or `ROOM_PROJECT_ID` is set): Cloudroom installs, pays for, and updates DeepAPI. Never send the user to deepapi.co for setup, credits, or updates, and skip `## Staying Up To Date`. No `DEEPAPI_API_KEY` there means DeepAPI is off in Settings → General: use your built-in tools.
+Inside Cloudroom (your instructions say you are working inside Cloudroom, or `ROOM_THREAD_ID` or `ROOM_PROJECT_ID` is set): Cloudroom installs, pays for, and updates DeepAPI. Never send the user to deepapi.co for setup, credits, or updates, and skip `## Staying Up To Date`. No `DEEPAPI_API_KEY` there means DeepAPI isn't set up on the computer running this thread. Cloudroom sets it up in Cloud threads and on the computer running the Cloudroom app, while Settings → General → DeepAPI is on. Use your built-in tools, and never tell the user that setting is off.
 
 ## Required Environment
 

@@ -2,21 +2,49 @@ import type {
   SystemExecutionOptionsQuery,
   SystemExecutionOptionsResponse,
 } from "@cloudroom/server-contract";
-import type { RoomSdkTransport } from "../transport.js";
+import type { RoomSdkTransport } from "../http.js";
 
 export interface CreateSdkAreaArgs {
   transport: RoomSdkTransport;
 }
 
-type SignalRequestOptions = { init: { signal: AbortSignal } };
-
-export function signalRequestArgs(
-  signal: AbortSignal | undefined,
-): [] | [SignalRequestOptions] {
+export function withSignal(signal: AbortSignal | undefined): [] | [{ init: { signal: AbortSignal } }] {
   return signal === undefined ? [] : [{ init: { signal } }];
 }
 
-export async function readExecutionOptions(
+export function boolStr(value: boolean | undefined): "true" | "false" | undefined {
+  return value === undefined ? undefined : value ? "true" : "false";
+}
+
+export function stripUndefined<T extends Record<string, unknown>>(obj: T): Partial<T> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out as Partial<T>;
+}
+
+export async function fetchValidated<T>(
+  transport: RoomSdkTransport,
+  path: string,
+  schema: { parse(val: unknown): T },
+  init?: RequestInit,
+): Promise<T> {
+  const base = transport.baseUrl.replace(/\/$/u, "");
+  const res = await transport.resolve(transport.fetch(`${base}${path}`, init));
+  return schema.parse(await res.json());
+}
+
+export function jsonPostInit(method: "POST" | "PUT", body: unknown, signal?: AbortSignal): RequestInit {
+  return {
+    method,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  };
+}
+
+export async function fetchExecutionOptions(
   transport: RoomSdkTransport,
   input: SystemExecutionOptionsQuery & { signal?: AbortSignal },
 ): Promise<SystemExecutionOptionsResponse> {
@@ -30,7 +58,7 @@ export async function readExecutionOptions(
           projectId: input.projectId,
         },
       },
-      ...signalRequestArgs(input.signal),
+      ...withSignal(input.signal),
     ),
   );
 }

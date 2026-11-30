@@ -97,7 +97,10 @@ import { validatePromptAttachmentReferences } from "../projects/attachments.js";
 import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
 import { isHardQueueHeld } from "./thread-parent.js";
 import { hasLiveThreadStopInFlight } from "./thread-lifecycle.js";
-import { ThreadContextClearInProgressError } from "./thread-context-mutation-guard.js";
+import {
+  ThreadCompactionInProgressError,
+  ThreadContextClearInProgressError,
+} from "./thread-context-mutation-guard.js";
 import { assertWorktreeCheckout } from "../environments/environment-engine.js";
 
 interface SendQueuedMessageArgs {
@@ -704,7 +707,8 @@ export async function sendQueuedMessage(
     }
     if (
       isQueuedMessageAutoSendPausedError(error) ||
-      error instanceof ThreadContextClearInProgressError
+      error instanceof ThreadContextClearInProgressError ||
+      error instanceof ThreadCompactionInProgressError
     ) {
       return toThreadQueuedMessage(queuedMessage);
     }
@@ -880,7 +884,8 @@ export async function sendNextQueuedMessageIfPresent(
       isQueuedMessageClaimLostError(error) ||
       isQueuedMessageNotDeliveredError(error) ||
       isQueuedMessageAutoSendPausedError(error) ||
-      error instanceof ThreadContextClearInProgressError
+      error instanceof ThreadContextClearInProgressError ||
+      error instanceof ThreadCompactionInProgressError
     ) {
       deps.logger.debug(
         {

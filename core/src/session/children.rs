@@ -240,9 +240,13 @@ fn replied(r: &Receipt) -> Option<u64> {
 /// that a later turn's completion settled: the parent hears that one instead (F#6649).
 pub(super) fn untold(s: &Session, told: impl Fn(&Receipt) -> bool) -> Vec<(&Receipt, u64)> {
     let ended_at = |r: &Receipt| r.input["ended"].as_u64();
-    let turn = |r: &&Receipt| matches!(r.command.as_str(), "prompt" | "auto");
-    let completed = (s.receipts.values().filter(turn))
-        .filter(|r| r.state == "completed")
+    // Only a completion its parent hears of settles a failure: not an empty or unreported self-started turn.
+    let reports = |r: &&Receipt| {
+        r.state == "completed"
+            && r.error.is_none()
+            && (r.command == "prompt" || (r.input["report"] == true && replied(r).is_some()))
+    };
+    let completed = (s.receipts.values().filter(reports))
         .filter_map(ended_at)
         .max();
     let settled =
@@ -293,15 +297,13 @@ fn failure(r: &Receipt) -> bool {
 /// How a due turn reaches its parent (#1395): `None` when its reply only repeats the one the parent last got, so it is
 /// marked reported, unsent; else the key to remember once it is sent (null for an interruption or empty reply).
 /// A turn a message from its parent started or steered, and an archived or closing child's, always reports, except a
-/// failure with the same cause as the last one its parent got: a crash ends every queued prompt alike (#700).
+/// failure like the last one its parent got that ended with another within a second: one crash ends every queued prompt
+/// alike (#700). Otherwise a failure repeats only one with the same cause, never one without a cause.
 pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cause = |x: &Receipt| (x.error.as_deref().map(words)).filter(|e| !e.is_empty());
     let key = if failure(r) {
-        Some(format!(
-            "{}\n{}",
-            r.state,
-            words(r.error.as_deref().unwrap_or_default())
-        ))
+        Some(format!("failed\n{}", cause(r).unwrap_or_default()))
     } else {
         (s.replies.iter())
             .find(|(id, _)| *id == r.request_id && r.state == "completed" && r.error.is_none())
@@ -318,10 +320,26 @@ pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
             && x.input["target_request_id"] == r.request_id.as_str()
             && from_parent(&x.input)
     };
+    let ended_at = |x: &Receipt| x.input["ended"].as_u64();
+    let same_crash = || {
+        ended_at(r).is_some_and(|at| {
+            (s.receipts.values()).any(|x| {
+                x.request_id != r.request_id
+                    && failure(x)
+                    && cause(x) == cause(r)
+                    && ended_at(x).is_some_and(|t| t <= at && at - t <= 1000)
+            })
+        })
+    };
+    let asked = from_parent(&r.input) || s.receipts.values().any(steered);
     let repeat = key.is_some()
         && key == s.told_reply
         && !(s.archived || s.close_request.is_some() || s.state == SessionState::Closed)
-        && (failure(r) || (!from_parent(&r.input) && !s.receipts.values().any(steered)));
+        && if failure(r) {
+            same_crash() || (!asked && cause(r).is_some())
+        } else {
+            !asked
+        };
     (!repeat).then(|| json!(key))
 }
 

@@ -14,9 +14,23 @@ import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { seedHost, seedPrimaryHost } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
-import { checksOutCrlf } from "../../src/services/cloudroom/project-copy.js";
+import { checksOutCrlf, repoPlace } from "../../src/services/cloudroom/project-copy.js";
 import { landForkCode, sourceCode } from "../../src/services/cloudroom/fork.js";
-import { allowance, applyChanges, cloudChanges, cloudFile, codexLineage, conversationParser, download, moveAntigravityConversation, moveAntigravityWorkspace, packChangesCommand, saveCloudImages } from "../../src/services/cloudroom/teleport-local.js";
+import {
+  allowance,
+  applyChanges,
+  cloudChanges,
+  cloudFile,
+  codexLineage,
+  conversationParser,
+  download,
+  packChangesCommand,
+  saveCloudImages,
+} from "../../src/services/cloudroom/teleport-local.js";
+import {
+  moveAntigravityConversation,
+  moveAntigravityWorkspace,
+} from "@cloudroom/process-utils/antigravity-status";
 
 it("Teleport to Local never overwrites Mac work and never writes into .git", async () => {
   const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-local-"));
@@ -344,6 +358,11 @@ it("Antigravity's saved workspace moves to the Local folder, so its commands run
   expect(local.toString("latin1")).toContain("$" + id + ":"); // the rest is untouched
   expect(local.toString("latin1").endsWith("\x92\x01\x13default-cli-project")).toBe(true);
   expect(moveAntigravityWorkspace(cloud, "/tmp/agyrepro/co", "/elsewhere")).toEqual(cloud);
+  // Without `from`, the first saved folder moves (#3060); one already there, or all of /, stays as it came.
+  expect(moveAntigravityWorkspace(cloud, undefined, to)).toEqual(local);
+  expect(moveAntigravityWorkspace(local, undefined, to)).toEqual(local);
+  const root = Buffer.from("3a0866696c653a2f2f2f", "hex"); // field 7: file:///
+  expect(moveAntigravityWorkspace(root, undefined, to)).toEqual(root);
   // A 10-byte varint (a negative int64) is valid protobuf and is kept as it came.
   const negative = Buffer.from([0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
   expect(moveAntigravityWorkspace(Buffer.concat([negative, cloud]), "/tmp/agyrepro/code", to)).toEqual(Buffer.concat([negative, local]));
@@ -426,4 +445,37 @@ it("Cloud chat file copies go only where no sandbox can write, never through a l
       rmSync(temp, { recursive: true, force: true });
     }
   });
+});
+
+it.skipIf(process.platform !== "linux")("Teleport to Local lands a monorepo package's Cloud changes at their real repo paths (#626)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "teleport-monorepo-"));
+  const mac = join(home, "mac"), cloud = join(home, "cloud"), pkg = join(mac, "gems/pkg");
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args]).toString().trim();
+  const write = (folder: string, text: string) => (path: string) => {
+    mkdirSync(dirname(join(folder, path)), { recursive: true });
+    writeFileSync(join(folder, path), text);
+  };
+  try {
+    mkdirSync(mac);
+    git(mac, "init", "-q");
+    ["gems/pkg/lib/x.rb", "gems/other/y.rb"].forEach(write(mac, "base"));
+    git(mac, "add", ".");
+    git(mac, "commit", "-qm", "base");
+    // The Cloud clone holds the whole repo; the Mac project is the gems/pkg folder, with an uncommitted edit next door.
+    execFileSync("git", ["clone", "-q", mac, cloud]);
+    ["gems/pkg/lib/x.rb", "gems/other/y.rb", ".github/ci.yml", "gems/pkg/.cloudroom/planted"].forEach(write(cloud, "cloud"));
+    write(mac, "mac")("gems/other/y.rb");
+
+    const place = (await repoPlace(pkg))!;
+    expect(place.prefix).toBe("gems/pkg/");
+    const changes = await cloudChanges(localCloud(home), cloud, git(pkg, "rev-parse", "HEAD"), Date.now(), undefined, "https://github.com/acme/app");
+    expect(changes.top).toBe(true);
+    expect(await applyChanges(pkg, changes.archive, "run", changes.base, place.top)).toEqual(["gems/other/y.rb"]);
+    const read = (path: string) => readFileSync(join(mac, path), "utf8");
+    expect([read("gems/pkg/lib/x.rb"), read(".github/ci.yml"), read("gems/other/y.rb")]).toEqual(["cloud", "cloud", "mac"]);
+    expect(read("gems/pkg/.cloudroom/teleport/run/gems/other/y.rb")).toBe("cloud");
+    expect([existsSync(join(pkg, "gems")), existsSync(join(pkg, ".cloudroom/planted"))]).toEqual([false, false]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
 });

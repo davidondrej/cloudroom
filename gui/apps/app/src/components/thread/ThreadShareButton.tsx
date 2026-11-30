@@ -4,6 +4,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
+import { Switch } from "@cloudroom/shared-ui/switch";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
@@ -44,15 +45,19 @@ export function ThreadShareButton({ threadId }: { threadId: string }) {
       if (created) copy(value.url);
     },
   });
+  const autoUpdate = useMutation({
+    mutationFn: (enabled: boolean) => sdk.cloudroom.setShareAutoUpdate(threadId, enabled),
+    onSuccess: (value) => client.setQueryData(queryKey, value),
+  });
   const stop = useMutation({
     mutationFn: () => sdk.cloudroom.stopSharingThread(threadId),
     onSuccess: () => client.setQueryData(queryKey, null),
   });
   const link = share.data ?? null;
-  const error = save.error ?? stop.error;
-  const busy = save.isPending || stop.isPending;
+  const error = save.error ?? autoUpdate.error ?? stop.error;
+  const busy = save.isPending || autoUpdate.isPending || stop.isPending;
   return (
-    <Popover open={open} onOpenChange={(next) => { setOpen(next); if (next) clicked(threadId, "opened"); else { save.reset(); stop.reset(); } }}>
+    <Popover open={open} onOpenChange={(next) => { setOpen(next); if (next) clicked(threadId, "opened"); else { save.reset(); autoUpdate.reset(); stop.reset(); } }}>
       <PopoverTrigger asChild>
         <Button
           type="button"
@@ -87,18 +92,40 @@ export function ThreadShareButton({ threadId }: { threadId: string }) {
             {PROMISES.map((promise) => (
               <li key={promise} className="flex items-center gap-2 text-xs text-muted-foreground"><Icon name="Check" className="size-3.5 shrink-0 text-primary-text" />{promise}</li>
             ))}
+            {!link ? (
+              <li className="flex items-center gap-2 text-xs text-muted-foreground"><Icon name="Check" className="size-3.5 shrink-0 text-primary-text" />Future replies update this link until you turn it off.</li>
+            ) : null}
           </ul>
           {error ? <p className="text-xs text-destructive">{error.message}</p> : null}
           {link ? (
-            <div className="flex items-center gap-3 border-t border-border pt-3 text-xs">
-              <span className="text-muted-foreground">Snapshot from {formatRelativeTime({ timestamp: Date.parse(link.updatedAt), now: Date.now() })}</span>
-              <button type="button" disabled={busy} onClick={() => save.mutate()} className="flex items-center gap-1 text-foreground hover:underline disabled:opacity-50">
-                <Icon name="RotateCcw" className="size-3" />{save.isPending ? "Updating…" : "Update"}
-              </button>
-              <button type="button" disabled={busy} onClick={() => stop.mutate()} className="ml-auto text-destructive hover:underline disabled:opacity-50">
-                {stop.isPending ? "Stopping…" : "Stop sharing"}
-              </button>
-            </div>
+            <>
+              {link.canUpdate === false ? (
+                <p className="text-xs text-muted-foreground">Updates from the computer that started it.</p>
+              ) : (
+                <label className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-foreground">Auto-update after replies</span>
+                  <Switch
+                    checked={Boolean(link.autoUpdate)}
+                    disabled={busy}
+                    aria-label="Auto-update share link after replies"
+                    onCheckedChange={(enabled) => autoUpdate.mutate(enabled)}
+                  />
+                </label>
+              )}
+              <div className="flex items-center gap-3 border-t border-border pt-3 text-xs">
+                <span className="text-muted-foreground">
+                  {link.canUpdate === false || link.autoUpdate ? "Updated" : "Snapshot from"} {formatRelativeTime({ timestamp: Date.parse(link.updatedAt), now: Date.now() })}
+                </span>
+                {link.canUpdate === false ? null : (
+                  <button type="button" disabled={busy} onClick={() => save.mutate()} className="flex items-center gap-1 text-foreground hover:underline disabled:opacity-50">
+                    <Icon name="RotateCcw" className="size-3" />{save.isPending ? "Updating…" : "Update"}
+                  </button>
+                )}
+                <button type="button" disabled={busy} onClick={() => stop.mutate()} className="ml-auto text-destructive hover:underline disabled:opacity-50">
+                  {stop.isPending ? "Stopping…" : "Stop sharing"}
+                </button>
+              </div>
+            </>
           ) : signedIn ? (
             <Button type="button" disabled={busy || share.isPending} onClick={() => save.mutate()}>{save.isPending ? "Creating link…" : "Create link"}</Button>
           ) : (

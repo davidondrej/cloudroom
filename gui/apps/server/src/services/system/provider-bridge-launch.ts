@@ -1,7 +1,9 @@
 import { getAppSettings, getHost } from "@cloudroom/db";
+import { isWindowsHostPath } from "@cloudroom/domain";
 import { type HostDaemonBridgeLaunch } from "@cloudroom/host-daemon-contract";
 import { ApiError } from "../../errors.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
+import { getHostPathFlavorForHost } from "../lib/host-path.js";
 import type { ProviderRegistration } from "../providers/provider-registry.js";
 import type { AppDeps } from "../../types.js";
 
@@ -46,8 +48,10 @@ export function resolveBridgeLaunchForProviderId(
 }
 
 export function requireBridgeLaunchForProviderId(
-  deps: Pick<AppDeps, "config" | "providerRegistry" | "pluginHostArtifacts"> &
-    Partial<Pick<AppDeps, "db">>,
+  deps: Pick<
+    AppDeps,
+    "config" | "db" | "hub" | "providerRegistry" | "pluginHostArtifacts"
+  >,
   providerId: string,
   hostId?: string,
 ): HostDaemonBridgeLaunch {
@@ -59,7 +63,10 @@ export function requireBridgeLaunchForProviderId(
       `Provider "${providerId}" has no bridge to run on. Its plugin may be disabled or still building.`,
     );
   }
-  if (hostId !== undefined) assertLaunchRunsOnHost(deps, providerId, hostId);
+  if (hostId !== undefined) {
+    assertLaunchRunsOnHost(deps, providerId, hostId);
+    assertLaunchPathsFitHost(deps, providerId, hostId);
+  }
   return bridgeLaunch;
 }
 
@@ -107,6 +114,47 @@ function assertLaunchRunsOnHost(
       (other
         ? `Use provider "${other.info.id}" there instead.`
         : "Start it on this computer, or pick a provider that runs on that machine."),
+  );
+}
+
+/**
+ * A custom ACP agent set up on Windows can carry a Windows command or folder.
+ * Linux and macOS spawn it as given and fail with a bare `ENOENT` (#3111).
+ * The reverse is not checked: Windows reads `/x` as a path on the current
+ * drive, so a POSIX-looking path can run there.
+ */
+function assertLaunchPathsFitHost(
+  deps: Pick<AppDeps, "db" | "hub" | "providerRegistry">,
+  providerId: string,
+  hostId: string,
+): void {
+  const registration = deps.providerRegistry.get(providerId);
+  const spec = registration?.bridgeOptions.acpLaunchSpec;
+  if (
+    !registration ||
+    typeof spec !== "object" ||
+    spec === null ||
+    Array.isArray(spec)
+  ) {
+    return;
+  }
+  const windowsPath = [spec.command, spec.cwd].find(
+    (value): value is string =>
+      typeof value === "string" &&
+      (isWindowsHostPath(value) || value.includes("\\")),
+  );
+  if (
+    windowsPath === undefined ||
+    getHostPathFlavorForHost(deps, hostId) === "windows"
+  ) {
+    return;
+  }
+  const machine = getHost(deps.db, hostId)?.name || hostId;
+  throw new ApiError(
+    409,
+    "provider_unavailable_on_host",
+    `${registration.info.displayName} (provider "${providerId}") can't start on ${machine}: it launches from the Windows path ${windowsPath}, which only works on Windows. ` +
+      `Change that path to one that exists on ${machine} or to a command on its PATH (for a custom agent: ACP providers → Custom agents), or start it on a Windows computer.`,
   );
 }
 

@@ -695,11 +695,31 @@ function buildPendingSteerRows(
     const accepted = acceptedById.get(event.requestId);
     if (accepted !== undefined) continue;
 
-    const rejMeta =
-      rejectedById.get(event.requestId) ?? legacyRejectedMeta.get(event.requestId);
-    if (rejMeta) {
+    const rejected = rejectedById.get(event.requestId);
+    if (rejected) {
+      if (rejected.reason !== "turn_busy") {
+        out.push(
+          ...buildClientUserRows(
+            event,
+            rejected.meta,
+            "rejected",
+            undefined,
+            threadStatus,
+          ),
+        );
+      }
+      continue;
+    }
+    const legacyMeta = legacyRejectedMeta.get(event.requestId);
+    if (legacyMeta) {
       out.push(
-        ...buildClientUserRows(event, rejMeta, "rejected", undefined, threadStatus),
+        ...buildClientUserRows(
+          event,
+          legacyMeta,
+          "rejected",
+          undefined,
+          threadStatus,
+        ),
       );
       continue;
     }
@@ -937,6 +957,7 @@ export function foldEvents(
 
     // Rejected client request
     if (event.type === "client/turn/rejected") {
+      if (event.reason === "turn_busy") continue;
       const req = clientReqById.get(event.requestId);
       if (req) {
         for (const r of buildClientUserRows(

@@ -3379,26 +3379,70 @@ export function hasTurnContextCompaction(
   );
 }
 
-// Matches the timeline: one "Context compacted" row per turn.
-export function countContextCompactions(
-  db: DbConnection,
-  args: ListContextWindowUsageRowsArgs,
-): number {
+/** True while this turn has a started contextCompaction item that has not completed yet. */
+export function hasOpenTurnContextCompaction(
+  db: DbQueryConnection,
+  args: { threadId: string; turnId: string },
+): boolean {
+  const started = db
+    .select({ sequence: events.sequence })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, args.threadId),
+        eq(events.type, "item/started"),
+        eq(events.itemKind, "contextCompaction"),
+        eq(events.turnId, args.turnId),
+        sql`${events.parentToolCallId} IS NULL`,
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(1)
+    .get();
+  if (!started) return false;
   return (
     db
-      .select({ count: sql<number>`COUNT(DISTINCT ${events.turnId})` })
+      .select({ sequence: events.sequence })
       .from(events)
       .where(
         and(
           eq(events.threadId, args.threadId),
+          eq(events.type, "item/completed"),
+          eq(events.itemKind, "contextCompaction"),
+          eq(events.turnId, args.turnId),
+          sql`${events.parentToolCallId} IS NULL`,
+          gt(events.sequence, started.sequence),
+        ),
+      )
+      .limit(1)
+      .get() === undefined
+  );
+}
+
+// Matches the timeline: one "Context compacted" row per turn.
+// One query per signal: with the OR, SQLite walks every event in the thread.
+export function countContextCompactions(
+  db: DbConnection,
+  args: ListContextWindowUsageRowsArgs,
+): number {
+  const compactionTurns = (signal: SQL | undefined) =>
+    db
+      .select({ turnId: events.turnId })
+      .from(events)
+      .where(
+        and(
+          eq(events.threadId, args.threadId),
+          signal,
           gte(events.sequence, args.sequenceStart),
           sql`${events.parentToolCallId} IS NULL`,
           isNotNestedTurnUsageEvent,
-          isContextCompaction,
         ),
-      )
-      .get()?.count ?? 0
-  );
+      );
+  const rows = unionAll(
+    compactionTurns(eq(events.type, "thread/compacted")),
+    compactionTurns(and(eq(events.type, "item/completed"), eq(events.itemKind, "contextCompaction"))),
+  ).all();
+  return new Set(rows.flatMap((row) => (row.turnId === null ? [] : [row.turnId]))).size;
 }
 
 /** The newest point where the agent lost its earlier messages: a compaction or a clear. 0 when there is none. */

@@ -3,9 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Route, Routes, useNavigate } from "react-router";
 import {
   defaultAppTheme,
-  defaultExperiments,
   type AppTheme,
-  type Experiments,
   defaultAppSettings,
   type AppSettings,
 } from "@cloudroom/domain";
@@ -15,7 +13,6 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import { VoiceInputSettingsSectionContent } from "@/components/settings/VoiceInputSettingsSection";
 import { ArchivedThreadsSettingsSection } from "@/components/settings/ArchivedThreadsSettingsSection";
-import { CommunitySettingsSection } from "@/components/settings/CommunitySettingsSection";
 import { KeyboardSettingsSection } from "@/components/settings/KeyboardSettingsSection";
 import { MarketplacesSettingsSection } from "@/components/settings/MarketplacesSettingsSection";
 import { ProjectsSettingsSection } from "@/components/settings/ProjectsSettingsSection";
@@ -24,10 +21,7 @@ import {
   type SettingsStoryRoute,
   useSettingsStoryRoute,
 } from "../../.ladle/story-settings-chrome";
-import {
-  SettingsStoryFixtures,
-  SettingsUpdatesStory,
-} from "../../.ladle/settings-story-fixtures";
+import { SettingsStoryFixtures } from "../../.ladle/settings-story-fixtures";
 import type { ThemePreference } from "@/hooks/useTheme";
 import type { AudioInputDeviceOption } from "@/hooks/useAudioInputDevices";
 import type { PreferredAudioInputDeviceId } from "@/lib/audio-input-device-preference";
@@ -38,7 +32,6 @@ import {
 import {
   AppearanceSettingsSection,
   PrivacySettingsSection,
-  ExperimentsSettingsSection,
   GeneralSettingsSection,
   LocalOpenTargetSettingsSection,
   MachinesSettingsPage,
@@ -132,13 +125,10 @@ function useSettingsStoryState() {
     useState<StoredTargetId>("finder");
   const [fileTargetId, setFileTargetId] =
     useState<StoredTargetId>("default-app");
-  const [experiments, setExperiments] =
-    useState<Experiments>(defaultExperiments);
 
   return {
     appearance,
     directoryTargetId,
-    experiments,
     fileTargetId,
     managedBranchPrefix,
     navigateToThreadAfterCreate,
@@ -153,7 +143,6 @@ function useSettingsStoryState() {
     showDiagnosticEvents,
     setAppearance,
     setDirectoryTargetId,
-    setExperiments,
     setFileTargetId,
     setManagedBranchPrefix,
     setNavigateToThreadAfterCreate,
@@ -287,20 +276,6 @@ function FilePreferencesStory() {
   );
 }
 
-function ExperimentsStory() {
-  const state = useSettingsStoryState();
-
-  return (
-    <ExperimentsSettingsSection
-      disabled={false}
-      experiments={state.experiments}
-      onExperimentChange={(key, enabled) =>
-        state.setExperiments((current) => ({ ...current, [key]: enabled }))
-      }
-    />
-  );
-}
-
 function ProvidersSettingsStory() {
   const [generalSettings, setGeneralSettings] =
     useState<AppSettings>(defaultAppSettings);
@@ -348,14 +323,8 @@ function SettingsStoryContent({ route }: { route: SettingsStoryRoute }) {
       return <ProjectsSettingsSection />;
     case "machines":
       return <MachinesSettingsPage />;
-    case "updates":
-      return <SettingsUpdatesStory />;
-    case "experiments":
-      return <ExperimentsStory />;
     case "marketplaces":
       return <MarketplacesSettingsSection />;
-    case "community":
-      return <CommunitySettingsSection />;
     case "archived":
       return <ArchivedThreadsSettingsSection />;
     case "general":

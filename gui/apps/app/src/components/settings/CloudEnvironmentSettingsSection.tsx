@@ -1,5 +1,5 @@
 import { useGitlabConnection } from "@/hooks/useGitlabConnection";
-import { COMPUTER, COMPUTER_TITLE } from "@cloudroom/domain";
+import { COMPUTER, COMPUTER_TITLE, defaultExperiments } from "@cloudroom/domain";
 import { useEffect, useRef, useState, type ClipboardEvent, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { CloudEnvironment, CloudEnvironmentChange, CloudSkillsChange, CloudSkillsSource } from "@cloudroom/sdk/browser";
@@ -10,7 +10,9 @@ import { Input } from "@cloudroom/shared-ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
+import { useUpdateExperiments } from "@/hooks/mutations/settings-mutations";
 import { useCloudroomAccount, useSetCopyLogins } from "@/hooks/queries/cloudroom-queries";
+import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { sdk } from "@/lib/sdk";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
@@ -81,6 +83,7 @@ export function CloudEnvironmentSettingsSection() {
           <ReposCard repos={data.repos} busy={update.isPending} onChange={(change) => update.mutateAsync(change)} />
           <SetupScriptCard setup={data.setup} keys={data.variables.map((variable) => variable.name)} onSave={(setup) => update.mutateAsync({ action: "setup", setup })} />
           <CommitEmailCard email={data.commitEmail} onSave={(email) => update.mutateAsync({ action: "commitEmail", email })} />
+          <CloudSuggestionsCard />
         </>
       )}
       {update.error && (
@@ -206,6 +209,8 @@ function GithubCard({ synced }: { synced: number }) {
     void queryClient.invalidateQueries({ queryKey: ["cloudroom-github-repos"] });
   }, [connected, queryClient]);
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["cloudroom-github-auth"] });
+  // A connect, copy, or disconnect may change the account: drop the old one so its warning never flashes after a switch.
+  const settled = () => { void queryClient.resetQueries({ queryKey: ["cloudroom-github-account"] }); return refresh(); };
   // Always connects through the Cloudroom Agents GitHub App (#2084), where users pick all or specific repos.
   const connect = useMutation({
     mutationFn: async () => {
@@ -213,14 +218,14 @@ function GithubCard({ synced }: { synced: number }) {
       const result = await sdk.cloudroom.githubLogin(requestId.current);
       if (result.state === "waiting" && result.verification_url && new URL(result.verification_url).origin !== "https://github.com") throw new Error("Unexpected GitHub sign-in page.");
     },
-    onSettled: refresh,
+    onSettled: settled,
   });
   const copyMac = useMutation({
     mutationFn: (expectedLogin: string | null) => sdk.cloudroom.copyMacGithub(expectedLogin),
-    onSettled: refresh,
+    onSettled: settled,
   });
   const cancel = useMutation({ mutationFn: () => sdk.cloudroom.cancelGithubLogin(requestId.current ?? status.data?.login_id ?? ""), onSettled: refresh });
-  const disconnect = useMutation({ mutationFn: () => sdk.cloudroom.disconnectGithub(), onSettled: refresh });
+  const disconnect = useMutation({ mutationFn: () => sdk.cloudroom.disconnectGithub(), onSettled: settled });
   const code = state === "waiting" ? status.data?.user_code : null;
   const url = state === "waiting" ? status.data?.verification_url : null;
   const openGithub = (page: string | null | undefined) => { if (page && new URL(page).origin === "https://github.com") openUrlInExternalBrowser(page); };
@@ -295,7 +300,7 @@ function GithubCard({ synced }: { synced: number }) {
             )}
           </div>
         )}
-        {connected && user?.missingWorkflowScope && (
+        {connected && !status.isError && user?.missingWorkflowScope && (
           <div className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs">
             <Icon name="AlertTriangle" className="mt-px size-3.5 shrink-0 text-warning-text" aria-hidden />
             <p className="text-foreground">Can't push GitHub Actions workflow changes. This login is missing GitHub's <code className="font-mono">workflow</code> permission. Click <span className="font-medium">Switch to GitHub App</span> to fix it.</p>
@@ -919,6 +924,37 @@ function CommitEmailCard({ email, onSave }: { email: string; onSave: (email: str
           {saving ? "Saving…" : dirty ? "Save" : "Saved"}
         </Button>
       </form>
+    </Card>
+  );
+}
+
+/** Off switch for laptop hints (docs/scopes/laptop-hints.md). Keeps the persisted hideLaptopHints key. */
+function CloudSuggestionsCard() {
+  const config = useSystemConfig();
+  const updateExperiments = useUpdateExperiments();
+  const experiments = config.data?.experiments ?? defaultExperiments;
+  const enabled = !experiments.hideLaptopHints;
+  return (
+    <Card
+      icon="Cloud"
+      title="Cloud suggestions"
+      description={`Suggest Cloud when your ${COMPUTER} is low on battery, memory, or disk, or the internet is patchy.`}
+      action={
+        <Switch
+          aria-label="Cloud suggestions"
+          checked={enabled}
+          disabled={config.data === undefined || updateExperiments.isPending}
+          onCheckedChange={(on) =>
+            updateExperiments.mutate({ ...experiments, hideLaptopHints: !on })
+          }
+        />
+      }
+    >
+      {updateExperiments.error && (
+        <p role="alert" className="border-t border-border px-4 py-3 text-xs text-destructive-text">
+          {errorText(updateExperiments.error)}
+        </p>
+      )}
     </Card>
   );
 }

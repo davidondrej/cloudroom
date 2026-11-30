@@ -13,7 +13,7 @@ import { similarThreads, type StartedThread } from "./skill-repeats.js";
 import { clip, purposeModels } from "./thread-purpose.js";
 
 // Skill suggestions (docs/scopes/skill-suggestions.md): when a thread finishes a job the user keeps asking for by hand,
-// the app offers to save it as a skill. Only for accounts in the bottom 20% by skills run per agent. A text match on
+// the app offers to save it as a skill. Only for accounts in the bottom 30% by skills run per agent. A text match on
 // this computer picks the look-alike threads for free; one small-model call, at most once a day, confirms them.
 
 const DAY = 86_400_000;
@@ -23,6 +23,8 @@ const MAX_ANSWERED = 300, MAX_CACHED_THREADS = 200;
 const NAME = /^[a-z0-9]+(-[a-z0-9]+){0,2}$/u;
 const FILE = "cloudroom-skill-suggestions.json";
 const HAND_STARTED = /^(phone_|[0-9a-f]{8}-[0-9a-f]{4}-)/u;
+/** What "Save as skill" sends, in David's words (2026-11-30). */
+const CREATE_SKILL_PROMPT = "turn what we're doing here into a new Agent Skill (either global or project-specific, whatever makes sense), so that the next time we're doing this process it's faster & smoother, and this skill auto-loads when relevant. keep the skill very short & focused.";
 
 export interface SkillSuggestion {
   /** The skill's name, like `release`. */
@@ -31,7 +33,7 @@ export interface SkillSuggestion {
   what: string;
   /** How many threads asked for this job, with this one. */
   count: number;
-  /** The message that asks this thread's agent to write the skill. */
+  /** The message "Save as skill" sends to this thread's agent. */
   prompt: string;
 }
 type Kept = { threadId: string; seq: number; suggestion: SkillSuggestion; threads: string[] };
@@ -51,7 +53,7 @@ async function readState(deps: AppDeps): Promise<State> {
 }
 const writeState = (deps: AppDeps, state: State) => writeFile(file(deps), JSON.stringify(state), { mode: 0o600 });
 
-/** Whether the website ranks this account in the bottom 20%. Asked once a week; a failed ask waits an hour. */
+/** Whether the website ranks this account in the bottom 30%. Asked once a week; a failed ask waits an hour. */
 async function inBottom(deps: AppDeps, state: State, now: number): Promise<boolean> {
   const account = await cloudroom(deps).sandboxes.account().catch(() => null);
   if (!account) return false;
@@ -146,7 +148,7 @@ async function suggest(deps: AppDeps, threadId: string, seq: number, now = Date.
   if (!answer?.repeat || same[0] !== mine || same.length < 3 || !NAME.test(name) || !what) return null;
   const suggestion: SkillSuggestion = {
     name, what, count: same.length,
-    prompt: renderTemplate("createSkillFromRepeats", { name, what, threads: same.slice(1).map((thread) => `- ${thread.id}: ${clip(thread.title, 80)}`).join("\n") }),
+    prompt: CREATE_SKILL_PROMPT,
   };
   state.kept = { threadId, seq, suggestion, threads: same.map((thread) => thread.id) };
   await writeState(deps, state);

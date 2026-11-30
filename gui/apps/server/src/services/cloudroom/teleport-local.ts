@@ -5,7 +5,6 @@ import { existsSync } from "node:fs";
 import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, sep } from "node:path";
-import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import {
@@ -26,6 +25,7 @@ import { chatImagePaths, getHostPathComparisonKey, legacyChatFileCopySegments, P
 import { chatFileCopyPath, readRegularFile } from "@cloudroom/config/chat-file-copies";
 import { gitSafetyArgs } from "@cloudroom/host-workspace";
 import { folderOpenerCommand, tarCommand } from "@cloudroom/process-utils";
+import { moveAntigravityConversation } from "@cloudroom/process-utils/antigravity-status";
 import type { CreateThreadEnvironmentArgs } from "@cloudroom/server-contract";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
@@ -45,7 +45,7 @@ import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { requireHostDataDir, saveChatFileCopyForThread } from "../threads/thread-storage.js";
 import { cloudroom } from "./commands.js";
 import { RECORD_VALUES, values, type CloudroomClient } from "./client.js";
-import { SKIPPED } from "./project-copy.js";
+import { clonePlace, projectRepository, remoteKey, SKIPPED } from "./project-copy.js";
 import { claudeTranscriptThrough, cloudForkPoint, FORK_HARNESSES, isFiles, localCheckpoint, sourceCode } from "./fork.js";
 import { binding, localTeleports, teleportProgress } from "./store.js";
 
@@ -148,9 +148,10 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   const lineage = harness === "codex" ? await codexLineage(client, vmPath) : [];
   const allowed = allowance();
   const local = { branch: await git(environment.path, ["branch", "--show-current"]), head: await git(environment.path, ["rev-parse", "HEAD"]) };
+  const place = await clonePlace(environment.path, await projectRepository(deps, thread.projectId, environment.path));
   const [session, changes, parents] = await Promise.all([
     download(client, vmPath, allowed),
-    cloudChanges(client, cloud.path, local.head, thread.createdAt, allowed),
+    cloudChanges(client, cloud.path, local.head, thread.createdAt, allowed, place?.repository),
     downloadEach(client, lineage, allowed),
   ]);
   step("copying");
@@ -168,7 +169,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   else if (harness === "acp-opencode") await importOpenCode(deps, threadId, environment, nativeId, session);
   else await installNative(harness, nativeId, vmPath, session, environment.path);
   const aside = randomUUID();
-  const kept = await applyChanges(environment.path, changes.archive, aside, changes.base);
+  const kept = await applyChanges(environment.path, changes.archive, aside, changes.base, changes.top ? place?.top : undefined);
   // The freeze still holds and nothing new was queued, so nothing sent meanwhile is lost.
   await frozen?.check();
   step("switching");
@@ -194,7 +195,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     // The agent's next turn, a queued one too, starts with this note (#1818).
     appendThreadEventInTransaction(tx, {
       threadId, environmentId: environment.id, type: "system/operation", scope: threadScope(),
-      data: { operation: THREAD_TELEPORT_LOCAL_OPERATION, operationId: createEventId(), status: "completed", message: "Moved to Local", metadata: { seed: [handoffNote(cloud, local, kept, aside)] } },
+      data: { operation: THREAD_TELEPORT_LOCAL_OPERATION, operationId: createEventId(), status: "completed", message: "Moved to Local", metadata: { seed: [handoffNote(cloud, local, kept, aside, changes.top)] } },
     });
   });
   hub.flushInto(deps.hub);
@@ -210,7 +211,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
 }
 
 /** What the resumed agent can't see for itself after Teleport to Local. */
-function handoffNote(cloud: { branch: string | null; head: string | null }, local: { branch: string | null; head: string | null }, kept: string[], aside: string): PromptInput {
+function handoffNote(cloud: { branch: string | null; head: string | null }, local: { branch: string | null; head: string | null }, kept: string[], aside: string, top = false): PromptInput {
   const at = ({ branch, head }: typeof cloud) => [branch?.trim() && `branch ${branch.trim()}`, head?.trim() && `commit ${head.trim().slice(0, 12)}`].filter(Boolean).join(", ");
   const lines = [
     "[Teleport to Local]",
@@ -222,6 +223,7 @@ function handoffNote(cloud: { branch: string | null; head: string | null }, loca
     at(cloud) && `Cloud: ${at(cloud)}.`,
     at(local) && `Here: ${at(local)}.`,
     "Cloudroom copied the Cloud changes here as uncommitted edits.",
+    top && "This folder is part of a larger repo, so they landed at their paths from the repo's top folder, and file paths below start there.",
     "They may include earlier Cloud commits.",
     "Review them before committing.",
     ...kept.length ? [
@@ -321,9 +323,10 @@ async function landLocalForkCode(deps: AppDeps, client: CloudroomClient, source:
     : requested.type === "host" && requested.workspace.type === "unmanaged" && !switching ? requested.workspace.path ?? folder
     : checkout;
   if (path) {
-    const changes = await cloudChanges(client, cloudPath, await git(path, ["rev-parse", "HEAD"]), source.createdAt);
-    const conflicts = (await applyChanges(path, changes.archive, id, changes.base)).length;
-    return { environment: requested, note: `Cloudroom copied the files the Cloud thread changed into this folder.${conflicts ? ` ${conflicts} of them also changed here, so the Cloud copies are in .cloudroom/teleport/${id}/.` : ""}` };
+    const place = await clonePlace(path, await projectRepository(deps, source.projectId, path));
+    const changes = await cloudChanges(client, cloudPath, await git(path, ["rev-parse", "HEAD"]), source.createdAt, undefined, place?.repository);
+    const conflicts = (await applyChanges(path, changes.archive, id, changes.base, changes.top ? place?.top : undefined)).length;
+    return { environment: requested, note: `Cloudroom copied the files the Cloud thread changed into ${changes.top ? "this repo, at their paths from its top folder" : "this folder"}.${conflicts ? ` ${conflicts} of them also changed here, so the Cloud copies are in .cloudroom/teleport/${id}/.` : ""}` };
   }
   const personal = source.projectId === PERSONAL_PROJECT_ID || (requested.type === "host" && requested.workspace.type === "personal")
     || (requested.type === "provider" && requested.environmentProviderId === DEFAULT_ENVIRONMENT_PROVIDER_ID.personalWorkspace);
@@ -642,7 +645,9 @@ if sum(sizes.values()) > limit:
 
 const mb = (bytes: number) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1024 ** 2))} MB`;
 
-export async function cloudChanges(client: CloudroomClient, workspace: string, localHead: string | null, since: number, allowed: number | Allowance = MAX_DOWNLOAD_MB): Promise<{ archive: Buffer; base: string | null }> {
+/** `repository`: the cloud repo whose top a Mac subfolder project's paths start at (#626). `top` says the cloud folder is
+ *  that repo's top, by Git: its origin is that repo, or it shares history with the Mac's commit. */
+export async function cloudChanges(client: CloudroomClient, workspace: string, localHead: string | null, since: number, allowed: number | Allowance = MAX_DOWNLOAD_MB, repository?: string | null): Promise<{ archive: Buffer; base: string | null; top: boolean }> {
   const head = localHead?.trim();
   const id = randomUUID();
   const archive = `.cache/cloudroom/teleport-local-${id}.tgz`;
@@ -652,7 +657,10 @@ export async function cloudChanges(client: CloudroomClient, workspace: string, l
   const command = [
     `cd ${quote(workspace)} || exit 1`,
     "mkdir -p ~/.cache/cloudroom",
+    "origin=",
     "if git rev-parse --git-dir >/dev/null 2>&1; then",
+    // A repo's top folder prints its origin, or `-` without one.
+    repository ? `  [ -n "$(git rev-parse --show-prefix 2>/dev/null)" ] || origin=$(git remote get-url origin 2>/dev/null || echo -)` : "",
     "  proven=0; base=$(git reflog --format=%H HEAD 2>/dev/null | tail -n 1); [ -n \"$base\" ] || base=HEAD",
     head && /^[0-9a-f]{40,64}$/.test(head) ? `  git cat-file -e '${head}^{commit}' 2>/dev/null && shared=$(git merge-base HEAD ${head} 2>/dev/null) && { base=$shared; proven=1; }` : "",
     `  { git diff -z --name-only --no-renames --diff-filter=d "$base"; git ls-files -z --others --exclude-standard; } > ${list}`,
@@ -664,7 +672,7 @@ export async function cloudChanges(client: CloudroomClient, workspace: string, l
     `if [ -n "$big" ]; then rm -f ${list}; echo "too-large $big"; exit 0; fi`,
     `${packChangesCommand(`~/${archive}`)} < ${list} || { rm -f ~/${archive} ${list}; exit 1; }`,
     `rm -f ${list}`,
-    `echo "$proven" "$base" ~/${archive}`,
+    `echo "$proven" "$base" ~/${archive} "$origin"`,
   ].join("\n");
   try {
     const slow = "The cloud file changes took over 4 minutes to pack. The thread stays in Cloud.";
@@ -675,9 +683,10 @@ export async function cloudChanges(client: CloudroomClient, workspace: string, l
       if (!Number.isFinite(big?.bytes) || !Array.isArray(big.top)) throw new Error("The cloud sent an invalid size report.");
       throw new ApiError(413, "cloud_changes_too_large", `The cloud changed ${mb(big.bytes)} of files, over the ${mb(limit)} limit for copying them here. Biggest: ${big.top.map(([path, bytes]) => `${String(path)} (${mb(Number(bytes))})`).join(", ")}. Delete them in the cloud or add them to .gitignore, then try again. Nothing was moved.`);
     }
-    const [proven, base, path] = last.split(" ");
+    const [proven, base, path, origin] = last.split(" ");
     if (!path) throw new Error("The cloud file changes could not be packed. The thread stays in Cloud.");
-    return { archive: await download(client, path, allowed), base: proven === "1" && base && /^[0-9a-f]{40,64}$/.test(base) ? base : null };
+    const top = Boolean(repository && origin && (proven === "1" || remoteKey(origin) === remoteKey(repository)));
+    return { archive: await download(client, path, allowed), base: proven === "1" && base && /^[0-9a-f]{40,64}$/.test(base) ? base : null, top };
   } finally {
     await vm(client, `rm -f ~/${archive} ${list}`).catch(() => {});
   }
@@ -686,11 +695,13 @@ export async function cloudChanges(client: CloudroomClient, workspace: string, l
 const copying = new Map<string, Promise<unknown>>();
 
 /** One Teleport or Fork copy per project at a time, so another copy can't add a link between a check and a write.
- *  Returns the files that kept the Mac's version, whose cloud copies went to `.cloudroom/teleport/<id>/`. */
-export async function applyChanges(root: string, archive: Buffer, id: string, base: string | null): Promise<string[]> {
-  const real = await realpath(root);
+ *  Returns the files that kept the Mac's version, whose cloud copies went to `.cloudroom/teleport/<id>/` in `folder`.
+ *  `top`: the repo's top when the cloud's paths start there and `folder` is a subfolder of it (#626). Files then land on
+ *  their real paths, in other folders of the repo too, behind the same dirty-file check. */
+export async function applyChanges(folder: string, archive: Buffer, id: string, base: string | null, top = folder): Promise<string[]> {
+  const real = await realpath(top), own = top === folder ? real : await realpath(folder);
   const key = getHostPathComparisonKey(real) ?? real;
-  const run = (copying.get(key) ?? Promise.resolve()).catch(() => {}).then(() => copyChanges(root, real, archive, id, base));
+  const run = (copying.get(key) ?? Promise.resolve()).catch(() => {}).then(() => copyChanges(top, real, archive, join(folder, ".cloudroom", "teleport", id), own, base));
   const done = run.catch(() => {});
   copying.set(key, done);
   try {
@@ -700,9 +711,9 @@ export async function applyChanges(root: string, archive: Buffer, id: string, ba
   }
 }
 
-async function copyChanges(root: string, real: string, archive: Buffer, id: string, base: string | null): Promise<string[]> {
-  const aside = join(root, ".cloudroom", "teleport", id);
-  if (!(await inside(real, join(aside, "file"))))
+/** `own`: the project folder's real path, which holds the set-aside copies (`aside`); `real`: the folder files land in. */
+async function copyChanges(root: string, real: string, archive: Buffer, aside: string, own: string, base: string | null): Promise<string[]> {
+  if (!(await inside(own, join(aside, "file"))))
     throw new ApiError(409, "teleport_unavailable", "This project's .cloudroom folder points outside the project. The thread stays in Cloud.");
   const folder = await mkdtemp(join(tmpdir(), "cloudroom-teleport-local-"));
   try {
@@ -713,7 +724,7 @@ async function copyChanges(root: string, real: string, archive: Buffer, id: stri
     await exec(tarCommand(), ["-xzf", file, "-C", staged], { windowsHide: true });
     const paths = (await exec(tarCommand(), ["-tzf", file], { maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout.split(process.platform === "win32" ? /\r?\n/ : "\n")
       .map((path) => path.split("/").filter((part) => part !== ".").join("/")).filter((path) => path && !path.endsWith("/") && !isAbsolute(path) && !path.split("/").includes("..") && !inGit(path)
-        && path.split("/")[0]!.toLowerCase() !== ".cloudroom");
+        && !path.toLowerCase().split(/[\\/]/).includes(".cloudroom"));
     const top = (await git(root, ["rev-parse", "--show-toplevel"]))?.trim();
     const dirty = base && top && (await realpath(top).catch(() => null)) === real ? await dirtyPaths(root, base) : null;
     const keys = await Promise.all(paths.map((path) => landsAt(root, path)));
@@ -735,7 +746,7 @@ async function copyChanges(root: string, real: string, archive: Buffer, id: stri
       if (!replace || !(await inside(real, target))) {
         target = join(aside, path);
         kept.push(path);
-        if (!(await inside(real, target)))
+        if (!(await inside(own, target)))
           throw new ApiError(409, "teleport_unavailable", `The cloud file ${path} would land outside this project. The thread stays in Cloud.`);
       }
       await mkdir(dirname(target), { recursive: true });
@@ -830,79 +841,6 @@ async function installNative(harness: Harness, nativeId: string, vmPath: string,
   const temporary = `${target}.${randomUUID()}.tmp`;
   await writeFile(temporary, data, { mode: 0o600 });
   await rename(temporary, target);
-}
-
-/** agy runs commands in the first workspace saved in its conversation: `trajectory_metadata_blob`, a protobuf whose
- *  field 7 lists workspace URIs and field 1 holds workspaces (folder URI 1, git root URI 2). Moves `from` to `to` there. */
-export function moveAntigravityWorkspace(blob: Uint8Array, from: string, to: string): Buffer {
-  const move = (value: Buffer) => {
-    if (!value.toString().startsWith("file://")) return value;
-    const path = decodeURIComponent(new URL(value.toString()).pathname), root = from.replace(/\/+$/, "");
-    if (path !== root && !path.startsWith(root + "/")) return value;
-    return Buffer.from(pathToFileURL(join(to, path.slice(root.length))).href);
-  };
-  // Unchanged bytes are copied in ranges, so a large blob costs no more than its own size.
-  const rewrite = (data: Buffer, map: (field: number, value: Buffer) => Buffer) => {
-    const parts: Buffer[] = [];
-    let at = 0, copied = 0;
-    const varint = () => {
-      let value = 0;
-      for (let scale = 1; ; scale *= 128) {
-        if (at >= data.length || scale > 2 ** 63) throw new Error("Invalid protobuf");
-        const byte = data[at++]!;
-        value += (byte & 127) * scale;
-        if (byte < 128) return value;
-      }
-    };
-    const encode = (value: number) => {
-      const bytes: number[] = [];
-      for (; value > 127; value = Math.floor(value / 128)) bytes.push((value % 128) | 128);
-      return Buffer.from([...bytes, value]);
-    };
-    while (at < data.length) {
-      const start = at, key = varint(), type = key % 8;
-      if (type === 0) varint();
-      else if (type === 1 || type === 5) at += type === 1 ? 8 : 4;
-      else if (type !== 2) throw new Error("Invalid protobuf");
-      const length = type === 2 ? varint() : 0, value = data.subarray(at, at += length);
-      if (at > data.length) throw new Error("Invalid protobuf");
-      const mapped = type === 2 ? map(Math.floor(key / 8), value) : value;
-      if (mapped === value) continue;
-      parts.push(data.subarray(copied, start), encode(key), encode(mapped.length), mapped);
-      copied = at;
-    }
-    return parts.length ? Buffer.concat([...parts, data.subarray(copied)]) : data;
-  };
-  return rewrite(Buffer.from(blob), (field, value) =>
-    field === 7 ? move(value) : field === 1 ? rewrite(value, (inner, uri) => (inner === 1 || inner === 2 ? move(uri) : uri)) : value);
-}
-
-/** Writes the moved workspace into the staged copy only when it is exactly the layout agy 1.5 makes: anything else, or an
- *  error, leaves the copy as it came. No triggers or foreign keys, so the update changes this one row and nothing else. */
-export function moveAntigravityConversation(file: string, id: string, from: string, to: string) {
-  const db = new DatabaseSync(file);
-  try {
-    db.exec("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=OFF");
-    const table = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='trajectory_metadata_blob'").get();
-    if (table?.sql !== 'CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT "main",`data` blob,PRIMARY KEY (`id`))'
-      || db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' LIMIT 1").get()
-      || db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='trajectory_metadata_blob' COLLATE NOCASE AND sql IS NOT NULL LIMIT 1").get()
-      || db.prepare("SELECT 1 FROM sqlite_master m, pragma_foreign_key_list(m.name) WHERE m.type='table' LIMIT 1").get()
-      || !db.prepare("SELECT 1 FROM trajectory_meta WHERE cascade_id=? LIMIT 1").get(id)) return;
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const row = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id='main' AND typeof(data)='blob' AND length(data) <= 1048576").get();
-      const moved = row?.data instanceof Uint8Array ? moveAntigravityWorkspace(row.data, from, to) : null;
-      if (moved && !moved.equals(row!.data as Uint8Array))
-        db.prepare("UPDATE trajectory_metadata_blob SET data=? WHERE id='main'").run(moved);
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
-  } finally {
-    db.close();
-  }
 }
 
 /** SQLite's backup includes the WAL. Preserve an existing Local copy and refuse to replace a diverged conversation. */

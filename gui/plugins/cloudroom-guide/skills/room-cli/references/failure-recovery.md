@@ -12,7 +12,9 @@
   thread in `error`; `--turn <requestId>` asserts which turn you mean and fails
   when the thread has moved on. It errors when the thread has not failed or
   `--turn` names a different turn (409 `no_failed_turn`), and when that turn
-  already has a retry queued (`retry_already_queued`). Add `--send-at <when>` to
+  already has a retry queued (`retry_already_queued`). It refuses a turn whose
+  agent rejected its model as unknown (409 `model_rejected`, naming the agent
+  and model): send the message again with a model that agent has. Add `--send-at <when>` to
   queue the retry on the clock (same `<when>` grammar as `room-cli thread tell
 --send-at`); without it the retry is attempted now and may still queue behind
   a busy thread or a plugin's dispatch hook. `--reason <text>` labels the queued

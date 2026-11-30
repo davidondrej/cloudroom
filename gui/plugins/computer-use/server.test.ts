@@ -938,7 +938,7 @@ describe("thread-level approval", () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.59.5",
+    version: "0.69.2",
     installed: true,
     running: true,
     permissions: { accessibility: true, screenRecording: true },
@@ -1588,6 +1588,27 @@ describe("browser control detection and setup", () => {
       supported: true,
       browserName: "Google Chrome",
       isDefault: false,
+      ready: true,
+    });
+
+    // 7. Ubuntu's Snap Chromium keeps its profile under ~/snap (#3130)
+    const linuxSnap = await inspectBrowserControl({
+      platform: "linux",
+      home: "/home/tester",
+      detectDefault: async () => ({
+        bundleId: "chromium_chromium.desktop",
+        name: "chromium_chromium",
+        executablePath: null,
+      }),
+      readFile: async (p) =>
+        p === "/home/tester/snap/chromium/common/chromium/DevToolsActivePort"
+          ? "9777\n/ws\n"
+          : Promise.reject(err("ENOENT")),
+      probeTcp: async (port) => port === 9777,
+    });
+    expect(linuxSnap).toMatchObject({
+      browserName: "Chromium",
+      isDefault: true,
       ready: true,
     });
   });

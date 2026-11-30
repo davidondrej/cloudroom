@@ -60,51 +60,61 @@ export function isSelectionWithinNode(
   );
 }
 
-export function firstClientRect(range: Range): DOMRect | null {
+function pickClientRect(range: Range, fromEnd: boolean): DOMRect | null {
   const rects = range.getClientRects();
-  for (let index = 0; index < rects.length; index += 1) {
+  let fallback: DOMRect | null = null;
+  const start = fromEnd ? rects.length - 1 : 0;
+  const step = fromEnd ? -1 : 1;
+  for (
+    let index = start;
+    fromEnd ? index >= 0 : index < rects.length;
+    index += step
+  ) {
     const rect = rects.item(index);
     if (rect === null) {
       continue;
     }
-    if (rect.width > 0 || rect.height > 0) {
+    if (rect.width > 0 && rect.height > 0) {
       return rect;
     }
+    if (fallback === null && (rect.width > 0 || rect.height > 0)) {
+      fallback = rect;
+    }
+  }
+  if (fallback !== null) {
+    return fallback;
   }
   const rect = range.getBoundingClientRect();
   return rect.width > 0 || rect.height > 0 ? rect : null;
 }
 
+export function firstClientRect(range: Range): DOMRect | null {
+  return pickClientRect(range, false);
+}
+
 function lastClientRect(range: Range): DOMRect | null {
-  const rects = range.getClientRects();
-  for (let index = rects.length - 1; index >= 0; index -= 1) {
-    const rect = rects.item(index);
-    if (rect === null) {
-      continue;
-    }
-    if (rect.width > 0 || rect.height > 0) {
-      return rect;
-    }
-  }
-  const rect = range.getBoundingClientRect();
-  return rect.width > 0 || rect.height > 0 ? rect : null;
+  return pickClientRect(range, true);
 }
 
 export function createLiveSelectionRectReader({
   anchor,
   anchorElement,
+  anchorSide: anchorSideProp,
   range,
   rect,
 }: {
-  anchor: SelectionAnchor | null;
+  anchor?: SelectionAnchor | null;
   anchorElement: Element | null;
+  anchorSide?: SelectionAnchorSide;
   range?: Range | null;
   rect: DOMRect;
 }): () => DOMRect | null {
-  const anchorSide = anchor?.side ?? "top";
-  const baseX = anchor?.point.x ?? rect.left + rect.width / 2;
-  const baseY =
-    anchor?.point.y ?? (anchorSide === "bottom" ? rect.bottom : rect.top);
+  const anchorSide = anchor?.side ?? anchorSideProp ?? "top";
+  const hasExplicitPoint = anchor !== null && anchor !== undefined;
+  const baseX = hasExplicitPoint ? anchor.point.x : rect.left;
+  const baseY = hasExplicitPoint ? anchor.point.y : rect.top;
+  const baseWidth = hasExplicitPoint ? 0 : rect.width;
+  const baseHeight = hasExplicitPoint ? 0 : rect.height;
   const trackedRange =
     range != null && typeof range.cloneRange === "function"
       ? range.cloneRange()
@@ -133,13 +143,8 @@ export function createLiveSelectionRectReader({
     }
     const liveRangeRect = readRangeRect();
     if (liveRangeRect !== null) {
-      if (anchor === null) {
-        return new DOMRect(
-          liveRangeRect.left + liveRangeRect.width / 2,
-          anchorSide === "bottom" ? liveRangeRect.bottom : liveRangeRect.top,
-          0,
-          0,
-        );
+      if (!hasExplicitPoint) {
+        return liveRangeRect;
       }
       if (baseRangeRect !== null) {
         return new DOMRect(
@@ -152,14 +157,21 @@ export function createLiveSelectionRectReader({
     }
     if (anchorElement !== null && baseElementRect !== null) {
       const liveElementRect = anchorElement.getBoundingClientRect();
+      if (
+        (baseElementRect.width > 0 || baseElementRect.height > 0) &&
+        liveElementRect.width === 0 &&
+        liveElementRect.height === 0
+      ) {
+        return null;
+      }
       return new DOMRect(
         baseX + (liveElementRect.left - baseElementRect.left),
         baseY + (liveElementRect.top - baseElementRect.top),
-        0,
-        0,
+        baseWidth,
+        baseHeight,
       );
     }
-    return new DOMRect(baseX, baseY, 0, 0);
+    return new DOMRect(baseX, baseY, baseWidth, baseHeight);
   };
 }
 
@@ -190,15 +202,15 @@ function isSelectionBoundarySpillWithinNode(
 }
 
 function toMessageProseSelection({
-  anchor,
   anchorElement,
+  anchorSide,
   copyText,
   range,
   rect,
   text,
 }: {
-  anchor: SelectionAnchor | null;
   anchorElement: Element | null;
+  anchorSide?: SelectionAnchorSide;
   copyText?: string;
   range?: Range | null;
   rect: DOMRect | null;
@@ -210,17 +222,14 @@ function toMessageProseSelection({
     rect,
     anchorElement,
     getAnchorRect: createLiveSelectionRectReader({
-      anchor,
       anchorElement,
+      anchorSide,
       range,
       rect,
     }),
   };
   if (copyText !== undefined) selection.copyText = copyText;
-  if (anchor !== null) {
-    selection.anchorPoint = anchor.point;
-    selection.anchorSide = anchor.side;
-  }
+  if (anchorSide !== undefined) selection.anchorSide = anchorSide;
   return selection;
 }
 
@@ -263,14 +272,122 @@ export function selectionAnchorFromPointerRelease(
   };
 }
 
+function selectionDirectionSide(selection: Selection): SelectionAnchorSide {
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  if (anchorNode === null || focusNode === null) return "bottom";
+  if (anchorNode === focusNode) {
+    return focusOffset < anchorOffset ? "top" : "bottom";
+  }
+  if (typeof anchorNode.compareDocumentPosition === "function") {
+    const position = anchorNode.compareDocumentPosition(focusNode);
+    if ((position & Node.DOCUMENT_POSITION_PRECEDING) !== 0) {
+      return "top";
+    }
+  }
+  return "bottom";
+}
+
+function isMultiLineRange(range: Range): boolean {
+  const first = firstClientRect(range);
+  const last = lastClientRect(range);
+  if (first === null || last === null) return false;
+  return last.top > first.top + SELECTION_DRAG_DIRECTION_THRESHOLD_PX;
+}
+
+function resolveProseAnchorSide({
+  pointerSide,
+  preferTopForCoarse,
+  range,
+  selection,
+}: {
+  pointerSide: SelectionAnchorSide | null;
+  preferTopForCoarse: boolean;
+  range: Range;
+  selection: Selection;
+}): SelectionAnchorSide | undefined {
+  if (preferTopForCoarse) return undefined;
+  if (pointerSide === "bottom") return "bottom";
+  if (isMultiLineRange(range)) {
+    return selectionDirectionSide(selection);
+  }
+  if (pointerSide !== null) return pointerSide;
+  return selectionDirectionSide(selection);
+}
+
+function rangeSpillsIntoOtherMessageOrMedia(
+  node: HTMLElement,
+  range: Range,
+): boolean {
+  if (typeof range.cloneContents !== "function") return false;
+  const fragment = range.cloneContents();
+  if (fragment.querySelector(CLIPBOARD_REPLACED_CONTENT_SELECTOR) !== null) {
+    return true;
+  }
+  if ((fragment.textContent ?? "").trim().length === 0) {
+    return false;
+  }
+  const ownColumn = node.closest("[data-message-column]");
+  const startElement =
+    range.startContainer instanceof Element
+      ? range.startContainer
+      : range.startContainer.parentElement;
+  const endElement =
+    range.endContainer instanceof Element
+      ? range.endContainer
+      : range.endContainer.parentElement;
+  const startColumn = startElement?.closest("[data-message-column]") ?? null;
+  const endColumn = endElement?.closest("[data-message-column]") ?? null;
+  if (startColumn !== null && startColumn !== ownColumn) return true;
+  if (endColumn !== null && endColumn !== ownColumn) return true;
+  return fragment.querySelector("[data-message-column]") !== null;
+}
+
+function clipBoundarySpillToProse(
+  node: HTMLElement,
+  range: Range,
+): Range | null {
+  if (
+    typeof range.intersectsNode !== "function" ||
+    typeof range.cloneRange !== "function" ||
+    !range.intersectsNode(node)
+  ) {
+    return null;
+  }
+  try {
+    const clipped = range.cloneRange();
+    if (!node.contains(range.startContainer)) {
+      const leading = range.cloneRange();
+      leading.setEnd(node, 0);
+      if (rangeSpillsIntoOtherMessageOrMedia(node, leading)) {
+        return null;
+      }
+      clipped.setStart(node, 0);
+    }
+    if (!node.contains(range.endContainer)) {
+      const trailing = range.cloneRange();
+      trailing.setStart(node, node.childNodes.length);
+      if (rangeSpillsIntoOtherMessageOrMedia(node, trailing)) {
+        return null;
+      }
+      clipped.setEnd(node, node.childNodes.length);
+    }
+    return clipped.toString().trim().length > 0 ? clipped : null;
+  } catch {
+    return null;
+  }
+}
+
 function readSelectionWithinNode(
   node: HTMLElement | null,
-  anchor: SelectionAnchor | null,
+  pointerSide: SelectionAnchorSide | null,
+  preferTopForCoarse: boolean,
 ): MessageProseSelection | null {
   if (node === null || typeof window === "undefined") return null;
 
   const selection = window.getSelection();
-  if (selection === null || selection.rangeCount === 0) return null;
+  if (selection === null || selection.rangeCount === 0 || selection.isCollapsed) {
+    return null;
+  }
   const range = selection.getRangeAt(0);
   const common = range.commonAncestorContainer;
   const commonElement =
@@ -293,10 +410,17 @@ function readSelectionWithinNode(
   });
   if (accepted) {
     const copyText = selection.toString();
-    const rect = firstClientRect(range);
+    const anchorSide = resolveProseAnchorSide({
+      pointerSide,
+      preferTopForCoarse,
+      range,
+      selection,
+    });
+    const rect =
+      anchorSide === "bottom" ? lastClientRect(range) : firstClientRect(range);
     return toMessageProseSelection({
-      anchor,
       anchorElement,
+      anchorSide,
       copyText,
       range,
       rect,
@@ -304,12 +428,42 @@ function readSelectionWithinNode(
     });
   }
 
+  const clipped = clipBoundarySpillToProse(node, range);
+  if (clipped !== null) {
+    const copyText = clipped.toString();
+    const anchorSide = resolveProseAnchorSide({
+      pointerSide,
+      preferTopForCoarse,
+      range: clipped,
+      selection,
+    });
+    const rect =
+      anchorSide === "bottom"
+        ? lastClientRect(clipped)
+        : firstClientRect(clipped);
+    return toMessageProseSelection({
+      anchorElement: node,
+      anchorSide,
+      copyText,
+      range: clipped,
+      rect,
+      text: copyText.trim(),
+    });
+  }
+
   const text = selection.toString().trim();
   if (isSelectionBoundarySpillWithinNode(node, range, text)) {
-    const rect = firstClientRect(range);
+    const anchorSide = resolveProseAnchorSide({
+      pointerSide,
+      preferTopForCoarse,
+      range,
+      selection,
+    });
+    const rect =
+      anchorSide === "bottom" ? lastClientRect(range) : firstClientRect(range);
     return toMessageProseSelection({
-      anchor,
       anchorElement: node,
+      anchorSide,
       range,
       rect,
       text,
@@ -463,6 +617,9 @@ let pointerIsDown = false;
 let pointerUsesLiveSelectionRange = false;
 let pointerActiveInstance: SelectableProseInstance | null = null;
 let pointerStartPoint: SelectionAnchorPoint | null = null;
+let pendingSharedReleaseSide: SelectionAnchorSide | null = null;
+let pendingSharedReleaseWasCoarse = false;
+let hasPendingPointerRelease = false;
 
 function findInstanceContaining(
   target: EventTarget | null,
@@ -477,10 +634,28 @@ function findInstanceContaining(
   return null;
 }
 
-function reportInstanceSelection(instance: SelectableProseInstance): void {
+function isSelectionPreservingChromeTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return (
+    target.closest(".thread-scroll-thumb") !== null ||
+    target.closest("[data-radix-popper-content-wrapper]") !== null
+  );
+}
+
+function reportInstanceSelection(
+  instance: SelectableProseInstance,
+  sharedReleaseSide: SelectionAnchorSide | null,
+  preferTopForCoarse: boolean,
+  fromPointerRelease: boolean,
+): void {
   const anchor = instance.pendingReportAnchor;
   instance.pendingReportAnchor = null;
-  const next = readSelectionWithinNode(instance.node, anchor);
+  const pointerSide = anchor?.side ?? sharedReleaseSide;
+  const next = readSelectionWithinNode(
+    instance.node,
+    pointerSide,
+    preferTopForCoarse,
+  );
   if (next === null) {
     if (!instance.hadSelection) return;
     instance.hadSelection = false;
@@ -491,6 +666,7 @@ function reportInstanceSelection(instance: SelectableProseInstance): void {
   const signature = readSelectionSignature(next.copyText ?? next.text);
   if (
     anchor === null &&
+    !fromPointerRelease &&
     instance.hadSelection &&
     sameSelectionSignature(instance.lastSelectionSignature, signature)
   ) {
@@ -511,6 +687,13 @@ function reportInstanceNull(instance: SelectableProseInstance): void {
 
 function reportAllInstances(): void {
   sharedFrame = null;
+  const sharedReleaseSide = pendingSharedReleaseSide;
+  const preferTopForCoarse =
+    pendingSharedReleaseWasCoarse || pointerUsesLiveSelectionRange;
+  const fromPointerRelease = hasPendingPointerRelease;
+  pendingSharedReleaseSide = null;
+  pendingSharedReleaseWasCoarse = false;
+  hasPendingPointerRelease = false;
   const selection = window.getSelection();
   const range =
     selection !== null && selection.rangeCount > 0
@@ -527,7 +710,12 @@ function reportAllInstances(): void {
       reportInstanceNull(instance);
       continue;
     }
-    reportInstanceSelection(instance);
+    reportInstanceSelection(
+      instance,
+      sharedReleaseSide,
+      preferTopForCoarse,
+      fromPointerRelease,
+    );
   }
 }
 
@@ -603,30 +791,45 @@ function handleSharedSelectionChange(): void {
 
 function handleSharedPointerDown(event: PointerEvent): void {
   cancelSharedFrame();
+  const preserveSignature = isSelectionPreservingChromeTarget(event.target);
   for (const instance of proseInstances) {
     cancelMultiClickTimer(instance);
     instance.pendingReportAnchor = null;
+    if (!preserveSignature) {
+      instance.lastSelectionSignature = null;
+    }
   }
   pointerActiveInstance = findInstanceContaining(event.target);
-  pointerStartPoint =
-    pointerActiveInstance !== null ? anchorPointFromMouseEvent(event) : null;
+  pointerStartPoint = anchorPointFromMouseEvent(event);
   pointerUsesLiveSelectionRange = usesLiveSelectionRange(event.pointerType);
   pointerIsDown = true;
+  pendingSharedReleaseSide = null;
+  pendingSharedReleaseWasCoarse = false;
+  hasPendingPointerRelease = false;
 }
 
 function handleSharedPointerRelease(event: PointerEvent | MouseEvent): void {
+  const startPoint = pointerStartPoint;
   const instance = pointerActiveInstance;
+  const wasPointerDown = pointerIsDown;
+  const wasLiveSelectionRange = pointerUsesLiveSelectionRange;
   pointerActiveInstance = null;
-  if (instance !== null) {
-    const anchor = selectionAnchorFromPointerRelease(pointerStartPoint, event);
-    if (anchor !== null) {
-      instance.lastPointerReleaseAnchor = anchor;
-      instance.pendingReportAnchor = anchor;
-    }
-  }
   pointerIsDown = false;
   pointerUsesLiveSelectionRange = false;
   pointerStartPoint = null;
+  if (wasPointerDown) {
+    const anchor = wasLiveSelectionRange
+      ? null
+      : selectionAnchorFromPointerRelease(startPoint, event);
+    pendingSharedReleaseSide = anchor?.side ?? null;
+    pendingSharedReleaseWasCoarse = wasLiveSelectionRange;
+    hasPendingPointerRelease = true;
+    const targetInstance = instance ?? findInstanceContaining(event.target);
+    if (targetInstance !== null && anchor !== null) {
+      targetInstance.lastPointerReleaseAnchor = anchor;
+      targetInstance.pendingReportAnchor = anchor;
+    }
+  }
   scheduleSharedReport();
 }
 
@@ -635,11 +838,24 @@ function handleSharedPointerCancel(): void {
   pointerIsDown = false;
   pointerUsesLiveSelectionRange = false;
   pointerStartPoint = null;
+  pendingSharedReleaseSide = null;
+  pendingSharedReleaseWasCoarse = false;
+  hasPendingPointerRelease = false;
   scheduleSharedReport();
 }
 
+function handleSharedWindowBlur(): void {
+  if (!pointerIsDown) return;
+  handleSharedPointerCancel();
+}
+
 function handleSharedKeyUp(event: KeyboardEvent): void {
-  if (event.key === "Escape") return;
+  if (event.key === "Escape") {
+    for (const instance of proseInstances) {
+      instance.lastSelectionSignature = null;
+    }
+    return;
+  }
   scheduleSharedReport();
 }
 
@@ -672,6 +888,7 @@ function attachSharedDocumentListeners(): void {
   document.addEventListener("selectionchange", handleSharedSelectionChange);
   document.addEventListener("keyup", handleSharedKeyUp);
   document.addEventListener("copy", handleSharedCopy);
+  window.addEventListener("blur", handleSharedWindowBlur);
 }
 
 function detachSharedDocumentListeners(): void {
@@ -682,6 +899,7 @@ function detachSharedDocumentListeners(): void {
   document.removeEventListener("selectionchange", handleSharedSelectionChange);
   document.removeEventListener("keyup", handleSharedKeyUp);
   document.removeEventListener("copy", handleSharedCopy);
+  window.removeEventListener("blur", handleSharedWindowBlur);
 }
 
 function registerSelectableProseInstance(
@@ -709,6 +927,9 @@ function unregisterSelectableProseInstance(
     pointerIsDown = false;
     pointerUsesLiveSelectionRange = false;
     pointerStartPoint = null;
+    pendingSharedReleaseSide = null;
+    pendingSharedReleaseWasCoarse = false;
+    hasPendingPointerRelease = false;
   }
 }
 

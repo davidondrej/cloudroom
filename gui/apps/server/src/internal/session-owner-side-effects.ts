@@ -30,6 +30,7 @@ import {
 } from "../services/threads/background-task-reconciliation.js";
 import { queueChildThreadLostBackgroundWorkNotifications } from "../services/threads/child-thread-notifications.js";
 import { interruptEnvironmentProvisioningForHost } from "../services/environments/environment-engine.js";
+import { withDaemonExit } from "../services/system/auth-failure-telemetry.js";
 
 const DAEMON_RESTARTED_PENDING_INTERACTION_REASON =
   "Host daemon restarted while awaiting user interaction; retry the thread to continue";
@@ -160,10 +161,18 @@ export async function handleHostSessionOpened(
         hostId: args.hostId,
         reason: DAEMON_RESTARTED_PENDING_INTERACTION_REASON,
       });
-      const interrupted = interruptActiveThreadsForHost(deps, {
-        hostId: args.hostId,
-        reason: "host-daemon-restarted",
-      });
+      const interrupted = withDaemonExit(
+        {
+          dataDir: deps.config.dataDir,
+          hostId: args.hostId,
+          since: args.previousSession.createdAt,
+        },
+        () =>
+          interruptActiveThreadsForHost(deps, {
+            hostId: args.hostId,
+            reason: "host-daemon-restarted",
+          }),
+      );
       lost = rememberLostBackgroundTasks(
         args.hostId,
         settleDanglingBackgroundTasks(deps, { hostId: args.hostId }),

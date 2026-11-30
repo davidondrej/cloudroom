@@ -193,6 +193,8 @@ export function useSettings() {
   const { rpc, view, setView, refresh } = useDirector();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const switches = useRef(0);
   /** Saves run one at a time, so an older answer never lands on a newer change. */
   const saves = useRef<Promise<void>>(Promise.resolve());
   /** The newest unsaved settings, so two quick changes build on each other. */
@@ -200,10 +202,16 @@ export function useSettings() {
 
   const save = (change: Partial<Config>) => {
     if (view === null) return;
-    const next = { ...(unsaved.current ?? view.config), ...change };
+    const base = unsaved.current ?? view.config;
+    const next = { ...base, ...change };
+    const harnessSwitch = view.threadId !== null && change.agent !== undefined && change.agent.providerId !== base.agent.providerId;
     unsaved.current = next;
     setView({ ...view, config: next });
     setError(null);
+    if (harnessSwitch) {
+      switches.current += 1;
+      setSwitching(true);
+    }
     saves.current = saves.current
       .then(() => rpc.call("save", change))
       .then(
@@ -219,7 +227,12 @@ export function useSettings() {
           setError(message(cause));
           refresh();
         },
-      );
+      )
+      .finally(() => {
+        if (!harnessSwitch) return;
+        switches.current = Math.max(0, switches.current - 1);
+        if (switches.current === 0) setSwitching(false);
+      });
   };
   const forget = (id: string) => {
     setError(null);
@@ -243,7 +256,7 @@ export function useSettings() {
       .then(({ threadId }) => onReady(threadId), (cause: unknown) => setError(message(cause)))
       .finally(() => setBusy(false));
   };
-  return { view, save, run, scan, forget, busy, error };
+  return { view, save, run, scan, forget, busy, switching, error };
 }
 
 /** How well taught the Director is, in numbers and one sentence. */

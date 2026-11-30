@@ -151,17 +151,15 @@ function withArguments(body: string, args: string): string {
   );
 }
 
-async function loadSkill(
+/** The copies of a skill with this origin: each match's real file, and the label of the root it was found in. */
+async function findSkill(
   skill: Skill,
   roots: readonly Root[],
-): Promise<{ file: string; body: string | null; native: boolean }> {
-  if (!/^[a-zA-Z0-9_-]+(?::[a-zA-Z0-9_-]+)*$/u.test(skill.name))
-    throw new Error(`Unsupported skill name: ${skill.name}`);
-  // Each match's real file, and the label of the root it was found in.
+  checked: Set<string>,
+) {
   const injected = new Map<string, string>();
   const native = new Map<string, string>();
   const spare = new Map<string, string>();
-  const checked = new Set<string>();
   for (const root of roots) {
     if (root.origin !== undefined && root.origin !== skill.origin) continue;
     if (!skill.name.startsWith(root.prefix)) continue;
@@ -180,6 +178,25 @@ async function loadSkill(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
+  return { injected, native, spare };
+}
+
+async function loadSkill(
+  skill: Skill,
+  roots: readonly Root[],
+): Promise<{ file: string; body: string | null; native: boolean }> {
+  if (!/^[a-zA-Z0-9_-]+(?::[a-zA-Z0-9_-]+)*$/u.test(skill.name))
+    throw new Error(`Unsupported skill name: ${skill.name}`);
+  const checked = new Set<string>();
+  // A tag picked in another project or environment (shared new-thread draft, saved menu, prompt history) can
+  // name an origin with no copy here. Then load the copy this folder's menu lists: project first, then user.
+  let found = await findSkill(skill, roots, checked);
+  for (const origin of ["project", "user"] as const) {
+    if (found.injected.size || found.native.size || found.spare.size) break;
+    if (origin !== skill.origin)
+      found = await findSkill({ ...skill, origin }, roots, checked);
+  }
+  const { injected, native, spare } = found;
   // The skill picker keeps Cloudroom's injected copy over a same-named native skill.
   const candidates = injected.size ? injected : native.size ? native : spare;
   if (candidates.size !== 1)

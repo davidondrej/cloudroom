@@ -273,6 +273,9 @@ pub struct Session {
     // The harness was asked to exit so this idle session can sleep.
     #[serde(skip)]
     releasing: bool,
+    // A released harness whose last tools still ran when its cleanup gave up (F#2015): the next launch clears them first.
+    #[serde(skip)]
+    leftover: Option<runtime::Handle>,
     // A child's latest completed replies by request, so a queued turn cannot hide them from its parent.
     #[serde(skip)]
     replies: Vec<(String, String)>,
@@ -636,6 +639,11 @@ impl Manager {
                 || (session.state == SessionState::Resuming
                     && !session.has_dispatched
                     && session.native_path.is_some());
+            // A turn the restart cut off ends now, after the others, as `finish_receipt` does: its parent's report
+            // keeps that order, and a later completion settles it (F#6649).
+            let mut ended = (session.receipts.values())
+                .filter_map(|r| r.input["ended"].as_u64())
+                .max();
             for mut receipt in session.receipts.values().cloned() {
                 let terminal = matches!(
                     receipt.state.as_str(),
@@ -658,6 +666,11 @@ impl Manager {
                         "unknown_after_restart"
                     }
                     .into();
+                    if matches!(receipt.command.as_str(), "prompt" | "auto") {
+                        let at = now_ms().max(ended.map_or(0, |at| at + 1));
+                        receipt.input["ended"] = json!(at);
+                        ended = Some(at);
+                    }
                     // Top-level threads only, never a self-started turn: a child's errors reach its parent's notices.
                     if !queued
                         && !slept
@@ -2238,6 +2251,7 @@ impl Manager {
             Goal(runtime::Handle, Value, String),
             Rewind(runtime::Handle, Value, String),
             Close(Option<runtime::Handle>),
+            Clear(runtime::Handle, String),
             Resume,
             Start(String),
         }
@@ -2640,11 +2654,19 @@ impl Manager {
                     local.append(id, "state", data, None)?;
                     local.fail_pending(id)?;
                     prompt::set_ended_tasks(&self.config.state_dir, id, None);
-                    if handle.is_none() {
-                        local.append(id, "state", json!({"state":SessionState::Closed}), None)?;
-                        local.finish_receipt(id, &request, "completed")?;
+                    // Tools a sleeping agent's stop left running end before it closes, like a live agent's (F#2015).
+                    let leftover = (local.sessions.get_mut(id)).and_then(|s| s.leftover.take());
+                    match (handle, leftover) {
+                        (None, Some(old)) => Next::Clear(old, request.clone()),
+                        (handle, _) => {
+                            if handle.is_none() {
+                                let closed = json!({"state":SessionState::Closed});
+                                local.append(id, "state", closed, None)?;
+                                local.finish_receipt(id, &request, "completed")?;
+                            }
+                            Next::Close(handle)
+                        }
                     }
-                    Next::Close(handle)
                 }
                 _ => Next::Interrupt(
                     handle.expect("validated live interrupt target"),
@@ -2664,6 +2686,19 @@ impl Manager {
                 if let Some(handle) = handle {
                     handle.request_shutdown();
                 }
+            }
+            Next::Clear(old, request) => {
+                let (manager, id) = (self.clone(), id.to_owned());
+                tokio::spawn(async move {
+                    // As at a resume (`relaunch`), each got SIGKILL again, so it still ends `closed` (a live agent's
+                    // close whose cleanup fails ends `process_lost`, receipt `unknown`).
+                    if let Err(error) = old.clear().await {
+                        eprintln!("Agent tools outlived a second cleanup; closing anyway: {error}");
+                    }
+                    let mut local = manager.local.lock().unwrap();
+                    let _ = local.append(&id, "state", json!({"state":SessionState::Closed}), None);
+                    let _ = local.finish_receipt(&id, &request, "completed");
+                });
             }
             Next::Deliver(handle, request) => self.clone().deliver(id.to_owned(), request, handle),
             Next::Steer(handle, target, request) => {
@@ -3367,6 +3402,17 @@ impl Manager {
             {
                 runtime::wait_for_exit(pid).await?;
             }
+            let leftover =
+                (self.local.lock().unwrap().sessions.get_mut(&id)).and_then(|s| s.leftover.take());
+            if let Some(old) = leftover
+                && let Err(error) = old.clear().await
+            {
+                // Resuming anyway is on purpose. The old harness exited, so nothing left speaks for this conversation,
+                // and each leftover got SIGKILL at its stop and again here (cgroup.kill, checked at startup, or the
+                // marked scan): a killed process never runs its own code again, it can only finish a system call stuck
+                // in the kernel. Refusing would leave the thread unusable until Core restarts (F#2015).
+                eprintln!("Agent tools outlived a second cleanup; resuming anyway: {error}");
+            }
             let (handle, events, native, fresh) = {
                 let mut local = self.local.lock().unwrap();
                 let session = &local.sessions[&id];
@@ -3877,11 +3923,12 @@ impl Manager {
                     local.append(id, "harness", json!({"pid":null}), None)?;
                     return Ok(());
                 }
-                let session = &local.sessions[id];
-                if session.releasing && cleaned_up && session.close_request.is_none() {
+                // A stop for idleness, `thread stop` or archive always stays resumable, never `process_lost` (F#2015).
+                let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
+                if session.releasing && session.close_request.is_none() {
+                    session.leftover = session.handle.take().filter(|_| !cleaned_up);
                     return self.slept(&mut local, id);
                 }
-                let session = local.sessions.get_mut(id).ok_or(Error::NotFound)?;
                 session.releasing = false;
                 let restoring = session.state == SessionState::Resuming
                     && session.native_id.is_some()

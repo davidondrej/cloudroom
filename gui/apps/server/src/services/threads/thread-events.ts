@@ -6,6 +6,7 @@ import {
   getLastStoredTurnRequestEvent,
   getStoredTurnRequestEventForTurn,
   getThread,
+  hasOpenTurnContextCompaction,
   listStoredTurnStartedKeys,
   noopNotifier,
   updateThread,
@@ -874,6 +875,15 @@ export function isManualCompactionActive(
   }
 
   const activeTurnId = getActiveStoredTurnId(deps.db, thread.id);
+  if (
+    activeTurnId !== null &&
+    hasOpenTurnContextCompaction(deps.db, {
+      threadId: thread.id,
+      turnId: activeTurnId,
+    })
+  ) {
+    return true;
+  }
   const requestRow = activeTurnId
     ? (getStoredTurnRequestEventForTurn(deps.db, {
         threadId: thread.id,

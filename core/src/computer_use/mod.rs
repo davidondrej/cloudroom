@@ -68,6 +68,7 @@ const SESSION_TOOLS: &[&str] = &[
     "press_key",
     "right_click",
     "scroll",
+    "set_agent_cursor_badge",
     "set_agent_cursor_enabled",
     "set_agent_cursor_motion",
     "set_agent_cursor_theme",

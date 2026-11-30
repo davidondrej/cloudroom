@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  ANTIGRAVITY_ACP_MAINTENANCE,
   CURSOR_ACP_MAINTENANCE,
   __testing,
   acpInstallerCommand,
@@ -213,6 +214,33 @@ describe("ACP provider maintenance", () => {
           currentVersion: null,
         });
         expect(existsSync(path.join(dir, "ran"))).toBe(false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // #3040: agy's self-update runs the new agy in a visible console window on Windows; agy skips it only for "true".
+  it.skipIf(process.platform === "win32")(
+    "checks the Antigravity sign-in with agy's self-update off",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-"));
+      try {
+        const command = path.join(dir, "agy");
+        await writeFile(
+          command,
+          `#!/bin/sh\n[ "$1" = models ] && printf %s "$AGY_CLI_DISABLE_AUTO_UPDATE" > "${dir}/env"\necho "1.5.20"\n`,
+        );
+        await chmod(command, 0o755);
+        const target = {
+          maintenance: ANTIGRAVITY_ACP_MAINTENANCE,
+          installer: undefined,
+          command,
+        };
+        expect(await getAcpProviderHealth(target)).toMatchObject({
+          health: { status: "ready" },
+        });
+        expect(await readFile(path.join(dir, "env"), "utf8")).toBe("true");
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

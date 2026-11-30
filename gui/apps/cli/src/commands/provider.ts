@@ -11,38 +11,49 @@ import { columnWidths, printBorderlessTable } from "../table.js";
 import { outputJson } from "./helpers.js";
 import { resolveMachineEnvironmentRouting } from "./machine.js";
 
-interface ProviderListCommandOptions {
-  environment?: string;
-  host?: string;
-  installable?: boolean;
-  json?: boolean;
-  machine?: string;
-}
-
-interface ProviderModelsCommandOptions {
-  environment?: string;
-  host?: string;
-  json?: boolean;
-  machine?: string;
-  project?: string;
-  selectedModel?: string;
-  restart?: boolean;
-}
-
-interface IncludeSelectedOnlyModelArgs {
-  models: AvailableModel[];
-  selectedOnlyModels: AvailableModel[];
-  selectedModel?: string;
-}
-
-function addProviderRoutingOptions(command: Command): Command {
-  return command
+function attachRoutingFlags(cmd: Command): Command {
+  return cmd
     .option("--machine <id-or-name>", "Machine whose providers should be used")
     .option("--host <id-or-name>", "Alias for --machine")
     .option(
       "--environment <id>",
       "Environment whose machine providers should be used",
     );
+}
+
+function mergeSelectedModel(
+  models: AvailableModel[],
+  selectedOnly: AvailableModel[],
+  wanted?: string,
+): AvailableModel[] {
+  if (!wanted || models.some((m) => m.model === wanted)) return models;
+  const extra = selectedOnly.find((m) => m.model === wanted);
+  return extra ? [extra, ...models] : models;
+}
+
+function renderProviders(list: SystemProviderInfo[]): void {
+  const rows = list.map((p) => [p.id, p.displayName]);
+  printBorderlessTable(
+    { head: ["ID", "Name"], colWidths: columnWidths(rows, [4, 4]) },
+    rows,
+  );
+}
+
+function renderModels(models: AvailableModel[], providerId?: string): void {
+  if (providerId) console.log(`Models for ${providerId}:`);
+  const rows = models.map((m) => [
+    m.model,
+    m.displayName ?? m.model,
+    m.isDefault ? "*" : "",
+  ]);
+  printBorderlessTable(
+    {
+      head: ["Model", "Name", "Default"],
+      colWidths: columnWidths(rows, [5, 4, 7]),
+      trimTrailingWhitespace: true,
+    },
+    rows,
+  );
 }
 
 export function registerProviderCommands(
@@ -53,7 +64,7 @@ export function registerProviderCommands(
     .command("provider")
     .description("Inspect, disconnect, remove, and restore providers");
 
-  addProviderRoutingOptions(provider.command("list"))
+  attachRoutingFlags(provider.command("list"))
     .description("List available providers")
     .option(
       "--installable",
@@ -61,27 +72,35 @@ export function registerProviderCommands(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: ProviderListCommandOptions) => {
-        const serverUrl = getUrl();
-        const sdk = createCliRoomSdk(serverUrl);
-        const routing = await resolveMachineEnvironmentRouting(opts, serverUrl);
-        const providers = opts.installable
-          ? await sdk.providers.installable(routing)
-          : await sdk.providers.list(routing);
-        if (outputJson(opts, providers)) return;
-        if (providers.length === 0) {
-          console.log(
-            opts.installable
-              ? "No providers to install"
-              : "No providers available",
-          );
-          return;
-        }
-        printProviderTable(providers);
-      }),
+      action(
+        async (opts: {
+          environment?: string;
+          host?: string;
+          installable?: boolean;
+          json?: boolean;
+          machine?: string;
+        }) => {
+          const url = getUrl();
+          const sdk = createCliRoomSdk(url);
+          const routing = await resolveMachineEnvironmentRouting(opts, url);
+          const list = opts.installable
+            ? await sdk.providers.installable(routing)
+            : await sdk.providers.list(routing);
+          if (outputJson(opts, list)) return;
+          if (list.length === 0) {
+            console.log(
+              opts.installable
+                ? "No providers to install"
+                : "No providers available",
+            );
+            return;
+          }
+          renderProviders(list);
+        },
+      ),
     );
 
-  addProviderRoutingOptions(provider.command("models [providerId]"))
+  attachRoutingFlags(provider.command("models [providerId]"))
     .description("List available models for a provider")
     .option("--json", "Print machine-readable JSON output")
     .option(
@@ -100,89 +119,96 @@ export function registerProviderCommands(
       action(
         async (
           providerId: string | undefined,
-          opts: ProviderModelsCommandOptions,
+          opts: {
+            environment?: string;
+            host?: string;
+            json?: boolean;
+            machine?: string;
+            project?: string;
+            restart?: boolean;
+            selectedModel?: string;
+          },
         ) => {
-          const serverUrl = getUrl();
-          const sdk = createCliRoomSdk(serverUrl);
-          if (opts.restart && !providerId)
+          if (opts.restart && !providerId) {
             throw new Error("--restart requires a provider ID");
-          const routing = await resolveMachineEnvironmentRouting(
-            opts,
-            serverUrl,
-          );
-          // A project's opencode.json or Pi config can hide models: list where its threads start (#1236).
-          const explicitProjectId = resolveExplicitIdFlag({
+          }
+          const url = getUrl();
+          const sdk = createCliRoomSdk(url);
+          const routing = await resolveMachineEnvironmentRouting(opts, url);
+          const explicitProject = resolveExplicitIdFlag({
             flagName: "--project",
             value: opts.project,
           });
-          const contextProjectId =
-            explicitProjectId === undefined
+          const fallbackProject =
+            explicitProject === undefined
               ? resolveContextProjectId()
               : undefined;
-          const load = (projectId: string | undefined) => {
-            const project = projectId === undefined ? {} : { projectId };
-            return opts.restart && providerId
-              ? sdk.providers.restartModelDiscovery({
-                  ...routing,
-                  ...project,
-                  providerId,
-                })
-              : sdk.providers.models({
-                  ...routing,
-                  ...project,
-                  ...(providerId ? { providerId } : {}),
-                });
+
+          const queryModels = (projectId?: string) => {
+            const proj = projectId !== undefined ? { projectId } : {};
+            if (opts.restart && providerId) {
+              return sdk.providers.restartModelDiscovery({
+                ...routing,
+                ...proj,
+                providerId,
+              });
+            }
+            return sdk.providers.models({
+              ...routing,
+              ...proj,
+              ...(providerId ? { providerId } : {}),
+            });
           };
-          // A thread whose project folder moved lists nothing there: show the machine's list.
-          const executionOptions =
-            contextProjectId === undefined
-              ? await load(explicitProjectId)
-              : await load(contextProjectId).then(
-                  (result) =>
-                    result.models.length > 0 ? result : load(undefined),
-                  () => load(undefined),
-                );
-          // The server falls back to the first provider for an unknown ID,
-          // which printed Codex's models for a typo (feedback #479).
+
+          // Query with the current project first because project config can filter models, falling back to global if empty/failed (#1236).
+          const execOpts =
+            fallbackProject !== undefined
+              ? await queryModels(fallbackProject).then(
+                  (r) => (r.models.length > 0 ? r : queryModels(undefined)),
+                  () => queryModels(undefined),
+                )
+              : await queryModels(explicitProject);
+
+          // Reject unknown provider IDs instead of silently printing the default provider's models (#479).
           if (
             providerId &&
-            executionOptions.providers.length > 0 &&
-            !executionOptions.providers.some((entry) => entry.id === providerId)
+            execOpts.providers.length > 0 &&
+            !execOpts.providers.some((p) => p.id === providerId)
           ) {
+            const known = execOpts.providers.map((p) => p.id).join(", ");
             throw new Error(
-              `Unknown provider "${providerId}". Use one of: ${executionOptions.providers.map((entry) => entry.id).join(", ")}.`,
+              `Unknown provider "${providerId}". Use one of: ${known}.`,
             );
           }
-          if (opts.restart && executionOptions.modelLoadError) {
+          if (opts.restart && execOpts.modelLoadError) {
             throw new Error(
-              `Model discovery still failed for ${providerId}: ${executionOptions.modelLoadError.code}`,
+              `Model discovery still failed for ${providerId}: ${execOpts.modelLoadError.code}`,
             );
           }
-          const models = includeSelectedOnlyModel({
-            models: executionOptions.models,
-            selectedOnlyModels: executionOptions.selectedOnlyModels,
-            selectedModel: opts.selectedModel,
-          });
+
+          const models = mergeSelectedModel(
+            execOpts.models,
+            execOpts.selectedOnlyModels,
+            opts.selectedModel,
+          );
           if (outputJson(opts, models)) return;
           if (models.length === 0) {
-            const error = executionOptions.modelLoadError;
-            const entry = executionOptions.providers.find(
-              (candidate) => candidate.id === providerId,
+            const err = execOpts.modelLoadError;
+            const current = execOpts.providers.find((p) => p.id === providerId);
+            const missing = execOpts.providers.find(
+              (p) => p.id === err?.providerId,
             );
-            // A broken install needs a reinstall, not a sign-in (#907).
-            const broken = executionOptions.providers.find(
-              (candidate) => candidate.id === error?.providerId,
-            );
+            // Recommend reinstalling rather than signing in when the provider binary itself is missing (#907).
             const hint =
-              error?.code === "missing_executable"
-                ? `${broken?.displayName ?? error.providerId} can't start: its CLI, or a file it needs, is missing. Reinstall it${broken?.strings?.installUrl ? ` (${broken.strings.installUrl})` : ""}.`
-                : entry?.strings?.signInHint;
+              err?.code === "missing_executable"
+                ? `${missing?.displayName ?? err.providerId} can't start: its CLI, or a file it needs, is missing. Reinstall it${missing?.strings?.installUrl ? ` (${missing.strings.installUrl})` : ""}.`
+                : current?.strings?.signInHint;
             console.log(
               hint ? `No models available. ${hint}` : "No models available",
             );
             return;
           }
-          printModelTable(models, providerId);
+          renderModels(models, providerId);
         },
       ),
     );
@@ -194,7 +220,9 @@ export function registerProviderCommands(
     )
     .action(
       action(async (providerId: string) => {
-        await disconnectAgent(getUrl(), providerId, false);
+        await createCliRoomSdk(getUrl()).cloudroom.disconnectAgent(providerId, {
+          remove: false,
+        });
         console.log(`${providerId} disconnected`);
       }),
     );
@@ -204,8 +232,12 @@ export function registerProviderCommands(
     .description("Disconnect an agent and hide it from new threads")
     .action(
       action(async (providerId: string) => {
-        await disconnectAgent(getUrl(), providerId, true);
-        console.log(`${providerId} removed. Undo with: provider restore ${providerId}`);
+        await createCliRoomSdk(getUrl()).cloudroom.disconnectAgent(providerId, {
+          remove: true,
+        });
+        console.log(
+          `${providerId} removed. Undo with: provider restore ${providerId}`,
+        );
       }),
     );
 
@@ -218,58 +250,4 @@ export function registerProviderCommands(
         console.log(`${providerId} restored`);
       }),
     );
-}
-
-async function disconnectAgent(
-  serverUrl: string,
-  providerId: string,
-  remove: boolean,
-): Promise<void> {
-  await createCliRoomSdk(serverUrl).cloudroom.disconnectAgent(providerId, { remove });
-}
-
-function includeSelectedOnlyModel(
-  args: IncludeSelectedOnlyModelArgs,
-): AvailableModel[] {
-  if (!args.selectedModel) {
-    return args.models;
-  }
-  if (args.models.some((model) => model.model === args.selectedModel)) {
-    return args.models;
-  }
-  const selectedOnlyModel = args.selectedOnlyModels.find(
-    (model) => model.model === args.selectedModel,
-  );
-  return selectedOnlyModel ? [selectedOnlyModel, ...args.models] : args.models;
-}
-
-function printProviderTable(providers: SystemProviderInfo[]): void {
-  const rows = providers.map((provider) => [provider.id, provider.displayName]);
-  printBorderlessTable(
-    {
-      head: ["ID", "Name"],
-      colWidths: columnWidths(rows, [4, 4]),
-    },
-    rows,
-  );
-}
-
-function printModelTable(models: AvailableModel[], providerId?: string): void {
-  if (providerId) {
-    console.log(`Models for ${providerId}:`);
-  }
-
-  const rows = models.map((model) => [
-    model.model,
-    model.displayName ?? model.model,
-    model.isDefault ? "*" : "",
-  ]);
-  printBorderlessTable(
-    {
-      head: ["Model", "Name", "Default"],
-      colWidths: columnWidths(rows, [5, 4, 7]),
-      trimTrailingWhitespace: true,
-    },
-    rows,
-  );
 }

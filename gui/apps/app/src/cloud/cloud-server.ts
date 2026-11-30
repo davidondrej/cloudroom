@@ -12,21 +12,31 @@ import {
   cloudApi,
   CloudError,
   SignedOutError,
+  type CloudAttachmentRef,
   type CloudCreate,
   type CloudProjectSummary,
   type CloudThreadSummary,
 } from "./cloud-api";
+import { CloudAttachments } from "./cloud-attachments";
+import { CloudAutomations } from "./cloud-automations";
+import { CloudInteractions } from "./cloud-interactions";
 import { macOnline, markMacOff, SAVED_API, startupMac } from "./cloud-mode";
+import { CloudPlugins } from "./cloud-plugins";
 import {
   CloudThreadEvents,
   cloudPromptHistory,
   cloudTimeline,
   cloudTurnDetails,
   type CloudQueuedPrompt,
+  type CloudRecord,
   type CompletedTurnDisplay,
 } from "./cloud-timeline";
 
-type Change = "events-appended" | "status-changed" | "queue-changed";
+type Change =
+  | "events-appended"
+  | "status-changed"
+  | "queue-changed"
+  | "interactions-changed";
 type Outgoing = { requestId: string; text: string; at: number; after: number };
 
 type Json = Record<string, unknown>;
@@ -43,6 +53,12 @@ type Sidebar = Json & { projects: Project[]; personalProject: Project };
 const THREAD = /^\/api\/v1\/threads\/(thr_[a-z0-9]+)(\/.*)?$/;
 const UI_PREFERENCE = /^\/api\/v1\/preferences\/ui\/([^/]+)$/;
 const PLUGIN_ASSET = /^\/api\/v1\/plugins\/[^/]+\/assets\//;
+const PLUGIN_RPC = /^\/api\/v1\/plugins\/([^/]+)\/rpc\/([^/]+)$/;
+const PROJECT_ATTACHMENT =
+  /^\/api\/v1\/projects\/([^/]+)\/attachments(\/content)?$/;
+const PROJECT_DEFAULTS =
+  /^\/api\/v1\/projects\/([^/]+)\/default-execution-options$/;
+const INTERACTION_PATH = /^\/interactions\/([^/]+)(?:\/(respond|cancel))?$/;
 const CLOUD_THREAD = /^\/api\/v1\/cloudroom\/threads\/(thr_[a-z0-9]+)(\/.*)?$/;
 const LIST_TTL_MS = 30_000;
 const PROJECTS_TTL_MS = 60_000;
@@ -220,6 +236,19 @@ const empty = () => new Response(null, { status: 204 });
 const needsMac = (message = NEEDS_MAC) =>
   json({ message, ok: false, error: { code: "needs_mac", message } }, 422);
 
+const projectDefaultsOf = (
+  cloudProject?: CloudProjectSummary | null,
+): Json | null =>
+  cloudProject?.default_harness && cloudProject?.default_model
+    ? {
+        providerId: cloudProject.default_harness,
+        model: cloudProject.default_model,
+        reasoningLevel: cloudProject.default_reasoning ?? "high",
+        serviceTier: "default",
+        permissionMode: "full",
+      }
+    : null;
+
 const newProject = (
   id: string | null,
   name: string | null,
@@ -232,17 +261,7 @@ const newProject = (
   createdAt: 0,
   updatedAt: 0,
   sources: [],
-  defaultExecutionOptions: cloudProject?.default_harness
-    ? {
-        providerId: cloudProject.default_harness,
-        ...(cloudProject.default_model
-          ? { model: cloudProject.default_model }
-          : {}),
-        ...(cloudProject.default_reasoning
-          ? { reasoningLevel: cloudProject.default_reasoning }
-          : {}),
-      }
-    : null,
+  defaultExecutionOptions: projectDefaultsOf(cloudProject),
   threads: [],
 });
 
@@ -371,23 +390,6 @@ const object = (value: unknown): Json =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Json)
     : {};
-const textOf = (body: Json): string | Response => {
-  const parts = (Array.isArray(body.input) ? body.input : []).map(object);
-  if (parts.some((part) => part.type !== "text"))
-    return needsMac(`Photos and files need your ${COMPUTER} for now.`);
-  const text = parts
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text as string)
-    .join("\n")
-    .trim();
-  return (
-    text ||
-    json(
-      { message: `Only text messages work while your ${COMPUTER} is off.` },
-      400,
-    )
-  );
-};
 
 async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -435,6 +437,11 @@ class CloudThread {
   constructor(
     readonly id: string,
     private readonly changed: (id: string, changes: Change[]) => void,
+    private readonly onRecords: (
+      records: readonly CloudRecord[],
+      live: boolean,
+    ) => void,
+    private readonly onAsleep: () => void,
   ) {
     this.events = new CloudThreadEvents(id);
   }
@@ -443,6 +450,8 @@ class CloudThread {
     text: string,
     requestId: string | undefined,
     surface?: string,
+    attachments?: readonly CloudAttachmentRef[],
+    serviceTier?: string,
   ) {
     const outgoing: Outgoing | null =
       requestId && this.historyLoaded
@@ -453,7 +462,14 @@ class CloudThread {
             after: this.events.promptLog.length,
           }
         : null;
-    await cloudApi.send(this.id, text, requestId, surface);
+    await cloudApi.send(
+      this.id,
+      text,
+      requestId,
+      surface,
+      attachments,
+      serviceTier,
+    );
     if (outgoing && !this.logged(outgoing)) this.outbox.push(outgoing);
     if (this.historyLoaded) {
       this.keepFollowing();
@@ -530,7 +546,11 @@ class CloudThread {
     };
   }
 
-  private add(records: Parameters<CloudThreadEvents["add"]>[0]) {
+  private add(
+    records: Parameters<CloudThreadEvents["add"]>[0],
+    live = true,
+  ) {
+    this.onRecords(records, live);
     const waiting = this.events.waitingVersion;
     const startedBefore = this.started;
     if (this.events.add(records)) this.announce();
@@ -594,7 +614,8 @@ class CloudThread {
         throw failure;
       })
       .finally(() => (this.loading = false));
-    this.add(history.records);
+    this.add(history.records, false);
+    if (!history.awake) this.onAsleep();
     this.historyLoaded = true;
     this.autoRetries = 0;
     this.ready = Promise.resolve();
@@ -634,6 +655,7 @@ class CloudThread {
       records: (records) => this.add(records),
       asleep: () => {
         this.unlisten = null;
+        this.onAsleep();
         if (Date.now() >= this.wakingUntil) return;
         this.retryLater(this.wakeDelay);
         this.wakeDelay = Math.min(this.wakeDelay * 1.5, 15_000);
@@ -674,8 +696,13 @@ class CloudServer {
   private readonly threads = new Map<string, CloudThread>();
   private readonly readState: ReadState = loadReadState();
   private readonly summaryById = new Map<string, CloudThreadSummary>();
+  private readonly projectNameById = new Map<string, string>();
   private readonly unpinnedIds = new Set<string>();
   private readonly tabs = new Map<string, Json>();
+  private readonly plugins: CloudPlugins;
+  private readonly attachments = new CloudAttachments();
+  private readonly interactions: CloudInteractions;
+  private readonly automations: CloudAutomations;
   private busy = 0;
   private warmedAt = 0;
   private unsubscribeEvents: (() => void) | null = null;
@@ -692,7 +719,30 @@ class CloudServer {
     value: Promise<CloudProjectSummary[]>;
   } | null = null;
 
-  constructor(private readonly network: typeof fetch) {}
+  constructor(private readonly network: typeof fetch) {
+    this.plugins = new CloudPlugins(network);
+    this.interactions = new CloudInteractions((threadId) =>
+      this.emitThreadChanges(threadId, [
+        "interactions-changed",
+        "status-changed",
+      ]),
+    );
+    this.automations = new CloudAutomations({
+      getThreadSummary: (id) => this.summaryById.get(id),
+      getProjectName: (projectId) => this.projectNameById.get(projectId) ?? null,
+    });
+  }
+
+  private emitThreadChanges(id: string, changes: Change[]): void {
+    wsManager.handleIncomingMessage(
+      JSON.stringify({
+        type: "changed",
+        entity: "thread",
+        id,
+        changes,
+      }),
+    );
+  }
 
   install() {
     document.documentElement.dataset.cloudroomCloudOnly = "true";
@@ -817,9 +867,30 @@ class CloudServer {
         return json(
           (await this.saved(url.pathname + url.search)) ?? { providers: [] },
         );
-      if (path === "/api/v1/plugins")
-        return json((await this.saved(path)) ?? { plugins: [] });
+      if (path === "/api/v1/plugins") {
+        const result = await this.plugins.list(await this.saved(path));
+        if (url.searchParams.get("enabled") === "true") {
+          return json({
+            plugins: result.plugins.filter((p) => p.enabled !== false),
+          });
+        }
+        return json(result);
+      }
       if (PLUGIN_ASSET.test(path)) return this.network(request);
+      const projectAttachment = PROJECT_ATTACHMENT.exec(path);
+      if (projectAttachment && projectAttachment[2] === "/content") {
+        return this.attachments.content(url.searchParams.get("path"));
+      }
+      const projectDefaults = PROJECT_DEFAULTS.exec(path);
+      if (projectDefaults) {
+        const projectId = decodeURIComponent(projectDefaults[1]!);
+        const synced = (await this.cloudProjects()).find(
+          (p) => p.project_id === projectId,
+        );
+        const fromCloud = projectDefaultsOf(synced);
+        if (fromCloud) return json(fromCloud);
+        return json((await this.saved(path)) ?? null);
+      }
       if (path === "/api/v1/preferences/ui") {
         const saved = object((await this.saved(path))?.preferences);
         return json({ preferences: { ...saved, ...this.preferences } });
@@ -845,16 +916,25 @@ class CloudServer {
     if (onMac) return onMac;
     if (thread && thread[2] === "/send") {
       const body = object(await request.json().catch(() => null));
-      const text = textOf(body);
-      if (text instanceof Response) return text;
+      const parsed = this.attachments.parseInput(body);
+      if (parsed instanceof Response) return parsed;
       const requestId =
         typeof body.requestId === "string" && REQUEST_ID.test(body.requestId)
           ? body.requestId
           : undefined;
+      const uploaded = parsed.staged.length
+        ? await this.attachments.uploadToThread(thread[1], parsed.staged)
+        : undefined;
+      const serviceTier =
+        body.serviceTier === "fast" || body.serviceTier === "default"
+          ? body.serviceTier
+          : undefined;
       const queuedMessage = await this.thread(thread[1]).send(
-        text,
+        parsed.text,
         requestId,
         await this.usageSurface(),
+        uploaded,
+        serviceTier,
       );
       this.markRead(thread[1], Date.now());
       return json(
@@ -862,6 +942,59 @@ class CloudServer {
           ? { ok: true, delivery: "queued", queuedMessage }
           : { ok: true, delivery: "sent" },
       );
+    }
+    const interactionMatch = thread ? INTERACTION_PATH.exec(thread[2] ?? "") : null;
+    if (
+      thread &&
+      interactionMatch &&
+      interactionMatch[2] &&
+      request.method === "POST"
+    ) {
+      const interactionId = decodeURIComponent(interactionMatch[1]!);
+      if (interactionMatch[2] === "respond") {
+        const body = object(await request.json().catch(() => null));
+        try {
+          const resolved = await this.interactions.respond(
+            thread[1],
+            interactionId,
+            body.value,
+          );
+          return resolved
+            ? json(resolved)
+            : json({ message: "Interaction not found." }, 404);
+        } catch (error) {
+          return json(
+            {
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "Could not submit interaction.",
+            },
+            error instanceof CloudError ? error.status : 400,
+          );
+        }
+      }
+      if (interactionMatch[2] === "cancel") {
+        try {
+          const cancelled = await this.interactions.cancel(
+            thread[1],
+            interactionId,
+          );
+          return cancelled
+            ? json(cancelled)
+            : json({ message: "Interaction not found." }, 404);
+        } catch (error) {
+          return json(
+            {
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "Could not cancel interaction.",
+            },
+            error instanceof CloudError ? error.status : 502,
+          );
+        }
+      }
     }
     if (thread && (thread[2] === "/read" || thread[2] === "/unread")) {
       this.markRead(thread[1], thread[2] === "/read" ? Date.now() : 0);
@@ -993,10 +1126,26 @@ class CloudServer {
         .catch(() => undefined);
       return json({ key, ...entry });
     }
+    const pluginRpc = PLUGIN_RPC.exec(path);
+    if (pluginRpc && request.method === "POST") {
+      const pluginId = decodeURIComponent(pluginRpc[1]!);
+      const method = decodeURIComponent(pluginRpc[2]!);
+      if (pluginId === "automations") {
+        const rpcInput = await request.json().catch(() => null);
+        return this.automations.handleRpc(method, rpcInput);
+      }
+      return needsMac();
+    }
     if (path === "/api/v1/threads" && request.method === "POST")
       return this.create(object(await request.json().catch(() => null)));
-    if (/^\/api\/v1\/projects\/[^/]+\/attachments/.test(path))
-      return needsMac(`Photos and files need your ${COMPUTER} for now.`);
+    const projectAttachment = PROJECT_ATTACHMENT.exec(path);
+    if (
+      projectAttachment &&
+      !projectAttachment[2] &&
+      request.method === "POST"
+    ) {
+      return this.attachments.stage(request);
+    }
     if (path === "/api/v1/cloudroom/account/activity") {
       if (Date.now() - this.warmedAt >= WARM_EVERY_MS) {
         this.warmedAt = Date.now();
@@ -1012,8 +1161,8 @@ class CloudServer {
       return needsMac(
         `Local threads need your ${COMPUTER}. Pick Cloud to start one now.`,
       );
-    const prompt = textOf(body);
-    if (prompt instanceof Response) return prompt;
+    const parsed = this.attachments.parseInput(body);
+    if (parsed instanceof Response) return parsed;
     const optional = (value: unknown) =>
       typeof value === "string" ? value : undefined;
     const onMac = [
@@ -1028,10 +1177,13 @@ class CloudServer {
       onMac.some((key) => body[key] != null)
     )
       return needsMac(startNeedsMac);
+    const requestId = optional(body.requestId) ?? crypto.randomUUID();
+    const surface = await this.usageSurface();
+    const hasAttachments = parsed.staged.length > 0;
     const thread = await createSoon({
       project: body.projectId,
-      request_id: optional(body.requestId) ?? crypto.randomUUID(),
-      text: prompt,
+      request_id: requestId,
+      text: parsed.text,
       title: optional(body.title),
       harness: optional(body.providerId),
       model: optional(body.model),
@@ -1039,7 +1191,8 @@ class CloudServer {
       service_tier: optional(body.serviceTier),
       target: optional(body.cloudTarget),
       base_branch: optional(body.baseBranch),
-      surface: await this.usageSurface(),
+      ...(hasAttachments ? { defer_prompt: true } : {}),
+      surface,
     }).catch((failure: unknown) => {
       if (!(failure instanceof CloudError)) throw failure;
       return failure.code === "no_cloud_thread"
@@ -1047,6 +1200,20 @@ class CloudServer {
         : json({ message: failure.message }, failure.status);
     });
     if (thread instanceof Response) return thread;
+    if (hasAttachments) {
+      const uploaded = await this.attachments.uploadToThread(
+        thread.thread_id,
+        parsed.staged,
+      );
+      await cloudApi.send(
+        thread.thread_id,
+        parsed.text,
+        requestId,
+        surface,
+        uploaded,
+        optional(body.serviceTier),
+      );
+    }
     this.summaryById.set(thread.thread_id, { ...thread, turn_state: "working" });
     this.list = null;
     this.markRead(thread.thread_id, Date.now());
@@ -1197,15 +1364,11 @@ class CloudServer {
   private thread(id: string): CloudThread {
     let thread = this.threads.get(id);
     if (!thread) {
-      thread = new CloudThread(id, (changed, changes) =>
-        wsManager.handleIncomingMessage(
-          JSON.stringify({
-            type: "changed",
-            entity: "thread",
-            id: changed,
-            changes,
-          }),
-        ),
+      thread = new CloudThread(
+        id,
+        (changed, changes) => this.emitThreadChanges(changed, changes),
+        (records, live) => this.interactions.follow(id, records, live),
+        () => this.interactions.clearSecrets(id),
       );
       this.threads.set(id, thread);
     }
@@ -1230,9 +1393,10 @@ class CloudServer {
       typeof entry.latestAttentionAt === "number" ? entry.latestAttentionAt : 0,
     );
     const hasPendingInteraction =
-      summary?.turn_state !== undefined
+      this.interactions.hasPending(entry.id) ||
+      (summary?.turn_state !== undefined
         ? summary.turn_state === "waiting" && status !== "active"
-        : Boolean(entry.hasPendingInteraction);
+        : Boolean(entry.hasPendingInteraction));
     return {
       ...entry,
       ...(summary?.title ? { title: summary.title } : {}),
@@ -1278,7 +1442,12 @@ class CloudServer {
       !this.projectsList ||
       Date.now() - this.projectsList.at > PROJECTS_TTL_MS
     ) {
-      const value = cloudApi.projects();
+      const value = cloudApi.projects().then((items) => {
+        for (const item of items) {
+          this.projectNameById.set(item.project_id, item.name);
+        }
+        return items;
+      });
       this.projectsList = { at: Date.now(), value };
       value.catch(() => {
         this.projectsList = null;
@@ -1639,7 +1808,21 @@ class CloudServer {
           : PROMPT_HISTORY_ENTRY_LIMIT;
       return json(cloudPromptHistory(thread.events, thread.queued(), limit));
     }
-    if (rest === "/interactions") return json([]);
+    if (rest === "/interactions") {
+      const thread = this.thread(id);
+      await thread.loaded().catch(() => undefined);
+      return json(this.interactions.list(id));
+    }
+    const interactionMatch = INTERACTION_PATH.exec(rest);
+    if (interactionMatch && !interactionMatch[2]) {
+      const found = this.interactions.get(
+        id,
+        decodeURIComponent(interactionMatch[1]!),
+      );
+      return found
+        ? json(found)
+        : json({ message: "Interaction not found." }, 404);
+    }
     if (rest === "/tabs")
       return json(
         this.tabs.get(id) ??

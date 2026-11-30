@@ -120,7 +120,7 @@ export const APP_COMMAND_GROUPS: readonly AppCommandGroup[] = [
       command(
         "settings.checkForUpdates",
         "Check for updates",
-        "Open Settings → Updates and check for updates now.",
+        "Check for Cloudroom updates now.",
       ),
       command(
         "sidebar.toggle",

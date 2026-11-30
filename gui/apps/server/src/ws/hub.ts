@@ -925,7 +925,12 @@ export class NotificationHub implements DbNotifier {
     changes: ThreadChangeKind[],
     metadata?: ThreadChangeMetadata,
   ): void {
-    if (changes.includes("events-appended")) emitPluginThreadEvents(threadId);
+    if (
+      changes.includes("events-appended") ||
+      changes.includes("execution-options-changed")
+    ) {
+      emitPluginThreadEvents(threadId);
+    }
     for (const listener of this.threadListeners) listener(threadId, changes);
     const message: ThreadChangedMessage = {
       type: "changed",

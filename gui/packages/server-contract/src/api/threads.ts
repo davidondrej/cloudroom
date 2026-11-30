@@ -566,6 +566,9 @@ export const threadResponseSchema = threadWithRuntimeSchema.extend({
   // A Cloud thread's sandbox has slept since then, as this computer first saw it (#237). Thread cleanup archives Cloud
   // threads only after a day of it: another computer may be using one.
   asleepSince: z.string().optional(),
+  // Set only on a new Cloud thread's create (spawn) response: where it runs, a Cloudroom sandbox of its own or a VM such
+  // as the user's own Core server, which every Cloud thread shares and which has no virtual desktop (#3106).
+  cloudDestination: z.enum(["sandbox", "vm"]).optional(),
 });
 export type ThreadResponse = z.infer<typeof threadResponseSchema>;
 

@@ -457,10 +457,10 @@ mod tests {
             ..Progress::default()
         };
         let mut limit = Value::Null;
-        acp.encode(1, "session/new", json!({}), None);
+        acp.encode(1, "session/new", json!({}), None, &mut state);
         for (i, frame) in frames.iter().enumerate() {
             if i == 1 {
-                acp.encode(2, "session/prompt", json!({}), Some("r"));
+                acp.encode(2, "session/prompt", json!({}), Some("r"), &mut state);
             }
             for event in acp.receive(frame, frame.to_string(), &mut state).unwrap() {
                 if let Event::Record {

@@ -39,6 +39,7 @@ import { toThreadQueuedMessage } from "./thread-queued-messages.js";
 import {
   loadFailedTurn,
   loadFailedTurnInterruption,
+  loadProviderError,
   RETRY_NUDGE_PREFIX,
   retryChain,
   wasFailedTurnInputAccepted,
@@ -223,6 +224,46 @@ function switchedProviderSince(
   return row !== undefined;
 }
 
+/** How agents say they don't know a model: Claude Code, then Codex. Others send no code for it. */
+const MODEL_NOT_FOUND_CODES = new Set(["model_not_found", "modelNotFound"]);
+
+/**
+ * Refuses to replay a model the provider rejected as unknown (#3048).
+ *
+ * A retry replays the failed attempt's model, so on the same provider it only
+ * earns the same 404, and a script that retries every failure resubmits it
+ * forever. Naming the provider and model tells the caller what to change: a
+ * new message with another model runs, and after a switch to another provider
+ * a retry resolves the thread's current settings.
+ */
+function refuseRejectedModelReplay(
+  deps: Pick<TurnRetryDeps, "db" | "providerRegistry">,
+  args: { thread: Thread; failed: FailedTurnRecord },
+): void {
+  const failed = { threadId: args.thread.id, failed: args.failed };
+  const errorInfo = loadProviderError(deps.db, failed)?.errorInfo;
+  if (
+    !MODEL_NOT_FOUND_CODES.has(errorInfo?.providerCode ?? "") ||
+    switchedProviderSince(deps, failed)
+  ) {
+    return;
+  }
+  const { providerId } = args.thread;
+  const { model } = args.failed.request.execution;
+  const name =
+    deps.providerRegistry.get(providerId)?.info.displayName ?? providerId;
+  const status =
+    errorInfo?.httpStatusCode == null
+      ? ""
+      : ` (HTTP ${errorInfo.httpStatusCode})`;
+  throw new ApiError(
+    409,
+    "model_rejected",
+    `${name} rejected the model "${model}" as unknown${status}, so a retry would fail the same way. Send the message again with a model ${name} has.`,
+    { details: { providerId, model } },
+  );
+}
+
 /**
  * The failed attempt's own execution tuple, replayed explicitly.
  *
@@ -353,6 +394,7 @@ export async function retryFailedTurn(
       `Thread ${thread.id} was stopped after turn ${failed.request.requestId} failed.`,
     );
   }
+  refuseRejectedModelReplay(deps, { thread, failed });
   const chain = retryChain(failed.request);
   const originalRequestId = chain.originalRequestId;
   const inFlightKey = `${thread.id}:${originalRequestId}`;

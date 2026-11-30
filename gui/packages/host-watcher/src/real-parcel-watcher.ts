@@ -10,7 +10,7 @@ export const realParcelWatcher: ParcelWatcherBackend =
         subscribe: (dir, callback, opts) =>
           parcelWatcher.subscribe(dir, callback, {
             ...opts,
-            backend: "windows",
+            backend: opts?.backend ?? "windows",
           }),
       }
     : parcelWatcher;

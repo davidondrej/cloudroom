@@ -39,6 +39,7 @@ import {
   appendPreparedClientTurnRequestedEventWithNotificationInTransaction,
   createClientTurnRequestId,
   getActiveTurnId,
+  isManualCompactionActive,
 } from "./thread-events.js";
 import {
   dispatchTurnDuringReprovision,
@@ -52,6 +53,7 @@ import {
 } from "../hosts/live-command.js";
 import { queueInputForStartingTurn } from "./thread-turn-starting.js";
 import {
+  ThreadCompactionInProgressError,
   ThreadContextClearInProgressError,
   withThreadSendGuard,
 } from "./thread-context-mutation-guard.js";
@@ -322,6 +324,9 @@ function queueActiveParentSystemMessageInTransaction(
     currentThread.deletedAt !== null
   ) {
     return null;
+  }
+  if (isManualCompactionActive({ db: tx }, currentThread)) {
+    throw new ThreadCompactionInProgressError();
   }
 
   const expectedSteerTurnId = getActiveTurnId({ db: tx }, args.thread.id);
@@ -606,7 +611,8 @@ export async function queueParentSystemMessage(
     parentThread.status !== "active" ||
       getActiveTurnId(deps, parentThread.id) !== null,
   );
-  let held = behind;
+  let compacting = isManualCompactionActive(deps, parentThread);
+  let held = behind || compacting;
   // Delivery throws only before it sends anything, so a notice that hit an
   // offline host or a transient fault stays queued instead of being lost: a
   // reconnect, the idle sweep, or the next turn end retries it (#917).
@@ -646,7 +652,8 @@ export async function queueParentSystemMessage(
     } catch (error) {
       if (error instanceof UnsentParentSystemMessageError) throw error;
       behind = error instanceof NoticeBehindQueuedError;
-      held = behind || isQueuedMessageAutoSendPausedError(error);
+      compacting = error instanceof ThreadCompactionInProgressError;
+      held = behind || compacting || isQueuedMessageAutoSendPausedError(error);
       failed = !held && !(error instanceof ThreadContextClearInProgressError);
       if (failed) {
         deps.logger.warn(
@@ -693,7 +700,8 @@ export async function queueParentSystemMessage(
       toldRequest: args.toldRequest,
     },
   });
-  const current = behind ? getThread(deps.db, parentThread.id) : null;
+  const current =
+    behind || compacting ? getThread(deps.db, parentThread.id) : null;
   if (
     current !== null &&
     !hasPendingInteraction &&
@@ -769,6 +777,9 @@ async function deliverParentSystemMessageWithContextGuard(
         failureHold(deps.db, parentThread) !== null))
   ) {
     throw createQueuedMessageAutoSendPausedError();
+  }
+  if (isManualCompactionActive(deps, parentThread)) {
+    throw new ThreadCompactionInProgressError();
   }
   const { environment } = requireThreadEnvironment(deps.db, parentThread.id);
   await restoreParkedWorktree(deps, parentThread.id, environment.id);

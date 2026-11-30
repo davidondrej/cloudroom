@@ -82,8 +82,14 @@ describe("repeated child reports", () => {
       const failed = queue("child-failed", { [sibling!.id]: 1 });
       const newer = queue("child-completed", { [child!.id]: 2 });
       expect([old(), batch(), failed(), newer()]).toEqual([true, false, false, false]);
+      // A queued failure counts as heard, until the drain drops it unsent.
+      const failure = { childThreadId: sibling!.id, parentThreadId: parent.id, reply: null, turnId: "t1", turnStatus: "failed", failure: "Rate limited." };
+      rememberChildReport(harness.db, failure);
+      expect(isRepeatedChildReport(harness.db, { ...failure, turnId: "t2" })).toBe(true);
       harness.db.update(threads).set({ status: "active" }).where(eq(threads.id, sibling!.id)).run();
       expect([batch(), failed()]).toEqual([false, true]);
+      // So the retry that fails alike still reports.
+      expect(isRepeatedChildReport(harness.db, { ...failure, turnId: "t2" })).toBe(false);
     });
   });
 });

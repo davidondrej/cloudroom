@@ -1,15 +1,14 @@
-import { Command } from "commander";
 import { randomUUID } from "node:crypto";
+import { Command } from "commander";
+import { CALLER_PROOF_REQUIRED_CODE } from "@cloudroom/config/caller-proof";
 import {
   threadVisibilitySchema,
   type PermissionMode,
+  type QueuedMessageWaitingOn,
   type ReasoningLevel,
   type ServiceTier,
   type ThreadVisibility,
 } from "@cloudroom/domain";
-import { CALLER_PROOF_REQUIRED_CODE } from "@cloudroom/config/caller-proof";
-import { action } from "../../action.js";
-import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
 import {
   BbHttpError,
   type ThreadRetryResult,
@@ -19,7 +18,12 @@ import {
   BbRequestTimeoutError,
   DEFAULT_BB_REQUEST_TIMEOUT_MS,
 } from "@cloudroom/sdk/node";
-import type { QueuedMessageWaitingOn } from "@cloudroom/domain";
+import { action } from "../../action.js";
+import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
+import {
+  resolveContextThreadId,
+  resolveExplicitIdFlag,
+} from "../../context-env.js";
 import {
   collectOption,
   confirmDestructiveAction,
@@ -30,130 +34,32 @@ import {
   readTextFileOrStdin,
   requireThreadIdOrSelf,
 } from "../helpers.js";
+import { archiveMany } from "./archive-many.js";
 import {
-  resolveContextThreadId,
-  resolveExplicitIdFlag,
-} from "../../context-env.js";
-import {
+  buildPromptInputs,
   parsePermissionMode,
   parseServiceTier,
   PERMISSION_MODE_HELP,
   PLAN_HELP,
-  buildPromptInputs,
   requirePromptContent,
   uploadClientAttachmentInputs,
 } from "./helpers.js";
-import { SEND_AT_HELP, parseSendAt } from "./send-time.js";
-import { archiveMany } from "./archive-many.js";
+import { parseSendAt, SEND_AT_HELP } from "./send-time.js";
 
-interface ThreadUpdateCommandOptions {
-  self?: boolean;
-  json?: boolean;
-  title?: string;
-  parentThread?: string;
-  clearParentThread?: boolean;
-  section?: string;
-  clearSection?: boolean;
-  provider?: string;
-  model?: string;
-  reasoningLevel?: string;
-  visibility?: string;
-  resend?: boolean;
-}
+const DEFAULT_COMPACT_FOLLOWUP =
+  "Keep going with your task. If it's done, say what we should do next.";
 
-interface ThreadMoveCommandOptions {
-  self?: boolean;
-  json?: boolean;
-  project: string;
-}
+const PRE_CONNECT_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOENT",
+  "ENOTFOUND",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
 
-interface ThreadArchiveCommandOptions {
-  self?: boolean;
-  json?: boolean;
-}
+type DeliveryMode = "auto" | "queue" | "steer";
+type PostMessageResult = ThreadSendResult & { mode: DeliveryMode };
 
-interface ThreadUnarchiveCommandOptions {
-  self?: boolean;
-  json?: boolean;
-  keepParent?: boolean;
-  withChildren?: boolean;
-}
-
-interface ThreadPinCommandOptions {
-  self?: boolean;
-  json?: boolean;
-}
-
-interface ThreadDeleteCommandOptions {
-  confirmChildThreads?: boolean;
-  yes?: boolean;
-  json?: boolean;
-}
-
-interface ThreadTellCommandOptions {
-  json?: boolean;
-  model?: string;
-  permissionMode?: string;
-  reasoningLevel?: string;
-  serviceTier?: string;
-  mode?: string;
-  plan?: boolean;
-  file?: string[];
-  image?: string[];
-  sendAt?: string;
-  requestId?: string;
-  messageFile?: string;
-  parent?: boolean;
-}
-
-interface ThreadActionOptions {
-  self?: boolean;
-  json?: boolean;
-}
-
-/** `room-cli thread compact`'s follow-up unless `--then` or `--no-then`. Cloud's CLI (core/src/session/thread.rs) sends the same. */
-const COMPACT_THEN = "Keep going with your task. If it's done, say what we should do next.";
-
-interface ThreadCompactCommandOptions extends ThreadActionOptions {
-  then?: string | false;
-}
-
-interface ThreadRetryCommandOptions {
-  self?: boolean;
-  json?: boolean;
-  turn?: string;
-  sendAt?: string;
-  reason?: string;
-}
-
-interface ThreadEditMessageCommandOptions {
-  expectedRequestSequence?: string;
-  json?: boolean;
-  message: string;
-  self?: boolean;
-}
-
-type ThreadTellDeliveryMode = "auto" | "queue" | "steer";
-
-interface PostThreadMessageArgs {
-  getUrl: () => string;
-  threadId: string;
-  message: string;
-  mode?: ThreadTellDeliveryMode;
-  model?: string;
-  permissionMode?: PermissionMode;
-  reasoningLevel?: ReasoningLevel;
-  serviceTier?: ServiceTier;
-  senderThreadId?: string;
-  plan?: boolean;
-  files?: readonly string[];
-  images?: readonly string[];
-  sendAt?: number;
-  requestId?: string;
-}
-
-/** The send may have landed. `requestId` is set only where resending with it can't duplicate the turn (Cloud). */
-class UnconfirmedSendError extends Error {
+class SendUnconfirmedError extends Error {
   constructor(
     message: string,
     readonly requestId: string | undefined,
@@ -162,23 +68,262 @@ class UnconfirmedSendError extends Error {
   }
 }
 
-// The server's own answer plus the mode we asked for. `sendAt` used to be
-// echoed back here so the outcome line could name the time; the queued arm of
-// the response now carries it, along with the reason, so the CLI no longer
-// has to reconstruct what happened from the flags it sent.
-type PostThreadMessageResult = ThreadSendResult & {
-  mode: ThreadTellDeliveryMode;
-};
+export function resolveSenderThreadId(
+  targetThreadId: string,
+): string | undefined {
+  const caller = resolveContextThreadId();
+  return caller && caller !== targetThreadId ? caller : undefined;
+}
 
-interface ThreadUpdateBody {
-  title?: string;
-  sectionId?: string | null;
-  parentThreadId?: string | null;
-  providerId?: string;
+function parseDeliveryMode(raw?: string): DeliveryMode | undefined {
+  if (raw === undefined) return undefined;
+  const val = raw.trim().toLowerCase();
+  if (val === "steer" || val === "steer-if-active") return "steer";
+  if (val === "queue" || val === "queue-if-active") return "queue";
+  if (val === "auto") return "auto";
+  throw new Error(
+    `Invalid message mode '${raw}'. Expected 'queue', 'steer', or 'auto'.`,
+  );
+}
+
+function failedBeforeConnecting(err: unknown): boolean {
+  let cursor = err;
+  while (cursor instanceof Error) {
+    const code = (cursor as { code?: unknown }).code;
+    if (typeof code === "string" && PRE_CONNECT_CODES.has(code)) return true;
+    cursor = cursor.cause;
+  }
+  return false;
+}
+
+async function classifySendFailure(
+  threadId: string,
+  err: unknown,
+  lookupRetryId: () => Promise<string | undefined>,
+): Promise<unknown> {
+  const clearlyNotSent =
+    err instanceof BbHttpError
+      ? err.code === CALLER_PROOF_REQUIRED_CODE
+      : failedBeforeConnecting(err);
+  if (clearlyNotSent) {
+    return new Error(
+      `The message was not sent; sending it again is safe. ${getErrorMessage(err)}`,
+    );
+  }
+  if (err instanceof BbHttpError && err.status < 500) {
+    // Surface server errorId on 4xx replies so users can match the failure in app logs (#2755).
+    const errId = (err.body as { errorId?: unknown } | null)?.errorId;
+    if (typeof errId === "string") {
+      err.message += ` (error ID ${errId}, in the Cloudroom app's log)`;
+    }
+    return err;
+  }
+
+  const reqId = await lookupRetryId();
+  const resendTip = reqId
+    ? ` To resend it, run \`room-cli thread tell ${threadId}\` with the same message, options, and \`--request-id ${reqId}\`; Cloudroom won't add it twice.`
+    : "";
+  // Include server errorId on 5xx unconfirmed sends (#1341) and warn about server-side lag after timeouts (#1832).
+  const errId =
+    err instanceof BbHttpError
+      ? (err.body as { errorId?: unknown } | null)?.errorId
+      : undefined;
+  const timedOut = err instanceof BbRequestTimeoutError;
+  const detail = timedOut
+    ? `no answer within ${DEFAULT_BB_REQUEST_TIMEOUT_MS / 1000} seconds; it may be busy`
+    : `${getErrorMessage(err)}${typeof errId === "string" ? `, error ID ${errId}` : ""}`;
+  const lagTip = timedOut
+    ? " The server may still be handling it, so an empty log and queue don't prove it wasn't sent: wait a minute and check again before resending."
+    : "";
+  return new SendUnconfirmedError(
+    `Cloudroom did not confirm the message, so it may already have been sent (${detail}). Check \`room-cli thread log ${threadId}\` and \`room-cli thread queue list ${threadId}\` before sending it again.${lagTip}${resendTip}`,
+    reqId,
+  );
+}
+
+export async function postThreadMessage(args: {
+  files?: readonly string[];
+  getUrl: () => string;
+  images?: readonly string[];
+  message: string;
+  mode?: DeliveryMode;
   model?: string;
+  permissionMode?: PermissionMode;
+  plan?: boolean;
   reasoningLevel?: ReasoningLevel;
-  visibility?: ThreadVisibility;
-  resend?: boolean;
+  requestId?: string;
+  sendAt?: number;
+  senderThreadId?: string;
+  serviceTier?: ServiceTier;
+  threadId: string;
+}): Promise<PostMessageResult> {
+  requirePromptContent(args);
+  const url = args.getUrl();
+  const sdk = createCliRoomSdk(url, DEFAULT_BB_REQUEST_TIMEOUT_MS);
+
+  const thread =
+    args.mode === undefined || args.requestId !== undefined
+      ? await (args.requestId !== undefined
+          ? createCliRoomSdk(url, CLI_READ_TIMEOUT_MS)
+          : sdk
+        ).threads.get({ threadId: args.threadId })
+      : undefined;
+
+  if (args.requestId !== undefined && thread?.executionTarget !== "cloud") {
+    throw new Error(
+      `--request-id works only for Cloud threads. Check \`room-cli thread log ${args.threadId}\` and \`room-cli thread queue list ${args.threadId}\` before sending again.`,
+    );
+  }
+
+  const requestId = args.requestId ?? randomUUID();
+  const mode: DeliveryMode =
+    args.mode ?? (thread?.executionTarget === "cloud" ? "queue" : "steer");
+  const input = await uploadClientAttachmentInputs({
+    input: buildPromptInputs({
+      message: args.message,
+      plan: args.plan,
+      files: args.files,
+      images: args.images,
+    }),
+    resolveProjectId: async () =>
+      (thread ?? (await sdk.threads.get({ threadId: args.threadId })))
+        .projectId,
+    sdk: createCliRoomSdk(url),
+  });
+
+  const apiMode =
+    mode === "steer"
+      ? "steer-if-active"
+      : mode === "auto"
+        ? "auto"
+        : "queue-if-active";
+
+  const res = await sdk.threads
+    .send({
+      threadId: args.threadId,
+      requestId,
+      input,
+      mode: apiMode,
+      ...(args.model ? { model: args.model } : {}),
+      ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
+      ...(args.reasoningLevel ? { reasoningLevel: args.reasoningLevel } : {}),
+      ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
+      ...(args.senderThreadId ? { senderThreadId: args.senderThreadId } : {}),
+      ...(args.sendAt !== undefined ? { sendAt: args.sendAt } : {}),
+    })
+    .catch(async (err: unknown) => {
+      if (
+        args.requestId !== undefined &&
+        err instanceof BbHttpError &&
+        err.code === "request_conflict"
+      ) {
+        throw new Error(
+          `Request ID ${args.requestId} was already used, so this message was not added again. If you are resending an unconfirmed message, it is already saved: check \`room-cli thread show ${args.threadId}\` and don't send it again.`,
+        );
+      }
+      throw await classifySendFailure(args.threadId, err, async () => {
+        const target =
+          thread ??
+          (await createCliRoomSdk(url, 5_000)
+            .threads.get({ threadId: args.threadId })
+            .catch(() => null));
+        return target?.executionTarget === "cloud" ? requestId : undefined;
+      });
+    });
+
+  return { ...res, mode };
+}
+
+export function describeQueueWait(row: {
+  failureReason?: string | null;
+  hardQueue?: boolean;
+  pausedByStop?: boolean;
+  sendAt: number | null;
+  waitingOn: QueuedMessageWaitingOn | null;
+}): string {
+  if (typeof row.failureReason === "string") {
+    return `failed, \`queue send\` retries: ${row.failureReason}`;
+  }
+  if (row.pausedByStop === true) {
+    return "paused by Stop; a new message or `queue send` releases it";
+  }
+  const wait = row.waitingOn ?? { kind: "thread-busy" as const };
+  if (row.hardQueue === true && wait.kind === "thread-busy") {
+    return "hard queue: waiting for the thread and its child threads";
+  }
+  switch (wait.kind) {
+    case "time":
+      return row.sendAt === null
+        ? "scheduled"
+        : `scheduled for ${new Date(row.sendAt).toLocaleString()}`;
+    case "thread-busy":
+      return "waiting for the current turn to finish";
+    case "stopping":
+      return "sending once the thread finishes stopping";
+    case "turn-starting":
+      return "waiting for the current turn to start";
+    case "provisioning":
+      return "waiting for the workspace";
+    case "host-offline":
+      return `waiting for ${wait.hostName} to reconnect`;
+    case "interaction":
+      return "waiting for a pending interaction";
+    case "repeated-message":
+      return "held: this exact message already ran 5 times in a row; a person must send or delete it";
+    case "plugin":
+      return `${wait.pluginId}: ${wait.reason}`;
+  }
+}
+
+export function describeThreadTellOutcome(
+  threadId: string,
+  res: PostMessageResult,
+): string {
+  if (res.delivery === "queued") {
+    const qm = res.queuedMessage;
+    if (qm.pausedByStop) {
+      return `Thread ${threadId} was stopped by the user; message ${qm.id} waits until the user messages that thread. Do not resend it or \`queue send\` it.`;
+    }
+    const prefix = `Thread ${threadId} message queued (${describeQueueWait(qm)})`;
+    const sendCmd = `\`room-cli thread queue send ${threadId} ${qm.id}\``;
+    // Tailor queue hints so callers don't bypass scheduled send times (#999) or miss pending interactions (#1400).
+    if (qm.waitingOn?.kind === "interaction") {
+      return `${prefix}; it dispatches once that is resolved. \`room-cli thread interactions list ${threadId}\` shows it, and \`show\` prints how to answer.`;
+    }
+    if (qm.waitingOn?.kind === "time") {
+      return `${prefix}; it dispatches at that time on its own. Do not run ${sendCmd}: it sends the message now.`;
+    }
+    return `${prefix}; it dispatches when that clears unless Stop pauses the queue, then run ${sendCmd}`;
+  }
+  // Clarify that delivery succeeded at the server, not yet confirmed by the agent runtime (#1536).
+  return `Thread ${threadId} message sent; the agent has not confirmed it yet. If it fails, \`room-cli thread show ${threadId}\` shows status error and why.`;
+}
+
+function formatRetrySummary(threadId: string, res: ThreadRetryResult): string {
+  const label = `turn ${res.turnRequestId} (attempt ${res.attempt})`;
+  if (res.delivery === "queued") {
+    return `Thread ${threadId} retry of ${label} queued (${describeQueueWait(res)}); it dispatches when that clears`;
+  }
+  return `Thread ${threadId} retrying ${label}`;
+}
+
+async function lookupCallerParentId(getUrl: () => string): Promise<string> {
+  const selfId = resolveContextThreadId();
+  if (!selfId) {
+    throw new Error(
+      "--parent needs ROOM_THREAD_ID: run it inside a Cloudroom thread, or pass a thread ID.",
+    );
+  }
+  const self = await createCliRoomSdk(
+    getUrl(),
+    CLI_READ_TIMEOUT_MS,
+  ).threads.get({ threadId: selfId });
+  if (!self.parentThreadId) {
+    throw new Error(
+      `Thread ${selfId} has no parent that \`thread tell --parent\` can reach.`,
+    );
+  }
+  return self.parentThreadId;
 }
 
 export function registerActionsCommands(
@@ -214,7 +359,23 @@ export function registerActionsCommands(
     )
     .action(
       action(
-        async (id: string | undefined, opts: ThreadUpdateCommandOptions) => {
+        async (
+          id: string | undefined,
+          opts: {
+            clearParentThread?: boolean;
+            clearSection?: boolean;
+            json?: boolean;
+            model?: string;
+            parentThread?: string;
+            provider?: string;
+            reasoningLevel?: string;
+            resend?: boolean;
+            section?: string;
+            self?: boolean;
+            title?: string;
+            visibility?: string;
+          },
+        ) => {
           if (opts.parentThread && opts.clearParentThread) {
             throw new Error(
               "Cannot combine --parent-thread with --clear-parent-thread.",
@@ -224,10 +385,10 @@ export function registerActionsCommands(
             throw new Error("Cannot combine --section with --clear-section.");
           }
           const reasoningLevel = parseReasoningLevel(opts.reasoningLevel);
-          const visibility =
-            opts.visibility === undefined
-              ? undefined
-              : threadVisibilitySchema.parse(opts.visibility);
+          const visibility: ThreadVisibility | undefined =
+            opts.visibility !== undefined
+              ? threadVisibilitySchema.parse(opts.visibility)
+              : undefined;
           if (opts.provider && !opts.model) {
             throw new Error("--provider needs --model.");
           }
@@ -254,78 +415,59 @@ export function registerActionsCommands(
             flagName: "--parent-thread",
             value: opts.parentThread,
           });
-          const body: ThreadUpdateBody = {};
-          if (opts.title) {
-            body.title = opts.title;
-          }
-          if (parentThreadId) {
-            body.parentThreadId = parentThreadId;
-          } else if (opts.clearParentThread) {
-            body.parentThreadId = null;
-          }
-          if (opts.section) {
-            body.sectionId = resolveExplicitIdFlag({
-              flagName: "--section",
-              value: opts.section,
-            });
-          } else if (opts.clearSection) {
-            body.sectionId = null;
-          }
-          if (opts.provider) {
-            body.providerId = opts.provider;
-          }
-          if (opts.model) {
-            body.model = opts.model;
-          }
-          if (reasoningLevel) {
-            body.reasoningLevel = reasoningLevel;
-          }
-          if (visibility) {
-            body.visibility = visibility;
-          }
-          if (opts.resend) {
-            body.resend = true;
-          }
+          const sectionId = opts.section
+            ? resolveExplicitIdFlag({
+                flagName: "--section",
+                value: opts.section,
+              })
+            : undefined;
 
-          const sdk = createCliRoomSdk(getUrl());
-          const thread = await sdk.threads.update({ threadId, ...body });
-          if (outputJson(opts, thread)) return;
-          console.log(`Thread ${thread.id} updated`);
-          if (opts.title) {
-            console.log(`Title: ${thread.title ?? "<untitled>"}`);
-          }
+          const updated = await createCliRoomSdk(getUrl()).threads.update({
+            threadId,
+            ...(opts.title ? { title: opts.title } : {}),
+            ...(parentThreadId
+              ? { parentThreadId }
+              : opts.clearParentThread
+                ? { parentThreadId: null }
+                : {}),
+            ...(sectionId
+              ? { sectionId }
+              : opts.clearSection
+                ? { sectionId: null }
+                : {}),
+            ...(opts.provider ? { providerId: opts.provider } : {}),
+            ...(opts.model ? { model: opts.model } : {}),
+            ...(reasoningLevel ? { reasoningLevel } : {}),
+            ...(visibility ? { visibility } : {}),
+            ...(opts.resend ? { resend: true } : {}),
+          });
+
+          if (outputJson(opts, updated)) return;
+          console.log(`Thread ${updated.id} updated`);
+          if (opts.title) console.log(`Title: ${updated.title ?? "<untitled>"}`);
           if (opts.parentThread || opts.clearParentThread) {
             console.log(
-              thread.parentThreadId
-                ? `Parent: ${thread.parentThreadId}`
+              updated.parentThreadId
+                ? `Parent: ${updated.parentThreadId}`
                 : "No parent thread",
             );
           }
           if (opts.section || opts.clearSection) {
             console.log(
-              thread.sectionId ? `Section: ${thread.sectionId}` : "No section",
+              updated.sectionId ? `Section: ${updated.sectionId}` : "No section",
             );
           }
-          if (opts.provider) {
-            console.log(`Provider: ${thread.providerId}`);
-          }
-          if (opts.model) {
-            console.log(`Model: ${opts.model}`);
-          }
-          if (reasoningLevel) {
-            console.log(`Reasoning level: ${reasoningLevel}`);
-          }
-          if (visibility) {
-            console.log(`Visibility: ${visibility}`);
-          }
-          if (thread.resend) {
-            console.log(
-              {
-                started: "Resend: the new agent started its first turn.",
-                starting: `Resend: sent, but the new agent hasn't confirmed its first turn yet. Check \`room-cli thread show ${thread.id}\`.`,
-                queued: `Resend: queued; it starts when the thread can run. See \`room-cli thread queue list ${thread.id}\`.`,
-              }[thread.resend],
-            );
+          if (opts.provider) console.log(`Provider: ${updated.providerId}`);
+          if (opts.model) console.log(`Model: ${opts.model}`);
+          if (reasoningLevel) console.log(`Reasoning level: ${reasoningLevel}`);
+          if (visibility) console.log(`Visibility: ${visibility}`);
+          if (updated.resend) {
+            const resendNotes = {
+              started: "Resend: the new agent started its first turn.",
+              starting: `Resend: sent, but the new agent hasn't confirmed its first turn yet. Check \`room-cli thread show ${updated.id}\`.`,
+              queued: `Resend: queued; it starts when the thread can run. See \`room-cli thread queue list ${updated.id}\`.`,
+            };
+            console.log(resendNotes[updated.resend]);
           }
         },
       ),
@@ -340,23 +482,27 @@ export function registerActionsCommands(
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string | undefined, opts: ThreadMoveCommandOptions) => {
-        const threadId = requireThreadIdOrSelf(id, opts);
-        const sdk = createCliRoomSdk(getUrl());
-        const result = await sdk.threads.move({
-          threadId,
-          projectId: opts.project,
-        });
-        if (outputJson(opts, result)) return;
-        console.log(
-          result.moved
-            ? `Thread ${threadId} is in ${opts.project}.`
-            : `Thread ${threadId} moves to ${opts.project} when its current turn ends. End this turn now; the next one runs there.`,
-        );
-        if (result.previousPath) {
-          console.log(`The old folder stays at ${result.previousPath}.`);
-        }
-      }),
+      action(
+        async (
+          id: string | undefined,
+          opts: { json?: boolean; project: string; self?: boolean },
+        ) => {
+          const threadId = requireThreadIdOrSelf(id, opts);
+          const res = await createCliRoomSdk(getUrl()).threads.move({
+            threadId,
+            projectId: opts.project,
+          });
+          if (outputJson(opts, res)) return;
+          console.log(
+            res.moved
+              ? `Thread ${threadId} is in ${opts.project}.`
+              : `Thread ${threadId} moves to ${opts.project} when its current turn ends. End this turn now; the next one runs there.`,
+          );
+          if (res.previousPath) {
+            console.log(`The old folder stays at ${res.previousPath}.`);
+          }
+        },
+      ),
     );
 
   parent
@@ -366,26 +512,21 @@ export function registerActionsCommands(
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
-        // Several IDs take the bulk path; one ID or --self keeps the old output.
-        async (ids: string[], opts: ThreadArchiveCommandOptions) => {
+        async (
+          ids: string[],
+          opts: { json?: boolean; self?: boolean },
+        ) => {
           const sdk = createCliRoomSdk(getUrl());
           if (ids.length > 1) {
             await archiveMany({ sdk, ids, self: opts.self, json: opts.json });
             return;
           }
           const threadId = requireThreadIdOrSelf(ids[0], opts);
-          let archivedThreadIds: string[] = [threadId];
-          let keptLiveThreadIds: string[] = [];
-          try {
-            const result = await sdk.threads.archive({ threadId });
-            archivedThreadIds = result.archivedThreadIds;
-            keptLiveThreadIds = result.keptLiveThreadIds ?? [];
-          } catch (err: unknown) {
-            throw prependErrorContext(
-              `Failed to archive thread ${threadId}`,
-              err,
-            );
-          }
+          const res = await sdk.threads.archive({ threadId }).catch((err: unknown) => {
+            throw prependErrorContext(`Failed to archive thread ${threadId}`, err);
+          });
+          const archivedThreadIds = res.archivedThreadIds;
+          const keptLiveThreadIds = res.keptLiveThreadIds ?? [];
           if (
             outputJson(opts, {
               ok: true,
@@ -401,15 +542,11 @@ export function registerActionsCommands(
               `Left ${keptLiveThreadIds.length} live child thread(s) open: ${keptLiveThreadIds.join(", ")}`,
             );
           }
-          const cascadedCount = archivedThreadIds.filter(
-            (archivedId) => archivedId !== threadId,
-          ).length;
-          if (cascadedCount === 0) {
-            console.log(`Thread ${threadId} archived`);
-            return;
-          }
+          const extra = archivedThreadIds.filter((x) => x !== threadId).length;
           console.log(
-            `Thread ${threadId} archived (${cascadedCount} related thread${cascadedCount === 1 ? "" : "s"} also archived)`,
+            extra === 0
+              ? `Thread ${threadId} archived`
+              : `Thread ${threadId} archived (${extra} related thread${extra === 1 ? "" : "s"} also archived)`,
           );
         },
       ),
@@ -430,44 +567,57 @@ export function registerActionsCommands(
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
-        async (id: string | undefined, opts: ThreadUnarchiveCommandOptions) => {
+        async (
+          id: string | undefined,
+          opts: {
+            json?: boolean;
+            keepParent?: boolean;
+            self?: boolean;
+            withChildren?: boolean;
+          },
+        ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          const sdk = createCliRoomSdk(getUrl());
-          const { unarchivedThreadIds } = await sdk.threads.unarchive({
+          const { unarchivedThreadIds } = await createCliRoomSdk(
+            getUrl(),
+          ).threads.unarchive({
             threadId,
             keepParent: opts.keepParent,
             withChildren: opts.withChildren,
           });
-          if (outputJson(opts, { ok: true, threadId, unarchivedThreadIds }))
+          if (outputJson(opts, { ok: true, threadId, unarchivedThreadIds })) {
             return;
-          // An older app's server names none.
-          const others = (unarchivedThreadIds?.length ?? 1) - 1;
+          }
+          const extra = (unarchivedThreadIds?.length ?? 1) - 1;
           console.log(
-            others > 0
-              ? `Thread ${threadId} unarchived (${others} related thread${others === 1 ? "" : "s"} also unarchived)`
+            extra > 0
+              ? `Thread ${threadId} unarchived (${extra} related thread${extra === 1 ? "" : "s"} also unarchived)`
               : `Thread ${threadId} unarchived`,
           );
         },
       ),
     );
 
-  for (const { name, description, done } of [
-    { name: "pin", description: "Pin a thread", done: "pinned" },
-    { name: "unpin", description: "Unpin a thread", done: "unpinned" },
+  for (const [cmdName, desc, past] of [
+    ["pin", "Pin a thread", "pinned"],
+    ["unpin", "Unpin a thread", "unpinned"],
   ] as const) {
     parent
-      .command(`${name} [id]`)
-      .description(description)
+      .command(`${cmdName} [id]`)
+      .description(desc)
       .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
       .option("--json", "Print machine-readable JSON output")
       .action(
         action(
-          async (id: string | undefined, opts: ThreadPinCommandOptions) => {
+          async (
+            id: string | undefined,
+            opts: { json?: boolean; self?: boolean },
+          ) => {
             const threadId = requireThreadIdOrSelf(id, opts);
-            const sdk = createCliRoomSdk(getUrl());
-            const thread = await sdk.threads[name]({ threadId });
-            if (outputJson(opts, thread)) return;
-            console.log(`Thread ${thread.id} ${done}`);
+            const t = await createCliRoomSdk(getUrl()).threads[cmdName]({
+              threadId,
+            });
+            if (outputJson(opts, t)) return;
+            console.log(`Thread ${t.id} ${past}`);
           },
         ),
       );
@@ -483,31 +633,40 @@ export function registerActionsCommands(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: ThreadDeleteCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        try {
-          const thread = await sdk.threads.get({ threadId: id });
-
-          if (!opts.yes) {
-            const confirmed = await confirmDestructiveAction(
-              `Delete thread "${thread.title ?? thread.titleFallback ?? thread.id}" permanently? This cannot be undone.`,
-            );
-            if (!confirmed) {
-              console.log(`Thread ${id} deletion cancelled`);
-              return;
+      action(
+        async (
+          id: string,
+          opts: {
+            confirmChildThreads?: boolean;
+            json?: boolean;
+            yes?: boolean;
+          },
+        ) => {
+          const sdk = createCliRoomSdk(getUrl());
+          try {
+            const existing = await sdk.threads.get({ threadId: id });
+            if (!opts.yes) {
+              const title =
+                existing.title ?? existing.titleFallback ?? existing.id;
+              const ok = await confirmDestructiveAction(
+                `Delete thread "${title}" permanently? This cannot be undone.`,
+              );
+              if (!ok) {
+                console.log(`Thread ${id} deletion cancelled`);
+                return;
+              }
             }
+            await sdk.threads.delete({
+              threadId: id,
+              childThreadsConfirmed: opts.confirmChildThreads === true,
+            });
+          } catch (err: unknown) {
+            throw prependErrorContext(`Failed to delete thread ${id}`, err);
           }
-
-          await sdk.threads.delete({
-            threadId: id,
-            childThreadsConfirmed: opts.confirmChildThreads === true,
-          });
-        } catch (err: unknown) {
-          throw prependErrorContext(`Failed to delete thread ${id}`, err);
-        }
-        if (outputJson(opts, { ok: true, threadId: id })) return;
-        console.log(`Thread ${id} deleted`);
-      }),
+          if (outputJson(opts, { ok: true, threadId: id })) return;
+          console.log(`Thread ${id} deleted`);
+        },
+      ),
     );
 
   parent
@@ -524,36 +683,32 @@ export function registerActionsCommands(
       action(
         async (
           id: string | undefined,
-          opts: ThreadEditMessageCommandOptions,
+          opts: {
+            expectedRequestSequence?: string;
+            json?: boolean;
+            message: string;
+            self?: boolean;
+          },
         ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          const sdk = createCliRoomSdk(getUrl());
-          const expectedRequestSequence =
-            opts.expectedRequestSequence === undefined
-              ? undefined
-              : Number(opts.expectedRequestSequence);
-          if (
-            expectedRequestSequence !== undefined &&
-            (!Number.isInteger(expectedRequestSequence) ||
-              expectedRequestSequence < 0)
-          ) {
+          const seq =
+            opts.expectedRequestSequence !== undefined
+              ? Number(opts.expectedRequestSequence)
+              : undefined;
+          if (seq !== undefined && (!Number.isInteger(seq) || seq < 0)) {
             throw new Error(
               "--expected-request-sequence must be a non-negative integer.",
             );
           }
-          const senderThreadId = resolveSenderThreadId(threadId);
-          const result = await sdk.threads.editMessage({
+          const sender = resolveSenderThreadId(threadId);
+          const res = await createCliRoomSdk(getUrl()).threads.editMessage({
             threadId,
             operationId: randomUUID(),
-            ...(expectedRequestSequence !== undefined
-              ? { expectedRequestSequence }
-              : {}),
+            ...(seq !== undefined ? { expectedRequestSequence: seq } : {}),
             input: buildPromptInputs({ message: opts.message }),
-            ...(senderThreadId !== undefined ? { senderThreadId } : {}),
+            ...(sender !== undefined ? { senderThreadId: sender } : {}),
           });
-          if (outputJson(opts, { threadId, ...result })) {
-            return;
-          }
+          if (outputJson(opts, { threadId, ...res })) return;
           console.log(
             `Thread ${threadId} message replaced; workspace changes were kept`,
           );
@@ -610,87 +765,101 @@ export function registerActionsCommands(
     .action(
       action(
         async (
-          idArgument: string | undefined,
-          messageArgument: string | undefined,
-          opts: ThreadTellCommandOptions,
+          firstArg: string | undefined,
+          secondArg: string | undefined,
+          opts: {
+            file?: string[];
+            image?: string[];
+            json?: boolean;
+            messageFile?: string;
+            mode?: string;
+            model?: string;
+            parent?: boolean;
+            permissionMode?: string;
+            plan?: boolean;
+            reasoningLevel?: string;
+            requestId?: string;
+            sendAt?: string;
+            serviceTier?: string;
+          },
         ) => {
-          // With --parent the only positional is the message, as in Cloud's CLI (core/src/session/thread.rs).
-          if (opts.parent && messageArgument !== undefined) {
+          if (opts.parent && secondArg !== undefined) {
             throw new Error("Pass either a thread ID or --parent, not both.");
           }
-          const explicitId = opts.parent ? null : idArgument;
+          const explicitId = opts.parent ? null : firstArg;
           if (explicitId === undefined || explicitId === "") {
             throw new Error("Missing thread ID. Pass <id> or use --parent.");
           }
-          const argument = opts.parent ? idArgument : messageArgument;
-          const { messageFile } = opts;
-          if (argument !== undefined && messageFile !== undefined) {
+          const inlineMsg = opts.parent ? firstArg : secondArg;
+          if (inlineMsg !== undefined && opts.messageFile !== undefined) {
             throw new Error(
               "Choose only one of a message argument and --message-file.",
             );
           }
           const message =
-            messageFile === undefined
-              ? argument
-              : await readTextFileOrStdin(messageFile).catch(
-                  (error: unknown) => {
+            opts.messageFile !== undefined
+              ? await readTextFileOrStdin(opts.messageFile).catch(
+                  (err: unknown) => {
                     throw new Error(
-                      `--message-file ${messageFile}: ${getErrorMessage(error)}`,
+                      `--message-file ${opts.messageFile}: ${getErrorMessage(err)}`,
                     );
                   },
-                );
+                )
+              : inlineMsg;
           if (message === undefined) {
             throw new Error(
               "Missing message: pass it as an argument or with --message-file PATH (- reads stdin).",
             );
           }
-          const id = explicitId ?? (await requireParentThreadId(getUrl));
-          const response = await postThreadMessage({
+
+          const targetId = explicitId ?? (await lookupCallerParentId(getUrl));
+          const res = await postThreadMessage({
             getUrl,
-            threadId: id,
+            threadId: targetId,
             message,
-            mode: resolveThreadMessageMode(opts.mode),
+            mode: parseDeliveryMode(opts.mode),
             model: opts.model,
             permissionMode: parsePermissionMode(opts.permissionMode),
             reasoningLevel: parseReasoningLevel(opts.reasoningLevel),
             serviceTier: parseServiceTier(opts.serviceTier),
-            senderThreadId: resolveSenderThreadId(id),
+            senderThreadId: resolveSenderThreadId(targetId),
             plan: opts.plan,
             files: opts.file,
             images: opts.image,
-            ...(opts.sendAt === undefined
-              ? {}
-              : { sendAt: parseSendAt(opts.sendAt) }),
-            ...(opts.requestId === undefined
-              ? {}
-              : { requestId: opts.requestId }),
-          }).catch((error: unknown) => {
-            if (error instanceof UnconfirmedSendError) {
+            ...(opts.sendAt !== undefined
+              ? { sendAt: parseSendAt(opts.sendAt) }
+              : {}),
+            ...(opts.requestId !== undefined
+              ? { requestId: opts.requestId }
+              : {}),
+          }).catch((err: unknown) => {
+            if (err instanceof SendUnconfirmedError) {
               outputJson(opts, {
                 ok: false,
                 unconfirmed: true,
-                threadId: id,
-                ...(error.requestId ? { requestId: error.requestId } : {}),
-                error: error.message,
+                threadId: targetId,
+                ...(err.requestId ? { requestId: err.requestId } : {}),
+                error: err.message,
               });
             }
-            // Name the refused thread and why, such as since when it is archived (#1276).
+            // Emit structured JSON for non-writable threads so callers see the exact thread and reason (#1276).
             if (
-              error instanceof BbHttpError &&
-              error.code === "thread_not_writable"
+              err instanceof BbHttpError &&
+              err.code === "thread_not_writable"
             ) {
               outputJson(opts, {
                 ok: false,
-                threadId: id,
-                code: error.code,
-                error: error.message,
-                details: (error.body as { details?: unknown } | null)?.details,
+                threadId: targetId,
+                code: err.code,
+                error: err.message,
+                details: (err.body as { details?: unknown } | null)?.details,
               });
             }
-            throw error;
+            throw err;
           });
-          if (outputJson(opts, { threadId: id, ...response })) return;
-          console.log(describeThreadTellOutcome(id, response));
+
+          if (outputJson(opts, { threadId: targetId, ...res })) return;
+          console.log(describeThreadTellOutcome(targetId, res));
         },
       ),
     );
@@ -711,19 +880,27 @@ export function registerActionsCommands(
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
-        async (id: string | undefined, opts: ThreadRetryCommandOptions) => {
+        async (
+          id: string | undefined,
+          opts: {
+            json?: boolean;
+            reason?: string;
+            self?: boolean;
+            sendAt?: string;
+            turn?: string;
+          },
+        ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          const sdk = createCliRoomSdk(getUrl());
-          const response = await sdk.threads.retry({
+          const res = await createCliRoomSdk(getUrl()).threads.retry({
             threadId,
-            ...(opts.turn === undefined ? {} : { turnRequestId: opts.turn }),
-            ...(opts.sendAt === undefined
-              ? {}
-              : { sendAt: parseSendAt(opts.sendAt) }),
-            ...(opts.reason === undefined ? {} : { reason: opts.reason }),
+            ...(opts.turn !== undefined ? { turnRequestId: opts.turn } : {}),
+            ...(opts.sendAt !== undefined
+              ? { sendAt: parseSendAt(opts.sendAt) }
+              : {}),
+            ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
           });
-          if (outputJson(opts, { threadId, ...response })) return;
-          console.log(describeThreadRetryOutcome(threadId, response));
+          if (outputJson(opts, { threadId, ...res })) return;
+          console.log(formatRetrySummary(threadId, res));
         },
       ),
     );
@@ -734,93 +911,117 @@ export function registerActionsCommands(
       "Compact a thread's context now, or once its running turn ends, then send a follow-up so the agent keeps going",
     )
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
-    .option("--then <text>", "Follow-up message after compaction (default: keep going)")
+    .option(
+      "--then <text>",
+      "Follow-up message after compaction (default: keep going)",
+    )
     .option("--no-then", "Send no follow-up message")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string | undefined, opts: ThreadCompactCommandOptions, command: Command) => {
-        let root = command;
-        while (root.parent) root = root.parent;
-        const raw = (root as Command & { rawArgs?: string[] }).rawArgs ?? [];
-        if (raw.includes("--no-then") && raw.some((word) => word === "--then" || word.startsWith("--then="))) {
-          throw new Error("Choose only one of --then and --no-then.");
-        }
-        if (typeof opts.then === "string" && !opts.then.trim()) {
-          throw new Error("--then needs a message. To send none, use --no-then.");
-        }
-        const threadId = requireThreadIdOrSelf(id, opts);
-        const then = opts.then === false ? undefined : (opts.then ?? COMPACT_THEN);
-        await createCliRoomSdk(getUrl()).threads.compact({ threadId, ...(then ? { then } : {}) });
-        // Only requested: `ok` doesn't mean it compacted yet (#2424).
-        const note = `Thread ${threadId} compacts now, or once its running turn ends${then ? ". Then it gets the follow-up, saying whether compaction worked" : ""}. If it is your own thread, end your turn now.`;
-        if (outputJson(opts, { ok: true, threadId, note })) return;
-        console.log(note);
-      }),
+      action(
+        async (
+          id: string | undefined,
+          opts: { json?: boolean; self?: boolean; then?: string | false },
+          cmd: Command,
+        ) => {
+          let root = cmd;
+          while (root.parent) root = root.parent;
+          const argv = (root as Command & { rawArgs?: string[] }).rawArgs ?? [];
+          if (
+            argv.includes("--no-then") &&
+            argv.some((a) => a === "--then" || a.startsWith("--then="))
+          ) {
+            throw new Error("Choose only one of --then and --no-then.");
+          }
+          if (typeof opts.then === "string" && !opts.then.trim()) {
+            throw new Error(
+              "--then needs a message. To send none, use --no-then.",
+            );
+          }
+          const threadId = requireThreadIdOrSelf(id, opts);
+          const followUp =
+            opts.then === false ? undefined : (opts.then ?? DEFAULT_COMPACT_FOLLOWUP);
+          await createCliRoomSdk(getUrl()).threads.compact({
+            threadId,
+            ...(followUp ? { then: followUp } : {}),
+          });
+          // Clarify that compaction is queued/requested rather than already finished (#2424).
+          const note = `Thread ${threadId} compacts now, or once its running turn ends${followUp ? ". Then it gets the follow-up, saying whether compaction worked" : ""}. If it is your own thread, end your turn now.`;
+          if (outputJson(opts, { ok: true, threadId, note })) return;
+          console.log(note);
+        },
+      ),
     );
 
-  for (const { name, description, method, done } of [
+  const lifecycleCommands = [
     {
       name: "stop",
-      description: "Stop work and release the loaded agent runtime",
+      desc: "Stop work and release the loaded agent runtime",
       method: "stop",
       done: "stopped",
     },
     {
       name: "clear",
-      description: "Clear model context for an idle or failed thread",
+      desc: "Clear model context for an idle or failed thread",
       method: "clearContext",
       done: "context cleared",
     },
     {
       name: "cancel-plan",
-      description: "Ask the provider to exit the active Plan mode",
+      desc: "Ask the provider to exit the active Plan mode",
       method: "cancelPlan",
       done: "exited Plan mode",
     },
     {
       name: "clear-goal",
-      description:
-        "Ask the provider to clear the active Goal (Codex threads only)",
+      desc: "Ask the provider to clear the active Goal (Codex threads only)",
       method: "clearGoal",
       done: "cleared its Goal",
     },
-  ] as const) {
+  ] as const;
+
+  for (const spec of lifecycleCommands) {
     parent
-      .command(`${name} [id]`)
-      .description(description)
+      .command(`${spec.name} [id]`)
+      .description(spec.desc)
       .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
       .option("--json", "Print machine-readable JSON output")
       .action(
-        action(async (id: string | undefined, opts: ThreadActionOptions) => {
-          const threadId = requireThreadIdOrSelf(id, opts);
-          const sdk = createCliRoomSdk(getUrl());
-          const result: { ok: true; cancelledRetries?: number } =
-            await sdk.threads[method]({
-              threadId,
-              // Only this explicit stop ends what the agent left running (#607).
-              ...(method === "stop" ? { endProcesses: true } : {}),
-            }).catch((error: unknown) => {
-              // Name the code the room-cli skill tells agents to look for.
-              if (
-                error instanceof BbHttpError &&
-                error.code === "thread_stop_unconfirmed"
-              ) {
-                throw new Error(`${error.message} (${error.code})`);
-              }
-              throw error;
-            });
-          if (outputJson(opts, { ...result, threadId })) return;
-          const cancelled = result.cancelledRetries ?? 0;
-          console.log(
-            cancelled > 0
-              ? `Thread ${threadId} ${done}; cancelled ${cancelled} pending automatic ${cancelled === 1 ? "retry" : "retries"}`
-              : `Thread ${threadId} ${done}`,
-          );
-        }),
+        action(
+          async (
+            id: string | undefined,
+            opts: { json?: boolean; self?: boolean },
+          ) => {
+            const threadId = requireThreadIdOrSelf(id, opts);
+            const res: { cancelledRetries?: number; ok: true } =
+              await createCliRoomSdk(getUrl())
+                .threads[spec.method]({
+                  threadId,
+                  // Explicitly stop child processes when stopping a thread from the CLI (#607).
+                  ...(spec.method === "stop" ? { endProcesses: true } : {}),
+                })
+                .catch((err: unknown) => {
+                  if (
+                    err instanceof BbHttpError &&
+                    err.code === "thread_stop_unconfirmed"
+                  ) {
+                    throw new Error(`${err.message} (${err.code})`);
+                  }
+                  throw err;
+                });
+            if (outputJson(opts, { ...res, threadId })) return;
+            const cancelled = res.cancelledRetries ?? 0;
+            console.log(
+              cancelled > 0
+                ? `Thread ${threadId} ${spec.done}; cancelled ${cancelled} pending automatic ${cancelled === 1 ? "retry" : "retries"}`
+                : `Thread ${threadId} ${spec.done}`,
+            );
+          },
+        ),
       );
   }
-  // Only the user (or their CLI) may resume a Goal; the agent can only pause or finish it.
-  for (const [name, description, status, done] of [
+
+  for (const [cmdName, desc, status, done] of [
     [
       "pause-goal",
       "Pause the active Goal (Codex threads only)",
@@ -835,19 +1036,28 @@ export function registerActionsCommands(
     ],
   ] as const) {
     parent
-      .command(`${name} [id]`)
-      .description(description)
+      .command(`${cmdName} [id]`)
+      .description(desc)
       .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
       .option("--json", "Print machine-readable JSON output")
       .action(
-        action(async (id: string | undefined, opts: ThreadActionOptions) => {
-          const threadId = requireThreadIdOrSelf(id, opts);
-          await createCliRoomSdk(getUrl()).threads.setGoal({ threadId, status });
-          if (outputJson(opts, { ok: true, threadId })) return;
-          console.log(`Thread ${threadId} ${done}`);
-        }),
+        action(
+          async (
+            id: string | undefined,
+            opts: { json?: boolean; self?: boolean },
+          ) => {
+            const threadId = requireThreadIdOrSelf(id, opts);
+            await createCliRoomSdk(getUrl()).threads.setGoal({
+              threadId,
+              status,
+            });
+            if (outputJson(opts, { ok: true, threadId })) return;
+            console.log(`Thread ${threadId} ${done}`);
+          },
+        ),
       );
   }
+
   parent
     .command("set-goal <objective> [id]")
     .description(
@@ -857,291 +1067,19 @@ export function registerActionsCommands(
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
-        async (objective: string, id: string | undefined, opts: ThreadActionOptions) => {
+        async (
+          objective: string,
+          id: string | undefined,
+          opts: { json?: boolean; self?: boolean },
+        ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          await createCliRoomSdk(getUrl()).threads.setGoal({ threadId, objective });
+          await createCliRoomSdk(getUrl()).threads.setGoal({
+            threadId,
+            objective,
+          });
           if (outputJson(opts, { ok: true, threadId })) return;
           console.log(`Thread ${threadId} set its Goal`);
         },
       ),
     );
-}
-
-export async function postThreadMessage(
-  args: PostThreadMessageArgs,
-): Promise<PostThreadMessageResult> {
-  requirePromptContent(args);
-  // Bounded like spawn's send, so a server that never answers can't hang the caller (#1832).
-  const sdk = createCliRoomSdk(args.getUrl(), DEFAULT_BB_REQUEST_TIMEOUT_MS);
-  // A retry's lookup decides whether it may send, so a hung server can't hang it.
-  const thread =
-    args.mode === undefined || args.requestId !== undefined
-      ? await (
-          args.requestId === undefined
-            ? sdk
-            : createCliRoomSdk(args.getUrl(), CLI_READ_TIMEOUT_MS)
-        ).threads.get({ threadId: args.threadId })
-      : undefined;
-  // Local starts a new turn for every send, so a reused ID wouldn't stop a duplicate there.
-  if (args.requestId !== undefined && thread?.executionTarget !== "cloud") {
-    throw new Error(
-      `--request-id works only for Cloud threads. Check \`room-cli thread log ${args.threadId}\` and \`room-cli thread queue list ${args.threadId}\` before sending again.`,
-    );
-  }
-  // Chosen before sending, so a lost answer still leaves an ID to retry with.
-  const requestId = args.requestId ?? randomUUID();
-  const mode =
-    args.mode ?? (thread?.executionTarget === "cloud" ? "queue" : "steer");
-  const input = await uploadClientAttachmentInputs({
-    input: buildPromptInputs({
-      message: args.message,
-      plan: args.plan,
-      files: args.files,
-      images: args.images,
-    }),
-    resolveProjectId: async () =>
-      (thread ?? (await sdk.threads.get({ threadId: args.threadId })))
-        .projectId,
-    // Uploads keep no deadline: a large file may take longer.
-    sdk: createCliRoomSdk(args.getUrl()),
-  });
-  const sending = sdk.threads.send({
-    threadId: args.threadId,
-    requestId,
-    input,
-    mode:
-      mode === "steer"
-        ? "steer-if-active"
-        : mode === "auto"
-          ? "auto"
-          : "queue-if-active",
-    ...(args.model ? { model: args.model } : {}),
-    ...(args.permissionMode ? { permissionMode: args.permissionMode } : {}),
-    ...(args.reasoningLevel ? { reasoningLevel: args.reasoningLevel } : {}),
-    ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
-    ...(args.senderThreadId ? { senderThreadId: args.senderThreadId } : {}),
-    ...(args.sendAt === undefined ? {} : { sendAt: args.sendAt }),
-  });
-  const response = await sending.catch(async (error: unknown) => {
-    // A reused ID that the server already holds: the message is saved, so resending would only conflict again.
-    if (
-      args.requestId !== undefined &&
-      error instanceof BbHttpError &&
-      error.code === "request_conflict"
-    ) {
-      throw new Error(
-        `Request ID ${args.requestId} was already used, so this message was not added again. If you are resending an unconfirmed message, it is already saved: check \`room-cli thread show ${args.threadId}\` and don't send it again.`,
-      );
-    }
-    throw await describeFailedSend(args.threadId, error, async () => {
-      // Only picks the hint, so 5 s: a server that lost the reply may not answer this either; then no ID (the safe side).
-      const target =
-        thread ??
-        (await createCliRoomSdk(args.getUrl(), 5_000)
-          .threads.get({ threadId: args.threadId })
-          .catch(() => null));
-      return target?.executionTarget === "cloud" ? requestId : undefined;
-    });
-  });
-  return { ...response, mode };
-}
-
-const CONNECT_FAILURE_CODES = new Set([
-  "ECONNREFUSED",
-  "ENOENT",
-  "ENOTFOUND",
-  "UND_ERR_CONNECT_TIMEOUT",
-]);
-
-/**
- * Say whether a failed send reached the thread, so nobody resends blindly.
- * `retryId` gives the request ID only for a Cloud target, the one that dedupes it.
- */
-async function describeFailedSend(
-  threadId: string,
-  error: unknown,
-  retryId: () => Promise<string | undefined>,
-): Promise<unknown> {
-  // A caller-proof refusal or a failed connect happens before the server
-  // looks at the message.
-  const notSent =
-    error instanceof BbHttpError
-      ? error.code === CALLER_PROOF_REQUIRED_CODE
-      : neverConnected(error);
-  if (notSent) {
-    return new Error(
-      `The message was not sent; sending it again is safe. ${getErrorMessage(error)}`,
-    );
-  }
-  // A 4xx is the server refusing the message; anything else (a tunnel 504 too) may follow acceptance.
-  if (error instanceof BbHttpError && error.status < 500) {
-    // Its error ID finds the app log line that says which check refused it (#2755).
-    const errorId = (error.body as { errorId?: unknown } | null)?.errorId;
-    if (typeof errorId === "string") error.message += ` (error ID ${errorId}, in the Cloudroom app's log)`;
-    return error;
-  }
-  const requestId = await retryId();
-  const retry =
-    requestId === undefined
-      ? ""
-      : ` To resend it, run \`room-cli thread tell ${threadId}\` with the same message, options, and \`--request-id ${requestId}\`; Cloudroom won't add it twice.`;
-  // A 500's error ID finds its server log line (#1341).
-  const errorId =
-    error instanceof BbHttpError
-      ? (error.body as { errorId?: unknown } | null)?.errorId
-      : undefined;
-  const timedOut = error instanceof BbRequestTimeoutError;
-  const reason = timedOut
-    ? `no answer within ${DEFAULT_BB_REQUEST_TIMEOUT_MS / 1000} seconds; it may be busy`
-    : `${getErrorMessage(error)}${typeof errorId === "string" ? `, error ID ${errorId}` : ""}`;
-  // The server may still be working on it, so the log and queue can lag (#1832).
-  const lag = timedOut
-    ? " The server may still be handling it, so an empty log and queue don't prove it wasn't sent: wait a minute and check again before resending."
-    : "";
-  // A sent message shows in the log, a queued one in the queue; `thread show` lists neither.
-  return new UnconfirmedSendError(
-    `Cloudroom did not confirm the message, so it may already have been sent (${reason}). Check \`room-cli thread log ${threadId}\` and \`room-cli thread queue list ${threadId}\` before sending it again.${lag}${retry}`,
-    requestId,
-  );
-}
-
-function neverConnected(error: unknown): boolean {
-  let current = error;
-  while (current instanceof Error) {
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && CONNECT_FAILURE_CODES.has(code)) {
-      return true;
-    }
-    current = current.cause;
-  }
-  return false;
-}
-
-export function describeThreadTellOutcome(
-  threadId: string,
-  response: PostThreadMessageResult,
-): string {
-  if (response.delivery === "queued" && response.queuedMessage.pausedByStop) {
-    return `Thread ${threadId} was stopped by the user; message ${response.queuedMessage.id} waits until the user messages that thread. Do not resend it or \`queue send\` it.`;
-  }
-  if (response.delivery === "queued") {
-    // The server says WHY it is waiting, so the CLI does not have to guess
-    // from the flags it happened to send. `room-cli thread queue list` shows the
-    // same reason for the row afterwards.
-    const queued = `Thread ${threadId} message queued (${describeQueueWait(response.queuedMessage)})`;
-    const send = `\`room-cli thread queue send ${threadId} ${response.queuedMessage.id}\``;
-    // A message cannot answer a question: say how to see and answer it (#1400).
-    if (response.queuedMessage.waitingOn?.kind === "interaction") {
-      return `${queued}; it dispatches once that is resolved. \`room-cli thread interactions list ${threadId}\` shows it, and \`show\` prints how to answer.`;
-    }
-    // Stop does not pause a scheduled row, and `queue send` skips its schedule (#999).
-    return response.queuedMessage.waitingOn?.kind === "time"
-      ? `${queued}; it dispatches at that time on its own. Do not run ${send}: it sends the message now.`
-      : `${queued}; it dispatches when that clears unless Stop pauses the queue, then run ${send}`;
-  }
-  // "sent" means saved and handed to the agent, not accepted: a rejection
-  // lands later and puts the thread in `error` (#1536).
-  return `Thread ${threadId} message sent; the agent has not confirmed it yet. If it fails, \`room-cli thread show ${threadId}\` shows status error and why.`;
-}
-
-/**
- * What the retry did. A retry is a dispatch like any other, so it either went
- * or is waiting — and when it is waiting the server says why, exactly as `tell`
- * reports a queued send.
- */
-function describeThreadRetryOutcome(
-  threadId: string,
-  response: ThreadRetryResult,
-): string {
-  const turn = `turn ${response.turnRequestId} (attempt ${response.attempt})`;
-  return response.delivery === "queued"
-    ? `Thread ${threadId} retry of ${turn} queued (${describeQueueWait(response)}); it dispatches when that clears`
-    : `Thread ${threadId} retrying ${turn}`;
-}
-
-/** One short phrase for a queued row's wait, shared by `tell` and `queue`. */
-export function describeQueueWait(row: {
-  failureReason?: string | null;
-  hardQueue?: boolean;
-  pausedByStop?: boolean;
-  sendAt: number | null;
-  waitingOn: QueuedMessageWaitingOn | null;
-}): string {
-  if (typeof row.failureReason === "string") {
-    return `failed, \`queue send\` retries: ${row.failureReason}`;
-  }
-  if (row.pausedByStop === true) {
-    return "paused by Stop; a new message or `queue send` releases it";
-  }
-  const waitingOn = row.waitingOn ?? { kind: "thread-busy" as const };
-  if (row.hardQueue === true && waitingOn.kind === "thread-busy") {
-    return "hard queue: waiting for the thread and its child threads";
-  }
-  switch (waitingOn.kind) {
-    case "time":
-      return row.sendAt === null
-        ? "scheduled"
-        : `scheduled for ${new Date(row.sendAt).toLocaleString()}`;
-    case "thread-busy":
-      return "waiting for the current turn to finish";
-    case "stopping":
-      return "sending once the thread finishes stopping";
-    case "turn-starting":
-      return "waiting for the current turn to start";
-    case "provisioning":
-      return "waiting for the workspace";
-    case "host-offline":
-      return `waiting for ${waitingOn.hostName} to reconnect`;
-    case "interaction":
-      return "waiting for a pending interaction";
-    case "repeated-message":
-      return "held: this exact message already ran 5 times in a row; a person must send or delete it";
-    case "plugin":
-      return `${waitingOn.pluginId}: ${waitingOn.reason}`;
-  }
-}
-
-/** `tell --parent`: the caller's parent as saved now, so a thread the user moved reaches its new parent, as in Cloud. */
-async function requireParentThreadId(getUrl: () => string): Promise<string> {
-  const callerId = resolveContextThreadId();
-  if (!callerId) {
-    throw new Error(
-      "--parent needs ROOM_THREAD_ID: run it inside a Cloudroom thread, or pass a thread ID.",
-    );
-  }
-  const caller = await createCliRoomSdk(
-    getUrl(),
-    CLI_READ_TIMEOUT_MS,
-  ).threads.get({ threadId: callerId });
-  if (!caller.parentThreadId) {
-    throw new Error(
-      `Thread ${callerId} has no parent that \`thread tell --parent\` can reach.`,
-    );
-  }
-  return caller.parentThreadId;
-}
-
-export function resolveSenderThreadId(
-  targetThreadId: string,
-): string | undefined {
-  const senderThreadId = resolveContextThreadId();
-  if (!senderThreadId || senderThreadId === targetThreadId) {
-    return undefined;
-  }
-  return senderThreadId;
-}
-
-function resolveThreadMessageMode(
-  value: string | undefined,
-): ThreadTellDeliveryMode | undefined {
-  if (value === undefined) return undefined;
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "steer") return "steer";
-  if (normalized === "steer-if-active") return "steer";
-  if (normalized === "queue") return "queue";
-  if (normalized === "queue-if-active") return "queue";
-  if (normalized === "auto") return "auto";
-  throw new Error(
-    `Invalid message mode '${value}'. Expected 'queue', 'steer', or 'auto'.`,
-  );
 }

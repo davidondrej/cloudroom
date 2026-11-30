@@ -1,14 +1,26 @@
 // Child processes: start with captured logs, wait until healthy, stop cleanly, and enroll the host daemon.
 import type { ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { readFile } from "node:fs/promises";
+import { freemem, totalmem } from "node:os";
 import { join } from "node:path";
 import { createCallerProofFetch } from "@cloudroom/config/caller-proof";
 import {
+  HOST_DAEMON_EXIT_FILE,
   hasProcessExited,
   waitForProcessExit,
   waitForProcessExitWithTimeout,
   type ChildProcessExitResult,
+  type HostDaemonExit,
 } from "@cloudroom/config/child-process-exit";
 import { ROOM_LOOPBACK_HOST } from "@cloudroom/config/runtime";
 import { toOptionalString } from "@cloudroom/config/strings";
@@ -28,6 +40,8 @@ export interface NamedProcessExitResult {
 export interface ManagedProcessRun {
   exit: Promise<NamedProcessExitResult>;
   terminate(signal: NodeJS.Signals): Promise<void>;
+  /** A healthy host daemon's: notes how it died, when it wasn't stopped on purpose. */
+  noteUnexpectedExit?(result: ProcessExitResult): void;
 }
 
 export interface ChildProcessRun extends ManagedProcessRun {
@@ -91,6 +105,114 @@ export function spawnManaged(args: {
     exit: waitForProcessExit(childProcess).then((result) => ({ processName: args.processName, result })),
     terminate: (signal) => stopProcess(childProcess, args.processName, signal),
   };
+}
+
+const UNCAUGHT_REPORT_PREFIX = "process-host-daemon-uncaughtException-";
+const daemonLog = (logDir: string): string =>
+  join(logDir, "host-daemon-stdio.log");
+
+/** The host daemon log's size: taken at a spawn, where that daemon's own output starts. */
+export function daemonLogSize(logDir: string): number {
+  try {
+    return statSync(daemonLog(logDir)).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Notes how a host daemon that was up died, for the server to add to the turns the next one interrupts (#2742): its
+ * exit code or signal, uptime, this computer's free and total memory, and the last reason it left. Never throws.
+ */
+export function noteDaemonExit(args: {
+  logDir: string;
+  hostId: string;
+  pid: number | undefined;
+  startedAt: number;
+  logOffset: number;
+  result: ProcessExitResult;
+}): void {
+  try {
+    const exitedAt = Date.now();
+    const exit: HostDaemonExit = {
+      hostId: args.hostId,
+      exitedAt,
+      code: args.result.code,
+      signal: args.result.signal,
+      reason: daemonExitReason(args),
+      uptimeS: Math.max(0, Math.round((exitedAt - args.startedAt) / 1_000)),
+      freeMb: Math.round(freemem() / 2 ** 20),
+      totalMb: Math.round(totalmem() / 2 ** 20),
+    };
+    // Never through a symlink someone left at its name.
+    const fd = openSync(
+      join(args.logDir, HOST_DAEMON_EXIT_FILE),
+      constants.O_WRONLY |
+        constants.O_CREAT |
+        constants.O_TRUNC |
+        (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    try {
+      writeFileSync(fd, JSON.stringify(exit));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {}
+}
+
+/**
+ * Only what this daemon left itself: an uncaught exception report with its PID, V8's out-of-memory line before its
+ * abort, or the reason it logged for shutting down. Null beats another daemon's reason.
+ */
+function daemonExitReason(args: {
+  logDir: string;
+  pid: number | undefined;
+  startedAt: number;
+  logOffset: number;
+  result: ProcessExitResult;
+}): string | null {
+  const { code, signal } = args.result;
+  const since = `${UNCAUGHT_REPORT_PREFIX}${new Date(args.startedAt).toISOString().replace(/[:.]/g, "-")}`;
+  const reportPid = (name: string): unknown => {
+    try {
+      return (
+        JSON.parse(readFileSync(join(args.logDir, name), "utf8")) as {
+          pid?: unknown;
+        }
+      ).pid;
+    } catch {
+      return null;
+    }
+  };
+  if (
+    code !== null &&
+    code !== 0 &&
+    readdirSync(args.logDir).some(
+      (name) =>
+        name.startsWith(UNCAUGHT_REPORT_PREFIX) &&
+        name >= since &&
+        reportPid(name) === args.pid,
+    )
+  )
+    return "uncaughtException";
+  // Only what it appended after it started, or all of it once a rotation emptied the log: never an older daemon's.
+  const size = daemonLogSize(args.logDir);
+  const own = readProcessLogTail(
+    daemonLog(args.logDir),
+    Math.min(262_144, size - (size < args.logOffset ? 0 : args.logOffset)),
+    Infinity,
+  );
+  // Node aborts on a heap OOM: SIGABRT, or exit code 134 on Windows.
+  if (
+    (signal === "SIGABRT" || code === 134) &&
+    /^FATAL ERROR:.*JavaScript heap out of memory/mu.test(own)
+  )
+    return "memory";
+  const shutdowns = own.matchAll(
+    /\[host-daemon\] Shutting down host daemon.*"reason":"([\w:.-]{1,40})"/gu,
+  );
+  return [...shutdowns].at(-1)?.[1] ?? null;
 }
 
 /** After a failed start: where the logs are, and their last lines. */

@@ -126,15 +126,23 @@ export function buildAcceptedClientRequestById(
   return byId;
 }
 
+export interface RejectedClientRequest {
+  meta: EventMeta;
+  reason?: string;
+}
+
 export function buildRejectedClientRequestById(
   context: AcceptedClientRequestContext,
   events: readonly ThreadEventWithMeta[],
-): Map<ClientTurnRequestId, EventMeta> {
-  const byId = new Map<ClientTurnRequestId, EventMeta>();
+): Map<ClientTurnRequestId, RejectedClientRequest> {
+  const byId = new Map<ClientTurnRequestId, RejectedClientRequest>();
   const scan = (list: readonly ThreadEventWithMeta[]) => {
     for (const { event, meta } of list) {
       if (event.type === "client/turn/rejected" && !byId.has(event.requestId)) {
-        byId.set(event.requestId, meta);
+        byId.set(event.requestId, {
+          meta,
+          ...(event.reason !== undefined ? { reason: event.reason } : {}),
+        });
       }
     }
   };

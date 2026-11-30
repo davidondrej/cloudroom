@@ -2,13 +2,29 @@ use super::{Adapter, Event, Handle, Kind, Progress, Resume, command as child_com
 use crate::config::{Config, HarnessConfig};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{self, Read},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 
 const PLAIN_CHAT: &str = "Ask the user questions in plain chat. Do not use structured question or plan-approval tools. Never infer the user's answer or approval.";
+
+/// A turn the agent started itself closes after this long without an update: ACP has no "done" signal for one.
+const QUIET: Duration = Duration::from_secs(30);
+/// A command still running holds it open, for at most this long without an update.
+const HELD: Duration = Duration::from_secs(600);
+/// Output this soon after a prompt ended is that prompt's leftover, not new work.
+const LEFTOVER: Duration = Duration::from_secs(2);
+
+/// Work the agent started after its turn ended, as agy does when a background command it left running finishes
+/// (ADR 20261121-143332). It gets a turn of its own, so it reaches the chat and the thread shows as working.
+struct Wake {
+    last: Instant,
+    running: HashSet<String>,
+    stopped: bool,
+}
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -275,7 +291,8 @@ pub(super) async fn prompt(
 
 pub(super) async fn steer(handle: &Handle, request: &str, text: &str) -> io::Result<()> {
     let _control = handle.controls.lock().await;
-    if handle.kind == Kind::Antigravity {
+    // A turn the agent started itself has no prompt to restart: the message becomes its prompt.
+    if handle.kind == Kind::Antigravity || handle.process.progress.borrow().auto {
         return handle
             .process
             .dispatch(
@@ -331,16 +348,21 @@ pub(super) async fn compact(handle: &Handle) -> io::Result<()> {
 
 pub(super) async fn interrupt(handle: &Handle, state: Progress) -> io::Result<()> {
     let _control = handle.controls.lock().await;
+    let request = state
+        .request
+        .as_deref()
+        .ok_or_else(|| invalid("No active ACP turn"))?;
+    let params = json!({"sessionId":handle.native()?});
+    // Re-read `auto` under `controls`: a steer that just ran may have promoted the auto turn to a real prompt.
+    if handle.process.progress.borrow().auto {
+        return handle
+            .process
+            .dispatch("session/cancel", params, None, Some(request))
+            .await;
+    }
     handle
         .process
-        .control(
-            "session/cancel",
-            json!({"sessionId":handle.native()?}),
-            state
-                .request
-                .as_deref()
-                .ok_or_else(|| invalid("No active ACP turn"))?,
-        )
+        .control("session/cancel", params, request)
         .await?;
     Ok(())
 }
@@ -452,6 +474,9 @@ pub(super) struct Protocol {
     message: u64,
     text: String,
     thinking: String,
+    /// When this process's last prompt ended; None before any, so a resumed session's replay never opens a turn.
+    ended: Option<Instant>,
+    wake: Option<Wake>,
 }
 impl Protocol {
     pub fn new(profile: &HarnessConfig, resume: Option<&Resume>, flavor: Flavor) -> Self {
@@ -478,7 +503,27 @@ impl Protocol {
             message: 0,
             text: String::new(),
             thinking: String::new(),
+            ended: None,
+            wake: None,
         }
+    }
+    /// A new command, or a thought or message with text, once a prompt has ended: not a command finishing by itself.
+    fn new_work(&self, update: &Value) -> bool {
+        let text = update["content"]["text"].as_str().unwrap_or_default();
+        self.ended.is_some_and(|at| at.elapsed() >= LEFTOVER)
+            && match update["sessionUpdate"].as_str() {
+                Some("tool_call") => true,
+                Some("agent_thought_chunk") => !text.trim().is_empty(),
+                Some("agent_message_chunk") => {
+                    !text.trim().is_empty()
+                        && !self
+                            .flavor
+                            .notices
+                            .iter()
+                            .any(|prefix| text.starts_with(prefix))
+                }
+                _ => false,
+            }
     }
     fn record(&self, kind: &'static str, data: Value) -> Event {
         Event::Record {
@@ -515,10 +560,35 @@ impl Protocol {
         }
         self.message += 1;
     }
+    fn tick_at(&mut self, state: &mut Progress, now: Instant) -> Vec<Event> {
+        let Some(wake) = &self.wake else {
+            return Vec::new();
+        };
+        let quiet = now.saturating_duration_since(wake.last);
+        if !wake.stopped && (quiet < QUIET || !wake.running.is_empty() && quiet < HELD) {
+            return Vec::new();
+        }
+        let status = if wake.stopped {
+            "interrupted"
+        } else {
+            "completed"
+        };
+        self.wake = None;
+        // What a stopped agent sends as it winds down is that turn's leftover.
+        self.ended = Some(now);
+        let mut events = Vec::new();
+        self.finish_message(state, &mut events);
+        events.extend(state.started());
+        events.extend(state.finished(status, None));
+        events
+    }
 }
 impl Adapter for Protocol {
     fn validate(&self, method: &str, _: &Value) -> io::Result<()> {
-        if method == "cloudroom/compact" && (self.prompt.is_some() || self.compaction.is_some()) {
+        let wake_active = self.wake.as_ref().is_some_and(|wake| !wake.stopped);
+        if method == "cloudroom/compact"
+            && (self.prompt.is_some() || self.wake.is_some() || self.compaction.is_some())
+        {
             return Err(invalid(&format!(
                 "{} is already running a turn or compaction",
                 self.flavor.name
@@ -537,7 +607,9 @@ impl Adapter for Protocol {
             )));
         }
         if matches!(method, "cloudroom/steer" | "cloudroom/join")
-            && (self.prompt.is_none() || self.restart.is_some() || self.cancel.is_some())
+            && ((self.prompt.is_none() && (!wake_active || method == "cloudroom/steer"))
+                || self.restart.is_some()
+                || self.cancel.is_some())
         {
             return Err(invalid(&format!(
                 "{} turn has ended or an interrupt is already pending",
@@ -545,7 +617,7 @@ impl Adapter for Protocol {
             )));
         }
         if method == "session/cancel"
-            && ((self.prompt.is_none() && self.compaction.is_none())
+            && ((self.prompt.is_none() && !wake_active && self.compaction.is_none())
                 || self.restart.is_some()
                 || self.cancel.is_some())
         {
@@ -556,7 +628,14 @@ impl Adapter for Protocol {
         }
         Ok(())
     }
-    fn encode(&mut self, id: u64, method: &str, params: Value, request: Option<&str>) -> Value {
+    fn encode(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        request: Option<&str>,
+        state: &mut Progress,
+    ) -> Value {
         if method == "session/list" {
             self.listing.push(id);
         }
@@ -571,6 +650,12 @@ impl Adapter for Protocol {
             self.prompt = Some(id);
             self.replied = false;
             self.outputs = 0;
+            // Drop any unfinished wake fragments so the replacing prompt starts clean.
+            if self.wake.take().is_some() {
+                self.text.clear();
+                self.thinking.clear();
+                self.message += 1;
+            }
         }
         if method == "cloudroom/compact" {
             self.compaction = Some(id);
@@ -580,7 +665,16 @@ impl Adapter for Protocol {
         if method == "cloudroom/cancel_compact" {
             self.compaction = None;
             self.compaction_text.clear();
+            if self.ended.is_some() {
+                self.ended = Some(Instant::now());
+            }
             return json!({"jsonrpc":"2.0","method":"session/cancel","params":params});
+        }
+        if method == "cloudroom/join" && self.prompt.is_none() && self.wake.take().is_some() {
+            // The message becomes the prompt of the turn the agent started itself; its end ends that turn.
+            self.prompt = Some(id);
+            state.auto = false;
+            return json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":params});
         }
         if method == "cloudroom/join" {
             self.steering.push(id);
@@ -591,7 +685,10 @@ impl Adapter for Protocol {
             return json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":params["sessionId"]}});
         }
         if method == "session/cancel" {
-            self.cancel = Some(id);
+            match &mut self.wake {
+                Some(wake) if self.prompt.is_none() => wake.stopped = true,
+                _ => self.cancel = Some(id),
+            }
             return json!({"jsonrpc":"2.0","method":method,"params":params});
         }
         json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
@@ -693,7 +790,50 @@ impl Adapter for Protocol {
                 self.compaction_text.push_str(text);
             }
         }
-        if value["method"] == "session/update" && self.prompt.is_some() {
+        if value["method"] == "session/update"
+            && self.prompt.is_none()
+            && self.wake.is_none()
+            && self.opening.is_none()
+            && self.compaction.is_none()
+            && !self.closing
+            && value["params"]["sessionId"].as_str() == state.native.as_deref()
+            && self.new_work(&value["params"]["update"])
+        {
+            *state = Progress {
+                native: state.native.clone(),
+                model: state.model.clone(),
+                last_usage: state.last_usage.clone(),
+                request: Some(format!("auto_{}", super::claude::uuid()?)),
+                auto: true,
+                ..Progress::default()
+            };
+            self.replied = false;
+            self.outputs = 0;
+            self.wake = Some(Wake {
+                last: Instant::now(),
+                running: HashSet::new(),
+                stopped: false,
+            });
+        }
+        if let Some(wake) = &mut self.wake
+            && value["method"] == "session/update"
+        {
+            let update = &value["params"]["update"];
+            if update["sessionUpdate"] != "usage_update" {
+                wake.last = Instant::now();
+            }
+            if let Some(id) = update["toolCallId"].as_str() {
+                if matches!(
+                    update["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled")
+                ) {
+                    wake.running.remove(id);
+                } else if update["sessionUpdate"] == "tool_call" {
+                    wake.running.insert(id.into());
+                }
+            }
+        }
+        if value["method"] == "session/update" && (self.prompt.is_some() || self.wake.is_some()) {
             if value["params"]["sessionId"].as_str() != state.native.as_deref() {
                 return Err(io::Error::other(format!(
                     "{} event belongs to a different session",
@@ -808,6 +948,7 @@ impl Adapter for Protocol {
                 .and_then(|options| options.iter().find(|option| option["kind"] == "allow_once"))
                 .and_then(|option| option["optionId"].as_str());
             let outcome = if self.closing
+                || self.wake.as_ref().is_some_and(|wake| wake.stopped)
                 || self.cancel.is_some()
                 || self.restart.is_some()
                 || value["params"]["sessionId"].as_str() != state.native.as_deref()
@@ -844,6 +985,9 @@ impl Adapter for Protocol {
             && value["id"].as_u64() == self.compaction
         {
             self.compaction = None;
+            if self.ended.is_some() {
+                self.ended = Some(Instant::now());
+            }
             if let Some(id) = self.cancel.take() {
                 self.acknowledgement = Some((value["id"].clone(), id));
             }
@@ -891,6 +1035,7 @@ impl Adapter for Protocol {
                 self.prompt = Some(self.steering.remove(0));
             } else {
                 self.prompt = None;
+                self.ended = Some(Instant::now());
                 self.steering.clear();
                 if let Some(id) = self
                     .cancel
@@ -1006,6 +1151,9 @@ impl Adapter for Protocol {
     fn respond(&self, _: &Value) -> Vec<Value> {
         self.responses.clone()
     }
+    fn tick(&mut self, state: &mut Progress) -> Vec<Event> {
+        self.tick_at(state, Instant::now())
+    }
     fn capture(&mut self) -> io::Result<Vec<Event>> {
         Ok(self.terminal.take().into_iter().collect())
     }
@@ -1030,17 +1178,57 @@ impl Adapter for Protocol {
 
 #[cfg(test)]
 mod tests {
-    use super::{Protocol, Resume};
+    use super::{CURSOR, HELD, LEFTOVER, Protocol, QUIET, Resume};
     use crate::runtime::{Adapter, Event, Progress, antigravity};
     use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
 
-    fn usage_frame(session: &str, update: Value) -> Value {
+    const SESSION_ID: &str = "00000000-0000-4000-8000-000000000000";
+
+    fn update_frame(session: &str, update: Value) -> Value {
         json!({"method":"session/update","params":{"sessionId":session,"update":update}})
+    }
+
+    fn open_session(flavor: super::Flavor) -> (Protocol, Progress) {
+        let home = crate::config::HarnessConfig {
+            binary: "agy".into(),
+            home: "/nonexistent".into(),
+            model: "default".into(),
+            provider: None,
+        };
+        let mut acp = Protocol::new(&home, None, flavor);
+        let mut state = Progress::default();
+        acp.encode(1, "session/new", json!({}), None, &mut state);
+        let opened = json!({"id":1,"result":{"sessionId":SESSION_ID,"path":format!("/nonexistent/chats/{}/{SESSION_ID}/meta.json", "0".repeat(32))}});
+        acp.receive(&opened, opened.to_string(), &mut state)
+            .unwrap();
+        (acp, state)
+    }
+
+    fn run_first_prompt(acp: &mut Protocol, state: &mut Progress) {
+        *state = Progress {
+            native: state.native.clone(),
+            request: Some("r1".into()),
+            ..Progress::default()
+        };
+        acp.encode(2, "session/prompt", json!({}), Some("r1"), state);
+        let done = json!({"id":2,"result":{"stopReason":"end_turn"}});
+        acp.receive(&done, done.to_string(), state).unwrap();
+        let _ = acp.capture().unwrap();
+    }
+
+    fn open_wake(acp: &mut Protocol, state: &mut Progress, text: &str) -> Vec<Event> {
+        acp.ended = Some(Instant::now() - LEFTOVER - Duration::from_secs(1));
+        let frame = update_frame(
+            SESSION_ID,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":text}}),
+        );
+        acp.receive(&frame, frame.to_string(), state).unwrap()
     }
 
     #[test]
     fn usage_updates_stream_deduped_across_resume_turn_and_idle() {
-        let id = "00000000-0000-4000-8000-000000000000";
+        let id = SESSION_ID;
         let home = crate::config::HarnessConfig {
             binary: "agy".into(),
             home: "/nonexistent".into(),
@@ -1059,8 +1247,14 @@ mod tests {
         let mut state = Progress::default();
 
         // Resume: load-time usage_update lands right after native_identity.
-        acp.encode(1, "session/resume", json!({"sessionId":id}), None);
-        let load = usage_frame(
+        acp.encode(
+            1,
+            "session/resume",
+            json!({"sessionId":id}),
+            None,
+            &mut state,
+        );
+        let load = update_frame(
             id,
             json!({"sessionUpdate":"usage_update","used":42,"size":1000}),
         );
@@ -1093,7 +1287,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let idle = usage_frame(
+        let idle = update_frame(
             id,
             json!({"sessionUpdate":"usage_update","used":50,"size":1000}),
         );
@@ -1107,8 +1301,8 @@ mod tests {
 
         // Mid-turn: changed emits one usage record without marking started, duplicate & invalid drop.
         state.request = Some("r1".into());
-        acp.encode(2, "session/prompt", json!({}), Some("r1"));
-        let turn = usage_frame(
+        acp.encode(2, "session/prompt", json!({}), Some("r1"), &mut state);
+        let turn = update_frame(
             id,
             json!({"sessionUpdate":"usage_update","used":80,"size":1000}),
         );
@@ -1129,7 +1323,7 @@ mod tests {
             json!({"sessionUpdate":"usage_update","used":90,"size":0}),
             json!({"sessionUpdate":"usage_update","used":-1,"size":1000}),
         ] {
-            let frame = usage_frame(id, bad);
+            let frame = update_frame(id, bad);
             assert!(
                 acp.receive(&frame, frame.to_string(), &mut state)
                     .unwrap()
@@ -1140,5 +1334,273 @@ mod tests {
             state.last_usage,
             json!({"contextUsage":{"tokens":80,"contextWindow":1000}})
         );
+    }
+
+    #[test]
+    fn wake_opens_after_leftover_and_expires_on_quiet_or_held() {
+        let (mut acp, mut state) = open_session(antigravity::AGY);
+
+        // Before any prompt has finished, stray output never opens a wake.
+        let chunk = update_frame(
+            SESSION_ID,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"replay"}}),
+        );
+        acp.receive(&chunk, chunk.to_string(), &mut state).unwrap();
+        assert!(acp.wake.is_none());
+
+        run_first_prompt(&mut acp, &mut state);
+
+        // Output inside the 2 s leftover window is ignored.
+        acp.receive(&chunk, chunk.to_string(), &mut state).unwrap();
+        assert!(acp.wake.is_none());
+
+        // After 2 s, a lone tool_call_update or blank thought does not open a wake.
+        acp.ended = Some(Instant::now() - LEFTOVER - Duration::from_secs(1));
+        for ignored in [
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"bg1","status":"completed"}),
+            json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"   "}}),
+        ] {
+            let frame = update_frame(SESSION_ID, ignored);
+            acp.receive(&frame, frame.to_string(), &mut state).unwrap();
+            assert!(acp.wake.is_none());
+        }
+
+        // Real post-turn work opens an auto turn.
+        let events = open_wake(&mut acp, &mut state, "Tests passed.");
+        assert!(state.auto);
+        assert!(
+            state
+                .request
+                .as_deref()
+                .is_some_and(|r| r.starts_with("auto_"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Started { auto: true, .. }))
+        );
+        assert!(acp.validate("cloudroom/compact", &json!({})).is_err());
+
+        // Quiet < 30 s stays open; >= 30 s finishes completed with flushed text.
+        let last = acp.wake.as_ref().unwrap().last;
+        assert!(
+            acp.tick_at(&mut state, last + QUIET - Duration::from_secs(1))
+                .is_empty()
+        );
+        let ended = acp.tick_at(&mut state, last + QUIET);
+        assert!(acp.wake.is_none());
+        assert!(ended.iter().any(|e| matches!(
+            e,
+            Event::Finished { status, text, .. } if status == "completed" && text == "Tests passed."
+        )));
+
+        // A running tool holds a wake past 30 s, until 10 min (HELD).
+        let _ = open_wake(&mut acp, &mut state, "Running");
+        let tool = update_frame(
+            SESSION_ID,
+            json!({"sessionUpdate":"tool_call","toolCallId":"cmd1","status":"in_progress"}),
+        );
+        acp.receive(&tool, tool.to_string(), &mut state).unwrap();
+        let last = acp.wake.as_ref().unwrap().last;
+        assert!(acp.tick_at(&mut state, last + QUIET).is_empty());
+        let ended = acp.tick_at(&mut state, last + HELD);
+        assert!(acp.wake.is_none());
+        assert!(ended.iter().any(|e| matches!(
+            e,
+            Event::Finished { status, .. } if status == "completed"
+        )));
+    }
+
+    #[test]
+    fn wake_stop_blocks_steer_and_finishes_interrupted_on_tick() {
+        let (mut acp, mut state) = open_session(antigravity::AGY);
+        run_first_prompt(&mut acp, &mut state);
+        let _ = open_wake(&mut acp, &mut state, "Working");
+
+        assert!(acp.validate("session/cancel", &json!({})).is_ok());
+        acp.encode(
+            3,
+            "session/cancel",
+            json!({"sessionId":SESSION_ID}),
+            None,
+            &mut state,
+        );
+        assert!(acp.wake.as_ref().is_some_and(|w| w.stopped));
+
+        // Before the 250 ms tick runs, neither steer nor a second stop can undo the stop.
+        assert!(acp.validate("cloudroom/join", &json!({})).is_err());
+        assert!(acp.validate("cloudroom/steer", &json!({})).is_err());
+        assert!(acp.validate("session/cancel", &json!({})).is_err());
+
+        // Permission requests while stopping are cancelled.
+        let perm = json!({"id":9,"method":"session/request_permission","params":{"sessionId":SESSION_ID,"options":[{"kind":"allow_once","optionId":"ok"}]}});
+        acp.receive(&perm, perm.to_string(), &mut state).unwrap();
+        assert_eq!(
+            acp.respond(&perm)[0]["result"]["outcome"]["outcome"],
+            "cancelled"
+        );
+
+        let ended = acp.tick(&mut state);
+        assert!(acp.wake.is_none());
+        assert!(ended.iter().any(|e| matches!(
+            e,
+            Event::Finished { status, .. } if status == "interrupted"
+        )));
+    }
+
+    #[test]
+    fn wake_steer_clears_auto_for_stop_and_second_steer() {
+        // Antigravity: steer promotes wake, clears state.auto, then Stop cancels cleanly.
+        let (mut acp, mut state) = open_session(antigravity::AGY);
+        run_first_prompt(&mut acp, &mut state);
+        let _ = open_wake(&mut acp, &mut state, "Working");
+        assert!(state.auto);
+        assert!(acp.validate("cloudroom/steer", &json!({})).is_err());
+        assert!(acp.validate("cloudroom/join", &json!({})).is_ok());
+
+        let frame = acp.encode(
+            3,
+            "cloudroom/join",
+            json!({"sessionId":SESSION_ID,"prompt":[{"type":"text","text":"change plan"}]}),
+            None,
+            &mut state,
+        );
+        assert_eq!(frame["method"], "session/prompt");
+        assert!(!state.auto);
+        assert!(acp.wake.is_none());
+        assert_eq!(acp.prompt, Some(3));
+        assert!(acp.tick(&mut state).is_empty());
+
+        // Second steer joins the now-normal prompt.
+        assert!(acp.validate("cloudroom/join", &json!({})).is_ok());
+        acp.encode(
+            4,
+            "cloudroom/join",
+            json!({"sessionId":SESSION_ID,"prompt":[{"type":"text","text":"also check docs"}]}),
+            None,
+            &mut state,
+        );
+        assert_eq!(acp.steering, vec![4]);
+        let end_first = json!({"id":3,"result":{"stopReason":"end_turn"}});
+        acp.receive(&end_first, end_first.to_string(), &mut state)
+            .unwrap();
+        assert_eq!(acp.prompt, Some(4));
+        assert!(!state.finished);
+
+        // Stop now uses normal prompt cancel and acknowledges when prompt 4 finishes cancelled.
+        assert!(acp.validate("session/cancel", &json!({})).is_ok());
+        acp.encode(
+            5,
+            "session/cancel",
+            json!({"sessionId":SESSION_ID}),
+            None,
+            &mut state,
+        );
+        assert_eq!(acp.cancel, Some(5));
+        let cancelled = json!({"id":4,"result":{"stopReason":"cancelled"}});
+        acp.receive(&cancelled, cancelled.to_string(), &mut state)
+            .unwrap();
+        assert_eq!(acp.response(&cancelled).map(|(id, _)| id), Some(5));
+        let finished = acp.capture().unwrap();
+        assert!(finished.iter().any(|e| matches!(
+            e,
+            Event::Finished { status, .. } if status == "interrupted"
+        )));
+
+        // Non-Antigravity ACP (Cursor): after first join clears auto, second steer can use cloudroom/steer.
+        let (mut acp, mut state) = open_session(CURSOR);
+        run_first_prompt(&mut acp, &mut state);
+        let _ = open_wake(&mut acp, &mut state, "Working");
+        acp.encode(
+            3,
+            "cloudroom/join",
+            json!({"sessionId":SESSION_ID,"prompt":[{"type":"text","text":"first"}]}),
+            None,
+            &mut state,
+        );
+        assert!(!state.auto);
+        assert!(acp.validate("cloudroom/steer", &json!({})).is_ok());
+        let cancel = acp.encode(
+            4,
+            "cloudroom/steer",
+            json!({"sessionId":SESSION_ID,"prompt":[{"type":"text","text":"second"}]}),
+            None,
+            &mut state,
+        );
+        assert_eq!(cancel["method"], "session/cancel");
+    }
+
+    #[test]
+    fn prompt_replacing_wake_drops_buffered_text_and_thinking() {
+        let (mut acp, mut state) = open_session(antigravity::AGY);
+        run_first_prompt(&mut acp, &mut state);
+
+        // Open wake and buffer partial thinking + text.
+        acp.ended = Some(Instant::now() - LEFTOVER - Duration::from_secs(1));
+        let thought = update_frame(
+            SESSION_ID,
+            json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"stale thought"}}),
+        );
+        acp.receive(&thought, thought.to_string(), &mut state)
+            .unwrap();
+        let wake_text = update_frame(
+            SESSION_ID,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"stale text"}}),
+        );
+        let wake_events = acp
+            .receive(&wake_text, wake_text.to_string(), &mut state)
+            .unwrap();
+        let wake_item = wake_events.iter().find_map(|e| match e {
+            Event::Record {
+                kind: "item_started",
+                data,
+                ..
+            } => data["item_id"].as_str().map(str::to_owned),
+            _ => None,
+        });
+        assert!(wake_item.is_some());
+
+        // A new user prompt races in and replaces the auto turn, as process.rs does.
+        state = Progress {
+            native: state.native.clone(),
+            request: Some("r2".into()),
+            ..Progress::default()
+        };
+        acp.encode(3, "session/prompt", json!({}), Some("r2"), &mut state);
+        assert!(acp.wake.is_none());
+
+        let reply = update_frame(
+            SESSION_ID,
+            json!({"sessionUpdate":"agent_message_chunk","content":{"text":"fresh reply"}}),
+        );
+        let reply_events = acp.receive(&reply, reply.to_string(), &mut state).unwrap();
+        let new_item = reply_events.iter().find_map(|e| match e {
+            Event::Record {
+                kind: "item_started",
+                data,
+                ..
+            } => data["item_id"].as_str().map(str::to_owned),
+            _ => None,
+        });
+        assert!(new_item.is_some());
+        assert_ne!(new_item, wake_item);
+
+        let done = json!({"id":3,"result":{"stopReason":"end_turn"}});
+        let end_events = acp.receive(&done, done.to_string(), &mut state).unwrap();
+        assert!(!end_events.iter().any(|e| matches!(
+            e,
+            Event::Record { kind: "item_completed", data, .. } if data["item_type"] == "reasoning"
+        )));
+        assert!(end_events.iter().any(|e| matches!(
+            e,
+            Event::Record { kind: "item_completed", data, .. }
+                if data["item_type"] == "agentMessage" && data["text"] == "fresh reply"
+        )));
+        let finished = acp.capture().unwrap();
+        assert!(finished.iter().any(|e| matches!(
+            e,
+            Event::Finished { request, status, text, .. }
+                if request == "r2" && status == "completed" && text == "fresh reply"
+        )));
     }
 }

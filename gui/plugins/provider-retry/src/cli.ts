@@ -16,9 +16,11 @@ function requestedThreadId(
 
 function textQueuedRetry(queued: QueuedRetry): string {
   const retry =
-    queued.sendAt === null
-      ? "pending"
-      : `retrying ${new Date(queued.sendAt).toISOString()}`;
+    queued.failureReason !== null
+      ? `failed, \`room-cli thread queue send ${queued.threadId} ${queued.id}\` sends it again: ${queued.failureReason}`
+      : queued.sendAt === null
+        ? "pending"
+        : `retrying ${new Date(queued.sendAt).toISOString()}`;
   return `${queued.threadId}\t${queued.id}\t${retry}`;
 }
 

@@ -419,9 +419,10 @@ async fn clear_cgroup(directory: &Path) -> io::Result<()> {
     .map_err(|_| io::Error::other("workload exit unconfirmed; refusing replacement"))?
 }
 
-/// Kills one marked workload, or every one (`None`), until none of its processes remain.
+/// Kills one marked workload, or every one (`None`), until none of its processes remain. On a loaded sandbox, slow
+/// `/proc` scans can use up the grace while the last killed processes still exit (F#2015): one more scan decides.
 async fn clear_marked(id: Option<&str>) -> io::Result<()> {
-    tokio::time::timeout(super::SHUTDOWN_GRACE, async {
+    let cleared = tokio::time::timeout(super::SHUTDOWN_GRACE, async {
         loop {
             let found = members(id)?;
             if found.is_empty() {
@@ -431,8 +432,18 @@ async fn clear_marked(id: Option<&str>) -> io::Result<()> {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .map_err(|_| io::Error::other("workload exit unconfirmed; refusing replacement"))?
+    .await;
+    if let Ok(result) = cleared {
+        return result;
+    }
+    let left = members(id)?;
+    left.iter().for_each(|m| signal(m.pid, SIGKILL));
+    if left.is_empty() {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "workload exit unconfirmed; refusing replacement",
+    ))
 }
 
 struct Member {

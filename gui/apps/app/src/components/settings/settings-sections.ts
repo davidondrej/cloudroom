@@ -24,14 +24,11 @@ export const SETTINGS_NAV_SECTIONS = [
   { icon: "File", id: "files", label: "Files" },
   { icon: "FolderGit", id: "projects", label: "Projects" },
   { icon: "Laptop", id: "machines", label: "Machines" },
-  { icon: "PackageReceive", id: "updates", label: "Updates" },
   { icon: "ElectricPlugs", id: "plugins", label: "Installed plugins" },
   { icon: "Puzzle", id: "marketplaces", label: "Plugin marketplaces" },
   { icon: "Lock", id: "command-guard", label: "Command Guard" },
   { icon: "Bot", id: "system-prompt", label: "System prompt" },
   { icon: "Edit", id: "feature-prompts", label: "Feature prompts" },
-  { icon: "Beaker", id: "experiments", label: "Experiments" },
-  { icon: "MessageSquare", id: "community", label: "Community" },
   { icon: "Archive", id: "archived", label: "Archived threads" },
 ] as const satisfies readonly {
   icon: IconName;
@@ -169,16 +166,6 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
     members: [
       section("plugins", "Installed"),
       section("marketplaces", "Marketplaces"),
-    ],
-  },
-  {
-    icon: "PackageReceive",
-    id: "updates",
-    label: "Updates",
-    members: [
-      section("updates"),
-      section("community"),
-      section("experiments"),
     ],
   },
 ];

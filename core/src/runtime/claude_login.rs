@@ -59,7 +59,14 @@ async fn save_key(config: &Config, key: &str) -> Result<(), &'static str> {
 }
 struct Protocol;
 impl Adapter for Protocol {
-    fn encode(&mut self, id: u64, method: &str, mut params: Value, _: Option<&str>) -> Value {
+    fn encode(
+        &mut self,
+        id: u64,
+        method: &str,
+        mut params: Value,
+        _: Option<&str>,
+        _: &mut Progress,
+    ) -> Value {
         params["subtype"] = json!(method);
         json!({"type":"control_request","request_id":id.to_string(),"request":params})
     }

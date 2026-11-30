@@ -1,184 +1,144 @@
 #!/usr/bin/env node
 import { Command, CommanderError } from "commander";
-import { maybeReexecViaRoomCli } from "./room-cli-reexec.js";
 import {
   CORE_COMMAND_GROUPS,
-  type CommandGroupDeps,
   isCommandHelp,
   isTopLevelHelp,
   pluginProxyCandidate,
   selectCommandGroups,
+  type CommandGroupDeps,
 } from "./command-groups.js";
-import { formatCloudroomVersion, resolveRoomCliVersion } from "./version.js";
 import type { CliRuntimeContext } from "./context-env.js";
+import { maybeReexecViaRoomCli } from "./room-cli-reexec.js";
+import { formatCloudroomVersion, resolveRoomCliVersion } from "./version.js";
 
 if (process.platform === "win32" && process.env.ROOM_CLI_ARGV !== undefined) {
-  process.argv = [
-    ...process.argv.slice(0, 2),
-    ...(JSON.parse(process.env.ROOM_CLI_ARGV) as string[]),
-  ];
+  process.argv = [...process.argv.slice(0, 2), ...(JSON.parse(process.env.ROOM_CLI_ARGV) as string[])];
   delete process.env.ROOM_CLI_ARGV;
 }
 
 maybeReexecViaRoomCli();
 
-process.argv = process.argv.map((arg) =>
-  arg.replace(/^@thread:(?=thr_[A-Za-z0-9_-]+$)/u, ""),
-);
+process.argv = process.argv.map((tok) => tok.replace(/^@thread:(?=thr_[A-Za-z0-9_-]+$)/u, ""));
 
-const program = new Command();
-
-program
+const cli = new Command()
   .name("room-cli")
   .description("Cloudroom CLI - manage your local and cloud agents")
   .enablePositionalOptions()
   .version(formatCloudroomVersion(resolveRoomCliVersion()));
 
-const KNOWN_COMMAND_NAMES: ReadonlySet<string> = new Set([
-  ...CORE_COMMAND_GROUPS.map((group) => group.name),
-  "help",
-]);
+const CORE_NAMES: ReadonlySet<string> = new Set([...CORE_COMMAND_GROUPS.map((g) => g.name), "help"]);
+// Undici requires globalThis.File (Node 20+); guard before lazy-importing it so older Node gets a clear error instead of a minified stack (#1800).
+const supportsUndici = typeof globalThis.File === "function";
 
-type ContextEnvModule = typeof import("./context-env.js");
-
-function createCommandGroupDeps(
-  contextEnv: ContextEnvModule,
-): CommandGroupDeps {
-  let cliRuntimeContext: CliRuntimeContext | undefined;
-  const getCliRuntimeContext = (): CliRuntimeContext =>
-    (cliRuntimeContext ??= contextEnv.createCliRuntimeContext());
-  return {
-    getUrl: () => contextEnv.resolveServerUrl(getCliRuntimeContext()),
-    getContext: () => contextEnv.resolveContextSnapshot(getCliRuntimeContext()),
-  };
-}
-
-// Plugin commands load undici 7, which needs a global File (Node.js 20+). Older Node,
-// e.g. `node "$ROOM_CLI"`, threw and printed the minified bundle (#1800).
-const hasUndiciRuntime = typeof globalThis.File === "function";
-
-async function exitWhenIdle(code: number): Promise<void> {
-  if (!hasUndiciRuntime) {
+async function shutdown(code: number): Promise<void> {
+  if (!supportsUndici) {
     process.exitCode = code;
     return;
   }
   await (await import("./plugin-cli-proxy.js")).exitWhenIdle(code);
 }
 
-// Returns the exit code once the plugin path handled the command.
-async function tryPluginCommandProxy(
-  candidate: string,
-  getUrl: () => string,
-): Promise<number | undefined> {
-  const proxy = await import("./plugin-cli-proxy.js");
-  const discover = async (once: boolean) => {
-    const result = await proxy.fetchPluginCliContributions(
-      getUrl(),
-      undefined,
-      { once },
-    );
-    if (result.outcome === "unreachable") {
-      console.error(
-        proxy.describeUnreachableServer(
-          getUrl(),
-          result.cause,
-          result.lastTimeoutMs,
-          result.attempts,
-        ),
-      );
-    } else if (result.outcome === "invalid") {
-      // Not "unknown command": the command may exist, but discovery failed (#1494).
-      console.error(
-        `Cannot run room-cli ${candidate}: Cloudroom at ${getUrl()} ${result.detail}`,
-      );
-    }
-    return result.outcome === "ok" ? result.contributions : undefined;
+function buildDeps(envMod: typeof import("./context-env.js")): CommandGroupDeps {
+  let cached: CliRuntimeContext | undefined;
+  const ctx = () => (cached ??= envMod.createCliRuntimeContext());
+  return {
+    getUrl: () => envMod.resolveServerUrl(ctx()),
+    getContext: () => envMod.resolveContextSnapshot(ctx()),
   };
-  const contributions = await discover(false);
-  if (contributions === undefined) return 1;
-  let match = proxy.findPluginCliCommand(contributions, candidate);
-  for (let attempt = 0; match === undefined; attempt += 1) {
-    const plugin = await proxy.findPluginStatusForCommand(getUrl(), candidate);
-    if (plugin === null) return;
-    if (plugin.status === "running") {
-      // Discovery raced the plugin finishing startup or a reload (#1930): read it once more.
-      if (attempt > 0) return;
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      const again = await discover(true);
-      if (again === undefined) return 1;
-      match = proxy.findPluginCliCommand(again, candidate);
+}
+
+async function dispatchPluginCli(name: string, getUrl: () => string): Promise<number | undefined> {
+  const proxy = await import("./plugin-cli-proxy.js");
+  const loadList = async (once: boolean) => {
+    const res = await proxy.fetchPluginCliContributions(getUrl(), undefined, { once });
+    if (res.outcome === "unreachable") {
+      console.error(proxy.describeUnreachableServer(getUrl(), res.cause, res.lastTimeoutMs, res.attempts));
+      return undefined;
+    }
+    if (res.outcome === "invalid") {
+      console.error(`Cannot run room-cli ${name}: Cloudroom at ${getUrl()} ${res.detail}`);
+      return undefined;
+    }
+    return res.contributions;
+  };
+
+  const initial = await loadList(false);
+  // Stop on discovery failure instead of falling through to Commander's misleading "unknown command" (#1494).
+  if (initial === undefined) return 1;
+
+  let hit = proxy.findPluginCliCommand(initial, name);
+  // If a known plugin is still starting/reloading, retry once or surface its status instead of "unknown command" (#1930).
+  for (let retry = 0; !hit; retry += 1) {
+    const info = await proxy.findPluginStatusForCommand(getUrl(), name);
+    if (!info) return undefined;
+    if (info.status === "running") {
+      if (retry > 0) return undefined;
+      await new Promise((r) => setTimeout(r, 500));
+      const refreshed = await loadList(true);
+      if (refreshed === undefined) return 1;
+      hit = proxy.findPluginCliCommand(refreshed, name);
       continue;
     }
-    if (plugin.status === "disabled") {
+    if (info.status === "disabled") {
       console.error(
-        `room-cli ${candidate} is provided by the "${plugin.id}" plugin, which is disabled — ` +
-          `run \`room-cli plugin enable ${plugin.id}\` or enable it in Plugins.`,
+        `room-cli ${name} is provided by the "${info.id}" plugin, which is disabled — ` +
+          `run \`room-cli plugin enable ${info.id}\` or enable it in Plugins.`,
       );
     } else {
-      // Not "unknown command": a starting or failed plugin contributes no command (#1930).
       console.error(
-        `Cannot run room-cli ${candidate}: the "${plugin.id}" plugin that provides it is not running ` +
-          `(status: ${plugin.status}${plugin.detail ? ` — ${plugin.detail}` : ""}). Your command did not run; ` +
-          (plugin.status === "starting"
-            ? "re-run it in a few seconds."
-            : "check the plugin in Plugins."),
+        `Cannot run room-cli ${name}: the "${info.id}" plugin that provides it is not running ` +
+          `(status: ${info.status}${info.detail ? ` — ${info.detail}` : ""}). Your command did not run; ` +
+          (info.status === "starting" ? "re-run it in a few seconds." : "check the plugin in Plugins."),
       );
     }
     return 1;
   }
-  const argv = process.argv.slice(3);
-  // `room-cli PLUGIN --help` always prints help: the plugin's own, or one built from its commands.
-  const snippet = match.pluginId === "snippets" ? proxy.snippetArguments(argv) : undefined;
-  if (match.rendersHelp !== true && (snippet ? snippet.help && !snippet.command : isCommandHelp(argv))) {
-    const help = await import("./plugin-cli-help.js");
-    process.exit(await help.printPluginCommandHelp(getUrl(), match));
+
+  const tail = process.argv.slice(3);
+  const snip = hit.pluginId === "snippets" ? proxy.snippetArguments(tail) : undefined;
+  if (hit.rendersHelp !== true && (snip ? snip.help && !snip.command : isCommandHelp(tail))) {
+    const helpMod = await import("./plugin-cli-help.js");
+    process.exit(await helpMod.printPluginCommandHelp(getUrl(), hit));
   }
-  const command = match.commands.find((entry) => entry.name === (snippet?.command ?? argv[0]));
-  if (
-    command !== undefined &&
-    match.rendersHelp !== true &&
-    (snippet?.help ?? argv.slice(1).some((arg) => arg === "--help" || arg === "-h"))
-  ) {
-    console.log(command.usage.replace(/^(bb|room|cloudroom) /, "room-cli "));
+
+  const sub = hit.commands.find((c) => c.name === (snip?.command ?? tail[0]));
+  if (sub && hit.rendersHelp !== true && (snip?.help ?? tail.slice(1).some((a) => a === "--help" || a === "-h"))) {
+    console.log(sub.usage.replace(/^(bb|room|cloudroom) /, "room-cli "));
     return 0;
   }
-  return proxy.runPluginCliCommand(getUrl(), match.pluginId, argv);
+  return proxy.runPluginCliCommand(getUrl(), hit.pluginId, tail);
 }
 
-async function main(): Promise<void> {
-  // `room-cli help loop` is `room-cli loop --help`: commander only knows the core commands.
-  const helpTarget = process.argv[2] === "help" ? process.argv[3] : undefined;
-  if (helpTarget !== undefined && !KNOWN_COMMAND_NAMES.has(helpTarget)) {
-    process.argv.splice(2, 2, helpTarget, "--help");
+async function run(): Promise<void> {
+  const helpArg = process.argv[2] === "help" ? process.argv[3] : undefined;
+  if (helpArg !== undefined && !CORE_NAMES.has(helpArg)) {
+    process.argv.splice(2, 2, helpArg, "--help");
   }
-  // `room-cli wake` is the Loops plugin's `room-cli loop wake`: a plugin has one top-level command.
   if (process.argv[2] === "wake") process.argv.splice(2, 1, "loop", "wake");
-  const firstArg = process.argv[2];
-  const groups = selectCommandGroups(firstArg);
-  if (groups.length === 0) {
-    await program.parseAsync(process.argv);
+
+  const lead = process.argv[2];
+  const selected = selectCommandGroups(lead);
+  if (selected.length === 0) {
+    await cli.parseAsync(process.argv);
     return;
   }
 
-  const [contextEnv, ...registrars] = await Promise.all([
+  const [envMod, ...registrars] = await Promise.all([
     import("./context-env.js"),
-    ...groups.map((group) => group.load()),
+    ...selected.map((g) => g.load()),
   ]);
-  const deps = createCommandGroupDeps(contextEnv);
+  const deps = buildDeps(envMod);
 
-  // Set when the plugin commands could not be added to the top-level help.
-  let pluginCommandsNote = "";
-  program.addHelpText("after", () => {
-    const context = deps.getContext();
-    const project = context.projectId ?? "<unset>";
-    const thread = context.threadId ?? "<unset>";
-
-    return `${pluginCommandsNote}
+  let pluginHelpNote = "";
+  cli.addHelpText("after", () => {
+    const snap = deps.getContext();
+    return `${pluginHelpNote}
 
 Current context:
-  ROOM_PROJECT_ID: ${project}
-  ROOM_THREAD_ID: ${thread}
-  ROOM_SERVER_URL: ${context.serverUrl}
+  ROOM_PROJECT_ID: ${snap.projectId ?? "<unset>"}
+  ROOM_THREAD_ID: ${snap.threadId ?? "<unset>"}
+  ROOM_SERVER_URL: ${snap.serverUrl}
 
 Quick start:
   room-cli status
@@ -188,39 +148,36 @@ Quick start:
 `;
   });
 
-  for (const register of registrars) {
-    register(program, deps);
-  }
+  for (const reg of registrars) reg(cli, deps);
 
-  // Top-level help lists the plugin commands too (loop, secret, gpu, ...).
   if (isTopLevelHelp(process.argv.slice(2))) {
-    const help = await import("./plugin-cli-help.js");
-    pluginCommandsNote = await help.addPluginCommandsToHelp(
-      program,
-      deps.getUrl(),
-    );
+    const helpMod = await import("./plugin-cli-help.js");
+    pluginHelpNote = await helpMod.addPluginCommandsToHelp(cli, deps.getUrl());
   }
 
-  const candidate = pluginProxyCandidate(firstArg, KNOWN_COMMAND_NAMES);
+  const candidate = pluginProxyCandidate(lead, CORE_NAMES);
   if (candidate !== null) {
-    const exitCode = await tryPluginCommandProxy(candidate, deps.getUrl);
-    if (exitCode !== undefined) return exitWhenIdle(exitCode);
-    // Commander rejects the unknown command: throw instead of process.exit() (#684).
-    program.exitOverride();
+    const code = await dispatchPluginCli(candidate, deps.getUrl);
+    if (code !== undefined) return shutdown(code);
+    // Throw CommanderError on unknown commands so shutdown() drains sockets instead of Commander calling process.exit() directly (#684, #828).
+    cli.exitOverride();
   }
-  await program.parseAsync(process.argv).catch((error: unknown) => {
-    if (!(error instanceof CommanderError)) throw error;
-    return exitWhenIdle(error.exitCode);
+
+  await cli.parseAsync(process.argv).catch((err: unknown) => {
+    if (!(err instanceof CommanderError)) throw err;
+    return shutdown(err.exitCode);
   });
 }
 
-main().catch(async (err) => {
+run().catch(async (err) => {
+  const needsNewerNode =
+    !supportsUndici && err instanceof ReferenceError && /\bFile is not defined\b/u.test(err.message);
   console.error(
-    !hasUndiciRuntime &&
-      err instanceof ReferenceError &&
-      /\bFile is not defined\b/u.test(err.message)
+    needsNewerNode
       ? `room-cli: this command needs Node.js 22 or newer, but this is Node.js ${process.version}. Run room-cli itself, not with node, so it uses Cloudroom's own runtime.`
-      : err.message,
+      : err instanceof Error
+        ? err.message
+        : String(err),
   );
-  await exitWhenIdle(1);
+  await shutdown(1);
 });

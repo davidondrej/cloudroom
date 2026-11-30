@@ -11,6 +11,10 @@ import {
 } from "./provider-installations.js";
 
 export const PROVIDER_AUTO_UPDATE_INTERVAL_MS = 2 * 60_000;
+// A status read can make the host run npm lookups and `claude doctor` (#3070),
+// so sweeps reuse a provider's last answer this long. App reads still check at
+// once, and a failed update still retries on time.
+export const PROVIDER_AUTO_UPDATE_RECHECK_MS = 30 * 60_000;
 const REPEATED_FAILURE_RETRY_MS = 60 * 60_000;
 
 interface Attempt {
@@ -25,13 +29,15 @@ const workers = new WeakMap<
   {
     attempts: Map<string, Attempt>;
     checking: Set<string>;
+    /** When each host and provider last answered; pruned after RECHECK_MS. */
+    checkedAt: Map<string, number>;
   }
 >();
 
 function workerFor(deps: WorkSessionDeps) {
   let worker = workers.get(deps.db);
   if (!worker) {
-    worker = { attempts: new Map(), checking: new Set() };
+    worker = { attempts: new Map(), checking: new Set(), checkedAt: new Map() };
     workers.set(deps.db, worker);
   }
   return worker;
@@ -94,11 +100,12 @@ export function observeProviderUpdates(
   hostId: string,
   statuses: ProviderCliStatusResponse,
 ) {
-  const { attempts } = workerFor(deps);
+  const { attempts, checkedAt } = workerFor(deps);
   for (const provider of getAppSettings(deps.db).providerAutoUpdate) {
     const status = statuses[provider];
-    if (!status?.installed) continue;
     const key = `${hostId}:${provider}`;
+    if (status) checkedAt.set(key, Date.now());
+    if (!status?.installed) continue;
     const previous = attempts.get(key);
     if (status.installAction?.kind !== "update") {
       // A provider can finish its own update between Cloudroom's retries.
@@ -143,13 +150,29 @@ export function observeProviderUpdates(
   }
 }
 
+/** A provider just turned on for auto-update is checked at once (#3070). */
+export function forgetProviderChecks(
+  deps: WorkSessionDeps,
+  providers: readonly string[],
+) {
+  const { checkedAt } = workerFor(deps);
+  for (const key of checkedAt.keys()) {
+    if (providers.some((provider) => key.endsWith(`:${provider}`)))
+      checkedAt.delete(key);
+  }
+}
+
 export async function runProviderAutoUpdates(
   deps: WorkSessionDeps,
   onlyHostId?: string,
 ): Promise<void> {
+  const { attempts, checking, checkedAt } = workerFor(deps);
+  for (const [key, at] of checkedAt) {
+    if (Date.now() - at >= PROVIDER_AUTO_UPDATE_RECHECK_MS)
+      checkedAt.delete(key);
+  }
   const providers = getAppSettings(deps.db).providerAutoUpdate;
   if (!providers.length) return;
-  const { checking } = workerFor(deps);
   for (const host of listPublicHostsWithStatus(deps)) {
     if (
       host.type !== "persistent" ||
@@ -159,11 +182,25 @@ export async function runProviderAutoUpdates(
       checking.has(host.id)
     )
       continue;
+    const due = providers.filter((provider) => {
+      const key = `${host.id}:${provider}`;
+      const checked = checkedAt.get(key);
+      const attempt = attempts.get(key);
+      return (
+        checked === undefined ||
+        // A failed update retries at its own time, after one fresh read.
+        (attempt !== undefined &&
+          attempt.failures > 0 &&
+          checked < attempt.retryAt &&
+          Date.now() >= attempt.retryAt)
+      );
+    });
+    if (!due.length) continue;
     checking.add(host.id);
     try {
       const statuses = await getProviderInstallations(deps, {
         hostId: host.id,
-        providerIds: providers,
+        providerIds: due,
       });
       observeProviderUpdates(deps, host.id, statuses);
     } catch (err) {

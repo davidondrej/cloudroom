@@ -5,7 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { findCliExecutable } from "@cloudroom/process-utils";
-import { readAntigravityStatus } from "@cloudroom/process-utils/antigravity-status";
+import {
+  AGY_NO_AUTO_UPDATE,
+  readAntigravityStatus,
+} from "@cloudroom/process-utils/antigravity-status";
 import type { UsageWindow } from "./contract.js";
 
 // agy keeps this computer's login in the Keychain. In an SSH session it reads only this file under HOME instead, and a
@@ -161,7 +164,7 @@ export class AntigravityLogin {
         ...(mac ? {} : AGY_FILE_LOGIN),
         HOME: home,
         AGY_BIN: agy,
-        AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+        ...AGY_NO_AUTO_UPDATE,
       },
       stdio: "pipe",
       detached: true,

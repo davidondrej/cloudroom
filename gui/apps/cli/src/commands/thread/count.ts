@@ -4,34 +4,74 @@ import {
   threadStatusValues,
   type ThreadStatus,
 } from "@cloudroom/domain";
+import type { ThreadCountResult } from "@cloudroom/sdk";
 import {
-  threadCountGroupBySchema,
   THREAD_COUNT_ANY_PARENT,
   THREAD_COUNT_ROOT_PARENT,
+  threadCountGroupBySchema,
   type ThreadCountGroupBy,
 } from "@cloudroom/server-contract";
-import type { ThreadCountResult } from "@cloudroom/sdk";
 import { action } from "../../action.js";
 import { createCliRoomSdk } from "../../client.js";
 import { columnWidths, printBorderlessTable } from "../../table.js";
 import { joinValues, outputJson } from "../helpers.js";
 
-interface ThreadCountCommandOptions {
-  archived?: boolean;
-  by?: string;
-  host?: string;
-  json?: boolean;
-  parent?: string;
-  project?: string;
-  provider?: string;
-  status?: string;
-}
-
-const GROUP_COLUMN_HEADS: Record<ThreadCountGroupBy, string> = {
+const DIMENSION_LABELS: Record<ThreadCountGroupBy, string> = {
   host: "Machine",
   provider: "Provider",
   project: "Project",
 };
+
+export function parseStatus(raw: string): ThreadStatus {
+  const res = threadStatusSchema.safeParse(raw.trim());
+  if (res.success) return res.data;
+  throw new Error(
+    `Invalid --status value '${raw}'. Expected ${joinValues(threadStatusValues)}.`,
+  );
+}
+
+function parseDimension(raw?: string): ThreadCountGroupBy | undefined {
+  if (raw === undefined) return undefined;
+  const res = threadCountGroupBySchema.safeParse(raw.trim());
+  if (res.success) return res.data;
+  throw new Error(
+    `Invalid --by value '${raw}'. Expected 'host', 'provider', or 'project'.`,
+  );
+}
+
+function sortNullableKey(a: string | null, b: string | null): number {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return a.localeCompare(b);
+}
+
+function renderCounts(
+  res: ThreadCountResult,
+  groupBy?: ThreadCountGroupBy,
+): void {
+  if (!groupBy || res.groups === undefined) {
+    console.log(String(res.total));
+    return;
+  }
+  if (res.groups.length === 0) {
+    console.log("No threads found");
+    return;
+  }
+  const sorted = [...res.groups].sort(
+    (a, b) => b.count - a.count || sortNullableKey(a.key, b.key),
+  );
+  const rows = sorted.map((g) => [g.key ?? "-", String(g.count)]);
+  const headers = [DIMENSION_LABELS[groupBy], "Count"];
+  printBorderlessTable(
+    {
+      head: headers,
+      colWidths: columnWidths(rows, [headers[0].length, headers[1].length]),
+    },
+    rows,
+  );
+  console.log(`Total: ${res.total}`);
+}
 
 export function registerCountCommand(
   parent: Command,
@@ -57,86 +97,30 @@ export function registerCountCommand(
     .option("--by <dimension>", "Group the count by host, provider, or project")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: ThreadCountCommandOptions) => {
-        const groupBy = parseGroupBy(opts.by);
-        const result = await createCliRoomSdk(getUrl()).threads.count({
-          ...(opts.status ? { status: parseStatus(opts.status) } : {}),
-          ...(opts.host ? { hostId: opts.host } : {}),
-          ...(opts.provider ? { providerId: opts.provider } : {}),
-          ...(opts.project ? { projectId: opts.project } : {}),
-          ...(opts.parent ? { parentThreadId: opts.parent } : {}),
-          ...(groupBy ? { groupBy } : {}),
-          ...(opts.archived ? { archivedOnly: true } : {}),
-        });
-        if (outputJson(opts, result)) return;
-        printThreadCount(result, groupBy);
-      }),
+      action(
+        async (opts: {
+          archived?: boolean;
+          by?: string;
+          host?: string;
+          json?: boolean;
+          parent?: string;
+          project?: string;
+          provider?: string;
+          status?: string;
+        }) => {
+          const groupBy = parseDimension(opts.by);
+          const res = await createCliRoomSdk(getUrl()).threads.count({
+            ...(opts.status ? { status: parseStatus(opts.status) } : {}),
+            ...(opts.host ? { hostId: opts.host } : {}),
+            ...(opts.provider ? { providerId: opts.provider } : {}),
+            ...(opts.project ? { projectId: opts.project } : {}),
+            ...(opts.parent ? { parentThreadId: opts.parent } : {}),
+            ...(groupBy ? { groupBy } : {}),
+            ...(opts.archived ? { archivedOnly: true } : {}),
+          });
+          if (outputJson(opts, res)) return;
+          renderCounts(res, groupBy);
+        },
+      ),
     );
-}
-
-/**
- * An ungrouped count is one number, so it prints as one number: the common
- * `room-cli thread count --status active` call stays pipeable without --json.
- */
-function printThreadCount(
-  result: ThreadCountResult,
-  groupBy: ThreadCountGroupBy | undefined,
-): void {
-  if (result.groups === undefined || groupBy === undefined) {
-    console.log(String(result.total));
-    return;
-  }
-  if (result.groups.length === 0) {
-    console.log("No threads found");
-    return;
-  }
-  printGroupTable(result, groupBy);
-}
-
-function printGroupTable(
-  result: ThreadCountResult,
-  groupBy: ThreadCountGroupBy,
-): void {
-  // Biggest group first: the reason to group is to find where the threads are.
-  const groups = [...(result.groups ?? [])].sort(
-    (left, right) =>
-      right.count - left.count || compareGroupKeys(left.key, right.key),
-  );
-  const rows = groups.map((group) => [group.key ?? "-", String(group.count)]);
-  const head = [GROUP_COLUMN_HEADS[groupBy], "Count"];
-  printBorderlessTable(
-    {
-      head,
-      colWidths: columnWidths(rows, [head[0].length, head[1].length]),
-    },
-    rows,
-  );
-  console.log(`Total: ${result.total}`);
-}
-
-/** Threads without a host/provider/project sort last under a "-" key. */
-function compareGroupKeys(left: string | null, right: string | null): number {
-  if (left === right) return 0;
-  if (left === null) return 1;
-  if (right === null) return -1;
-  return left.localeCompare(right);
-}
-
-export function parseStatus(value: string): ThreadStatus {
-  const parsed = threadStatusSchema.safeParse(value.trim());
-  if (parsed.success) return parsed.data;
-  throw new Error(
-    `Invalid --status value '${value}'. Expected ${joinValues(threadStatusValues)}.`,
-  );
-}
-
-function parseGroupBy(
-  value: string | undefined,
-): ThreadCountGroupBy | undefined {
-  if (value === undefined) return undefined;
-  const parsed = threadCountGroupBySchema.safeParse(value.trim());
-  if (parsed.success) return parsed.data;
-  throw new Error(
-    `Invalid --by value '${value}'. Expected 'host', 'provider', or 'project'.`,
-  );
 }

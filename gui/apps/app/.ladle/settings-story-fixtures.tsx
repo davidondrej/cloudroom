@@ -1,8 +1,6 @@
 import { useState, type ReactNode } from "react";
-import { useNavigate } from "react-router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { PERSONAL_PROJECT_ID, type ProviderInfo } from "@cloudroom/domain";
-import { UPDATE_ACTION_ICON } from "@cloudroom/domain/update-state";
 import type {
   SidebarBootstrapResponse,
   SystemVersionResponse,
@@ -18,10 +16,6 @@ import {
   systemProvidersQueryKey,
   systemVersionQueryKey,
 } from "../src/hooks/queries/query-keys";
-import {
-  buildUpdateInventoryProviderIssues,
-  type UpdateInventoryMachine,
-} from "../src/hooks/useUpdateInventory";
 import { createAppQueryClient } from "../src/lib/query-client";
 import { makeSystemConfig } from "../src/test/fixtures/system-config";
 import { systemMachineProvidersQueryKey } from "../src/hooks/queries/query-keys";
@@ -30,14 +24,6 @@ import {
   MODAL_MACHINE_PROVIDER,
 } from "./machine-story-fixtures";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
-import { getSettingsRoutePath } from "../src/lib/route-paths";
-import {
-  RoomAppUpdateRows,
-  MachineUpdatesFleetSection,
-  MachineUpdatesRows,
-  MachineUpdatesSection,
-  UpdateActionButton,
-} from "../src/components/settings/UpdatesSettingsSection";
 import {
   HOST_IDS,
   HOST_NAMES,
@@ -215,60 +201,6 @@ const systemProviders = [
     logoUrl: cursorLogoUrl,
   }),
 ] satisfies ProviderInfo[];
-
-const settingsUpdateMachine = {
-  host: SETTINGS_STORY_PRIMARY_HOST,
-  isPrimary: true,
-  providerStatus: localProviderStatus,
-  statusPending: false,
-  statusError: false,
-  statusFetching: false,
-  issues: buildUpdateInventoryProviderIssues(localProviderStatus),
-  canRetryDaemonUpdate: false,
-} satisfies UpdateInventoryMachine;
-
-const noJobs: ReadonlySet<string> = new Set();
-const noop = () => {};
-
-export function SettingsUpdatesStory() {
-  const navigate = useNavigate();
-  return (
-    <MachineUpdatesFleetSection
-      action={
-        <div role="toolbar" aria-label="Bulk update actions">
-          <UpdateActionButton
-            label="Update all 1 CLI tool"
-            tooltipLabel="Update all"
-            icon={UPDATE_ACTION_ICON}
-            visibleLabel="Update all"
-            variant="default"
-            onClick={noop}
-          />
-        </div>
-      }
-    >
-      <MachineUpdatesSection
-        machine={settingsUpdateMachine}
-        isThisMachine={false}
-      >
-        <RoomAppUpdateRows
-          systemVersion={systemVersion}
-          desktopInfo={null}
-          isDesktop={false}
-          onRelaunchDesktop={null}
-          onRetryDesktop={null}
-        />
-        <MachineUpdatesRows
-          machine={settingsUpdateMachine}
-          runningJobKey={null}
-          queuedJobKeys={noJobs}
-          onStartInstall={noop}
-          onOpenProvider={() => navigate(getSettingsRoutePath("providers"))}
-        />
-      </MachineUpdatesSection>
-    </MachineUpdatesFleetSection>
-  );
-}
 
 function createSettingsStoryQueryClient() {
   const queryClient = createAppQueryClient({

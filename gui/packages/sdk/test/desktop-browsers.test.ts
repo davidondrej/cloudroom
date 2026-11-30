@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRoomSdk } from "../src/core.js";
-import { createHttpTransport } from "../src/transport-http.js";
+import { createHttpTransport } from "../src/http.js";
 
 const scope = {
   hostId: "host",

@@ -1,5 +1,7 @@
 import {
+  useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -8,10 +10,15 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
-import { preventOverlayTriggerSelection } from "@cloudroom/shared-ui/overlay-trigger";
+import {
+  OverlayTriggerHiddenContext,
+  preventOverlayTriggerSelection,
+  usePopperHiddenWithActivity,
+} from "@cloudroom/shared-ui/overlay-trigger";
 import { PluginActionIcon } from "@/components/plugin/PluginIcon";
 import { usePortalScopeProps } from "@/lib/portal-scope";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import type { MessageProseSelection } from "./SelectableMessageProse.js";
 import type { ThreadTimelinePluginMessageAction } from "./types.js";
 
@@ -91,6 +98,7 @@ function ActionButton({
 }
 
 const OVERFLOW_CLIP_PATTERN = /(auto|scroll|overlay|hidden|clip)/u;
+const OVERFLOW_SCROLL_PATTERN = /(auto|scroll|overlay)/u;
 
 function getScrollAncestors(element: Element): Element[] {
   const ancestors: Element[] = [];
@@ -106,6 +114,61 @@ function getScrollAncestors(element: Element): Element[] {
     current = current.parentElement;
   }
   return ancestors;
+}
+
+function getScrollFooterTop(
+  container: Element,
+  bounds: DOMRect,
+  anchorElement: Element,
+): number {
+  const footer = container.querySelector<HTMLElement>(
+    ":scope > * > [data-scroll-footer]",
+  );
+  if (footer === null || footer.contains(anchorElement)) {
+    return bounds.bottom;
+  }
+  const footerBounds = footer.getBoundingClientRect();
+  if (
+    footerBounds.height > 0 &&
+    footerBounds.top > bounds.top &&
+    footerBounds.top < bounds.bottom
+  ) {
+    return footerBounds.top;
+  }
+  return bounds.bottom;
+}
+
+function getCollisionOptions(anchorElement: Element | null): {
+  boundary: Element | undefined;
+  padding: number | { top: number; right: number; bottom: number; left: number };
+} {
+  if (anchorElement === null || typeof window === "undefined") {
+    return { boundary: undefined, padding: 8 };
+  }
+  let current = anchorElement.parentElement;
+  while (current !== null) {
+    const style = window.getComputedStyle(current);
+    if (OVERFLOW_SCROLL_PATTERN.test(style.overflowY)) {
+      const bounds = current.getBoundingClientRect();
+      if (bounds.width > 0 && bounds.height > 0) {
+        const visibleBottom = getScrollFooterTop(
+          current,
+          bounds,
+          anchorElement,
+        );
+        const footerInset = Math.max(0, bounds.bottom - visibleBottom);
+        return {
+          boundary: current,
+          padding:
+            footerInset > 0
+              ? { top: 8, right: 8, bottom: 8 + footerInset, left: 8 }
+              : 8,
+        };
+      }
+    }
+    current = current.parentElement;
+  }
+  return { boundary: undefined, padding: 8 };
 }
 
 function isAnchorClipped(rect: DOMRect, anchorElement: Element): boolean {
@@ -130,20 +193,11 @@ function isAnchorClipped(rect: DOMRect, anchorElement: Element): boolean {
           return true;
         }
         if (clipsY) {
-          let visibleBottom = bounds.bottom;
-          const footer = current.querySelector<HTMLElement>(
-            ":scope > * > [data-scroll-footer]",
+          const visibleBottom = getScrollFooterTop(
+            current,
+            bounds,
+            anchorElement,
           );
-          if (footer !== null && !footer.contains(anchorElement)) {
-            const footerBounds = footer.getBoundingClientRect();
-            if (
-              footerBounds.height > 0 &&
-              footerBounds.top > bounds.top &&
-              footerBounds.top < visibleBottom
-            ) {
-              visibleBottom = footerBounds.top;
-            }
-          }
           if (y < bounds.top || y > visibleBottom) {
             return true;
           }
@@ -162,28 +216,57 @@ export function TimelineSelectionMenu({
   pluginActions = [],
   onDismiss,
 }: TimelineSelectionMenuProps) {
-  const open = selection !== null;
   const portalScopeProps = usePortalScopeProps();
+  const contentRef = useRef<HTMLDivElement>(null);
+  const popperRef = usePopperHiddenWithActivity<HTMLDivElement>(contentRef);
+  const overlayHidden = useContext(OverlayTriggerHiddenContext);
+  const paneHidden = useOptionalPaneContext()?.isHidden ?? false;
+  const triggerHidden = overlayHidden || paneHidden;
+  const [dismissedOnHideSelection, setDismissedOnHideSelection] =
+    useState<MessageProseSelection | null>(null);
+  if (
+    triggerHidden &&
+    selection !== null &&
+    dismissedOnHideSelection !== selection
+  ) {
+    setDismissedOnHideSelection(selection);
+  }
+  const dismissedOnHide =
+    selection !== null && dismissedOnHideSelection === selection;
+  const visibleSelection =
+    triggerHidden || dismissedOnHide ? null : selection;
+  const open = visibleSelection !== null;
   const [hiddenForSelection, setHiddenForSelection] =
     useState<MessageProseSelection | null>(null);
-  const hidden = selection !== null && hiddenForSelection === selection;
+  const hidden =
+    visibleSelection !== null && hiddenForSelection === visibleSelection;
+  const onDismissRef = useRef(onDismiss);
+  useLayoutEffect(() => {
+    onDismissRef.current = onDismiss;
+  });
 
-  const anchorSide = selection?.anchorSide ?? "top";
-  const anchorLeft =
-    selection?.anchorPoint?.x ??
-    (selection === null ? 0 : selection.rect.left + selection.rect.width / 2);
-  const anchorTop =
-    selection?.anchorPoint?.y ??
-    (selection === null
-      ? 0
-      : anchorSide === "bottom"
-        ? selection.rect.bottom
-        : selection.rect.top);
-  const anchorElement = selection?.anchorElement ?? null;
+  useEffect(() => {
+    if (dismissedOnHide) {
+      onDismissRef.current();
+    }
+  }, [dismissedOnHide]);
+
+  const anchorSide = visibleSelection?.anchorSide ?? "top";
+  const anchorElement = visibleSelection?.anchorElement ?? null;
   const virtualAnchor = useMemo(() => {
-    let lastRect = new DOMRect(anchorLeft, anchorTop, 0, 0);
+    let lastRect =
+      visibleSelection === null
+        ? new DOMRect(0, 0, 0, 0)
+        : visibleSelection.anchorPoint !== undefined
+          ? new DOMRect(
+              visibleSelection.anchorPoint.x,
+              visibleSelection.anchorPoint.y,
+              0,
+              0,
+            )
+          : visibleSelection.rect;
     const getBoundingClientRect = () => {
-      const live = selection?.getAnchorRect?.();
+      const live = visibleSelection?.getAnchorRect?.();
       if (live !== null && live !== undefined) {
         lastRect = live;
         return live;
@@ -193,9 +276,41 @@ export function TimelineSelectionMenu({
     return anchorElement !== null
       ? { getBoundingClientRect, contextElement: anchorElement }
       : { getBoundingClientRect };
-  }, [anchorElement, anchorLeft, anchorTop, selection]);
+  }, [anchorElement, visibleSelection]);
   const virtualAnchorRef = useRef(virtualAnchor);
   virtualAnchorRef.current = virtualAnchor;
+
+  const collisionOptions = useMemo(
+    () =>
+      visibleSelection === null
+        ? { boundary: undefined, padding: 8 }
+        : getCollisionOptions(visibleSelection.anchorElement ?? null),
+    [visibleSelection],
+  );
+
+  useEffect(() => {
+    if (!open || typeof document === "undefined") return;
+    const handleOutsidePointerDown = (event: globalThis.PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (contentRef.current?.contains(target)) return;
+      if (
+        target instanceof Element &&
+        target.closest(".thread-scroll-thumb") !== null
+      ) {
+        return;
+      }
+      onDismissRef.current();
+    };
+    document.addEventListener("pointerdown", handleOutsidePointerDown, true);
+    return () => {
+      document.removeEventListener(
+        "pointerdown",
+        handleOutsidePointerDown,
+        true,
+      );
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open || typeof window === "undefined" || anchorElement === null) {
@@ -203,7 +318,7 @@ export function TimelineSelectionMenu({
     }
     const updateVisibility = () => {
       if (!anchorElement.isConnected) {
-        onDismiss();
+        onDismissRef.current();
         return;
       }
       const clipped = isAnchorClipped(
@@ -211,10 +326,11 @@ export function TimelineSelectionMenu({
         anchorElement,
       );
       setHiddenForSelection((current) => {
-        if (clipped) return selection;
-        return current === selection ? null : current;
+        if (clipped) return visibleSelection;
+        return current === visibleSelection ? null : current;
       });
     };
+    updateVisibility();
     const scrollAncestors = getScrollAncestors(anchorElement);
     for (const ancestor of scrollAncestors) {
       ancestor.addEventListener("scroll", updateVisibility, { passive: true });
@@ -228,9 +344,9 @@ export function TimelineSelectionMenu({
       window.removeEventListener("scroll", updateVisibility);
       window.removeEventListener("resize", updateVisibility);
     };
-  }, [anchorElement, onDismiss, open, selection, virtualAnchor]);
+  }, [anchorElement, open, visibleSelection, virtualAnchor]);
 
-  if (!selection) return null;
+  if (!visibleSelection) return null;
 
   const actions: SelectionAction[] = [
     ...(onAddToChat
@@ -264,11 +380,13 @@ export function TimelineSelectionMenu({
       <PopoverPrimitive.Anchor virtualRef={virtualAnchorRef} />
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content
+          ref={popperRef}
           {...portalScopeProps}
           side={anchorSide}
           align="center"
           sideOffset={6}
-          collisionPadding={8}
+          collisionBoundary={collisionOptions.boundary}
+          collisionPadding={collisionOptions.padding}
           aria-hidden={hidden || undefined}
           style={
             hidden ? { visibility: "hidden", pointerEvents: "none" } : undefined
@@ -294,7 +412,7 @@ export function TimelineSelectionMenu({
               key={action.key ?? action.label}
               action={action}
               onDismiss={onDismiss}
-              selection={selection}
+              selection={visibleSelection}
             />
           ))}
           <div className="flex items-center">
@@ -313,7 +431,7 @@ export function TimelineSelectionMenu({
                   ),
               }}
               onDismiss={onDismiss}
-              selection={selection}
+              selection={visibleSelection}
             />
           </div>
         </PopoverPrimitive.Content>

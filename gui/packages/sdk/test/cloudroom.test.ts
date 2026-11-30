@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { createRoomSdk } from "../src/core.js";
-import { createHttpTransport } from "../src/transport-http.js";
+import { createHttpTransport } from "../src/http.js";
 
 it("exposes account status, sign-in, cancellation and local logout over the same API", async () => {
   const calls: { path: string; method: string; body: unknown }[] = [];

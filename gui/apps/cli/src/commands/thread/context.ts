@@ -3,6 +3,10 @@ import { action } from "../../action.js";
 import { createCliRoomSdk } from "../../client.js";
 import { outputJson, requireThreadIdOrSelf } from "../helpers.js";
 
+function formatTokens(n: number): string {
+  return n.toLocaleString("en-US");
+}
+
 export function registerContextCommand(
   parent: Command,
   getUrl: () => string,
@@ -18,29 +22,31 @@ export function registerContextCommand(
       action(
         async (
           id: string | undefined,
-          opts: { self?: boolean; json?: boolean },
+          opts: { json?: boolean; self?: boolean },
         ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          const result = await createCliRoomSdk(getUrl()).threads.context({
+          const data = await createCliRoomSdk(getUrl()).threads.context({
             threadId,
           });
-          if (outputJson(opts, result)) return;
-          const usage = result.usage;
-          if (!usage) {
+          if (outputJson(opts, data)) return;
+          if (!data.usage) {
             console.log("Context usage is not available yet.");
             return;
           }
-          const count = (value: number) => value.toLocaleString("en-US");
+          const { estimated, usedTokens, modelContextWindow, snapshot } =
+            data.usage;
+          const label = estimated ? "Estimated context" : "Context window";
           console.log(
-            `${usage.estimated ? "Estimated context" : "Context window"}: ${count(usage.usedTokens)} / ${count(usage.modelContextWindow)} tokens`,
+            `${label}: ${formatTokens(usedTokens)} / ${formatTokens(modelContextWindow)} tokens`,
           );
-          if (!usage.snapshot) return;
-          console.log(`Captured: ${usage.snapshot.capturedAt}`);
-          for (const category of usage.snapshot.categories) {
-            const kind = category.kind === "used" ? "" : ` (${category.kind})`;
-            console.log(`${category.label}${kind}: ${count(category.tokens)}`);
-            for (const entry of category.entries)
-              console.log(`  ${entry.label}: ${count(entry.tokens)}`);
+          if (!snapshot) return;
+          console.log(`Captured: ${snapshot.capturedAt}`);
+          for (const cat of snapshot.categories) {
+            const tag = cat.kind === "used" ? "" : ` (${cat.kind})`;
+            console.log(`${cat.label}${tag}: ${formatTokens(cat.tokens)}`);
+            for (const entry of cat.entries) {
+              console.log(`  ${entry.label}: ${formatTokens(entry.tokens)}`);
+            }
           }
         },
       ),

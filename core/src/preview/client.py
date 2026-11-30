@@ -264,7 +264,22 @@ if sys.platform == 'darwin':
 
 def tls():
     bundled = os.path.join(sys.prefix, 'cacert.pem')
-    return ssl.create_default_context(cafile=bundled if os.path.isfile(bundled) and not os.environ.get('SSL_CERT_FILE') else None)
+    context = ssl.create_default_context(cafile=bundled if os.path.isfile(bundled) and not os.environ.get('SSL_CERT_FILE') else None)
+    # A self-hosted Core's private CA, added to the normal roots as the app's Node does (#3118). Like Node, an unreadable
+    # or invalid file is skipped (ssl.SSLError is an OSError).
+    extra = os.environ.get('NODE_EXTRA_CA_CERTS')
+    if extra:
+        try:
+            context.load_verify_locations(cafile=extra)
+        except OSError:
+            pass
+    return context
+
+
+def extra_ca():
+    """The background helper trusts the same extra CA as tls(). Absolute, as it runs from another folder (#3118)."""
+    extra = os.environ.get('NODE_EXTRA_CA_CERTS')
+    return {'NODE_EXTRA_CA_CERTS': os.path.abspath(extra)} if extra else {}
 
 
 def network():
@@ -1777,6 +1792,11 @@ class MacJobs:
         if server:
             path += (f'set -gx ROOM_SERVER_URL {shlex.quote(server)}; ' if login.endswith('/fish') else
                      f'export ROOM_SERVER_URL={shlex.quote(server)}; ')
+        # Export the website-verified thread ID so browser-harness isolates per-thread daemons and lights up the sidebar.
+        thread = getattr(core, 'thread', None)
+        if thread:
+            path += (f'set -gx ROOM_THREAD_ID {shlex.quote(thread)}; ' if login.endswith('/fish') else
+                     f'export ROOM_THREAD_ID={shlex.quote(thread)}; ')
         # Agents and Core's copy scripts write sh, which fish can't parse (#204), so fish loads its login setup, then
         # hands the unchanged command to sh. Inside fish's '…' only \ and ' are special.
         fish = lambda text: "'" + text.replace('\\', '\\\\').replace("'", "\\'") + "'"
@@ -2127,7 +2147,8 @@ def systemd(folder, label, stop):
     quote = lambda value: '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
     command = ' '.join(quote(part) for part in [sys.executable, '-B', '-E', '-s', folder / 'client.py', 'run', folder])
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f'[Service]\nExecStart={command}\nEnvironment={quote("PATH=" + os.environ.get("PATH", os.defpath))}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n')
+    env = ''.join(f'Environment={quote(name + "=" + value)}\n' for name, value in {'PATH': os.environ.get('PATH', os.defpath), **extra_ca()}.items())
+    path.write_text(f'[Service]\nExecStart={command}\n{env}Restart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n')
     systemctl('daemon-reload')
     systemctl('enable', '--now', unit)
 
@@ -2272,6 +2293,8 @@ def launch(folder, stop=False):
     launcher = private_json(folder / 'config.json').get('launcher')
     if launcher:
         job.update(ProgramArguments=[launcher, '-e', LAUNCHER, *command], EnvironmentVariables={'ELECTRON_RUN_AS_NODE': '1'})
+    if extra_ca():
+        job['EnvironmentVariables'] = {**job.get('EnvironmentVariables', {}), **extra_ca()}
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('wb') as file:
         plistlib.dump(job, file)
@@ -2345,10 +2368,13 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
     server_url = os.environ.get('CLOUDROOM_SERVER_URL') or None
     # Windows: the folder of the app's bundled room-cli, for Mac jobs' PATH (#958). Each launch reconfigures, so updates follow.
     room_cli = os.environ.get('CLOUDROOM_ROOM_CLI') or None
+    # The service's extra CA (#3118): saved, so a changed or cleared one rewrites the service.
+    extra = extra_ca().get('NODE_EXTRA_CA_CERTS')
     if (activate and not restart and old and old['binding'] == binding and old.get('connectionFile') == str(connection_file)
             and old.get('allowPrivateSsh', False) == allow_private and old.get('macAccess') == mac_access
             and old.get('launcher') == launcher and old.get('binary') == binary and old.get('ownThreads', False) == own
-            and old.get('website') == trusted and old.get('shellPath') == shell_path and old.get('serverUrl') == server_url and old.get('roomCli') == room_cli and target.is_file() and target.read_bytes() == source.read_bytes()):
+            and old.get('website') == trusted and old.get('shellPath') == shell_path and old.get('serverUrl') == server_url and old.get('roomCli') == room_cli
+            and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()):
         if WINDOWS:
             if running(folder):
                 return {'enabled': True}
@@ -2364,7 +2390,8 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
     config = {'device': old['device'] if old else uuid.uuid4().hex, 'binding': binding, 'connectionFile': str(connection_file),
               'allowPrivateSsh': allow_private, 'macAccess': mac_access, 'launcher': launcher, 'binary': binary, **({'ownThreads': True} if own else {}),
               **({'shellPath': shell_path} if shell_path else {}), **({'website': trusted} if trusted else {}),
-              **({'serverUrl': server_url} if server_url else {}), **({'roomCli': room_cli} if room_cli else {})}
+              **({'serverUrl': server_url} if server_url else {}), **({'roomCli': room_cli} if room_cli else {}),
+              **({'extraCaCerts': extra} if extra else {})}
     save(folder / 'config.json', config)
     identity(folder)
     if activate:

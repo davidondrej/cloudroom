@@ -18,7 +18,7 @@ import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { useUpdateInventory } from "@/hooks/useUpdateInventory";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { getProviderIconInfo } from "@/lib/provider-icon";
-import { getSettingsRoutePath } from "@/lib/route-paths";
+import { getSettingsRoutePath, SETTINGS_ROUTE_PATH } from "@/lib/route-paths";
 
 interface SidebarUpdatesBadgeProps {
   onNavigate?: () => void;
@@ -124,7 +124,16 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
     return null;
   }
 
-  const updatesRoutePath = getSettingsRoutePath("updates");
+  const appUpdatePending =
+    inventory.appUpdateAvailable ||
+    inventory.desktopUpdateReady ||
+    inventory.desktopInfo?.updateAvailable === true;
+  const roomUpdateTo = appUpdatePending
+    ? SETTINGS_ROUTE_PATH
+    : getSettingsRoutePath("machines");
+  const roomUpdateState = appUpdatePending
+    ? { settingsTarget: "About" }
+    : undefined;
   const roomLabel =
     roomUpdateCount === 1 ? "Cloudroom update available" : "Cloudroom updates available";
   const providerLabel = `${joinNames(
@@ -149,7 +158,8 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
         <Tooltip>
           <TooltipTrigger asChild>
             <Link
-              to={updatesRoutePath}
+              to={roomUpdateTo}
+              state={roomUpdateState}
               onClick={onNavigate}
               aria-label={roomLabel}
               data-testid="sidebar-updates-badge-bb"

@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 179
+
+Teleport works inside monorepos (2026-11-30)
+
+### Changes
+
+- Teleport and Fork now put files in the right place when your project is one folder inside a bigger repo.
+- Voice input works without a Codex login, and tells you clearly when you reach its weekly limit.
+- The context meter shows the right numbers, and compacting a Codex thread no longer crashes.
+- Shared thread links update on their own after new replies.
+- With your Mac off, the phone app now handles Cloud Loops, attachments, and Secret and GPU approvals.
+- Security fixes.
+
 ## 178
 
 Codex is back on Linux (2026-11-30)

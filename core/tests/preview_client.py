@@ -394,6 +394,19 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(sign_in(first), a)
             self.assertEqual(sign_in(second), b)
 
+    def test_a_set_changed_or_cleared_extra_ca_restarts_the_helper(self):
+        # #3118: without --restart, the running service kept the CA it started with, so a new private CA still failed TLS.
+        with tempfile.TemporaryDirectory() as root:
+            folder, connection, restarts = Path(root) / 'preview', Path(root) / 'cloudroom.json', []
+            connection.write_text(json.dumps({'account': {'id': str(uuid.uuid4())}, 'sandboxToken': 'token'})); connection.chmod(0o600)
+            with mock.patch.object(preview, 'launch', lambda folder, stop=False: stop or restarts.append(1)), \
+                    mock.patch.object(preview, 'running', lambda folder: True), mock.patch.object(preview, 'identity', lambda folder: None), \
+                    mock.patch.object(preview.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+                for ca in ['', '', '/a.pem', '/a.pem', '/b.pem', '']:
+                    with mock.patch.dict(os.environ, {'NODE_EXTRA_CA_CERTS': ca}):
+                        preview.configure(folder, connection, True, None)
+            self.assertEqual(len(restarts), 4)  # First setup, set, changed, cleared; never for an unchanged one.
+
 
 class MacJobTests(unittest.TestCase):
     def test_job_core_gave_up_on_never_runs(self):
@@ -418,18 +431,19 @@ class MacJobTests(unittest.TestCase):
             connection, folder, results = root / 'cloudroom.json', root / 'cloudroom-preview', []
             connection.write_text('{}'); connection.chmod(0o600)
             for profile in ('.profile', '.zprofile'):
-                (root / profile).write_text('export ROOM_SERVER_URL=http://127.0.0.1:2\n')
+                (root / profile).write_text('export ROOM_SERVER_URL=http://127.0.0.1:2 ROOM_THREAD_ID=thr_stale\n')
             with mock.patch.dict(os.environ, {'HOME': str(root), 'ROOM_SERVER_URL': 'http://127.0.0.1:1',
+                                              'ROOM_THREAD_ID': 'thr_env',
                                               'CLOUDROOM_SERVER_URL': 'http://127.0.0.1:41000'}), \
                     mock.patch.object(preview, 'review', lambda *_: None):
                 preview.configure(folder, connection, False, None, 'full')
-                core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, connection={},
+                core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, thread='thr_cloud1', connection={},
                                        config=preview.private_json(folder / 'config.json'),
                                        fetch=lambda url, body, *_: results.append(body) if body['state'] == 'done' else None)
                 jobs = preview.MacJobs(folder)
                 jobs.wanted = {'vm'}
-                jobs.execute(core, 'mac', {'id': 'job', 'command': 'printf %s "$ROOM_SERVER_URL"', 'write': True})
-            self.assertEqual(bytes.fromhex(results[-1]['stdout']).decode(), 'http://127.0.0.1:41000')
+                jobs.execute(core, 'mac', {'id': 'job', 'command': 'printf "%s|%s" "$ROOM_SERVER_URL" "$ROOM_THREAD_ID"', 'write': True})
+            self.assertEqual(bytes.fromhex(results[-1]['stdout']).decode(), 'http://127.0.0.1:41000|thr_cloud1')
 
     def test_no_route_on_macos_points_to_local_network_access(self):
         # #2764: macOS Local Network privacy failed LAN commands with only "No route to host", and no word on where to allow it.

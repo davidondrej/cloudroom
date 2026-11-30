@@ -1,74 +1,28 @@
 import { Command } from "commander";
-import type { CommitActionResponse } from "@cloudroom/server-contract";
+import {
+  environmentStatusSchema,
+  environmentStatusValues,
+  type EnvironmentStatus,
+} from "@cloudroom/domain";
 import type {
   EnvironmentDiffArgs,
   EnvironmentDiffFileArgs,
   EnvironmentDiffPatchArgs,
   EnvironmentUpdateArgs,
 } from "@cloudroom/sdk";
-import {
-  environmentStatusSchema,
-  environmentStatusValues,
-  type EnvironmentStatus,
-} from "@cloudroom/domain";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
-import { resolveMachineHostId, resolveMachineTargetOption } from "./machine.js";
 import { collectOption, outputJson, prependErrorContext } from "./helpers.js";
+import { resolveMachineHostId, resolveMachineTargetOption } from "./machine.js";
 
-interface EnvironmentCommitCommandOptions {
-  json?: boolean;
-}
-
-interface EnvironmentListCommandOptions {
-  host?: string;
-  instanceKey?: string;
-  json?: boolean;
-  limit?: string;
-  offset?: string;
-  project?: string;
-  provider?: string;
-  status?: string;
-}
-
-interface EnvironmentProvidersCommandOptions {
-  json?: boolean;
-  project?: string;
-  machine?: string;
-  host?: string;
-}
-
-interface EnvironmentShowCommandOptions {
-  json?: boolean;
-}
-
-interface EnvironmentStatusCommandOptions {
-  json?: boolean;
-  mergeBaseBranch?: string;
-}
-
-interface EnvironmentBranchesCommandOptions {
-  json?: boolean;
-  limit?: string;
-  query?: string;
-}
-
-interface EnvironmentPathsCommandOptions {
-  directories?: boolean;
-  files?: boolean;
-  json?: boolean;
-  limit?: string;
-  query?: string;
-}
-
-interface EnvironmentDiffCommandOptions {
+interface DiffTargetFlags {
   json?: boolean;
   mergeBaseBranch?: string;
   sha?: string;
   target: string;
 }
 
-interface EnvironmentDiffFileCommandOptions {
+interface DiffFileFlags {
   json?: boolean;
   mergeBaseRef?: string;
   path: string;
@@ -77,11 +31,7 @@ interface EnvironmentDiffFileCommandOptions {
   target: string;
 }
 
-interface EnvironmentDiffPatchCommandOptions extends EnvironmentDiffCommandOptions {
-  path: string[];
-}
-
-interface EnvironmentUpdateCommandOptions {
+interface UpdateFlags {
   clearMergeBaseBranch?: boolean;
   clearName?: boolean;
   json?: boolean;
@@ -89,162 +39,38 @@ interface EnvironmentUpdateCommandOptions {
   name?: string;
 }
 
-interface EnvironmentPullRequestCommandOptions {
-  json?: boolean;
-  method?: "merge" | "squash" | "rebase";
-}
+const VALID_MERGE_METHODS = new Set(["merge", "squash", "rebase"]);
 
-interface BuildEnvironmentUpdateArgsInput {
-  id: string;
-  opts: EnvironmentUpdateCommandOptions;
-}
-
-function parseEnvironmentStatus(value: string): EnvironmentStatus {
-  const parsed = environmentStatusSchema.safeParse(value);
-  if (!parsed.success) {
+function parseStatusFlag(raw: string): EnvironmentStatus {
+  const res = environmentStatusSchema.safeParse(raw);
+  if (!res.success) {
     throw new Error(
       `--status must be one of ${environmentStatusValues.join(", ")}.`,
     );
   }
-  return parsed.data;
+  return res.data;
 }
 
-function validateLimit(limit: string | undefined): void {
-  if (limit !== undefined && !/^\d+$/u.test(limit)) {
+function assertDigitsLimit(raw?: string): void {
+  if (raw !== undefined && !/^\d+$/u.test(raw)) {
     throw new Error("--limit must contain only digits.");
   }
 }
 
-function parseNonNegativeIntegerOption(
-  value: string | undefined,
-  optionName: "--limit" | "--offset",
+function parseOptionalNonNegativeInt(
+  raw: string | undefined,
+  flag: "--limit" | "--offset",
 ): number | undefined {
-  if (value === undefined) return undefined;
-  if (!/^\d+$/u.test(value)) {
-    throw new Error(`${optionName} must be a non-negative integer.`);
+  if (raw === undefined) return undefined;
+  const num = /^\d+$/u.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(num)) {
+    throw new Error(`${flag} must be a non-negative integer.`);
   }
-  const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new Error(`${optionName} must be a non-negative integer.`);
-  }
-  return parsed;
+  return num;
 }
 
-function booleanQueryValue(value: boolean): "true" | "false" {
-  return value ? "true" : "false";
-}
-
-function parseDiffFileSide(value: string): "old" | "new" {
-  switch (value) {
-    case "old":
-      return "old";
-    case "new":
-      return "new";
-    default:
-      throw new Error("--side must be old or new.");
-  }
-}
-
-function buildEnvironmentDiffArgs(
-  id: string,
-  opts: EnvironmentDiffCommandOptions,
-): EnvironmentDiffArgs {
-  switch (opts.target) {
-    case "uncommitted":
-      if (opts.mergeBaseBranch !== undefined || opts.sha !== undefined) {
-        throw new Error(
-          "--target uncommitted cannot be combined with --merge-base-branch or --sha.",
-        );
-      }
-      return { environmentId: id, target: "uncommitted" };
-    case "branch_committed":
-    case "all":
-      if (!opts.mergeBaseBranch) {
-        throw new Error(
-          `--merge-base-branch is required when --target ${opts.target} is used.`,
-        );
-      }
-      if (opts.sha !== undefined) {
-        throw new Error(
-          `--target ${opts.target} cannot be combined with --sha.`,
-        );
-      }
-      return {
-        environmentId: id,
-        target: opts.target,
-        mergeBaseBranch: opts.mergeBaseBranch,
-      };
-    case "commit":
-      if (!opts.sha) {
-        throw new Error("--sha is required when --target commit is used.");
-      }
-      if (opts.mergeBaseBranch !== undefined) {
-        throw new Error(
-          "--target commit cannot be combined with --merge-base-branch.",
-        );
-      }
-      return { environmentId: id, target: "commit", sha: opts.sha };
-    default:
-      throw new Error(
-        "--target must be uncommitted, branch_committed, all, or commit.",
-      );
-  }
-}
-
-function buildEnvironmentDiffFileArgs(
-  id: string,
-  opts: EnvironmentDiffFileCommandOptions,
-): EnvironmentDiffFileArgs {
-  const side = parseDiffFileSide(opts.side);
-  const common = {
-    environmentId: id,
-    path: opts.path,
-    side,
-  };
-  switch (opts.target) {
-    case "uncommitted":
-      if (opts.mergeBaseRef !== undefined || opts.sha !== undefined) {
-        throw new Error(
-          "--target uncommitted cannot be combined with --merge-base-ref or --sha.",
-        );
-      }
-      return { ...common, target: "uncommitted" };
-    case "branch_committed":
-    case "all":
-      if (!opts.mergeBaseRef) {
-        throw new Error(
-          `--merge-base-ref is required when --target ${opts.target} is used.`,
-        );
-      }
-      if (opts.sha !== undefined) {
-        throw new Error(
-          `--target ${opts.target} cannot be combined with --sha.`,
-        );
-      }
-      return {
-        ...common,
-        target: opts.target,
-        mergeBaseRef: opts.mergeBaseRef,
-      };
-    case "commit":
-      if (!opts.sha) {
-        throw new Error("--sha is required when --target commit is used.");
-      }
-      if (opts.mergeBaseRef !== undefined) {
-        throw new Error(
-          "--target commit cannot be combined with --merge-base-ref.",
-        );
-      }
-      return { ...common, target: "commit", sha: opts.sha };
-    default:
-      throw new Error(
-        "--target must be uncommitted, branch_committed, all, or commit.",
-      );
-  }
-}
-
-function addDiffTargetOptions(command: Command): Command {
-  return command
+function attachDiffTargetFlags(cmd: Command): Command {
+  return cmd
     .requiredOption(
       "--target <target>",
       "Diff target: uncommitted, branch_committed, all, or commit",
@@ -253,87 +79,157 @@ function addDiffTargetOptions(command: Command): Command {
     .option("--sha <sha>", "Commit target SHA");
 }
 
-function buildEnvironmentDiffPatchArgs(
-  id: string,
-  opts: EnvironmentDiffPatchCommandOptions,
+function parseDiffTarget(
+  environmentId: string,
+  opts: DiffTargetFlags,
+): EnvironmentDiffArgs {
+  if (opts.target === "uncommitted") {
+    if (opts.mergeBaseBranch !== undefined || opts.sha !== undefined) {
+      throw new Error(
+        "--target uncommitted cannot be combined with --merge-base-branch or --sha.",
+      );
+    }
+    return { environmentId, target: "uncommitted" };
+  }
+  if (opts.target === "branch_committed" || opts.target === "all") {
+    if (!opts.mergeBaseBranch) {
+      throw new Error(
+        `--merge-base-branch is required when --target ${opts.target} is used.`,
+      );
+    }
+    if (opts.sha !== undefined) {
+      throw new Error(
+        `--target ${opts.target} cannot be combined with --sha.`,
+      );
+    }
+    return {
+      environmentId,
+      target: opts.target,
+      mergeBaseBranch: opts.mergeBaseBranch,
+    };
+  }
+  if (opts.target === "commit") {
+    if (!opts.sha) {
+      throw new Error("--sha is required when --target commit is used.");
+    }
+    if (opts.mergeBaseBranch !== undefined) {
+      throw new Error(
+        "--target commit cannot be combined with --merge-base-branch.",
+      );
+    }
+    return { environmentId, target: "commit", sha: opts.sha };
+  }
+  throw new Error(
+    "--target must be uncommitted, branch_committed, all, or commit.",
+  );
+}
+
+function parseDiffFileArgs(
+  environmentId: string,
+  opts: DiffFileFlags,
+): EnvironmentDiffFileArgs {
+  if (opts.side !== "old" && opts.side !== "new") {
+    throw new Error("--side must be old or new.");
+  }
+  const side: "old" | "new" = opts.side;
+  const base = { environmentId, path: opts.path, side };
+  if (opts.target === "uncommitted") {
+    if (opts.mergeBaseRef !== undefined || opts.sha !== undefined) {
+      throw new Error(
+        "--target uncommitted cannot be combined with --merge-base-ref or --sha.",
+      );
+    }
+    return { ...base, target: "uncommitted" };
+  }
+  if (opts.target === "branch_committed" || opts.target === "all") {
+    if (!opts.mergeBaseRef) {
+      throw new Error(
+        `--merge-base-ref is required when --target ${opts.target} is used.`,
+      );
+    }
+    if (opts.sha !== undefined) {
+      throw new Error(
+        `--target ${opts.target} cannot be combined with --sha.`,
+      );
+    }
+    return { ...base, target: opts.target, mergeBaseRef: opts.mergeBaseRef };
+  }
+  if (opts.target === "commit") {
+    if (!opts.sha) {
+      throw new Error("--sha is required when --target commit is used.");
+    }
+    if (opts.mergeBaseRef !== undefined) {
+      throw new Error(
+        "--target commit cannot be combined with --merge-base-ref.",
+      );
+    }
+    return { ...base, target: "commit", sha: opts.sha };
+  }
+  throw new Error(
+    "--target must be uncommitted, branch_committed, all, or commit.",
+  );
+}
+
+function parseDiffPatchArgs(
+  environmentId: string,
+  opts: DiffTargetFlags & { path: string[] },
 ): EnvironmentDiffPatchArgs {
   if (opts.path.length === 0) {
     throw new Error("Provide at least one --path.");
   }
-  const diffArgs = buildEnvironmentDiffArgs(id, opts);
-  switch (diffArgs.target) {
-    case "uncommitted":
-      return {
-        environmentId: id,
-        paths: opts.path,
-        target: { type: "uncommitted" },
-      };
-    case "branch_committed":
-    case "all":
-      return {
-        environmentId: id,
-        paths: opts.path,
-        target: {
-          type: diffArgs.target,
-          mergeBaseBranch: diffArgs.mergeBaseBranch,
-        },
-      };
-    case "commit":
-      return {
-        environmentId: id,
-        paths: opts.path,
-        target: { type: "commit", sha: diffArgs.sha },
-      };
-  }
+  const diff = parseDiffTarget(environmentId, opts);
+  const target =
+    diff.target === "uncommitted"
+      ? ({ type: "uncommitted" } as const)
+      : diff.target === "commit"
+        ? ({ type: "commit", sha: diff.sha } as const)
+        : ({
+            type: diff.target,
+            mergeBaseBranch: diff.mergeBaseBranch,
+          } as const);
+  return { environmentId, paths: opts.path, target };
 }
 
-function buildEnvironmentUpdateArgs({
-  id,
-  opts,
-}: BuildEnvironmentUpdateArgsInput): EnvironmentUpdateArgs {
-  if (opts.clearMergeBaseBranch === true) {
-    if (opts.clearName === true) {
-      return { environmentId: id, mergeBaseBranch: null, name: null };
-    }
-    if (opts.name !== undefined) {
-      return { environmentId: id, mergeBaseBranch: null, name: opts.name };
-    }
-    return { environmentId: id, mergeBaseBranch: null };
+function parseUpdateArgs(
+  environmentId: string,
+  opts: UpdateFlags,
+): EnvironmentUpdateArgs {
+  if (opts.mergeBaseBranch !== undefined && opts.clearMergeBaseBranch) {
+    throw new Error(
+      "Cannot combine --merge-base-branch with --clear-merge-base-branch.",
+    );
+  }
+  if (opts.name !== undefined && opts.clearName) {
+    throw new Error("Cannot combine --name with --clear-name.");
+  }
+  if (opts.name !== undefined && opts.name.trim().length === 0) {
+    throw new Error("Environment name cannot be empty.");
   }
 
-  if (opts.mergeBaseBranch !== undefined) {
-    const mergeBaseBranch = opts.mergeBaseBranch;
-    if (opts.clearName === true) {
-      return { environmentId: id, mergeBaseBranch, name: null };
-    }
-    if (opts.name !== undefined) {
-      return { environmentId: id, mergeBaseBranch, name: opts.name };
-    }
-    return { environmentId: id, mergeBaseBranch };
-  }
+  const patch: Record<string, unknown> = { environmentId };
+  if (opts.clearMergeBaseBranch) patch.mergeBaseBranch = null;
+  else if (opts.mergeBaseBranch !== undefined)
+    patch.mergeBaseBranch = opts.mergeBaseBranch;
+  if (opts.clearName) patch.name = null;
+  else if (opts.name !== undefined) patch.name = opts.name;
 
-  if (opts.clearName === true) {
-    return { environmentId: id, name: null };
+  if (Object.keys(patch).length === 1) {
+    throw new Error(
+      "No changes requested. Provide --merge-base-branch, --clear-merge-base-branch, --name, or --clear-name.",
+    );
   }
-
-  if (opts.name !== undefined) {
-    return { environmentId: id, name: opts.name };
-  }
-
-  throw new Error(
-    "No changes requested. Provide --merge-base-branch, --clear-merge-base-branch, --name, or --clear-name.",
-  );
+  return patch as EnvironmentUpdateArgs;
 }
 
 export function registerEnvironmentCommands(
   program: Command,
   getUrl: () => string,
 ): void {
-  const environment = program
+  const env = program
     .command("environment")
     .description("Inspect and operate on first-class environments");
 
-  environment
+  env
     .command("providers")
     .description("List registered environment providers")
     .option(
@@ -344,52 +240,60 @@ export function registerEnvironmentCommands(
     .option("--host <id-or-name>", "Alias for --machine")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: EnvironmentProvidersCommandOptions) => {
-        const machineTarget = resolveMachineTargetOption(opts);
-        if (machineTarget !== undefined && opts.project === undefined) {
-          throw new Error("--machine or --host requires --project <id>.");
-        }
-        const hostId =
-          machineTarget === undefined
-            ? undefined
-            : await resolveMachineHostId({
-                serverUrl: getUrl(),
-                target: machineTarget,
-              });
-        const providers = await createCliRoomSdk(
-          getUrl(),
-        ).environments.listProviders({
-          ...(opts.project === undefined ? {} : { projectId: opts.project }),
-          ...(hostId === undefined ? {} : { hostId }),
-        });
-        if (outputJson(opts, providers)) return;
-        if (providers.length === 0) {
-          console.log("No environment providers available");
-          return;
-        }
-        for (const provider of providers) {
-          const requirements = Object.entries(provider.requires)
-            .filter(([, required]) => required)
-            .map(([name]) => name)
-            .join(", ");
-          const inputs =
-            provider.inputs === null ? "" : "  takes --environment-inputs";
-          const availability =
-            hostId === undefined
-              ? ""
-              : provider.availability === null
-                ? "  availability: unknown"
-                : provider.availability.status === "available"
-                  ? "  availability: available"
-                  : `  availability: ${provider.availability.status} (${provider.availability.message})`;
-          console.log(
-            `${provider.id}  ${provider.displayName}  ${requirements || "-"}${inputs}${availability}`,
-          );
-        }
-      }),
+      action(
+        async (opts: {
+          host?: string;
+          json?: boolean;
+          machine?: string;
+          project?: string;
+        }) => {
+          const machineTarget = resolveMachineTargetOption(opts);
+          if (machineTarget !== undefined && opts.project === undefined) {
+            throw new Error("--machine or --host requires --project <id>.");
+          }
+          const url = getUrl();
+          const hostId =
+            machineTarget !== undefined
+              ? await resolveMachineHostId({
+                  serverUrl: url,
+                  target: machineTarget,
+                })
+              : undefined;
+          const providers = await createCliRoomSdk(
+            url,
+          ).environments.listProviders({
+            ...(opts.project !== undefined ? { projectId: opts.project } : {}),
+            ...(hostId !== undefined ? { hostId } : {}),
+          });
+          if (outputJson(opts, providers)) return;
+          if (providers.length === 0) {
+            console.log("No environment providers available");
+            return;
+          }
+          for (const p of providers) {
+            const reqs = Object.entries(p.requires)
+              .filter(([, needed]) => needed)
+              .map(([key]) => key)
+              .join(", ");
+            const inputNote =
+              p.inputs === null ? "" : "  takes --environment-inputs";
+            let availNote = "";
+            if (hostId !== undefined) {
+              if (p.availability === null) availNote = "  availability: unknown";
+              else if (p.availability.status === "available")
+                availNote = "  availability: available";
+              else
+                availNote = `  availability: ${p.availability.status} (${p.availability.message})`;
+            }
+            console.log(
+              `${p.id}  ${p.displayName}  ${reqs || "-"}${inputNote}${availNote}`,
+            );
+          }
+        },
+      ),
     );
 
-  environment
+  env
     .command("list")
     .description("List environments, including destroyed ones when requested")
     .option("--project <id>", "Only environments in this project")
@@ -410,38 +314,51 @@ export function registerEnvironmentCommands(
     .option("--offset <n>", "Skip this many rows")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: EnvironmentListCommandOptions) => {
-        const limit = parseNonNegativeIntegerOption(opts.limit, "--limit");
-        const offset = parseNonNegativeIntegerOption(opts.offset, "--offset");
-        const sdk = createCliRoomSdk(getUrl());
-        const hostId =
-          opts.host === undefined
-            ? undefined
-            : await resolveMachineHostId({
-                serverUrl: getUrl(),
-                target: opts.host,
-              });
-        const rows = await sdk.environments.list({
-          ...(opts.project ? { projectId: opts.project } : {}),
-          ...(opts.provider ? { environmentProviderId: opts.provider } : {}),
-          ...(opts.instanceKey ? { instanceKey: opts.instanceKey } : {}),
-          ...(hostId === undefined ? {} : { hostId }),
-          ...(opts.status === undefined
-            ? {}
-            : { status: parseEnvironmentStatus(opts.status) }),
-          ...(limit === undefined ? {} : { limit }),
-          ...(offset === undefined ? {} : { offset }),
-        });
-        if (outputJson(opts, rows)) return;
-        for (const env of rows) {
-          console.log(
-            `${env.id}  ${env.status}  ${env.environmentProviderId ?? "-"}  ${env.path ?? "-"}`,
-          );
-        }
-      }),
+      action(
+        async (opts: {
+          host?: string;
+          instanceKey?: string;
+          json?: boolean;
+          limit?: string;
+          offset?: string;
+          project?: string;
+          provider?: string;
+          status?: string;
+        }) => {
+          const limit = parseOptionalNonNegativeInt(opts.limit, "--limit");
+          const offset = parseOptionalNonNegativeInt(opts.offset, "--offset");
+          const status =
+            opts.status !== undefined
+              ? parseStatusFlag(opts.status)
+              : undefined;
+          const url = getUrl();
+          const hostId =
+            opts.host !== undefined
+              ? await resolveMachineHostId({
+                  serverUrl: url,
+                  target: opts.host,
+                })
+              : undefined;
+          const rows = await createCliRoomSdk(url).environments.list({
+            ...(opts.project ? { projectId: opts.project } : {}),
+            ...(opts.provider ? { environmentProviderId: opts.provider } : {}),
+            ...(opts.instanceKey ? { instanceKey: opts.instanceKey } : {}),
+            ...(hostId !== undefined ? { hostId } : {}),
+            ...(status !== undefined ? { status } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+            ...(offset !== undefined ? { offset } : {}),
+          });
+          if (outputJson(opts, rows)) return;
+          for (const item of rows) {
+            console.log(
+              `${item.id}  ${item.status}  ${item.environmentProviderId ?? "-"}  ${item.path ?? "-"}`,
+            );
+          }
+        },
+      ),
     );
 
-  environment
+  env
     .command("delete <id>")
     .description(
       "Request provider cleanup; refused while threads are live or stopping",
@@ -450,150 +367,165 @@ export function registerEnvironmentCommands(
     .action(
       action(async (id: string, opts: { json?: boolean }) => {
         const sdk = createCliRoomSdk(getUrl());
-        const result = await sdk.environments.delete({ environmentId: id });
-        if (outputJson(opts, result)) return;
-        const environment = await sdk.environments.get({ environmentId: id });
+        const res = await sdk.environments.delete({ environmentId: id });
+        if (outputJson(opts, res)) return;
+        const current = await sdk.environments.get({ environmentId: id });
         console.log(`Cleanup requested for environment ${id}.`);
-        console.log(`Lifecycle: ${environment.lifecycle.phase}`);
+        console.log(`Lifecycle: ${current.lifecycle.phase}`);
       }),
     );
 
-  environment
+  env
     .command("show <id>")
     .description("Show environment details")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentShowCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const env = await sdk.environments.get({ environmentId: id });
-        if (outputJson(opts, env)) return;
-        console.log(`Environment: ${env.id}`);
-        console.log(`  Project: ${env.projectId}`);
-        console.log(`  Status: ${env.status}`);
-        console.log(`  Lifecycle: ${env.lifecycle.phase}`);
-        if (env.lifecycle.restoreError !== undefined)
-          console.log(`  Restore error: ${env.lifecycle.restoreError}`);
-        if (env.lifecycle.retireAt !== null)
+      action(async (id: string, opts: { json?: boolean }) => {
+        const item = await createCliRoomSdk(getUrl()).environments.get({
+          environmentId: id,
+        });
+        if (outputJson(opts, item)) return;
+        console.log(`Environment: ${item.id}`);
+        console.log(`  Project: ${item.projectId}`);
+        console.log(`  Status: ${item.status}`);
+        console.log(`  Lifecycle: ${item.lifecycle.phase}`);
+        if (item.lifecycle.restoreError !== undefined) {
+          console.log(`  Restore error: ${item.lifecycle.restoreError}`);
+        }
+        if (item.lifecycle.retireAt !== null) {
           console.log(
-            `  Retire at: ${new Date(env.lifecycle.retireAt).toISOString()}`,
+            `  Retire at: ${new Date(item.lifecycle.retireAt).toISOString()}`,
           );
-        if (env.lifecycle.teardown !== null) {
+        }
+        if (item.lifecycle.teardown !== null) {
           console.log(
-            `  Teardown: ${env.lifecycle.teardown.status} (attempt ${env.lifecycle.teardown.attempt})`,
+            `  Teardown: ${item.lifecycle.teardown.status} (attempt ${item.lifecycle.teardown.attempt})`,
           );
-          if (env.lifecycle.teardown.message !== undefined)
+          if (item.lifecycle.teardown.message !== undefined) {
             console.log(
-              `  Teardown message: ${env.lifecycle.teardown.message}`,
+              `  Teardown message: ${item.lifecycle.teardown.message}`,
             );
+          }
         }
-        if (env.path) {
-          console.log(`  Path: ${env.path}`);
-        }
-        if (env.name) {
-          console.log(`  Name: ${env.name}`);
-        }
+        if (item.path) console.log(`  Path: ${item.path}`);
+        if (item.name) console.log(`  Name: ${item.name}`);
         console.log(
-          `  Provider: ${env.environmentProviderId ?? "none (attached directory)"}`,
+          `  Provider: ${item.environmentProviderId ?? "none (attached directory)"}`,
         );
-        if (env.branchName) {
-          console.log(`  Branch: ${env.branchName}`);
-        }
-        if (env.defaultBranch) {
-          console.log(`  Default branch: ${env.defaultBranch}`);
-        }
-        if (env.mergeBaseBranch) {
-          console.log(`  Merge base: ${env.mergeBaseBranch}`);
-        }
-        console.log(`  Git repo: ${env.isGitRepo}`);
-        console.log(`  Created: ${new Date(env.createdAt).toLocaleString()}`);
-        console.log(`  Updated: ${new Date(env.updatedAt).toLocaleString()}`);
+        if (item.branchName) console.log(`  Branch: ${item.branchName}`);
+        if (item.defaultBranch)
+          console.log(`  Default branch: ${item.defaultBranch}`);
+        if (item.mergeBaseBranch)
+          console.log(`  Merge base: ${item.mergeBaseBranch}`);
+        console.log(`  Git repo: ${item.isGitRepo}`);
+        console.log(`  Created: ${new Date(item.createdAt).toLocaleString()}`);
+        console.log(`  Updated: ${new Date(item.updatedAt).toLocaleString()}`);
       }),
     );
 
-  environment
+  env
     .command("status <id>")
     .description("Show an environment's workspace status")
     .option("--merge-base-branch <branch>", "Include merge-base status")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentStatusCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const read = () =>
-          sdk.environments.status({
-            environmentId: id,
-            ...(opts.mergeBaseBranch !== undefined
-              ? { mergeBaseBranch: opts.mergeBaseBranch }
-              : {}),
-          });
-        let result = await read();
-        // Unarchive rebuilds a parked worktree in the background: wait up to a minute for its folder.
-        const until = Date.now() + 60_000;
-        while (result.outcome === "unavailable" && Date.now() < until) {
-          const { phase } = (await sdk.environments.get({ environmentId: id }))
-            .lifecycle;
-          if (phase === "restoring")
-            await new Promise((resolve) => setTimeout(resolve, 1_000));
-          // The rebuild may have ended since the last read: read once more for its result.
-          result = await read();
-          if (phase !== "restoring") break;
-        }
-        if (outputJson(opts, result)) return;
-        if (result.outcome === "not_applicable") {
-          console.log(`Status unavailable: ${result.message}`);
-          return;
-        }
-        if (result.outcome === "unavailable") {
-          console.log(`Status unavailable: ${result.failure.message}`);
-          return;
-        }
-        const status = result.workspace;
-        console.log(`State: ${status.workingTree.state}`);
-        console.log(`Branch: ${status.branch.currentBranch ?? "(detached)"}`);
-        console.log(`Default branch: ${status.branch.defaultBranch}`);
-        console.log(`Changed files: ${status.workingTree.files.length}`);
-        if (status.workingTree.lineStatsComplete) {
-          console.log(`Insertions: +${status.workingTree.insertions}`);
-          console.log(`Deletions: -${status.workingTree.deletions}`);
-        } else {
-          console.log("Line stats: unavailable for untracked files");
-        }
-        if (status.mergeBase) {
-          console.log(`Merge base: ${status.mergeBase.mergeBaseBranch}`);
-          console.log(`Ahead: ${status.mergeBase.aheadCount}`);
-          console.log(`Behind: ${status.mergeBase.behindCount}`);
-        }
-      }),
+      action(
+        async (
+          id: string,
+          opts: { json?: boolean; mergeBaseBranch?: string },
+        ) => {
+          const sdk = createCliRoomSdk(getUrl());
+          const readStatus = () =>
+            sdk.environments.status({
+              environmentId: id,
+              ...(opts.mergeBaseBranch !== undefined
+                ? { mergeBaseBranch: opts.mergeBaseBranch }
+                : {}),
+            });
+          let res = await readStatus();
+          // Unarchive rebuilds a parked worktree in the background: wait up to a minute for its folder (#2815).
+          const until = Date.now() + 60_000;
+          while (res.outcome === "unavailable" && Date.now() < until) {
+            const { phase } = (await sdk.environments.get({ environmentId: id }))
+              .lifecycle;
+            if (phase === "restoring") {
+              await new Promise((resolve) => setTimeout(resolve, 1_000));
+            }
+            // The rebuild may have ended since the last read: read once more for its result.
+            res = await readStatus();
+            if (phase !== "restoring") break;
+          }
+          if (outputJson(opts, res)) return;
+          if (res.outcome === "not_applicable") {
+            console.log(`Status unavailable: ${res.message}`);
+            return;
+          }
+          if (res.outcome === "unavailable") {
+            console.log(`Status unavailable: ${res.failure.message}`);
+            return;
+          }
+          const ws = res.workspace;
+          console.log(`State: ${ws.workingTree.state}`);
+          console.log(`Branch: ${ws.branch.currentBranch ?? "(detached)"}`);
+          console.log(`Default branch: ${ws.branch.defaultBranch}`);
+          console.log(`Changed files: ${ws.workingTree.files.length}`);
+          if (ws.workingTree.lineStatsComplete) {
+            console.log(`Insertions: +${ws.workingTree.insertions}`);
+            console.log(`Deletions: -${ws.workingTree.deletions}`);
+          } else {
+            console.log("Line stats: unavailable for untracked files");
+          }
+          if (ws.mergeBase) {
+            console.log(`Merge base: ${ws.mergeBase.mergeBaseBranch}`);
+            console.log(`Ahead: ${ws.mergeBase.aheadCount}`);
+            console.log(`Behind: ${ws.mergeBase.behindCount}`);
+          }
+        },
+      ),
     );
 
-  environment
+  env
     .command("branches <id>")
     .description("List branches available in an environment")
     .option("--query <query>", "Branch-name filter")
     .option("--limit <count>", "Maximum local and remote branches")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentBranchesCommandOptions) => {
-        validateLimit(opts.limit);
-        const result = await createCliRoomSdk(getUrl()).environments.diffBranches(
-          {
+      action(
+        async (
+          id: string,
+          opts: { json?: boolean; limit?: string; query?: string },
+        ) => {
+          assertDigitsLimit(opts.limit);
+          const res = await createCliRoomSdk(
+            getUrl(),
+          ).environments.diffBranches({
             environmentId: id,
             ...(opts.query !== undefined ? { query: opts.query } : {}),
             ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
-          },
-        );
-        if (outputJson(opts, result)) return;
-        console.log("Local branches:");
-        for (const branch of result.branches) console.log(`  ${branch}`);
-        if (result.branches.length === 0) console.log("  (none)");
-        if (result.branchesTruncated) console.log("  (truncated)");
-        console.log("Remote branches:");
-        for (const branch of result.remoteBranches) console.log(`  ${branch}`);
-        if (result.remoteBranches.length === 0) console.log("  (none)");
-        if (result.remoteBranchesTruncated) console.log("  (truncated)");
-      }),
+          });
+          if (outputJson(opts, res)) return;
+          const printGroup = (
+            title: string,
+            names: string[],
+            truncated: boolean,
+          ) => {
+            console.log(title);
+            if (names.length === 0) console.log("  (none)");
+            else for (const name of names) console.log(`  ${name}`);
+            if (truncated) console.log("  (truncated)");
+          };
+          printGroup("Local branches:", res.branches, res.branchesTruncated);
+          printGroup(
+            "Remote branches:",
+            res.remoteBranches,
+            res.remoteBranchesTruncated,
+          );
+        },
+      ),
     );
 
-  environment
+  env
     .command("paths <id>")
     .description("Search an environment's files and directories")
     .option("--query <query>", "Fuzzy path query")
@@ -602,100 +534,96 @@ export function registerEnvironmentCommands(
     .option("--directories", "Include directories")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentPathsCommandOptions) => {
-        validateLimit(opts.limit);
-        const includeFiles = opts.files === true || opts.directories !== true;
-        const includeDirectories =
-          opts.directories === true || opts.files !== true;
-        const result = await createCliRoomSdk(getUrl()).environments.paths({
-          environmentId: id,
-          includeFiles: booleanQueryValue(includeFiles),
-          includeDirectories: booleanQueryValue(includeDirectories),
-          ...(opts.query !== undefined ? { query: opts.query } : {}),
-          ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
-        });
-        if (outputJson(opts, result)) return;
-        for (const entry of result.paths) {
-          console.log(`${entry.kind}\t${entry.path}`);
-        }
-        if (result.truncated) console.log("(results truncated)");
-      }),
+      action(
+        async (
+          id: string,
+          opts: {
+            directories?: boolean;
+            files?: boolean;
+            json?: boolean;
+            limit?: string;
+            query?: string;
+          },
+        ) => {
+          assertDigitsLimit(opts.limit);
+          const filesOn = opts.files === true || opts.directories !== true;
+          const dirsOn = opts.directories === true || opts.files !== true;
+          const res = await createCliRoomSdk(getUrl()).environments.paths({
+            environmentId: id,
+            includeFiles: filesOn ? "true" : "false",
+            includeDirectories: dirsOn ? "true" : "false",
+            ...(opts.query !== undefined ? { query: opts.query } : {}),
+            ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+          });
+          if (outputJson(opts, res)) return;
+          for (const entry of res.paths) {
+            console.log(`${entry.kind}\t${entry.path}`);
+          }
+          if (res.truncated) console.log("(results truncated)");
+        },
+      ),
     );
 
-  addDiffTargetOptions(
-    environment
-      .command("diff <id>")
-      .description("Show an environment's git diff"),
+  attachDiffTargetFlags(
+    env.command("diff <id>").description("Show an environment's git diff"),
   )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentDiffCommandOptions) => {
-        const result = await createCliRoomSdk(getUrl()).environments.diff(
-          buildEnvironmentDiffArgs(id, opts),
+      action(async (id: string, opts: DiffTargetFlags) => {
+        const res = await createCliRoomSdk(getUrl()).environments.diff(
+          parseDiffTarget(id, opts),
         );
-        if (outputJson(opts, result)) return;
-        if (result.outcome === "not_applicable") {
-          console.log(`Diff unavailable: ${result.message}`);
+        if (outputJson(opts, res)) return;
+        if (res.outcome === "not_applicable") {
+          console.log(`Diff unavailable: ${res.message}`);
           return;
         }
-        if (result.outcome === "unavailable") {
-          console.log(`Diff unavailable: ${result.failure.message}`);
+        if (res.outcome === "unavailable") {
+          console.log(`Diff unavailable: ${res.failure.message}`);
           return;
         }
-        if (result.diff.files.trim().length > 0) {
-          console.log(result.diff.files.trimEnd());
-        }
-        if (result.diff.shortstat.trim().length > 0) {
-          console.log(result.diff.shortstat.trim());
-        }
-        if (result.diff.diff.length > 0) {
-          console.log(result.diff.diff);
-        }
-        if (result.diff.truncated) console.log("(diff truncated)");
+        if (res.diff.files.trim()) console.log(res.diff.files.trimEnd());
+        if (res.diff.shortstat.trim()) console.log(res.diff.shortstat.trim());
+        if (res.diff.diff) console.log(res.diff.diff);
+        if (res.diff.truncated) console.log("(diff truncated)");
       }),
     );
 
-  addDiffTargetOptions(
-    environment
+  attachDiffTargetFlags(
+    env
       .command("diff-files <id>")
       .description("List changed files in an environment"),
   )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentDiffCommandOptions) => {
-        const result = await createCliRoomSdk(getUrl()).environments.diffFiles(
-          buildEnvironmentDiffArgs(id, opts),
+      action(async (id: string, opts: DiffTargetFlags) => {
+        const res = await createCliRoomSdk(getUrl()).environments.diffFiles(
+          parseDiffTarget(id, opts),
         );
-        if (outputJson(opts, result)) return;
-        if (result.outcome === "not_applicable") {
-          console.log(`Diff files unavailable: ${result.message}`);
+        if (outputJson(opts, res)) return;
+        if (res.outcome === "not_applicable") {
+          console.log(`Diff files unavailable: ${res.message}`);
           return;
         }
-        if (result.outcome === "unavailable") {
-          console.log(`Diff files unavailable: ${result.failure.message}`);
+        if (res.outcome === "unavailable") {
+          console.log(`Diff files unavailable: ${res.failure.message}`);
           return;
         }
-        for (const file of result.files) {
-          const path = file.previousPath
-            ? `${file.previousPath} -> ${file.path}`
-            : file.path;
-          const stats = file.binary
-            ? "binary"
-            : `+${file.additions} -${file.deletions}`;
+        for (const f of res.files) {
+          const displayPath = f.previousPath
+            ? `${f.previousPath} -> ${f.path}`
+            : f.path;
+          const stats = f.binary ? "binary" : `+${f.additions} -${f.deletions}`;
           console.log(
-            `${file.changeKind}\t${stats}\t${file.origin}\t${file.loadMode}\t${path}`,
+            `${f.changeKind}\t${stats}\t${f.origin}\t${f.loadMode}\t${displayPath}`,
           );
         }
-        if (result.shortstat.trim().length > 0) {
-          console.log(result.shortstat.trim());
-        }
-        if (result.truncated) {
-          console.log("(additional changed files omitted)");
-        }
+        if (res.shortstat.trim()) console.log(res.shortstat.trim());
+        if (res.truncated) console.log("(additional changed files omitted)");
       }),
     );
 
-  environment
+  env
     .command("diff-file <id>")
     .description("Read one side of a changed environment file")
     .requiredOption(
@@ -708,24 +636,22 @@ export function registerEnvironmentCommands(
     .option("--sha <sha>", "Commit target SHA")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentDiffFileCommandOptions) => {
-        const result = await createCliRoomSdk(getUrl()).environments.diffFile(
-          buildEnvironmentDiffFileArgs(id, opts),
+      action(async (id: string, opts: DiffFileFlags) => {
+        const res = await createCliRoomSdk(getUrl()).environments.diffFile(
+          parseDiffFileArgs(id, opts),
         );
-        if (outputJson(opts, result)) return;
-        if (result.contentEncoding === "base64") {
-          console.log(`Binary file: ${result.path}`);
-          console.log(`Encoding: ${result.contentEncoding}`);
-          console.log(`Size: ${result.sizeBytes} bytes`);
-          if (result.mimeType) console.log(`MIME type: ${result.mimeType}`);
-          console.log(result.content);
-          return;
+        if (outputJson(opts, res)) return;
+        if (res.contentEncoding === "base64") {
+          console.log(`Binary file: ${res.path}`);
+          console.log(`Encoding: ${res.contentEncoding}`);
+          console.log(`Size: ${res.sizeBytes} bytes`);
+          if (res.mimeType) console.log(`MIME type: ${res.mimeType}`);
         }
-        console.log(result.content);
+        console.log(res.content);
       }),
     );
 
-  environment
+  env
     .command("diff-patch <id>")
     .description("Fetch patches for selected changed files")
     .requiredOption(
@@ -742,28 +668,28 @@ export function registerEnvironmentCommands(
     .option("--sha <sha>", "Commit target SHA")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentDiffPatchCommandOptions) => {
-        const result = await createCliRoomSdk(getUrl()).environments.diffPatch(
-          buildEnvironmentDiffPatchArgs(id, opts),
+      action(async (id: string, opts: DiffTargetFlags & { path: string[] }) => {
+        const res = await createCliRoomSdk(getUrl()).environments.diffPatch(
+          parseDiffPatchArgs(id, opts),
         );
-        if (outputJson(opts, result)) return;
-        if (result.outcome === "not_applicable") {
-          console.log(`Diff patches unavailable: ${result.message}`);
+        if (outputJson(opts, res)) return;
+        if (res.outcome === "not_applicable") {
+          console.log(`Diff patches unavailable: ${res.message}`);
           return;
         }
-        if (result.outcome === "unavailable") {
-          console.log(`Diff patches unavailable: ${result.failure.message}`);
+        if (res.outcome === "unavailable") {
+          console.log(`Diff patches unavailable: ${res.failure.message}`);
           return;
         }
-        for (const patch of result.patches) {
-          console.log(`File: ${patch.path}`);
-          console.log(patch.patch);
-          if (patch.truncated) console.log("(patch truncated)");
+        for (const p of res.patches) {
+          console.log(`File: ${p.path}`);
+          console.log(p.patch);
+          if (p.truncated) console.log("(patch truncated)");
         }
       }),
     );
 
-  environment
+  env
     .command("update <id>")
     .description("Update environment metadata")
     .option(
@@ -775,164 +701,131 @@ export function registerEnvironmentCommands(
     .option("--clear-name", "Clear the environment display name")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentUpdateCommandOptions) => {
-        const hasMergeBaseBranch = opts.mergeBaseBranch !== undefined;
-        const hasClearMergeBaseBranch = opts.clearMergeBaseBranch === true;
-        const hasName = opts.name !== undefined;
-        const hasClearName = opts.clearName === true;
-
-        if (hasMergeBaseBranch && hasClearMergeBaseBranch) {
-          throw new Error(
-            "Cannot combine --merge-base-branch with --clear-merge-base-branch.",
-          );
-        }
-        if (hasName && hasClearName) {
-          throw new Error("Cannot combine --name with --clear-name.");
-        }
-        if (opts.name !== undefined && opts.name.trim().length === 0) {
-          throw new Error("Environment name cannot be empty.");
-        }
-        if (
-          !hasMergeBaseBranch &&
-          !hasClearMergeBaseBranch &&
-          !hasName &&
-          !hasClearName
-        ) {
-          throw new Error(
-            "No changes requested. Provide --merge-base-branch, --clear-merge-base-branch, --name, or --clear-name.",
-          );
-        }
-
-        const sdk = createCliRoomSdk(getUrl());
-        const environment = await sdk.environments.update(
-          buildEnvironmentUpdateArgs({ id, opts }),
+      action(async (id: string, opts: UpdateFlags) => {
+        const payload = parseUpdateArgs(id, opts);
+        const updated = await createCliRoomSdk(getUrl()).environments.update(
+          payload,
         );
-
-        if (outputJson(opts, environment)) return;
-        console.log(`Environment ${environment.id} updated`);
-        if (hasClearMergeBaseBranch || hasMergeBaseBranch) {
+        if (outputJson(opts, updated)) return;
+        console.log(`Environment ${updated.id} updated`);
+        if (opts.clearMergeBaseBranch || opts.mergeBaseBranch !== undefined) {
           console.log(
-            environment.mergeBaseBranch
-              ? `Merge base branch: ${environment.mergeBaseBranch}`
+            updated.mergeBaseBranch
+              ? `Merge base branch: ${updated.mergeBaseBranch}`
               : "Merge base branch cleared",
           );
         }
-        if (hasClearName || hasName) {
-          console.log(
-            environment.name ? `Name: ${environment.name}` : "Name cleared",
-          );
+        if (opts.clearName || opts.name !== undefined) {
+          console.log(updated.name ? `Name: ${updated.name}` : "Name cleared");
         }
       }),
     );
 
-  environment
+  env
     .command("commit <id>")
     .description("Commit changes in an environment")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentCommitCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        let result: CommitActionResponse;
-        try {
-          result = await sdk.environments.commit({ environmentId: id });
-        } catch (err: unknown) {
-          throw prependErrorContext(
-            `Failed to commit in environment ${id}`,
-            err,
-          );
-        }
-        if (outputJson(opts, result)) return;
-        console.log(`${result.message} [committed]`);
+      action(async (id: string, opts: { json?: boolean }) => {
+        const res = await createCliRoomSdk(getUrl())
+          .environments.commit({ environmentId: id })
+          .catch((err: unknown) => {
+            throw prependErrorContext(
+              `Failed to commit in environment ${id}`,
+              err,
+            );
+          });
+        if (outputJson(opts, res)) return;
+        console.log(`${res.message} [committed]`);
       }),
     );
 
-  environment
+  env
     .command("archive-threads <id>")
     .description("Archive every active thread in an environment")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentCommitCommandOptions) => {
-        const result = await createCliRoomSdk(
+      action(async (id: string, opts: { json?: boolean }) => {
+        const res = await createCliRoomSdk(
           getUrl(),
-        ).environments.archiveThreads({
-          environmentId: id,
-        });
-        if (outputJson(opts, result)) return;
+        ).environments.archiveThreads({ environmentId: id });
+        if (outputJson(opts, res)) return;
         console.log(
-          `Archived ${result.archivedThreadIds.length} thread(s) in environment ${id}`,
+          `Archived ${res.archivedThreadIds.length} thread(s) in environment ${id}`,
         );
       }),
     );
 
-  const pullRequest = environment
+  registerPullRequestSubcommands(env, getUrl);
+}
+
+function registerPullRequestSubcommands(
+  env: Command,
+  getUrl: () => string,
+): void {
+  const pr = env
     .command("pull-request")
     .description("Inspect and manage an environment's pull request");
 
-  pullRequest
-    .command("show <id>")
+  pr.command("show <id>")
     .description("Show an environment's pull request")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentPullRequestCommandOptions) => {
-        const result = await createCliRoomSdk(getUrl()).environments.pullRequest({
+      action(async (id: string, opts: { json?: boolean }) => {
+        const res = await createCliRoomSdk(getUrl()).environments.pullRequest({
           environmentId: id,
         });
-        if (outputJson(opts, result)) return;
-        if (result.outcome === "unavailable") {
-          console.log(`Pull request lookup unavailable: ${result.message}`);
+        if (outputJson(opts, res)) return;
+        if (res.outcome === "unavailable") {
+          console.log(`Pull request lookup unavailable: ${res.message}`);
           return;
         }
-        if (result.outcome === "absent") {
+        if (res.outcome === "absent") {
           console.log("No pull request found");
           return;
         }
-        const pr = result.pullRequest;
-        console.log(`Pull request: #${pr.number} ${pr.state} - ${pr.title}`);
-        console.log(`URL: ${pr.url}`);
-        console.log(`Branch: ${pr.headRefName} -> ${pr.baseRefName}`);
-        console.log(`Attention: ${pr.attention}`);
+        const info = res.pullRequest;
+        console.log(`Pull request: #${info.number} ${info.state} - ${info.title}`);
+        console.log(`URL: ${info.url}`);
+        console.log(`Branch: ${info.headRefName} -> ${info.baseRefName}`);
+        console.log(`Attention: ${info.attention}`);
         console.log(
-          `Checks: ${pr.checks.state} (${pr.checks.passedCount} passed, ` +
-            `${pr.checks.failedCount} failed, ${pr.checks.pendingCount} pending, ` +
-            `${pr.checks.totalCount} total)`,
+          `Checks: ${info.checks.state} (${info.checks.passedCount} passed, ${info.checks.failedCount} failed, ${info.checks.pendingCount} pending, ${info.checks.totalCount} total)`,
         );
         console.log(
-          `Review: ${pr.review.state} (${pr.review.reviewRequestCount} requested)`,
+          `Review: ${info.review.state} (${info.review.reviewRequestCount} requested)`,
         );
-        console.log(`Merge: ${pr.mergeability.state}`);
+        console.log(`Merge: ${info.mergeability.state}`);
       }),
     );
 
-  pullRequest
-    .command("ready <id>")
+  pr.command("ready <id>")
     .description("Mark a pull request ready for review")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentPullRequestCommandOptions) => {
-        const result = await createCliRoomSdk(
+      action(async (id: string, opts: { json?: boolean }) => {
+        const res = await createCliRoomSdk(
           getUrl(),
         ).environments.markPullRequestReady({ environmentId: id });
-        if (outputJson(opts, result)) return;
-        console.log(result.message);
+        if (outputJson(opts, res)) return;
+        console.log(res.message);
       }),
     );
 
-  pullRequest
-    .command("draft <id>")
+  pr.command("draft <id>")
     .description("Convert a pull request to draft")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentPullRequestCommandOptions) => {
-        const result = await createCliRoomSdk(
+      action(async (id: string, opts: { json?: boolean }) => {
+        const res = await createCliRoomSdk(
           getUrl(),
         ).environments.markPullRequestDraft({ environmentId: id });
-        if (outputJson(opts, result)) return;
-        console.log(result.message);
+        if (outputJson(opts, res)) return;
+        console.log(res.message);
       }),
     );
 
-  pullRequest
-    .command("merge <id>")
+  pr.command("merge <id>")
     .description("Merge a pull request")
     .option(
       "--method <method>",
@@ -941,22 +834,24 @@ export function registerEnvironmentCommands(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (id: string, opts: EnvironmentPullRequestCommandOptions) => {
-        if (
-          opts.method !== "merge" &&
-          opts.method !== "squash" &&
-          opts.method !== "rebase"
-        ) {
-          throw new Error("--method must be merge, squash, or rebase.");
-        }
-        const result = await createCliRoomSdk(
-          getUrl(),
-        ).environments.mergePullRequest({
-          environmentId: id,
-          method: opts.method,
-        });
-        if (outputJson(opts, result)) return;
-        console.log(result.message);
-      }),
+      action(
+        async (
+          id: string,
+          opts: { json?: boolean; method?: string },
+        ) => {
+          const method = opts.method ?? "merge";
+          if (!VALID_MERGE_METHODS.has(method)) {
+            throw new Error("--method must be merge, squash, or rebase.");
+          }
+          const res = await createCliRoomSdk(
+            getUrl(),
+          ).environments.mergePullRequest({
+            environmentId: id,
+            method: method as "merge" | "squash" | "rebase",
+          });
+          if (outputJson(opts, res)) return;
+          console.log(res.message);
+        },
+      ),
     );
 }

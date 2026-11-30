@@ -229,7 +229,7 @@ async function switchThenResend(
   });
   // A queued retry replays the old harness's model, so it can only fail now.
   cancelRetriesForExplicitStop(deps, threadId, { chosen: false });
-  deps.hub.notifyThread(threadId, ["execution-options-changed"], {
+  deps.hub.notifyThread(threadId, ["events-appended", "execution-options-changed"], {
     projectId: from.projectId,
   });
   deps.telemetry.capture({

@@ -278,7 +278,11 @@ export function holdUnconfirmedQueuedMessage(
  */
 export function requeueRefusedTurnRequest(
   deps: { db: DbTransaction; hub: DbNotifier },
-  args: { requestId: ClientTurnRequestId; threadId: string },
+  args: {
+    requestId: ClientTurnRequestId;
+    threadId: string;
+    waitingOn?: QueuedMessageWaitingOn;
+  },
 ): ThreadQueuedMessage | null {
   const [row] = listStoredClientTurnRequestRowsByKeys(deps.db, {
     keys: [args],
@@ -289,37 +293,46 @@ export function requeueRefusedTurnRequest(
   const permissionMode = permissionModeSchema.safeParse(
     request.execution.permissionMode,
   ).data;
+  const isFreshSteer =
+    (request.target.kind === "auto" || request.target.kind === "steer") &&
+    request.target.expectedTurnId !== null &&
+    request.retryOfRequestId === undefined;
   if (
     request.input.length === 0 ||
     permissionMode === undefined ||
-    hasQueuedRetryOfTurnRequest(deps.db, {
-      threadId: args.threadId,
-      retryOfTurnRequestId: original,
-    })
+    (!isFreshSteer &&
+      hasQueuedRetryOfTurnRequest(deps.db, {
+        threadId: args.threadId,
+        retryOfTurnRequestId: original,
+      }))
   ) {
     return null;
   }
   const queued = createQueuedThreadMessageInTransaction(deps.db, {
     threadId: args.threadId,
-    content: request.input.map((block) => ({
-      ...block,
-      visibility: "agent-only" as const,
-    })),
+    content: isFreshSteer
+      ? request.input
+      : request.input.map((block) => ({
+          ...block,
+          visibility: "agent-only" as const,
+        })),
     senderThreadId: request.senderThreadId,
     model: request.execution.model,
     reasoningLevel: request.execution.reasoningLevel,
     permissionMode,
     serviceTier: request.execution.serviceTier,
-    waitingOn: { kind: "turn-starting" },
+    waitingOn: args.waitingOn ?? { kind: "turn-starting" },
     sendAt: null,
     // Ahead of what queued since, so it keeps its order (#1584).
     queuedAt: row.createdAt,
-    payload: {
-      kind: "retry",
-      retryOfTurnRequestId: original,
-      attempt: (request.retryAttempt ?? 1) + 1,
-      reason: "Another turn was running",
-    },
+    payload: isFreshSteer
+      ? { kind: "inline" }
+      : {
+          kind: "retry",
+          retryOfTurnRequestId: original,
+          attempt: (request.retryAttempt ?? 1) + 1,
+          reason: "Another turn was running",
+        },
     // Only a parent's notice is one: a retry is `system` too, and a stored
     // kind defaults to "unlabeled", so other messages keep their own path.
     systemNotice:

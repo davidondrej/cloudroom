@@ -18,16 +18,16 @@ import {
   isUserQuestionPendingInteractionPayload,
   jsonValueSchema,
   parseExtensionKind,
-  PendingInteraction,
   type ApprovalPendingInteraction,
   type JsonValue,
-  type PluginExtensionPendingInteraction,
-  type PluginPendingInteraction,
-  type PendingInteractionUserAnswer,
+  type PendingInteraction,
   type PendingInteractionApprovalDecision,
   type PendingInteractionGrantablePermissionProfile,
   type PendingInteractionRequestedPermissionProfile,
-  PendingInteractionResolution,
+  type PendingInteractionResolution,
+  type PendingInteractionUserAnswer,
+  type PluginExtensionPendingInteraction,
+  type PluginPendingInteraction,
   type UserQuestionPendingInteraction,
   type UserQuestionPendingInteractionPayload,
 } from "@cloudroom/domain";
@@ -41,103 +41,18 @@ import {
   requireThreadIdOrSelf,
 } from "../helpers.js";
 
-interface ThreadInteractionTargetOptions {
-  self?: boolean;
-  json?: boolean;
-}
-
-interface ThreadInteractionGrantOptions extends ThreadInteractionTargetOptions {
-  scope?: string;
-}
-
-interface ThreadInteractionAnswerOptions extends ThreadInteractionTargetOptions {
-  choice?: string[];
-  text?: string[];
-}
-
-interface ThreadInteractionRespondOptions extends ThreadInteractionTargetOptions {
-  value: string;
-}
-
-function parseRespondValue(raw: string): JsonValue {
-  try {
-    return jsonValueSchema.parse(JSON.parse(raw));
-  } catch {
-    throw new Error("Invalid --value. Expected a JSON value.");
-  }
-}
-
-type PrintablePermissionProfile =
+type QuestionDef = UserQuestionPendingInteractionPayload["questions"][number];
+type AnyPermissionProfile =
   | PendingInteractionGrantablePermissionProfile
   | PendingInteractionRequestedPermissionProfile;
-type UserQuestionQuestion =
-  UserQuestionPendingInteractionPayload["questions"][number];
 
-interface FetchInteractionArgs {
-  getUrl: () => string;
-  interactionId: string;
-  threadId: string;
-}
-
-interface ChoiceFlagParseInput {
-  rawValue: string;
-}
-
-interface ChoiceFlagEntry {
-  questionId: string | null;
-  value: string;
-}
-
-interface ResolveChoiceQuestionInput {
-  entry: ChoiceFlagEntry;
-  interaction: UserQuestionPendingInteraction;
-  questionById: Map<string, UserQuestionQuestion>;
-}
-
-interface ResolveTextQuestionInput {
-  interaction: UserQuestionPendingInteraction;
-  questionById: Map<string, UserQuestionQuestion>;
-  rawValue: string;
-}
-
-interface TextQuestionAnswer {
-  questionId: string;
-  value: string;
-}
-
-interface BuildUserAnswerResolutionArgs {
-  choiceValues: readonly string[];
-  interaction: PendingInteraction;
-  textValues: readonly string[];
-}
-
-function parsePermissionGrantScope(
-  value: string | undefined,
-): "session" | "turn" {
-  if (value === undefined) {
-    return "session";
+function kindLabel(item: PendingInteraction): string {
+  if (isUserQuestionPendingInteractionPayload(item.payload)) return "question";
+  if (isPluginPendingInteractionPayload(item.payload)) return "plugin";
+  if (!isApprovalPendingInteractionPayload(item.payload)) {
+    return item.payload.kind;
   }
-
-  if (value === "turn" || value === "session") {
-    return value;
-  }
-
-  throw new Error("Invalid --scope. Expected 'turn' or 'session'.");
-}
-
-function formatInteractionKind(interaction: PendingInteraction): string {
-  if (isUserQuestionPendingInteractionPayload(interaction.payload)) {
-    return "question";
-  }
-
-  if (isPluginPendingInteractionPayload(interaction.payload)) {
-    return "plugin";
-  }
-  if (!isApprovalPendingInteractionPayload(interaction.payload)) {
-    return interaction.payload.kind;
-  }
-
-  switch (interaction.payload.subject.kind) {
+  switch (item.payload.subject.kind) {
     case "command":
       return "command";
     case "file_change":
@@ -149,590 +64,352 @@ function formatInteractionKind(interaction: PendingInteraction): string {
     case "tool_use":
       return "tool-use";
     default:
-      return assertNever(interaction.payload.subject);
+      return assertNever(item.payload.subject);
   }
 }
 
-function requireApprovalInteraction(
-  interaction: PendingInteraction,
-): ApprovalPendingInteraction {
-  if (isApprovalPendingInteraction(interaction)) {
-    return interaction;
+function parseScope(raw?: string): "session" | "turn" {
+  if (raw === undefined) return "session";
+  if (raw === "session" || raw === "turn") return raw;
+  throw new Error("Invalid --scope. Expected 'turn' or 'session'.");
+}
+
+function parseJsonValueFlag(raw: string): JsonValue {
+  try {
+    return jsonValueSchema.parse(JSON.parse(raw));
+  } catch {
+    throw new Error("Invalid --value. Expected a JSON value.");
   }
+}
+
+function assertApproval(item: PendingInteraction): ApprovalPendingInteraction {
+  if (isApprovalPendingInteraction(item)) return item;
   throw new Error(
-    `Interaction ${interaction.id} is ${formatInteractionKind(interaction)} and cannot be resolved with this command.`,
+    `Interaction ${item.id} is ${kindLabel(item)} and cannot be resolved with this command.`,
   );
 }
 
-function requireUserQuestionInteraction(
-  interaction: PendingInteraction,
+function assertQuestion(
+  item: PendingInteraction,
 ): UserQuestionPendingInteraction {
-  if (isUserQuestionPendingInteraction(interaction)) {
-    return interaction;
-  }
+  if (isUserQuestionPendingInteraction(item)) return item;
   throw new Error(
-    `Interaction ${interaction.id} is ${formatInteractionKind(interaction)} and cannot be answered with this command.`,
+    `Interaction ${item.id} is ${kindLabel(item)} and cannot be answered with this command.`,
   );
 }
 
-function printUserQuestionInteraction(
-  interaction: UserQuestionPendingInteraction,
-): void {
-  console.log("  Questions:");
-  for (const question of interaction.payload.questions) {
-    const label = question.shortLabel ? `${question.shortLabel}: ` : "";
-    console.log(`    - ${label}${question.prompt}`);
-    if (question.options && question.options.length > 0) {
-      console.log(
-        `      Options: ${question.options
-          .map((option) => option.label)
-          .join(", ")}`,
-      );
-    }
-    if (question.allowFreeText) {
-      console.log("      Free text: allowed");
-    }
-  }
+function buildQuestionHint(item: UserQuestionPendingInteraction): string {
+  const args = item.payload.questions.map((q) => {
+    const vals = (q.options ?? []).map((o) => o.value);
+    return vals.length > 0
+      ? `--choice ${q.id}=<${vals.join("|")}>`
+      : `--text ${q.id}='<text>'`;
+  });
+  return `room-cli thread interactions answer ${item.id} ${item.threadId} ${args.join(" ")}`;
+}
 
-  if (interaction.status === "pending") {
-    console.log(`  Answer: ${formatAnswerCommand(interaction)}`);
+function renderPermissions(perms: AnyPermissionProfile): void {
+  const items = summarizePendingInteractionRequestedPermissions(perms);
+  if (items.length === 0) return;
+  console.log("  Permissions:");
+  for (const s of items) console.log(`    - ${s}`);
+}
+
+function renderQuestionDetails(item: UserQuestionPendingInteraction): void {
+  console.log("  Questions:");
+  for (const q of item.payload.questions) {
+    const prefix = q.shortLabel ? `${q.shortLabel}: ` : "";
+    console.log(`    - ${prefix}${q.prompt}`);
+    if (q.options && q.options.length > 0) {
+      console.log(`      Options: ${q.options.map((o) => o.label).join(", ")}`);
+    }
+    if (q.allowFreeText) console.log("      Free text: allowed");
   }
-  if (!interaction.resolution) {
-    return;
+  if (item.status === "pending") {
+    console.log(`  Answer: ${buildQuestionHint(item)}`);
   }
+  if (!item.resolution) return;
 
   console.log("");
   console.log("Answers:");
-  for (const question of interaction.payload.questions) {
-    const answer = interaction.resolution.answers[question.id];
-    if (!answer) {
-      continue;
-    }
-    const selectedLabels = answer.selected.map((value) =>
-      formatPendingInteractionUserQuestionOptionLabel({ question, value }),
+  for (const q of item.payload.questions) {
+    const ans = item.resolution.answers[q.id];
+    if (!ans) continue;
+    const labels = ans.selected.map((v) =>
+      formatPendingInteractionUserQuestionOptionLabel({ question: q, value: v }),
     );
-    const parts = [
-      ...selectedLabels,
-      ...(answer.freeText ? [answer.freeText] : []),
-    ];
-    console.log(
-      `  ${question.shortLabel ?? question.prompt}: ${parts.join(", ")}`,
-    );
+    const parts = ans.freeText ? [...labels, ans.freeText] : labels;
+    console.log(`  ${q.shortLabel ?? q.prompt}: ${parts.join(", ")}`);
   }
 }
 
-/** The exact command that answers a question, with its question IDs and choice values filled in. */
-function formatAnswerCommand(
-  interaction: UserQuestionPendingInteraction,
-): string {
-  const flags = interaction.payload.questions.map((question) => {
-    const values = (question.options ?? []).map((option) => option.value);
-    return values.length > 0
-      ? `--choice ${question.id}=<${values.join("|")}>`
-      : `--text ${question.id}='<text>'`;
-  });
-  return `room-cli thread interactions answer ${interaction.id} ${interaction.threadId} ${flags.join(" ")}`;
-}
-
-function printApprovalInteraction(
-  interaction: ApprovalPendingInteraction,
-): void {
-  switch (interaction.payload.subject.kind) {
+function renderApprovalDetails(item: ApprovalPendingInteraction): void {
+  const subj = item.payload.subject;
+  switch (subj.kind) {
     case "command":
     case "file_change":
-      for (const line of formatPendingInteractionSubjectDetailLines(
-        interaction,
-      )) {
+    case "tool_use":
+      for (const line of formatPendingInteractionSubjectDetailLines(item)) {
         console.log(`  ${line}`);
       }
       break;
     case "permission_grant":
-      if (interaction.payload.subject.toolName) {
-        console.log(`  Tool: ${interaction.payload.subject.toolName}`);
-      }
-      printRequestedPermissions(interaction.payload.subject.permissions);
+      if (subj.toolName) console.log(`  Tool: ${subj.toolName}`);
+      renderPermissions(subj.permissions);
       break;
     case "plan":
-      if (interaction.payload.subject.planFilePath) {
-        console.log(`  Plan file: ${interaction.payload.subject.planFilePath}`);
-      }
+      if (subj.planFilePath) console.log(`  Plan file: ${subj.planFilePath}`);
       console.log("  Plan:");
-      for (const line of interaction.payload.subject.plan.split("\n")) {
-        console.log(`    ${line}`);
-      }
-      break;
-    case "tool_use":
-      for (const line of formatPendingInteractionSubjectDetailLines(
-        interaction,
-      )) {
-        console.log(`  ${line}`);
-      }
+      for (const line of subj.plan.split("\n")) console.log(`    ${line}`);
       break;
     default:
-      assertNever(interaction.payload.subject);
+      assertNever(subj);
   }
-  if (interaction.payload.reason) {
-    console.log(`  Prompt: ${interaction.payload.reason}`);
-  }
-  console.log(
-    `  Decisions: ${interaction.payload.availableDecisions.join(", ")}`,
-  );
-  if (interaction.status === "pending") {
-    const target = `${interaction.id} ${interaction.threadId}`;
-    const allow =
-      interaction.payload.subject.kind === "permission_grant"
+
+  if (item.payload.reason) console.log(`  Prompt: ${item.payload.reason}`);
+  console.log(`  Decisions: ${item.payload.availableDecisions.join(", ")}`);
+
+  if (item.status === "pending") {
+    const target = `${item.id} ${item.threadId}`;
+    const allowCmd =
+      subj.kind === "permission_grant"
         ? `grant ${target} [--scope turn|session]`
         : `approve ${target}`;
-    console.log(`  Answer: room-cli thread interactions ${allow}`);
+    console.log(`  Answer: room-cli thread interactions ${allowCmd}`);
     console.log(`      or: room-cli thread interactions deny ${target}`);
   }
 
-  if (interaction.resolution) {
+  if (item.resolution) {
     console.log("");
     console.log("Resolution:");
-    console.log(`  Decision: ${interaction.resolution.decision}`);
-    if (interaction.resolution.decision === "allow_for_session") {
+    console.log(`  Decision: ${item.resolution.decision}`);
+    if (item.resolution.decision === "allow_for_session") {
       console.log("  Scope: session");
-    } else if (interaction.resolution.decision === "allow_once") {
+    } else if (item.resolution.decision === "allow_once") {
       console.log("  Scope: turn");
     }
   }
 }
 
-function printRequestedPermissions(
-  permissions: PrintablePermissionProfile,
+function renderPluginFormDetails(
+  item: PluginPendingInteraction | PluginExtensionPendingInteraction,
 ): void {
-  const summaries =
-    summarizePendingInteractionRequestedPermissions(permissions);
-  if (summaries.length === 0) {
-    return;
-  }
-
-  console.log("  Permissions:");
-  for (const summary of summaries) {
-    console.log(`    - ${summary}`);
-  }
+  const meta = isPluginPendingInteraction(item)
+    ? {
+        pluginId: item.origin.pluginId,
+        rendererId: item.origin.rendererId,
+        by: "plugin",
+      }
+    : (() => {
+        const ext = parseExtensionKind(item.payload.kind);
+        return { pluginId: ext.pluginId, rendererId: ext.name, by: "agent" };
+      })();
+  console.log(`  Title: ${item.payload.title}`);
+  console.log(`  Form: ${meta.pluginId}/${meta.rendererId} (raised by ${meta.by})`);
+  console.log(`  Data: ${JSON.stringify(item.payload.data)}`);
+  console.log(
+    `  Answer: room-cli thread interactions respond ${item.id} ${item.threadId} --value '<json>'`,
+  );
 }
 
-function printInteraction(interaction: PendingInteraction): void {
-  console.log(`Interaction: ${interaction.id}`);
-  console.log(`  Thread: ${interaction.threadId}`);
-  console.log(`  Kind: ${formatInteractionKind(interaction)}`);
-  console.log(`  Status: ${interaction.status}`);
-  console.log(`  Created: ${new Date(interaction.createdAt).toLocaleString()}`);
-  if (interaction.resolvedAt !== null) {
-    console.log(
-      `  Resolved: ${new Date(interaction.resolvedAt).toLocaleString()}`,
-    );
+function renderInteractionDetails(item: PendingInteraction): void {
+  console.log(`Interaction: ${item.id}`);
+  console.log(`  Thread: ${item.threadId}`);
+  console.log(`  Kind: ${kindLabel(item)}`);
+  console.log(`  Status: ${item.status}`);
+  console.log(`  Created: ${new Date(item.createdAt).toLocaleString()}`);
+  if (item.resolvedAt !== null) {
+    console.log(`  Resolved: ${new Date(item.resolvedAt).toLocaleString()}`);
   }
-  if (interaction.statusReason) {
-    console.log(`  Reason: ${interaction.statusReason}`);
-  }
-  if (interaction.status === "resolving") {
+  if (item.statusReason) console.log(`  Reason: ${item.statusReason}`);
+  if (item.status === "resolving") {
     console.log("  Delivery: waiting for provider acknowledgement");
   }
-
-  if (isUserQuestionPendingInteraction(interaction)) {
-    printUserQuestionInteraction(interaction);
-    return;
-  }
-  if (isApprovalPendingInteraction(interaction)) {
-    printApprovalInteraction(interaction);
-    return;
-  }
-  printPluginRequestInteraction(interaction);
-}
-
-function printPluginRequestInteraction(
-  interaction: PluginPendingInteraction | PluginExtensionPendingInteraction,
-): void {
-  const form = isPluginPendingInteraction(interaction)
-    ? {
-        pluginId: interaction.origin.pluginId,
-        rendererId: interaction.origin.rendererId,
-        raisedBy: "plugin",
-      }
-    : {
-        pluginId: parseExtensionKind(interaction.payload.kind).pluginId,
-        rendererId: parseExtensionKind(interaction.payload.kind).name,
-        raisedBy: "agent",
-      };
-  console.log(`  Title: ${interaction.payload.title}`);
-  console.log(
-    `  Form: ${form.pluginId}/${form.rendererId} (raised by ${form.raisedBy})`,
-  );
-  console.log(`  Data: ${JSON.stringify(interaction.payload.data)}`);
-  console.log(
-    `  Answer: room-cli thread interactions respond ${interaction.id} ${interaction.threadId} --value '<json>'`,
-  );
-}
-
-async function fetchInteraction(
-  args: FetchInteractionArgs,
-): Promise<PendingInteraction> {
-  const sdk = createCliRoomSdk(args.getUrl());
-  return sdk.threads.interactions.get({
-    interactionId: args.interactionId,
-    threadId: args.threadId,
-  });
-}
-
-function parseChoiceFlagValue(input: ChoiceFlagParseInput): ChoiceFlagEntry {
-  const separatorIndex = input.rawValue.indexOf("=");
-  if (separatorIndex === -1) {
-    return {
-      questionId: null,
-      value: input.rawValue,
-    };
-  }
-
-  const questionId = input.rawValue.slice(0, separatorIndex);
-  const value = input.rawValue.slice(separatorIndex + 1);
-  if (questionId.length === 0 || value.length === 0) {
-    throw new Error(
-      "Invalid --choice value. Expected questionId=value or a single-question shorthand value.",
-    );
-  }
-  return {
-    questionId,
-    value,
-  };
-}
-
-function resolveChoiceQuestionId({
-  entry,
-  interaction,
-  questionById,
-}: ResolveChoiceQuestionInput): string {
-  if (entry.questionId !== null) {
-    if (!questionById.has(entry.questionId)) {
-      throw new Error(
-        `Answer references unknown question '${entry.questionId}'.`,
-      );
-    }
-    return entry.questionId;
-  }
-
-  if (interaction.payload.questions.length !== 1) {
-    throw new Error(
-      "--choice shorthand can only be used for single-question interactions.",
-    );
-  }
-  return interaction.payload.questions[0].id;
-}
-
-function resolveTextQuestionAnswer({
-  interaction,
-  questionById,
-  rawValue,
-}: ResolveTextQuestionInput): TextQuestionAnswer {
-  const separatorIndex = rawValue.indexOf("=");
-  if (separatorIndex !== -1) {
-    const questionId = rawValue.slice(0, separatorIndex);
-    if (questionById.has(questionId)) {
-      return {
-        questionId,
-        value: rawValue.slice(separatorIndex + 1),
-      };
-    }
-    if (interaction.payload.questions.length > 1) {
-      throw new Error(`Answer references unknown question '${questionId}'.`);
-    }
-  }
-
-  if (interaction.payload.questions.length === 1) {
-    return {
-      questionId: interaction.payload.questions[0].id,
-      value: rawValue,
-    };
-  }
-
-  throw new Error(
-    "Multiple-question interactions require --text questionId=text.",
-  );
-}
-
-function validateAnswerChoice(
-  question: UserQuestionQuestion,
-  answer: PendingInteractionUserAnswer,
-  value: string,
-): void {
-  const optionValues = new Set(
-    (question.options ?? []).map((option) => option.value),
-  );
-  if (!optionValues.has(value)) {
-    throw new Error(
-      `Question '${question.id}' does not offer choice '${value}'.`,
-    );
-  }
-  if (answer.selected.includes(value)) {
-    throw new Error(
-      `Question '${question.id}' includes duplicate choice '${value}'.`,
-    );
-  }
-  if (!question.multiSelect && answer.selected.length > 0) {
-    throw new Error(`Question '${question.id}' accepts only one choice.`);
+  if (isUserQuestionPendingInteraction(item)) {
+    renderQuestionDetails(item);
+  } else if (isApprovalPendingInteraction(item)) {
+    renderApprovalDetails(item);
+  } else {
+    renderPluginFormDetails(item);
   }
 }
 
-function validateAnswerText(
-  question: UserQuestionQuestion,
-  answer: PendingInteractionUserAnswer,
-  value: string,
-): string {
-  const trimmed = value.trim();
-  if (!question.allowFreeText) {
-    throw new Error(`Question '${question.id}' does not accept free text.`);
-  }
-  if (trimmed.length === 0) {
-    throw new Error(`Question '${question.id}' free text cannot be empty.`);
-  }
-  if (answer.freeText !== undefined) {
-    throw new Error(
-      `Question '${question.id}' has multiple free-text answers.`,
-    );
-  }
-  return trimmed;
-}
-
-function buildUserAnswerResolution({
-  choiceValues,
-  interaction,
-  textValues,
-}: BuildUserAnswerResolutionArgs): PendingInteractionResolution {
-  const questionInteraction = requireUserQuestionInteraction(interaction);
-  const questionById = new Map(
-    questionInteraction.payload.questions.map((question) => [
-      question.id,
-      question,
-    ]),
-  );
+function buildUserAnswers(
+  item: PendingInteraction,
+  choices: readonly string[],
+  texts: readonly string[],
+): PendingInteractionResolution {
+  const qItem = assertQuestion(item);
+  const questions = qItem.payload.questions;
+  const byId = new Map<string, QuestionDef>(questions.map((q) => [q.id, q]));
   const answers: Record<string, PendingInteractionUserAnswer> = {};
 
-  for (const rawValue of choiceValues) {
-    const entry = parseChoiceFlagValue({ rawValue });
-    const questionId = resolveChoiceQuestionId({
-      entry,
-      interaction: questionInteraction,
-      questionById,
-    });
-    const question = questionById.get(questionId);
-    if (!question) {
-      throw new Error(`Answer references unknown question '${questionId}'.`);
+  const getOrInit = (qid: string): PendingInteractionUserAnswer => {
+    const existing = answers[qid];
+    if (existing) return existing;
+    const fresh: PendingInteractionUserAnswer = { selected: [] };
+    answers[qid] = fresh;
+    return fresh;
+  };
+
+  for (const raw of choices) {
+    const eq = raw.indexOf("=");
+    let qid: string;
+    let val: string;
+    if (eq === -1) {
+      if (questions.length !== 1) {
+        throw new Error(
+          "--choice shorthand can only be used for single-question interactions.",
+        );
+      }
+      qid = questions[0].id;
+      val = raw;
+    } else {
+      qid = raw.slice(0, eq);
+      val = raw.slice(eq + 1);
+      if (!qid || !val) {
+        throw new Error(
+          "Invalid --choice value. Expected questionId=value or a single-question shorthand value.",
+        );
+      }
     }
-    const answer = answers[questionId] ?? { selected: [] };
-    validateAnswerChoice(question, answer, entry.value);
-    answer.selected = [...answer.selected, entry.value];
-    answers[questionId] = answer;
+
+    const q = byId.get(qid);
+    if (!q) throw new Error(`Answer references unknown question '${qid}'.`);
+
+    const allowed = new Set((q.options ?? []).map((o) => o.value));
+    if (!allowed.has(val)) {
+      throw new Error(`Question '${q.id}' does not offer choice '${val}'.`);
+    }
+    const ans = getOrInit(qid);
+    if (ans.selected.includes(val)) {
+      throw new Error(`Question '${q.id}' includes duplicate choice '${val}'.`);
+    }
+    if (!q.multiSelect && ans.selected.length > 0) {
+      throw new Error(`Question '${q.id}' accepts only one choice.`);
+    }
+    ans.selected = [...ans.selected, val];
   }
 
-  for (const rawValue of textValues) {
-    const textAnswer = resolveTextQuestionAnswer({
-      interaction: questionInteraction,
-      questionById,
-      rawValue,
-    });
-    const question = questionById.get(textAnswer.questionId);
-    if (!question) {
+  for (const raw of texts) {
+    const eq = raw.indexOf("=");
+    let qid: string;
+    let val: string;
+    if (eq !== -1 && byId.has(raw.slice(0, eq))) {
+      qid = raw.slice(0, eq);
+      val = raw.slice(eq + 1);
+    } else if (eq !== -1 && questions.length > 1) {
       throw new Error(
-        `Answer references unknown question '${textAnswer.questionId}'.`,
+        `Answer references unknown question '${raw.slice(0, eq)}'.`,
+      );
+    } else if (questions.length === 1) {
+      qid = questions[0].id;
+      val = raw;
+    } else {
+      throw new Error(
+        "Multiple-question interactions require --text questionId=text.",
       );
     }
-    const answer = answers[textAnswer.questionId] ?? { selected: [] };
-    answer.freeText = validateAnswerText(question, answer, textAnswer.value);
-    answers[textAnswer.questionId] = answer;
+
+    const q = byId.get(qid);
+    if (!q) throw new Error(`Answer references unknown question '${qid}'.`);
+    if (!q.allowFreeText) {
+      throw new Error(`Question '${q.id}' does not accept free text.`);
+    }
+    const trimmed = val.trim();
+    if (!trimmed) {
+      throw new Error(`Question '${q.id}' free text cannot be empty.`);
+    }
+    const ans = getOrInit(qid);
+    if (ans.freeText !== undefined) {
+      throw new Error(`Question '${q.id}' has multiple free-text answers.`);
+    }
+    ans.freeText = trimmed;
   }
 
-  for (const question of questionInteraction.payload.questions) {
-    const answer = answers[question.id];
-    if (
-      !answer ||
-      (answer.selected.length === 0 && answer.freeText === undefined)
-    ) {
-      throw new Error(`Missing answer for question '${question.id}'.`);
+  for (const q of questions) {
+    const ans = answers[q.id];
+    if (!ans || (ans.selected.length === 0 && ans.freeText === undefined)) {
+      throw new Error(`Missing answer for question '${q.id}'.`);
     }
   }
-
-  return {
-    kind: "user_answer",
-    answers,
-  };
+  return { kind: "user_answer", answers };
 }
 
-interface ResolveInteractionArgs {
-  buildResolution: (
-    interaction: PendingInteraction,
-  ) => PendingInteractionResolution;
-  failureAction: string;
+function selectApprovalDecision(
+  item: ApprovalPendingInteraction,
+  verb: "approve" | "deny",
+): PendingInteractionApprovalDecision {
+  const avail = item.payload.availableDecisions;
+  if (verb === "approve") {
+    if (avail.includes("allow_once")) return "allow_once";
+    if (avail.includes("allow_for_session")) return "allow_for_session";
+    throw new Error(
+      `Interaction ${item.id} does not offer an approval decision.`,
+    );
+  }
+  if (avail.includes("deny")) return "deny";
+  throw new Error(`Interaction ${item.id} does not offer a deny decision.`);
+}
+
+function formatApprovalResult(
+  interactionId: string,
+  sent: PendingInteractionResolution,
+  updated: PendingInteraction,
+): string {
+  const effective = updated.resolution ?? sent;
+  if (!isApprovalPendingInteractionResolution(effective)) {
+    throw new Error("Expected an approval resolution");
+  }
+  const outcome = formatPendingInteractionApprovalResolutionOutcome(
+    effective.decision,
+  );
+  return updated.status === "resolving"
+    ? `Interaction ${interactionId} submitted (${outcome}); delivering to provider`
+    : `Interaction ${interactionId} ${outcome}`;
+}
+
+function formatAnswerResult(
+  interactionId: string,
+  updated: PendingInteraction,
+): string {
+  return updated.status === "resolving"
+    ? `Interaction ${interactionId} submitted (answered); delivering to provider`
+    : `Interaction ${interactionId} answered`;
+}
+
+async function submitResolution(args: {
+  build: (item: PendingInteraction) => PendingInteractionResolution;
+  format: (
+    sent: PendingInteractionResolution,
+    updated: PendingInteraction,
+  ) => string;
   getUrl: () => string;
   interactionId: string;
-  json: boolean | undefined;
-  successMessage: (args: ResolveInteractionSuccessMessageArgs) => string;
+  json?: boolean;
   threadId: string;
-}
-
-interface ResolveInteractionSuccessMessageArgs {
-  interactionId: string;
-  resolution: PendingInteractionResolution;
-  updated: PendingInteraction;
-}
-
-async function resolveInteraction(args: ResolveInteractionArgs): Promise<void> {
-  const interaction = await fetchInteraction({
-    getUrl: args.getUrl,
+  verb: string;
+}): Promise<void> {
+  const sdk = createCliRoomSdk(args.getUrl());
+  const item = await sdk.threads.interactions.get({
     interactionId: args.interactionId,
     threadId: args.threadId,
   });
-  const resolution = args.buildResolution(interaction);
-  const sdk = createCliRoomSdk(args.getUrl());
+  const resolution = args.build(item);
   const updated = await sdk.threads.interactions
     .resolve({
       interactionId: args.interactionId,
       resolution,
       threadId: args.threadId,
     })
-    .catch((error: unknown) => {
+    .catch((err: unknown) => {
       throw prependErrorContext(
-        `Failed to ${args.failureAction} interaction ${args.interactionId}`,
-        error,
+        `Failed to ${args.verb} interaction ${args.interactionId}`,
+        err,
       );
     });
-
-  if (args.json) {
-    outputJson({ json: args.json }, updated);
-    return;
-  }
-
-  console.log(
-    args.successMessage({
-      interactionId: args.interactionId,
-      resolution,
-      updated,
-    }),
-  );
-}
-
-function pickApprovalDecision(
-  interaction: ApprovalPendingInteraction,
-  action: "approve" | "deny",
-): PendingInteractionApprovalDecision {
-  if (action === "approve") {
-    if (interaction.payload.availableDecisions.includes("allow_once")) {
-      return "allow_once";
-    }
-    if (interaction.payload.availableDecisions.includes("allow_for_session")) {
-      return "allow_for_session";
-    }
-    throw new Error(
-      `Interaction ${interaction.id} does not offer an approval decision.`,
-    );
-  }
-
-  if (interaction.payload.availableDecisions.includes("deny")) {
-    return "deny";
-  }
-  throw new Error(
-    `Interaction ${interaction.id} does not offer a deny decision.`,
-  );
-}
-
-function buildBinaryResolution(
-  interaction: PendingInteraction,
-  action: "approve" | "deny",
-): PendingInteractionResolution {
-  const approvalInteraction = requireApprovalInteraction(interaction);
-  if (
-    action === "approve" &&
-    approvalInteraction.payload.subject.kind === "permission_grant"
-  ) {
-    throw new Error(
-      `Interaction ${interaction.id} is a permission grant; use room-cli thread interactions grant.`,
-    );
-  }
-  const decision = pickApprovalDecision(approvalInteraction, action);
-  return buildPendingInteractionApprovalResolution(
-    approvalInteraction,
-    decision,
-  );
-}
-
-function buildPermissionGrantResolution(
-  interaction: PendingInteraction,
-  scope: "session" | "turn",
-): PendingInteractionResolution {
-  const approvalInteraction = requireApprovalInteraction(interaction);
-  if (approvalInteraction.payload.subject.kind !== "permission_grant") {
-    throw new Error(
-      `Interaction ${interaction.id} is ${formatInteractionKind(interaction)} and cannot be granted with this command.`,
-    );
-  }
-
-  return buildPendingInteractionApprovalResolution(
-    approvalInteraction,
-    scope === "session" ? "allow_for_session" : "allow_once",
-  );
-}
-
-function formatBinaryResolutionMessage(
-  resolution: PendingInteractionResolution,
-): string {
-  if (!isApprovalPendingInteractionResolution(resolution)) {
-    throw new Error("Expected an approval resolution");
-  }
-  return formatPendingInteractionApprovalResolutionOutcome(resolution.decision);
-}
-
-function formatResolutionSuccessMessage(
-  args: ResolveInteractionSuccessMessageArgs,
-): string {
-  const resolution = args.updated.resolution ?? args.resolution;
-  const outcome = formatBinaryResolutionMessage(resolution);
-  if (args.updated.status === "resolving") {
-    return `Interaction ${args.interactionId} submitted (${outcome}); delivering to provider`;
-  }
-
-  return `Interaction ${args.interactionId} ${outcome}`;
-}
-
-function formatAnswerResolutionSuccessMessage(
-  args: Pick<ResolveInteractionSuccessMessageArgs, "interactionId" | "updated">,
-): string {
-  if (args.updated.status === "resolving") {
-    return `Interaction ${args.interactionId} submitted (answered); delivering to provider`;
-  }
-
-  return `Interaction ${args.interactionId} answered`;
-}
-
-function registerBinaryResolutionCommand(
-  interactions: Command,
-  getUrl: () => string,
-  name: "approve" | "deny",
-  description: string,
-): void {
-  interactions
-    .command(`${name} <interactionId> [id]`)
-    .description(description)
-    .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(
-        async (
-          interactionId: string,
-          id: string | undefined,
-          opts: ThreadInteractionTargetOptions,
-        ) => {
-          const threadId = requireThreadIdOrSelf(id, opts);
-          await resolveBinaryInteraction({
-            action: name,
-            getUrl,
-            interactionId,
-            json: opts.json,
-            threadId,
-          });
-        },
-      ),
-    );
+  if (outputJson({ json: args.json }, updated)) return;
+  console.log(args.format(resolution, updated));
 }
 
 export async function resolveBinaryInteraction(args: {
@@ -742,15 +419,29 @@ export async function resolveBinaryInteraction(args: {
   json?: boolean;
   threadId: string;
 }): Promise<void> {
-  await resolveInteraction({
-    buildResolution: (interaction) =>
-      buildBinaryResolution(interaction, args.action),
-    failureAction: args.action,
+  await submitResolution({
     getUrl: args.getUrl,
     interactionId: args.interactionId,
-    json: args.json,
     threadId: args.threadId,
-    successMessage: formatResolutionSuccessMessage,
+    json: args.json,
+    verb: args.action,
+    build: (item) => {
+      const approval = assertApproval(item);
+      if (
+        args.action === "approve" &&
+        approval.payload.subject.kind === "permission_grant"
+      ) {
+        throw new Error(
+          `Interaction ${item.id} is a permission grant; use room-cli thread interactions grant.`,
+        );
+      }
+      return buildPendingInteractionApprovalResolution(
+        approval,
+        selectApprovalDecision(approval, args.action),
+      );
+    },
+    format: (sent, updated) =>
+      formatApprovalResult(args.interactionId, sent, updated),
   });
 }
 
@@ -771,34 +462,28 @@ export function registerInteractionCommands(
       action(
         async (
           id: string | undefined,
-          opts: ThreadInteractionTargetOptions,
+          opts: { json?: boolean; self?: boolean },
         ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          const sdk = createCliRoomSdk(getUrl());
-
-          const items = await sdk.threads.interactions.list({
-            threadId,
-          });
-
-          if (outputJson(opts, items)) {
-            return;
-          }
+          const items = await createCliRoomSdk(
+            getUrl(),
+          ).threads.interactions.list({ threadId });
+          if (outputJson(opts, items)) return;
           if (items.length === 0) {
             console.log("No interactions found");
             return;
           }
-
           printBorderlessTable(
             {
               head: ["ID", "Kind", "Status", "Summary"],
               colWidths: [20, 12, 12, 70],
               trimTrailingWhitespace: true,
             },
-            items.map((interaction) => [
-              interaction.id,
-              formatInteractionKind(interaction),
-              interaction.status,
-              formatPendingInteractionSummary({ interaction }),
+            items.map((item) => [
+              item.id,
+              kindLabel(item),
+              item.status,
+              formatPendingInteractionSummary({ interaction: item }),
             ]),
           );
         },
@@ -815,26 +500,44 @@ export function registerInteractionCommands(
         async (
           interactionId: string,
           id: string | undefined,
-          opts: ThreadInteractionTargetOptions,
+          opts: { json?: boolean; self?: boolean },
         ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          const interaction = await fetchInteraction({
-            getUrl,
-            interactionId,
-            threadId,
-          });
-
-          if (outputJson(opts, interaction)) {
-            return;
-          }
-          printInteraction(interaction);
+          const item = await createCliRoomSdk(
+            getUrl(),
+          ).threads.interactions.get({ interactionId, threadId });
+          if (outputJson(opts, item)) return;
+          renderInteractionDetails(item);
         },
       ),
     );
 
-  registerBinaryResolutionCommand(
-    interactions,
-    getUrl,
+  const registerDecision = (verb: "approve" | "deny", desc: string) => {
+    interactions
+      .command(`${verb} <interactionId> [id]`)
+      .description(desc)
+      .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
+      .option("--json", "Print machine-readable JSON output")
+      .action(
+        action(
+          async (
+            interactionId: string,
+            id: string | undefined,
+            opts: { json?: boolean; self?: boolean },
+          ) => {
+            await resolveBinaryInteraction({
+              action: verb,
+              getUrl,
+              interactionId,
+              json: opts.json,
+              threadId: requireThreadIdOrSelf(id, opts),
+            });
+          },
+        ),
+      );
+  };
+
+  registerDecision(
     "approve",
     "Approve a command, file-change, or plan interaction for this turn",
   );
@@ -850,19 +553,30 @@ export function registerInteractionCommands(
         async (
           interactionId: string,
           id: string | undefined,
-          opts: ThreadInteractionGrantOptions,
+          opts: { json?: boolean; scope?: string; self?: boolean },
         ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          const scope = parsePermissionGrantScope(opts.scope);
-          await resolveInteraction({
-            buildResolution: (interaction) =>
-              buildPermissionGrantResolution(interaction, scope),
-            failureAction: "grant",
+          const scope = parseScope(opts.scope);
+          await submitResolution({
             getUrl,
             interactionId,
-            json: opts.json,
             threadId,
-            successMessage: formatResolutionSuccessMessage,
+            json: opts.json,
+            verb: "grant",
+            build: (item) => {
+              const approval = assertApproval(item);
+              if (approval.payload.subject.kind !== "permission_grant") {
+                throw new Error(
+                  `Interaction ${item.id} is ${kindLabel(item)} and cannot be granted with this command.`,
+                );
+              }
+              return buildPendingInteractionApprovalResolution(
+                approval,
+                scope === "session" ? "allow_for_session" : "allow_once",
+              );
+            },
+            format: (sent, updated) =>
+              formatApprovalResult(interactionId, sent, updated),
           });
         },
       ),
@@ -890,22 +604,24 @@ export function registerInteractionCommands(
         async (
           interactionId: string,
           id: string | undefined,
-          opts: ThreadInteractionAnswerOptions,
+          opts: {
+            choice?: string[];
+            json?: boolean;
+            self?: boolean;
+            text?: string[];
+          },
         ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          await resolveInteraction({
-            buildResolution: (interaction) =>
-              buildUserAnswerResolution({
-                choiceValues: opts.choice ?? [],
-                interaction,
-                textValues: opts.text ?? [],
-              }),
-            failureAction: "answer",
+          await submitResolution({
             getUrl,
             interactionId,
-            json: opts.json,
             threadId,
-            successMessage: formatAnswerResolutionSuccessMessage,
+            json: opts.json,
+            verb: "answer",
+            build: (item) =>
+              buildUserAnswers(item, opts.choice ?? [], opts.text ?? []),
+            format: (_sent, updated) =>
+              formatAnswerResult(interactionId, updated),
           });
         },
       ),
@@ -927,32 +643,25 @@ export function registerInteractionCommands(
         async (
           interactionId: string,
           id: string | undefined,
-          opts: ThreadInteractionRespondOptions,
+          opts: { json?: boolean; self?: boolean; value: string },
         ) => {
           const threadId = requireThreadIdOrSelf(id, opts);
-          const value = parseRespondValue(opts.value);
-          const sdk = createCliRoomSdk(getUrl());
-          const updated = await sdk.threads.interactions
-            .respond({ interactionId, threadId, value })
-            .catch((error: unknown) => {
+          const value = parseJsonValueFlag(opts.value);
+          const updated = await createCliRoomSdk(getUrl())
+            .threads.interactions.respond({ interactionId, threadId, value })
+            .catch((err: unknown) => {
               throw prependErrorContext(
                 `Failed to respond to interaction ${interactionId}`,
-                error,
+                err,
               );
             });
-          if (outputJson(opts, updated)) {
-            return;
-          }
-          console.log(
-            formatAnswerResolutionSuccessMessage({ interactionId, updated }),
-          );
+          if (outputJson(opts, updated)) return;
+          console.log(formatAnswerResult(interactionId, updated));
         },
       ),
     );
 
-  registerBinaryResolutionCommand(
-    interactions,
-    getUrl,
+  registerDecision(
     "deny",
     "Deny a command, file-change, plan, or permission interaction",
   );

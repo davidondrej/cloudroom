@@ -98,12 +98,17 @@ function Look({ config, save }: Ready) {
   );
 }
 
-const Agent = ({ view, config, save }: Ready) =>
+const Agent = ({ view, config, save, switching }: Ready) =>
   view.resolvingAgent ? (
     <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>
   ) : (
     <>
       <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
+      {switching ? (
+        <p className="mt-1.5 text-xs text-muted-foreground">Switching agent…</p>
+      ) : view.switchingAgent ? (
+        <p className="mt-1.5 text-xs text-muted-foreground">Will switch once the Director finishes its current turn.</p>
+      ) : null}
       <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
     </>
   );

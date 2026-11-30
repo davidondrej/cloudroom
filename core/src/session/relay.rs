@@ -1835,7 +1835,7 @@ mod tests {
     /// #1395: a reply that repeats the one the parent last got is marked reported, unsent, for good: not after more
     /// replies than the cache keeps, a restart, or an archive. A parent's message, a new reply, and the reply after a
     /// failure always report; so does a new result the child repeats in its own turns. A failure with the same cause
-    /// as the last one reported never does (#700).
+    /// as the last one reported doesn't, unless the parent sent it after that crash (#700).
     #[test]
     fn a_child_repeating_its_last_reply_reports_once() {
         let dir = std::env::temp_dir().join(format!("cloudroom-repeats-{}", std::process::id()));
@@ -1894,15 +1894,21 @@ mod tests {
             ("p_told", json!({"from_parent":true}), "No change."),
             ("p_sent", json!({"sender_thread_id":"thr_p"}), "No change."),
             ("p_other", json!({"sender_thread_id":"thr_x"}), "No change."),
-            ("p_fail", json!({}), ""),
-            ("p_crash", json!({"from_parent":true}), ""), // the same cause again: not even for the parent (#700)
+            ("p_fail", json!({"ended":1000}), ""),
+            // The same crash ended the parent's queued prompt too: it reports once (#700).
+            ("p_crash", json!({"from_parent":true,"ended":1500}), ""),
+            // A prompt the parent sent later that fails alike still reports.
+            ("p_resend", json!({"from_parent":true,"ended":9000}), ""),
             ("p_back", json!({}), "No change."),
             ("p_new", json!({}), "Shipped."),
         ] {
             turn(&mut local, id, input, text);
             sent.extend(send(&mut local));
         }
-        assert_eq!(sent, ["p_told", "p_sent", "p_fail", "p_back", "p_new"]);
+        assert_eq!(
+            sent,
+            ["p_told", "p_sent", "p_fail", "p_resend", "p_back", "p_new"]
+        );
         // Its own turns repeating a new result: the newest reports it once the child is quiet.
         turn(
             &mut local,

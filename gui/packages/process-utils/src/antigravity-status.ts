@@ -2,10 +2,18 @@ import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const TIMEOUT_MS = 10_000;
+
+/** Keeps a background `agy` run from starting its self-update. agy skips it only for exactly "true" ("1" does nothing,
+ *  agy 1.5.20). On Windows the update's detached helper runs the new agy in a visible console window (#3040). */
+export const AGY_NO_AUTO_UPDATE = {
+  AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+} as const;
 
 const STATUSLINE_PTY_SCRIPT = `
 import json, os, pty, select, subprocess, sys, time
@@ -13,7 +21,6 @@ cmd, out_file, cwd = sys.argv[1], sys.argv[2], sys.argv[3]
 settings = json.dumps({"statusLine": {"type": "command", "command": f"cat > {json.dumps(out_file)}"}})
 master, slave = pty.openpty()
 env = dict(os.environ)
-env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
 p = subprocess.Popen([cmd, "--settings", settings], stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env, close_fds=True)
 os.close(slave)
 data = None
@@ -72,7 +79,7 @@ export async function readAntigravityStatus(
       ["-c", STATUSLINE_PTY_SCRIPT, command, outFile, dir],
       {
         timeout: TIMEOUT_MS + 4_000,
-        env: { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+        env: { ...env, ...AGY_NO_AUTO_UPDATE },
         windowsHide: true,
       },
     );
@@ -80,5 +87,147 @@ export async function readAntigravityStatus(
     return trimmed ? (JSON.parse(trimmed) as unknown) : null;
   } finally {
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** agy runs commands in the first workspace saved in its conversation: `trajectory_metadata_blob`, a protobuf whose
+ *  field 7 lists workspace URIs and field 1 holds workspaces (folder URI 1, git root URI 2). Moves `from` to `to` there;
+ *  without `from`, the first saved folder moves (#3060). Never all of `/`. */
+export function moveAntigravityWorkspace(
+  blob: Uint8Array,
+  from: string | undefined,
+  to: string,
+): Buffer {
+  let root = from?.replace(/\/+$/, "");
+  const move = (value: Buffer, folder = true) => {
+    if (!value.toString().startsWith("file://")) return value;
+    const current = decodeURIComponent(new URL(value.toString()).pathname);
+    root ??= folder ? current.replace(/\/+$/, "") : undefined;
+    if (!root || (current !== root && !current.startsWith(root + "/")))
+      return value;
+    const moved = pathToFileURL(path.join(to, current.slice(root.length)));
+    // The same folder written another way stays as agy wrote it, so an unmoved thread changes nothing.
+    return decodeURIComponent(moved.pathname) === current
+      ? value
+      : Buffer.from(moved.href);
+  };
+  // Unchanged bytes are copied in ranges, so a large blob costs no more than its own size.
+  const rewrite = (
+    data: Buffer,
+    map: (field: number, value: Buffer) => Buffer,
+  ) => {
+    const parts: Buffer[] = [];
+    let at = 0,
+      copied = 0;
+    const varint = () => {
+      let value = 0;
+      for (let scale = 1; ; scale *= 128) {
+        if (at >= data.length || scale > 2 ** 63)
+          throw new Error("Invalid protobuf");
+        const byte = data[at++]!;
+        value += (byte & 127) * scale;
+        if (byte < 128) return value;
+      }
+    };
+    const encode = (value: number) => {
+      const bytes: number[] = [];
+      for (; value > 127; value = Math.floor(value / 128))
+        bytes.push((value % 128) | 128);
+      return Buffer.from([...bytes, value]);
+    };
+    while (at < data.length) {
+      const start = at,
+        key = varint(),
+        type = key % 8;
+      if (type === 0) varint();
+      else if (type === 1 || type === 5) at += type === 1 ? 8 : 4;
+      else if (type !== 2) throw new Error("Invalid protobuf");
+      const length = type === 2 ? varint() : 0,
+        value = data.subarray(at, (at += length));
+      if (at > data.length) throw new Error("Invalid protobuf");
+      const mapped = type === 2 ? map(Math.floor(key / 8), value) : value;
+      if (mapped === value) continue;
+      parts.push(
+        data.subarray(copied, start),
+        encode(key),
+        encode(mapped.length),
+        mapped,
+      );
+      copied = at;
+    }
+    return parts.length
+      ? Buffer.concat([...parts, data.subarray(copied)])
+      : data;
+  };
+  return rewrite(Buffer.from(blob), (field, value) =>
+    field === 7
+      ? move(value)
+      : field === 1
+        ? rewrite(value, (inner, uri) =>
+            inner === 1 || inner === 2 ? move(uri, inner === 1) : uri,
+          )
+        : value,
+  );
+}
+
+/** Writes the moved workspace into an agy conversation file only when it is exactly the layout agy 1.5 makes: anything
+ *  else, or an error, leaves it as it came. No triggers or foreign keys, so the update changes this one row and nothing else. */
+export function moveAntigravityConversation(
+  file: string,
+  id: string,
+  from: string | undefined,
+  to: string,
+) {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=OFF");
+    const table = db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='trajectory_metadata_blob'",
+      )
+      .get();
+    if (
+      table?.sql !==
+        'CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT "main",`data` blob,PRIMARY KEY (`id`))' ||
+      db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' LIMIT 1")
+        .get() ||
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='index' AND tbl_name='trajectory_metadata_blob' COLLATE NOCASE AND sql IS NOT NULL LIMIT 1",
+        )
+        .get() ||
+      db
+        .prepare(
+          "SELECT 1 FROM sqlite_master m, pragma_foreign_key_list(m.name) WHERE m.type='table' LIMIT 1",
+        )
+        .get() ||
+      !db
+        .prepare("SELECT 1 FROM trajectory_meta WHERE cascade_id=? LIMIT 1")
+        .get(id)
+    )
+      return;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = db
+        .prepare(
+          "SELECT data FROM trajectory_metadata_blob WHERE id='main' AND typeof(data)='blob' AND length(data) <= 1048576",
+        )
+        .get();
+      const moved =
+        row?.data instanceof Uint8Array
+          ? moveAntigravityWorkspace(row.data, from, to)
+          : null;
+      if (moved && !moved.equals(row!.data as Uint8Array))
+        db.prepare(
+          "UPDATE trajectory_metadata_blob SET data=? WHERE id='main'",
+        ).run(moved);
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  } finally {
+    db.close();
   }
 }

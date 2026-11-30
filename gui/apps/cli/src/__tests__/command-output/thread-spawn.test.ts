@@ -1335,6 +1335,51 @@ describe("room-cli thread spawn command output", () => {
     expect(post).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["sandbox", "Runs in its own Cloud sandbox."],
+    [
+      "vm",
+      "Runs on the user's own Core server, which all their Cloud threads share. It has no virtual desktop. Sudo works only if that server allows it.",
+    ],
+  ] as const)(
+    "room-cli thread spawn --machine cloud says where a %s child runs (#3106)",
+    async (cloudDestination, line) => {
+      const thread = {
+        ...fixtures.makeThread({
+          id: "thread-cloud",
+          projectId: "proj-1",
+          providerId: "claude-code",
+        }),
+        executionTarget: "cloud" as const,
+        cloudDestination,
+      };
+      stubServerApi({ "v1.threads.$post": vi.fn(async () => thread) });
+
+      await runCommand(
+        [
+          "thread",
+          "spawn",
+          "--project",
+          "proj-1",
+          "--machine",
+          "cloud",
+          "--provider",
+          "claude-code",
+          "--model",
+          "claude-fable-5-1",
+          "--prompt",
+          "hello",
+        ],
+        register,
+      );
+
+      expect(collectLogLines(vi.mocked(console.log)).slice(0, 2)).toEqual([
+        "Thread spawned: thread-cloud",
+        line,
+      ]);
+    },
+  );
+
   describe("--environment-provider", () => {
     const providers = [
       {

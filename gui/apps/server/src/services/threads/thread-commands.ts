@@ -89,7 +89,7 @@ export interface ThreadStartCommandArgs {
 interface PreparedTurnSubmitCommandBuildArgs {
   deps: Pick<
     AppDeps,
-    "config" | "db" | "providerRegistry" | "pluginHostArtifacts"
+    "config" | "db" | "hub" | "providerRegistry" | "pluginHostArtifacts"
   >;
   environmentId: string;
   hostId: string;

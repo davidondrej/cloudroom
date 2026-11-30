@@ -917,6 +917,77 @@ describe("retrying a failed turn", () => {
     },
   );
 
+  it.each([
+    { providerId: "claude-code", providerCode: "model_not_found" },
+    { providerId: "codex", providerCode: "modelNotFound" },
+  ])(
+    "refuses to replay a model $providerId rejected as unknown until the provider changes (#3048)",
+    async ({ providerId, providerCode }) => {
+      await withTestHarness(async (harness) => {
+        const { requestId, thread } = seedFailableThread(
+          harness,
+          `host-${providerId}-404`,
+          providerId,
+        );
+        const seedNext = (
+          type: "provider/error" | "system/operation",
+          data: Record<string, unknown>,
+        ) =>
+          seedEvent(harness.deps, {
+            threadId: thread.id,
+            environmentId: thread.environmentId,
+            providerThreadId: "provider-session",
+            sequence:
+              getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+            type,
+            scope: { kind: "thread" },
+            data,
+          });
+        seedNext("provider/error", {
+          providerThreadId: "provider-session",
+          message: "Provider error",
+          errorInfo: {
+            category: "bad-request",
+            providerCode,
+            httpStatusCode: 404,
+          },
+        });
+        failThread(harness, thread.id);
+        const retry = () =>
+          retryFailedTurn(harness.deps, {
+            thread: requireThread(harness, thread.id),
+            request: {
+              turnRequestId: requestId,
+              sendAt: null,
+              reason: "Retry",
+            },
+          });
+        const model = lastTurnRequest(harness, thread.id).execution.model;
+
+        await expect(retry()).rejects.toMatchObject({
+          body: {
+            code: "model_rejected",
+            message: expect.stringContaining(
+              `"${model}" as unknown (HTTP 404)`,
+            ),
+            details: { providerId, model },
+          },
+        });
+        expect(turnRequests(harness, thread.id)).toHaveLength(1);
+
+        seedNext("system/operation", {
+          operation: "harness_switch",
+          operationId: "op-switch",
+          status: "completed",
+          message: "Switched",
+          metadata: { from: providerId, to: "grok" },
+        });
+        await expect(retry()).resolves.toMatchObject({ delivery: "sent" });
+        expect(turnRequests(harness, thread.id)).toHaveLength(2);
+      });
+    },
+  );
+
   it("refuses the second of two concurrent retries of one failure", async () => {
     await withTestHarness(async (harness) => {
       const { requestId, thread } = seedFailableThread(harness, "host-race");

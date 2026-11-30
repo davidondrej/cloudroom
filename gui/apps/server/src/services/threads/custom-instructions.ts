@@ -24,12 +24,15 @@ type Context = import("@get-bb/plugin-sdk").PluginInstructionContext;
  * The system prompt for a Local or a Cloud thread: the shared lines plus that kind's own.
  * `vps`: the account has its own VPS connected (ADR 0319), so its Cloud threads may run there.
  */
-export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud", options: { vps?: boolean } = {}): string | undefined {
+export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud", options: { vps?: boolean; ownCore?: boolean } = {}): string | undefined {
   const settings = getAppSettings(db);
   return settings.systemPromptEnabled
     ? renderTemplate("standardAgentAppendInstructions", {
         local: kind === "local" ? "on" : "",
         cloud: kind === "cloud" ? "on" : "",
+        // A Cloud thread runs in a Cloudroom sandbox unless it runs on the user's own Core server (#3106).
+        sandbox: kind === "cloud" && !options.ownCore ? "on" : "",
+        ownCore: kind === "cloud" && options.ownCore ? "on" : "",
         bugReports: settings.bugReportsEnabled ? "on" : "",
         mac: process.platform === "win32" ? "" : "on",
         windows: process.platform === "win32" ? "on" : "",

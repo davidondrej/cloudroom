@@ -10,8 +10,8 @@ const report = (threadId: string, action: "shown" | "accepted" | "dismissed") =>
 
 /**
  * The "save as skill" card above the chat input (docs/scopes/skill-suggestions.md): shows when this thread just
- * finished a job the user keeps asking for by hand. The server decides who sees it and how often. The button puts
- * the request in the chat box; it never sends by itself.
+ * finished a job the user keeps asking for by hand. The server decides who sees it and how often. The button sends
+ * the request to this thread's agent right away. It hides while the chat box holds a draft, so a click never replaces one.
  */
 export function SkillSuggestionCard({ threadId, idle, turnKey, attached, onUse }: { threadId: string; idle: boolean; turnKey: number; attached: boolean; onUse: (prompt: string) => void }) {
   // `undefined`: still asking. The answer belongs to one thread and one turn.

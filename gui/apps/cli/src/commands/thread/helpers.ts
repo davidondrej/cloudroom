@@ -4,9 +4,9 @@ import { fileURLToPath } from "node:url";
 import {
   createBuiltinPlanCommandTextInput,
   permissionModeInputSchema,
+  serviceTierSchema,
   type PermissionMode,
   type PromptInput,
-  serviceTierSchema,
   type ServiceTier,
 } from "@cloudroom/domain";
 import {
@@ -22,98 +22,80 @@ export const THREAD_WAIT_EXIT_CODE_UNREACHABLE = 4;
 export const DEFAULT_THREAD_WAIT_TIMEOUT_SECONDS =
   DEFAULT_THREAD_WAIT_TIMEOUT_MS / 1000;
 
-const SERVICE_TIERS: ServiceTier[] = ["fast", "ultrafast", "default"];
 export const PERMISSION_MODE_HELP =
   "Permission mode: accept-edits, auto, or full";
 export const PLAN_HELP =
   "Send the message as the provider's /plan action so the agent proposes a plan for approval before executing";
 
+const ALLOWED_SERVICE_TIERS: ServiceTier[] = ["fast", "ultrafast", "default"];
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
 export function requirePromptContent(args: {
-  message: string;
   files?: readonly string[];
   images?: readonly string[];
+  message: string;
 }): void {
-  if (
-    args.message.trim() === "" &&
-    !args.files?.length &&
-    !args.images?.length
-  ) {
+  const hasText = args.message.trim().length > 0;
+  const hasAttachments =
+    (args.files?.length ?? 0) > 0 || (args.images?.length ?? 0) > 0;
+  if (!hasText && !hasAttachments) {
     throw new Error("The prompt is empty; check the command that builds it.");
   }
 }
 
 export function buildPromptInputs(args: {
-  message: string;
   files?: readonly string[];
   images?: readonly string[];
+  message: string;
   plan?: boolean;
 }): PromptInput[] {
-  return [
-    args.plan
-      ? createBuiltinPlanCommandTextInput(args.message)
-      : { type: "text", text: args.message, mentions: [] },
-    ...(args.files ?? []).map(
-      (path): PromptInput => ({
-        type: "localFile",
-        path,
-      }),
-    ),
-    ...(args.images ?? []).map(
-      (path): PromptInput => ({
-        type: "localImage",
-        path,
-      }),
-    ),
-  ];
+  const head: PromptInput = args.plan
+    ? createBuiltinPlanCommandTextInput(args.message)
+    : { type: "text", text: args.message, mentions: [] };
+  const fileParts: PromptInput[] = (args.files ?? []).map((path) => ({
+    type: "localFile",
+    path,
+  }));
+  const imageParts: PromptInput[] = (args.images ?? []).map((path) => ({
+    type: "localImage",
+    path,
+  }));
+  return [head, ...fileParts, ...imageParts];
 }
 
-function resolveClientAttachmentPath(pathOrToken: string): string | null {
-  if (isAbsolute(pathOrToken) || win32.isAbsolute(pathOrToken)) {
-    return pathOrToken;
-  }
-  if (!pathOrToken.toLowerCase().startsWith("file:")) {
-    return null;
-  }
+function toLocalFilePath(raw: string): string | null {
+  if (isAbsolute(raw) || win32.isAbsolute(raw)) return raw;
+  if (!raw.toLowerCase().startsWith("file:")) return null;
   try {
-    return fileURLToPath(pathOrToken);
+    return fileURLToPath(raw);
   } catch {
-    throw new Error(`Invalid client attachment URL '${pathOrToken}'.`);
+    throw new Error(`Invalid client attachment URL '${raw}'.`);
   }
 }
 
-function clientAttachmentFilename(clientPath: string): string {
-  const filename = win32.isAbsolute(clientPath)
-    ? win32.basename(clientPath)
-    : basename(clientPath);
-  if (filename.length === 0) {
-    throw new Error(`Attachment path '${clientPath}' has no filename.`);
+function extractFilename(filePath: string): string {
+  const name = win32.isAbsolute(filePath)
+    ? win32.basename(filePath)
+    : basename(filePath);
+  if (!name) {
+    throw new Error(`Attachment path '${filePath}' has no filename.`);
   }
-  return filename;
+  return name;
 }
 
-function inferPngMimeType(bytes: Uint8Array): "image/png" | undefined {
-  return bytes.byteLength >= 8 &&
-    bytes[0] === 0x89 &&
-    bytes[1] === 0x50 &&
-    bytes[2] === 0x4e &&
-    bytes[3] === 0x47 &&
-    bytes[4] === 0x0d &&
-    bytes[5] === 0x0a &&
-    bytes[6] === 0x1a &&
-    bytes[7] === 0x0a
-    ? "image/png"
-    : undefined;
+function looksLikePng(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < PNG_MAGIC.length) return false;
+  return PNG_MAGIC.every((byte, idx) => bytes[idx] === byte);
 }
 
-async function clientAttachmentMimeType(
-  clientPath: string,
+async function detectMimeType(
+  filePath: string,
   bytes: Uint8Array,
 ): Promise<string> {
   const { lookupMimeType } = await import("@cloudroom/config/mime-types");
-  const inferred = lookupMimeType(clientPath);
-  return typeof inferred === "string"
-    ? inferred
-    : (inferPngMimeType(bytes) ?? "application/octet-stream");
+  const byExt = lookupMimeType(filePath);
+  if (typeof byExt === "string") return byExt;
+  return looksLikePng(bytes) ? "image/png" : "application/octet-stream";
 }
 
 export async function uploadClientAttachmentInputs(args: {
@@ -121,104 +103,120 @@ export async function uploadClientAttachmentInputs(args: {
   resolveProjectId: () => Promise<string>;
   sdk: BbSdk;
 }): Promise<PromptInput[]> {
-  const clientPaths = args.input.map((item) =>
+  const localPaths = args.input.map((item) =>
     item.type === "localImage" || item.type === "localFile"
-      ? resolveClientAttachmentPath(item.path)
+      ? toLocalFilePath(item.path)
       : null,
   );
-  if (clientPaths.every((path) => path === null)) {
+  if (!localPaths.some((p) => p !== null)) {
     return args.input;
   }
 
   const projectId = await args.resolveProjectId();
-  const uploadedPathByClientPath = new Map<string, Promise<string>>();
-  const upload = (clientPath: string): Promise<string> => {
-    const existing = uploadedPathByClientPath.get(clientPath);
-    if (existing) return existing;
-    const pending = (async () => {
-      const bytes = await readFile(clientPath);
-      const filename = clientAttachmentFilename(clientPath);
-      const uploaded = await args.sdk.projects.attachments.upload({
-        clientFile: bytes,
-        filename,
-        mimeType: await clientAttachmentMimeType(clientPath, bytes),
-        projectId,
-      });
-      return uploaded.path;
-    })();
-    uploadedPathByClientPath.set(clientPath, pending);
-    return pending;
+  const uploads = new Map<string, Promise<string>>();
+
+  const uploadOnce = (filePath: string): Promise<string> => {
+    let task = uploads.get(filePath);
+    if (!task) {
+      task = (async () => {
+        const bytes = await readFile(filePath);
+        const filename = extractFilename(filePath);
+        const mimeType = await detectMimeType(filePath, bytes);
+        const res = await args.sdk.projects.attachments.upload({
+          clientFile: bytes,
+          filename,
+          mimeType,
+          projectId,
+        });
+        return res.path;
+      })();
+      uploads.set(filePath, task);
+    }
+    return task;
   };
 
   return Promise.all(
-    args.input.map(async (item, index) => {
-      const clientPath = clientPaths[index];
-      return (item.type === "localImage" || item.type === "localFile") &&
-        clientPath
-        ? { ...item, path: await upload(clientPath) }
-        : item;
+    args.input.map(async (item, idx) => {
+      const localPath = localPaths[idx];
+      if (
+        localPath &&
+        (item.type === "localImage" || item.type === "localFile")
+      ) {
+        return { ...item, path: await uploadOnce(localPath) };
+      }
+      return item;
     }),
   );
 }
 
-export function parseThreadWaitTimeoutSeconds(
-  value: string | undefined,
-): number {
-  if (value === undefined) return DEFAULT_THREAD_WAIT_TIMEOUT_SECONDS;
-  const parsed = Number(value);
-  if (value.trim() === "" || !Number.isFinite(parsed) || parsed < 0) {
+export function parseThreadWaitTimeoutSeconds(raw?: string): number {
+  if (raw === undefined) return DEFAULT_THREAD_WAIT_TIMEOUT_SECONDS;
+  const num = Number(raw);
+  if (!raw.trim() || !Number.isFinite(num) || num < 0) {
     throw new Error("Timeout must be a non-negative number of seconds.");
   }
-  return parsed;
+  return num;
 }
 
-export function parseThreadWaitPollIntervalMs(
-  value: string | undefined,
-): number {
-  if (value === undefined) return DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS;
-  const parsed = Number(value);
-  if (value.trim() === "" || !Number.isInteger(parsed) || parsed < 1) {
+export function parseThreadWaitPollIntervalMs(raw?: string): number {
+  if (raw === undefined) return DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS;
+  const num = Number(raw);
+  if (!raw.trim() || !Number.isInteger(num) || num < 1) {
     throw new Error(
       "Poll interval must be a positive integer number of milliseconds.",
     );
   }
-  return parsed;
+  return num;
 }
 
-export function parseServiceTier(
-  value: string | undefined,
-): ServiceTier | undefined {
-  if (value === undefined) return undefined;
-  const parsed = serviceTierSchema.safeParse(value);
-  if (parsed.success) {
-    return parsed.data;
-  }
+export function parseServiceTier(raw?: string): ServiceTier | undefined {
+  if (raw === undefined) return undefined;
+  const res = serviceTierSchema.safeParse(raw);
+  if (res.success) return res.data;
   throw new Error(
-    `Invalid service tier '${value}'. Expected ${joinValues(SERVICE_TIERS)}.`,
+    `Invalid service tier '${raw}'. Expected ${joinValues(ALLOWED_SERVICE_TIERS)}.`,
   );
 }
 
-export function parsePermissionMode(
-  value: string | undefined,
-): PermissionMode | undefined {
-  if (value === undefined) return undefined;
-  const parsed = permissionModeInputSchema.safeParse(value);
-  if (parsed.success) {
-    return parsed.data;
-  }
+export function parsePermissionMode(raw?: string): PermissionMode | undefined {
+  if (raw === undefined) return undefined;
+  const res = permissionModeInputSchema.safeParse(raw);
+  if (res.success) return res.data;
   throw new Error(
-    `Invalid permission mode '${value}'. Expected accept-edits, auto, or full.`,
+    `Invalid permission mode '${raw}'. Expected accept-edits, auto, or full.`,
   );
 }
 
-/** Why a Cloud thread's start or messages aren't going through yet, from the app's own delivery state (#1273). */
-/** `waiting`: the website's words while the sandbox's server restarts or is full; the thread continues by itself. */
-export type CloudIssue = { error: string | null; reconnecting: boolean; waiting?: string };
-/** Null unless something is wrong, so a healthy thread's JSON gains no key. */
-export const cloudIssue = (status: { error?: string | null; reconnecting?: boolean; waiting?: string | null } | null): CloudIssue | null =>
-  status?.error || status?.reconnecting || status?.waiting
-    ? { error: status.error ?? null, reconnecting: status.reconnecting === true, ...(status.waiting ? { waiting: status.waiting } : {}) }
-    : null;
-/** One line for a parent: the error, the server it waits on, or that the app keeps reconnecting. Null when nothing is wrong. */
-export const cloudIssueText = (issue: CloudIssue | null): string | null =>
-  issue?.error ?? issue?.waiting ?? (issue?.reconnecting ? "Cloudroom can't reach this thread's cloud right now and retries by itself" : null);
+export interface CloudIssue {
+  error: string | null;
+  reconnecting: boolean;
+  waiting?: string;
+}
+
+// Normalize Cloud delivery errors, waiting notes, and reconnect state for CLI display (#1273).
+export function cloudIssue(
+  status: {
+    error?: string | null;
+    reconnecting?: boolean;
+    waiting?: string | null;
+  } | null,
+): CloudIssue | null {
+  if (!status || (!status.error && !status.reconnecting && !status.waiting)) {
+    return null;
+  }
+  return {
+    error: status.error ?? null,
+    reconnecting: status.reconnecting === true,
+    ...(status.waiting ? { waiting: status.waiting } : {}),
+  };
+}
+
+export function cloudIssueText(issue: CloudIssue | null): string | null {
+  if (!issue) return null;
+  if (issue.error) return issue.error;
+  if (issue.waiting) return issue.waiting;
+  if (issue.reconnecting) {
+    return "Cloudroom can't reach this thread's cloud right now and retries by itself";
+  }
+  return null;
+}

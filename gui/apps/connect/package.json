@@ -5,7 +5,7 @@
   "private": true,
   "scripts": {
     "dev": "wrangler dev --assets ../app/public",
-    "stage:assets": "pnpm --filter @cloudroom/app build && node scripts/stage-assets.mjs",
+    "stage:assets": "pnpm exec turbo run build --filter=@cloudroom/app && pnpm exec turbo run prepare:bundled --filter=bb-plugin-automations --filter=bb-plugin-secrets --filter=bb-plugin-gpu && node scripts/stage-assets.mjs",
     "deploy": "pnpm run stage:assets && wrangler deploy --assets .edge-assets",
     "test": "vitest run --config vitest.config.ts",
     "typecheck": "bun check"

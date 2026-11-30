@@ -426,7 +426,14 @@ trait Adapter: Send {
     fn validate(&self, _method: &str, _params: &Value) -> io::Result<()> {
         Ok(())
     }
-    fn encode(&mut self, id: u64, method: &str, params: Value, request: Option<&str>) -> Value;
+    fn encode(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        request: Option<&str>,
+        progress: &mut Progress,
+    ) -> Value;
     fn receive(
         &mut self,
         value: &Value,
@@ -435,6 +442,10 @@ trait Adapter: Send {
     ) -> io::Result<Vec<Event>>;
     fn response(&self, value: &Value) -> Option<(u64, io::Result<Value>)>;
     fn respond(&self, _value: &Value) -> Vec<Value> {
+        Vec::new()
+    }
+    /// Runs every 250 ms: ends a turn the agent started itself once it goes quiet.
+    fn tick(&mut self, _progress: &mut Progress) -> Vec<Event> {
         Vec::new()
     }
     fn capture(&mut self) -> io::Result<Vec<Event>>;
@@ -847,6 +858,9 @@ impl Handle {
     }
     pub fn process_count(&self) -> Option<usize> {
         self.process.process_count()
+    }
+    pub async fn clear(&self) -> io::Result<()> {
+        self.process.clear().await
     }
     pub fn same_process(&self, other: &Self) -> bool {
         self.process.progress.same_channel(&other.process.progress)

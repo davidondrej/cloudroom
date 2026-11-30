@@ -862,9 +862,15 @@ async function runDispatchAttempt(
         saving = true;
         savedRequestId = requestId;
         // Read once: a retry's own recheck of the thread gets it too.
-        const status = getThread(tx, thread.id)?.status;
+        const current = getThread(tx, thread.id);
+        const status = current?.status;
         args.beforeDispatch?.(requestId, status);
-        if (status !== thread.status) {
+        if (
+          status !== thread.status ||
+          (payload.mode !== "start" &&
+            current !== null &&
+            isManualCompactionActive({ db: tx }, current))
+        ) {
           throw new DispatchThreadStatusChangedError();
         }
         if (claimed !== null) {

@@ -103,6 +103,7 @@ import {
 } from "../translator.js";
 import {
   createCodexAppServerConnection,
+  killAllCodexAppServers,
   CodexAppServerExitedError,
   type CodexAppServerConnection,
   type CodexAppServerExitInfo,
@@ -542,7 +543,6 @@ interface CodexBridgeSession {
 }
 
 const sessionsByRoomThreadId = new Map<string, CodexBridgeSession>();
-const maintenanceConnections = new Set<CodexAppServerConnection>();
 let sessionSerialCounter = 0;
 let configuredSkillExtraRoots: string[] | null = null;
 let bridgeTempDir: string | null = null;
@@ -1806,12 +1806,10 @@ async function withMaintenanceChild<T>(
     },
     onExit: () => {},
   });
-  maintenanceConnections.add(connection);
   try {
     await initializeChild(connection);
     return await fn(connection);
   } finally {
-    maintenanceConnections.delete(connection);
     await connection.kill();
   }
 }
@@ -2757,17 +2755,21 @@ function handleParsedMessage(parsed: unknown): void {
 
 export const handleLine = createBridgeLineHandler({ handleParsedMessage });
 
-function killAllChildren(): void {
+// Also the app-servers a release, a failed start or a model list still stops.
+function killAllChildren(): Promise<void> {
   for (const session of sessionsByRoomThreadId.values()) {
     session.closing = true;
-    session.connection?.kill();
     session.connection = null;
   }
   sessionsByRoomThreadId.clear();
-  for (const connection of maintenanceConnections) {
-    connection.kill();
-  }
-  maintenanceConnections.clear();
+  return killAllCodexAppServers();
+}
+
+// Exits once every app-server is gone, so its SIGKILL fallback still runs (#607).
+let stoppingAll: Promise<void> | null = null;
+function exitAfterChildren(): void {
+  stoppingAll ??= killAllChildren();
+  void stoppingAll.finally(() => process.exit(0));
 }
 
 /** @internal Test cleanup for bridge tests that create a persistent child. */
@@ -2778,16 +2780,7 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
   start: (context) => {
     bridgeTempDir = context.tempDir;
   },
-  onClose: () => {
-    killAllChildren();
-    process.exit(0);
-  },
-  onSigterm: () => {
-    killAllChildren();
-    process.exit(0);
-  },
-  onSigint: () => {
-    killAllChildren();
-    process.exit(0);
-  },
+  onClose: exitAfterChildren,
+  onSigterm: exitAfterChildren,
+  onSigint: exitAfterChildren,
 });

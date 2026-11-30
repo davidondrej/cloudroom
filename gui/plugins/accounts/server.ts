@@ -1155,8 +1155,9 @@ export default async function plugin(room: BbPluginApi) {
     codexResumed = noteInUse("codex", codexInUse);
     background(refreshCodexLocal());
     const email = await localCodexEmail();
+    // A signed-out This Mac leaves the list while an added account is in use, like Claude's.
     return [
-      {
+      ...(email === null && selected ? [] : [{
         id: LOCAL,
         name: localName("codex", email),
         email,
@@ -1170,7 +1171,7 @@ export default async function plugin(room: BbPluginApi) {
         limitedLogin: false,
         signedOut: false,
         localSignedOut: false,
-      },
+      }]),
       ...list.accounts.map((account) => ({
         ...account,
         limitedUntil: limitedUntil("codex", account.id),
@@ -1407,6 +1408,26 @@ export default async function plugin(room: BbPluginApi) {
     await changed();
   };
 
+  // "This Mac" goes while the added accounts stay: the next account takes over first, then this computer signs out.
+  // The last account goes through Disconnect instead (Settings → Agents, or the Accounts page's confirm).
+  const removeMac = async (provider: Provider) => {
+    if (provider !== "claude-code" && provider !== "codex")
+      throw new Error(`This ${COMPUTER_TITLE} can't be removed for this agent.`);
+    const next = (await views(provider)).find((view) => view.id !== LOCAL);
+    if (!next) throw new Error("This is the last account. Disconnect the agent instead.");
+    // Cloud follows in the background, as after any switch.
+    if (current(provider) === LOCAL) await useAccount(provider, next.id, undefined, undefined);
+    await room.sdk.cloudroom.disconnectAgent(provider, { macOnly: true });
+    if (provider === "claude-code") {
+      // The Mac's Cloud approval goes with its login.
+      macCloud = null;
+      await dropSecret(LOCAL);
+      await kv.set("mac-cloud:v1", null);
+      await refreshMac();
+    }
+    await changed();
+  };
+
   // The Mac's own login already runs Local threads: Cloud only needs its one-year token.
   const startClaude = async (
     input: { mac?: boolean | undefined; id?: string | undefined } | null,
@@ -1594,6 +1615,10 @@ export default async function plugin(room: BbPluginApi) {
         return null;
       },
       "accounts.remove": async ({ provider, id }) => {
+        if (id === LOCAL) {
+          await removeMac(provider);
+          return null;
+        }
         const others = ids("claude-code").filter((entry) => entry !== id && entry !== LOCAL);
         if (
           provider === "claude-code" &&

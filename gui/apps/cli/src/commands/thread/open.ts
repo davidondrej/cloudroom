@@ -17,24 +17,170 @@ import {
   type ResolvedId,
 } from "../helpers.js";
 
-interface ThreadOpenCommandOptions {
-  line?: string;
-  json?: boolean;
-  split?: string;
-}
+type SdkClient = ReturnType<typeof createCliRoomSdk>;
 
-interface ThreadOpenTarget {
-  threadId: string;
+interface OpenResolution {
   inputPath: string | null;
   resolved: ResolvedId;
+  threadId: string;
 }
 
-interface ThreadOpenFileRequest {
-  source: PanelFileSource;
-  path: string;
+function parseOptionalLine(raw?: string): number | null {
+  if (raw === undefined) return null;
+  const num = /^[0-9]+$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    throw new Error("Invalid --line value. Pass a positive integer.");
+  }
+  return num;
 }
 
-type CliRoomSdk = ReturnType<typeof createCliRoomSdk>;
+function resolvePositionalArgs(
+  first: string | undefined,
+  second: string | undefined,
+  hasSplitFlag: boolean,
+): OpenResolution {
+  const envThread = resolveContextThreadId();
+  if (envThread) {
+    if (first === undefined) {
+      return {
+        threadId: envThread,
+        inputPath: null,
+        resolved: { id: envThread, source: "env" },
+      };
+    }
+    if (second !== undefined) {
+      const explicit = resolveExplicitIdFlag({
+        flagName: "<threadId> argument",
+        value: first,
+      });
+      if (!explicit) throw new Error("Missing thread ID. Pass <threadId>.");
+      if (explicit !== envThread && !hasSplitFlag) {
+        throw new Error(
+          "ROOM_THREAD_ID is set, so room-cli thread open targets the current thread. Omit the thread ID.",
+        );
+      }
+      const id = hasSplitFlag ? explicit : envThread;
+      return {
+        threadId: id,
+        inputPath: second,
+        resolved: { id, source: hasSplitFlag ? "arg" : "env" },
+      };
+    }
+    if (hasSplitFlag) {
+      const explicit = resolveExplicitIdFlag({
+        flagName: "<threadId> argument",
+        value: first,
+      });
+      if (!explicit) throw new Error("Missing thread ID. Pass <threadId>.");
+      return {
+        threadId: explicit,
+        inputPath: null,
+        resolved: { id: explicit, source: "arg" },
+      };
+    }
+    return {
+      threadId: envThread,
+      inputPath: first,
+      resolved: { id: envThread, source: "env" },
+    };
+  }
+
+  if (first === undefined) {
+    throw new Error(
+      "Missing thread ID. Pass <threadId> [path], or run inside a Cloudroom thread.",
+    );
+  }
+  const explicit = resolveExplicitIdFlag({
+    flagName: "<threadId> argument",
+    value: first,
+  });
+  if (!explicit) throw new Error("Missing thread ID. Pass <threadId>.");
+  return {
+    threadId: explicit,
+    inputPath: second ?? null,
+    resolved: { id: explicit, source: "arg" },
+  };
+}
+
+function isWithinDir(root: string, candidate: string): boolean {
+  const rel = path.relative(path.resolve(root), path.resolve(candidate));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function toPosixRelative(root: string, candidate: string): string {
+  return path
+    .relative(path.resolve(root), path.resolve(candidate))
+    .split(path.sep)
+    .join("/");
+}
+
+function sanitizePanelPath(rawPath: string): string {
+  const normalized = path.normalize(rawPath).split(path.sep).join("/");
+  if (normalized.includes("\\") || path.posix.isAbsolute(normalized)) {
+    throw new Error(
+      "Open path must be a relative file path without absolute path syntax.",
+    );
+  }
+  const parts = normalized.split("/");
+  if (
+    parts.length === 0 ||
+    parts.some((p) => p === "" || p === "." || p === "..")
+  ) {
+    throw new Error(
+      "Open path must be a relative file path without . or .. segments.",
+    );
+  }
+  return parts.join("/");
+}
+
+async function resolveFilePayload(
+  sdk: SdkClient,
+  threadId: string,
+  rawInput: string,
+): Promise<{ path: string; source: PanelFileSource }> {
+  const trimmed = rawInput.trim();
+  if (!trimmed) throw new Error("Missing path. Pass <path>.");
+  if (!path.isAbsolute(trimmed)) {
+    return { source: "workspace", path: sanitizePanelPath(trimmed) };
+  }
+
+  const absTarget = path.resolve(trimmed);
+  const storageEnv =
+    resolveContextThreadId() === threadId
+      ? process.env.ROOM_THREAD_STORAGE?.trim()
+      : undefined;
+  const storageRoot = storageEnv ? path.resolve(storageEnv) : undefined;
+
+  if (storageRoot && isWithinDir(storageRoot, absTarget)) {
+    return {
+      source: "thread-storage",
+      path: sanitizePanelPath(toPosixRelative(storageRoot, absTarget)),
+    };
+  }
+
+  const thread = await sdk.threads.get({ threadId });
+  if (thread.environmentId === null) {
+    throw new Error(`Thread ${threadId} does not have an attached workspace.`);
+  }
+  const env = await sdk.environments.get({
+    environmentId: thread.environmentId,
+  });
+  if (env.path === null) {
+    throw new Error(`Thread ${threadId} does not have a local workspace path.`);
+  }
+  const workspaceRoot = path.resolve(env.path);
+  if (isWithinDir(workspaceRoot, absTarget)) {
+    return {
+      source: "workspace",
+      path: sanitizePanelPath(toPosixRelative(workspaceRoot, absTarget)),
+    };
+  }
+
+  const scopeDesc = storageRoot
+    ? "the target thread workspace or ROOM_THREAD_STORAGE"
+    : "the target thread workspace";
+  throw new Error(`Absolute path must be inside ${scopeDesc}.`);
+}
 
 export function registerOpenCommand(
   parent: Command,
@@ -57,266 +203,64 @@ export function registerOpenCommand(
         async (
           first: string | undefined,
           second: string | undefined,
-          opts: ThreadOpenCommandOptions,
+          opts: { json?: boolean; line?: string; split?: string },
         ) => {
-          const target = resolveThreadOpenTarget(
+          const target = resolvePositionalArgs(
             first,
             second,
             opts.split !== undefined,
           );
-          const lineNumber = parseLineNumber(opts.line);
+          const lineNumber = parseOptionalLine(opts.line);
           const requestedSplit =
-            opts.split === undefined
-              ? undefined
-              : threadOpenSplitSchema.parse(opts.split);
-          const split = requestedSplit ?? "replace";
+            opts.split !== undefined
+              ? threadOpenSplitSchema.parse(opts.split)
+              : undefined;
+          const effectiveSplit = requestedSplit ?? "replace";
+
           if (target.inputPath === null && lineNumber !== null) {
             throw new Error("--line requires a file path.");
           }
+
           const sdk = createCliRoomSdk(getUrl());
           const file: ThreadOpenFile | null =
-            target.inputPath === null
-              ? null
-              : {
-                  ...(await resolveThreadOpenFileRequest({
-                    inputPath: target.inputPath,
+            target.inputPath !== null
+              ? {
+                  ...(await resolveFilePayload(
                     sdk,
-                    threadId: target.threadId,
-                  })),
+                    target.threadId,
+                    target.inputPath,
+                  )),
                   lineNumber,
-                };
-          const result = await sdk.threads.open({
+                }
+              : null;
+
+          const res = await sdk.threads.open({
             threadId: target.threadId,
-            ...(requestedSplit === undefined ? {} : { split: requestedSplit }),
+            ...(requestedSplit !== undefined ? { split: requestedSplit } : {}),
             file,
           });
 
-          if (
-            outputJson(opts, {
-              threadId: target.threadId,
-              split,
-              file,
-              delivered: result.delivered,
-              inputPath: target.inputPath,
-            })
-          ) {
-            return;
-          }
+          const output = {
+            threadId: target.threadId,
+            split: effectiveSplit,
+            file,
+            delivered: res.delivered,
+            inputPath: target.inputPath,
+          };
+          if (outputJson(opts, output)) return;
 
           printThreadContextLabel(target.resolved);
           console.log(`Thread: ${target.threadId}`);
-          console.log(`Split: ${split}`);
-          if (file !== null) {
+          console.log(`Split: ${effectiveSplit}`);
+          if (file) {
             console.log(`Source: ${file.source}`);
             console.log(`Path: ${file.path}`);
             if (file.lineNumber !== null) {
               console.log(`Line: ${file.lineNumber}`);
             }
           }
-          console.log(`Delivered: ${result.delivered}`);
+          console.log(`Delivered: ${res.delivered}`);
         },
       ),
     );
-}
-
-function resolveThreadOpenTarget(
-  first: string | undefined,
-  second: string | undefined,
-  allowsExplicitThreadTarget: boolean,
-): ThreadOpenTarget {
-  const contextThreadId = resolveContextThreadId();
-  if (contextThreadId) {
-    if (first === undefined) {
-      return {
-        threadId: contextThreadId,
-        inputPath: null,
-        resolved: { id: contextThreadId, source: "env" },
-      };
-    }
-
-    if (second !== undefined) {
-      const explicitThreadId = resolveExplicitIdFlag({
-        flagName: "<threadId> argument",
-        value: first,
-      });
-      if (!explicitThreadId) {
-        throw new Error("Missing thread ID. Pass <threadId>.");
-      }
-      if (explicitThreadId !== contextThreadId && !allowsExplicitThreadTarget) {
-        throw new Error(
-          "ROOM_THREAD_ID is set, so room-cli thread open targets the current thread. Omit the thread ID.",
-        );
-      }
-      return {
-        threadId: allowsExplicitThreadTarget
-          ? explicitThreadId
-          : contextThreadId,
-        inputPath: second,
-        resolved: allowsExplicitThreadTarget
-          ? { id: explicitThreadId, source: "arg" }
-          : { id: contextThreadId, source: "env" },
-      };
-    }
-
-    if (allowsExplicitThreadTarget) {
-      const threadId = resolveExplicitIdFlag({
-        flagName: "<threadId> argument",
-        value: first,
-      });
-      if (!threadId) {
-        throw new Error("Missing thread ID. Pass <threadId>.");
-      }
-      return {
-        threadId,
-        inputPath: null,
-        resolved: { id: threadId, source: "arg" },
-      };
-    }
-
-    return {
-      threadId: contextThreadId,
-      inputPath: first,
-      resolved: { id: contextThreadId, source: "env" },
-    };
-  }
-
-  if (first === undefined) {
-    throw new Error(
-      "Missing thread ID. Pass <threadId> [path], or run inside a Cloudroom thread.",
-    );
-  }
-
-  const threadId = resolveExplicitIdFlag({
-    flagName: "<threadId> argument",
-    value: first,
-  });
-  if (!threadId) {
-    throw new Error("Missing thread ID. Pass <threadId>.");
-  }
-  return {
-    threadId,
-    inputPath: second ?? null,
-    resolved: { id: threadId, source: "arg" },
-  };
-}
-
-function parseLineNumber(value: string | undefined): number | null {
-  if (value === undefined) return null;
-  if (!/^[0-9]+$/.test(value)) {
-    throw new Error("Invalid --line value. Pass a positive integer.");
-  }
-  const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new Error("Invalid --line value. Pass a positive integer.");
-  }
-  return parsed;
-}
-
-async function resolveThreadOpenFileRequest(args: {
-  inputPath: string;
-  sdk: CliRoomSdk;
-  threadId: string;
-}): Promise<ThreadOpenFileRequest> {
-  const inputPath = args.inputPath.trim();
-  if (inputPath.length === 0) {
-    throw new Error("Missing path. Pass <path>.");
-  }
-
-  if (!path.isAbsolute(inputPath)) {
-    return {
-      source: "workspace",
-      path: normalizePanelRelativePath(inputPath),
-    };
-  }
-
-  const absoluteInputPath = path.resolve(inputPath);
-  const threadStorageRoot = resolveThreadStorageRoot(args.threadId);
-  if (threadStorageRoot && pathContains(threadStorageRoot, absoluteInputPath)) {
-    return {
-      source: "thread-storage",
-      path: normalizePanelRelativePath(
-        toPanelRelativePath(threadStorageRoot, absoluteInputPath),
-      ),
-    };
-  }
-
-  const workspaceRoot = await resolveThreadWorkspaceRoot(
-    args.sdk,
-    args.threadId,
-  );
-  if (pathContains(workspaceRoot, absoluteInputPath)) {
-    return {
-      source: "workspace",
-      path: normalizePanelRelativePath(
-        toPanelRelativePath(workspaceRoot, absoluteInputPath),
-      ),
-    };
-  }
-
-  const acceptedRoots = threadStorageRoot
-    ? "the target thread workspace or ROOM_THREAD_STORAGE"
-    : "the target thread workspace";
-  throw new Error(`Absolute path must be inside ${acceptedRoots}.`);
-}
-
-async function resolveThreadWorkspaceRoot(
-  sdk: CliRoomSdk,
-  threadId: string,
-): Promise<string> {
-  const thread = await sdk.threads.get({ threadId });
-  if (thread.environmentId === null) {
-    throw new Error(`Thread ${threadId} does not have an attached workspace.`);
-  }
-  const environment = await sdk.environments.get({
-    environmentId: thread.environmentId,
-  });
-  if (environment.path === null) {
-    throw new Error(`Thread ${threadId} does not have a local workspace path.`);
-  }
-  return path.resolve(environment.path);
-}
-
-function resolveThreadStorageRoot(threadId: string): string | undefined {
-  if (resolveContextThreadId() !== threadId) return undefined;
-  const rawRoot = process.env.ROOM_THREAD_STORAGE?.trim();
-  if (!rawRoot) return undefined;
-  return path.resolve(rawRoot);
-}
-
-function pathContains(root: string, target: string): boolean {
-  const relative = path.relative(path.resolve(root), path.resolve(target));
-  return (
-    relative === "" ||
-    (!relative.startsWith("..") && !path.isAbsolute(relative))
-  );
-}
-
-function toPanelRelativePath(root: string, target: string): string {
-  return path
-    .relative(path.resolve(root), path.resolve(target))
-    .split(path.sep)
-    .join("/");
-}
-
-function normalizePanelRelativePath(inputPath: string): string {
-  const normalized = path.normalize(inputPath).split(path.sep).join("/");
-  if (normalized.includes("\\") || path.posix.isAbsolute(normalized)) {
-    throw new Error(
-      "Open path must be a relative file path without absolute path syntax.",
-    );
-  }
-
-  const segments = normalized.split("/");
-  if (
-    segments.length === 0 ||
-    segments.some(
-      (segment) => segment.length === 0 || segment === "." || segment === "..",
-    )
-  ) {
-    throw new Error(
-      "Open path must be a relative file path without . or .. segments.",
-    );
-  }
-
-  return segments.join("/");
 }

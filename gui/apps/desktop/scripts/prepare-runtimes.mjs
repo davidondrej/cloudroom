@@ -9,14 +9,14 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../.bundled-runtimes/", import.meta.url));
-const gitCommit = "67ad42147a7acc2af6074753ebd03d904476118f";
+const gitCommit = "03b41523c576f26ad34085378717a0c1b287470f";
 const pythonRelease = "https://github.com/astral-sh/python-build-standalone/releases/download/20260510/";
 const archives = [
   ["python.tar.gz", pythonRelease + "cpython-3.12.13+20260510-aarch64-apple-darwin-install_only_stripped.tar.gz", "55bc1a5edbc8ac4da0081f4f5731ed2d1ed10c57cb37a820b2a0dbc7cad742e9"],
   ["python-full.tar.zst", pythonRelease + "cpython-3.12.13+20260510-aarch64-apple-darwin-pgo+lto-full.tar.zst", "0750a735a09181ce203fb357df7221eab78d8ff4372d5cb6d58a2053765befdb"],
-  ["git.tar.gz", "https://github.com/desktop/dugite-native/releases/download/v2.53.0-4/dugite-native-v2.53.0-4098283-macOS-arm64.tar.gz", "f9dc64635a5b62fbd7ad95db73268bbb8912255ac516d65d37bf7af22fcb8ffe"],
-  ["git-source.tar.gz", `https://github.com/git/git/archive/${gitCommit}.tar.gz`, "89b73762be55037144c92eaf5d0657b644330770f66c584c1ba2e7b90b6218cf"],
-  ["git-build-source.tar.gz", "https://github.com/desktop/dugite-native/archive/refs/tags/v2.53.0-4.tar.gz", "6600bdf3c7e2cbb127ac63d9d38da3a91267610c6034ecb8ff73e94f89508f33"],
+  ["git.tar.gz", "https://github.com/desktop/dugite-native/releases/download/v2.56.1/dugite-native-v2.56.1-238326e-macOS-arm64.tar.gz", "a882ec6882416b57d212a22bac845ae27944f96cf73453a864f6a12c17863a79"],
+  ["git-source.tar.gz", `https://github.com/git/git/archive/${gitCommit}.tar.gz`, "234c011d07f7a7c8420ad3a1b692e71ec5b5a62a4626b07bc8d20a332eb3b1a8"],
+  ["git-build-source.tar.gz", "https://github.com/desktop/dugite-native/archive/refs/tags/v2.56.1.tar.gz", "5d02183296b2e3b711c71d23f495739359245ead00c36f810620dba653f5c936"],
   ["cacert.pem", "https://curl.se/ca/cacert-2026-10-20.pem", "796f1389bfea13c0ed78f663b765baaff54a508e5483786bd6ece73c5e3e3cbe"],
 ];
 // Windows bundles only Python; Git for Windows is required instead (scope decision, #323).
@@ -130,12 +130,12 @@ export async function prepareRuntimes() {
   await mkdir(join(git, "sources"));
   for (const name of ["git-source.tar.gz", "git-build-source.tar.gz"]) await copy(join(root, name), join(git, "sources", name));
   await writeFile(join(git, "COPYING"), execFileSync("/usr/bin/tar", ["-xOf", join(root, "git-source.tar.gz"), `git-${gitCommit}/COPYING`]));
-  await writeFile(join(git, "sources/BUILD.txt"), "Git 2.53.0, unmodified core binaries from desktop/dugite-native v2.53.0-4.\nCorresponding Git sources and compilation scripts are included here.\nGit LFS and Git Credential Manager are not bundled.\n");
+  await writeFile(join(git, "sources/BUILD.txt"), "Git 2.56.1, unmodified core binaries from desktop/dugite-native v2.56.1.\nCorresponding Git sources and compilation scripts are included here.\nGit LFS and Git Credential Manager are not bundled.\n");
   await rm(staging, { recursive: true, force: true });
   execFileSync(join(root, "python/bin/python3"), ["-I", "-B", "-c", pythonCheck], { stdio: "inherit" });
   execFileSync(join(git, "bin/git"), ["--version"], { stdio: "inherit" });
   await prepareCore();
-  console.log("Bundled Python 3.12.13 and Git 2.53.0: checksums verified; licenses and Git sources included.");
+  console.log("Bundled Python 3.12.13 and Git 2.56.1: checksums verified; licenses and Git sources included.");
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) await prepareRuntimes();

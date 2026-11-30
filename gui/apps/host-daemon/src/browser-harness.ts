@@ -17,11 +17,13 @@ import { installWindowsBrowserHarness } from "./browser-harness-windows.js";
 const SHIM = `#!/bin/sh
 # Written by the Cloudroom host daemon (ADR 0190); edits are overwritten.
 set -e
-version=0.1.13
+version=0.1.15
 uv_version=0.13.4
 home=$(cd "$(dirname "$0")/.." && pwd)/browser-harness
 venv="$home/$version"
-export BH_TELEMETRY=0 BH_UPDATE_CHECK=0
+[ -n "$BROWSER_USE_OFFLINE" ] || BROWSER_USE_OFFLINE=1
+[ -n "$BH_TAB_MARKER" ] || BH_TAB_MARKER=0
+export BH_TELEMETRY=0 BH_UPDATE_CHECK=0 BROWSER_USE_OFFLINE BH_TAB_MARKER
 
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
@@ -57,52 +59,45 @@ if [ ! -f "$venv/.ready" ]; then
   rm -rf "$tmp"; rmdir "$home/install.lock"; trap - EXIT HUP INT TERM
 fi
 
-# 0.1.13 misses Brave's Linux folders (upstream PRs 650 and 843). Drop once a release has them.
+# 0.1.15 misses Brave's Linux folders (upstream PRs 650 and 843). Drop once a release has them.
 py="$venv/lib/python3.12/site-packages/browser_harness/daemon.py"
 if [ "$(uname -s)" = Linux ] && ! grep -qs '".config/BraveSoftware/Brave-Browser"' "$py"; then
   sed -i 's|".config/google-chrome",|".config/google-chrome", ".config/BraveSoftware/Brave-Browser", ".config/BraveSoftware/Brave-Origin",|' "$py" 2>/dev/null || true
 fi
-# 0.1.13 attaches to the first live browser in a fixed list, Chrome first, so a default Brave lost to an
+# It also misses Snap Chromium (Ubuntu's Chromium) and Chrome Unstable, which the setup card checks (#3130). Last, so
+# the order of every other folder stays as it was.
+if [ "$(uname -s)" = Linux ] && ! grep -qs '"snap/chromium/common/chromium"' "$py"; then
+  sed -i 's|".var/app/com.microsoft.Edge/config/microsoft-edge",|".var/app/com.microsoft.Edge/config/microsoft-edge", "snap/chromium/common/chromium", ".config/google-chrome-unstable",|' "$py" 2>/dev/null || true
+fi
+# 0.1.15 attaches to the first live browser in a fixed list, Chrome first, so a default Brave lost to an
 # open Chrome (#981). Check the profile folder in BH_CLOUDROOM_PREFER_PROFILE first; the order is
 # unchanged without it. Swapped in by rename like run.py; skips itself once a release changes the line.
 if grep -qs '^PROFILES = profile_dirs()$' "$py"; then
   sed 's|^PROFILES = profile_dirs()$|PROFILES = sorted(profile_dirs(), key=lambda p, pref=os.environ.get("BH_CLOUDROOM_PREFER_PROFILE"): not (pref and p.as_posix().endswith("/" + pref)))|' "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
 fi
-# 0.1.13 leaves hidden Local tabs unfocused, so Chromium pauses frames and times out screenshots/input behind the
+# 0.1.15 leaves hidden Local tabs unfocused, so Chromium pauses frames and times out screenshots/input behind the
 # user's active tab or window (#1962 in Cloud; browser-harness #882). Turn on focus emulation on each active session
-# and turn it off on the previous session when switching tabs, without raising the window. Swapped in by rename.
+# and toggle it in _switch() when moving between tabs, without raising the window. Swapped in by rename.
 if [ -f "$py" ] && ! grep -qsF 'Cloudroom (focus emulation)' "$py"; then
   "$venv/bin/python" -I - "$py" <<'PY' 2>/dev/null || true
 import os, sys
 path = sys.argv[1]
 src = open(path, encoding="utf-8").read()
-enable_old = '        await asyncio.gather(*(enable_one(d) for d in ("Page", "DOM", "Runtime", "Network")))'
-enable_new = '''        # Cloudroom (focus emulation): keep hidden tabs painting and taking input without raising the window.
-        # Omit Runtime.enable: nothing listens to Runtime.* events, Runtime.evaluate works without it, and enabling it leaks to bot detectors.
-        await asyncio.gather(
-            *(enable_one(d) for d in ("Page", "DOM", "Network")),
-            _silent(asyncio.wait_for(
-                self.cdp.send_raw("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=session_id),
-                timeout=4,
-            )),
-        )'''
-old_tab = '                tasks.append(disable_old())'
-old_tab_new = '''                tasks.append(disable_old())
-                tasks.append(_silent(asyncio.wait_for(
-                    self.cdp.send_raw("Emulation.setFocusEmulationEnabled", {"enabled": False}, session_id=old_session),
-                    timeout=2,
-                )))'''
-if src.count(enable_old) == 1 and src.count(old_tab) == 1:
+enable_old = '            *(send(f"{d}.enable") for d in ("Page", "DOM", "Runtime", "Network")),'
+enable_new = '''            # Cloudroom (focus emulation): keep hidden tabs painting and taking input without raising the window.
+            # Omit Runtime.enable: nothing listens to Runtime.* events, Runtime.evaluate works without it, and enabling it leaks to bot detectors.
+            *(send(f"{d}.enable") for d in ("Page", "DOM", "Network")),
+            send("Emulation.setFocusEmulationEnabled", {"enabled": True}),'''
+net_old = '                await _silent(asyncio.wait_for(self.cdp.send_raw(f"Network.{verb}", session_id=sid), timeout=2))'
+net_new = '''                await _silent(asyncio.wait_for(self.cdp.send_raw(f"Network.{verb}", session_id=sid), timeout=2))
+                await _silent(asyncio.wait_for(self.cdp.send_raw("Emulation.setFocusEmulationEnabled", {"enabled": verb == "enable"}, session_id=sid), timeout=2))'''
+if src.count(enable_old) == 1 and src.count(net_old) == 1:
     tmp = f"{path}.tmp{os.getpid()}"
-    open(tmp, "w", encoding="utf-8").write(src.replace(enable_old, enable_new, 1).replace(old_tab, old_tab_new, 1))
+    open(tmp, "w", encoding="utf-8").write(src.replace(enable_old, enable_new, 1).replace(net_old, net_new, 1))
     os.replace(tmp, path)
 PY
 fi
-# Upgrade existing Local installs that already had the focus-emulation patch with Runtime.enable still on.
-if [ -f "$py" ] && grep -qsF '("Page", "DOM", "Runtime", "Network")' "$py"; then
-  sed 's|("Page", "DOM", "Runtime", "Network")|("Page", "DOM", "Network")|g' "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
-fi
-# 0.1.13 lets a macOS TCC PermissionError on one browser's DevToolsActivePort crash before checking other profiles
+# 0.1.15 lets a macOS TCC PermissionError on one browser's DevToolsActivePort crash before checking other profiles
 # or probing ports 9222/9223 (browser-harness #867). Skip locked folders, keep probing fallbacks, and re-raise the
 # saved PermissionError only if nothing connected and the preferred browser or every browser was locked, so the
 # Full Disk Access hint (#1115) still fires. Swapped in by rename; skips itself once upstream fixes it.
@@ -171,13 +166,7 @@ if all(src.count(a) == 1 for a, _ in pairs):
     os.replace(tmp, path)
 PY
 fi
-# 0.1.13 reads each request with asyncio's 64 KiB line limit, so bigger ones failed with a broken pipe
-# (upstream PR 377). Raise it to 64 MiB. Skips itself once a release changes the line.
-ipc="$venv/lib/python3.12/site-packages/browser_harness/_ipc.py"
-if grep -qs 'start_unix_server(handler, path=path)' "$ipc"; then
-  sed -i.bak 's|start_unix_server(handler, path=path)|start_unix_server(handler, path=path, limit=1 << 26)|' "$ipc" 2>/dev/null && rm -f "$ipc.bak" || true
-fi
-# 0.1.13 runs snippets in run.py's own globals, so a snippet variable like "time" or "sys" replaced the
+# run.py runs snippets in its own globals, so a snippet variable like "time" or "sys" replaced the
 # runner's module and broke every later helper and the error report. Run each snippet in its own module
 # instead, registered in sys.modules so dataclasses and pickling still find it. Swapped in by rename, so a
 # parallel run never finds run.py missing.
@@ -185,7 +174,7 @@ run="$venv/lib/python3.12/site-packages/browser_harness/run.py"
 if grep -qs 'exec(code, globals())' "$run"; then
   sed 's|exec(code, globals())|snippet = __import__("types").ModuleType("browser_harness_snippet"); snippet.__dict__.update(globals(), __name__=snippet.__name__); sys.modules[snippet.__name__] = snippet; exec(code, snippet.__dict__)|' "$run" > "$run.$$" 2>/dev/null && mv -f "$run.$$" "$run" 2>/dev/null || rm -f "$run.$$"
 fi
-# 0.1.13 press_key sends a printable key's text as a separate char event, so a page that cancels the keydown (a "?"
+# press_key sends a printable key's text as a separate char event, so a page that cancels the keydown (a "?"
 # shortcut that opens a search box) still got the character. Put the text on keyDown, as Puppeteer does, so Chromium
 # drops it when the page cancels. Changes nothing unless both lines match; swapped in by rename like run.py.
 helpers="$venv/lib/python3.12/site-packages/browser_harness/helpers.py"
@@ -200,33 +189,6 @@ char = '''    if printable_char:
 '''
 if src.count(down) == 1 and src.count(char) == 1:
     open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(down, '**({"text": text} if text else {})').replace(char, ""))
-    os.replace(path + ".tmp%d" % os.getpid(), path)
-PY
-fi
-# 0.1.13 switch_tab attaches a new CDP session on every call and the daemon never detaches the old one, so calls on
-# the same tab piled up sessions, and a viewport override set on a dropped one came back after every reload (#1215).
-# Keep the daemon's session when it is already on the requested tab and still answers; anything else attaches as
-# before. Switching between tabs still leaves sessions until upstream fixes it. Swapped in by rename like run.py.
-if grep -qsF '_send({"meta": "set_session", "session_id": sid, "target_id": target_id})' "$helpers" && ! grep -qsF 'Cloudroom (#1215)' "$helpers"; then
-  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
-import os, sys
-path = sys.argv[1]
-src = open(path).read()
-attach = '''    sid = cdp("Target.attachToTarget", targetId=target_id, flatten=True)["sessionId"]
-    _send({"meta": "set_session", "session_id": sid, "target_id": target_id})
-'''
-reuse = '''    # Cloudroom (#1215): keep the daemon's live session on this tab instead of attaching another.
-    try:
-        status = _send({"meta": "connection_status"})
-        if status.get("target_id") == target_id and status.get("session_id"):
-            cdp("Runtime.evaluate", session_id=status["session_id"], expression="0")
-            _mark_tab()
-            return status["session_id"]
-    except Exception:
-        pass
-'''
-if src.count(attach) == 1:
-    open(path + ".tmp%d" % os.getpid(), "w").write(src.replace(attach, reuse + attach))
     os.replace(path + ".tmp%d" % os.getpid(), path)
 PY
 fi
@@ -253,7 +215,7 @@ named = '''    try:
         def ask(req):
             c, token = ipc.connect(NAME, timeout=1)
             try:
-                return ipc.request(c, token, req)
+                return ipc.request(c, token, {**req, "owner": OWNER})
             finally:
                 c.close()
         try:
@@ -271,7 +233,7 @@ if src.count(ret) == 1:
     os.replace(path + ".tmp%d" % os.getpid(), path)
 PY
 fi
-# 0.1.13 click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
+# 0.1.15 click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
 # which behavioral WAFs flag as robotic. Move along a short curve first and hold briefly. Swapped in by rename.
 if [ -f "$helpers" ] && ! grep -qsF 'Cloudroom (click approach)' "$helpers"; then
   "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
@@ -304,12 +266,11 @@ if src.count(old) == 1:
 PY
 fi
 
-# 0.1.13 retries a daemon that exits at startup three times, then reports only "didn't come up", so the
-# daemon's own reason (such as Chrome's remote debugging being off) never reached the agent. Add a fixed
-# hint when the log bytes this start wrote contain a known failure. Log text is never shown, so nothing in
-# it can leak. Runs once and swaps the file in by rename; skips itself once a release changes these lines.
+# Add a fixed Cloudroom hint when a startup failure matches a known cause (such as macOS TCC blocking
+# DevToolsActivePort or remote debugging being off). Log text is never shown, so nothing in it can leak.
+# Runs once and swaps the file in by rename; skips itself once a release changes these lines.
 admin="$venv/lib/python3.12/site-packages/browser_harness/admin.py"
-if grep -qs '^    raise RuntimeError(f"daemon .* come up -- check {ipc.log_path(name or NAME)}")$' "$admin"; then
+if [ -f "$admin" ] && ! grep -qsF '_CLOUDROOM_HINTS' "$admin"; then
   "$venv/bin/python" - "$admin" <<'PY' 2>/dev/null || true
 import os, sys
 path = sys.argv[1]
@@ -351,16 +312,19 @@ def _cloudroom_hint(name, before):
     return ""
 '''
 nl = chr(10)
-spawn = "                    p = subprocess.Popen("
+spawn = "                p = subprocess.Popen("
+early = '        raise RuntimeError(msg or f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}")'
 final = '    raise RuntimeError(f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}")'
-anchors = ("def ensure_daemon(wait=None, name=None, env=None):", spawn, final)
+anchors = ("def ensure_daemon(wait=None, name=None, env=None):", spawn, early, final)
 if all(lines.count(a) == 1 for a in anchors):
     out = []
     for line in lines:
         if line == anchors[0]:
             out.append(helpers)
         elif line == spawn:
-            out.append("                    cloudroom_log = _cloudroom_log_state(name)")
+            out.append("                cloudroom_log = _cloudroom_log_state(name)")
+        elif line == early:
+            line = '        raise RuntimeError((msg or f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}") + _cloudroom_hint(name, locals().get("cloudroom_log")))'
         elif line == final:
             line = line[:-1] + ' + _cloudroom_hint(name, locals().get("cloudroom_log")))'
         out.append(line)
@@ -369,29 +333,7 @@ if all(lines.count(a) == 1 for a in anchors):
     os.replace(tmp, path)
 PY
 fi
-# Upgrade existing installs whose admin.py already had the older Chrome-only _CLOUDROOM_HINTS (#1115).
-if [ -f "$admin" ] && grep -qsF 'Ask the user to open chrome://inspect/#remote-debugging in Chrome' "$admin"; then
-  "$venv/bin/python" -I - "$admin" <<'PY' 2>/dev/null || true
-import os, sys
-path = sys.argv[1]
-src = open(path, encoding="utf-8").read()
-old = '''_CLOUDROOM_HINTS = (
-    ((b"Operation not permitted", b"DevToolsActivePort"), "macOS blocked reading a browser profile folder. Ask the user to turn on Full Disk Access for Cloudroom (System Settings > Privacy & Security > Full Disk Access), then quit and reopen Cloudroom."),
-    ((b"chrome://inspect/#remote-debugging",), "Chrome is running without remote debugging. Ask the user to open chrome://inspect/#remote-debugging in Chrome and tick 'Allow remote debugging for this browser instance', then retry."),
-    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open Chrome, then retry."),
-)'''
-new = '''_CLOUDROOM_HINTS = (
-    ((b"Operation not permitted", b"DevToolsActivePort"), "macOS blocked reading a browser profile folder. Run 'room-cli computer-use setup --browser' so the user can turn on Full Disk Access (System Settings > Privacy & Security > Full Disk Access) and remote debugging, then quit and reopen Cloudroom."),
-    ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),
-    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open their browser (Chrome, Brave, Edge, Arc, Dia, or Comet), then retry."),
-)'''
-if old in src:
-    tmp = f"{path}.{os.getpid()}"
-    open(tmp, "w", encoding="utf-8").write(src.replace(old, new, 1))
-    os.replace(tmp, path)
-PY
-fi
-# 0.1.13 mac-approve sees only English Google Chrome sheets on the current Space, yet its not-found answer said to
+# 0.1.15 mac-approve sees only English sheets on the current Space, yet its not-found answer said to
 # run it again, so agents looped while the sheet waited elsewhere (#1295). Say to ask the user instead. Swapped in by
 # rename like run.py; skips itself once a release changes the line.
 mac="$venv/lib/python3.12/site-packages/browser_harness/macos.py"
@@ -400,14 +342,14 @@ if grep -qs "$old" "$mac"; then
   sed "s|$old|the Allow sheet was not found here: it can be on another Space or desktop, in another language, or in a browser other than Google Chrome. Do not run mac-approve again. Ask the user to switch to the browser and click Allow; the waiting browser command then continues. If they see no prompt, retry the browser command once|" "$mac" > "$mac.$$" 2>/dev/null && mv -f "$mac.$$" "$mac" 2>/dev/null || rm -f "$mac.$$"
 fi
 # Chrome rejects a connection at once, with no popup, while it has no open window (a Mac keeps Chrome running after its
-# last window closes), so every retry failed with 0.1.13's bare "ended before approval" (#1702). Name the fix. Swapped in
+# last window closes), so every retry failed with 0.1.15's bare "ended before approval" (#1702). Name the fix. Swapped in
 # by rename like run.py; skips itself once a release changes the line.
 old='^                    "browser-harness did not retry or create another connection[.]"$'
 new='                    "browser-harness did not retry or create another connection. Chrome rejects the connection at once, with no popup, when it has no open browser window. Ask the user to open a Chrome window and confirm, then retry once; they click Allow on the popup that appears. Do not retry before they confirm."'
 if grep -qs "$old" "$admin"; then
   sed "s|$old|$new|" "$admin" > "$admin.$$" 2>/dev/null && mv -f "$admin.$$" "$admin" 2>/dev/null || rm -f "$admin.$$"
 fi
-# 0.1.13 waits with no time limit while Chrome's Allow popup is open, so an unattended run hung until something killed it
+# 0.1.15 waits with no time limit while Chrome's Allow popup is open, so an unattended run hung until something killed it
 # (#2521). Give up after 90 s, under agents' usual 2-minute command limit: upstream's permission-blocked error then fires
 # and the pending daemon keeps the popup up, so a later click still connects. Swapped in by rename like run.py; skips
 # itself once a release changes the line.
@@ -419,7 +361,7 @@ if grep -qs "$old" "$admin"; then
   sed -e "s|$old|$new|" -e "s|$old_msg|$new_msg|" "$admin" > "$admin.$$" 2>/dev/null && mv -f "$admin.$$" "$admin" 2>/dev/null || rm -f "$admin.$$"
 fi
 
-# 0.1.13 reads BU_CDP_URL as an HTTP address and polls its /json/version, so a WebSocket address there, such as a
+# 0.1.15 reads BU_CDP_URL as an HTTP address and polls its /json/version, so a WebSocket address there, such as a
 # built-in browser lease's endpoint, failed after 30 s (#1335). Pass a ws:// or wss:// one on as BU_CDP_WS.
 case "$BU_CDP_URL" in ws://* | wss://*) [ -n "$BU_CDP_WS" ] || BU_CDP_WS=$BU_CDP_URL; export BU_CDP_WS; unset BU_CDP_URL ;; esac
 # Use the user's default browser: tell the daemon its profile folder, so it wins over other open
@@ -438,25 +380,75 @@ if [ "$(uname -s)" = Darwin ] && { [ $# -eq 0 ] || [ "$1" = -c ]; } && [ -z "$BU
   [ -z "$app" ] || open -g -b "$app" 2>/dev/null || true
   BH_CLOUDROOM_PREFER_PROFILE=$(printf %s "$browser" | cut -s -d'|' -f1)
   export BH_CLOUDROOM_PREFER_PROFILE
-fi
-# One daemon per thread, so parallel agents never act in each other's tab. Daemons never exit on
-# their own: stop the ones whose thread hasn't used the browser for 2 hours. They restart on next use.
-if [ -z "$BU_NAME" ] && [ -n "$ROOM_THREAD_ID" ]; then
-  BU_NAME=$(printf %s "$ROOM_THREAD_ID" | tr -c 'A-Za-z0-9_-' _ | cut -c1-64)
-  # A thread's own endpoint gets its own daemon: a daemon is reused by name alone, so it kept the first browser (#1275).
-  endpoint=$BU_CDP_WS; [ -n "$endpoint" ] || endpoint=$BU_CDP_URL
-  [ -z "$endpoint" ] || BU_NAME="$(printf %s "$BU_NAME" | cut -c1-53)-$(printf %s "$endpoint" | cksum | cut -d' ' -f1)"
-  export BU_NAME
-  mkdir -p "$home/active"
-  touch "$home/active/$BU_NAME"
-  for idle in $(find "$home/active" -type f -mmin +120 2>/dev/null); do
-    rm -f "$idle"
-    BU_NAME=$(basename "$idle") "$venv/bin/browser-harness" --reload >/dev/null 2>&1 &
+elif [ "$(uname -s)" = Linux ] && { [ $# -eq 0 ] || [ "$1" = -c ]; } && [ -z "$BU_CDP_WS$BU_CDP_URL$BU_NAME" ]; then
+  # Prefer the browser the setup card names (browser-control.ts): the xdg default when the card knows it, else the
+  # first one installed in the card's order (#3130). Each of its folders (native, Flatpak, Snap) ends in this name.
+  case $(timeout 5 xdg-settings get default-web-browser 2>/dev/null | tr A-Z a-z) in
+    google-chrome | google-chrome.desktop | google-chrome-stable.desktop | com.google.chrome.desktop) pref=google-chrome ;;
+    google-chrome-unstable*) pref=google-chrome-unstable ;;
+    chromium* | org.chromium.chromium.desktop) pref=chromium ;;
+    brave-browser-origin*) pref=Brave-Origin ;;
+    brave-browser* | com.brave.browser.desktop) pref=Brave-Browser ;;
+    microsoft-edge* | com.microsoft.edge.desktop) pref=microsoft-edge ;;
+    *) pref= ;;
+  esac
+  dirs=".config/google-chrome .var/app/com.google.Chrome/config/google-chrome .config/google-chrome-unstable
+    .config/chromium .var/app/org.chromium.Chromium/config/chromium snap/chromium/common/chromium
+    .config/BraveSoftware/Brave-Origin .config/BraveSoftware/Brave-Browser .var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser
+    .config/microsoft-edge .var/app/com.microsoft.Edge/config/microsoft-edge"
+  [ -n "$pref" ] || for dir in $dirs; do
+    if [ -d "$HOME/$dir" ]; then pref=$(basename "$dir"); break; fi
   done
-elif [ "$(printf %s "$BU_NAME" | tr -cd 'A-Za-z0-9_-')" = "$BU_NAME" ] && [ -f "$home/active/$BU_NAME" ]; then
-  # Using a per-thread daemon by its explicit name counts as use too (#1174). Other names, such as the
-  # user's own daemons or "default", never get a marker, so cleanup never stops them.
-  touch "$home/active/$BU_NAME"
+  BH_CLOUDROOM_PREFER_PROFILE=$pref
+  export BH_CLOUDROOM_PREFER_PROFILE
+fi
+# One shared daemon for the user's local browser, with BH_OWNER per thread so parallel agents never act
+# in each other's tab and Chrome asks to Allow once per browser run instead of once per thread.
+# An explicit CDP endpoint still gets its own per-thread daemon (#1275), which exits after 2 hours idle.
+if [ -n "$ROOM_THREAD_ID" ]; then
+  thread_key=$(printf %s "$ROOM_THREAD_ID" | tr -c 'A-Za-z0-9_-' _ | cut -c1-64)
+  [ -n "$BH_OWNER" ] || BH_OWNER=$thread_key
+  export BH_OWNER
+  endpoint=$BU_CDP_WS; [ -n "$endpoint" ] || endpoint=$BU_CDP_URL
+  if [ -z "$BU_NAME" ] && [ -n "$endpoint" ]; then
+    BU_NAME="$(printf %s "$thread_key" | cut -c1-53)-$(printf %s "$endpoint" | cksum | cut -d' ' -f1)"
+    [ -n "$BH_IDLE_EXIT" ] || BH_IDLE_EXIT=7200
+    export BU_NAME BH_IDLE_EXIT
+  fi
+fi
+# Light up this thread's blue computer-use indicator in Cloudroom's sidebar without delaying or holding pipes open.
+if [ -n "$ROOM_THREAD_ID" ] && [ -n "$ROOM_SERVER_URL" ]; then
+  case "$1" in
+    skill | --help | -h | --version | -V | --reload | --doctor | doctor | stop | auth | telemetry | recordings | video | --update) ;;
+    *)
+      bh_endpoint=$BU_CDP_WS; [ -n "$bh_endpoint" ] || bh_endpoint=$BU_CDP_URL
+      case "$bh_endpoint" in
+        "" | *://127.0.0.1:* | *://127.0.0.1/* | *://127.0.0.1 | *://localhost:* | *://localhost/* | *://localhost | *://?::1?:* | *://?::1?/* | *://?::1?)
+          case "$BH_CLOUDROOM_PREFER_PROFILE" in
+            *Brave*) bh_app=Brave ;;
+            *Chrome* | *google-chrome*) bh_app=Chrome ;;
+            *Edge* | *microsoft-edge*) bh_app=Edge ;;
+            *Arc*) bh_app=Arc ;;
+            *Dia*) bh_app=Dia ;;
+            *Comet*) bh_app=Comet ;;
+            *Chromium* | *chromium*) bh_app=Chromium ;;
+            *) bh_app= ;;
+          esac
+          bh_cli=$ROOM_CLI
+          [ -x "$bh_cli" ] || bh_cli=$(command -v room-cli 2>/dev/null || true)
+          [ -x "$bh_cli" ] || bh_cli="$HOME/.local/bin/room-cli"
+          [ -x "$bh_cli" ] || bh_cli=/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/room-cli
+          if [ -x "$bh_cli" ]; then
+            if [ -n "$bh_app" ]; then
+              ("$bh_cli" computer-use browser-active --app "$bh_app" </dev/null >/dev/null 2>&1 &)
+            else
+              ("$bh_cli" computer-use browser-active </dev/null >/dev/null 2>&1 &)
+            fi
+          fi
+          ;;
+      esac
+      ;;
+  esac
 fi
 exec "$venv/bin/browser-harness" "$@"
 `;

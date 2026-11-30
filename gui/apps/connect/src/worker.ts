@@ -86,7 +86,8 @@ const LOGIN_TOKEN = /^[\w-]+\.[\w-]+\.[\w-]+$/;
 const MAC_HEADER = "x-cloudroom-mac";
 const EDGE_FALLBACK_HEADER = "x-cloudroom-edge-fallback";
 const PHONE_SESSION_ID_HEADER = "x-cloudroom-phone-session-id";
-const EDGE_STATIC_PATHS = /^\/(?:assets\/.+|sw\.js|app-files\.json|gitlab\.svg)$/;
+const EDGE_STATIC_PATHS = /^\/(?:assets\/.+|edge-plugins\/.+|edge-plugins\.json|sw\.js|app-files\.json|gitlab\.svg)$/;
+const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|secrets|gpu)\/assets\/(app\.js|app\.css)$/;
 // Non-secret browser marker for the offline snippet library. It grants no server access.
 const OFFLINE_COOKIE = "__Host-cloudroom-offline-session";
 const NEXT_COOKIE = "__Host-cloudroom-next";
@@ -870,6 +871,17 @@ async function edgeAppFallback(
   server: Server,
 ): Promise<Response | null> {
   if (!env.ASSETS || (request.method !== "GET" && request.method !== "HEAD")) return null;
+  const pluginAsset = EDGE_PLUGIN_ASSET.exec(pathname);
+  if (pluginAsset) {
+    const origin = new URL(request.url).origin;
+    const asset = await env.ASSETS.fetch(
+      new Request(`${origin}/edge-plugins/${pluginAsset[1]}/${pluginAsset[2]}`, { method: request.method }),
+    ).catch(() => null);
+    if (!asset?.ok) return null;
+    const response = new Response(asset.body, asset);
+    response.headers.set(EDGE_FALLBACK_HEADER, "edge");
+    return response;
+  }
   if (EDGE_STATIC_PATHS.test(pathname) || PUBLIC_APP_FILES.test(pathname)) {
     const asset = await env.ASSETS.fetch(request).catch(() => null);
     if (!asset?.ok) return null;
@@ -957,8 +969,9 @@ async function forward(
       ).response;
   const offline = response.status === 503 && response.headers.get(TUNNEL_OFFLINE_HEADER) === "1";
   const timedOut = response.status === 504 && response.headers.get(TUNNEL_ERROR_HEADER) === "1";
-  const missingAsset = response.status === 404 && pathname.startsWith("/assets/");
-  if ((offline || timedOut || missingAsset) && target === null && !bypassCache) {
+  const isEdgePluginAsset = EDGE_PLUGIN_ASSET.test(pathname);
+  const missingAsset = response.status === 404 && (pathname.startsWith("/assets/") || isEdgePluginAsset);
+  if ((offline || timedOut || missingAsset) && target === null && (!bypassCache || isEdgePluginAsset)) {
     const fallback = await edgeAppFallback(request, pathname, env, server);
     if (fallback) {
       void response.body?.cancel().catch(() => {});

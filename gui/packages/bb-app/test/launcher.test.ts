@@ -1,10 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -13,7 +15,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { waitForProcessExit } from "@cloudroom/config/child-process-exit";
+import {
+  HOST_DAEMON_EXIT_FILE,
+  waitForProcessExit,
+} from "@cloudroom/config/child-process-exit";
 import { resolvePortFromEnv } from "@cloudroom/config/runtime";
 import {
   assertArtifacts,
@@ -29,7 +34,11 @@ import {
   type AppContext,
 } from "../src/context.js";
 import { createJoinEnv, resolveBundledCliLaunch } from "../src/host.js";
-import { waitForHostDaemonStatus } from "../src/processes.js";
+import {
+  daemonLogSize,
+  noteDaemonExit,
+  waitForHostDaemonStatus,
+} from "../src/processes.js";
 import type {
   ManagedProcessName,
   ManagedProcessRun,
@@ -91,6 +100,7 @@ class FakeManagedProcessRun implements ManagedProcessRun {
   readonly id: string;
   readonly processName: ManagedProcessName;
   readonly terminationSignals: NodeJS.Signals[] = [];
+  noteUnexpectedExit?: (result: ProcessExitResult) => void;
   running = true;
   private resolveExit: ResolveFakeManagedProcessExit = () => undefined;
 
@@ -823,6 +833,141 @@ describe("bb-app launcher", () => {
     ).resolves.toEqual({ code: 7, signal: null });
   });
 
+  const shutdown = (reason: string) =>
+    `[21:00:01] INFO: [host-daemon] Shutting down host daemon {"mode":"shutdown","reason":"${reason}"}`;
+  const oom =
+    "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory";
+  // `before`: the log before this daemon started. `rotated`: a rotation emptied the log while it ran.
+  it.each([
+    {
+      label: "a kill",
+      result: { code: null, signal: "SIGKILL" as const },
+      log: [],
+      reason: null,
+    },
+    {
+      label: "its uncaught exception report",
+      result: { code: 1, signal: null },
+      log: [],
+      report: true,
+      reason: "uncaughtException",
+    },
+    {
+      label: "another process's report",
+      result: { code: 1, signal: null },
+      log: [],
+      reason: null,
+    },
+    {
+      label: "V8's out-of-memory abort",
+      result: { code: null, signal: "SIGABRT" as const },
+      log: [oom],
+      reason: "memory",
+    },
+    {
+      label: "V8's out-of-memory abort on Windows",
+      result: { code: 134, signal: null },
+      log: [oom],
+      reason: "memory",
+    },
+    {
+      label: "the shutdown reason it logged",
+      result: { code: 0, signal: null },
+      log: [shutdown("SIGTERM")],
+      reason: "SIGTERM",
+    },
+    {
+      // Windows logs in color.
+      label: "the shutdown reason it logged in color",
+      result: { code: 0, signal: null },
+      log: [
+        '\u001b[36m[host-daemon] Shutting down host daemon\u001b[39m \u001b[90m{"reason":"self-update"}\u001b[39m',
+      ],
+      reason: "self-update",
+    },
+    // At the warn log level it logs nothing of its own.
+    {
+      label: "an older daemon's shutdown",
+      result: { code: null, signal: "SIGKILL" as const },
+      before: [shutdown("SIGTERM")],
+      log: [],
+      reason: null,
+    },
+    {
+      label: "its shutdown after a rotation",
+      result: { code: 0, signal: null },
+      before: ["x".repeat(4_096)],
+      rotated: true,
+      log: [shutdown("SIGTERM")],
+      reason: "SIGTERM",
+    },
+  ])(
+    "notes how a host daemon died from $label",
+    ({ result, before, rotated, log, report, reason }) => {
+      const logDir = mkdtempSync(join(tmpdir(), "bb-app-daemon-exit-"));
+      try {
+        const startedAt = Date.now() - 5_000;
+        const logPath = join(logDir, "host-daemon-stdio.log");
+        const lines = (items: string[] = []) =>
+          items.map((line) => `${line}\n`).join("");
+        writeFileSync(logPath, lines(before));
+        const logOffset = daemonLogSize(logDir);
+        (rotated ? writeFileSync : appendFileSync)(logPath, lines(log));
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        // Another process's report never counts.
+        writeFileSync(
+          join(
+            logDir,
+            `process-host-daemon-uncaughtException-${stamp}-other.json`,
+          ),
+          JSON.stringify({ pid: 4_321 }),
+        );
+        if (report)
+          writeFileSync(
+            join(
+              logDir,
+              `process-host-daemon-uncaughtException-${stamp}-own.json`,
+            ),
+            JSON.stringify({ pid: 1_234 }),
+          );
+        noteDaemonExit({
+          logDir,
+          hostId: "host-1",
+          pid: 1_234,
+          startedAt,
+          logOffset,
+          result,
+        });
+        const exit = JSON.parse(
+          readFileSync(join(logDir, HOST_DAEMON_EXIT_FILE), "utf8"),
+        ) as Record<string, unknown>;
+        expect(exit).toMatchObject({
+          hostId: "host-1",
+          ...result,
+          reason,
+          uptimeS: 5,
+        });
+        expect(exit.totalMb).toBeGreaterThan(0);
+        // A symlink at its name is never written through.
+        const outside = join(logDir, "outside.txt");
+        writeFileSync(outside, "user file");
+        rmSync(join(logDir, HOST_DAEMON_EXIT_FILE));
+        symlinkSync(outside, join(logDir, HOST_DAEMON_EXIT_FILE));
+        noteDaemonExit({
+          logDir,
+          hostId: "host-1",
+          pid: 1_234,
+          startedAt,
+          logOffset,
+          result,
+        });
+        expect(readFileSync(outside, "utf8")).toBe("user file");
+      } finally {
+        rmSync(logDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("keeps daemon running and starts only a new server after server exit", async () => {
     const supervisor = createFakeSupervisor();
     const initialServerRun = supervisor.serverRuns[0];
@@ -870,12 +1015,15 @@ describe("bb-app launcher", () => {
       startServer: supervisor.serverStart,
     });
 
+    const noted: ProcessExitResult[] = [];
+    initialDaemonRun.noteUnexpectedExit = (result) => noted.push(result);
     initialDaemonRun.exitWith({ code: 1, signal: null });
     const nextDaemonRun = await waitForProcessReplacement({
       currentRun: () => supervisor.processes.daemon,
       previousRun: initialDaemonRun,
     });
 
+    expect(noted).toEqual([{ code: 1, signal: null }]);
     expect(initialDaemonRun.running).toBe(false);
     expect(initialServerRun.running).toBe(true);
     expect(supervisor.processes.server).toBe(initialServerRun);
@@ -903,6 +1051,9 @@ describe("bb-app launcher", () => {
       startServer: supervisor.serverStart,
     });
 
+    initialDaemonRun.noteUnexpectedExit = () => {
+      throw new Error("a stop on purpose is not a death");
+    };
     supervisor.setShutdownRequested(true);
     await stopAll(supervisor.processes, "SIGINT");
 

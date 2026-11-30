@@ -378,6 +378,7 @@ export class CloudLifecycle {
       projectInitialPrompt(tx, thread.id);
       appendStartProgress(tx, thread.id, [cloudStep(true)], "active", true);
     });
+    this.rt.sandboxes.firstWakeHints(thread.id, { harness: thread.providerId });
     this.rt.notify(thread.id, ["client/turn/requested", "system/thread-provisioning"]);
     this.hooks.start();
     void this.hooks.deliver(thread.id).catch(() => {});

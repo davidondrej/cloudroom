@@ -1,22 +1,15 @@
-import { Command } from "commander";
 import type { ThreadTimelinePendingTodos } from "@cloudroom/domain";
 import { BbRequestTimeoutError } from "@cloudroom/sdk";
+import type { Command } from "commander";
 import { action } from "../action.js";
-import {
-  resolveContextSnapshot,
-  type ContextSnapshot,
-} from "../context-env.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../client.js";
+import { resolveContextSnapshot, type ContextSnapshot } from "../context-env.js";
+import { fetchEnvironmentInfo, printEnvironmentInfo, type ThreadEnvironmentInfo } from "./environment-helpers.js";
 import { outputJson } from "./helpers.js";
-import {
-  type ThreadEnvironmentInfo,
-  fetchEnvironmentInfo,
-  printEnvironmentInfo,
-} from "./environment-helpers.js";
-import { printPendingTodos } from "./thread/pending-todos.js";
 import { cloudIssue, cloudIssueText, type CloudIssue } from "./thread/helpers.js";
+import { printPendingTodos } from "./thread/pending-todos.js";
 
-interface StatusPayload {
+interface StatusOutput {
   serverUrl: string;
   dataDir: string | null;
   project: { id: string; name: string } | null;
@@ -34,34 +27,28 @@ interface StatusPayload {
     status: string;
     title: string | null;
     archivedAt: number | null;
-    /** Why a Cloud child that hasn't started yet is still waiting. */
     cloud?: CloudIssue;
   }> | null;
   pendingTodos: ThreadTimelinePendingTodos | null;
   pluginsNeedingAttention: Array<{ id: string; status: string }>;
 }
 
-interface StatusCommandOptions {
-  json?: boolean;
-}
-
-type ResolveServerUrl = () => string;
-type ResolveStatusContext = () => ContextSnapshot;
+const UNHEALTHY_PLUGIN_STATES = new Set(["incompatible", "error", "missing"]);
 
 export function registerStatusCommand(
   program: Command,
-  getUrl: ResolveServerUrl,
-  getContext: ResolveStatusContext = resolveContextSnapshot,
+  getUrl: () => string,
+  getContext: () => ContextSnapshot = resolveContextSnapshot,
 ): void {
   program
     .command("status")
     .description("Show current context")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: StatusCommandOptions) => {
-        const context = getContext();
-
-        const payload: StatusPayload = {
+      action(async (opts: { json?: boolean }) => {
+        const ctx = getContext();
+        const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
+        const out: StatusOutput = {
           serverUrl: getUrl(),
           dataDir: null,
           project: null,
@@ -71,145 +58,118 @@ export function registerStatusCommand(
           pluginsNeedingAttention: [],
         };
 
-        let serverAvailable = false;
-        const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
-
+        let online = false;
         try {
-          payload.dataDir = (await sdk.system.config()).dataDir;
-          serverAvailable = true;
-        } catch (error) {
-          if (error instanceof BbRequestTimeoutError) throw error;
+          out.dataDir = (await sdk.system.config()).dataDir;
+          online = true;
+        } catch (err) {
+          if (err instanceof BbRequestTimeoutError) throw err;
         }
 
-        if (serverAvailable) {
+        if (online) {
           const { plugins } = await sdk.plugins.list();
-          payload.pluginsNeedingAttention = plugins
-            .filter(
-              (p) =>
-                p.enabled &&
-                !p.isOrphanedBuiltin &&
-                ["incompatible", "error", "missing"].includes(p.status),
-            )
+          out.pluginsNeedingAttention = plugins
+            .filter((p) => p.enabled && !p.isOrphanedBuiltin && UNHEALTHY_PLUGIN_STATES.has(p.status))
             .map((p) => ({ id: p.id, status: p.status }));
         }
 
-        if (context.projectId || context.threadId) {
-          const status = await sdk.status.get({
-            projectId: context.projectId,
-            threadId: context.threadId,
-          });
-
-          if (status.project) {
-            payload.project = {
-              id: status.project.id,
-              name: status.project.name,
-            };
-            serverAvailable = true;
+        if (ctx.projectId || ctx.threadId) {
+          const snap = await sdk.status.get({ projectId: ctx.projectId, threadId: ctx.threadId });
+          if (snap.project) {
+            out.project = { id: snap.project.id, name: snap.project.name };
+            online = true;
           }
-
-          if (status.thread) {
-            let environmentInfo: ThreadEnvironmentInfo | null = null;
-            if (status.thread.environmentId) {
-              environmentInfo = await fetchEnvironmentInfo({
-                environmentId: status.thread.environmentId,
-                sdk,
-              });
-            }
-
-            payload.pendingTodos = status.pendingTodos;
-            payload.thread = {
-              id: status.thread.id,
-              status: status.thread.status,
-              title: status.thread.title ?? null,
-              pinnedAt: status.thread.pinnedAt,
-              archivedAt: status.thread.archivedAt,
-              parentThreadId: status.thread.parentThreadId ?? null,
-              environment: environmentInfo,
+          if (snap.thread) {
+            const envInfo = snap.thread.environmentId
+              ? await fetchEnvironmentInfo({ environmentId: snap.thread.environmentId, sdk })
+              : null;
+            out.pendingTodos = snap.pendingTodos;
+            out.thread = {
+              id: snap.thread.id,
+              status: snap.thread.status,
+              title: snap.thread.title ?? null,
+              pinnedAt: snap.thread.pinnedAt,
+              archivedAt: snap.thread.archivedAt,
+              parentThreadId: snap.thread.parentThreadId ?? null,
+              environment: envInfo,
             };
-            serverAvailable = true;
+            online = true;
 
-            if (status.childThreads) {
-              // Only Cloud children not started yet are asked, briefly and best effort: the status above is already known.
-              payload.childThreads = await Promise.all(status.childThreads.map(async (thread) => {
-                const cloud = thread.executionTarget === "cloud" && ["pending", "starting"].includes(thread.status) && thread.archivedAt == null
-                  ? cloudIssue(await sdk.cloudroom.threadStatus(thread.id, AbortSignal.timeout(5_000)).catch(() => null))
-                  : null;
-                return { id: thread.id, status: thread.status, title: thread.title ?? null, archivedAt: thread.archivedAt ?? null, ...(cloud ? { cloud } : {}) };
-              }));
+            if (snap.childThreads) {
+              out.childThreads = await Promise.all(
+                snap.childThreads.map(async (child) => {
+                  const needsCloud =
+                    child.executionTarget === "cloud" &&
+                    (child.status === "pending" || child.status === "starting") &&
+                    child.archivedAt == null;
+                  const issue = needsCloud
+                    ? cloudIssue(await sdk.cloudroom.threadStatus(child.id, AbortSignal.timeout(5_000)).catch(() => null))
+                    : null;
+                  return {
+                    id: child.id,
+                    status: child.status,
+                    title: child.title ?? null,
+                    archivedAt: child.archivedAt ?? null,
+                    ...(issue ? { cloud: issue } : {}),
+                  };
+                }),
+              );
             }
           }
         }
 
-        if (outputJson(opts, payload)) return;
+        if (outputJson(opts, out)) return;
 
-        console.log(`Cloudroom server: ${payload.serverUrl}`);
+        console.log(`Cloudroom server: ${out.serverUrl}`);
         console.log("");
 
-        if (serverAvailable && payload.project) {
-          console.log(
-            `Project: ${payload.project.name} (${payload.project.id})`,
-          );
-        } else if (context.projectId) {
-          console.log(`Project: ${context.projectId}`);
-        } else {
-          console.log("Project: (not set)");
-        }
+        if (online && out.project) console.log(`Project: ${out.project.name} (${out.project.id})`);
+        else if (ctx.projectId) console.log(`Project: ${ctx.projectId}`);
+        else console.log("Project: (not set)");
 
         console.log("");
 
-        if (serverAvailable && payload.thread) {
-          console.log(`Thread: ${payload.thread.id}`);
-          console.log(
-            `  Status: ${payload.thread.status}${payload.thread.archivedAt !== null ? " (archived)" : ""}`,
-          );
-          if (payload.thread.title) {
-            console.log(`  Title: ${payload.thread.title}`);
-          }
-          if (payload.thread.pinnedAt !== null) {
-            console.log(
-              `  Pinned: ${new Date(payload.thread.pinnedAt).toLocaleString()}`,
-            );
-          }
-          if (payload.thread.parentThreadId) {
-            console.log(`  Parent: ${payload.thread.parentThreadId}`);
-          }
-          if (payload.thread.environment) {
-            printEnvironmentInfo(payload.thread.environment);
-          }
+        if (online && out.thread) {
+          const t = out.thread;
+          console.log(`Thread: ${t.id}`);
+          console.log(`  Status: ${t.status}${t.archivedAt !== null ? " (archived)" : ""}`);
+          if (t.title) console.log(`  Title: ${t.title}`);
+          if (t.pinnedAt !== null) console.log(`  Pinned: ${new Date(t.pinnedAt).toLocaleString()}`);
+          if (t.parentThreadId) console.log(`  Parent: ${t.parentThreadId}`);
+          if (t.environment) printEnvironmentInfo(t.environment);
 
-          if (payload.childThreads && payload.childThreads.length > 0) {
+          if (out.childThreads && out.childThreads.length > 0) {
             console.log("");
-            console.log(`Child threads: ${payload.childThreads.length}`);
-            for (const mt of payload.childThreads) {
-              const title = mt.title ? `"${mt.title}"` : "";
-              const archived = mt.archivedAt !== null ? " (archived)" : "";
-              console.log(`  ${mt.id}  ${mt.status}${archived}  ${title}`);
-              const note = cloudIssueText(mt.cloud ?? null);
-              if (note) console.log(`    Cloud: ${note}`);
+            console.log(`Child threads: ${out.childThreads.length}`);
+            for (const c of out.childThreads) {
+              const titleText = c.title ? `"${c.title}"` : "";
+              const archTag = c.archivedAt !== null ? " (archived)" : "";
+              console.log(`  ${c.id}  ${c.status}${archTag}  ${titleText}`);
+              const cloudNote = cloudIssueText(c.cloud ?? null);
+              if (cloudNote) console.log(`    Cloud: ${cloudNote}`);
             }
           }
-
-          printPendingTodos(payload.pendingTodos);
-        } else if (context.threadId) {
-          console.log(`Thread: ${context.threadId}`);
+          printPendingTodos(out.pendingTodos);
+        } else if (ctx.threadId) {
+          console.log(`Thread: ${ctx.threadId}`);
         } else {
           console.log("Thread: (not set)");
         }
 
-        if (payload.dataDir) {
+        if (out.dataDir) {
           console.log("");
-          console.log(`Data dir: ${payload.dataDir}`);
+          console.log(`Data dir: ${out.dataDir}`);
         }
 
-        const attention = payload.pluginsNeedingAttention;
-        if (attention.length > 0) {
+        const broken = out.pluginsNeedingAttention;
+        if (broken.length > 0) {
           console.log("");
-          console.log(
-            `${attention.length} plugin${attention.length === 1 ? "" : "s"} not running (${attention.map((p) => `${p.id}: ${p.status}`).join(", ")}). Run room-cli plugin list.`,
-          );
+          const plural = broken.length === 1 ? "" : "s";
+          const summary = broken.map((p) => `${p.id}: ${p.status}`).join(", ");
+          console.log(`${broken.length} plugin${plural} not running (${summary}). Run room-cli plugin list.`);
         }
 
-        if (!context.projectId && !context.threadId) {
+        if (!ctx.projectId && !ctx.threadId) {
           console.log("");
           console.log("Tip: run room-cli guide for help getting started.");
         }

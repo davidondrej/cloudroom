@@ -58,7 +58,21 @@ const threadHostSchema = z.object({
   host: z.object({ id: z.string() }).nullable().optional(),
   providerId: z.string().nullable().optional(),
   executionTarget: z.string().nullable().optional(),
+  status: z.string().nullable().optional(),
 });
+
+function parseBrowserAppName(argv: string[]): string | null {
+  for (let index = 1; index < argv.length; index++) {
+    if (argv[index] === "--app") {
+      const value = argv[++index]?.trim();
+      if (value) return value.slice(0, 64);
+      continue;
+    }
+    const value = argv[index]?.trim();
+    if (value && !value.startsWith("-")) return value.slice(0, 64);
+  }
+  return null;
+}
 
 export function decideGate(args: {
   tool: string;
@@ -238,7 +252,13 @@ export default async function computerUsePlugin(room: BbPluginApi) {
   const track = (name: string, properties: Record<string, string | number | boolean | null>) =>
     room.experimental_telemetry.capture(name, { execution: "local", ...properties });
   const busy = new Map<string, { threadId: string; at: number }>();
-  const active = new Map<string, { hostId: string; appName: string | null }>();
+  const active = new Map<
+    string,
+    { hostId: string; appName: string | null; hasDriver: boolean }
+  >();
+  const releaseGen = new Map<string, number>();
+  const bumpReleaseGen = (threadId: string) =>
+    releaseGen.set(threadId, (releaseGen.get(threadId) ?? 0) + 1);
   const threadGrantedKey = (threadId: string) => `${THREAD_GRANTED_PREFIX}${encodeURIComponent(threadId)}`;
   const legacyThreadKey = (threadId: string) => `thread/${encodeURIComponent(threadId)}`;
 
@@ -250,17 +270,31 @@ export default async function computerUsePlugin(room: BbPluginApi) {
   });
   const publishActive = () =>
     room.realtime.publish(ACTIVE_CHANGED_CHANNEL, activeSnapshot());
-  const markActive = (threadId: string, hostId: string, appName: string | null) => {
+  const markActive = (
+    threadId: string,
+    hostId: string,
+    appName: string | null,
+    hasDriver = true,
+  ) => {
     const prev = active.get(threadId);
     const nextApp = appName ?? prev?.appName ?? null;
-    if (prev && prev.hostId === hostId && prev.appName === nextApp) return;
-    active.set(threadId, { hostId, appName: nextApp });
-    publishActive();
+    const nextDriver = hasDriver || (prev?.hasDriver ?? false);
+    if (
+      prev &&
+      prev.hostId === hostId &&
+      prev.appName === nextApp &&
+      prev.hasDriver === nextDriver
+    ) {
+      return;
+    }
+    active.set(threadId, { hostId, appName: nextApp, hasDriver: nextDriver });
+    if (!prev || prev.appName !== nextApp) publishActive();
   };
-  const clearActive = (hostId?: string) => {
+  const clearActive = (hostId?: string, driverOnly = false) => {
     let changed = false;
     for (const [threadId, entry] of active) {
       if (hostId && entry.hostId !== hostId) continue;
+      if (driverOnly && !entry.hasDriver) continue;
       active.delete(threadId);
       changed = true;
     }
@@ -317,6 +351,7 @@ export default async function computerUsePlugin(room: BbPluginApi) {
       hostId: thread.host?.id ?? (cloud ? await localHostId(true) : null),
       provider: thread.providerId ?? null,
       cloud,
+      status: thread.status ?? null,
     };
   }
 
@@ -668,9 +703,22 @@ export default async function computerUsePlugin(room: BbPluginApi) {
   async function runCli(argv: string[], ctx: PluginCliContext): Promise<PluginCliResult> {
     const threadId = ctx.threadId;
     if (!threadId) return fail("no_thread", "Run this from a Cloudroom thread (ROOM_THREAD_ID is not set).");
-    const { hostId, provider, cloud } = await threadInfo(threadId);
+    const gen = releaseGen.get(threadId) ?? 0;
+    const { hostId, provider, cloud, status } = await threadInfo(threadId);
     if (!hostId) return fail("no_host", "This thread has no connected computer to control.");
     switch (argv[0]) {
+      case "browser-active": {
+        // Ignore pings that raced with release() or arrived after the turn ended so a finished thread never gets stuck blue.
+        if (
+          (releaseGen.get(threadId) ?? 0) !== gen ||
+          (status !== null && status !== "active" && status !== "starting")
+        ) {
+          return { exitCode: 0, stdout: "" };
+        }
+        const appName = parseBrowserAppName(argv) ?? active.get(threadId)?.appName ?? "Browser";
+        markActive(threadId, hostId, appName, false);
+        return { exitCode: 0, stdout: "" };
+      }
       case "status": {
         const current = await settings(hostId);
         const allowed = await isThreadGranted(threadId);
@@ -755,7 +803,7 @@ export default async function computerUsePlugin(room: BbPluginApi) {
     async restart() {
       const hostId = await localHostId();
       if (hostId) {
-        clearActive(hostId);
+        clearActive(hostId, true);
         await host.call("restart", {}, { hostId });
       }
       return settings(hostId);
@@ -763,25 +811,29 @@ export default async function computerUsePlugin(room: BbPluginApi) {
   });
 
   host.experimental_onWorkerExit(() => {
-    clearActive();
+    clearActive(undefined, true);
     track("computer_use_crash", { component: "host_worker" });
   });
 
   // Computer use lasts one turn: when it ends, the thread's driver session ends too,
   // and the driver (with its screen capture) stops once no other thread uses it.
   async function release(threadId: string) {
+    bumpReleaseGen(threadId);
     for (const [key, holder] of busy) if (holder.threadId === threadId) busy.delete(key);
     const entry = active.get(threadId);
     if (!entry) return;
     active.delete(threadId);
     publishActive();
-    await host.call("release", { session: sessionFor(threadId) }, { hostId: entry.hostId }).catch(() => {});
+    if (entry.hasDriver) {
+      await host.call("release", { session: sessionFor(threadId) }, { hostId: entry.hostId }).catch(() => {});
+    }
   }
 
   for (const event of ["thread.idle", "thread.failed"] as const)
     room.events.on(event, ({ thread }) => release(thread.id));
   for (const event of ["thread.archived", "thread.deleted"] as const) {
     room.events.on(event, async ({ thread }) => {
+      bumpReleaseGen(thread.id);
       await room.storage.kv.delete(threadGrantedKey(thread.id));
       await room.storage.kv.delete(legacyThreadKey(thread.id));
       await release(thread.id);

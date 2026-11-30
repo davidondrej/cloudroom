@@ -1,6 +1,6 @@
 import { Command } from "commander";
-import { threadStatusValues } from "@cloudroom/domain";
 import { CALLER_PROOF_TIMED_OUT_MESSAGE } from "@cloudroom/config/caller-proof";
+import { threadStatusValues } from "@cloudroom/domain";
 import { BbRequestTimeoutError } from "@cloudroom/sdk";
 import { action } from "../../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
@@ -9,32 +9,53 @@ import { getErrorMessage, joinValues, outputJson } from "../helpers.js";
 import { parseStatus } from "./count.js";
 import { pickFields, printJsonLines, printThreadTable } from "./list-output.js";
 
-interface ThreadListCommandOptions {
-  environment?: string;
-  project?: string;
-  parentThread?: string;
-  archived?: boolean;
-  includeArchived?: boolean;
-  section?: string;
-  unsectioned?: boolean;
-  json?: boolean;
-  includeHidden?: boolean;
-  status?: string;
-  provider?: string;
-  machine?: string;
-  pinned?: boolean;
-  sort: string;
-  limit?: string;
+const TABLE_PAGE_LIMIT = 50;
+const JSON_TIP_THRESHOLD = 100;
+const VALID_SORTS = ["updated", "created"] as const;
+const VALID_MACHINES = ["local", "cloud"] as const;
+
+interface ListFlags {
   all?: boolean;
+  archived?: boolean;
+  environment?: string;
   fields?: string;
+  includeArchived?: boolean;
+  includeHidden?: boolean;
+  json?: boolean;
+  limit?: string;
+  machine?: string;
+  parentThread?: string;
+  pinned?: boolean;
+  project?: string;
+  provider?: string;
+  section?: string;
+  sort: string;
+  status?: string;
+  unsectioned?: boolean;
 }
 
-/** The table is for reading, so it stops here unless --limit or --all says otherwise. */
-const DEFAULT_TABLE_ROWS = 50;
-/** Past this many full JSON records, the command suggests a smaller output. */
-const LARGE_JSON_ROWS = 100;
-const SORT_ORDERS = ["updated", "created"] as const;
-const MACHINES = ["local", "cloud"] as const;
+function parsePositiveWholeNumber(raw: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(
+      `Invalid --limit value '${raw}'. Expected a positive whole number.`,
+    );
+  }
+  return n;
+}
+
+function parseEnumFlag<T extends string>(
+  flag: string,
+  raw: string,
+  allowed: readonly T[],
+): T {
+  const trimmed = raw.trim();
+  const match = allowed.find((item) => item === trimmed);
+  if (match !== undefined) return match;
+  throw new Error(
+    `Invalid ${flag} value '${raw}'. Expected ${joinValues(allowed)}.`,
+  );
+}
 
 export function registerListCommand(
   parent: Command,
@@ -43,7 +64,7 @@ export function registerListCommand(
   parent
     .command("list")
     .description(
-      `List open (unarchived) threads, most recently updated first. The table shows ${DEFAULT_TABLE_ROWS}; --json prints every match`,
+      `List open (unarchived) threads, most recently updated first. The table shows ${TABLE_PAGE_LIMIT}; --json prints every match`,
     )
     .option("--project <id>", "Filter by project ID (defaults to all projects)")
     .option(
@@ -62,14 +83,14 @@ export function registerListCommand(
     .option("--include-hidden", "Include hidden threads")
     .option("--sort <order>", "Newest first by: updated or created", "updated")
     .option("--limit <count>", "Maximum threads to print")
-    .option("--all", `Print every thread, not just ${DEFAULT_TABLE_ROWS}`)
+    .option("--all", `Print every thread, not just ${TABLE_PAGE_LIMIT}`)
     .option("--json", "Print machine-readable JSON output")
     .option(
       "--fields <keys>",
       "Print only these comma-separated JSON keys, one thread per line (implies --json)",
     )
     .action(
-      action(async (opts: ThreadListCommandOptions) => {
+      action(async (opts: ListFlags) => {
         const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
         const projectId = resolveExplicitIdFlag({
           flagName: "--project flag",
@@ -83,6 +104,11 @@ export function registerListCommand(
           flagName: "--environment",
           value: opts.environment,
         });
+        const sectionId = resolveExplicitIdFlag({
+          flagName: "--section",
+          value: opts.section,
+        });
+
         if (opts.section && opts.unsectioned) {
           throw new Error("Cannot combine --section with --unsectioned.");
         }
@@ -92,20 +118,15 @@ export function registerListCommand(
         if (opts.all && opts.limit !== undefined) {
           throw new Error("Cannot combine --all with --limit.");
         }
-        const sectionId = resolveExplicitIdFlag({
-          flagName: "--section",
-          value: opts.section,
-        });
-        const json = opts.json === true || opts.fields !== undefined;
-        // JSON has no default cap: scripts pipe it and need every match.
-        const limit = opts.all
-          ? undefined
-          : opts.limit !== undefined
-            ? parseLimit(opts.limit)
-            : json
-              ? undefined
-              : DEFAULT_TABLE_ROWS;
-        const found = await sdk.threads.list({
+
+        const wantJson = opts.json === true || opts.fields !== undefined;
+        let cap: number | undefined;
+        if (!opts.all) {
+          if (opts.limit !== undefined) cap = parsePositiveWholeNumber(opts.limit);
+          else if (!wantJson) cap = TABLE_PAGE_LIMIT;
+        }
+
+        const fetched = await sdk.threads.list({
           ...(projectId ? { projectId } : {}),
           ...(environmentId ? { environmentId } : {}),
           ...(parentThreadId ? { parentThreadId } : {}),
@@ -117,81 +138,57 @@ export function registerListCommand(
           ...(opts.provider ? { providerId: opts.provider } : {}),
           ...(opts.machine
             ? {
-                executionTarget: parseChoice(
+                executionTarget: parseEnumFlag(
                   "--machine",
                   opts.machine,
-                  MACHINES,
+                  VALID_MACHINES,
                 ),
               }
             : {}),
           ...(opts.pinned ? { pinned: true } : {}),
-          sort: parseChoice("--sort", opts.sort, SORT_ORDERS),
-          // One extra row tells us whether more exist.
-          ...(limit !== undefined ? { limit: limit + 1 } : {}),
+          sort: parseEnumFlag("--sort", opts.sort, VALID_SORTS),
+          ...(cap !== undefined ? { limit: cap + 1 } : {}),
         });
-        const hasMore = limit !== undefined && found.length > limit;
-        const threads = hasMore ? found.slice(0, limit) : found;
-        const moreNotice = `Showing the first ${limit} threads; more exist. Filter with --status, --provider, --machine, --pinned, or --project, or pass --limit <count> or --all.`;
 
-        if (json) {
+        const truncated = cap !== undefined && fetched.length > cap;
+        const rows = truncated ? fetched.slice(0, cap) : fetched;
+        const notice = `Showing the first ${cap} threads; more exist. Filter with --status, --provider, --machine, --pinned, or --project, or pass --limit <count> or --all.`;
+
+        if (wantJson) {
           if (opts.fields !== undefined) {
-            printJsonLines(pickFields(threads, opts.fields));
+            printJsonLines(pickFields(rows, opts.fields));
           } else {
-            outputJson({ json: true }, threads);
-            if (threads.length > LARGE_JSON_ROWS) {
+            outputJson({ json: true }, rows);
+            if (rows.length > JSON_TIP_THRESHOLD) {
               console.error(
-                `Tip: ${threads.length} full thread records. For smaller output add --fields id,title,status, a filter (--status, --provider, --machine, --pinned, --project), or --limit <count>.`,
+                `Tip: ${rows.length} full thread records. For smaller output add --fields id,title,status, a filter (--status, --provider, --machine, --pinned, --project), or --limit <count>.`,
               );
             }
           }
-          if (hasMore) console.error(moreNotice);
+          if (truncated) console.error(notice);
           return;
         }
-        if (threads.length === 0) {
+
+        if (rows.length === 0) {
           console.log("No threads found");
           return;
         }
-        // Project names are optional and need caller proof (thread reads don't),
-        // so a denied lookup keeps the rows and shows project IDs instead.
-        // A timeout, or a proof that timed out on a busy app, still fails.
+
+        // Preserve rows when project-name lookup is denied, while still failing on timeouts (#1688).
         const projects = await sdk.projects
           .list({ includePersonal: false })
-          .catch((error: unknown) => {
+          .catch((err: unknown) => {
             if (
-              error instanceof BbRequestTimeoutError ||
-              getErrorMessage(error).includes(CALLER_PROOF_TIMED_OUT_MESSAGE)
+              err instanceof BbRequestTimeoutError ||
+              getErrorMessage(err).includes(CALLER_PROOF_TIMED_OUT_MESSAGE)
             ) {
-              throw error;
+              throw err;
             }
             return [];
           });
-        const projectNames = new Map(
-          projects.map((project) => [project.id, project.name]),
-        );
-        printThreadTable(threads, projectNames);
-        if (hasMore) console.log(moreNotice);
+        const namesByProjectId = new Map(projects.map((p) => [p.id, p.name]));
+        printThreadTable(rows, namesByProjectId);
+        if (truncated) console.log(notice);
       }),
     );
-}
-
-function parseLimit(value: string): number {
-  const limit = Number(value);
-  if (!Number.isInteger(limit) || limit <= 0) {
-    throw new Error(
-      `Invalid --limit value '${value}'. Expected a positive whole number.`,
-    );
-  }
-  return limit;
-}
-
-function parseChoice<Choice extends string>(
-  flag: string,
-  value: string,
-  choices: readonly Choice[],
-): Choice {
-  const choice = choices.find((candidate) => candidate === value.trim());
-  if (choice !== undefined) return choice;
-  throw new Error(
-    `Invalid ${flag} value '${value}'. Expected ${joinValues(choices)}.`,
-  );
 }

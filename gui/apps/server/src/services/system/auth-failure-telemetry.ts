@@ -1,3 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { HOST_DAEMON_EXIT_FILE } from "@cloudroom/config/child-process-exit";
+import { z } from "zod";
 import { firstAgentTag } from "./first-agent.js";
 import { countThreads, getAppSettings, getLatestStoredThreadEventOfTypes, getThread, type DbConnection } from "@cloudroom/db";
 import type { ServerLogger } from "../../types.js";
@@ -26,6 +31,49 @@ export interface CloudFailure {
   step?: string;
 }
 
+/** bb-app's note on how the host daemon it ran last died (bb-app/src/processes.ts `noteDaemonExit`). */
+const daemonExitSchema = z.object({
+  hostId: z.string(),
+  exitedAt: z.number(),
+  code: z.number().int().nullable(),
+  signal: z
+    .string()
+    .regex(/^SIG[A-Z0-9]{2,10}$/u)
+    .nullable(),
+  reason: z
+    .string()
+    .regex(/^[\w:.-]{1,40}$/u)
+    .nullable(),
+  uptimeS: z.number().int().nonnegative(),
+  freeMb: z.number().int().nonnegative(),
+  totalMb: z.number().int().nonnegative(),
+});
+type DaemonExit = z.infer<typeof daemonExitSchema>;
+const daemonExit = new AsyncLocalStorage<DaemonExit>();
+
+/**
+ * Runs `interrupt`, the turns a new daemon instance ends, with how the host's previous daemon died, so their
+ * `turn_failed` says why (#2742). Only a note bb-app wrote for this host after `since`, the previous daemon's last
+ * session start: an older note is an older daemon's, and another host's daemon runs on another computer.
+ */
+export function withDaemonExit<T>(
+  args: { dataDir: string; hostId: string; since: number },
+  interrupt: () => T,
+): T {
+  if (!deps) return interrupt();
+  let exit: DaemonExit | undefined;
+  try {
+    exit = daemonExitSchema.parse(
+      JSON.parse(
+        readFileSync(join(args.dataDir, "logs", HOST_DAEMON_EXIT_FILE), "utf8"),
+      ),
+    );
+  } catch {}
+  return exit?.hostId === args.hostId && exit.exitedAt >= args.since
+    ? daemonExit.run(exit, interrupt)
+    : interrupt();
+}
+
 export function installAuthFailureTelemetry(next: Deps): () => void {
   deps = next;
   return () => {
@@ -36,6 +84,7 @@ export function installAuthFailureTelemetry(next: Deps): () => void {
 export function noteTurnFailed(threadId: string, cloud?: CloudFailure): void {
   const current = deps;
   if (!current) return;
+  const exit = daemonExit.getStore();
   setImmediate(async () => {
     const thread = getThread(current.db, threadId);
     if (!thread || thread.deletedAt !== null) return;
@@ -71,6 +120,16 @@ export function noteTurnFailed(threadId: string, cloud?: CloudFailure): void {
         ...(info?.httpStatusCode ? { http_status: info.httpStatusCode } : {}),
         ...(providerCode ? { provider_code: providerCode } : {}),
         ...(facts.startedBy ? { started_by: facts.startedBy } : {}),
+        ...(exit && facts.code === "host-disconnected"
+          ? {
+              daemon_exit_code: exit.code,
+              daemon_exit_signal: exit.signal,
+              daemon_exit_reason: exit.reason,
+              daemon_uptime_s: exit.uptimeS,
+              free_mem_mb: exit.freeMb,
+              total_mem_mb: exit.totalMb,
+            }
+          : {}),
         ...refusal,
         ...firstAgentTag(current.db, threadId),
       },

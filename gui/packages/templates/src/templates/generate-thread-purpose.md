@@ -20,7 +20,7 @@ Return:
 - goal: what this whole thread is for. One sentence, at most 6 words and 40 characters.
 - state: where that goal stands right now. One sentence, at most 6 words and 40 characters.
   Longer notes get cut off mid-word, so drop details before you go over.
-  Too long: "Tracking Hetzner Metal costs against Upstash each hour." Right: "Tracking Metal costs against Upstash."
+  Too long: "Tracking cloud server costs against budget each hour." Right: "Tracking cloud server costs."
 - percent: pick the stage the main goal has reached. Use only these numbers:
   10 = just asked or exploring
   25 = plan or design ready

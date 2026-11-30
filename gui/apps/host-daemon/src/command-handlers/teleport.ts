@@ -356,12 +356,6 @@ async function runCapture(
     runtimeManager: options.runtimeManager,
   });
   const workspace = await realpath(entry.workspace.path);
-  const git = await lstat(join(workspace, ".git")).catch(
-    (error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return null;
-    },
-  );
   const capture: Capture = { nativeId: "", files: [], omitted: [] };
   const add = async (
     source: string,
@@ -636,6 +630,14 @@ async function runCapture(
     cwd: workspace,
     ...userExecutableProcessOptions(options.runtimeManager.getShellEnv()),
   };
+  // Any folder in a repo, not just its top: a monorepo package's ignored files
+  // (`.env`) must stay here too, and its Git state goes along (#626).
+  const git =
+    (
+      await runGit(["rev-parse", "--is-inside-work-tree"], gitOptions).catch(
+        () => null,
+      )
+    )?.stdout.trim() === "true";
   const untracked = git
     ? new Set(
         (

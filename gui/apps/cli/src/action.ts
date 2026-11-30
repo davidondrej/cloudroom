@@ -2,6 +2,7 @@ import { getErrorMessage } from "./commands/helpers.js";
 
 export class CliExitError extends Error {
   readonly exitCode: number;
+
   constructor(message: string, exitCode: number) {
     super(message);
     this.name = "CliExitError";
@@ -9,30 +10,20 @@ export class CliExitError extends Error {
   }
 }
 
-type CommandActionArgs = readonly unknown[];
-type CommandAction<TArgs extends CommandActionArgs> = (
-  ...args: TArgs
-) => Promise<void>;
-
-export function action<TArgs extends CommandActionArgs>(
-  fn: CommandAction<TArgs>,
-): CommandAction<TArgs> {
+export function action<TArgs extends readonly unknown[]>(
+  handler: (...args: TArgs) => Promise<void>,
+): (...args: TArgs) => Promise<void> {
   return async (...args) => {
     try {
-      await fn(...args);
-    } catch (err: unknown) {
-      if (isProcessExitError(err)) {
-        throw err;
-      }
-      const exitError = err instanceof CliExitError ? err : undefined;
-      console.error(`Error: ${exitError?.message ?? getErrorMessage(err)}`);
-      // A forced exit after a request can abort Node on Windows (#1815, #828).
-      const { exitWhenIdle } = await import("./plugin-cli-proxy.js");
-      await exitWhenIdle(exitError?.exitCode ?? 1, true);
+      await handler(...args);
+    } catch (caught: unknown) {
+      if (caught instanceof Error && caught.message.startsWith("process.exit:")) throw caught;
+      const code = caught instanceof CliExitError ? caught.exitCode : 1;
+      const text = caught instanceof CliExitError ? caught.message : getErrorMessage(caught);
+      console.error(`Error: ${text}`);
+      const proxy = await import("./plugin-cli-proxy.js");
+      // Tear down sockets gracefully instead of hard process.exit to avoid Windows UV_HANDLE_CLOSING crashes and hanging requests (#828, #1815).
+      await proxy.exitWhenIdle(code, true);
     }
   };
-}
-
-function isProcessExitError(err: unknown): boolean {
-  return err instanceof Error && err.message.startsWith("process.exit:");
 }

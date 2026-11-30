@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Real HTTP sync checks for skills/settings/login, including safe repository-sync retirement."""
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 import core_fixture
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src/sync'))
+import client
 from client import cycle, Remote, configure
 from files import Tree, Conflict, atomic_json, transfer
 
@@ -200,6 +202,27 @@ class SyncTests(unittest.TestCase):
             self.remote.upload('skills-shared','escape/file',None,{'tag':'x','kind':'file','executable':False,'size':1},io.BytesIO(b'x'))
         self.assertFalse((outside / 'file').exists())
 
+    def test_private_core_ca_from_node_extra_ca_certs_is_trusted_by_every_helper(self):
+        spec = importlib.util.spec_from_file_location('preview', Path(__file__).resolve().parents[1] / 'src/preview/client.py')
+        preview = importlib.util.module_from_spec(spec); spec.loader.exec_module(preview)
+        ca = self.root / 'ca.pem'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', str(self.root / 'ca.key'), '-out', str(ca),
+                        '-days', '1', '-subj', '/CN=Private Core CA'], check=True, capture_output=True)
+        for helper in (client, preview):
+            with self.subTest(helper=helper.__name__):
+                with patch.dict(os.environ, {'NODE_EXTRA_CA_CERTS': ''}):
+                    normal = helper.tls().cert_store_stats()['x509']
+                with patch.dict(os.environ, {'NODE_EXTRA_CA_CERTS': str(self.root / 'missing.pem')}):
+                    self.assertEqual(helper.tls().cert_store_stats()['x509'], normal)  # Like Node, a missing file is skipped.
+                with patch.dict(os.environ, {'NODE_EXTRA_CA_CERTS': str(ca)}):
+                    self.assertEqual(helper.tls().cert_store_stats()['x509'], normal + 1)
+                    self.assertTrue(helper.tls().check_hostname)
+                # The background helper gets it too, as an absolute path: it runs from another folder.
+                with patch.dict(os.environ, {'NODE_EXTRA_CA_CERTS': os.path.relpath(ca), 'XDG_CONFIG_HOME': str(self.root)}), \
+                        patch.object(helper.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')):
+                    helper.systemd(self.root, 'label', False)
+                self.assertIn(f'Environment="NODE_EXTRA_CA_CERTS={ca}"', (self.root / 'systemd/user/label.service').read_text())
+
     def test_deep_directories_scan_iteratively(self):
         root = self.root / 'deep'; root.mkdir()
         parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
@@ -359,6 +382,46 @@ class SyncTests(unittest.TestCase):
             request = {'path': 'rollout.jsonl', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'native': native}
             written = Path(Tree(self.root / str(index), create=True).install_transfer(request, io.BytesIO(data))['path']).read_bytes()
             self.assertEqual(json.loads(written.split(b'\n')[0])['payload']['runtime_workspace_roots'], expected)
+
+    def test_antigravity_teleport_moves_the_saved_workspace_to_the_cloud_folder(self):
+        import contextlib
+        import sqlite3
+        cid, mac = '6c13c1c5-13cd-465f-8ae6-6bbabb1faac6', b'file:///Users/me/my%20proj'
+        field = lambda number, value: bytes([number << 3 | 2, len(value)]) + value
+        # agy 1.5's blob: workspaces (folder 1, git root 2), then workspace URIs (7). A sibling folder and / stay.
+        blob = field(1, field(1, b'file:///') + field(1, mac) + field(2, mac + b'/.git')) + field(7, mac) + field(7, mac + b'x')
+        def upload(name, data=blob, trigger='', journal='WAL'):
+            path = self.root / f'{name}.db'
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute('PRAGMA journal_mode=' + journal)
+                db.executescript('CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT "main",`data` blob,PRIMARY KEY (`id`)); '
+                                 'CREATE TABLE `trajectory_meta` (`trajectory_id` text,`cascade_id` text,PRIMARY KEY (`trajectory_id`)); CREATE TABLE steps (idx integer);' + trigger)
+                db.execute("INSERT INTO trajectory_meta VALUES ('t', ?)", (cid,)); db.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (data,))
+                db.execute('INSERT INTO steps VALUES (0)'); db.commit()
+            return path.read_bytes()
+        def install(name, data):
+            request = {'path': cid + '.db', 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'native': {'harness': 'antigravity', 'id': cid, 'cwd': '/code/demo'}}
+            self.assertEqual(Tree(self.root / name, create=True).install_transfer(request, io.BytesIO(data)), {'path': str(self.root / name / f'{cid}.db')})
+            with contextlib.closing(sqlite3.connect(f'file:{self.root / name / cid}.db?mode=ro&immutable=1', uri=True)) as db:
+                return db.execute('SELECT data, (SELECT count(*) FROM steps) FROM trajectory_metadata_blob').fetchone()
+        moved = field(1, field(1, b'file:///') + field(1, b'file:///code/demo') + field(2, b'file:///code/demo/.git')) + field(7, b'file:///code/demo') + field(7, mac + b'x')
+        self.assertEqual(install('moved', upload('moved')), (moved, 1))
+        self.assertEqual(os.listdir(self.root / 'moved'), [cid + '.db'])
+        # Not agy's exact layout, or not protobuf: installs as it came.
+        self.assertEqual(install('trigger', upload('trigger', trigger='CREATE TRIGGER t AFTER UPDATE ON steps BEGIN SELECT 1; END;')), (blob, 1))
+        self.assertEqual(install('invalid', upload('invalid', b'\xff' + blob)), (b'\xff' + blob, 1))
+        # An identical copy an older core installed unmoved is still replaced, once (a WAL copy never matches).
+        (self.root / 'old').mkdir(); (self.root / 'old' / (cid + '.db')).write_bytes(data := upload('old', journal='DELETE'))
+        self.assertEqual(install('old', data), (moved, 1)); self.assertEqual(install('old', data), (moved, 1))
+        self.assertEqual(len(os.listdir(self.root / 'old')), 2)
+        # A move that leaves pages in the staged copy's WAL never installs half of it.
+        def interrupted(path, to):
+            leaked.append(sqlite3.connect(path)); leaked[0].execute('UPDATE steps SET idx=1')
+        leaked = []
+        with patch('files.move_antigravity_conversation', side_effect=interrupted), self.assertRaises(OSError):
+            install('interrupted', upload('interrupted'))
+        leaked[0].close()
+        self.assertEqual(os.listdir(self.root / 'interrupted'), [])
 
 
 if __name__ == '__main__': unittest.main()

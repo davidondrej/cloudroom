@@ -4,6 +4,7 @@ import type { PromptTextMention, ReasoningLevel } from "@cloudroom/domain";
 import { TextSelection } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import {
+  Activity,
   createRef,
   useLayoutEffect,
   useRef,
@@ -608,6 +609,35 @@ describe("PromptBoxInternal controlled value sync", () => {
         ],
       }),
     ).toBe(false);
+  });
+
+  it("keeps recent edits when a hidden thread's editor is rebuilt", async () => {
+    // Switching threads hides the old one in <Activity>, which destroys its editor.
+    const promptBoxRef = createRef<PromptBoxHandle>();
+    function Harness({ hidden }: { hidden: boolean }) {
+      const [value, setValue] = useState("older draft");
+      return (
+        <Activity mode={hidden ? "hidden" : "visible"}>
+          <PromptBoxInternal
+            {...createPromptBoxProps({ value, promptBoxRef })}
+            onChange={setValue}
+          />
+        </Activity>
+      );
+    }
+    const view = render(<Harness hidden={false} />);
+    await focusPromptEnd(promptBoxRef);
+    await act(async () =>
+      promptBoxRef.current?.insertTextAtCursor(" plus edits"),
+    );
+    view.rerender(<Harness hidden />);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    view.rerender(<Harness hidden={false} />);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+
+    expect(getPromptEditorElement().textContent).toBe("older draft plus edits");
+    fireEvent.keyDown(getPromptEditorElement(), { key: "z", ctrlKey: true });
+    expect(getPromptEditorElement().textContent).toBe("older draft plus edits");
   });
 
   it("suppresses and restores plugin customizations without remounting the editor", () => {

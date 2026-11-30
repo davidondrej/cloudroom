@@ -71,7 +71,7 @@ export type SandboxTrigger = "app_launch" | "app_activity" | "composer" | "threa
 /** Why a sleeping thread wakes before any work is sent: the user opened it or started typing (ADR 0176), or its work
  *  leaves Cloud (`teleport_local`: Teleport to Local, Copy to Mac, Fork to Local), which may pass the credit limit once a day. */
 export type SandboxWakeTrigger = Extract<SandboxTrigger, "thread_typing" | "thread_view" | "teleport_local">;
-type FirstWake = { target?: "vps" | "cloud"; launch?: ThreadCreateOrigin; launcher?: string };
+type FirstWake = { target?: "vps" | "cloud"; launch?: ThreadCreateOrigin; launcher?: string; harness?: string };
 /** Logins the website keeps for every sandbox of an account (ADR 0145). */
 export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "opencode" | "mcp" | "hermes" | "devin" | "kimi" | "antigravity" | "openclaw" | "agent-zero";
 /** GitHub projects also name their repository and cloud folder, so the website can build a template. */
@@ -718,15 +718,41 @@ export type McpServer = { type: "stdio"; command: string; args: string[]; env: R
 type McpChange = { action: "mcp"; servers: Record<string, McpServer>; remove: string[] };
 export type CloudEnvironmentRequest = z.infer<typeof cloudEnvironmentRequestSchema>;
 
+let cachedMacVars: { values: Record<string, string>; at: number } | null = null;
+let readingMacVars: Promise<Record<string, string> | null> | null = null;
+
+/** Reads API keys, tokens, and secrets exported in this computer's login shell (ADR 0130).
+ *  Returns `null` when the shell fails, times out, or omits the marker so fail-closed callers can skip instead of
+ *  publishing unscrubbed text. Successful reads may be reused for up to `maxAgeMs`. */
+export async function readMacVariables(options?: { maxAgeMs?: number }): Promise<Record<string, string> | null> {
+  const maxAgeMs = options?.maxAgeMs ?? 0;
+  if (maxAgeMs > 0 && cachedMacVars && Date.now() - cachedMacVars.at < maxAgeMs) return cachedMacVars.values;
+  if (process.platform === "win32") {
+    try {
+      const values = secretVariables(userEnvironmentEntries());
+      cachedMacVars = { values, at: Date.now() };
+      return values;
+    } catch {
+      return null;
+    }
+  }
+  return readingMacVars ??= (async () => {
+    const marker = "__CLOUDROOM_ENV__";
+    const run = promisify(execFile)(process.env.SHELL || "/bin/zsh", ["-ilc", `printf '${marker}\\0'; env -0`], { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 });
+    run.child.stdin?.end();
+    const output = await run.then((result) => result.stdout, () => null);
+    if (output === null) return null;
+    const at = output.indexOf(`${marker}\0`);
+    if (at < 0) return null;
+    const values = secretVariables(output.slice(at + marker.length + 1).split("\0"));
+    cachedMacVars = { values, at: Date.now() };
+    return values;
+  })().finally(() => { readingMacVars = null; });
+}
+
 /** API keys, tokens, and secrets exported in this Mac's login shell (say, ~/.zshrc): what local agents get (ADR 0130). */
 export async function macVariables(): Promise<Record<string, string>> {
-  // Windows apps get the user's variables from the system, not from a shell profile.
-  if (process.platform === "win32") return secretVariables(userEnvironmentEntries());
-  const marker = "__CLOUDROOM_ENV__";
-  const run = promisify(execFile)(process.env.SHELL || "/bin/zsh", ["-ilc", `printf '${marker}\\0'; env -0`], { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 });
-  run.child.stdin?.end();
-  const output = await run.then(result => result.stdout, () => "");
-  return secretVariables(output.slice(output.indexOf(`${marker}\0`) + marker.length + 1).split("\0"));
+  return (await readMacVariables()) ?? {};
 }
 
 function secretVariables(entries: string[]): Record<string, string> {
@@ -1113,7 +1139,7 @@ export class SandboxDirectory {
     return z.object({ top: z.number().nullable() }).parse(await this.call({ month }, "wrapped")).top;
   }
 
-  /** Whether the website ranks this account in the bottom 20% by skills run per agent (docs/scopes/skill-suggestions.md). */
+  /** Whether the website ranks this account in the bottom 30% by skills run per agent (docs/scopes/skill-suggestions.md). */
   async skillBottom(): Promise<boolean> {
     return z.object({ bottom: z.boolean() }).parse(await this.call({}, "skill-rank")).bottom;
   }
@@ -1164,16 +1190,20 @@ export class SandboxDirectory {
       headers: { Authorization: auth, "Content-Type": "application/json" },
       body: JSON.stringify({ action: "upload", bytes: file.size }),
     });
-    const upload = await uploadRes.json().catch(() => ({})) as { key?: unknown; url?: unknown; error?: unknown };
+    const upload = await uploadRes.json().catch(() => ({})) as { key?: unknown; url?: unknown; error?: unknown; code?: unknown };
     if (!uploadRes.ok || typeof upload.key !== "string" || typeof upload.url !== "string") {
-      throw new CloudroomError(typeof upload.error === "string" ? upload.error : `The website returned HTTP ${uploadRes.status}.`);
+      throw new CloudroomError(
+        typeof upload.error === "string" ? upload.error : `The website returned HTTP ${uploadRes.status}.`,
+        uploadRes.status,
+        typeof upload.code === "string" ? upload.code : null,
+      );
     }
     const putRes = await fetch(upload.url, {
       method: "PUT", redirect: "error", signal: AbortSignal.timeout(60_000),
       headers: { "Content-Length": String(file.size) },
       body: Buffer.from(await file.arrayBuffer()),
     });
-    if (!putRes.ok) throw new CloudroomError(`Backup audio upload failed (HTTP ${putRes.status}).`);
+    if (!putRes.ok) throw new CloudroomError(`Backup audio upload failed (HTTP ${putRes.status}).`, putRes.status, "r2_upload_failed");
     return await this.readTranscriptionResponse(
       await fetch(url, {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(110_000),
@@ -1189,9 +1219,13 @@ export class SandboxDirectory {
   }
 
   private async readTranscriptionResponse(response: Response): Promise<string> {
-    const value = await response.json().catch(() => ({})) as { text?: unknown; error?: unknown };
+    const value = await response.json().catch(() => ({})) as { text?: unknown; error?: unknown; code?: unknown };
     if (!response.ok || typeof value.text !== "string") {
-      throw new CloudroomError(typeof value.error === "string" ? value.error : `The website returned HTTP ${response.status}.`);
+      throw new CloudroomError(
+        typeof value.error === "string" ? value.error : `The website returned HTTP ${response.status}.`,
+        response.status,
+        typeof value.code === "string" ? value.code : null,
+      );
     }
     return value.text;
   }

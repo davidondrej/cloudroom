@@ -96,7 +96,14 @@ impl Status {
 // Login RPC traffic never enters session history or diagnostics.
 struct Protocol;
 impl Adapter for Protocol {
-    fn encode(&mut self, id: u64, method: &str, params: Value, _: Option<&str>) -> Value {
+    fn encode(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        _: Option<&str>,
+        _: &mut Progress,
+    ) -> Value {
         json!({"id":id,"method":method,"params":params})
     }
     fn receive(&mut self, value: &Value, _: String, _: &mut Progress) -> io::Result<Vec<Event>> {

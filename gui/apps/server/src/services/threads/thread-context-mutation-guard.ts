@@ -10,6 +10,12 @@ export class ThreadContextClearInProgressError extends ApiError {
   }
 }
 
+export class ThreadCompactionInProgressError extends ApiError {
+  constructor(message = "Thread compaction is in progress") {
+    super(409, "invalid_request", message);
+  }
+}
+
 async function withThreadContextMutationGuard<T>(
   threadId: string,
   mode: "clear" | "send",

@@ -27,7 +27,7 @@ import { browserRequestProblem } from "../../browser-request-guard.js";
 import { cancelClaudeToken, claudePlan, connectClaude, isClaudeApiKey, withClaudeTokenRun } from "./claude-token.js";
 import { startClaudeVersionSync } from "./harness-versions.js";
 import { macInstalledAgents, macSignedInAgents } from "./mac-agents.js";
-import { disconnectAgent, restoreAgent } from "./agent-logins.js";
+import { disconnectAgent, restoreAgent, signOutMac } from "./agent-logins.js";
 import { autoDeleteDaysSchema, readAutoDelete, saveAutoDelete, startAutoDeleteSync } from "./auto-delete.js";
 import { threadAccessSchema, threadAccessSettingSchema } from "./thread-access.js";
 import { importRoomThreads } from "./bb-import.js";
@@ -51,7 +51,7 @@ import { queueChildThreadStuckNotice, queueChildThreadTurnNotificationBestEffort
 import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
 import { threadCredits } from "./thread-credits.js";
-import { continueShare, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
+import { continueShare, setShareAutoUpdate, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
 import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
@@ -128,11 +128,15 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // `fresh`: the share menu opened, so a Cloud thread's share is read from the website; otherwise the local copy.
   app.get("/api/v1/cloudroom/threads/:id/share", async context => context.json(await threadShare(deps, context.req.param("id"), context.req.query("fresh") === "1")));
   app.post("/api/v1/cloudroom/threads/:id/share", async context => {
-    const { action } = z.object({ action: z.enum(["save", "stop", ...SHARE_CLICKS]) }).strict().parse(await context.req.json());
+    const body = z.union([
+      z.object({ action: z.enum(["save", "stop", ...SHARE_CLICKS]) }).strict(),
+      z.object({ action: z.literal("auto-update"), enabled: z.boolean() }).strict(),
+    ]).parse(await context.req.json());
     const id = context.req.param("id");
-    if (action === "save") return context.json(await shareThread(deps, id));
-    if (action === "stop") await stopSharing(deps, id);
-    else await shareClicked(deps, id, action);
+    if (body.action === "save") return context.json(await shareThread(deps, id));
+    if (body.action === "auto-update") return context.json(await setShareAutoUpdate(deps, id, body.enabled));
+    if (body.action === "stop") await stopSharing(deps, id);
+    else await shareClicked(deps, id, body.action);
     return context.json(null);
   });
   // The relay's signal that the account's Cloud threads changed, or the connect plugin after its tunnel came up or went
@@ -800,8 +804,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/account/github/disconnect", async context => { await disconnectGithub(deps); return context.json({ ok: true }); });
   const agentId = (context: { req: { param: (name: string) => string | undefined } }) => z.string().min(1).max(100).parse(context.req.param("providerId"));
   app.post("/api/v1/cloudroom/account/agents/:providerId/disconnect", async context => {
-    const { remove } = z.object({ remove: z.boolean().default(false) }).strict().parse(await context.req.json().catch(() => ({})));
-    await disconnectAgent(deps, plugins, agentId(context), remove);
+    const { remove, macOnly } = z.object({ remove: z.boolean().default(false), macOnly: z.boolean().default(false) }).strict().parse(await context.req.json().catch(() => ({})));
+    // `macOnly`: the Accounts page removes "This Mac" and keeps the added accounts.
+    await (macOnly ? signOutMac(deps, agentId(context)) : disconnectAgent(deps, plugins, agentId(context), remove));
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/account/agents/:providerId/restore", async context => {

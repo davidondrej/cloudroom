@@ -373,7 +373,14 @@ impl Protocol {
     }
 }
 impl Adapter for Protocol {
-    fn encode(&mut self, id: u64, method: &str, mut params: Value, request: Option<&str>) -> Value {
+    fn encode(
+        &mut self,
+        id: u64,
+        method: &str,
+        mut params: Value,
+        request: Option<&str>,
+        _: &mut Progress,
+    ) -> Value {
         if request.is_some() {
             self.prompt = Some(id);
             self.accepted = false;

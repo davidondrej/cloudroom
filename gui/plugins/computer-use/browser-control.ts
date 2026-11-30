@@ -16,6 +16,7 @@ export interface KnownBrowser {
   macProfile: string;
   linuxProfile: string | null;
   linuxFlatpakProfile?: string;
+  linuxSnapProfile?: string;
   linuxDesktopPatterns: RegExp[];
   linuxBins: string[];
   inspectUrl: string;
@@ -23,6 +24,7 @@ export interface KnownBrowser {
 
 // Fallback order matches browser-harness (Chrome first, then Chromium/Brave/Edge/Arc/Dia/Comet).
 // More specific desktop patterns (e.g. Brave Origin) must precede broader prefixes (Brave).
+// The Local browser-harness shim (host-daemon browser-harness.ts) copies the Linux patterns and folders: change both.
 export const KNOWN_BROWSERS: readonly KnownBrowser[] = [
   {
     bundleId: "com.google.chrome",
@@ -52,6 +54,8 @@ export const KNOWN_BROWSERS: readonly KnownBrowser[] = [
     macProfile: "Chromium",
     linuxProfile: "chromium",
     linuxFlatpakProfile: ".var/app/org.chromium.Chromium/config/chromium",
+    // Ubuntu's Chromium is a Snap (`chromium_chromium.desktop`, matched by /^chromium/).
+    linuxSnapProfile: "snap/chromium/common/chromium",
     linuxDesktopPatterns: [/^chromium/i, /^org\.chromium\.Chromium\.desktop$/i],
     linuxBins: ["chromium", "chromium-browser"],
     inspectUrl: "chrome://inspect/#remote-debugging",
@@ -175,6 +179,8 @@ export function profilePathsFor(
     const out: string[] = [];
     if (browser.linuxProfile) out.push(join(home, ".config", browser.linuxProfile));
     if (browser.linuxFlatpakProfile) out.push(join(home, browser.linuxFlatpakProfile));
+    if (browser.linuxSnapProfile)
+      out.push(join(home, browser.linuxSnapProfile));
     return out;
   }
   return [];

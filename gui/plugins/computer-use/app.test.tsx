@@ -97,7 +97,7 @@ it("lists granted threads in Settings and revokes one on click", async () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.59.5",
+    version: "0.69.2",
     installed: true,
     running: false,
     permissions: { accessibility: true, screenRecording: true },

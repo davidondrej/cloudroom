@@ -594,15 +594,45 @@ async function buildSessionMcpServers(
   return [config];
 }
 
-const ACP_DEFAULT_MODEL: AvailableModel = {
-  id: ACP_DEFAULT_MODEL_ID,
-  model: ACP_DEFAULT_MODEL_ID,
-  displayName: "Agent default",
-  description: "Model selection is managed by the connected ACP agent.",
-  supportedReasoningEfforts: ACP_NATIVE_REASONING_EFFORTS,
-  defaultReasoningEffort: "medium",
-  isDefault: true,
-};
+// The agent's own model, when discovery found no list. It carries the model's name when the agent told us it (ADR 0249).
+function acpDefaultModel(modelName: string | undefined): AvailableModel {
+  return {
+    id: ACP_DEFAULT_MODEL_ID,
+    model: ACP_DEFAULT_MODEL_ID,
+    displayName: modelName ?? "Agent default",
+    description: "Model selection is managed by the connected ACP agent.",
+    supportedReasoningEfforts: ACP_NATIVE_REASONING_EFFORTS,
+    defaultReasoningEffort: "medium",
+    isDefault: true,
+  };
+}
+
+const DEFAULT_MODEL_NAME_TIMEOUT_MS = 5_000;
+
+async function readAgentDefaultModelName(
+  agent: AcpAgentCommandParam,
+  dialect: AcpDialect,
+): Promise<string | undefined> {
+  const args = dialect.defaultModelArgs?.(agent.args);
+  if (args === undefined || dialect.defaultModelName === undefined) {
+    return undefined;
+  }
+  try {
+    const { stdout } = await execPortableFile(agent.command, args, {
+      cwd: agent.cwd ?? process.cwd(),
+      env: {
+        ...withoutBridgeRuntimeEnv(process.env),
+        ...(agent.envVars ?? {}),
+      },
+      timeoutMs: DEFAULT_MODEL_NAME_TIMEOUT_MS,
+      maxBuffer: 64 * 1024,
+    });
+    return dialect.defaultModelName(stdout);
+  } catch {
+    // Not logged: the error quotes the whole command, which can carry a key.
+    return undefined;
+  }
+}
 
 const MODEL_LIST_TIMEOUT_MS = 30_000;
 const ACP_NATIVE_REASONING_DISCOVERY_TIMEOUT_MS = 5_000;
@@ -926,7 +956,7 @@ async function loadSessionDiscoveredModels(
   reasoningProbePriorityModelIds: readonly string[],
   parameterizedModelPicker: boolean,
   deleteSessionArgs: AcpDialect["deleteSessionArgs"],
-): Promise<AvailableModel[] | null> {
+): Promise<{ models: AvailableModel[] | null; currentModelId?: string }> {
   const key = JSON.stringify({
     agent,
     reasoningProbePriorityModelIds,
@@ -937,7 +967,7 @@ async function loadSessionDiscoveredModels(
     Date.now() - cachedSessionDiscoveredModels.fetchedAt <
       SESSION_MODEL_DISCOVERY_TTL_MS
   ) {
-    return cachedSessionDiscoveredModels.models;
+    return { models: cachedSessionDiscoveredModels.models };
   }
 
   const childEnv = {
@@ -1000,7 +1030,11 @@ async function loadSessionDiscoveredModels(
     const configOptionModels = buildModelCatalogFromConfigOptions(modelOption);
     const sessionModels = buildModelCatalogFromSessionModels(newSession.models);
     if (configOptionModels.length === 0 && sessionModels.length === 0) {
-      return null;
+      // Hermes can name its current model with an empty list (a ChatGPT-login Codex model it can't list yet).
+      const currentModelId = newSession.models?.currentModelId?.trim();
+      return currentModelId
+        ? { models: null, currentModelId }
+        : { models: null };
     }
 
     if (configOptionModels.length === 0) {
@@ -1009,7 +1043,7 @@ async function loadSessionDiscoveredModels(
         models: sessionModels,
         fetchedAt: Date.now(),
       };
-      return sessionModels;
+      return { models: sessionModels };
     }
 
     const reasoningByModel = await discoverAcpNativeReasoningByModel({
@@ -1027,7 +1061,7 @@ async function loadSessionDiscoveredModels(
       models,
       fetchedAt: Date.now(),
     };
-    return models;
+    return { models };
   } catch (error) {
     // A signed-out agent (agy answers session/new with -32000) must show Sign in, not a fake "Agent default" model.
     if (error instanceof AcpAuthRequiredError || isAcpAuthRequiredResponse(error)) {
@@ -1042,7 +1076,7 @@ async function loadSessionDiscoveredModels(
         error instanceof Error ? error.message : String(error)
       }\n`,
     );
-    return null;
+    return { models: null };
   } finally {
     if (timeout !== undefined) {
       clearTimeout(timeout);
@@ -2141,6 +2175,11 @@ async function startAgentSession(
       loadedConfigOptions = forkedSession.configOptions;
       loadedModels = forkedSession.models;
     } else if (request.kind === "resume" && supportsLoadSession) {
+      dialect.prepareRestore?.(
+        request.resumeProviderThreadId,
+        params.cwd,
+        childEnv,
+      );
       session.loading = true;
       session.loadingSessionId = request.resumeProviderThreadId;
       session.pendingLoadUsageUpdate = undefined;
@@ -3031,20 +3070,24 @@ async function handleModelList(
     );
     return;
   }
-  const sessionDiscoveredModels =
+  const agentDialect =
+    params.agent === undefined
+      ? undefined
+      : resolveAcpDialect({
+          ...(dialectId === undefined ? {} : { dialectId }),
+          command: params.agent.command,
+        });
+  const discovery =
     params.listCommand === undefined && params.agent
       ? await loadSessionDiscoveredModels(
           params.agent,
           params.reasoningProbePriorityModelIds,
           params.parameterizedModelPicker,
-          resolveAcpDialect({
-            ...(dialectId === undefined ? {} : { dialectId }),
-            command: params.agent.command,
-          }).deleteSessionArgs,
+          agentDialect?.deleteSessionArgs,
         )
-      : null;
-  if (sessionDiscoveredModels) {
-    sendModels(sessionDiscoveredModels);
+      : { models: null };
+  if (discovery.models) {
+    sendModels(discovery.models);
     return;
   }
   if (dialectId === "cursor") {
@@ -3052,9 +3095,14 @@ async function handleModelList(
       "Cursor returned no models. Your Cursor CLI may be out of date. Run `cursor-agent update`, then restart Cloudroom.",
     );
   }
+  const defaultModelName =
+    discovery.currentModelId ??
+    (params.listCommand === undefined && params.agent && agentDialect
+      ? await readAgentDefaultModelName(params.agent, agentDialect)
+      : undefined);
   sendResult(id, {
     models: [
-      applyConfiguredReasoningToModel(ACP_DEFAULT_MODEL, {
+      applyConfiguredReasoningToModel(acpDefaultModel(defaultModelName), {
         reasoningCli: params.reasoningCli,
         nativeReasoning: params.nativeReasoning,
       }),

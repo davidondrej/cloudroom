@@ -720,9 +720,12 @@ function resolveCreateThreadPluginMetadata(
   };
 }
 
+/** A new Cloud thread also says where it runs, for the spawn response only (#3106). */
+export type CreatedThread = Thread & { cloudDestination?: "sandbox" | "vm" };
+
 const createsInFlight = new Map<
   string,
-  { intent: SpawnIntent; created: Promise<Thread> }
+  { intent: SpawnIntent; created: Promise<CreatedThread> }
 >();
 
 /** A retry sent while the first request with its request ID still runs waits
@@ -730,7 +733,7 @@ const createsInFlight = new Map<
 export async function createThreadOnce(
   deps: ThreadCreateDeps,
   request: ThreadCreateServiceRequestInput,
-): Promise<Thread> {
+): Promise<CreatedThread> {
   if (request.requestId === undefined)
     return createThreadFromRequest(deps, request);
   const key = `${request.projectId}:${request.requestId}`;
@@ -762,7 +765,7 @@ export async function createThreadFromRequest(
     importedText?: ImportedText;
     forkPoint?: ThreadForkPoint;
   } = {},
-): Promise<Thread> {
+): Promise<CreatedThread> {
   const project = requirePublicProjectForThreadCreate(
     deps,
     rawRequestInput.projectId,
@@ -877,7 +880,7 @@ export async function createThreadFromRequest(
     const isChildThread = thread.parentThreadId !== null;
     deps.telemetry.capture({ name: "thread_created", properties: { execution, is_child_thread: isChildThread, provider: thread.providerId } });
     if (rawRequestInput.input.length > 0) captureUserMessageSentTelemetry(deps, { execution, isChildThread, messageSource: "thread_create", providerId: thread.providerId, threadId: thread.id });
-    return thread;
+    return { ...thread, cloudDestination: execution === "cloud_sandbox" ? "sandbox" : "vm" };
   }
   if (rawRequestInput.origin === "plugin") {
     if (rawRequestInput.originPluginId === undefined) {

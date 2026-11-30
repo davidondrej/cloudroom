@@ -25,12 +25,14 @@ import {
 import { runHostDaemon } from "./host.js";
 import { beginStep, bold, cyan, dim, endStep, green, log, red, yellow } from "./launcher-output.js";
 import {
+  daemonLogSize,
   delay,
   describeExit,
   expectedHostId,
   forwardTerminationSignals,
   isHealthyServerAnswering,
   logStartupFailure,
+  noteDaemonExit,
   processLabel,
   spawnManaged,
   stopProcess,
@@ -98,14 +100,26 @@ async function startDaemonProcess(context: AppContext, env: NodeJS.ProcessEnv, p
     env: createDaemonEnv(context, env, context.serverUrl),
     logDir: context.logDir,
   });
+  const startedAt = Date.now();
+  const logOffset = daemonLogSize(context.logDir);
   processes.daemon = run;
   try {
+    const hostId = await expectedHostId(context.dataDir, env);
     await waitForHostDaemonStatus({
       childProcess: run.childProcess,
-      expectedHostId: await expectedHostId(context.dataDir, env),
+      expectedHostId: hostId,
       expectedServerUrl: context.serverUrl,
       port: context.daemonPort,
     });
+    run.noteUnexpectedExit = (result) =>
+      noteDaemonExit({
+        logDir: context.logDir,
+        hostId,
+        pid: run.childProcess.pid,
+        startedAt,
+        logOffset,
+        result,
+      });
     return run;
   } catch (error) {
     await stopProcess(run.childProcess, "daemon", "SIGTERM");
@@ -183,8 +197,9 @@ export async function supervise(args: {
         await stopAll(args.processes, "SIGTERM");
         return "stopped";
       }
-    } else if (args.processes.daemon === daemon) {
-      args.processes.daemon = null;
+    } else {
+      if (args.processes.daemon === daemon) args.processes.daemon = null;
+      daemon.noteUnexpectedExit?.(exited.result);
     }
     log(yellow("!"), `${processLabel(name)} exited with ${describeExit(exited.result)} - restarting ${processLabel(name)}`);
     await wait(RESTART_DELAY_MS);

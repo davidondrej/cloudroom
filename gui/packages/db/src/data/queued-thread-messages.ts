@@ -384,12 +384,12 @@ export function createQueuedThreadMessage(
 }
 
 /**
- * A notice the user edited or sent is theirs: drop its interaction ID so the
- * drain never discards it as stale (#2452). Unreadable JSON stays as it is.
+ * A notice the user edited or sent is theirs: drop what lets the drain
+ * discard it as stale (#2452, F#5952). Unreadable JSON stays as it is.
  */
 function noticeKeptForUser() {
   const notice = queuedThreadMessages.systemNotice;
-  return sql`CASE WHEN json_valid(${notice}) THEN json_remove(${notice}, '$.interactionId', '$.toldRequest') ELSE ${notice} END`;
+  return sql`CASE WHEN json_valid(${notice}) THEN json_remove(${notice}, '$.interactionId', '$.toldRequest', '$.childReport') ELSE ${notice} END`;
 }
 
 export function keepQueuedThreadNoticeForUser(db: DbConnection, id: string) {

@@ -3,13 +3,18 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 /**
  * A queued retry as this plugin's surfaces need it. Structural rather than
  * imported from the server contract: a plugin reads what the SDK returns, and
- * only these three fields decide anything here.
+ * only these fields decide anything here.
  */
 export interface QueuedRetry {
   id: string;
   threadId: string;
   /** When core's due sweep will re-attempt it; null when it is already due. */
   sendAt: number | null;
+  /**
+   * Why its last attempt failed, or null. Core's due sweep skips a failed row,
+   * so it stays queued past `sendAt` until someone sends or cancels it.
+   */
+  failureReason: string | null;
 }
 
 /**
@@ -38,6 +43,7 @@ export async function listQueuedRetries(
       id: row.id,
       threadId: row.threadId,
       sendAt: row.sendAt,
+      failureReason: row.failureReason,
     }));
 }
 

@@ -3,6 +3,7 @@ import {
   CURSOR_ACP_DIALECT,
   GENERIC_ACP_DIALECT,
   GROK_ACP_DIALECT,
+  HERMES_ACP_DIALECT,
   KIMI_ACP_DIALECT,
   OMP_ACP_DIALECT,
   OPENCODE_ACP_DIALECT,
@@ -71,6 +72,44 @@ const toolCall = (fields: Partial<AcpToolCallUpdateEvent>) =>
     toolCallId: "call-1",
     ...fields,
   }) as AcpToolCallUpdateEvent;
+
+describe("hermes dialect", () => {
+  it("resolves by name or the hermes executable", () => {
+    expect(resolveAcpDialect({ dialectId: "hermes", command: "node" })).toBe(
+      HERMES_ACP_DIALECT,
+    );
+    expect(resolveAcpDialect({ command: "/home/me/.local/bin/hermes" })).toBe(
+      HERMES_ACP_DIALECT,
+    );
+  });
+
+  it("reads the default model from the launch's own profile", () => {
+    expect(HERMES_ACP_DIALECT.defaultModelArgs?.(["acp"])).toEqual([
+      "config",
+      "get",
+      "model",
+    ]);
+    expect(
+      HERMES_ACP_DIALECT.defaultModelArgs?.(["--profile", "work", "acp"]),
+    ).toEqual(["--profile", "work", "config", "get", "model"]);
+    expect(HERMES_ACP_DIALECT.defaultModelArgs?.(["serve"])).toBeUndefined();
+  });
+
+  it("reads both config forms of the default model, and nothing else", () => {
+    const read = HERMES_ACP_DIALECT.defaultModelName!;
+    expect(read("default: anthropic/claude-opus-4.6\nprovider: auto\n")).toBe(
+      "anthropic/claude-opus-4.6",
+    );
+    expect(read('"some-model"\n')).toBe("some-model");
+    expect(read("default: only-default\n")).toBe("only-default");
+    expect(read("provider: auto\nbase_url: https://x\n")).toBeUndefined();
+    expect(read("Config key not set: model\n")).toBeUndefined();
+    expect(read("")).toBeUndefined();
+    expect(read("null\n")).toBeUndefined();
+    expect(read("{}\n")).toBeUndefined();
+    expect(read("default: null\nprovider: auto\n")).toBeUndefined();
+  });
+});
 
 describe("omp command results", () => {
   const result = (fields: Partial<AcpToolCallUpdateEvent>) =>

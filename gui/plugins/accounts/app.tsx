@@ -1,4 +1,4 @@
-import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
+import { COMPUTER, COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import {
   useCallback,
   useEffect,
@@ -14,8 +14,17 @@ import {
   useBbNavigate,
   useRealtime,
   useRpc,
+  useSdk,
 } from "@get-bb/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@cloudroom/shared-ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -37,6 +46,9 @@ import {
 } from "./src/contract.js";
 
 type Rpc = ReturnType<typeof useRpc<typeof accountsRpcContract>>;
+
+// Agents Cloudroom can sign out (Disconnect, ADR 0327). Their last account is removed that way.
+const SIGNS_OUT: ReadonlySet<Provider> = new Set(["claude-code", "codex"]);
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -146,7 +158,8 @@ function AccountRow({
   locked: boolean;
   onUse: () => void;
   onRename: (name: string) => void;
-  onRemove: () => void;
+  // Missing: this row can't be removed here.
+  onRemove: (() => void) | undefined;
   onSignInAgain?: () => void;
   // A sign-in is already running in this list: Sign in again waits for it.
   signingIn: boolean;
@@ -390,15 +403,15 @@ function AccountRow({
               <Icon name="RotateCcw" /> Sign in again
             </DropdownMenuItem>
           ) : null}
-          {/* Removing This Mac would sign the computer out. */}
-          {local ? null : (
+          {/* Removing This Mac signs the computer out, so it asks first. */}
+          {onRemove ? (
             <DropdownMenuItem
               onSelect={onRemove}
               className="text-destructive-text focus:text-destructive-text"
             >
               <Icon name="Trash2" /> Remove
             </DropdownMenuItem>
-          )}
+          ) : null}
         </DropdownMenuContent>
       </DropdownMenu>
     </div>
@@ -749,7 +762,11 @@ function AccountsSection({
   onPresence?: ((present: boolean) => void) | undefined;
 }) {
   const rpc = useRpc<typeof accountsRpcContract>();
+  const sdk = useSdk();
   const { providers } = useProviders();
+  // Removing This Mac or the last account asks first: both sign the computer out.
+  const [confirming, setConfirming] = useState<{ name: string; last: boolean; inUse: boolean } | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
   const [accounts, setAccounts] = useState<AccountView[] | null>(null);
   const [adding, setAdding] = useState<{
     mac: boolean;
@@ -944,10 +961,22 @@ function AccountsSection({
                     }),
                   )
                 }
-                onRemove={() =>
-                  void run(() =>
-                    rpc.call("accounts.remove", { provider, id: account.id }),
-                  )
+                onRemove={
+                  // This Mac and the last account sign the computer out, so they ask first. The last one goes through
+                  // Disconnect: Cloud can't keep running on it.
+                  (account.id === LOCAL || accounts.length === 1) && SIGNS_OUT.has(provider)
+                    ? () =>
+                        setConfirming({
+                          name: hideEmail(account.name ?? fallbackName(account, index), privacy),
+                          last: accounts.length === 1,
+                          inUse: account.inUse,
+                        })
+                    : account.id !== LOCAL
+                      ? () =>
+                          void run(() =>
+                            rpc.call("accounts.remove", { provider, id: account.id }),
+                          )
+                      : undefined
                 }
                 onSignInAgain={
                   provider === "claude-code" && account.id !== LOCAL
@@ -996,6 +1025,53 @@ function AccountsSection({
         <p className="text-xs text-subtle-foreground">{note}</p>
       ) : null}
       {error ? <p className="text-xs text-destructive-text">{error}</p> : null}
+      <Dialog
+        open={confirming !== null}
+        onOpenChange={(open) => {
+          if (!open && !signingOut) setConfirming(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Remove {confirming?.name}?</DialogTitle>
+            <DialogDescription>
+              {confirming?.last
+                ? `It's your last ${name} account, so this signs ${name} out on this ${COMPUTER}, including in Terminal, and removes its Cloud login. Sign in again anytime.`
+                : `Signs ${name} out on this ${COMPUTER}, including in Terminal. Your other accounts stay${
+                    confirming?.inUse ? ", and the next one takes over" : ""
+                  }. Sign in again anytime.`}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={signingOut}
+              onClick={() => setConfirming(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={signingOut}
+              onClick={() => {
+                setSigningOut(true);
+                void run(() =>
+                  confirming?.last
+                    ? sdk.cloudroom.disconnectAgent(provider)
+                    : rpc.call("accounts.remove", { provider, id: LOCAL }),
+                ).then(() => {
+                  setSigningOut(false);
+                  setConfirming(null);
+                });
+              }}
+            >
+              {signingOut ? "Removing…" : "Remove"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }

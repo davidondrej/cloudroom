@@ -99,6 +99,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Send agent feedback", "bug reports privacy"],
     ["Show diagnostic events", "debug logs errors"],
   ]),
+  ...entries("general", "About", [
+    ["About", "version update check updates changelog github website bb"],
+    ["Check for updates", "version update relaunch download"],
+  ]),
   ...entries("push-notifications", undefined, [["Notifications", "alerts push"]]),
   ...entries("keep-awake", undefined, [["Keep Awake", "sleep caffeinate"]]),
   ...entries("custom-instructions", undefined, [
@@ -169,6 +173,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["GitHub repos", "clone repositories sandbox"],
     ["Setup script", "install sandbox startup cli clis tools"],
     ["Commit email", "git author email private noreply github work company commits"],
+    ["Cloud suggestions", "laptop hints battery memory disk internet nudge hide"],
   ]),
   ...entries("auto-delete", "Auto-delete", [
     ["Delete unused cloud threads after", "retention delete old cloud threads sessions history days year never"],
@@ -210,10 +215,6 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Server address", "url host remote"],
     ["Machine environment", "environment variables path gh_token shell"],
   ]),
-  ...entries("updates", undefined, [
-    ["Cloudroom daemon", "version update restart"],
-    ["Machine updates", "update version"],
-  ]),
   ...entries("marketplaces", undefined, [
     ["Plugin marketplaces", "extensions add store"],
   ]),
@@ -227,19 +228,6 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ...entries("feature-prompts", undefined, [
     ["Thread naming", "feature prompts edit rules title rename name"],
     ["Prompt suggestions prompt", "feature prompts edit predict next prompt"],
-  ]),
-  ...entries("experiments", "Experiments", [
-    ["Changelog preview", "beta release notes"],
-    ["Multi-machine picker", "beta"],
-    ["Sidebar progressive disclosure", "beta"],
-    ["Timeline windowing", "beta performance"],
-    ["Hide Cloud suggestions", "laptop hints battery memory disk internet nudge"],
-  ]),
-  ...entries("community", "Community", [
-    ["Website", "blog"],
-    ["GitHub", "source code issues"],
-    ["Getting started", "docs help guide"],
-    ["Changelog", "release notes what's new"],
   ]),
 ];
 

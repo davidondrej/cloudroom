@@ -414,14 +414,14 @@ export function projectRecords(
       const context = data.contextUsage && typeof data.contextUsage === "object" ? object.parse(data.contextUsage) : data;
       const used = typeof context.tokens === "number" ? context.tokens : typeof context.used === "number" ? context.used : typeof context.usedTokens === "number" ? context.usedTokens : null;
       const total = typeof context.contextWindow === "number" ? context.contextWindow : typeof context.total === "number" ? context.total : typeof context.modelContextWindow === "number" ? context.modelContextWindow : null;
+      // Core reads usage after the turn ends, so a follow-up may already own saved.turnId. Credit the last started turn.
+      const usageTurn = lastStartedTurn(tx, threadId);
       emit({
         type: "thread/contextWindowUsage/updated",
-        scope: threadScope(),
+        scope: usageTurn ? turnScope(usageTurn) : threadScope(),
         threadId, providerThreadId: saved.nativeId,
         contextWindowUsage: { usedTokens: used, modelContextWindow: total, estimated: harness === "pi" },
       });
-      // Core reads usage after the turn ends, so a follow-up may already own saved.turnId. Credit the last started turn.
-      const usageTurn = lastStartedTurn(tx, threadId);
       if (data.tokens && data.lastUsage && usageTurn) {
         const totals = object.parse(data.tokens);
         const last = object.parse(data.lastUsage);

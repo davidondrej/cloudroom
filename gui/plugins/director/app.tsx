@@ -156,7 +156,7 @@ function Field({ title, hint, children }: { title: string; hint?: string; childr
 }
 
 function Settings() {
-  const { view, save, run, scan, forget, busy, error } = useSettings();
+  const { view, save, run, scan, forget, busy, switching, error } = useSettings();
   const navigate = useBbNavigate();
   if (view === null) return <p className="text-sm text-muted-foreground">Loading…</p>;
   const { config } = view;
@@ -196,12 +196,17 @@ function Settings() {
         </p>
       </Field>
 
-      <Field title="Agent" hint="The harness, model and effort the Director runs on. Changing the harness starts a new Director thread.">
+      <Field title="Agent" hint="The harness, model and effort the Director runs on. Changes apply to the Director's thread right away.">
         {view.resolvingAgent ? (
           <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>
         ) : (
           <>
             <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
+            {switching ? (
+              <p className="mt-1.5 text-xs text-muted-foreground">Switching agent…</p>
+            ) : view.switchingAgent ? (
+              <p className="mt-1.5 text-xs text-muted-foreground">Will switch once the Director finishes its current turn.</p>
+            ) : null}
             <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
           </>
         )}

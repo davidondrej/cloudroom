@@ -237,12 +237,12 @@ async fn ask_first_popup_shows_the_folder_the_command_runs_in() {
     let job =
         json!({"id": "run", "command": "pwd", "cwd": real, "approvedFolder": id, "write": true});
     let core = awake(&jobs);
-    let ran = jobs.run(&job, &core, false, &base, None, None).await;
+    let ran = jobs.run(&job, &core, false, &base, None, None, None).await;
     let stdout = super::unhex(ran["stdout"].as_str().unwrap()).unwrap();
     assert_eq!(String::from_utf8(stdout).unwrap().trim(), real);
     // Approved after its sandbox slept, a write command does not start: nobody would read the result (feedback 0024).
     jobs.wanted.lock().unwrap().clear();
-    let late = jobs.run(&job, &core, false, &base, None, None).await;
+    let late = jobs.run(&job, &core, false, &base, None, None, None).await;
     let stderr = super::unhex(late["stderr"].as_str().unwrap()).unwrap();
     assert_eq!(late["code"], 126);
     assert!(
@@ -254,7 +254,7 @@ async fn ask_first_popup_shows_the_folder_the_command_runs_in() {
     std::fs::rename(base.join("code"), base.join("old")).unwrap();
     std::fs::create_dir(base.join("code")).unwrap();
     assert_eq!(
-        jobs.run(&job, &core, false, &base, None, None).await["code"],
+        jobs.run(&job, &core, false, &base, None, None, None).await["code"],
         126
     );
     std::fs::remove_dir_all(base).unwrap();
@@ -371,7 +371,7 @@ async fn push_places_only_its_named_item() {
         if let Some(refused) = super::jobs::as_copy(&mut job, &home, Path::new("")) {
             return (126, String::new(), refused);
         }
-        let result = jobs.run(&job, &core, false, &root, None, None).await;
+        let result = jobs.run(&job, &core, false, &root, None, None, None).await;
         let text = |key: &str| {
             String::from_utf8(super::unhex(result[key].as_str().unwrap()).unwrap()).unwrap()
         };
@@ -675,6 +675,7 @@ async fn read_only_command_leaves_nothing_running() {
             &root,
             None,
             None,
+            None,
         )
         .await["code"]
             .clone()
@@ -690,6 +691,7 @@ async fn read_only_command_leaves_nothing_running() {
                 &core,
                 true,
                 &root,
+                None,
                 None,
                 None,
             )
@@ -809,6 +811,7 @@ async fn background_process_outlives_its_result() {
             &root,
             None,
             None,
+            None,
         )
         .await;
     assert_eq!(
@@ -835,7 +838,8 @@ async fn nested_room_cli_reaches_the_app_that_owns_the_helper() {
     // Mac's room-cli to a dead port or another app. The app's own server comes last, after the login setup.
     let root = folder("server");
     let jobs = jobs::Jobs::new(std::sync::Arc::new(super::net::Shared::new(root.clone())));
-    let job = json!({"id": "url", "command": "printf %s \"$ROOM_SERVER_URL\""});
+    let job =
+        json!({"id": "url", "command": "printf '%s|%s' \"$ROOM_SERVER_URL\" \"$ROOM_THREAD_ID\""});
     let core = awake(&jobs);
     let result = jobs
         .run(
@@ -845,11 +849,12 @@ async fn nested_room_cli_reaches_the_app_that_owns_the_helper() {
             &root,
             None,
             Some("http://127.0.0.1:41000"),
+            Some("thr_cloud1"),
         )
         .await;
     assert_eq!(
         result["stdout"],
-        json!(super::hex(b"http://127.0.0.1:41000"))
+        json!(super::hex(b"http://127.0.0.1:41000|thr_cloud1"))
     );
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -875,7 +880,7 @@ async fn no_route_on_macos_points_to_local_network_access() {
         ("echo 'Connection refused' >&2; exit 1", false),
     ] {
         let job = json!({"id": "lan", "command": command});
-        let result = jobs.run(&job, &core, false, &root, None, None).await;
+        let result = jobs.run(&job, &core, false, &root, None, None, None).await;
         let stderr = super::unhex(result["stderr"].as_str().unwrap()).unwrap();
         let ends = stderr.ends_with(jobs::LOCAL_NETWORK_HINT.as_bytes());
         assert_eq!(ends, hint, "{command}");
@@ -1024,5 +1029,69 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(taken());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn private_core_ca_from_node_extra_ca_certs_is_trusted() {
+    // #3118: as client.py's tls(), the helper trusts the app's extra CA for a self-hosted Core. A missing or bad file is
+    // skipped, and never costs the client its other settings, such as refusing redirects.
+    let root = folder("extra-ca");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let core = format!(
+        "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout ca.key -out ca.pem -subj /CN=CA && \
+        openssl req -newkey rsa:2048 -nodes -keyout core.key -out core.csr -subj /CN=core && \
+        echo subjectAltName=IP:127.0.0.1 > san && \
+        openssl x509 -req -in core.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile san -out core.pem && \
+        printf '%s\\n' -----BEGIN\\ CERTIFICATE----- AAAA -----END\\ CERTIFICATE----- > bad.pem && \
+        exec openssl s_server -quiet -www -accept {port} -cert core.pem -key core.key"
+    );
+    let _core = tokio::process::Command::new("sh")
+        .args(["-c", &core])
+        .current_dir(&root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let get = |extra: &str, url: String| {
+        let builder = || reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let extra = (!extra.is_empty()).then(|| root.join(extra).to_string_lossy().into_owned());
+        super::net::trusting(extra.as_deref(), builder)
+            .get(url)
+            .send()
+    };
+    let core = format!("https://127.0.0.1:{port}/");
+    assert_eq!(get("ca.pem", core.clone()).await.unwrap().status(), 200);
+    for extra in ["", "missing.pem", "bad.pem"] {
+        let refused = get(extra, core.clone()).await.unwrap_err();
+        assert_eq!(super::net::network_error(refused).kind(), "certificate");
+    }
+    // The bad file's client still refuses redirects.
+    let redirect = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let moved = format!("http://{}/", redirect.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = redirect.accept().await.unwrap();
+            let _ = stream.read(&mut [0u8; 4096]).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    assert_eq!(get("bad.pem", moved).await.unwrap().status(), 302);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -355,7 +355,7 @@ export interface CloudroomArea {
   /** Removes the cloud GitHub login and stops copying this Mac's `gh` login. */
   disconnectGithub(): Promise<void>;
   /** Disconnect: signs the agent's login out on this Mac and removes it from Cloud. `remove` also hides the agent (ADR 0327). */
-  disconnectAgent(providerId: string, input?: { remove?: boolean }): Promise<void>;
+  disconnectAgent(providerId: string, input?: { remove?: boolean; macOnly?: boolean }): Promise<void>;
   /** Shows a removed agent again and lets its login copy again. */
   restoreAgent(providerId: string): Promise<void>;
   checkPreviews(): Promise<void>;
@@ -486,6 +486,8 @@ export interface CloudroomArea {
   threadShare(threadId: string, signal?: AbortSignal, fresh?: boolean): Promise<ThreadShare | null>;
   /** Shares the thread's messages (no tool output or files, secrets removed), or updates its shared copy. */
   shareThread(threadId: string): Promise<ThreadShare>;
+  /** Turns automatic after-reply updates on or off for an already-shared thread. */
+  setShareAutoUpdate(threadId: string, enabled: boolean): Promise<ThreadShare>;
   /** Turns the thread's share link off and deletes its shared copy. */
   stopSharingThread(threadId: string): Promise<void>;
   /** Copies a shared thread into a new Local thread that starts by reading it. */
@@ -499,6 +501,8 @@ export interface CloudroomArea {
 export interface ThreadShare {
   url: string;
   updatedAt: string;
+  autoUpdate?: boolean;
+  canUpdate?: boolean;
 }
 
 export interface RoomImportResult {
@@ -623,6 +627,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     continueFromCopy: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/from-copy`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     threadShare: (threadId, signal, fresh) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share${fresh ? "?fresh=1" : ""}`, { signal })) as Promise<ThreadShare | null>,
     shareThread: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "save" }) })) as Promise<ThreadShare>,
+    setShareAutoUpdate: (threadId, enabled) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "auto-update", enabled }) })) as Promise<ThreadShare>,
     stopSharingThread: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "stop" }) })),
     continueShare: (link) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/shares/continue`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ link }) })) as Promise<{ threadId: string; projectId: string }>,
     connectAccount: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`)) as Promise<{ accountId: string | null; blocked?: string }>,

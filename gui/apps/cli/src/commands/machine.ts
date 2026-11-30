@@ -1,201 +1,69 @@
-import { registerMachineEnvironmentCommands } from "./machine-environment.js";
-import {
-  enrollMachine,
-  type MachineEnrollmentOptions,
-} from "./machine-enrollment.js";
 import { Command } from "commander";
 import { jsonValueSchema, type Host, type JsonValue } from "@cloudroom/domain";
 import type { CloudVps } from "@cloudroom/sdk/node";
 import { action, CliExitError } from "../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../client.js";
 import { columnWidths, printBorderlessTable } from "../table.js";
-import { outputJson } from "./helpers.js";
-import { confirmDestructiveAction } from "./helpers.js";
-
-function enrollmentExpiryNotice(expiresAt: number | null): string {
-  if (expiresAt === null) return "This command expires once it is used.";
-  return `This command expires at ${new Date(expiresAt).toLocaleTimeString()}.`;
-}
-
-interface MachineListCommandOptions {
-  json?: boolean;
-}
-
-interface MachineEnumerationOptions extends MachineListCommandOptions {
-  all?: boolean;
-}
-
-interface MachineCreateCommandOptions extends MachineListCommandOptions {
-  provider: string;
-  wait: boolean;
-  key?: string;
-  inputs?: string;
-}
-
-interface MachineMutationCommandOptions extends MachineListCommandOptions {
-  yes?: boolean;
-}
-
-interface MachineProviderInstallOptions extends MachineListCommandOptions {
-  action?: "install" | "update";
-}
-
-const MACHINE_LIFECYCLE_TIMEOUT_MS = 15 * 60_000;
-const MACHINE_LIFECYCLE_POLL_MS = 500;
-// Longer than the website's 5 s VPS health probe, so an unresponsive VPS still lists, as offline.
-export const VPS_HINT_TIMEOUT_MS = 10_000;
-
-async function waitForMachineLifecycle(args: {
-  host: Host;
-  targetPhase: "active" | "suspended";
-  getHost: () => Promise<Host>;
-}): Promise<Host> {
-  let host = args.host;
-  const deadline = Date.now() + MACHINE_LIFECYCLE_TIMEOUT_MS;
-  while (host.lifecycle.phase !== args.targetPhase) {
-    const message = host.lifecycle.message;
-    if (
-      message?.startsWith("Machine suspension failed:") ||
-      message?.startsWith("Machine resume failed:")
-    ) {
-      throw new Error(message);
-    }
-    if (
-      host.lifecycle.phase === "removing" ||
-      host.lifecycle.phase === "destroyed"
-    ) {
-      throw new Error(
-        host.lifecycle.message ??
-          `Machine entered the ${host.lifecycle.phase} phase`,
-      );
-    }
-    if (Date.now() >= deadline) {
-      throw new Error(
-        `Timed out after ${MACHINE_LIFECYCLE_TIMEOUT_MS / 1000} seconds waiting for machine ${host.id} to become ${args.targetPhase}`,
-      );
-    }
-    await new Promise<void>((resolve) =>
-      setTimeout(resolve, MACHINE_LIFECYCLE_POLL_MS),
-    );
-    host = await args.getHost();
-  }
-  return host;
-}
-
-// Removal can stop at a failed cleanup, e.g. while the machine is offline (#1307).
-async function reportMachineCleanup(
-  sdk: ReturnType<typeof createCliRoomSdk>,
-  hostId: string,
-  done: string,
-): Promise<void> {
-  const host = await sdk.hosts.get({ hostId }).catch(() => null);
-  if (
-    host?.lifecycle.phase === "removing" &&
-    host.lifecycle.teardown?.status === "failed"
-  ) {
-    const forget =
-      host.status === "disconnected"
-        ? `\nGone for good? Forget it with: room-cli machine forget ${hostId}`
-        : "";
-    throw new Error(
-      `Machine ${hostId} cleanup failed: ${host.lifecycle.message ?? "unknown error"}\nRetry with: room-cli machine retry-cleanup ${hostId}${forget}`,
-    );
-  }
-  console.log(done);
-}
-
-function parseProviderCliKey(value: string): string {
-  const providerId = value.trim();
-  if (providerId.length === 0)
-    throw new Error("provider ID must not be empty.");
-  return providerId;
-}
-
-function describeMachines(hosts: readonly Host[]): string {
-  if (hosts.length === 0) return "none";
-  return hosts.map((host) => `${host.name} (${host.id})`).join(", ");
-}
+import { confirmDestructiveAction, outputJson } from "./helpers.js";
+import {
+  enrollMachine,
+  type MachineEnrollmentOptions,
+} from "./machine-enrollment.js";
+import { registerMachineEnvironmentCommands } from "./machine-environment.js";
 
 export type MachineScope = "persistent" | "all";
+
+// Longer than the website's 5 s VPS health probe so an unresponsive VPS still lists as offline.
+export const VPS_HINT_TIMEOUT_MS = 10_000;
+
+const LIFECYCLE_TIMEOUT_MS = 15 * 60_000;
+const LIFECYCLE_POLL_INTERVAL_MS = 500;
 
 export function selectMachines(
   hosts: readonly Host[],
   scope: MachineScope,
 ): Host[] {
-  return scope === "all"
-    ? [...hosts]
-    : hosts.filter((host) => host.type !== "ephemeral");
+  if (scope === "all") return [...hosts];
+  return hosts.filter((h) => h.type !== "ephemeral");
+}
+
+function summarizeHosts(hosts: readonly Host[]): string {
+  if (hosts.length === 0) return "none";
+  return hosts.map((h) => `${h.name} (${h.id})`).join(", ");
 }
 
 export function resolveMachineId(
   hosts: readonly Host[],
   target: string,
 ): string {
-  const trimmedTarget = target.trim();
-  const idMatch = hosts.find((host) => host.id === trimmedTarget);
-  if (idMatch) return idMatch.id;
+  const needle = target.trim();
+  const byId = hosts.find((h) => h.id === needle);
+  if (byId) return byId.id;
 
-  const nameMatches = hosts.filter((host) => host.name === trimmedTarget);
-  if (nameMatches.length === 1) return nameMatches[0].id;
-  if (nameMatches.length > 1) {
+  const byName = hosts.filter((h) => h.name === needle);
+  if (byName.length === 1) return byName[0].id;
+  if (byName.length > 1) {
     throw new Error(
-      `Machine name '${trimmedTarget}' is ambiguous. Matches: ${describeMachines(nameMatches)}.`,
+      `Machine name '${needle}' is ambiguous. Matches: ${summarizeHosts(byName)}.`,
     );
   }
+  const vpsTip =
+    needle.toLowerCase() === "vps"
+      ? " To start a thread on your VPS, use VPS in the app's new-thread picker for now."
+      : "";
   throw new Error(
-    `Machine '${trimmedTarget}' was not found. Available machines: ${describeMachines(hosts)}.${trimmedTarget.toLowerCase() === "vps" ? " To start a thread on your VPS, use VPS in the app's new-thread picker for now." : ""}`,
+    `Machine '${needle}' was not found. Available machines: ${summarizeHosts(hosts)}.${vpsTip}`,
   );
 }
 
 export function resolveMachineTargetOption(args: {
-  machine?: string;
   host?: string;
+  machine?: string;
 }): string | undefined {
   if (args.machine && args.host) {
     throw new Error("Cannot combine --machine with --host.");
   }
   return args.machine ?? args.host;
-}
-
-type MachineEnvironmentRouting =
-  | { environmentId: string; hostId?: never }
-  | { environmentId?: never; hostId: string }
-  | { environmentId?: never; hostId?: never };
-
-export async function resolveMachineEnvironmentRouting(
-  args: { environment?: string; host?: string; machine?: string },
-  serverUrl: string,
-): Promise<MachineEnvironmentRouting> {
-  const machineTarget = resolveMachineTargetOption(args);
-  if (machineTarget !== undefined && args.environment !== undefined) {
-    throw new Error(
-      "Cannot combine --machine or --host with --environment; the environment already selects its machine.",
-    );
-  }
-  if (args.environment !== undefined) {
-    return { environmentId: args.environment };
-  }
-  if (machineTarget !== undefined) {
-    return {
-      hostId: await resolveMachineHostId({ serverUrl, target: machineTarget }),
-    };
-  }
-  return {};
-}
-
-export function formatMachineLastSeen(
-  timestamp: number | null,
-  now = Date.now(),
-): string {
-  if (timestamp === null) return "never";
-  const elapsedMs = Math.max(0, now - timestamp);
-  const minuteMs = 60 * 1000;
-  const hourMs = 60 * minuteMs;
-  const dayMs = 24 * hourMs;
-  if (elapsedMs < minuteMs) return "just now";
-  if (elapsedMs < hourMs) return `${Math.floor(elapsedMs / minuteMs)}m ago`;
-  if (elapsedMs < dayMs) return `${Math.floor(elapsedMs / hourMs)}h ago`;
-  return `${Math.floor(elapsedMs / dayMs)}d ago`;
 }
 
 export async function resolveMachineHostId(args: {
@@ -206,73 +74,192 @@ export async function resolveMachineHostId(args: {
   const hosts = await createCliRoomSdk(
     args.serverUrl,
     CLI_READ_TIMEOUT_MS,
-  ).hosts.list({
-    includeCreating: true,
-  });
-  const hostId = resolveMachineId(hosts, args.target);
+  ).hosts.list({ includeCreating: true });
+  const id = resolveMachineId(hosts, args.target);
   if (
     args.requireConnected &&
-    hosts.find((host) => host.id === hostId)?.status !== "connected"
+    hosts.find((h) => h.id === id)?.status !== "connected"
   ) {
     throw new Error(`Machine '${args.target.trim()}' is disconnected.`);
   }
-  return hostId;
+  return id;
 }
 
-/** A native machine, or the account's connected VPS (ADR 0319) when `target` names it (`vps`, its hostname or short
- *  name) and no native machine does, so native machines keep their names. */
-async function resolveMachineOrVps(args: {
-  serverUrl: string;
-  target: string;
-}): Promise<
+export async function resolveMachineEnvironmentRouting(
+  args: { environment?: string; host?: string; machine?: string },
+  serverUrl: string,
+): Promise<
+  | { environmentId: string; hostId?: never }
+  | { environmentId?: never; hostId: string }
+  | { environmentId?: never; hostId?: never }
+> {
+  const machine = resolveMachineTargetOption(args);
+  if (machine !== undefined && args.environment !== undefined) {
+    throw new Error(
+      "Cannot combine --machine or --host with --environment; the environment already selects its machine.",
+    );
+  }
+  if (args.environment !== undefined) {
+    return { environmentId: args.environment };
+  }
+  if (machine !== undefined) {
+    return {
+      hostId: await resolveMachineHostId({ serverUrl, target: machine }),
+    };
+  }
+  return {};
+}
+
+export function formatMachineLastSeen(
+  timestamp: number | null,
+  now = Date.now(),
+): string {
+  if (timestamp === null) return "never";
+  const delta = Math.max(0, now - timestamp);
+  if (delta < 60_000) return "just now";
+  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m ago`;
+  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)}h ago`;
+  return `${Math.floor(delta / 86_400_000)}d ago`;
+}
+
+function formatVpsStatus(vps: CloudVps): string {
+  if (!vps.health) return "offline";
+  if (vps.busy) return `busy: ${vps.busy}`;
+  const count = vps.health.running;
+  return `online, ${count} ${count === 1 ? "agent" : "agents"} running`;
+}
+
+// Report whole-disk usage and explain VPS busy thresholds / Cloud fallback behavior (#1512).
+export function vpsDiskLine(vps: CloudVps): string {
+  const gigabyte = 1024 ** 3;
+  const disk = vps.health?.disk;
+  const diskSuffix = disk
+    ? `, ${Math.round(disk.used / gigabyte)} of ${Math.round(disk.total / gigabyte)} GB disk used`
+    : "";
+  const fallbackNote = vps.fallback
+    ? "start in Cloud instead"
+    : `fail until it has room, or until "Use Cloud when it's busy" is on in Settings → Machines`;
+  const busySuffix = vps.busy
+    ? ` Over 95% CPU, 85% memory or 90% disk, it takes no new threads: they ${fallbackNote}.`
+    : "";
+  return `VPS: ${vps.name ?? "your VPS"} (${formatVpsStatus(vps)})${diskSuffix}.${busySuffix}`;
+}
+
+async function resolveNativeOrVps(
+  serverUrl: string,
+  target: string,
+): Promise<
   { hostId: string; vps?: never } | { hostId?: never; vps: CloudVps }
 > {
-  const sdk = createCliRoomSdk(args.serverUrl, CLI_READ_TIMEOUT_MS);
-  const target = args.target.trim();
+  const sdk = createCliRoomSdk(serverUrl, CLI_READ_TIMEOUT_MS);
+  const needle = target.trim();
   const hosts = await sdk.hosts.list({ includeCreating: true });
-  const native = () => ({ hostId: resolveMachineId(hosts, target) });
-  if (hosts.some((host) => host.id === target || host.name === target))
-    return native();
-  const wanted = target.toLowerCase();
-  const asked = wanted === "vps";
-  const vps = await sdk.cloudroom.vps().catch((error: unknown) => {
-    if (asked) throw error;
+  if (hosts.some((h) => h.id === needle || h.name === needle)) {
+    return { hostId: resolveMachineId(hosts, needle) };
+  }
+
+  const lower = needle.toLowerCase();
+  const explicitlyVps = lower === "vps";
+  const vps = await sdk.cloudroom.vps().catch((err: unknown) => {
+    if (explicitlyVps) throw err;
     return null;
   });
   if (!vps?.connected) {
-    if (asked)
+    if (explicitlyVps) {
       throw new Error(
         "No VPS is connected to this account. Connect one in Settings.",
       );
-    return native();
+    }
+    return { hostId: resolveMachineId(hosts, needle) };
   }
-  const names = ["vps", vps.name, vps.name?.split(".")[0]];
-  return names.some((name) => name?.toLowerCase() === wanted)
-    ? { vps }
-    : native();
+
+  const aliases = ["vps", vps.name, vps.name?.split(".")[0]];
+  if (aliases.some((alias) => alias?.toLowerCase() === lower)) {
+    return { vps };
+  }
+  return { hostId: resolveMachineId(hosts, needle) };
 }
 
-function vpsStatus(vps: CloudVps): string {
-  if (!vps.health) return "offline";
-  if (vps.busy) return `busy: ${vps.busy}`;
-  return `online, ${vps.health.running} ${vps.health.running === 1 ? "agent" : "agents"} running`;
+async function waitForPhase(
+  initial: Host,
+  desired: "active" | "suspended",
+  poll: () => Promise<Host>,
+): Promise<Host> {
+  let host = initial;
+  const deadline = Date.now() + LIFECYCLE_TIMEOUT_MS;
+  while (host.lifecycle.phase !== desired) {
+    const msg = host.lifecycle.message;
+    if (
+      msg?.startsWith("Machine suspension failed:") ||
+      msg?.startsWith("Machine resume failed:")
+    ) {
+      throw new Error(msg);
+    }
+    if (
+      host.lifecycle.phase === "removing" ||
+      host.lifecycle.phase === "destroyed"
+    ) {
+      throw new Error(
+        msg ?? `Machine entered the ${host.lifecycle.phase} phase`,
+      );
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out after ${LIFECYCLE_TIMEOUT_MS / 1000} seconds waiting for machine ${host.id} to become ${desired}`,
+      );
+    }
+    await new Promise<void>((r) => setTimeout(r, LIFECYCLE_POLL_INTERVAL_MS));
+    host = await poll();
+  }
+  return host;
 }
 
-/** `cloud status`'s line for the VPS: its whole disk, which all its threads share, and why a busy one takes no new
- *  threads (#1512). The limits are the website's `busyReason` (web/lib/providers/vps.ts). */
-export function vpsDiskLine(vps: CloudVps): string {
-  const GB = 1024 ** 3;
-  const disk = vps.health?.disk;
-  const used = disk
-    ? `, ${Math.round(disk.used / GB)} of ${Math.round(disk.total / GB)} GB disk used`
-    : "";
-  const then = vps.fallback
-    ? "start in Cloud instead"
-    : `fail until it has room, or until "Use Cloud when it's busy" is on in Settings → Machines`;
-  const busy = vps.busy
-    ? ` Over 95% CPU, 85% memory or 90% disk, it takes no new threads: they ${then}.`
-    : "";
-  return `VPS: ${vps.name ?? "your VPS"} (${vpsStatus(vps)})${used}.${busy}`;
+// Check post-delete host state so failed offline teardown surfaces retry/forget instructions instead of claiming success (#1307).
+async function verifyCleanupResult(
+  sdk: ReturnType<typeof createCliRoomSdk>,
+  hostId: string,
+  successText: string,
+): Promise<void> {
+  const host = await sdk.hosts.get({ hostId }).catch(() => null);
+  if (
+    host?.lifecycle.phase === "removing" &&
+    host.lifecycle.teardown?.status === "failed"
+  ) {
+    const forgetHint =
+      host.status === "disconnected"
+        ? `\nGone for good? Forget it with: room-cli machine forget ${hostId}`
+        : "";
+    throw new Error(
+      `Machine ${hostId} cleanup failed: ${host.lifecycle.message ?? "unknown error"}\nRetry with: room-cli machine retry-cleanup ${hostId}${forgetHint}`,
+    );
+  }
+  console.log(successText);
+}
+
+function requireNonEmptyProviderId(raw: string): string {
+  const id = raw.trim();
+  if (!id) throw new Error("provider ID must not be empty.");
+  return id;
+}
+
+function renderMachineTable(hosts: Host[]): void {
+  const now = Date.now();
+  const rows = hosts.map((h) => [
+    h.name,
+    h.id,
+    h.type,
+    h.status,
+    h.machineProviderId ?? "user-enrolled",
+    formatMachineLastSeen(h.lastSeenAt, now),
+  ]);
+  printBorderlessTable(
+    {
+      head: ["Name", "ID", "Type", "Status", "Provider", "Last seen"],
+      colWidths: columnWidths(rows, [4, 2, 4, 6, 8, 9]),
+      trimTrailingWhitespace: true,
+    },
+    rows,
+  );
 }
 
 export function registerMachineCommands(
@@ -294,10 +281,11 @@ export function registerMachineCommands(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (options: MachineEnrollmentOptions & { json?: boolean }) => {
-        const result = await enrollMachine(options);
-        if (!outputJson(options, result))
-          console.log(`Machine ${result.hostId} enrolled`);
+      action(async (opts: MachineEnrollmentOptions & { json?: boolean }) => {
+        const res = await enrollMachine(opts);
+        if (!outputJson(opts, res)) {
+          console.log(`Machine ${res.hostId} enrolled`);
+        }
       }),
     );
 
@@ -313,83 +301,90 @@ export function registerMachineCommands(
     .option("--inputs <JSON>", "Provider inputs as JSON")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: MachineCreateCommandOptions) => {
-        const machineProviderId = parseProviderCliKey(opts.provider);
-        const key = opts.key?.trim();
-        if (key === "") throw new Error("Creation key must not be empty.");
-        let inputs: JsonValue = null;
-        if (opts.inputs !== undefined) {
-          try {
-            inputs = jsonValueSchema.parse(JSON.parse(opts.inputs));
-          } catch {
-            throw new Error("--inputs must be valid JSON.");
-          }
-        }
-        const controller = new AbortController();
-        const cancel = () => controller.abort();
-        process.once("SIGINT", cancel);
-        try {
-          const sdk = createCliRoomSdk(getUrl());
-          controller.signal.throwIfAborted();
-          let host = await sdk.hosts.experimental_create({
-            machineProviderId,
-            inputs,
-            ...(key === undefined ? {} : { key }),
-            wait: false,
-            signal: controller.signal,
-          });
-          if (!opts.wait) {
-            if (!outputJson(opts, host)) console.log(host.id);
-            return;
-          }
-          let enrollmentCommandShown = false;
-          const reportEnrollmentCommand = async (current: Host) => {
-            if (
-              enrollmentCommandShown ||
-              current.lifecycle.phase !== "creating"
-            )
-              return;
-            const enrollmentCommand =
-              await sdk.hosts.experimental_getEnrollmentCommand({
-                hostId: current.id,
-                signal: controller.signal,
-              });
-            if (enrollmentCommand !== null) {
-              console.error(enrollmentCommand.command);
-              console.error(
-                enrollmentExpiryNotice(enrollmentCommand.expiresAt),
-              );
-              enrollmentCommandShown = true;
+      action(
+        async (opts: {
+          inputs?: string;
+          json?: boolean;
+          key?: string;
+          provider: string;
+          wait: boolean;
+        }) => {
+          const machineProviderId = requireNonEmptyProviderId(opts.provider);
+          const key = opts.key?.trim();
+          if (key === "") throw new Error("Creation key must not be empty.");
+
+          let inputs: JsonValue = null;
+          if (opts.inputs !== undefined) {
+            try {
+              inputs = jsonValueSchema.parse(JSON.parse(opts.inputs));
+            } catch {
+              throw new Error("--inputs must be valid JSON.");
             }
-          };
-          await reportEnrollmentCommand(host);
-          console.error(`Following machine ${host.id}`);
-          host = await waitForMachineLifecycle({
-            host,
-            targetPhase: "active",
-            getHost: async () => {
-              const current = await sdk.hosts.get({
-                hostId: host.id,
-                signal: controller.signal,
-              });
-              await reportEnrollmentCommand(current);
-              return current;
-            },
-          });
-          if (!outputJson(opts, host))
-            console.log(`Machine ${host.name} created`);
-        } catch (error) {
-          if (controller.signal.aborted) {
-            throw new CliExitError(
-              "Stopped following; creation continues. Use room-cli machine remove <host-id> to cancel.",
-              130,
-            );
           }
-          throw error;
-        } finally {
-          process.off("SIGINT", cancel);
-        }
-      }),
+
+          const ac = new AbortController();
+          const onSigint = () => ac.abort();
+          process.once("SIGINT", onSigint);
+          try {
+            const sdk = createCliRoomSdk(getUrl());
+            ac.signal.throwIfAborted();
+            let host = await sdk.hosts.experimental_create({
+              machineProviderId,
+              inputs,
+              ...(key !== undefined ? { key } : {}),
+              wait: false,
+              signal: ac.signal,
+            });
+            if (!opts.wait) {
+              if (!outputJson(opts, host)) console.log(host.id);
+              return;
+            }
+
+            let printedEnroll = false;
+            const maybePrintEnroll = async (current: Host) => {
+              if (printedEnroll || current.lifecycle.phase !== "creating") {
+                return;
+              }
+              const enroll = await sdk.hosts.experimental_getEnrollmentCommand({
+                hostId: current.id,
+                signal: ac.signal,
+              });
+              if (!enroll) return;
+              console.error(enroll.command);
+              console.error(
+                enroll.expiresAt === null
+                  ? "This command expires once it is used."
+                  : `This command expires at ${new Date(enroll.expiresAt).toLocaleTimeString()}.`,
+              );
+              printedEnroll = true;
+            };
+
+            await maybePrintEnroll(host);
+            console.error(`Following machine ${host.id}`);
+            host = await waitForPhase(host, "active", async () => {
+              const latest = await sdk.hosts.get({
+                hostId: host.id,
+                signal: ac.signal,
+              });
+              await maybePrintEnroll(latest);
+              return latest;
+            });
+            if (!outputJson(opts, host)) {
+              console.log(`Machine ${host.name} created`);
+            }
+          } catch (err: unknown) {
+            if (ac.signal.aborted) {
+              throw new CliExitError(
+                "Stopped following; creation continues. Use room-cli machine remove <host-id> to cancel.",
+                130,
+              );
+            }
+            throw err;
+          } finally {
+            process.off("SIGINT", onSigint);
+          }
+        },
+      ),
     );
 
   machine
@@ -397,7 +392,7 @@ export function registerMachineCommands(
     .description("List installed machine providers")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: MachineListCommandOptions) => {
+      action(async (opts: { json?: boolean }) => {
         const providers =
           await createCliRoomSdk(getUrl()).hosts.experimental_listProviders();
         if (outputJson(opts, providers)) return;
@@ -406,9 +401,7 @@ export function registerMachineCommands(
           return;
         }
         console.log(
-          providers
-            .map((provider) => `${provider.id}  ${provider.displayName}`)
-            .join("\n"),
+          providers.map((p) => `${p.id}  ${p.displayName}`).join("\n"),
         );
       }),
     );
@@ -422,27 +415,27 @@ export function registerMachineCommands(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: MachineEnumerationOptions) => {
-        // The VPS lives on the website, not in the machine list; JSON keeps its list of native machines.
-        // Its status is a hint here, so a slow website holds up the list for VPS_HINT_TIMEOUT_MS at most.
-        const [all, vps] = await Promise.all([
-          createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS).hosts.list({
+      action(async (opts: { all?: boolean; json?: boolean }) => {
+        const url = getUrl();
+        const [allHosts, vps] = await Promise.all([
+          createCliRoomSdk(url, CLI_READ_TIMEOUT_MS).hosts.list({
             includeCreating: true,
           }),
           opts.json
             ? null
-            : createCliRoomSdk(getUrl(), VPS_HINT_TIMEOUT_MS)
+            : createCliRoomSdk(url, VPS_HINT_TIMEOUT_MS)
                 .cloudroom.vps()
                 .catch(() => null),
         ]);
-        const hosts = selectMachines(all, opts.all ? "all" : "persistent");
+        const hosts = selectMachines(allHosts, opts.all ? "all" : "persistent");
         if (outputJson(opts, hosts)) return;
-        if (hosts.length > 0) printMachineTable(hosts);
+        if (hosts.length > 0) renderMachineTable(hosts);
         else if (!vps?.connected) console.log("No machines found");
-        if (vps?.connected)
+        if (vps?.connected) {
           console.log(
-            `VPS: ${vps.name ?? "your VPS"} (${vpsStatus(vps)}). Start threads on it from the app's new-thread picker; \`room-cli machine show vps\` shows it.`,
+            `VPS: ${vps.name ?? "your VPS"} (${formatVpsStatus(vps)}). Start threads on it from the app's new-thread picker; \`room-cli machine show vps\` shows it.`,
           );
+        }
       }),
     );
 
@@ -451,17 +444,18 @@ export function registerMachineCommands(
     .description("Show execution machine details")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineListCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
-        const { hostId, vps } = await resolveMachineOrVps({
-          serverUrl: getUrl(),
-          target,
-        });
-        if (vps) {
-          if (!outputJson(opts, vps)) console.log(JSON.stringify(vps, null, 2));
+      action(async (target: string, opts: { json?: boolean }) => {
+        const url = getUrl();
+        const resolved = await resolveNativeOrVps(url, target);
+        if (resolved.vps) {
+          if (!outputJson(opts, resolved.vps)) {
+            console.log(JSON.stringify(resolved.vps, null, 2));
+          }
           return;
         }
-        const host = await sdk.hosts.get({ hostId });
+        const host = await createCliRoomSdk(url, CLI_READ_TIMEOUT_MS).hosts.get(
+          { hostId: resolved.hostId },
+        );
         if (outputJson(opts, host)) return;
         console.log(JSON.stringify(host, null, 2));
       }),
@@ -472,10 +466,10 @@ export function registerMachineCommands(
     .description("Create a short-lived machine pairing code")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: MachineListCommandOptions) => {
-        const result = await createCliRoomSdk(getUrl()).hosts.createJoinCode();
-        if (outputJson(opts, result)) return;
-        console.log(result.joinCode);
+      action(async (opts: { json?: boolean }) => {
+        const res = await createCliRoomSdk(getUrl()).hosts.createJoinCode();
+        if (outputJson(opts, res)) return;
+        console.log(res.joinCode);
       }),
     );
 
@@ -484,22 +478,13 @@ export function registerMachineCommands(
     .description("Rename an execution machine")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(
-        async (
-          target: string,
-          name: string,
-          opts: MachineListCommandOptions,
-        ) => {
-          const sdk = createCliRoomSdk(getUrl());
-          const hostId = await resolveMachineHostId({
-            serverUrl: getUrl(),
-            target,
-          });
-          const host = await sdk.hosts.update({ hostId, name });
-          if (outputJson(opts, host)) return;
-          console.log(`Machine ${host.id} renamed to ${host.name}`);
-        },
-      ),
+      action(async (target: string, name: string, opts: { json?: boolean }) => {
+        const url = getUrl();
+        const hostId = await resolveMachineHostId({ serverUrl: url, target });
+        const host = await createCliRoomSdk(url).hosts.update({ hostId, name });
+        if (outputJson(opts, host)) return;
+        console.log(`Machine ${host.id} renamed to ${host.name}`);
+      }),
     );
 
   machine
@@ -508,20 +493,19 @@ export function registerMachineCommands(
     .option("--yes", "Skip the confirmation prompt")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineMutationCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const hostId = await resolveMachineHostId({
-          serverUrl: getUrl(),
-          target,
-        });
+      action(async (target: string, opts: { json?: boolean; yes?: boolean }) => {
+        const url = getUrl();
+        const sdk = createCliRoomSdk(url);
+        const hostId = await resolveMachineHostId({ serverUrl: url, target });
         if (
           !opts.yes &&
           !(await confirmDestructiveAction(`Remove machine ${hostId}?`))
-        )
+        ) {
           return;
-        const result = await sdk.hosts.delete({ hostId });
-        if (outputJson(opts, result)) return;
-        await reportMachineCleanup(sdk, hostId, `Machine ${hostId} removed`);
+        }
+        const res = await sdk.hosts.delete({ hostId });
+        if (outputJson(opts, res)) return;
+        await verifyCleanupResult(sdk, hostId, `Machine ${hostId} removed`);
       }),
     );
 
@@ -530,14 +514,11 @@ export function registerMachineCommands(
     .description("Retry a pending daemon protocol update now")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineListCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const hostId = await resolveMachineHostId({
-          serverUrl: getUrl(),
-          target,
-        });
-        const result = await sdk.hosts.retryUpdate({ hostId });
-        if (outputJson(opts, result)) return;
+      action(async (target: string, opts: { json?: boolean }) => {
+        const url = getUrl();
+        const hostId = await resolveMachineHostId({ serverUrl: url, target });
+        const res = await createCliRoomSdk(url).hosts.retryUpdate({ hostId });
+        if (outputJson(opts, res)) return;
         console.log(`Machine ${hostId} update retry requested`);
       }),
     );
@@ -547,23 +528,20 @@ export function registerMachineCommands(
     .description("Reconcile provider compute with the machine's recorded state")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineListCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const hostId = await resolveMachineHostId({
-          serverUrl: getUrl(),
-          target,
-        });
-        const requested = await sdk.hosts.experimental_reconcile({ hostId });
-        const result =
-          requested.lifecycle.phase === "suspending"
-            ? await waitForMachineLifecycle({
-                host: requested,
-                targetPhase: "suspended",
-                getHost: () => sdk.hosts.get({ hostId }),
-              })
-            : requested;
-        if (!outputJson(opts, result))
-          console.log(`Machine ${hostId}: ${result.lifecycle.phase}`);
+      action(async (target: string, opts: { json?: boolean }) => {
+        const url = getUrl();
+        const sdk = createCliRoomSdk(url);
+        const hostId = await resolveMachineHostId({ serverUrl: url, target });
+        const started = await sdk.hosts.experimental_reconcile({ hostId });
+        const final =
+          started.lifecycle.phase === "suspending"
+            ? await waitForPhase(started, "suspended", () =>
+                sdk.hosts.get({ hostId }),
+              )
+            : started;
+        if (!outputJson(opts, final)) {
+          console.log(`Machine ${hostId}: ${final.lifecycle.phase}`);
+        }
       }),
     );
 
@@ -572,19 +550,15 @@ export function registerMachineCommands(
     .description("Suspend a provider-managed execution machine")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineListCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const hostId = await resolveMachineHostId({
-          serverUrl: getUrl(),
-          target,
-        });
-        const requested = await sdk.hosts.experimental_suspend({ hostId });
-        const result = await waitForMachineLifecycle({
-          host: requested,
-          targetPhase: "suspended",
-          getHost: () => sdk.hosts.get({ hostId }),
-        });
-        if (outputJson(opts, result)) return;
+      action(async (target: string, opts: { json?: boolean }) => {
+        const url = getUrl();
+        const sdk = createCliRoomSdk(url);
+        const hostId = await resolveMachineHostId({ serverUrl: url, target });
+        const started = await sdk.hosts.experimental_suspend({ hostId });
+        const final = await waitForPhase(started, "suspended", () =>
+          sdk.hosts.get({ hostId }),
+        );
+        if (outputJson(opts, final)) return;
         console.log(`Machine ${hostId} suspended`);
       }),
     );
@@ -594,19 +568,15 @@ export function registerMachineCommands(
     .description("Resume a suspended provider-managed execution machine")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineListCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const hostId = await resolveMachineHostId({
-          serverUrl: getUrl(),
-          target,
-        });
-        const requested = await sdk.hosts.experimental_resume({ hostId });
-        const result = await waitForMachineLifecycle({
-          host: requested,
-          targetPhase: "active",
-          getHost: () => sdk.hosts.get({ hostId }),
-        });
-        if (outputJson(opts, result)) return;
+      action(async (target: string, opts: { json?: boolean }) => {
+        const url = getUrl();
+        const sdk = createCliRoomSdk(url);
+        const hostId = await resolveMachineHostId({ serverUrl: url, target });
+        const started = await sdk.hosts.experimental_resume({ hostId });
+        const final = await waitForPhase(started, "active", () =>
+          sdk.hosts.get({ hostId }),
+        );
+        if (outputJson(opts, final)) return;
         console.log(`Machine ${hostId} resumed`);
       }),
     );
@@ -616,15 +586,13 @@ export function registerMachineCommands(
     .description("Retry a failed provider teardown immediately")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineListCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const hostId = await resolveMachineHostId({
-          serverUrl: getUrl(),
-          target,
-        });
-        const result = await sdk.hosts.experimental_retryCleanup({ hostId });
-        if (outputJson(opts, result)) return;
-        await reportMachineCleanup(
+      action(async (target: string, opts: { json?: boolean }) => {
+        const url = getUrl();
+        const sdk = createCliRoomSdk(url);
+        const hostId = await resolveMachineHostId({ serverUrl: url, target });
+        const res = await sdk.hosts.experimental_retryCleanup({ hostId });
+        if (outputJson(opts, res)) return;
+        await verifyCleanupResult(
           sdk,
           hostId,
           `Machine ${hostId} cleanup retried`,
@@ -640,44 +608,51 @@ export function registerMachineCommands(
     .option("--yes", "Skip the confirmation prompt")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineMutationCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const hostId = await resolveMachineHostId({
-          serverUrl: getUrl(),
-          target,
-        });
+      action(async (target: string, opts: { json?: boolean; yes?: boolean }) => {
+        const url = getUrl();
+        const sdk = createCliRoomSdk(url);
+        const hostId = await resolveMachineHostId({ serverUrl: url, target });
         if (
           !opts.yes &&
           !(await confirmDestructiveAction(
             `Forget machine ${hostId}? Cloudroom can't reach it, so its files stay on it.`,
           ))
-        )
+        ) {
           return;
-        const result = await sdk.hosts.experimental_forget({ hostId });
-        if (outputJson(opts, result)) return;
-        await reportMachineCleanup(sdk, hostId, `Machine ${hostId} forgotten`);
+        }
+        const res = await sdk.hosts.experimental_forget({ hostId });
+        if (outputJson(opts, res)) return;
+        await verifyCleanupResult(sdk, hostId, `Machine ${hostId} forgotten`);
       }),
     );
 
+  registerProviderCliSubcommands(machine, getUrl);
+}
+
+function registerProviderCliSubcommands(
+  machine: Command,
+  getUrl: () => string,
+): void {
   const providerCli = machine
     .command("provider-cli")
     .description("Inspect and install provider CLIs on a machine");
+
   providerCli
     .command("status <id-or-name>")
     .description("Show registered provider CLI installation/update status")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineListCommandOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const hostId = await resolveMachineHostId({
-          serverUrl: getUrl(),
-          target,
+      action(async (target: string, opts: { json?: boolean }) => {
+        const url = getUrl();
+        const hostId = await resolveMachineHostId({ serverUrl: url, target });
+        const res = await createCliRoomSdk(url).hosts.providerCliStatus({
+          hostId,
         });
-        const result = await sdk.hosts.providerCliStatus({ hostId });
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        if (outputJson(opts, res)) return;
+        console.log(JSON.stringify(res, null, 2));
       }),
     );
+
   providerCli
     .command("install <id-or-name> <provider>")
     .description("Install or update a registered provider CLI by provider ID")
@@ -691,7 +666,7 @@ export function registerMachineCommands(
         async (
           target: string,
           provider: string,
-          opts: MachineProviderInstallOptions,
+          opts: { action?: string; json?: boolean },
         ) => {
           if (
             opts.action !== undefined &&
@@ -700,15 +675,11 @@ export function registerMachineCommands(
           ) {
             throw new Error("--action must be install or update.");
           }
-          const sdk = createCliRoomSdk(getUrl());
-          const hostId = await resolveMachineHostId({
-            serverUrl: getUrl(),
-            target,
-          });
-          const providerId = parseProviderCliKey(provider);
-          // Status offers Pi's update as `npm install -g …`: follow its action
-          // instead of assuming install (#849). One failing provider fails the
-          // whole status, so fall back to install rather than block this one.
+          const url = getUrl();
+          const sdk = createCliRoomSdk(url);
+          const hostId = await resolveMachineHostId({ serverUrl: url, target });
+          const providerId = requireNonEmptyProviderId(provider);
+          // Default to the action status recommends ("install" or "update") so existing CLIs update cleanly (#849).
           const actionKind =
             opts.action ??
             (await sdk.hosts.providerCliStatus({ hostId }).catch(() => null))?.[
@@ -725,24 +696,4 @@ export function registerMachineCommands(
         },
       ),
     );
-}
-
-function printMachineTable(hosts: Host[]): void {
-  const now = Date.now();
-  const rows = hosts.map((host) => [
-    host.name,
-    host.id,
-    host.type,
-    host.status,
-    host.machineProviderId ?? "user-enrolled",
-    formatMachineLastSeen(host.lastSeenAt, now),
-  ]);
-  printBorderlessTable(
-    {
-      head: ["Name", "ID", "Type", "Status", "Provider", "Last seen"],
-      colWidths: columnWidths(rows, [4, 2, 4, 6, 8, 9]),
-      trimTrailingWhitespace: true,
-    },
-    rows,
-  );
 }

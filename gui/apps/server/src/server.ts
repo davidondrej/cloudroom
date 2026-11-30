@@ -36,7 +36,11 @@ import {
 } from "./services/plugins/plugin-service.js";
 import { roomCompatAppVersion } from "./services/plugins/sdk-compat.js";
 import { setPluginAgentContributions } from "./services/plugins/plugin-agent-contributions.js";
-import { setPluginThreadEventEmitter } from "./services/plugins/plugin-thread-events.js";
+import {
+  setPluginThreadEventEmitter,
+  setThreadIdleListener,
+} from "./services/plugins/plugin-thread-events.js";
+import { scheduleAutoUpdateShare } from "./services/cloudroom/shares.js";
 import { setPluginHookProvider } from "./services/plugins/plugin-hook-registry.js";
 import {
   setEnvironmentProviderRecheckHandler,
@@ -700,6 +704,7 @@ export function createApp(
     });
   });
   setPluginThreadEventEmitter(pluginService.events);
+  setThreadIdleListener((threadId) => scheduleAutoUpdateShare(deps, threadId));
   // Bridge the dispatch pipeline to this service's hooks. Until this runs
   // there are no hooks, which is exactly the zero-overhead path.
   setPluginHookProvider(pluginService.hooks);

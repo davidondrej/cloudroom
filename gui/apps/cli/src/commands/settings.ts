@@ -1,13 +1,13 @@
 import { Command } from "commander";
 import {
-  keyboardCommandIdSchema,
-  appShortcutSchema,
   appSettingsSchema,
+  appShortcutSchema,
   completedTurnDisplaySchema,
   describeUiPreference,
   experimentKeySchema,
   experimentsSchema,
   isUiPreferenceKey,
+  keyboardCommandIdSchema,
   parseUiPreferenceValue,
   UI_PREFERENCE_KEYS,
   type AppSettings,
@@ -22,98 +22,91 @@ import type { SystemProviderInfo } from "@cloudroom/server-contract";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
 import { columnWidths, printBorderlessTable } from "../table.js";
-import { outputJson } from "./helpers.js";
+import { outputJson, type JsonOutputOptions } from "./helpers.js";
 import { resolveMachineHostId, resolveMachineTargetOption } from "./machine.js";
 
-interface JsonOptions {
-  json?: boolean;
-}
+const ALLOWED_MODIFIERS = new Set([
+  "mod",
+  "meta",
+  "control",
+  "ctrl",
+  "alt",
+  "shift",
+]);
 
-interface ProviderCompletedTurnDisplayEntry {
-  providerId: string;
-  displayName: string;
+interface TurnDisplayRow {
   completedTurnDisplay: CompletedTurnDisplay;
+  displayName: string;
   providerDefault: CompletedTurnDisplay;
+  providerId: string;
   source: "setting" | "provider-default";
 }
 
-interface UsageOptions extends JsonOptions {
-  host?: string;
-  machine?: string;
-}
-
-function parseBoolean(value: string): boolean {
-  if (value === "true" || value === "on") return true;
-  if (value === "false" || value === "off") return false;
+function parseBoolWord(raw: string): boolean {
+  if (raw === "true" || raw === "on") return true;
+  if (raw === "false" || raw === "off") return false;
   throw new Error("value must be true, false, on, or off.");
 }
 
-function parseShortcut(value: string): AppShortcut {
-  const parts = value
+function parseShortcutSpec(raw: string): AppShortcut {
+  const tokens = raw
     .split("+")
-    .map((part) => part.trim())
+    .map((t) => t.trim())
     .filter(Boolean);
-  const key = parts.pop();
-  if (key === undefined) throw new Error("shortcut must include a key.");
-  const modifiers = new Set(parts.map((part) => part.toLowerCase()));
-  for (const modifier of modifiers) {
-    if (
-      !["mod", "meta", "control", "ctrl", "alt", "shift"].includes(modifier)
-    ) {
-      throw new Error(`Unknown shortcut modifier '${modifier}'.`);
+  const key = tokens.pop();
+  if (!key) throw new Error("shortcut must include a key.");
+  const mods = new Set(tokens.map((t) => t.toLowerCase()));
+  for (const mod of mods) {
+    if (!ALLOWED_MODIFIERS.has(mod)) {
+      throw new Error(`Unknown shortcut modifier '${mod}'.`);
     }
   }
   return appShortcutSchema.parse({
     key,
-    mod: modifiers.has("mod"),
-    meta: modifiers.has("meta"),
-    control: modifiers.has("control") || modifiers.has("ctrl"),
-    alt: modifiers.has("alt"),
-    shift: modifiers.has("shift"),
+    mod: mods.has("mod"),
+    meta: mods.has("meta"),
+    control: mods.has("control") || mods.has("ctrl"),
+    alt: mods.has("alt"),
+    shift: mods.has("shift"),
   });
 }
 
-function generalSettingValueCandidates(value: string): unknown[] {
-  if (value === "on") return [true, value];
-  if (value === "off") return [false, value];
+function parseJsonOrStringCandidates(raw: string, allowOnOff: boolean): unknown[] {
+  if (allowOnOff && raw === "on") return [true, raw];
+  if (allowOnOff && raw === "off") return [false, raw];
   try {
-    return [JSON.parse(value), value];
+    return [JSON.parse(raw), raw];
   } catch {
-    return [value];
+    return [raw];
   }
 }
 
-function updateGeneralSetting(
-  settings: AppSettings,
+function applyGeneralSetting(
+  current: AppSettings,
   key: string,
-  value: string,
+  raw: string,
 ): AppSettings {
-  const settingKey = appSettingsSchema.keyof().safeParse(key);
-  if (!settingKey.success) {
-    throw new Error(
-      `Unknown general setting '${key}'. Known settings: ${appSettingsSchema
-        .keyof()
-        .options.join(", ")}.`,
-    );
+  const keyCheck = appSettingsSchema.keyof().safeParse(key);
+  if (!keyCheck.success) {
+    const known = appSettingsSchema.keyof().options.join(", ");
+    throw new Error(`Unknown general setting '${key}'. Known settings: ${known}.`);
   }
-
-  for (const candidate of generalSettingValueCandidates(value)) {
-    const updated = appSettingsSchema.strip().safeParse({
-      ...settings,
-      [settingKey.data]: candidate,
+  for (const candidate of parseJsonOrStringCandidates(raw, true)) {
+    const next = appSettingsSchema.strip().safeParse({
+      ...current,
+      [keyCheck.data]: candidate,
     });
-    if (updated.success) return updated.data;
+    if (next.success) return next.data;
   }
-
   throw new Error(
-    `Invalid value '${value}' for '${settingKey.data}'. Booleans take true, false, on, or off, null clears a nullable setting, and structured values take JSON.`,
+    `Invalid value '${raw}' for '${keyCheck.data}'. Booleans take true, false, on, or off, null clears a nullable setting, and structured values take JSON.`,
   );
 }
 
-function describeProviderCompletedTurnDisplay(
+function buildTurnDisplayRow(
   settings: AppSettings,
   provider: SystemProviderInfo,
-): ProviderCompletedTurnDisplayEntry {
+): TurnDisplayRow {
   const override = settings.providerCompletedTurnDisplay[provider.id];
   return {
     providerId: provider.id,
@@ -124,116 +117,80 @@ function describeProviderCompletedTurnDisplay(
   };
 }
 
-function printCompletedTurnDisplayTable(
-  entries: readonly ProviderCompletedTurnDisplayEntry[],
-): void {
-  const rows = entries.map((entry) => [
-    entry.providerId,
-    entry.displayName,
-    entry.completedTurnDisplay,
-    entry.source === "setting" ? "setting" : "provider default",
+function renderTurnDisplayTable(rows: readonly TurnDisplayRow[]): void {
+  const cells = rows.map((r) => [
+    r.providerId,
+    r.displayName,
+    r.completedTurnDisplay,
+    r.source === "setting" ? "setting" : "provider default",
   ]);
   printBorderlessTable(
     {
       head: ["ID", "Name", "Finished turns", "Source"],
-      colWidths: columnWidths(rows, [2, 4, 14, 6]),
+      colWidths: columnWidths(cells, [2, 4, 14, 6]),
       trimTrailingWhitespace: true,
     },
-    rows,
+    cells,
   );
 }
 
-function parseCompletedTurnDisplayInput(
-  value: string,
-): CompletedTurnDisplay | null {
-  if (value === "default") return null;
-  const parsed = completedTurnDisplaySchema.safeParse(value);
-  if (!parsed.success) {
-    throw new Error(
-      `Invalid finished turn display '${value}'. Use collapse, flat, or default.`,
-    );
-  }
-  return parsed.data;
-}
-
-function updateProviderCompletedTurnDisplay(
+function applyTurnDisplayOverride(
   settings: AppSettings,
   providerId: string,
-  display: CompletedTurnDisplay | null,
+  rawDisplay: string,
 ): AppSettings {
-  const remaining = Object.fromEntries(
-    Object.entries(settings.providerCompletedTurnDisplay).filter(
-      ([id]) => id !== providerId,
-    ),
-  );
+  let nextVal: CompletedTurnDisplay | null;
+  if (rawDisplay === "default") {
+    nextVal = null;
+  } else {
+    const parsed = completedTurnDisplaySchema.safeParse(rawDisplay);
+    if (!parsed.success) {
+      throw new Error(
+        `Invalid finished turn display '${rawDisplay}'. Use collapse, flat, or default.`,
+      );
+    }
+    nextVal = parsed.data;
+  }
+  const nextMap = { ...settings.providerCompletedTurnDisplay };
+  if (nextVal === null) delete nextMap[providerId];
+  else nextMap[providerId] = nextVal;
   return appSettingsSchema.strip().parse({
     ...settings,
-    providerCompletedTurnDisplay:
-      display === null ? remaining : { ...remaining, [providerId]: display },
+    providerCompletedTurnDisplay: nextMap,
   });
 }
 
-function requireKnownProvider(
-  providers: readonly SystemProviderInfo[],
-  providerId: string,
-): SystemProviderInfo {
-  const provider = providers.find((candidate) => candidate.id === providerId);
-  if (provider !== undefined) return provider;
-  throw new Error(
-    `Unknown provider '${providerId}'. Known providers: ${providers
-      .map((candidate) => candidate.id)
-      .join(", ")}.`,
-  );
-}
-
-function updateExperiment(
-  experiments: Experiments,
+function applyExperimentToggle(
+  current: Experiments,
   key: string,
-  value: string,
+  raw: string,
 ): Experiments {
-  const enabled = parseBoolean(value);
-  const experimentKey = experimentKeySchema.safeParse(key);
-  if (!experimentKey.success) {
-    throw new Error(`Unknown experiment '${key}'.`);
-  }
-  return experimentsSchema.parse({
-    ...experiments,
-    [experimentKey.data]: enabled,
-  });
+  const flag = parseBoolWord(raw);
+  const keyCheck = experimentKeySchema.safeParse(key);
+  if (!keyCheck.success) throw new Error(`Unknown experiment '${key}'.`);
+  return experimentsSchema.parse({ ...current, [keyCheck.data]: flag });
 }
 
-function requireUiPreferenceKey(key: string): UiPreferenceKey {
+function assertUiPrefKey(key: string): UiPreferenceKey {
   if (isUiPreferenceKey(key)) return key;
   throw new Error(
     `Unknown UI preference '${key}'. Known preferences: ${UI_PREFERENCE_KEYS.join(", ")}.`,
   );
 }
 
-function uiPreferenceValueCandidates(value: string): unknown[] {
-  try {
-    return [JSON.parse(value), value];
-  } catch {
-    return [value];
-  }
-}
-
-function parseUiPreferenceInput<Key extends UiPreferenceKey>(
-  key: Key,
-  value: string,
-): UiPreferenceValue<Key> {
-  let message = "";
-  for (const candidate of uiPreferenceValueCandidates(value)) {
-    const parsed = parseUiPreferenceValue(key, candidate);
-    if (parsed.success) return parsed.value;
-    message = parsed.message;
+function parseUiPref<K extends UiPreferenceKey>(
+  key: K,
+  raw: string,
+): UiPreferenceValue<K> {
+  let errMsg = "";
+  for (const candidate of parseJsonOrStringCandidates(raw, false)) {
+    const res = parseUiPreferenceValue(key, candidate);
+    if (res.success) return res.value;
+    errMsg = res.message;
   }
   throw new Error(
-    `Invalid value '${value}' for '${key}': ${message}. Lists and null take JSON; plain strings may be unquoted.`,
+    `Invalid value '${raw}' for '${key}': ${errMsg}. Lists and null take JSON; plain strings may be unquoted.`,
   );
-}
-
-function isUiPreferenceConflict(error: unknown): boolean {
-  return error instanceof BbHttpError && error.status === 409;
 }
 
 export function registerSettingsCommands(
@@ -249,10 +206,10 @@ export function registerSettingsCommands(
     .description("Show server-backed settings and feature state")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: JsonOptions) => {
-        const result = await createCliRoomSdk(getUrl()).system.config();
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+      action(async (opts: JsonOutputOptions) => {
+        const cfg = await createCliRoomSdk(getUrl()).system.config();
+        if (outputJson(opts, cfg)) return;
+        console.log(JSON.stringify(cfg, null, 2));
       }),
     );
 
@@ -263,7 +220,7 @@ export function registerSettingsCommands(
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: JsonOptions) => {
+      action(async (opts: JsonOutputOptions) => {
         const { aiServices } = await createCliRoomSdk(getUrl()).system.config();
         if (outputJson(opts, aiServices)) return;
         console.log(`BB_INFERENCE          ${aiServices.inference}`);
@@ -277,9 +234,9 @@ export function registerSettingsCommands(
         console.log(
           "Registered services (<id>/<model> in the settings above):",
         );
-        for (const service of aiServices.services) {
+        for (const svc of aiServices.services) {
           console.log(
-            `  ${service.id}  ${service.displayName}  [${service.kinds.join(", ")}]  plugin ${service.pluginId}`,
+            `  ${svc.id}  ${svc.displayName}  [${svc.kinds.join(", ")}]  plugin ${svc.pluginId}`,
           );
         }
       }),
@@ -290,13 +247,13 @@ export function registerSettingsCommands(
     .description("Set a Settings → General preference")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (key: string, value: string, opts: JsonOptions) => {
+      action(async (key: string, value: string, opts: JsonOutputOptions) => {
         const sdk = createCliRoomSdk(getUrl());
-        const config = await sdk.system.config();
-        const result = await sdk.system.updateGeneralSettings(
-          updateGeneralSetting(config.generalSettings, key, value),
+        const cfg = await sdk.system.config();
+        const updated = await sdk.system.updateGeneralSettings(
+          applyGeneralSetting(cfg.generalSettings, key, value),
         );
-        if (outputJson(opts, result)) return;
+        if (outputJson(opts, updated)) return;
         console.log(`${key} updated`);
       }),
     );
@@ -312,232 +269,74 @@ export function registerSettingsCommands(
         async (
           providerId: string | undefined,
           display: string | undefined,
-          opts: JsonOptions,
+          opts: JsonOutputOptions,
         ) => {
           const sdk = createCliRoomSdk(getUrl());
-          const [config, providers] = await Promise.all([
+          const [cfg, providers] = await Promise.all([
             sdk.system.config(),
             sdk.providers.list(),
           ]);
+
           if (providerId === undefined) {
-            const entries = providers.map((provider) =>
-              describeProviderCompletedTurnDisplay(
-                config.generalSettings,
-                provider,
-              ),
+            const rows = providers.map((p) =>
+              buildTurnDisplayRow(cfg.generalSettings, p),
             );
-            if (outputJson(opts, entries)) return;
-            if (entries.length === 0) {
+            if (outputJson(opts, rows)) return;
+            if (rows.length === 0) {
               console.log("No providers available");
               return;
             }
-            printCompletedTurnDisplayTable(entries);
+            renderTurnDisplayTable(rows);
             return;
           }
-          const provider = requireKnownProvider(providers, providerId);
-          if (display === undefined) {
-            const entry = describeProviderCompletedTurnDisplay(
-              config.generalSettings,
-              provider,
+
+          const provider = providers.find((p) => p.id === providerId);
+          if (!provider) {
+            const ids = providers.map((p) => p.id).join(", ");
+            throw new Error(
+              `Unknown provider '${providerId}'. Known providers: ${ids}.`,
             );
-            if (outputJson(opts, entry)) return;
-            printCompletedTurnDisplayTable([entry]);
+          }
+
+          if (display === undefined) {
+            const row = buildTurnDisplayRow(cfg.generalSettings, provider);
+            if (outputJson(opts, row)) return;
+            renderTurnDisplayTable([row]);
             return;
           }
+
           const updated = await sdk.system.updateGeneralSettings(
-            updateProviderCompletedTurnDisplay(
-              config.generalSettings,
-              provider.id,
-              parseCompletedTurnDisplayInput(display),
-            ),
+            applyTurnDisplayOverride(cfg.generalSettings, provider.id, display),
           );
-          const entry = describeProviderCompletedTurnDisplay(updated, provider);
-          if (outputJson(opts, entry)) return;
+          const row = buildTurnDisplayRow(updated, provider);
+          if (outputJson(opts, row)) return;
+          const src = row.source === "setting" ? "setting" : "provider default";
           console.log(
-            `${provider.id} finished turns: ${entry.completedTurnDisplay} (${
-              entry.source === "setting" ? "setting" : "provider default"
-            })`,
+            `${provider.id} finished turns: ${row.completedTurnDisplay} (${src})`,
           );
         },
       ),
     );
 
-  const ui = settings
-    .command("ui")
-    .description(
-      "Manage server-synced UI preferences such as sidebar layout and navigation",
-    );
-  ui.command("list")
-    .description("List every UI preference with its value and revision")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (opts: JsonOptions) => {
-        const result =
-          await createCliRoomSdk(getUrl()).system.uiPreferences.list();
-        if (outputJson(opts, result)) return;
-        for (const key of UI_PREFERENCE_KEYS) {
-          const entry = result.preferences[key];
-          console.log(
-            `${key}  ${JSON.stringify(entry.value)}  (revision ${entry.revision})`,
-          );
-          console.log(`  ${describeUiPreference(key)}`);
-        }
-      }),
-    );
-  ui.command("get <key>")
-    .description("Show one UI preference")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (keyInput: string, opts: JsonOptions) => {
-        const key = requireUiPreferenceKey(keyInput);
-        const { preferences } =
-          await createCliRoomSdk(getUrl()).system.uiPreferences.list();
-        const entry = preferences[key];
-        if (outputJson(opts, { key, ...entry })) return;
-        console.log(JSON.stringify(entry.value));
-      }),
-    );
-  ui.command("set <key> <value>")
-    .description("Set a UI preference; lists and null take JSON")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (keyInput: string, value: string, opts: JsonOptions) => {
-        const key = requireUiPreferenceKey(keyInput);
-        const parsedValue = parseUiPreferenceInput(key, value);
-        const sdk = createCliRoomSdk(getUrl());
-        const write = async () => {
-          const { preferences } = await sdk.system.uiPreferences.list();
-          return sdk.system.uiPreferences.set({
-            expectedRevision: preferences[key].revision,
-            key,
-            value: parsedValue,
-          });
-        };
-        let result;
-        try {
-          result = await write();
-        } catch (error) {
-          if (!isUiPreferenceConflict(error)) throw error;
-          result = await write();
-        }
-        if (outputJson(opts, result)) return;
-        console.log(`${key} updated`);
-      }),
-    );
-  ui.command("reset <key>")
-    .description("Reset a UI preference to its default")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (keyInput: string, opts: JsonOptions) => {
-        const key = requireUiPreferenceKey(keyInput);
-        const result = await createCliRoomSdk(
-          getUrl(),
-        ).system.uiPreferences.reset({ key });
-        if (outputJson(opts, result)) return;
-        console.log(`${key} reset`);
-      }),
-    );
+  registerUiPreferenceSubcommands(settings, getUrl);
 
   settings
     .command("experiment <key> <value>")
     .description("Set an experiment value")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (key: string, value: string, opts: JsonOptions) => {
+      action(async (key: string, value: string, opts: JsonOutputOptions) => {
         const sdk = createCliRoomSdk(getUrl());
-        const config = await sdk.system.config();
-        const result = await sdk.system.updateExperiments(
-          updateExperiment(config.experiments, key, value),
+        const cfg = await sdk.system.config();
+        const updated = await sdk.system.updateExperiments(
+          applyExperimentToggle(cfg.experiments, key, value),
         );
-        if (outputJson(opts, result)) return;
+        if (outputJson(opts, updated)) return;
         console.log(`${key} updated`);
       }),
     );
 
-  const keyboard = settings
-    .command("keyboard")
-    .description("Manage keyboard settings and shortcut overrides");
-  keyboard
-    .command("hints <value>")
-    .description("Show or hide held-modifier shortcut hints")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (value: string, opts: JsonOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const config = await sdk.system.config();
-        const result = await sdk.system.updateGeneralSettings(
-          updateGeneralSetting(
-            config.generalSettings,
-            "showKeyboardHints",
-            value,
-          ),
-        );
-        if (outputJson(opts, result)) return;
-        console.log("Keyboard hint visibility updated");
-      }),
-    );
-  keyboard
-    .command("list")
-    .description("List effective keybindings and overrides")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (opts: JsonOptions) => {
-        const config = await createCliRoomSdk(getUrl()).system.config();
-        const result = {
-          bindings: config.keybindings,
-          overrides: config.keybindingOverrides,
-        };
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
-      }),
-    );
-  keyboard
-    .command("set <command> <shortcut>")
-    .description("Set a command shortcut; use 'disabled' to clear it")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(
-        async (commandInput: string, shortcut: string, opts: JsonOptions) => {
-          const command = keyboardCommandIdSchema.parse(commandInput);
-          const sdk = createCliRoomSdk(getUrl());
-          const config = await sdk.system.config();
-          const next = config.keybindingOverrides.filter(
-            (item) => item.command !== command,
-          );
-          next.push({
-            command,
-            shortcut: shortcut === "disabled" ? null : parseShortcut(shortcut),
-          });
-          const result = await sdk.system.updateKeyboardSettings(next);
-          if (outputJson(opts, result)) return;
-          console.log(`Shortcut for ${command} updated`);
-        },
-      ),
-    );
-  keyboard
-    .command("reset [command]")
-    .description("Reset one command override or all keyboard overrides")
-    .option("--json", "Print machine-readable JSON output")
-    .action(
-      action(async (commandInput: string | undefined, opts: JsonOptions) => {
-        const sdk = createCliRoomSdk(getUrl());
-        const config = await sdk.system.config();
-        const next =
-          commandInput === undefined
-            ? []
-            : config.keybindingOverrides.filter(
-                (item) =>
-                  item.command !== keyboardCommandIdSchema.parse(commandInput),
-              );
-        const result = await sdk.system.updateKeyboardSettings(next);
-        if (outputJson(opts, result)) return;
-        console.log(
-          commandInput
-            ? `Shortcut for ${commandInput} reset`
-            : "Keyboard overrides reset",
-        );
-      }),
-    );
+  registerKeyboardSubcommands(settings, getUrl);
 
   settings
     .command("usage")
@@ -549,21 +348,23 @@ export function registerSettingsCommands(
     .option("--host <id-or-name>", "Alias for --machine")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: UsageOptions) => {
-        const target = resolveMachineTargetOption(opts);
-        const hostId =
-          target === undefined
-            ? undefined
-            : await resolveMachineHostId({
-                serverUrl: getUrl(),
-                target,
-              });
-        const result = await createCliRoomSdk(getUrl()).system.usageLimits(
-          hostId === undefined ? {} : { hostId },
-        );
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
-      }),
+      action(
+        async (
+          opts: JsonOutputOptions & { host?: string; machine?: string },
+        ) => {
+          const url = getUrl();
+          const target = resolveMachineTargetOption(opts);
+          const hostId =
+            target !== undefined
+              ? await resolveMachineHostId({ serverUrl: url, target })
+              : undefined;
+          const res = await createCliRoomSdk(url).system.usageLimits(
+            hostId !== undefined ? { hostId } : {},
+          );
+          if (outputJson(opts, res)) return;
+          console.log(JSON.stringify(res, null, 2));
+        },
+      ),
     );
 
   settings
@@ -572,12 +373,12 @@ export function registerSettingsCommands(
     .option("--force", "Bypass the latest-version cache")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: JsonOptions & { force?: boolean }) => {
-        const result = await createCliRoomSdk(getUrl()).system.version({
+      action(async (opts: JsonOutputOptions & { force?: boolean }) => {
+        const res = await createCliRoomSdk(getUrl()).system.version({
           force: opts.force,
         });
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        if (outputJson(opts, res)) return;
+        console.log(JSON.stringify(res, null, 2));
       }),
     );
 
@@ -586,10 +387,184 @@ export function registerSettingsCommands(
     .description("Reload Cloudroom's managed configuration")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (opts: JsonOptions) => {
-        const result = await createCliRoomSdk(getUrl()).system.reloadConfig();
-        if (outputJson(opts, result)) return;
+      action(async (opts: JsonOutputOptions) => {
+        const res = await createCliRoomSdk(getUrl()).system.reloadConfig();
+        if (outputJson(opts, res)) return;
         console.log("Configuration reloaded");
+      }),
+    );
+}
+
+function registerUiPreferenceSubcommands(
+  settings: Command,
+  getUrl: () => string,
+): void {
+  const ui = settings
+    .command("ui")
+    .description(
+      "Manage server-synced UI preferences such as sidebar layout and navigation",
+    );
+
+  ui.command("list")
+    .description("List every UI preference with its value and revision")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (opts: JsonOutputOptions) => {
+        const res =
+          await createCliRoomSdk(getUrl()).system.uiPreferences.list();
+        if (outputJson(opts, res)) return;
+        for (const key of UI_PREFERENCE_KEYS) {
+          const entry = res.preferences[key];
+          console.log(
+            `${key}  ${JSON.stringify(entry.value)}  (revision ${entry.revision})`,
+          );
+          console.log(`  ${describeUiPreference(key)}`);
+        }
+      }),
+    );
+
+  ui.command("get <key>")
+    .description("Show one UI preference")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (rawKey: string, opts: JsonOutputOptions) => {
+        const key = assertUiPrefKey(rawKey);
+        const { preferences } =
+          await createCliRoomSdk(getUrl()).system.uiPreferences.list();
+        const entry = preferences[key];
+        if (outputJson(opts, { key, ...entry })) return;
+        console.log(JSON.stringify(entry.value));
+      }),
+    );
+
+  ui.command("set <key> <value>")
+    .description("Set a UI preference; lists and null take JSON")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (rawKey: string, value: string, opts: JsonOutputOptions) => {
+        const key = assertUiPrefKey(rawKey);
+        const parsed = parseUiPref(key, value);
+        const sdk = createCliRoomSdk(getUrl());
+        const attemptSet = async () => {
+          const { preferences } = await sdk.system.uiPreferences.list();
+          return sdk.system.uiPreferences.set({
+            expectedRevision: preferences[key].revision,
+            key,
+            value: parsed,
+          });
+        };
+        let res;
+        try {
+          res = await attemptSet();
+        } catch (err) {
+          if (err instanceof BbHttpError && err.status === 409) {
+            res = await attemptSet();
+          } else {
+            throw err;
+          }
+        }
+        if (outputJson(opts, res)) return;
+        console.log(`${key} updated`);
+      }),
+    );
+
+  ui.command("reset <key>")
+    .description("Reset a UI preference to its default")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (rawKey: string, opts: JsonOutputOptions) => {
+        const key = assertUiPrefKey(rawKey);
+        const res = await createCliRoomSdk(
+          getUrl(),
+        ).system.uiPreferences.reset({ key });
+        if (outputJson(opts, res)) return;
+        console.log(`${key} reset`);
+      }),
+    );
+}
+
+function registerKeyboardSubcommands(
+  settings: Command,
+  getUrl: () => string,
+): void {
+  const kb = settings
+    .command("keyboard")
+    .description("Manage keyboard settings and shortcut overrides");
+
+  kb.command("hints <value>")
+    .description("Show or hide held-modifier shortcut hints")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (value: string, opts: JsonOutputOptions) => {
+        const sdk = createCliRoomSdk(getUrl());
+        const cfg = await sdk.system.config();
+        const updated = await sdk.system.updateGeneralSettings(
+          applyGeneralSetting(cfg.generalSettings, "showKeyboardHints", value),
+        );
+        if (outputJson(opts, updated)) return;
+        console.log("Keyboard hint visibility updated");
+      }),
+    );
+
+  kb.command("list")
+    .description("List effective keybindings and overrides")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (opts: JsonOutputOptions) => {
+        const cfg = await createCliRoomSdk(getUrl()).system.config();
+        const payload = {
+          bindings: cfg.keybindings,
+          overrides: cfg.keybindingOverrides,
+        };
+        if (outputJson(opts, payload)) return;
+        console.log(JSON.stringify(payload, null, 2));
+      }),
+    );
+
+  kb.command("set <command> <shortcut>")
+    .description("Set a command shortcut; use 'disabled' to clear it")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(
+        async (rawCommand: string, shortcut: string, opts: JsonOutputOptions) => {
+          const command = keyboardCommandIdSchema.parse(rawCommand);
+          const sdk = createCliRoomSdk(getUrl());
+          const cfg = await sdk.system.config();
+          const next = [
+            ...cfg.keybindingOverrides.filter((o) => o.command !== command),
+            {
+              command,
+              shortcut:
+                shortcut === "disabled" ? null : parseShortcutSpec(shortcut),
+            },
+          ];
+          const updated = await sdk.system.updateKeyboardSettings(next);
+          if (outputJson(opts, updated)) return;
+          console.log(`Shortcut for ${command} updated`);
+        },
+      ),
+    );
+
+  kb.command("reset [command]")
+    .description("Reset one command override or all keyboard overrides")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (rawCommand: string | undefined, opts: JsonOutputOptions) => {
+        const sdk = createCliRoomSdk(getUrl());
+        const cfg = await sdk.system.config();
+        const next =
+          rawCommand === undefined
+            ? []
+            : cfg.keybindingOverrides.filter(
+                (o) => o.command !== keyboardCommandIdSchema.parse(rawCommand),
+              );
+        const updated = await sdk.system.updateKeyboardSettings(next);
+        if (outputJson(opts, updated)) return;
+        console.log(
+          rawCommand
+            ? `Shortcut for ${rawCommand} reset`
+            : "Keyboard overrides reset",
+        );
       }),
     );
 }

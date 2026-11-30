@@ -1,17 +1,9 @@
 import { createReadStream } from "node:fs";
 import type { Writable } from "node:stream";
-import {
-  resolveContextProjectId,
-  resolveContextThreadId,
-} from "./context-env.js";
-import {
-  Agent,
-  getGlobalDispatcher,
-  setGlobalDispatcher,
-  type Dispatcher,
-} from "undici";
 import { linuxSandboxRefusedMessage } from "@cloudroom/sdk/node";
+import { Agent, getGlobalDispatcher, setGlobalDispatcher, type Dispatcher } from "undici";
 import { CLI_READ_TIMEOUT_MS, cliFetch } from "./client.js";
+import { resolveContextProjectId, resolveContextThreadId } from "./context-env.js";
 
 export interface PluginCliContributionEntry {
   pluginId: string;
@@ -21,11 +13,16 @@ export interface PluginCliContributionEntry {
   rendersHelp?: boolean;
 }
 
-const CONTRIBUTIONS_TIMEOUT_MS = 2000;
+export const PLUGIN_CLI_HEADERS_TIMEOUT_MS = 65 * 60 * 1000;
 
-const CONTRIBUTIONS_RETRY_DELAYS_MS = [150, 500] as const;
+const DEFAULT_DISCOVERY_MS = 2_000;
+const RETRY_PAUSE_MS = [150, 500] as const;
+const STDIN_MAX_BYTES = 16 * 1024;
+const SNIPPET_MAX_BYTES = 3 * 1024 * 1024;
+const STDIN_FLAG_RE = /^--([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)-stdin$/u;
+const BAD_LIST_MSG = "sent a malformed plugin command list";
 
-const RETRYABLE_CODES = new Set([
+const TRANSIENT_NET_CODES = new Set([
   "ECONNRESET",
   "EPIPE",
   "ETIMEDOUT",
@@ -35,230 +32,8 @@ const RETRYABLE_CODES = new Set([
   "UND_ERR_BODY_TIMEOUT",
 ]);
 
-type PluginCliContributionsResult =
-  | { outcome: "ok"; contributions: PluginCliContributionEntry[] }
-  | {
-      outcome: "unreachable";
-      cause: unknown;
-      attempts: number;
-      lastTimeoutMs: number;
-    }
-  | { outcome: "invalid"; detail: string };
-
-const MALFORMED_CONTRIBUTIONS = "sent a malformed plugin command list";
-
-interface UnreachableDiagnosis {
-  blockedCode: "EPERM" | "EACCES" | undefined;
-  timedOut: boolean;
-  refused: boolean;
-  retryable: boolean;
-  messages: string[];
-}
-
-function diagnoseUnreachableServer(cause: unknown): UnreachableDiagnosis {
-  let blockedCode: "EPERM" | "EACCES" | undefined;
-  let timedOut = false;
-  let retryableCode = false;
-  const messages: string[] = [];
-  const terminalCodes: Array<string | undefined> = [];
-  const seen = new Set<object>();
-  const pending: unknown[] = [cause];
-
-  while (pending.length > 0) {
-    const current = pending.pop();
-    if (typeof current !== "object" || current === null) {
-      terminalCodes.push(undefined);
-      continue;
-    }
-    if (seen.has(current)) {
-      terminalCodes.push(undefined);
-      continue;
-    }
-    seen.add(current);
-    const record = current as {
-      cause?: unknown;
-      code?: unknown;
-      errors?: unknown;
-      name?: unknown;
-      message?: unknown;
-    };
-    const code = typeof record.code === "string" ? record.code : undefined;
-    if (code === "EPERM" || code === "EACCES") {
-      blockedCode ??= code;
-    }
-    if (code !== undefined && RETRYABLE_CODES.has(code)) {
-      retryableCode = true;
-    }
-    if (
-      record.name === "TimeoutError" ||
-      record.name === "AbortError" ||
-      record.name === "BbRequestTimeoutError"
-    ) {
-      timedOut = true;
-    }
-    if (typeof record.message === "string" && record.message.length > 0) {
-      messages.push(record.message);
-    }
-
-    const children: unknown[] = [];
-    if (record.cause !== undefined && record.cause !== null) {
-      children.push(record.cause);
-    }
-    if (Array.isArray(record.errors)) {
-      children.push(...record.errors);
-    }
-    if (children.length === 0) {
-      terminalCodes.push(code);
-      continue;
-    }
-    for (let index = children.length - 1; index >= 0; index -= 1) {
-      pending.push(children[index]);
-    }
-  }
-
-  const refused =
-    terminalCodes.length > 0 &&
-    terminalCodes.every((code) => code === "ECONNREFUSED");
-
-  return {
-    blockedCode,
-    timedOut,
-    refused,
-    retryable:
-      blockedCode === undefined && !refused && (timedOut || retryableCode),
-    messages,
-  };
-}
-
-export function describeUnreachableServer(
-  baseUrl: string,
-  cause: unknown,
-  timeoutMs: number = CONTRIBUTIONS_TIMEOUT_MS,
-  attempts = 1,
-): string {
-  const { blockedCode, timedOut, refused, retryable, messages } =
-    diagnoseUnreachableServer(cause);
-
-  if (blockedCode !== undefined) {
-    return (
-      `Cannot reach Cloudroom at ${baseUrl}: ${blockedCode} — the connection was blocked. ` +
-      `Cloudroom may still be running; check sandbox or firewall rules for this shell.`
-    );
-  }
-  if (refused) {
-    const sandboxed = linuxSandboxRefusedMessage();
-    if (sandboxed) return sandboxed;
-    return `Cloudroom is not running at ${baseUrl} — open the Cloudroom app, then re-run this command.`;
-  }
-  if (timedOut || retryable) {
-    const tried =
-      attempts > 1
-        ? ` after ${attempts} attempts (last window ${timeoutMs}ms)`
-        : ` within ${timeoutMs}ms`;
-    return (
-      `Cloudroom did not respond at ${baseUrl}${tried} — it may be busy or temporarily unreachable. ` +
-      `No server response was received and your command did not run; re-run it.`
-    );
-  }
-  return `Cannot reach Cloudroom at ${baseUrl}: ${
-    messages.length > 0 ? messages.join(": ") : String(cause)
-  }`;
-}
-
-interface FetchPluginCliContributionsOptions {
-  sleep?: (ms: number) => Promise<void>;
-  /**
-   * The last try's window. By default as long as a core read: the command can't
-   * run without this list, and a server too busy to answer in 4 s still answered
-   * `room-cli status` while every `room-cli tasks` failed here (#1533).
-   */
-  lastWindowMs?: number;
-  /** One request of `timeoutMs`, no retries. */
-  once?: boolean;
-}
-
-const defaultSleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, ms));
-
-export async function fetchPluginCliContributions(
-  baseUrl: string,
-  timeoutMs: number = CONTRIBUTIONS_TIMEOUT_MS,
-  options: FetchPluginCliContributionsOptions = {},
-): Promise<PluginCliContributionsResult> {
-  const sleep = options.sleep ?? defaultSleep;
-  const windows = options.once
-    ? [timeoutMs]
-    : [timeoutMs, timeoutMs * 2, options.lastWindowMs ?? CLI_READ_TIMEOUT_MS];
-  for (let attempt = 0; attempt < windows.length; attempt += 1) {
-    const window = windows[attempt]!;
-    try {
-      const response = await cliFetch(
-        `${baseUrl}/api/v1/plugins/contributions`,
-        {
-          signal: AbortSignal.timeout(window),
-        },
-      );
-      if (!response.ok) {
-        // Same `{ error }` / `{ code, message }` shapes runPluginCliCommand reports (e.g. caller proof).
-        const body = (await response.json().catch(() => null)) as {
-          error?: unknown;
-          code?: unknown;
-          message?: unknown;
-        } | null;
-        const code = typeof body?.code === "string" ? ` ${body.code}` : "";
-        const message =
-          typeof body?.message === "string" ? body.message : body?.error;
-        return {
-          outcome: "invalid",
-          detail: `did not return the plugin command list (HTTP ${response.status}${code})${
-            typeof message === "string" ? `: ${message.slice(0, 300)}` : ""
-          }`,
-        };
-      }
-      let parsed: { cliCommands?: unknown } | null;
-      try {
-        parsed = (await response.json()) as {
-          cliCommands?: unknown;
-        } | null;
-      } catch (error) {
-        if (!diagnoseUnreachableServer(error).retryable) {
-          return { outcome: "invalid", detail: MALFORMED_CONTRIBUTIONS };
-        }
-        throw error;
-      }
-      const cliCommands = parsed?.cliCommands;
-      if (!Array.isArray(cliCommands)) {
-        return { outcome: "invalid", detail: MALFORMED_CONTRIBUTIONS };
-      }
-      return {
-        outcome: "ok",
-        contributions: cliCommands.filter(
-          (entry): entry is PluginCliContributionEntry =>
-            typeof entry === "object" &&
-            entry !== null &&
-            typeof (entry as { pluginId?: unknown }).pluginId === "string" &&
-            typeof (entry as { name?: unknown }).name === "string",
-        ),
-      };
-    } catch (error) {
-      const isLastAttempt = attempt === windows.length - 1;
-      if (isLastAttempt || !diagnoseUnreachableServer(error).retryable) {
-        return {
-          outcome: "unreachable",
-          cause: error,
-          attempts: attempt + 1,
-          lastTimeoutMs: window,
-        };
-      }
-      await sleep(CONTRIBUTIONS_RETRY_DELAYS_MS[attempt]!);
-    }
-  }
-  return { outcome: "invalid", detail: MALFORMED_CONTRIBUTIONS };
-}
-
-// Builtin plugins whose command differs from their ID: a plugin that is still starting
-// contributes no command, so this is how `room-cli loop` finds Loops (#1930).
-const PLUGIN_ID_BY_COMMAND: Readonly<Record<string, string>> = {
+// Maps CLI command names to owning plugin IDs so disabled/starting plugins report status instead of "unknown command" (#1930).
+const CMD_TO_PLUGIN_ID: Readonly<Record<string, string>> = {
   automation: "automations",
   loop: "automations",
   secret: "secrets",
@@ -266,238 +41,312 @@ const PLUGIN_ID_BY_COMMAND: Readonly<Record<string, string>> = {
   instructions: "custom-instructions",
 };
 
+const CMD_ALIAS: Readonly<Record<string, string>> = {
+  automation: "loop",
+  loop: "automation",
+};
+
+type DiscoveryOutcome =
+  | { outcome: "ok"; contributions: PluginCliContributionEntry[] }
+  | { outcome: "unreachable"; cause: unknown; attempts: number; lastTimeoutMs: number }
+  | { outcome: "invalid"; detail: string };
+
+interface NetDiagnosis {
+  blocked: "EPERM" | "EACCES" | undefined;
+  timedOut: boolean;
+  refused: boolean;
+  retryable: boolean;
+  notes: string[];
+}
+
+function inspectNetworkError(root: unknown): NetDiagnosis {
+  let blocked: "EPERM" | "EACCES" | undefined;
+  let timedOut = false;
+  let hasTransientCode = false;
+  const notes: string[] = [];
+  const leafCodes: Array<string | undefined> = [];
+  const seen = new Set<object>();
+  const stack: unknown[] = [root];
+
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object" || seen.has(node)) {
+      leafCodes.push(undefined);
+      continue;
+    }
+    seen.add(node);
+    const rec = node as { cause?: unknown; code?: unknown; errors?: unknown; name?: unknown; message?: unknown };
+    const code = typeof rec.code === "string" ? rec.code : undefined;
+
+    if (code === "EPERM" || code === "EACCES") blocked ??= code;
+    if (code && TRANSIENT_NET_CODES.has(code)) hasTransientCode = true;
+    if (rec.name === "TimeoutError" || rec.name === "AbortError" || rec.name === "BbRequestTimeoutError") {
+      timedOut = true;
+    }
+    if (typeof rec.message === "string" && rec.message.length > 0) notes.push(rec.message);
+
+    const kids: unknown[] = [];
+    if (rec.cause !== undefined && rec.cause !== null) kids.push(rec.cause);
+    if (Array.isArray(rec.errors)) kids.push(...rec.errors);
+    if (kids.length === 0) {
+      leafCodes.push(code);
+    } else {
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+  }
+
+  const refused = leafCodes.length > 0 && leafCodes.every((c) => c === "ECONNREFUSED");
+  return {
+    blocked,
+    timedOut,
+    refused,
+    retryable: !blocked && !refused && (timedOut || hasTransientCode),
+    notes,
+  };
+}
+
+export function describeUnreachableServer(
+  baseUrl: string,
+  cause: unknown,
+  timeoutMs: number = DEFAULT_DISCOVERY_MS,
+  attempts = 1,
+): string {
+  const diag = inspectNetworkError(cause);
+  if (diag.blocked) {
+    return (
+      `Cannot reach Cloudroom at ${baseUrl}: ${diag.blocked} — the connection was blocked. ` +
+      `Cloudroom may still be running; check sandbox or firewall rules for this shell.`
+    );
+  }
+  if (diag.refused) {
+    return (
+      linuxSandboxRefusedMessage() ??
+      `Cloudroom is not running at ${baseUrl} — open the Cloudroom app, then re-run this command.`
+    );
+  }
+  if (diag.timedOut || diag.retryable) {
+    const span = attempts > 1 ? ` after ${attempts} attempts (last window ${timeoutMs}ms)` : ` within ${timeoutMs}ms`;
+    return (
+      `Cloudroom did not respond at ${baseUrl}${span} — it may be busy or temporarily unreachable. ` +
+      `No server response was received and your command did not run; re-run it.`
+    );
+  }
+  return `Cannot reach Cloudroom at ${baseUrl}: ${diag.notes.length > 0 ? diag.notes.join(": ") : String(cause)}`;
+}
+
+const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+export async function fetchPluginCliContributions(
+  baseUrl: string,
+  timeoutMs: number = DEFAULT_DISCOVERY_MS,
+  opts: { sleep?: (ms: number) => Promise<void>; lastWindowMs?: number; once?: boolean } = {},
+): Promise<DiscoveryOutcome> {
+  const wait = opts.sleep ?? pause;
+  // Retry discovery with widening timeouts to survive brief server startup or event-loop spikes (#1533).
+  const windows = opts.once ? [timeoutMs] : [timeoutMs, timeoutMs * 2, opts.lastWindowMs ?? CLI_READ_TIMEOUT_MS];
+
+  for (let i = 0; i < windows.length; i += 1) {
+    const win = windows[i]!;
+    try {
+      const res = await cliFetch(`${baseUrl}/api/v1/plugins/contributions`, {
+        signal: AbortSignal.timeout(win),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as { error?: unknown; code?: unknown; message?: unknown } | null;
+        const codeTag = typeof body?.code === "string" ? ` ${body.code}` : "";
+        const msg = typeof body?.message === "string" ? body.message : body?.error;
+        return {
+          outcome: "invalid",
+          detail: `did not return the plugin command list (HTTP ${res.status}${codeTag})${
+            typeof msg === "string" ? `: ${msg.slice(0, 300)}` : ""
+          }`,
+        };
+      }
+      let doc: { cliCommands?: unknown } | null;
+      try {
+        doc = (await res.json()) as { cliCommands?: unknown } | null;
+      } catch (err) {
+        if (!inspectNetworkError(err).retryable) return { outcome: "invalid", detail: BAD_LIST_MSG };
+        throw err;
+      }
+      if (!Array.isArray(doc?.cliCommands)) return { outcome: "invalid", detail: BAD_LIST_MSG };
+      return {
+        outcome: "ok",
+        contributions: doc.cliCommands.filter(
+          (row): row is PluginCliContributionEntry =>
+            Boolean(row && typeof row === "object") &&
+            typeof (row as { pluginId?: unknown }).pluginId === "string" &&
+            typeof (row as { name?: unknown }).name === "string",
+        ),
+      };
+    } catch (err) {
+      if (i === windows.length - 1 || !inspectNetworkError(err).retryable) {
+        return { outcome: "unreachable", cause: err, attempts: i + 1, lastTimeoutMs: win };
+      }
+      await wait(RETRY_PAUSE_MS[i]!);
+    }
+  }
+  return { outcome: "invalid", detail: BAD_LIST_MSG };
+}
+
 export async function findPluginStatusForCommand(
   baseUrl: string,
   name: string,
-  timeoutMs: number = CONTRIBUTIONS_TIMEOUT_MS,
+  timeoutMs: number = DEFAULT_DISCOVERY_MS,
 ): Promise<{ id: string; status: string; detail: string | null } | null> {
-  const id = Object.hasOwn(PLUGIN_ID_BY_COMMAND, name)
-    ? PLUGIN_ID_BY_COMMAND[name]
-    : name;
+  const id = Object.hasOwn(CMD_TO_PLUGIN_ID, name) ? CMD_TO_PLUGIN_ID[name]! : name;
   try {
-    const response = await cliFetch(`${baseUrl}/api/v1/plugins`, {
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!response.ok) return null;
-    const parsed = (await response.json()) as { plugins?: unknown } | null;
-    if (!Array.isArray(parsed?.plugins)) return null;
-    const match = parsed.plugins.find(
-      (entry) =>
-        typeof entry === "object" &&
-        entry !== null &&
-        (entry as { id?: unknown }).id === id &&
-        typeof (entry as { enabled?: unknown }).enabled === "boolean",
+    const res = await cliFetch(`${baseUrl}/api/v1/plugins`, { signal: AbortSignal.timeout(timeoutMs) });
+    if (!res.ok) return null;
+    const doc = (await res.json()) as { plugins?: unknown } | null;
+    if (!Array.isArray(doc?.plugins)) return null;
+    const hit = doc.plugins.find(
+      (p) =>
+        Boolean(p && typeof p === "object") &&
+        (p as { id?: unknown }).id === id &&
+        typeof (p as { enabled?: unknown }).enabled === "boolean",
     ) as { enabled: boolean; status?: unknown; statusDetail?: unknown } | undefined;
-    if (match === undefined) return null;
-    const status = match.enabled
-      ? typeof match.status === "string"
-        ? match.status
-        : "running"
-      : "disabled";
+    if (!hit) return null;
     return {
-      id: id!,
-      status,
-      detail:
-        typeof match.statusDetail === "string" ? match.statusDetail : null,
+      id,
+      status: hit.enabled ? (typeof hit.status === "string" ? hit.status : "running") : "disabled",
+      detail: typeof hit.statusDetail === "string" ? hit.statusDetail : null,
     };
   } catch {
     return null;
   }
 }
 
-// Servers before the Loops rename (ADR 0259) contribute `automation`; newer ones `loop`.
-const PLUGIN_COMMAND_ALIASES: Readonly<Record<string, string>> = {
-  automation: "loop",
-  loop: "automation",
-};
-
 export function findPluginCliCommand(
-  contributions: readonly PluginCliContributionEntry[],
+  list: readonly PluginCliContributionEntry[],
   name: string,
 ): PluginCliContributionEntry | undefined {
-  const target = Object.hasOwn(PLUGIN_COMMAND_ALIASES, name)
-    ? PLUGIN_COMMAND_ALIASES[name]
-    : name;
-  return (
-    contributions.find((entry) => entry.name === name) ??
-    contributions.find((entry) => entry.name === target)
-  );
+  const alias = Object.hasOwn(CMD_ALIAS, name) ? CMD_ALIAS[name]! : name;
+  return list.find((e) => e.name === name) ?? list.find((e) => e.name === alias);
 }
 
-type PluginCliOutputStream = Writable;
-
-interface PluginCliOutputStreams {
-  stdout: PluginCliOutputStream;
-  stderr: PluginCliOutputStream;
-}
-
-interface PluginCliInputStream extends AsyncIterable<Buffer | string> {
+interface InputStream extends AsyncIterable<Buffer | string> {
   isTTY?: boolean;
 }
-
-const PLUGIN_CLI_STDIN_MAX_BYTES = 16 * 1024;
-const PLUGIN_CLI_STDIN_FLAG = /^--([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)-stdin$/u;
 
 export function snippetArguments(argv: string[]) {
   let command: string | undefined;
   let help = false;
   let source: { flag: string; index: number } | undefined;
   let duplicate = false;
-  for (let i = 0; i < argv.length; i++) {
-    const flag = argv[i]!;
-    if (flag === "--help" || flag === "-h") help = true;
-    else if (["--file", "--data-stdin", "--text-stdin"].includes(flag)) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const tok = argv[i]!;
+    if (tok === "--help" || tok === "-h") help = true;
+    else if (tok === "--file" || tok === "--data-stdin" || tok === "--text-stdin") {
       if (source) duplicate = true;
-      source = { flag, index: i };
-      if (flag === "--file") i++;
-    } else if (flag.startsWith("--")) {
-      if (flag !== "--json") i++;
-    } else command ??= flag;
+      source = { flag: tok, index: i };
+      if (tok === "--file") i += 1;
+    } else if (tok.startsWith("--")) {
+      if (tok !== "--json") i += 1;
+    } else {
+      command ??= tok;
+    }
   }
   return { command, help, source, duplicate };
 }
 
-/** Snippet imports and multi-line prompt text are read on the caller's machine. */
-async function snippetInput(argv: string[], stdin: PluginCliInputStream) {
+async function readBoundedStream(stream: AsyncIterable<Buffer | string>, maxBytes: number, tooBigMsg: string): Promise<string> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const piece of stream) {
+    const buf = Buffer.isBuffer(piece) ? piece : Buffer.from(piece);
+    bytes += buf.byteLength;
+    if (bytes > maxBytes) throw new Error(tooBigMsg);
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function expandSnippetArgs(argv: string[], stdin: InputStream): Promise<string[]> {
   const { command, source, duplicate } = snippetArguments(argv);
   if (duplicate) throw new Error("Choose one snippet input source.");
   if (!source) return argv;
   const { flag, index } = source;
-  const path = argv[index + 1];
-  if (flag === "--file" && (!path || command !== "import")) throw new Error("Use import --file PATH.");
-  if (flag !== "--file" && stdin.isTTY) throw new Error("Pipe input into " + flag + ".");
-  const stream = flag === "--file" ? createReadStream(path!) : stdin;
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of stream) {
-    const buffer = Buffer.from(chunk);
-    bytes += buffer.length;
-    if (bytes > 3 * 1024 * 1024) throw new Error("Snippet input exceeds 3 MiB.");
-    chunks.push(buffer);
-  }
+  const filePath = argv[index + 1];
+  if (flag === "--file" && (!filePath || command !== "import")) throw new Error("Use import --file PATH.");
+  if (flag !== "--file" && stdin.isTTY) throw new Error(`Pipe input into ${flag}.`);
+  const text = await readBoundedStream(
+    flag === "--file" ? createReadStream(filePath!) : stdin,
+    SNIPPET_MAX_BYTES,
+    "Snippet input exceeds 3 MiB.",
+  );
   return [
     ...argv.slice(0, index),
     flag === "--text-stdin" ? "--text" : "--data",
-    Buffer.concat(chunks).toString("utf8"),
+    text,
     ...argv.slice(index + (flag === "--file" ? 2 : 1)),
   ];
 }
 
-async function materializeStdinFlag(
-  argv: readonly string[],
-  input: PluginCliInputStream,
-): Promise<string[]> {
-  const matches = argv.flatMap((flag, index) => {
-    const match = PLUGIN_CLI_STDIN_FLAG.exec(flag);
-    const name = match?.[1];
-    return name === undefined ? [] : [{ flag, index, name }];
+async function expandStdinFlags(argv: readonly string[], stdin: InputStream): Promise<string[]> {
+  const hits: Array<{ flag: string; index: number; target: string }> = [];
+  argv.forEach((tok, idx) => {
+    const m = STDIN_FLAG_RE.exec(tok);
+    if (m?.[1]) hits.push({ flag: tok, index: idx, target: m[1] });
   });
-  if (matches.length === 0) return [...argv];
-  if (matches.length > 1) throw new Error("Choose only one stdin input flag.");
-  const match = matches[0];
-  if (match === undefined) return [...argv];
-  const valueFlag = `--${match.name}`;
-  if (argv.includes(valueFlag)) {
-    throw new Error(`Choose only one of ${match.flag} and ${valueFlag}.`);
-  }
-  if (input.isTTY === true) {
-    throw new Error(`${match.flag} requires piped stdin.`);
-  }
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of input) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += buffer.byteLength;
-    if (bytes > PLUGIN_CLI_STDIN_MAX_BYTES) {
-      throw new Error(`${match.flag} input exceeds 16 KiB.`);
-    }
-    chunks.push(buffer);
-  }
-  const value = Buffer.concat(chunks)
-    .toString("utf8")
-    .replace(/\r?\n$/u, "");
-  if (value.length === 0 || /[\r\n]/u.test(value)) {
-    throw new Error(`${match.flag} requires exactly one non-empty stdin line.`);
-  }
-  return [
-    ...argv.slice(0, match.index),
-    valueFlag,
-    value,
-    ...argv.slice(match.index + 1),
-  ];
+  if (hits.length === 0) return [...argv];
+  if (hits.length > 1) throw new Error("Choose only one stdin input flag.");
+
+  const { flag, index, target } = hits[0]!;
+  const valueFlag = `--${target}`;
+  if (argv.includes(valueFlag)) throw new Error(`Choose only one of ${flag} and ${valueFlag}.`);
+  if (stdin.isTTY === true) throw new Error(`${flag} requires piped stdin.`);
+
+  const raw = (await readBoundedStream(stdin, STDIN_MAX_BYTES, `${flag} input exceeds 16 KiB.`)).replace(/\r?\n$/u, "");
+  if (!raw || /[\r\n]/u.test(raw)) throw new Error(`${flag} requires exactly one non-empty stdin line.`);
+  return [...argv.slice(0, index), valueFlag, raw, ...argv.slice(index + 1)];
 }
 
-async function writePluginCliOutput(
-  stream: PluginCliOutputStream,
-  value: string,
-): Promise<void> {
-  if (value.length === 0) return;
-  const output = value.endsWith("\n") ? value : `${value}\n`;
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    const settle = (error?: Error | null) => {
-      stream.off("error", onError);
+async function writeFlushed(stream: Writable, text: string): Promise<void> {
+  if (!text) return;
+  const line = text.endsWith("\n") ? text : `${text}\n`;
+  await new Promise<void>((resolve, reject) => {
+    const finish = (err?: Error | null) => {
+      stream.off("error", onErr);
       stream.off("close", onClose);
-      if (error && !("code" in error && error.code === "EPIPE")) {
-        rejectPromise(error);
-      } else {
-        resolvePromise();
-      }
+      if (err && !("code" in err && err.code === "EPIPE")) reject(err);
+      else resolve();
     };
-    const onError = (error: Error) => settle(error);
-    const onClose = () =>
-      settle(
-        stream.errored ??
-          new Error("Plugin CLI output stream closed before flushing"),
-      );
-    stream.once("error", onError);
+    const onErr = (e: Error) => finish(e);
+    const onClose = () => finish(stream.errored ?? new Error("Plugin CLI output stream closed before flushing"));
+    stream.once("error", onErr);
     stream.once("close", onClose);
     if (stream.destroyed) {
       if (stream.closed) process.nextTick(onClose);
       return;
     }
     try {
-      stream.write(output, (error) => {
-        if (!error) settle();
+      stream.write(line, (err) => {
+        if (!err) finish();
       });
-    } catch (error) {
-      stream.off("error", onError);
+    } catch (err) {
+      stream.off("error", onErr);
       stream.off("close", onClose);
-      rejectPromise(error);
+      reject(err);
     }
   });
 }
 
-export const PLUGIN_CLI_HEADERS_TIMEOUT_MS = 65 * 60 * 1000;
+let proxyAgent: Dispatcher | undefined;
 
 export function allowLongRequests(): void {
   setGlobalDispatcher(new Agent({ headersTimeout: PLUGIN_CLI_HEADERS_TIMEOUT_MS }));
 }
-let pluginCliDispatcher: Dispatcher | undefined;
-function getPluginCliDispatcher(): Dispatcher {
-  pluginCliDispatcher ??= new Agent({
-    headersTimeout: PLUGIN_CLI_HEADERS_TIMEOUT_MS,
-  });
-  return pluginCliDispatcher;
-}
 
-// process.exit() with fetch sockets still open can abort Node on Windows (libuv
-// UV_HANDLE_CLOSING, #828): close them and let Node exit; the timer only guards a hang.
-// `abortRequests`: a failed command drops its other requests, as process.exit() did (#1815).
-export async function exitWhenIdle(
-  code: number,
-  abortRequests = false,
-): Promise<void> {
+// Drain or destroy undici pools so the process exits cleanly without Windows UV_HANDLE_CLOSING aborts (#828) or dangling handles (#1815).
+export async function exitWhenIdle(code: number, abortRequests = false): Promise<void> {
   process.exitCode = code;
-  setTimeout(() => process.exit(code), 5000).unref();
-  const dispatchers = [pluginCliDispatcher, getGlobalDispatcher()];
-  pluginCliDispatcher = undefined;
+  setTimeout(() => process.exit(code), 5_000).unref();
+  const agents = [proxyAgent, getGlobalDispatcher()];
+  proxyAgent = undefined;
   if (abortRequests) process.on("unhandledRejection", () => {});
   await Promise.all(
-    dispatchers.map((dispatcher) =>
-      (abortRequests ? dispatcher?.destroy() : dispatcher?.close())?.catch(
-        () => {},
-      ),
-    ),
+    agents.map((a) => (abortRequests ? a?.destroy() : a?.close())?.catch(() => {})),
   );
 }
 
@@ -505,39 +354,33 @@ export async function runPluginCliCommand(
   baseUrl: string,
   pluginId: string,
   argv: string[],
-  streams: PluginCliOutputStreams = {
-    stdout: process.stdout,
-    stderr: process.stderr,
-  },
-  input: PluginCliInputStream = process.stdin,
+  streams: { stdout: Writable; stderr: Writable } = { stdout: process.stdout, stderr: process.stderr },
+  stdin: InputStream = process.stdin,
 ): Promise<number> {
-  let resolvedArgv: string[];
+  let finalArgv: string[];
   try {
-    resolvedArgv = pluginId === "snippets" ? await snippetInput(argv, input) : await materializeStdinFlag(argv, input);
-  } catch (error) {
-    await writePluginCliOutput(
-      streams.stderr,
-      error instanceof Error ? error.message : String(error),
-    );
+    finalArgv = pluginId === "snippets" ? await expandSnippetArgs(argv, stdin) : await expandStdinFlags(argv, stdin);
+  } catch (err) {
+    await writeFlushed(streams.stderr, err instanceof Error ? err.message : String(err));
     return 1;
   }
+
+  proxyAgent ??= new Agent({ headersTimeout: PLUGIN_CLI_HEADERS_TIMEOUT_MS });
   const threadId = resolveContextThreadId();
   const projectId = resolveContextProjectId();
-  const response = await cliFetch(
-    `${baseUrl}/api/v1/plugins/${encodeURIComponent(pluginId)}/cli`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        argv: resolvedArgv,
-        cwd: process.cwd(),
-        ...(threadId ? { threadId } : {}),
-        ...(projectId ? { projectId } : {}),
-      }),
-      dispatcher: getPluginCliDispatcher(),
-    },
-  );
-  const result = (await response.json().catch(() => null)) as {
+  const res = await cliFetch(`${baseUrl}/api/v1/plugins/${encodeURIComponent(pluginId)}/cli`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      argv: finalArgv,
+      cwd: process.cwd(),
+      ...(threadId ? { threadId } : {}),
+      ...(projectId ? { projectId } : {}),
+    }),
+    dispatcher: proxyAgent,
+  });
+
+  const payload = (await res.json().catch(() => null)) as {
     exitCode?: unknown;
     stdout?: unknown;
     stderr?: unknown;
@@ -545,24 +388,20 @@ export async function runPluginCliCommand(
     code?: unknown;
     message?: unknown;
   } | null;
-  if (result === null || typeof result.exitCode !== "number") {
-    // Plugin route errors use `error`; the API gate (e.g. caller proof) sends `{ code, message }`.
-    const code = typeof result?.code === "string" ? ` ${result.code}` : "";
-    await writePluginCliOutput(
-      streams.stderr,
-      typeof result?.error === "string"
-        ? result.error
-        : typeof result?.message === "string"
-          ? `${result.message} (HTTP ${response.status}${code})`
-          : `Unexpected response from the plugin CLI endpoint (HTTP ${response.status})`,
-    );
+
+  if (!payload || typeof payload.exitCode !== "number") {
+    const codeTag = typeof payload?.code === "string" ? ` ${payload.code}` : "";
+    const msg =
+      typeof payload?.error === "string"
+        ? payload.error
+        : typeof payload?.message === "string"
+          ? `${payload.message} (HTTP ${res.status}${codeTag})`
+          : `Unexpected response from the plugin CLI endpoint (HTTP ${res.status})`;
+    await writeFlushed(streams.stderr, msg);
     return 1;
   }
-  if (typeof result.stdout === "string" && result.stdout.length > 0) {
-    await writePluginCliOutput(streams.stdout, result.stdout);
-  }
-  if (typeof result.stderr === "string" && result.stderr.length > 0) {
-    await writePluginCliOutput(streams.stderr, result.stderr);
-  }
-  return result.exitCode;
+
+  if (typeof payload.stdout === "string" && payload.stdout.length > 0) await writeFlushed(streams.stdout, payload.stdout);
+  if (typeof payload.stderr === "string" && payload.stderr.length > 0) await writeFlushed(streams.stderr, payload.stderr);
+  return payload.exitCode;
 }

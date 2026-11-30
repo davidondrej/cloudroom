@@ -65,10 +65,7 @@ import { BbHttpError } from "@cloudroom/sdk/browser";
 import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Button } from "@cloudroom/shared-ui/button";
-import {
-  AppCommandShortcutHint,
-  AppCommandShortcutPill,
-} from "@/components/commands/AppCommandShortcutHint";
+import { AppCommandShortcutPill } from "@/components/commands/AppCommandShortcutHint";
 import {
   ThreadSectionRenameDialog,
   type ThreadSectionRenameDialogTarget,
@@ -539,7 +536,10 @@ export function ProjectListNewThreadAction({
       type="button"
       size="sm"
       variant="ghost"
-      className={cn(PROJECT_LIST_ACTION_BUTTON_CLASS, "w-full")}
+      className={cn(
+        PROJECT_LIST_ACTION_BUTTON_CLASS,
+        "group/new-thread mb-1.5 h-8 w-full bg-transparent pl-2 pr-1.5 font-semibold text-[color-mix(in_oklab,var(--sidebar-foreground)_75%,black)] hover:bg-sidebar-accent dark:text-[color-mix(in_oklab,var(--sidebar-foreground)_30%,white)]",
+      )}
       onPointerDown={newThreadSplit?.onPointerDown}
       onClick={(event) => {
         if (event.metaKey || event.ctrlKey) {
@@ -565,7 +565,12 @@ export function ProjectListNewThreadAction({
             label="New thread — open in split"
           />
         ) : null}
-        <AppCommandShortcutHint shortcut={newThreadShortcut} />
+        {newThreadShortcut ? (
+          <AppCommandShortcutPill
+            shortcut={newThreadShortcut}
+            className="rounded-[4px] bg-foreground/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-sidebar-foreground/70 opacity-75 transition-opacity group-hover/new-thread:opacity-100 max-md:pointer-coarse:hidden"
+          />
+        ) : null}
       </span>
     </Button>
   );

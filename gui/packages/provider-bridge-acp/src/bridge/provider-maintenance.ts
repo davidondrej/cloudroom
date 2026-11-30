@@ -25,7 +25,10 @@ import {
   resolveExecutablePath,
   versionFrom,
 } from "@cloudroom/provider-bridge-protocol/bridge-kit";
-import { readAntigravityStatus } from "@cloudroom/process-utils/antigravity-status";
+import {
+  AGY_NO_AUTO_UPDATE,
+  readAntigravityStatus,
+} from "@cloudroom/process-utils/antigravity-status";
 import { z } from "zod";
 
 const execFileAsync = promisify(execFile);
@@ -860,7 +863,7 @@ async function probeAntigravityTier(
   const tier = await new Promise<string | null>((resolve) => {
     const child = spawn(command, ["acp"], {
       cwd: os.tmpdir(),
-      env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+      env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
       stdio: ["pipe", "pipe", "ignore"],
       windowsHide: true,
     });
@@ -934,7 +937,7 @@ async function readAntigravityAccount(
   }
   const signedIn = await execFileAsync(command, ["models"], {
     timeout: USAGE_FETCH_TIMEOUT_MS,
-    env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+    env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
     windowsHide: true,
   }).then(
     () => true,

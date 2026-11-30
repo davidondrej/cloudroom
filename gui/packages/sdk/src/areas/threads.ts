@@ -1,94 +1,145 @@
 import {
   parseThreadEventRow,
-  type PromptInput,
+  validatePluginMetadata,
+  type JsonObject,
+  type JsonValue,
   type PendingInteraction,
   type PendingInteractionResolution,
-  type JsonValue,
-  type JsonObject,
+  type PromptInput,
+  type QueuedMessageWaitHolder,
   type ResolvedThreadExecutionOptions,
+  type SystemThreadInterruptedEventData,
   type ThreadEventRow,
   type ThreadEventType,
-  type QueuedMessageWaitHolder,
   type ThreadQueuedMessage,
-  type SystemThreadInterruptedEventData,
   type ThreadStatus,
-  validatePluginMetadata,
 } from "@cloudroom/domain";
 import {
   DEFAULT_TURN_RETRY_REASON,
+  sidebarBootstrapResponseSchema,
+  threadSectionMutationResponseSchema,
+  threadSectionSchema,
   threadTabsResponseSchema,
+  type CreateQueuedMessageRequest,
+  type CreateThreadRequest,
+  type CreateThreadSectionRequest,
+  type DeleteThreadRequest,
+  type DeleteThreadSectionRequest,
+  type EditMessageRequest,
+  type EditMessageResponse,
+  type ForkThreadRequest,
+  type MoveThreadRequest,
+  type MoveThreadResponse,
+  type MoveThreadToWorktreeRequest,
+  type MoveThreadToWorktreeResponse,
+  type PromptHistoryQuery,
+  type PromptHistoryResponse,
+  type QueuedMessageListQuery,
+  type ReorderPinnedThreadRequest,
+  type ReorderQueuedMessageRequest,
+  type ResolveThreadMentionsRequest,
+  type ResolveThreadMentionsResponse,
+  type RetryTurnRequest,
+  type RetryTurnResponse,
+  type SendMessageRequest,
+  type SendMessageResponse,
+  type SendQueuedMessageRequest,
+  type SendQueuedMessageResponse,
+  type ThreadArchiveAllResponse,
+  type ThreadChildSummaryResponse,
+  type ThreadContextResponse,
+  type ThreadConversationOutlineResponse,
+  type ThreadCountGroupBy,
+  type ThreadCountQuery,
+  type ThreadCountResponse,
+  type ThreadEventsQuery,
+  type ThreadEventWaitQuery,
+  type ThreadGetQuery,
+  type ThreadListQuery,
+  type ThreadListResponse,
+  type ThreadOpenFile,
+  type ThreadOpenResponse,
+  type ThreadOpenSplit,
+  type ThreadPaneAction,
+  type ThreadPaneActionResponse,
+  type ThreadPendingInteractionsResponse,
+  type ThreadPluginMetadataResponse,
+  type ThreadQueuedMessageListResponse,
+  type ThreadResponse,
+  type ThreadRunningResponse,
+  type ThreadSearchQuery,
+  type ThreadSearchResponse,
+  type ThreadSectionMutationResponse,
+  type ThreadSectionResponse,
+  type ThreadStorageFileListResponse,
+  type ThreadStorageFilesQuery,
+  type ThreadStorageLocationResponse,
+  type ThreadStoragePathListResponse,
+  type ThreadStoragePathsQuery,
+  type ThreadTabsResponse,
+  type ThreadTimelineQuery,
+  type ThreadTimelineResponse,
+  type ThreadUnarchiveResponse,
+  type ThreadWithIncludesResponse,
+  type TimelineTurnSummaryDetailsQuery,
+  type TimelineTurnSummaryDetailsResponse,
+  type UpdateQueuedMessageRequest,
+  type UpdateThreadRequest,
+  type UpdateThreadResponse,
+  type UpdateThreadSectionRequest,
+  type UpdateThreadTabsRequest,
 } from "@cloudroom/server-contract";
-import type {
-  MoveThreadRequest,
-  MoveThreadResponse,
-  MoveThreadToWorktreeRequest,
-  MoveThreadToWorktreeResponse,
-  CreateQueuedMessageRequest,
-  CreateThreadRequest,
-  QueuedMessageListQuery,
-  EditMessageRequest,
-  EditMessageResponse,
-  ForkThreadRequest,
-  DeleteThreadRequest,
-  PromptHistoryResponse,
-  SendQueuedMessageResponse,
-  ThreadArchiveAllResponse,
-  ThreadUnarchiveResponse,
-  ThreadChildSummaryResponse,
-  ThreadConversationOutlineResponse,
-  ThreadCountGroupBy,
-  ThreadCountQuery,
-  ThreadCountResponse,
-  ThreadListResponse,
-  ThreadRunningResponse,
-  ThreadOpenResponse,
-  ThreadPaneAction,
-  ThreadPaneActionResponse,
-  ThreadPendingInteractionsResponse,
-  ThreadQueuedMessageListResponse,
-  ThreadResponse,
-  UpdateThreadResponse,
-  ThreadPluginMetadataResponse,
-  ThreadSearchResponse,
-  ThreadStorageFileListResponse,
-  ThreadStorageLocationResponse,
-  ThreadStoragePathListResponse,
-  ThreadTabsResponse,
-  ThreadTimelineResponse,
-  ThreadContextResponse,
-  ThreadWithIncludesResponse,
-  TimelineTurnSummaryDetailsResponse,
-  ThreadOpenFile,
-  ThreadOpenSplit,
-  PromptHistoryQuery,
-  ReorderPinnedThreadRequest,
-  ReorderQueuedMessageRequest,
-  ResolveThreadMentionsRequest,
-  ResolveThreadMentionsResponse,
-  RetryTurnRequest,
-  RetryTurnResponse,
-  SendMessageRequest,
-  SendMessageResponse,
-  SendQueuedMessageRequest,
-  ThreadEventsQuery,
-  ThreadEventWaitQuery,
-  ThreadGetQuery,
-  ThreadListQuery,
-  ThreadSearchQuery,
-  ThreadStorageFilesQuery,
-  ThreadStoragePathsQuery,
-  ThreadTimelineQuery,
-  TimelineTurnSummaryDetailsQuery,
-  UpdateThreadTabsRequest,
-  UpdateThreadRequest,
-  UpdateQueuedMessageRequest,
-} from "@cloudroom/server-contract";
-import { RoomHttpError } from "../response.js";
-import { signalRequestArgs, type CreateSdkAreaArgs } from "./common.js";
+import { RoomHttpError } from "../http.js";
+import { boolStr, withSignal, type CreateSdkAreaArgs } from "./common.js";
 
-export const DEFAULT_THREAD_WAIT_TIMEOUT_MS = 20 * 60 * 1000;
+// ---------------------------------------------------------------------------
+// Thread Sections
+// ---------------------------------------------------------------------------
+
+export type ThreadSectionCreateResult = ThreadSectionResponse;
+export type ThreadSectionUpdateResult = ThreadSectionMutationResponse;
+export type ThreadSectionDeleteResult = ThreadSectionMutationResponse;
+export type ThreadSectionListResult = ThreadSectionResponse[];
+
+export interface ThreadSectionListArgs {
+  signal?: AbortSignal;
+}
+export interface ThreadSectionsArea {
+  create(args: CreateThreadSectionRequest): Promise<ThreadSectionCreateResult>;
+  delete(args: DeleteThreadSectionRequest): Promise<ThreadSectionDeleteResult>;
+  list(args?: ThreadSectionListArgs): Promise<ThreadSectionListResult>;
+  update(args: UpdateThreadSectionRequest): Promise<ThreadSectionUpdateResult>;
+}
+
+export function createThreadSectionsArea({ transport }: CreateSdkAreaArgs): ThreadSectionsArea {
+  const sec = () => transport.api.v1["thread-sections"];
+  return {
+    async create(json) {
+      return threadSectionSchema.parse(await transport.readJson(sec().$post({ json })));
+    },
+    async delete(json) {
+      return threadSectionMutationResponseSchema.parse(await transport.readJson(sec().$delete({ json })));
+    },
+    async list(input) {
+      const body = await transport.readJson(transport.api.v1["sidebar-bootstrap"].$get({}, ...withSignal(input?.signal)));
+      return sidebarBootstrapResponseSchema.parse(body).sections;
+    },
+    async update(json) {
+      return threadSectionMutationResponseSchema.parse(await transport.readJson(sec().$patch({ json })));
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Threads
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_THREAD_WAIT_TIMEOUT_MS = 20 * 60 * 1_000;
 export const DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS = 250;
-const THREAD_WAIT_QUEUED_IDLE_GRACE_MS = 5_000;
+const QUEUED_IDLE_GRACE_MS = 5_000;
+const EVENT_LONG_POLL_MAX_MS = 20_000;
+const RESET_MAX_RETRIES = 3;
+const RESET_CODES = new Set(["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"]);
 
 export interface ThreadListArgs {
   archived?: boolean;
@@ -106,29 +157,14 @@ export interface ThreadListArgs {
   projectId?: string;
   providerId?: string;
   signal?: AbortSignal;
-  /** Newest first, by last update or by creation. Omitted keeps the app's order. */
   sort?: ThreadListQuery["sort"];
   sourceThreadId?: string;
   status?: ThreadListQuery["status"];
   unsectioned?: boolean;
 }
-
 export interface ThreadSearchArgs extends ThreadSearchQuery {
   signal?: AbortSignal;
 }
-
-/**
- * Counting is a server-side `SELECT count(*)`: a caller that only needs "how
- * many threads are running on this host" must never page rows through
- * `threads.list`, which would both cost memory and miscount past its limit.
- *
- * Every filter is genuinely absent by default. `parentThreadId`: omitted does
- * not filter on parentage at all, the `THREAD_COUNT_ROOT_PARENT` sentinel
- * (`"none"`) counts root threads only, `THREAD_COUNT_ANY_PARENT` (`"any"`)
- * counts child threads only, and any other value counts that parent's
- * children. Deleted threads are never counted, and archived ones only with
- * `archivedOnly`, which counts nothing else.
- */
 export interface ThreadCountArgs {
   archivedOnly?: boolean;
   groupBy?: ThreadCountGroupBy;
@@ -139,11 +175,9 @@ export interface ThreadCountArgs {
   signal?: AbortSignal;
   status?: ThreadStatus;
 }
-
 export interface ThreadResolveMentionsArgs extends ResolveThreadMentionsRequest {
   signal?: AbortSignal;
 }
-
 export interface ThreadGetArgs {
   include?: ThreadGetQuery["include"];
   signal?: AbortSignal;
@@ -152,28 +186,6 @@ export interface ThreadGetArgs {
 
 export type ThreadGetResult = ThreadResponse | ThreadWithIncludesResponse;
 export type ThreadCountResult = ThreadCountResponse;
-/**
- * The threads occupying capacity right now — canonical status `starting` or
- * `active`, archived and deleted excluded, hidden included (a hidden thread
- * burns a real slot). Each row is just `id` and `hostId` — the machine whose
- * pool the thread occupies, from its environment or, before one is attached,
- * from the start intent it was admitted with; null only when neither names
- * one. Anything else a policy needs it fetches by id.
- *
- * **Exact inside the `message.dispatch` hook, a snapshot everywhere else.**
- * Hook passes are serialized under one server-wide lock and a cleared first
- * attempt commits its `pending -> starting` flip before that lock releases, so
- * a handler reading this sees every admission granted ahead of it in the same
- * burst — which is what makes "five quick creates against a limit of two" hold
- * three of them instead of admitting all five. Read from a background service,
- * a timer or a `turn.failed` listener it is an ordinary query racing with every
- * concurrent dispatch, exactly like {@link ThreadsArea.count}.
- *
- * One boundary: a warm follow-up admitted on an already-live `idle` thread
- * flips `idle -> active` inside the send transaction, just AFTER the lock
- * releases. First-dispatch admissions are exact; a burst of follow-ups to
- * distinct idle threads can momentarily under-report.
- */
 export type ThreadRunningResult = ThreadRunningResponse;
 export type ThreadListResult = ThreadListResponse;
 export type ThreadSearchResult = ThreadSearchResponse;
@@ -182,7 +194,6 @@ export interface ThreadOutputResponse {
   output: string | null;
   /** A newer reply an active thread is still writing, not yet in `output` (#2451). */
   partialOutput?: string;
-  /** Why the thread failed; null unless its status is `error`. */
   error?: string | null;
   /** The recorded stop, when the last turn was interrupted (#1159). */
   interruption?: SystemThreadInterruptedEventData | null;
@@ -233,42 +244,24 @@ export type ThreadStoragePathsResult = ThreadStoragePathListResponse;
 export type ThreadChildSummaryResult = ThreadChildSummaryResponse;
 export type ThreadDefaultExecutionOptionsResult = ResolvedThreadExecutionOptions | null;
 export type ThreadConversationOutlineResult = ThreadConversationOutlineResponse;
-export type ThreadTimelineTurnSummaryDetailsResult =
-  TimelineTurnSummaryDetailsResponse;
+export type ThreadTimelineTurnSummaryDetailsResult = TimelineTurnSummaryDetailsResponse;
 
-export interface ThreadSpawnBaseArgs extends Omit<
-  CreateThreadRequest,
-  "input" | "origin" | "originKind" | "startedOnBehalfOf"
-> {
+export interface ThreadSpawnBaseArgs
+  extends Omit<CreateThreadRequest, "input" | "origin" | "originKind" | "startedOnBehalfOf"> {
   origin?: CreateThreadRequest["origin"];
   originKind?: CreateThreadRequest["originKind"];
   startedOnBehalfOf?: CreateThreadRequest["startedOnBehalfOf"];
 }
-
 export type ThreadSpawnArgs = ThreadSpawnBaseArgs &
-  (
-    | {
-        input: CreateThreadRequest["input"];
-        prompt?: never;
-      }
-    | {
-        input?: never;
-        prompt: string;
-      }
-  );
+  ({ input: CreateThreadRequest["input"]; prompt?: never } | { input?: never; prompt: string });
 
-export interface ThreadForkArgs extends Omit<
-  ForkThreadRequest,
-  "origin" | "visibility"
-> {
+export interface ThreadForkArgs extends Omit<ForkThreadRequest, "origin" | "visibility"> {
   origin?: ForkThreadRequest["origin"];
   visibility?: ForkThreadRequest["visibility"];
 }
-
 export interface ThreadUpdateArgs extends UpdateThreadRequest {
   threadId: string;
 }
-
 export interface PluginThreadMetadataListArgs {
   pluginId: string;
   threadIds: readonly string[];
@@ -286,157 +279,103 @@ export interface ThreadPluginMetadataUpdateArgs {
   remove?: string[];
   signal?: AbortSignal;
 }
-
 export interface ThreadDeleteArgs extends DeleteThreadRequest {
   threadId: string;
 }
-
 export interface ThreadSendArgs extends SendMessageRequest {
   threadId: string;
 }
-
 export interface ThreadEditMessageArgs extends EditMessageRequest {
   threadId: string;
 }
-
 export interface ThreadRetryArgs {
   threadId: string;
-  /**
-   * The failed turn to re-submit. Omitted means the thread's most recent turn,
-   * which is the one whose failure put it in `error`; naming one asserts which
-   * failure you decided on and fails if the thread has moved on since.
-   */
   turnRequestId?: string;
-  /**
-   * Epoch ms to retry at. Omitted attempts the retry now — it may still queue
-   * behind a busy thread or a plugin wait, like any other dispatch.
-   */
   sendAt?: number;
-  /** Why the turn is being retried, shown verbatim on the queued row. */
   reason?: string;
-  /** The retry continues on another account of the same agent; the plan-limit row then says so in one line. */
   accountSwitch?: RetryTurnRequest["accountSwitch"];
-  /** Run it in a new session of the same agent that gets the conversation so far, for one the agent can't reopen. */
   freshSession?: true;
 }
-
 export interface ThreadActionArgs {
   signal?: AbortSignal;
   threadId: string;
 }
-
 export interface ThreadStopArgs extends ThreadActionArgs {
-  /** `room-cli thread stop`: an idle thread's agent also ends what it left running. */
   endProcesses?: boolean;
 }
-
 export interface ThreadCompactArgs extends ThreadActionArgs {
-  /** Sent once compaction ends, so the agent keeps going. */
   then?: string;
 }
-
 export interface ThreadArchiveAllArgs extends ThreadActionArgs {
-  /** Also archive running children. Without it, live children stay open. */
   includeLive?: boolean;
 }
-
 export interface ThreadUnarchiveArgs extends ThreadActionArgs {
   keepParent?: boolean;
-  /** Also restore the threads under it that were archived with it. */
   withChildren?: boolean;
 }
-
 export interface ThreadGoalSetArgs extends ThreadActionArgs {
   status?: "active" | "paused";
   objective?: string;
 }
-
 export interface ThreadStatusArgs extends ThreadActionArgs {
   signal?: AbortSignal;
 }
-
 export interface ThreadPromptHistoryArgs extends PromptHistoryQuery {
   signal?: AbortSignal;
   threadId: string;
 }
-
 export interface ThreadPinOrderArgs extends ReorderPinnedThreadRequest {
   threadId: string;
 }
-
 export interface ThreadMoveArgs extends MoveThreadRequest {
   threadId: string;
 }
-
 export interface ThreadWorktreeArgs extends MoveThreadToWorktreeRequest {
   threadId: string;
 }
-
 export interface ThreadQueuedMessageArgs {
   signal?: AbortSignal;
   threadId: string;
 }
-
 export interface ThreadQueuedMessageCreateArgs extends CreateQueuedMessageRequest {
   threadId: string;
 }
-
-export interface ThreadQueuedMessageUpdateArgs
-  extends ThreadQueuedMessageTargetArgs, UpdateQueuedMessageRequest {}
-
 export interface ThreadQueuedMessageTargetArgs {
   queuedMessageId: string;
   threadId: string;
 }
-
-export interface ThreadQueuedMessageSendArgs
-  extends ThreadQueuedMessageTargetArgs, SendQueuedMessageRequest {}
-
-export interface ThreadQueuedMessageReorderArgs
-  extends ThreadQueuedMessageTargetArgs, ReorderQueuedMessageRequest {}
-
-/**
- * Both filters are genuinely absent by default: no filter lists every live
- * queued row in the workspace, which is what `bb thread queue list` with no
- * thread and a limiter plugin's own bookkeeping ask for.
- */
+export interface ThreadQueuedMessageUpdateArgs extends ThreadQueuedMessageTargetArgs, UpdateQueuedMessageRequest {}
+export interface ThreadQueuedMessageSendArgs extends ThreadQueuedMessageTargetArgs, SendQueuedMessageRequest {}
+export interface ThreadQueuedMessageReorderArgs extends ThreadQueuedMessageTargetArgs, ReorderQueuedMessageRequest {}
 export interface ThreadQueueListArgs {
-  /** `plugin:<id>` — every row that plugin is holding the wait on. */
   waitHolder?: QueuedMessageWaitHolder;
   signal?: AbortSignal;
   threadId?: string;
 }
-
 export interface ThreadStorageFilesArgs extends ThreadStorageFilesQuery {
   signal?: AbortSignal;
   threadId: string;
 }
-
 export interface ThreadStoragePathsArgs extends ThreadStoragePathsQuery {
   signal?: AbortSignal;
   threadId: string;
 }
-
 export interface ThreadTimelineTurnSummaryDetailsArgs extends TimelineTurnSummaryDetailsQuery {
   signal?: AbortSignal;
   threadId: string;
 }
-
 export interface ThreadTabsUpdateArgs extends UpdateThreadTabsRequest {
   threadId: string;
 }
-
 export interface ThreadOpenArgs {
   threadId: string;
   split?: ThreadOpenSplit;
   file: ThreadOpenFile | null;
 }
-
 export interface ThreadPaneActionArgs {
   action: ThreadPaneAction;
   threadId: string;
 }
-
 export interface ThreadEventsListArgs {
   afterSeq?: string;
   beforeSeq?: string;
@@ -446,7 +385,6 @@ export interface ThreadEventsListArgs {
   threadId: string;
   types?: readonly [ThreadEventType, ...ThreadEventType[]];
 }
-
 export interface ThreadEventWaitArgs {
   afterSeq?: string;
   signal?: AbortSignal;
@@ -454,35 +392,28 @@ export interface ThreadEventWaitArgs {
   type: string;
   waitMs: string;
 }
-
 export interface ThreadTimelineArgs extends ThreadTimelineQuery {
   signal?: AbortSignal;
   threadId: string;
 }
-
 export interface ThreadOutputArgs {
   signal?: AbortSignal;
   threadId: string;
 }
-
 export interface ThreadInteractionListArgs {
   signal?: AbortSignal;
   threadId: string;
 }
-
 export interface ThreadInteractionTargetArgs {
   interactionId: string;
   threadId: string;
 }
-
 export interface ThreadInteractionGetArgs extends ThreadInteractionTargetArgs {
   signal?: AbortSignal;
 }
-
 export interface ThreadInteractionResolveArgs extends ThreadInteractionTargetArgs {
   resolution: PendingInteractionResolution;
 }
-
 export interface ThreadInteractionRespondArgs extends ThreadInteractionTargetArgs {
   value: JsonValue;
 }
@@ -501,25 +432,19 @@ export interface ThreadWaitArgs {
 }
 
 export type ThreadWaitResult =
-  | {
-      event: NonNullable<ThreadEventWaitResult>;
-      matched: true;
-      target: Extract<ThreadWaitTarget, { kind: "event" }>;
-      threadId: string;
-    }
-  | {
-      matched: true;
-      target: Extract<ThreadWaitTarget, { kind: "status" }>;
-      thread: ThreadGetResult;
-      threadId: string;
-    };
+  | { event: NonNullable<ThreadEventWaitResult>; matched: true; target: Extract<ThreadWaitTarget, { kind: "event" }>; threadId: string }
+  | { matched: true; target: Extract<ThreadWaitTarget, { kind: "status" }>; thread: ThreadGetResult; threadId: string };
 
 export class ThreadWaitTimeoutError extends Error {
   readonly target: ThreadWaitTarget;
   readonly threadId: string;
 
   constructor(args: { target: ThreadWaitTarget; threadId: string }) {
-    super(formatThreadWaitTimeoutMessage(args));
+    super(
+      args.target.kind === "status"
+        ? `Timed out waiting for thread ${args.threadId} to reach status ${args.target.status}.`
+        : `Timed out waiting for thread ${args.threadId} event ${args.target.eventType}.`,
+    );
     this.name = "ThreadWaitTimeoutError";
     this.target = args.target;
     this.threadId = args.threadId;
@@ -531,14 +456,9 @@ export class ThreadWaitUnreachableError extends Error {
   readonly target: Extract<ThreadWaitTarget, { kind: "status" }>;
   readonly threadId: string;
 
-  constructor(args: {
-    currentStatus: ThreadStatus;
-    target: Extract<ThreadWaitTarget, { kind: "status" }>;
-    threadId: string;
-  }) {
+  constructor(args: { currentStatus: ThreadStatus; target: Extract<ThreadWaitTarget, { kind: "status" }>; threadId: string }) {
     super(
-      `Thread ${args.threadId} is in status ${args.currentStatus} and will not reach idle by waiting alone. ` +
-        `Inspect it with 'room-cli thread show ${args.threadId}' and recover by sending a follow-up.`,
+      `Thread ${args.threadId} is in status ${args.currentStatus} and will not reach idle by waiting alone. Inspect it with 'room-cli thread show ${args.threadId}' and recover by sending a follow-up.`,
     );
     this.name = "ThreadWaitUnreachableError";
     this.currentStatus = args.currentStatus;
@@ -548,57 +468,28 @@ export class ThreadWaitUnreachableError extends Error {
 }
 
 export interface ThreadInteractionsArea {
-  cancel(
-    args: ThreadInteractionTargetArgs,
-  ): Promise<ThreadInteractionCancelResult>;
+  cancel(args: ThreadInteractionTargetArgs): Promise<ThreadInteractionCancelResult>;
   get(args: ThreadInteractionGetArgs): Promise<ThreadInteractionGetResult>;
   list(args: ThreadInteractionListArgs): Promise<ThreadInteractionListResult>;
-  resolve(
-    args: ThreadInteractionResolveArgs,
-  ): Promise<ThreadInteractionResolveResult>;
-  respond(
-    args: ThreadInteractionRespondArgs,
-  ): Promise<ThreadInteractionRespondResult>;
+  resolve(args: ThreadInteractionResolveArgs): Promise<ThreadInteractionResolveResult>;
+  respond(args: ThreadInteractionRespondArgs): Promise<ThreadInteractionRespondResult>;
 }
-
 export interface ThreadEventsArea {
   list(args: ThreadEventsListArgs): Promise<ThreadEventsListResult>;
   wait(args: ThreadEventWaitArgs): Promise<ThreadEventWaitResult>;
 }
-
 export interface ThreadQueuedMessagesArea {
-  create(
-    args: ThreadQueuedMessageCreateArgs,
-  ): Promise<ThreadQueuedMessageCreateResult>;
-  delete(
-    args: ThreadQueuedMessageTargetArgs,
-  ): Promise<ThreadQueuedMessageDeleteResult>;
+  create(args: ThreadQueuedMessageCreateArgs): Promise<ThreadQueuedMessageCreateResult>;
+  delete(args: ThreadQueuedMessageTargetArgs): Promise<ThreadQueuedMessageDeleteResult>;
   list(args: ThreadQueuedMessageArgs): Promise<ThreadQueuedMessagesResult>;
-  reorder(
-    args: ThreadQueuedMessageReorderArgs,
-  ): Promise<ThreadQueuedMessageReorderResult>;
-  send(
-    args: ThreadQueuedMessageSendArgs,
-  ): Promise<ThreadQueuedMessageSendResult>;
-  update(
-    args: ThreadQueuedMessageUpdateArgs,
-  ): Promise<ThreadQueuedMessageUpdateResult>;
+  reorder(args: ThreadQueuedMessageReorderArgs): Promise<ThreadQueuedMessageReorderResult>;
+  send(args: ThreadQueuedMessageSendArgs): Promise<ThreadQueuedMessageSendResult>;
+  update(args: ThreadQueuedMessageUpdateArgs): Promise<ThreadQueuedMessageUpdateResult>;
 }
-
 export interface ThreadTabsArea {
   get(args: ThreadStatusArgs): Promise<ThreadTabsResult>;
   update(args: ThreadTabsUpdateArgs): Promise<ThreadTabsUpdateResult>;
 }
-
-/**
- * Queued rows across every thread.
- *
- * The per-thread list, send-now, edit, reorder and delete all live on
- * `queuedMessages`, which is where a row's own operations belong. This area
- * exists for the one question a thread-scoped list cannot answer: "what is
- * queued right now, anywhere" — a workspace-wide pending view, or a plugin
- * recovering the rows it is holding after a restart.
- */
 export interface ThreadQueueArea {
   list(args?: ThreadQueueListArgs): Promise<ThreadQueueListResult>;
 }
@@ -612,25 +503,17 @@ export interface ThreadsArea {
   clearContext(args: ThreadActionArgs): Promise<ThreadBannerActionResult>;
   clearGoal(args: ThreadActionArgs): Promise<ThreadBannerActionResult>;
   setGoal(args: ThreadGoalSetArgs): Promise<ThreadBannerActionResult>;
-  conversationOutline(
-    args: ThreadStatusArgs,
-  ): Promise<ThreadConversationOutlineResult>;
+  conversationOutline(args: ThreadStatusArgs): Promise<ThreadConversationOutlineResult>;
   count(args?: ThreadCountArgs): Promise<ThreadCountResult>;
   messageForkPoint(args: ThreadStatusArgs & { sequence: number }): Promise<{ exact: boolean; sequence: number | null }>;
-  defaultExecutionOptions(
-    args: ThreadStatusArgs,
-  ): Promise<ThreadDefaultExecutionOptionsResult>;
+  defaultExecutionOptions(args: ThreadStatusArgs): Promise<ThreadDefaultExecutionOptionsResult>;
   delete(args: ThreadDeleteArgs): Promise<ThreadDeleteResult>;
   editMessage(args: ThreadEditMessageArgs): Promise<ThreadEditMessageResult>;
   events: ThreadEventsArea;
   fork(args: ThreadForkArgs): Promise<ThreadForkResult>;
   get(args: ThreadGetArgs): Promise<ThreadGetResult>;
-  getPluginMetadata(
-    args: ThreadPluginMetadataArgs,
-  ): Promise<ThreadPluginMetadataResult>;
-  updatePluginMetadata(
-    args: ThreadPluginMetadataUpdateArgs,
-  ): Promise<ThreadPluginMetadataResult>;
+  getPluginMetadata(args: ThreadPluginMetadataArgs): Promise<ThreadPluginMetadataResult>;
+  updatePluginMetadata(args: ThreadPluginMetadataUpdateArgs): Promise<ThreadPluginMetadataResult>;
   queue: ThreadQueueArea;
   interactions: ThreadInteractionsArea;
   list(args?: ThreadListArgs): Promise<ThreadListResult>;
@@ -641,22 +524,12 @@ export interface ThreadsArea {
   paneAction(args: ThreadPaneActionArgs): Promise<ThreadPaneActionResult>;
   output(args: ThreadOutputArgs): Promise<ThreadOutputResponse>;
   move(args: ThreadMoveArgs): Promise<MoveThreadResponse>;
-  /** Moves a Local thread into a new managed worktree when its turn ends. */
   worktree(args: ThreadWorktreeArgs): Promise<MoveThreadToWorktreeResponse>;
   pin(args: ThreadActionArgs): Promise<ThreadMutationResult>;
-  promptHistory(
-    args: ThreadPromptHistoryArgs,
-  ): Promise<ThreadPromptHistoryResult>;
+  promptHistory(args: ThreadPromptHistoryArgs): Promise<ThreadPromptHistoryResult>;
   queuedMessages: ThreadQueuedMessagesArea;
   reorderPinned(args: ThreadPinOrderArgs): Promise<ThreadPinOrderResult>;
-  resolveMentions(
-    args: ThreadResolveMentionsArgs,
-  ): Promise<ThreadResolveMentionsResult>;
-  /**
-   * Re-submit a failed turn. The retry is an ordinary dispatch attempt, so a
-   * `sendAt` in the future queues it on the clock and a `message.dispatch` hook
-   * can still hold it; the response says which of the two happened.
-   */
+  resolveMentions(args: ThreadResolveMentionsArgs): Promise<ThreadResolveMentionsResult>;
   retry(args: ThreadRetryArgs): Promise<ThreadRetryResult>;
   search(args: ThreadSearchArgs): Promise<ThreadSearchResult>;
   send(args: ThreadSendArgs): Promise<ThreadSendResult>;
@@ -665,9 +538,7 @@ export interface ThreadsArea {
   tabs: ThreadTabsArea;
   context(args: ThreadStatusArgs): Promise<ThreadContextResult>;
   timeline(args: ThreadTimelineArgs): Promise<ThreadTimelineResult>;
-  timelineTurnSummaryDetails(
-    args: ThreadTimelineTurnSummaryDetailsArgs,
-  ): Promise<ThreadTimelineTurnSummaryDetailsResult>;
+  timelineTurnSummaryDetails(args: ThreadTimelineTurnSummaryDetailsArgs): Promise<ThreadTimelineTurnSummaryDetailsResult>;
   storageFiles(args: ThreadStorageFilesArgs): Promise<ThreadStorageFilesResult>;
   storageLocation(args: ThreadStatusArgs): Promise<ThreadStorageLocationResult>;
   storagePaths(args: ThreadStoragePathsArgs): Promise<ThreadStoragePathsResult>;
@@ -677,1012 +548,498 @@ export interface ThreadsArea {
   wait(args: ThreadWaitArgs): Promise<ThreadWaitResult>;
 }
 
-function listQuery(args: ThreadListArgs | undefined): ThreadListQuery {
-  return {
-    ...(args?.status ? { status: args.status } : {}),
-    ...(args?.providerId ? { providerId: args.providerId } : {}),
-    ...(args?.executionTarget ? { executionTarget: args.executionTarget } : {}),
-    ...(args?.pinned === undefined
-      ? {}
-      : { pinned: args.pinned ? "true" : "false" }),
-    ...(args?.sort ? { sort: args.sort } : {}),
-    ...(args?.projectId ? { projectId: args.projectId } : {}),
-    ...(args?.environmentId ? { environmentId: args.environmentId } : {}),
-    ...(args?.parentThreadId ? { parentThreadId: args.parentThreadId } : {}),
-    ...(args?.sourceThreadId ? { sourceThreadId: args.sourceThreadId } : {}),
-    ...(args?.sectionId ? { sectionId: args.sectionId } : {}),
-    ...(args?.originKind ? { originKind: args.originKind } : {}),
-    ...(args?.originPluginId ? { originPluginId: args.originPluginId } : {}),
-    ...(args?.archived === undefined
-      ? {}
-      : { archived: args.archived ? "true" : "false" }),
-    ...(args?.unsectioned === undefined
-      ? {}
-      : { unsectioned: args.unsectioned ? "true" : "false" }),
-    ...(args?.includeHidden === undefined
-      ? {}
-      : { includeHidden: args.includeHidden ? "true" : "false" }),
-    ...(args?.limit === undefined ? {} : { limit: String(args.limit) }),
-    ...(args?.offset === undefined ? {} : { offset: String(args.offset) }),
-    ...(args?.hasParent === undefined
-      ? {}
-      : { hasParent: args.hasParent ? "true" : "false" }),
-  };
-}
-
-function countQuery(args: ThreadCountArgs | undefined): ThreadCountQuery {
-  return {
-    ...(args?.status === undefined ? {} : { status: args.status }),
-    ...(args?.hostId === undefined ? {} : { hostId: args.hostId }),
-    ...(args?.providerId === undefined ? {} : { providerId: args.providerId }),
-    ...(args?.projectId === undefined ? {} : { projectId: args.projectId }),
-    ...(args?.parentThreadId === undefined
-      ? {}
-      : { parentThreadId: args.parentThreadId }),
-    ...(args?.groupBy === undefined ? {} : { groupBy: args.groupBy }),
-    ...(args?.archivedOnly ? { archivedOnly: "true" as const } : {}),
-  };
-}
-
-function updateJson(args: ThreadUpdateArgs): UpdateThreadRequest {
-  return {
-    title: args.title,
-    sectionId: args.sectionId,
-    parentThreadId: args.parentThreadId,
-    providerId: args.providerId,
-    model: args.model,
-    idleSessionOnly: args.idleSessionOnly,
-    reasoningLevel: args.reasoningLevel,
-    visibility: args.visibility,
-    resend: args.resend,
-  };
-}
-
-function sendJson(args: ThreadSendArgs): SendMessageRequest {
-  return {
-    ...(args.requestId === undefined ? {} : { requestId: args.requestId }),
-    input: args.input,
-    mode: args.mode,
-    model: args.model,
-    permissionMode: args.permissionMode,
-    reasoningLevel: args.reasoningLevel,
-    senderThreadId: args.senderThreadId,
-    fromComposer: args.fromComposer,
-    serviceTier: args.serviceTier,
-    pluginSubmission: args.pluginSubmission,
-    executionInputSources: args.executionInputSources,
-    // Present ⇒ the message joins the queue waiting for the clock instead
-    // of attempting now; the response reports `delivery: "queued"`.
-    sendAt: args.sendAt,
-  };
-}
-
-function retryJson(args: ThreadRetryArgs): RetryTurnRequest {
-  return {
-    turnRequestId: args.turnRequestId ?? null,
-    sendAt: args.sendAt ?? null,
-    reason: args.reason ?? DEFAULT_TURN_RETRY_REASON,
-    ...(args.accountSwitch ? { accountSwitch: args.accountSwitch } : {}),
-    ...(args.freshSession ? { freshSession: true } : {}),
-  };
-}
-
-function queueListQuery(
-  args: ThreadQueueListArgs | undefined,
-): QueuedMessageListQuery {
-  return {
-    ...(args?.threadId === undefined ? {} : { threadId: args.threadId }),
-    ...(args?.waitHolder === undefined ? {} : { waitHolder: args.waitHolder }),
-  };
-}
-
-function spawnInput(input: ThreadSpawnArgs): PromptInput[] {
-  if (input.input !== undefined && input.prompt !== undefined) {
-    throw new Error("Provide only one of input or prompt.");
-  }
-  if (input.input !== undefined) {
-    return input.input;
-  }
-  return [{ type: "text", text: input.prompt, mentions: [] }];
-}
-
-function spawnJson(args: ThreadSpawnArgs): CreateThreadRequest {
-  const {
-    input: _input,
-    origin,
-    originKind,
-    prompt: _prompt,
-    startedOnBehalfOf,
-    ...request
-  } = args;
-  return {
-    ...request,
-    ...(args.pluginMetadata === undefined
-      ? {}
-      : { pluginMetadata: validatePluginMetadata(args.pluginMetadata) }),
-    input: spawnInput(args),
-    origin: origin ?? "sdk",
-    startedOnBehalfOf: startedOnBehalfOf ?? null,
-    originKind: originKind ?? null,
-  };
-}
-
-function forkJson(args: ThreadForkArgs): ForkThreadRequest {
-  return {
-    ...args,
-    ...(args.pluginMetadata === undefined
-      ? {}
-      : { pluginMetadata: validatePluginMetadata(args.pluginMetadata) }),
-    origin: args.origin ?? "sdk",
-    visibility: args.visibility ?? "visible",
-  };
-}
-
-function eventsListQuery(args: ThreadEventsListArgs): ThreadEventsQuery {
-  return {
-    ...(args.afterSeq !== undefined ? { afterSeq: args.afterSeq } : {}),
-    ...(args.beforeSeq !== undefined ? { beforeSeq: args.beforeSeq } : {}),
-    ...(args.limit !== undefined ? { limit: args.limit } : {}),
-    ...(args.order !== undefined ? { order: args.order } : {}),
-    ...(args.types !== undefined ? { types: args.types.join(",") } : {}),
-  };
-}
-
-function eventWaitQuery(args: ThreadEventWaitArgs): ThreadEventWaitQuery {
-  return {
-    ...(args.afterSeq !== undefined ? { afterSeq: args.afterSeq } : {}),
-    type: args.type,
-    waitMs: args.waitMs,
-  };
-}
-
-function searchQuery(args: ThreadSearchArgs): ThreadSearchQuery {
-  return {
-    limitPerGroup: args.limitPerGroup,
-    query: args.query,
-    ...(args.projectId === undefined ? {} : { projectId: args.projectId }),
-    ...(args.hasParent === undefined ? {} : { hasParent: args.hasParent }),
-  };
-}
-
-function timelineQuery(args: ThreadTimelineArgs): ThreadTimelineQuery {
-  return {
-    ...(args.includeNestedRows !== undefined
-      ? { includeNestedRows: args.includeNestedRows }
-      : {}),
-    ...(args.summaryOnly !== undefined
-      ? { summaryOnly: args.summaryOnly }
-      : {}),
-    ...(args.segmentLimit !== undefined
-      ? { segmentLimit: args.segmentLimit }
-      : {}),
-    ...(args.beforeAnchorSeq !== undefined
-      ? { beforeAnchorSeq: args.beforeAnchorSeq }
-      : {}),
-    ...(args.beforeAnchorId !== undefined
-      ? { beforeAnchorId: args.beforeAnchorId }
-      : {}),
-    ...(args.afterSequence !== undefined
-      ? { afterSequence: args.afterSequence }
-      : {}),
-  };
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-// After an event-loop stall, Node's 5 s keep-alive timer can close a socket
-// before the server reads the poll already sent on it, so a wait read sees a
-// reset while the server is fine (#1046). Wait reads are GETs, safe to repeat,
-// so retry a few resets in a row before the deadline; all else throws as before.
-// A 504 is retried too: Connect's when a busy host misses its deadline (#2446).
-// `thread wait --children` reuses it for its list reads (#2283).
-const THREAD_WAIT_RESET_RETRIES = 3;
-// Connect gives a reply's headers 30 s (tunnel-do.ts), so each event long poll
-// asks for less, leaving room for transit and a busy host (#2446).
-const THREAD_EVENT_POLL_MS = 20_000;
-const CONNECTION_RESET_CODES = new Set([
-  "ECONNRESET",
-  "EPIPE",
-  "UND_ERR_SOCKET",
-]);
-
-export async function retryConnectionReset<T>(
-  deadline: number,
-  read: () => Promise<T>,
-): Promise<T> {
+// Retry transient socket resets and relay 504s on idempotent wait reads before deadline (#1046, #2446).
+// `thread wait --children` reuses this for its list reads (#2283).
+export async function retryConnectionReset<T>(deadline: number, fn: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await read();
-    } catch (error) {
-      const code =
-        error instanceof TypeError
-          ? (error.cause as { code?: unknown } | null | undefined)?.code
-          : undefined;
-      const retryable =
-        (error instanceof RoomHttpError && error.status === 504) ||
-        (typeof code === "string" && CONNECTION_RESET_CODES.has(code));
-      if (
-        attempt >= THREAD_WAIT_RESET_RETRIES ||
-        Date.now() >= deadline ||
-        !retryable
-      ) {
-        throw error;
-      }
+      return await fn();
+    } catch (err) {
+      const code = err instanceof TypeError ? (err.cause as { code?: unknown } | null | undefined)?.code : undefined;
+      const transient =
+        (err instanceof RoomHttpError && err.status === 504) || (typeof code === "string" && RESET_CODES.has(code));
+      if (!transient || attempt >= RESET_MAX_RETRIES || Date.now() >= deadline) throw err;
     }
   }
 }
 
-function resolveThreadWaitTarget(args: ThreadWaitArgs): ThreadWaitTarget {
-  const hasStatus = args.status !== undefined;
-  const hasEvent = args.event !== undefined;
-  if (hasStatus && hasEvent) {
-    throw new Error("Provide only one of status or event.");
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function resolvePromptInput(args: ThreadSpawnArgs): PromptInput[] {
+  if (args.input !== undefined && args.prompt !== undefined) {
+    throw new Error("Provide only one of input or prompt.");
   }
-  if (hasEvent) {
-    return { kind: "event", eventType: args.event ?? "" };
-  }
-  return { kind: "status", status: args.status ?? "idle" };
+  return args.input !== undefined ? args.input : [{ type: "text", text: args.prompt, mentions: [] }];
 }
 
-function validateThreadWaitArgs(args: ThreadWaitArgs): {
-  pollIntervalMs: number;
-  target: ThreadWaitTarget;
-  timeoutMs: number;
-} {
+function parseWaitOptions(args: ThreadWaitArgs): { pollIntervalMs: number; target: ThreadWaitTarget; timeoutMs: number } {
   const timeoutMs = args.timeoutMs ?? DEFAULT_THREAD_WAIT_TIMEOUT_MS;
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
-    throw new RangeError(
-      "Timeout must be a non-negative number of milliseconds.",
-    );
+    throw new RangeError("Timeout must be a non-negative number of milliseconds.");
   }
-  const pollIntervalMs =
-    args.pollIntervalMs ?? DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS;
+  const pollIntervalMs = args.pollIntervalMs ?? DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS;
   if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 1) {
-    throw new RangeError(
-      "Poll interval must be a positive integer number of milliseconds.",
-    );
+    throw new RangeError("Poll interval must be a positive integer number of milliseconds.");
   }
-  return {
-    pollIntervalMs,
-    target: resolveThreadWaitTarget(args),
-    timeoutMs,
-  };
-}
-
-function formatThreadWaitTimeoutMessage(args: {
-  target: ThreadWaitTarget;
-  threadId: string;
-}): string {
-  if (args.target.kind === "status") {
-    return `Timed out waiting for thread ${args.threadId} to reach status ${args.target.status}.`;
+  if (args.status !== undefined && args.event !== undefined) {
+    throw new Error("Provide only one of status or event.");
   }
-  return `Timed out waiting for thread ${args.threadId} event ${args.target.eventType}.`;
+  const target: ThreadWaitTarget =
+    args.event !== undefined ? { kind: "event", eventType: args.event } : { kind: "status", status: args.status ?? "idle" };
+  return { pollIntervalMs, target, timeoutMs };
 }
 
-function isThreadWaitTargetUnreachable(
-  currentStatus: ThreadStatus,
-  target: ThreadWaitTarget,
-): target is Extract<ThreadWaitTarget, { kind: "status" }> {
-  return (
-    target.kind === "status" &&
-    target.status === "idle" &&
-    currentStatus === "error"
-  );
-}
+export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea {
+  const th = () => transport.api.v1.threads;
 
-export function createThreadsArea(args: CreateSdkAreaArgs): ThreadsArea {
-  const { transport } = args;
-  const getThread = (input: ThreadGetArgs) =>
+  const get = async ({ threadId, include, signal }: ThreadGetArgs) =>
     transport.readJson(
-      transport.api.v1.threads[":id"].$get(
-        {
-          param: { id: input.threadId },
-          ...(input.include === undefined
-            ? {}
-            : { query: { include: input.include } }),
-        },
-        ...signalRequestArgs(input.signal),
-      ),
+      th()[":id"].$get({ param: { id: threadId }, ...(include === undefined ? {} : { query: { include } }) }, ...withSignal(signal)),
     );
-  const archiveAll = async (
-    input: ThreadArchiveAllArgs,
-  ): Promise<ThreadArchiveAllResult> =>
+
+  const archiveAll = async ({ threadId, includeLive }: ThreadArchiveAllArgs): Promise<ThreadArchiveAllResult> =>
     transport.readJson(
-      transport.api.v1.threads[":id"]["archive-all"].$post({
-        param: { id: input.threadId },
-        ...(input.includeLive ? { query: { includeLive: "true" } } : {}),
+      th()[":id"]["archive-all"].$post({
+        param: { id: threadId },
+        ...(includeLive ? { query: { includeLive: "true" } } : {}),
       }),
     );
+
   const events: ThreadEventsArea = {
-    async list(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].events.$get(
-          {
-            param: { id: input.threadId },
-            query: eventsListQuery(input),
-          },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
+    list: async ({ threadId, afterSeq, beforeSeq, limit, order, types, signal }) => {
+      const query: ThreadEventsQuery = {
+        ...(afterSeq !== undefined ? { afterSeq } : {}),
+        ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+        ...(order !== undefined ? { order } : {}),
+        ...(types !== undefined ? { types: types.join(",") } : {}),
+      };
+      return transport.readJson(th()[":id"].events.$get({ param: { id: threadId }, query }, ...withSignal(signal)));
     },
-    async wait(input) {
-      const response = await transport.resolve(
-        transport.api.v1.threads[":id"].events.wait.$get(
-          {
-            param: { id: input.threadId },
-            query: eventWaitQuery(input),
-          },
-          ...signalRequestArgs(input.signal),
-        ),
+    async wait({ threadId, afterSeq, type, waitMs, signal }) {
+      const query: ThreadEventWaitQuery = {
+        ...(afterSeq !== undefined ? { afterSeq } : {}),
+        type,
+        ...(waitMs !== undefined ? { waitMs } : {}),
+      };
+      const res = await transport.resolve(
+        th()[":id"].events.wait.$get({ param: { id: threadId }, query }, ...withSignal(signal)),
       );
-      const statusCode: number = response.status;
-      if (statusCode === 204) {
-        return null;
-      }
-      return parseThreadEventRow(await response.json());
+      const status: number = res.status;
+      if (status === 204) return null;
+      return parseThreadEventRow(await res.json());
     },
   };
+
   const interactions: ThreadInteractionsArea = {
-    async cancel(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].interactions[
-          ":interactionId"
-        ].cancel.$post({
-          param: { id: input.threadId, interactionId: input.interactionId },
+    cancel: async ({ threadId, interactionId }) =>
+      transport.readJson(th()[":id"].interactions[":interactionId"].cancel.$post({ param: { id: threadId, interactionId } })),
+    get: async ({ threadId, interactionId, signal }) =>
+      transport.readJson(
+        th()[":id"].interactions[":interactionId"].$get({ param: { id: threadId, interactionId } }, ...withSignal(signal)),
+      ),
+    list: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"].interactions.$get({ param: { id: threadId } }, ...withSignal(signal))),
+    resolve: async ({ threadId, interactionId, resolution }) =>
+      transport.readJson(
+        th()[":id"].interactions[":interactionId"].resolve.$post({
+          param: { id: threadId, interactionId },
+          json: resolution,
         }),
-      );
-    },
-    async get(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].interactions[":interactionId"].$get(
-          {
-            param: {
-              id: input.threadId,
-              interactionId: input.interactionId,
-            },
-          },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async list(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].interactions.$get(
-          { param: { id: input.threadId } },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async resolve(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].interactions[
-          ":interactionId"
-        ].resolve.$post({
-          param: {
-            id: input.threadId,
-            interactionId: input.interactionId,
-          },
-          json: input.resolution,
+      ),
+    respond: async ({ threadId, interactionId, value }) =>
+      transport.readJson(
+        th()[":id"].interactions[":interactionId"].respond.$post({
+          param: { id: threadId, interactionId },
+          json: { value },
         }),
-      );
-    },
-    async respond(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].interactions[
-          ":interactionId"
-        ].respond.$post({
-          param: { id: input.threadId, interactionId: input.interactionId },
-          json: { value: input.value },
-        }),
-      );
-    },
+      ),
   };
+
   const queuedMessages: ThreadQueuedMessagesArea = {
-    async create(input) {
-      const { threadId, ...json } = input;
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["queued-messages"].$post({
-          param: { id: threadId },
-          json,
-        }),
-      );
-    },
-    async delete(input) {
+    create: async ({ threadId, ...json }) =>
+      transport.readJson(th()[":id"]["queued-messages"].$post({ param: { id: threadId }, json })),
+    async delete({ threadId, queuedMessageId }) {
       await transport.readVoid(
-        transport.api.v1.threads[":id"]["queued-messages"][
-          ":queuedMessageId"
-        ].$delete({
-          param: {
-            id: input.threadId,
-            queuedMessageId: input.queuedMessageId,
-          },
-        }),
+        th()[":id"]["queued-messages"][":queuedMessageId"].$delete({ param: { id: threadId, queuedMessageId } }),
       );
       return { ok: true };
     },
-    async list(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["queued-messages"].$get(
-          { param: { id: input.threadId } },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async reorder(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["queued-messages"][
-          ":queuedMessageId"
-        ].order.$patch({
-          param: {
-            id: input.threadId,
-            queuedMessageId: input.queuedMessageId,
-          },
-          json: {
-            previousQueuedMessageId: input.previousQueuedMessageId,
-            nextQueuedMessageId: input.nextQueuedMessageId,
-          },
-        }),
-      );
-    },
-    async send(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["queued-messages"][
-          ":queuedMessageId"
-        ].send.$post({
-          param: {
-            id: input.threadId,
-            queuedMessageId: input.queuedMessageId,
-          },
-          json: { mode: input.mode },
-        }),
-      );
-    },
-    async update(input) {
-      const { queuedMessageId, threadId, ...json } = input;
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["queued-messages"][
-          ":queuedMessageId"
-        ].$patch({
+    list: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"]["queued-messages"].$get({ param: { id: threadId } }, ...withSignal(signal))),
+    reorder: async ({ threadId, queuedMessageId, previousQueuedMessageId, nextQueuedMessageId }) =>
+      transport.readJson(
+        th()[":id"]["queued-messages"][":queuedMessageId"].order.$patch({
           param: { id: threadId, queuedMessageId },
-          json,
+          json: { previousQueuedMessageId, nextQueuedMessageId },
         }),
-      );
-    },
+      ),
+    send: async ({ threadId, queuedMessageId, mode }) =>
+      transport.readJson(
+        th()[":id"]["queued-messages"][":queuedMessageId"].send.$post({
+          param: { id: threadId, queuedMessageId },
+          json: { mode },
+        }),
+      ),
+    update: async ({ threadId, queuedMessageId, ...json }) =>
+      transport.readJson(
+        th()[":id"]["queued-messages"][":queuedMessageId"].$patch({ param: { id: threadId, queuedMessageId }, json }),
+      ),
   };
+
   const queue: ThreadQueueArea = {
-    async list(input) {
+    list: async (input) => {
+      const query: QueuedMessageListQuery = {
+        ...(input?.threadId !== undefined ? { threadId: input.threadId } : {}),
+        ...(input?.waitHolder !== undefined ? { waitHolder: input.waitHolder } : {}),
+      };
       return transport.readJson(
-        transport.api.v1["queued-messages"].$get(
-          { query: queueListQuery(input) },
-          ...signalRequestArgs(input?.signal),
-        ),
+        transport.api.v1["queued-messages"].$get({ query }, ...withSignal(input?.signal)),
       );
     },
   };
+
   const tabs: ThreadTabsArea = {
-    async get(input) {
-      const body = await transport.readJson(
-        transport.api.v1.threads[":id"].tabs.$get(
-          { param: { id: input.threadId } },
-          ...signalRequestArgs(input.signal),
+    async get({ threadId, signal }) {
+      return threadTabsResponseSchema.parse(
+        await transport.readJson(th()[":id"].tabs.$get({ param: { id: threadId } }, ...withSignal(signal))),
+      );
+    },
+    async update({ threadId, expectedRevision, tabs: nextTabs }) {
+      return threadTabsResponseSchema.parse(
+        await transport.readJson(
+          th()[":id"].tabs.$put({ param: { id: threadId }, json: { expectedRevision, tabs: nextTabs } }),
         ),
       );
-      return threadTabsResponseSchema.parse(body);
-    },
-    async update(input) {
-      const body = await transport.readJson(
-        transport.api.v1.threads[":id"].tabs.$put({
-          param: { id: input.threadId },
-          json: {
-            expectedRevision: input.expectedRevision,
-            tabs: input.tabs,
-          },
-        }),
-      );
-      return threadTabsResponseSchema.parse(body);
     },
   };
+
   return {
     archive: archiveAll,
     archiveAll,
-    async childSummary(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["child-summary"].$get(
-          { param: { id: input.threadId } },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
+    events,
+    interactions,
+    queuedMessages,
+    queue,
+    tabs,
+    get,
+    childSummary: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"]["child-summary"].$get({ param: { id: threadId } }, ...withSignal(signal))),
+    conversationOutline: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"]["conversation-outline"].$get({ param: { id: threadId } }, ...withSignal(signal))),
+    count: async (input) => {
+      const query: ThreadCountQuery = {
+        ...(input?.status !== undefined ? { status: input.status } : {}),
+        ...(input?.hostId !== undefined ? { hostId: input.hostId } : {}),
+        ...(input?.providerId !== undefined ? { providerId: input.providerId } : {}),
+        ...(input?.projectId !== undefined ? { projectId: input.projectId } : {}),
+        ...(input?.parentThreadId !== undefined ? { parentThreadId: input.parentThreadId } : {}),
+        ...(input?.groupBy !== undefined ? { groupBy: input.groupBy } : {}),
+        ...(input?.archivedOnly ? { archivedOnly: "true" } : {}),
+      };
+      return transport.readJson(th().count.$get({ query }, ...withSignal(input?.signal)));
     },
-    async conversationOutline(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["conversation-outline"].$get(
-          { param: { id: input.threadId } },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async count(input) {
-      return transport.readJson(
-        transport.api.v1.threads.count.$get(
-          { query: countQuery(input) },
-          ...signalRequestArgs(input?.signal),
-        ),
-      );
-    },
-    async listRunning(input) {
-      return transport.readJson(
-        transport.api.v1.threads.running.$get(
-          {},
-          ...signalRequestArgs(input?.signal),
-        ),
-      );
-    },
-    async messageForkPoint(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["fork-point"][":sequence"].$get(
-          { param: { id: input.threadId, sequence: String(input.sequence) } }, ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async defaultExecutionOptions(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["default-execution-options"].$get(
-          { param: { id: input.threadId } },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async delete(input) {
-      await transport.readVoid(
-        transport.api.v1.threads[":id"].$delete({
-          param: { id: input.threadId },
-          json: {
-            childThreadsConfirmed: input.childThreadsConfirmed,
-          },
-        }),
-      );
+    listRunning: async (input) => transport.readJson(th().running.$get({}, ...withSignal(input?.signal))),
+    messageForkPoint: async ({ threadId, sequence, signal }) =>
+      transport.readJson(
+        th()[":id"]["fork-point"][":sequence"].$get({ param: { id: threadId, sequence: String(sequence) } }, ...withSignal(signal)),
+      ),
+    defaultExecutionOptions: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"]["default-execution-options"].$get({ param: { id: threadId } }, ...withSignal(signal))),
+    async delete({ threadId, childThreadsConfirmed }) {
+      await transport.readVoid(th()[":id"].$delete({ param: { id: threadId }, json: { childThreadsConfirmed } }));
       return { ok: true };
     },
-    async editMessage(input) {
-      const { threadId, ...json } = input;
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["edit-message"].$post({
-          param: { id: threadId },
-          json,
-        }),
-      );
-    },
-    events,
-    async fork(input) {
-      return transport.readJson(
-        transport.api.v1.threads.fork.$post({
-          json: forkJson(input),
-        }),
-      );
-    },
-    get: getThread,
-    async getPluginMetadata(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["plugin-metadata"].$get(
-          {
-            param: { id: input.threadId },
-            query: { pluginId: input.pluginId },
+    editMessage: async ({ threadId, ...json }) =>
+      transport.readJson(th()[":id"]["edit-message"].$post({ param: { id: threadId }, json })),
+    fork: async (input) =>
+      transport.readJson(
+        th().fork.$post({
+          json: {
+            ...input,
+            ...(input.pluginMetadata === undefined ? {} : { pluginMetadata: validatePluginMetadata(input.pluginMetadata) }),
+            origin: input.origin ?? "sdk",
+            visibility: input.visibility ?? "visible",
           },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async updatePluginMetadata(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["plugin-metadata"].$patch(
+        }),
+      ),
+    getPluginMetadata: async ({ threadId, pluginId, signal }) =>
+      transport.readJson(
+        th()[":id"]["plugin-metadata"].$get({ param: { id: threadId }, query: { pluginId } }, ...withSignal(signal)),
+      ),
+    updatePluginMetadata: async ({ threadId, pluginId, set, remove, signal }) =>
+      transport.readJson(
+        th()[":id"]["plugin-metadata"].$patch(
           {
-            param: { id: input.threadId },
+            param: { id: threadId },
             json: {
-              pluginId: input.pluginId,
-              ...(input.set === undefined
-                ? {}
-                : { set: validatePluginMetadata(input.set) }),
-              ...(input.remove === undefined ? {} : { remove: input.remove }),
+              pluginId,
+              ...(set === undefined ? {} : { set: validatePluginMetadata(set) }),
+              ...(remove === undefined ? {} : { remove }),
             },
           },
-          ...signalRequestArgs(input.signal),
+          ...withSignal(signal),
         ),
-      );
+      ),
+    list: async (input) => {
+      const pinned = boolStr(input?.pinned);
+      const archived = boolStr(input?.archived);
+      const unsectioned = boolStr(input?.unsectioned);
+      const includeHidden = boolStr(input?.includeHidden);
+      const hasParent = boolStr(input?.hasParent);
+      const query: ThreadListQuery = {
+        ...(input?.status ? { status: input.status } : {}),
+        ...(input?.providerId ? { providerId: input.providerId } : {}),
+        ...(input?.executionTarget ? { executionTarget: input.executionTarget } : {}),
+        ...(pinned !== undefined ? { pinned } : {}),
+        ...(input?.sort ? { sort: input.sort } : {}),
+        ...(input?.projectId ? { projectId: input.projectId } : {}),
+        ...(input?.environmentId ? { environmentId: input.environmentId } : {}),
+        ...(input?.parentThreadId ? { parentThreadId: input.parentThreadId } : {}),
+        ...(input?.sourceThreadId ? { sourceThreadId: input.sourceThreadId } : {}),
+        ...(input?.sectionId ? { sectionId: input.sectionId } : {}),
+        ...(input?.originKind ? { originKind: input.originKind } : {}),
+        ...(input?.originPluginId ? { originPluginId: input.originPluginId } : {}),
+        ...(archived !== undefined ? { archived } : {}),
+        ...(unsectioned !== undefined ? { unsectioned } : {}),
+        ...(includeHidden !== undefined ? { includeHidden } : {}),
+        ...(input?.limit !== undefined ? { limit: String(input.limit) } : {}),
+        ...(input?.offset !== undefined ? { offset: String(input.offset) } : {}),
+        ...(hasParent !== undefined ? { hasParent } : {}),
+      };
+      return transport.readJson(th().$get({ query }, ...withSignal(input?.signal)));
     },
-    queue,
-    interactions,
-    async list(input) {
-      return transport.readJson(
-        transport.api.v1.threads.$get(
-          { query: listQuery(input) },
-          ...signalRequestArgs(input?.signal),
-        ),
-      );
+    markRead: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"].read.$post({ param: { id: threadId } }, ...withSignal(signal))),
+    markUnread: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"].unread.$post({ param: { id: threadId } }, ...withSignal(signal))),
+    output: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"].output.$get({ param: { id: threadId } }, ...withSignal(signal))),
+    open: async ({ threadId, split, file }) =>
+      transport.readJson(
+        th()[":id"].open.$post({ param: { id: threadId }, json: { ...(split === undefined ? {} : { split }), file } }),
+      ),
+    paneAction: async ({ threadId, action }) =>
+      transport.readJson(th()[":id"]["pane-action"].$post({ param: { id: threadId }, json: { action } })),
+    move: async ({ threadId, projectId }) =>
+      transport.readJson(th()[":id"].move.$post({ param: { id: threadId }, json: { projectId } })),
+    worktree: async ({ threadId, carry, self }) =>
+      transport.readJson(
+        th()[":id"].worktree.$post({
+          param: { id: threadId },
+          json: { carry: carry ?? [], ...(self === undefined ? {} : { self }) },
+        }),
+      ),
+    pin: async ({ threadId }) => transport.readJson(th()[":id"].pin.$post({ param: { id: threadId } })),
+    promptHistory: async ({ threadId, limit, signal }) =>
+      transport.readJson(th()[":id"]["prompt-history"].$get({ param: { id: threadId }, query: { limit } }, ...withSignal(signal))),
+    reorderPinned: async ({ threadId, previousThreadId, nextThreadId }) =>
+      transport.readJson(
+        th()[":id"]["pin-order"].$patch({ param: { id: threadId }, json: { previousThreadId, nextThreadId } }),
+      ),
+    resolveMentions: async ({ threadIds, signal }) =>
+      transport.readJson(th()["resolve-mentions"].$post({ json: { threadIds } }, ...withSignal(signal))),
+    search: async ({ limitPerGroup, query: searchQuery, projectId, hasParent, signal }) => {
+      const query: ThreadSearchQuery = {
+        query: searchQuery,
+        ...(limitPerGroup !== undefined ? { limitPerGroup } : {}),
+        ...(projectId !== undefined ? { projectId } : {}),
+        ...(hasParent !== undefined ? { hasParent } : {}),
+      };
+      return transport.readJson(th().search.$get({ query }, ...withSignal(signal)));
     },
-    async markRead(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].read.$post(
-          {
-            param: { id: input.threadId },
-          },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async markUnread(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].unread.$post(
-          {
-            param: { id: input.threadId },
-          },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async output(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].output.$get(
-          { param: { id: input.threadId } },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async open(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].open.$post({
-          param: { id: input.threadId },
+    send: async ({ threadId, requestId, input, mode, model, permissionMode, reasoningLevel, senderThreadId, fromComposer, serviceTier, pluginSubmission, executionInputSources, sendAt }) =>
+      transport.readJson(
+        th()[":id"].send.$post({
+          param: { id: threadId },
           json: {
-            ...(input.split === undefined ? {} : { split: input.split }),
-            file: input.file,
+            ...(requestId === undefined ? {} : { requestId }),
+            input,
+            mode,
+            model,
+            permissionMode,
+            reasoningLevel,
+            senderThreadId,
+            fromComposer,
+            serviceTier,
+            pluginSubmission,
+            executionInputSources,
+            sendAt,
           },
         }),
-      );
-    },
-    async paneAction(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["pane-action"].$post({
-          param: { id: input.threadId },
-          json: { action: input.action },
-        }),
-      );
-    },
-    async move(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].move.$post({
-          param: { id: input.threadId },
-          json: { projectId: input.projectId },
-        }),
-      );
-    },
-    async worktree(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].worktree.$post({
-          param: { id: input.threadId },
+      ),
+    retry: async ({ threadId, turnRequestId, sendAt, reason, accountSwitch, freshSession }) =>
+      transport.readJson(
+        th()[":id"].retry.$post({
+          param: { id: threadId },
           json: {
-            carry: input.carry ?? [],
-            ...(input.self === undefined ? {} : { self: input.self }),
+            turnRequestId: turnRequestId ?? null,
+            sendAt: sendAt ?? null,
+            reason: reason ?? DEFAULT_TURN_RETRY_REASON,
+            ...(accountSwitch ? { accountSwitch } : {}),
+            ...(freshSession ? { freshSession: true } : {}),
           },
         }),
-      );
-    },
-    async pin(input) {
+      ),
+    spawn: async (args) => {
+      const { input: _in, prompt: _p, origin, originKind, startedOnBehalfOf, ...rest } = args;
       return transport.readJson(
-        transport.api.v1.threads[":id"].pin.$post({
-          param: { id: input.threadId },
-        }),
-      );
-    },
-    async promptHistory(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["prompt-history"].$get(
-          {
-            param: { id: input.threadId },
-            query: { limit: input.limit },
-          },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    queuedMessages,
-    async reorderPinned(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["pin-order"].$patch({
-          param: { id: input.threadId },
+        th().$post({
           json: {
-            previousThreadId: input.previousThreadId,
-            nextThreadId: input.nextThreadId,
+            ...rest,
+            ...(args.pluginMetadata === undefined ? {} : { pluginMetadata: validatePluginMetadata(args.pluginMetadata) }),
+            input: resolvePromptInput(args),
+            origin: origin ?? "sdk",
+            startedOnBehalfOf: startedOnBehalfOf ?? null,
+            originKind: originKind ?? null,
           },
         }),
       );
     },
-    async resolveMentions(input) {
-      return transport.readJson(
-        transport.api.v1.threads["resolve-mentions"].$post(
-          { json: { threadIds: input.threadIds } },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async search(input) {
-      return transport.readJson(
-        transport.api.v1.threads.search.$get(
-          { query: searchQuery(input) },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async send(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].send.$post({
-          param: { id: input.threadId },
-          json: sendJson(input),
+    async stop({ threadId, endProcesses }) {
+      const res: { cancelledRetries?: number } = await transport.readJson(
+        th()[":id"].stop.$post({
+          param: { id: threadId },
+          ...(endProcesses ? { query: { endProcesses: "true" } } : {}),
         }),
       );
+      return { ok: true, cancelledRetries: res.cancelledRetries ?? 0 };
     },
-    async retry(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].retry.$post({
-          param: { id: input.threadId },
-          json: retryJson(input),
-        }),
-      );
-    },
-    async spawn(input) {
-      return transport.readJson(
-        transport.api.v1.threads.$post({
-          json: spawnJson(input),
-        }),
-      );
-    },
-    async stop(input) {
-      const result: { cancelledRetries?: number } = await transport.readJson(
-        transport.api.v1.threads[":id"].stop.$post({
-          param: { id: input.threadId },
-          ...(input.endProcesses ? { query: { endProcesses: "true" } } : {}),
-        }),
-      );
-      return { ok: true, cancelledRetries: result.cancelledRetries ?? 0 };
-    },
-    async compact(input) {
+    async compact({ threadId, then }) {
       await transport.readVoid(
-        transport.api.v1.threads[":id"].compact.$post({
-          param: { id: input.threadId },
-          json: input.then === undefined ? {} : { then: input.then },
-        }),
+        th()[":id"].compact.$post({ param: { id: threadId }, json: then === undefined ? {} : { then } }),
       );
       return { ok: true };
     },
-    async clearContext(input) {
-      await transport.readVoid(
-        transport.api.v1.threads[":id"].context.clear.$post({
-          param: { id: input.threadId },
-        }),
-      );
+    async clearContext({ threadId }) {
+      await transport.readVoid(th()[":id"].context.clear.$post({ param: { id: threadId } }));
       return { ok: true };
     },
-    async cancelPlan(input) {
-      await transport.readVoid(
-        transport.api.v1.threads[":id"].plan.cancel.$post({
-          param: { id: input.threadId },
-        }),
-      );
+    async cancelPlan({ threadId }) {
+      await transport.readVoid(th()[":id"].plan.cancel.$post({ param: { id: threadId } }));
       return { ok: true };
     },
-    async clearGoal(input) {
-      await transport.readVoid(
-        transport.api.v1.threads[":id"].goal.clear.$post({
-          param: { id: input.threadId },
-        }),
-      );
+    async clearGoal({ threadId }) {
+      await transport.readVoid(th()[":id"].goal.clear.$post({ param: { id: threadId } }));
       return { ok: true };
     },
     async setGoal({ threadId, status, objective }) {
       await transport.readVoid(
-        transport.api.v1.threads[":id"].goal.$post({
+        th()[":id"].goal.$post({
           param: { id: threadId },
           json: { ...(status ? { status } : {}), ...(objective ? { objective } : {}) },
         }),
       );
       return { ok: true };
     },
-    tabs,
-    async context(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].context.$get(
-          { param: { id: input.threadId } },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
+    context: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"].context.$get({ param: { id: threadId } }, ...withSignal(signal))),
+    timeline: async ({ threadId, signal, includeNestedRows, summaryOnly, segmentLimit, beforeAnchorSeq, beforeAnchorId, afterSequence }) => {
+      const query: ThreadTimelineQuery = {
+        ...(includeNestedRows !== undefined ? { includeNestedRows } : {}),
+        ...(summaryOnly !== undefined ? { summaryOnly } : {}),
+        ...(segmentLimit !== undefined ? { segmentLimit } : {}),
+        ...(beforeAnchorSeq !== undefined ? { beforeAnchorSeq } : {}),
+        ...(beforeAnchorId !== undefined ? { beforeAnchorId } : {}),
+        ...(afterSequence !== undefined ? { afterSequence } : {}),
+      };
+      return transport.readJson(th()[":id"].timeline.$get({ param: { id: threadId }, query }, ...withSignal(signal)));
     },
-    async timeline(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].timeline.$get(
+    timelineTurnSummaryDetails: async ({ threadId, turnId, sourceSeqStart, sourceSeqEnd, beforeCursor, signal }) =>
+      transport.readJson(
+        th()[":id"].timeline["turn-summary-details"].$get(
           {
-            param: { id: input.threadId },
-            query: timelineQuery(input),
-          },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async timelineTurnSummaryDetails(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].timeline["turn-summary-details"].$get(
-          {
-            param: { id: input.threadId },
+            param: { id: threadId },
             query: {
-              turnId: input.turnId,
-              sourceSeqStart: input.sourceSeqStart,
-              sourceSeqEnd: input.sourceSeqEnd,
-              ...(input.beforeCursor === undefined
-                ? {}
-                : { beforeCursor: input.beforeCursor }),
+              turnId,
+              sourceSeqStart,
+              sourceSeqEnd,
+              ...(beforeCursor === undefined ? {} : { beforeCursor }),
             },
           },
-          ...signalRequestArgs(input.signal),
+          ...withSignal(signal),
         ),
-      );
-    },
-    async storageFiles(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["thread-storage"].files.$get(
-          {
-            param: { id: input.threadId },
-            query: { query: input.query, limit: input.limit },
-          },
-          ...signalRequestArgs(input.signal),
+      ),
+    storageFiles: async ({ threadId, query, limit, signal }) =>
+      transport.readJson(
+        th()[":id"]["thread-storage"].files.$get({ param: { id: threadId }, query: { query, limit } }, ...withSignal(signal)),
+      ),
+    storageLocation: async ({ threadId, signal }) =>
+      transport.readJson(th()[":id"]["thread-storage"].location.$get({ param: { id: threadId } }, ...withSignal(signal))),
+    storagePaths: async ({ threadId, query, limit, includeFiles, includeDirectories, signal }) =>
+      transport.readJson(
+        th()[":id"]["thread-storage"].paths.$get(
+          { param: { id: threadId }, query: { query, limit, includeFiles, includeDirectories } },
+          ...withSignal(signal),
         ),
-      );
-    },
-    async storageLocation(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["thread-storage"].location.$get(
-          {
-            param: { id: input.threadId },
-          },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async storagePaths(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"]["thread-storage"].paths.$get(
-          {
-            param: { id: input.threadId },
-            query: {
-              query: input.query,
-              limit: input.limit,
-              includeFiles: input.includeFiles,
-              includeDirectories: input.includeDirectories,
-            },
-          },
-          ...signalRequestArgs(input.signal),
-        ),
-      );
-    },
-    async unarchive(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].unarchive.$post({
-          param: { id: input.threadId },
-          ...(input.keepParent || input.withChildren
+      ),
+    unarchive: async ({ threadId, keepParent, withChildren }) =>
+      transport.readJson(
+        th()[":id"].unarchive.$post({
+          param: { id: threadId },
+          ...(keepParent || withChildren
             ? {
                 query: {
-                  ...(input.keepParent ? { keepParent: "true" as const } : {}),
-                  ...(input.withChildren
-                    ? { withChildren: "true" as const }
-                    : {}),
+                  ...(keepParent ? { keepParent: "true" as const } : {}),
+                  ...(withChildren ? { withChildren: "true" as const } : {}),
                 },
               }
             : {}),
         }),
-      );
-    },
-    async unpin(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].unpin.$post({
-          param: { id: input.threadId },
+      ),
+    unpin: async ({ threadId }) => transport.readJson(th()[":id"].unpin.$post({ param: { id: threadId } })),
+    update: async ({ threadId, title, sectionId, parentThreadId, providerId, model, idleSessionOnly, reasoningLevel, visibility, resend }) =>
+      transport.readJson(
+        th()[":id"].$patch({
+          param: { id: threadId },
+          json: { title, sectionId, parentThreadId, providerId, model, idleSessionOnly, reasoningLevel, visibility, resend },
         }),
-      );
-    },
-    async update(input) {
-      return transport.readJson(
-        transport.api.v1.threads[":id"].$patch({
-          param: { id: input.threadId },
-          json: updateJson(input),
-        }),
-      );
-    },
+      ),
     async wait(input) {
-      const { pollIntervalMs, target, timeoutMs } =
-        validateThreadWaitArgs(input);
+      const { pollIntervalMs, target, timeoutMs } = parseWaitOptions(input);
       const deadline = Date.now() + timeoutMs;
-      let queuedIdleUntil: number | null = null;
+      let queuedGraceEnd: number | null = null;
+
       while (true) {
         if (target.kind === "status") {
-          const thread = await retryConnectionReset(deadline, () =>
-            getThread({ signal: input.signal, threadId: input.threadId }),
-          );
-          // A turn ends at idle before its queued follow-up dispatches (#1111),
-          // so idle with queued or dispatching messages is briefly not final.
-          // Bounded, so a scheduled or failed row delays the match by at most
-          // the grace and never past the deadline.
+          const thread = await retryConnectionReset(deadline, () => get({ signal: input.signal, threadId: input.threadId }));
           const now = Date.now();
-          const settling =
+          // A turn briefly reaches idle before a queued follow-up dispatches (#1111).
+          const hasPendingFollowup =
             target.status === "idle" &&
             thread.status === "idle" &&
-            (thread.queuedMessageCount > 0 ||
-              (thread.dispatchingMessageCount ?? 0) > 0);
-          queuedIdleUntil = settling
-            ? (queuedIdleUntil ?? now + THREAD_WAIT_QUEUED_IDLE_GRACE_MS)
-            : null;
-          if (
-            thread.status === target.status &&
-            (queuedIdleUntil === null ||
-              now >= Math.min(queuedIdleUntil, deadline))
-          ) {
-            return {
-              matched: true,
-              target,
-              thread,
-              threadId: input.threadId,
-            };
+            (thread.queuedMessageCount > 0 || (thread.dispatchingMessageCount ?? 0) > 0);
+          queuedGraceEnd = hasPendingFollowup ? (queuedGraceEnd ?? now + QUEUED_IDLE_GRACE_MS) : null;
+
+          if (thread.status === target.status && (queuedGraceEnd === null || now >= Math.min(queuedGraceEnd, deadline))) {
+            return { matched: true, target, thread, threadId: input.threadId };
           }
-          if (isThreadWaitTargetUnreachable(thread.status, target)) {
-            throw new ThreadWaitUnreachableError({
-              currentStatus: thread.status,
-              target,
-              threadId: input.threadId,
-            });
+          if (target.status === "idle" && thread.status === "error") {
+            throw new ThreadWaitUnreachableError({ currentStatus: thread.status, target, threadId: input.threadId });
           }
           if (now >= deadline) {
-            throw new ThreadWaitTimeoutError({
-              target,
-              threadId: input.threadId,
-            });
+            throw new ThreadWaitTimeoutError({ target, threadId: input.threadId });
           }
-          await sleep(
-            Math.min(
-              pollIntervalMs,
-              deadline - now,
-              (queuedIdleUntil ?? deadline) - now,
-            ),
-          );
+          await pause(Math.min(pollIntervalMs, deadline - now, (queuedGraceEnd ?? deadline) - now));
           continue;
         }
 
-        // Each attempt asks only for the time left, so a retry ends on time.
-        const event = await retryConnectionReset(deadline, () =>
+        // Cap each long-poll below the proxy deadline to leave headroom for transit and a busy host (#2446).
+        const matchedEvent = await retryConnectionReset(deadline, () =>
           events.wait({
             signal: input.signal,
             threadId: input.threadId,
             type: target.eventType,
-            waitMs: String(
-              Math.floor(
-                Math.min(
-                  Math.max(0, deadline - Date.now()),
-                  THREAD_EVENT_POLL_MS,
-                ),
-              ),
-            ),
+            waitMs: String(Math.floor(Math.min(Math.max(0, deadline - Date.now()), EVENT_LONG_POLL_MAX_MS))),
           }),
         );
-        if (event !== null) {
-          return {
-            event,
-            matched: true,
-            target,
-            threadId: input.threadId,
-          };
+        if (matchedEvent !== null) {
+          return { event: matchedEvent, matched: true, target, threadId: input.threadId };
         }
         if (Date.now() >= deadline) {
-          throw new ThreadWaitTimeoutError({
-            target,
-            threadId: input.threadId,
-          });
+          throw new ThreadWaitTimeoutError({ target, threadId: input.threadId });
         }
-        await sleep(pollIntervalMs);
+        await pause(pollIntervalMs);
       }
     },
   };

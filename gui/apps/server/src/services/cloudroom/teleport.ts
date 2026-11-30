@@ -47,10 +47,11 @@ import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { resolveThreadRuntimeCommandConfig } from "../threads/thread-runtime-config.js";
 import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
 import { cloudPromptLimit, cloudroom, promptPayload } from "./commands.js";
-import { homeFolder, planProjectCopy } from "./project-copy.js";
+import { clonePlace, cloudFolder, homeFolder, planProjectCopy, projectRepository, workspaceId } from "./project-copy.js";
 import { SANDBOX_PREFIX } from "./sandboxes.js";
 import {
   CloudroomError,
+  type CloudroomClient,
   type TeleportManifest,
   type TeleportStatus,
 } from "./client.js";
@@ -129,6 +130,28 @@ export function teleports(deps: AppDeps): Teleport {
     services.set(deps.db, service);
   }
   return service;
+}
+
+// Path segments Core refuses (EXCLUDED in core/src/sync/files.py).
+const CORE_EXCLUDED = new Set([".git", "node_modules", ".cache", "__pycache__", ".venv", "venv", ".next", ".turbo", ".pnpm-store", "target", ".DS_Store", ".cloudroom-imported"]);
+
+/** A project in a subfolder of its repo (#626): its mentioned files go under that subfolder in a Cloud clone, stay as they
+ *  are in a whole-folder upload, and are left out while the Cloud folder is empty, since this Teleport's copy then brings
+ *  every untracked file, wherever its clone lands. A subfolder Core refuses leaves them here, listed as unavailable. */
+async function mentionedFiles<File extends { kind: string; path: string }>(deps: AppDeps, client: CloudroomClient, projectId: string, folder: string, captured: File[], unavailable: string[] = []): Promise<{ files: File[]; omitted: string[] }> {
+  const omitted = [...unavailable];
+  const place = await clonePlace(folder, await projectRepository(deps, projectId, folder));
+  const holds = place && (await cloudFolder(client, workspaceId(projectId)).catch(() => null))?.holds;
+  if (!place || holds === "files") return { files: captured, omitted };
+  const refused = place.prefix.split("/").some((part) => CORE_EXCLUDED.has(part) || part.startsWith(".cloudroom-sync-"));
+  const files = captured.flatMap((file) => {
+    if (file.kind !== "project") return [file];
+    if (holds !== "git") return [];
+    if (!refused) return [{ ...file, path: place.prefix + file.path }];
+    omitted.push(file.path);
+    return [];
+  });
+  return { files, omitted };
 }
 
 class Teleport {
@@ -1116,6 +1139,7 @@ class Teleport {
       });
       const thread = getThread(this.deps.db, state.threadId)!;
       const project = getProject(this.deps.db, thread.projectId)!;
+      const { files, omitted } = await mentionedFiles(this.deps, client, thread.projectId, state.workspacePath, capture.files, capture.omitted);
       const separator = state.model.indexOf("/");
       const provider =
         thread.providerId === "pi" && separator > 0
@@ -1144,7 +1168,7 @@ class Teleport {
               }
             : {}),
           ...(capability.system_prompt === true
-            ? { system_prompt: cloudroomSystemPrompt(this.deps.db, "cloud") }
+            ? { system_prompt: cloudroomSystemPrompt(this.deps.db, "cloud", { ownCore: !cloudroom(this.deps).teleportUrl(state.threadId).startsWith(SANDBOX_PREFIX) }) }
             : {}),
           // Core gives the agent's shells ROOM_THREAD_ID and ROOM_PROJECT_ID, like Local (#199).
           ...(capability.room_ids === true
@@ -1156,9 +1180,9 @@ class Teleport {
               .replace(/[^a-zA-Z0-9_.-]/g, "-")
               .replace(/^\.+/, "")
               .slice(0, 80) || "project",
-          files: capture.files,
+          files,
           queued: state.queued,
-          handoff: `${state.idle && !state.queued.length ? "This thread was idle when it moved to Cloud, so its last request may already be finished. Read the conversation first and don't repeat work that already succeeded, including laptop-side effects you can't see from here (threads, pushes, messages). If something is still unfinished (a child result, a queued message, a background job), continue only that. If nothing is left, say so in one line." : "Continue unfinished work in this same conversation; if the task is already complete, confirm that instead of redoing it."} Before working, read the preserved user and project instructions in gui-history.json and the instruction files in the index. If this project is new on the VM, Cloudroom is copying it into this folder now (a GitHub clone or an upload from the laptop, plus uncommitted edits and .env files): run \`room-cli files wait\` before touching project files. It returns once they land, or says the copy failed and where the files are; don't recreate missing files. Otherwise, use Git to match the local branch and commit in git-state.txt, which also lists uncommitted tracked edits that stayed on the laptop. Untracked files mentioned in the conversation were also copied. Other GUI history and child traces are reference context; read them as needed. Queued follow-ups will run separately after this continuation; do not execute them from the history file. Existing goals remain instructions, not automatic loops.\nActive goals: ${goals.join("\n") || "none"}.\nOld local workspace: ${state.workspacePath}.\nChildren: ${[...state.sessions.slice(1).map((s) => s.threadId), ...nativeChildren.keys()].join(", ") || "none"}.\nChildren's own worktrees, which stayed on the laptop with their commits and uncommitted edits (only this thread's code came to the cloud): ${childWorktrees.join("; ") || "none"}. To use that work, read or push it from the laptop with room-cli mac run if Mac access is on, or ask the user to push those branches; don't redo it.\nKnown unavailable local paths: ${(capture.omitted ?? []).join(", ") || "none"}.`,
+          handoff: `${state.idle && !state.queued.length ? "This thread was idle when it moved to Cloud, so its last request may already be finished. Read the conversation first and don't repeat work that already succeeded, including laptop-side effects you can't see from here (threads, pushes, messages). If something is still unfinished (a child result, a queued message, a background job), continue only that. If nothing is left, say so in one line." : "Continue unfinished work in this same conversation; if the task is already complete, confirm that instead of redoing it."} Before working, read the preserved user and project instructions in gui-history.json and the instruction files in the index. If this project is new on the VM, Cloudroom is copying it into this folder now (a GitHub clone or an upload from the laptop, plus uncommitted edits and .env files): run \`room-cli files wait\` before touching project files. It returns once they land, or says the copy failed and where the files are; don't recreate missing files. Otherwise, use Git to match the local branch and commit in git-state.txt, which also lists uncommitted tracked edits that stayed on the laptop. Untracked files mentioned in the conversation were also copied. Other GUI history and child traces are reference context; read them as needed. Queued follow-ups will run separately after this continuation; do not execute them from the history file. Existing goals remain instructions, not automatic loops.\nActive goals: ${goals.join("\n") || "none"}.\nOld local workspace: ${state.workspacePath}.\nChildren: ${[...state.sessions.slice(1).map((s) => s.threadId), ...nativeChildren.keys()].join(", ") || "none"}.\nChildren's own worktrees, which stayed on the laptop with their commits and uncommitted edits (only this thread's code came to the cloud): ${childWorktrees.join("; ") || "none"}. To use that work, read or push it from the laptop with room-cli mac run if Mac access is on, or ask the user to push those branches; don't redo it.\nKnown unavailable local paths: ${omitted.join(", ") || "none"}.`,
         },
       };
       this.save(state);

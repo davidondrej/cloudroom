@@ -117,7 +117,10 @@ import {
   throwThreadNotWritable,
 } from "../lib/lifecycle-api-errors.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
-import { queueChildThreadTurnNotificationBestEffort } from "./child-thread-notifications.js";
+import {
+  queueChildThreadTurnNotificationBestEffort,
+  releaseHeldChildThreadReport,
+} from "./child-thread-notifications.js";
 import { isParentNotifiableChildThread } from "./thread-parent.js";
 import { loadFailedTurn, turnStartedBeforeBoot } from "./turn-failed.js";
 import {
@@ -1065,10 +1068,56 @@ export function settleThreadStartCommandResult(
   return { postCommitActions };
 }
 
+const CANNOT_STEER_COMPACT_TURN_ERROR = /\bcannot steer a compact turn\b/i;
+
 export function settleTurnSubmitCommandResult(
   args: SettleTurnSubmitCommandResultArgs,
 ): CommandResultSideEffectsResult {
   if (!args.report.ok) {
+    // A steer that raced into a compact turn must wait for compaction instead
+    // of failing the active compaction turn or dropping the message.
+    if (CANNOT_STEER_COMPACT_TURN_ERROR.test(args.report.errorMessage)) {
+      const thread = getThread(args.deps.db, args.command.threadId);
+      if (
+        !thread ||
+        thread.deletedAt !== null ||
+        hasTerminalClientTurnRequestEvent(args.deps, args.command)
+      ) {
+        return emptyCommandResultSideEffects();
+      }
+      appendThreadEventInTransaction(args.deps.db, {
+        threadId: thread.id,
+        environmentId: thread.environmentId,
+        type: "client/turn/rejected",
+        scope: threadScope(),
+        data: {
+          requestId: args.command.requestId,
+          reason: "turn_busy",
+          message: args.report.errorMessage,
+        },
+      });
+      args.deps.hub.notifyThread(thread.id, ["events-appended"]);
+      if (carriesCustomInstructions(args.command.input)) {
+        markCustomInstructionsLost(args.deps.db, thread.id);
+      }
+      const queued = requeueRefusedTurnRequest(args.deps, {
+        requestId: args.command.requestId,
+        threadId: thread.id,
+        waitingOn: { kind: "thread-busy" },
+      });
+      const postCommitActions: CommandResultPostCommitAction[] = [
+        {
+          run: (deps) => {
+            if (queued !== null) emitPluginMessageQueued(queued);
+            requestQueuedMessageDispatch(deps, {
+              kind: "thread-ready",
+              threadId: thread.id,
+            });
+          },
+        },
+      ];
+      return { postCommitActions };
+    }
     const result = settleThreadCommandFailure({
       command: args.command,
       deps: args.deps,
@@ -1303,6 +1352,8 @@ function drainQueuedMessagesAfterStopAction(
   return {
     run: (deps) => {
       requestQueuedMessageDispatch(deps, { kind: "thread-ready", threadId });
+      // The stop ended its background work: a report held for it goes now.
+      releaseHeldChildThreadReport(deps, threadId);
     },
   };
 }

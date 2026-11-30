@@ -1,4 +1,4 @@
-import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, stripGitUrlCredentials } from "@cloudroom/domain";
+import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, PERSONAL_PROJECT_ID, stripGitUrlCredentials } from "@cloudroom/domain";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createWriteStream, existsSync, realpathSync } from "node:fs";
@@ -28,8 +28,9 @@ type Deps = Pick<AppDeps, "db" | "hub" | "config">;
 // Teleport also brings the local branch and uncommitted work.
 /** `noEnv`: the thread's sandbox may not have the project's `.env` files (ADR 0342), so none are sent. `resumed`: a copy
  *  that goes on after a pause or an app restart, while the agent may already be working, so a move's edits go aside (#1970).
- *  `forkCode`: a fork's or child's code replaces folder files after this copy, so its agent must wait for it (no heartbeat). */
-export type ProjectCopyJob = { threadId: string; workspace: string; key: string; localPath: string | null; repository: string | null; clone: boolean; copyAll: boolean; teleport: boolean; branch?: string; noEnv?: boolean; resumed?: boolean; forkCode?: boolean; explicitRetry?: boolean };
+ *  `forkCode`: a fork's or child's code replaces folder files after this copy, so its agent must wait for it (no heartbeat).
+ *  `prefix`: the Mac folder's path inside its repo (`gems/pkg/`), whose files land there in the Cloud clone (#626). */
+export type ProjectCopyJob = { threadId: string; workspace: string; key: string; localPath: string | null; repository: string | null; clone: boolean; copyAll: boolean; teleport: boolean; branch?: string; noEnv?: boolean; resumed?: boolean; forkCode?: boolean; explicitRetry?: boolean; prefix?: string };
 
 const exec = promisify(execFile);
 // A stalled piece counts as dropped, so the retry sends it again.
@@ -141,6 +142,20 @@ const bashPath = (path: string) => (process.platform === "win32" ? path.replaceA
 export const copyKey = (sandbox: string | null, workspace: string) => sandbox ? `${sandbox}:${workspace}` : workspace;
 const BUSY = "Another copy is filling this project folder.";
 
+/** What a project's Cloud folder holds, or null without one: a Git checkout, other files, or nothing. A folder with no
+ *  `.git` and only `.cloudroom` / `.env*` files holds nothing, so retrying a failed GitHub clone works. Any other end of
+ *  the check (a signal, a missing shell) says nothing about the folder, so it throws. */
+export async function cloudFolder(client: CloudroomClient, workspace: string, signal?: AbortSignal): Promise<{ path: string; holds: "git" | "files" | "nothing" } | null> {
+  const existing = await client.workspace(workspace, signal);
+  if (!existing) return null;
+  const { code } = await client.runOnVm({
+    command: `[ -e ${quote(`${existing.path}/.git`)} ] && exit 4; [ -z "$(find ${quote(existing.path)} -mindepth 1 -not -path ${quote(`${existing.path}/.cloudroom`)} -not -path ${quote(`${existing.path}/.cloudroom/*`)} \\( -type f -o -type l \\) -not -name '.env*' -print -quit 2>/dev/null)" ]`,
+    stdin: "",
+  }, signal);
+  if (code !== 0 && code !== 1 && code !== 4) throw new CloudroomError(`Could not check the cloud project folder (exit code ${code}).`);
+  return { path: existing.path, holds: code === 4 ? "git" : code === 1 ? "files" : "nothing" };
+}
+
 /** A plan that fails reads as nothing to copy, except a move's: Teleport then retries or shows the error instead of
  *  arriving without its code (#2120). A copy already filling the same folder brings the code. */
 export function planProjectCopy(...args: Parameters<typeof planProjectCopyOrThrow>): Promise<ProjectCopyJob | null> {
@@ -182,15 +197,8 @@ export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient
   // The repo comes from the project's folder, not a worktree Teleport passes (#2548).
   const repository = cloudRepository(await projectRemote(deps, project, own ?? path));
   if (!path && !repository) return null;
-  const existing = await client.workspace(workspace, signal);
-  // Exit 1 means files are there; any other end of the check (a signal, a missing shell) says nothing about the folder.
-  // A folder with no `.git` and only `.cloudroom` / `.env*` files still counts as empty so retrying a failed GitHub clone works.
-  const check = existing && (await client.runOnVm({
-    command: `[ ! -e ${quote(`${existing.path}/.git`)} ] && [ -z "$(find ${quote(existing.path)} -mindepth 1 -not -path ${quote(`${existing.path}/.cloudroom`)} -not -path ${quote(`${existing.path}/.cloudroom/*`)} \\( -type f -o -type l \\) -not -name '.env*' -print -quit 2>/dev/null)" ]`,
-    stdin: "",
-  }, signal)).code;
-  if (existing && check !== 0 && check !== 1) throw new CloudroomError(`Could not check the cloud project folder (exit code ${check}).`);
-  const empty = !existing || check === 0;
+  const existing = await cloudFolder(client, workspace, signal);
+  const empty = !existing || existing.holds === "nothing";
   if (!empty && teleport && !resumed) return null;
   if (resumed) {
     const status = existing ? (await client.runOnVm({ command: `[ "$(cat -- ${quote(`${existing.path}.cloudroom-files`)} 2>/dev/null)" = copying ]`, stdin: "" }, signal)).code : 1;
@@ -202,7 +210,9 @@ export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient
   const copyAll = empty && !repository && !teleport && path !== null && !envRefusal(path, repository) && await smallProject(path);
   // A Cloud loop's run that didn't pick `.env` files passes none to its children and forks (keyFields in commands.ts).
   const noEnv = z.object({ no_env: z.boolean().optional() }).safeParse(JSON.parse(command(deps.db, `first_${threadId}`)?.input ?? "{}")).data?.no_env === true;
-  const job = { threadId, workspace, key, localPath: path, repository, clone, copyAll, teleport, ...(branch ? { branch } : {}), ...(noEnv ? { noEnv } : {}), ...(resumed ? { resumed } : {}) };
+  // Only a clone holds the whole repo, so only a clone's folder takes the Mac folder's place in it (#626).
+  const prefix = (clone || existing?.holds === "git") && project.id !== PERSONAL_PROJECT_ID ? (await clonePlace(path, repository))?.prefix : "";
+  const job = { threadId, workspace, key, localPath: path, repository, clone, copyAll, teleport, ...(branch ? { branch } : {}), ...(noEnv ? { noEnv } : {}), ...(resumed ? { resumed } : {}), ...(prefix ? { prefix } : {}) };
   // A Mac folder that can't be read has no `.env` files to send, so it reads as nothing left, never as a reason to wait.
   return clone || copyAll || teleport || (path !== null && !noEnv && (await localFiles(path, "env").catch(() => [])).length) ? job : null;
 }
@@ -296,6 +306,8 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
   if (!cloned) report({ phase: "uploading", completed: 0, total: 0 });
   // A failed clone of a small project falls back to uploading it, like a project not on GitHub.
   const scope = job.teleport ? (job.localPath && homeFolder(job.localPath) ? "env" : cloned ? "changed" : "all") : job.copyAll || (cloneError && job.localPath && !envRefusal(job.localPath, job.repository) && await smallProject(job.localPath)) ? "all" : "env";
+  // A failed clone uploads the Mac folder as the whole project, so only a clone puts it at its path in the repo (#626).
+  const prefix = cloneError ? "" : job.prefix ?? "";
   let partial: string | undefined, late: string | undefined;
   if (job.localPath) {
     const folder = await mkdtemp(join(tmpdir(), "cloudroom-copy-"));
@@ -308,8 +320,8 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
         aside: `.cloudroom/local-edits/${new Date().toISOString().slice(0, 19).replaceAll(":", "-")}`,
         apply: !job.resumed,
       } : undefined;
-      if (packed.files.length && !(await send(client, archive, target, report, packed.files.filter(isEnv), edits)) && edits)
-        late = `The uncommitted edits and \`.env\` files from the ${COMPUTER} arrived after you may have started working here${job.resumed ? " (the copy was cut off and resumed)" : ""}, so they replaced no file: they are in \`${edits.aside}\`, and only \`.env\` files missing here were added. Compare them with the checkout and apply what still fits.${partial ? ` ${partial}` : ""}`;
+      if (packed.files.length && !(await send(client, archive, target, report, packed.files.filter(isEnv), edits, prefix)) && edits)
+        late = `The uncommitted edits and \`.env\` files from the ${COMPUTER} arrived after you may have started working here${job.resumed ? " (the copy was cut off and resumed)" : ""}, so they replaced no file: they are in \`${edits.aside}\`${prefix ? `, with paths from \`${prefix}\`` : ""}, and only \`.env\` files missing here were added. Compare them with the checkout and apply what still fits.${partial ? ` ${partial}` : ""}`;
     } finally {
       await rm(folder, { recursive: true, force: true });
     }
@@ -365,6 +377,30 @@ export async function retry<T>(attempt: () => Promise<T>): Promise<T> {
 
 async function git(cwd: string, args: string[], timeout = 0): Promise<string | null> {
   return await exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout }).then((result) => result.stdout, () => null);
+}
+
+/** A folder's repo top and its path in it (`gems/pkg/`, or "" at the top). A Cloud clone holds the whole repo, so a
+ *  project in a subfolder of its repo (a monorepo package) maps its paths through these (#626). */
+export async function repoPlace(folder: string): Promise<{ top: string; prefix: string } | null> {
+  const [top, prefix = ""] = (await git(folder, ["rev-parse", "--show-toplevel", "--show-prefix"]))?.split(/\r?\n/) ?? [];
+  return top ? { top, prefix } : null;
+}
+
+/** Where a project folder sits in the repo its Cloud clone holds: only a subfolder of the project's own cloud repo (that
+ *  repo's origin matches it), never in a home folder's repo, so files never map into an unrelated parent repo, such as a
+ *  dotfiles repo in `~` (#626). */
+export async function clonePlace(folder: string | null, repository: string | null): Promise<{ top: string; prefix: string; repository: string } | null> {
+  if (!folder || !repository) return null;
+  const place = await repoPlace(folder);
+  if (!place?.prefix || homeFolder(place.top)) return null;
+  const origin = stripGitUrlCredentials((await git(place.top, ["remote", "get-url", "origin"]))?.trim() ?? "");
+  return remoteKey(origin) === remoteKey(repository) ? { ...place, repository } : null;
+}
+
+/** The project's cloud repo, from its folder here like its copy's (#2548). The personal project has none. */
+export async function projectRepository(deps: Deps, projectId: string, path: string): Promise<string | null> {
+  const project = projectId === PERSONAL_PROJECT_ID ? undefined : getProject(deps.db, projectId);
+  return project ? cloudRepository(await projectRemote(deps, project, localProjectPath(deps, project.id) ?? path)) : null;
 }
 
 /** Returns null once the clone is in place, or why it failed. gc.auto=0: auto-packing during `git log -S` in a blobless
@@ -491,8 +527,9 @@ export function localFiles(root: string, scope: "all" | "changed" | "env", limit
 
 async function listFiles(root: string, scope: "all" | "changed" | "env", limit: number): Promise<string[]> {
   const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard"]);
-  // `--modified` skips staged edits and staged new files, so add what the index changed since the last commit.
-  const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached"]) ?? "";
+  // `--modified` skips staged edits and staged new files, so add what the index changed since the last commit, in this folder
+  // and relative to it like `ls-files` (#626).
+  const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached", "--relative"]) ?? "";
   const ignored = listed === null ? "" : await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]) ?? "";
   // A repo root keeps ignored `.env` files at any depth, since monorepo apps need theirs. Any other folder (a workspace, or a
   // folder inside a checkout) keeps them only at its root and nested repo roots, so it doesn't send every secret under it (#140).
@@ -611,8 +648,8 @@ function tarHeader(name: string, type: string, size: number, mode: number, mtime
  *  still reads `copying` and no go-ahead is marked, under the folder's lock Core takes to mark one (older Cores mark
  *  none). Otherwise the agent may be working, as a lost answer or a resumed copy can land hours later, so the archive
  *  goes to `edits.aside` and only missing `.env` files (`env`) are added; then it returns false (#1970). The `env` files stay
- *  untracked, but a Git checkout refuses commits that add them (#2824). */
-async function send(client: CloudroomClient, archive: string, target: string, report: (progress: ProjectCopyProgress) => void, env: string[], edits?: { aside: string; apply: boolean }): Promise<boolean> {
+ *  untracked, but a Git checkout refuses commits that add them (#2824). Files land under `prefix` in the folder (#626). */
+async function send(client: CloudroomClient, archive: string, target: string, report: (progress: ProjectCopyProgress) => void, env: string[], edits?: { aside: string; apply: boolean }, prefix = ""): Promise<boolean> {
   const remote = `.cache/cloudroom/copy-${randomUUID()}.tgz`;
   try {
     const size = (await stat(archive)).size;
@@ -635,16 +672,18 @@ async function send(client: CloudroomClient, archive: string, target: string, re
     } finally {
       await handle.close();
     }
-    const t = quote(target);
+    const t = quote(target), into = prefix ? quote(`${target}/${prefix}`) : t;
+    // Made only where it unpacks, so a copy that only sets edits aside never recreates a folder the agent moved.
+    const make = prefix ? `mkdir -p -- ${into} && ` : "";
     const unpack = edits ? [
-      edits.apply ? `{ flock -x -w 60 9 && [ "$(cat -- ${quote(`${target}.cloudroom-files`)} 2>/dev/null)" = copying ] && [ ! -e ${quote(`${target}${GAVE_UP}`)} ] && { tar -xzf ${remote} -C ${t}; exit; }; } 9< ${t}` : "",
+      edits.apply ? `{ flock -x -w 60 9 && [ "$(cat -- ${quote(`${target}.cloudroom-files`)} 2>/dev/null)" = copying ] && [ ! -e ${quote(`${target}${GAVE_UP}`)} ] && { ${make}tar -xzf ${remote} -C ${into}; exit; }; } 9< ${t}` : "",
       // A folder that ignores itself, so the edits never get committed by accident.
       `a=${t}/${quote(edits.aside)}; mkdir -p -- "$a" && printf '*\\n' > "$a/../.gitignore" && tar -xzf ${remote} -C "$a" || exit 1`,
-      env.length ? `tar -xzf ${remote} -C ${t} --skip-old-files -- ${env.map(quote).join(" ")} || exit 1` : "",
+      env.length ? `${make}tar -xzf ${remote} -C ${into} --skip-old-files -- ${env.map(quote).join(" ")} || exit 1` : "",
       "exit 3",
-    ].join("\n") : `tar -xzf ${remote} -C ${t} --skip-old-files`;
+    ].join("\n") : `${make}tar -xzf ${remote} -C ${into} --skip-old-files`;
     const guard = env.length ? `; { [ $code = 0 ] || [ $code = 3 ]; } && bash -c ${quote(ENV_GUARD)} guard ${t}` : "";
-    const { code, stderr } = await client.runOnVm({ command: `mkdir -p -- ${t} && (\n${unpack}\n) </dev/null; code=$?; rm -f ${remote}${guard}; exit $code`, stdin: Buffer.from(env.map((path) => `${path}\0`).join("")).toString("hex") });
+    const { code, stderr } = await client.runOnVm({ command: `mkdir -p -- ${t} && (\n${unpack}\n) </dev/null; code=$?; rm -f ${remote}${guard}; exit $code`, stdin: Buffer.from(env.map((path) => `${prefix}${path}\0`).join("")).toString("hex") });
     if (code === 3 && edits) return false;
     if (code !== 0) throw new Error(Buffer.from(stderr, "hex").toString().trim() || `Cloud command failed (${code})`);
     return true;

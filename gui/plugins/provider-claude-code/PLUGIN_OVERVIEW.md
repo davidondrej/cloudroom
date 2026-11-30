@@ -10,7 +10,7 @@ Start a thread, pick Claude Code, and let it work in your repository from Cloudr
 
 ## Selected skills
 
-Skill tags selected in the composer load their `SKILL.md` instructions before Claude receives the request, anywhere in the message. Repeated tags load once per message; history keeps the original text. Missing or ambiguous skills fail visibly.
+Skill tags selected in the composer load their `SKILL.md` instructions before Claude receives the request, anywhere in the message. Repeated tags load once per message; history keeps the original text. Missing or ambiguous skills fail visibly. A tag picked in another project or environment can name an origin with no copy here; then the same-named copy here loads, project before user (#3113).
 
 This is literal instruction loading, not native skill execution. `$ARGUMENTS` and `$ARGUMENTS[N]` are filled from the text typed after the tag. A skill with Claude Code settings (tools, model, hooks, shell expansion) can't load this way: when its tag starts the message, the message goes to Claude Code as typed and Claude Code runs it; later in the message it fails with a clear error. Plain text and unselected commands are unchanged.
 

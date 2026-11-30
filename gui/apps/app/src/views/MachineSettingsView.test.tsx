@@ -274,7 +274,7 @@ describe("MachineSettingsView", () => {
     expect(screen.queryByRole("img", { name: "Offline" })).toBeNull();
   });
 
-  it("links update issues to Updates in a warning pill", async () => {
+  it("shows an Update button for outdated provider CLIs on remote machines", async () => {
     vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
     vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
     stubSupportingFetches();
@@ -295,11 +295,9 @@ describe("MachineSettingsView", () => {
 
     renderView();
 
-    const issueLink = await screen.findByRole("link", { name: "1 to fix" });
-    expect(issueLink.getAttribute("href")).toBe("/settings/updates");
-    const pill = issueLink.firstElementChild;
-    expect(pill?.className).toContain("bg-surface-attention");
-    expect(pill?.className).toContain("text-warning-text");
+    expect(
+      await screen.findByRole("button", { name: "Update" }),
+    ).toBeDefined();
   });
 
   it("writes the selected limit to the owner-only route", async () => {

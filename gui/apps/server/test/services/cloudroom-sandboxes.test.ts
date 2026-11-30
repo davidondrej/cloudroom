@@ -91,9 +91,10 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
 
     const created = await request("/threads", { executionTarget: "cloud", requestId: "sandbox-start", projectId: project.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "Work in your own sandbox", mentions: [] }] });
     expect(created.status).toBe(201);
-    const thread = (await created.json()) as { id: string };
+    const thread = (await created.json()) as { id: string; cloudDestination?: string };
     const saved = () => harness.deps.db.select().from(cloudroomThreads).get()!;
     expect(saved().coreUrl).toBe(`sandbox:${thread.id}`);
+    expect(thread.cloudDestination).toBe("sandbox");
     await waitFor(() => saved().sessionId === "cr_one", "cloud start");
     // One website call registers and wakes the new thread's sandbox.
     expect(website.filter(call => call.thread === thread.id && call.action !== "label").map(call => call.action)).toEqual(["wake"]);
@@ -1429,7 +1430,7 @@ it("recovers from Core 404 session not found on a pruned fresh sandbox by starti
   const { host } = seedHostSession(harness.deps);
   const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
   const service = cloudroom(harness.deps);
-  const starts: { request_id: string; workspace?: string; workspace_name?: string; session_id: string }[] = [];
+  const starts: { request_id: string; workspace?: string; workspace_name?: string; session_id: string; system_prompt?: string }[] = [];
   const prompts: { session: string; text: string }[] = [];
   const labelSwitches: { thread: string; session?: string }[] = [];
   const liveSessions = new Set<string>();
@@ -1455,7 +1456,7 @@ it("recovers from Core 404 session not found on a pruned fresh sandbox by starti
     if (req.url === "/v1/sessions" && req.method === "POST") {
       const session_id = `cr_${input.request_id}`;
       liveSessions.add(session_id);
-      starts.push({ request_id: input.request_id, workspace: input.workspace, workspace_name: input.workspace_name, session_id });
+      starts.push({ request_id: input.request_id, workspace: input.workspace, workspace_name: input.workspace_name, session_id, system_prompt: input.system_prompt });
       return json({ session_id, receipt: { request_id: input.request_id, command: "start", input, state: "accepted" }, saving: {} }, 202);
     }
     const promptMatch = req.url?.match(/^\/v1\/sessions\/([^/]+)\/prompts$/);
@@ -1504,6 +1505,8 @@ it("recovers from Core 404 session not found on a pruned fresh sandbox by starti
     expect(saved.error).toBeNull();
     expect(starts).toHaveLength(1);
     expect(starts[0]!.workspace).toBeTruthy();
+    // The rebuilt prompt is a sandbox's, with its virtual desktop (#3106).
+    expect(starts[0]!.system_prompt).toContain("read the `cloud-computer-use` skill");
     expect(prompts[0]!.session).toBe(saved.sessionId);
     expect(prompts[0]!.text).toContain("Continue after prune");
     await waitFor(() => labelSwitches.some((l) => l.thread === thread.id && l.session === saved.sessionId), "website label switched to new session");
