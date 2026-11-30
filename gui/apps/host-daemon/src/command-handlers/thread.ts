@@ -61,6 +61,7 @@ interface StageThreadCommandInputArgs {
   >;
   fetchProjectAttachment: CommandDispatchOptions["fetchProjectAttachment"];
   projectId: string;
+  sessionSignal: CommandDispatchOptions["sessionSignal"];
   threadStorageRootPath: string;
 }
 
@@ -187,9 +188,17 @@ async function requireSupportedProviderCliForThreadStart({
 async function stageThreadCommandInput(
   args: StageThreadCommandInputArgs,
 ): Promise<StagedThreadCommandInput> {
+  // Fetch retries stop once the session that sent the command closes (#2858).
+  const { sessionSignal } = args;
+  const fetchProjectAttachment: CommandDispatchOptions["fetchProjectAttachment"] =
+    (attachment) =>
+      args.fetchProjectAttachment({
+        ...attachment,
+        ...(sessionSignal ? { signal: sessionSignal } : {}),
+      });
   if (args.command.inputGroups !== undefined) {
     const stagedGroups = await stagePromptAttachmentGroups({
-      fetchProjectAttachment: args.fetchProjectAttachment,
+      fetchProjectAttachment,
       inputGroups: args.command.inputGroups,
       projectId: args.projectId,
       requestId: args.command.requestId,
@@ -203,7 +212,7 @@ async function stageThreadCommandInput(
   }
 
   return stagePromptAttachments({
-    fetchProjectAttachment: args.fetchProjectAttachment,
+    fetchProjectAttachment,
     input: args.command.input,
     projectId: args.projectId,
     requestId: args.command.requestId,
@@ -390,6 +399,7 @@ export async function startThread(
   const staged = await stageThreadCommandInput({
     command,
     fetchProjectAttachment: options.fetchProjectAttachment,
+    sessionSignal: options.sessionSignal,
     projectId: command.projectId,
     threadStorageRootPath: options.threadStorageRootPath,
   });
@@ -641,6 +651,7 @@ export async function submitTurn(
   const staged = await stageThreadCommandInput({
     command,
     fetchProjectAttachment: options.fetchProjectAttachment,
+    sessionSignal: options.sessionSignal,
     projectId: command.resumeContext.projectId,
     threadStorageRootPath: options.threadStorageRootPath,
   });

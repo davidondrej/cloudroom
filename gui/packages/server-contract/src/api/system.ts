@@ -153,9 +153,17 @@ export interface SystemVoiceTranscriptionForm {
 export { providerInfoSchema as systemProviderInfoSchema } from "@cloudroom/domain";
 export type { ProviderInfo as SystemProviderInfo } from "@cloudroom/domain";
 
-export const systemVoiceTranscriptionResponseSchema = z.object({
+const voiceTranscriptionResultShape = {
   text: z.string(),
-});
+  /** Who wrote the text: the configured model, or the Cloudroom backup. Older servers leave it out. */
+  source: z.enum(["primary", "backup"]).optional(),
+  /** The backup stood in for a main service that is set up but failed, so the text may be wrong. */
+  warn: z.literal(true).optional(),
+};
+
+export const systemVoiceTranscriptionResponseSchema = z.object(
+  voiceTranscriptionResultShape,
+);
 export type SystemVoiceTranscriptionResponse = z.infer<
   typeof systemVoiceTranscriptionResponseSchema
 >;
@@ -183,7 +191,7 @@ export const systemVoiceTranscriptionJobResponseSchema = z.discriminatedUnion(
     z.object({
       id: z.string().min(1),
       status: z.literal("completed"),
-      text: z.string(),
+      ...voiceTranscriptionResultShape,
     }),
     z.object({
       id: z.string().min(1),

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   access,
   mkdtemp,
@@ -21,10 +22,13 @@ import {
   createAutomation,
   createManualRun,
   decodeAutomationRow,
+  deleteFinishedOnceAutomation,
   getAutomation,
+  getAutomationRun,
   getRunningAutomationRun,
   listAutomationsForProject,
   listDueAutomations,
+  listFinishedOnceAutomations,
   listAutomationRuns,
   migrations,
   addReviewThread,
@@ -32,6 +36,7 @@ import {
   releaseSignInHolds,
   setAutomationEnabled,
   setAutomationRunThread,
+  updateAutomation,
   retryPausedAutomations,
   AUTOMATION_RETRY_DELAYS_MS,
   REFUSED,
@@ -48,11 +53,13 @@ import {
   roomBinaryCandidates,
   executeStoredScript,
   isWakeAgentSuppressed,
+  loopWindowsInterpreter,
   mapScriptResultToRun,
   scriptPathEnv,
 } from "./script-runner.js";
 import {
   closeAutomationRunForSettledThread,
+  errorMessage,
   executeAgentRun,
   reconcileRunningAutomationRuns,
 } from "./run.js";
@@ -613,6 +620,29 @@ describe("automation data access", () => {
     ).toHaveLength(1);
   });
 
+  it("cleans up a finished one-time loop, not one set to a later time (#3004)", () => {
+    const db = createTestDb();
+    for (const id of ["auto_done", "auto_again", "auto_bad", "auto_late"]) {
+      createOnceAutomation(db, 1000, id);
+      const claim = claimAutomationScheduledRun(db, { automationId: id, expectedNextRunAt: 1000, newNextRunAt: null, now: 1000 });
+      if (!claim.advanced) throw new Error("claim failed");
+      closeAutomationRun(db, { runId: claim.run.id, status: "succeeded", now: 1001 });
+    }
+    // Rescheduled, then paused (by hand, or by its thread's archive): its old success is not this time's.
+    const reschedule = (automationId: string) =>
+      updateAutomation(db, { projectId: "proj_test", automationId, patch: { trigger: { triggerType: "once", runAt: 5000 } } });
+    reschedule("auto_again");
+    // An unreadable trigger is kept and doesn't stop the sweep.
+    db.prepare(`UPDATE automations SET trigger_config = '{bad' WHERE id = 'auto_bad'`).run();
+    expect(listFinishedOnceAutomations(db, 2000).map((row) => row.automationId).sort()).toEqual(["auto_done", "auto_late"]);
+    // Rescheduled after it was listed: the delete checks again.
+    reschedule("auto_late");
+    expect(deleteFinishedOnceAutomation(db, { automationId: "auto_late", before: 2000 })).toBe(false);
+    expect(deleteFinishedOnceAutomation(db, { automationId: "auto_done", before: 2000 })).toBe(true);
+    expect(getAutomation(db, "auto_late")).not.toBeNull();
+    expect(listAutomationRuns(db, { automationId: "auto_done", limit: 5 })).toEqual([]);
+  });
+
   it("backs off a scheduled automation after dispatch failure", () => {
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
@@ -849,6 +879,35 @@ describe("automation data access", () => {
     } finally {
       await rm(pluginDataDir, { recursive: true, force: true });
     }
+  });
+
+  it("a host command timeout keeps a cron agent loop on and asks for its thread once more (#2965)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000);
+    const asked: string[] = [];
+    const base = createAutomationServiceRoom();
+    const fail = (name: string, code: string) => Object.assign(new Error(`HTTP 504: ${code}`), { name, status: 504, code });
+    const spawn = async (input: { requestId: string }) => {
+      asked.push(input.requestId);
+      // The host times out, then the second ask runs past the SDK's own deadline.
+      throw asked.length % 2 ? fail("BbHttpError", "command_timeout") : fail("BbRequestTimeoutError", "late");
+    };
+    const room = { ...base, sdk: { ...base.sdk, threads: { ...base.sdk.threads, spawn } } } as never;
+    for (let now = 1; now <= 11; now += 1) {
+      const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now });
+      const onFailure = (error: unknown) => closeAutomationRun(db, { runId: run.id, status: "failed", error: errorMessage(error), now });
+      await executeAgentRun(room, db, { automation, run, execution: automation.execution as never, onFailure });
+      await vi.waitFor(() => expect(getAutomationRun(db, run.id)?.status).toBe("failed"));
+      // The same request ID: a create the host did take answers with its thread, not a second one.
+      expect(asked.splice(0)).toEqual([run.id, run.id]);
+    }
+    // Past 10 outage failures it still stays on, daily, with the outage marker the late second ask didn't replace.
+    expect(getAutomation(db, automation.id)).toMatchObject({
+      enabled: true,
+      consecutiveFailures: 11,
+      nextRunAt: 11 + 24 * 60 * 60_000,
+      lastError: `${UNAVAILABLE}HTTP 504: command_timeout`,
+    });
   });
 
   it("enforces one running execution per automation", () => {
@@ -1848,6 +1907,28 @@ describe("automation service", () => {
     }
   });
 
+  it("a loop aimed at a busy ACP thread waits for it to go idle instead of cancelling its turn (#2877)", async () => {
+    for (const [providerId, waits] of [["acp-antigravity", true], ["acp-fx", false], ["acp-agent-zero", false], ["codex", false]] as const) {
+      const db = createTestDb();
+      createAutomation(db, {
+        id: "auto_a", projectId: "proj_test", name: "wake", enabled: true, origin: "human", createdByThreadId: null, nextRunAt: 1,
+        trigger: { triggerType: "schedule", cron: "0 * * * *", timezone: "UTC" }, runMode: "agent",
+        execution: { mode: "agent", prompt: "check", providerId, model: "m", reasoningLevel: "medium", permissionMode: "full", environment: { type: "project-default" }, targetThreadId: "thr_loop" },
+      } as never);
+      let status = "active";
+      const modes: string[] = [];
+      const base = createAutomationServiceRoom();
+      const get = async () => ({ id: "thr_loop", archivedAt: null, deletedAt: null, status, providerId });
+      const send = async (input: { mode: string }) => (modes.push(`${status}:${input.mode}`), { ok: true, delivery: "sent", requestId: "req_a" });
+      const hosts = { list: async () => [{ status: "connected" }] };
+      const room = { ...base, sdk: { ...base.sdk, hosts, threads: { ...base.sdk.threads, get, send } } } as never;
+      await sweepDueAutomations(room, db, { pluginDataDir: "/tmp", serverUrl: "", now: 1000 });
+      status = "idle";
+      await sweepDueAutomations(room, db, { pluginDataDir: "/tmp", serverUrl: "", now: 1000 });
+      expect(modes, providerId).toEqual([waits ? "idle:steer-if-active" : "active:steer-if-active"]);
+    }
+  });
+
   it("a same-thread loop reports from the turn Core put its message in, after the turn before it settled (#1100)", async () => {
     // Core's rows, newest first: turn "t" accepted these requests, then the records of the requests ("q" = the queued row).
     const turn = (t: string, took: string[], done = false) => [
@@ -2542,6 +2623,111 @@ describe("script process containment", () => {
       await rm(pluginDataDir, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === "win32")(
+    "runs the interpreter from the loop's own PATH (#2890)",
+    async () => {
+      const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-path-"));
+      onTestFinished(() => rm(pluginDataDir, { recursive: true, force: true }));
+      const bin = join(pluginDataDir, "bin");
+      await mkdir(bin);
+      await writeFile(join(bin, "python3"), "#!/bin/sh\necho loop-python\n", {
+        mode: 0o755,
+      });
+      const scriptDir = automationScriptDir(pluginDataDir, "auto_path");
+      await mkdir(scriptDir, { recursive: true });
+      await writeFile(join(scriptDir, "script.py"), "print('app-python')\n");
+      const result = await executeStoredScript({
+        pluginDataDir,
+        automationId: "auto_path",
+        runId: "run_path",
+        projectId: "proj_test",
+        scriptFile: "script.py",
+        interpreter: "python3",
+        timeoutMs: 5_000,
+        env: { PATH: ` ${bin}` },
+        serverUrl: "http://127.0.0.1:38886",
+      });
+      expect(result.output).toContain("loop-python");
+
+      // Windows: the loop's own folders win, in order; a venv has only python.exe.
+      const files = new Set([
+        "\\tools\\python.exe",
+        "C:tools\\python.exe",
+        "\\x\\y\\bash.exe",
+        "\\\\.\\pipe\\bash.exe",
+        "C:\\venv\\Scripts\\python.exe",
+        "C:\\tools\\python3.exe",
+        "C:\\msys\\bin\\bash.exe",
+      ]);
+      const isFile = (path: string) => files.has(path);
+      const loopPath =
+        'rel;\\tools;C:tools;\\\\/x\\y;//./pipe;"C:\\venv\\Scripts";C:\\tools;C:\\msys\\bin';
+      expect(loopWindowsInterpreter("python3", loopPath, isFile)).toBe(
+        "C:\\venv\\Scripts\\python.exe",
+      );
+      expect(loopWindowsInterpreter("bash", loopPath, isFile)).toBe(
+        "C:\\msys\\bin\\bash.exe",
+      );
+      expect(loopWindowsInterpreter("node", loopPath, isFile)).toBeNull();
+      expect(loopWindowsInterpreter("bash", undefined, isFile)).toBeNull();
+      const denied = (path: string) => {
+        if (path.startsWith("C:\\venv")) throw new Error("EACCES");
+        return files.has(path);
+      };
+      expect(loopWindowsInterpreter("python3", loopPath, denied)).toBe(
+        "C:\\tools\\python3.exe",
+      );
+      // WSL's System32\bash.exe and the Store's python3.exe alias never win.
+      const system = new Set([
+        "C:\\Windows\\System32\\bash.exe",
+        "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe",
+      ]);
+      const systemPath =
+        "C:\\Windows\\System32;C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\";
+      for (const name of ["bash", "python3"]) {
+        expect(
+          loopWindowsInterpreter(
+            name,
+            systemPath,
+            (path) => system.has(path),
+            "C:\\WINDOWS",
+          ),
+        ).toBeNull();
+      }
+    },
+  );
+});
+
+describe("script environment", () => {
+  it("drops the app's NODE_ENV, so npm audit sees dev dependencies, but keeps a loop's own (#2945)", async () => {
+    const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-node-env-"));
+    const scriptDir = automationScriptDir(pluginDataDir, "auto_env");
+    await mkdir(scriptDir, { recursive: true });
+    await writeFile(join(scriptDir, "script.sh"), 'printf "NODE_ENV=%s" "${NODE_ENV-unset}"\n');
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      const run = (env?: Record<string, string>) =>
+        executeStoredScript({
+          pluginDataDir,
+          automationId: "auto_env",
+          runId: "run_env",
+          projectId: "proj_test",
+          scriptFile: "script.sh",
+          interpreter: "bash",
+          timeoutMs: 5_000,
+          env,
+          serverUrl: "http://127.0.0.1:38886",
+        });
+      expect((await run()).output).toContain("NODE_ENV=unset");
+      expect((await run({ NODE_ENV: "production" })).output).toContain("NODE_ENV=production");
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+      await rm(pluginDataDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("script wake gate", () => {
@@ -3141,6 +3327,28 @@ describe("scans_start on the Free plan (#2645)", () => {
   });
 });
 
+describe("scan readers on Windows (#2810)", () => {
+  it("start the app's ROOM_CLI_CMD when it exists, else room-cli on PATH", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-2810-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const cmd = join(dir, "room-cli.cmd");
+    await writeFile(cmd, "");
+    const cli = (roomCliCmd: string) =>
+      spawnSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          "import shutil, sys; sys.platform = 'win32'; shutil.which = lambda c: 'C:/bin/' + c + '.CMD'; sys.path.insert(0, sys.argv[1]); import readers; print(readers.CLI)",
+          join(import.meta.dirname, "../skills/workflow-scan"),
+        ],
+        { encoding: "utf8", env: { ...process.env, ROOM_CLI_CMD: roomCliCmd } },
+      ).stdout.trim();
+    expect(cli(cmd)).toBe(cmd);
+    expect(cli(join(dir, "gone.cmd"))).toBe("C:/bin/room-cli.CMD");
+  });
+});
+
 describe("buildFixLoopPrompt", () => {
   it("builds a concise fix prompt for paused Local and Cloud loops", () => {
     expect(
@@ -3170,5 +3378,371 @@ describe("buildFixLoopPrompt", () => {
         reason: "curl: (22) 401 (exit 22)",
       }),
     ).toContain('Fix my paused Cloud loop "Daily digest" (11111111-1111-4111-8111-111111111111).');
+  });
+});
+
+describe("cyber scan repo discovery (#2762)", () => {
+  it("checks repos inside a project folder locally without changing the readers' repos, and the newest checked-out copy of a remote", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "bb-2762-")));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const now = Math.floor(Date.now() / 1000);
+    const env = {
+      ...process.env,
+      HOME: join(dir, "home"),
+      ROOM_ENVIRONMENT_ID: "env_1",
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@t",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@t",
+    };
+    // acme/one's newer checkout sorts last, acme/two's sorts first; a3's fresh side branch must not beat b3's newer HEAD.
+    // Readers rank acme/two on b2, as before (#2762); its newer a2 only gets the local checks.
+    // project/one-copy is newest, but acme/one keeps its code-folder copy; acme/listed is also on GitHub's list.
+    const rows: [string, string, number, number?][] = [
+      ["project/nested", "nested", 1],
+      ["project/nested-2", "nested", 2], // a second copy: named once below
+      ["project/listed", "listed", 1],
+      ["project/one-copy", "one", 0],
+      ["home/code/a1", "one", 4],
+      ["home/code/b1", "one", 1],
+      ["home/code/a2", "two", 1],
+      ["home/code/b2", "two", 4],
+      ["home/code/a3", "three", 3, 0],
+      ["home/code/b3", "three", 1],
+    ];
+    for (const [path, name, daysAgo, sideDaysAgo] of rows) {
+      const cwd = join(dir, path);
+      await mkdir(cwd, { recursive: true });
+      const steps: [number, ...string[]][] = [
+        [daysAgo, "init", "-q"],
+        [
+          daysAgo,
+          "remote",
+          "add",
+          "origin",
+          `https://github.com/acme/${name}.git`,
+        ],
+        [daysAgo, "commit", "-q", "--allow-empty", "-m", "x"],
+      ];
+      if (sideDaysAgo !== undefined)
+        steps.push(
+          [sideDaysAgo, "checkout", "-q", "-b", "side"],
+          [sideDaysAgo, "commit", "-q", "--allow-empty", "-m", "side"],
+          [sideDaysAgo, "checkout", "-q", "-"],
+        );
+      for (const [days, ...args] of steps) {
+        const date = `@${now - days * 86400} +0000`; // pinned commit times
+        spawnSync("git", args, {
+          cwd,
+          env: { ...env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+        });
+      }
+    }
+    // Two checkouts of acme/one (#2882): the shared lockfile entry and .env list once, under the reader's copy b1;
+    // "pinned" differs by version, so each checkout lists its own version and fix.
+    for (const [path, names] of [
+      ["home/code/a1", ["shared@1.0.0", "left-pad@1.0.0", "pinned@2.0.0"]],
+      ["home/code/b1", ["shared@1.0.0", "pinned@1.0.0"]],
+    ] as const) {
+      const packages = names.map((n) => [
+        `node_modules/${n.split("@")[0]}`,
+        { version: n.split("@")[1] },
+      ]);
+      await writeFile(
+        join(dir, path, "package-lock.json"),
+        JSON.stringify({ packages: Object.fromEntries(packages) }),
+      );
+      await writeFile(join(dir, path, ".env"), "");
+      spawnSync("git", ["add", "."], { cwd: join(dir, path), env });
+    }
+    const script = [
+      "import contextlib, io, json, os, sys, time, types; sys.path.insert(0, sys.argv[1]); import collect",
+      "run, gh = collect.subprocess.run, json.dumps([{'full_name': 'acme/listed', 'pushed_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 2 * 86400))}])",
+      "collect.shutil.which, collect.subprocess.run = lambda c: c, lambda a, **k: types.SimpleNamespace(returncode=0, stdout=gh, stderr='') if a[0] == 'gh' else run(a, **k)",
+      "collect.cli = lambda *a, **k: types.SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({'hostId': 'h1'} if a[0] == 'environment' else [{'sources': [{'type': 'local_path', 'hostId': 'h1', 'path': sys.argv[2]}]}]))",
+      "scan = lambda limit: (lambda repos, skipped, errors, private: [[[r['name'], r['path'], r['github']] for r in repos], skipped, errors])(*collect.active_repos(30, limit, 10))",
+      "full, capped = scan(60), scan(3)  # capped: no local room left for project folders' repos",
+      "queried = []; collect.mac, collect.threats = lambda: {}, lambda: {'kev': [], 'github_critical': []}",
+      "collect.osv = lambda p: (queried.extend(x[1] + '@' + x[2] for x in p), ({x: ['GHSA-' + x[1]] for x in p}, 0))[1]",
+      "collect.vuln_details = lambda i: {'id': i, 'cve': None, 'score': 9.8, 'severity': 'CRITICAL', 'summary': '', 'ranges': {i[5:]: [('0', '1.1.0'), ('2.0.0', '2.1.0')]}}",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.main(sys.argv[3], max_readers=3)",
+      "readers = [open(f).readline().split()[1] for f in sorted(collect.glob.glob(sys.argv[3] + '/slices/slice-*.txt'))]",
+      "found = [[r['path'], [f\"{v['package']} {v['version']} -> {v['fixed']}\" for v in r['vulns']], r['secrets']] for r in json.load(open(sys.argv[3] + '/findings.json'))['repos'] if r['vulns'] or r['secrets']]",
+      "os.environ.pop('ROOM_ENVIRONMENT_ID')",
+      "print(json.dumps([full, capped, scan(60), readers, queried, found]))",
+    ].join("\n");
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        script,
+        join(import.meta.dirname, "../skills/cyber-scan"),
+        join(dir, "project"),
+        join(dir, "out"),
+      ],
+      { encoding: "utf8", env },
+    );
+    expect(out.status, out.stderr).toBe(0);
+    const [full, capped, noHost, readers, queried, found] = JSON.parse(
+      out.stdout,
+    );
+    const readerRepos = [
+      ["acme/one", join(dir, "home/code/b1"), "acme/one"],
+      ["acme/three", join(dir, "home/code/b3"), "acme/three"],
+      ["acme/two", join(dir, "home/code/b2"), "acme/two"],
+      ["acme/listed", null, "acme/listed"], // keeps its GitHub entry and reader
+    ];
+    const newer = ["acme/two", join(dir, "home/code/a2"), null];
+    // Every other active checkout gets the local checks after them, newest first (#2882).
+    const others = [
+      ["acme/three", join(dir, "home/code/a3"), null],
+      ["acme/one", join(dir, "project/one-copy"), null],
+      ["acme/nested", join(dir, "project/nested-2"), null],
+      ["acme/one", join(dir, "home/code/a1"), null],
+    ];
+    expect(full).toEqual([
+      [
+        ...readerRepos,
+        newer, // local checks only
+        ["acme/listed", join(dir, "project/listed"), null],
+        ["acme/nested", join(dir, "project/nested"), null],
+        ...others,
+      ],
+      0,
+      [
+        "1 repos found only inside Cloudroom project folders were checked on this computer, with no cloud code review: acme/nested",
+      ],
+    ]);
+    expect(capped).toEqual([
+      readerRepos,
+      7,
+      [
+        "7 local checkouts past the 3-repo limit were not checked: acme/two (~/code/a2), " +
+          `acme/listed (${join(dir, "project/listed")}), acme/nested (${join(dir, "project/nested")}), acme/three (~/code/a3), ` +
+          `acme/one (${join(dir, "project/one-copy")}), acme/nested (${join(dir, "project/nested-2")}), acme/one (~/code/a1)`,
+      ],
+    ]);
+    expect(noHost).toEqual([
+      [...readerRepos, newer, others[0], others[3]],
+      0,
+      [
+        expect.stringContaining(
+          "so repos inside project folders were not checked",
+        ),
+      ],
+    ]);
+    expect(readers).toEqual(["acme/one", "acme/three", "acme/listed"]); // as before: a2's newer date doesn't rank acme/two
+    expect(queried).toEqual([
+      "left-pad@1.0.0",
+      "pinned@1.0.0",
+      "pinned@2.0.0",
+      "shared@1.0.0",
+    ]); // one lookup per package version
+    expect(found).toEqual([
+      [
+        join(dir, "home/code/b1"),
+        ["npm:pinned 1.0.0 -> 1.1.0", "npm:shared 1.0.0 -> 1.1.0"],
+        [".env tracked .env file"],
+      ],
+      [
+        join(dir, "home/code/a1"),
+        ["npm:left-pad 1.0.0 -> 1.1.0", "npm:pinned 2.0.0 -> 2.1.0"],
+        [],
+      ],
+    ]);
+  });
+});
+
+describe("cyber scan packages (#2948)", () => {
+  it("sends OSV only registry packages: never git, file or URL sources, other crate registries, or private Go modules", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "bb-2948-")));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const repo = join(dir, "home/code/app");
+    const env = {
+      ...process.env,
+      HOME: join(dir, "home"),
+      GOPRIVATE: "github.com/acme/env-*",
+      GONOSUMDB: "*.acme.example",
+      GONOPROXY: "",
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@t",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@t",
+    };
+    const blocks = (rows: string[][]) =>
+      rows
+        .map(
+          ([n, s]) => `[[package]]\nname = "${n}"\nversion = "1.0.0"\n${s}\n`,
+        )
+        .join("\n");
+    const files: Record<string, string> = {
+      "Cargo.lock": blocks([
+        [
+          "serde",
+          'source = "registry+https://github.com/rust-lang/crates.io-index"',
+        ],
+        [
+          "acme-crate-git",
+          'source = "git+https://github.com/acme/acme-crate-git#0123"',
+        ],
+        [
+          "acme-crate-registry",
+          'source = "sparse+https://crates.acme.example/"',
+        ],
+        ["app", ""], // a path crate: the user's own code
+      ]),
+      // Public modules on any host go out. GONOSUMDB, GOPRIVATE, `go env`'s GOPRIVATE and private GitHub repos stay.
+      "go.sum": [
+        "github.com/gin-gonic/gin",
+        "gitlab.com/uniget-org/cli",
+        "github.com/acme/goenv-public",
+        "git.acme.example/svc",
+        "github.com/acme/env-tool",
+        "github.com/acme/goenv-tool",
+        "github.com/acme/gh-private/v2",
+      ]
+        .map((m) => `${m} v1.0.0 h1:x=\n${m} v1.0.0/go.mod h1:x=`)
+        .join("\n"),
+      "package-lock.json": JSON.stringify({
+        packages: {
+          "node_modules/lodash": {
+            version: "1.0.0",
+            resolved: "https://registry.npmjs.org/lodash/-/lodash-1.0.0.tgz",
+          },
+          "node_modules/acme-npm-git": {
+            version: "1.0.0",
+            resolved: "git+ssh://git@github.com/acme/acme-npm-git.git#0123",
+          },
+          "node_modules/acme-npm-tgz": {
+            version: "1.0.0",
+            resolved: "file:../acme-npm-tgz-1.0.0.tgz",
+          },
+          "packages/acme-workspace": {
+            name: "acme-workspace",
+            version: "1.0.0",
+          },
+        },
+      }),
+      "web/yarn.lock": [
+        "minimist@^1.0.0",
+        '"acme-yarn-git@git+https://github.com/acme/acme-yarn-git.git"',
+        "acme-yarn-github@acme/acme-yarn-github",
+        '"acme-yarn-file@file:../acme-yarn-file"',
+      ]
+        .map((h) => `${h}:\n  version "1.0.0"\n`)
+        .join("\n"),
+      "py/uv.lock": blocks([
+        ["requests", 'source = { registry = "https://pypi.org/simple" }'],
+        [
+          "acme-uv-git",
+          'source = { git = "https://github.com/acme/acme-uv-git#0123" }',
+        ],
+        [
+          "acme-uv-url",
+          'source = { url = "https://files.acme.example/acme_uv_url-1.0.0.whl" }',
+        ],
+      ]),
+      "py2/poetry.lock": blocks([
+        ["six", ""],
+        [
+          "acme-poetry-git",
+          '\n[package.source]\ntype = "git"\nurl = "https://github.com/acme/x"',
+        ],
+      ]),
+      "Gemfile.lock":
+        "GIT\n  remote: https://github.com/acme/acme-gem.git\n  specs:\n    acme-gem (1.0.0)\n\n" +
+        "PATH\n  remote: .\n  specs:\n    acme-path (1.0.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    rack (1.0.0)\n",
+      "composer.lock": JSON.stringify({
+        packages: [
+          {
+            name: "monolog/monolog",
+            version: "1.0.0",
+            "notification-url": "https://packagist.org/downloads/",
+          },
+          { name: "acme/vcs", version: "1.0.0" },
+          { name: "acme/path", version: "1.0.0", dist: { type: "path" } },
+        ],
+      }),
+    };
+    for (const [path, text] of Object.entries(files)) {
+      await mkdir(join(repo, path, ".."), { recursive: true });
+      await writeFile(join(repo, path), text);
+    }
+    for (const args of [
+      ["init", "-q"],
+      ["add", "."],
+      ["commit", "-qm", "x"],
+    ])
+      spawnSync("git", args, { cwd: repo, env });
+    const script = [
+      "import contextlib, io, json, sys, types; sys.path.insert(0, sys.argv[1]); import collect",
+      "run, goenv = collect.subprocess.run, []",
+      "gh = json.dumps([{'full_name': 'Acme/GH-Private', 'pushed_at': '2020-01-01T00:00:00Z', 'private': True}])",
+      "fake = {'gh': lambda k: gh, 'go': lambda k: goenv.append([k['cwd'], k['env']['GOTOOLCHAIN']]) or 'github.com/acme/goenv-[^p]*\\n\\n'}", // go env: a Go [^p] glob on stdout, a "*" warning on stderr
+      "collect.shutil.which, collect.subprocess.run = lambda c: c, lambda a, **k: types.SimpleNamespace(returncode=0, stdout=fake[a[0]](k), stderr='*') if a[0] in fake else run(a, **k)",
+      "collect.cli = lambda *a, **k: types.SimpleNamespace(returncode=0, stderr='', stdout='[]')",
+      "queried = []; collect.mac, collect.threats = lambda: {}, lambda: {'kev': [], 'github_critical': []}",
+      "collect.osv = lambda p: (queried.extend(x[1] for x in p), ({}, 0))[1]",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.main(sys.argv[2])",
+      "print(json.dumps([sorted(queried), goenv, [l.strip() for l in open(sys.argv[2] + '/summary.md') if 'never sent out' in l]]))",
+    ].join("\n");
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        script,
+        join(import.meta.dirname, "../skills/cyber-scan"),
+        join(dir, "out"),
+      ],
+      { encoding: "utf8", env },
+    );
+    expect(out.status, out.stderr).toBe(0);
+    expect(JSON.parse(out.stdout)).toEqual([
+      [
+        "github.com/acme/goenv-public",
+        "github.com/gin-gonic/gin",
+        "gitlab.com/uniget-org/cli",
+        "lodash",
+        "minimist",
+        "monolog/monolog",
+        "rack",
+        "requests",
+        "serde",
+        "six",
+      ],
+      [["/", "local"]], // `go env` can't start a toolchain download for a go.mod where the scan runs
+      ["- 16 packages from private, git, file or URL sources (never sent out)"],
+    ]);
+  });
+});
+
+describe("cyber scan certificate errors (#2993)", () => {
+  it("says once that this Python could not verify HTTPS and for which feeds, not after a retry recovers or without SSL", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-2993-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const script = [
+      "import contextlib, io, json, ssl, sys, types, urllib.error; sys.path.insert(0, sys.argv[1]); import collect",
+      "def fail(*a, **k): raise urllib.error.URLError(ssl.SSLCertVerificationError(1, 'certificate verify failed'))",
+      "collect.urllib.request.urlopen, collect.time.sleep, collect.mac, collect.shutil.which = fail, print, dict, lambda c: None",
+      "collect.cli = lambda *a, **k: types.SimpleNamespace(returncode=0, stderr='', stdout='[]')",
+      "sys.executable = '/opt/py\\udcff/python3'  # not valid UTF-8: the report is still written",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.main(sys.argv[2])",
+      "lines = [l.strip() for l in open(sys.argv[2] + '/summary.md', encoding='utf-8') if 'HTTPS' in l]",
+      "calls = []; collect.CERT_FAILED.clear()",
+      "collect.urllib.request.urlopen = lambda *a, **k: calls.append(1) or (fail() if len(calls) == 1 else io.BytesIO(b'{}'))",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.osv([('npm', 'lodash', '1.0.0')])",
+      "after_retry = sorted(collect.CERT_FAILED)",
+      "sys.modules['ssl'] = None; del sys.modules['collect']; import collect",
+      "print(json.dumps([lines, len(calls), after_retry, collect.CertError]))",
+    ].join("\n");
+    const args = ["-B", "-c", script, join(import.meta.dirname, "../skills/cyber-scan"), join(dir, "out")];
+    const out = spawnSync("python3", args, { encoding: "utf8", env: { ...process.env, HOME: dir } });
+    expect(out.status, out.stderr).toBe(0);
+    const [lines, ...rest] = JSON.parse(out.stdout);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^- this Python \(\/opt\/py\?\/python3\) could not verify HTTPS certificates for api\.github\.com, raw\.githubusercontent\.com, so those lookups failed\. .+ HTTPS$/);
+    expect(rest).toEqual([2, [], []]); // the retry recovered: nothing noted; no ssl module: never matches
   });
 });

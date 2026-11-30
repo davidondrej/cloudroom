@@ -61,6 +61,8 @@ export interface CommandRouterOptions {
   desktopBrowserBroker?: CommandDispatchOptions["desktopBrowserBroker"];
   dataDir: CommandDispatchOptions["dataDir"];
   fetchProjectAttachment: CommandDispatchOptions["fetchProjectAttachment"];
+  /** The current session's signal, aborted when that session closes. */
+  getSessionSignal?: () => AbortSignal;
   fetchSkillTree?: CommandDispatchOptions["fetchSkillTree"];
   fetchPluginHostArtifact?: CommandDispatchOptions["fetchPluginHostArtifact"];
   runtimeManager: RuntimeManager;
@@ -105,7 +107,10 @@ export class CommandRouter {
   ): Promise<HostDaemonOnlineRpcResponseMessage> {
     const handlerStartedAtMs = performance.now();
     try {
-      const result = await this.executeHostRpcCommand(message.command);
+      const result = await this.executeHostRpcCommand(
+        message.command,
+        this.options.getSessionSignal?.(),
+      );
       this.logOnlineRpc({
         commandType: message.command.type,
         handlerMs: elapsedMs(handlerStartedAtMs),
@@ -148,9 +153,10 @@ export class CommandRouter {
 
   private executeHostRpcCommand(
     command: HostDaemonRpcCommand,
+    sessionSignal?: AbortSignal,
   ): Promise<HostDaemonRpcResultForCommand> {
     if (isHostDaemonCommand(command)) {
-      return this.executeLiveDaemonCommand(command);
+      return this.executeLiveDaemonCommand(command, sessionSignal);
     }
     return this.executeOnlineRpcCommand(command);
   }
@@ -194,6 +200,7 @@ export class CommandRouter {
 
   private executeLiveDaemonCommand(
     command: HostDaemonCommand,
+    sessionSignal?: AbortSignal,
   ): Promise<HostDaemonCommandResultForCommand> {
     const interruptingStop =
       command.type === "thread.stop" &&
@@ -228,7 +235,11 @@ export class CommandRouter {
           command,
           environmentLaneMode,
           threadLaneKey,
-          () => this.executeLiveDaemonCommandBody(command, attach?.signal),
+          () =>
+            this.executeLiveDaemonCommandBody(command, {
+              ...(attach ? { attachCancelSignal: attach.signal } : {}),
+              ...(sessionSignal ? { sessionSignal } : {}),
+            }),
         ),
       ),
     );
@@ -267,11 +278,14 @@ export class CommandRouter {
 
   private async executeLiveDaemonCommandBody(
     command: HostDaemonCommand,
-    attachCancelSignal?: AbortSignal,
+    signals: Pick<
+      CommandDispatchOptions,
+      "attachCancelSignal" | "sessionSignal"
+    >,
   ): Promise<HostDaemonCommandResultForCommand> {
     const result = await dispatchCommand(command, {
       ...this.createDispatchOptions(),
-      ...(attachCancelSignal ? { attachCancelSignal } : {}),
+      ...signals,
     });
     if (shouldFlushEventsBeforeReportingCommandResult(command)) {
       await this.options.eventSink.flush();

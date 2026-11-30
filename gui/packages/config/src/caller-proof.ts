@@ -27,6 +27,7 @@ import {
 import { isIPv4, isIPv6 } from "node:net";
 import { endianness } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { isLoopbackHostname } from "./loopback.js";
 
 export const CALLER_TOKEN_HEADER = "x-cloudroom-caller";
@@ -732,6 +733,7 @@ async function proveWithRetries(
   baseUrl: string,
   fetchImpl: typeof fetch,
   proofPath: string,
+  stop: AbortSignal,
 ): Promise<ProofResult> {
   const deadline = Date.now() + CALLER_PROOF_WAIT_MS;
   let warned = false;
@@ -745,13 +747,17 @@ async function proveWithRetries(
       baseUrl,
       fetch: fetchImpl,
       proofPath,
-      signal: AbortSignal.timeout(Math.max(deadline - Date.now(), 1)),
+      signal: AbortSignal.any([
+        AbortSignal.timeout(Math.max(deadline - Date.now(), 1)),
+        stop,
+      ]),
     });
     if (attempt === null) return { token: null };
     if ("token" in attempt) {
       if (warned) console.warn("Cloudroom caller proof succeeded on retry");
       return { token: attempt.token };
     }
+    if (stop.aborted) return { token: null };
     warned = true;
     const retrying = Date.now() + delay < deadline;
     console.warn(
@@ -765,7 +771,8 @@ async function proveWithRetries(
         deadline - Date.now() < Date.now() - startedAt;
       return { timedOut, token: null };
     }
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    await sleep(delay, undefined, { signal: stop }).catch(() => {});
+    if (stop.aborted) return { token: null };
   }
 }
 
@@ -773,6 +780,9 @@ interface CachedCallerToken {
   proof: Promise<ProofResult>;
   settledAt?: number;
   value?: string | null;
+  // Requests waiting for this proof. It stops once the last one is aborted; one without a signal never leaves (#2446).
+  waiting: number;
+  stop: AbortController;
 }
 
 interface ProvenTokenOptions {
@@ -802,24 +812,59 @@ function provenProof(
   origin: string,
   fetchImpl: typeof fetch,
   options: ProvenTokenOptions = {},
+  signal?: AbortSignal,
 ): Promise<ProofResult> {
-  const cached = callerTokens.get(origin);
-  if (cached !== undefined && keepsCachedToken(cached, options)) {
-    return cached.proof;
+  let entry = callerTokens.get(origin);
+  if (entry === undefined || !keepsCachedToken(entry, options)) {
+    const stop = new AbortController();
+    const created: CachedCallerToken = {
+      proof: proveWithRetries(
+        origin,
+        fetchImpl,
+        options.proofPath ?? SERVER_CALLER_PROOF_PATH,
+        stop.signal,
+      ).then((result) => {
+        created.value = result.token;
+        created.settledAt = Date.now();
+        return result;
+      }),
+      waiting: 0,
+      stop,
+    };
+    callerTokens.set(origin, created);
+    entry = created;
   }
-  const entry: CachedCallerToken = {
-    proof: proveWithRetries(
-      origin,
-      fetchImpl,
-      options.proofPath ?? SERVER_CALLER_PROOF_PATH,
-    ).then((result) => {
-      entry.value = result.token;
-      entry.settledAt = Date.now();
-      return result;
-    }),
-  };
-  callerTokens.set(origin, entry);
-  return entry.proof;
+  if (entry.value !== undefined) return entry.proof;
+  entry.waiting += 1;
+  return signal === undefined
+    ? entry.proof
+    : waitForProof(origin, entry, signal);
+}
+
+// An aborted request stops waiting at once, like fetch; the proof stops when no request waits for it.
+function waitForProof(
+  origin: string,
+  entry: CachedCallerToken,
+  signal: AbortSignal,
+): Promise<ProofResult> {
+  return new Promise((resolve, reject) => {
+    const leave = () => {
+      reject(signal.reason);
+      entry.waiting -= 1;
+      if (entry.waiting > 0 || entry.value !== undefined) return;
+      entry.stop.abort();
+      // Not a failed proof: the next request proves afresh.
+      if (callerTokens.get(origin) === entry) callerTokens.delete(origin);
+    };
+    if (signal.aborted) {
+      leave();
+      return;
+    }
+    signal.addEventListener("abort", leave, { once: true });
+    void entry.proof
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", leave));
+  });
 }
 
 async function provenToken(
@@ -927,9 +972,11 @@ export function createCallerProofFetch(fetchImpl: typeof fetch): typeof fetch {
       init?.method ?? (input instanceof Request ? input.method : "GET")
     ).toUpperCase();
     const unsafe = method !== "GET" && method !== "HEAD";
+    const signal =
+      init?.signal ?? (input instanceof Request ? input.signal : undefined);
     const proof =
       unsafe || callerTokens.has(url.origin)
-        ? await provenProof(url.origin, fetchImpl)
+        ? await provenProof(url.origin, fetchImpl, {}, signal)
         : undefined;
     const token = proof?.token;
     // Sent without a token, it would only be refused, and a server too busy
@@ -950,8 +997,14 @@ export function createCallerProofFetch(fetchImpl: typeof fetch): typeof fetch {
     ) {
       return explainTimedOutProof(proof, response);
     }
-    const fresh = await provenProof(url.origin, fetchImpl, {
-      rejected: token ?? null,
+    const fresh = await provenProof(
+      url.origin,
+      fetchImpl,
+      { rejected: token ?? null },
+      signal,
+    ).catch(async (error: unknown) => {
+      await response.body?.cancel().catch(() => {});
+      throw error;
     });
     if (fresh.token === null || fresh.token === token) {
       return explainTimedOutProof(fresh, response);

@@ -8,6 +8,7 @@ import {
 } from "@cloudroom/config/human-click";
 import type { InstalledPlugin } from "@cloudroom/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { seedThreadFixture } from "../helpers/seed.js";
 import {
@@ -19,6 +20,7 @@ const INSTALL = "/api/v1/plugins/install";
 const SKILL_INSTALL = "/api/v1/skills-registry/install";
 const SKILL_ID = "github.com/owner/repo/review";
 const MAC_ACCESS = "/api/v1/cloudroom/account/mac-access";
+const THREAD_ACCESS = "/api/v1/cloudroom/account/thread-access";
 const SOURCE = "npm:some-plugin@1.0.0";
 // What the phone relay sends: it runs in the server, so the harness's own token is on every request.
 const PHONE = { "x-bb-gate-auth": "session" };
@@ -240,6 +242,69 @@ describe("human clicks (ADR 0260)", () => {
       (await post(`/api/v1/human-clicks/${requestId}/approve`, PHONE)).status,
     ).toBe(403);
     expect(install).not.toHaveBeenCalled();
+  });
+
+  it("needs a click to raise Thread access, as for Mac access", async () => {
+    const { harness, post, signer } = await start();
+    // The website's saved level (Settings > Cloud > Thread access). Like
+    // web/lib/thread-access.ts, a `lower` save never raises it, checked in
+    // the write itself.
+    let saved = "off";
+    const levels = ["off", "read", "full"];
+    const website = vi
+      .spyOn(cloudroom(harness.deps).sandboxes, "threadAccess")
+      .mockImplementation(async (body) => {
+        if (body.action === "get") return { level: saved };
+        if (
+          body.action === "lower" && levels.indexOf(body.level) > levels.indexOf(saved)
+        ) {
+          throw new CloudroomError(
+            "Raising Thread access needs a click in the Cloudroom app",
+            403,
+            HUMAN_CLICK_REQUIRED_CODE,
+          );
+        }
+        saved = body.level;
+        return { level: saved };
+      });
+    const sent = () => website.mock.calls.map(([body]) => body);
+
+    // An agent's `room-cli cloud thread-access full`: with it, Cloud agents
+    // could read and message every thread, Local ones on this Mac too. One
+    // write that may only lower it, with no read before it to race.
+    const asked = await post(THREAD_ACCESS, {}, { level: "full" });
+    expect(asked.status).toBe(403);
+    expect(((await asked.json()) as { code: string }).code).toBe(
+      HUMAN_CLICK_REQUIRED_CODE,
+    );
+    expect(sent()).toEqual([{ action: "lower", level: "full" }]);
+    expect((await post(THREAD_ACCESS, {}, { level: "read" })).status).toBe(403);
+    expect(saved).toBe("off");
+
+    // The desktop app's click and a signed-in phone raise it.
+    website.mockClear();
+    const click = signer.sign("POST", THREAD_ACCESS) ?? "";
+    expect(
+      (
+        await post(
+          THREAD_ACCESS,
+          { [HUMAN_CLICK_HEADER]: click },
+          { level: "read" },
+        )
+      ).status,
+    ).toBe(200);
+    expect((await post(THREAD_ACCESS, PHONE, { level: "full" })).status).toBe(
+      200,
+    );
+    expect(sent()).toEqual([
+      { action: "set", level: "read" },
+      { action: "set", level: "full" },
+    ]);
+    expect(saved).toBe("full");
+
+    // Lowering never needs one.
+    expect((await post(THREAD_ACCESS, {}, { level: "off" })).status).toBe(200);
+    expect(saved).toBe("off");
   });
 
   it("refuses forged Origin and remote-machine answers to a GPU approval card, and accepts a desktop click or signed-in phone", async () => {

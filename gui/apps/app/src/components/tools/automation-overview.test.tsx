@@ -319,6 +319,52 @@ describe("AutomationOverviewView", () => {
     expect(screen.queryByText("Notes sync")).toBeNull();
   });
 
+  it("stays on All when a picked repo's only loop turns off and on again (#2869)", () => {
+    const base = INSTALLED_AUTOMATIONS[0]!;
+    if ("problem" in base.automation) throw new Error("Expected a loop");
+    const entries = (notesOn: boolean) => [
+      base,
+      {
+        automation: {
+          ...base.automation,
+          id: "auto_notes",
+          projectId: "proj_2",
+          name: "Notes sync",
+          enabled: notesOn,
+        },
+        project: { id: "proj_2", name: "notes" },
+      },
+    ];
+    // null: the list reloads, as after Retry.
+    const view = (notesOn: boolean | null) => (
+      <AutomationOverviewView
+        entries={notesOn === null ? null : entries(notesOn)}
+        error={null}
+        onRetry={() => {}}
+        onOpenDetail={() => {}}
+        onEnabledChange={async () => {}}
+        onPriorityChange={async () => {}}
+        onCreateViaChat={() => {}}
+        activeMode="installed"
+        onModeChange={() => {}}
+      />
+    );
+    const { rerender } = render(view(true));
+    const pressed = (name: RegExp) =>
+      within(screen.getByRole("navigation", { name: "Repos" }))
+        .getByRole("button", { name })
+        .getAttribute("aria-pressed");
+    fireEvent.click(screen.getByRole("button", { name: /^notes/ }));
+    rerender(view(null));
+    rerender(view(true));
+    expect(pressed(/^notes/)).toBe("true");
+    rerender(view(false));
+    rerender(view(true));
+    expect(pressed(/^All/)).toBe("true");
+    expect(screen.getByText("Nightly digest")).toBeTruthy();
+    expect(screen.getByText("Notes sync")).toBeTruthy();
+  });
+
   it("uses compact, icon-free sort options and preserves disabled state", () => {
     render(
       <AutomationOverviewView

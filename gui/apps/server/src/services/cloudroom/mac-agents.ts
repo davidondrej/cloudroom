@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { execPortableFile, findCliExecutable, findCliOnPath } from "@cloudroom/process-utils";
+import { execPortableFile, findCliExecutable, findCliOnPath, hermesHome } from "@cloudroom/process-utils";
 import { macAgentZeroLogin, macCursorLogin, macKimiLogin, macOpenclawLogin, macOpencodeLogin, macVariables } from "./sandboxes.js";
 
 const read = (path: string) => readFile(path, "utf8").catch(() => "");
@@ -17,7 +17,10 @@ const AGENTS: [id: string, cli: string, signedIn: () => Promise<boolean>][] = [
   ["pi", "pi", async () => hasSecret(parse(await read(join(dir("PI_CODING_AGENT_DIR", ".pi/agent"), "auth.json"))))],
   ["acp-opencode", "opencode", async () => hasSecret(parse(await macOpencodeLogin()))],
   ["acp-cursor", "cursor-agent", async () => Boolean(process.env.CURSOR_API_KEY) || (await macCursorLogin()) !== null],
-  ["acp-hermes-agent", "hermes", async () => hasSecret(parse(await read(join(dir("HERMES_HOME", ".hermes"), "auth.json")))) || setsSecret(await read(join(dir("HERMES_HOME", ".hermes"), ".env")))],
+  ["acp-hermes-agent", "hermes", async () => {
+    const home = hermesHome();
+    return hasSecret(parse(await read(join(home, "auth.json")))) || setsSecret(await read(join(home, ".env")));
+  }],
   ["acp-openclaw", "openclaw", async () => (await macOpenclawLogin()) !== null],
   ["acp-grok", "grok", async () => Boolean(process.env.XAI_API_KEY) || hasSecret(parse(await read(join(dir("GROK_HOME", ".grok"), "auth.json"))))],
   ["acp-devin", "devin", async () => setsSecret(await read(join(dir("XDG_DATA_HOME", ".local/share"), "devin", "credentials.toml")))],

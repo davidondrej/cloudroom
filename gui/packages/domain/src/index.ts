@@ -21,6 +21,7 @@ export * from "./environment-removal.js";
 export * from "./experiments.js";
 export * from "./feature-flags.js";
 export * from "./git-checkout.js";
+export * from "./env-commit-guard.js";
 export * from "./git-url-credentials.js";
 export * from "./gitlab-repository.js";
 export * from "./host-list-limits.js";

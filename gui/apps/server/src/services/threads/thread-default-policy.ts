@@ -35,7 +35,9 @@ import type { WorkSessionDeps } from "../../types.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
 import { ApiError } from "../../errors.js";
 import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
-import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
+import { requirePrimaryHostId } from "../hosts/primary-host.js";
+import { requireConnectedHostSession } from "../lib/entity-lookup.js";
+import type { HostNotConnectedStep } from "../lib/lifecycle-api-errors.js";
 import { resolveProjectWorkspaceTarget } from "../projects/project-workspace.js";
 import { resolveDefaultWorktreeBaseBranch } from "../projects/worktree-base-branch.js";
 import {
@@ -111,6 +113,8 @@ interface ResolveThreadExecutionPermissionModeArgs {
 
 interface ResolveCreateThreadEnvironmentArgs {
   checkoutInspectionCache?: CheckoutInspectionCache;
+  /** How a create refuses a primary machine that isn't connected (#2733). */
+  hostRefusal?: HostNotConnectedStep;
   parentThread: ParentThread | null;
   projectId: string;
   /** Wakes a host before its checkout is inspected; a suspended host can't answer (#2704). */
@@ -329,10 +333,20 @@ async function hasUsableGitCheckout(
   return inspected === null || inspected.availability.status === "available";
 }
 
+function requireConnectedCreateHostId(
+  deps: WorkSessionDeps,
+  refusal: HostNotConnectedStep | undefined,
+): string {
+  const hostId = requirePrimaryHostId(deps);
+  requireConnectedHostSession(deps, hostId, refusal);
+  return hostId;
+}
+
 export async function resolveProjectDefaultThreadEnvironment(
   deps: WorkSessionDeps,
   args: {
     checkoutInspectionCache?: CheckoutInspectionCache;
+    hostRefusal?: HostNotConnectedStep;
     projectId: string;
   },
 ): Promise<ResolvedCreateThreadEnvironment> {
@@ -344,13 +358,13 @@ export async function resolveProjectDefaultThreadEnvironment(
       ),
       machine: {
         type: "existing",
-        hostId: requireConnectedPrimaryHostId(deps),
+        hostId: requireConnectedCreateHostId(deps, args.hostRefusal),
       },
       inputs: null,
     };
   }
 
-  const hostId = requireConnectedPrimaryHostId(deps);
+  const hostId = requireConnectedCreateHostId(deps, args.hostRefusal);
   const source = resolveProjectWorkspaceTarget(deps, {
     hostId,
     projectId: args.projectId,
@@ -448,6 +462,9 @@ export async function resolveCreateThreadEnvironment(
       ? await resolveProjectDefaultThreadEnvironment(deps, {
           ...(args.checkoutInspectionCache !== undefined
             ? { checkoutInspectionCache: args.checkoutInspectionCache }
+            : {}),
+          ...(args.hostRefusal !== undefined
+            ? { hostRefusal: args.hostRefusal }
             : {}),
           projectId: args.projectId,
         })

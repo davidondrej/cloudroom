@@ -43,6 +43,9 @@ room-cli computer-use setup [--screen-recording | --browser]   # macOS permissio
 - `app_denied`: stop. Ask the user what to do instead.
 - `app_busy`: another thread has that app. Wait, or pick another.
 - `permissions_missing`: ask the user to click Grant in Settings > Plugins > Computer Use, or run `setup` while they watch. Then retry.
+  - `setup` still shows `"accessibility": false`? Pass its `hint` to the user.
+  - They may have just turned it on. Recheck with `status` first.
+  - Still off while the toggle is on? The entry may be stale. They remove it with `-` and add Cloudroom again. Recheck before you retry.
 - Linux Wayland, no windows for a running app: follow `hint` in `status`.
 - Never `launch_app` a running app. It opens a second, empty copy.
 
@@ -64,6 +67,8 @@ room-cli computer-use setup [--screen-recording | --browser]   # macOS permissio
 
 ## Rules
 
+- Before each major step, tell the user what you are doing in one short sentence.
+- Pass `--purpose` on key calls with a short action label.
 - Stay in the background (`drag` works in the background too). Only use `"delivery_mode":"foreground"`, `bring_to_front`, or `move_cursor` when background input fails.
 - Never run `open -a`, `osascript`, `screencapture`, or `cliclick` — they steal focus. For URLs, use `browser-harness`, `browser_navigate`, or `set_value` on the address bar of your own tab.
 - Ask before sending, posting, buying, deleting, or changing account or security settings.

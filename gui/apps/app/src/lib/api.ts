@@ -292,7 +292,11 @@ export async function transcribeVoiceInput(
     }
 
     if (job.status === "completed") {
-      return { text: job.text };
+      return {
+        text: job.text,
+        source: job.source,
+        ...(job.warn ? { warn: true as const } : {}),
+      };
     }
     if (job.status === "failed") {
       throw new HttpError({

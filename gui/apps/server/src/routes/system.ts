@@ -668,12 +668,12 @@ export function registerSystemRoutes(
 
   post(routes.voiceTranscription, async (context) => {
     const form = await readVoiceForm(context);
-    return context.json({
-      text: await transcribeVoiceInput(deps, {
+    return context.json(
+      await transcribeVoiceInput(deps, {
         ...form,
         relayed: getGateAuthKind(context) !== null,
       }),
-    });
+    );
   });
 
   post(routes.startVoiceTranscriptionJob, async (context) => {

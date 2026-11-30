@@ -1,12 +1,15 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ThreadEvent } from "@cloudroom/domain";
+import { createAgentRuntime } from "./runtime.js";
 import {
+  createScriptedEchoLaunch,
   createScriptedEchoRuntime,
   fullRuntimeOptions,
   wait,
+  withBridgeLaunch,
   type LaunchBoundAgentRuntime,
 } from "./test/runtime-test-harness.js";
 import { promptTextInput } from "./test/prompt-input.js";
@@ -180,5 +183,120 @@ describe("turn-start watchdog", () => {
     }
     // The warning never ends the turn: a slow provider may still answer.
     expect(runtime.getActiveTurnId("t1")).not.toBeNull();
+  });
+
+  const threadDelta = (delta: Record<string, unknown>) => ({
+    method: "thread/delta",
+    params: { threadId: "t1", deltas: [delta] },
+  });
+  it.each([
+    {
+      name: "fails a pending turn start when the bridge reports the session failed",
+      // As ACP and Pi do: a settling error before any turn opened, then the bridge's own `error`.
+      afterStart: [
+        threadDelta({
+          kind: "provider.error",
+          message: "Provider error",
+          detail: "You've hit your weekly limit",
+          settlesTurn: true,
+        }),
+        {
+          method: "error",
+          params: {
+            threadId: "t1",
+            providerThreadId: "prov-1",
+            message: "You've hit your weekly limit",
+          },
+        },
+      ],
+      failed: true,
+    },
+    {
+      name: "keeps a pending turn start through a thread error that does not end it",
+      // Pi's failed auto-compaction while the prompt waits to start (#2690).
+      afterStart: [
+        threadDelta({
+          kind: "provider.error",
+          message: "Context compaction failed",
+          detail: "compaction boom",
+        }),
+        threadDelta({ kind: "turn.open" }),
+      ],
+      failed: false,
+    },
+  ])("$name", async (row) => {
+    const bridgePath = join(tmpDir, "pending-turn-error-bridge.mjs");
+    writeFileSync(
+      bridgePath,
+      [
+        "const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\\n`);",
+        "export const experimental_providerBridge = {",
+        "  experimental_apiVersion: 1,",
+        "  handleLine(line) {",
+        "    const req = JSON.parse(line);",
+        '    if (req.method === "initialize") {',
+        '      send({ jsonrpc: "2.0", id: req.id, result: { ok: true, protocolVersion: 2, capabilities: { sessionRestore: false, threadArchive: false, threadRename: false, threadGoalClear: false, threadGoalSet: false, fork: "none", approvalEnforcedBy: "runtime", grammarVersions: [3, 3], steerMode: "queue", stopsUnopenedTurns: false } } });',
+        '    } else if (req.method === "thread/start") {',
+        '      send({ jsonrpc: "2.0", method: "thread/identity", params: { threadId: req.params.threadId, providerThreadId: "prov-1" } });',
+        '      send({ jsonrpc: "2.0", id: req.id, result: { providerThreadId: "prov-1", sessionRestorable: false } });',
+        '    } else if (req.method === "turn/start") {',
+        '      send({ jsonrpc: "2.0", id: req.id, result: {} });',
+        ...row.afterStart.map(
+          (message) =>
+            `      send(${JSON.stringify({ jsonrpc: "2.0", ...message })});`,
+        ),
+        "    } else if (req.id !== undefined) {",
+        '      send({ jsonrpc: "2.0", id: req.id, result: { ok: true } });',
+        "    }",
+        "  },",
+        "};",
+      ].join("\n"),
+    );
+
+    const events: ThreadEvent[] = [];
+    runtime = withBridgeLaunch(
+      createAgentRuntime({
+        workspacePath: tmpDir,
+        onEvent: (event) => events.push(event),
+        onToolCall: async () => ({ contentItems: [], success: true }),
+      }),
+      createScriptedEchoLaunch({
+        pluginId: "provider-pending-error",
+        digest: "pending-error-v1",
+        modulePath: bridgePath,
+      }),
+    );
+
+    await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "fake",
+      options: fullRuntimeOptions,
+    });
+    await runtime.runTurn({
+      clientRequestId: "creq_222222222z",
+      threadId: "t1",
+      input: [promptTextInput({ text: "hello" })],
+      options: fullRuntimeOptions,
+    });
+
+    const isStartFailure = (event: ThreadEvent) =>
+      event.type === "system/error" &&
+      event.code === "provider_turn_start_failed";
+    await waitFor(() =>
+      events.find(
+        row.failed ? isStartFailure : (event) => event.type === "turn/started",
+      ),
+    );
+    expect(events.some((event) => event.type === "provider/error")).toBe(true);
+    if (row.failed) {
+      expect(events.filter(isStartFailure)).toEqual([
+        expect.objectContaining({ detail: "You've hit your weekly limit" }),
+      ]);
+    } else {
+      expect(events.some(isStartFailure)).toBe(false);
+      expect(runtime.getActiveTurnId("t1")).not.toBeNull();
+    }
   });
 });

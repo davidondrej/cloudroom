@@ -440,11 +440,8 @@ export function createDeltaAssembler(
       providerThreadId: "",
       scope: turnScope(turnId),
     });
-    while (state.pendingAccepted.length > 0) {
-      const clientRequestId = state.pendingAccepted.shift();
-      if (clientRequestId === undefined) {
-        break;
-      }
+    // Drain in one pass; removing each array head would be quadratic.
+    for (const clientRequestId of state.pendingAccepted.splice(0)) {
       events.push({
         type: "turn/input/accepted",
         threadId: UNSTAMPED_THREAD_ID,
@@ -454,6 +451,42 @@ export function createDeltaAssembler(
       });
     }
     return turnId;
+  }
+
+  function closeOpenTurnItems(
+    state: ThreadAssemblyState,
+    turnId: string,
+    status: ThreadEventItemStatus,
+    events: EventSink,
+  ): void {
+    for (const open of state.openItemsByKey.values()) {
+      if (open.threadAttached) {
+        continue;
+      }
+      // Status-less items treat item/completed as success (e.g. "Context compacted",
+      // completed web activity, finished reasoning); leave them open so provider/error
+      // and turn/completed settle them failed/interrupted.
+      if (
+        open.item.type === "contextCompaction" ||
+        open.item.type === "webSearch" ||
+        open.item.type === "webFetch" ||
+        open.item.type === "imageView" ||
+        (status === "failed" && open.item.type === "reasoning")
+      ) {
+        continue;
+      }
+      const streamed = open.text.length > 0 || open.summaryText.length > 0;
+      const item =
+        (streamed ? settleTextItem(open, undefined, undefined) : undefined) ??
+        completeStartedItem(open.item, { status }, undefined);
+      events.push({
+        type: "item/completed",
+        threadId: UNSTAMPED_THREAD_ID,
+        providerThreadId: "",
+        scope: turnScope(turnId),
+        item,
+      });
+    }
   }
 
   function finishTurn(state: ThreadAssemblyState): void {
@@ -1903,6 +1936,14 @@ export function createDeltaAssembler(
                 (state.pendingAccepted.length > 0
                   ? ensureTurnOpen(state, events)
                   : undefined));
+        // Open items belong to the open turn: a late error for an earlier one must not close them.
+        if (
+          delta.settlesTurn === true &&
+          turnId !== undefined &&
+          turnId === state.currentTurnId
+        ) {
+          closeOpenTurnItems(state, turnId, "failed", events);
+        }
         events.push({
           type: "provider/error",
           threadId: UNSTAMPED_THREAD_ID,
@@ -1925,7 +1966,8 @@ export function createDeltaAssembler(
             scope: turnScope(turnId),
             status: "failed",
           });
-          finishTurn(state);
+          // Only the open turn ends here; a late error for an earlier one keeps it (#2690).
+          if (turnId === state.currentTurnId) finishTurn(state);
         }
         return;
       }
@@ -2068,28 +2110,7 @@ export function createDeltaAssembler(
         if (turnId === undefined) {
           return;
         }
-        for (const open of state.openItemsByKey.values()) {
-          if (open.threadAttached) {
-            continue;
-          }
-          const streamed = open.text.length > 0 || open.summaryText.length > 0;
-          const item =
-            (streamed
-              ? settleTextItem(open, undefined, undefined)
-              : undefined) ??
-            completeStartedItem(
-              open.item,
-              { status: "interrupted" },
-              undefined,
-            );
-          events.push({
-            type: "item/completed",
-            threadId: UNSTAMPED_THREAD_ID,
-            providerThreadId: "",
-            scope: turnScope(turnId),
-            item,
-          });
-        }
+        closeOpenTurnItems(state, turnId, "interrupted", events);
         events.push({
           type: "turn/completed",
           threadId: UNSTAMPED_THREAD_ID,
@@ -2149,7 +2170,8 @@ export function createDeltaAssembler(
         if (
           delta.kind === "item.textClose" ||
           delta.kind === "item.close" ||
-          delta.kind === "session.ended"
+          delta.kind === "session.ended" ||
+          (delta.kind === "provider.error" && delta.settlesTurn === true)
         ) {
           const state = states.get(args.threadId);
           if (state !== undefined) {

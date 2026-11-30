@@ -205,7 +205,19 @@ run_lifecycle() {
     case "$daemon_pid" in *[!0-9]*|'0'|'1') fail_step "Invalid installed daemon PID."; exit 1 ;; esac
     daemon_command=$(ps -p "$daemon_pid" -o command= 2>/dev/null) || return 1
     launcher="$data_dir/npm/bin/bb-app"
-    case " $daemon_command " in *" $launcher "*" host-daemon "*" --host-daemon-port $host_daemon_port "*" --server-url $server_url "*) return 0 ;; esac
+    # Whole argv elements, never substrings of one argument (#1027). Without
+    # /proc (macOS) nothing matches, as before.
+    if [ -r "/proc/$daemon_pid/cmdline" ] && node -e '
+      const [pid, launcher, port, serverUrl] = process.argv.slice(1);
+      const argv = require("node:fs").readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+      const value = (name) => argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined;
+      const at = argv.indexOf(launcher);
+      // The launch is the exact launcher, or node running it (its shebang).
+      const launched = at === 0 || (at === 1 && /(^|\/)node$/u.test(argv[0]));
+      process.exit(launched && argv[at + 1] === "host-daemon" &&
+        value("--host-daemon-port") === port &&
+        [serverUrl, `${serverUrl}/`].includes(value("--server-url")) ? 0 : 1);
+    ' "$daemon_pid" "$launcher" "$host_daemon_port" "$server_url"; then return 0; fi
     fail_step "Recorded daemon PID belongs to another process."
     exit 1
   }
@@ -252,8 +264,11 @@ run_lifecycle() {
   [ "$lifecycle_attempt" -lt 80 ] || { fail_step "Machine daemon did not stop within 20 seconds."; exit 1; }
   rm -f "$pid_file"
   if [ "$lifecycle_action" = uninstall ]; then
-    if [ -f "$service_file" ]; then rm -f "$service_file"; fi
-    if [ "$platform" = linux ]; then systemctl "$systemd_scope" daemon-reload; fi
+    # A detached install has no service file, and maybe no systemd (#1027).
+    if [ -f "$service_file" ]; then
+      rm -f "$service_file"
+      if [ "$platform" = linux ]; then systemctl "$systemd_scope" daemon-reload; fi
+    fi
     node -e 'require("node:fs").rmSync(process.argv[1], { recursive: true })' "$data_dir"
   fi
 }
@@ -385,6 +400,32 @@ legacy_service_slug=$(printf '%s' "$server_host" | tr '.' '-')
 # Each server gets its own data dir and daemon instance, so one machine can
 # serve several bb servers and a full local bb install keeps ~/.bb to itself.
 data_dir=${BB_DATA_DIR:-"$HOME/.bb-machines/$server_host"}
+# Another host's folder: stop before changing anything in it, so the printed
+# uninstall still finds that host's own port and daemon (#1027).
+if [ -f "$data_dir/auth.json" ] && ! clash_hint=$(node -e '
+  const fs = require("node:fs");
+  const [dataDir, hostId, serverUrl] = process.argv.slice(1);
+  const normalize = (value) => {
+    const url = new URL(value);
+    if (url.hostname === "localhost") url.hostname = "127.0.0.1";
+    return url.href.replace(/\/+$/u, "");
+  };
+  let auth;
+  try { auth = JSON.parse(fs.readFileSync(`${dataDir}/auth.json`, "utf8")); } catch { process.exit(1); }
+  if (auth.hostId === hostId) process.exit(0);
+  try {
+    const config = JSON.parse(fs.readFileSync(`${dataDir}/config.json`, "utf8"));
+    if (typeof auth.hostId === "string" && auth.hostId && typeof auth.hostKey === "string" && auth.hostKey.trim() && normalize(config.serverUrl) === normalize(serverUrl)) {
+      const quote = (value) => "\x27" + value.replaceAll("\x27", "\x27\"\x27\"\x27") + "\x27";
+      process.stdout.write(`Remove ${auth.hostId} in Settings → Machines, then run this here and try again: curl -q -fsSg ${quote(new URL("/install.sh", serverUrl).href)} | sh -s -- --uninstall --host-id ${quote(auth.hostId)}`);
+    }
+  } catch {}
+  process.exit(1);
+' "$data_dir" "$host_id" "$server_url"); then
+  fail_step "$data_dir already holds credentials for a different host, not $host_id."
+  detail "${clash_hint:-If this machine was removed from the server, delete $data_dir and rerun this command.}" >&2
+  exit 1
+fi
 # A join code enrolls at /internal/hosts/enroll. A Cloudroom Connect address
 # answers 404 there unless the caller has a machine relay key, which a join
 # code never carries. Check before installing anything (#1057).

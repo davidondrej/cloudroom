@@ -573,6 +573,65 @@ describe("room-cli thread spawn command output", () => {
     expect(post).toHaveBeenCalledTimes(2);
   });
 
+  it("room-cli thread spawn reruns a create refused while its machine was not connected, a bounded number of times (#2733)", async () => {
+    const refusal = {
+      code: "host_unavailable",
+      message:
+        "Windows PC is not connected (its daemon is reconnecting). Nothing was sent to it (step: thread create), so it is safe to retry once it reconnects.",
+      retryable: true,
+    };
+    const post = vi.fn(
+      async () =>
+        new Response(JSON.stringify(refusal), {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    stubServerApi({ "v1.threads.$post": post });
+    vi.useFakeTimers();
+
+    const command = expect(
+      runCommand(
+        ["thread", "spawn", "--project", "proj-1", "--prompt", "hello"],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    await vi.advanceTimersByTimeAsync(10_000);
+    await command;
+    vi.useRealTimers();
+
+    const ids = post.mock.calls.map(
+      (call) =>
+        (call as unknown as [{ json: { requestId: string } }])[0].json
+          .requestId,
+    );
+    expect(ids).toHaveLength(3);
+    expect(new Set(ids).size).toBe(1);
+    expect(collectLogLines(vi.mocked(console.error))).toContain(
+      `HTTP 502: ${refusal.message} Retrying the spawn in 5 seconds.`,
+    );
+
+    // A fork snapshots its source before the host check, so it isn't rerun.
+    await expect(
+      runCommand(
+        [
+          "thread",
+          "spawn",
+          "--project",
+          "proj-1",
+          "--prompt",
+          "hello",
+          "--origin-kind",
+          "fork",
+          "--source-thread",
+          "thread-source",
+        ],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    expect(post).toHaveBeenCalledTimes(4);
+  });
+
   it("room-cli thread spawn reports the thread a relay 504 hid instead of spawning again (#2446)", async () => {
     const post = vi.fn(
       async () =>

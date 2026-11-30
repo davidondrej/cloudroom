@@ -3,7 +3,7 @@ import { PERSONAL_PROJECT_ID, reasoningLevelSchema, serviceTierSchema } from "@c
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { KEEP_LEARNING, LEARNING_MODE, askFirst, learnedSchema, lessonsFor, lessonsText, type Learned } from "./src/learn.js";
-import { HOMES, checkModel, modelCheckSchema, type Listed } from "./src/models.js";
+import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { RECENT_MS, pickThreads } from "./src/pick.js";
 import { DEFAULT_PING, DEFAULT_ROLE, INTRO, WELCOME_ONLY, WELCOME_THEN, pingText, roleChange, titleOf, welcome } from "./src/prompt.js";
 import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, buildScanDigest, parseScanProposal, scanPrompt, scansMapSchema, type ScanRecord } from "./src/scan.js";
@@ -126,7 +126,7 @@ const viewSchema = z.object({
 
 export const directorRpc = defineRpcContract({
   get: { input: z.null(), output: viewSchema },
-  save: { input: configSchema, output: viewSchema },
+  save: { input: configSchema.partial(), output: viewSchema },
   /** The Director's thread, started first if there is none. */
   open: { input: z.null(), output: z.object({ threadId: z.string() }) },
   pingNow: { input: z.null(), output: viewSchema },
@@ -175,6 +175,18 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
     .catch({ threadId: null, role: null, spawnRole: null, seen: {}, nextAt: Date.now() + FIRST_PING_MS, last: null, subject: null, spentTurn: null, scanPending: null, compact: null })
     .parse(await kv.get<unknown>("state"));
   let scans: Record<string, ScanRecord> = scansMapSchema.catch({}).parse((await kv.get<unknown>("scans")) ?? {});
+  // Auto-pick an authenticated harness until the user chooses one or starts a Director thread.
+  let needsAgent =
+    state.threadId === null &&
+    (stored.agent === undefined ||
+      (stored.agent.providerId === DEFAULTS.agent.providerId &&
+        (stored.agent.model === DEFAULTS.agent.model || stored.agent.model === `${DEFAULTS.agent.model}[1m]`) &&
+        stored.agent.reasoningLevel === DEFAULTS.agent.reasoningLevel));
+  // The default prompts (and an unresolved default agent) stay out of KV so better defaults still apply.
+  const saveConfig = () => {
+    const { role, prompt, agent, ...rest } = config;
+    return kv.set("config", { ...rest, ...(needsAgent ? {} : { agent }), ...(role === DEFAULT_ROLE ? {} : { role }), ...(prompt === DEFAULT_PING ? {} : { prompt }) });
+  };
 
   async function setState(change: Partial<State>): Promise<void> {
     state = { ...state, ...change };
@@ -271,6 +283,7 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
 
   /** Send to the Director's thread, starting it first if there is none. Call it inside `inTurn`. */
   async function say(text: string): Promise<string> {
+    await ensureAgent();
     const { model, reasoningLevel, serviceTier } = config.agent;
     const { role } = config;
     const live = await director();
@@ -386,6 +399,44 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
   /** Every project, the Personal one included. */
   const projects = () => room.sdk.projects.list({ includePersonal: true });
 
+  /** Pick an authenticated harness with a strong model once, unless the user already chose one or has a Director thread. */
+  let pickingAgent: Promise<void> | null = null;
+  function ensureAgent(): Promise<void> {
+    if (!needsAgent || state.threadId !== null) return Promise.resolve();
+    if (pickingAgent !== null) return pickingAgent;
+    pickingAgent = (async () => {
+      const [states, sys] = await Promise.all([
+        room.sdk.system.providerStates({ signal: AbortSignal.timeout(20_000) }).catch(() => null),
+        room.sdk.system.config({ signal: AbortSignal.timeout(10_000) }).catch(() => null),
+      ]);
+      const hidden = new Set(sys?.generalSettings.hiddenProviderIds ?? []);
+      const ready = (states?.providers ?? [])
+        .filter((p) => p.status === "ready" && !hidden.has(p.providerId) && p.providerId !== "cloudroom-agent")
+        .map((p) => p.providerId);
+      if (ready.length === 0) return;
+      const catalogs = new Map<string, readonly Listed[]>();
+      await Promise.all(
+        ready.map(async (providerId) => {
+          const res = await room.sdk.system.executionOptions({ providerId, signal: AbortSignal.timeout(20_000) }).catch(() => null);
+          const blocked = res?.modelLoadError?.code === "auth_required" || res?.modelLoadError?.code === "missing_executable";
+          if (res && !blocked && res.models.length > 0) catalogs.set(providerId, res.models);
+        }),
+      );
+      const picked = pickDefaultAgent(ready, catalogs);
+      if (!picked || !needsAgent || state.threadId !== null) return;
+      needsAgent = false;
+      config = { ...config, agent: picked };
+      await saveConfig();
+      room.realtime.publish(CHANGED, { at: Date.now() });
+    })()
+      .catch(() => {})
+      .finally(() => {
+        pickingAgent = null;
+      });
+    return pickingAgent;
+  }
+  if (needsAgent) void ensureAgent();
+
   /** Each harness's model list, read in the background; the app is told when one arrives. */
   const lists = new Map<string, { at: number; models: readonly Listed[] }>();
   const listing = new Set<string>();
@@ -497,6 +548,7 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
   }
 
   async function view(): Promise<z.infer<typeof viewSchema>> {
+    if (needsAgent) void ensureAgent();
     const [live, all, known] = await Promise.all([director(), projects().catch(() => []), learned()]);
     return {
       config,
@@ -514,15 +566,15 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
     };
   }
 
-  async function apply(next: Config): Promise<void> {
+  async function apply(patch: Partial<Config>): Promise<void> {
+      const next = configSchema.parse({ ...config, ...patch });
+      if (patch.agent !== undefined) needsAgent = false;
       const sooner = Date.now() + next.minutes * 60_000;
       const turnedOn = next.ping && !config.ping;
       const compactChanged = next.autoCompact !== config.autoCompact || next.autoCompactPercent !== config.autoCompactPercent;
       const tighterCompact = next.autoCompact && (!config.autoCompact || next.autoCompactPercent < config.autoCompactPercent);
       config = next;
-      // The default role and ping message are not stored, so a better default reaches everyone who never edited theirs.
-      const { role, prompt, ...rest } = config;
-      await kv.set("config", { ...rest, ...(role === DEFAULT_ROLE ? {} : { role }), ...(prompt === DEFAULT_PING ? {} : { prompt }) });
+      await saveConfig();
       // Turning the timer on pings soon. A shorter interval applies now, not after the old one runs out.
       const resetFailures = compactChanged && state.compact && state.compact.failures > 0
         ? { compact: { ...state.compact, failures: 0, failedAttentionAt: null } }
@@ -653,10 +705,15 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
     if (step !== "approve" && step !== "correct") throw new Error("Use approve, correct, skip or forget.");
     // An answer counts whether a ping or the user's own chat message led to the proposal (ADR 20261127-221722), once
     // per Director turn, and only until the meter is full.
-    const thread = await about(flag(args, "thread")?.replace(/^@thread:/, ""));
+    const named = flag(args, "thread")?.replace(/^@thread:/, "");
+    // A general rule with no thread named answers no proposal: it is saved as a plain lesson, and an open one keeps waiting.
+    const unrelated =
+      step === "correct" && named === undefined && flag(args, "scope") === "general";
+    const thread = unrelated ? null : await about(named);
     const before = await learned(), full = before !== null && before.reviewed >= before.goal;
     const turn = fromDirector ? await currentTurn() : null;
-    const counts = !full && (!fromDirector || (turn !== null && turn !== state.spentTurn));
+    const counts =
+      !unrelated && !full && (!fromDirector || (turn !== null && turn !== state.spentTurn));
     // Answering a waiting ping's proposal closes it; an answer about another thread leaves it waiting.
     const close = async () => {
       const answered = subject?.open && thread?.id === subject.threadId ? { subject: { ...subject, open: false } } : {};
@@ -679,7 +736,7 @@ export default async function directorPlugin(room: BbPluginApi): Promise<void> {
     const known = await teach(counts ? "corrected" : "lesson", { scope, target, words, meaning: flag(args, "meaning") ?? "" });
     await close();
     const place = scope === "general" ? "for every thread" : scope === "project" ? `for project "${target}"` : `for thread "${thread?.title}"`;
-    return `Saved ${place}. ${count(known.lessons)}, ${taught(known)}.`;
+    return `Saved ${place}${unrelated ? ", not as an answer" : ""}. ${count(known.lessons)}, ${taught(known)}.`;
   }
 
   room.rpc.register(directorRpc, {
@@ -774,6 +831,7 @@ Settings:
     async run(argv, context) {
       const [command = "status", key = "", ...rest] = argv.filter((arg) => arg !== "--json");
       const status = async () => {
+        await ensureAgent();
         const { config: settings, threadId, nextAt, last, learned: known } = await view();
         if (argv.includes("--json")) return { exitCode: 0, stdout: `${JSON.stringify({ ...settings, threadId, nextAt, last, learned: known }, null, 2)}\n` };
         const { agent, role, prompt, ...plain } = settings;
@@ -816,9 +874,11 @@ Settings:
       else if (command === "new") await fresh();
       else if (command === "open") return { exitCode: 0, stdout: `${(await open()).threadId}\n` };
       else if (command === "set" && SETTINGS[key] && rest.length > 0) {
-        const next = configSchema.safeParse({ ...config, ...SETTINGS[key](rest.join(" ")) });
+        if (key === "model" || key === "effort" || key === "tier") await ensureAgent();
+        const patch = SETTINGS[key](rest.join(" "));
+        const next = configSchema.safeParse({ ...config, ...patch });
         if (!next.success) return { exitCode: 2, stderr: `Not a valid value for ${key}.\n${USAGE}` };
-        await apply(next.data);
+        await apply(patch);
       } else return { exitCode: 2, stderr: USAGE };
       return status();
     },

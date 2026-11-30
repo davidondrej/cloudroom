@@ -1,5 +1,6 @@
 import { getProjectSourceByHost, type DbConnection } from "@cloudroom/db";
 import {
+  GIT_LAUNCH_FAILED_REASON,
   isLocalPathProjectSource,
   PERSONAL_PROJECT_ID,
   PLAIN_NON_GIT_DIRECTORY_REASON,
@@ -211,6 +212,14 @@ export function classifyGitCheckoutAvailability(
         status: "unavailable",
         reason: "unborn",
         message: `The project folder ${path} has no commits to branch from. Make a first commit, or run it as a Cloud thread.`,
+      };
+    }
+    if (checkout.reason.startsWith(GIT_LAUNCH_FAILED_REASON)) {
+      // The folder may be fine; the host could not run Git at all (#2972).
+      return {
+        status: "unavailable",
+        reason: "invalid",
+        message: `Cloudroom could not check ${path} because ${checkout.reason}. Restart Cloudroom and try again, or run it as a Cloud thread.`,
       };
     }
     return {

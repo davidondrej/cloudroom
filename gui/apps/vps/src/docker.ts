@@ -79,10 +79,16 @@ export async function list(prefix: string): Promise<{ name: string; status: Stat
 
 // Creates are one at a time, so two never take the same port.
 let creating: Promise<unknown> = Promise.resolve();
+/** Creates not done yet. A remove marks its sandbox's, so a create that
+ *  finishes after it leaves no container (#2429). */
+const pending = new Set<{ name: string; removed: boolean }>();
+const CONTAINER_ID = /^[a-f0-9]{64}$/;
 
 /** Creates a stopped sandbox from `image`. An existing one is kept. A missing image starts downloading, and the newest
  *  image of the same name already here is used meanwhile; the very first one has to wait for its download. */
 export function create(name: string, image: string): Promise<{ created: boolean }> {
+  const mine = { name, removed: false };
+  pending.add(mine);
   const next = creating.then(async () => {
     if ((await status(named(name))) !== "missing") return { created: false };
     const used = await sandboxPorts();
@@ -106,10 +112,25 @@ export function create(name: string, image: string): Promise<{ created: boolean 
         RestartPolicy: { Name: "no" },
       },
     };
-    await ok(api("POST", `/containers/create?name=${name}`, body), "Create");
+    const removed = () =>
+      new Error("This sandbox was deleted while it was being created.");
+    if (mine.removed) throw removed();
+    const made = await ok(
+      api("POST", `/containers/create?name=${name}`, body),
+      "Create",
+    );
+    if (mine.removed) {
+      // The remove came while Docker made it: delete exactly the container
+      // this call made, never one found by name.
+      const { Id } = json<{ Id?: unknown }>(made);
+      if (typeof Id !== "string" || !CONTAINER_ID.test(Id))
+        throw new Error("Docker gave no valid ID, so the sandbox may remain.");
+      await drop(Id);
+      throw removed();
+    }
     return { created: true };
   });
-  creating = next.catch(() => {});
+  creating = next.catch(() => {}).finally(() => pending.delete(mine));
   return next;
 }
 
@@ -214,7 +235,15 @@ export async function stop(name: string): Promise<void> {
 }
 
 export async function remove(name: string): Promise<void> {
-  const result = await api("DELETE", `/containers/${named(name)}?force=1&v=1`);
+  named(name);
+  for (const each of pending) if (each.name === name) each.removed = true;
+  await drop(name);
+}
+
+/** Deletes a container by name or ID, with its volumes. One already gone
+ *  counts as deleted. */
+async function drop(container: string): Promise<void> {
+  const result = await api("DELETE", `/containers/${container}?force=1&v=1`);
   if (result.status !== 404) await ok(Promise.resolve(result), "Remove");
 }
 

@@ -1,9 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   parseCompressedBytes,
   parseTopFootprints,
+  startMemoryGuard,
   threadOverLimit,
 } from "./memory-guard.js";
+
+const { execFile, list } = vi.hoisted(() => ({
+  execFile: vi.fn(),
+  list: vi.fn(),
+}));
+vi.mock("node:child_process", () => ({ execFile }));
+vi.mock("./thread-processes.js", async (original) => ({
+  ...(await original<typeof import("./thread-processes.js")>()),
+  currentProcessTable: { list, started: async () => new Map() },
+}));
 
 const GIB = 2 ** 30;
 const URL = "http://127.0.0.1:39886";
@@ -98,5 +109,42 @@ describe("memory guard", () => {
         limitBytes,
       }),
     ).toBeNull();
+  });
+
+  it("skips the system-wide top sample when no thread process could be stopped (#2946)", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    vi.useFakeTimers();
+    // Under pressure: far more memory compressed than the Mac has.
+    execFile.mockImplementation((command: string, _a, _o, done) =>
+      done(null, {
+        stdout:
+          command === "vm_stat"
+            ? `page size of 16384 bytes\nPages stored in compressor: ${2 ** 40}\n`
+            : "",
+      }),
+    );
+    const topRuns = () =>
+      execFile.mock.calls.filter(([command]) => command === "top").length;
+    const guard = startMemoryGuard({
+      logger: { warn: vi.fn() },
+      serverUrl: () => URL,
+      reportThread: vi.fn(),
+    });
+    try {
+      list.mockResolvedValue([
+        row(633, []),
+        row(700, tags("thr_x", "http://o")),
+      ]);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(topRuns()).toBe(0);
+      list.mockResolvedValue([row(6116, tags("thr_7vq6edxw74"))]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(topRuns()).toBe(1);
+    } finally {
+      guard.stop();
+      vi.useRealTimers();
+      Object.defineProperty(process, "platform", platform);
+    }
   });
 });

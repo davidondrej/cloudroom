@@ -384,6 +384,75 @@ exec '${process.execPath}' "$@"
     expect(readFileSync(systemctlLog, "utf8")).toContain(
       `--user disable --now ${serviceName}`,
     );
+    // A failed disable still aborts and keeps the data.
+    mkdirSync(dataDir);
+    writeJoinedState({ ...fixture, dataDir });
+    writeFileSync(join(dataDir, "host-daemon-port"), "40000\n");
+    writeFileSync(
+      servicePath,
+      `[Service]\nEnvironment="BB_DATA_DIR=${dataDir}"\n`,
+    );
+    writeExecutable(join(fixture.binDir, "systemctl"), "#!/bin/sh\nexit 1\n");
+    const failed = runScript(
+      ["--uninstall", "--host-id", "host-test", "--data-dir", dataDir],
+      fixture,
+    );
+    expect(failed.status).not.toBe(0);
+    expect(existsSync(dataDir)).toBe(true);
+  });
+
+  it("stops a clashing install before touching the old detached daemon's folder (#1027)", () => {
+    const home = createFixture();
+    mkdirSync(join(home.homeDir, ".bb-machines", "machine.getbb.app"), {
+      recursive: true,
+    });
+    const fixture = {
+      ...home,
+      dataDir: realpathSync(
+        join(home.homeDir, ".bb-machines", "machine.getbb.app"),
+      ),
+    };
+    writeCurlArtifactMock(fixture, 200);
+    writeEnrollingRoomApp(
+      fixture,
+      join(home.dataDir, "invocation"),
+      "host-old",
+    );
+    const install = (hostId: string) =>
+      runScript(
+        [...JOIN_ARGS.slice(0, 3), hostId, ...JOIN_ARGS.slice(4)],
+        fixture,
+        { BB_INSTALL_SKIP_SERVICE: "1" },
+      );
+    const pidPath = join(fixture.dataDir, "install-daemon.pid");
+    expect(install("host-old").status).toBe(0);
+    const pid = Number(readFileSync(pidPath, "utf8"));
+    try {
+      const portPath = join(fixture.dataDir, "host-daemon-port");
+      const port = readFileSync(portPath, "utf8");
+      const clash = install("host-new");
+      expect(clash.status).toBe(1);
+      expect(clash.stderr).toContain(
+        "Remove host-old in Settings → Machines, then run this here and try again: curl -q -fsSg 'https://machine.getbb.app/install.sh' | sh -s -- --uninstall --host-id 'host-old'",
+      );
+      expect(readFileSync(portPath, "utf8")).toBe(port);
+      // No systemd here: a detached uninstall must not need it.
+      writeExecutable(
+        join(home.binDir, "systemctl"),
+        "#!/bin/sh\nexit 1\n",
+      );
+      const uninstalled = runScript(
+        ["--uninstall", "--host-id", "host-old"],
+        fixture,
+      );
+      expect(uninstalled.status, uninstalled.stderr).toBe(0);
+      expect(existsSync(fixture.dataDir)).toBe(false);
+      expect(() => process.kill(pid, 0)).toThrow();
+    } finally {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {}
+    }
   });
 
   it("rejects an invalid explicit host-daemon port", () => {

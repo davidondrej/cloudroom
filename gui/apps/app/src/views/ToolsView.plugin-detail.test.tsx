@@ -39,6 +39,7 @@ import {
   PluginDetail,
   PluginDetailBanners,
   pluginFrontendDiagnosticRequiresFailureBanner,
+  pluginFrontendShortcutWarnings,
 } from "@/components/tools/PluginDetail";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import { pluginSourceQueryKey } from "@/hooks/queries/query-keys";
@@ -1237,6 +1238,7 @@ describe("PluginDetail banner precedence", () => {
         message: "old generation cleanup failed",
         scriptId: "sync",
       },
+      shortcutWarnings: [],
     } satisfies PluginFrontendDiagnostic;
     const failedToLoad = {
       pluginId: "github",
@@ -1255,6 +1257,27 @@ describe("PluginDetail banner precedence", () => {
     expect(pluginFrontendDiagnosticRequiresFailureBanner(failedToLoad)).toBe(
       true,
     );
+  });
+
+  it("shows ignored default shortcuts only for an enabled active frontend", () => {
+    const warning = '"Open" has no default shortcut.';
+    const active = {
+      pluginId: "github",
+      status: "active",
+      active: { generation: 1, hash: "v1", contentScriptIds: [] },
+      lastFailure: null,
+      shortcutWarnings: [warning],
+    } satisfies PluginFrontendDiagnostic;
+
+    expect(pluginFrontendShortcutWarnings(managedPlugin, active)).toEqual([
+      warning,
+    ]);
+    expect(
+      pluginFrontendShortcutWarnings(
+        { ...managedPlugin, enabled: false },
+        active,
+      ),
+    ).toEqual([]);
   });
 });
 

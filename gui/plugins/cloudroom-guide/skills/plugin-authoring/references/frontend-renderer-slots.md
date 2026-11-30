@@ -105,7 +105,9 @@ openWorkspaceFile }` — register a leaf
   `defaultShortcut: { key: "i", mod: true, shift: true }` supplies an initial
   binding. `mod` means Command on macOS and Control elsewhere; omitted `meta`,
   `control`, `alt`, `shift`, and `mod` are false. Use a Command/Control/Alt
-  chord or function key. Every command appears in Settings → Keyboard, even
+  chord or function key. An invalid default (such as Shift+K) is dropped with a
+  warning on the plugin's page; the command and the rest of setup still load.
+  Every command appears in Settings → Keyboard, even
   without a default. Colliding plugin defaults remain unbound with an
   explanation; assigning an occupied shortcut offers Replace binding or
   Cancel. User overrides survive plugin reload, disable, and re-enable under

@@ -24,7 +24,8 @@ interface GetGitStatusDisplayOptions {
   showBranchComparison?: boolean;
   workspaceUnavailable?: WorkspaceResolutionFailure;
   workspaceDeleted?: boolean;
-  workspaceParked?: boolean;
+  // Why a parked worktree's folder is gone, from parkedEnvironmentMessage.
+  workspaceParked?: string | null;
 }
 
 function formatComparisonSummary(
@@ -88,10 +89,7 @@ export function getGitStatusDisplay(
 ): ThreadGitStatusDisplay {
   if (!status) {
     if (options?.workspaceParked)
-      return plainDisplay(
-        "Parked",
-        "Parked to save disk. Returns on your next message.",
-      );
+      return plainDisplay("Parked", options.workspaceParked);
     const lifecycleErrorDescription =
       options?.error === undefined
         ? null

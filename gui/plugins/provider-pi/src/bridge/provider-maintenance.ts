@@ -128,6 +128,23 @@ async function piGlobalInstallCommand(
     : npmGlobalInstallCommand(PI_NPM_PACKAGE);
 }
 
+/**
+ * `pi update` updates the copy Cloudroom runs, however it was installed: Pi's
+ * own installer, npm (its own prefix), pnpm, or Bun. A global `npm install`
+ * can update a different copy (#121). Pi before 0.84.0 may prompt, so those
+ * keep the global install.
+ */
+function piSelfUpdateCommand(
+  executablePath: string | null,
+): ProviderInstallationCommand {
+  const launch = resolvePiLaunch(process.env);
+  return {
+    command: executablePath ?? launch.command,
+    args: [...launch.args, "update"],
+    displayCommand: formatCommand("pi", ["update"]),
+  };
+}
+
 export async function probePiVersion(): Promise<PiVersionProbe> {
   const launch = resolvePiLaunch(process.env);
   const display = formatCommand(launch.command, [...launch.args, "--version"]);
@@ -198,8 +215,10 @@ export async function getPiProviderInstallationStatus(): Promise<ProviderInstall
       : {
           kind: actionKind,
           label: actionKind === "install" ? "Install" : "Update",
-          command: (await piGlobalInstallCommand(resolvedExecutable))
-            .displayCommand,
+          command: (actionKind === "update" && !versionUnsupported
+            ? piSelfUpdateCommand(resolvedExecutable)
+            : await piGlobalInstallCommand(resolvedExecutable)
+          ).displayCommand,
         };
 
   return {
@@ -229,10 +248,17 @@ export async function getPiProviderInstallationRun(
   if (status.installAction?.kind !== action) {
     return installationRunUnavailable("Pi", action, status);
   }
+  const globalInstall = await piGlobalInstallCommand(status.executablePath);
   return {
     available: true,
-    command: await piGlobalInstallCommand(status.executablePath),
     verification: installationVerification(status, action),
+    ...(action === "update" && !status.versionUnsupported
+      ? {
+          command: piSelfUpdateCommand(status.executablePath),
+          // Pi refuses some layouts, e.g. Bun on Windows: keep the old path.
+          fallback: globalInstall,
+        }
+      : { command: globalInstall }),
   };
 }
 

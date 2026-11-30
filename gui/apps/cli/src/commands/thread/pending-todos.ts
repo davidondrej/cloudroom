@@ -8,6 +8,7 @@ import { BbRequestTimeoutError, type BbSdk } from "@cloudroom/sdk";
 interface FetchThreadPendingTodosArgs {
   sdk: Pick<BbSdk, "threads">;
   threadId: string;
+  signal?: AbortSignal;
 }
 
 export async function fetchThreadPendingTodos(
@@ -17,6 +18,7 @@ export async function fetchThreadPendingTodos(
     const response = await args.sdk.threads.timeline({
       threadId: args.threadId,
       summaryOnly: "true",
+      signal: args.signal,
     });
     return response.pendingTodos;
   } catch (error) {

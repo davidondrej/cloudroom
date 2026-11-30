@@ -11,7 +11,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
-import { DRIVER, assetFor } from "./driver.js";
+import { DRIVER, assetFor, withoutFilteredSince } from "./driver.js";
 import { inspectBrowserControl } from "./browser-control.js";
 import {
   createHostEntry,
@@ -19,6 +19,9 @@ import {
   install,
   pruneOldVersions,
   reconcileBringToFront,
+  noteSheetWindow,
+  reconcileSheetPress,
+  type SheetWindow,
   unsupportedGnomeHint,
   workingXauthority,
 } from "./host.js";
@@ -121,6 +124,42 @@ it("refuses an app macOS doesn't know without an approval card", async () => {
   expect(
     fake.harness.experimental_hostRpcCalls.map((call) => call.method),
   ).toEqual(["prepare", "appForName"]);
+});
+
+// #2929: tools never offers a tool that call refuses.
+it("hides blocked tools from tools, describe, and the unknown-tool list", async () => {
+  const fake = createFakePluginHost({
+    sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
+    experimental_callHostRpc: ({ input }) => {
+      const { tool } = input as { tool: string | null };
+      if (tool === null)
+        return "click: Click against a target pid\nrun_script: Run a JavaScript program\n";
+      if (tool === "click") return "name: click\n";
+      throw new Error(
+        `Unknown tool: ${tool}\nAvailable tools:\n  click\n  run_script`,
+      );
+    },
+  });
+  await computerUsePlugin(fake.bb);
+  const run = (argv: string[]) =>
+    fake.harness.runCli(argv, { threadId: "thr_1" });
+
+  expect((await run(["tools"])).stdout).toBe(
+    "click: Click against a target pid\n",
+  );
+  expect((await run(["tools", "click"])).stdout).toBe("name: click\n");
+  expect(
+    JSON.parse((await run(["tools", "run_script"])).stdout ?? "").error,
+  ).toBe("tool_unavailable");
+  expect(JSON.parse((await run(["tools", "nope"])).stdout ?? "").message).toBe(
+    "Unknown tool: nope\nAvailable tools:\n  click",
+  );
+  expect(
+    JSON.parse((await run(["call", "run_script", "{}"])).stdout ?? "").error,
+  ).toBe("invalid_call");
+  expect(
+    fake.harness.experimental_hostRpcCalls.map((call) => call.input),
+  ).toEqual([{ tool: null }, { tool: "click" }, { tool: "nope" }]);
 });
 
 it("lets a granted thread launch an app without re-asking", async () => {
@@ -454,6 +493,207 @@ it.each([
   }
 });
 
+// #1633: Cua Driver 0.59.5 fails a sheet button's press that returned an AX error after closing the sheet.
+const windowRow = '- [0] AXWindow "Projects" [actions=[raise]]';
+const sheetTree = `${windowRow}\n  - [1] AXButton "Add"\n  - AXSheet\n    - [2] AXButton "Remove"\n`;
+const windowState = (tree: string, truncated = false) =>
+  JSON.stringify({
+    pid: 42,
+    window_id: 7,
+    snapshot_id: "s1",
+    truncated,
+    tree_markdown: tree,
+  });
+const sheetClosed = windowState(`${windowRow}\n`);
+const windowGone = JSON.stringify({
+  code: "window_id_not_found",
+  pid: 42,
+  window_id: 7,
+});
+const pressFailed = (error: number) => ({
+  exitCode: 1,
+  stdout: `AX action failed: AXUIElementPerformAction(AXPress) returned ${error}\n`,
+  stderr: "Command failed: cua-driver call click",
+});
+it.each([
+  ["sheet closed", -25205, "s1:2", 7, sheetClosed, 0, 0],
+  ["window closed with it", -25200, "s1:2", 7, windowGone, 1, 0],
+  ["sheet still open", -25205, "s1:2", 7, windowState(sheetTree), 0, 1],
+  [
+    "fresh read truncated",
+    -25205,
+    "s1:2",
+    7,
+    windowState(`${windowRow}\n`, true),
+    0,
+    1,
+  ],
+  ["genuine refusal: invalid element", -25202, "s1:2", 7, null, 0, 1],
+  ["token from another read", -25205, "s0:2", 7, null, 0, 1],
+  ["another window", -25205, "s1:2", 8, null, 0, 1],
+  // The sheet closed another way (Escape, the user) and a main-window row of its snapshot failed.
+  ["main-window token from the sheet snapshot", -25205, "s1:1", 7, null, 0, 1],
+])(
+  "click press error on a sheet button: %s",
+  async (_name, error, token, windowId, fresh, freshExit, exitCode) => {
+    const reads: unknown[] = [];
+    const sheets = new Map<string, SheetWindow>();
+    noteSheetWindow(sheets, windowState(sheetTree));
+    const failed = pressFailed(error);
+    const result = await reconcileSheetPress(
+      "click",
+      { pid: 42, window_id: windowId, element_token: token },
+      failed,
+      sheets,
+      async (args) => {
+        reads.push(args);
+        return { exitCode: freshExit, stdout: fresh ?? "", stderr: "" };
+      },
+    );
+    const read = {
+      pid: 42,
+      window_id: 7,
+      include_screenshot: false,
+      full_output: true,
+      max_elements: 250,
+      max_depth: 1,
+    };
+    expect(reads).toEqual(fresh ? [read] : []);
+    expect(result.exitCode).toBe(exitCode);
+    // Recovering clears the window's entry: a token from that snapshot failing again stays exit 1.
+    expect(sheets.size).toBe(exitCode);
+    if (exitCode === 1) expect(result).toBe(failed);
+    else {
+      const later = await reconcileSheetPress(
+        "click",
+        { pid: 42, element_token: "s1:2" },
+        failed,
+        sheets,
+        async () => ({ exitCode: 0, stdout: sheetClosed, stderr: "" }),
+      );
+      expect(later).toBe(failed);
+      // A recovered press drops Node's "Command failed" stderr and keeps the AX error in driver_error.
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        effect: "unverifiable",
+        code: "ax_press_error_sheet_closed",
+        driver_error: failed.stdout.trim(),
+      });
+    }
+  },
+);
+
+it("a fresh token from a since diff still gets the sheet check", async () => {
+  const sheets = new Map<string, SheetWindow>();
+  const checks: unknown[] = [];
+  const read = (state: object) =>
+    noteSheetWindow(
+      sheets,
+      JSON.stringify({ pid: 42, window_id: 7, ...state }),
+    );
+  const press = (token: string) =>
+    reconcileSheetPress(
+      "click",
+      { pid: 42, element_token: token },
+      pressFailed(-25205),
+      sheets,
+      async (args) => {
+        checks.push(args);
+        // Like Cua 0.59.5: full_output expands every menu, so a read without max_depth runs out of nodes.
+        const stdout = args.max_depth
+          ? sheetClosed
+          : windowState(`${windowRow}\n`, true);
+        return { exitCode: 0, stdout, stderr: "" };
+      },
+    );
+  read({ snapshot_id: "s2", tree_markdown: sheetTree });
+  read({ snapshot_id: "s3", since: "s2", tree_diff: "no change since s2." });
+  expect((await press("s3:2")).exitCode).toBe(0);
+  // full_output, so the check never becomes the agent's since:"latest" baseline, and max_depth at
+  // the sheet, which stops before the menus' items.
+  expect(checks).toEqual([
+    {
+      pid: 42,
+      window_id: 7,
+      include_screenshot: false,
+      full_output: true,
+      max_elements: 250,
+      max_depth: 1,
+    },
+  ]);
+});
+
+// Only a row that sat under the sheet gets the check, whichever read showed it.
+const shown = { snapshot_id: "s2", tree_markdown: sheetTree };
+// Diff rows have no indentation, so [3] can be a main-window row added or retitled after the sheet.
+const opened = {
+  snapshot_id: "s2",
+  since: "s1",
+  tree_diff: '+ AXSheet\n+ [2] AXButton "Remove"\n+ [3] AXButton "Add all"',
+};
+const later = (tree_diff: string) => ({ snapshot_id: "s3", since: "s2", tree_diff });
+const elements = {
+  snapshot_id: "s2",
+  elements: [
+    { role: "AXButton", depth: 1, element_index: 1 },
+    { role: "AXSheet", depth: 1, element_index: 2 },
+    { role: "AXButton", depth: 2, element_index: 3, parent_index: 2 },
+    // A main-window row in an unindexed group after the sheet: as deep as the sheet's rows.
+    { role: "AXButton", depth: 2, element_index: 4, parent_index: 0 },
+  ],
+};
+it.each([
+  ["a main-window row right after the sheet a since diff opened", [opened], "s2:3", 1],
+  ["a sheet row a later diff changed", [shown, later("~ [2] AXButton")], "s3:2", 1],
+  ["a sheet row after a reindexed diff", [shown, later("reindexed: [3-3] -> [4-4]")], "s3:2", 1],
+  ["a row under an indexed sheet in an elements read", [elements], "s2:3", 0],
+  ["a main-window row in that elements read", [elements], "s2:1", 1],
+  ["a main-window row after the sheet in that elements read", [elements], "s2:4", 1],
+])("a failing press on %s", async (_name, reads, token, exitCode) => {
+  const sheets = new Map<string, SheetWindow>();
+  noteSheetWindow(sheets, windowState(`${windowRow}\n  - [1] AXButton "Add"\n`));
+  for (const read of reads)
+    noteSheetWindow(sheets, JSON.stringify({ pid: 42, window_id: 7, ...read }));
+  const result = await reconcileSheetPress(
+    "click",
+    { pid: 42, element_token: token },
+    pressFailed(-25205),
+    sheets,
+    async () => ({ exitCode: 0, stdout: sheetClosed, stderr: "" }),
+  );
+  expect(result.exitCode).toBe(exitCode);
+});
+
+// A read that shows no sheet ends the window's entry; only a repeat of the same snapshot keeps it.
+it.each([
+  ["elements read", { snapshot_id: "s2", elements: [{ role: "AXButton" }] }, 0],
+  ["query read that matched nothing", { snapshot_id: "s2", tree_markdown: "", elements: [] }, 0],
+  ["since diff", { snapshot_id: "s2", since: "s1", tree_diff: "- AXSheet\n- [2] AXButton" }, 0],
+  ["elements read of the same snapshot", { snapshot_id: "s1", elements: [] }, 1],
+])("a later %s with no AXSheet row", (_name, state, entries) => {
+  const sheets = new Map<string, SheetWindow>();
+  noteSheetWindow(sheets, windowState(sheetTree));
+  noteSheetWindow(sheets, JSON.stringify({ pid: 42, window_id: 7, ...state }));
+  expect(sheets.size).toBe(entries);
+});
+
+it("a newer read of the window during the check read keeps its sheet entry", async () => {
+  const sheets = new Map<string, SheetWindow>();
+  const newer = windowState(sheetTree).replace('"s1"', '"s2"');
+  noteSheetWindow(sheets, windowState(sheetTree));
+  await reconcileSheetPress(
+    "click",
+    { pid: 42, element_token: "s1:2" },
+    pressFailed(-25205),
+    sheets,
+    async () => {
+      noteSheetWindow(sheets, newer);
+      return { exitCode: 0, stdout: sheetClosed, stderr: "" };
+    },
+  );
+  expect(sheets.get("42:7")?.snapshotId).toBe("s2");
+});
+
 // Cua Driver 0.35.2's real refusal when Cloudroom starts it without --grant existing-profile (#1555).
 it("tells the agent which browser route works when the driver wants an existing-profile grant", async () => {
   const refusal = {
@@ -473,6 +713,7 @@ it("tells the agent which browser route works when the driver wants an existing-
     sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
     experimental_callHostRpc: ({ method }) => replies[method],
   });
+  await fake.bb.storage.kv.set("thread-granted/thr_1", true);
   await computerUsePlugin(fake.bb);
   const result = await fake.harness.runCli(["call", "get_browser_state", "{}"], { threadId: "thr_1" });
   expect(JSON.parse(result.stdout ?? "")).toEqual({ ...refusal, hint: expect.stringContaining("browser-harness") });
@@ -514,6 +755,16 @@ it.runIf(process.platform !== "win32")("passes XAUTHORITY to the driver only whe
     server.close();
     hangup.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("reads filtered window trees in full, since the driver hides index-only shifts (#910)", () => {
+  const args = { pid: 1, since: "latest", query: "Remove" };
+  expect(withoutFilteredSince("get_window_state", args)).toEqual({ pid: 1, query: "Remove" });
+  // Cua matches a whitespace-only query literally, so it filters too.
+  expect(withoutFilteredSince("get_window_state", { ...args, query: "    " })).toEqual({ pid: 1, query: "    " });
+  for (const [tool, kept] of [["get_window_state", { pid: 1, since: "latest", query: "" }], ["click", args]] as const) {
+    expect(withoutFilteredSince(tool, kept)).toBe(kept);
   }
 });
 
@@ -999,6 +1250,59 @@ it("Mac launch_app requires confirmed user-home prelaunch and preserves bypass f
   }
 });
 
+// #2891: a stale Accessibility entry keeps trust off after the grant flow.
+it("Mac Accessibility setup returns the stale-entry hint only while trust stays off", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cua-ax-"));
+  const origPlatform = process.platform;
+  Object.defineProperty(process, "platform", {
+    value: "darwin",
+    configurable: true,
+  });
+  let trusted = false;
+  proc.execFile = async (file, args) =>
+    file === "/usr/bin/osascript" &&
+    String(args.at(-1)).includes("AXIsProcessTrusted()")
+      ? {
+          stdout: JSON.stringify({
+            accessibility: trusted,
+            screenRecording: true,
+          }),
+          stderr: "",
+        }
+      : { stdout: "", stderr: "" };
+  const entry = createHostEntry();
+  const ctx = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: new AbortController().signal },
+    experimental_paths: { dataDir: root, tempDir: root },
+    experimental_retainWorker: () => ({ dispose: async () => undefined }),
+  } as Parameters<typeof entry.handlers.requestPermission>[1];
+  try {
+    const denied = await entry.handlers.requestPermission(
+      { kind: "accessibility" },
+      ctx,
+    );
+    expect(denied.permissions.accessibility).toBe(false);
+    expect(denied.hint).toContain("click - to remove it");
+    expect(denied.hint).toContain("may be stale");
+    trusted = true;
+    const granted = await entry.handlers.requestPermission(
+      { kind: "accessibility" },
+      ctx,
+    );
+    expect(granted.permissions.accessibility).toBe(true);
+    expect(granted.hint).toBeNull();
+  } finally {
+    await entry.dispose?.();
+    proc.execFile = null;
+    Object.defineProperty(process, "platform", {
+      value: origPlatform,
+      configurable: true,
+    });
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 describe("browser new-window and separate-instance guards", () => {
   const brave = { key: "com.brave.Browser", name: "Brave Browser" };
   const textEdit = { key: "com.apple.TextEdit", name: "TextEdit" };
@@ -1145,6 +1449,7 @@ describe("browser control detection and setup", () => {
       supported: true,
       fullDiskAccess: true,
       remoteDebugging: true,
+      fallbackPort: null,
       ready: true,
     });
 
@@ -1170,6 +1475,31 @@ describe("browser control detection and setup", () => {
       ready: false,
     });
 
+    // 3b. Same, but another instance answers on 9222: usable, yet not the default profile (#2968)
+    const debugOffFallback = await inspectBrowserControl({
+      platform: "darwin",
+      home,
+      detectDefault: async () => ({
+        bundleId: "com.brave.Browser",
+        name: "Brave Browser",
+        executablePath: null,
+      }),
+      readFile: async () => {
+        throw err("ENOENT");
+      },
+      readdir: async () => ["Local State"],
+      accessReadable: async () => undefined,
+      probeCdpHttp: async (port) => port === 9222,
+    });
+    expect(debugOffFallback).toMatchObject({
+      remoteDebugging: false,
+      fallbackPort: 9222,
+      ready: true,
+    });
+    expect(debugOffFallback.reason).toContain(
+      "brave://inspect/#remote-debugging",
+    );
+
     // 4. macOS Safari default with no Chromium installed -> unsupported
     const safariOnly = await inspectBrowserControl({
       platform: "darwin",
@@ -1189,7 +1519,7 @@ describe("browser control detection and setup", () => {
       ready: false,
     });
 
-    // 5. Fallback port 9222 live works even when DevToolsActivePort is EPERM
+    // 5. A locked profile with only 9223 answering stays usable but names the port and keeps the FDA step (#2968)
     const fallbackPort = await inspectBrowserControl({
       platform: "darwin",
       home,
@@ -1201,14 +1531,17 @@ describe("browser control detection and setup", () => {
       readFile: async () => {
         throw err("EPERM");
       },
-      probeCdpHttp: async (port) => port === 9222,
+      probeCdpHttp: async (port) => port === 9223,
     });
     expect(fallbackPort).toMatchObject({
       supported: true,
+      isDefault: true,
       fullDiskAccess: false,
-      remoteDebugging: true,
+      remoteDebugging: null,
+      fallbackPort: 9223,
       ready: true,
     });
+    expect(fallbackPort.reason).toMatch(/port 9223.*Full Disk Access/);
 
     // 6. Linux Brave Origin desktop ID doesn't get swallowed by Brave, and Flatpak Chrome works
     const linuxOrigin = await inspectBrowserControl({
@@ -1349,5 +1682,292 @@ describe("browser control detection and setup", () => {
     expect(fake.harness.pendingInteractions).toEqual([]);
     const cancelled = await pendingCall;
     expect(JSON.parse(cancelled.stdout ?? "").error).toBe("setup_cancelled");
+  });
+});
+
+describe("approval gate fail-closed and session isolation", () => {
+  it("gates recording, browser, cursor-mutating, and unknown tools instead of defaulting to free", () => {
+    for (const tool of [
+      "start_recording",
+      "stop_recording",
+      "start_session",
+      "set_agent_cursor_enabled",
+      "set_agent_cursor_motion",
+      "set_agent_cursor_theme",
+      "future_driver_tool",
+    ]) {
+      expect(decideGate({ tool, input: {} }), tool).toEqual({ kind: "screen" });
+    }
+    expect(decideGate({ tool: "start_recording", input: { pid: 42 } })).toEqual({
+      kind: "screen",
+    });
+
+    for (const tool of [
+      "browser_prepare",
+      "browser_navigate",
+      "browser_click",
+      "browser_type",
+      "browser_select",
+      "browser_set_input_files",
+      "browser_download",
+      "browser_dialog",
+      "browser_pointer",
+      "browser_motion_policy",
+      "get_browser_state",
+      "browser_future_action",
+    ]) {
+      expect(decideGate({ tool, input: {} }), tool).toEqual({
+        kind: "isolated_browser",
+      });
+    }
+    expect(
+      decideGate({
+        tool: "browser_navigate",
+        input: { url: "https://example.com", delivery_mode: "foreground" },
+      }),
+    ).toEqual({ kind: "screen" });
+
+    for (const tool of [
+      "list_apps",
+      "list_windows",
+      "get_screen_size",
+      "get_cursor_position",
+      "get_agent_cursor_state",
+      "get_session",
+      "get_guide",
+      "end_session",
+    ]) {
+      expect(decideGate({ tool, input: {} }), tool).toEqual({ kind: "free" });
+    }
+  });
+
+  it("blocks unapproved and denied threads from calling recording, browser, or unknown tools", async () => {
+    const status = {
+      platform: "darwin",
+      supported: true,
+      reason: null,
+      version: "0",
+      installed: true,
+      running: true,
+      permissions: { accessibility: false, screenRecording: true },
+    };
+    const driverCalls: Array<unknown> = [];
+    const fake = createFakePluginHost({
+      sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
+      experimental_callHostRpc: ({ method, input }) => {
+        if (method === "prepare") return { ...status, installMs: null };
+        if (method === "status") return status;
+        if (method === "call") {
+          driverCalls.push(input);
+          return { exitCode: 0, stdout: "{}", stderr: "", driverExits: 0 };
+        }
+        return null;
+      },
+    });
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+    const origRequestInput = fake.bb.ui.requestInput;
+    let prompted = deferred();
+    fake.bb.ui.requestInput = (...args) => {
+      const res = origRequestInput(...args);
+      prompted.resolve();
+      return res;
+    };
+    await computerUsePlugin(fake.bb);
+
+    const gatedCalls: Array<[string, string]> = [
+      ["start_recording", "{}"],
+      ["browser_navigate", '{"url":"https://example.com"}'],
+      ["browser_set_input_files", '{"files":["/etc/passwd"]}'],
+      ["get_browser_state", "{}"],
+      ["future_driver_tool", "{}"],
+    ];
+    for (const [tool, args] of gatedCalls) {
+      prompted = deferred();
+      const pending = fake.harness.runCli(["call", tool, args], {
+        threadId: "thr_denied",
+      });
+      await Promise.race([prompted.promise, pending]);
+      expect(fake.harness.pendingInteractions, tool).toHaveLength(1);
+      expect(fake.harness.pendingInteractions[0]?.rendererId).toBe(
+        "computer-use-approval",
+      );
+      fake.harness.submitInteraction(fake.harness.pendingInteractions[0]!.id, {
+        decision: "deny",
+      });
+      const res = await pending;
+      expect(res.exitCode, tool).toBe(1);
+      expect(JSON.parse(res.stdout ?? "").error, tool).toBe("app_denied");
+    }
+    expect(driverCalls).toEqual([]);
+
+    // Approving once allows isolated browser tools even when Accessibility is off.
+    prompted = deferred();
+    const approvePending = fake.harness.runCli(
+      ["call", "browser_navigate", '{"url":"https://example.com"}'],
+      { threadId: "thr_allowed" },
+    );
+    await Promise.race([prompted.promise, approvePending]);
+    expect(fake.harness.pendingInteractions).toHaveLength(1);
+    fake.harness.submitInteraction(fake.harness.pendingInteractions[0]!.id, {
+      decision: "thread",
+    });
+    const approved = await approvePending;
+    expect(approved.exitCode).toBe(0);
+    expect(driverCalls).toHaveLength(1);
+  });
+
+  it("strips caller-supplied args.session on the server so one thread cannot hijack another session", async () => {
+    const status = {
+      platform: "linux",
+      supported: true,
+      reason: null,
+      version: "0",
+      installed: true,
+      running: true,
+      permissions: { accessibility: true, screenRecording: true },
+    };
+    const hostRpcCalls: Array<{ tool: string; args: Record<string, unknown>; session: string }> = [];
+    const fake = createFakePluginHost({
+      sdk: { threads: { get: async () => ({ host: { id: "linux" } }) } },
+      experimental_callHostRpc: ({ method, input }) => {
+        if (method === "prepare") return { ...status, installMs: null };
+        if (method === "status") return status;
+        if (method === "call") {
+          hostRpcCalls.push(
+            input as { tool: string; args: Record<string, unknown>; session: string },
+          );
+          return { exitCode: 0, stdout: "{}", stderr: "", driverExits: 0 };
+        }
+        return null;
+      },
+    });
+    await fake.bb.storage.kv.set("thread-granted/thr_attacker", true);
+    await computerUsePlugin(fake.bb);
+
+    await fake.harness.runCli(
+      ["call", "end_session", '{"session":"cr-thr_victim-8"}'],
+      { threadId: "thr_attacker" },
+    );
+    await fake.harness.runCli(
+      ["call", "browser_navigate", '{"url":"https://example.com","session":"cr-thr_victim-8"}'],
+      { threadId: "thr_attacker" },
+    );
+    expect(hostRpcCalls).toEqual([
+      {
+        tool: "end_session",
+        args: {},
+        session: "cr-thr_attacker-8",
+        shotsKey: "thr_attacker",
+      },
+      {
+        tool: "browser_navigate",
+        args: { url: "https://example.com" },
+        session: "cr-thr_attacker-8",
+        shotsKey: "thr_attacker",
+      },
+    ]);
+  });
+
+  it("forces host driver calls to use input.session and strips caller-supplied args.session", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cua-session-"));
+    const driverDir = join(root, "cua-driver", DRIVER.version);
+    await mkdir(driverDir, { recursive: true });
+    await writeFile(join(driverDir, "cua-driver"), "#!/bin/sh\n");
+    const sha = createHash("sha256").update("#!/bin/sh\n").digest("hex");
+    await writeFile(
+      join(driverDir, "verified.json"),
+      JSON.stringify({ sha256: sha }),
+    );
+    const origPlatform = process.platform;
+    Object.defineProperty(process, "platform", {
+      value: "darwin",
+      configurable: true,
+    });
+    const servers: Array<ReturnType<typeof createServer>> = [];
+    const sentToDriver: Array<{ tool: string; args: Record<string, unknown> }> = [];
+    proc.execFile = async (file, args) => {
+      if (file.endsWith("/cua-driver") && args[0] === "call") {
+        sentToDriver.push({
+          tool: args[3]!,
+          args: JSON.parse(args[4]!) as Record<string, unknown>,
+        });
+      }
+      return { stdout: "{}", stderr: "" };
+    };
+    proc.spawn = (_file, args) => {
+      const sock = args[args.indexOf("--socket") + 1];
+      if (sock) {
+        const server = createServer((s) => s.end());
+        server.listen(sock);
+        servers.push(server);
+      }
+      const fakeChild = Object.assign(new EventEmitter(), {
+        exitCode: null as number | null,
+        signalCode: null as string | null,
+        stdin: new EventEmitter(),
+        kill() {
+          fakeChild.exitCode = 0;
+          fakeChild.emit("exit", 0);
+        },
+      });
+      return fakeChild;
+    };
+    const entry = createHostEntry();
+    const ctx = {
+      signal: new AbortController().signal,
+      lifecycle: { signal: new AbortController().signal },
+      experimental_paths: { dataDir: root, tempDir: root },
+      experimental_retainWorker: () => ({ dispose: async () => undefined }),
+    } as Parameters<typeof entry.handlers.call>[1];
+    try {
+      await entry.handlers.call(
+        {
+          tool: "end_session",
+          args: { session: "cr-thr_victim-8" },
+          session: "cr-thr_attacker-8",
+          shotsKey: "thr_attacker",
+        },
+        ctx,
+      );
+      await entry.handlers.call(
+        {
+          tool: "kill_app",
+          args: { pid: 42, session: "cr-thr_victim-8" },
+          session: "cr-thr_attacker-8",
+          shotsKey: "thr_attacker",
+        },
+        ctx,
+      );
+      await entry.handlers.call(
+        {
+          tool: "bring_to_front",
+          args: { pid: 42, session: "cr-thr_victim-8" },
+          session: "cr-thr_attacker-8",
+          shotsKey: "thr_attacker",
+        },
+        ctx,
+      );
+      expect(sentToDriver).toEqual([
+        { tool: "end_session", args: { session: "cr-thr_attacker-8" } },
+        { tool: "kill_app", args: { pid: 42, session: "cr-thr_attacker-8" } },
+        { tool: "bring_to_front", args: { pid: 42 } },
+      ]);
+    } finally {
+      await entry.dispose?.();
+      for (const server of servers) server.close();
+      proc.execFile = null;
+      proc.spawn = null;
+      Object.defineProperty(process, "platform", {
+        value: origPlatform,
+        configurable: true,
+      });
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

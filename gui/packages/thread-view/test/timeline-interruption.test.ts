@@ -321,6 +321,33 @@ describe("timeline interruption projection", () => {
     });
   });
 
+  it("interrupts a failed turn's open web search while a later turn runs", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderTimelineFixture({
+      events: [
+        event.turnStarted({ turnId: "turn-1", createdAt: 0 }),
+        event.webSearchStarted({
+          itemId: "web-1",
+          queries: ["weekly limit"],
+          turnId: "turn-1",
+          createdAt: 1_000,
+        }),
+        event.turnCompleted({
+          turnId: "turn-1",
+          status: "failed",
+          createdAt: 3_000,
+        }),
+        event.turnStarted({ turnId: "turn-2", createdAt: 4_000 }),
+      ],
+      projectionOptions: { threadStatus: "active", turnMessageDetail: "full" },
+    });
+
+    expect(getOnlyWorkRowByCallId(timeline.rows, "web-1")).toMatchObject({
+      status: "interrupted",
+      completedAt: 3_000,
+    });
+  });
+
   it("omits an interruption operation row when the preceding error already explains the failed turn", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const timeline = renderIdleTimeline([
@@ -352,6 +379,95 @@ describe("timeline interruption projection", () => {
         title: "Thread interrupted because the host daemon disconnected",
         detail: "Please retry the thread to continue.",
       }),
+    ]);
+  });
+
+  it("shows a reply the host sent after reconnecting, instead of the server's ending (#2636)", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderIdleTimeline([
+      event.turnStarted({ createdAt: 0 }),
+      event.turnCompleted({ status: "interrupted", createdAt: 6_000 }),
+      event.systemError({
+        code: "thread_command_failed",
+        message:
+          "Thread interrupted because the connection to the host was lost",
+        createdAt: 6_000,
+      }),
+      event.systemThreadInterrupted({
+        reason: "host-daemon-restarted",
+        cause: "host-connection-lost",
+        createdAt: 6_000,
+      }),
+      // A second loss of the revived turn, before it sent anything: the server already ended it, so no turn/completed.
+      event.systemError({
+        code: "thread_command_failed",
+        message:
+          "Thread interrupted because the connection to the host was lost",
+        createdAt: 8_000,
+      }),
+      event.systemThreadInterrupted({
+        reason: "host-daemon-restarted",
+        cause: "host-connection-lost",
+        createdAt: 8_000,
+      }),
+      event.assistantCompleted({ text: "Final answer", createdAt: 9_000 }),
+      event.turnCompleted({ createdAt: 9_000 }),
+    ]);
+
+    expect(timeline.text).toContain("Final answer");
+    expect(getTopLevelSystemRows(timeline.rows)).toEqual([]);
+  });
+
+  it("keeps the server's ending when the host sends a warning, then ends the turn interrupted (#2636)", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderIdleTimeline([
+      event.turnStarted({ createdAt: 0 }),
+      event.turnCompleted({ status: "interrupted", createdAt: 6_000 }),
+      event.systemError({
+        code: "thread_command_failed",
+        message:
+          "Thread interrupted because the connection to the host was lost",
+        createdAt: 6_000,
+      }),
+      event.systemThreadInterrupted({
+        reason: "host-daemon-restarted",
+        cause: "host-connection-lost",
+        createdAt: 6_000,
+      }),
+      event.providerWarning({ createdAt: 7_000 }),
+      event.turnCompleted({ status: "interrupted", createdAt: 8_000 }),
+    ]);
+
+    expect(getTopLevelSystemRows(timeline.rows)).toContainEqual(
+      expect.objectContaining({ systemKind: "error" }),
+    );
+  });
+
+  it("keeps the server's ending when only its own approval write follows it (#2636)", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const timeline = renderIdleTimeline([
+      event.turnStarted({ createdAt: 0 }),
+      event.turnCompleted({ status: "interrupted", createdAt: 6_000 }),
+      event.systemError({
+        code: "thread_command_failed",
+        message:
+          "Thread interrupted because the connection to the host was lost",
+        createdAt: 6_000,
+      }),
+      event.systemThreadInterrupted({
+        reason: "host-daemon-restarted",
+        cause: "host-connection-lost",
+        createdAt: 6_000,
+      }),
+      event.commandCompleted({
+        command: "rm -rf build",
+        status: "interrupted",
+        createdAt: 6_000,
+      }),
+    ]);
+
+    expect(getTopLevelSystemRows(timeline.rows)).toEqual([
+      expect.objectContaining({ systemKind: "error" }),
     ]);
   });
 });

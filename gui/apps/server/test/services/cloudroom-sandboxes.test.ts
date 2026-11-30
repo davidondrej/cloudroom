@@ -686,7 +686,7 @@ it("sends a new thread's first message before its project copy starts, so a slow
 it.each([
   ["existing checkout", null], ["fresh clone", null], ["existing checkout", "index.lock"], ["existing checkout", "terminated"],
   ["existing checkout", "checkout probe"], ["personal child", "checkout probe"], ["existing checkout", "status write"], ["existing checkout", "status write x3"],
-  ["existing checkout", "agent branch"], ["child", null], ["child", "agent branch"], ["fresh clone", "clone 504"], ["existing checkout", "branch dropped"], ["existing checkout", "workspace slow"], ["child", "workspace late"],
+  ["existing checkout", "agent branch"], ["existing checkout", "leftover branch"], ["existing checkout", "leftover tag"], ["child", null], ["child", "agent branch"], ["child", "leftover env"], ["fresh clone", "clone 504"], ["existing checkout", "branch dropped"], ["existing checkout", "workspace slow"], ["child", "workspace late"],
 ] as const)("`room-cli files wait` reads a new thread's %s as copying until its branch and files are ready (#816, fault: %s)", async (kind, fault) => {
   const root = await mkdtemp(join(tmpdir(), "cloudroom-files-ready-"));
   const folder = join(root, "project"), origin = join(root, "origin.git"), mac = join(root, "mac");
@@ -701,6 +701,16 @@ it.each([
   const source = join(root, "parent");
   if (kind === "child") { git(root, "clone", "-q", origin, source); await writeFile(join(source, "file0.txt"), "parent\n"); git(source, "commit", "-qam", "Parent work"); }
   if (fault === "index.lock") await writeFile(join(folder, ".git", "index.lock"), "");
+  // #930: a warm snapshot on another thread's old branch, while GitHub's main moved on.
+  // An ignored `.env` the newer main tracks stays, its child's code lands as before, and a tag named like the base
+  // (given as `origin/main`) is not the base.
+  if (fault?.startsWith("leftover")) {
+    git(folder, "checkout", "-q", "-b", "room/template-fixture");
+    if (fault === "leftover env") { await writeFile(join(folder, ".git", "info", "exclude"), ".env\n"); await writeFile(join(folder, ".env"), "local\n"); await writeFile(join(root, "seed", ".env"), "tracked\n"); git(join(root, "seed"), "add", "-f", ".env"); }
+    if (fault === "leftover tag") git(origin, "tag", "main", "main");
+    git(join(root, "seed"), "commit", "-q", "--allow-empty", "-m", "Newer"); git(join(root, "seed"), "push", "-q", origin, "main:refs/heads/main");
+  }
+  let renamed = false, leftover = "room/template-fixture";
   let faults = fault === "status write x3" || fault === "clone 504" ? 99 : 1;
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
@@ -735,6 +745,14 @@ it.each([
       if (fault?.startsWith("status write") && command.includes(".cloudroom-files") && faults-- > 0) return json({ code: 1, stdout: "", stderr: Buffer.from("disk full").toString("hex"), truncated: false });
       // The agent made its own branch before the thread's branch setup ran: it must stay there (#1377).
       if (fault === "agent branch" && command.includes("git checkout -q -b")) { git(folder, "checkout", "-q", "-b", "feature"); await writeFile(join(folder, "agent.txt"), "agent\n"); git(folder, "add", "-A"); git(folder, "commit", "-qm", "Agent work"); }
+      // The title arrives first and renames before setup: it must not take over the leftover branch, even one that ends
+      // in the same 4 characters.
+      if (fault === "leftover branch" && command.includes("git checkout -q -b") && !renamed) {
+        renamed = true;
+        const id = harness.deps.db.select().from(cloudroomThreads).all().find(row => row.sessionId === "cr_one")!.threadId;
+        git(folder, "branch", "-m", leftover = `room/template-fixture${id.slice(-4)}`);
+        await (service as unknown as { transfers: { ensureBranch: (id: string, create: boolean) => Promise<unknown> } }).transfers.ensureBranch(id, false);
+      }
       if (command.includes("git checkout -q -b")) await new Promise(resolve => setTimeout(resolve, 800));
       // A proxy's 504 cuts off every clone's answer. Core keeps only a clone it was asked to keep (#1970), which lands a
       // moment later (#1524); any other dies with its request.
@@ -777,7 +795,7 @@ it.each([
   if (fault === "workspace late") vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number, ...args: unknown[]) => later(run, ms === 9 * 60_000 ? 8_000 : ms, ...args)) as typeof setTimeout);
   try {
     await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
-    const created = await harness.app.request("/api/v1/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ executionTarget: "cloud", requestId: "files-ready", title: "Files ready", projectId: project.id, parentThreadId: parent?.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "test", mentions: [] }] }) });
+    const created = await harness.app.request("/api/v1/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...(fault === "leftover tag" ? { baseBranch: "origin/main" } : {}), executionTarget: "cloud", requestId: "files-ready", title: "Files ready", projectId: project.id, parentThreadId: parent?.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "test", mentions: [] }] }) });
     expect(created.status, await created.clone().text()).toBe(201);
     if (fault === "status write x3") {
       const thread = (await created.json()) as { id: string };
@@ -802,6 +820,14 @@ it.each([
     else if (fault === "agent branch") expect({ ...atDone, log: git(folder, "log", "--format=%s", "feature") }).toEqual({ marker: kind === "child" ? expect.stringMatching(/^failed: The folder was already on the agent's own branch feature/) : "ready", branch: "feature", status: "", log: "Agent work\nBase" });
     else expect(atDone).toEqual({ marker: kind === "personal child" ? expect.stringMatching(/^failed: The source thread's code was not copied/) : "ready", branch: expect.stringMatching(/^room\//), status: "" });
     if (kind === "child" && !fault) expect(git(folder, "log", "-1", "--format=%s")).toBe("Parent work");
+    if (fault?.startsWith("leftover")) {
+      // A refused switch renames the old branch, as main's child landing does; a refreshed one keeps it.
+      expect({ old: git(folder, "branch", "--list", leftover), branch: checkout().branch, head: git(folder, "log", "-1", "--format=%s"), env: await readFile(join(folder, ".env"), "utf8").catch(() => null) }).toEqual(fault === "leftover env"
+        ? { old: "", branch: expect.not.stringMatching(/template-fixture/), head: "Parent work", env: "local\n" }
+        : { old: expect.stringContaining(leftover), branch: expect.not.stringMatching(/template-fixture/), head: "Newer", env: null });
+      // The base's remote-tracking branch moves with it, so the Diff panel shows none of main's newer commits as the thread's.
+      if (fault !== "leftover env") expect(git(folder, "rev-list", "--count", "origin/main..HEAD")).toBe("0");
+    }
     expect(await readdir(folder)).toContain("file19.txt");
   } finally {
     vi.restoreAllMocks();
@@ -841,11 +867,13 @@ it("sleeping cloud threads share one awake-list check per app, and a thread woke
   const service = cloudroom(harness.deps);
   const website: string[] = [];
   const streams: string[] = [];
+  const macReports: unknown[] = [];
   const awake: string[] = [];
   let awakeFails = false;
   let coreUrl = "";
-  const coreServer = createServer((req, res) => {
+  const coreServer = createServer(async (req, res) => {
     if (req.url?.includes("/stream?")) { streams.push(req.url); res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
+    if (req.url === "/v1/mac/helper") { macReports.push(await body(req)); res.writeHead(202, { "Content-Type": "application/json" }); return res.end(JSON.stringify({ accepted: true, check: true })); }
     res.writeHead(404, { "Content-Type": "application/json" }); res.end("{}");
   });
   const websiteServer = createServer(async (req, res) => {
@@ -877,6 +905,23 @@ it("sleeping cloud threads share one awake-list check per app, and a thread woke
     expect(streams.every(url => url.includes("cr_0"))).toBe(true);
     expect(count("wake")).toBe(0);
     expect(count("register")).toBe(0);
+
+    // Cloudroom Dev's helper never pairs with a thread it didn't wake, so Dev doesn't tell that sandbox its Mac access is
+    // on: agents there kept hearing "asked the Mac to reconnect" from a Mac that never would (#2927).
+    const { dataDir } = harness.deps.config;
+    await mkdir(join(dataDir, "cloudroom-preview"), { recursive: true });
+    await writeFile(join(dataDir, "cloudroom-mac-access.json"), JSON.stringify({ level: "full" }));
+    const macReport = async () => {
+      const previews = (service as unknown as { statusPreviews: { macReportDue: number; reportMacAccess: () => Promise<void> } }).statusPreviews;
+      previews.macReportDue = 0;
+      await previews.reportMacAccess();
+      await new Promise(resolve => setTimeout(resolve, 300));
+    };
+    await macReport();
+    expect(macReports).toEqual([]);
+    await writeFile(join(dataDir, "cloudroom-preview", "own-threads"), `${threads[0]!.id}\n`);
+    await macReport();
+    expect(macReports).toEqual([{ access: "full", problem: null }]);
 
     // A failed check is a connection problem, not proof of sleep: a running thread keeps its status.
     saveStatus(harness.deps.db, threads[1]!.id, "active");
@@ -1206,6 +1251,59 @@ it("a Teleport check whose cached sandbox address stopped answering wakes it aga
   }
 }, 20_000);
 
+it("vm run on a sandbox that slept at its cached address wakes it and runs once, and never sends a command that may have run again (#2958)", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  // The relay in front of a stopped VPS sandbox: Core's port refused the tunnel, or the tunnel dropped mid-request.
+  let reason = "", asleep = false, wakeHelps = true, wakes = 0;
+  const paths: string[] = [];
+  const relay = createServer((req, res) => {
+    if (asleep) { res.writeHead(502, { "Content-Type": "text/plain", "x-cloudroom-tunnel-error": "1" }); return void res.end(`cloudroom: ${reason}\n`); }
+    paths.push(req.url!);
+    res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ code: 0, stdout: "", stderr: "", truncated: false }));
+  });
+  const relayUrl = await listen(relay);
+  const websiteServer = createServer(async (req, res) => {
+    const input = await body(req);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (req.url === "/api/desktop/logins") return res.end(JSON.stringify({ claude: false, codex: false, pi: false, github: false }));
+    if (input.action === "awake") return res.end(JSON.stringify({ sandboxes: [], recheck_ms: 60_000 }));
+    if (input.action === "wake") { wakes++; asleep &&= !wakeHelps; }
+    res.end(JSON.stringify({ thread: input.thread, state: "awake", generation: wakes, issue: null, origin: relayUrl, token: "t".repeat(64) }));
+  });
+  const websiteUrl = await listen(websiteServer);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    const thread = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+    harness.deps.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_0", startRequestId: "start_0", model: "test-model", reasoning: "medium" }).run();
+    const run = async () => {
+      const response = await harness.app.request("/api/v1/cloudroom/vm/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ command: "true", threadId: thread.id }) });
+      return { status: response.status, message: (await response.json() as { message?: string }).message, wakes, runs: paths.length };
+    };
+    expect(await run()).toMatchObject({ status: 200, wakes: 1, runs: 1 });
+    // Never reached Core: woken and run in the same call.
+    [reason, asleep] = ["tunnel client aborted: Error: connect ECONNREFUSED 127.0.0.1:20042", true];
+    expect(await run()).toMatchObject({ status: 200, wakes: 2, runs: 2 });
+    // May have run: not sent again, but the next command wakes the sandbox first.
+    [reason, asleep] = ["tunnel reconnected mid-request", true];
+    expect(await run()).toMatchObject({ status: 503, message: expect.stringContaining("The command may have run, so it was not sent again."), wakes: 2, runs: 2 });
+    expect(await run()).toMatchObject({ status: 200, wakes: 3, runs: 3 });
+    // The caller's own abort says nothing about the address: it is kept.
+    await expect(service.runOnVm({ command: "true" }, thread.id, AbortSignal.abort())).rejects.toThrow();
+    expect(await run()).toMatchObject({ status: 200, wakes: 3, runs: 4 });
+    // Still refused once woken: one wake, and the command did not run.
+    [reason, asleep, wakeHelps] = ["tunnel client aborted: Error: connect ECONNREFUSED 127.0.0.1:20042", true, false];
+    expect(await run()).toMatchObject({ status: 503, message: "Its cloud sandbox could not be reached, even after waking it again. The command did not run.", wakes: 4, runs: 4 });
+    // Only commands reached Core, never an agent turn.
+    expect(new Set(paths)).toEqual(new Set(["/v1/vm/run"]));
+  } finally {
+    service.stop();
+    relay.close(); websiteServer.close();
+  }
+}, 20_000);
+
 it("Windows MCP paths and %VARIABLES% stay on this PC", async () => {
   const { WINDOWS_LOCAL_PATH } = await import("../../src/services/cloudroom/sandboxes.js");
   for (const local of ["C:\\tools\\server.js", "--root=D:/data", "\\\\server\\share", "%USERPROFILE%\\x", "%ProgramFiles(x86)%\\x", "%MCP_HOME2%"])
@@ -1225,6 +1323,54 @@ it("Mac-only MCP programs like xcrun stay on this Mac (#1244)", async () => {
     const found = Object.fromEntries((await macMcpServers()).filter(({ name }) => name in servers).map(({ name, server }) => [name, !server]));
     expect(found).toEqual({ xcode: true, build: true, apple: true, npx: false, xcrunner: false, remote: false });
   } finally { vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it("MCP sign-in names the cause when the server has no client registration, like Slack (#2867)", async () => {
+  const { startMcpSignIn } =
+    await import("../../src/services/cloudroom/mcp-login.js");
+  const resource = "https://mcp.slack.com/.well-known/oauth-protected-resource";
+  // Slack's published metadata: sign-in and token endpoints, no registration_endpoint.
+  const metadata: Record<string, object> = {
+    [resource]: {
+      resource: "https://mcp.slack.com",
+      authorization_servers: ["https://mcp.slack.com"],
+    },
+    "https://mcp.slack.com/.well-known/oauth-authorization-server": {
+      issuer: "https://mcp.slack.com",
+      authorization_endpoint: "https://slack.com/oauth/v2_user/authorize",
+      token_endpoint: "https://slack.com/api/oauth.v2.user.access",
+    },
+  };
+  const fetched: string[] = [];
+  vi.stubGlobal("fetch", async (url: string) => {
+    fetched.push(url);
+    const response = new Response(JSON.stringify(metadata[url] ?? {}), {
+      status: metadata[url] ? 200 : 401,
+      headers: { "www-authenticate": `Bearer resource_metadata="${resource}"` },
+    });
+    Object.defineProperty(response, "url", { value: url });
+    return response;
+  });
+  try {
+    await expect(
+      startMcpSignIn(
+        "slack",
+        { type: "http", url: "https://mcp.slack.com/mcp", headers: {} },
+        "http://127.0.0.1:1/callback",
+        { website: "https://www.cloudroom.dev", userId: "u", token: "t" },
+      ),
+    ).rejects.toMatchObject({
+      status: 400,
+      message:
+        "slack only lets apps registered with it sign in, so Cloudroom can't sign in to it from the cloud yet. If it takes an API key, give it one instead.",
+    });
+    expect(fetched).toEqual([
+      "https://mcp.slack.com/mcp",
+      ...Object.keys(metadata),
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it("exposes cloudCapacity in status, keeps concurrent/capacity wait notices, and clears them when capacity reopens, plan upgrades, or another thread sleeps", async () => {

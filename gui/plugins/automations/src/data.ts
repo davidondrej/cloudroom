@@ -50,8 +50,9 @@ export const AUTOMATION_RETRY_DELAYS_MS = [60_000, 15 * 60_000] as const;
 /** A run's error starts with this when its provider refused the work, say OpenAI's cybersecurity filter (run.ts). It
  *  fails the run, but never counts toward a pause: its retry runs on the other provider (ADR 20261119-091500). */
 export const REFUSED = "Refused: ";
-/** A script run's error starts with this when its room-cli got no answer from Cloudroom (script-runner.ts). It counts
- *  and retries as any failure, but a cron loop stays on while a paused loop would still try again (#2656). */
+/** A script run's error starts with this when its room-cli got no answer from Cloudroom (script-runner.ts), and an
+ *  agent run's when its machine didn't answer in time (run.ts, #2965). It counts and retries as any failure, but a cron
+ *  loop stays on while a paused loop would still try again (#2656). */
 export const UNAVAILABLE = "Cloudroom unavailable: ";
 // A paused loop tries again on its own (ADR 20261103-235500), like Cloud loops: 1 hour, 6 hours, then daily, until 10
 // failures in a row. Each try that fails adds one, so the count says how far along it is.
@@ -285,10 +286,9 @@ export function retryPausedAutomations(db: Db, now: number): string[] {
          next_run_at = CASE WHEN trigger_type = 'webhook' THEN NULL ELSE @now END,
          last_error = NULL,
          updated_at = @now
-       WHERE consecutive_failures < @stop AND (
-         (enabled = 0 AND last_error LIKE @mark
+       WHERE (enabled = 0 AND last_error LIKE @mark AND consecutive_failures < @stop
            AND (next_run_at <= @now OR (next_run_at IS NULL AND updated_at >= @since)))
-         OR (enabled = 1 AND last_error LIKE @unavailable AND consecutive_failures >= @max AND next_run_at <= @now))
+         OR (enabled = 1 AND last_error LIKE @unavailable AND consecutive_failures >= @max AND next_run_at <= @now)
        RETURNING project_id AS projectId`,
     )
     .all({
@@ -863,13 +863,12 @@ function recordAutomationFailure(
   const consecutiveFailures =
     automation.consecutiveFailures + (args.error.startsWith(REFUSED) ? 0 : 1);
   const pauseRetryAt = pausedRetryAt(consecutiveFailures, args.now);
-  // Our outage on a cron loop: where a pause would come, it stays on and waits as long as the pause would (ADR 0337).
-  // Webhook and once loops pause as before: their retries could replay a batch every minute.
+  // Our outage on a cron loop: where a pause would come, it stays on and waits as long as the pause would (ADR 0337),
+  // past 10 failures too, daily (#2965). Webhook and once loops pause as before: their retries could replay a batch.
   const held =
     args.error.startsWith(UNAVAILABLE) &&
     automation.triggerType === "schedule" &&
-    consecutiveFailures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES &&
-    pauseRetryAt !== null;
+    consecutiveFailures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES;
   // Turned off by hand while this run went on, it stays off: no pause mark, so it never tries again on its own.
   const paused =
     automation.enabled &&
@@ -879,7 +878,7 @@ function recordAutomationFailure(
     !automation.enabled || paused
       ? null
       : held
-        ? pauseRetryAt
+        ? (pauseRetryAt ?? args.now + PAUSE_RETRY_MS.at(-1)!)
         : args.retrySchedule
           ? args.now + automationRetryDelayMs(consecutiveFailures)
           : null;
@@ -1325,18 +1324,39 @@ export function countWaitingWakes(db: Db, threadId: string): number {
 }
 
 /** One-time loops whose run succeeded before `before`: timers and reminders that did their job. A failed or
- *  paused one stays, so its reason stays readable. */
+ *  paused one stays, so its reason stays readable, and so does one set to a time after that run (#3004): it hasn't.
+ *  An unreadable trigger stays too, so it can't stop the sweep. */
+const FINISHED_ONCE = `trigger_type = 'once' AND enabled = 0
+  AND last_run_status = 'succeeded' AND last_run_at < @before
+  AND CASE WHEN json_valid(trigger_config) THEN json_extract(trigger_config, '$.runAt') <= last_run_at END`;
+
 export function listFinishedOnceAutomations(
   db: Db,
   before: number,
 ): { projectId: string; automationId: string }[] {
   return db
     .prepare(
-      `SELECT project_id AS projectId, id AS automationId FROM automations
-       WHERE trigger_type = 'once' AND enabled = 0
-         AND last_run_status = 'succeeded' AND last_run_at < ?`,
+      `SELECT project_id AS projectId, id AS automationId FROM automations WHERE ${FINISHED_ONCE}`,
     )
-    .all(before) as { projectId: string; automationId: string }[];
+    .all({ before }) as { projectId: string; automationId: string }[];
+}
+
+/** Deletes one and its rows in one transaction, each statement checking it again: rescheduled since it was listed, it
+ *  stays. True when deleted. */
+export function deleteFinishedOnceAutomation(
+  db: Db,
+  args: { automationId: string; before: number },
+): boolean {
+  const params = { automationId: args.automationId, before: args.before };
+  return db.transaction(() => {
+    for (const table of ["automation_runs", "automation_thread_marks", "automation_review_threads"])
+      db.prepare(
+        `DELETE FROM ${table} WHERE automation_id IN (SELECT id FROM automations WHERE id = @automationId AND ${FINISHED_ONCE})`,
+      ).run(params);
+    return (
+      db.prepare(`DELETE FROM automations WHERE id = @automationId AND ${FINISHED_ONCE}`).run(params).changes === 1
+    );
+  })();
 }
 
 export function listRunningAutomationRuns(db: Db): AutomationRunRow[] {

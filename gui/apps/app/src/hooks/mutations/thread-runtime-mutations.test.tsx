@@ -177,6 +177,40 @@ describe("thread runtime mutations", () => {
     ).toEqual([makeQueuedMessage()]);
   });
 
+  it("reruns a plain create the server refused while its machine was not connected, but not a fork (#2733)", async () => {
+    const body = {
+      code: "host_unavailable",
+      message: "Windows PC is not connected (its daemon is reconnecting).",
+      retryable: true,
+    };
+    const refusal = new BbHttpError({ ...body, body, status: 502 });
+    vi.mocked(sdk.threads.spawn).mockRejectedValueOnce(refusal);
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(() => useCreateThread(), { wrapper });
+    const request = {
+      projectId: "project-1",
+      environment: { type: "project-default" as const },
+      input: [{ type: "text" as const, text: "Work", mentions: [] }],
+    };
+
+    await act(async () => {
+      await result.current.mutateAsync(request);
+    });
+    expect(sdk.threads.spawn).toHaveBeenCalledTimes(2);
+
+    vi.mocked(sdk.threads.spawn).mockRejectedValueOnce(refusal);
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          ...request,
+          originKind: "fork",
+          sourceThreadId: "thread-source",
+        }),
+      ).rejects.toBe(refusal);
+    });
+    expect(sdk.threads.spawn).toHaveBeenCalledTimes(3);
+  });
+
   it("keeps the existing timeline while an edit is pending and lets connected realtime own success", async () => {
     const { queryClient, wrapper } = createQueryClientTestHarness();
     const invalidateQueries = vi.spyOn(queryClient, "invalidateQueries");

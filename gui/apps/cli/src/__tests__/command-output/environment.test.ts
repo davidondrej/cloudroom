@@ -377,6 +377,84 @@ describe("room-cli environment command output", () => {
     );
   });
 
+  it("room-cli environment status waits while a parked worktree is rebuilt", async () => {
+    vi.useFakeTimers();
+    const status = vi
+      .fn()
+      .mockResolvedValueOnce({
+        outcome: "unavailable",
+        failure: {
+          code: "unknown",
+          workspacePath: "/tmp/environment",
+          message: "Being rebuilt. Try again in a moment.",
+        },
+      })
+      .mockResolvedValueOnce({
+        outcome: "available",
+        workspace: workspaceStatus,
+      });
+    const environment = vi.fn(async () =>
+      fixtures.makeEnvironment({
+        id: "env-restoring",
+        projectId: "proj-1",
+        hostId: "host-1",
+        lifecycle: { phase: "restoring", retireAt: null, teardown: null },
+      }),
+    );
+    stubServerApi({
+      "v1.environments.:id.status.$get": status,
+      "v1.environments.:id.$get": environment,
+    });
+
+    const command = runCommand(
+      ["environment", "status", "env-restoring"],
+      register,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    await command;
+
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(collectLogLines(vi.mocked(console.log))).toContain(
+      "State: dirty_uncommitted",
+    );
+    vi.useRealTimers();
+  });
+
+  it("room-cli environment status reads again when the rebuild ends between reads", async () => {
+    const status = vi
+      .fn()
+      .mockResolvedValueOnce({
+        outcome: "unavailable",
+        failure: {
+          code: "unknown",
+          workspacePath: "/tmp/environment",
+          message: "Being rebuilt. Try again in a moment.",
+        },
+      })
+      .mockResolvedValueOnce({
+        outcome: "available",
+        workspace: workspaceStatus,
+      });
+    stubServerApi({
+      "v1.environments.:id.status.$get": status,
+      "v1.environments.:id.$get": vi.fn(async () =>
+        fixtures.makeEnvironment({
+          id: "env-restored",
+          projectId: "proj-1",
+          hostId: "host-1",
+          lifecycle: { phase: "active", retireAt: null, teardown: null },
+        }),
+      ),
+    });
+
+    await runCommand(["environment", "status", "env-restored"], register);
+
+    expect(status).toHaveBeenCalledTimes(2);
+    expect(collectLogLines(vi.mocked(console.log))).toContain(
+      "State: dirty_uncommitted",
+    );
+  });
+
   it("room-cli environment status --json preserves the canonical response", async () => {
     const response = {
       outcome: "available",

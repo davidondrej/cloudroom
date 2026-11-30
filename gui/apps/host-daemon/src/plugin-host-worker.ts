@@ -1,5 +1,5 @@
-import { z } from "zod";
 import { isAbsolute } from "node:path";
+import { performance } from "node:perf_hooks";
 import { pathToFileURL } from "node:url";
 
 const HOST_WORKER_PROTOCOL_VERSION = 2;
@@ -225,6 +225,19 @@ function parseHostWatchEvent(value: unknown): HostWatchEvent | null {
   return { kind: value.kind, changes };
 }
 
+const ENV_NAME_PATTERN = /^[^=\x00]+$/u;
+
+function parseEnvVars(value: unknown): Record<string, string> | null {
+  const source = value ?? {};
+  if (!isRecord(source) || Array.isArray(source)) return null;
+  const parsed: Record<string, string> = Object.create(null);
+  for (const [key, entry] of Object.entries(source)) {
+    if (!ENV_NAME_PATTERN.test(key) || typeof entry !== "string") return null;
+    parsed[key] = entry;
+  }
+  return parsed;
+}
+
 function parseParentMessage(value: unknown): ParentMessage | null {
   if (!isRecord(value) || typeof value.type !== "string") return null;
   if (value.type === "dispose") return { type: "dispose" };
@@ -266,16 +279,14 @@ function parseParentMessage(value: unknown): ParentMessage | null {
     typeof value.callId === "string" &&
     typeof value.method === "string"
   ) {
-    const envVars = z
-      .record(z.string().regex(/^[^=\x00]+$/u), z.string())
-      .safeParse(value.envVars ?? {});
-    if (!envVars.success) return null;
+    const envVars = parseEnvVars(value.envVars);
+    if (envVars === null) return null;
     return {
       type: "call",
       callId: value.callId,
       method: value.method,
       input: value.input,
-      envVars: envVars.data,
+      envVars,
     };
   }
   return null;
@@ -593,10 +604,38 @@ async function handleCall(
 process.once("disconnect", () => void dispose());
 if (!process.connected) void dispose();
 
+function sendStartupErrorAndExit(error: string): void {
+  if (!process.connected || typeof process.send !== "function") {
+    process.exit(1);
+  }
+  const exitTimer = setTimeout(() => process.exit(1), 500);
+  try {
+    process.send({ type: "startup-error", error }, () => {
+      clearTimeout(exitTimer);
+      process.exit(1);
+    });
+  } catch {
+    clearTimeout(exitTimer);
+    process.exit(1);
+  }
+}
+
 try {
+  send({
+    type: "startup-stage",
+    stage: "importing",
+    protocolVersion: HOST_WORKER_PROTOCOL_VERSION,
+    pluginId,
+    generation,
+  });
+  const importStartedAtMs = performance.now();
   const imported = await import(pathToFileURL(artifactPath).href);
   if (disposing) process.exit(0);
   entry = parseEntry(imported.default);
+  const pluginLoadDurationMs = Math.max(
+    0,
+    Math.round(performance.now() - importStartedAtMs),
+  );
   process.on("message", (raw: unknown) => {
     const message = parseParentMessage(raw);
     if (message === null) return;
@@ -619,9 +658,9 @@ try {
     protocolVersion: HOST_WORKER_PROTOCOL_VERSION,
     pluginId,
     generation,
+    pluginLoadDurationMs,
   });
 } catch (error) {
   if (disposing) process.exit(1);
-  send({ type: "startup-error", error: errorMessage(error) });
-  process.exit(1);
+  sendStartupErrorAndExit(errorMessage(error));
 }

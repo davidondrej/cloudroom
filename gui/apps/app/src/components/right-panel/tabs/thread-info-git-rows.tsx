@@ -1,10 +1,11 @@
 import { useMemo } from "react";
-import type {
-  Environment,
-  GitBranchRefClassification,
-  Thread,
-  ThreadPullRequest,
-  WorkspaceStatus,
+import {
+  parkedEnvironmentMessage,
+  type Environment,
+  type GitBranchRefClassification,
+  type Thread,
+  type ThreadPullRequest,
+  type WorkspaceStatus,
 } from "@cloudroom/domain";
 import type { WorkspaceResolutionFailure } from "@cloudroom/host-daemon-contract";
 import {
@@ -411,7 +412,7 @@ export function GitStatusRow(props: {
     error: props.workspaceStatusError,
     workspaceUnavailable: props.workspaceUnavailable,
     workspaceDeleted: props.environment?.status === "destroyed",
-    workspaceParked: props.environment?.lifecycle.phase === "parked",
+    workspaceParked: parkedEnvironmentMessage(props.environment),
   });
 
   return (

@@ -1,11 +1,11 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
-import { COMPUTER } from "@cloudroom/domain";
 import { FixPrompt } from "@/components/ui/fix-prompt";
 import { isPhoneRelay, macIsOff } from "@/cloud/cloud-mode";
 import { crashFixPrompt, phoneCrashFixPrompt } from "@/lib/fix-prompts";
 
 const MISSING_CODE =
   /Importing a module script failed|Failed to fetch dynamically imported module|error loading dynamically imported module|Unable to preload CSS/i;
+const CHUNK_RELOAD_KEY = "cloudroom:chunk-reload";
 
 interface AppErrorBoundaryProps {
   children: ReactNode;
@@ -27,6 +27,17 @@ export class AppErrorBoundary extends Component<
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("[Cloudroom] the app crashed", error, info.componentStack);
+    if (macIsOff() && MISSING_CODE.test(error.message)) {
+      try {
+        const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY));
+        if (Date.now() - lastReload >= 60_000) {
+          sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()));
+          window.location.reload();
+        }
+      } catch {
+        // Ignore storage errors (private mode / tests).
+      }
+    }
   }
 
   override render(): ReactNode {
@@ -39,20 +50,18 @@ export class AppErrorBoundary extends Component<
         <div className="flex h-dvh w-full items-center justify-center bg-background p-6 text-foreground">
           <div className="w-full max-w-md rounded-lg border border-border bg-card p-6">
             <h1 className="text-base font-medium">
-              This screen needs your {COMPUTER}
+              Couldn&apos;t load this screen
             </h1>
             <p className="mt-2 text-sm text-muted-foreground">
-              Your phone hasn&apos;t saved this screen yet. Open Cloudroom on
-              your {COMPUTER}, open the app here once, and it will work with the{" "}
-              {COMPUTER}
-              off too. Your Cloud threads still work.
+              The app updated or your connection dropped. Reload to get the
+              latest version.
             </p>
             <button
               type="button"
               className="mt-4 w-full cursor-pointer rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground"
-              onClick={() => window.location.assign("/")}
+              onClick={() => window.location.reload()}
             >
-              Back to threads
+              Reload Cloudroom
             </button>
           </div>
         </div>

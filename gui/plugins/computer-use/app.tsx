@@ -70,15 +70,16 @@ function PermissionRows({
   const rpc = useRpc<typeof rpcContract>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [askedAccessibility, setAskedAccessibility] = useState(false);
   const rows = [
     { kind: "accessibility" as const, label: "Accessibility", need: "Required to see and control apps.", granted: permissions.accessibility },
     { kind: "screenRecording" as const, label: "Screen Recording", need: "Needed for screenshots.", granted: permissions.screenRecording },
   ];
-  const grant = async (kind: "accessibility" | "screenRecording") => {
+  const act = async (work: () => Promise<Settings>) => {
     setBusy(true);
     setError(null);
     try {
-      onChange?.(await rpc.call("requestPermission", { kind }));
+      onChange?.(await work());
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -94,12 +95,46 @@ function PermissionRows({
             <span className="text-xs text-muted-foreground">{row.granted ? "Granted" : row.need}</span>
           </span>
           {row.granted === false ? (
-            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void grant(row.kind)}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() =>
+                void act(async () => {
+                  const next = await rpc.call("requestPermission", {
+                    kind: row.kind,
+                  });
+                  if (row.kind === "accessibility") setAskedAccessibility(true);
+                  return next;
+                })
+              }
+            >
               Grant
             </Button>
           ) : null}
         </div>
       ))}
+      {askedAccessibility && permissions.accessibility === false ? (
+        // #2891: a toggle that looks on can belong to another Cloudroom build, so trust stays off.
+        <div className="flex items-start justify-between gap-3">
+          <p className="text-xs text-muted-foreground">
+            Turned on Cloudroom in System Settings → Privacy & Security →
+            Accessibility? Click Recheck. Still off with the toggle on? Select
+            Cloudroom, click − to remove it, then click + to add Cloudroom again
+            and turn it on. Then click Recheck.
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => void act(() => rpc.call("getSettings", null))}
+          >
+            Recheck
+          </Button>
+        </div>
+      ) : null}
       {error ? <p className="text-xs text-destructive">{error}</p> : null}
     </div>
   );
@@ -155,6 +190,7 @@ function BrowserControlSection({
   const fdaOk = browserControl.fullDiskAccess === true;
   const debugOk = browserControl.remoteDebugging === true;
   const debugUnknown = browserControl.remoteDebugging === null;
+  const fallbackPort = browserControl.fallbackPort ?? null;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -179,7 +215,7 @@ function BrowserControlSection({
               default
             </span>
           ) : null}
-          {browserControl.ready ? (
+          {browserControl.ready && fallbackPort === null ? (
             <span
               style={{
                 fontSize: 11,
@@ -210,9 +246,11 @@ function BrowserControlSection({
         {!browserControl.supported
           ? browserControl.reason ??
             `${browserControl.browserName} doesn't support background browser control.`
-          : browserControl.ready
-            ? `Agents can click and read your logged-in ${browserControl.shortName} tabs in the background without stealing focus.`
-            : `Lets agents click and read your logged-in ${browserControl.shortName} tabs in the background without stealing focus.`}
+          : fallbackPort !== null
+            ? `Agents can only reach a browser on port ${fallbackPort}, which may not be your ${browserControl.shortName} profile. Finish the steps below to use your logged-in ${browserControl.shortName} tabs.`
+            : browserControl.ready
+              ? `Agents can click and read your logged-in ${browserControl.shortName} tabs in the background without stealing focus.`
+              : `Lets agents click and read your logged-in ${browserControl.shortName} tabs in the background without stealing focus.`}
       </p>
 
       {browserControl.supported ? (

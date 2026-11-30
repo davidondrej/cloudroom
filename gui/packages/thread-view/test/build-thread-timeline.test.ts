@@ -1573,16 +1573,16 @@ describe("buildThreadTimelineFromEvents", () => {
         }),
         event.toolCallCompleted({
           seq: 3,
-          itemId: "plain-bash",
-          tool: "Bash",
-          arguments: { command: "ls" },
+          itemId: "plain-tool",
+          tool: "WebSearch",
+          arguments: { query: "ls" },
         }),
       ]),
     );
     expect(collectDelegationRows(presented)).toEqual([]);
     expect(collectToolRows(presented).map((row) => row.id)).toEqual([
       "thread-1:tool:presented-agent",
-      "thread-1:tool:plain-bash",
+      "thread-1:tool:plain-tool",
     ]);
   });
 

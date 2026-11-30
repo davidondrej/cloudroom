@@ -48,7 +48,22 @@ export function resolveEnvironmentWorkspaceDisplayKind(
   return "other";
 }
 
+/** Parked worktrees being rebuilt right now, by environment ID. */
+export const worktreeRestores = new Map<string, Promise<void>>();
+
 export function toEnvironmentResponse(row: EnvironmentRow): Environment {
+  const phase =
+    row.status === "destroyed"
+      ? "destroyed"
+      : row.teardownStatus !== null
+        ? "teardown"
+        : row.retireAt !== null
+          ? "retiring"
+          : row.parkedAt === null
+            ? "active"
+            : worktreeRestores.has(row.id)
+              ? "restoring"
+              : "parked";
   return {
     id: row.id,
     name: row.name,
@@ -64,16 +79,11 @@ export function toEnvironmentResponse(row: EnvironmentRow): Environment {
     status: row.status,
     environmentProviderId: row.environmentProviderId,
     lifecycle: {
-      phase:
-        row.status === "destroyed"
-          ? "destroyed"
-          : row.teardownStatus !== null
-            ? "teardown"
-            : row.retireAt !== null
-              ? "retiring"
-              : row.parkedAt !== null
-                ? "parked"
-                : "active",
+      phase,
+      // A failed rebuild leaves the folder parked and saves why here.
+      ...(phase === "parked" && row.teardownMessage !== null
+        ? { restoreError: row.teardownMessage }
+        : {}),
       retireAt: row.retireAt,
       teardown:
         row.teardownStatus === null

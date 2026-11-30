@@ -7,6 +7,7 @@ import {
   blurActiveKeyboardInputBeforeOverlayClose,
   blurActiveKeyboardInputWithin,
   getOverlayTriggerClassName,
+  OverlayTriggerHiddenContext,
   preventOverlayTriggerSelection,
 } from "./overlay-trigger.js";
 import { useIsCompactViewport } from "./hooks/use-compact-viewport.js";
@@ -116,6 +117,23 @@ export function useResponsiveOverlayBehavior() {
     presentation,
     supportsHover: presentation === "floating" && !isPointerCoarse,
   };
+}
+
+/** Closes a popover or menu whose trigger sits in an OverlayTriggerHiddenContext. */
+export function useCloseWhileTriggerHidden(
+  ctx: ResponsiveOverlayContextValue,
+): ResponsiveOverlayContextValue {
+  const hidden = React.useContext(OverlayTriggerHiddenContext);
+  const { open, onOpenChange } = ctx;
+  // A ref, so an inline onOpenChange that keeps the overlay open can't loop.
+  const onOpenChangeRef = React.useRef(onOpenChange);
+  React.useLayoutEffect(() => {
+    onOpenChangeRef.current = onOpenChange;
+  });
+  React.useEffect(() => {
+    if (hidden && open) onOpenChangeRef.current(false);
+  }, [hidden, open]);
+  return hidden && open ? { ...ctx, open: false } : ctx;
 }
 
 export function useResponsiveRoot(

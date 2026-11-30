@@ -227,6 +227,11 @@ const PUBLIC_MODEL_VENDORS = new Set([
   "synthetic", "venice",
 ]);
 const PUBLIC_MODEL_SENTINELS = new Set(["auto", "default", "best", "unknown", "opusplan"]);
+/** Cloudroom Agent's one model (plugins/provider-cloudroom-agent/server.ts), raw and as `modelName` shows it in `token_usage`. */
+const BUILTIN_MODELS = new Set([
+  "cloudroom/cloudroom-agent",
+  "Cloudroom Agent",
+]);
 const KILO_AUTO_MODES = new Set(["free", "frontier", "balanced", "efficient"]);
 const PUBLIC_MODEL_SUFFIX = /:(?:free|thinking|beta|exacto|nitro|floor|online|extended|high|medium|low|max|fast)$/i;
 const PUBLIC_MODEL_FAMILY =
@@ -236,6 +241,7 @@ const PUBLIC_MODEL_FAMILY =
 export function isPublicModel(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 120) return false;
+  if (BUILTIN_MODELS.has(trimmed)) return true;
   const cleaned = trimmed.replace(/\[\d+[km]\]$/i, "").replace(PUBLIC_MODEL_SUFFIX, "");
   // Reject ARNs, fine-tune IDs (`ft:...`), Ollama tags, or other private qualifiers.
   if (cleaned.includes(":")) return false;

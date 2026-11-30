@@ -9,6 +9,7 @@ import {
   keepOfflineCopy,
   macIsOff,
   macOffline,
+  registerPhoneWorker,
   reloadWhenMacGoesOffline,
 } from "./cloud/cloud-mode";
 import { installCloudServer } from "./cloud/cloud-server";
@@ -49,7 +50,6 @@ Error.stackTraceLimit = 50;
 // longer exist. Reload to pick up the new build, at most once per minute so a
 // truly missing file can't cause a reload loop.
 window.addEventListener("vite:preloadError", () => {
-  if (macIsOff()) return;
   const lastReload = Number(sessionStorage.getItem("cloudroom:preload-reload"));
   if (Date.now() - lastReload < 60_000) return;
   sessionStorage.setItem("cloudroom:preload-reload", String(Date.now()));
@@ -147,10 +147,14 @@ if (viewingOtherMac()) {
   render();
 } else if (isPhoneRelay()) {
   document.documentElement.dataset.cloudroomPhone = "true";
-  keepOfflineCopy();
   void macOffline().then((offline) => {
-    if (offline) installCloudServer();
-    else reloadWhenMacGoesOffline();
+    if (offline) {
+      installCloudServer();
+      registerPhoneWorker();
+    } else {
+      keepOfflineCopy();
+      reloadWhenMacGoesOffline();
+    }
     render();
   });
 } else {

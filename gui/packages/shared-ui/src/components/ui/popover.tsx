@@ -6,6 +6,7 @@ import { usePortalScopeProps } from "../../lib/portal-scope";
 import {
   type ResponsiveOverlayContextValue,
   COMPACT_SHEET_CONTENT_STYLE,
+  useCloseWhileTriggerHidden,
   useResponsiveRoot,
   MobileTrigger,
   ResponsiveDrawerShell,
@@ -15,8 +16,10 @@ import {
   blurActiveKeyboardInputBeforeOverlayOpen,
   getOverlayTriggerClassName,
   OverlayCloseFocusContext,
+  OverlayTriggerHiddenContext,
   preventOverlayTriggerSelection,
   useOverlayCloseFocus,
+  usePopperHiddenWithActivity,
 } from "./overlay-trigger.js";
 import { usePointerCoarse } from "./hooks/use-pointer-coarse.js";
 
@@ -38,10 +41,8 @@ function Popover({
   defaultOpen,
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Root>) {
-  const ctx = useResponsiveRoot(
-    controlledOpen,
-    controlledOnChange,
-    defaultOpen,
+  const ctx = useCloseWhileTriggerHidden(
+    useResponsiveRoot(controlledOpen, controlledOnChange, defaultOpen),
   );
 
   if (ctx.isCompactViewport) {
@@ -138,6 +139,8 @@ const PopoverContent = React.forwardRef<
     const returnFocusOnClose = useOverlayCloseFocus();
     const isPointerCoarse = usePointerCoarse();
     const scopeProps = usePortalScopeProps();
+    const setRefs = usePopperHiddenWithActivity(ref);
+    const triggerHidden = React.useContext(OverlayTriggerHiddenContext);
 
     React.useEffect(() => {
       if (!open || isCompactViewport || isPointerCoarse || !autoFocusRef)
@@ -177,10 +180,13 @@ const PopoverContent = React.forwardRef<
       );
     }
 
+    // Skip the exit animation: it would play at (0, 0) next to a hidden trigger.
+    if (triggerHidden) return null;
+
     return (
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content
-          ref={ref}
+          ref={setRefs}
           {...scopeProps}
           align={align}
           sideOffset={sideOffset}
@@ -193,7 +199,7 @@ const PopoverContent = React.forwardRef<
             returnFocusOnClose(event);
           }}
           className={cn(
-            "z-50 w-96 rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
+            "z-50 w-96 origin-(--radix-popover-content-transform-origin) rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
             className,
           )}
           {...props}

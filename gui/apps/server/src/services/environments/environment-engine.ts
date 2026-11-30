@@ -84,7 +84,10 @@ import {
 } from "../threads/thread-provisioning-environment.js";
 import { queueChildThreadTurnNotificationBestEffort } from "../threads/child-thread-notifications.js";
 import { isParentNotifiableChildThread } from "../threads/thread-parent.js";
-import { toEnvironmentResponse } from "./environment-response.js";
+import {
+  toEnvironmentResponse,
+  worktreeRestores as restores,
+} from "./environment-response.js";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "./environment-provider-ids.js";
 import {
   getEnvironmentProvider,
@@ -744,6 +747,8 @@ export function requestEnvironmentRemoval(
       .set({
         retireAt: Date.now(),
         teardownStatus: "running",
+        // Drops a failed rebuild's saved error: the removal owns this field now.
+        teardownMessage: null,
       })
       .where(eq(environments.id, environmentId))
       .run();
@@ -1270,7 +1275,6 @@ export function shortenWorktreeRetirement(
   deps.hub.notifyEnvironment(environmentId, ["metadata-changed"]);
 }
 
-const restores = new Map<string, Promise<void>>();
 // Worktrees rebuilt since their thread's last message. Lost on a restart, which only costs the note.
 const rebuilt = new Set<string>();
 const USE_STAMP_MS = 60 * 60_000;
@@ -1358,16 +1362,52 @@ export async function restoreParkedWorktree(
   const running = restores.get(row.id);
   if (running !== undefined) return running;
   const restore = rebuildParkedWorktree(deps, thread, row)
+    .finally(() => restores.delete(row.id))
     .catch((error: unknown) => {
-      throw new ApiError(
-        409,
-        "worktree_restore_failed",
-        `Cloudroom couldn't bring back this thread's worktree: ${errorMessage(error)}`,
-      );
-    })
-    .finally(() => restores.delete(row.id));
+      // Ends in a period: callers add how to retry.
+      const reason = errorMessage(error)
+        .trimEnd()
+        .replace(/(?<![.!?])$/u, ".");
+      const message = `Cloudroom couldn't bring back this thread's worktree: ${reason}`;
+      // Saved on the environment: it reports "parked" with this error (#2815).
+      if (restoreOwnsMessage(deps, row.id))
+        writeEnvironment(deps, row.id, { teardownMessage: message });
+      throw new ApiError(409, "worktree_restore_failed", message);
+    });
   restores.set(row.id, restore);
+  // It reports "restoring" until the rebuild writes its result.
+  deps.hub.notifyEnvironment(row.id, ["metadata-changed"]);
   return restore;
+}
+
+export const WORKTREE_CHECKOUT_MISSING = "worktree_checkout_missing";
+
+/** What to tell the user when an open Local worktree's folder lost its `.git` (#2876): the agent would work in a folder Git can't read. The folder is left as it is. */
+export function lostWorktreeCheckout(
+  deps: Pick<Deps, "config">,
+  row: EnvironmentRow,
+): string | null {
+  if (
+    row.status !== "ready" ||
+    row.teardownStatus !== null ||
+    row.parkedAt !== null ||
+    !isLocalWorktree(deps, row) ||
+    existsSync(path.join(row.path!, ".git"))
+  )
+    return null;
+  return `This thread's worktree at ${row.path} is no longer a Git checkout, so Cloudroom won't run the agent there. The folder was left as it is. ${
+    row.branchName === null
+      ? "Look for its work on the project's branches, then start a new thread."
+      : `Its committed work is on branch ${row.branchName}: start a new thread on that branch to continue.`
+  }`;
+}
+
+export function assertWorktreeCheckout(
+  deps: Pick<Deps, "config">,
+  row: EnvironmentRow,
+): void {
+  const lost = lostWorktreeCheckout(deps, row);
+  if (lost !== null) throw new ApiError(409, WORKTREE_CHECKOUT_MISSING, lost);
 }
 
 async function rebuildParkedWorktree(
@@ -1412,8 +1452,20 @@ async function rebuildParkedWorktree(
       `The worktree came back at ${result.path} instead of ${row.path}.`,
     );
   await restoreWorktreeWork(row.path, worktreeNotesDir(deps, row.id));
-  writeEnvironment(deps, row.id, { parkedAt: null });
+  writeEnvironment(deps, row.id, {
+    parkedAt: null,
+    ...(restoreOwnsMessage(deps, row.id) ? { teardownMessage: null } : {}),
+  });
   rebuilt.add(row.id);
+}
+
+/** True while no removal has started on this parked worktree, so a rebuild may save or clear its error in `teardownMessage`. */
+function restoreOwnsMessage(
+  deps: Pick<Deps, "db">,
+  environmentId: string,
+): boolean {
+  const row = getEnvironment(deps.db, environmentId);
+  return row?.parkedAt != null && row.teardownStatus === null;
 }
 
 type EnvironmentProvisionCommand =

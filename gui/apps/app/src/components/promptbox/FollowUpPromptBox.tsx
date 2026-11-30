@@ -1,4 +1,5 @@
 import type { IconName } from "@cloudroom/shared-ui/icon";
+import { OverlayTriggerHiddenContext } from "@cloudroom/shared-ui/overlay-trigger";
 import type { FollowUpSubmitMode } from "@cloudroom/client-core";
 import {
   memo,
@@ -708,7 +709,7 @@ function FollowUpPromptBoxWithComposer({
         : undefined,
     [canSwitchModel, cloudShortcutModels, execution, threadProviderId],
   );
-  const composerElement = (
+  const composerBody = (
     <div
       ref={composerInteractionRef}
       className="relative z-20"
@@ -823,6 +824,13 @@ function FollowUpPromptBoxWithComposer({
         </div>
       ) : null}
     </div>
+  );
+  // Hidden, not unmounted, while a question waits: close its popovers and
+  // menus, or they jump to the window's top-left corner.
+  const composerElement = (
+    <OverlayTriggerHiddenContext.Provider value={hasPendingInteraction}>
+      {composerBody}
+    </OverlayTriggerHiddenContext.Provider>
   );
 
   return (

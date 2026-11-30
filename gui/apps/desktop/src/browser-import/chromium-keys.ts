@@ -72,7 +72,7 @@ export function deriveChromiumKey(
 
 export async function readMacKeychainSecret(
   service: string,
-  account: string,
+  account: string | undefined,
   run: SecretCommandRunner = runSecretCommand,
 ): Promise<string> {
   const result = await run("/usr/bin/security", [
@@ -80,8 +80,7 @@ export async function readMacKeychainSecret(
     "-w",
     "-s",
     service,
-    "-a",
-    account,
+    ...(account ? ["-a", account] : []),
   ]);
   if (result.spawnError) {
     throw new BrowserImportError("keychainUnavailable", undefined, {
@@ -130,7 +129,7 @@ export async function resolveChromiumKeys(
   run: SecretCommandRunner = runSecretCommand,
 ): Promise<ChromiumKeyMaterial> {
   if (request.platform === "darwin") {
-    if (!request.keychainService || !request.keychainAccount)
+    if (!request.keychainService)
       throw new BrowserImportError("unsupportedPlatform");
     const secret = await readMacKeychainSecret(
       request.keychainService,

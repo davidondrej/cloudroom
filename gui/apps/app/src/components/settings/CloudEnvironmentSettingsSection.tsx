@@ -677,7 +677,7 @@ function McpCard({ inCloud, onSaved }: { inCloud: string[]; onSaved: (data: Clou
           ))}
           {signIn.error && (
             <p role="alert" className="border-t border-border px-4 py-2 text-xs text-destructive-text">
-              {errorText(signIn.error)}
+              {signIn.error}
             </p>
           )}
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-surface-recessed/40 px-4 py-2">

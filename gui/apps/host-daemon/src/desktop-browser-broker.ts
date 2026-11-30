@@ -2,6 +2,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   DESKTOP_BROWSER_BROKER_DESCRIPTOR_FILE,
@@ -17,6 +18,7 @@ import {
   type DesktopBrowserInstance,
   type DesktopBrowserResult,
 } from "@cloudroom/host-daemon-contract";
+import { isFsErrorWithCode } from "./fs-errors.js";
 
 interface Peer {
   socket: WebSocket;
@@ -259,7 +261,24 @@ export async function startDesktopBrowserBroker(options: {
       mode: 0o600,
       flag: "wx",
     });
-    await rename(temporaryPath, descriptorPath);
+    // Windows refuses to replace a file another process has open (the desktop
+    // app polls this one every 2 s), so retry briefly before failing startup (#2874).
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await rename(temporaryPath, descriptorPath);
+        break;
+      } catch (error) {
+        if (
+          attempt >= 20 ||
+          !(
+            isFsErrorWithCode(error, "EPERM") ||
+            isFsErrorWithCode(error, "EBUSY")
+          )
+        )
+          throw error;
+        await delay(100);
+      }
+    }
   } catch (error) {
     await rm(temporaryPath, { force: true });
     websocketServer.close();

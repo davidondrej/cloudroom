@@ -1,6 +1,7 @@
 import {
   closeSession,
   getAppSettings,
+  getLatestThreadSequence,
   getThread,
   listEvents,
   listQueuedThreadMessages,
@@ -12,9 +13,22 @@ import {
   HOST_DAEMON_PROTOCOL_VERSION,
   hostDaemonServerWsMessageSchema,
 } from "@cloudroom/host-daemon-contract";
-import { threadScope, turnScope, type ThreadEvent } from "@cloudroom/domain";
+import {
+  threadScope,
+  turnScope,
+  type ClientTurnRequestId,
+  type ThreadEvent,
+} from "@cloudroom/domain";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { settleDanglingBackgroundTasks } from "../../src/services/threads/background-task-reconciliation.js";
+import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
+import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
+import {
+  finalizeStoppedThread,
+  reconcileDaemonReportedThreads,
+  requestThreadStopForCurrentState,
+} from "../../src/services/threads/thread-lifecycle.js";
 import { runStartupRecoverySweep } from "../../src/services/system/periodic-sweeps.js";
 import {
   handleDaemonSocketClosed,
@@ -35,6 +49,7 @@ import {
   seedStoredEvent,
   seedThread,
   seedThreadFixture,
+  seedThreadRuntimeState,
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
@@ -595,7 +610,12 @@ describe("active thread disconnect reconciliation triggers", () => {
   // so each case reconnects 31 s after the drop (#1956).
   async function reopenSameInstance(
     harness: TestAppHarness,
-    args: { hostId: string; hostName: string; activeThreadIds: string[] },
+    args: {
+      hostId: string;
+      hostName: string;
+      activeThreadIds: string[];
+      turnEnded?: true;
+    },
   ): Promise<string> {
     await vi.advanceTimersByTimeAsync(31_000);
     const response = await harness.app.request("/internal/session/open", {
@@ -610,7 +630,10 @@ describe("active thread disconnect reconciliation triggers", () => {
         dataDir: "/tmp/host-daemon-active-same-instance",
         localApiPort: null,
         protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
-        activeThreads: args.activeThreadIds.map((threadId) => ({ threadId })),
+        activeThreads: args.activeThreadIds.map((threadId) => ({
+          threadId,
+          ...(args.turnEnded ? { turnEnded: true } : {}),
+        })),
       }),
     });
     expect(response.status).toBe(201);
@@ -716,6 +739,219 @@ describe("active thread disconnect reconciliation triggers", () => {
       });
       expect(getThread(harness.deps.db, thread.id)?.status).toBe("active");
       await vi.advanceTimersByTimeAsync(DAEMON_ACTIVE_WORK_DISCONNECT_GRACE_MS);
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("error");
+    });
+  });
+
+  it("keeps a turn that ended on the host, fails it if that end never lands, and settles it without its restart retry if it lands late (#2636)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, host, session, thread } = seedThreadFixture(
+        harness,
+        { thread: { status: "active" } },
+      );
+      const providerThreadId = "claude-session-1";
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId,
+        threadId: thread.id,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId,
+        threadId: thread.id,
+        turnId: "turn-1",
+      });
+      const [request] = listEvents(harness.deps.db, { threadId: thread.id })
+        .filter((row) => row.type === "client/turn/requested")
+        .map(
+          (row) => JSON.parse(row.data) as { requestId: ClientTurnRequestId },
+        );
+      if (request === undefined) throw new Error("expected a turn request");
+      seedStoredEvent(harness.deps, {
+        threadId: thread.id,
+        sequence: 4,
+        type: "turn/input/accepted",
+        scope: turnScope("turn-1"),
+        providerThreadId,
+        data: { providerThreadId, clientRequestId: request.requestId },
+      });
+      vi.useFakeTimers();
+      handleDaemonSocketClosed(harness.deps, { sessionId: session.id });
+      await vi.advanceTimersByTimeAsync(DAEMON_ACTIVE_WORK_DISCONNECT_GRACE_MS);
+      // The provider-retry plugin's restart retry: a nudge, since the agent took the input.
+      await retryFailedTurn(harness.deps, {
+        thread: getThread(harness.deps.db, thread.id) ?? thread,
+        request: {
+          turnRequestId: request.requestId,
+          sendAt: Date.now() + 60_000,
+          reason: "App restarted",
+        },
+      });
+
+      const sessionId = await reopenSameInstance(harness, {
+        hostId: host.id,
+        hostName: host.name,
+        activeThreadIds: [thread.id],
+        turnEnded: true,
+      });
+      harness.deps.hub.registerDaemon(
+        sessionId,
+        host.id,
+        createMockHubSocket(),
+      );
+
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("active");
+      // The turn's end never lands: the turn fails again, as a reconnect on main fails it.
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("error");
+
+      // Its success lands late after all: the turn settles.
+      const prepare = vi.spyOn(harness.db.$client, "prepare");
+      await harness.app.request("/internal/session/events", {
+        method: "POST",
+        headers: internalAuthHeaders(harness, { hostId: host.id }),
+        body: JSON.stringify({
+          sessionId,
+          eventGroups: groupHostDaemonEvents([
+            createTestDaemonEventEnvelope({
+              event: {
+                type: "turn/completed",
+                threadId: thread.id,
+                providerThreadId,
+                scope: turnScope("turn-1"),
+                status: "completed",
+              },
+            }),
+          ]),
+        }),
+      });
+      const sqls = prepare.mock.calls.map(([sql]) => String(sql));
+      prepare.mockRestore();
+      // It reads the latest request once.
+      expect(
+        sqls.filter((sql) => sql.includes("client/turn/requested")),
+      ).toHaveLength(1);
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("idle");
+
+      // The restart retry reaches dispatch: the turn it would redo recovered, so it doesn't run.
+      await runQueuedMessageDispatch(harness.deps, {
+        kind: "time-reached",
+        now: Date.now() + 120_000,
+      });
+      expect(
+        listEvents(harness.deps.db, { threadId: thread.id }).filter(
+          (row) => row.type === "client/turn/requested",
+        ),
+      ).toHaveLength(1);
+      expect(listQueuedThreadMessages(harness.deps.db, thread.id)).toEqual([]);
+    });
+  });
+
+  it("settles a late success with no restart retry to cancel, and only after a host loss (#2636)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, host, project, session, thread } =
+        seedActiveTurnThread(harness);
+      const failed = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "error",
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        threadId: failed.id,
+        turnId: "t-1",
+      });
+      vi.useFakeTimers();
+      handleDaemonSocketClosed(harness.deps, { sessionId: session.id });
+      await vi.advanceTimersByTimeAsync(DAEMON_ACTIVE_WORK_DISCONNECT_GRACE_MS);
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("error");
+
+      // Its end was in flight at reconnect, and its retry is still being scheduled, was declined or was cancelled.
+      const sessionId = await reopenSameInstance(harness, {
+        hostId: host.id,
+        hostName: host.name,
+        activeThreadIds: [],
+      });
+      const postCompleted = (threadId: string, turnId: string) =>
+        harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness, { hostId: host.id }),
+          body: JSON.stringify({
+            sessionId,
+            eventGroups: groupHostDaemonEvents([
+              createTestDaemonEventEnvelope({
+                event: {
+                  type: "turn/completed",
+                  threadId,
+                  providerThreadId: `provider-${turnId}`,
+                  scope: turnScope(turnId),
+                  status: "completed",
+                },
+              }),
+            ]),
+          }),
+        });
+      await postCompleted(thread.id, "turn-live-1");
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("idle");
+      // A thread that failed for another reason stays failed, as before.
+      await postCompleted(failed.id, "t-1");
+      expect(getThread(harness.deps.db, failed.id)?.status).toBe("error");
+    });
+  });
+
+  it("never fails a turn sent after a Stop inside the turn-end deadline (#2636)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, host, session, thread } =
+        seedActiveTurnThread(harness);
+      vi.useFakeTimers();
+      handleDaemonSocketClosed(harness.deps, { sessionId: session.id });
+      await vi.advanceTimersByTimeAsync(DAEMON_ACTIVE_WORK_DISCONNECT_GRACE_MS);
+      const sessionId = await reopenSameInstance(harness, {
+        hostId: host.id,
+        hostName: host.name,
+        activeThreadIds: [thread.id],
+        turnEnded: true,
+      });
+      harness.deps.hub.registerDaemon(
+        sessionId,
+        host.id,
+        createMockHubSocket(),
+      );
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("active");
+
+      // Stop, then a new message whose turn/started hasn't landed when the old deadline is due.
+      requestThreadStopForCurrentState(harness.deps, thread, environment);
+      finalizeStoppedThread(harness.deps, { threadId: thread.id });
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("idle");
+      const send = () =>
+        seedThreadRuntimeState(harness.deps, {
+          environmentId: environment.id,
+          providerThreadId: "provider-turn-live-1",
+          sequenceStart:
+            getLatestThreadSequence(harness.deps.db, { threadId: thread.id }) +
+            1,
+          threadId: thread.id,
+        });
+      send();
+      applyLoggedThreadLifecycleEvent(harness.deps, {
+        event: { type: "run.started" },
+        threadId: thread.id,
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("active");
+
+      // A newer request's unsent end replaces the deadline its predecessor armed.
+      const listEnded = () =>
+        reconcileDaemonReportedThreads(harness.deps, {
+          activeThreadIds: [thread.id],
+          turnEndedThreadIds: [thread.id],
+          hostId: host.id,
+          sameDaemonInstance: true,
+        });
+      await listEnded();
+      send();
+      await listEnded();
+      await vi.advanceTimersByTimeAsync(30_000);
       expect(getThread(harness.deps.db, thread.id)?.status).toBe("error");
     });
   });

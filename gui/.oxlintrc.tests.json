@@ -52,7 +52,6 @@
               "packages/provider-bridge-protocol/src/bridge-kit/runtime-json-rpc.test.ts": 1,
               "packages/tunnel-client/test/session.test.ts": 1,
               "plugins/environment-git-worktree/host.test.ts": 1,
-              "plugins/provider-codex/src/bridge/bridge.archived-rebuild.test.ts": 1,
               "plugins/provider-codex/src/bridge/bridge.zero-work-turn.test.ts": 1,
               "plugins/provider-pi/src/bridge/bridge.round2.test.ts": 4,
               "plugins/tasks/editor/editor.test.tsx": 2,

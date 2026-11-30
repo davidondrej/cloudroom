@@ -188,6 +188,15 @@ export function pluginFrontendDiagnosticRequiresFailureBanner(
   return diagnostic?.status === "failed";
 }
 
+export function pluginFrontendShortcutWarnings(
+  plugin: PluginListItem,
+  diagnostic: PluginFrontendDiagnostic | undefined,
+): readonly string[] {
+  return plugin.enabled && diagnostic?.status === "active"
+    ? diagnostic.shortcutWarnings
+    : [];
+}
+
 export function PluginDetailBanners({ plugin }: { plugin: PluginListItem }) {
   const frontendDiagnostics = useSyncExternalStore(
     subscribePluginFrontendDiagnostics,
@@ -196,12 +205,32 @@ export function PluginDetailBanners({ plugin }: { plugin: PluginListItem }) {
   );
   const frontendDiagnostic = frontendDiagnostics.get(plugin.id);
   const banner = pluginHealthBannerState(plugin, frontendDiagnostic);
-  if (banner === null) return null;
+  const shortcutWarnings = pluginFrontendShortcutWarnings(
+    plugin,
+    frontendDiagnostic,
+  );
+  if (banner === null && shortcutWarnings.length === 0) return null;
   return (
-    <PluginHealthBanner
-      plugin={banner.plugin}
-      runtimeStatus={pluginRuntimeStatusPresentation(banner.plugin)}
-    />
+    <>
+      {banner === null ? null : (
+        <PluginHealthBanner
+          plugin={banner.plugin}
+          runtimeStatus={pluginRuntimeStatusPresentation(banner.plugin)}
+        />
+      )}
+      {shortcutWarnings.length === 0 ? null : (
+        <PluginBannerBar
+          tone="warning"
+          icon="AlertTriangle"
+          title={
+            shortcutWarnings.length === 1
+              ? "Default shortcut ignored"
+              : "Default shortcuts ignored"
+          }
+          detail={shortcutWarnings.join(" ")}
+        />
+      )}
+    </>
   );
 }
 

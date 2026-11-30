@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { WorkspaceStatus } from "@cloudroom/domain";
+import {
+  parkedEnvironmentMessage,
+  type Environment,
+  type WorkspaceStatus,
+} from "@cloudroom/domain";
 import {
   makeWorkspaceMergeBase,
   makeWorkspaceStatus,
@@ -140,6 +144,27 @@ describe("workspace-status", () => {
       label: "Dirty",
       summary: "2 ahead of main",
     });
+  });
+
+  it("says a parked worktree is being rebuilt, or why its rebuild failed", () => {
+    const parked = (lifecycle: Environment["lifecycle"]) =>
+      getGitStatusDisplay(undefined, {
+        workspaceParked: parkedEnvironmentMessage({ lifecycle }),
+      });
+    expect(
+      parked({ phase: "restoring", retireAt: null, teardown: null }),
+    ).toEqual({
+      label: "Parked",
+      summary: "Being rebuilt. Try again in a moment.",
+    });
+    expect(
+      parked({
+        phase: "parked",
+        restoreError: "Rebuild failed: disk is full.",
+        retireAt: null,
+        teardown: null,
+      }).summary,
+    ).toBe("Rebuild failed: disk is full. Send the thread a message to retry.");
   });
 
   it("reports unavailable workspace status explicitly", () => {

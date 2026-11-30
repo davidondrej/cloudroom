@@ -27,12 +27,13 @@ You are the lead of a Workflow scan the user started on their own computer. It r
    When the prompt says `Free plan: at most N readers`, add `--max-readers N` to `slices`: it keeps the newest chats that fit.
    Every step below runs scripts with this `$py`.
    No working Python: stop. Tell the user the scan needs Python 3.8 or newer from python.org.
-   If it prints `0 slices`, tell the user no chats were found and stop. Read `$d/stats.json` (counts and `already_automated`). Also run `room-cli loop list` to see existing loops.
+   If it prints `0 slices`, tell the user no chats were found and stop. Read `$d/stats.json` (counts and `already_automated`). Also run `room-cli loop list --project "$ROOM_PROJECT_ID"` to see existing loops.
 2. **Readers:** one per slice, each in its own cloud sandbox, on the user's own login. Use your own agent: on Claude Code, `claude-code claude-haiku-5-5`; on Codex, `codex gpt-6.1-terra`.
    ```
    "$py" "$s/readers.py" spawn "$d" claude-code claude-haiku-5-5
    ```
    If it fails partway, run the same command again: it starts only the missing readers.
+   On the user's VPS it starts the first 3 only; `wait` starts the rest.
 3. **Wait:** run `"$py" "$s/readers.py" wait "$d"` with a 10-minute command timeout. Repeat until it prints `done`.
    Readers it names (no output, never started) read nothing. If it prints `N of M readers answered only: …` (such as a usage limit), archive the readers and stop: tell the user that line in plain words, such as when their limit resets. Never guess patterns without lines.
 4. **Patterns:** read all of `$d/lines.txt`, then run `"$py" "$s/readers.py" archive "$d"`. Find the top 3–4 patterns in how the user works: what they repeat most, their workflows, recurring problems. Lines tagged `agent-written` and work that already runs as a loop don't count. `wait` removes chat IDs a reader invented (not in its slice) and says how many.

@@ -130,3 +130,95 @@ it("lists granted threads in Settings and revokes one on click", async () => {
     input: { threadId: "thr_abc" },
   });
 });
+
+// #2891: a stale Accessibility entry keeps trust off after Grant.
+it("explains the stale Accessibility entry after a denied Grant and rechecks", async () => {
+  const settings = (accessibility: boolean) => ({
+    hostId: "mac",
+    status: {
+      platform: "darwin",
+      supported: true,
+      reason: null,
+      version: "0",
+      installed: true,
+      running: false,
+      permissions: { accessibility, screenRecording: true },
+    },
+    error: null,
+    grantedThreads: [],
+  });
+  let trusted = false;
+  const slot = renderSlot(
+    app.settingsSections[0]!,
+    {},
+    {
+      rpc: {
+        getSettings: async () => settings(trusted),
+        requestPermission: async () => settings(false),
+      },
+    },
+  );
+  await waitFor(() =>
+    expect(slot.getByRole("button", { name: "Grant" })).toBeTruthy(),
+  );
+  expect(slot.queryByRole("button", { name: "Recheck" })).toBeNull();
+  fireEvent.click(slot.getByRole("button", { name: "Grant" }));
+  await waitFor(() =>
+    expect(slot.getByText(/click − to remove it/)).toBeTruthy(),
+  );
+  trusted = true;
+  fireEvent.click(slot.getByRole("button", { name: "Recheck" }));
+  await waitFor(() =>
+    expect(slot.queryByRole("button", { name: "Grant" })).toBeNull(),
+  );
+  expect(slot.queryByText(/click − to remove it/)).toBeNull();
+});
+
+// #2968: only a second instance on a fallback port answers while the default profile is locked.
+it("names the fallback port instead of claiming the logged-in tabs", async () => {
+  const slot = renderSlot(
+    app.settingsSections[0]!,
+    {},
+    {
+      rpc: {
+        getSettings: async () => ({
+          hostId: "mac",
+          status: {
+            platform: "darwin",
+            supported: true,
+            reason: null,
+            version: "0",
+            installed: true,
+            running: false,
+            permissions: { accessibility: true, screenRecording: true },
+            browserControl: {
+              supported: true,
+              browserName: "Google Chrome",
+              shortName: "Chrome",
+              bundleId: "com.google.chrome",
+              isDefault: true,
+              inspectUrl: "chrome://inspect/#remote-debugging",
+              fullDiskAccess: false,
+              remoteDebugging: null,
+              fallbackPort: 9223,
+              ready: true,
+              reason: "Only a browser on port 9223 answers.",
+            },
+          },
+          error: null,
+          grantedThreads: [],
+        }),
+      },
+    },
+  );
+  await waitFor(() =>
+    expect(slot.getByText(/only reach a browser on port 9223/)).toBeTruthy(),
+  );
+  expect(slot.queryByText("Ready")).toBeNull();
+  expect(
+    slot.queryByText(/Agents can click and read your logged-in/),
+  ).toBeNull();
+  expect(
+    slot.getByRole("button", { name: "Open System Settings" }),
+  ).toBeTruthy();
+});

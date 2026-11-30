@@ -885,7 +885,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     }
 
     if (event.type === "provider/error" && event.willRetry !== true) {
-      pendingTurnStarts.delete(event.threadId);
+      // A thread error, such as Pi's failed compaction, does not end a turn start: the bridge's own `error` does (#2690).
+      if (event.scope.kind === "turn") {
+        pendingTurnStarts.delete(event.threadId);
+      }
       markHostedProviderSessionIdle(event.threadId);
     }
   }

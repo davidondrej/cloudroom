@@ -59,6 +59,8 @@ import {
   experimental_findCliExecutable as findCliExecutable,
   experimental_compareVersions as compareVersions,
   experimental_versionFrom as versionFrom,
+  experimental_describeProcessLimitHits as describeProcessLimitHits,
+  experimental_readProcessLimitCounters as readProcessLimitCounters,
   type ProviderRecoveryHint,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
@@ -1114,6 +1116,7 @@ function handleChildExit(
   roomThreadId: string,
   serial: number,
   info: CodexAppServerExitInfo,
+  limitsAtStart: ReturnType<typeof readProcessLimitCounters>,
 ): void {
   const session = currentSession(roomThreadId, serial);
   if (!session) {
@@ -1127,7 +1130,13 @@ function handleChildExit(
     "failed",
     `Codex exited unexpectedly (code ${info.code ?? "null"}, signal ${info.signal ?? "null"}), which stopped the command.`,
   );
-  const message = `codex app-server exited unexpectedly (code ${info.code ?? "null"}, signal ${info.signal ?? "null"})${info.stderrTail ? `: ${info.stderrTail}` : ""}`;
+  // Killed by a signal, directly or behind a shell (128 + n): name a process
+  // or memory limit that stopped processes since Codex started (#2432).
+  const limitHits =
+    info.signal !== null || (info.code ?? 0) > 128
+      ? describeProcessLimitHits(limitsAtStart, readProcessLimitCounters())
+      : null;
+  const message = `codex app-server exited unexpectedly (code ${info.code ?? "null"}, signal ${info.signal ?? "null"})${info.stderrTail ? `: ${info.stderrTail}` : ""}${limitHits ? `\n\n${limitHits}` : ""}`;
   sendThreadDeltas(
     session,
     openTurnIds.map((codexTurnId) => ({
@@ -1376,6 +1385,17 @@ async function constructThreadSession(
   args: ConstructThreadSessionArgs,
 ): Promise<ConstructedCodexSession> {
   const creationDeadline = Date.now() + THREAD_CREATION_BUDGET_MS;
+  // Seconds per startup step, appended to a new thread's startup timeout so a
+  // report shows which step stalled (#2881). Timings only: this text reaches
+  // telemetry. Resume is left out: the runtime gives up after 30 s, first.
+  const steps: string[] = [];
+  let step = "spawn";
+  let stepStartedAt = Date.now();
+  const nextStep = (name: string) => {
+    steps.push(`${step} ${((Date.now() - stepStartedAt) / 1000).toFixed(1)}s`);
+    step = name;
+    stepStartedAt = Date.now();
+  };
   const existing = sessionsByRoomThreadId.get(args.threadId);
   const decoded = decodeCodexOptions(args.options);
   sessionSerialCounter += 1;
@@ -1445,6 +1465,7 @@ async function constructThreadSession(
 
   let spawned: CodexAppServerConnection | null = null;
   try {
+    const limitsAtStart = readProcessLimitCounters();
     const connection = spawnChildConnection({
       recordThreadId: args.threadId,
       threadEnv: decoded.sessionOptions.envVars,
@@ -1452,10 +1473,12 @@ async function constructThreadSession(
         handleChildNotification(args.threadId, serial, method, params),
       onRequest: (method, params, responder) =>
         handleChildRequest(args.threadId, serial, method, params, responder),
-      onExit: (info) => handleChildExit(args.threadId, serial, info),
+      onExit: (info) =>
+        handleChildExit(args.threadId, serial, info, limitsAtStart),
     });
     spawned = connection;
     session.connection = connection;
+    nextStep("initialize");
 
     const codexVersion = await initializeChild(
       connection,
@@ -1465,6 +1488,7 @@ async function constructThreadSession(
         sendThreadDeltas(session, translator.takeLateSeedDeltas());
       },
     );
+    nextStep("setup");
     if (
       codexVersion === null ||
       compareVersions(codexVersion, CODEX_MCP_RELOAD_MINIMUM_VERSION) < 0
@@ -1602,6 +1626,7 @@ async function constructThreadSession(
       }
     }
 
+    nextStep(method);
     const result = await retryOnCodexError(
       () =>
         connection.request({
@@ -1628,6 +1653,7 @@ async function constructThreadSession(
           : null;
       throw guidance === null ? error : new Error(guidance);
     });
+    nextStep("finish");
     const codexThreadId = result.thread.id;
     session.codexThreadId = codexThreadId;
     if (args.request.kind !== "start") {
@@ -1673,6 +1699,16 @@ async function constructThreadSession(
       sessionsByRoomThreadId.delete(args.threadId);
     }
     session.closing = true;
+    if (
+      args.request.kind === "start" &&
+      error instanceof Error &&
+      error.message.startsWith("codex app-server did not answer ")
+    ) {
+      nextStep("");
+      error = new Error(
+        `${error.message} (startup steps: ${steps.join(", ")})`,
+      );
+    }
     await spawned?.kill();
     throw released ? new CodexSessionReleasedError(error) : error;
   }

@@ -451,7 +451,7 @@ function genericToolFields(
   };
 }
 
-function genericToolItem(
+export function genericToolItem(
   event: AcpToolCallUpdateEvent,
   title: string | undefined,
 ): AcpClassifiedToolCall {

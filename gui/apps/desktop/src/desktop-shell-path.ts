@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { posix } from "node:path";
 
 const MACOS_LOGIN_SHELL = "/bin/zsh";
 const TELEMETRY_OPT_OUT_VARS = [
@@ -130,6 +132,71 @@ function warnShellPathFallback(
   args.logger.warn(
     `Could not load the user shell PATH for the packaged desktop app: ${message}. Continuing with the inherited PATH.`,
   );
+}
+
+// Linux AppImage (#3010): AppRun prepends its mount ($APPDIR, $APPDIR/usr/sbin, $APPDIR/usr/lib, ...) to these, and an
+// update relaunch inherits the old app's env. Once that mount is dead, the PATH search stops at it, so Git, node and
+// even the next AppRun's `/usr/bin/env bash` fail ("Transport endpoint is not connected").
+const APPIMAGE_PATH_VARS = [
+  "PATH",
+  "LD_LIBRARY_PATH",
+  "XDG_DATA_DIRS",
+  "GSETTINGS_SCHEMA_DIR",
+  "CLOUDROOM_SHELL_PATH",
+] as const;
+
+function dropAppImageRoots(env: NodeJS.ProcessEnv, roots: string[]): void {
+  if (roots.length === 0) return;
+  const inRoot = (entry: string) =>
+    roots.some((root) => entry === root || entry.startsWith(`${root}/`));
+  for (const name of APPIMAGE_PATH_VARS) {
+    const value = env[name];
+    if (!value) continue;
+    const kept = value.split(":").filter((entry) => !inRoot(entry));
+    if (kept.some(Boolean)) env[name] = kept.join(":");
+    else delete env[name];
+  }
+}
+
+// This app's mount, as AppRun wrote it and resolved (a symlinked tmp dir).
+function ownAppImageRoots(env: NodeJS.ProcessEnv): string[] {
+  const appDir = env.APPDIR?.replace(/\/+$/u, "");
+  if (!appDir) return [];
+  try {
+    return [...new Set([appDir, realpathSync(appDir)])];
+  } catch {
+    return [appDir];
+  }
+}
+
+/**
+ * Startup, AppImage runs only: drop earlier AppRun roots (`X` then `X/usr/sbin` on PATH) that are this app's earlier
+ * mounts (same folder and `.mount_<name>` prefix), and keep this app's own.
+ */
+export function dropStaleAppImageMountPaths(env: NodeJS.ProcessEnv): void {
+  const own = ownAppImageRoots(env);
+  if (!env.APPIMAGE || own.length === 0) return;
+  const path = (env.PATH ?? "").split(":");
+  const roots = path.filter(
+    (entry, index) =>
+      path[index + 1] === `${entry}/usr/sbin` &&
+      !own.includes(entry) &&
+      // The runtime names mounts `.mount_` + the image name's first 6 characters + 6 random ones.
+      own.some((root) => {
+        const prefix = posix.basename(root).slice(0, -6);
+        return (
+          prefix.startsWith(".mount_") &&
+          posix.dirname(entry) === posix.dirname(root) &&
+          posix.basename(entry).startsWith(prefix)
+        );
+      }),
+  );
+  dropAppImageRoots(env, roots);
+}
+
+/** Update handoff: the next app and the updater's own commands must not inherit this app's mount. */
+export function dropOwnAppImageMountPaths(env: NodeJS.ProcessEnv): void {
+  if (env.APPIMAGE) dropAppImageRoots(env, ownAppImageRoots(env));
 }
 
 export async function ensurePackagedUserShellPath(

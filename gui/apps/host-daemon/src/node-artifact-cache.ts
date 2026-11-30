@@ -11,9 +11,86 @@ import {
 import { join } from "node:path";
 import { HOST_ARTIFACT_MAX_BYTES } from "@cloudroom/host-daemon-contract";
 import type { HostDaemonLogger } from "./logger.js";
+import { ServerResponseError } from "./server-client.js";
 import { sha256Hex } from "./sha256-hex.js";
 
 const DIGEST_PATTERN = /^[a-f0-9]{64}$/u;
+const TRANSIENT_ARTIFACT_FETCH_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EPROTO",
+  "ERR_SOCKET_CLOSED",
+  "ERR_STREAM_PREMATURE_CLOSE",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+  "UND_ERR_DESTROYED",
+  "UND_ERR_ABORTED",
+]);
+
+const retryableArtifactFetchErrors = new WeakSet<object>();
+
+function hasTransientFetchErrorCode(error: unknown): boolean {
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < 4 && typeof current === "object" && current !== null;
+    depth += 1
+  ) {
+    const code = Reflect.get(current, "code");
+    if (
+      typeof code === "string" &&
+      TRANSIENT_ARTIFACT_FETCH_ERROR_CODES.has(code)
+    ) {
+      return true;
+    }
+    current = Reflect.get(current, "cause");
+  }
+  return false;
+}
+
+function isTransientArtifactFetchError(error: unknown): boolean {
+  if (error instanceof ServerResponseError) {
+    return error.status === 429 || error.status >= 500;
+  }
+  if (typeof error === "object" && error !== null) {
+    const status = Reflect.get(error, "status");
+    if (typeof status === "number") {
+      return status === 429 || status >= 500;
+    }
+  }
+  if (error instanceof TypeError) {
+    // A malformed response (e.g. `Content-Length: invalid`) is a mismatch, not a network blip.
+    if (
+      error.cause instanceof Error &&
+      error.cause.name === "HTTPParserError"
+    ) {
+      return false;
+    }
+    return error.message === "fetch failed" || error.message === "terminated";
+  }
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return true;
+  }
+  return hasTransientFetchErrorCode(error);
+}
+
+export function isRetryableArtifactFetchError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    retryableArtifactFetchErrors.has(error)
+  );
+}
 
 type FetchNodeArtifact = (args: {
   digest: string;
@@ -104,10 +181,22 @@ async function ensureCachedNodeArtifactUnlocked(
   await mkdir(directory, { recursive: true });
   let lastMismatch = "unknown mismatch";
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const bytes = await args.fetchArtifact({
-      digest: args.digest,
-      byteLength: args.byteLength,
-    });
+    let bytes: Uint8Array;
+    try {
+      bytes = await args.fetchArtifact({
+        digest: args.digest,
+        byteLength: args.byteLength,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        isTransientArtifactFetchError(error)
+      ) {
+        retryableArtifactFetchErrors.add(error);
+      }
+      throw error;
+    }
     const mismatch = describeMismatch(args.digest, args.byteLength, bytes);
     if (mismatch !== null) {
       lastMismatch = mismatch;

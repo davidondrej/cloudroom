@@ -37,7 +37,14 @@ import {
   formatTimelinePath,
   getFileChangeAction,
   OWNERSHIP_CHANGE_VERBS,
+  plural,
 } from "./utils.js";
+import {
+  analyzeComputerUseChapter,
+  extractToolSummary,
+  isMacRemoteCommandRow,
+  parseComputerUseRow,
+} from "./computer-use.js";
 import {
   buildTimelineWorkSummaryLabelParts,
   type ThreadTimelineViewRow,
@@ -449,8 +456,43 @@ function mapExecutionTitle(
     );
   }
 
-  const onMac =
-    isCommand && /\b(room-cli|cloudroom) mac (run|pull|push)\b/.test(content);
+  const onMac = isMacRemoteCommandRow(row);
+  const cuAction = parseComputerUseRow(row);
+  if (cuAction) {
+    const label =
+      status === "pending" ? cuAction.pendingLabel : cuAction.completedLabel;
+    const segments: TimelineTitleSegment[] = [
+      seg(label, { shimmer: status === "pending" }),
+      seg(cuAction.target, { em: true, truncate: true }),
+    ];
+    if (cuAction.onMac) {
+      segments.push(seg(`on your ${COMPUTER}`, { accent: "muted" }));
+    }
+    return makeTitle(
+      segments,
+      [...badges, ...statusOrDurationDecos(status, row.startedAt, row.completedAt)],
+    );
+  }
+
+  const toolSummary = extractToolSummary(row);
+  if (toolSummary) {
+    const label =
+      status === "pending"
+        ? onMac
+          ? `Running on your ${COMPUTER}:`
+          : "Running"
+        : onMac
+          ? `Ran on your ${COMPUTER}:`
+          : "Ran";
+    return makeTitle(
+      [
+        seg(label, { shimmer: status === "pending" }),
+        seg(toolSummary, { em: true, truncate: true }),
+      ],
+      [...badges, ...statusOrDurationDecos(status, row.startedAt, row.completedAt)],
+    );
+  }
+
   const label =
     status === "pending"
       ? onMac
@@ -462,7 +504,9 @@ function mapExecutionTitle(
         ? onMac
           ? `Ran on your ${COMPUTER}:`
           : "Ran"
-        : "Ran tool";
+        : onMac
+          ? `Ran on your ${COMPUTER}:`
+          : "Ran tool";
 
   return makeTitle(
     [seg(label, { shimmer: status === "pending" }), contentSeg],
@@ -898,9 +942,6 @@ function mapWorkSummaryTitle(
 ): TimelineTitle {
   const isActive =
     row.kind === "bundle-summary" && options.isActiveLatestBundle === true;
-  const { verb, rest } = buildTimelineWorkSummaryLabelParts(row, {
-    active: isActive,
-  });
 
   let errorCount = 0;
   let interruptedCount = 0;
@@ -912,6 +953,32 @@ function mapWorkSummaryTitle(
     errorCount > 0 || interruptedCount > 0
       ? [{ kind: "summary-status", errorCount, interruptedCount }]
       : [];
+
+  const cuChapter = analyzeComputerUseChapter(row, { active: isActive });
+  if (cuChapter) {
+    const countLabel = plural(cuChapter.actionCount, "action");
+    if (options.summaryStyle === "background") {
+      return makeTitle(
+        [seg(`${cuChapter.headline} · ${countLabel}`, { truncate: true })],
+        decorations,
+        "summary",
+      );
+    }
+    const accent: TimelineTitleSegmentAccent | undefined = isActive
+      ? undefined
+      : "subtle";
+    return makeTitle(
+      [
+        seg(cuChapter.headline, { shimmer: isActive, accent, truncate: true }),
+        seg(countLabel, { accent: "muted" }),
+      ],
+      decorations,
+    );
+  }
+
+  const { verb, rest } = buildTimelineWorkSummaryLabelParts(row, {
+    active: isActive,
+  });
 
   if (options.summaryStyle === "background") {
     return makeTitle(

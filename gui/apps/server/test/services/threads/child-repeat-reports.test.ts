@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { threadScope, turnScope } from "@cloudroom/domain";
+import { eq } from "drizzle-orm";
+import { createQueuedThreadMessage, threads } from "@cloudroom/db";
+import { threadScope, turnScope, type QueuedMessageSystemNotice } from "@cloudroom/domain";
 import {
   isRepeatedChildReport,
+  isStaleChildReport,
   rememberChildReport,
   type ChildTurnReport,
 } from "../../../src/services/threads/child-thread-notifications.js";
+import { textInput } from "../../helpers/prompt-input.js";
 import { seedHostSession, seedProjectWithSource, seedStoredEvent, seedThread } from "../../helpers/seed.js";
 import { withTestHarness } from "../../helpers/test-app.js";
 
@@ -46,9 +50,40 @@ describe("repeated child reports", () => {
       expect(turn("Shipped.")).toBe(true); // the final reply after it
       expect(turn("Shipped.")).toBe(false);
       expect(turn(null, { turnStatus: "failed" })).toBe(true);
+      expect(turn(null, { turnStatus: "failed", failure: "Login expired." })).toBe(true);
+      expect(turn(null, { turnStatus: "failed", failure: " Login  expired." })).toBe(false); // the same cause (#700)
+      expect(turn(null, { turnStatus: "failed", failure: "Rate limited." })).toBe(true);
       expect(turn("Shipped.")).toBe(true);
       expect(turn("Shipped.", { turnId: undefined })).toBe(true); // no turn: never judged
       expect(turn("Shipped.", { parentThreadId: "thr_new_parent" })).toBe(true);
+    });
+  });
+
+  // F#5952: only a child's newest queued report wakes its parent.
+  it("drops a queued report a newer one covers, or a failure whose child runs again", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-stale" });
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+      const parent = seedThread(harness.deps, { projectId: project.id, title: "Parent" });
+      const [child, sibling] = ["Child", "Sibling"].map((title) =>
+        seedThread(harness.deps, { projectId: project.id, title, parentThreadId: parent.id }),
+      );
+      const queue = (kind: QueuedMessageSystemNotice["kind"], sequences: Record<string, number>) => {
+        const systemNotice = { kind, subject: null, childReport: { at: Date.now(), sequences } };
+        const row = createQueuedThreadMessage(harness.db, harness.deps.hub, {
+          threadId: parent.id, content: textInput("report"), model: "gpt-5", reasoningLevel: "medium",
+          permissionMode: "full", serviceTier: "default", waitingOn: null, sendAt: null,
+          payload: { kind: "inline" }, systemNotice,
+        });
+        return () => isStaleChildReport(harness.db, row, systemNotice);
+      };
+      const old = queue("child-completed", { [child!.id]: 1 });
+      const batch = queue("child-outcome-batch", { [child!.id]: 1, [sibling!.id]: 1 });
+      const failed = queue("child-failed", { [sibling!.id]: 1 });
+      const newer = queue("child-completed", { [child!.id]: 2 });
+      expect([old(), batch(), failed(), newer()]).toEqual([true, false, false, false]);
+      harness.db.update(threads).set({ status: "active" }).where(eq(threads.id, sibling!.id)).run();
+      expect([batch(), failed()]).toEqual([false, true]);
     });
   });
 });

@@ -764,21 +764,6 @@
       "dependsOn": ["//#ensure-native-modules", "topo"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/vitest.shared.ts"]
     },
-    "@cloudroom/integration-tests#e2e:mobile-backend": {
-      "cache": false,
-      "persistent": true,
-      "passThroughEnv": ["*"],
-      "dependsOn": [
-        "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build",
-        "topo"
-      ]
-    },
-    "@cloudroom/integration-tests#e2e:mobile-connect-stub": {
-      "cache": false,
-      "persistent": true,
-      "passThroughEnv": ["*"]
-    },
     "@cloudroom/integration-tests#test:smoke": {
       "dependsOn": [
         "//#ensure-native-modules",

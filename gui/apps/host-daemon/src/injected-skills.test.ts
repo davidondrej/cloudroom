@@ -14,7 +14,7 @@ import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import type { AgentRuntimeSkillRoot } from "@cloudroom/agent-runtime";
 import type {
   HostDaemonInjectedSkillSource,
@@ -173,6 +173,25 @@ async function seedStoredTree(
   return treeRootPath;
 }
 
+function countStoreReads(readSpy: MockInstance<typeof fs.readFile>): number {
+  const count = readSpy.mock.calls.filter(([file]) =>
+    String(file).includes("skill-store"),
+  ).length;
+  readSpy.mockClear();
+  return count;
+}
+
+function storedTreeFile(dataDir: string, treeHash: string, file: string) {
+  return path.join(
+    dataDir,
+    "runtime",
+    "skill-store",
+    treeHash,
+    "content",
+    file,
+  );
+}
+
 function createTreeSource(
   name: string,
   treeHash: string,
@@ -232,6 +251,81 @@ describe("injected skill staging", () => {
     ).resolves.toBe(0o755);
     expect(fetchSkillTree).toHaveBeenCalledTimes(1);
     expect(fetchSkillTree).toHaveBeenCalledWith(payload.treeHash);
+  });
+
+  it("reads an unchanged store tree once, and again only to rebuild its stage", async () => {
+    const dataDir = await makeTempDir();
+    const payload = createTreePayload("read-once");
+    const args = {
+      dataDir,
+      fetchSkillTree: async () => payload,
+      injectedSkillSources: [createTreeSource("read-once", payload.treeHash)],
+    };
+    const readSpy = vi.spyOn(fs, "readFile");
+    try {
+      const first = await stageInjectedSkillSources(args);
+      expect(countStoreReads(readSpy)).toBe(2);
+      await writeFile(
+        storedTreeFile(dataDir, payload.treeHash, "scripts/run.sh"),
+        "changed\n",
+      );
+      await expect(stageInjectedSkillSources(args)).resolves.toEqual(first);
+      expect(countStoreReads(readSpy)).toBe(0);
+
+      await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+      const rebuilt = await stageInjectedSkillSources(args);
+      expect(countStoreReads(readSpy)).toBe(2);
+      expect(rebuilt.catalogHash).not.toBe(first.catalogHash);
+      await expect(
+        readFile(
+          path.join(
+            requireSkillRoot(rebuilt.skillRoots).path,
+            "read-once/scripts/run.sh",
+          ),
+          "utf8",
+        ),
+      ).resolves.toBe("changed\n");
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it("rebuilds a stage removed mid-call only from store bytes that still match it", async () => {
+    const dataDir = await makeTempDir();
+    const payload = createTreePayload("raced-stage");
+    const args = {
+      dataDir,
+      fetchSkillTree: async () => payload,
+      injectedSkillSources: [createTreeSource("raced-stage", payload.treeHash)],
+    };
+    const first = await stageInjectedSkillSources(args);
+    const realAccess = fs.access.bind(fs);
+    // The first stage check still sees the stage; it is gone by the write.
+    const removeStageMidCall = async () => {
+      await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+      let seen = false;
+      return vi.spyOn(fs, "access").mockImplementation(async (target, mode) => {
+        if (seen || !String(target).endsWith("catalog.json")) {
+          return realAccess(target, mode);
+        }
+        seen = true;
+      });
+    };
+    let access = await removeStageMidCall();
+    try {
+      await expect(stageInjectedSkillSources(args)).resolves.toEqual(first);
+      access.mockRestore();
+      await writeFile(
+        storedTreeFile(dataDir, payload.treeHash, "scripts/run.sh"),
+        "changed\n",
+      );
+      access = await removeStageMidCall();
+      await expect(stageInjectedSkillSources(args)).rejects.toThrow(
+        "Stored skill tree changed on disk",
+      );
+    } finally {
+      access.mockRestore();
+    }
   });
 
   it("surfaces a failed required tree pull instead of silently skipping it", async () => {
@@ -387,7 +481,18 @@ describe("injected skill staging", () => {
       residents.map(({ payload }) => seedStoredTree(dataDir, payload)),
     );
     const oldestRoot = residentRoots[0];
-    if (!oldestRoot) throw new Error("Expected an oldest resident tree");
+    const oldestResident = residents[0];
+    if (!oldestRoot || !oldestResident) {
+      throw new Error("Expected an oldest resident tree");
+    }
+    const oldestArgs = {
+      dataDir,
+      fetchSkillTree: async () => oldestResident.payload,
+      injectedSkillSources: [
+        createTreeSource(oldestResident.name, oldestResident.payload.treeHash),
+      ],
+    };
+    await stageInjectedSkillSources(oldestArgs);
     const oldest = new Date(1);
     await utimes(path.join(oldestRoot, ".last-used"), oldest, oldest);
 
@@ -412,6 +517,16 @@ describe("injected skill staging", () => {
     await expect(
       lstat(path.join(dataDir, "runtime", "skill-store", payload.treeHash)),
     ).resolves.toBeDefined();
+
+    // Its cached digests went with it: a peer's new copy is read again.
+    await seedStoredTree(dataDir, oldestResident.payload);
+    const readSpy = vi.spyOn(fs, "readFile");
+    try {
+      await stageInjectedSkillSources(oldestArgs);
+      expect(countStoreReads(readSpy)).toBe(2);
+    } finally {
+      readSpy.mockRestore();
+    }
   });
 
   it("exempts in-flight tree hashes from garbage collection", async () => {

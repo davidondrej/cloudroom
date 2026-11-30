@@ -7,7 +7,6 @@ import {
 import {
   waitForHostConnected,
   waitForHostDisconnected,
-  waitForThreadOutputContaining,
   waitForThreadStatus,
 } from "../../helpers/assertions.js";
 import { withHarness } from "../../helpers/harness.js";
@@ -17,6 +16,7 @@ import {
   RECOVERY_TEST_TIMEOUT_MS,
   RECOVERY_TIMEOUT_MS,
   STOP_DELAY_TEXT,
+  sendEchoAndWaitForIdle,
 } from "./shared.js";
 
 describe.sequential("fake provider active crash recovery integration", () => {
@@ -67,19 +67,10 @@ describe.sequential("fake provider active crash recovery integration", () => {
           RECOVERY_TIMEOUT_MS,
         );
 
-        await sendTextMessage(harness.api, thread.id, {
-          text: "recovered after crash",
-        });
-        await waitForThreadOutputContaining(
+        await sendEchoAndWaitForIdle(
           harness.api,
           thread.id,
           "recovered after crash",
-          RECOVERY_TIMEOUT_MS,
-        );
-        await waitForThreadStatus(
-          harness.api,
-          thread.id,
-          "idle",
           RECOVERY_TIMEOUT_MS,
         );
 

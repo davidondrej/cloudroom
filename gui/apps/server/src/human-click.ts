@@ -296,17 +296,20 @@ export function installHumanClick(
       !verifier.enabled ||
       approved.has(context.req.raw) ||
       verifier.verify(header, method, path) ||
-      // A signed-in phone may change Mac access or answer an app-only card (GPU), nothing else.
+      // A signed-in phone may change Mac or Thread access or answer an app-only card (GPU), nothing else.
       // The relay runs in this process; a machine on the relay is not a person.
-      ((action === "mac-access" || action === "interaction-respond") &&
+      ((action === "mac-access" ||
+        action === "thread-access" ||
+        action === "interaction-respond") &&
         getGateAuthKind(context) === "session" &&
         deps.callerProofs.isInternal(context.req.header(CALLER_TOKEN_HEADER)));
     context.set(HUMAN_CLICK_CONTEXT_KEY, human);
-    // Mac access and interaction responses check for themselves: only raising Mac access or answering an app-only card needs a click.
+    // Mac and Thread access and interaction responses check for themselves: only raising either access or answering an app-only card needs a click.
     if (
       human ||
       action === null ||
       action === "mac-access" ||
+      action === "thread-access" ||
       action === "interaction-respond"
     )
       return next();

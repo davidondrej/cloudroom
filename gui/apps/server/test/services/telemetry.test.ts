@@ -432,6 +432,25 @@ describe("telemetry service", () => {
         name: "first_response",
         properties: { execution: "local", is_child_thread: false, message_source: "thread_send", ms: 100, provider: "pi", sandbox_woke: null, model: "openrouter/anthropic/claude-opus-5-5[1m]" },
       });
+      // Cloudroom Agent's built-in model stays named (#2841); other names under its prefix don't.
+      for (const model of [
+        "cloudroom/cloudroom-agent",
+        "Cloudroom Agent",
+        "cloudroom/secret-model",
+      ]) {
+        telemetry.capture({
+          name: "first_response",
+          properties: {
+            execution: "local",
+            is_child_thread: false,
+            message_source: "thread_send",
+            ms: 100,
+            provider: "cloudroom-agent",
+            sandbox_woke: null,
+            model,
+          },
+        });
+      }
 
       const [batch] = await batches(telemetry);
       expect(batch!.events.map((event) => ({
@@ -451,6 +470,27 @@ describe("telemetry service", () => {
         { name: "first_response", provider: "pi", model: "custom", from: undefined, to: undefined },
         { name: "token_usage", provider: "claude-code", model: "Opus 5.5", from: undefined, to: undefined },
         { name: "first_response", provider: "pi", model: "openrouter/anthropic/claude-opus-5-5[1m]", from: undefined, to: undefined },
+        {
+          name: "first_response",
+          provider: "cloudroom-agent",
+          model: "cloudroom/cloudroom-agent",
+          from: undefined,
+          to: undefined,
+        },
+        {
+          name: "first_response",
+          provider: "cloudroom-agent",
+          model: "Cloudroom Agent",
+          from: undefined,
+          to: undefined,
+        },
+        {
+          name: "first_response",
+          provider: "cloudroom-agent",
+          model: "custom",
+          from: undefined,
+          to: undefined,
+        },
       ]);
     } finally {
       db.$client.close();

@@ -618,6 +618,7 @@ export class CloudMessaging {
     }
     // A retry can start from the sign-in resume and a click at once; only the first one past the awaits sends.
     if (command(this.rt.host.db, `first_${threadId}`)?.state !== "failed") return;
+    this.rt.resetStartClocks(threadId);
     this.rt.host.db.transaction((tx) => {
       saveCommandState(tx, threadId, `first_${threadId}`, "sending");
       saveBinding(tx, threadId, { error: null });

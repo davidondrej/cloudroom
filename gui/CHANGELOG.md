@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 177
+
+Stalled subagents now speak up (2026-11-30)
+
+### Changes
+
+- A parent agent now hears once when a subagent never starts or goes silent, so it never waits blind.
+- A computer you pick with Remember for a Cloud thread stays picked after its sandbox sleeps.
+- On Windows, no console window flashes when the app starts, and tools a closed Claude Code left behind no longer block every turn.
+- The phone app opens when your Mac is off or its lid just closed, instead of showing an old screen.
+- The Director now starts on an agent you are signed in to, with a strong model.
+- Pi updates now update the copy Cloudroom actually runs.
+- Popovers, tooltips, and the command palette open instantly and never get stuck in the window's corner. Onboarding follows your system's dark mode.
+- Security fixes.
+
 ## 176
 
 Pick the computer that runs it (2026-11-29)

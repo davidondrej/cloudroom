@@ -479,3 +479,28 @@ it("keeps an exec that outlives its turn open as background work until it exits 
   });
   expect(steps()).toEqual([...ran, "turn.boundary", "item.close:stopped"]);
 });
+
+it("names each startup step's time when thread/start never answers (#2881)", async () => {
+  const requestLogPath = join(workspaceDir, "requests.jsonl");
+  stubFakeAppServer({ stallThreadStart: true, requestLogPath });
+  harness = createBridgeJsonRpcTestHarness(handleLine);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    harness.sendRequest(1, "thread/start", {
+      threadId: THREAD_ID,
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: { ...FULL_ACCESS_SESSION_OPTIONS },
+    });
+    await vi.waitFor(() => {
+      expect(readFileSync(requestLogPath, "utf8")).toContain('"thread/start"');
+    });
+    await vi.advanceTimersByTimeAsync(110_000);
+  } finally {
+    vi.useRealTimers();
+  }
+  const response = await harness.waitForResponse(1);
+  expect(response.error?.message).toMatch(
+    /did not answer thread\/start within \d+ms \(startup steps: spawn \d+\.\ds, initialize \d+\.\ds, setup \d+\.\ds, thread\/start 1\d\d\.\ds\)$/,
+  );
+}, 30_000);

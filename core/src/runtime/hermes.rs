@@ -19,6 +19,7 @@ pub(super) const HERMES: cursor::Flavor = cursor::Flavor {
     cumulative_text: false,
 };
 const DATABASE: &str = "state.db";
+const LIST_PAGES: usize = 40;
 /// The efforts Local threads offer for Hermes (provider-acp).
 pub const REASONING_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
@@ -62,15 +63,40 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
     } else {
         "session/new"
     };
-    let (id, session) = cursor::attach(handle, "Hermes", method, params).await?;
-    // Hermes answers a load of a session it doesn't have with `{}`; a real session always has modes.
-    if session["modes"].is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("Hermes no longer has session {id} in ~/.hermes/{DATABASE}"),
-        ));
-    }
     let requested = handle.profile.model.as_str();
+    let (id, session) = cursor::attach(handle, "Hermes", method, params)
+        .await
+        .map_err(|error| match error.kind() {
+            // Hermes rejected a new session before it could switch to the chosen model.
+            io::ErrorKind::InvalidInput if handle.resume.is_none() && requested != "default" => {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}. Hermes opens every new session with the default provider in ~/.hermes/config.yaml before it switches to {requested}, so that provider's sign-in must work too."
+                    ),
+                )
+            }
+            _ => error,
+        })?;
+    // A real session always has modes. Hermes answers `{}` both for a session it doesn't have and for one it can't
+    // rebuild, as when the sign-in to its provider failed; only its session list tells the two apart.
+    if session["modes"].is_null() {
+        return Err(match listed(handle, &id).await {
+            Ok(false) => io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Hermes no longer has session {id} in ~/.hermes/{DATABASE}"),
+            ),
+            Ok(true) => io::Error::other(format!(
+                "Hermes still has session {id} but could not open it, usually because the sign-in to its provider failed. Sign in to Hermes again where its login comes from (Cloudroom copies your Mac's Hermes login to a Cloud sandbox when it next wakes; on your own server, sign in on that host), then retry. The session is kept."
+            )),
+            Err(error) => io::Error::new(
+                error.kind(),
+                format!(
+                    "Hermes could not open session {id} or check that it still has it: {error}"
+                ),
+            ),
+        });
+    }
     if requested != "default" && session["models"]["currentModelId"] != requested {
         handle
             .call(
@@ -94,6 +120,25 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
             .await?;
     }
     Ok(id)
+}
+
+/// Whether Hermes still lists session `id`, page by page (it lists up to 1,000, 50 a page).
+async fn listed(handle: &Handle, id: &str) -> io::Result<bool> {
+    let mut params = json!({});
+    for _ in 0..LIST_PAGES {
+        let page = handle.call("session/list", params).await?;
+        let sessions = page["sessions"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("Hermes returned no session list"))?;
+        if sessions.iter().any(|session| session["sessionId"] == id) {
+            return Ok(true);
+        }
+        let Some(cursor) = page["nextCursor"].as_str() else {
+            return Ok(false);
+        };
+        params = json!({"cursor":cursor});
+    }
+    Err(io::Error::other("Hermes lists too many sessions to check"))
 }
 
 pub(super) fn validate(

@@ -60,7 +60,7 @@
     "ghostty-web": "0.4.0",
     "jotai": "^2.19.0",
     "jotai-family": "^1.0.1",
-    "katex": "^0.16.22",
+    "katex": "^0.19.1",
     "mermaid": "^11.16.1",
     "pptx-preview": "^1.0.7",
     "react": "^19.0.0",

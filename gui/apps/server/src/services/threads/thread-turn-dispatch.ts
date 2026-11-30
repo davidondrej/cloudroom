@@ -7,7 +7,11 @@ import type {
   ThreadTurnInitiator,
 } from "@cloudroom/domain";
 import { getThread, type DbTransaction, type EnvironmentRow } from "@cloudroom/db";
-import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
+import type {
+  AppDeps,
+  LoggedPendingInteractionWorkSessionDeps,
+} from "../../types.js";
+import { assertWorktreeCheckout } from "../environments/environment-engine.js";
 import {
   goneThreadEnvironmentDetails,
   throwEnvironmentNotReady,
@@ -39,12 +43,15 @@ interface DispatchTurnDuringReprovisionArgs {
   thread: Thread;
 }
 
+/** The gate before every turn start: a send, a queue drain, a compaction, an edit's re-send, a parent's notice. */
 export function requireReadyThreadEnvironment(
+  deps: Pick<AppDeps, "config">,
   environment: EnvironmentRow,
 ): ReadyThreadEnvironment {
   if (environment.status !== "ready" || !environment.path) {
     throwEnvironmentNotReady(environment);
   }
+  assertWorktreeCheckout(deps, environment);
 
   return {
     ...environment,

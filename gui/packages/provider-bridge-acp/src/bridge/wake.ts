@@ -42,6 +42,8 @@ export interface AcpWake {
   promptEnded(): void;
   /** The turn ended, or a prompt took it over. */
   end(): void;
+  /** A prompt failed or was stopped, so stray late output must not reopen the thread. */
+  disarm(): void;
 }
 
 /**
@@ -112,6 +114,12 @@ export function createAcpWake(hooks: AcpWakeHooks): AcpWake {
       promptEndedAt = Date.now();
     },
     end() {
+      clearTimeout(timer);
+      timer = undefined;
+      runningCalls.clear();
+    },
+    disarm() {
+      promptEndedAt = undefined;
       clearTimeout(timer);
       timer = undefined;
       runningCalls.clear();

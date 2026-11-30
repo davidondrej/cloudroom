@@ -413,7 +413,8 @@ export async function inspectBrowserControl(
   }
 
   let remoteDebugging: boolean | null = false;
-  let fallbackPortLive = false;
+  // A live 9222/9223 can be a second instance with another profile, so it never counts as the default's (#2968).
+  let fallbackPort: number | null = null;
 
   if (activePortText) {
     const firstLine = activePortText.split(/\r?\n/, 1)[0]?.trim() ?? "";
@@ -426,8 +427,7 @@ export async function inspectBrowserControl(
   if (remoteDebugging !== true) {
     for (const port of [9222, 9223]) {
       if (await httpProbe(port)) {
-        remoteDebugging = true;
-        fallbackPortLive = true;
+        fallbackPort = port;
         break;
       }
     }
@@ -439,14 +439,17 @@ export async function inspectBrowserControl(
     remoteDebugging = null;
   }
 
-  const ready =
-    remoteDebugging === true &&
-    (platform !== "darwin" || fullDiskAccess !== false || fallbackPortLive);
-  const reason = ready
-    ? null
-    : activePortBlocked || fullDiskAccess === false
+  const ready = remoteDebugging === true || fallbackPort !== null;
+  const fix =
+    activePortBlocked || fullDiskAccess === false
       ? `macOS blocks ${browser.shortName}'s debug port without Full Disk Access.`
       : `Turn on remote debugging at ${browser.inspectUrl}.`;
+  const reason =
+    remoteDebugging === true
+      ? null
+      : fallbackPort !== null
+        ? `Only a browser on port ${fallbackPort} answers. It may not be your ${browser.shortName} profile with your logged-in tabs. ${fix}`
+        : fix;
 
   return {
     supported: true,
@@ -457,6 +460,7 @@ export async function inspectBrowserControl(
     inspectUrl: browser.inspectUrl,
     fullDiskAccess,
     remoteDebugging,
+    fallbackPort,
     ready,
     reason,
   };

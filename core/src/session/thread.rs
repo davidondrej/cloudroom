@@ -83,7 +83,7 @@ const COMPACT_THEN: &str = "Keep going with your task. If it's done, say what we
 const SPAWN_NOTE: &str = "Started in this sandbox and folder. Keep working: Cloudroom sends you a message each time it finishes a turn.";
 const STARTING_NOTE: &str = "Still starting: Cloudroom keeps starting it, and `thread archive --self` waits up to 75 s for it to start.";
 const CANCELLED_NOTE: &str = "The children in cancelled_starts were still starting after 75 s. This archive stopped waiting, so they may not get their prompt.";
-const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code (commits and uncommitted changes, without gitignored files or dependencies; nested Git repos arrive empty or without history), on its own branch. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
+const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code (commits and uncommitted changes, without dependencies or gitignored files except your allowed `.env` files; nested Git repos arrive empty or without history), on its own branch. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
 /// What `thread tell` answers once its message is steered, unconfirmed or queued: for a subagent, which reports back,
 /// or for another thread, which doesn't (#177). The website words its own relayed tells the same.
 const CHILD_NOTES: [&str; 3] = [
@@ -101,7 +101,7 @@ const OTHER_NOTES: [&str; 3] = [
 const REPEAT_NOTE: &str =
     "Not sent again: this request ID's message was already taken. The state is that message's.";
 const PAUSED_NOTE: &str = "Queued, paused by a Stop. It sends when that thread is resumed.";
-const FORK_NOTE: &str = "Forked this thread at its last finished turn: a new thread with this conversation and your code (commits and uncommitted changes, without gitignored files or dependencies; nested Git repos arrive empty or without history), on its own branch where the project uses Git. It runs on its own and doesn't report back to you; it doesn't see your later edits.";
+const FORK_NOTE: &str = "Forked this thread at its last finished turn: a new thread with this conversation and your code (commits and uncommitted changes, without dependencies or gitignored files; allowed `.env` files may come from the user's computer or the source; nested Git repos arrive empty or without history), on its own branch where the project uses Git. It runs on its own and doesn't report back to you; it doesn't see your later edits.";
 const TOP_NOTE: &str = "Started as a top-level thread in its own sandbox, from the project's Git repo (push your work first) and .env files. It is not your child: it doesn't report back, and you can't stop it. Read it with `room-cli thread log ID` and message it with `room-cli thread tell ID TEXT` when the user's Thread access allows. It shows in the user's sidebar within a minute.";
 /// How long `spawn --top-level` keeps retrying a start the website could not finish (say, a slow wake).
 const LAUNCH_RETRY: Duration = Duration::from_secs(240);
@@ -959,6 +959,8 @@ async fn answer_child(
 struct ListQuery {
     #[serde(default)]
     include_archived: bool,
+    #[serde(default)]
+    include_self: bool,
 }
 
 async fn list(
@@ -967,11 +969,24 @@ async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, Failure> {
     let parent = caller(&m, peer, "thread list")?;
-    let mut answer = m.children(&parent, None, query.include_archived).await;
     // The list is for these children: it waits for the website's own 30-second limit.
-    let wait = Duration::MAX;
-    relay::own_children(&m, &parent, query.include_archived, &mut answer, wait).await;
+    let mut answer = listed(&m, &parent, query.include_archived, Duration::MAX).await;
+    // `thread show <own-id>` reads this thread from the same answer as the list (#2785).
+    if !query.include_self {
+        answer.as_object_mut().map(|a| a.remove("thread"));
+    }
     Ok(Json(answer))
+}
+
+/// The caller's children, with the website's in sandboxes of their own, and as `thread` the caller as `status` shows
+/// it, from the same website answer, so it names the parent the list does (#2785).
+pub(super) async fn listed(m: &Manager, caller: &str, archived: bool, wait: Duration) -> Value {
+    let mut answer = m.children(caller, None, archived).await;
+    let parent = relay::own_children(m, caller, archived, &mut answer, wait).await;
+    // Without the website's answer, its children are missing, and so is the parent it saves.
+    let missing = answer["note"].is_string();
+    answer["thread"] = json!(m.thread(caller, parent, missing));
+    answer
 }
 
 /// `thread wait`: the caller's open children still at work, from what this Core already knows, so each check costs
@@ -1116,8 +1131,21 @@ async fn tell(
         ));
     }
     let key = tell_key(input.request_id)?;
-    let to_parent = id == "parent";
     let queue = input.mode.as_deref() == Some("queue");
+    send_tell(&m, sender, id, input.text, key, queue).await
+}
+
+/// A `tell` from session `sender` to thread `id` (`parent`: its parent, wherever it runs), as `thread tell` sends it.
+/// Core's own notices to a parent use it too (ADR 20261128-121637).
+pub(super) async fn send_tell(
+    m: &Arc<Manager>,
+    sender: String,
+    id: String,
+    text: String,
+    key: String,
+    queue: bool,
+) -> Result<Json<Value>, Failure> {
+    let to_parent = id == "parent";
     let id = if to_parent {
         // `thread tell --parent`: the thread that started this one, in this sandbox or another. A sandbox's thread
         // that started without one (the user moved it, or its start left it out) asks the website for its saved
@@ -1138,25 +1166,25 @@ async fn tell(
         super::children::local_parent(&m.local.lock().unwrap(), &sender, &id).unwrap_or(id)
     };
     if relay::thread_id(&id) || id == "parent" {
-        let text = Some(input.text.as_str());
+        let text = Some(text.as_str());
         let relayed = format!("{key}{}", if queue { relay::QUEUE } else { "" });
-        return match relay::command(&m, &sender, &id, "tell", text, to_parent, Some(&relayed)).await
+        return match relay::command(m, &sender, &id, "tell", text, to_parent, Some(&relayed)).await
         {
             // Not a Cloud thread the website knows: it may be one of the user's Local threads (ADR 0286).
             Err((StatusCode::NOT_FOUND, _))
-                if !to_parent && id != "parent" && !known_child(&m, &sender, &id) =>
+                if !to_parent && id != "parent" && !known_child(m, &sender, &id) =>
             {
-                let tell = json!({"action":"tell","thread":id,"text":input.text,"key":key});
-                ask_local(&m, &sender, tell, LOCAL_WAIT).await
+                let tell = json!({"action":"tell","thread":id,"text":text,"key":key});
+                ask_local(m, &sender, tell, LOCAL_WAIT).await
             }
             answer => answer.map_err(|failure| resend(failure, &key)),
         };
     }
     let under = m.tell_target(&sender, &id).map_err(session_failure)?;
     let text = if under {
-        input.text
+        text
     } else {
-        from_thread(&sender, &input.text)
+        from_thread(&sender, &text)
     };
     let mut prompt = json!({"text":text});
     // A message from a thread above it always gets the child's report, even one that repeats its last (#1395).
@@ -1165,14 +1193,14 @@ async fn tell(
     }
     let request = format!("tell_{key}");
     if under {
-        revive(&m, &id, &request, Some(&sender), true);
+        revive(m, &id, &request, Some(&sender), true);
     }
     let told = if to_parent {
         "your parent thread"
     } else {
         "that thread"
     };
-    let mut answer = (deliver(&m, &id, &request, prompt, under, Some(&sender), queue).await)
+    let mut answer = (deliver(m, &id, &request, prompt, under, Some(&sender), queue).await)
         .map_err(|failure| resend(not_running(failure, told), &key))?;
     answer["request_id"] = json!(key);
     Ok(answer)
@@ -2002,15 +2030,21 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
         "show" => match own(&[], &["--self", "--no-pr"]) {
             Ok(ids) if ids.is_empty() => call("GET", "/thread", None).await?["thread"].take(),
             Ok(ids) if ids.len() == 1 && !rest.contains(&"--self") => {
-                let mut list = call("GET", "/children?include_archived=true", None).await?;
+                let path = "/children?include_archived=true&include_self=true";
+                let mut list = call("GET", path, None).await?;
+                // This thread's own ID, as `status` prints it (#1803), from the same answer as the list (#2785). A Core
+                // that doesn't add it yet gets its own read.
+                let thread = list.as_object_mut().and_then(|l| l.remove("thread"));
                 let children = list["children"].as_array_mut();
                 let child = children
                     .into_iter()
                     .flatten()
                     .find(|child| child["id"] == ids[0]);
                 let Some(child) = child else {
-                    // This thread's own ID, as `status` prints it (#1803).
-                    let thread = call("GET", "/thread", None).await?["thread"].take();
+                    let thread = match thread {
+                        Some(thread) => thread,
+                        None => call("GET", "/thread", None).await?["thread"].take(),
+                    };
                     if thread["id"] == ids[0] {
                         println!("{thread}");
                         return Ok(0);

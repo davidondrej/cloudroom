@@ -632,6 +632,22 @@ test("a VM command answer cut off after HTTP 200 is a retryable dropped connecti
   assert.deepEqual([service.requests, bodies], [["POST /v1/vm/run?keep=true"], [{ command: "true", stdin: "" }]]);
 });
 
+test("a VPS relay's answer that a VM command never reached Core is a refused connection; any other stays a rejection (#2958)", async (t) => {
+  const answers: [number, Record<string, string>, string][] = [
+    [502, { "x-cloudroom-tunnel-error": "1" }, "cloudroom: tunnel client aborted: Error: connect ECONNREFUSED 127.0.0.1:20042\n"],
+    [503, { "x-bb-tunnel-offline": "1" }, "cloudroom: this Mac is offline\n"],
+    [502, { "x-cloudroom-tunnel-error": "1" }, "cloudroom: tunnel reconnected mid-request\n"],
+    [502, {}, "connect ECONNREFUSED"],
+  ];
+  let answer = answers[0]!;
+  const service = await fixture((_req, res) => { res.writeHead(answer[0], { "Content-Type": "text/plain", ...answer[1] }); res.end(answer[2]); });
+  t.after(() => service.close());
+  for (answer of answers.slice(0, 2))
+    await assert.rejects(service.client.runOnVm({ command: "true", stdin: "" }), (error: unknown) => error instanceof CloudroomConnectionError && error.networkCode === "ECONNREFUSED" && !error.message.includes("127.0.0.1"));
+  for (answer of answers.slice(2))
+    await assert.rejects(service.client.runOnVm({ command: "true", stdin: "" }), (error: unknown) => !(error instanceof CloudroomConnectionError) && error instanceof CloudroomError && error.status === 502);
+});
+
 test("reads core status without exposing private fields as client configuration", async (t) => {
   const service = await fixture((_req, res) =>
     sendJson(res, {
@@ -651,6 +667,7 @@ test("reads core status without exposing private fields as client configuration"
             input: { text: "next" },
           },
         },
+        workspace: { id: "legacy", path: "/code" },
       },
     }),
   );
@@ -659,6 +676,8 @@ test("reads core status without exposing private fields as client configuration"
   assert.equal(state.native_id, "native-1");
   assert.equal(state.receipts.p2.state, "accepted");
   assert.deepEqual(state.queue, ["p2"]);
+  // An older thread's folder lives only on its session (#2934).
+  assert.deepEqual(state.workspace, { id: "legacy", path: "/code" });
 });
 
 test("a VM command answer is read up to Core's 80 MiB limit and no further", async (t) => {

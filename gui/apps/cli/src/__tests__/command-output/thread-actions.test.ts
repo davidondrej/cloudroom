@@ -114,6 +114,35 @@ describe("room-cli thread action command output", () => {
     });
   });
 
+  it("room-cli thread worktree refuses a thread that already has its own worktree", async () => {
+    stubServerApi({
+      "v1.threads.:id.$get": vi.fn(async () =>
+        fixtures.makeThread({
+          id: "thread-1",
+          projectId: "proj-1",
+          providerId: "codex",
+          environmentId: "env-1",
+        }),
+      ),
+      "v1.environments.:id.$get": vi.fn(async () =>
+        fixtures.makeEnvironment({
+          id: "env-1",
+          projectId: "proj-1",
+          hostId: "host-test-001",
+          environmentProviderId: "git-worktree",
+          lifecycle: { phase: "parked", retireAt: null, teardown: null },
+        }),
+      ),
+    });
+
+    await expect(
+      runCommand(["thread", "worktree", "thread-1"], register),
+    ).rejects.toThrow("process.exit:1");
+    expect(collectLogLines(vi.mocked(console.error))).toContain(
+      "Error: This thread already has its own worktree.",
+    );
+  });
+
   it("room-cli thread edit-message targets the latest editable message by default", async () => {
     const submitEdit = vi.fn(async () => ({
       ok: true,

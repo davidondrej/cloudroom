@@ -6,10 +6,11 @@ import {
   listEvents,
   listQueuedThreadMessages,
   setThreadExecutionOverride,
+  updateQueuedThreadMessage,
 } from "@cloudroom/db";
 import type { ThreadQueuedMessage } from "@cloudroom/domain";
 import type { PluginHookName } from "@get-bb/plugin-sdk";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   invokePluginInline,
   setPluginHookProvider,
@@ -19,6 +20,7 @@ import { setPluginThreadEventEmitter } from "../../src/services/plugins/plugin-t
 import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { queueParentSystemMessage } from "../../src/services/threads/parent-system-messages.js";
+import { requeueRefusedTurnRequest } from "../../src/services/threads/queue-waits.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
 import { acceptThreadSendRequest } from "../../src/services/threads/thread-send-request.js";
 import { toThreadQueuedMessage } from "../../src/services/threads/thread-queued-messages.js";
@@ -103,7 +105,11 @@ function recordTurnFailedAnnouncements(): string[] {
  * does not add another: the retry tests are about how many `client/turn/
  * requested` events exist, and a second seeded one would hide a duplicate.
  */
-function seedFailableThread(harness: TestAppHarness, hostId: string) {
+function seedFailableThread(
+  harness: TestAppHarness,
+  hostId: string,
+  providerId?: string,
+) {
   const { host } = seedHostSession(harness.deps, { id: hostId });
   const { project } = seedProjectWithSource(harness.deps, {
     hostId: host.id,
@@ -118,6 +124,7 @@ function seedFailableThread(harness: TestAppHarness, hostId: string) {
     environmentId: environment.id,
     projectId: project.id,
     status: "active",
+    ...(providerId ? { providerId } : {}),
   });
   seedThreadRuntimeState(harness.deps, {
     environmentId: environment.id,
@@ -273,6 +280,23 @@ function failThread(harness: TestAppHarness, threadId: string): void {
     event: { type: "run.failed" },
     threadId,
   });
+}
+
+/** Fails the thread's turn as a lost host does (#2636). */
+function loseHost(
+  harness: TestAppHarness,
+  seeded: { environment: { id: string }; thread: { id: string } },
+): void {
+  seedEvent(harness.deps, {
+    threadId: seeded.thread.id,
+    environmentId: seeded.environment.id,
+    sequence:
+      getLatestThreadSequence(harness.db, { threadId: seeded.thread.id }) + 1,
+    type: "system/thread/interrupted",
+    scope: { kind: "thread" },
+    data: { reason: "host-daemon-restarted", cause: "host-connection-lost" },
+  });
+  failThread(harness, seeded.thread.id);
 }
 
 function turnRequests(harness: TestAppHarness, threadId: string) {
@@ -481,6 +505,45 @@ describe("the turn.failed announcement", () => {
       });
       await sweep();
       expect(turnRequests(harness, thread.id)).toHaveLength(2);
+
+      // That turn, a child report's, hits the limit too, which spends the
+      // thread's one release (#225): only a fresh report wakes it now, with
+      // the oldest notice first and itself in that turn (#2253).
+      seedRateLimitFailure(harness, {
+        environmentId: environment.id,
+        threadId: thread.id,
+        resetsAtMs: Date.now() + 7 * 24 * 3_600_000,
+      });
+      failThread(harness, thread.id);
+      const detach = (text: string) =>
+        queueParentSystemMessage(harness.deps, {
+          input: textInput(text),
+          parentThreadId: thread.id,
+          systemMessageKind: "ownership-removed",
+          systemMessageSubject: null,
+        });
+      // While the plan limit holds, a fresh report wakes nothing (#1723).
+      await detach("child 3 detached");
+      expect(turnRequests(harness, thread.id)).toHaveLength(2);
+      setThreadExecutionOverride(harness.db, {
+        threadId: thread.id,
+        modelOverride: "gpt-5-nano",
+      });
+      await sweep();
+      expect(turnRequests(harness, thread.id)).toHaveLength(2);
+      await detach("child 4 detached");
+      // The wake runs after the thread's dispatch in flight, if any.
+      await vi.waitFor(() =>
+        expect(turnRequests(harness, thread.id)).toHaveLength(3),
+      );
+      expect(
+        turnRequests(harness, thread.id).map(
+          (event) => turnRequestData(event).input[0]?.text,
+        ),
+      ).toEqual(["Do the thing", "child 1 detached", "child 2 detached"]);
+      expect(
+        queuedRows(harness, thread.id).map((row) => row.waitingOn),
+      ).toEqual([{ kind: "turn-starting" }, { kind: "turn-starting" }]);
     });
   });
 
@@ -619,6 +682,22 @@ describe("retrying a failed turn", () => {
         threadId: thread.id,
         requestId,
       });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "provider-session",
+        sequence:
+          getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+        type: "item/completed",
+        scope: { kind: "turn", turnId: "turn-1" },
+        data: {
+          item: {
+            type: "agentMessage",
+            id: "msg-1",
+            text: "Checking\nthe build",
+          },
+        },
+      });
       failThread(harness, thread.id);
 
       const result = await retryFailedTurn(harness.deps, {
@@ -644,9 +723,124 @@ describe("retrying a failed turn", () => {
       expect(data.retryAttempt).toBe(2);
       expect(data.input).toHaveLength(1);
       expect(data.input[0]?.text).toMatch(/^\[Cloudroom\] Automatic retry: /);
+      // A reply lost with the host is still in the agent's context (#2636).
+      expect(data.input[0]?.text).toContain(
+        'The last reply the user saw from you starts: "Checking the build"',
+      );
       expect(data.input[0]?.visibility).toBe("agent-only");
     });
   });
+
+  it("quotes no reply from before the last context clear (#2636)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, requestId, thread } = seedFailableThread(
+        harness,
+        "host-cleared",
+      );
+      seedInputAccepted(harness, {
+        environmentId: environment.id,
+        threadId: thread.id,
+        requestId,
+      });
+      const next = () =>
+        getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1;
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "provider-session",
+        sequence: next(),
+        type: "item/completed",
+        scope: { kind: "turn", turnId: "turn-1" },
+        data: { item: { type: "agentMessage", id: "msg-1", text: "Cleared" } },
+      });
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence: next(),
+        type: "system/operation",
+        scope: { kind: "thread" },
+        data: {
+          operation: "context_clear",
+          operationId: "clear-1",
+          status: "completed",
+          message: "Earlier chat is hidden from the active timeline.",
+        },
+      });
+      failThread(harness, thread.id);
+
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, thread.id),
+        request: { turnRequestId: requestId, sendAt: null, reason: "Retry" },
+      });
+      const retryRequest = turnRequests(harness, thread.id)[1];
+      if (retryRequest === undefined) throw new Error("expected a retry turn");
+      const text = turnRequestData(retryRequest).input[0]?.text;
+      expect(text).toContain("The user has seen no reply from you yet.");
+      expect(text).not.toContain("Cleared");
+    });
+  });
+
+  it.each([
+    { providerId: "claude-code", cause: undefined, refusals: true },
+    {
+      providerId: "claude-code",
+      cause: "host-connection-lost",
+      refusals: false,
+    },
+    { providerId: "codex", cause: undefined, refusals: false },
+  ] as const)(
+    "tells a $providerId agent a host loss ($cause) cut off its turn (#2732)",
+    async ({ providerId, cause, refusals }) => {
+      await withTestHarness(async (harness) => {
+        const { environment, requestId, thread } = seedFailableThread(
+          harness,
+          "host-lost",
+          providerId,
+        );
+        seedInputAccepted(harness, {
+          environmentId: environment.id,
+          threadId: thread.id,
+          requestId,
+        });
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          sequence:
+            getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+          type: "system/thread/interrupted",
+          scope: { kind: "thread" },
+          data: {
+            reason: "host-daemon-restarted",
+            ...(cause ? { cause } : {}),
+          },
+        });
+        failThread(harness, thread.id);
+
+        await retryFailedTurn(harness.deps, {
+          thread: requireThread(harness, thread.id),
+          request: { turnRequestId: requestId, sendAt: null, reason: "Retry" },
+        });
+
+        const text = lastTurnRequest(harness, thread.id).input[0]?.text;
+        expect(text).toContain(
+          cause ? "Cloudroom lost its connection" : "Cloudroom restarted",
+        );
+        expect(text).toContain("check their output before you rerun them");
+        expect(text).toContain("The user has seen no reply from you yet."); // #2636
+        // Only a restart ends Claude's bridge, and only then does Claude write
+        // its own "The user doesn't want to take this action right now".
+        if (refusals) {
+          expect(text).toContain(
+            '"The user doesn\'t want to take this action right now" or "[Request interrupted by user for tool use]" came from the restart',
+          );
+          expect(text).toContain("were the user's and still stand");
+          expect(text).toContain("If unsure, ask the user");
+        } else {
+          expect(text).not.toContain("The user doesn't want");
+        }
+      });
+    },
+  );
 
   it("dispatches immediately when no instant is named", async () => {
     await withTestHarness(async (harness) => {
@@ -971,6 +1165,348 @@ describe("retrying a failed turn", () => {
           request: { turnRequestId: null, sendAt: null, reason: "Retry" },
         }),
       ).resolves.toMatchObject({ delivery: "sent" });
+    });
+  });
+
+  it("drops a retry still being scheduled when a reconnect revives its thread (#2636)", async () => {
+    await withTestHarness(async (harness) => {
+      const seeded = seedFailableThread(harness, "host-revived");
+      failThread(harness, seeded.thread.id);
+      let hookEntered = () => {};
+      const entered = new Promise<void>((resolve) => {
+        hookEntered = resolve;
+      });
+      let releaseHook = () => {};
+      const hookGate = new Promise<void>((resolve) => {
+        releaseHook = resolve;
+      });
+      installHooks({
+        "message.dispatch": [
+          {
+            pluginId: "slow-policy",
+            handler: async () => {
+              hookEntered();
+              await hookGate;
+              return { action: "proceed" };
+            },
+          },
+        ],
+      });
+      const retry = retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, seeded.thread.id),
+        request: {
+          turnRequestId: seeded.requestId,
+          sendAt: null,
+          reason: "App restarted",
+        },
+      });
+      await entered;
+      applyLoggedThreadLifecycleEvent(harness.deps, {
+        event: { type: "run.started" },
+        threadId: seeded.thread.id,
+      });
+      releaseHook();
+
+      await expect(retry).rejects.toMatchObject({
+        body: { code: "no_failed_turn" },
+      });
+      expect(listQueuedThreadMessages(harness.db, seeded.thread.id)).toEqual(
+        [],
+      );
+    });
+  });
+
+  it("keeps a retry of words the agent never got a retry once its turn recovers (#2636)", async () => {
+    await withTestHarness(async (harness) => {
+      // The agent never took "Do the thing", so its retry carries those words.
+      const seeded = seedFailableThread(harness, "host-recovered");
+      loseHost(harness, seeded);
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, seeded.thread.id),
+        request: {
+          turnRequestId: seeded.requestId,
+          sendAt: Date.now() + 60_000,
+          reason: "App restarted",
+        },
+      });
+      let hookEntered = () => {};
+      const entered = new Promise<void>((resolve) => {
+        hookEntered = resolve;
+      });
+      let releaseHook = () => {};
+      const hookGate = new Promise<void>((resolve) => {
+        releaseHook = resolve;
+      });
+      installHooks({
+        "message.dispatch": [
+          {
+            pluginId: "slow-policy",
+            handler: async () => {
+              hookEntered();
+              await hookGate;
+              return { action: "proceed" };
+            },
+          },
+        ],
+      });
+      const sweeping = sweepPastResume(harness);
+      await entered;
+      // The host's late success revives and settles the thread while a hook decides the retry.
+      for (const type of ["run.started", "run.succeeded"] as const) {
+        applyLoggedThreadLifecycleEvent(harness.deps, {
+          event: { type },
+          threadId: seeded.thread.id,
+        });
+      }
+      releaseHook();
+      await sweeping;
+
+      const sent = lastTurnRequest(harness, seeded.thread.id);
+      expect(turnRequests(harness, seeded.thread.id)).toHaveLength(2);
+      // That attempt had no turn for the host to lose, so it retries as before.
+      expect(sent).toMatchObject({
+        input: [{ text: "Do the thing" }],
+        retryOfRequestId: seeded.requestId,
+        retryAttempt: 2,
+      });
+      expect(listQueuedThreadMessages(harness.db, seeded.thread.id)).toEqual(
+        [],
+      );
+    });
+  });
+
+  it("decides a recovered retry again when a newer request fails while a hook decides it (#2636)", async () => {
+    await withTestHarness(async (harness) => {
+      const seeded = seedFailableThread(harness, "host-refailed");
+      const threadId = seeded.thread.id;
+      loseHost(harness, seeded);
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, threadId),
+        request: {
+          turnRequestId: seeded.requestId,
+          sendAt: Date.now() + 60_000,
+          reason: "App restarted",
+        },
+      });
+      // The agent took "Do the thing" late and the user edited its retry, so it would go as an ordinary message.
+      seedInputAccepted(harness, {
+        environmentId: seeded.environment.id,
+        threadId,
+        requestId: seeded.requestId,
+      });
+      const row = onlyQueuedRow(harness, threadId);
+      updateQueuedThreadMessage(harness.db, harness.deps.hub, {
+        content: textInput("Do the other thing"),
+        expectedUpdatedAt: row.updatedAt,
+        id: row.id,
+        threadId,
+      });
+      for (const type of ["run.started", "run.succeeded"] as const) {
+        applyLoggedThreadLifecycleEvent(harness.deps, {
+          event: { type },
+          threadId,
+        });
+      }
+      let hookEntered = () => {};
+      const entered = new Promise<void>((resolve) => {
+        hookEntered = resolve;
+      });
+      let releaseHook = () => {};
+      const hookGate = new Promise<void>((resolve) => {
+        releaseHook = resolve;
+      });
+      installHooks({
+        "message.dispatch": [
+          {
+            pluginId: "slow-policy",
+            handler: async () => {
+              hookEntered();
+              await hookGate;
+              return { action: "proceed" };
+            },
+          },
+        ],
+      });
+      const sweeping = sweepPastResume(harness);
+      await entered;
+      // The user's next message runs and fails while the hook decides the retry.
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: seeded.environment.id,
+        inputText: "Next task",
+        providerThreadId: "provider-host-refailed",
+        sequenceStart: getLatestThreadSequence(harness.db, { threadId }) + 1,
+        threadId,
+      });
+      for (const type of ["run.started", "run.failed"] as const) {
+        applyLoggedThreadLifecycleEvent(harness.deps, {
+          event: { type },
+          threadId,
+        });
+      }
+      releaseHook();
+      await sweeping;
+
+      expect(
+        turnRequests(harness, threadId).map(
+          (event) => turnRequestData(event).input[0]?.text,
+        ),
+      ).toEqual(["Do the thing", "Next task"]);
+      expect(listQueuedThreadMessages(harness.db, threadId)).toEqual([]);
+    });
+  });
+
+  it("drops a recovered retry whose words the agent took late, unless the user edited them (#2636)", async () => {
+    await withTestHarness(async (harness) => {
+      for (const edited of [false, true]) {
+        const seeded = seedFailableThread(harness, `host-late-${edited}`);
+        loseHost(harness, seeded);
+        await retryFailedTurn(harness.deps, {
+          thread: requireThread(harness, seeded.thread.id),
+          request: {
+            turnRequestId: seeded.requestId,
+            sendAt: Date.now() + 60_000,
+            reason: "App restarted",
+          },
+        });
+        const row = onlyQueuedRow(harness, seeded.thread.id);
+        if (edited) {
+          updateQueuedThreadMessage(harness.db, harness.deps.hub, {
+            content: textInput("Do the other thing"),
+            expectedUpdatedAt: row.updatedAt,
+            id: row.id,
+            threadId: seeded.thread.id,
+          });
+        }
+        // The host reports that the agent took "Do the thing" after all, then the turn's late success.
+        seedInputAccepted(harness, {
+          environmentId: seeded.environment.id,
+          threadId: seeded.thread.id,
+          requestId: seeded.requestId,
+        });
+        for (const type of ["run.started", "run.succeeded"] as const) {
+          applyLoggedThreadLifecycleEvent(harness.deps, {
+            event: { type },
+            threadId: seeded.thread.id,
+          });
+        }
+        await sweepPastResume(harness);
+
+        expect(
+          turnRequests(harness, seeded.thread.id).map(
+            (event) => turnRequestData(event).input[0]?.text,
+          ),
+        ).toEqual(
+          edited ? ["Do the thing", "Do the other thing"] : ["Do the thing"],
+        );
+        expect(listQueuedThreadMessages(harness.db, seeded.thread.id)).toEqual(
+          [],
+        );
+      }
+    });
+  });
+
+  it("drops a recovered retry once a newer request ran, so its words don't go twice (#2636)", async () => {
+    await withTestHarness(async (harness) => {
+      const seeded = seedFailableThread(harness, "host-superseded");
+      loseHost(harness, seeded);
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, seeded.thread.id),
+        request: {
+          turnRequestId: seeded.requestId,
+          sendAt: Date.now() + 60_000,
+          reason: "App restarted",
+        },
+      });
+      // The agent took it, the turn's late success settles it, then the user's next message runs before the retry drains.
+      seedInputAccepted(harness, {
+        environmentId: seeded.environment.id,
+        threadId: seeded.thread.id,
+        requestId: seeded.requestId,
+      });
+      for (const type of ["run.started", "run.succeeded"] as const) {
+        applyLoggedThreadLifecycleEvent(harness.deps, {
+          event: { type },
+          threadId: seeded.thread.id,
+        });
+      }
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: seeded.environment.id,
+        inputText: "Next task",
+        providerThreadId: "provider-host-superseded",
+        sequenceStart:
+          getLatestThreadSequence(harness.db, { threadId: seeded.thread.id }) +
+          1,
+        threadId: seeded.thread.id,
+      });
+      await sweepPastResume(harness);
+
+      expect(
+        turnRequests(harness, seeded.thread.id).map(
+          (event) => turnRequestData(event).input[0]?.text,
+        ),
+      ).toEqual(["Do the thing", "Next task"]);
+      expect(listQueuedThreadMessages(harness.db, seeded.thread.id)).toEqual(
+        [],
+      );
+    });
+  });
+
+  it("keeps a refused start's requeue a retry, after a newer request or a host loss too (#1584, #2636)", async () => {
+    await withTestHarness(async (harness) => {
+      for (const [newer, lost] of [
+        [false, false],
+        [true, false],
+        [false, true],
+        [true, true],
+      ]) {
+        const seeded = seedFailableThread(
+          harness,
+          `host-busy-${newer}-${lost}`,
+        );
+        const threadId = seeded.thread.id;
+        // The host refused "Do the thing" as competing with its live turn, so it waits for that turn (#1584).
+        harness.db.transaction((tx) =>
+          requeueRefusedTurnRequest(
+            { db: tx, hub: harness.deps.hub },
+            { requestId: seeded.requestId, threadId },
+          ),
+        );
+        if (lost) {
+          // The host drops while that other turn runs, then the reconnect revives it.
+          loseHost(harness, seeded);
+          applyLoggedThreadLifecycleEvent(harness.deps, {
+            event: { type: "run.started" },
+            threadId,
+          });
+        }
+        if (newer) {
+          seedThreadRuntimeState(harness.deps, {
+            environmentId: seeded.environment.id,
+            inputText: "Steer",
+            providerThreadId: `provider-host-busy-${newer}-${lost}`,
+            sequenceStart:
+              getLatestThreadSequence(harness.db, { threadId }) + 1,
+            threadId,
+          });
+        }
+        applyLoggedThreadLifecycleEvent(harness.deps, {
+          event: { type: "run.succeeded" },
+          threadId,
+        });
+        // The idle drain sends it. A host loss already made it wait for a
+        // turn end, as no start was coming (#2253).
+        await runQueuedMessageDispatch(harness.deps, {
+          kind: "thread-ready",
+          threadId,
+        });
+
+        expect(lastTurnRequest(harness, threadId)).toMatchObject({
+          input: [{ text: "Do the thing" }],
+          retryOfRequestId: seeded.requestId,
+          retryAttempt: 2,
+        });
+        expect(listQueuedThreadMessages(harness.db, threadId)).toEqual([]);
+      }
     });
   });
 

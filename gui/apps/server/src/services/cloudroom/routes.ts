@@ -3,7 +3,8 @@ import type { Hono, MiddlewareHandler } from "hono";
 import type { AppDeps } from "../../types.js";
 import type { PluginService } from "../plugins/plugin-service.js";
 import { ApiError } from "../../errors.js";
-import { assertHumanClick } from "../../human-click.js";
+import { assertHumanClick, isHumanClick } from "../../human-click.js";
+import { HUMAN_CLICK_REQUIRED_CODE } from "@cloudroom/config/human-click";
 import { getThread, getThreadSectionById } from "@cloudroom/db";
 import { z } from "zod";
 import { threadGoalSetRequestSchema, updateThreadRequestSchema } from "@cloudroom/server-contract";
@@ -46,7 +47,7 @@ import { unarchiveThreadKeepingOpenParent } from "../threads/thread-ownership.js
 import { deleteThreadOnMac } from "../threads/thread-lifecycle.js";
 import { emitPluginThreadUnarchived } from "../plugins/plugin-thread-events.js";
 import { assertValidParentThread } from "../threads/thread-parent.js";
-import { queueChildThreadTurnNotificationBestEffort } from "../threads/child-thread-notifications.js";
+import { queueChildThreadStuckNotice, queueChildThreadTurnNotificationBestEffort } from "../threads/child-thread-notifications.js";
 import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
 import { threadCredits } from "./thread-credits.js";
@@ -92,6 +93,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     remove: (thread) => deleteThreadOnMac(deps, thread),
   };
   cloudroom(deps).childTurnEnded = (child, turnStatus, failureReason, turnId) => void queueChildThreadTurnNotificationBestEffort(deps, { childThread: child, parentThreadId: child.parentThreadId, turnStatus, failureReason, ...(turnId ? { turnId } : {}) });
+  cloudroom(deps).childNotStarted = (childThreadId, reason) => queueChildThreadStuckNotice(deps, { childThreadId, kind: "not-started", reason });
   cloudroom(deps).childTold = (parent, childId, text, queue) => acceptThreadSendRequest(deps, { thread: parent, payload: { input: [{ type: "text", text, mentions: [] }], mode: queue ? "queue-if-active" : "steer-if-active", senderThreadId: childId } });
   startClaudeVersionSync(deps, () => cloudroom(deps).teleportClient());
   startAutoDeleteSync(deps);
@@ -402,13 +404,18 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const { days } = z.object({ days: autoDeleteDaysSchema }).strict().parse(await context.req.json());
     return context.json(await autoDelete(saveAutoDelete(deps, days)));
   });
-  const threadAccess = (body: { action: "get" } | { action: "set"; level: string }) => cloudroom(deps).sandboxes.threadAccess(body).then((value) => threadAccessSettingSchema.parse(value)).catch((error: unknown) => {
+  const threadAccess = (body: { action: "get" } | { action: "set" | "lower"; level: string }) => cloudroom(deps).sandboxes.threadAccess(body).then((value) => threadAccessSettingSchema.parse(value)).catch((error: unknown) => {
+    if (error instanceof CloudroomError && error.code === HUMAN_CLICK_REQUIRED_CODE) throw new ApiError(403, HUMAN_CLICK_REQUIRED_CODE, error.message);
     throw new ApiError(error instanceof CloudroomError && error.status ? 400 : 503, "cloud_thread_access", error instanceof Error ? error.message : String(error));
   });
   app.get("/api/v1/cloudroom/account/thread-access", async (context) => context.json(await threadAccess({ action: "get" })));
   app.post("/api/v1/cloudroom/account/thread-access", async (context) => {
     const { level } = z.object({ level: threadAccessSchema }).strict().parse(await context.req.json());
-    return context.json(await threadAccess({ action: "set", level }));
+    // Lowering is always fine. Raising lets Cloud agents read and message more threads, Local ones on this Mac too, so
+    // it needs a click in the app or on a signed-in phone, as for Mac access (ADR 0260). Without one, the website saves
+    // it only if that doesn't raise the level it holds, in the same write (`lower`), so it can't undo the user's change.
+    // A separate action, so an older website refuses it instead of raising the level.
+    return context.json(await threadAccess({ action: isHumanClick(context) ? "set" : "lower", level }));
   });
   // The user's own VPS (ADR 0319) lives on the website, which routes Cloud threads to it.
   const vps = (body: Parameters<ReturnType<typeof cloudroom>["sandboxes"]["vps"]>[0]) => cloudroom(deps).sandboxes.vps(body).catch((error: unknown) => {

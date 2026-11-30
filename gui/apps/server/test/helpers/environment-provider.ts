@@ -43,6 +43,7 @@ export interface InstallFakeEnvironmentProviderArgs {
 
 export const worktreeProviderInputsSchema = z.object({
   branch: gitBranchSelectionSchema,
+  threadCheckout: z.string().min(1).optional(),
 });
 
 export const checkoutProviderInputsSchema = z.object({

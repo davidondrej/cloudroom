@@ -27,6 +27,7 @@ const code = (error: unknown) => Reflect.get(Object(error), "code");
 export async function limitedThreads(
   room: BbPluginApi,
   label: (provider: Provider, account: string) => Promise<string>,
+  localSignedOut: (account: string) => boolean,
 ) {
   const stopped = storedSchema.parse(await room.storage.kv.get(KEY));
   const resuming = new Set<string>();
@@ -38,10 +39,19 @@ export async function limitedThreads(
     await save();
   };
 
-  /** Retries the turn the limit stopped, now on `to`; the timeline then shows the switch in one line. */
+  /**
+   * Retries the turn the limit stopped, now on `to`; the timeline then shows the switch in one line. Never on an account
+   * whose login a Local turn would fail on at once: the thread keeps waiting for the next switch (#2678).
+   */
   const resume = async (threadId: string, to: string) => {
     const entry = stopped[threadId];
-    if (!entry || entry.account === to || resuming.has(threadId)) return;
+    if (
+      !entry ||
+      entry.account === to ||
+      resuming.has(threadId) ||
+      localSignedOut(to)
+    )
+      return;
     resuming.add(threadId);
     try {
       const accountSwitch = {

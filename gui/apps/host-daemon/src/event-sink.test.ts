@@ -573,4 +573,171 @@ describe("event sink streamed text (#1248)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("reports a thread's unsent turn end only when the server saw that turn start (#2636)", async () => {
+    let open = true;
+    const postEvents = acceptingPostEvents();
+    const sink = createEventSink({
+      isSessionOpen: () => open,
+      logger: createLogger(),
+      postEvents,
+    });
+    const turn = (threadId: string, type: string, turnId: string) =>
+      sink.emit({
+        threadId,
+        event: {
+          type,
+          threadId,
+          providerThreadId: "p",
+          scope: turnScope(turnId),
+          ...(type === "turn/completed" ? { status: "completed" } : {}),
+        } as Parameters<typeof sink.emit>[0]["event"],
+      });
+    turn("thr_seen", "turn/started", "t1");
+    await sink.flush();
+    open = false;
+    turn("thr_seen", "turn/completed", "t1");
+    turn("thr_unseen", "turn/started", "t2");
+    turn("thr_unseen", "turn/completed", "t2");
+
+    expect(sink.threadsWithUnsentTurnEnd()).toEqual(["thr_seen"]);
+
+    // The socket drops again while a POST carries that end: it may land before the server reads the list.
+    let finishPost = (): void => {};
+    postEvents.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        finishPost = resolve;
+      });
+      return { acceptedEvents: [], rejectedEvents: [] };
+    });
+    open = true;
+    const flushing = sink.flush();
+    open = false;
+    expect(sink.threadsWithUnsentTurnEnd()).toEqual([]);
+    finishPost();
+    await flushing;
+  });
+
+  it("lists only a turn that completed, not one that was interrupted or failed (#2636)", async () => {
+    let open = true;
+    const sink = createEventSink({
+      isSessionOpen: () => open,
+      logger: createLogger(),
+      postEvents: acceptingPostEvents(),
+    });
+    const turn = (threadId: string, type: string, status?: string) =>
+      sink.emit({
+        threadId,
+        event: {
+          type,
+          threadId,
+          providerThreadId: "p",
+          scope: turnScope(`turn-${threadId}`),
+          ...(status ? { status } : {}),
+        } as Parameters<typeof sink.emit>[0]["event"],
+      });
+    for (const threadId of ["thr_ok", "thr_stopped", "thr_failed"]) {
+      turn(threadId, "turn/started");
+    }
+    await sink.flush();
+    open = false;
+    turn("thr_ok", "turn/completed", "completed");
+    turn("thr_stopped", "turn/completed", "interrupted");
+    turn("thr_failed", "turn/completed", "failed");
+    expect(sink.threadsWithUnsentTurnEnd()).toEqual(["thr_ok"]);
+  });
+
+  it("forgets a thread's turn once that turn's end is posted (#2636)", async () => {
+    let open = true;
+    const sink = createEventSink({
+      isSessionOpen: () => open,
+      logger: createLogger(),
+      postEvents: acceptingPostEvents(),
+    });
+    const turn = (type: string) =>
+      sink.emit({
+        threadId: "thr_1",
+        event: {
+          type,
+          threadId: "thr_1",
+          providerThreadId: "p",
+          scope: turnScope("t1"),
+          ...(type === "turn/completed" ? { status: "completed" } : {}),
+        } as Parameters<typeof sink.emit>[0]["event"],
+      });
+    turn("turn/started");
+    turn("turn/completed");
+    await sink.flush();
+    // A late copy of that end isn't the end of a turn the server still counts as running.
+    open = false;
+    turn("turn/completed");
+    expect(sink.threadsWithUnsentTurnEnd()).toEqual([]);
+  });
+
+  it("posts again after a failed post, with no new event to send it (#2636)", async () => {
+    vi.useFakeTimers();
+    try {
+      const postEvents = acceptingPostEvents();
+      const sink = createEventSink({
+        isSessionOpen: () => true,
+        logger: createLogger(),
+        postEvents,
+      });
+      postEvents
+        .mockRejectedValueOnce(new Error("socket hang up"))
+        .mockRejectedValueOnce(new Error("socket hang up"));
+      sink.emit({ threadId: "thr_1", event: systemErrorEvent("thr_1") });
+      await sink.flush();
+      expect(postEvents).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(postEvents).toHaveBeenCalledTimes(2);
+      // The next wait doubles; once a post goes through, nothing more is sent.
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(postEvents).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(postEvents).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(postEvents).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("posts again at once when a POST from before the reconnect fails, and only once (#2636)", async () => {
+    vi.useFakeTimers();
+    try {
+      const postEvents = acceptingPostEvents();
+      const sink = createEventSink({
+        isSessionOpen: () => true,
+        logger: createLogger(),
+        postEvents,
+      });
+      let failPost = (): void => {};
+      postEvents
+        .mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              failPost = () => reject(new Error("inactive session"));
+            }),
+        )
+        .mockRejectedValueOnce(new Error("socket hang up"));
+      sink.emit({ threadId: "thr_1", event: systemErrorEvent("thr_1") });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(postEvents).toHaveBeenCalledTimes(1);
+
+      // The new session's flush waits on that POST, which fails.
+      const flushing = sink.flush();
+      failPost();
+      await flushing;
+      expect(postEvents).toHaveBeenCalledTimes(2);
+      // That retry failed too: the next one waits 5 s, as any failed post does.
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(postEvents).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(postEvents).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

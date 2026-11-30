@@ -471,6 +471,8 @@ export function registerEnvironmentCommands(
         console.log(`  Project: ${env.projectId}`);
         console.log(`  Status: ${env.status}`);
         console.log(`  Lifecycle: ${env.lifecycle.phase}`);
+        if (env.lifecycle.restoreError !== undefined)
+          console.log(`  Restore error: ${env.lifecycle.restoreError}`);
         if (env.lifecycle.retireAt !== null)
           console.log(
             `  Retire at: ${new Date(env.lifecycle.retireAt).toISOString()}`,
@@ -515,12 +517,26 @@ export function registerEnvironmentCommands(
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(async (id: string, opts: EnvironmentStatusCommandOptions) => {
-        const result = await createCliRoomSdk(getUrl()).environments.status({
-          environmentId: id,
-          ...(opts.mergeBaseBranch !== undefined
-            ? { mergeBaseBranch: opts.mergeBaseBranch }
-            : {}),
-        });
+        const sdk = createCliRoomSdk(getUrl());
+        const read = () =>
+          sdk.environments.status({
+            environmentId: id,
+            ...(opts.mergeBaseBranch !== undefined
+              ? { mergeBaseBranch: opts.mergeBaseBranch }
+              : {}),
+          });
+        let result = await read();
+        // Unarchive rebuilds a parked worktree in the background: wait up to a minute for its folder.
+        const until = Date.now() + 60_000;
+        while (result.outcome === "unavailable" && Date.now() < until) {
+          const { phase } = (await sdk.environments.get({ environmentId: id }))
+            .lifecycle;
+          if (phase === "restoring")
+            await new Promise((resolve) => setTimeout(resolve, 1_000));
+          // The rebuild may have ended since the last read: read once more for its result.
+          result = await read();
+          if (phase !== "restoring") break;
+        }
         if (outputJson(opts, result)) return;
         if (result.outcome === "not_applicable") {
           console.log(`Status unavailable: ${result.message}`);

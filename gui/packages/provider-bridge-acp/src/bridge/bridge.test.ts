@@ -3319,14 +3319,14 @@ describe("acp bridge", () => {
     };
 
     /** Runs one prompt turn to its end, then returns how the agent sends updates on its own. */
-    async function afterFirstTurn(): Promise<{
+    async function afterFirstTurn(extraEnv?: Record<string, string>): Promise<{
       bbThreadId: string;
       providerThreadId: string;
       wake: (...updates: object[]) => Promise<void>;
     }> {
       const wakeFile = join(workspaceDir, "wake");
       const thread = await startThread({
-        envVars: { FAKE_ACP_WAKE_FILE: wakeFile },
+        envVars: { FAKE_ACP_WAKE_FILE: wakeFile, ...extraEnv },
       });
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       sendTurnRequest("turn/start", thread.providerThreadId, {
@@ -3426,6 +3426,36 @@ describe("acp bridge", () => {
       });
       startedProviderThreadIds.pop();
     });
+
+    it("stays armed when a follow-up prompt fails on a live session", async () => {
+      const { providerThreadId, wake } = await afterFirstTurn({
+        FAKE_ACP_CLOSED_STREAM_FILE: join(workspaceDir, "closed-stream"),
+        FAKE_ACP_CLOSED_STREAM_ERROR: JSON.stringify({
+          code: -32000,
+          message: "Temporary prompt failure",
+        }),
+      });
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "follow-up", mentions: [] }],
+      });
+      await settle(() => count("turn/completed") === 2);
+      expect(threadEventsOfType("turn/completed")[1]).toMatchObject({
+        status: "failed",
+      });
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await wake(chunk("background done"));
+      await settle(() => agentMessageTexts().includes("background done"));
+      expect(turns()).toEqual([3, 2]);
+
+      // The failed follow-up's error must not hide an exit during the background turn.
+      process.kill(Number(providerThreadId.replace("fake-sess-", "")));
+      await settle(() => count("turn/completed") === 3);
+      expect(threadEventsOfType("turn/completed")[2]).toMatchObject({
+        status: "failed",
+      });
+      startedProviderThreadIds.pop();
+    });
   });
 
   it("rejects steers when no turn is active", async () => {
@@ -3493,6 +3523,70 @@ describe("acp bridge", () => {
     expect(notifications("error")).toEqual([]);
     startedProviderThreadIds.pop();
   }, 15_000);
+
+  it("settles the turn interrupted when a cancelled prompt rejects with a JSON-RPC error or stops with intent release", async () => {
+    const first = await startThread();
+    const firstTurnId = sendTurnRequest("turn/start", first.providerThreadId, {
+      input: [{ type: "text", text: "hang-cancel-error", mentions: [] }],
+    });
+    await waitForResponse(firstTurnId);
+
+    const firstStopId = sendRequest("thread/stop", {
+      threadId: first.bbThreadId,
+      providerThreadId: first.providerThreadId,
+      intent: "interrupt",
+      activeTurnId: null,
+    });
+    expect((await waitForResponse(firstStopId)).result).toEqual({ ok: true });
+    expect(threadEventsOfType("turn/completed")).toEqual([
+      expect.objectContaining({ status: "interrupted" }),
+    ]);
+    expect(notifications("error")).toEqual([]);
+    startedProviderThreadIds.pop();
+
+    const second = await startThread();
+    const secondTurnId = sendTurnRequest(
+      "turn/start",
+      second.providerThreadId,
+      {
+        input: [{ type: "text", text: "hang", mentions: [] }],
+      },
+    );
+    await waitForResponse(secondTurnId);
+
+    const releaseId = sendRequest("thread/stop", {
+      threadId: second.bbThreadId,
+      providerThreadId: second.providerThreadId,
+      intent: "release",
+      activeTurnId: null,
+    });
+    expect((await waitForResponse(releaseId)).result).toEqual({ ok: true });
+    expect(threadEventsOfType("turn/completed")).toHaveLength(2);
+    expect(threadEventsOfType("turn/completed")[1]).toMatchObject({
+      status: "interrupted",
+    });
+    startedProviderThreadIds.pop();
+  });
+
+  it("preserves a weekly-limit prompt error when the agent exits right after", async () => {
+    const limitMessage =
+      "You've hit your weekly limit · resets Nov 30 at 8pm (America/New_York)";
+    const { providerThreadId } = await startThread();
+    const turnId = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "weekly-limit-exit", mentions: [] }],
+    });
+    await waitForResponse(turnId);
+
+    const completed = await waitForTurnCompleted();
+    expect(completed).toMatchObject({ status: "failed" });
+    expect(threadEventsOfType("provider/error")).toEqual([
+      expect.objectContaining({
+        detail: limitMessage,
+        errorInfo: expect.objectContaining({ category: "rate-limit" }),
+      }),
+    ]);
+    startedProviderThreadIds.pop();
+  });
 
   it("forks an advertised ACP session with the target cwd and MCP servers", async () => {
     const forkLog = join(workspaceDir, "fork-params.json");
@@ -4063,6 +4157,14 @@ describe("acp bridge", () => {
       input: [{ type: "text", text: "die", mentions: [] }],
     });
     await waitForResponse(turnId);
+
+    const completed = await waitForTurnCompleted();
+    expect(completed).toMatchObject({ status: "failed" });
+    expect(threadEventsOfType("provider/error")).toEqual([
+      expect.objectContaining({
+        detail: expect.stringMatching(/exited unexpectedly/i),
+      }),
+    ]);
 
     const errors = await waitFor(() => {
       const errorNotifications = notifications("error");

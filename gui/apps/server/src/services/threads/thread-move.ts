@@ -45,6 +45,8 @@ import { setThreadReadyHook } from "./queued-message-dispatch.js";
 import { historySeed } from "./thread-harness-switch.js";
 import { stopThreadForCurrentState } from "./thread-lifecycle.js";
 import {
+  applyPendingDirectorySwitchContinue,
+  cancelDirectorySwitchContinue,
   applyPendingThreadWorktreeMove,
   watchFailedTurnsForWorktreeMoves,
 } from "./thread-worktree-move.js";
@@ -88,6 +90,8 @@ export async function moveThreadToProject(
       "Unarchive the thread, then move it.",
     );
   }
+  // Any project move, run now or queued, drops a folder switch's continue (#2906).
+  cancelDirectorySwitchContinue(thread.id);
   if (refusal) {
     appendMoveFailure(deps, thread, refusal);
     throw new ApiError(403, "mac_access", refusal);
@@ -137,6 +141,7 @@ export function installThreadMoves(deps: AppDeps): void {
   setThreadReadyHook(deps.db, async (threadId) => {
     await applyPendingThreadMove(deps, threadId);
     await applyPendingThreadWorktreeMove(deps, threadId);
+    await applyPendingDirectorySwitchContinue(deps, threadId);
   });
   watchFailedTurnsForWorktreeMoves(deps);
   deps.hub.onThreadChanged((threadId, changes) => {

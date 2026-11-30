@@ -765,6 +765,28 @@ describe("Cloudroom Connect relay", () => {
     expect((await fetchRelay(`${app}/`, { headers: { ...HTML, cookie } })).headers.get("location")).toBe("https://website.test/m");
   });
 
+  it("asks a share visitor to sign in for the share, and says when the share is another account's (#1679)", async () => {
+    const app = `https://app.${BASE}`;
+    const hop = await fetchRelay(`https://${handle}.${BASE}/__share?port=3000&return=%2F`, { headers: HTML });
+    expect((await fetchRelay(hop.headers.get("location")!, { headers: HTML })).headers.get("location")).toBe("https://website.test/m?share=1");
+    website = () => MiniflareResponse.json({ userId: "user-2" });
+    await register("16791679167916791679167916791679");
+    const cookie = cookieFrom(await fetchRelay(`${app}/__signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://website.test" },
+      body: new URLSearchParams({ token: "a.b.c" }).toString(),
+    }));
+    const page = async (mac: string) => {
+      const response = await fetchRelay(`${app}/__share?mac=${mac}&port=3000&return=%2F`, { headers: { ...HTML, cookie } });
+      return [response.status, [...response.headers].join("\n"), await response.text()];
+    };
+    const other = await page(handle);
+    expect(other[2]).toContain("private window");
+    expect(other[1]).not.toContain("set-cookie");
+    expect(await page("zzzzzz1679")).toEqual(other);
+    website = () => MiniflareResponse.json({ userId: "user-1" });
+  });
+
   it("retires a Mac's key when it signs out or signs in to another account", async () => {
     const asMac = (key: string, path: string, body: unknown = {}) => fetchRelay(`https://${BASE}${path}`, {
       method: "POST",
@@ -1341,14 +1363,14 @@ describe("Cloudroom Connect relay", () => {
         headers: { ...HTML, cookie },
       });
       expect(fallbackHtml.status).toBe(200);
-      expect(fallbackHtml.headers.get("x-cloudroom-edge-fallback")).toBe("1");
+      expect(fallbackHtml.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
       expect(await fallbackHtml.text()).toContain("Edge PWA");
 
       const fallbackJs = await fetchRelay(`https://${handle}.${BASE}/assets/edge-only-bundle.js`, {
         headers: { cookie },
       });
       expect(fallbackJs.status).toBe(200);
-      expect(fallbackJs.headers.get("x-cloudroom-edge-fallback")).toBe("1");
+      expect(fallbackJs.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
       expect(await fallbackJs.text()).toContain("edge");
 
       // Backend API paths MUST remain 503 offline even when Accept: text/html is sent, so macOffline() triggers.

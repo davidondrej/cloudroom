@@ -146,6 +146,11 @@ const signingEnvironmentKeys = [
 ];
 const audioInputEntitlementPattern =
   /<key>com\.apple\.security\.device\.audio-input<\/key>\s*<true\s*\/>/u;
+// Commands the helper runs (FFmpeg, #2933) ask macOS for the camera as Cloudroom.
+const cameraEntitlementPattern = /<key>com\.apple\.security\.device\.camera<\/key>\s*<true\s*\/>/u;
+// Without it and NSAppleEventsUsageDescription, macOS refuses Apple Events from commands with no prompt (#2937).
+const appleEventsEntitlementPattern =
+  /<key>com\.apple\.security\.automation\.apple-events<\/key>\s*<true\s*\/>/u;
 
 type ElectronBuilderConfig = z.infer<typeof electronBuilderConfigSchema>;
 type EnvironmentOverrides = Record<string, string | undefined>;
@@ -648,7 +653,7 @@ describe("electron-builder signing config", () => {
     expect(mac.stderr).toContain("Incomplete macOS signing/notarization environment");
   });
 
-  it("grants audio input to the signed app and helper processes", async () => {
+  it("grants audio input, camera and Apple Events to the signed app and helper processes", async () => {
     const configText = await readFile(
       resolve(desktopPackageRoot, "electron-builder.config.json"),
       "utf8",
@@ -666,7 +671,13 @@ describe("electron-builder signing config", () => {
       );
 
       expect(entitlements).toMatch(audioInputEntitlementPattern);
+      expect(entitlements).toMatch(cameraEntitlementPattern);
+      expect(entitlements).toMatch(appleEventsEntitlementPattern);
     }
+    expect(config.mac.extendInfo).toHaveProperty(
+      "NSAppleEventsUsageDescription",
+      expect.any(String),
+    );
   });
 
   it("keeps the fork isolated from BB identity and publication feeds", async () => {

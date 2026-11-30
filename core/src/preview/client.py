@@ -1266,6 +1266,10 @@ PRIVATE_TMP = '/private/tmp'
 # Why a push into /tmp failed: it runs read-only (as_copy), as in jobs.rs.
 PUSH_HINT = (b'\nCloudroom: a push into /tmp runs read-only, so it can land only in /tmp/cloudroom.NAME. Push there instead, '
              b'such as `room-cli mac push FILE /tmp/cloudroom.NAME/`, or to a folder outside /tmp.\n')
+# Why a local device failed with "No route to host" on macOS (#2764), as in jobs.rs.
+LOCAL_NETWORK_HINT = ("\nCloudroom: on macOS 15 or later, if this host is on the Mac's local network, macOS may be blocking Cloudroom's "
+                      "Local Network access (the router often still answers). Ask the user to turn on Cloudroom in System Settings → "
+                      'Privacy & Security → Local Network, then try again.\n').encode()
 
 
 def disk_path(path):
@@ -1876,6 +1880,9 @@ class MacJobs:
                     if mac_level(self.enabled() or {}) == 'read-only' else
                     b'Rerun your command with `room-cli mac run --write ...`: a read outside the sandbox downloads the file and waits for it. '
                     b"Or download it first with `room-cli mac run --write 'brctl download PATH'`. The user approves either.\n")
+            # macOS Local Network privacy fails local connections as EHOSTUNREACH; only the DNS server, often the router, stays reachable (#2764).
+            if MAC_OS == 'macos' and result['code'] and any(sign in output['stderr'].lower() for sign in (b'no route to host', b'ehostunreach')):
+                output['stderr'] += LOCAL_NETWORK_HINT
             result['truncated'] = any(len(value) > MAC_LIMIT for value in output.values())
             result.update({name: bytes(value[:MAC_LIMIT]).hex() for name, value in output.items()})
         finally:

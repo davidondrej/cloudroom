@@ -112,6 +112,9 @@ pub struct ChildStart {
     pub error: Option<String>,
     #[serde(default)]
     pub at_ms: u64,
+    /// Its parent heard that it hasn't started after 10 minutes (ADR 20261128-121637).
+    #[serde(default)]
+    pub slow: bool,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -292,6 +295,12 @@ pub struct Session {
     // Last turn state pushed to the website for Mac-off sidebar status (working/waiting/error/idle). Memory only.
     #[serde(skip)]
     pub(super) reported_turn_state: Option<&'static str>,
+    // When the running turn began, while its agent has sent nothing yet (`starting_turn`), and the turn its parent
+    // heard was silent (ADR 20261128-121637).
+    #[serde(skip)]
+    starting_since: Option<u64>,
+    #[serde(skip)]
+    silent_told: Option<String>,
 }
 
 impl Session {

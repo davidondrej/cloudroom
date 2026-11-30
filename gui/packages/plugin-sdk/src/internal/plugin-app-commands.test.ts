@@ -17,21 +17,27 @@ function register(
 }
 
 describe("app.commands.register", () => {
-  it("normalizes shortcut modifiers and rejects unsafe or malformed defaults", () => {
+  it("normalizes shortcut modifiers and drops only unsafe or malformed defaults", () => {
+    const rejected: string[] = [];
     const collect = (
       defaultShortcut: PluginCommandRegistration["defaultShortcut"],
     ) =>
-      collectPluginAppRegistrations({
-        __bbPluginApp: true,
-        setup(app) {
-          app.commands.register({
-            id: "open",
-            title: "Open",
-            defaultShortcut,
-            run() {},
-          });
+      collectPluginAppRegistrations(
+        {
+          __bbPluginApp: true,
+          setup(app) {
+            app.commands.register({
+              id: "open",
+              title: "Open",
+              defaultShortcut,
+              run() {},
+            });
+            app.contentScripts.register({ id: "after", mount() {} });
+          },
         },
-      });
+        undefined,
+        (reason) => rejected.push(reason),
+      );
     expect(
       collect({ key: "i", mod: true }).commandPaletteActions[0]
         ?.defaultShortcut,
@@ -46,13 +52,23 @@ describe("app.commands.register", () => {
     expect(
       collect(undefined).commandPaletteActions[0]?.defaultShortcut,
     ).toBeNull();
+    expect(rejected).toEqual([]);
     for (const keys of [
+      { key: "K", shift: true },
       { key: "i" },
       { key: "" },
       { key: "Shift", mod: true },
     ]) {
-      expect(() => collect(keys)).toThrow();
+      const collected = collect(keys);
+      expect(collected.commandPaletteActions).toMatchObject([
+        { id: "open", defaultShortcut: null },
+      ]);
+      expect(collected.contentScripts).toHaveLength(1);
     }
+    expect(rejected).toHaveLength(4);
+    expect(rejected[0]).toBe(
+      '"Open" has no default shortcut. Use Command, Control, or Alt with a key, or a function key. It is still in the command palette.',
+    );
   });
 
   it.each(entryPoints)(

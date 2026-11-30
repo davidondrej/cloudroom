@@ -12,11 +12,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   environments,
+  type EnvironmentRow,
   getEnvironment,
+  getLatestStoredThreadEventOfTypes,
   getThread,
+  listQueuedThreadMessages,
   listQuietOpenEnvironments,
   threads,
 } from "@cloudroom/db";
+import {
+  createStandaloneBuiltinCompactCommandInput,
+  encodeClientTurnRequestIdNumber,
+  threadScope,
+} from "@cloudroom/domain";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import {
@@ -31,14 +39,20 @@ import {
 import { saveWorktreeWork } from "../../src/services/environments/worktree-work.js";
 import { setPluginEnvironmentProviderBridge } from "../../src/services/plugins/plugin-environment-provider-registry.js";
 import { createThreadFromRequest } from "../../src/services/threads/thread-create.js";
-import { registerTestHostRpcCapture } from "../helpers/commands.js";
+import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import {
+  listQueuedThreadCommands,
+  registerTestHostRpcCapture,
+} from "../helpers/commands.js";
 import { textInput } from "../helpers/prompt-input.js";
 import {
   seedEnvironment,
+  seedEvent,
   seedHostSession,
   seedPrimaryHost,
   seedProjectWithSource,
   seedThread,
+  seedThreadRuntimeState,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 
@@ -66,6 +80,8 @@ async function installWorktreeProvider(h: TestAppHarness, repo: string) {
   expect((await h.pluginService.installPath(root)).status).toBe("running");
   const provider = {
     loseNextRemoveAck: false,
+    createGate: Promise.resolve(),
+    failNextCreate: false,
     removed: [] as (string | null)[],
   };
   h.pluginService.getApi("fake-worktree")!.experimental_environments.register({
@@ -74,6 +90,11 @@ async function installWorktreeProvider(h: TestAppHarness, repo: string) {
     description: "Worktree fixture",
     icon: "FolderGit",
     create: async (context) => {
+      await provider.createGate;
+      if (provider.failNextCreate) {
+        provider.failNextCreate = false;
+        return { status: "failed", message: "disk is full" };
+      }
       const path = join(repo, "..", context.pathKey);
       const branch =
         context.previous?.environment.branchName ?? context.suggestedBranchName;
@@ -189,6 +210,93 @@ it("parks an archived thread's worktree and brings it back with its unfinished w
     expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
     expect(readFileSync(join(tree, "private", "plan.md"), "utf8")).toBe("plan");
     expect(getEnvironment(h.db, environment.id)?.parkedAt).toBeNull();
+  }));
+
+it("reports a rebuild after unarchive as restoring, and a failed one as parked with its error until a retry", () =>
+  withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
+    archive();
+    await sweepProviderLifecycles(h.deps);
+    const lifecycle = async () =>
+      (
+        await (
+          await h.app.request(`/api/v1/environments/${environment.id}`)
+        ).json()
+      ).lifecycle;
+    let open!: () => void;
+    provider.createGate = new Promise((resolve) => (open = resolve));
+    provider.failNextCreate = true;
+    const unarchived = await h.app.request(
+      `/api/v1/threads/${thread.id}/unarchive`,
+      { method: "POST" },
+    );
+    expect(unarchived.status).toBe(200);
+    await vi.waitFor(async () =>
+      expect((await lifecycle()).phase).toBe("restoring"),
+    );
+    open();
+    const restoreError =
+      "Cloudroom couldn't bring back this thread's worktree: disk is full.";
+    await vi.waitFor(async () =>
+      expect(await lifecycle()).toMatchObject({
+        phase: "parked",
+        restoreError,
+      }),
+    );
+
+    // The thread's next message retries it; once active, the saved HEAD is readable.
+    await restoreParkedWorktree(h.deps, thread.id, environment.id);
+    expect(await lifecycle()).toEqual({
+      phase: "active",
+      retireAt: null,
+      teardown: null,
+    });
+    expect(git(tree, "rev-parse", "--abbrev-ref", "HEAD")).toBe("room/task\n");
+  }));
+
+it("keeps a rebuild's error and a removal's message apart", () =>
+  withWorktree(async ({ h, provider, environment, thread, archive }) => {
+    archive();
+    await sweepProviderLifecycles(h.deps);
+    const set = (change: Partial<EnvironmentRow>) =>
+      h.db
+        .update(environments)
+        .set(change)
+        .where(eq(environments.id, environment.id))
+        .run();
+    const lifecycle = async () =>
+      (
+        await (
+          await h.app.request(`/api/v1/environments/${environment.id}`)
+        ).json()
+      ).lifecycle;
+    // A removal that starts after a failed rebuild doesn't report the rebuild's error.
+    provider.failNextCreate = true;
+    await expect(
+      restoreParkedWorktree(h.deps, thread.id, environment.id),
+    ).rejects.toThrow("disk is full");
+    expect((await lifecycle()).restoreError).toContain("disk is full");
+    expect(requestEnvironmentRemoval(h.deps, environment.id)).toBe(true);
+    expect((await lifecycle()).teardown).toEqual({
+      status: "running",
+      attempt: expect.any(Number),
+    });
+    // A rebuild that ends under a removal, failed or not, leaves the removal's message.
+    for (const fail of [true, false]) {
+      set({ teardownStatus: null, teardownMessage: null, retireAt: null });
+      let open!: () => void;
+      provider.createGate = new Promise((resolve) => (open = resolve));
+      provider.failNextCreate = fail;
+      const restore = restoreParkedWorktree(h.deps, thread.id, environment.id);
+      await vi.waitFor(async () =>
+        expect((await lifecycle()).phase).toBe("restoring"),
+      );
+      set({ teardownStatus: "failed", teardownMessage: "removal failed" });
+      open();
+      await (fail ? expect(restore).rejects.toThrow("disk is full") : restore);
+      expect(getEnvironment(h.db, environment.id)?.teardownMessage).toBe(
+        "removal failed",
+      );
+    }
   }));
 
 it("restores a detached worktree's work after a removal retry", () =>
@@ -533,4 +641,119 @@ it("a message that meets a failed park has it finished, then gets its folder bac
       parkedAt: null,
     });
     expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
+  }));
+
+it("refuses a message, busy or not, to an open thread whose worktree lost its Git checkout, and keeps the folder (#2876)", () =>
+  withWorktree(async ({ h, tree, host, session, environment, thread }) => {
+    seedThreadRuntimeState(h.deps, {
+      environmentId: environment.id,
+      providerThreadId: "provider-thread-1",
+      threadId: thread.id,
+    });
+    registerTestHostRpcCapture(h.deps, {
+      hostId: host.id,
+      sessionId: session.id,
+    });
+    const send = (status: "idle" | "active") => {
+      h.db
+        .update(threads)
+        .set({ status })
+        .where(eq(threads.id, thread.id))
+        .run();
+      return h.app.request(`/api/v1/threads/${thread.id}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ input: textInput("Keep going"), mode: "auto" }),
+      });
+    };
+    // A healthy worktree with uncommitted work still sends, and queues behind a turn.
+    expect((await send("idle")).status).toBe(200);
+    const submitted = () =>
+      listQueuedThreadCommands(h, "turn.submit", thread.id).length;
+    expect(submitted()).toBe(1);
+    expect((await (await send("active")).json()).delivery).toBe("queued");
+    const [queued] = listQueuedThreadMessages(h.db, thread.id);
+    // A compaction now runs: it holds the queued message.
+    seedEvent(h.deps, {
+      threadId: thread.id,
+      environmentId: environment.id,
+      providerThreadId: "provider-thread-1",
+      sequence: 1000,
+      type: "client/turn/requested",
+      scope: threadScope(),
+      data: {
+        direction: "outbound",
+        requestId: encodeClientTurnRequestIdNumber({ value: 1000 }),
+        input: createStandaloneBuiltinCompactCommandInput(),
+        target: { kind: "new-turn" },
+        execution: {
+          model: "gpt-5",
+          serviceTier: "default",
+          reasoningLevel: "medium",
+          permissionMode: "full",
+          source: "client/turn/requested",
+        },
+        initiator: "user",
+        senderThreadId: null,
+        request: { method: "turn/start", params: {} },
+        source: "tell",
+      },
+    });
+
+    // What was left on Windows: only dependencies, no `.git` and no files.
+    for (const entry of [".git", "draft.txt", "private", ".gitignore"])
+      rmSync(join(tree, entry), { recursive: true, force: true });
+    mkdirSync(join(tree, "node_modules", "dep"), { recursive: true });
+    const sendNow = (id = queued!.id) =>
+      h.app.request(`/api/v1/threads/${thread.id}/queued-messages/${id}/send`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mode: "steer" }),
+      });
+    expect((await sendNow("qmsg_unknown")).status).toBe(404);
+    for (const refused of [
+      await sendNow(),
+      await send("active"),
+      await send("idle"),
+    ]) {
+      expect(refused.status).toBe(409);
+      const body = await refused.json();
+      expect(body.code).toBe("worktree_checkout_missing");
+      expect(body.message).toContain("on branch room/task");
+    }
+    expect(submitted()).toBe(1);
+    expect(existsSync(join(tree, "node_modules", "dep"))).toBe(true);
+  }));
+
+it("fails a queued first turn of a new thread that reuses a worktree that lost its Git checkout (#2876)", () =>
+  withWorktree(async ({ h, tree, project, environment }) => {
+    const created = await createThreadFromRequest(h.deps, {
+      environment: { type: "reuse", environmentId: environment.id },
+      input: textInput("Continue here"),
+      model: "gpt-5",
+      origin: "app",
+      projectId: project.id,
+      providerId: "codex",
+      startedOnBehalfOf: null,
+      sendAt: Date.now() + 60_000,
+    });
+    rmSync(join(tree, ".git"), { force: true });
+    // Its time comes, and the drain sends it.
+    await runQueuedMessageDispatch(h.deps, {
+      kind: "time-reached",
+      now: Date.now() + 120_000,
+    });
+    await vi.waitFor(() =>
+      expect(getThread(h.db, created.id)?.status).toBe("error"),
+    );
+    const failure = getLatestStoredThreadEventOfTypes(h.db, {
+      threadId: created.id,
+      types: ["system/error"],
+    });
+    expect(JSON.parse(failure!.data)).toMatchObject({
+      cause: "worktree_checkout_missing",
+      detail: expect.stringContaining("on branch room/task"),
+    });
+    expect(listQueuedThreadCommands(h, "thread.start", created.id)).toEqual([]);
+    expect(existsSync(join(tree, "draft.txt"))).toBe(true);
   }));

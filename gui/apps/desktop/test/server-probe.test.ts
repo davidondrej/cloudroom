@@ -3,8 +3,10 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
+import { createServer as createTcpServer, type Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  probeLocalServer,
   probeRoomServer,
   type ServerProbeFetch,
   waitForCompatibleServer,
@@ -20,6 +22,26 @@ interface StartTestServerArgs {
 }
 
 const testServers: TestServer[] = [];
+// Makes the next port checks hang (dropped connects) or fail with this code.
+const fakeConnect = vi.hoisted(() => ({ drop: false, errorCode: "" }));
+
+vi.mock("node:net", async (importOriginal) => {
+  const net = await importOriginal<typeof import("node:net")>();
+  return {
+    ...net,
+    connect: (...args: Parameters<typeof net.connect>) => {
+      if (!fakeConnect.drop && fakeConnect.errorCode === "")
+        return net.connect(...args);
+      const socket = new net.Socket();
+      const code = fakeConnect.errorCode;
+      if (code !== "")
+        setImmediate(() =>
+          socket.destroy(Object.assign(new Error(code), { code })),
+        );
+      return socket;
+    },
+  };
+});
 
 function writeJson(
   response: ServerResponse,
@@ -225,6 +247,64 @@ describe("probeBbServer", () => {
     });
 
     expect(result.kind).toBe("unavailable");
+  });
+});
+
+// A server started on a port held like this fails with EADDRINUSE (#2806).
+describe("probeLocalServer", () => {
+  it("reports busy for a listener that stays silent, resets, closes or sends junk, and free once it is gone", async () => {
+    for (const onSocket of [
+      () => {},
+      (socket: Socket) => socket.resetAndDestroy(),
+      (socket: Socket) => socket.end(),
+      (socket: Socket) => socket.end("junk\r\n\r\n"),
+    ]) {
+      const sockets: Socket[] = [];
+      const listener = createTcpServer((socket) => {
+        sockets.push(socket.on("error", () => {}));
+        onSocket(socket);
+      });
+      await new Promise<void>((resolvePromise) =>
+        listener.listen(0, "127.0.0.1", resolvePromise),
+      );
+      const serverUrl = `http://127.0.0.1:${(listener.address() as { port: number }).port}`;
+
+      const busy = await probeLocalServer({ serverUrl, timeoutMs: 100 });
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolvePromise) => listener.close(resolvePromise));
+      const refused = await probeLocalServer({ serverUrl, timeoutMs: 100 });
+
+      expect([busy.kind, refused.kind]).toEqual(["busy", "unavailable"]);
+    }
+  });
+
+  it("counts a connect error other than a reset as free", async () => {
+    fakeConnect.errorCode = "EACCES";
+    try {
+      const probe = await probeLocalServer({
+        serverUrl: "http://127.0.0.1:65535",
+        timeoutMs: 100,
+      });
+      expect(probe.kind).toBe("unavailable");
+    } finally {
+      fakeConnect.errorCode = "";
+    }
+  });
+
+  it("counts a connect that times out as free", async () => {
+    vi.useFakeTimers();
+    fakeConnect.drop = true;
+    try {
+      const probe = probeLocalServer({
+        serverUrl: "http://127.0.0.1:65535",
+        timeoutMs: 100,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect((await probe).kind).toBe("unavailable");
+    } finally {
+      fakeConnect.drop = false;
+      vi.useRealTimers();
+    }
   });
 });
 

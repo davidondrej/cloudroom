@@ -35,7 +35,8 @@ export function useMcpSignIn() {
     start: (name: string) => start.mutate(name),
     /** The server whose sign-in is open in the browser. Clicking again starts it over. */
     waitingFor: start.isPending ? start.variables : waiting?.name ?? null,
-    error: start.error,
+    /** Why the last Sign in failed, without the SDK's "HTTP 400:" prefix (#2867). */
+    error: start.error ? start.error.message.replace(/^HTTP \d+: /, "") || start.error.message : null,
   };
 }
 
@@ -66,7 +67,15 @@ export function CloudMcpSignInNotice() {
       >
         {signIn.waitingFor === next ? "Waiting for your browser…" : needed.length === 1 ? "Sign in" : `Sign in to ${next}`}
       </button>
-      {signIn.error && <span role="alert" className="min-w-0 truncate text-destructive-text">{signIn.error.message}</span>}
+      {signIn.error && (
+        <span
+          role="alert"
+          title={signIn.error}
+          className="min-w-0 truncate text-destructive-text"
+        >
+          {signIn.error}
+        </span>
+      )}
     </div>
   );
 }

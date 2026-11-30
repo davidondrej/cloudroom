@@ -390,9 +390,20 @@ describe("legacy tool-item adapter", () => {
       type: "item/completed" as const,
       data: {
         providerThreadId: "provider-1",
-        item: toolItem("Bash", { command: "ls" }),
+        item: toolItem("WebSearch", { query: "ls" }),
       },
     };
     expect(convertLegacyStoredThreadEvent(stored)).toBe(stored);
+    // Cloud Claude's Bash shows as a command row, not "Ran tool Bash { ... }".
+    expect(
+      upgradeLegacyToolItem(toolItem("Bash", { command: "ls", timeout: 5 })),
+    ).toEqual({
+      type: "commandExecution",
+      id: "call-Bash",
+      status: "completed",
+      command: "ls",
+      cwd: "",
+      approvalStatus: null,
+    });
   });
 });

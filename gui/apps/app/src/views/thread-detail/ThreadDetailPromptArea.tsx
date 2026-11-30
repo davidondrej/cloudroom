@@ -2304,6 +2304,7 @@ export function ThreadDetailPromptArea({
             inlineEditor={queuedMessageEditor ?? undefined}
             reorderable={!isCloud || cloudConnection.data?.queue_reorder === true}
             sendAction={shouldSteerWhenReady ? "steer-when-ready" : "send-now"}
+            sendFirstOnly={isCloud && thread.status !== "active"}
             sendDisabled={
               submitMode.kind === "blocked" ||
               runtimeDisplayStatus === "waiting-for-host" ||
@@ -2353,6 +2354,7 @@ export function ThreadDetailPromptArea({
       displayedProcessingQueuedMessage,
       isCloud,
       cloudConnection.data?.queue_reorder,
+      thread.status,
       queuedMessageCount,
       queuedMessages,
       queuedMessagesPending,

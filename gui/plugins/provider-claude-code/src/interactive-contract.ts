@@ -140,8 +140,15 @@ function getSuggestedDirectories(
 export function toPendingInteractionPermissionProfile(
   args: ClaudePermissionRequestProfileArgs,
 ): PendingInteractionGrantablePermissionProfile {
+  // Allow for session sends back a tool-wide rule, so only a suggestion that is
+  // already tool-wide qualifies; a scoped one (Bash "ls:*") gets Allow once (#3014).
   const hasRuleSuggestion = (args.suggestions ?? []).some(
-    (suggestion) => suggestion.type === "addRules",
+    (suggestion) =>
+      suggestion.type === "addRules" &&
+      suggestion.rules.every(
+        (rule) =>
+          rule.toolName === args.toolName && rule.ruleContent === undefined,
+      ),
   );
   const directories = [
     ...getSuggestedDirectories(args.suggestions),

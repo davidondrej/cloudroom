@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   HOST_DAEMON_PROTOCOL_VERSION,
   hostDaemonEventBatchResponseSchema,
@@ -29,6 +30,7 @@ import type { PendingInteractionCreate, ToolCallRequest } from "@cloudroom/domai
 import type { HostDaemonLogger } from "./logger.js";
 import type { EventPostResult } from "./event-sink.js";
 import { runtimeErrorLogFields } from "./error-utils.js";
+import { untilAborted } from "./provider-installation-gate.js";
 import { resolveHostPlatform } from "./host-platform.js";
 import type {
   FetchedProjectAttachment,
@@ -202,23 +204,33 @@ export interface ServerClient {
   }): Promise<void>;
 }
 
-const INTERACTIVE_REQUEST_REGISTRATION_RETRIES = 5;
+const TRANSIENT_REQUEST_RETRIES = 5;
 
 // Node's fetch reports a dropped connection as TypeError "fetch failed", or
 // "terminated" mid-body. Any other TypeError is a bug a retry won't fix.
-function isRetryableRegistrationError(error: unknown): error is Error {
+function isDroppedConnectionError(error: unknown): error is Error {
   if (error instanceof ServerResponseError) return error.retryable;
-  if (error instanceof TypeError) {
-    return error.message === "fetch failed" || error.message === "terminated";
+  return (
+    error instanceof TypeError &&
+    (error.message === "fetch failed" || error.message === "terminated")
+  );
+}
+
+function isRetryableRegistrationError(error: unknown): error is Error {
+  if (error instanceof ServerResponseError || error instanceof TypeError) {
+    return isDroppedConnectionError(error);
   }
   return error instanceof Error;
 }
 
 // Waits 100 ms doubling to a 2 s cap, each wait stretched by a random 1-2x.
 // When every attempt fails, throws the most common error (latest on a tie).
-async function retryInteractiveRequestRegistration<T>(
+async function retryTransientRequest<T>(
   attempt: () => Promise<T>,
   logger: HostDaemonLogger,
+  action = "interactive request registration",
+  isRetryable = isRetryableRegistrationError,
+  signal?: AbortSignal,
 ): Promise<T> {
   const messageCounts = new Map<string, number>();
   let mainError: Error | undefined;
@@ -227,16 +239,16 @@ async function retryInteractiveRequestRegistration<T>(
     try {
       return await attempt();
     } catch (error) {
-      if (!isRetryableRegistrationError(error)) throw error;
-      const retriesLeft =
-        INTERACTIVE_REQUEST_REGISTRATION_RETRIES - attemptNumber + 1;
+      signal?.throwIfAborted();
+      if (!isRetryable(error)) throw error;
+      const retriesLeft = TRANSIENT_REQUEST_RETRIES - attemptNumber + 1;
       logger.warn(
         {
           attempt: attemptNumber,
           retriesLeft,
           ...runtimeErrorLogFields(error),
         },
-        "interactive request registration failed, retrying",
+        `${action} failed, retrying`,
       );
       const count = (messageCounts.get(error.message) ?? 0) + 1;
       messageCounts.set(error.message, count);
@@ -249,7 +261,9 @@ async function retryInteractiveRequestRegistration<T>(
         Math.round((1 + Math.random()) * 100 * 2 ** (attemptNumber - 1)),
         2_000,
       );
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      await sleep(delayMs, undefined, { signal }).catch(() =>
+        signal?.throwIfAborted(),
+      );
     }
   }
 }
@@ -485,6 +499,45 @@ export function createServerClient(
     });
   }
 
+  async function fetchProjectAttachmentOnce(
+    args: FetchProjectAttachmentArgs,
+    sessionId: string,
+  ): Promise<FetchedProjectAttachment> {
+    const query: HostDaemonProjectAttachmentContentQuery = {
+      sessionId,
+      threadId: args.threadId,
+      projectId: args.projectId,
+      path: args.path,
+    };
+    // The host's fetch can wait for caller proof before sending; a session
+    // close ends that wait at once. After proof, fetch sees the same signal
+    // and refuses to send the GET if it is already aborted.
+    const response = await untilAborted(
+      fetchFn(buildInternalUrl("/session/project-attachment-content", query), {
+        method: "GET",
+        headers: headers(),
+        ...(args.signal ? { signal: args.signal } : {}),
+      }),
+      args.signal,
+    );
+
+    if (!response.ok) {
+      throw await createResponseError("fetch project attachment", response);
+    }
+
+    const contentLength = parseContentLength(
+      response.headers.get("content-length"),
+    );
+    if (contentLength !== null) {
+      validateProjectAttachmentFinalByteLength(args, contentLength);
+    }
+
+    const bytes = await readProjectAttachmentBytes(response, args);
+    return {
+      bytes,
+    };
+  }
+
   return {
     async openSession(
       args: OpenSessionArgs,
@@ -525,35 +578,22 @@ export function createServerClient(
         );
       }
 
-      const query: HostDaemonProjectAttachmentContentQuery = {
-        sessionId: requireSessionId(),
-        threadId: args.threadId,
-        projectId: args.projectId,
-        path: args.path,
-      };
-      const response = await fetchFn(
-        buildInternalUrl("/session/project-attachment-content", query),
-        {
-          method: "GET",
-          headers: headers(),
+      // A reconnect can leave a dead pooled socket; refetch (#2858). Only on
+      // the first session: a new one means the server failed this command.
+      const sessionId = requireSessionId();
+      return retryTransientRequest(
+        async () => {
+          args.signal?.throwIfAborted();
+          if (requireSessionId() !== sessionId) {
+            throw new Error("Server session closed");
+          }
+          return fetchProjectAttachmentOnce(args, sessionId);
         },
+        options.logger,
+        "fetch project attachment",
+        isDroppedConnectionError,
+        args.signal,
       );
-
-      if (!response.ok) {
-        throw await createResponseError("fetch project attachment", response);
-      }
-
-      const contentLength = parseContentLength(
-        response.headers.get("content-length"),
-      );
-      if (contentLength !== null) {
-        validateProjectAttachmentFinalByteLength(args, contentLength);
-      }
-
-      const bytes = await readProjectAttachmentBytes(response, args);
-      return {
-        bytes,
-      };
     },
 
     async fetchSkillTree(treeHash: string): Promise<HostDaemonSkillTree> {
@@ -643,7 +683,7 @@ export function createServerClient(
     async registerInteractiveRequest(
       request: PendingInteractionCreate,
     ): Promise<HostDaemonInteractiveRequestResponse> {
-      return retryInteractiveRequestRegistration(async () => {
+      return retryTransientRequest(async () => {
         await options.beforeInteractiveRequestRegistrationAttempt?.();
         const payload: HostDaemonInteractiveRequest = {
           sessionId: requireSessionId(),

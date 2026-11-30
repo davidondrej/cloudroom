@@ -19,6 +19,7 @@ import {
   clearCloudroomRequestId,
 } from "@/hooks/queries/cloudroom-queries";
 import { CLOUD_LOCKED_REASON, showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
+import { macIsOff } from "@/cloud/cloud-mode";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { ProviderRequirementBanner } from "./banner/ProviderRequirementBanner";
@@ -1022,7 +1023,7 @@ export function NewThreadComposer({
       seed?.reasoningLevel === undefined ||
       seed?.permissionMode === undefined);
   const creationOptions = useThreadCreationOptions({
-    cloud: !cloudLocked && storedExecutionTarget === "cloud",
+    cloud: !cloudLocked && (macIsOff() || storedExecutionTarget === "cloud"),
     scope: selectionScope,
     preferenceProjectId: projectId,
     resetKey: `${projectId}\0${composerSeedSignature}`,
@@ -1072,9 +1073,11 @@ export function NewThreadComposer({
     supportsUltraFast,
     clearReuseEnvironment,
   } = creationOptions;
-  const executionTarget = cloudLocked
-    ? "local"
-    : agentExecutionTarget(storedExecutionTarget, cloudPicked, selectedProviderId);
+  const executionTarget = macIsOff()
+    ? "cloud"
+    : cloudLocked
+      ? "local"
+      : agentExecutionTarget(storedExecutionTarget, cloudPicked, selectedProviderId);
   useEffect(() => {
     if (executionTarget !== "cloud" || !cloudConnection.data?.ready) return;
     const select = () => void fetchWithAppSurface("/api/v1/cloudroom/account/project", {

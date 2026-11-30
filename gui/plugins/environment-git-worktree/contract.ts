@@ -14,6 +14,8 @@ export const worktreeHostContract = defineRpcContract({
       .object({
         operationId: z.string().min(1),
         sourcePath: z.string().min(1),
+        // The thread's own folder, used when sourcePath lacks the named base commit (#2893).
+        threadCheckout: z.string().min(1).optional(),
         pathKey: z.string().min(1),
         branchName: z.string().min(1),
         baseBranch: worktreeBaseBranchSchema,

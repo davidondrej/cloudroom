@@ -154,6 +154,21 @@ function deleteMachineProjectSources(
 
 type MachineHostRow = NonNullable<ReturnType<typeof getHost>>;
 
+// Removal can't finish without its machine provider. Name it so the user can
+// turn it back on and retry, instead of a silent "Removing" (#2930).
+function blockRemovalOnMissingProvider(
+  deps: MachineLifecycleDeps,
+  row: MachineHostRow,
+): void {
+  if (row.phase !== "removing") return;
+  updateHost(deps.db, deps.hub, row.id, {
+    teardownAttempt: row.teardownAttempt + 1,
+    teardownStatus: "failed",
+    statusMessage: `Removal is waiting for the "${row.machineProviderId}" machine provider. Turn its plugin back on, then retry cleanup.`,
+    removeRetryAt: Date.now() + 60_000,
+  });
+}
+
 // A daemon session marks its host seen, so no lastSeenAt means it never connected.
 function neverConnected(deps: Deps, row: MachineHostRow): boolean {
   return row.lastSeenAt === null && !deps.hub.hasDaemonForHost(row.id);
@@ -1180,6 +1195,15 @@ export async function forgetMachine(deps: Deps, hostId: string): Promise<void> {
       "Only an offline machine whose cleanup failed can be forgotten",
     );
   }
+  // Forgetting still removes provider compute, so refuse before retiring
+  // anything while the provider is off (#2930).
+  if (getMachineProvider(row.machineProviderId) === undefined) {
+    throw new ApiError(
+      409,
+      "machine_provider_unavailable",
+      `The "${row.machineProviderId}" machine provider is off. Turn its plugin back on, then forget this machine.`,
+    );
+  }
   markHostEnvironmentsDestroyed(deps.db, deps.hub, hostId);
   updateHost(deps.db, deps.hub, hostId, { removeRetryAt: Date.now() });
   await sweepProviderMachine(deps, hostId);
@@ -1217,7 +1241,10 @@ async function removeMachine(deps: Deps, hostId: string): Promise<void> {
     return;
   }
   const record = getMachineProvider(row.machineProviderId);
-  if (record === undefined) return;
+  if (record === undefined) {
+    blockRemovalOnMissingProvider(deps, row);
+    return;
+  }
   const resource = row.resource;
   const retireEnvironments =
     row.type === "ephemeral" || neverConnected(deps, row);
@@ -1233,6 +1260,10 @@ async function removeMachine(deps: Deps, hostId: string): Promise<void> {
     teardownStatus: "running",
     statusMessage: creationFailureMessage,
   });
+  // The operation ID alone fences this removal: its plugin may be disabled
+  // mid-way, and the row must still record progress or a retryable failure.
+  const ownsRemoval = (current: ReturnType<typeof getHost>) =>
+    current?.machineOperationId === operationId && current.phase === "removing";
   const operation = runTrackedOperation({
     map: perDbRegistry(removeOperations, deps.db),
     key: hostId,
@@ -1255,22 +1286,24 @@ async function removeMachine(deps: Deps, hostId: string): Promise<void> {
         } else {
           await removeResource(deps, record, { hostId, resource, signal });
         }
-        const current = getHost(deps.db, hostId);
-        if (
-          !lifecycleOwns(current, record.provider.id, operationId, "removing")
-        )
-          return;
+        if (!ownsRemoval(getHost(deps.db, hostId))) return;
+        // Keep compute progress: a retry after a later failure reconciles
+        // instead of deleting the removed resource again (#2930).
+        if (resource !== null)
+          updateHost(deps.db, deps.hub, hostId, { resource: null });
         if (retireEnvironments) {
           markHostEnvironmentsDestroyed(deps.db, deps.hub, hostId);
         }
         await deps.machineAuth.revokeHostEnrollKeys({ hostId });
-        await serverAccess.release(deps, { key: hostId, hostId });
+        await serverAccess.release(deps, {
+          key: hostId,
+          hostId,
+          owner: record.pluginId,
+        });
         deleteMachineProjectSources(deps, hostId);
         await deps.machineAuth.revokeHostAuthKeys({ hostId });
         expireMachineSessions(deps, hostId);
-        const latest = getHost(deps.db, hostId);
-        if (!lifecycleOwns(latest, record.provider.id, operationId, "removing"))
-          return;
+        if (!ownsRemoval(getHost(deps.db, hostId))) return;
         updateHost(deps.db, deps.hub, hostId, {
           destroyedAt: Date.now(),
           phase: "destroyed",
@@ -1283,11 +1316,7 @@ async function removeMachine(deps: Deps, hostId: string): Promise<void> {
         deps.lifecycleDedupers.providerModelCatalogs.forgetHost(deps, hostId);
         deps.hub.notifyHost(hostId, ["host-disconnected"]);
       } catch (error) {
-        const current = getHost(deps.db, hostId);
-        if (
-          !lifecycleOwns(current, record.provider.id, operationId, "removing")
-        )
-          return;
+        if (!ownsRemoval(getHost(deps.db, hostId))) return;
         updateHost(deps.db, deps.hub, hostId, {
           teardownStatus: "failed",
           statusMessage: errorMessage(error),
@@ -1313,7 +1342,19 @@ export async function sweepProviderMachine(
     return;
   }
   const record = getMachineProvider(row.machineProviderId);
-  if (record === undefined) return;
+  if (record === undefined) {
+    // Without its provider, only a due removal runs, so an in-flight removal
+    // or a creation failure's grace window keeps its status (#2930).
+    if (row.phase !== "removing") return;
+    const removing = perDbRegistry(removeOperations, deps.db).get(hostId);
+    if (removing !== undefined) {
+      await removing.done;
+      return;
+    }
+    if (row.removeRetryAt === null || row.removeRetryAt > Date.now()) return;
+    await removeMachine(deps, hostId);
+    return;
+  }
   if (row.phase === "creating") {
     await startCreate(deps, record, row).done;
     return;

@@ -431,6 +431,28 @@ class MacJobTests(unittest.TestCase):
                 jobs.execute(core, 'mac', {'id': 'job', 'command': 'printf %s "$ROOM_SERVER_URL"', 'write': True})
             self.assertEqual(bytes.fromhex(results[-1]['stdout']).decode(), 'http://127.0.0.1:41000')
 
+    def test_no_route_on_macos_points_to_local_network_access(self):
+        # #2764: macOS Local Network privacy failed LAN commands with only "No route to host", and no word on where to allow it.
+        with tempfile.TemporaryDirectory() as folder:
+            folder, results = Path(folder), []
+            preview.save(folder / 'config.json', {'macAccess': 'full'})
+            core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, connection={},
+                                   config={'connectionFile': str(folder / 'cloudroom.json')},
+                                   fetch=lambda url, body, *_: results.append(body) if body['state'] == 'done' else None)
+            jobs = preview.MacJobs(folder)
+            jobs.wanted = {'vm'}
+            def stderr(command, os_name='macos'):
+                with mock.patch.object(preview, 'MAC_OS', os_name), mock.patch.object(preview, 'review', lambda *_: None):
+                    jobs.execute(core, 'mac', {'id': command, 'command': command, 'write': True})
+                return bytes.fromhex(results[-1]['stderr'])
+            for sign in ('ping: sendto: No route to host', 'Error: connect EHOSTUNREACH 192.168.12.5:21'):
+                self.assertTrue(stderr(f"echo '{sign}' >&2; exit 1").endswith(sign.encode() + b'\n' + preview.LOCAL_NETWORK_HINT))
+            self.assertTrue(preview.LOCAL_NETWORK_HINT.startswith(b'\nCloudroom: on macOS 15 or later, '))  # Older macOS has no such setting.
+            # Only a failed command, only this error, only on macOS.
+            for command, os_name in (("echo 'No route to host' >&2", 'macos'), ("echo 'Connection refused' >&2; exit 1", 'macos'),
+                                     ("echo 'No route to host' >&2; exit 1", 'linux')):
+                self.assertNotIn(b'Local Network', stderr(command, os_name))
+
     def test_sandbox_with_a_key_list_gets_no_mac_jobs(self):
         # Security fix: a Cloud loop's run with only its picked keys (ADR 0342) could read any file on the Mac.
         with tempfile.TemporaryDirectory() as folder:

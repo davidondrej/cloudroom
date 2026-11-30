@@ -7,6 +7,7 @@ import { COARSE_POINTER_CHECK_SLOT_CLASS } from "./coarse-pointer-sizing.js";
 import {
   type ResponsiveOverlayContextValue,
   COMPACT_SHEET_CONTENT_STYLE,
+  useCloseWhileTriggerHidden,
   useResponsiveRoot,
   MobileTrigger,
   ResponsiveDrawerShell,
@@ -16,8 +17,10 @@ import {
   blurActiveKeyboardInputBeforeOverlayOpen,
   getOverlayTriggerClassName,
   isLastInputKeyboard,
+  OverlayTriggerHiddenContext,
   preventOverlayTriggerSelection,
   useOverlayCloseFocus,
+  usePopperHiddenWithActivity,
 } from "./overlay-trigger.js";
 import {
   MENU_ITEM_LAST_HOVERED_CLASS,
@@ -52,10 +55,8 @@ function DropdownMenu({
   defaultOpen,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  const ctx = useResponsiveRoot(
-    controlledOpen,
-    controlledOnChange,
-    defaultOpen,
+  const ctx = useCloseWhileTriggerHidden(
+    useResponsiveRoot(controlledOpen, controlledOnChange, defaultOpen),
   );
 
   if (ctx.isCompactViewport) {
@@ -141,6 +142,8 @@ const DropdownMenuContent = React.forwardRef<
   ) => {
     const { isCompactViewport, open, onOpenChange } = useResponsiveMenu();
     const scopeProps = usePortalScopeProps();
+    const setRefs = usePopperHiddenWithActivity(ref);
+    const triggerHidden = React.useContext(OverlayTriggerHiddenContext);
     const returnFocusOnClose = useOverlayCloseFocus();
 
     if (isCompactViewport) {
@@ -167,10 +170,13 @@ const DropdownMenuContent = React.forwardRef<
       );
     }
 
+    // Skip the exit animation: it would play at (0, 0) next to a hidden trigger.
+    if (triggerHidden) return null;
+
     return (
       <DropdownMenuPrimitive.Portal>
         <DropdownMenuPrimitive.Content
-          ref={ref}
+          ref={setRefs}
           {...scopeProps}
           sideOffset={sideOffset}
           onCloseAutoFocus={(event) => {
@@ -183,7 +189,7 @@ const DropdownMenuContent = React.forwardRef<
             }
           }}
           className={cn(
-            "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-28 overflow-y-auto overflow-x-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
+            "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-28 origin-(--radix-dropdown-menu-content-transform-origin) overflow-y-auto overflow-x-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
             className,
           )}
           {...props}
@@ -607,7 +613,7 @@ const DropdownMenuSubContent = React.forwardRef<
     ref={ref}
     {...usePortalScopeProps()}
     className={cn(
-      "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-28 overflow-y-auto overflow-x-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
+      "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-28 origin-(--radix-dropdown-menu-content-transform-origin) overflow-y-auto overflow-x-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
       className,
     )}
     {...props}

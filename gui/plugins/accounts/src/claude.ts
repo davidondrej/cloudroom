@@ -633,6 +633,15 @@ export async function claudeUsage(
       })
     : null;
   if (full && !full.loginEnded) return full;
+  if (!full?.loginEnded) return tokenUsage(secret);
+  // Claude Code can't renew the full login: a failed check here must not hide that (#2678).
+  return {
+    ...(await tokenUsage(secret).catch(() => full)),
+    loginEnded: true,
+  };
+}
+
+async function tokenUsage(secret: Secret): Promise<ClaudeUsage> {
   const response = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: {
@@ -694,7 +703,6 @@ export async function claudeUsage(
     credits: credits ? { detail: null } : null,
     allowedWindows,
     ...(!response.ok || rejected || credits ? { unconfirmed: true as const } : {}),
-    ...(full?.loginEnded ? { loginEnded: true as const } : {}),
   };
 }
 

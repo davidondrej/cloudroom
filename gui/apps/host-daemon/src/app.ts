@@ -241,6 +241,15 @@ export async function createHostDaemonApp(
   const sessionState: SessionState = {
     value: null,
   };
+  // Aborted when the session changes, so commands it sent stop retrying (#2858).
+  let sessionAbort = new AbortController();
+  function setSessionId(sessionId: string | null): void {
+    if (sessionId !== sessionState.value) {
+      sessionAbort.abort(new Error("Server session closed"));
+      sessionAbort = new AbortController();
+    }
+    sessionState.value = sessionId;
+  }
   const pendingInteractiveInterrupts = new Map<
     string,
     PendingInteractiveInterruptRequest
@@ -792,6 +801,10 @@ export async function createHostDaemonApp(
     emitEnvironmentHookProgress: (message) => sendServerMessage(message),
     desktopBrowserBroker,
     dataDir: options.dataDir,
+    getSessionSignal: () =>
+      sessionState.value === null
+        ? AbortSignal.abort(new Error("Server session closed"))
+        : sessionAbort.signal,
     fetchProjectAttachment: (args) =>
       runSessionRequest({
         source: "fetchProjectAttachment",
@@ -861,7 +874,19 @@ export async function createHostDaemonApp(
     onMachineEnvironment: (environment) =>
       machineEnvironment.replace(environment.entries),
     createWebSocket: options.createWebSocket,
-    getActiveThreads: () => runtimeManager.listActiveThreads(),
+    // A turn that ended while the server was away still runs as far as the
+    // server knows, until its end arrives right after this session opens (#2636).
+    getActiveThreads: () => {
+      const running = runtimeManager.listActiveThreads();
+      const runningIds = new Set(running.map((thread) => thread.threadId));
+      return [
+        ...running,
+        ...eventSink
+          .threadsWithUnsentTurnEnd()
+          .filter((threadId) => !runningIds.has(threadId))
+          .map((threadId) => ({ threadId, turnEnded: true as const })),
+      ];
+    },
     getLoadedEnvironments: () => runtimeManager.listLoadedEnvironments(),
     onHostRpcRequest: async (message) => {
       const response = await router.handleOnlineRpcRequest(message);
@@ -882,39 +907,47 @@ export async function createHostDaemonApp(
     },
     onTerminalMessage: (message) => terminalManager.handleMessage(message),
     onSessionOpened: async (session) => {
-      sessionState.value = session.sessionId;
-      connectTunnel.replaceAuthoritativeShareSet(session.connectShares);
-      await pluginHostManager.reconcileGenerations(
-        session.pluginHostGenerations,
-      );
-      if (session.retiredEnvironmentIds.length > 0) {
-        await Promise.all(
-          session.retiredEnvironmentIds.map((environmentId) =>
-            runtimeManager.forgetEnvironment(environmentId),
-          ),
+      setSessionId(session.sessionId);
+      try {
+        connectTunnel.replaceAuthoritativeShareSet(session.connectShares);
+        // Queue both before any await: later watch-set updates and plugin calls must apply after this snapshot.
+        const watchSetApplied = watchManager.replaceAuthoritativeWatchSet(
+          session.watchSet,
         );
-        options.logger.info(
-          {
-            environmentIds: session.retiredEnvironmentIds,
-            sessionId: session.sessionId,
-          },
-          "Retired locally loaded environments after session reconciliation",
+        const reconciled = pluginHostManager.reconcileGenerations(
+          session.pluginHostGenerations,
         );
+        await Promise.all([watchSetApplied, reconciled]);
+        if (session.retiredEnvironmentIds.length > 0) {
+          await Promise.all(
+            session.retiredEnvironmentIds.map((environmentId) =>
+              runtimeManager.forgetEnvironment(environmentId),
+            ),
+          );
+          options.logger.info(
+            {
+              environmentIds: session.retiredEnvironmentIds,
+              sessionId: session.sessionId,
+            },
+            "Retired locally loaded environments after session reconciliation",
+          );
+        }
+      } finally {
+        // Also when the above fails: the server counts a thread whose turn end waits here as running (#2636).
+        void eventSink.flush().catch((error) => {
+          options.logger.warn(
+            {
+              sessionId: session.sessionId,
+              ...runtimeErrorLogFields(error),
+            },
+            "Failed to flush pending daemon events after session opened",
+          );
+        });
       }
-      await watchManager.replaceAuthoritativeWatchSet(session.watchSet);
-      void eventSink.flush().catch((error) => {
-        options.logger.warn(
-          {
-            sessionId: session.sessionId,
-            ...runtimeErrorLogFields(error),
-          },
-          "Failed to flush pending daemon events after session opened",
-        );
-      });
       void flushPendingInteractiveInterrupts();
     },
     setSession: (session) => {
-      sessionState.value = session?.sessionId ?? null;
+      setSessionId(session?.sessionId ?? null);
       desktopBrowserBroker.setConnected(session !== null);
       if (session === null) {
         clearInteractiveInterruptRetry();

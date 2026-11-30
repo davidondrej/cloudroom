@@ -15,6 +15,7 @@ import type {
   LoggedPendingInteractionWorkSessionDeps,
 } from "../../types.js";
 import { scrub } from "../cloudroom/setup-telemetry.js";
+import { WORKTREE_CHECKOUT_MISSING } from "../environments/environment-engine.js";
 import { dispatchEnvironmentAndHost } from "./dispatch-hooks.js";
 import {
   buildParentSystemInputFromSegments,
@@ -75,7 +76,14 @@ export function captureQueueDeliveryProblem(
             : error instanceof Error
               ? error.name
               : null,
-        detail: error instanceof Error ? scrub(error.message) : null,
+        // Its message names the folder and branch: only the code leaves the device.
+        detail:
+          error instanceof ApiError &&
+          error.body.code === WORKTREE_CHECKOUT_MISSING
+            ? null
+            : error instanceof Error
+              ? scrub(error.message)
+              : null,
       },
     });
   } catch {

@@ -14,7 +14,9 @@ import type { HostDaemonOnlineRpcCommand } from "@cloudroom/host-daemon-contract
 import type { WatchPathRootArgs } from "@cloudroom/host-watcher";
 import { sanitizeInheritedChildProcessEnv } from "@cloudroom/process-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ensureCachedPluginHostArtifact } from "./plugin-host-artifact-cache.js";
 import { PluginHostManager } from "./plugin-host-manager.js";
+import { ServerResponseError } from "./server-client.js";
 
 type PluginCall = Extract<
   HostDaemonOnlineRpcCommand,
@@ -964,6 +966,47 @@ describe("PluginHostManager", () => {
     await expect(
       manager.call(callCommand({ generation: "generation-2" })),
     ).resolves.toMatchObject({ output: { input: { value: "hello" } } });
+
+    let releaseDownload!: () => void;
+    const download = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+    let markDownloading!: () => void;
+    const downloading = new Promise<void>((resolve) => {
+      markDownloading = resolve;
+    });
+    const stale = await createManager({
+      fetchArtifact: vi.fn(async () => {
+        markDownloading();
+        await download;
+        return artifactSource;
+      }),
+    });
+    const staleCall = stale
+      .call(callCommand())
+      .catch((error: unknown) => error);
+    await downloading;
+    const currentCall = stale.call(callCommand({ generation: "generation-2" }));
+    const inFlight: Map<
+      string,
+      Set<{ control: { liveWaiters: Set<symbol> } }>
+    > = Reflect.get(stale, "inFlightStartups");
+    const controls = [...(inFlight.get("fixture") ?? [])].map(
+      (startup) => startup.control,
+    );
+    expect(controls.map((control) => control.liveWaiters.size)).toEqual([1, 1]);
+    await stale.reconcileGenerations([
+      { pluginId: "fixture", generation: "generation-2" },
+    ]);
+    releaseDownload();
+    await expect(staleCall).resolves.toMatchObject({
+      message: expect.stringMatching(/generation-1 is retired/u),
+    });
+    await expect(currentCall).resolves.toMatchObject({
+      output: { input: { value: "hello" } },
+    });
+    // Settled startups, failed or not, drop their waiter tokens.
+    expect(controls.map((control) => control.liveWaiters.size)).toEqual([0, 0]);
   });
 
   it("rejects a changed digest within one generation", async () => {
@@ -977,6 +1020,572 @@ describe("PluginHostManager", () => {
         }),
       ),
     ).rejects.toThrow(/changed artifact digest/u);
+  });
+
+  it("recovers once on startup timeout for concurrent calls without duplicating handler execution", async () => {
+    const onWorkerExit = vi.fn();
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn() };
+    const { dataDir, manager } = await createManagerFixture({
+      logger,
+      onWorkerExit,
+      workerStartTimeoutMs: 600,
+      fetchArtifact: vi.fn(async () => delayedSource),
+    });
+    const markerPath = join(dataDir, "boot-count");
+    const callLogPath = join(dataDir, "calls.log");
+    const delayedSource = Buffer.from(`
+      import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+      const bootCount = existsSync(${JSON.stringify(markerPath)})
+        ? Number(readFileSync(${JSON.stringify(markerPath)}, "utf8")) + 1
+        : 1;
+      writeFileSync(${JSON.stringify(markerPath)}, String(bootCount));
+      if (bootCount === 1) await new Promise((resolve) => setTimeout(resolve, 2_000));
+      const anySchema = { "~standard": { validate(value) { return { value }; } } };
+      export default {
+        experimental_apiVersion: 1,
+        contract: { echo: { input: anySchema, output: anySchema } },
+        handlers: {
+          echo(input) {
+            appendFileSync(${JSON.stringify(callLogPath)}, JSON.stringify(input) + "\\n");
+            return { input, pid: process.pid, bootCount };
+          },
+        },
+      };
+    `);
+    const artifact = {
+      digest: createHash("sha256").update(delayedSource).digest("hex"),
+      byteLength: delayedSource.byteLength,
+    };
+
+    const results = await Promise.all(
+      [1, 2, 3].map((child) =>
+        manager.call(callCommand({ artifact, input: { child } })),
+      ),
+    );
+
+    const pids = new Set(
+      results.map((result) => Reflect.get(Object(result.output), "pid")),
+    );
+    expect(pids.size).toBe(1);
+    expect(results.map((result) => result.output)).toMatchObject([
+      { input: { child: 1 }, bootCount: 2 },
+      { input: { child: 2 }, bootCount: 2 },
+      { input: { child: 3 }, bootCount: 2 },
+    ]);
+    await expect(readFile(markerPath, "utf8")).resolves.toBe("2");
+    const dispatched = (await readFile(callLogPath, "utf8")).trim().split("\n");
+    expect(dispatched).toHaveLength(3);
+    expect(onWorkerExit).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("coalesces concurrent startup timeouts and reports failure when startup never finishes", async () => {
+    const onWorkerExit = vi.fn();
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn() };
+    const { dataDir, manager } = await createManagerFixture({
+      logger,
+      onWorkerExit,
+      workerStartTimeoutMs: 500,
+      fetchArtifact: vi.fn(async () => delayedSource),
+    });
+    const markerPath = join(dataDir, "hang-boot-count");
+    const delayedSource = Buffer.from(`
+      import { existsSync, readFileSync, writeFileSync } from "node:fs";
+      const bootCount = existsSync(${JSON.stringify(markerPath)})
+        ? Number(readFileSync(${JSON.stringify(markerPath)}, "utf8")) + 1
+        : 1;
+      writeFileSync(${JSON.stringify(markerPath)}, String(bootCount));
+      if (bootCount <= 2) await new Promise((resolve) => setTimeout(resolve, 2_000));
+      const anySchema = { "~standard": { validate(value) { return { value }; } } };
+      export default {
+        experimental_apiVersion: 1,
+        contract: { echo: { input: anySchema, output: anySchema } },
+        handlers: { echo(input) { return { input, bootCount }; } },
+      };
+    `);
+    const artifact = {
+      digest: createHash("sha256").update(delayedSource).digest("hex"),
+      byteLength: delayedSource.byteLength,
+    };
+
+    const failedWave = await Promise.allSettled(
+      [1, 2, 3].map((child) =>
+        manager.call(callCommand({ artifact, input: { child } })),
+      ),
+    );
+
+    for (const outcome of failedWave) {
+      expect(outcome.status).toBe("rejected");
+      expect(
+        outcome.status === "rejected" ? String(outcome.reason) : "",
+      ).toMatch(/host plugin fixture startup timed out/u);
+    }
+    await expect(readFile(markerPath, "utf8")).resolves.toBe("2");
+    expect(onWorkerExit).toHaveBeenCalledOnce();
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pluginId: "fixture",
+        startupStage: "importing",
+        attempt: 2,
+        maxAttempts: 2,
+      }),
+      "Host plugin worker failed to start",
+    );
+
+    await expect(
+      manager.call(callCommand({ artifact, input: { child: 4 } })),
+    ).resolves.toMatchObject({
+      output: { input: { child: 4 }, bootCount: 3 },
+    });
+  });
+
+  it("recovers once for concurrent calls after transient artifact download failure or early worker exit", async () => {
+    let fetchAttempts = 0;
+    let releaseSharedFetch!: () => void;
+    const sharedFetchGate = new Promise<void>((resolve) => {
+      releaseSharedFetch = resolve;
+    });
+    let markSharedFetchStarted!: () => void;
+    const sharedFetchStarted = new Promise<void>((resolve) => {
+      markSharedFetchStarted = resolve;
+    });
+    const sharedFetch = vi.fn(async () => {
+      fetchAttempts += 1;
+      if (fetchAttempts === 1) {
+        markSharedFetchStarted();
+        await sharedFetchGate;
+        throw new ServerResponseError({
+          action: "fetch plugin host artifact",
+          bodyMessage: null,
+          code: null,
+          retryable: true,
+          status: 503,
+          statusText: "Service Unavailable",
+        });
+      }
+      return artifactSource;
+    });
+    const sharedFixture = await createManagerFixture({
+      fetchArtifact: sharedFetch,
+    });
+    const sampleCommand = callCommand();
+    const bridgePull = ensureCachedPluginHostArtifact({
+      dataDir: sharedFixture.dataDir,
+      pluginId: sampleCommand.pluginId,
+      digest: sampleCommand.artifact.digest,
+      byteLength: sampleCommand.artifact.byteLength,
+      fetchArtifact: sharedFetch,
+      logger: { debug: vi.fn(), warn: vi.fn() },
+    }).catch((error: unknown) => error);
+    await sharedFetchStarted;
+    const downloadWavePromise = Promise.all(
+      [1, 2, 3].map((child) =>
+        sharedFixture.manager.call(callCommand({ input: { child } })),
+      ),
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    releaseSharedFetch();
+    const [, downloadWave] = await Promise.all([
+      bridgePull,
+      downloadWavePromise,
+    ]);
+    expect(fetchAttempts).toBe(2);
+    expect(
+      new Set(
+        downloadWave.map((result) => Reflect.get(Object(result.output), "pid")),
+      ).size,
+    ).toBe(1);
+
+    const notFoundFetch = vi.fn(async () => {
+      throw new ServerResponseError({
+        action: "fetch plugin host artifact",
+        bodyMessage: null,
+        code: null,
+        retryable: false,
+        status: 404,
+        statusText: "Not Found",
+      });
+    });
+    const notFoundManager = await createManager({
+      fetchArtifact: notFoundFetch,
+    });
+    await expect(notFoundManager.call(callCommand())).rejects.toThrow(/404/u);
+    expect(notFoundFetch).toHaveBeenCalledOnce();
+
+    const badLengthFetch = vi.fn(async () => {
+      throw new Error(
+        `Host artifact length mismatch: expected ${artifactSource.byteLength}, received 1`,
+      );
+    });
+    const badLengthManager = await createManager({
+      fetchArtifact: badLengthFetch,
+    });
+    await expect(badLengthManager.call(callCommand())).rejects.toThrow(
+      /length mismatch/u,
+    );
+    expect(badLengthFetch).toHaveBeenCalledOnce();
+
+    const onWorkerExit = vi.fn();
+    const { dataDir, manager } = await createManagerFixture({
+      onWorkerExit,
+      fetchArtifact: vi.fn(async () => flakyExitSource),
+    });
+    const markerPath = join(dataDir, "early-exit-boot-count");
+    const flakyExitSource = Buffer.from(`
+      import { existsSync, readFileSync, writeFileSync } from "node:fs";
+      const bootCount = existsSync(${JSON.stringify(markerPath)})
+        ? Number(readFileSync(${JSON.stringify(markerPath)}, "utf8")) + 1
+        : 1;
+      writeFileSync(${JSON.stringify(markerPath)}, String(bootCount));
+      if (bootCount === 1) process.exit(1);
+      const anySchema = { "~standard": { validate(value) { return { value }; } } };
+      export default {
+        experimental_apiVersion: 1,
+        contract: { echo: { input: anySchema, output: anySchema } },
+        handlers: { echo(input) { return { input, pid: process.pid, bootCount }; } },
+      };
+    `);
+    const artifact = {
+      digest: createHash("sha256").update(flakyExitSource).digest("hex"),
+      byteLength: flakyExitSource.byteLength,
+    };
+
+    const exitWave = await Promise.all(
+      [1, 2, 3].map((child) =>
+        manager.call(callCommand({ artifact, input: { child } })),
+      ),
+    );
+    expect(
+      new Set(
+        exitWave.map((result) => Reflect.get(Object(result.output), "pid")),
+      ).size,
+    ).toBe(1);
+    expect(exitWave.map((result) => result.output)).toMatchObject([
+      { input: { child: 1 }, bootCount: 2 },
+      { input: { child: 2 }, bootCount: 2 },
+      { input: { child: 3 }, bootCount: 2 },
+    ]);
+    await expect(readFile(markerPath, "utf8")).resolves.toBe("2");
+    expect(onWorkerExit).not.toHaveBeenCalled();
+  });
+
+  it("never serves calls on a generation retired while its worker boots", async () => {
+    // Callbacks land the retire after the last startup check: before fork and on ready.
+    for (const hook of ["fork", "ready"] as const) {
+      let retire: (() => void) | null = () => {
+        retire = null;
+        void manager.dispose({
+          type: "plugin.host.dispose",
+          pluginId: "fixture",
+          generation: "generation-1",
+        });
+      };
+      const info = vi.fn((_record: unknown, message?: string) => {
+        if (hook === "ready" && message === "Host plugin worker ready") {
+          retire?.();
+        }
+      });
+      const manager = await createManager({
+        shellEnv: () => {
+          if (hook === "fork") retire?.();
+          return {};
+        },
+        logger: { debug: vi.fn(), warn: vi.fn(), info },
+      });
+      await expect(manager.call(callCommand())).rejects.toThrow(
+        hook === "fork" ? /startup aborted/u : /is retired/u,
+      );
+      expect(
+        info.mock.calls.some(
+          ([, message]) => message === "Host plugin worker ready",
+        ),
+      ).toBe(hook === "ready");
+    }
+  });
+
+  it("settles cancelled or torn-down startups promptly and only retries while a live waiter remains", async () => {
+    const createStalledFixture = async (
+      name: string,
+      options: { helper?: boolean; shellEnv?: () => NodeJS.ProcessEnv } = {},
+    ) => {
+      const onWorkerExit = vi.fn();
+      let resolveImporting!: () => void;
+      const importing = new Promise<void>((resolve) => {
+        resolveImporting = resolve;
+      });
+      let resolveStopped!: () => void;
+      const stopped = new Promise<void>((resolve) => {
+        resolveStopped = resolve;
+      });
+      const logger = {
+        debug: vi.fn(),
+        info: vi.fn((_record: unknown, message?: string) => {
+          if (message === "Host plugin worker stopped") resolveStopped();
+        }),
+        warn: vi.fn((record: unknown, message?: string) => {
+          if (
+            message === "Host plugin stderr" &&
+            typeof record === "object" &&
+            record !== null &&
+            Reflect.get(record, "stderr") === "importing"
+          ) {
+            resolveImporting();
+          }
+        }),
+      };
+      const { dataDir, manager } = await createManagerFixture({
+        logger,
+        onWorkerExit,
+        workerStartTimeoutMs: 500,
+        fetchArtifact: vi.fn(async () => stalledSource),
+        ...(options.shellEnv ? { shellEnv: options.shellEnv } : {}),
+      });
+      const markerPath = join(dataDir, name);
+      const callLogPath = join(dataDir, `${name}.calls`);
+      const helperPidPath = join(dataDir, `${name}.helper`);
+      const helperGoPath = join(dataDir, `${name}.go`);
+      const helperAckPath = join(dataDir, `${name}.ack`);
+      const helperScript = `const fs = require("node:fs"); let ticks = 0; setInterval(() => { if (!fs.existsSync(${JSON.stringify(helperGoPath)})) return; process.stderr.write("tick\\n"); if (++ticks === 5) fs.writeFileSync(${JSON.stringify(helperAckPath)}, "alive"); }, 20); setTimeout(() => process.exit(0), 20_000);`;
+      const helper = `
+        const { spawn } = await import("node:child_process");
+        const helper = spawn(process.execPath, ["-e", ${JSON.stringify(helperScript)}], {
+          stdio: ["ignore", "ignore", "inherit"],
+        });
+        writeFileSync(${JSON.stringify(helperPidPath)}, String(helper.pid));
+      `;
+      const stalledSource = Buffer.from(`
+        import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+        const bootCount = existsSync(${JSON.stringify(markerPath)})
+          ? Number(readFileSync(${JSON.stringify(markerPath)}, "utf8")) + 1
+          : 1;
+        writeFileSync(${JSON.stringify(markerPath)}, String(bootCount));
+        ${options.helper ? helper : ""}
+        process.stderr.write("importing\\n");
+        ${options.helper ? 'process.stderr.write("last words");' : ""}
+        if (bootCount === 1) await new Promise((resolve) => setTimeout(resolve, 10_000));
+        const anySchema = { "~standard": { validate(value) { return { value }; } } };
+        export default {
+          experimental_apiVersion: 1,
+          contract: { echo: { input: anySchema, output: anySchema } },
+          handlers: {
+            echo(input) {
+              appendFileSync(${JSON.stringify(callLogPath)}, JSON.stringify(input) + "\\n");
+              return { input, bootCount };
+            },
+          },
+        };
+      `);
+      const artifact = {
+        digest: createHash("sha256").update(stalledSource).digest("hex"),
+        byteLength: stalledSource.byteLength,
+      };
+      return {
+        manager,
+        markerPath,
+        callLogPath,
+        helperPidPath,
+        helperGoPath,
+        helperAckPath,
+        logger,
+        artifact,
+        importing,
+        stopped,
+        onWorkerExit,
+      };
+    };
+
+    const sole = await createStalledFixture("cancel-boot-count");
+    const soleCommand = callCommand({
+      artifact: sole.artifact,
+      callId: "sole-cancel",
+    });
+    const soleCall = sole.manager
+      .call(soleCommand)
+      .catch((error: unknown) => error);
+    await sole.importing;
+    const cancelledAt = performance.now();
+    expect(
+      sole.manager.cancel({
+        type: "plugin.host.cancel",
+        pluginId: soleCommand.pluginId,
+        generation: soleCommand.generation,
+        callId: soleCommand.callId,
+      }),
+    ).toEqual({ cancelled: true });
+    await expect(soleCall).resolves.toMatchObject({ name: "AbortError" });
+    await sole.stopped;
+    expect(performance.now() - cancelledAt).toBeLessThan(250);
+    await expect(readFile(sole.markerPath, "utf8")).resolves.toBe("1");
+    expect(sole.onWorkerExit).not.toHaveBeenCalled();
+    await expect(
+      sole.manager.call(
+        callCommand({ artifact: sole.artifact, input: { child: 2 } }),
+      ),
+    ).resolves.toMatchObject({ output: { input: { child: 2 }, bootCount: 2 } });
+
+    const partial = await createStalledFixture("partial-boot-count");
+    const firstCmd = callCommand({
+      artifact: partial.artifact,
+      callId: "cancel-one",
+      input: { child: 1 },
+    });
+    const firstCall = partial.manager
+      .call(firstCmd)
+      .catch((error: unknown) => error);
+    const secondCall = partial.manager.call(
+      callCommand({
+        artifact: partial.artifact,
+        callId: "keep-two",
+        input: { child: 2 },
+      }),
+    );
+    await partial.importing;
+    const partialCancelledAt = performance.now();
+    expect(
+      partial.manager.cancel({
+        type: "plugin.host.cancel",
+        pluginId: firstCmd.pluginId,
+        generation: firstCmd.generation,
+        callId: firstCmd.callId,
+      }),
+    ).toEqual({ cancelled: true });
+    await expect(firstCall).resolves.toMatchObject({ name: "AbortError" });
+    expect(performance.now() - partialCancelledAt).toBeLessThan(250);
+    await expect(secondCall).resolves.toMatchObject({
+      output: { input: { child: 2 }, bootCount: 2 },
+    });
+    await expect(readFile(partial.markerPath, "utf8")).resolves.toBe("2");
+
+    const teardowns: ((manager: PluginHostManager) => Promise<unknown>)[] = [
+      (manager) =>
+        manager.dispose({
+          type: "plugin.host.dispose",
+          pluginId: "fixture",
+          generation: "generation-1",
+        }),
+      (manager) => manager.reconcileGenerations([]),
+      (manager) => manager.shutdown(),
+    ];
+    for (const [index, teardown] of teardowns.entries()) {
+      const stalled = await createStalledFixture(`teardown-${index}`);
+      const call = stalled.manager
+        .call(callCommand({ artifact: stalled.artifact }))
+        .catch((error: unknown) => error);
+      await stalled.importing;
+      const tornDownAt = performance.now();
+      await teardown(stalled.manager);
+      expect(performance.now() - tornDownAt).toBeLessThan(250);
+      await expect(call).resolves.toBeInstanceOf(Error);
+      await expect(readFile(stalled.callLogPath)).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+      await expect(readFile(stalled.markerPath, "utf8")).resolves.toBe("1");
+      expect(stalled.onWorkerExit).not.toHaveBeenCalled();
+    }
+
+    // A helper holding the worker's stderr must not hold up teardown.
+    const held = await createStalledFixture("held-stderr", { helper: true });
+    const heldCall = held.manager
+      .call(callCommand({ artifact: held.artifact }))
+      .catch((error: unknown) => error);
+    await held.importing;
+    const helperPid = Number(await readFile(held.helperPidPath, "utf8"));
+    try {
+      const heldAt = performance.now();
+      await held.manager.dispose({
+        type: "plugin.host.dispose",
+        pluginId: "fixture",
+        generation: "generation-1",
+      });
+      await expect(heldCall).resolves.toBeInstanceOf(Error);
+      expect(performance.now() - heldAt).toBeLessThan(2_000);
+      expect(held.logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ stderr: "last words" }),
+        "Host plugin stderr",
+      );
+      // The helper keeps writing to its inherited stderr and must survive it.
+      await writeFile(held.helperGoPath, "");
+      await vi.waitFor(() => readFile(held.helperAckPath, "utf8"));
+    } finally {
+      try {
+        process.kill(helperPid, "SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+
+    // A dispose that lands before the abort hook exists still stops the boot.
+    let disposedAt = 0;
+    const early = await createStalledFixture("early-dispose", {
+      shellEnv: () => {
+        if (disposedAt === 0) {
+          disposedAt = performance.now();
+          void early.manager.dispose({
+            type: "plugin.host.dispose",
+            pluginId: "fixture",
+            generation: "generation-1",
+          });
+        }
+        return {};
+      },
+    });
+    await expect(
+      early.manager.call(callCommand({ artifact: early.artifact })),
+    ).rejects.toThrow(/startup aborted/u);
+    expect(performance.now() - disposedAt).toBeLessThan(250);
+
+    // A late call must not join a startup that a queued generation will replace.
+    const replaced = await createStalledFixture("replaced-boot-count");
+    const replacedCall = replaced.manager
+      .call(
+        callCommand({ artifact: replaced.artifact, input: { who: "first" } }),
+      )
+      .catch(() => undefined);
+    await replaced.importing;
+    const newerCall = replaced.manager.call(
+      callCommand({
+        artifact: replaced.artifact,
+        generation: "generation-2",
+        input: { who: "newer" },
+      }),
+    );
+    await expect(
+      replaced.manager.call(
+        callCommand({ artifact: replaced.artifact, input: { who: "late" } }),
+      ),
+    ).rejects.toThrow(/generation-1 is retired/u);
+    await expect(newerCall).resolves.toMatchObject({
+      output: { input: { who: "newer" } },
+    });
+    await replacedCall;
+    await expect(readFile(replaced.callLogPath, "utf8")).resolves.not.toMatch(
+      /late/u,
+    );
+
+    const current = await createStalledFixture("late-retired-boot-count");
+    const retire = (generation: string) =>
+      current.manager.dispose({
+        type: "plugin.host.dispose",
+        pluginId: "fixture",
+        generation,
+      });
+    await retire("generation-0");
+    const currentCall = current.manager
+      .call(callCommand({ artifact: current.artifact }))
+      .catch((error: unknown) => error);
+    await current.importing;
+    const lateAt = performance.now();
+    await expect(
+      current.manager.call(
+        callCommand({ artifact: current.artifact, generation: "generation-0" }),
+      ),
+    ).rejects.toThrow(/is retired/u);
+    expect(performance.now() - lateAt).toBeLessThan(250);
+    const retiredAt = performance.now();
+    await retire("generation-1");
+    expect(performance.now() - retiredAt).toBeLessThan(250);
+    await expect(currentCall).resolves.toBeInstanceOf(Error);
+    expect(current.onWorkerExit).not.toHaveBeenCalled();
   });
 });
 

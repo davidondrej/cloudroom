@@ -1,4 +1,4 @@
-import { CLOUD_NATIVE_FORK_PROVIDERS as FORK_HARNESSES, COMPUTER, findLocalPathProjectSourceForHost, PERSONAL_PROJECT_ID, stripGitUrlCredentials, type GitBranchSelection, type PromptInput } from "@cloudroom/domain";
+import { CLOUD_NATIVE_FORK_PROVIDERS as FORK_HARNESSES, COMPUTER, ENV_GUARD, findLocalPathProjectSourceForHost, PERSONAL_PROJECT_ID, stripGitUrlCredentials, type GitBranchSelection, type PromptInput } from "@cloudroom/domain";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
@@ -92,7 +92,7 @@ for n in names:
 `;
 
 export { FORK_HARNESSES };
-export const FORK_HINT = "[Cloud fork]\nThis conversation was forked from another thread and now runs in its own new sandbox. Cloudroom is copying that thread's code (its commits and uncommitted changes, without gitignored files or dependencies; nested Git repos arrive empty or without history) into this folder. Run `room-cli files wait` before you read or change files; it returns once the code lands. Never recreate missing files.";
+export const FORK_HINT = "[Cloud fork]\nThis conversation was forked from another thread and now runs in its own new sandbox. Cloudroom is copying that thread's code (its commits and uncommitted changes, without dependencies or gitignored files; allowed `.env` files may come from the user's computer or the source; nested Git repos arrive empty or without history) into this folder. Run `room-cli files wait` before you read or change files; it returns once the code lands. Never recreate missing files.";
 // Core takes teleport uploads in 1 MB parts.
 const PART = 1024 * 1024;
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -393,7 +393,7 @@ export function forkModel(deps: Pick<AppDeps, "db">, threadId: string): string |
   return binding(deps.db, threadId)?.model ?? getLastExecutionOptions(deps, threadId)?.model;
 }
 
-export const CHILD_HINT = "[Cloud child]\nYou run in your own sandbox. Cloudroom is copying your parent thread's code (its commits and uncommitted changes, without gitignored files or dependencies; nested Git repos arrive empty or without history) into this folder. Run `room-cli files wait` before you read or change files; it returns once the code lands. Never recreate missing files.";
+export const CHILD_HINT = "[Cloud child]\nYou run in your own sandbox. Cloudroom is copying your parent thread's code (its commits and uncommitted changes, without dependencies or gitignored files; allowed `.env` files may come from the user's computer or the source; nested Git repos arrive empty or without history) into this folder. Run `room-cli files wait` before you read or change files; it returns once the code lands. Never recreate missing files.";
 
 const MAX_PACK_MB = 500;
 /** How long a parent's pack waits for siblings started in the same fan-out, so they share it. */
@@ -707,7 +707,8 @@ async function applyForkCode(client: CloudroomClient, workspace: string, id: str
   await uploadInParts(client, file, code.data);
   if (files) {
     const skipped = [...SKIPPED, ".cloudroom"].map(quote).join(" ");
-    await vm(client, `mkdir -p ${quote(workspace)} && cd ${quote(workspace)} && python3 -I -c ${quote(PRUNE)} . ~/${file} ${skipped} && tar -xzf ~/${file}; code=$?; rm -f ~/${file}; exit $code`, AbortSignal.timeout(PIECE_TIMEOUT));
+    // On a GitHub clone, the source's .env files arrive untracked, so a commit that adds one is refused (#2824).
+    await vm(client, `mkdir -p ${quote(workspace)} && cd ${quote(workspace)} && python3 -I -c ${quote(PRUNE)} . ~/${file} ${skipped} && tar -xzf ~/${file}; code=$?; rm -f ~/${file}; [ $code = 0 ] && git ls-files -z --others --exclude-standard 2>/dev/null | ${guard(workspace)}; exit $code`, AbortSignal.timeout(PIECE_TIMEOUT));
     return;
   }
   // Past the copy deadline, `files wait` said failed and the agent may have committed: no reset (#2023).
@@ -722,7 +723,8 @@ async function applyForkCode(client: CloudroomClient, workspace: string, id: str
       // A thin bundle leaves out commits the source's remote has: fetch them, or ask for a complete bundle.
       `git bundle verify -q ~/${file} >/dev/null 2>&1 || GIT_TERMINAL_PROMPT=0 git fetch -q origin >/dev/null 2>&1; git bundle verify -q ~/${file} >/dev/null 2>&1 || { rm -f ~/${file}; exit ${MISSING_HISTORY}; }`,
       `git fetch -q ~/${file} refs/cloudroom/${code.ref} && git reset -q --hard FETCH_HEAD && git reset -q --soft HEAD~1 && git read-tree -m HEAD`,
-      `code=$?; rm -f ~/${file}; exit $code`,
+      // The source's new .env files arrive untracked, so a commit that adds one is refused (#2824).
+      `code=$?; rm -f ~/${file}; [ $code = 0 ] && git diff-tree -r -z --name-only --no-renames --diff-filter=A HEAD FETCH_HEAD | ${guard(workspace)}; exit $code`,
     ].join("\n"),
     stdin: "",
   }, AbortSignal.timeout(PIECE_TIMEOUT));
@@ -734,3 +736,5 @@ async function applyForkCode(client: CloudroomClient, workspace: string, id: str
   if (result.code !== 0 || result.truncated)
     throw new Error(Buffer.from(result.stderr, "hex").toString().trim() || (result.code === MISSING_HISTORY ? "It needs Git history this sandbox could not fetch" : `Cloud command failed (${result.code})`));
 }
+
+const guard = (workspace: string) => `bash -c ${quote(ENV_GUARD)} guard ${quote(workspace)}`;

@@ -39,7 +39,10 @@ describe("usePromptVoice", () => {
       isProcessing: true,
       isListening: false,
     });
-    vi.mocked(transcribeVoiceInput).mockResolvedValue({ text: "Transcript" });
+    vi.mocked(transcribeVoiceInput).mockResolvedValue({
+      text: "Transcript",
+      source: "primary",
+    });
 
     let finishTransition: (() => void) | undefined;
     const playVoiceCompletionTransition = vi.fn(
@@ -82,7 +85,10 @@ describe("usePromptVoice", () => {
     expect(settled).toBe(false);
 
     finishTransition?.();
-    await expect(transcription).resolves.toBe("Transcript");
+    await expect(transcription).resolves.toEqual({
+      text: "Transcript",
+      source: "primary",
+    });
     expect(insertTextAtCursor).not.toHaveBeenCalled();
   });
 });

@@ -67,6 +67,9 @@ const THREAD_LOG_DEFAULT_EVENT_LIMIT = 100;
 const THREAD_SHOW_INTERRUPTION_TIMEOUT_MS = 3_000;
 // The GitHub lookup can take 10-20 s on a busy host; past this, show prints the rest (#2446).
 const THREAD_SHOW_PULL_REQUEST_TIMEOUT_MS = 10_000;
+// Once the thread is read, the rest is detail: past this, show prints the thread with its status anyway, well under a
+// caller's 30 s budget and Connect's 30 s deadline (#2446).
+const THREAD_SHOW_DETAIL_TIMEOUT_MS = 10_000;
 const THREAD_SHOW_CREDITS_TIMEOUT_MS = 30_000;
 const THREAD_LOG_TIMELINE_SEGMENT_LIMIT_MAX = 100;
 
@@ -131,13 +134,20 @@ type CliEnvironmentDiffQuery =
   | { mergeBaseBranch?: string; target: "all" }
   | { sha: string; target: "commit" };
 
-async function fetchExecution(sdk: BbSdk, thread: Thread): Promise<{ execution: ThreadExecution; cloud: CloudIssue | null }> {
+async function fetchExecution(
+  sdk: BbSdk,
+  thread: Thread,
+  signal: AbortSignal,
+): Promise<{ execution: ThreadExecution; cloud: CloudIssue | null }> {
   try {
     if (thread.executionTarget === "cloud") {
-      const status = await sdk.cloudroom.threadStatus(thread.id);
+      const status = await sdk.cloudroom.threadStatus(thread.id, signal);
       return { execution: status && { model: status.model, reasoningLevel: status.reasoning }, cloud: cloudIssue(status) };
     }
-    const options = await sdk.threads.defaultExecutionOptions({ threadId: thread.id });
+    const options = await sdk.threads.defaultExecutionOptions({
+      threadId: thread.id,
+      signal,
+    });
     return { execution: options && { model: options.model, reasoningLevel: options.reasoningLevel }, cloud: null };
   } catch (error) {
     if (error instanceof BbRequestTimeoutError) throw error;
@@ -294,7 +304,7 @@ export function registerShowCommand(
 
         const statusPayload: ThreadStatusPayload = { thread };
         let environment: Environment | null | undefined;
-        const getEnvironment = async () => {
+        const getEnvironment = async (signal?: AbortSignal) => {
           if (!thread.environmentId) {
             return null;
           }
@@ -303,6 +313,7 @@ export function registerShowCommand(
           }
           environment = await sdk.environments.get({
             environmentId: thread.environmentId,
+            signal,
           });
           return environment;
         };
@@ -378,45 +389,61 @@ export function registerShowCommand(
         }
 
         const environmentId = thread.environmentId;
-        const [fetchedPullRequest, environmentInfo, pendingTodos, { execution, cloud }, idleOutput, credits] =
-          await Promise.all([
-            !environmentId
-              ? null
-              : opts.pr === false
-                ? SKIPPED_PULL_REQUEST
-                : fetchPullRequest({ environmentId, sdk }),
-            environmentId ? fetchEnvironmentInfo({ environmentId, sdk }) : null,
-            fetchThreadPendingTodos({ sdk, threadId }),
-            fetchExecution(sdk, thread),
-            // Why an idle thread was stopped: optional, so it never slows or fails `show` (#1159).
-            thread.status === "idle"
-              ? sdk.threads
-                  .output({ threadId, signal: AbortSignal.timeout(THREAD_SHOW_INTERRUPTION_TIMEOUT_MS) })
-                  .catch(() => null)
-              : null,
-            // One website read, so only when asked: coordinators run `show` often.
-            opts.credits ? fetchCredits(sdk, threadId) : null,
-          ]);
-        // Why a thread failed, or an active thread's stall warning (#977); if that lookup fails, show still prints (#2446).
-        const output =
-          thread.status === "error" || thread.status === "active"
-            ? await sdk.threads.output({ threadId }).catch(() => null)
-            : idleOutput;
+        const detail = AbortSignal.timeout(THREAD_SHOW_DETAIL_TIMEOUT_MS);
+        const [
+          fetchedPullRequest,
+          environmentInfo,
+          pendingTodos,
+          { execution, cloud },
+          output,
+          credits,
+          jsonEnvironment,
+        ] = await Promise.all([
+          !environmentId
+            ? null
+            : opts.pr === false
+              ? SKIPPED_PULL_REQUEST
+              : fetchPullRequest({ environmentId, sdk }),
+          environmentId && !opts.json
+            ? fetchEnvironmentInfo({ environmentId, sdk, signal: detail })
+            : null,
+          fetchThreadPendingTodos({ sdk, threadId, signal: detail }),
+          fetchExecution(sdk, thread, detail),
+          // Why a thread failed, an active thread's stall warning (#977), or why an idle one was stopped (#1159):
+          // optional, so a slow or failed lookup never fails `show` (#2446).
+          thread.status === "error" ||
+          thread.status === "active" ||
+          thread.status === "idle"
+            ? sdk.threads
+                .output({
+                  threadId,
+                  signal:
+                    thread.status === "idle"
+                      ? AbortSignal.timeout(THREAD_SHOW_INTERRUPTION_TIMEOUT_MS)
+                      : detail,
+                })
+                .catch(() => null)
+            : null,
+          // One website read, so only when asked: coordinators run `show` often.
+          opts.credits ? fetchCredits(sdk, threadId) : null,
+          // The thread is known: a failed environment read leaves it out instead of failing show (#2446).
+          opts.json
+            ? getEnvironment(detail).catch((error: unknown) => {
+                if (error instanceof BbRequestTimeoutError) throw error;
+                return null;
+              })
+            : null,
+        ]);
         const lastError = thread.status === "idle" ? null : (output?.error ?? null);
         const lastInterruption = thread.status === "active" ? null : (output?.interruption ?? null);
 
         if (opts.json) {
-          // The thread is known: a failed environment read leaves it out instead of failing show (#2446).
-          const environment = await getEnvironment().catch((error: unknown) => {
-            if (error instanceof BbRequestTimeoutError) throw error;
-            return null;
-          });
           const jsonPayload: ThreadShowJsonPayload = {
             ...statusPayload,
             execution,
             ...(cloud ? { cloud } : {}),
             environment: threadShowEnvironmentJson(
-              environment,
+              jsonEnvironment,
               fetchedPullRequest,
             ),
             pendingTodos,

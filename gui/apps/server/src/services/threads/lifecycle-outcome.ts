@@ -1,6 +1,6 @@
 import {
-  applyThreadLifecycleEvent,
   applyThreadLifecycleEventInTransaction,
+  resetQueuedThreadMessageTurnStartWaits,
   type ApplyThreadLifecycleEventArgs,
   type ApplyThreadLifecycleEventOutcome,
   type DbConnection,
@@ -58,7 +58,23 @@ function forgetReportedFailure(
   outcome: ApplyThreadLifecycleEventOutcome,
 ): void {
   if (outcome.applied) reportedFailureThreadIds.delete(args.threadId);
+  // Leaving `stopping` any way ends tracking its unconfirmed stop (#2690).
+  if (outcome.applied && outcome.thread.status !== "stopping") {
+    unconfirmedThreadStops.delete(args.threadId);
+  }
 }
+
+/**
+ * Stopping threads whose stop the host never confirmed, mapped to the
+ * confirming stop still running, `"immediate"` if a prior stop reached the host
+ * and failed, or `"offline"` if the host was unreachable. Such a thread keeps
+ * its runtime: a later Stop asks the host again instead of settling it idle (#917).
+ * Leaving `stopping`, archive and delete forget it (#2690).
+ */
+export const unconfirmedThreadStops = new Map<
+  string,
+  Promise<void> | "immediate" | "offline"
+>();
 
 interface ApplyLoggedThreadLifecycleEventDeps {
   db: DbConnection;
@@ -69,7 +85,27 @@ interface ApplyLoggedThreadLifecycleEventDeps {
 
 interface ApplyLoggedThreadLifecycleEventTransactionDeps {
   db: DbTransaction;
+  /** Needed by a caller whose event can stop or fail the thread. */
+  hub?: Pick<NotificationHub, "notifyThread">;
   logger: ServerLogger;
+}
+
+/**
+ * A Stop or failure means the turn start queued rows wait on isn't coming, so
+ * they wait for a turn end again, in the transition's own transaction: Send
+ * now works, and a resume sends them after its turn, not into it (#821,
+ * #2253). A row a drain holds is reset by that drain's catch.
+ */
+function resetTurnStartWaits(
+  db: DbTransaction,
+  outcome: ApplyThreadLifecycleEventOutcome,
+): boolean {
+  return (
+    outcome.applied &&
+    (outcome.thread.status === "stopping" ||
+      outcome.thread.status === "error") &&
+    resetQueuedThreadMessageTurnStartWaits(db, outcome.thread.id)
+  );
 }
 
 function logUnappliedThreadLifecycleEvent(
@@ -95,11 +131,19 @@ export function applyLoggedThreadLifecycleEvent(
   deps: ApplyLoggedThreadLifecycleEventDeps,
   args: ApplyThreadLifecycleEventArgs,
 ): ApplyThreadLifecycleEventOutcome {
-  const outcome = applyThreadLifecycleEvent(deps.db, args);
+  let queueChanged = false;
+  const outcome = deps.db.transaction(
+    (tx) => {
+      const applied = applyThreadLifecycleEventInTransaction(tx, args);
+      queueChanged = resetTurnStartWaits(tx, applied);
+      return applied;
+    },
+    { behavior: "immediate" },
+  );
   if (outcome.applied) {
     deps.hub.notifyThread(
       args.threadId,
-      ["status-changed"],
+      queueChanged ? ["status-changed", "queue-changed"] : ["status-changed"],
       buildThreadStatusChangeMetadata(deps, outcome.thread),
     );
   }
@@ -115,6 +159,8 @@ export function applyLoggedThreadLifecycleEventInTransaction(
   args: ApplyThreadLifecycleEventArgs,
 ): ApplyThreadLifecycleEventOutcome {
   const outcome = applyThreadLifecycleEventInTransaction(deps.db, args);
+  if (resetTurnStartWaits(deps.db, outcome))
+    deps.hub?.notifyThread(args.threadId, ["queue-changed"]);
   logUnappliedThreadLifecycleEvent(deps.logger, args, outcome);
   forgetReportedFailure(args, outcome);
   emitPluginThreadLifecycleOutcome(outcome);

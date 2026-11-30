@@ -1,5 +1,10 @@
 import { and, eq } from "drizzle-orm";
-import { events, getThread, listQueuedThreadMessages } from "@cloudroom/db";
+import {
+  events,
+  getThread,
+  listQueuedThreadMessages,
+  threads,
+} from "@cloudroom/db";
 import {
   threadScope,
   turnRequestEventDataSchema,
@@ -15,6 +20,7 @@ import { queueChildThreadTurnNotificationBestEffort } from "../../../src/service
 import { applyLoggedThreadLifecycleEvent } from "../../../src/services/threads/lifecycle-outcome.js";
 import { requestQueuedMessageDispatch } from "../../../src/services/threads/queued-message-dispatch.js";
 import { sendThreadMessage } from "../../../src/services/threads/thread-send.js";
+import { acceptThreadSendRequest } from "../../../src/services/threads/thread-send-request.js";
 import { retryFailedTurn } from "../../../src/services/threads/turn-retry.js";
 import {
   internalAuthHeaders,
@@ -382,7 +388,7 @@ describe("child outcome reconciliation", () => {
     20_000,
   );
 
-  it("reports a waiting child again only once a background command finished, not every turn it wakes itself (#862)", async () => {
+  it("holds a waiting child's report until its background work ends, then sends it if no turn started (#862, F#6639)", async () => {
     await withTestHarness(async (harness) => {
       const fixture = seedFamily(harness, "waiting");
       const event = (turnId: string, data: Record<string, unknown>) =>
@@ -404,29 +410,24 @@ describe("child outcome reconciliation", () => {
         taskStatus: done ? "completed" : "running",
         skipTranscript: false,
       });
-      // turn-2 only starts more work, so it is dropped. turn-3 finishes one
-      // command while it runs and starts another, so it reports though the
-      // count is the same, and so does turn-4, which may answer that result.
-      for (const [turnId, finished, notices] of [
-        ["turn-1", null, 1],
-        ["turn-2", null, 1],
-        ["turn-3", "task:turn-1", 2],
-        ["turn-4", null, 3],
-      ] as const) {
+      const finished = (id: string) =>
+        event("turn-2", {
+          type: "item/backgroundTask/completed",
+          scope: threadScope(),
+          item: task(id, true),
+        });
+      const notices = () =>
+        parentSystemMessageKinds(harness, fixture.parent.id).length +
+        listQueuedThreadMessages(harness.db, fixture.parent.id).length;
+      // Each turn ends with work still running, so none reports, not even
+      // turn-2, which finishes one command and starts another.
+      for (const turnId of ["turn-1", "turn-2"]) {
         await postEventBatch({
           harness,
           sessionId: fixture.sessionId,
           events: [
             event(turnId, { type: "turn/started" }),
-            ...(finished === null
-              ? []
-              : [
-                  event(turnId, {
-                    type: "item/backgroundTask/completed",
-                    scope: threadScope(),
-                    item: task(finished, true),
-                  }),
-                ]),
+            ...(turnId === "turn-2" ? [finished("task:turn-1")] : []),
             event(turnId, {
               type: "item/started",
               item: task(`task:${turnId}`, false),
@@ -435,11 +436,299 @@ describe("child outcome reconciliation", () => {
           ],
         });
         await new Promise((resolve) => setTimeout(resolve, 2_100));
-        expect(
-          parentSystemMessageKinds(harness, fixture.parent.id).length +
-            listQueuedThreadMessages(harness.db, fixture.parent.id).length,
-        ).toBe(notices);
+        expect(notices()).toBe(0);
       }
+      // Its last command ends and it starts no turn: the held report goes.
+      await postEventBatch({
+        harness,
+        sessionId: fixture.sessionId,
+        events: [finished("task:turn-2")],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 7_300));
+      expect(notices()).toBe(1);
     });
-  }, 15_000);
+  }, 20_000);
+
+  // #2671: a child that tells its parent a result and ends that turn with the
+  // same words wakes it again only if the parent turn that took the tell didn't
+  // complete. The report waits for that turn, and new input to the child sends
+  // it into the turn at once, after approval-held messages (#851).
+  it.each([
+    ["completes before the report", ["completed", "report"], []],
+    ["completes after the report", ["report", "completed"], []],
+    [
+      "is interrupted after the report",
+      ["report", "interrupted"],
+      ["child-completed"],
+    ],
+    [
+      "runs while the child gets new input",
+      ["report", "next task", "completed"],
+      ["child-completed"],
+    ],
+    ["took other words", ["changed", "completed"], ["child-completed"]],
+    // Held until that work ends (#862).
+    ["completes, but work still runs", ["completed", "waiting"], []],
+    [
+      "completes, but a later tell corrected it",
+      ["completed", "correction", "report"],
+      ["child-completed"],
+    ],
+    [
+      "completes, but the queue delivered the tell",
+      ["queued", "completed", "report"],
+      ["child-completed"],
+    ],
+    [
+      "completes after the parent answered",
+      ["next task", "completed", "report"],
+      ["child-completed"],
+    ],
+    [
+      "runs as the child gets new input in the batch delay",
+      ["quick report", "next task", "pause"],
+      ["child-completed"],
+    ],
+    [
+      "waits on an approval as the child gets new input",
+      ["report", "approval", "user task", "approved", "pause"],
+      ["child-completed"],
+    ],
+    [
+      "clears an approval as the child gets new input",
+      [
+        "report",
+        "approval",
+        "progress",
+        "progress",
+        "approved",
+        "user task",
+        "pause",
+      ],
+      ["progress", "progress", "child-completed"],
+    ],
+    [
+      "waits on an approval when the report comes",
+      ["approval", "report", "approved", "pause", "completed"],
+      [],
+    ],
+    [
+      "is starting as the child gets new input",
+      ["report", "starting", "user task"],
+      ["queued"],
+    ],
+    [
+      "completes, but the child is a Cloud thread",
+      ["cloud", "completed", "report"],
+      ["child-completed"],
+    ],
+    [
+      "waits on an approval as the child tells its next task",
+      ["report", "approval", "user task", "task 2", "approved", "pause"],
+      ["child-completed", "task 2"],
+    ],
+  ] as const)(
+    "a report repeating a tell: the parent turn that took it %s",
+    async (_, steps, expected) => {
+      await withTestHarness(async (harness) => {
+        const { child, environment, parent, sessionId } = seedFamily(
+          harness,
+          "told",
+        );
+        const post = (threadId: string, turnId: string, ...list: object[]) =>
+          postEventBatch({
+            harness,
+            sessionId,
+            events: list.map(
+              (event) =>
+                ({
+                  threadId,
+                  event: {
+                    threadId,
+                    providerThreadId: `provider-${threadId === parent.id ? "parent" : "child"}-told`,
+                    scope: turnScope(turnId),
+                    ...event,
+                  },
+                }) as HostDaemonEventEnvelope,
+            ),
+          });
+        const tell = (from: string | undefined, to: string, text: string) =>
+          acceptThreadSendRequest(harness.deps, {
+            thread: getThread(harness.db, to)!,
+            payload: {
+              input: textInput(text),
+              mode: "steer-if-active",
+              ...(from ? { senderThreadId: from } : {}),
+            },
+          });
+        const requests = () =>
+          harness.db
+            .select()
+            .from(events)
+            .where(
+              and(
+                eq(events.threadId, parent.id),
+                eq(events.type, "client/turn/requested"),
+              ),
+            )
+            .all()
+            .map((row) =>
+              turnRequestEventDataSchema.parse(JSON.parse(row.data)),
+            );
+        const accept = (requestId: string | undefined) =>
+          post(parent.id, "p1", {
+            type: "turn/input/accepted",
+            clientRequestId: requestId,
+          });
+        const report = (text: string, ...before: object[]) =>
+          post(
+            child.id,
+            "t1",
+            ...before,
+            {
+              type: "item/completed",
+              item: { type: "agentMessage", id: "m1", text },
+            },
+            { type: "turn/completed", status: "completed" },
+          );
+        const pending = vi.spyOn(
+          harness.deps.pendingInteractions,
+          "hasPendingThreadInteraction",
+        );
+        const approval = (on: boolean) =>
+          pending.mockImplementation((id) => on && id === parent.id);
+        const sibling = seedThread(harness.deps, {
+          environmentId: environment.id,
+          parentThreadId: parent.id,
+          projectId: parent.projectId,
+          title: "Sibling",
+        });
+        const reply = "All 12  tests\npass.";
+        const actions: Record<
+          (typeof steps)[number],
+          [() => Promise<unknown>, number]
+        > = {
+          completed: [
+            () =>
+              post(parent.id, "p1", {
+                type: "turn/completed",
+                status: "completed",
+              }),
+            500,
+          ],
+          interrupted: [
+            () =>
+              post(parent.id, "p1", {
+                type: "turn/completed",
+                status: "interrupted",
+              }),
+            2_100,
+          ],
+          report: [() => report(reply), 2_100],
+          "quick report": [() => report(reply), 300],
+          changed: [() => report("3 tests fail."), 2_100],
+          waiting: [
+            () =>
+              report(reply, {
+                type: "item/started",
+                item: {
+                  type: "backgroundTask",
+                  id: "bg",
+                  taskType: "local_bash",
+                  description: "Wait",
+                  status: "pending",
+                  taskStatus: "running",
+                  skipTranscript: false,
+                },
+              }),
+            2_100,
+          ],
+          "next task": [() => tell(parent.id, child.id, "Now task 2."), 500],
+          "user task": [() => tell(undefined, child.id, "Now task 2."), 500],
+          correction: [
+            async () => {
+              await tell(child.id, parent.id, "One test fails, fixing.");
+              await post(parent.id, "p2", { type: "turn/started" });
+            },
+            500,
+          ],
+          queued: [
+            async () => {
+              approval(true);
+              await tell(child.id, parent.id, "All 12 tests pass.");
+              approval(false);
+              requestQueuedMessageDispatch(harness.deps, {
+                kind: "interaction-settled",
+                threadId: parent.id,
+              });
+              await new Promise((resolve) => setTimeout(resolve, 500));
+              await accept(requests().at(-1)?.requestId);
+            },
+            500,
+          ],
+          approval: [async () => approval(true), 0],
+          progress: [() => tell(sibling.id, parent.id, "Progress."), 0],
+          approved: [
+            async () => {
+              approval(false);
+              requestQueuedMessageDispatch(harness.deps, {
+                kind: "interaction-settled",
+                threadId: parent.id,
+              });
+            },
+            0,
+          ],
+          pause: [async () => undefined, 2_100],
+          starting: [
+            async () => {
+              for (const type of ["run.succeeded", "run.preparing"] as const)
+                applyLoggedThreadLifecycleEvent(harness.deps, {
+                  event: { type },
+                  threadId: parent.id,
+                });
+            },
+            0,
+          ],
+          cloud: [
+            async () =>
+              harness.db
+                .update(threads)
+                .set({ executionTarget: "cloud" })
+                .where(eq(threads.id, child.id))
+                .run(),
+            0,
+          ],
+          "task 2": [() => tell(child.id, parent.id, "Task 2 done."), 0],
+        };
+        applyLoggedThreadLifecycleEvent(harness.deps, {
+          event: { type: "run.started" },
+          threadId: child.id,
+        });
+        await post(child.id, "t1", { type: "turn/started" });
+        const told = await tell(child.id, parent.id, "All 12 tests pass.");
+        await post(parent.id, "p1", { type: "turn/started" });
+        await accept(told.delivery === "sent" ? told.requestId : undefined);
+        for (const step of steps) {
+          const [act, wait] = actions[step];
+          await act();
+          if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+        }
+        expect([
+          ...requests().flatMap((data) =>
+            data.initiator === "system"
+              ? [data.systemMessageKind]
+              : data.senderThreadId === sibling.id
+                ? ["progress"]
+                : JSON.stringify(data.input).includes("Task 2 done.")
+                  ? ["task 2"]
+                  : [],
+          ),
+          ...listQueuedThreadMessages(harness.db, parent.id).map(
+            (row) => row.failureReason ?? "queued",
+          ),
+        ]).toEqual(expected);
+      });
+    },
+    15_000,
+  );
 });

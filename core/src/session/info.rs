@@ -1,8 +1,8 @@
 //! `room-cli status` and `room-cli provider`, as in Local threads (ADR 20261110-235800): what a Cloud agent reads
 //! about its own thread and the agents it can start. Both answer from what this Core already knows.
 use super::{
-    Manager, relay,
-    thread::{Failure, agent, caller, fail, session_failure},
+    Manager,
+    thread::{Failure, agent, caller, fail, listed, session_failure},
 };
 use crate::{preview::Peer, runtime};
 use axum::{
@@ -39,12 +39,11 @@ async fn status(
     ConnectInfo(peer): ConnectInfo<Peer>,
 ) -> Result<Json<Value>, Failure> {
     let id = caller(&m, peer, "status")?;
-    let mut children = m.children(&id, None, false).await;
-    relay::own_children(&m, &id, false, &mut children, CHILDREN_WAIT).await;
-    let mut answer = json!({"thread":m.thread(&id),"childThreads":children["children"]});
+    let mut list = listed(&m, &id, false, CHILDREN_WAIT).await;
+    let mut answer = json!({"thread":list["thread"].take(),"childThreads":list["children"].take()});
     // Children in sandboxes of their own are missing while the website can't be reached.
-    if children["note"].is_string() {
-        answer["note"] = children["note"].take();
+    if list["note"].is_string() {
+        answer["note"] = list["note"].take();
     }
     Ok(Json(answer))
 }

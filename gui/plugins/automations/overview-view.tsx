@@ -1859,6 +1859,10 @@ export function AutomationOverviewView({
   );
   const activeScope =
     scope === "all" || scope === "off" || repos.has(scope) ? scope : "all";
+  // A picked repo that left the menu stays on All, so turning its loop back on doesn't hide the rest (#2869).
+  useEffect(() => {
+    if (entries !== null && scope !== activeScope) setScope(activeScope);
+  }, [activeScope, entries, scope]);
   const inScope = (projectId: string | null | undefined) =>
     activeScope === "all" ||
     activeScope === "off" ||

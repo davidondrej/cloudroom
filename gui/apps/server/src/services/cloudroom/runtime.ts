@@ -28,14 +28,17 @@ import {
   connectionSchema,
   HOSTED_WEBSITE,
   keySourceOf,
+  neverReached,
   publicError,
   retiredVmMessage,
   sandboxAccountOf,
   sandboxTransition,
   savedConnectionSchema,
+  staleOrSilent,
   staleSandboxAddress,
   storageMessage,
   storageSchema,
+  unreachableSandbox,
   WEBSITE_CHILD,
   connectionFailure,
   type Capabilities,
@@ -85,6 +88,12 @@ export interface ThreadState {
   prepTries: number;
   /** When Core began refusing a thread's start with a retryable 409, until another outcome (#865). */
   refusedSince?: number;
+  /** Why a new thread's start last couldn't reach Core, kept on its start step until it starts or fails for good (#865). */
+  startIssue?: string;
+  /** Its first failed start attempt, and whether its parent on this computer heard it hasn't started after 10 minutes
+   *  (ADR 20261128-121637). */
+  unstartedSince?: number;
+  slowStartTold?: boolean;
   catchUpTries: number;
   /** How often each thread's sandbox address answered as stale (404 or 410) and was woken again since its last
    *  delivery went through (feedback #596, #1076). */
@@ -235,6 +244,13 @@ export class CloudRuntime implements SyncHost {
   }
 
   peek(threadId: string): ThreadState | undefined { return this.threads.get(threadId); }
+
+  /** A start that went through, a retry, an archive or a removal starts the "not started" clocks over (#865, ADR
+   *  20261128-121637). */
+  resetStartClocks(threadId: string): void {
+    const entry = this.peek(threadId);
+    if (entry) Object.assign(entry, { refusedSince: undefined, unstartedSince: undefined, slowStartTold: false });
+  }
 
   detach(threadId: string): void {
     const s = this.threads.get(threadId);
@@ -548,17 +564,27 @@ export class CloudRuntime implements SyncHost {
   async runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal): Promise<VmRunResult> {
     const saved = threadId ? binding(this.host.db, threadId) ?? undefined : undefined;
     if (threadId && !saved) throw new ApiError(404, "cloudroom_vm_run", "This is not a Cloud thread. Pass the ID of a Cloud thread.");
-    try {
-      const client = await this.client(saved);
+    const sandbox = saved ? sandboxThread(saved.coreUrl) : null, file = `.cache/cloudroom/stdin-${randomUUID()}`;
+    const send = async (client: CloudroomClient): Promise<VmRunResult> => {
       if (!input.stdin || input.stdin.length <= UPLOAD_PART * 2) return await client.runOnVm(input, signal);
       // Bigger input goes ahead in pieces, then becomes the command's stdin (feedback #442).
-      const file = `.cache/cloudroom/stdin-${randomUUID()}`;
       try {
         await uploadInParts(client, file, Buffer.from(input.stdin, "hex"), signal);
         return await client.runOnVm({ command: `exec < ~/${file} && rm -f ~/${file}\n${input.command}`, cwd: input.cwd }, signal);
       } finally {
         await client.runOnVm({ command: `rm -f ~/${file}` }).catch(() => {});
       }
+    };
+    // A sandbox that slept can keep its old address here (#2958). It is forgotten, as delivery does, so the next client
+    // wakes it through the website. Only a command that never reached Core goes again, once: any other may have run.
+    const attempt = async (again: boolean): Promise<VmRunResult> => send(await this.client(saved)).catch((error: unknown) => {
+      if (!sandbox || signal?.aborted || !staleOrSilent(error)) throw error;
+      this.sandboxes.forget(sandbox);
+      if (again && neverReached(error)) return attempt(false);
+      throw new ApiError(503, "cloudroom_vm_run", neverReached(error) ? `${unreachableSandbox} The command did not run.` : `${publicError(error).replace(/\.?$/, ".")} The command may have run, so it was not sent again. The next command wakes the sandbox if it sleeps.`);
+    });
+    try {
+      return await attempt(true);
     } catch (error) {
       if (error instanceof ApiError && error.body.code === "cloudroom_sandbox_only") {
         throw new ApiError(409, "cloudroom_vm_run", "Pass --thread <id> to pick which Cloud thread's sandbox runs this.");

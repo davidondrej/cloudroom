@@ -8,6 +8,8 @@ export const DESKTOP_BROWSER_IMPORT_SOURCE_IDS = [
   "vivaldi",
   "opera",
   "arc",
+  "aside",
+  "comet",
   "firefox",
   "safari",
 ] as const;

@@ -12,6 +12,7 @@ import {
 } from "./interactions.js";
 import {
   claudeUserQuestionInputSchema,
+  toPendingInteractionPermissionProfile,
   type ClaudePermissionRequestApprovalParams,
   type ClaudeUserQuestionRequestParams,
 } from "./interactive-contract.js";
@@ -160,6 +161,34 @@ describe("claude-code interactive requests", () => {
         },
       },
     });
+  });
+
+  it("offers only Allow once for a scoped Bash rule suggestion, never a network or tool-wide grant (#3014)", () => {
+    const permissions = toPendingInteractionPermissionProfile({
+      toolName: "Bash",
+      blockedPath: undefined,
+      suggestions: [
+        {
+          type: "addRules",
+          rules: [{ toolName: "Bash", ruleContent: "ls:*" }],
+          behavior: "allow",
+          destination: "localSettings",
+        },
+      ],
+    });
+    expect(permissions).toEqual({ network: null, fileSystem: null });
+    expect(
+      decodeApproval({
+        threadId: "thr_1",
+        providerThreadId: "claude-session-1",
+        turnId: null,
+        itemId: "toolu_ls",
+        toolName: "Bash",
+        input: { command: "ls /tmp/project" },
+        reason: null,
+        permissions,
+      }).availableDecisions,
+    ).toEqual(["allow_once", "deny"]);
   });
 
   it("decodes ExitPlanMode approvals into a plan review the user can judge", () => {

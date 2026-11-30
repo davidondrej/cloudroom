@@ -5,6 +5,7 @@ import { localLogins, reportCloudFailure, scrub } from "../cloudroom/setup-telem
 import { buildTurnFailedEvent, loadFailedTurn, turnFailureFacts } from "../threads/turn-failed.js";
 import { CORE_PLAN_LIMIT, notePlanLimit, notePlanLimitEnded } from "./plan-limit-telemetry.js";
 import type { TelemetryService } from "./telemetry.js";
+import { WORKTREE_CHECKOUT_MISSING } from "../environments/environment-engine.js";
 
 interface Deps {
   db: DbConnection;
@@ -109,7 +110,9 @@ function known(value: string | null | undefined): string | null {
 function failureText(db: DbConnection, threadId: string, interruption: string | null | undefined, cloud: string | null | undefined): string | null {
   try {
     const row = getLatestStoredThreadEventOfTypes(db, { threadId, types: ["provider/error", "system/error"], afterSequence: loadFailedTurn(db, threadId)?.requestSequence ?? 0 });
-    const data = row ? (JSON.parse(row.data) as { message?: unknown; detail?: unknown }) : {};
+    const data = row ? (JSON.parse(row.data) as { cause?: unknown; message?: unknown; detail?: unknown }) : {};
+    // Its detail names the folder and branch: only the code leaves the device (#2876).
+    if (data.cause === WORKTREE_CHECKOUT_MISSING) return WORKTREE_CHECKOUT_MISSING;
     const parts = [data.message, data.detail !== data.message ? data.detail : null].map((part) => (typeof part === "string" ? scrub(part) : null));
     return parts.filter(Boolean).join(" | ") || (cloud ? scrub(cloud) : null) || (interruption ? `interrupted: ${interruption}` : null);
   } catch {

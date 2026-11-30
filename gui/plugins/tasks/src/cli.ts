@@ -168,6 +168,10 @@ function pickPrefix(name: string, taken: Set<string>): string {
 
 type FileScope = { hostId?: string; rootPath?: string };
 
+function requirePresetMode(allowed: readonly PresetPermissionMode[], mode: PresetPermissionMode): void {
+  if (!allowed.includes(mode)) throw new CliInputError(`This thread cannot use a ${mode} preset.`);
+}
+
 async function resolveMachineId(domain: ApiHandlers, ref: string): Promise<string> {
   const { machines } = await domain.listMachines({});
   const needle = ref.trim().toLowerCase();
@@ -303,6 +307,13 @@ export function registerTasksCli(
     const hit = all.find((p) => p.id === trimmed || p.name.toLowerCase() === trimmed.toLowerCase());
     if (!hit) throw new CliInputError(`Preset not found: ${ref}`);
     return hit;
+  };
+
+  const allowedPresetModes = async (ctx: PluginCliContext): Promise<readonly PresetPermissionMode[]> => {
+    if (ctx.threadId === undefined) return PRESET_PERMISSIONS;
+    const options = await api.sdk.threads.defaultExecutionOptions({ threadId: ctx.threadId });
+    const ceiling = PRESET_PERMISSIONS.findIndex((mode) => mode === options?.permissionMode);
+    return PRESET_PERMISSIONS.slice(0, ceiling + 1);
   };
 
   api.cli.register({
@@ -807,6 +818,7 @@ export function registerTasksCli(
             if (serviceTier && !PRESET_SERVICE_TIERS.includes(serviceTier)) throw new CliInputError(`Invalid service tier: ${tierRaw}`);
             const machineArg = getOpt(parsed, "machine");
             const machineId = machineArg ? await resolveMachineId(domain, machineArg) : null;
+            requirePresetMode(await allowedPresetModes(ctx), permission);
             const { preset } = await domain.createPreset({
               name: reqOpt(parsed, "name"),
               providerId: reqOpt(parsed, "provider"),
@@ -824,12 +836,17 @@ export function registerTasksCli(
           if (sub === "update") {
             const ref = subPos[0];
             if (!ref) throw new CliInputError("preset update requires <name-or-id>");
-            const existing = resolvePresetRef(ref);
             const envRaw = getOpt(parsed, "environment");
             const envKind: PresetEnvironmentKind | undefined =
               envRaw === undefined ? undefined : envRaw === "worktree" || envRaw === "new-worktree" ? "new-worktree" : "project-default";
             const tierRaw = getOpt(parsed, "service-tier");
             const machineArg = getOpt(parsed, "machine");
+            const machineId = machineArg ? await resolveMachineId(domain, machineArg) : undefined;
+            const allowed = await allowedPresetModes(ctx);
+            const existing = resolvePresetRef(ref);
+            const permission = getOpt(parsed, "permission") as PresetPermissionMode | undefined;
+            requirePresetMode(allowed, existing.permissionMode);
+            if (permission) requirePresetMode(allowed, permission);
             const { preset } = await domain.updatePreset({
               presetId: existing.id,
               ...(getOpt(parsed, "name") ? { name: getOpt(parsed, "name") } : {}),
@@ -837,10 +854,10 @@ export function registerTasksCli(
               ...(getOpt(parsed, "model") ? { modelId: getOpt(parsed, "model") } : {}),
               ...(getOpt(parsed, "reasoning") ? { reasoningLevel: getOpt(parsed, "reasoning") as PresetReasoningLevel } : {}),
               ...(tierRaw !== undefined ? { serviceTier: tierRaw === "none" ? null : (tierRaw as PresetServiceTier) } : {}),
-              ...(getOpt(parsed, "permission") ? { permissionMode: getOpt(parsed, "permission") as PresetPermissionMode } : {}),
+              ...(permission ? { permissionMode: permission } : {}),
               ...(envKind ? { environmentKind: envKind } : {}),
               ...(getOpt(parsed, "base-branch") !== undefined ? { baseBranch: getOpt(parsed, "base-branch") ?? null } : {}),
-              ...(machineArg ? { machineId: await resolveMachineId(domain, machineArg) } : {}),
+              ...(machineId ? { machineId } : {}),
               ...(getOpt(parsed, "instructions") !== undefined ? { instructions: getOpt(parsed, "instructions") } : {}),
             });
             return asJson ? fmtJson({ preset }) : fmtText(`Updated preset ${preset.name}`);
@@ -859,7 +876,9 @@ export function registerTasksCli(
           const ref = parsed.pos[0];
           if (!ref) throw new CliInputError("dispatch requires <key>");
           const task = resolveTaskRef(ref);
+          const allowed = await allowedPresetModes(ctx);
           const preset = resolvePresetRef(reqOpt(parsed, "preset"));
+          requirePresetMode(allowed, preset.permissionMode);
           const res = await delegation.delegate({
             taskId: task.id,
             presetId: preset.id,

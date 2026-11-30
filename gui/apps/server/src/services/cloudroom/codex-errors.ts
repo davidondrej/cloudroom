@@ -19,7 +19,8 @@ export function codexErrorFields(raw: string, outage: boolean): { message: strin
 }
 
 /** A Codex `error` frame (#949). A retry is a Reconnecting row with its cause. The final error keeps Codex's code, HTTP
- *  status and extra details and says Codex reported it; a message too long for the card's title moves to the detail. */
+ *  status and extra details and says Codex reported it; a message too long for the card's title moves to the detail.
+ *  A model at capacity also says how to continue, since `thread retry` is Local-only (#903). */
 export function codexErrorFrameFields(raw: string, error: Record<string, unknown>, willRetry: unknown, outage: boolean): { code?: string; message: string; detail?: string } {
   const extra = typeof error.additionalDetails === "string" && error.additionalDetails.trim() ? error.additionalDetails : null;
   if (willRetry === true) return { code: "provider_reconnect", message: raw.trim() || "Reconnecting…", ...(extra ? { detail: extra } : {}) };
@@ -30,5 +31,6 @@ export function codexErrorFrameFields(raw: string, error: Record<string, unknown
   const { message, detail } = codexErrorFields(raw, outage);
   const long = message.length > MAX_ERROR_TITLE_LENGTH;
   const source = long ? null : tag ? `Reported by Codex${tag}.` : "Reported by Codex, with no specific error code.";
-  return { ...(code ? { code } : {}), message: long ? `Codex error${tag}` : message, detail: [long && message, detail, extra, source].filter(Boolean).join("\n\n") };
+  const recovery = code === "serverOverloaded" && "Send a follow-up to try again.";
+  return { ...(code ? { code } : {}), message: long ? `Codex error${tag}` : message, detail: [long && message, detail, extra, source, recovery].filter(Boolean).join("\n\n") };
 }

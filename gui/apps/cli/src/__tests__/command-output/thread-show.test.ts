@@ -72,10 +72,10 @@ describe("room-cli thread show command output", () => {
     expect(get).toHaveBeenCalledWith({
       param: { id: "thread-archived-1" },
     });
-    expect(timelineGet).toHaveBeenCalledWith({
-      param: { id: "thread-archived-1" },
-      query: { summaryOnly: "true" },
-    });
+    expect(timelineGet).toHaveBeenCalledWith(
+      { param: { id: "thread-archived-1" }, query: { summaryOnly: "true" } },
+      { init: { signal: expect.any(AbortSignal) } },
+    );
     const lines = collectLogLines(vi.mocked(console.log));
     expect(lines.some((line) => line.includes("Archived:"))).toBe(true);
   });
@@ -521,6 +521,63 @@ describe("room-cli thread show command output", () => {
         .pullRequest,
     ).toEqual({ status: "skipped", pullRequest: null });
   });
+
+  it.each(["starting", "active"] as const)(
+    "room-cli thread show prints a %s thread when every detail read stalls (#2446)",
+    async (status) => {
+      const thread = fixtures.makeThread({
+        id: "thread-show-slow",
+        projectId: "proj-1",
+        providerId: "codex",
+        environmentId: "env-show-slow",
+        status,
+      });
+      // Each detail read answers only when its deadline aborts it, like a busy server behind Connect.
+      const stalled = vi.fn(
+        (_args: unknown, options?: { init?: { signal?: AbortSignal } }) =>
+          new Promise<never>((_resolve, reject) =>
+            options?.init?.signal?.addEventListener("abort", () =>
+              reject(options.init?.signal?.reason),
+            ),
+          ),
+      );
+      const deadline = new AbortController();
+      vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+      stubServerApi({
+        "v1.threads.:id.$get": vi.fn(async () => thread),
+        "v1.environments.:id.$get": stalled,
+        "v1.environments.:id.pull-request.$get": stalled,
+        "v1.threads.:id.timeline.$get": stalled,
+        "v1.threads.:id.default-execution-options.$get": stalled,
+        "v1.threads.:id.output.$get": stalled,
+      });
+
+      const shown = runCommand(
+        ["thread", "show", "thread-show-slow", "--json"],
+        register,
+      );
+      // All at once, and the environment only once, so the deadline bounds the whole command.
+      await vi.waitFor(() =>
+        expect(stalled).toHaveBeenCalledTimes(status === "active" ? 5 : 4),
+      );
+      deadline.abort(
+        new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        ),
+      );
+      await shown;
+
+      expect(
+        JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+      ).toEqual({
+        thread,
+        execution: null,
+        environment: null,
+        pendingTodos: null,
+      });
+    },
+  );
 
   it("room-cli thread show --json prints the thread in status payload format", async () => {
     const thread: domain.Thread = fixtures.makeThread({

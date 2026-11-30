@@ -133,7 +133,7 @@ function isMessageEditThreadQuiescent(thread: Pick<Thread, "status">): boolean {
 async function stopThreadBeforeMessageEdit(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: {
-    environment: Parameters<typeof requireReadyThreadEnvironment>[0];
+    environment: Parameters<typeof requireReadyThreadEnvironment>[1];
     threadId: string;
   },
 ): Promise<Thread> {
@@ -404,7 +404,7 @@ function rewindPrepareCommandFromStart(
 export async function editThreadMessage(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: {
-    environment: Parameters<typeof requireReadyThreadEnvironment>[0];
+    environment: Parameters<typeof requireReadyThreadEnvironment>[1];
     payload: EditMessageRequest;
     thread: Thread;
   },
@@ -462,7 +462,10 @@ export async function editThreadMessage(
     editableThread,
     initialTarget.requestSequence,
   );
-  const readyEnvironment = requireReadyThreadEnvironment(args.environment);
+  const readyEnvironment = requireReadyThreadEnvironment(
+    deps,
+    args.environment,
+  );
   await ensureHostSessionReadyForWork(deps, {
     hostId: readyEnvironment.hostId,
   });

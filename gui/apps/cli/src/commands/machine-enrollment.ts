@@ -40,13 +40,37 @@ const configSchema = z.looseObject({
 });
 const authSchema = z.object({
   hostId: z.string().min(1),
-  hostKey: z.string().min(1),
+  hostKey: z.string().trim().min(1),
 });
 
 function normalizeUrl(value: string): string {
   const url = new URL(value);
   if (url.hostname === "localhost") url.hostname = "127.0.0.1";
   return url.href.replace(/\/+$/u, "");
+}
+
+// Same server, other host with valid saved auth: usually an earlier manual
+// install (#1027). Name it and a copyable uninstall in the manual command's
+// shape; never reuse or delete its keys here.
+function differentIdentity(
+  existingHostId: string | undefined,
+  savedServerUrl: string | undefined,
+  bootstrap: { hostId: string; serverUrl: string },
+): Error {
+  const serverUrl = normalizeUrl(bootstrap.serverUrl);
+  if (
+    !existingHostId ||
+    existingHostId === bootstrap.hostId ||
+    !savedServerUrl ||
+    normalizeUrl(savedServerUrl) !== serverUrl
+  )
+    return new Error("Refusing to overwrite a different machine identity");
+  const quote = (value: string) =>
+    "'" + value.replaceAll("'", "'\"'\"'") + "'";
+  const installerUrl = new URL("/install.sh", bootstrap.serverUrl).href;
+  return new Error(
+    `Refusing to overwrite a different machine identity: this computer is already machine ${existingHostId} on ${serverUrl}. Remove ${existingHostId} in Settings → Machines, then run this here and try again: curl -q -fsSg ${quote(installerUrl)} | sh -s -- --uninstall --host-id ${quote(existingHostId)}`,
+  );
 }
 
 async function readOptional(path: string): Promise<string | null> {
@@ -153,7 +177,7 @@ export async function enrollMachine(
       (persistedId && persistedId !== bootstrap.hostId) ||
       (config.serverUrl && normalizeUrl(config.serverUrl) !== serverUrl)
     )
-      throw new Error("Refusing to overwrite a different machine identity");
+      throw differentIdentity(auth.hostId, config.serverUrl, bootstrap);
     if (!config.serverUrl)
       throw new Error("Persisted machine server identity is missing");
     return { hostId: auth.hostId };
@@ -176,7 +200,7 @@ export async function enrollMachine(
     (persistedId && persistedId !== bootstrap.hostId) ||
     (config.serverUrl && normalizeUrl(config.serverUrl) !== serverUrl)
   )
-    throw new Error("Refusing to overwrite a different machine identity");
+    throw differentIdentity(auth?.hostId, config.serverUrl, bootstrap);
   async function prepareRuntime(): Promise<void> {
     const launcher = join(dataDir, "npm", "bin", "bb-app");
     await access(launcher).catch(() => {

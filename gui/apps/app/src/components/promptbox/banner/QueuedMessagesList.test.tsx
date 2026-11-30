@@ -105,11 +105,13 @@ function rect({ top, bottom }: { top: number; bottom: number }) {
 function renderQueuedMessages(
   queuedMessages: readonly ThreadQueuedMessage[],
   attachedToComposer = true,
+  sendFirstOnly = false,
 ) {
   return render(
     <QueuedMessagesList
       attachedToComposer={attachedToComposer}
       queuedMessages={queuedMessages}
+      sendFirstOnly={sendFirstOnly}
       sendDisabled={false}
       actionDisabled={false}
       processingMessageId={null}
@@ -1624,6 +1626,21 @@ describe("queued row affordances", () => {
       },
     ]);
     expect(queued.queryByLabelText("Send queued message 1 now")).toBeNull();
+
+    // #1235: an idle Cloud thread sends in order, so only its first message can be sent now.
+    cleanup();
+    const cloud = renderQueuedMessages(
+      [makeQueuedMessage("q_1", "One"), makeQueuedMessage("q_2", "Two")],
+      true,
+      true,
+    );
+    expect(
+      [1, 2].map((n) =>
+        cloud
+          .getByLabelText(`Send queued message ${n} now`)
+          .getAttribute("aria-disabled"),
+      ),
+    ).toEqual([null, "true"]);
   });
 
   it("offers to steer a provisioning row when the thread is ready", () => {

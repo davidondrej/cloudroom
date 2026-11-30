@@ -88,6 +88,7 @@ import {
   buildMutableFlagSettings,
   buildPermissionSessionOptions,
   claudeSettingsAllowTrustd,
+  claudeTempDir,
   buildSessionOptions,
   buildWorkspaceWriteDenialMessage,
   toSdkEffort,
@@ -616,8 +617,17 @@ function sendEndedTasks(threadId: string, threadSession: ThreadSession): void {
   );
 }
 
-/** Stops this thread's earlier Claudes again until each stop is confirmed. */
-async function retryUnconfirmedSessionStops(threadId: string): Promise<void> {
+/**
+ * Stops this thread's earlier Claudes again until each stop is confirmed.
+ * Before a turn, tools an earlier Claude left behind (a dev server) don't
+ * block it once that Claude is seen to have exited: they can run for hours,
+ * and a restart would forget them anyway. They stay held, so later stops still
+ * retry, but the new Claude can't see their tasks, so those end now (#3108).
+ */
+async function retryUnconfirmedSessionStops(
+  threadId: string,
+  beforeTurn = false,
+): Promise<void> {
   const sessions = unconfirmedSessionStops.get(threadId);
   if (!sessions) return;
   const results = await Promise.allSettled(
@@ -636,6 +646,11 @@ async function retryUnconfirmedSessionStops(threadId: string): Promise<void> {
     throw new Error(
       "An earlier Claude process for this thread is still running, and Cloudroom is stopping it. Try again in a moment.",
     );
+  }
+  if (beforeTurn && [...sessions].every((held) => held.session.claudeExited())) {
+    // Before the next Claude's reset, so each task closes its own item.
+    for (const held of sessions) sendEndedTasks(threadId, held);
+    return;
   }
   const message =
     failure.reason instanceof Error
@@ -1514,7 +1529,7 @@ async function resumeMissingResidentSession(
 ): Promise<ThreadSession | undefined> {
   const providerThreadId = attachment.providerThreadId;
   if (!providerThreadId) return undefined;
-  await retryUnconfirmedSessionStops(threadId);
+  await retryUnconfirmedSessionStops(threadId, true);
   if (threadAttachments.get(threadId) !== attachment || attachment.closing) {
     return undefined;
   }
@@ -1791,6 +1806,8 @@ function buildSessionEnv(
   // Claude can swap WebFetch for a `web-fetch` subagent, which the disabled-
   // subagents hook denies; keep the direct WebFetch tool instead (#1489).
   if (!providerSubagentsEnabled) sessionEnv.CLAUDE_CODE_WEB_FETCH_AGENT ??= "0";
+  const tempDir = claudeTempDir(sessionEnv);
+  if (tempDir) sessionEnv.CLAUDE_CODE_TMPDIR = tempDir;
   delete sessionEnv.CLAUDE_AGENT_SDK_CLIENT_APP;
   return withoutBlankAccountEnv(sessionEnv);
 }
@@ -2643,7 +2660,7 @@ async function handleThreadResume(
   }
 
   if (unconfirmedSessionStops.has(threadId)) {
-    await retryUnconfirmedSessionStops(threadId);
+    await retryUnconfirmedSessionStops(threadId, true);
     // Another request may have attached this thread while this one waited.
     if (threadAttachments.has(threadId)) return handleThreadResume(id, params);
   }

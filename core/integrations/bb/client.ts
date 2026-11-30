@@ -70,6 +70,8 @@ export type Session = {
   continued?: { from?: string; history?: string | null } | null;
   title?: string | null;
   pinned?: boolean;
+  /** The session's folder. An older thread's start receipt lacks it; Core's startup repair saves it here (#2934). */
+  workspace?: { id: string; path: string };
 };
 export type SessionSummary = {
   session_id: string;
@@ -447,8 +449,16 @@ export class CloudroomClient {
     await uncompressed(response);
     if (!response.ok) {
       // Only Core's own `{ error }` is shown, not a proxy's page.
-      const { error } = response.headers.get("content-type")?.includes("application/json") ? await rejection(response) : { error: null };
+      const json = response.headers.get("content-type")?.includes("application/json");
+      // The relay in front of a VPS sandbox (gui/apps/connect) marks its own answers. These two say the command never
+      // reached Core: no tunnel to the VPS, or Core's port refused the connection. Its caller may send it again (#2958).
+      const relay = !json && response.headers.get("x-cloudroom-tunnel-error") === "1" ? await read(response, 4096).catch(() => null) : null;
+      const offline = !json && response.status === 503 && response.headers.get("x-bb-tunnel-offline") === "1";
+      const { error } = json ? await rejection(response) : { error: null };
       await response.body?.cancel().catch(() => {});
+      if (offline || (response.status === 502 && relay?.includes("connect ECONNREFUSED"))) {
+        throw new CloudroomConnectionError(`Cloudroom is unreachable: the cloud sandbox ${offline ? "is offline" : "refused the connection"} (HTTP ${response.status})`, { code: "ECONNREFUSED" });
+      }
       throw new CloudroomError(error ?? `Cloudroom rejected the request (HTTP ${response.status})`, response.status);
     }
     const cutOff = (error: unknown) => new CloudroomConnectionError(`The cloud's answer was cut off: ${describe(error)}`, error);
@@ -1010,6 +1020,9 @@ export class CloudroomClient {
       ...(value.last_app_prompt && typeof value.last_app_prompt === "object" ? { last_app_prompt: value.last_app_prompt as Session["last_app_prompt"] } : {}),
       ...(value.continued && typeof value.continued === "object" ? { continued: value.continued as Session["continued"] } : {}),
       ...(typeof value.title === "string" ? { title: value.title } : {}),
+      ...(value.workspace === undefined || value.workspace === null
+        ? {}
+        : { workspace: { id: text(object(value.workspace).id), path: text(object(value.workspace).path) } }),
     };
   }
 

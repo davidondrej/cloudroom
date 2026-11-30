@@ -61,7 +61,9 @@ function rememberLostBackgroundTasks(
   for (const [threadId, tasks] of lost) {
     kept.set(threadId, [...(kept.get(threadId) ?? []), ...tasks]);
   }
-  // An interrupted turn resumes by itself, and Claude tells it what ended.
+  // An interrupted turn usually resumes by itself, and its retry says the
+  // restart ended it (#2732). No retry runs for a turn started before a
+  // reboot or past the retry limit.
   for (const { threadId } of interrupted?.threads ?? []) kept.delete(threadId);
   lostBackgroundTasksByHostId.set(hostId, kept);
   return kept;
@@ -181,6 +183,9 @@ export async function handleHostSessionOpened(
 
   await reconcileDaemonReportedThreads(deps, {
     activeThreadIds: args.activeThreads.map((thread) => thread.threadId),
+    turnEndedThreadIds: args.activeThreads
+      .filter((thread) => thread.turnEnded)
+      .map((thread) => thread.threadId),
     hostId: args.hostId,
     sameDaemonInstance,
   });

@@ -682,16 +682,18 @@ fn next_due(local: &Local) -> Option<u64> {
 /// `thread list` also shows children in sandboxes of their own, at any depth, from the website's links (ADR 0256):
 /// what this thread last heard of each, or else its sandbox's state. Ones started in the last few minutes show as
 /// `starting` until their sandbox wakes, linked or not. `wait` caps the website's answer: `status` must not hang on it.
+/// Returns the parent the website saves now for this sandbox's thread (null: top-level), when it names one and the
+/// caller is that thread: the user may have moved it since its start (#2785). A side chat has another thread ID.
 pub(super) async fn own_children(
     m: &Manager,
     caller: &str,
     archived: bool,
     answer: &mut Value,
     wait: Duration,
-) {
+) -> Option<Value> {
     // The website links every child started here to this sandbox's thread: each session lists the ones it started,
     // and the sandbox's thread also those an older app started.
-    let (shared, known, mine, others, archiving) = {
+    let (shared, known, mine, others, archiving, thread) = {
         let local = m.local.lock().unwrap();
         let session = local.sessions.get(caller);
         let since = crate::observability::now_ms().saturating_sub(ARCHIVING_MS);
@@ -712,16 +714,10 @@ pub(super) async fn own_children(
             session.map(|s| s.started.clone()).unwrap_or_default(),
             others,
             archiving,
+            session.and_then(|s| s.thread_id()).map(str::to_owned),
         )
     };
-    let Some(api) = m
-        .history
-        .api
-        .as_ref()
-        .filter(|_| !shared || !mine.is_empty())
-    else {
-        return;
-    };
+    let api = (m.history.api.as_ref()).filter(|_| !shared || !mine.is_empty())?;
     let flag = if archived { "1" } else { "0" };
     // Without the website's list, the children started in the last few minutes still show.
     let asked = tokio::time::timeout(wait, api.get("children", &[("archived", flag)])).await;
@@ -735,8 +731,12 @@ pub(super) async fn own_children(
             Value::Null
         }
     };
+    let parent = found.get("parent").filter(|p| p.is_string() || p.is_null());
+    let parent =
+        parent.filter(|_| thread.is_some() && found["thread"].as_str() == thread.as_deref());
+    let parent = parent.cloned();
     let Some(list) = answer["children"].as_array_mut() else {
-        return;
+        return parent;
     };
     let recent = starting(m, caller, false);
     for child in found["children"].as_array().into_iter().flatten() {
@@ -787,6 +787,7 @@ pub(super) async fn own_children(
             list.push(item);
         }
     }
+    parent
 }
 
 /// A child's state in `thread list`: its sandbox's, or what this thread last heard of it. `archiving`: this thread
@@ -991,6 +992,9 @@ async fn drive_start(
         }
         match answer {
             Ok(answer) => {
+                // The website answered, so an earlier failure is no longer why it waits (ADR 20261128-121637).
+                let key = format!("{session}/{request}");
+                LAST_TRY.lock().unwrap().retain(|(k, _)| *k != key);
                 let Some(child) = answer["id"].as_str().filter(|c| thread_id(c)) else {
                     break Some("the website gave no thread ID".to_owned());
                 };
@@ -1024,6 +1028,7 @@ async fn drive_start(
             Err(ApiError::Status(status, error)) if status < 500 => break Some(error),
             Err(error) => note_try(&m, &session, &request, try_failure(&error)),
         }
+        tell_slow_starts(&m, &session).await;
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(Duration::from_secs(300));
     };
@@ -1069,6 +1074,80 @@ async fn drive_start(
         .lock()
         .unwrap()
         .remove(&format!("{session}/{request}"));
+}
+
+/// How long a child may take to start before its parent hears (ADR 20261128-121637).
+const SLOW_START_MS: u64 = 10 * 60 * 1000;
+/// Starts this close to that join the same notice, so a burst of spawns sends one.
+const SLOW_START_SLACK_MS: u64 = 2 * 60 * 1000;
+
+/// The pending starts of `session` its parent hears of now, by request ID, with the child's ID once known: none until
+/// one waited 10 minutes, then each one that waited 8, so a burst of spawns shares one notice.
+fn slow_starts(local: &Local, session: &str, now: u64) -> Vec<(String, Option<String>)> {
+    let Some(s) = local.sessions.get(session).filter(|s| !s.archived) else {
+        return Vec::new();
+    };
+    let waiting = |c: &super::ChildStart, after: u64| {
+        !c.done
+            && c.error.is_none()
+            && !c.slow
+            && c.at_ms > 0
+            && now.saturating_sub(c.at_ms) >= after
+    };
+    if !s.child_starts.values().any(|c| waiting(c, SLOW_START_MS)) {
+        return Vec::new();
+    }
+    (s.child_starts.iter())
+        .filter(|(_, c)| waiting(c, SLOW_START_MS - SLOW_START_SLACK_MS))
+        .map(|(request, c)| (request.clone(), c.child.clone()))
+        .collect()
+}
+
+/// Ten minutes into a child's start, its parent hears once which of its children haven't started yet, and why. They
+/// keep starting: an outage never ends a start (ADR 20261104-015709, 20261128-121637). An archived parent never hears.
+async fn tell_slow_starts(m: &Arc<Manager>, session: &str) {
+    static TELLING: Mutex<()> = Mutex::new(());
+    let late = {
+        let _telling = TELLING.lock().unwrap();
+        let late = slow_starts(
+            &m.local.lock().unwrap(),
+            session,
+            crate::observability::now_ms(),
+        );
+        for (request, _) in &late {
+            let _ = m.note(
+                session,
+                "child_start_state",
+                json!({"request_id":request,"slow":true}),
+            );
+        }
+        late
+    };
+    if late.is_empty() {
+        return;
+    }
+    let lines: Vec<String> = (late.iter())
+        .map(|(request, child)| {
+            let who = match child {
+                Some(child) => format!("Child thread {child}"),
+                None => format!("The child you spawned with request ID {request}"),
+            };
+            let why = last_try(&format!("{session}/{request}"))
+                .unwrap_or_else(|| "its sandbox is still being set up".to_owned());
+            format!("- {who}: {}.", why.trim().trim_end_matches('.'))
+        })
+        .collect();
+    let what = if late.len() == 1 {
+        "A child thread you spawned has"
+    } else {
+        "These child threads you spawned have"
+    };
+    let text = format!(
+        "[Cloudroom] {what} not started after 10 minutes:\n{}\n\nCloudroom keeps trying, and each starts by itself once that clears, so don't spawn duplicates. If the work can't wait, tell the user.",
+        lines.join("\n")
+    );
+    let id = format!("slow_{}", late[0].0.chars().take(40).collect::<String>());
+    let _ = deliver(m, session, &id, json!({"text":text}), true, None, false).await;
 }
 
 impl super::Session {
@@ -1283,6 +1362,43 @@ impl Manager {
 mod tests {
     use super::*;
 
+    /// ADR 20261128-121637: ten minutes into a start, its parent hears once of every start that waited 8 minutes or
+    /// more, so a burst shares one notice. A started child, and a start already told, are left out.
+    #[test]
+    fn a_parent_hears_once_of_children_still_not_started() {
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-slow-starts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        for request in ["old", "burst", "started"] {
+            let start = json!({"request_id":request,"body":{"prompt":"go"}});
+            local.append("a", "child_start", start, None).unwrap();
+        }
+        let started = json!({"request_id":"started","child":"thr_done","done":true});
+        local
+            .append("a", "child_start_state", started, None)
+            .unwrap();
+        let old = local.sessions["a"].child_starts["old"].at_ms;
+        local
+            .sessions
+            .get_mut("a")
+            .unwrap()
+            .child_starts
+            .get_mut("burst")
+            .unwrap()
+            .at_ms = old + 90_000;
+        assert!(slow_starts(&local, "a", old + SLOW_START_MS - 1).is_empty());
+        let mut late = slow_starts(&local, "a", old + SLOW_START_MS);
+        late.sort();
+        assert_eq!(late, [("burst".to_owned(), None), ("old".to_owned(), None)]);
+        for request in ["old", "burst"] {
+            let slow = json!({"request_id":request,"slow":true});
+            local.append("a", "child_start_state", slow, None).unwrap();
+        }
+        assert!(slow_starts(&local, "a", old + 3 * SLOW_START_MS).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A thread's own archive waits for the children it still starts (#2562): one whose first prompt goes in meanwhile
     /// is kept, one still starting when the wait ends is named, and the wait ends as soon as the last one starts.
     #[tokio::test]
@@ -1333,9 +1449,15 @@ mod tests {
         let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", site.local_addr().unwrap());
         let gone = || async { (StatusCode::GONE, Json(json!({"error":PARENT_ON_COMPUTER}))) };
-        tokio::spawn(
-            async move { axum::serve(site, Router::new().route("/relay", post(gone))).await },
-        );
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        let top = move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Json(json!({"thread":"thr_own","parent":null,"children":[]})) }
+        };
+        let routes = Router::new().route("/relay", post(gone));
+        let routes = routes.route("/children", axum::routing::get(top));
+        tokio::spawn(async move { axum::serve(site, routes).await });
         let dir =
             std::env::temp_dir().join(format!("cloudroom-parent-tell-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1358,9 +1480,16 @@ mod tests {
         };
         let m = Manager::open(config).unwrap();
         for (id, input) in [
-            ("own", json!({})),
+            (
+                "own",
+                json!({"thread_id":"thr_own","parent_thread":"thr_boss"}),
+            ),
             ("kid", json!({"parent_session":"own"})),
             ("side", json!({"fork":{"session":"own"}})),
+            (
+                "plain",
+                json!({"thread_id":"thr_side","parent_thread":"thr_boss"}),
+            ),
         ] {
             let start =
                 json!({"request_id":"s","command":"start","state":"completed","input":input});
@@ -1407,6 +1536,16 @@ mod tests {
             );
             assert!(told(id).await.is_empty(), "{id}");
         }
+        // #2785: the sandbox's thread comes with the list, from one website answer, under the parent saved there now
+        // (null: top-level). Another thread ID, like a side chat restarted from a plain start, keeps its start's.
+        let shown = |id| super::super::thread::listed(&m, id, true, Duration::from_secs(5));
+        let own = shown("own").await["thread"].take();
+        assert_eq!(
+            (&own["id"], &own["parent"]),
+            (&json!("thr_own"), &json!(null))
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(shown("plain").await["thread"]["parent"], "thr_boss");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1658,9 +1797,9 @@ mod tests {
         local.finish_receipt("kid", "p2", "completed").unwrap();
         send(&mut local, u64::MAX);
         let sent: Vec<_> = sent.iter().map(|(t, r)| (t.as_str(), r.as_str())).collect();
+        // `auto_failed` never reports: later turns completed before it went (F#6649).
         let expected = [
             ("p1", ""),
-            ("auto_failed", ""),
             ("auto_final", "Final report"),
             ("auto_later", ""),
             ("p2", ""),
@@ -1671,7 +1810,8 @@ mod tests {
 
     /// #1395: a reply that repeats the one the parent last got is marked reported, unsent, for good: not after more
     /// replies than the cache keeps, a restart, or an archive. A parent's message, a new reply, and the reply after a
-    /// failure always report; so does a new result the child repeats in its own turns.
+    /// failure always report; so does a new result the child repeats in its own turns. A failure with the same cause
+    /// as the last one reported never does (#700).
     #[test]
     fn a_child_repeating_its_last_reply_reports_once() {
         let dir = std::env::temp_dir().join(format!("cloudroom-repeats-{}", std::process::id()));
@@ -1731,6 +1871,7 @@ mod tests {
             ("p_sent", json!({"sender_thread_id":"thr_p"}), "No change."),
             ("p_other", json!({"sender_thread_id":"thr_x"}), "No change."),
             ("p_fail", json!({}), ""),
+            ("p_crash", json!({"from_parent":true}), ""), // the same cause again: not even for the parent (#700)
             ("p_back", json!({}), "No change."),
             ("p_new", json!({}), "Shipped."),
         ] {

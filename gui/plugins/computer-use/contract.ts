@@ -21,6 +21,8 @@ export const browserControlStatusSchema = z
     inspectUrl: z.string(),
     fullDiskAccess: z.boolean().nullable(),
     remoteDebugging: z.boolean().nullable(),
+    // Set when only 9222/9223 answers, not the default profile's DevToolsActivePort. Older hosts omit it.
+    fallbackPort: z.number().int().nullish(),
     ready: z.boolean(),
     reason: z.string().nullable(),
   })

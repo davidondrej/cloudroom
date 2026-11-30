@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID } from "@cloudroom/client-core";
 import { Command } from "commander";
 import { action } from "../../action.js";
 import { createCliRoomSdk } from "../../client.js";
@@ -54,6 +55,12 @@ export function registerWorktreeCommand(parent: Command, getUrl: () => string): 
             throw new Error("Cloud threads already run in their own sandbox.");
           if (source.environmentId === null) throw new Error("This thread has no folder yet.");
           const environment = await sdk.environments.get({ environmentId: source.environmentId });
+          // As the server refuses it. Only these get parked, so a missing folder never reaches Git below.
+          if (
+            environment.environmentProviderId ===
+            GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID
+          )
+            throw new Error("This thread already has its own worktree.");
           if (!environment.path || environment.hostId !== (await resolveLocalHostId()))
             throw new Error("Run this on the computer the thread runs on.");
           let dirty: string[];

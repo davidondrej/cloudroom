@@ -19,6 +19,7 @@ import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { cloudCanRunHarness, useCloudroomAccount, useCloudroomSignIn, useImportRoom, useInstalledMacAgents, useMacAgents, useNativeSessions, useProjectSuggestions, useSetCopyLogins, useSetMacAccess } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useHostDaemon, useThisComputer } from "@/hooks/useHostDaemon";
+import { usePreferredTheme, type Theme } from "@/hooks/useTheme";
 import { GitForWindowsBanner } from "@/components/layout/DesktopUpdateBanner";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
@@ -50,10 +51,17 @@ function track(step: SetupStepId, action: "viewed" | "started" | "done" | "skipp
   }).catch(() => {});
 }
 const LATER = ["Your Cloudroom account", "Claude Code or Codex", "For private repos", "Last step"];
+// Follows the app theme, which follows the system by default.
 const PALETTE = {
-  "--ob-bg": "#faf7ef", "--ob-rail": "#f2ecde", "--ob-card": "#fffdf7", "--ob-line": "#e2dac6", "--ob-dash": "#c9bfa6",
-  "--ob-ink": "#29251e", "--ob-muted": "#7a7263", "--ob-lime": "#bfff00", "--ob-ok": "#4d6b00", "--ob-green": "#17803f", "--ob-error": "#b42318",
-} as CSSProperties;
+  light: {
+    "--ob-bg": "#faf7ef", "--ob-rail": "#f2ecde", "--ob-card": "#fffdf7", "--ob-line": "#e2dac6", "--ob-dash": "#c9bfa6",
+    "--ob-ink": "#29251e", "--ob-muted": "#7a7263", "--ob-lime": "#bfff00", "--ob-ok": "#4d6b00", "--ob-green": "#17803f", "--ob-error": "#b42318", "--ob-mark": "#bfff00", "--ob-edge": "#29251e", "--ob-shadow": "#29251e", "--ob-strong": "#29251e", "--ob-btn-shadow": "#29251e",
+  },
+  dark: {
+    "--ob-bg": "#0f0f0f", "--ob-rail": "#151515", "--ob-card": "#1b1b1b", "--ob-line": "#2b2b2b", "--ob-dash": "#3d3d3d",
+    "--ob-ink": "#f1f1f1", "--ob-muted": "#9b9b9b", "--ob-lime": "#bfff00", "--ob-ok": "#bfff00", "--ob-green": "#3ecf6e", "--ob-error": "#ff7a6b", "--ob-mark": "transparent", "--ob-mark-ink": "#bfff00", "--ob-edge": "#000000", "--ob-shadow": "#3a4d00", "--ob-strong": "#5e5e5e", "--ob-btn-shadow": "#464646",
+  },
+} as Record<Theme, CSSProperties>;
 
 export function useSetupProgress() {
   const account = useCloudroomAccount();
@@ -109,6 +117,7 @@ export function Onboarding() {
 }
 
 function Setup({ signedOut, fresh, close }: { signedOut: boolean; fresh: boolean; close: () => void }) {
+  const theme = usePreferredTheme();
   const progress = useSetupProgress();
   const { done, account } = progress;
   const lab = progress.gitlab.state;
@@ -215,7 +224,7 @@ function Setup({ signedOut, fresh, close }: { signedOut: boolean; fresh: boolean
   if (progress.checking) return null;
 
   return (
-    <div role="dialog" aria-modal="true" aria-label="Set up Cloudroom" style={PALETTE} className="fixed inset-0 z-50 flex flex-col bg-(--ob-bg) text-(--ob-ink) duration-300 animate-in fade-in-0">
+    <div role="dialog" aria-modal="true" aria-label="Set up Cloudroom" style={PALETTE[theme]} className="fixed inset-0 z-50 flex flex-col bg-(--ob-bg) text-(--ob-ink) duration-300 animate-in fade-in-0">
       <div className={cn("h-10 shrink-0 border-b border-(--ob-line) bg-(--ob-rail)", MACOS_WINDOW_DRAG_CLASS)} />
       <GitForWindowsBanner pinned={false} />
       <div className="flex min-h-0 flex-1">
@@ -243,16 +252,16 @@ function Setup({ signedOut, fresh, close }: { signedOut: boolean; fresh: boolean
                     aria-current={state === "now" ? "step" : undefined}
                     className={cn(
                       "relative flex w-full items-start gap-3.5 border border-transparent p-3 text-left",
-                      state === "now" && "z-10 border-(--ob-line) bg-(--ob-card) shadow-[0_10px_30px_-18px_rgba(60,45,10,0.35)]",
-                      state === "todo" && "opacity-55",
+                      state === "now" && "z-10 border-(--ob-line) bg-(--ob-card) shadow-[0_10px_30px_-18px_rgba(60,45,10,0.35)] dark:border-[#363636] dark:bg-[#202020] dark:shadow-[0_12px_28px_-14px_rgba(0,0,0,0.85)]",
+                      state === "todo" && "opacity-55 dark:opacity-65",
                     )}
                   >
                     <span
                       className={cn(
                         "grid size-7 shrink-0 place-items-center border text-[11px] font-semibold",
-                        state === "done" && "border-(--ob-ink) bg-(--ob-ink) text-(--ob-bg)",
-                        state === "now" && "border-(--ob-ink) bg-(--ob-lime) text-black",
-                        state === "todo" && "border-(--ob-line) bg-(--ob-rail) text-(--ob-muted)",
+                        state === "done" && "border-(--ob-ink) bg-(--ob-ink) text-(--ob-bg) dark:border-[#3a3a3a] dark:bg-[#242424] dark:text-(--ob-ink)",
+                        state === "now" && "border-(--ob-edge) bg-(--ob-lime) text-black",
+                        state === "todo" && "border-(--ob-line) bg-(--ob-rail) text-(--ob-muted) dark:border-[#333333] dark:bg-[#1a1a1a]",
                       )}
                     >
                       {state === "done" ? <Icon name="Check" className="size-3.5" aria-label="Done" /> : `0${index + 1}`}
@@ -342,7 +351,7 @@ function Heading({ lead, mark }: { lead: string; mark: string }) {
   return (
     <h1 className="mt-1.5 font-serif text-[52px] leading-[1.08] font-medium tracking-[-0.025em]">
       {lead}{" "}
-      <em className="bg-[linear-gradient(transparent_58%,var(--ob-lime)_58%,var(--ob-lime)_92%,transparent_92%)]">{mark}</em>
+      <em className="bg-[linear-gradient(transparent_58%,var(--ob-mark)_58%,var(--ob-mark)_92%,transparent_92%)] text-(--ob-mark-ink,inherit)">{mark}</em>
     </h1>
   );
 }
@@ -356,7 +365,7 @@ function Cta({ children, className, ...props }: React.ButtonHTMLAttributes<HTMLB
   return (
     <button
       type="button"
-      className={cn("inline-flex h-12 items-center justify-center gap-2.5 bg-(--ob-ink) px-7 text-[15.5px] font-semibold text-(--ob-bg) transition-opacity hover:opacity-90 disabled:opacity-40 [&_svg]:size-4", className)}
+      className={cn("inline-flex h-12 items-center justify-center gap-2.5 bg-(--ob-ink) px-7 text-[15.5px] font-semibold text-(--ob-bg) transition-opacity hover:opacity-90 disabled:opacity-40 dark:disabled:border dark:disabled:border-[#2e2e2e] dark:disabled:bg-[#1e1e1e] dark:disabled:text-[#878787] dark:disabled:opacity-100 [&_svg]:size-4", className)}
       {...props}
     >
       {children}
@@ -364,8 +373,8 @@ function Cta({ children, className, ...props }: React.ButtonHTMLAttributes<HTMLB
   );
 }
 
-const OUTLINE = "inline-flex h-9 shrink-0 items-center gap-2 rounded-none border border-(--ob-ink) bg-(--ob-card) px-4 text-[13.5px] font-medium text-(--ob-ink) hover:bg-(--ob-bg) hover:text-(--ob-ink) disabled:opacity-50";
-const CONNECT = cn(OUTLINE, "h-11 gap-2.5 border-2 px-6 text-[15px] font-semibold shadow-[4px_4px_0_var(--ob-ink)] after:content-['→'] active:translate-x-0.5 active:translate-y-0.5 active:shadow-[2px_2px_0_var(--ob-ink)]");
+const OUTLINE = "inline-flex h-9 shrink-0 items-center gap-2 rounded-none border border-(--ob-strong) bg-(--ob-card) px-4 text-[13.5px] font-medium text-(--ob-ink) hover:bg-(--ob-bg) hover:text-(--ob-ink) disabled:opacity-50 dark:border-[#949494] dark:bg-[#232323] dark:hover:border-(--ob-lime) dark:hover:bg-[#2a2a2a]";
+const CONNECT = cn(OUTLINE, "h-11 gap-2.5 border-2 px-6 text-[15px] font-semibold shadow-[4px_4px_0_var(--ob-btn-shadow)] after:content-['→'] active:translate-x-0.5 active:translate-y-0.5 active:shadow-[2px_2px_0_var(--ob-btn-shadow)]");
 
 function Outline({ children, className, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
@@ -381,7 +390,7 @@ function Outline({ children, className, ...props }: React.ButtonHTMLAttributes<H
 
 function Card({ on, isDefault, logo, name, detail, children }: { on?: boolean; isDefault?: boolean; logo: ReactNode; name: string; detail: ReactNode; children: ReactNode }) {
   return (
-    <div className={cn("flex items-center gap-4 border bg-(--ob-card) px-[22px] py-[18px]", on ? "border-(--ob-ink)" : "border-(--ob-line)")}>
+    <div className={cn("flex items-center gap-4 border bg-(--ob-card) px-[22px] py-[18px]", on ? "border-(--ob-strong)" : "border-(--ob-line)")}>
       <span className="grid size-11 shrink-0 place-items-center">{logo}</span>
       <span className="min-w-0 flex-1">
         <b className="block text-base font-semibold">
@@ -404,7 +413,7 @@ const Tick = ({ className }: { className: string }) => (
 const Connected = () => (
   <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold text-(--ob-green)">
     <span className="grid size-[22px] place-items-center rounded-full bg-(--ob-green) duration-300 animate-in zoom-in-50">
-      <Tick className="size-[13px] text-white" />
+      <Tick className="size-[13px] text-white dark:text-black" />
     </span>
     Connected
   </span>
@@ -416,7 +425,7 @@ const TickStamp = () => (
     {[0, 60, 120, 180, 240, 300].map((turn) => (
       <span key={turn} className="ob-burst absolute top-[29px] left-[34px] h-3.5 w-1 bg-(--ob-ink)" style={{ "--ob-turn": `${turn}deg` } as CSSProperties} />
     ))}
-    <span className="ob-stamp absolute inset-0 grid place-items-center border-2 border-(--ob-ink) bg-(--ob-lime) shadow-[5px_5px_0_var(--ob-ink)]">
+    <span className="ob-stamp absolute inset-0 grid place-items-center border-2 border-(--ob-edge) bg-(--ob-lime) shadow-[5px_5px_0_var(--ob-shadow)]">
       <svg viewBox="0 0 24 24" className="size-11" fill="none" stroke="#000" strokeWidth={3.2} strokeLinecap="square">
         <path className="ob-draw" pathLength={1} d="M20 6 9 17l-5-5" />
       </svg>
@@ -484,7 +493,7 @@ function AccountStep({ email, signingIn, error, next, fresh, skip }: { email: st
           <div className="mt-8 flex flex-col items-start gap-4">
             <div className="flex flex-wrap items-center gap-3">
               <Cta onClick={() => start()}>Sign in with browser <Icon name="ArrowRight" aria-hidden /></Cta>
-              {skip && <button type="button" onClick={skip} className="inline-flex h-12 items-center justify-center border border-(--ob-ink) px-7 text-[15.5px] font-semibold text-(--ob-ink) transition-colors hover:bg-(--ob-card)">Use without an account</button>}
+              {skip && <button type="button" onClick={skip} className="inline-flex h-12 items-center justify-center border border-(--ob-strong) px-7 text-[15.5px] font-semibold text-(--ob-ink) transition-colors hover:bg-(--ob-card)">Use without an account</button>}
             </div>
             {error ? <p role="alert" className="text-[13px] text-(--ob-error)">{error}</p> : <Note>Already signed in there? You come right back.</Note>}
           </div>
@@ -494,7 +503,7 @@ function AccountStep({ email, signingIn, error, next, fresh, skip }: { email: st
   );
 }
 
-const FIELD = "h-11 w-full border border-(--ob-line) bg-(--ob-card) px-3.5 text-[14px] text-(--ob-ink) outline-none placeholder:text-(--ob-muted) focus:border-(--ob-ink)";
+const FIELD = "h-11 w-full border border-(--ob-line) bg-(--ob-card) px-3.5 text-[14px] text-(--ob-ink) outline-none placeholder:text-(--ob-muted) focus:border-(--ob-ink) dark:border-[#444444] dark:hover:border-[#5e5e5e] dark:focus:border-(--ob-ink)";
 
 /** Step 1 for self-hosters: connect the Core by URL and token. Setup stays open and moves on to the agents. */
 function OwnCoreStep() {
@@ -626,10 +635,10 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
         </div>
       ) : <Heading lead="Connect an" mark="agent" />}
       <div className="mt-8 flex flex-col gap-3">
-        <Card on={agents.claude} isDefault={agents.claude && defaultAgent === "claude-code"} logo={<AgentLogo id="claude-code" className="bg-[#f4e4d6]" />} name="Claude Code" detail={claudeLocal.data?.state === "connected" ? `Found on ${here}` : "Uses your Claude plan"}>
+        <Card on={agents.claude} isDefault={agents.claude && defaultAgent === "claude-code"} logo={<AgentLogo id="claude-code" className="bg-[#f4e4d6] dark:border dark:border-[#523529] dark:bg-[#2f1f18]" />} name="Claude Code" detail={claudeLocal.data?.state === "connected" ? `Found on ${here}` : "Uses your Claude plan"}>
           {action(agents.claude, <span onClickCapture={() => started("claude")}><ClaudeConnectionButton target="cloud" className={CONNECT} /></span>)}
         </Card>
-        <Card on={agents.codex} isDefault={agents.codex && defaultAgent === "codex"} logo={<AgentLogo id="codex" className="bg-black text-white" />} name="Codex" detail={account.data?.localLogins?.codex ? `Found on ${here}` : "Uses your ChatGPT plan"}>
+        <Card on={agents.codex} isDefault={agents.codex && defaultAgent === "codex"} logo={<AgentLogo id="codex" className="bg-black text-white dark:border dark:border-[#3d3d3d] dark:bg-[#121212]" />} name="Codex" detail={account.data?.localLogins?.codex ? `Found on ${here}` : "Uses your ChatGPT plan"}>
           {action(agents.codex, codexBrowser && codexInstalling === null ? (
             <Note>
               Finish in your browser.{" "}
@@ -653,7 +662,7 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
         <Cta
           disabled={!(agents.claude || agents.codex || agents.other) || finish.isPending}
           onClick={() => finish.mutate()}
-          className={cn(left !== null && "min-w-[220px] bg-(--ob-lime) text-black shadow-[4px_4px_0_var(--ob-ink)] transition-[background-color,box-shadow] duration-300")}
+          className={cn(left !== null && "min-w-[220px] bg-(--ob-lime) text-black shadow-[4px_4px_0_var(--ob-shadow)] transition-[background-color,box-shadow] duration-300 dark:border-2 dark:border-(--ob-edge)")}
         >
           {left === null ? <>Continue <Icon name="ArrowRight" aria-hidden /></> : <>Next step in<span key={left} className="-ml-1 inline-block w-[0.6em] duration-200 animate-in fade-in-0 slide-in-from-bottom-2">{left}</span></>}
         </Cta>
@@ -708,7 +717,7 @@ function MoreAgents({ agents, picked, pick }: { agents: string[]; picked: string
             type="button"
             aria-pressed={on}
             onClick={() => pick(id)}
-            className={cn("inline-flex h-[30px] items-center gap-1.5 border bg-(--ob-card) pr-2 pl-[5px] font-medium", on ? "border-(--ob-ink) shadow-[2px_2px_0_var(--ob-ink)]" : "border-(--ob-line) hover:border-(--ob-dash)")}
+            className={cn("inline-flex h-[30px] items-center gap-1.5 border bg-(--ob-card) pr-2 pl-[5px] font-medium", on ? "border-(--ob-strong) shadow-[2px_2px_0_var(--ob-btn-shadow)]" : "border-(--ob-line) hover:border-(--ob-dash)")}
           >
             <AgentLogo id={id} small className="bg-(--ob-rail)" />
             {displayName}
@@ -850,7 +859,7 @@ function GithubStep({ progress, next, stay }: { progress: ReturnType<typeof useS
         <div className="mt-8 flex items-center gap-2">
           {code.split("").map((char, index) => char === "-"
             ? <span key={index} aria-hidden className="mx-1 h-[3px] w-3.5 bg-(--ob-ink)" />
-            : <span key={index} className="grid h-16 w-[52px] place-items-center border-[1.5px] border-(--ob-ink) bg-(--ob-card) font-mono text-3xl font-semibold">{char}</span>)}
+            : <span key={index} className="grid h-16 w-[52px] place-items-center border-[1.5px] border-(--ob-strong) bg-(--ob-card) font-mono text-3xl font-semibold">{char}</span>)}
         </div>
         <p className="mt-4 text-[15px]">
           {copied && <span className="font-semibold text-(--ob-ok)">✓ Copied to your clipboard · </span>}
@@ -893,7 +902,7 @@ function GithubStep({ progress, next, stay }: { progress: ReturnType<typeof useS
     <>
       <Heading lead="Connect" mark="GitHub" />
       <div className="mt-8">
-        <Card on={connected} logo={<span className="grid size-11 place-items-center bg-black text-white"><Icon name="Github" className="size-6" aria-hidden /></span>} name="GitHub" detail={detail}>
+        <Card on={connected} logo={<span className="grid size-11 place-items-center bg-black text-white dark:border dark:border-[#3d3d3d] dark:bg-[#121212]"><Icon name="Github" className="size-6" aria-hidden /></span>} name="GitHub" detail={detail}>
           {connected && <Connected />}
         </Card>
       </div>
@@ -1002,11 +1011,11 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
     <>
       {empty ? <Heading lead="Start your first" mark="project" /> : <Heading lead="Import your" mark="work" />}
       <p className="mt-3 max-w-[560px] text-base text-(--ob-muted)">{empty ? "No agent chats to import. Pick a folder and your first agent starts there." : "Your agent chats move over. Originals stay untouched."}</p>
-      <div className="mt-7">
+      <div className="mt-7 dark:[&>div]:border-[#565656] dark:[&>div]:shadow-[6px_6px_0_var(--ob-shadow)] dark:[&>div_p_button]:border-[#525252] dark:[&>div_p_button]:bg-[#242424] dark:[&>div_p_button]:hover:bg-[#2c2c2c]">
         <ImportChats
           onStart={() => { track("project", "started", "chat_import"); setImported(true); }}
           empty={(
-            <button type="button" disabled={add.isPending} onClick={addFolder} className="flex h-[88px] w-[640px] max-w-full items-center gap-4 border-2 border-(--ob-ink) bg-(--ob-lime) px-7 text-[25px] font-bold text-black shadow-[7px_7px_0_var(--ob-ink)] transition-transform hover:-translate-y-0.5 active:translate-x-0.5 active:translate-y-0.5 active:shadow-[3px_3px_0_var(--ob-ink)] disabled:opacity-60 [&_svg]:size-7">
+            <button type="button" disabled={add.isPending} onClick={addFolder} className="flex h-[88px] w-[640px] max-w-full items-center gap-4 border-2 border-(--ob-edge) bg-(--ob-lime) px-7 text-[25px] font-bold text-black shadow-[7px_7px_0_var(--ob-shadow)] transition-transform hover:-translate-y-0.5 active:translate-x-0.5 active:translate-y-0.5 active:shadow-[3px_3px_0_var(--ob-shadow)] disabled:opacity-60 [&_svg]:size-7">
               <Icon name="Folder" aria-hidden />
               {opening === undefined ? "Opening…" : "Open a folder"}
             </button>
@@ -1016,7 +1025,7 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
       {recent.length > 0 && (
         <div className="mt-9 max-w-[640px]">
           <p className="mb-2.5 text-[11.5px] tracking-[0.12em] text-(--ob-muted) uppercase">{empty ? `Recent on ${here}` : "Or add a recent folder"}</p>
-          <ul className="divide-y divide-(--ob-line) border-[1.5px] border-(--ob-ink) bg-(--ob-card)">
+          <ul className="divide-y divide-(--ob-line) border-[1.5px] border-(--ob-strong) bg-(--ob-card)">
             {recent.map((repo) => (
               <li key={repo.path} className="flex items-center gap-4 px-5 py-3.5">
                 <Icon name="FolderGit" className="size-5 shrink-0 text-(--ob-muted)" aria-hidden />
@@ -1030,7 +1039,7 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
                     Added
                   </span>
                 ) : (
-                  <Outline className="ml-auto shadow-[3px_3px_0_var(--ob-ink)]" disabled={add.isPending} onClick={() => add.mutate(repo.path)}>
+                  <Outline className="ml-auto shadow-[3px_3px_0_var(--ob-btn-shadow)]" disabled={add.isPending} onClick={() => add.mutate(repo.path)}>
                     {opening === repo.path ? (empty ? "Opening…" : "Adding…") : empty ? "Open" : "Add"}
                   </Outline>
                 )}
@@ -1058,7 +1067,7 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
         </button>
       </p>
       {done && (
-        <button type="button" onClick={finish} className="fixed right-11 bottom-10 inline-flex h-14 items-center gap-2.5 border-2 border-(--ob-ink) bg-(--ob-lime) px-[30px] text-[19px] font-bold text-black shadow-[5px_5px_0_var(--ob-ink)] transition-transform hover:-translate-y-0.5 active:translate-x-0.5 active:translate-y-0.5 active:shadow-[2px_2px_0_var(--ob-ink)] [&_svg]:size-5">
+        <button type="button" onClick={finish} className="fixed right-11 bottom-10 inline-flex h-14 items-center gap-2.5 border-2 border-(--ob-edge) bg-(--ob-lime) px-[30px] text-[19px] font-bold text-black shadow-[5px_5px_0_var(--ob-shadow)] transition-transform hover:-translate-y-0.5 active:translate-x-0.5 active:translate-y-0.5 active:shadow-[2px_2px_0_var(--ob-shadow)] [&_svg]:size-5">
           Continue
           <Icon name="ArrowRight" aria-hidden />
         </button>

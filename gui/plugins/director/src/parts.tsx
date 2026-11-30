@@ -205,7 +205,7 @@ export function useSettings() {
     setView({ ...view, config: next });
     setError(null);
     saves.current = saves.current
-      .then(() => rpc.call("save", next))
+      .then(() => rpc.call("save", change))
       .then(
         (saved) => {
           // A newer change is still on its way; its own answer redraws the form.

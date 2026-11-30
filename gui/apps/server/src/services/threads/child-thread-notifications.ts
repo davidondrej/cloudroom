@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  clientTurnRequestIdSchema,
   describeThreadInterruption,
   queuedMessageSystemNoticeSchema,
   THREAD_ACCOUNT_SWITCH_OPERATION,
@@ -23,11 +24,21 @@ import {
   isThreadQueueAutoSendPaused,
   listActiveBackgroundTaskCountsByThreadIds,
   listQueuedThreadMessages,
+  listStoredTurnInputAcceptedRowsByClientRequestIds,
   queuedThreadMessages,
   threads,
   type DbConnection,
 } from "@cloudroom/db";
-import { and, eq, inArray, isNull, max, sql } from "drizzle-orm";
+import {
+  and,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  max,
+  sql,
+  type SQLWrapper,
+} from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
 import { renderTemplate } from "@cloudroom/templates";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
@@ -48,7 +59,10 @@ import {
   systemMessageKindForTemplate,
 } from "./system-message-kind.js";
 import { getLastThreadOutput, getTurnErrorText } from "./thread-data.js";
-import { waitForHeldMessageDrain } from "./queued-message-dispatch.js";
+import {
+  releaseMovedOnChildNotices,
+  waitForHeldMessageDrain,
+} from "./queued-message-dispatch.js";
 import { waitForHeldTurnFailures } from "../plugins/plugin-thread-events.js";
 import { isParentNotifiableChildThread } from "./thread-parent.js";
 import { failureHold } from "./turn-failed.js";
@@ -163,8 +177,16 @@ const latestChildThreadTurnItems = new Map<
 /** Outcomes a full disk refused once; they are skipped once a newer one exists. */
 const retriedChildThreadTurnItems =
   new WeakSet<ChildThreadTurnNotificationBatchItem>();
-/** The last turn each waiting child reported while background work ran (#862). */
-const waitingChildThreadNotifiedTurnIds = new Map<string, string>();
+/**
+ * Each child's newest turn that ended with its background work still running:
+ * not its result, so it waits for that work (#862, F#6639).
+ */
+const heldChildThreadTurnItems = new Map<
+  string,
+  { item: ChildThreadTurnNotificationBatchItem; parentThreadId: string }
+>();
+/** Long enough for a harness that wakes on a finished command to start its turn. */
+const HELD_CHILD_THREAD_REPORT_RELEASE_MS = 5_000;
 /** Each child's last reported turn end, so a replay of it doesn't report again (#1671). */
 const reportedChildThreadTurnEnds = new Map<string, string>();
 /** Children whose failure went to their parent, by the report's sequence (#2255). */
@@ -184,7 +206,12 @@ const CHILD_THREAD_BATCH_CONTINUED_GUIDANCE =
 /** The last report each child's parent got (#1395): its reply's hash (null for none), where its turn started, and whether work still ran. */
 const lastChildReports = new Map<
   string,
-  { parentThreadId: string; reply: string | null; since: number; waiting: boolean }
+  {
+    parentThreadId: string;
+    reply: string | null;
+    since: number;
+    waiting: boolean;
+  }
 >();
 
 function childThreadTurnStatusLabel(turnStatus: ThreadEventTurnStatus): string {
@@ -412,7 +439,7 @@ function getChildThreadCompletionOutput(
 
 function getChildThreadRunningTaskCounts(
   deps: LoggedPendingInteractionWorkSessionDeps,
-  args: QueueChildThreadTurnNotificationArgs,
+  args: { childThread: { id: string } },
 ) {
   const [activity] = listActiveBackgroundTaskCountsByThreadIds(deps.db, {
     threadIds: [args.childThread.id],
@@ -421,77 +448,6 @@ function getChildThreadRunningTaskCounts(
     activeBackgroundCommandCount: activity?.activeBackgroundCommandCount ?? 0,
     activeWorkflowCount: activity?.activeWorkflowCount ?? 0,
   };
-}
-
-/**
- * Whether a background task finished or a message reached the child since the
- * reported turn started. A result that lands while that turn is still writing,
- * or a `tell` steered into it, is answered in a later turn (#862).
- */
-function hasChildThreadNewsSinceTurnStarted(
-  deps: LoggedPendingInteractionWorkSessionDeps,
-  threadId: string,
-  turnId: string,
-): boolean {
-  const turnStart = alias(events, "reported_turn_start");
-  const turnStartSequence = deps.db
-    .select({ sequence: turnStart.sequence })
-    .from(turnStart)
-    .where(
-      and(
-        eq(turnStart.threadId, threadId),
-        eq(turnStart.turnId, turnId),
-        eq(turnStart.type, "turn/started"),
-      ),
-    )
-    .limit(1);
-  return (
-    deps.db
-      .select({ sequence: events.sequence })
-      .from(events)
-      .where(
-        and(
-          eq(events.threadId, threadId),
-          inArray(events.type, [
-            "item/backgroundTask/completed",
-            "turn/input/accepted",
-          ]),
-          sql`${events.sequence} > coalesce((${turnStartSequence}), 0)`,
-        ),
-      )
-      .limit(1)
-      .get() !== undefined
-  );
-}
-
-/**
- * A child that woke itself with no background work finished and no message
- * since its last report has nothing new, so its parent isn't woken again
- * (#862). Results, failures, and the final turn always report.
- */
-function isRepeatedChildThreadWaitingUpdate(
-  deps: LoggedPendingInteractionWorkSessionDeps,
-  args: QueueChildThreadTurnNotificationArgs,
-  runningCount: number,
-): boolean {
-  const childThreadId = args.childThread.id;
-  if (
-    args.turnStatus !== "completed" ||
-    runningCount === 0 ||
-    args.turnId === undefined
-  ) {
-    waitingChildThreadNotifiedTurnIds.delete(childThreadId);
-    return false;
-  }
-  const notifiedTurnId = waitingChildThreadNotifiedTurnIds.get(childThreadId);
-  if (
-    notifiedTurnId !== undefined &&
-    !hasChildThreadNewsSinceTurnStarted(deps, childThreadId, notifiedTurnId)
-  ) {
-    return true;
-  }
-  waitingChildThreadNotifiedTurnIds.set(childThreadId, args.turnId);
-  return false;
 }
 
 function buildChildThreadTurnStatusBatchSegments(
@@ -685,7 +641,15 @@ async function flushChildThreadTurnNotificationBatch(
             sent.every((item) => isCurrentChildThreadTurnItem(item, running)))
         );
       };
+      const toldRequest =
+        sent.length === 1 &&
+        !checked &&
+        told.has(sent[0]!) &&
+        getThread(deps.db, parentThreadId)?.status === "active"
+          ? told.get(sent[0]!)
+          : undefined;
       const delivered = await queueParentSystemMessage(deps, {
+        ...(toldRequest ? { toldRequest } : {}),
         input: buildChildThreadTurnStatusBatchInput({
           items: sent.map((item) =>
             withInterruption(deps.db, withQueuedRetry(deps.db, item)),
@@ -701,6 +665,11 @@ async function flushChildThreadTurnNotificationBatch(
         },
         ...(checked ? { stillCurrent: check } : { stillAccurate: check }),
       });
+      // A child that moved on while this was prepared gets it sent now.
+      if (toldRequest)
+        void releaseMovedOnChildNotices(deps, parentThreadId).catch(
+          () => undefined,
+        );
       return delivered ? sent : [];
     };
     // A continued line is advice: it goes only if the notice goes now and the
@@ -720,7 +689,25 @@ async function flushChildThreadTurnNotificationBatch(
         rest.some((item) => retriedChildThreadTurnItems.has(item)),
       );
     };
-    let items = withoutHeldContinuations(deps.db, parentThreadId, batch.items);
+    // A reply that repeats the child's tell this turn is dropped once the
+    // parent turn that took it completed, and waits for that turn while it
+    // runs; any other end, or no such tell, reports as before (#2671).
+    const told = new Map<ChildThreadTurnNotificationBatchItem, ToldRequest>();
+    let items = withoutHeldContinuations(
+      deps.db,
+      parentThreadId,
+      batch.items,
+    ).filter((item) => {
+      const tell =
+        item.continued || retriedChildThreadTurnItems.has(item)
+          ? null
+          : findChildTell(deps.db, parentThreadId, item);
+      const status = tell && toldTurnStatus(deps.db, parentThreadId, tell);
+      if (tell && status === null) told.set(item, tell);
+      if (status !== "completed") return true;
+      rememberChildReport(deps.db, childTurnReport(parentThreadId, item));
+      return false;
+    });
     let sent: ChildThreadTurnNotificationBatchItem[] | undefined;
     while (sent === undefined) {
       const { ids, running } = readContinued(items);
@@ -934,6 +921,21 @@ export function queueChildThreadContinuedNotificationBestEffort(
   );
 }
 
+/** A queued row's child report, as [child, sequence] pairs; none for any other row. */
+function queuedChildReportSequences(row: {
+  systemNotice: string | null;
+}): [string, number][] {
+  try {
+    return Object.entries(
+      queuedMessageSystemNoticeSchema.safeParse(
+        JSON.parse(row.systemNotice ?? "null"),
+      ).data?.childReport?.sequences ?? {},
+    );
+  } catch {
+    return []; // An unreadable notice reports nothing.
+  }
+}
+
 /**
  * Drops "continued" lines whose failure is still in the parent's queue, or
  * being delivered from it: that delivery says it. One queue read for the
@@ -946,13 +948,10 @@ function withoutHeldContinuations(
 ): ChildThreadTurnNotificationBatchItem[] {
   if (!items.some((item) => item.continued)) return items;
   const queued = new Set(
-    listQueuedThreadMessages(db, parentThreadId).flatMap(({ systemNotice }) =>
-      Object.entries(
-        (systemNotice === null
-          ? undefined
-          : queuedMessageSystemNoticeSchema.safeParse(JSON.parse(systemNotice))
-              .data?.childReport?.sequences) ?? {},
-      ).map(([id, sequence]) => `${id}:${sequence}`),
+    listQueuedThreadMessages(db, parentThreadId).flatMap((row) =>
+      queuedChildReportSequences(row).map(
+        ([id, sequence]) => `${id}:${sequence}`,
+      ),
     ),
   );
   return items.filter(({ childThread: { id }, continued }) => {
@@ -1036,23 +1035,32 @@ export interface ChildTurnReport {
   reply: string | null | undefined;
   turnId?: string | undefined;
   turnStatus: string;
+  /** Why it failed: a failure with the same cause as the last report is a repeat too (#700). */
+  failure?: string | null | undefined;
   /** Background commands or workflows still ran when it ended (#862). */
   waiting?: boolean;
 }
 
+/** Whitespace is ignored and nothing else is (#1395). */
+const words = (text: string | null | undefined) =>
+  text?.trim().split(/\s+/u).join(" ") ?? "";
+
 function replyKey(report: ChildTurnReport): string | null {
   const text =
     report.turnStatus === "completed"
-      ? report.reply?.trim().split(/\s+/u).join(" ")
-      : "";
+      ? words(report.reply)
+      : report.turnStatus === "failed" && words(report.failure)
+        ? `failed\n${words(report.failure)}`
+        : "";
   return text ? createHash("sha256").update(text).digest("hex") : null;
 }
 
 /**
  * A finished turn whose reply repeats, word for word, the one its parent last
  * got ("No change.") tells it nothing new: it neither wakes the parent nor
- * shows in its chat (#1395). Failures, interruptions, a changed reply, work
- * still running, and any turn after the parent messaged the child report.
+ * shows in its chat (#1395). So does a failure with the same cause as the last
+ * report (#700). Interruptions, a changed reply or cause, work still running,
+ * and any turn after the parent messaged the child report.
  */
 export function isRepeatedChildReport(
   db: DbConnection,
@@ -1062,13 +1070,13 @@ export function isRepeatedChildReport(
   const key = replyKey(report);
   return Boolean(
     report.turnId &&
-      key &&
-      !report.waiting &&
-      last &&
-      !last.waiting &&
-      last.parentThreadId === report.parentThreadId &&
-      last.reply === key &&
-      !hasParentMessageSince(db, report, last.since),
+    key &&
+    !report.waiting &&
+    last &&
+    !last.waiting &&
+    last.parentThreadId === report.parentThreadId &&
+    last.reply === key &&
+    !hasParentMessageSince(db, report, last.since),
   );
 }
 
@@ -1100,11 +1108,11 @@ export function rememberChildReport(
   });
 }
 
-/** Whether the parent sent the child a message after event `since`. */
+/** Whether the parent (or anyone, without one) sent the child a message after event `since`. */
 function hasParentMessageSince(
   db: DbConnection,
-  report: ChildTurnReport,
-  since: number,
+  report: Pick<ChildTurnReport, "childThreadId"> & { parentThreadId?: string },
+  since: number | SQLWrapper,
 ): boolean {
   return (
     db
@@ -1114,12 +1122,198 @@ function hasParentMessageSince(
         and(
           eq(events.threadId, report.childThreadId),
           eq(events.type, "client/turn/requested"),
-          sql`${events.sequence} > ${since}`,
-          sql`json_extract(${events.data}, '$.senderThreadId') = ${report.parentThreadId}`,
+          sql`${events.sequence} > (${since})`,
+          report.parentThreadId === undefined
+            ? undefined
+            : sql`json_extract(${events.data}, '$.senderThreadId') = ${report.parentThreadId}`,
         ),
       )
       .limit(1)
       .get() !== undefined
+  );
+}
+
+/** A held report whose child had new input since, so it goes now (#2671). */
+export function hasChildMovedOn(
+  db: DbConnection,
+  notice: QueuedMessageSystemNotice,
+): boolean {
+  const [child] = Object.entries(notice.childReport?.sequences ?? {});
+  return (
+    child !== undefined &&
+    hasParentMessageSince(db, { childThreadId: child[0] }, child[1])
+  );
+}
+
+/**
+ * A queued child report its parent no longer needs: a newer queued report
+ * covers each of its children, or it only says a child failed that runs again
+ * and reports when that turn ends (F#5952, F#6180).
+ */
+export function isStaleChildReport(
+  db: DbConnection,
+  row: { id: string; threadId: string },
+  notice: QueuedMessageSystemNotice,
+): boolean {
+  const children = Object.entries(notice.childReport?.sequences ?? {});
+  if (children.length === 0) return false;
+  const failed =
+    notice.kind === "child-failed" && children.length === 1
+      ? children[0]![0]
+      : null;
+  if (failed && readRunningChildThreads(db, [failed]).has(failed)) return true;
+  const newest = new Map<string, number>();
+  for (const queued of listQueuedThreadMessages(db, row.threadId)) {
+    if (queued.id === row.id) continue;
+    for (const [id, sequence] of queuedChildReportSequences(queued))
+      newest.set(id, Math.max(newest.get(id) ?? sequence, sequence));
+  }
+  return children.every(
+    ([id, sequence]) => (newest.get(id) ?? sequence) > sequence,
+  );
+}
+
+type ToldRequest = NonNullable<QueuedMessageSystemNotice["toldRequest"]>;
+
+/**
+ * The child's newest tell to its parent during the reported turn, when it has
+ * the same words as its reply (#2671). Not one a later tell replaced, one the
+ * queue or a retry delivered (it may be from an earlier turn), one behind a
+ * tell still queued, or one the parent answered since (#1395). Read from the
+ * parent's last 20 requests. A report with work still running says more than
+ * its tell, so it never counts. Nor does a Cloud child's: its new input never
+ * releases a held report, and its clock isn't the Mac's.
+ */
+function findChildTell(
+  db: DbConnection,
+  parentThreadId: string,
+  item: ChildThreadTurnNotificationBatchItem,
+): ToldRequest | null {
+  const report = childTurnReport(parentThreadId, item);
+  const turnId = item.turnId;
+  if (
+    item.turnStatus !== "completed" ||
+    !replyKey(report) ||
+    report.waiting ||
+    !turnId
+  )
+    return null;
+  if (getThread(db, item.childThread.id)?.executionTarget === "cloud")
+    return null;
+  const turnStart = alias(events, "told_turn_start");
+  const started = (column: "createdAt" | "sequence") =>
+    db
+      .select({ value: turnStart[column] })
+      .from(turnStart)
+      .where(
+        and(
+          eq(turnStart.threadId, item.childThread.id),
+          eq(turnStart.turnId, turnId),
+          eq(turnStart.type, "turn/started"),
+          isNull(turnStart.parentToolCallId),
+        ),
+      )
+      .limit(1);
+  const recent = db
+    .select({
+      createdAt: events.createdAt,
+      data: events.data,
+      sequence: events.sequence,
+    })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, parentThreadId),
+        eq(events.type, "client/turn/requested"),
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(20)
+    .as("recent_requests");
+  const tell = db
+    .select({ data: recent.data, sequence: recent.sequence })
+    .from(recent)
+    .where(
+      and(
+        sql`${recent.createdAt} >= (${started("createdAt")})`,
+        sql`json_extract(${recent.data}, '$.senderThreadId') = ${item.childThread.id}`,
+      ),
+    )
+    .orderBy(desc(recent.sequence))
+    .limit(1)
+    .get();
+  const data = tell
+    ? (JSON.parse(tell.data) as {
+        input?: PromptInput[];
+        queueDelivered?: true;
+        requestId?: string;
+        retryOfRequestId?: string;
+      })
+    : null;
+  // A tell reaches the parent wrapped in its sender line.
+  const told = renderTemplate("agentThreadMessage", {
+    messageText: report.reply ?? "",
+    senderThreadId: item.childThread.id,
+  });
+  if (
+    !tell ||
+    !data?.requestId ||
+    data.queueDelivered ||
+    data.retryOfRequestId ||
+    words(data.input?.find((input) => input.type === "text")?.text) !==
+      words(told) ||
+    listQueuedThreadMessages(db, parentThreadId).some(
+      (row) => row.senderThreadId === item.childThread.id,
+    ) ||
+    hasParentMessageSince(db, report, started("sequence"))
+  )
+    return null;
+  return { id: data.requestId, sequence: tell.sequence };
+}
+
+/**
+ * How the parent turn that took a tell ended: null while nothing took it yet
+ * or its turn still runs (#2671).
+ */
+function toldTurnStatus(
+  db: DbConnection,
+  parentThreadId: string,
+  told: ToldRequest,
+): string | null {
+  const requestId = clientTurnRequestIdSchema.safeParse(told.id);
+  if (!requestId.success) return null;
+  const [accepted] = listStoredTurnInputAcceptedRowsByClientRequestIds(db, {
+    afterSequence: told.sequence,
+    clientRequestIds: [requestId.data],
+    threadId: parentThreadId,
+  });
+  if (!accepted?.turnId) return null;
+  return (
+    db
+      .select({ status: sql<string>`json_extract(${events.data}, '$.status')` })
+      .from(events)
+      .where(
+        and(
+          eq(events.threadId, parentThreadId),
+          eq(events.turnId, accepted.turnId),
+          eq(events.type, "turn/completed"),
+          isNull(events.parentToolCallId),
+        ),
+      )
+      .limit(1)
+      .get()?.status ?? null
+  );
+}
+
+/** A queued report whose tell the parent took in a turn that completed (#2671). */
+export function isHeardChildTell(
+  db: DbConnection,
+  parentThreadId: string,
+  told: ToldRequest | undefined,
+): boolean {
+  return (
+    told !== undefined &&
+    toldTurnStatus(db, parentThreadId, told) === "completed"
   );
 }
 
@@ -1133,6 +1327,8 @@ function childTurnReport(
     reply: item.terminalOutput,
     turnId: item.turnId,
     turnStatus: item.turnStatus,
+    // A "continued" line is no failure of its own (#2255).
+    failure: item.continued ? null : item.failureReason,
     waiting:
       item.activeWorkflowCount + (item.activeBackgroundCommandCount ?? 0) > 0,
   };
@@ -1143,30 +1339,87 @@ function queueChildThreadTurnNotificationBatchItem(
   args: QueueChildThreadTurnNotificationArgs,
 ): void {
   if (isReplayedChildThreadTurnEnd(args)) return;
-  const counts = getChildThreadRunningTaskCounts(deps, args);
-  if (
-    isRepeatedChildThreadWaitingUpdate(
-      deps,
-      args,
-      counts.activeWorkflowCount + counts.activeBackgroundCommandCount,
-    )
-  ) {
-    return;
-  }
+  heldChildThreadTurnItems.delete(args.childThread.id); // This turn is newer.
   const item: ChildThreadTurnNotificationBatchItem = {
-    ...counts,
+    ...getChildThreadRunningTaskCounts(deps, args),
     childThread: args.childThread,
     failureReason: getChildThreadFailureReason(deps, args),
     ...(args.turnId === undefined ? {} : { turnId: args.turnId }),
     terminalOutput: getChildThreadCompletionOutput(deps, args),
     turnStatus: args.turnStatus,
   };
+  const report = childTurnReport(args.parentThreadId, item);
+  if (isRepeatedChildReport(deps.db, report)) return;
+  // Core holds a Cloud child's own turns itself (#217).
   if (
-    isRepeatedChildReport(deps.db, childTurnReport(args.parentThreadId, item))
+    report.waiting &&
+    item.turnStatus === "completed" &&
+    getThread(deps.db, args.childThread.id)?.executionTarget !== "cloud" &&
+    !answersParent(deps.db, report)
   ) {
+    heldChildThreadTurnItems.set(args.childThread.id, {
+      item,
+      parentThreadId: args.parentThreadId,
+    });
     return;
   }
   addChildThreadTurnNotificationBatchItem(deps, args.parentThreadId, item);
+}
+
+/**
+ * Whether the parent messaged the child since its last report, or else since
+ * its first turn started (so not its spawn prompt): a turn that may answer it
+ * reports even with work still running (#862).
+ */
+function answersParent(db: DbConnection, report: ChildTurnReport): boolean {
+  const last = lastChildReports.get(report.childThreadId);
+  const firstTurn = db
+    .select({ sequence: events.sequence })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, report.childThreadId),
+        eq(events.type, "turn/started"),
+      ),
+    )
+    .orderBy(events.sequence)
+    .limit(1);
+  return hasParentMessageSince(
+    db,
+    report,
+    last?.parentThreadId === report.parentThreadId ? last.since : firstTurn,
+  );
+}
+
+/**
+ * Sends a child's held report once its background work all ended and no new
+ * turn started meanwhile; a turn that did reports instead (#862, F#6639).
+ */
+export function releaseHeldChildThreadReport(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  childThreadId: string,
+): void {
+  const held = heldChildThreadTurnItems.get(childThreadId);
+  if (!held) return;
+  setTimeout(() => {
+    try {
+      if (heldChildThreadTurnItems.get(childThreadId) !== held) return;
+      if (getThread(deps.db, childThreadId)?.status !== "idle") return;
+      const counts = getChildThreadRunningTaskCounts(deps, held.item);
+      if (counts.activeWorkflowCount + counts.activeBackgroundCommandCount > 0)
+        return;
+      heldChildThreadTurnItems.delete(childThreadId);
+      addChildThreadTurnNotificationBatchItem(deps, held.parentThreadId, {
+        ...held.item,
+        ...counts,
+      });
+    } catch (error) {
+      deps.logger.error(
+        { childThreadId, err: error },
+        "Failed to release a held child turn notification",
+      );
+    }
+  }, HELD_CHILD_THREAD_REPORT_RELEASE_MS).unref();
 }
 
 /** Adds a child's newest report to its parent's batch, replacing its older one. */
@@ -1483,40 +1736,143 @@ export async function queueChildThreadLostBackgroundWorkNotifications(
     byParent.set(child.parentThreadId, [...siblings, { child, names }]);
   }
   for (const [parentThreadId, children] of byParent) {
-    const segments = children.flatMap(
-      ({ child, names }, index): ParentSystemInputSegment[] => [
-        ...(children.length > 1
-          ? [{ kind: "text" as const, text: index === 0 ? "- " : "\n- " }]
-          : []),
-        {
-          kind: "mention",
-          mention: buildParentSystemThreadMention({ thread: child }),
-        },
-        {
-          kind: "text",
-          text: ` lost its background work when Cloudroom restarted: ${names.join(", ")}.`,
-        },
-      ],
-    );
-    const single = children.length === 1 ? children[0]!.child : null;
-    await queueParentSystemMessage(deps, {
-      input: buildParentSystemInputFromTemplateSlot({
-        renderedText: renderTemplate("systemMessageChildThreadOutcomeBatch", {
-          updates: CHILD_THREAD_OUTCOME_BATCH_UPDATES_SLOT,
-        }),
-        slot: CHILD_THREAD_OUTCOME_BATCH_UPDATES_SLOT,
-        segments: [
-          ...segments,
-          { kind: "text", text: `\n\n${CHILD_THREAD_LOST_WORK_GUIDANCE}` },
-        ],
-      }),
+    await queueChildThreadListNotice(
+      deps,
       parentThreadId,
-      systemMessageKind: single
-        ? systemMessageKindForTemplate("systemMessageChildThreadNeedsAttention")
-        : "child-outcome-batch",
-      systemMessageSubject: single
-        ? childThreadSubject(single)
-        : { kind: "thread-batch", count: children.length },
-    }).catch(() => undefined);
+      children.map(({ child, names }) => ({
+        child,
+        text: ` lost its background work when Cloudroom restarted: ${names.join(", ")}.`,
+      })),
+      CHILD_THREAD_LOST_WORK_GUIDANCE,
+    );
   }
+}
+
+/** One notice to a parent about some of its children: a line per child, then one guidance line. */
+async function queueChildThreadListNotice(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  parentThreadId: string,
+  lines: readonly { child: ChildThreadNotificationSource; text: string }[],
+  guidance: string,
+): Promise<void> {
+  const segments = lines.flatMap(
+    ({ child, text }, index): ParentSystemInputSegment[] => [
+      ...(lines.length > 1
+        ? [{ kind: "text" as const, text: index === 0 ? "- " : "\n- " }]
+        : []),
+      {
+        kind: "mention",
+        mention: buildParentSystemThreadMention({ thread: child }),
+      },
+      { kind: "text", text },
+    ],
+  );
+  const single = lines.length === 1 ? lines[0]!.child : null;
+  await queueParentSystemMessage(deps, {
+    input: buildParentSystemInputFromTemplateSlot({
+      renderedText: renderTemplate("systemMessageChildThreadOutcomeBatch", {
+        updates: CHILD_THREAD_OUTCOME_BATCH_UPDATES_SLOT,
+      }),
+      slot: CHILD_THREAD_OUTCOME_BATCH_UPDATES_SLOT,
+      segments: [...segments, { kind: "text", text: `\n\n${guidance}` }],
+    }),
+    parentThreadId,
+    systemMessageKind: single
+      ? systemMessageKindForTemplate("systemMessageChildThreadNeedsAttention")
+      : "child-outcome-batch",
+    systemMessageSubject: single
+      ? childThreadSubject(single)
+      : { kind: "thread-batch", count: lines.length },
+  }).catch(() => undefined);
+}
+
+type ChildThreadStuck = "silent" | "not-started";
+/** Stuck children of one parent within this window share one notice, so a burst of 30 starts sends one. */
+const CHILD_THREAD_STUCK_BATCH_MS = 30_000;
+const CHILD_THREAD_STUCK_GUIDANCE: Record<ChildThreadStuck, string> = {
+  silent:
+    "Cloudroom has not stopped it, so it may still finish. Check it with `room-cli thread show ID`. If it is stuck, stop it with `room-cli thread stop ID` and retry with another agent.",
+  "not-started":
+    "Cloudroom keeps trying, and it starts by itself once that clears, so don't spawn a duplicate. If the work can't wait, tell the user.",
+};
+const childThreadStuckBatches = new Map<string, Map<string, string>>();
+
+/**
+ * A child that sent nothing for 10 minutes, or hasn't started after 10
+ * minutes, tells its parent once, with the reason when there is one. Nothing
+ * is stopped. Children of one parent share a notice, and one that moved on
+ * meanwhile is left out (ADR 20261128-121637).
+ */
+export function queueChildThreadStuckNotice(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  args: { childThreadId: string; kind: ChildThreadStuck; reason?: string },
+  batchMs = CHILD_THREAD_STUCK_BATCH_MS,
+): void {
+  const child = getThread(deps.db, args.childThreadId);
+  if (
+    !child ||
+    child.archivedAt !== null ||
+    child.deletedAt !== null ||
+    !isParentNotifiableChildThread(child) ||
+    (child.visibility === "hidden" &&
+      getThread(deps.db, child.parentThreadId)?.visibility === "visible")
+  ) {
+    return;
+  }
+  const key = `${child.parentThreadId}:${args.kind}`;
+  const batch = childThreadStuckBatches.get(key) ?? new Map<string, string>();
+  if (!childThreadStuckBatches.has(key)) {
+    childThreadStuckBatches.set(key, batch);
+    const parentThreadId = child.parentThreadId;
+    setTimeout(() => {
+      childThreadStuckBatches.delete(key);
+      queueChildThreadStuckBatch(deps, parentThreadId, args.kind, batch).catch(
+        (error: unknown) =>
+          deps.logger.error(
+            { err: error, parentThreadId },
+            "Failed to queue parent stuck-child notification",
+          ),
+      );
+    }, batchMs).unref();
+  }
+  const reason = args.reason?.trim().replace(/\.$/u, "");
+  batch.set(
+    child.id,
+    args.kind === "silent"
+      ? " has sent nothing for 10 minutes and may be stuck."
+      : ` has not started after 10 minutes${reason ? `: ${reason.length > 300 ? `${reason.slice(0, 299)}…` : reason}` : ""}.`,
+  );
+}
+
+async function queueChildThreadStuckBatch(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  parentThreadId: string,
+  kind: ChildThreadStuck,
+  batch: ReadonlyMap<string, string>,
+): Promise<void> {
+  const lines = [...batch].flatMap(([id, text]) => {
+    const child = getThread(deps.db, id);
+    // Archived, removed, or moved to another parent during the wait: not this parent's to hear of.
+    if (
+      !child ||
+      child.archivedAt !== null ||
+      child.deletedAt !== null ||
+      child.parentThreadId !== parentThreadId
+    ) {
+      return [];
+    }
+    // Still stuck: a silent child's turn still runs, an unstarted one still waits to start.
+    const stuck =
+      kind === "silent"
+        ? child.status === "active"
+        : child.status === "pending" || child.status === "starting";
+    return stuck ? [{ child, text }] : [];
+  });
+  if (lines.length === 0) return;
+  await queueChildThreadListNotice(
+    deps,
+    parentThreadId,
+    lines,
+    CHILD_THREAD_STUCK_GUIDANCE[kind],
+  );
 }

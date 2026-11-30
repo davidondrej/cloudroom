@@ -147,6 +147,7 @@ const fakeModels = [
 ];
 
 let activePromptId = null;
+let cancelWithError = false;
 let nextAgentRequestId = 1000;
 let selectedModel = "fake/default";
 let selectedEffort = "none";
@@ -659,9 +660,26 @@ async function handlePrompt(message) {
   } else if (text.includes("wake-later")) {
     notifyUpdate(messageChunk(`echo:${text}`));
     void sendWakeFileUpdates();
+  } else if (text.includes("hang-cancel-error")) {
+    // Rejects with a JSON-RPC error instead of stopReason=cancelled on cancel.
+    cancelWithError = true;
+    return;
   } else if (text.includes("hang")) {
     // Stay pending until the client sends session/cancel.
+    cancelWithError = false;
     return;
+  } else if (text.includes("weekly-limit-exit")) {
+    activePromptId = null;
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: {
+        code: -32000,
+        message:
+          "You've hit your weekly limit · resets Nov 30 at 8pm (America/New_York)",
+      },
+    });
+    process.exit(1);
   } else if (text.includes("quota-reply")) {
     // Antigravity's quota notice: a plain reply, split mid-heading, then end_turn.
     notifyUpdate(messageChunk("\n⚠ Individual quota"));
@@ -1001,8 +1019,18 @@ async function handleMessage(message) {
       }
       if (activePromptId !== null) {
         const id = activePromptId;
+        const rejectCancel = cancelWithError;
         activePromptId = null;
-        send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+        cancelWithError = false;
+        send(
+          rejectCancel
+            ? {
+                jsonrpc: "2.0",
+                id,
+                error: { code: -32603, message: "Cancelled by user" },
+              }
+            : { jsonrpc: "2.0", id, result: { stopReason: "cancelled" } },
+        );
       }
       return;
     default:

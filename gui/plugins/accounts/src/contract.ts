@@ -42,6 +42,8 @@ export const accountViewSchema = z.object({
   limitedLogin: z.boolean(),
   // Its login failed or was rejected: only a new sign-in fixes it. A passing error is not this.
   signedOut: z.boolean(),
+  // A Local turn on it would fail at once: as `signedOut`, minus a rejected one-year token while its full login renews.
+  localSignedOut: z.boolean(),
 });
 export type AccountView = z.infer<typeof accountViewSchema>;
 

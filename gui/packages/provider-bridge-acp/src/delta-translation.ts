@@ -51,6 +51,7 @@ import {
   extractAcpCommandResult,
   extractAcpStreamedCommandOutput,
   extractAcpToolCallOutputText,
+  genericToolItem,
   isInjectedToolCandidate,
   type AcpClassifiedToolCall,
   type AcpInjectedTool,
@@ -96,6 +97,12 @@ export interface AcpBoundPermissionToolCall {
 }
 
 const ASSISTANT_STREAM_KEY = "assistant";
+/** Items with no status of their own: closing one reads as done. */
+const STATUS_LESS_ITEM_TYPES: ReadonlySet<string> = new Set([
+  "webFetch",
+  "webSearch",
+  "imageView",
+]);
 const THOUGHT_STREAM_KEY = "thought";
 const ACP_PLAN_STEP_STATUS_BY_ENTRY_STATUS = {
   pending: "pending",
@@ -110,9 +117,34 @@ const HTTP_STATUS_CATEGORY: Partial<Record<number, ProviderErrorCategory>> = {
   402: "billing",
   403: "unauthorized",
   429: "rate-limit",
+  503: "overloaded",
+  529: "overloaded",
 };
 const RATE_LIMIT_PATTERN =
-  /\b429\b|rate[ _-]?limit|too many requests|usage limit|free limit reached|clinepass limit|FreeUsageLimitError|PROMOTION_MODEL_LIMIT_REACHED|free-models-per-day|USAGE_LIMIT|hit your limit|out of usage|weekly (?:usage|pool)/iu;
+  /\b429\b|rate[ _-]?limit|too many requests|usage limit|free limit reached|clinepass limit|FreeUsageLimitError|PROMOTION_MODEL_LIMIT_REACHED|free-models-per-day|USAGE_LIMIT|provider\.quota|(?:hit|reached) your (?:(?:weekly|daily|monthly|hourly|5-hour|session|usage|plan)\s+)?limit|out of usage|weekly (?:usage|pool|limit)/iu;
+const BILLING_PATTERN =
+  /\b402\b|insufficient (?:balance|credits?|funds?|usd\b|diem\b)|exceed your available credits|purchase pre-paid credits|credit balance is too low|payment required/iu;
+const UNAUTHORIZED_PATTERN =
+  /authentication required|invalid api key|incorrect api key/iu;
+const POLICY_PATTERN =
+  /free models may train on request data|allow free endpoints that train|no endpoints found matching your data policy|guardrail restrictions and data policy/iu;
+const OVERLOADED_PATTERN =
+  /overloaded_error|experiencing high demand|temporarily overloaded/iu;
+
+function classifyAcpErrorCategory(
+  detail: string,
+  httpStatusCode: number | null,
+): ProviderErrorCategory | undefined {
+  return (
+    (httpStatusCode === null ? undefined : HTTP_STATUS_CATEGORY[httpStatusCode]) ??
+    (RATE_LIMIT_PATTERN.test(detail) ? "rate-limit" : undefined) ??
+    (BILLING_PATTERN.test(detail) ? "billing" : undefined) ??
+    (UNAUTHORIZED_PATTERN.test(detail) ? "unauthorized" : undefined) ??
+    (POLICY_PATTERN.test(detail) ? "policy" : undefined) ??
+    (OVERLOADED_PATTERN.test(detail) ? "overloaded" : undefined) ??
+    (httpStatusCode === null ? undefined : "unknown")
+  );
+}
 
 function isTerminalAcpStatus(
   status: AcpToolCallUpdateEvent["status"],
@@ -485,6 +517,8 @@ export function createAcpDeltaTranslator(
     permissionTitle?: string | undefined;
     delegation?: AcpDelegationReport | undefined;
     noTurnFallback?: DeltaNoTurnFallback;
+    /** The provider failed, not the call: a command keeps its streamed output, no exit code. */
+    providerFailed?: boolean;
   }
 
   function withDelegationReport(
@@ -533,9 +567,11 @@ export function createAcpDeltaTranslator(
     );
     injectedToolBindings.delete(callKey(args.context, args.event.toolCallId));
     const closeFields =
-      classified.item.type === "command"
-        ? commandCloseFields(args.event, args.status)
-        : genericCloseFields(args.event);
+      classified.item.type !== "command"
+        ? genericCloseFields(args.event)
+        : args.providerFailed
+          ? {}
+          : commandCloseFields(args.event, args.status);
     return {
       kind: "item.close",
       key: {
@@ -579,19 +615,55 @@ export function createAcpDeltaTranslator(
   function drainOpenToolCalls(
     context: AcpDeltaTranslationContext | undefined,
     status: ThreadEventItemStatus,
+    providerFailed = false,
   ): ThreadDelta[] {
     const deltas: ThreadDelta[] = [];
     for (const [key, open] of threadCallEntries(context)) {
       mergedToolCalls.delete(key);
-      deltas.push(
-        toolCallClose({
-          context,
-          event: open.event,
-          status,
-          permissionTitle: open.permissionTitle,
-          delegation: open.delegation,
-        }),
-      );
+      const closeDelta = toolCallClose({
+        context,
+        event: open.event,
+        status,
+        permissionTitle: open.permissionTitle,
+        delegation: open.delegation,
+        providerFailed,
+      });
+      const ended = status === "failed" || status === "interrupted";
+      // A plain tool that learned its URL later closes as that tool, keeping the
+      // URL in its title, its args and output, failed or interrupted (#2690).
+      if (
+        ended &&
+        open.openedType === "tool" &&
+        closeDelta.kind === "item.close" &&
+        STATUS_LESS_ITEM_TYPES.has(closeDelta.item.type)
+      ) {
+        const tool = genericToolItem(open.event, open.event.title);
+        deltas.push({ ...closeDelta, ...tool });
+        continue;
+      }
+      // Status-less items treat item/completed as success; leave them open on
+      // failure or Stop so the turn settles them as interrupted, with a thought's text.
+      if (
+        ended &&
+        closeDelta.kind === "item.close" &&
+        (STATUS_LESS_ITEM_TYPES.has(closeDelta.item.type) ||
+          (status === "failed" && closeDelta.item.type === "reasoning"))
+      ) {
+        const thought =
+          closeDelta.item.type === "reasoning"
+            ? closeDelta.item.content.join("")
+            : "";
+        if (thought !== "") {
+          deltas.push({
+            kind: "item.textDelta",
+            key: closeDelta.key,
+            channel: "reasoningText",
+            text: thought,
+          });
+        }
+        continue;
+      }
+      deltas.push(closeDelta);
     }
     return deltas;
   }
@@ -884,15 +956,17 @@ export function createAcpDeltaTranslator(
   ): ThreadDelta[] {
     const errorEnvelope = errorEnvelopeSchema.safeParse(event);
     if (errorEnvelope.success) {
+      const thread = context?.threadId ?? "";
+      const openCallCloses = drainOpenToolCalls(context, "failed", true);
       clearThreadCalls(context);
+      turnErrors.delete(thread);
+      messageSoFar.delete(thread);
       const detail = errorEnvelope.data.params?.message ?? "unknown error";
       const status = errorEnvelope.data.params?.httpStatus;
       const httpStatusCode = typeof status === "number" ? status : null;
-      const category =
-        (httpStatusCode === null ? undefined : HTTP_STATUS_CATEGORY[httpStatusCode]) ??
-        (RATE_LIMIT_PATTERN.test(detail) ? "rate-limit" : undefined) ??
-        (httpStatusCode === null ? undefined : "unknown");
+      const category = classifyAcpErrorCategory(detail, httpStatusCode);
       return [
+        ...openCallCloses,
         {
           kind: "provider.error",
           message: "Provider error",

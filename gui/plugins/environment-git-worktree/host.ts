@@ -2,10 +2,21 @@ import {
   experimental_defineHostEntry,
   experimental_sanitizeInheritedChildProcessEnv,
 } from "@get-bb/plugin-sdk/host";
+import { type ChildProcess, execFile } from "node:child_process";
+import { resolve as resolvePath } from "node:path";
 import { readdir } from "node:fs/promises";
-import { hasRef } from "bb-environment-provider-host/git";
+import {
+  GIT_NO_FETCH_ENV,
+  gitSafetyArgs,
+  hasRef,
+  WorkspaceError,
+} from "bb-environment-provider-host/git";
 import { createHostProgress } from "bb-environment-provider-host/progress";
-import { worktreeHostContract, worktreeHostSignals } from "./contract.js";
+import {
+  worktreeHostContract,
+  worktreeHostSignals,
+  type WorktreeBaseBranch,
+} from "./contract.js";
 import { resolveWorktreeBaseBranch } from "./host/base-branch.js";
 import {
   deriveRepoDirName,
@@ -27,6 +38,85 @@ import {
   removeCompletionMarker,
   removeWorktree,
 } from "./host/worktree.js";
+
+// Like the base fetch's timeout, so a stalled Git can't hold the create.
+const PROBE_TIMEOUT_MS = 60_000;
+
+/** The root of the thread's own checkout when it has the saved branch or the named base commit, else the project
+ *  checkout, since the server can't look inside another computer's folders (#2893). The thread's repo wins, like a
+ *  fork on the primary host (#971), so a rebuild keeps using the repo that holds the thread's branch. */
+async function resolveSourcePath(
+  input: {
+    sourcePath: string;
+    threadCheckout?: string;
+    baseBranch: WorktreeBaseBranch;
+    branchName: string;
+    branchMode: "reset" | "reuse-existing";
+  },
+  signal: AbortSignal,
+): Promise<string> {
+  const { sourcePath, threadCheckout, baseBranch } = input;
+  if (threadCheckout === undefined || baseBranch.kind !== "named")
+    return sourcePath;
+  // Stdout, null when Git fails, or undefined when cancelled or timed out: then it settles at once and kills Git.
+  const git = (cwd: string, args: string[]) =>
+    new Promise<string | null | undefined>((resolve) => {
+      if (signal.aborted) return resolve(undefined);
+      let child: ChildProcess | undefined;
+      const settle = (value: string | null | undefined) => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+        resolve(value);
+      };
+      const stop = () => {
+        child?.kill("SIGKILL");
+        settle(undefined);
+      };
+      const timer = setTimeout(stop, PROBE_TIMEOUT_MS);
+      signal.addEventListener("abort", stop, { once: true });
+      try {
+        child = execFile(
+          "git",
+          [...gitSafetyArgs(), ...args],
+          {
+            cwd,
+            env: {
+              ...experimental_sanitizeInheritedChildProcessEnv({
+                env: process.env,
+              }),
+              ...GIT_NO_FETCH_ENV,
+            },
+            windowsHide: true,
+          },
+          (error, stdout) => settle(error ? null : stdout),
+        );
+      } catch {
+        // A bad path or ref (say, a NUL byte) throws before Git starts.
+        settle(null);
+      }
+    });
+  const top = await git(threadCheckout, ["rev-parse", "--show-toplevel"]);
+  const root =
+    typeof top === "string"
+      ? top.replace(process.platform === "win32" ? /\r?\n$/u : /\n$/u, "")
+      : "";
+  if (root === "" || resolvePath(root) === resolvePath(sourcePath)) return sourcePath;
+  const has = async (ref: string) =>
+    typeof (await git(root, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "--end-of-options",
+      ref,
+    ])) === "string";
+  if (
+    input.branchMode === "reuse-existing" &&
+    (await has(`refs/heads/${input.branchName}`))
+  )
+    return root;
+  // Cancelled, timed out or missing: the project checkout, as before.
+  return (await has(`${baseBranch.name}^{commit}`)) ? root : sourcePath;
+}
 
 function completionPathForWorktree(worktreePath: string): string {
   return `${worktreePath}.completed`;
@@ -68,7 +158,11 @@ export function createWorktreeHostEntry({ spares = true } = {}) {
       await Promise.all(backgroundWork);
     },
     handlers: {
-      async create(input, context) {
+      async create(request, context) {
+        const input = {
+          ...request,
+          sourcePath: await resolveSourcePath(request, context.signal),
+        };
         const targetPath =
           input.folderName === undefined
             ? resolveWorktreeTargetPath({
@@ -191,9 +285,16 @@ export function createWorktreeHostEntry({ spares = true } = {}) {
           } as const;
         } catch (error) {
           if (context.signal.aborted) throw error;
+          const message =
+            error instanceof Error ? error.message : String(error);
           return {
             status: "failed",
-            message: error instanceof Error ? error.message : String(error),
+            message:
+              error instanceof WorkspaceError &&
+              error.code === "base_branch_not_found" &&
+              request.threadCheckout !== undefined
+                ? `${message} Checked ${request.sourcePath} and ${request.threadCheckout}.`
+                : message,
           } as const;
         }
       },

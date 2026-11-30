@@ -1,4 +1,4 @@
-import type { Environment } from "@cloudroom/domain";
+import { isEnvironmentParked, type Environment } from "@cloudroom/domain";
 
 type EnvironmentDisplayHostLocality = "local" | "remote";
 
@@ -93,7 +93,7 @@ export function formatEnvironmentDisplay({
       ? "destroyed"
       : environment.status === "provisioning"
         ? "provisioning"
-        : environment.lifecycle.phase === "parked"
+        : isEnvironmentParked(environment)
           ? "parked"
           : null;
   const lifecycleLabel =

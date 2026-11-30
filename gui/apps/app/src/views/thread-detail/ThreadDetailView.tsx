@@ -42,6 +42,7 @@ import {
   defaultAppSettings,
   isBackgroundCommandTaskType,
   isStopHeldReport,
+  parkedEnvironmentMessage,
   resolveEnvironmentMergeBaseBranch,
   type PromptInput,
   type ThreadListEntry,
@@ -2804,7 +2805,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     error: workspaceStatusError,
     workspaceUnavailable,
     workspaceDeleted: isWorkspaceDeleted,
-    workspaceParked: environment?.lifecycle.phase === "parked",
+    workspaceParked: parkedEnvironmentMessage(environment),
   });
   const threadTitle = getThreadDisplayTitle(thread);
   const workspaceOpenActions: ThreadActionsMenuResponsiveAction[] =

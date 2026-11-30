@@ -1,6 +1,7 @@
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { hermesHome } from "@cloudroom/process-utils";
 import { z } from "zod";
 
 export const DAYS = 91;
@@ -123,7 +124,7 @@ const SOURCES: { id: string; name: string; times: () => Promise<number[]> }[] =
       name: "Hermes",
       times: () =>
         sqlite(
-          join(env("HERMES_HOME", join(home, ".hermes")), "state.db"),
+          join(hermesHome(process.platform, process.env, home), "state.db"),
           "SELECT MIN(m.timestamp) AS at FROM sessions s JOIN messages m ON m.session_id = s.id WHERE s.source NOT IN ('acp', 'cron', 'subagent', 'delegate') GROUP BY s.id",
         ),
     },

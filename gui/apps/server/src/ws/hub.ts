@@ -795,7 +795,7 @@ export class NotificationHub implements DbNotifier {
   requestHostOnlineRpc(args: {
     hostId: string;
     message: HostDaemonOnlineRpcRequestMessage;
-    onSent?: () => void;
+    onSent?: (sessionId: string) => void;
     signal?: AbortSignal;
     timeoutMs: number;
   }): Promise<HostDaemonOnlineRpcResponseMessage> {
@@ -830,9 +830,40 @@ export class NotificationHub implements DbNotifier {
           reject(error instanceof Error ? error : new Error(String(error)));
           return;
         }
-        args.onSent?.();
+        args.onSent?.(sessionId);
       },
     );
+  }
+
+  /** Waits for a reply to a request already sent, without sending it again. */
+  waitForHostOnlineRpcReply(args: {
+    sessionId: string;
+    requestId: string;
+    signal: AbortSignal;
+    timeoutMs: number;
+  }): Promise<HostDaemonOnlineRpcResponseMessage> {
+    if (!this.daemonSessions.has(args.sessionId))
+      return Promise.reject(new HostOnlineRpcUnavailableError());
+    return new Promise((resolve, reject) => {
+      const waiter: HostOnlineRpcWaiter = {
+        reject,
+        resolve,
+        sessionId: args.sessionId,
+        timeout: setTimeout(() => {
+          this.deleteHostOnlineRpcWaiter(args.requestId, waiter);
+          reject(new HostOnlineRpcTimeoutError());
+        }, args.timeoutMs),
+      };
+      this.hostOnlineRpcWaiters.set(args.requestId, waiter);
+      args.signal.addEventListener(
+        "abort",
+        () => {
+          this.deleteHostOnlineRpcWaiter(args.requestId, waiter);
+          reject(new HostOnlineRpcCancelledError());
+        },
+        { once: true },
+      );
+    });
   }
 
   recordHostOnlineRpcResponse(

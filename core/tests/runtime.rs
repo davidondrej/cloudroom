@@ -707,6 +707,85 @@ async fn check_shutdown(model: &str) {
     );
 }
 
+#[tokio::test]
+async fn hermes_tells_a_lost_session_from_one_it_cannot_sign_in_to() {
+    // #2913: Hermes answers `session/load` with `{}` both for a session it lacks and for one whose provider sign-in
+    // failed, and rejects `session/new` when its default provider's sign-in failed, whatever model was chosen.
+    use std::io::ErrorKind::{InvalidInput, NotFound, Other};
+    let (dir, mut config) = fixture();
+    let (home, binary, id) = (
+        dir.0.join(".hermes"),
+        dir.0.join("hermes"),
+        "43ea45c1-bdf5-47aa-a3a5-197a22501951",
+    );
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("state.db"), "sqlite").unwrap();
+    let mode = dir.0.join("mode");
+    fs::write(&binary, format!(r#"#!/usr/bin/env python3
+import json, sys
+mode = open({mode:?}).read()
+for line in sys.stdin:
+    ask = json.loads(line)
+    method, params, reply = ask["method"], ask.get("params") or {{}}, {{"jsonrpc": "2.0", "id": ask.get("id")}}
+    if method == "initialize": reply["result"] = {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}
+    elif method == "session/load": reply["result"] = {{}}
+    elif method == "session/list" and mode == "broken": reply["error"] = {{"code": -32601, "message": "Method not found"}}
+    elif method == "session/list" and "cursor" not in params: reply["result"] = {{"sessions": [{{"sessionId": "other"}}], "nextCursor": "other"}}
+    elif method == "session/list": reply["result"] = {{"sessions": [{{"sessionId": "{id}"}}] if mode == "listed" else []}}
+    else: reply["error"] = {{"code": -32603, "message": "Internal error", "data": {{"details": "Nous refresh token was reused"}}}}
+    print(json.dumps(reply), flush=True)
+"#)).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = cloudroom::config::HarnessConfig {
+        binary,
+        home: home.clone(),
+        model: "openrouter:x/y".into(),
+        provider: None,
+    };
+    config.harnesses.insert(runtime::Kind::Hermes, profile);
+    let saved = runtime::Resume {
+        id: id.into(),
+        path: home.join("state.db"),
+        cursor: serde_json::Value::Null,
+        model: None,
+        provider: None,
+        reasoning: None,
+    };
+    for (case, kind, words) in [
+        ("listed", Other, "still has session"),
+        ("gone", NotFound, "no longer has session"),
+        ("broken", InvalidInput, "or check that it still has it"),
+        (
+            "new",
+            InvalidInput,
+            "reused. Hermes opens every new session with the default",
+        ),
+    ] {
+        fs::write(&mode, case).unwrap();
+        let resume = (case != "new").then(|| saved.clone());
+        let (handle, mut events) =
+            runtime::Handle::spawn(&config, runtime::Kind::Hermes, resume).unwrap();
+        let error = handle.start_session().await.unwrap_err();
+        assert_eq!(error.kind(), kind, "{case}: {error}");
+        assert!(error.to_string().contains(words), "{case}: {error}");
+        handle.request_shutdown();
+        // Hermes's list names its other chats; none of it may reach this thread's history.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                match event {
+                    runtime::Event::Record {
+                        native: Some(raw), ..
+                    } => assert!(!raw.contains("\"sessions\""), "{case}: {raw}"),
+                    runtime::Event::Exited { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
 #[test]
 fn command_guard_blocks_common_dangerous_variants() {
     let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/runtime/command-guard.mjs");

@@ -148,7 +148,8 @@ export interface PromptBoxHandle {
   focus: () => void;
   focusEnd: () => void;
   captureHeightForLayoutChange: () => void;
-  insertTextAtCursor: (text: string) => void;
+  /** `atEnd` moves the caret to the end first, so a selection is never replaced. */
+  insertTextAtCursor: (text: string, options?: { atEnd?: boolean }) => void;
   submit: () => void;
   getTextBeforeCursor: () => string | undefined;
   playVoiceCompletionTransition: () => Promise<void>;

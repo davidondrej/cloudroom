@@ -278,6 +278,13 @@ export default async function plugin(room: BbPluginApi) {
       },
     ]),
   );
+  // A Local turn on it fails at once: its full login failed or can't be renewed or, with no full login, its key was
+  // rejected. A rejected one-year token alone doesn't count: Claude Code renews the full login on the account's next
+  // turn. A Local plan-limit card doesn't offer it, and no limited thread is retried on it (#2678).
+  const localSignedOut = (id: string) =>
+    id in loginFailed ||
+    (!accounts.find((entry) => entry.id === id)?.profile &&
+      usage.get(id)?.signInAgain === true);
   // Background work never throws: outside a request, an unhandled error stops the whole server. Once this run is
   // disposed (a reload) its storage throws, so work still waiting on a read ends there.
   let disposed = false;
@@ -468,7 +475,7 @@ export default async function plugin(room: BbPluginApi) {
       (id === LOCAL ? `This ${COMPUTER_TITLE}` : "another account")
     );
   };
-  const limited = await limitedThreads(room, accountName);
+  const limited = await limitedThreads(room, accountName, localSignedOut);
   // Cloud gets the names too: Core's "keep working" after the switch then shows as the same one line.
   const cloudSwitch = async (
     provider: Provider,
@@ -963,6 +970,7 @@ export default async function plugin(room: BbPluginApi) {
         limitedLogin:
           provider === "claude-code" && account !== undefined && !account.profile,
         signedOut: id in loginFailed || measured?.signInAgain === true,
+        localSignedOut: localSignedOut(id),
       };
     });
   };
@@ -1161,6 +1169,7 @@ export default async function plugin(room: BbPluginApi) {
         needsSignIn: false,
         limitedLogin: false,
         signedOut: false,
+        localSignedOut: false,
       },
       ...list.accounts.map((account) => ({
         ...account,
@@ -1168,6 +1177,7 @@ export default async function plugin(room: BbPluginApi) {
         needsSignIn: false,
         limitedLogin: false,
         signedOut: false,
+        localSignedOut: false,
       })),
     ];
   };

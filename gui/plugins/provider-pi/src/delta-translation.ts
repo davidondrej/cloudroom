@@ -563,7 +563,7 @@ export function createPiDeltaTranslator(
           message: "Provider error",
           detail,
           settlesTurn: true,
-          ...piNetworkErrorInfo(detail),
+          ...piErrorInfo(detail),
         },
       ];
     }
@@ -737,7 +737,7 @@ export function createPiDeltaTranslator(
               message: "Provider error",
               detail: lastAssistant.errorMessage,
               settlesTurn: true,
-              ...piNetworkErrorInfo(lastAssistant.errorMessage),
+              ...piErrorInfo(lastAssistant.errorMessage),
             },
           ];
         }
@@ -783,6 +783,11 @@ export function createPiDeltaTranslator(
             message: "Output limit reached",
             detail:
               'The model hit its output token limit before it finished. Send "continue" to resume.',
+            errorInfo: {
+              category: "max-output-tokens",
+              providerCode: null,
+              httpStatusCode: null,
+            },
           });
         }
         // A capped turn keeps its checkpoint, so its partial reply can be forked.
@@ -1010,19 +1015,58 @@ function extractCustomMessageText(
 }
 
 /**
- * Pi's model SDKs surface a dead network as Node's bare "fetch failed" or a
- * socket code, with no category of their own.
+ * Pi's model SDKs surface provider and network errors as raw text or prefixed
+ * HTTP status codes (`402 "..."`, `429 {...}`, `fetch failed`) with no category.
  */
 const PI_NETWORK_ERROR =
   /^fetch failed$|\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN)\b/;
+const PI_HTTP_STATUS_PREFIX = /^(?:HTTP\s+)?(\d{3})(?=[\s:]|$)/i;
+const PI_EMBEDDED_HTTP_STATUS = /\\?"code\\?"\s*:\s*(401|402|403|429|503|529)\b/;
+const PI_HTTP_STATUS_CATEGORY = {
+  401: "unauthorized",
+  402: "billing",
+  403: "unauthorized",
+  429: "rate-limit",
+  503: "overloaded",
+  529: "overloaded",
+} as const;
+const PI_BILLING_ERROR =
+  /purchase pre-paid credits|insufficient (?:balance|credits?|funds?)|credit balance is too low|payment required/i;
+const PI_RATE_LIMIT_ERROR =
+  /rate_limit_error|too many requests|quotaValue|RESOURCE_EXHAUSTED|token plan usage limit/i;
+const PI_OVERLOADED_ERROR =
+  /experiencing high demand|overloaded_error|temporarily overloaded/i;
+const PI_UNAUTHORIZED_ERROR =
+  /authentication required|invalid api key|incorrect api key/i;
 
-function piNetworkErrorInfo(detail: string) {
-  return PI_NETWORK_ERROR.test(detail.trim())
+function piErrorInfo(detail: string) {
+  const trimmed = detail.trim();
+  const statusMatch =
+    PI_HTTP_STATUS_PREFIX.exec(trimmed) ?? PI_EMBEDDED_HTTP_STATUS.exec(trimmed);
+  const status = statusMatch ? Number(statusMatch[1]) : null;
+  const statusCategory =
+    status !== null && status in PI_HTTP_STATUS_CATEGORY
+      ? PI_HTTP_STATUS_CATEGORY[status as keyof typeof PI_HTTP_STATUS_CATEGORY]
+      : null;
+  const category =
+    statusCategory ??
+    (PI_NETWORK_ERROR.test(trimmed)
+      ? ("connection-failed" as const)
+      : PI_BILLING_ERROR.test(trimmed)
+        ? ("billing" as const)
+        : PI_RATE_LIMIT_ERROR.test(trimmed)
+          ? ("rate-limit" as const)
+          : PI_OVERLOADED_ERROR.test(trimmed)
+            ? ("overloaded" as const)
+            : PI_UNAUTHORIZED_ERROR.test(trimmed)
+              ? ("unauthorized" as const)
+              : null);
+  return category
     ? {
         errorInfo: {
-          category: "connection-failed" as const,
+          category,
           providerCode: null,
-          httpStatusCode: null,
+          httpStatusCode: statusCategory ? status : null,
         },
       }
     : {};

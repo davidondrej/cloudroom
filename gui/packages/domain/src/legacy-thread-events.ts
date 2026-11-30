@@ -154,6 +154,7 @@ const LEGACY_PATH_SEARCH_TOOL_NAMES: ReadonlySet<string> = new Set([
   "find",
 ]);
 const LEGACY_LIST_TOOL_NAMES: ReadonlySet<string> = new Set(["ls"]);
+const LEGACY_SHELL_TOOL_NAMES: ReadonlySet<string> = new Set(["Bash", "bash"]);
 const LEGACY_SUPPRESSED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "TaskCreate",
   "TaskGet",
@@ -317,6 +318,20 @@ export function upgradeLegacyToolItem(item: unknown): unknown {
       query: "",
       path,
       cmd: formatToolCallCommand(item.tool, args),
+    };
+  }
+  // Cloud Claude records Bash as a plain tool call, so it showed as "Ran tool Bash { command: ... }".
+  // Its end record has no arguments and stays a tool call; it still closes this row by id.
+  if (LEGACY_SHELL_TOOL_NAMES.has(tool)) {
+    const command = firstStringField(args, ["command"]);
+    if (command === undefined) return item;
+    return {
+      type: "commandExecution",
+      ...sharedLegacyItemFields(item),
+      command,
+      cwd: firstStringField(args, ["cwd"]) ?? "",
+      approvalStatus: null,
+      ...(typeof item.result === "string" ? { aggregatedOutput: item.result } : {}),
     };
   }
   if (LEGACY_SUPPRESSED_TOOL_NAMES.has(tool)) {

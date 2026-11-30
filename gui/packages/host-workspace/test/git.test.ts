@@ -272,6 +272,19 @@ describe("getCheckoutRef", () => {
       }
     }
   });
+
+  it("names a Git launch failure instead of blaming a healthy checkout (#2972)", async () => {
+    const repoPath = await initReadGitBlobRepo();
+    const noGitPath = await fs.mkdtemp(path.join(os.tmpdir(), "bb-no-git-"));
+    tempDirs.push(noGitPath);
+
+    await expect(
+      getCheckoutRef(repoPath, { shellPath: noGitPath }),
+    ).resolves.toEqual({
+      kind: "unknown",
+      reason: "Git could not start: spawn git ENOENT",
+    });
+  });
 });
 
 describe("readDefaultBranchRefs", () => {

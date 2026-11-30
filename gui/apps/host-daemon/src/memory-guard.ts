@@ -18,9 +18,10 @@ import {
  * compressor and the whole machine freezes until the kernel watchdog restarts
  * it (2026-11-02: one thread's `git grep` reached 667 GB on a 128 GB Mac).
  * Every 5 s a cheap `vm_stat` read checks how much memory sits compressed. Only
- * when that passes half of RAM does `top` measure real footprints (it counts
- * compressed memory, `ps` does not). A thread using over half of RAM is told
- * to the server, which stops it like the Stop button, then killed outright.
+ * when that passes half of RAM, and a thread has processes to stop, does `top`
+ * measure real footprints (it counts compressed memory, `ps` does not). A
+ * thread using over half of RAM is told to the server, which stops it like the
+ * Stop button, then killed outright.
  */
 
 const CHECK_INTERVAL_MS = 5_000;
@@ -63,15 +64,9 @@ export function threadOverLimit(args: {
   limitBytes: number;
   skipThreadIds?: ReadonlySet<string>;
 }): { threadId: string; usedBytes: number } | null {
-  const serverTag = `ROOM_SERVER_URL=${args.serverUrl}`;
   const used = new Map<string, number>();
-  for (const row of args.rows) {
-    if (!row.env.includes(serverTag) || isInstalledApp(row)) continue;
-    const threadId = row.env
-      .map((entry) => THREAD_ID_TAG.exec(entry)?.[1])
-      .find((id) => id !== undefined);
-    if (threadId === undefined || args.skipThreadIds?.has(threadId)) continue;
-    const bytes = args.footprints.get(row.pid) ?? 0;
+  for (const [pid, threadId] of killableThreadPids(args)) {
+    const bytes = args.footprints.get(pid) ?? 0;
     used.set(threadId, (used.get(threadId) ?? 0) + bytes);
   }
   let worst: { threadId: string; usedBytes: number } | null = null;
@@ -81,6 +76,25 @@ export function threadOverLimit(args: {
     }
   }
   return worst;
+}
+
+/** The thread of each process the guard could stop, by PID. */
+function killableThreadPids(args: {
+  rows: readonly ProcessRow[];
+  serverUrl: string;
+  skipThreadIds?: ReadonlySet<string> | undefined;
+}): Map<number, string> {
+  const serverTag = `ROOM_SERVER_URL=${args.serverUrl}`;
+  const threads = new Map<number, string>();
+  for (const row of args.rows) {
+    if (!row.env.includes(serverTag) || isInstalledApp(row)) continue;
+    const threadId = row.env
+      .map((entry) => THREAD_ID_TAG.exec(entry)?.[1])
+      .find((id) => id !== undefined);
+    if (threadId === undefined || args.skipThreadIds?.has(threadId)) continue;
+    threads.set(row.pid, threadId);
+  }
+  return threads;
 }
 
 async function run(command: string, args: string[]): Promise<string> {
@@ -171,6 +185,15 @@ export function startMemoryGuard(options: MemoryGuardOptions): {
     }
     const serverUrl = options.serverUrl();
     if (!serverUrl) return;
+    // `top` samples every process on the Mac, so it runs only when `ps`
+    // shows a thread process that could be stopped (#2946). The cooldown
+    // applies below, to the fresh pair, as before.
+    const candidates = killableThreadPids({
+      rows: await processes.list(),
+      serverUrl,
+    });
+    if (candidates.size === 0) return;
+    // A fresh pair, so a PID reused since the first `ps` is never stopped.
     const [rows, top] = await Promise.all([
       processes.list(),
       run("top", ["-l", "1", "-stats", "pid,mem"]),

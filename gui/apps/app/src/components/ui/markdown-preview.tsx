@@ -2061,7 +2061,7 @@ function MarkdownPreviewComponent({
     threadMentions?.preserveSoftBreaks === true || promptMentions !== undefined;
   const baseRemarkPlugins = useMemo((): MarkdownRemarkPlugins => {
     const plugins: MarkdownRemarkPlugins = [
-      remarkGfm,
+      [remarkGfm, { singleTilde: false }],
       [remarkMath, { singleDollarTextMath: false }],
     ];
     if (preserveSoftBreaks) {

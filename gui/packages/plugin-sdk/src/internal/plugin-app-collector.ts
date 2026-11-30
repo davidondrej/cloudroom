@@ -325,6 +325,7 @@ const commandShortcutSchema = z
             "Dead",
             "Unidentified",
           ].includes(key),
+        "Use a key that is not a modifier",
       ),
     mod: z.boolean().default(false),
     meta: z.boolean().default(false),
@@ -481,6 +482,8 @@ export function collectPluginAppRegistrations(
   definition: PluginAppDefinition,
   onComposerCustomizationRejected: (reason: string) => void = (reason) =>
     console.warn(reason),
+  onDefaultShortcutRejected: (reason: string) => void = (reason) =>
+    console.warn(reason),
 ): CollectedPluginAppRegistrations {
   const sidebarFooterItems: CollectedSidebarFooterItem[] = [];
   const collected: CollectedPluginAppRegistrations = {
@@ -558,14 +561,20 @@ export function collectPluginAppRegistrations(
     if (typeof registration.run !== "function") {
       throw new Error(`${kind}: "run" must be a function`);
     }
-    return {
-      id,
-      defaultShortcut:
-        registration.defaultShortcut === undefined
-          ? null
-          : commandShortcutSchema.parse(registration.defaultShortcut),
-      title: requireNonEmptyString(kind, "title", registration.title),
-    };
+    const title = requireNonEmptyString(kind, "title", registration.title);
+    if (registration.defaultShortcut === undefined) {
+      return { id, defaultShortcut: null, title };
+    }
+    // A bad default drops only the binding; the command stays in the palette.
+    const shortcut = commandShortcutSchema.safeParse(
+      registration.defaultShortcut,
+    );
+    if (shortcut.success) return { id, defaultShortcut: shortcut.data, title };
+    const rules = shortcut.error.issues.map(({ message }) => `${message}.`);
+    onDefaultShortcutRejected(
+      `"${title}" has no default shortcut. ${rules.join(" ")} It is still in the command palette.`,
+    );
+    return { id, defaultShortcut: null, title };
   }
 
   function registerCommand(registration: PluginCommandRegistration): void {

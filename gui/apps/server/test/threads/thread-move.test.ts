@@ -23,8 +23,10 @@ import { setMacAccess } from "../../src/services/cloudroom/previews.js";
 import { validatePromptAttachmentReferences } from "../../src/services/projects/attachments.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import { handleUpdateEnvironmentDirectoryToolCall } from "../../src/services/threads/thread-environment-directory.js";
 import { moveThreadToProject } from "../../src/services/threads/thread-move.js";
 import {
+  hasPendingDirectorySwitch,
   hasPendingWorktreeAutoContinue,
   requestThreadWorktreeMove,
 } from "../../src/services/threads/thread-worktree-move.js";
@@ -541,7 +543,8 @@ describe("thread worktree", () => {
       seedPrimaryHost(harness.deps, seedHostSession(harness.deps, { id: "host-primary" }).host.id);
       const { host } = seedHostSession(harness.deps, { id: "host-enrolled" });
       const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: "/tmp/enrolled-checkout" });
-      const folder = seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id, path: "/tmp/enrolled-checkout" });
+      // The thread switched to a second checkout on that computer, whose host picks the repo with the commit (#2893).
+      const folder = seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id, path: "/tmp/enrolled-second" });
       const thread = seedThread(harness.deps, { projectId: project.id, environmentId: folder.id });
       const request = (carry: string[]) =>
         harness.app.request(`/api/v1/threads/${thread.id}/worktree`, {
@@ -566,7 +569,7 @@ describe("thread worktree", () => {
         },
       });
       // The worktree starts from the enrolled host's HEAD; the move then fails and the thread stays put.
-      expect((await worktrees.waitForProvision()).inputs).toMatchObject({ branch: { kind: "named", name: "abc123" } });
+      expect((await worktrees.waitForProvision()).inputs).toEqual({ branch: { kind: "named", name: "abc123" }, threadCheckout: "/tmp/enrolled-second" });
       await vi.waitFor(() =>
         expect(listEvents(harness.db, { threadId: thread.id }).map((event) => JSON.parse(event.data))).toContainEqual(
           expect.objectContaining({ operation: "thread_worktree_move", status: "failed" }),
@@ -1022,6 +1025,59 @@ describe("thread worktree", () => {
           text: expect.stringContaining(worktreePath),
         }),
         expect.objectContaining({ type: "text", text: "Now build it" }),
+      ]);
+    });
+  });
+
+  it("resumes a thread once its turn ends after it switched itself to an existing checkout (#2906)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread, oldEnvironment, to } = seedTwoProjects(harness, "active");
+      const checkout = seedEnvironment(harness.deps, {
+        hostId: oldEnvironment.hostId,
+        projectId: thread.projectId,
+        path: "/tmp/move-from-other",
+      });
+      seedTurnStarted(harness.deps, { threadId: thread.id, turnId: "turn-switch" });
+      const switchTo = (currentEnvironment: typeof oldEnvironment, path: string, turnId = "turn-switch") =>
+        handleUpdateEnvironmentDirectoryToolCall(harness.deps, {
+          currentEnvironment,
+          input: { path },
+          thread: getThread(harness.db, thread.id)!,
+          turnId,
+        });
+      const continues = () => hasPendingDirectorySwitch(thread.id);
+      expect((await switchTo(oldEnvironment, checkout.path!)).success).toBe(true);
+      expect(continues()).toBe(true);
+      harness.db.update(threads).set({ status: "idle" }).where(eq(threads.id, thread.id)).run();
+      await runQueuedMessageDispatch(harness.deps, { kind: "thread-ready", threadId: thread.id });
+      expect(continues()).toBe(false);
+      // A switch whose turn already ended (slow folder setup) resumes nothing later.
+      harness.db.update(threads).set({ status: "idle" }).where(eq(threads.id, thread.id)).run();
+      expect((await switchTo(checkout, oldEnvironment.path!)).success).toBe(true);
+      expect(continues()).toBe(false);
+      // A turn that started after the switch, even one already over, gets no continue.
+      harness.db.update(threads).set({ status: "active" }).where(eq(threads.id, thread.id)).run();
+      seedTurnStarted(harness.deps, { threadId: thread.id, turnId: "turn-two" });
+      expect((await switchTo(oldEnvironment, checkout.path!, "turn-two")).success).toBe(true);
+      seedTurnStarted(harness.deps, { threadId: thread.id, turnId: "turn-three" });
+      harness.db.update(threads).set({ status: "idle" }).where(eq(threads.id, thread.id)).run();
+      await runQueuedMessageDispatch(harness.deps, { kind: "thread-ready", threadId: thread.id });
+      // A project move, even one queued behind the running turn, drops the continue.
+      harness.db.update(threads).set({ status: "active" }).where(eq(threads.id, thread.id)).run();
+      expect((await switchTo(checkout, oldEnvironment.path!, "turn-three")).success).toBe(true);
+      expect(continues()).toBe(true);
+      // A thread-ready wake while that turn still runs keeps the continue.
+      await runQueuedMessageDispatch(harness.deps, { kind: "thread-ready", threadId: thread.id });
+      expect(continues()).toBe(true);
+      expect((await moveThreadToProject(harness.deps, thread.id, to.id, "local")).moved).toBe(false);
+      expect(continues()).toBe(false);
+      const requests = turnRequests(harness, thread.id);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]!.input).toEqual([
+        expect.objectContaining({
+          visibility: "agent-only",
+          text: expect.stringContaining("Continue the user's request in the new folder"),
+        }),
       ]);
     });
   });

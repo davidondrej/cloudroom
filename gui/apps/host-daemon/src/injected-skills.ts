@@ -72,8 +72,14 @@ interface CollectedSkillDirectory {
 
 interface CollectedSkillTree {
   directories: CollectedSkillDirectory[];
-  files: CollectedSkillFile[];
+  // Null for a store tree reused from storedSkillTrees: its bytes are read
+  // again only to build a new stage (#2892).
+  files: CollectedSkillFile[] | null;
+  // Each file's path, sha256 and mode: the tree's part of the catalog hash.
+  fileDigests: string;
+  skillFilePath: string;
   source: HostDaemonInjectedSkillSource;
+  sourceRootPath: string;
   totalBytes: number;
 }
 
@@ -141,6 +147,10 @@ const pendingStageRootWrites = new Map<string, Promise<string>>();
 const pendingSkillTreePulls = new Map<string, Promise<string>>();
 const skillStoreQueues = new Map<string, Promise<void>>();
 const activeSkillTreeStages = new Map<string, Map<string, number>>();
+// Store trees are content-addressed and never change once complete, so each is
+// walked and hashed once, not on every prompt (#2892). Keyed by the tree's
+// content path; gcSkillStore drops entries for trees the store no longer keeps.
+const storedSkillTrees = new Map<string, CollectedSkillTree>();
 
 function markActiveSkillTreeStages(
   dataDir: string,
@@ -337,7 +347,7 @@ async function collectSkillDirectory(
 
 async function collectSkillTree(
   args: CollectSkillTreeArgs,
-): Promise<CollectedSkillTree> {
+): Promise<CollectedSkillTree & { files: CollectedSkillFile[] }> {
   const state = await collectSkillDirectory({
     name: args.source.name,
     sourceRootPath: args.sourceRootPath,
@@ -347,9 +357,45 @@ async function collectSkillTree(
   return {
     directories: state.directories,
     files: state.files,
+    fileDigests: state.files
+      .map(
+        (file) =>
+          `\0file\0${file.relativePath}\0${createHash("sha256").update(file.bytes).digest("hex")}\0${file.mode.toString(8)}`,
+      )
+      .join(""),
+    skillFilePath: args.skillFilePath,
     source: args.source,
+    sourceRootPath: args.sourceRootPath,
     totalBytes: state.totalBytes,
   };
+}
+
+async function collectStoredSkillTree(
+  args: CollectSkillTreeArgs,
+): Promise<CollectedSkillTree> {
+  const cached = storedSkillTrees.get(args.sourceRootPath);
+  if (cached?.skillFilePath === args.skillFilePath) {
+    assertUsableSkillDirectory({ ...args, name: args.source.name });
+    return { ...cached, source: args.source };
+  }
+  const tree = await collectSkillTree(args);
+  storedSkillTrees.set(args.sourceRootPath, { ...tree, files: null });
+  return tree;
+}
+
+// Only if the stage was removed after stageInjectedSkillSources saw it: the
+// reread must still match the digests the stage is named for.
+async function readTreeFiles(
+  tree: CollectedSkillTree,
+): Promise<SkillTreeCollectionState> {
+  if (tree.files !== null) return { ...tree, files: tree.files };
+  const fresh = await collectSkillTree(tree);
+  if (fresh.fileDigests !== tree.fileDigests) {
+    throw new Error(
+      `Stored skill tree changed on disk: ${tree.sourceRootPath}`,
+    );
+  }
+  return fresh;
 }
 
 function hashCollectedTrees(trees: readonly CollectedSkillTree[]): string {
@@ -368,14 +414,7 @@ function hashCollectedTrees(trees: readonly CollectedSkillTree[]): string {
         ? tree.source.treeHash
         : tree.source.sourceRootPath,
     );
-    for (const file of tree.files) {
-      hash.update("\0file\0");
-      hash.update(file.relativePath);
-      hash.update("\0");
-      hash.update(createHash("sha256").update(file.bytes).digest("hex"));
-      hash.update("\0");
-      hash.update(file.mode.toString(8));
-    }
+    hash.update(tree.fileDigests);
   }
   return hash.digest("hex");
 }
@@ -470,16 +509,23 @@ async function publishContentAddressedDir(args: {
   }
 }
 
-async function writeStageRoot(args: WriteStageRootArgs): Promise<string> {
-  const stagingRootPath = resolveStagingRootPath(args.dataDir);
-  const stageRootPath = resolveStageRootPath(args.dataDir, args.catalogHash);
+async function hasStageRoot(stageRootPath: string): Promise<boolean> {
   try {
     await fs.access(path.join(stageRootPath, "catalog.json"));
-    return stageRootPath;
+    return true;
   } catch (error) {
     if (!isFsErrorWithCode(error, "ENOENT")) {
       throw error;
     }
+    return false;
+  }
+}
+
+async function writeStageRoot(args: WriteStageRootArgs): Promise<string> {
+  const stagingRootPath = resolveStagingRootPath(args.dataDir);
+  const stageRootPath = resolveStageRootPath(args.dataDir, args.catalogHash);
+  if (await hasStageRoot(stageRootPath)) {
+    return stageRootPath;
   }
 
   await fs.mkdir(stagingRootPath, { recursive: true });
@@ -494,7 +540,7 @@ async function writeStageRoot(args: WriteStageRootArgs): Promise<string> {
     for (const tree of args.trees) {
       await copyCollectedTree({
         skillDirectoryPath: path.join(tempRootPath, "skills", tree.source.name),
-        tree,
+        tree: await readTreeFiles(tree),
       });
     }
     await fs.writeFile(
@@ -695,15 +741,29 @@ async function gcSkillStore(dataDir: string): Promise<void> {
   const evictionCandidates = completeTrees.filter(
     (entry) => !exemptTreeHashes.has(entry.name),
   );
+  const evicted = evictionCandidates.slice(
+    Math.max(0, evictionCandidates.length - removalCount),
+  );
+  const keptContentPaths = new Set(
+    completeTrees
+      .filter((entry) => !evicted.includes(entry))
+      .map((entry) => path.join(storeRootPath, entry.name, STORE_CONTENT_DIR)),
+  );
+  for (const key of storedSkillTrees.keys()) {
+    if (
+      key.startsWith(`${storeRootPath}${path.sep}`) &&
+      !keptContentPaths.has(key)
+    ) {
+      storedSkillTrees.delete(key);
+    }
+  }
   await Promise.all(
-    evictionCandidates
-      .slice(Math.max(0, evictionCandidates.length - removalCount))
-      .map((entry) =>
-        fs.rm(path.join(storeRootPath, entry.name), {
-          recursive: true,
-          force: true,
-        }),
-      ),
+    evicted.map((entry) =>
+      fs.rm(path.join(storeRootPath, entry.name), {
+        recursive: true,
+        force: true,
+      }),
+    ),
   );
 }
 
@@ -727,6 +787,7 @@ async function writeFetchedTreeToStore(args: {
 
   const storeRootPath = resolveSkillStoreRootPath(args.dataDir);
   const treeRootPath = resolveStoredTreeRootPath(args.dataDir, args.treeHash);
+  storedSkillTrees.delete(path.join(treeRootPath, STORE_CONTENT_DIR));
   await fs.mkdir(storeRootPath, { recursive: true });
   const tempRootPath = path.join(
     storeRootPath,
@@ -793,6 +854,25 @@ export async function ensureStoredSkillTree(args: {
   return pull;
 }
 
+function warnTreeSourceFailure(
+  logger: InjectedSkillsLogger,
+  source: Extract<HostDaemonInjectedSkillSource, { kind: "tree" }>,
+  error: unknown,
+): void {
+  logger.warn(
+    {
+      name: source.name,
+      treeHash: source.treeHash,
+      sourceType: source.sourceType,
+      reason:
+        error instanceof Error && error.message.trim().length > 0
+          ? error.message
+          : "Unable to pull injected skill tree",
+    },
+    "Failed to pull required injected skill tree",
+  );
+}
+
 export async function stageInjectedSkillSources(
   args: StageInjectedSkillSourcesArgs,
 ): Promise<StagedInjectedSkills> {
@@ -831,21 +911,14 @@ export async function stageInjectedSkillSources(
             );
           }
           trees.push(
-            await collectSkillTree({ source, sourceRootPath, skillFilePath }),
+            await collectStoredSkillTree({
+              source,
+              sourceRootPath,
+              skillFilePath,
+            }),
           );
         } catch (error) {
-          logger.warn(
-            {
-              name: source.name,
-              treeHash: source.treeHash,
-              sourceType: source.sourceType,
-              reason:
-                error instanceof Error && error.message.trim().length > 0
-                  ? error.message
-                  : "Unable to pull injected skill tree",
-            },
-            "Failed to pull required injected skill tree",
-          );
+          warnTreeSourceFailure(logger, source, error);
           throw error;
         }
         continue;
@@ -873,35 +946,58 @@ export async function stageInjectedSkillSources(
         );
       }
     }
+    // Reused store trees carry no bytes. If their stage is gone, reread them,
+    // so the new stage holds, and is named for, what is on disk now.
+    if (
+      trees.some((tree) => tree.files === null) &&
+      !(await hasStageRoot(
+        resolveStageRootPath(
+          args.dataDir,
+          hashCollectedTrees(trees.sort(sortTreesByName)),
+        ),
+      ))
+    ) {
+      for (const [index, tree] of trees.entries()) {
+        if (tree.files !== null || tree.source.kind !== "tree") continue;
+        storedSkillTrees.delete(tree.sourceRootPath);
+        try {
+          trees[index] = await collectStoredSkillTree(tree);
+        } catch (error) {
+          warnTreeSourceFailure(logger, tree.source, error);
+          throw error;
+        }
+      }
+    }
+
+    const sortedTrees = trees.sort(sortTreesByName);
+    if (sortedTrees.length === 0) {
+      return {
+        catalogHash: EMPTY_SKILL_CATALOG_HASH,
+        skillRoots: [],
+      };
+    }
+
+    // Still marked: GC must not evict a tree the write may reread.
+    const catalogHash = hashCollectedTrees(sortedTrees);
+    const stageRootPath = await writeStageRootOnce({
+      catalogHash,
+      dataDir: args.dataDir,
+      trees: sortedTrees,
+    });
+    return {
+      catalogHash,
+      skillRoots: buildSkillRoots({
+        catalogHash,
+        stageRootPath,
+        trees: sortedTrees,
+      }),
+    };
   } finally {
     unmarkActiveSkillTreeStages(args.dataDir, stagedTreeHashes);
     await runInSerialLane(skillStoreQueues, args.dataDir, () =>
       gcSkillStore(args.dataDir),
     );
   }
-
-  const sortedTrees = trees.sort(sortTreesByName);
-  if (sortedTrees.length === 0) {
-    return {
-      catalogHash: EMPTY_SKILL_CATALOG_HASH,
-      skillRoots: [],
-    };
-  }
-
-  const catalogHash = hashCollectedTrees(sortedTrees);
-  const stageRootPath = await writeStageRootOnce({
-    catalogHash,
-    dataDir: args.dataDir,
-    trees: sortedTrees,
-  });
-  return {
-    catalogHash,
-    skillRoots: buildSkillRoots({
-      catalogHash,
-      stageRootPath,
-      trees: sortedTrees,
-    }),
-  };
 }
 
 export async function cleanupInjectedSkillStagingDirs(

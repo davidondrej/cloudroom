@@ -461,6 +461,8 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "ExperimentalPluginProviderEnvHealth",
           "experimental_isClaudeNpmPlaceholder",
           "experimental_privateDataPaths",
+          "experimental_readProcessLimitCounters",
+          "experimental_describeProcessLimitHits",
           "experimental_createHostUsageSource",
         ],
         firstParty: [

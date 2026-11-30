@@ -60,12 +60,15 @@ export interface HostHooks {
   /** `failureReason`: Core's error on a failed turn's receipt (#2513). */
   childTurnEnded?: (child: Thread & { parentThreadId: string }, status: ThreadEventTurnStatus, failureReason?: string, turnId?: string) => void;
   moveRequest?: (threadId: string, project: string) => void;
+  /** A Cloud child that hasn't started after 10 minutes, and why, for its parent on this computer (ADR 20261128-121637). */
+  childNotStarted?: (threadId: string, reason: string) => void;
   /** A Cloud child's `thread tell --parent` for its parent on this computer, sent like a Local child's tell. */
   childTold?: (parent: Thread, childId: string, text: string, queue: boolean) => Promise<unknown>;
 }
 
 export { createKeyedLock };
 export { TELEMETRY_ID_FILE_NAME } from "../system/telemetry.js";
+export { forgetSentMessage } from "../system/first-response-telemetry.js";
 
 /** Threads made by importing old chats. They are not agents the user started (ADR 20261102-073449). */
 export const importedThreadIds = async (deps: Pick<AppDeps, "config">): Promise<string[]> => [

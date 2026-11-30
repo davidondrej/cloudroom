@@ -345,6 +345,56 @@ describe("caller proof", () => {
       expect(await readdir(issuer.directory)).toEqual([]);
     },
   );
+
+  it("stops a stalled proof once every request waiting for it was aborted, never while one without a signal waits (#2446)", async () => {
+    const origin = "http://127.0.0.1:11";
+    const proofs: Array<{
+      signal: AbortSignal;
+      answer: (response: Response) => void;
+    }> = [];
+    const authed = createCallerProofFetch(((input, init) => {
+      if (new URL(String(input)).pathname !== SERVER_CALLER_PROOF_PATH) {
+        return Promise.resolve(
+          new Response("{}", {
+            headers: { [CALLER_PROOF_STATUS_HEADER]: "required" },
+            status: 401,
+          }),
+        );
+      }
+      const signal = init!.signal!;
+      return new Promise<Response>((answer, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason));
+        proofs.push({ signal, answer });
+      });
+    }) as typeof fetch);
+    const ask = (signal?: AbortSignal) =>
+      authed(`${origin}/api/v1/hosts`, signal ? { signal } : undefined);
+    const giveUp = async (
+      controller: AbortController,
+      request: Promise<Response>,
+    ) => {
+      controller.abort(new Error("gave up"));
+      await expect(request).rejects.toThrow("gave up");
+    };
+
+    const [first, second] = [new AbortController(), new AbortController()];
+    const firstRequest = ask(first.signal);
+    const secondRequest = ask(second.signal);
+    await vi.waitFor(() => expect(proofs).toHaveLength(1));
+    await giveUp(first, firstRequest);
+    expect(proofs[0]!.signal.aborted).toBe(false);
+    await giveUp(second, secondRequest);
+    expect(proofs[0]!.signal.aborted).toBe(true);
+
+    const third = new AbortController();
+    const thirdRequest = ask(third.signal);
+    const patient = ask();
+    await vi.waitFor(() => expect(proofs).toHaveLength(2));
+    await giveUp(third, thirdRequest);
+    expect(proofs[1]!.signal.aborted).toBe(false);
+    proofs[1]!.answer(new Response("{}", { status: 503 }));
+    expect((await patient).status).toBe(401);
+  });
 });
 
 // Rows as Linux writes them on little-endian machines (all our CI runners).

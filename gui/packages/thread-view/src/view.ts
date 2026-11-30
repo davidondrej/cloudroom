@@ -22,6 +22,10 @@ import {
   plural,
   type FileChangeAction,
 } from "./utils.js";
+import {
+  isComputerUseHelperNoiseRow,
+  isComputerUseRow,
+} from "./computer-use.js";
 
 export interface TimelineViewDelegationWorkRow extends Omit<
   TimelineDelegationWorkRow,
@@ -94,6 +98,7 @@ type ExplorationKind = "files" | "searches" | "lists";
 
 type WorkSummaryCategory =
   | "commands"
+  | "computerUse"
   | "delegations"
   | "exploration"
   | "extensions"
@@ -106,6 +111,7 @@ type WorkSummaryCategory =
 
 interface WorkSummaryCounts {
   commands: number;
+  computerUse: number;
   delegations: number;
   extensions: number;
   imageGenerations: number;
@@ -126,9 +132,10 @@ function summaryCategoryForRow(
 ): WorkSummaryCategory | null {
   switch (row.workKind) {
     case "command":
+      if (isComputerUseRow(row)) return "computerUse";
       return hasTimelineExplorationIntent(row) ? "exploration" : "commands";
     case "tool":
-      return "tools";
+      return isComputerUseRow(row) ? "computerUse" : "tools";
     case "file-read":
     case "search":
       return "exploration";
@@ -159,6 +166,7 @@ function summaryCategoryForRow(
 function summarizeWork(rows: readonly TimelineViewWorkRow[]): WorkSummaryCounts {
   const counts: WorkSummaryCounts = {
     commands: 0,
+    computerUse: 0,
     delegations: 0,
     extensions: 0,
     imageGenerations: 0,
@@ -209,7 +217,8 @@ function summarizeWork(rows: readonly TimelineViewWorkRow[]): WorkSummaryCounts 
   for (const row of rows) {
     switch (row.workKind) {
       case "command":
-        if (hasTimelineExplorationIntent(row)) countExploration(row);
+        if (isComputerUseRow(row)) counts.computerUse += 1;
+        else if (hasTimelineExplorationIntent(row)) countExploration(row);
         else counts.commands += 1;
         break;
       case "file-read":
@@ -217,7 +226,8 @@ function summarizeWork(rows: readonly TimelineViewWorkRow[]): WorkSummaryCounts 
         countExploration(row);
         break;
       case "tool":
-        counts.tools += 1;
+        if (isComputerUseRow(row)) counts.computerUse += 1;
+        else counts.tools += 1;
         break;
       case "plan-steps":
         counts.planUpdates += 1;
@@ -331,6 +341,10 @@ function summaryPhrase(
     case "commands":
       return counts.commands > 0
         ? `${run} ${plural(counts.commands, "command")}`
+        : null;
+    case "computerUse":
+      return counts.computerUse > 0
+        ? `${active ? "Using" : "Used"} computer (${plural(counts.computerUse, "action")})`
         : null;
     case "tools":
       return counts.tools > 0 ? `${run} ${plural(counts.tools, "tool")}` : null;
@@ -587,7 +601,11 @@ function flushOpenStepAsBundles(
     }
     const concept = summaryCategoryForRow(row) ?? "tools";
     const last = groups[groups.length - 1];
-    if (last && last.concept === concept) {
+    if (
+      last &&
+      (last.concept === concept ||
+        (last.concept === "computerUse" && isComputerUseHelperNoiseRow(row)))
+    ) {
       last.rows.push(row);
     } else {
       groups.push({ concept, rows: [...leadingThoughts.splice(0), row] });

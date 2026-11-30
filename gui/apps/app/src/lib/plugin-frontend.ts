@@ -109,6 +109,8 @@ export type PluginFrontendDiagnostic =
       status: "active";
       active: PluginFrontendActiveGenerationDiagnostic;
       lastFailure: PluginFrontendFailure | null;
+      /** Invalid default shortcuts dropped at setup; their commands still load. */
+      shortcutWarnings: readonly string[];
     }
   | {
       pluginId: string;
@@ -697,6 +699,7 @@ async function reconcileCandidates(
       }
 
       let collected: ReturnType<typeof collectPluginAppRegistrations>;
+      const shortcutWarnings: string[] = [];
       try {
         const definition = record.module.default;
         if (!isPluginAppDefinition(definition)) {
@@ -704,11 +707,18 @@ async function reconcileCandidates(
             "the bundle's default export is not definePluginApp(...) from @get-bb/plugin-sdk/app",
           );
         }
-        collected = collectPluginAppRegistrations(definition, (reason) => {
-          deps.warn(
-            `[plugin:${pluginId}] composer customization rejected: ${reason}`,
-          );
-        });
+        collected = collectPluginAppRegistrations(
+          definition,
+          (reason) => {
+            deps.warn(
+              `[plugin:${pluginId}] composer customization rejected: ${reason}`,
+            );
+          },
+          (reason) => {
+            deps.warn(`[plugin:${pluginId}] ${reason}`);
+            shortcutWarnings.push(reason);
+          },
+        );
       } catch (error) {
         const message = errorMessage(error);
         deps.warn(
@@ -800,6 +810,7 @@ async function reconcileCandidates(
           ),
         },
         lastFailure: disposeFailures[0] ?? null,
+        shortcutWarnings,
       });
     },
   );

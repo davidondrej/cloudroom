@@ -40,8 +40,15 @@ import {
   isActivePruneTriggerThreadEventType,
   maybePruneActiveThreadEventHistory,
 } from "../services/system/event-pruning.js";
-import { queueChildThreadTurnNotificationBestEffort } from "../services/threads/child-thread-notifications.js";
-import { countHostInterruptionsSinceLastRequest } from "../services/threads/thread-lifecycle.js";
+import {
+  queueChildThreadStuckNotice,
+  queueChildThreadTurnNotificationBestEffort,
+  releaseHeldChildThreadReport,
+} from "../services/threads/child-thread-notifications.js";
+import {
+  clearTurnEndDeadline,
+  countHostInterruptionsSinceLastRequest,
+} from "../services/threads/thread-lifecycle.js";
 import { isParentNotifiableChildThread } from "../services/threads/thread-parent.js";
 import { hasPendingWorktreeAutoContinue } from "../services/threads/thread-worktree-move.js";
 import { chosenStopSequence } from "../services/threads/turn-retry.js";
@@ -432,6 +439,7 @@ async function applyEventEffects(
         if (!isRootTurnStartedEvent(event)) {
           continue;
         }
+        clearTurnEndDeadline(entry.threadId);
         followUps.push({
           kind: "queued-message-dispatch",
           wake: { kind: "turn-started", threadId: entry.threadId },
@@ -464,6 +472,9 @@ async function applyEventEffects(
           ...event,
           threadId: entry.threadId,
         });
+        if (turnCompleted.isRootTurnCompletion) {
+          clearTurnEndDeadline(entry.threadId);
+        }
         // `room-cli thread compact`'s follow-up says how the compaction went, and runs next even after a failure.
         const followUp =
           turnCompleted.isRootTurnCompletion &&
@@ -512,6 +523,19 @@ async function applyEventEffects(
             wake: { kind: "thread-ready", threadId: entry.threadId },
           });
         }
+        continue;
+      }
+
+      // The runtime saw no progress for 10 minutes (#977): a child's parent hears once, and nothing is stopped
+      // (ADR 20261128-121637).
+      if (
+        event.type === "system/error" &&
+        event.code === "provider_turn_silent"
+      ) {
+        queueChildThreadStuckNotice(deps, {
+          childThreadId: entry.threadId,
+          kind: "silent",
+        });
         continue;
       }
 
@@ -1176,6 +1200,7 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
           parseStoredBackgroundTaskItemStatus(input.data) !== "pending"
         ) {
           forgetLostBackgroundTask(input.threadId, input.itemId);
+          releaseHeldChildThreadReport(deps, input.threadId);
         }
       }
 

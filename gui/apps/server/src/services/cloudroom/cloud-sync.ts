@@ -72,6 +72,9 @@ const syncSchema = z.object({
   pins: z.record(z.string(), z.string()).default({}),
   /** Upgraded installs already advanced `cursor` past pins older apps ignored; backfilled once when false. */
   pinsSynced: z.boolean().default(false),
+  /** Children the user restored here under their archived parent (`--keep-parent`, Undo), by child: the parent they
+   *  keep while it stays archived. Dropped once that's no longer so (`keeps`). */
+  keptParents: z.record(z.string(), z.string()).default({}),
 });
 type SyncState = z.infer<typeof syncSchema>;
 
@@ -102,6 +105,8 @@ export class CloudSync {
   private every = { up: 3_600_000, down: 600_000 };
   private repairs: string[] = [];
   private readonly removing = new Set<string>();
+  /** Kept parents `keptParent` holds before it reads the state: rows applied meanwhile keep them too (`keeps`). */
+  private readonly keeping = new Map<string, string>();
   private flushingDeletes: Promise<void> | null = null;
   private tag = "";
   private pinBackfillUnsupported = false;
@@ -250,6 +255,10 @@ export class CloudSync {
       }
       await this.save();
     }
+    // Kept parents not saved yet, and ones whose child or parent changed with no row since (a restore, a Teleport, a
+    // delete): saved, or ended, here.
+    const unsaved = this.keeping.size > 0, kept = Object.keys({ ...state.keptParents, ...Object.fromEntries(this.keeping) });
+    if (kept.filter((id) => !this.keeps(state, id)).length || unsaved) await this.save();
     // Never with the row's values, and a failing logger never stops the sync.
     if (this.unknownAgent === "seen") {
       this.unknownAgent = "warned";
@@ -393,7 +402,7 @@ export class CloudSync {
     const unsent = state.labels[thread.id]?.changes ?? [];
     const fallbackOnly = thread.title === null && row.title === thread.titleFallback;
     if (row.title && row.title !== thread.title && !fallbackOnly && !unsent.includes("title")) updateThread(this.deps.db, buffer, thread.id, { title: row.title });
-    const parent = unsent.includes("parent") ? undefined : this.parentOf(row, thread);
+    const parent = unsent.includes("parent") ? undefined : this.parentOf(row, state, thread);
     if (parent !== undefined && parent !== thread.parentThreadId) updateThread(this.deps.db, buffer, thread.id, { parentThreadId: parent });
     const project = unsent.includes("project") ? null : this.project(row, state);
     if (project && project !== thread.projectId) {
@@ -427,7 +436,9 @@ export class CloudSync {
 
   /** The parent the row asks for here: null for none or a closed one, undefined to keep the current one. A child the
    *  website started stays under a session sharing its linked parent's sandbox. */
-  private parentOf(row: ThreadChange, thread?: Thread): string | null | undefined {
+  private parentOf(row: ThreadChange, state: SyncState, thread?: Thread): string | null | undefined {
+    // The user restored it here under its archived parent (#2928): it stays there while the website links that parent.
+    if (thread && (state.keptParents[thread.id] || this.keeping.has(thread.id)) && this.keeps(state, thread.id, row.parent)) return undefined;
     if (!row.parent) return null;
     const parent = getThread(this.deps.db, row.parent);
     // A closed parent still open here gets its own archive from the list (and its cascade) first: until then the child
@@ -439,6 +450,29 @@ export class CloudSync {
     if (!parent || parent.deletedAt) return undefined;
     const current = thread?.parentThreadId ? binding(this.deps.db, thread.parentThreadId) : null;
     return current && current.coreUrl === SANDBOX_PREFIX + row.parent ? thread!.parentThreadId : parent.id;
+  }
+
+  /** A child restored here under its archived parent (`keptParents`) is still open under it, the parent still archived,
+   *  and the website still links it there (`linked`, from a row: the parent or the sandbox it shares). Otherwise the
+   *  choice ends, so a later archive, move, restore of the parent, or delete of either follows the usual rules. */
+  private keeps(state: SyncState, threadId: string, linked?: string | null): boolean {
+    const held = this.keeping.get(threadId);
+    if (held) { state.keptParents[threadId] = held; this.keeping.delete(threadId); }
+    const thread = getThread(this.deps.db, threadId), parentId = state.keptParents[threadId], parent = parentId ? getThread(this.deps.db, parentId) : null;
+    const holds = Boolean(thread && parent && thread.executionTarget === "cloud" && !thread.archivedAt && !thread.deletedAt && thread.parentThreadId === parent.id
+      && parent.archivedAt && !parent.deletedAt && (linked === undefined || linked === parent.id || binding(this.deps.db, parent.id)?.coreUrl === SANDBOX_PREFIX + linked));
+    if (!holds) delete state.keptParents[threadId];
+    return holds;
+  }
+
+  /** The user restored this Cloud child here and kept it under its archived parent (`--keep-parent`, Undo). Called in
+   *  the restore's own tick: it's held before any wait, so a list already running keeps it too, then saved. */
+  async keptParent(threadId: string): Promise<void> {
+    const parentId = getThread(this.deps.db, threadId)?.parentThreadId;
+    if (!parentId) return;
+    this.keeping.set(threadId, parentId);
+    const state = await this.state();
+    if (state && this.keeps(state, threadId)) await this.save();
   }
 
   /** `homeProject`: same ID, then the GitHub repo, then the same name without another repo; otherwise a new project
@@ -478,7 +512,7 @@ export class CloudSync {
     if (!row.harness || !isCloudProvider(row.harness) || !row.model) return skip("it names no agent or model");
     if (state.deletedProjects.includes(row.project)) return;
     if (this.deps.db.select().from(cloudroomThreads).where(eq(cloudroomThreads.sessionId, row.session)).get()) return;
-    const parent = this.parentOf(row);
+    const parent = this.parentOf(row, state);
     if (parent === undefined) { this.defer(row, state); return; }
     const projectId = this.project(row, state);
     if (!projectId) return skip("its project isn't on this computer");
@@ -615,6 +649,8 @@ export class CloudSync {
     delete state.labels[threadId];
     delete state.efforts[threadId];
     delete state.pins[threadId];
+    delete state.keptParents[threadId];
+    this.keeping.delete(threadId);
     await this.save();
   }
 

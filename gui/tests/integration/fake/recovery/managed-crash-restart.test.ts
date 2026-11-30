@@ -1,17 +1,14 @@
 import { describe, it } from "vitest";
-import { sendTextMessage } from "../../helpers/api.js";
 import {
   waitForHostConnected,
   waitForHostDisconnected,
-  waitForThreadOutputContaining,
-  waitForThreadStatus,
 } from "../../helpers/assertions.js";
 import { withHarness } from "../../helpers/harness.js";
 import {
   createRecoveryThread,
   RECOVERY_TEST_TIMEOUT_MS,
   RECOVERY_TIMEOUT_MS,
-  TURN_TIMEOUT_MS,
+  sendEchoAndWaitForIdle,
 } from "./shared.js";
 
 describe.sequential("fake provider managed crash recovery integration", () => {
@@ -27,20 +24,10 @@ describe.sequential("fake provider managed crash recovery integration", () => {
             "managed-worktree",
           );
 
-          await sendTextMessage(harness.api, thread.id, {
-            text: "before managed crash",
-          });
-          await waitForThreadOutputContaining(
+          await sendEchoAndWaitForIdle(
             harness.api,
             thread.id,
             "before managed crash",
-            TURN_TIMEOUT_MS,
-          );
-          await waitForThreadStatus(
-            harness.api,
-            thread.id,
-            "idle",
-            TURN_TIMEOUT_MS,
           );
 
           await harness.crashDaemon();
@@ -53,20 +40,10 @@ describe.sequential("fake provider managed crash recovery integration", () => {
           await harness.startDaemon();
           await waitForHostConnected(harness.api, RECOVERY_TIMEOUT_MS);
 
-          await sendTextMessage(harness.api, thread.id, {
-            text: "after managed crash",
-          });
-          await waitForThreadOutputContaining(
+          await sendEchoAndWaitForIdle(
             harness.api,
             thread.id,
             "after managed crash",
-            TURN_TIMEOUT_MS,
-          );
-          await waitForThreadStatus(
-            harness.api,
-            thread.id,
-            "idle",
-            TURN_TIMEOUT_MS,
           );
         },
       ),

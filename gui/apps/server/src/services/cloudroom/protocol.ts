@@ -278,6 +278,13 @@ export function cloudTextContent(content: unknown): unknown {
   return Array.isArray(content) ? content.filter(part => part?.type === "text") : content;
 }
 
+/** Start options that reopen a session's folder: a Core workspace by its ID, a legacy one by its path (#2934).
+ *  Null when the folder is unknown. */
+export function folderWorkspace(folder: { id: string; path: string } | undefined, capabilities: Capabilities): { workspace?: string } | null {
+  if (!folder) return null;
+  return folder.id !== "legacy" ? { workspace: folder.id } : folder.path === capabilities.repository ? {} : { workspace: ROOT_WORKSPACE };
+}
+
 export function feature(capabilities: Capabilities | null | undefined, name: keyof Capabilities): boolean {
   return capabilities?.[name] === true;
 }
@@ -480,6 +487,19 @@ export function refusal(error: unknown): { code: string | null; message: string 
  *  wake starts Core with a new token, so after a sleep (say, the dashboard's Restart) the saved token is stale. */
 export function staleSandboxAddress(error: unknown): boolean {
   return error instanceof CloudroomError && (error.status === 404 || error.status === 410 || error.status === 401) && !error.code;
+}
+
+/** A sandbox that slept or lost its Core may still have its saved address here: a hosted one answers 404 or 410
+ *  there, a VPS one's relay a 502, or nothing answers at all (#1840). Its address is forgotten, so the next client asks
+ *  the website, which wakes it and restarts its Core. */
+export function staleOrSilent(error: unknown): boolean {
+  return staleSandboxAddress(error) || (error instanceof CloudroomError && noAnswer(error));
+}
+
+/** Proof a request never reached Core, so even a shell command may go again: a stale address answered, or the
+ *  connection never opened (#2958). A dropped connection or a proxy's other 5xx may come after Core ran it. */
+export function neverReached(error: unknown): boolean {
+  return staleSandboxAddress(error) || (error instanceof CloudroomConnectionError && ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(error.networkCode ?? ""));
 }
 
 /** Core's own 404 when the requested session does not exist on this Core (e.g. a pruned/fresh sandbox). */

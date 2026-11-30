@@ -876,7 +876,8 @@ async function edgeAppFallback(
     const asset = await env.ASSETS.fetch(new Request(`${origin}/`, { method: request.method })).catch(() => null);
     if (!asset?.ok || !(asset.headers.get("content-type") ?? "").startsWith("text/html")) return null;
     const response = new Response(asset.body, asset);
-    response.headers.set(EDGE_FALLBACK_HEADER, "1");
+    // Use "edge" (not "1") so phones still on v175's sw.js don't discard this HTML for a stale Mac shell.
+    response.headers.set(EDGE_FALLBACK_HEADER, "edge");
     response.headers.set(MAC_HEADER, server.handle);
     response.headers.set("cache-control", "no-store");
     return response;
@@ -885,7 +886,7 @@ async function edgeAppFallback(
     const asset = await env.ASSETS.fetch(request).catch(() => null);
     if (!asset?.ok) return null;
     const response = new Response(asset.body, asset);
-    response.headers.set(EDGE_FALLBACK_HEADER, "1");
+    response.headers.set(EDGE_FALLBACK_HEADER, "edge");
     return response;
   }
   return null;
@@ -955,6 +956,11 @@ async function forward(
         )
       ).response;
   const offline = response.status === 503 && response.headers.get(TUNNEL_OFFLINE_HEADER) === "1";
+  const timedOut = response.status === 504 && response.headers.get(TUNNEL_ERROR_HEADER) === "1";
+  if ((offline || timedOut) && target === null && !bypassCache) {
+    const fallback = await edgeAppFallback(request, pathname, env, server);
+    if (fallback) return fallback;
+  }
   if (response.status >= 502 && response.status <= 504) {
     console.log({
       event: "phone_request_failed",
@@ -965,14 +971,7 @@ async function forward(
       reason: offline ? "mac offline" : response.status === 504 ? "timed out" : "mac error",
     });
   }
-  if (offline && target === null) {
-    if (!bypassCache) {
-      const fallback = await edgeAppFallback(request, pathname, env, server);
-      if (fallback) return fallback;
-      if (wantsHtml(request)) return offlinePage(server.lastSeenAt);
-    }
-  }
-  if (offline && target !== null && wantsHtml(request)) return offlinePage(server.lastSeenAt);
+  if (offline && (target !== null || !bypassCache) && wantsHtml(request)) return offlinePage(server.lastSeenAt);
   // A dropped page load gets a page that retries, not plain text. The Mac's own errors and API calls pass through.
   if (response.headers.get(TUNNEL_ERROR_HEADER) === "1" && request.method === "GET" && wantsHtml(request)) {
     return reconnectingPage(response.status);
@@ -1081,7 +1080,7 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
       }
       url.searchParams.delete("signin");
       const hop = redirect(
-        `${new URL(env.WEBSITE_URL).origin}/m`,
+        `${new URL(env.WEBSITE_URL).origin}/m?share=1`,
         `${NEXT_COOKIE}=${encodeURIComponent(url.pathname + url.search)}; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=900`,
       );
       return sessionRevoked ? withRevokedSession(hop) : hop;
@@ -1102,7 +1101,16 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
   if (url.pathname === "/__share") {
     const handle = url.searchParams.get("mac") ?? "";
     const mac = HANDLE.test(handle) ? await serverByHandle(env.DB, handle, true) : null;
-    if (!mac || mac.userId !== session.userId || mac.ownerServerId !== null || mac.vps) return text("Not found\n", 404);
+    if (!mac || mac.userId !== session.userId || mac.ownerServerId !== null || mac.vps) {
+      // Unknown and other accounts' handles get the same page, so it never confirms a handle exists (#1679).
+      // Signing out of the website keeps this relay session, so a private window is the way in.
+      if (mac?.userId === session.userId || !wantsHtml(request)) return text("Not found\n", 404);
+      return messagePage(
+        "Page not found",
+        "This page wasn't found. If someone shared it with you, it may belong to another Cloudroom account: open it in a private window and sign in with that account.",
+        404,
+      );
+    }
     return shareRedirect(env, mac, url, token);
   }
   const cloudPath = CLOUD_PATH.exec(url.pathname)?.[1];
@@ -1136,7 +1144,7 @@ function guardFromOtherAddresses(request: Request, response: Response): Response
   const previous = readCookie(request.headers.get("cookie"), OFFLINE_COOKIE);
   const snippets = new URL(request.url).pathname === "/__cloud/snippets";
   const signingIn = previous && response.headers.getAll("Set-Cookie").some(cookie => cookie.startsWith(SESSION_COOKIE + "="));
-  const loginPage = wantsHtml(request) && (response.headers.get("location")?.endsWith("/m") || !sessionToken(request));
+  const loginPage = wantsHtml(request) && (/\/m(\?share=1)?$/.test(response.headers.get("location") ?? "") || !sessionToken(request));
   if (previous && (signingIn || loginPage || (response.status === 401 && (snippets || wantsHtml(request))))) {
     guarded.headers.append("set-cookie", clearOfflineCookie());
   } else if (!previous && response.ok && snippets) {

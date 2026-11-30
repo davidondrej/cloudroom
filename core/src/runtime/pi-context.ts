@@ -11,6 +11,28 @@ export default function (pi: ExtensionAPI) {
     const reason = checkCommand(event.input.command);
     if (reason) return { block: true, reason };
   });
+  // Pi 1.2.0's truncated-output recovery can omit a tool call but keep its result, and MiniMax
+  // then rejects every request (#2839). Send only results that answer a call of the latest reply.
+  pi.on("context", ({ messages }) => {
+    // A list, not a set: OpenAI-compatible providers without call IDs give every call id "".
+    let open: string[] = [];
+    const kept = messages.filter((message) => {
+      if (message.role === "toolResult") {
+        const index = open.indexOf(message.toolCallId);
+        if (index >= 0) open.splice(index, 1);
+        return index >= 0;
+      }
+      // Provider replay skips error and aborted replies; other roles reach it as user turns.
+      if (message.role === "assistant")
+        open =
+          message.stopReason === "error" || message.stopReason === "aborted"
+            ? []
+            : message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []));
+      else if (message.role !== "system") open = [];
+      return true;
+    });
+    if (kept.length < messages.length) return { messages: kept };
+  });
   const pending = new Map<string, (reply: { result?: string; error?: string; session_id?: string }) => void>();
   pi.registerCommand("cloudroom_context", {
     description: "Cloudroom context-only notice (v1)",

@@ -1,4 +1,4 @@
-import { COMPUTER, gitlabRepository, isCloudGithubLoginError, stripGitUrlCredentials } from "@cloudroom/domain";
+import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, stripGitUrlCredentials } from "@cloudroom/domain";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createWriteStream, existsSync, realpathSync } from "node:fs";
@@ -306,10 +306,9 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
       // Uncommitted edits replace checkout files only in a move's first, uninterrupted copy (#1970).
       const edits = scope === "changed" && packed.files.length ? {
         aside: `.cloudroom/local-edits/${new Date().toISOString().slice(0, 19).replaceAll(":", "-")}`,
-        env: packed.files.filter(isEnv),
         apply: !job.resumed,
       } : undefined;
-      if (packed.files.length && !(await send(client, archive, target, report, edits)) && edits)
+      if (packed.files.length && !(await send(client, archive, target, report, packed.files.filter(isEnv), edits)) && edits)
         late = `The uncommitted edits and \`.env\` files from the ${COMPUTER} arrived after you may have started working here${job.resumed ? " (the copy was cut off and resumed)" : ""}, so they replaced no file: they are in \`${edits.aside}\`, and only \`.env\` files missing here were added. Compare them with the checkout and apply what still fits.${partial ? ` ${partial}` : ""}`;
     } finally {
       await rm(folder, { recursive: true, force: true });
@@ -473,10 +472,24 @@ export function envRefusal(root: string, repository: string | null): string | un
     return `The \`.env\` files were not copied, because the project's folder \`${root}\` is not a Git checkout of ${repository}, so they may belong to other projects. Set the project's folder to its checkout to copy them.`;
 }
 
+// Scans running now. Cloud threads of one project that start within 5 seconds share one instead of each running its own
+// (#267). A later caller scans on its own, so a stalled scan never holds up the project's later starts.
+const scans = new Map<string, { at: number; scan: Promise<string[]> }>();
+const SHARE_SCAN = 5_000;
+
 /** `all`: every project file; `changed`: uncommitted and untracked files; `env`: only `.env` files. Ignored `.env` files always count.
  *  `env` leaves out ones the last commit has and Git still tracks, even edited: the clone brings them, and edits stay here (#1405).
- *  Throws once the files pass `limit` bytes. */
-export async function localFiles(root: string, scope: "all" | "changed" | "env", limit = MAX_TOTAL): Promise<string[]> {
+ *  Throws once the files pass `limit` bytes. A scan of the same folder that started under 5 seconds ago answers for this call too. */
+export function localFiles(root: string, scope: "all" | "changed" | "env", limit = MAX_TOTAL): Promise<string[]> {
+  const key = JSON.stringify([root, scope, limit]);
+  const running = scans.get(key);
+  if (running && performance.now() - running.at < SHARE_SCAN) return running.scan;
+  const scan = listFiles(root, scope, limit).finally(() => { if (scans.get(key)?.scan === scan) scans.delete(key); });
+  scans.set(key, { at: performance.now(), scan });
+  return scan;
+}
+
+async function listFiles(root: string, scope: "all" | "changed" | "env", limit: number): Promise<string[]> {
   const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard"]);
   // `--modified` skips staged edits and staged new files, so add what the index changed since the last commit.
   const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached"]) ?? "";
@@ -597,8 +610,9 @@ function tarHeader(name: string, type: string, size: number, mode: number, mtime
  *  replaces checkout files, but only with `apply` and while `room-cli files wait` hasn't let the agent start: the status
  *  still reads `copying` and no go-ahead is marked, under the folder's lock Core takes to mark one (older Cores mark
  *  none). Otherwise the agent may be working, as a lost answer or a resumed copy can land hours later, so the archive
- *  goes to `edits.aside` and only missing `.env` files are added; then it returns false (#1970). */
-async function send(client: CloudroomClient, archive: string, target: string, report: (progress: ProjectCopyProgress) => void, edits?: { aside: string; env: string[]; apply: boolean }): Promise<boolean> {
+ *  goes to `edits.aside` and only missing `.env` files (`env`) are added; then it returns false (#1970). The `env` files stay
+ *  untracked, but a Git checkout refuses commits that add them (#2824). */
+async function send(client: CloudroomClient, archive: string, target: string, report: (progress: ProjectCopyProgress) => void, env: string[], edits?: { aside: string; apply: boolean }): Promise<boolean> {
   const remote = `.cache/cloudroom/copy-${randomUUID()}.tgz`;
   try {
     const size = (await stat(archive)).size;
@@ -626,10 +640,11 @@ async function send(client: CloudroomClient, archive: string, target: string, re
       edits.apply ? `{ flock -x -w 60 9 && [ "$(cat -- ${quote(`${target}.cloudroom-files`)} 2>/dev/null)" = copying ] && [ ! -e ${quote(`${target}${GAVE_UP}`)} ] && { tar -xzf ${remote} -C ${t}; exit; }; } 9< ${t}` : "",
       // A folder that ignores itself, so the edits never get committed by accident.
       `a=${t}/${quote(edits.aside)}; mkdir -p -- "$a" && printf '*\\n' > "$a/../.gitignore" && tar -xzf ${remote} -C "$a" || exit 1`,
-      edits.env.length ? `tar -xzf ${remote} -C ${t} --skip-old-files -- ${edits.env.map(quote).join(" ")} || exit 1` : "",
+      env.length ? `tar -xzf ${remote} -C ${t} --skip-old-files -- ${env.map(quote).join(" ")} || exit 1` : "",
       "exit 3",
     ].join("\n") : `tar -xzf ${remote} -C ${t} --skip-old-files`;
-    const { code, stderr } = await client.runOnVm({ command: `mkdir -p -- ${t} && (\n${unpack}\n); code=$?; rm -f ${remote}; exit $code`, stdin: "" });
+    const guard = env.length ? `; { [ $code = 0 ] || [ $code = 3 ]; } && bash -c ${quote(ENV_GUARD)} guard ${t}` : "";
+    const { code, stderr } = await client.runOnVm({ command: `mkdir -p -- ${t} && (\n${unpack}\n) </dev/null; code=$?; rm -f ${remote}${guard}; exit $code`, stdin: Buffer.from(env.map((path) => `${path}\0`).join("")).toString("hex") });
     if (code === 3 && edits) return false;
     if (code !== 0) throw new Error(Buffer.from(stderr, "hex").toString().trim() || `Cloud command failed (${code})`);
     return true;

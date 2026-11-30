@@ -5,6 +5,8 @@ let dbPromise: Promise<IDBDatabase> | null = null;
 export interface SavedVoiceRecording {
   id: number;
   file: File;
+  /** Set while the audio is kept after backup text: the text it last put in (#2896). */
+  keptText?: string;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -50,6 +52,14 @@ export const releaseVoiceRecording = (id: number) => activeIds.delete(id);
 export const saveVoiceChunk = (id: number, seq: number, chunk: Blob) =>
   withStore("readwrite", (store) => store.put(chunk, [id, seq])).catch(() => {});
 
+/** Marks a kept recording. Its key sorts after every chunk, so deleting the recording deletes the marker too. */
+export const markVoiceRecordingKept = (id: number, text: string) =>
+  id > 0
+    ? withStore("readwrite", (store) => store.put(text, [id, Infinity])).catch(
+        () => {},
+      )
+    : Promise.resolve();
+
 export const deleteVoiceRecording = (id: number) =>
   withStore("readwrite", (store) =>
     store.delete(id === 0 ? LEGACY_KEY : recordingRange(id)),
@@ -57,6 +67,7 @@ export const deleteVoiceRecording = (id: number) =>
 
 export async function loadVoiceRecordings(): Promise<SavedVoiceRecording[]> {
   const chunksById = new Map<number, Blob[]>();
+  const keptById = new Map<number, string>();
   try {
     const db = await openDb();
     await new Promise<void>((resolve, reject) => {
@@ -69,6 +80,8 @@ export async function loadVoiceRecordings(): Promise<SavedVoiceRecording[]> {
         const id = key === LEGACY_KEY ? 0 : Array.isArray(key) ? Number(key[0]) : null;
         if (id !== null && !activeIds.has(id) && value instanceof Blob) {
           chunksById.set(id, [...(chunksById.get(id) ?? []), value]);
+        } else if (id !== null && typeof value === "string") {
+          keptById.set(id, value);
         }
         cursor.continue();
       };
@@ -76,10 +89,14 @@ export async function loadVoiceRecordings(): Promise<SavedVoiceRecording[]> {
   } catch {
     return [];
   }
-  return [...chunksById].map(([id, chunks]) => ({
-    id,
-    file: createRecordingFile(chunks, chunks[0]?.type || "audio/webm"),
-  }));
+  return [...chunksById].map(([id, chunks]) => {
+    const keptText = keptById.get(id);
+    return {
+      id,
+      file: createRecordingFile(chunks, chunks[0]?.type || "audio/webm"),
+      ...(keptText !== undefined ? { keptText } : {}),
+    };
+  });
 }
 
 export function createRecordingFile(chunks: Blob[], mimeType: string): File {

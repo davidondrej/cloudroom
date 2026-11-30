@@ -581,7 +581,7 @@ export function usePromptEditor(
 
   /** Inserts dictated or quoted text at the caret, padded with spaces where words would touch. */
   const insertText = useCallback(
-    (raw: string) => {
+    (raw: string, options?: { atEnd?: boolean }) => {
       const words = raw.replace(/\s+/g, " ").trim();
       if (words.length === 0) return;
       const current = doc.ref.current;
@@ -591,6 +591,10 @@ export function usePromptEditor(
           draft.text.length === 0 || /\s$/.test(draft.text) ? "" : " ";
         draft.change(`${draft.text}${gap}${words}`, [...draft.mentions]);
         return;
+      }
+      if (options?.atEnd) {
+        const { state, view } = current;
+        view.dispatch(state.tr.setSelection(TextSelection.atEnd(state.doc)));
       }
       const { doc: content, selection } = current.state;
       const before = textBeforeCursor(current);

@@ -345,6 +345,51 @@
     opacity: 0.7;
   }
 
+  /* Blue Spine computer-use chapters in the thread timeline (David, 2026-11-29, Option B). */
+  .bb-timeline-cu-spine {
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, #0284c7 95%, transparent) 0%,
+      color-mix(in oklab, #0284c7 45%, transparent) 65%,
+      color-mix(in oklab, #0284c7 10%, transparent) 100%
+    );
+    box-shadow: 0 0 8px color-mix(in oklab, #0284c7 30%, transparent);
+  }
+
+  .dark .bb-timeline-cu-spine {
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, #38bdf8 95%, transparent) 0%,
+      color-mix(in oklab, #38bdf8 45%, transparent) 65%,
+      color-mix(in oklab, #38bdf8 10%, transparent) 100%
+    );
+    box-shadow: 0 0 10px color-mix(in oklab, #38bdf8 35%, transparent);
+  }
+
+  .bb-timeline-cu-rail-done {
+    border-left: 1px solid color-mix(in oklab, #0284c7 26%, transparent);
+  }
+
+  .dark .bb-timeline-cu-rail-done {
+    border-left: 1px solid color-mix(in oklab, #38bdf8 28%, transparent);
+  }
+
+  .bb-timeline-cu-laptop-done {
+    color: color-mix(in oklab, #0284c7 65%, var(--muted-foreground));
+  }
+
+  .dark .bb-timeline-cu-laptop-done {
+    color: color-mix(in oklab, #38bdf8 68%, var(--muted-foreground));
+  }
+
+  .bb-timeline-cu-meta {
+    color: color-mix(in oklab, #0284c7 75%, var(--muted-foreground));
+  }
+
+  .dark .bb-timeline-cu-meta {
+    color: color-mix(in oklab, #38bdf8 78%, var(--muted-foreground));
+  }
+
   .bb-sidebar-hover-actions {
     pointer-events: none;
     opacity: 0;

@@ -14,6 +14,7 @@ export interface ThreadEnvironmentInfo {
 async function resolveEnvironmentProvider(args: {
   environmentProviderId: string | null;
   sdk: BbSdk;
+  signal?: AbortSignal;
 }): Promise<EnvironmentDisplayProviderLookup> {
   if (args.environmentProviderId === null) {
     return { status: "loaded", provider: null };
@@ -21,7 +22,7 @@ async function resolveEnvironmentProvider(args: {
   // Provider names are optional display metadata and need caller proof, so a
   // failed lookup keeps the environment and falls back to the raw provider ID.
   const providers = await args.sdk.environments
-    .listProviders()
+    .listProviders({ signal: args.signal })
     .catch((error: unknown) => {
       if (error instanceof BbRequestTimeoutError) throw error;
       return [];
@@ -45,10 +46,12 @@ async function resolveEnvironmentProvider(args: {
 export async function fetchEnvironmentInfo(args: {
   environmentId: string;
   sdk: BbSdk;
+  signal?: AbortSignal;
 }): Promise<ThreadEnvironmentInfo | null> {
   try {
     const env = await args.sdk.environments.get({
       environmentId: args.environmentId,
+      signal: args.signal,
     });
     return {
       display: formatEnvironmentDisplay({
@@ -60,6 +63,7 @@ export async function fetchEnvironmentInfo(args: {
         providerLookup: await resolveEnvironmentProvider({
           environmentProviderId: env.environmentProviderId,
           sdk: args.sdk,
+          signal: args.signal,
         }),
       }),
       hostId: env.hostId,

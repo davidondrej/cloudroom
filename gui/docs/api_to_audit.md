@@ -553,7 +553,8 @@ removal. The six policy defaults are 5 minutes/60 seconds/30 seconds/3/
 per-thread/null; nullable retirement and create timeout disable those policies.
 EnvironmentStatus remains provisioning/ready/error/destroyed;
 retiring and teardown are lifecycle phases, not restored statuses. A ready
-worktree whose folder was removed after archiving reports the parked phase.
+worktree whose folder was removed after archiving reports the parked phase,
+restoring while it is rebuilt, and restoreError when that rebuild failed.
 Audit availability message ownership, create-time error presentation, the
 interaction between the `requires` floor and provider decisions, and whether
 the current decision timeout is appropriate before stabilizing it.
@@ -1186,6 +1187,19 @@ fixed names plus a scan of each plugin's `secrets/`, account profiles, and
 preview folders when it is called. A new kind of credential file must be added
 there. It names files, not the whole folder, because worktrees and attachments
 live in it too.
+
+## Process limit counters (`experimental_readProcessLimitCounters`, `experimental_describeProcessLimitHits`) (`@get-bb/plugin-sdk/provider-bridge`)
+
+**What it does.** Reads the bridge's Linux cgroup v2 `pids.events` and
+`memory.events` counters. The Claude and Codex bridges read them when their
+CLI starts. When it dies by a signal, the error says whether the process limit
+or the OOM killer stopped processes since (#2432). Empty off Linux, on cgroup
+v1, or when unreadable.
+
+**Audit before stabilizing.** It reads this process's cgroup files and its
+parents' `pids.events.local`, synchronously. It relies on what the kernel
+counts in each file (`pids.events` changed in Linux 6.13), so recheck that on
+new kernels.
 
 ## Presentation builders (`experimental_presentationTitle`, `experimental_presentationDetail`, `experimental_withTitle`, `experimental_presentationFileName`, `experimental_COMPACTION_PRESENTATION`, `experimental_REASONING_PRESENTATION`, `experimental_fileReadPresentation`, `experimental_searchPresentation`, `experimental_webSearchPresentation`, `experimental_webFetchPresentation`, `experimental_planStepsPresentation`, `experimental_toolPresentation`) (`@get-bb/plugin-sdk/provider-bridge`)
 
@@ -2917,6 +2931,10 @@ allocations using vendor tags, names or metadata; the callback must never alloca
 Return removed only after cleanup is settled (including no submitted allocation), or
 failed while the allocation is unresolved. Core persists the core cleanup retry deadline
 across sweeps and restarts, including subsequent access release failures.
+Core clears the checkpoint once remove succeeds, so a retry after a later failed
+stage (such as access release) calls this callback instead of removing twice.
+A removal whose provider is disabled shows a failed cleanup naming that provider;
+Forget refuses until it is back, since forgetting still removes provider compute.
 Stabilization requires crash/abort coverage before submission, after submission but
 before checkpoint, eventual vendor discovery, and access-release retry coverage for
 each shipped provider.

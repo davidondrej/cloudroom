@@ -1997,6 +1997,58 @@ describe("codex error and warning translation", () => {
     expect(final(unauthorized)).toMatchObject({ detail: unauthorized });
   });
 
+  it("explains a settings load failure, with file advice only for a local reason (#2888)", () => {
+    const fail = (reason: string) =>
+      createHarness().translate(
+        codexEvent("turn/completed", {
+          threadId: "t1",
+          turn: codexTurn({
+            id: "turn-1",
+            status: "failed",
+            error: {
+              message: `failed to load workspace requirements: ${reason}`,
+              codexErrorInfo: "other",
+              additionalDetails: null,
+            },
+          }),
+        }),
+      );
+    const [shown, failed] = fail("invalid data");
+    expect(shown).toMatchObject({
+      detail: expect.stringContaining(".codex/config.toml"),
+    });
+    if (failed?.type !== "turn/completed") throw new Error("no failed turn");
+    expect(failed.error?.message).toMatch(
+      /^Codex failed to load its settings.*\nfailed to load workspace requirements: invalid data\nCheck your/u,
+    );
+    const [managed] = fail("cloud config: request timed out");
+    if (managed?.type !== "provider/error") throw new Error("no error");
+    expect(managed.detail).toContain("cloud config: request timed out");
+    expect(managed.detail).not.toContain("config.toml");
+    const [parse] = fail("cloud config: could not parse response");
+    if (parse?.type !== "provider/error") throw new Error("no error");
+    expect(parse.detail).not.toContain("config.toml");
+    const [quoted] = createHarness().translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({
+          id: "turn-1",
+          status: "failed",
+          error: {
+            message:
+              "tool failed: failed to load workspace requirements: invalid data",
+            codexErrorInfo: "other",
+            additionalDetails: null,
+          },
+        }),
+      }),
+    );
+    if (quoted?.type !== "provider/error") throw new Error("no error");
+    expect(quoted.detail).toBe(
+      "tool failed: failed to load workspace requirements: invalid data",
+    );
+  });
+
   it("gives a parent the routing retry hint with the failed turn (#2771)", () => {
     const message =
       "Error running remote compact task: workspace routing discovery timed out";

@@ -36,6 +36,8 @@ const HOST_DAEMON_WEBSOCKET_PROTOCOL = "bb-host-daemon.v1";
 
 export const hostDaemonActiveThreadSchema = z.object({
   threadId: z.string().min(1),
+  /** Its turn already ended on the host; only that end is still on its way (#2636). */
+  turnEnded: z.literal(true).optional(),
 });
 export type HostDaemonActiveThread = z.infer<
   typeof hostDaemonActiveThreadSchema

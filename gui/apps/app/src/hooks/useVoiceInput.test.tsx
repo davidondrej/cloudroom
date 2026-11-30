@@ -12,6 +12,7 @@ import {
   deleteVoiceRecording,
   downloadVoiceRecording,
   loadVoiceRecordings,
+  markVoiceRecordingKept,
   startVoiceRecording,
 } from "@/lib/voice-recording-backup";
 import { useVoiceInput } from "./useVoiceInput";
@@ -43,6 +44,7 @@ vi.mock("@/lib/voice-recording-backup", () => ({
   deleteVoiceRecording: vi.fn(async () => {}),
   downloadVoiceRecording: vi.fn(),
   loadVoiceRecordings: vi.fn(async () => []),
+  markVoiceRecordingKept: vi.fn(async () => {}),
   releaseVoiceRecording: vi.fn(),
   saveVoiceChunk: vi.fn(async () => {}),
   startVoiceRecording: vi.fn(() => 1_763_731_200_000),
@@ -110,7 +112,7 @@ describe("useVoiceInput", () => {
       ({ signal, clientId }: { signal?: AbortSignal; clientId?: string }) => {
         capturedSignal = signal;
         capturedClientId = clientId;
-        return new Promise<string>((_resolve, reject) => {
+        return new Promise<{ text: string }>((_resolve, reject) => {
           signal?.addEventListener("abort", () => {
             reject(new DOMException("Aborted", "AbortError"));
           });
@@ -147,7 +149,7 @@ describe("useVoiceInput", () => {
     expect(deleteVoiceRecording).not.toHaveBeenCalled();
 
     expect(appToast.warning).toHaveBeenCalledWith(
-      "Unsent voice recording",
+      "Voice recording saved on this device",
       expect.objectContaining({
         duration: Infinity,
         action: expect.objectContaining({ label: "Transcribe" }),
@@ -157,20 +159,60 @@ describe("useVoiceInput", () => {
     );
 
     const toastOptions = vi.mocked(appToast.warning).mock.calls[0]?.[1];
-    expect(toastOptions?.onClose).toBeUndefined();
 
     // Clicking Download keeps the toast open (preventDefault) and downloads the recording.
     const preventDefault = vi.fn();
-    toastOptions?.extraActions?.[0]?.onClick({
-      preventDefault,
-    } as unknown as React.MouseEvent<HTMLButtonElement>);
+    const download = () =>
+      toastOptions?.extraActions?.[0]?.onClick({
+        preventDefault,
+      } as unknown as React.MouseEvent<HTMLButtonElement>);
+    download();
     expect(preventDefault).toHaveBeenCalledOnce();
+    expect(downloadVoiceRecording).toHaveBeenCalledOnce();
+    expect(deleteVoiceRecording).not.toHaveBeenCalled();
+
+    // A swipe (or X) lets go of the in-memory audio but keeps IndexedDB, which a reload offers again.
+    expect(toastOptions?.onClose).toBeDefined();
+    toastOptions?.onDismiss?.({} as never);
+    download();
     expect(downloadVoiceRecording).toHaveBeenCalledOnce();
     expect(deleteVoiceRecording).not.toHaveBeenCalled();
 
     // Only explicit Discard deletes the recording from IndexedDB.
     toastOptions?.cancel?.onClick({} as React.MouseEvent<HTMLButtonElement>);
     expect(deleteVoiceRecording).toHaveBeenCalledWith(1_763_731_200_000);
+  });
+
+  it("frees the audio for good when the cancel toast closes during an automatic upload retry", async () => {
+    vi.mocked(startVoiceRecording).mockReturnValueOnce(7);
+    // A network blip, then the re-upload sees the cancel.
+    const onTranscribe = vi.fn(({ signal }: { signal?: AbortSignal }) =>
+      Promise.reject(
+        signal?.aborted
+          ? new DOMException("Aborted", "AbortError")
+          : new TypeError("Failed to fetch"),
+      ),
+    );
+    const { result } = renderHook(() =>
+      useVoiceInput({ onTranscript: vi.fn(), onTranscribe }),
+    );
+    await act(() => result.current.start());
+    vi.advanceTimersByTime(1_500);
+    await act(async () => {
+      result.current.stop();
+      await Promise.resolve();
+    });
+    act(() => result.current.cancel());
+    const toast = vi.mocked(appToast.warning).mock.calls.at(-1)?.[1];
+    toast?.onClose?.();
+    await act(() => vi.runAllTimersAsync());
+
+    expect(onTranscribe).toHaveBeenCalledTimes(2);
+    toast?.extraActions?.[0]?.onClick({
+      preventDefault: vi.fn(),
+    } as unknown as React.MouseEvent<HTMLButtonElement>);
+    expect(downloadVoiceRecording).not.toHaveBeenCalled();
+    expect(deleteVoiceRecording).not.toHaveBeenCalled();
   });
 
   it.each(["closes", "moves to another thread"])(
@@ -199,6 +241,112 @@ describe("useVoiceInput", () => {
       expect(deleteVoiceRecording).toHaveBeenCalledWith(1_763_731_200_000);
     },
   );
+
+  it("keeps a warned backup transcript's audio until the main service redoes it, with fresh Retries that never send and replace unchanged text", async () => {
+    const voice = renderThreadVoice();
+    await recordAndSend(voice);
+    await act(async () => {
+      voice.finish("backup text", { source: "backup", warn: true });
+      await vi.runAllTimersAsync();
+    });
+    expect(voice.promptBox.submit).toHaveBeenCalledOnce();
+    expect(deleteVoiceRecording).not.toHaveBeenCalled();
+    const retry = async (text: string, result: VoiceResult) => {
+      const [title, toast] =
+        vi.mocked(appToast.warning).mock.calls.at(-1) ?? [];
+      expect(title).toBe("Check the voice text");
+      expect(toast?.duration).toBe(Infinity);
+      await act(async () => {
+        toast?.action?.onClick({} as React.MouseEvent<HTMLButtonElement>);
+        // Even if the clicked toast's dismissal lets go of the audio, the next toast gets it back.
+        toast?.onDismiss?.({} as never);
+        await Promise.resolve();
+      });
+      await act(async () => {
+        voice.finish(text, result);
+        await vi.runAllTimersAsync();
+      });
+    };
+
+    // Signed out of the main service by now: its unflagged backup text still keeps the audio.
+    // The first text was sent, so this one is added.
+    await retry("backup again", { source: "backup" });
+    expect(originDraftText()).toBe("backup again");
+    expect(deleteVoiceRecording).not.toHaveBeenCalled();
+    // The user edited it, so the main service's text goes at the end, never over the cursor's selection.
+    getPromptDraftAccessor(ORIGIN).setDraft({
+      ...emptyPromptDraftState(),
+      text: "backup again, edited",
+    });
+    await retry("main text", { source: "primary" });
+    expect(originDraftText()).toBe("backup again, edited main text");
+    const clientIds = vi
+      .mocked(transcribeVoiceInput)
+      .mock.calls.map((c) => c[3]);
+    expect(clientIds[0]).toBe("1763731200000");
+    expect(clientIds.slice(1)).toEqual([
+      expect.stringMatching(/^1763731200000-\d+$/),
+      expect.stringMatching(/^1763731200000-\d+$/),
+    ]);
+    expect(voice.promptBox.insertTextAtCursor).toHaveBeenCalledOnce();
+    expect(voice.promptBox.submit).toHaveBeenCalledOnce();
+    expect(deleteVoiceRecording).toHaveBeenCalledWith(1_763_731_200_000);
+  });
+
+  it("with no stored draft (a queued-message edit), Retry on kept audio adds at the editor's end", async () => {
+    const voice = renderThreadVoice({ withDraft: false });
+    await act(() => voice.result.current.start());
+    vi.advanceTimersByTime(1_500);
+    await act(async () => {
+      voice.result.current.stop();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      voice.finish("backup text", { source: "backup", warn: true });
+      await vi.runAllTimersAsync();
+    });
+    const toast = vi.mocked(appToast.warning).mock.calls.at(-1)?.[1];
+    await act(async () => {
+      toast?.action?.onClick({} as React.MouseEvent<HTMLButtonElement>);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      voice.finish("main text");
+      await vi.runAllTimersAsync();
+    });
+    expect(voice.promptBox.insertTextAtCursor).toHaveBeenLastCalledWith(
+      "main text",
+      { atEnd: true },
+    );
+  });
+
+  it("after a reload, Transcribe on kept audio runs fresh, swaps its old text, and still keeps the audio", async () => {
+    vi.mocked(loadVoiceRecordings).mockResolvedValueOnce([
+      { id: 42, file: new File(["x"], "r.webm"), keptText: "old text" },
+    ]);
+    const voice = renderThreadVoice();
+    getPromptDraftAccessor(ORIGIN).setDraft({
+      ...emptyPromptDraftState(),
+      text: "old text",
+    });
+    await act(() => vi.runAllTimersAsync());
+    const [title, toast] = vi.mocked(appToast.warning).mock.calls.at(-1) ?? [];
+    expect(title).toBe("Voice recording saved on this device");
+    await act(async () => {
+      toast?.action?.onClick({} as React.MouseEvent<HTMLButtonElement>);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      voice.finish("new text", { source: "backup" });
+      await vi.runAllTimersAsync();
+    });
+    expect(vi.mocked(transcribeVoiceInput).mock.calls[0]?.[3]).toMatch(
+      /^42-\d+$/,
+    );
+    expect(originDraftText()).toBe("new text");
+    expect(deleteVoiceRecording).not.toHaveBeenCalled();
+    expect(markVoiceRecordingKept).toHaveBeenCalledWith(42, "new text");
+  });
 
   it("finishes a recording in the background without touching the next thread's recording", async () => {
     vi.mocked(startVoiceRecording)
@@ -254,25 +402,31 @@ const ORIGIN = { kind: "thread", projectId: "p1", threadId: "t1" } as const;
 
 const originDraftText = () => getPromptDraftAccessor(ORIGIN).getCurrent().text;
 
+type VoiceResult = { source: "primary" | "backup"; warn?: true };
+
 /** A thread composer's voice input, with a transcription that waits for `finish`. */
-function renderThreadVoice() {
-  let resolveTranscript: (text: string) => void = () => {};
+function renderThreadVoice({ withDraft = true } = {}) {
+  let resolveTranscript: (text: string, result: VoiceResult) => void = () => {};
   vi.mocked(transcribeVoiceInput).mockImplementation(
     () =>
       new Promise((resolve) => {
-        resolveTranscript = (text) => resolve({ text });
+        resolveTranscript = (text, result) => resolve({ text, ...result });
       }),
   );
-  getPromptDraftAccessor(ORIGIN).setDraft(emptyPromptDraftState());
+  const draft = getPromptDraftAccessor(ORIGIN);
+  draft.setDraft(emptyPromptDraftState());
   const send = vi.fn(async () => true);
+  // Like the real editor: inserted text lands in the draft, and sending clears it.
   const promptBox = {
     attachFiles: vi.fn(),
     captureHeightForLayoutChange: vi.fn(),
     focus: vi.fn(),
     focusEnd: vi.fn(),
     getTextBeforeCursor: vi.fn(),
-    insertTextAtCursor: vi.fn(),
-    submit: vi.fn(),
+    insertTextAtCursor: vi.fn((text: string) =>
+      draft.setDraft({ ...draft.getCurrent(), text }),
+    ),
+    submit: vi.fn(() => draft.setDraft(emptyPromptDraftState())),
     playVoiceCompletionTransition: vi.fn(async () => {}),
   } satisfies PromptBoxHandle;
   const promptBoxRef: { current: PromptBoxHandle | null } = {
@@ -280,10 +434,16 @@ function renderThreadVoice() {
   };
   const hook = renderHook(
     ({ threadId }) =>
-      usePromptVoice(promptBoxRef, {
-        draftScope: { ...ORIGIN, threadId },
-        send: threadId === ORIGIN.threadId ? send : vi.fn(async () => true),
-      }),
+      usePromptVoice(
+        promptBoxRef,
+        withDraft
+          ? {
+              draftScope: { ...ORIGIN, threadId },
+              send:
+                threadId === ORIGIN.threadId ? send : vi.fn(async () => true),
+            }
+          : undefined,
+      ),
     { initialProps: { threadId: ORIGIN.threadId as string } },
   );
   return {
@@ -291,7 +451,8 @@ function renderThreadVoice() {
     send,
     promptBox,
     promptBoxRef,
-    finish: (text: string) => resolveTranscript(text),
+    finish: (text: string, result: VoiceResult = { source: "primary" }) =>
+      resolveTranscript(text, result),
   };
 }
 

@@ -283,6 +283,17 @@ export {
 export { privateDataPaths as experimental_privateDataPaths } from "@cloudroom/process-utils";
 
 /**
+ * Linux cgroup v2 counters of the process limit (pids.max) and OOM kills.
+ * Read them when a provider process starts; when it dies by a signal,
+ * `experimental_describeProcessLimitHits` says which limit stopped processes
+ * since, or null. Empty, so null, off Linux or where they can't be read.
+ */
+export {
+  describeProcessLimitHits as experimental_describeProcessLimitHits,
+  readProcessLimitCounters as experimental_readProcessLimitCounters,
+} from "@cloudroom/process-utils";
+
+/**
  * Spawns a provider CLI by name the way the daemon does: on Windows it resolves
  * PATH and PATHEXT and opens no console window. An npm or pnpm `.cmd` shim runs
  * its target directly (`node <script>`, or the bin's `.exe`), because Node

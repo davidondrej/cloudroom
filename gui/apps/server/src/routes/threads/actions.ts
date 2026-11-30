@@ -66,7 +66,10 @@ import {
   installThreadMoves,
   moveThreadToProject,
 } from "../../services/threads/thread-move.js";
-import { requestThreadWorktreeMove } from "../../services/threads/thread-worktree-move.js";
+import {
+  cancelDirectorySwitchContinue,
+  requestThreadWorktreeMove,
+} from "../../services/threads/thread-worktree-move.js";
 import {
   buildExecutionOptions,
   dispatchThreadUnarchiveCommand,
@@ -412,6 +415,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     });
     teleports(deps).abandon(thread.id);
     const cancelledRetries = cancelRetriesForExplicitStop(deps, thread.id);
+    cancelDirectorySwitchContinue(thread.id);
     cancelInterruptedThreadStartInput(deps.db, thread.id);
     if (thread.status === "error" && !isCloudThread(thread)) {
       deps.db.transaction((tx) =>
@@ -686,6 +690,8 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     );
     if (unarchivedThread !== null) {
       if (isCloudThread(unarchivedThread)) void cloudroom(deps).restore(unarchivedThread.id).catch((error: unknown) => deps.logger.warn({ threadId: unarchivedThread.id, error: error instanceof Error ? error.message : String(error) }, "The thread's sandbox could not be restored"));
+      // In the restore's own tick, before any wait: every list from now on, one already running too, keeps its archived parent (#2928).
+      if (keepParent && isCloudThread(unarchivedThread) && unarchivedThread.parentThreadId) void cloudroom(deps).sync.keptParent(unarchivedThread.id).catch(() => {});
       if (!isCloudThread(unarchivedThread) && unarchivedThread.environmentId !== null) {
         refreshProviderRetirement(deps, unarchivedThread.environmentId);
         void restoreParkedWorktree(deps, unarchivedThread.id, unarchivedThread.environmentId).catch((error: unknown) => deps.logger.warn({ threadId: unarchivedThread.id, error: error instanceof Error ? error.message : String(error) }, "The thread's worktree could not be restored"));

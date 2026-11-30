@@ -53,6 +53,8 @@ const SPAWN_READBACK_TIMEOUT_MS = 10_000;
 // A thread still `pending` is read again, never spawned again, about as long as two retries waited behind Connect (#2446).
 const SPAWN_PENDING_WAIT_MS = 60_000;
 const SPAWN_PENDING_READ_EVERY_MS = 3_000;
+// A daemon reconnect usually finishes within this.
+const SPAWN_HOST_RETRY_MS = 5_000;
 
 const PROVIDER_HELP =
   "Provider ID for the thread, such as claude-code or codex. Required with --machine cloud; otherwise omit to use the project's remembered provider choice";
@@ -687,6 +689,21 @@ export function registerSpawnCommand(
                 thread = made;
                 break;
               }
+              // The machine was not connected and nothing was sent: rerun the whole create once it may be back (#2733).
+              // Not a fork: it snapshots its source into a new branch before that check.
+              if (
+                hostNotConnectedYet(error) &&
+                opts.originKind === undefined &&
+                attempt < SPAWN_ATTEMPTS
+              ) {
+                console.error(
+                  `${reason} Retrying the spawn in ${SPAWN_HOST_RETRY_MS / 1000} seconds.`,
+                );
+                await new Promise((resolve) =>
+                  setTimeout(resolve, SPAWN_HOST_RETRY_MS),
+                );
+                continue;
+              }
               // Said at once: an agent's command timeout can stop this before the last attempt.
               if (unknown && !unconfirmed)
                 console.error(
@@ -794,6 +811,15 @@ async function findSpawnedThread(
       setTimeout(resolve, SPAWN_PENDING_READ_EVERY_MS),
     );
   }
+}
+
+/** The server found the machine's daemon not connected before sending anything, so a rerun can't duplicate (#2733). */
+function hostNotConnectedYet(error: unknown): boolean {
+  return (
+    error instanceof BbHttpError &&
+    error.code === "host_unavailable" &&
+    (error.body as { retryable?: unknown } | null)?.retryable === true
+  );
 }
 
 /** A gateway timeout, or a 502 with no Cloudroom error code (a proxy's, like Connect's relay): the spawn may have run (#2448). */

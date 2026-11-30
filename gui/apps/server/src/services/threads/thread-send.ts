@@ -495,6 +495,7 @@ function appendAndQueueSendThreadMessageInTransaction({
 import { cloudroom } from "../cloudroom/commands.js";
 import { noteUserPrompt } from "../cloudroom/star-prompt.js";
 import { teleportBlocked } from "../cloudroom/store.js";
+import { releaseMovedOnChildNotices } from "./queued-message-dispatch.js";
 
 export async function sendThreadMessage(
   deps: LoggedPendingInteractionWorkSessionDeps,
@@ -514,8 +515,12 @@ export async function sendThreadMessage(
     });
     return;
   }
-  return withThreadSendGuard(args.thread.id, () =>
+  await withThreadSendGuard(args.thread.id, () =>
     sendThreadMessageWithoutContextClear(deps, args),
+  );
+  // A child given new input moved on: its parent hears a held report now (#2671).
+  void releaseMovedOnChildNotices(deps, args.thread.parentThreadId).catch(
+    () => undefined,
   );
 }
 
@@ -685,6 +690,7 @@ async function sendThreadMessageWithoutContextClear(
     return;
   }
   const readyEnvironment = requireReadyThreadEnvironment(
+    deps,
     getEnvironment(deps.db, environment.id) ?? environment,
   );
   let target: TurnRequestTarget;

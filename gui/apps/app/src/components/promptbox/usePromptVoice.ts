@@ -30,14 +30,8 @@ async function requestVoiceTranscription({
   promptContext?: string;
   signal?: AbortSignal;
   clientId?: string;
-}): Promise<string> {
-  const transcription = await transcribeVoiceInput(
-    file,
-    promptContext,
-    signal,
-    clientId,
-  );
-  return transcription.text;
+}) {
+  return transcribeVoiceInput(file, promptContext, signal, clientId);
 }
 
 function createVoiceAbortError(): DOMException {
@@ -64,6 +58,38 @@ function appendToDraft(scope: PromptDraftScope, text: string): void {
   draft.setDraft({ ...current, text: current.text + separator + text });
 }
 
+/** Swaps `old` for `text` in a stored draft while `old` is there once, whole and untouched. */
+function replaceInDraft(
+  scope: PromptDraftScope,
+  old: string,
+  text: string,
+): boolean {
+  const draft = getPromptDraftAccessor(scope);
+  const current = draft.getCurrent();
+  const start = current.text.lastIndexOf(old);
+  const end = start + old.length;
+  // Whitespace or the draft's edge on both sides: a word typed onto it counts as a change.
+  const edge = (index: number) => !/\S/.test(current.text.charAt(index));
+  if (
+    start < 0 ||
+    current.text.indexOf(old) !== start ||
+    !edge(start - 1) ||
+    !edge(end) ||
+    current.mentions.some((m) => m.start < end && m.end > start)
+  ) {
+    return false;
+  }
+  const shift = text.length - old.length;
+  draft.setDraft({
+    ...current,
+    text: current.text.slice(0, start) + text + current.text.slice(end),
+    mentions: current.mentions.map((m) =>
+      m.start >= end ? { ...m, start: m.start + shift, end: m.end + shift } : m,
+    ),
+  });
+  return true;
+}
+
 export function usePromptVoice(
   promptBoxRef: RefObject<PromptBoxHandle | null>,
   target?: PromptVoiceTarget,
@@ -74,10 +100,26 @@ export function usePromptVoice(
 
   // Captured per recording by useVoiceInput, so `target` is the draft that recording belongs to.
   const onTranscript = useCallback(
-    (text: string, { submit, shown }: { submit: boolean; shown: boolean }) => {
+    (
+      text: string,
+      {
+        submit,
+        shown,
+        replace,
+      }: { submit: boolean; shown: boolean; replace?: string },
+    ) => {
       const promptBox = promptBoxRef.current;
+      // A redo of kept audio swaps out its old text while the user hasn't changed it, else adds it at the end,
+      // never at the cursor, where it would replace text the user left selected (#2896).
+      // With no stored draft (a queued-message edit), it goes at the end of the live editor.
+      const redo = replace !== undefined && target !== undefined;
+      if (redo && !replaceInDraft(target.draftScope, replace, text)) {
+        appendToDraft(target.draftScope, text);
+      }
       if (shown && promptBox) {
-        promptBox.insertTextAtCursor(text);
+        if (!redo) {
+          promptBox.insertTextAtCursor(text, { atEnd: replace !== undefined });
+        }
         if (submit) promptBox.submit();
         return;
       }
@@ -87,7 +129,7 @@ export function usePromptVoice(
           "The message box closed before transcription finished.",
         );
       }
-      appendToDraft(target.draftScope, text);
+      if (!redo) appendToDraft(target.draftScope, text);
       void reportBackgroundDelivery(target, submit);
     },
     [promptBoxRef, target],
@@ -104,7 +146,7 @@ export function usePromptVoice(
         isShown?: () => boolean;
       },
     ) => {
-      const text = await requestVoiceTranscription(args);
+      const transcription = await requestVoiceTranscription(args);
       // Only the recording this box shows may fade its voice bar; another may be recording now.
       if (args.isShown?.()) {
         await promptBoxRef.current?.playVoiceCompletionTransition();
@@ -112,7 +154,7 @@ export function usePromptVoice(
       if (args.signal?.aborted) {
         throw createVoiceAbortError();
       }
-      return text;
+      return transcription;
     },
     [promptBoxRef],
   );

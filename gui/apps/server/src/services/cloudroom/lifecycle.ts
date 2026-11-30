@@ -17,6 +17,7 @@ import {
   cloudStep,
   coreModel,
   feature,
+  folderWorkspace,
   harnessProfile,
   promptPayload,
   publicError,
@@ -80,8 +81,7 @@ export class CloudLifecycle {
   }
 
   archive(threadId: string): void {
-    const entry = this.rt.peek(threadId);
-    if (entry) entry.refusedSince = undefined;
+    this.rt.resetStartClocks(threadId);
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) return;
     const sandbox = sandboxThread(saved.coreUrl);
@@ -223,8 +223,7 @@ export class CloudLifecycle {
 
   /** Delete: the website erases the thread's own sandbox, snapshots, saved copy, and chat history. Children share it. */
   remove(threadId: string): void {
-    const entry = this.rt.peek(threadId);
-    if (entry) entry.refusedSince = undefined;
+    this.rt.resetStartClocks(threadId);
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) return;
     this.rt.detach(threadId);
@@ -472,9 +471,7 @@ export class CloudLifecycle {
       const start = from ? Object.values(from.receipts).find((r) => r.command === "start") : undefined;
       const startInput = start ? z.object({ command_guard_enabled: z.boolean().nullish(), strip_ai_co_authors: z.boolean().nullish(), system_prompt: z.string().nullish() }).passthrough().parse(start.input) : null;
       const project = thread ? this.rt.host.getProject(thread.projectId) : null;
-      const workspace = start?.workspace
-        ? (start.workspace.id !== "legacy" ? { workspace: start.workspace.id } : start.workspace.path === capabilities.repository ? {} : { workspace: ROOT_WORKSPACE })
-        : project?.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : project ? { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) } : {};
+      const workspace = folderWorkspace(start?.workspace ?? from?.workspace, capabilities) ?? (project?.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : project ? { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) } : {});
       return client.start(saved.startRequestId, CLOUD_HARNESSES[harness], {
         model, reasoning, ...(provider ? { provider } : {}), ...workspace, ...ids,
         ...(capabilities.command_guard && typeof startInput?.command_guard_enabled === "boolean" ? { command_guard_enabled: startInput.command_guard_enabled } : {}),
@@ -599,10 +596,12 @@ export class CloudLifecycle {
       validateReasoning(target.providerId, model, reasoning, capabilities);
       const before = await this.quietSession(client, saved);
       const start = Object.values(before.receipts).find((receipt) => receipt.command === "start");
-      if (!start?.workspace) throw new ApiError(409, "cloudroom_switch", "This thread's cloud folder is unknown, so it can't switch.");
+      // An older thread's start receipt lacks its folder; Core's startup repair saved it on the session (#2934).
+      const folder = folderWorkspace(start?.workspace ?? before.workspace, capabilities);
+      if (!start || !folder) throw new ApiError(409, "cloudroom_switch", "This thread's cloud folder is unknown, so it can't switch.");
       const startInput = z.object({ parent_session: z.string().nullish(), parent_thread: z.string().nullish(), command_guard_enabled: z.boolean().nullish(), strip_ai_co_authors: z.boolean().nullish(), system_prompt: z.string().nullish() }).passthrough().parse(start.input);
       if (startInput.parent_session) throw new ApiError(409, "cloudroom_switch", target.refusal);
-      const workspace = target.workspace ?? (start.workspace.id !== "legacy" ? { workspace: start.workspace.id } : start.workspace.path === capabilities.repository ? {} : { workspace: ROOT_WORKSPACE });
+      const workspace = target.workspace ?? folder;
       if (target.providerId === "codex" && capabilities.codex_auth_import && !sandboxThread(saved.coreUrl)) await importCodexLogin(this.rt.host.deps);
       if (target.providerId === "pi") await this.hooks.copyPiSetup(client, Boolean(sandboxThread(saved.coreUrl)));
       const sharedSandbox = Boolean(sandboxThread(saved.coreUrl) && sandboxThread(saved.coreUrl) !== thread.id);

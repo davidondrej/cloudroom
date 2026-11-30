@@ -3,6 +3,7 @@ import { getHost } from "@cloudroom/db";
 import type { WorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { requireConnectedHostSession } from "../lib/entity-lookup.js";
+import type { HostNotConnectedStep } from "../lib/lifecycle-api-errors.js";
 import {
   resumeMachine,
   waitForMachineMaintenance,
@@ -10,7 +11,7 @@ import {
 
 export async function ensureHostSessionReadyForWork(
   deps: WorkSessionDeps,
-  args: { hostId: string },
+  args: { hostId: string; refusal?: HostNotConnectedStep },
 ) {
   const host = getHost(deps.db, args.hostId);
   if (!host || host.destroyedAt !== null) {
@@ -37,5 +38,5 @@ export async function ensureHostSessionReadyForWork(
     );
   }
 
-  return requireConnectedHostSession(deps, host.id);
+  return requireConnectedHostSession(deps, host.id, args.refusal);
 }

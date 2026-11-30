@@ -45,7 +45,7 @@ afterEach(async () => {
 });
 
 describe("Pi provider maintenance with a Bun-managed executable", () => {
-  it("updates through Bun when the resolved Pi command is a wrapper around Bun's global binary", async () => {
+  it("updates with pi update, falling back to Bun when the resolved Pi command wraps Bun's global binary", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "bb-pi-bun-update-"));
     temporaryDirectories.push(root);
     probeState.bunBin = path.join(root, ".bun", "bin");
@@ -71,12 +71,11 @@ describe("Pi provider maintenance with a Bun-managed executable", () => {
     const status = await getPiProviderInstallationStatus();
     const run = await getPiProviderInstallationRun("update");
 
-    expect(status.installAction?.command).toBe(
-      "bun add -g @earendil-works/pi-coding-agent@latest",
-    );
+    expect(status.installAction?.command).toBe("pi update");
     expect(run).toMatchObject({
       available: true,
-      command: {
+      command: { command: probeState.executablePath, args: ["update"] },
+      fallback: {
         command: "bun",
         args: ["add", "-g", "@earendil-works/pi-coding-agent@latest"],
       },

@@ -24,7 +24,7 @@ type Family = (typeof FAMILIES)[number];
 export const HOMES = [...new Set(FAMILIES.map((family) => family.home))];
 
 /** What a harness's model list says about one model. */
-export type Listed = { id: string; model: string; displayName: string; defaultReasoningEffort: ReasoningLevel; supportedReasoningEfforts: ReadonlyArray<{ reasoningEffort: ReasoningLevel }> };
+export type Listed = { id: string; model: string; displayName: string; defaultReasoningEffort: ReasoningLevel; supportedReasoningEfforts: ReadonlyArray<{ reasoningEffort: ReasoningLevel }>; isDefault?: boolean };
 
 /** High effort, the Director's default, when the model has it; Codex defaults to Low. */
 const effort = (model: Listed): ReasoningLevel => (model.supportedReasoningEfforts.some(({ reasoningEffort }) => reasoningEffort === "high") ? "high" : model.defaultReasoningEffort);
@@ -49,8 +49,7 @@ export const modelCheckSchema = z.object({
 });
 export type ModelCheck = z.infer<typeof modelCheckSchema>;
 
-export function checkModel(agent: { providerId: string; model: string }, lists: ReadonlyMap<string, readonly Listed[]>): ModelCheck {
-  // The bar: the newest version any list shows, never below what was newest when this shipped.
+function newestVersions(lists: ReadonlyMap<string, readonly Listed[]>): Map<Family, number> {
   const newest = new Map<Family, number>(FAMILIES.map((family) => [family, family.floor]));
   for (const models of lists.values()) {
     for (const { id } of models) {
@@ -58,6 +57,11 @@ export function checkModel(agent: { providerId: string; model: string }, lists: 
       if (known && known.version > (newest.get(known.family) ?? 0)) newest.set(known.family, known.version);
     }
   }
+  return newest;
+}
+
+export function checkModel(agent: { providerId: string; model: string }, lists: ReadonlyMap<string, readonly Listed[]>): ModelCheck {
+  const newest = newestVersions(lists);
   const isNewest = (model: string, family: Family) => {
     const known = read(model);
     return known?.family === family && known.version >= (newest.get(family) ?? 0);
@@ -74,4 +78,29 @@ export function checkModel(agent: { providerId: string; model: string }, lists: 
     return [];
   });
   return { problem, name: listed?.displayName ?? agent.model, picks };
+}
+
+/** Pick the strongest default harness + model from authenticated harnesses (home frontier -> any frontier -> older frontier -> harness default). */
+export function pickDefaultAgent(readyProviders: readonly string[], lists: ReadonlyMap<string, readonly Listed[]>): z.infer<typeof agentSchema> | null {
+  const ready = readyProviders.filter((id) => (lists.get(id)?.length ?? 0) > 0);
+  if (ready.length === 0) return null;
+  const newest = newestVersions(lists);
+  const candidates = ready.flatMap((providerId, rank) =>
+    (lists.get(providerId) ?? []).flatMap((item) => {
+      const model = item.model || item.id;
+      const known = read(model);
+      if (!known) return [];
+      const atBar = known.version >= (newest.get(known.family) ?? 0);
+      const isHome = providerId === known.family.home;
+      const tier = atBar && known.family.pick && isHome ? 0 : atBar && known.family.pick ? 1 : atBar ? 2 : 3;
+      return [{ providerId, model, item, tier, family: FAMILIES.indexOf(known.family), isHome, rank, version: known.version }];
+    }),
+  );
+  candidates.sort((a, b) => a.tier - b.tier || a.family - b.family || Number(b.isHome) - Number(a.isHome) || a.rank - b.rank || b.version - a.version || a.model.length - b.model.length);
+  const picked = candidates[0];
+  if (picked) return { providerId: picked.providerId, model: picked.model, reasoningLevel: effort(picked.item) };
+  const providerId = ready[0]!;
+  const models = lists.get(providerId)!;
+  const fallback = models.find((item) => item.isDefault) ?? models[0]!;
+  return { providerId, model: fallback.model || fallback.id, reasoningLevel: effort(fallback) };
 }

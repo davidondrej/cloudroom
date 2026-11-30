@@ -1,10 +1,12 @@
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readlinkSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -39,6 +41,7 @@ import { SdkSession } from "../sdk-session.js";
 import {
   type BuildSessionOptionsArgs,
   buildSessionOptions,
+  claudeTempDir,
   macUserTempDirs,
 } from "../session-options.js";
 import {
@@ -1396,6 +1399,58 @@ describe("bridge", () => {
       withPlatform("darwin", () => macUserTempDirs(() => reported)),
     ).toEqual([]);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "keeps Claude's temp files off a smaller /tmp volume (#2912)",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "claude-temp-dir-"));
+      const env = { HOME: root, ROOM_THREAD_STORAGE: join(root, "thr_1") };
+      const volumes =
+        (tmpFree: number, sameVolume = false) =>
+        (path: string) =>
+          path === "/tmp"
+            ? { id: sameVolume ? 1 : 2, free: tmpFree }
+            : { id: 1, free: 1_000 };
+      try {
+        withPlatform("linux", () => {
+          expect(claudeTempDir(env, volumes(5_000))).toBeUndefined();
+          expect(claudeTempDir(env, volumes(10, true))).toBeUndefined();
+          expect(existsSync(join(root, "thr_1/.cache"))).toBe(false);
+          expect(claudeTempDir(env, volumes(10))).toBe(
+            join(root, "thr_1/.cache/claude-tmp"),
+          );
+          expect(
+            claudeTempDir({ ...env, TMPDIR: "/scratch" }, volumes(10)),
+          ).toBeUndefined();
+          mkdirSync(join(root, ".claude"));
+          writeFileSync(
+            join(root, ".claude/settings.json"),
+            '{"env":{"TMPDIR":0}}',
+          );
+          expect(claudeTempDir(env, volumes(10))).toBeUndefined();
+          mkdirSync(join(root, "thr_2/.cache"), { recursive: true });
+          writeFileSync(join(root, "thr_2/.cache/claude-tmp"), "");
+          const storage = {
+            HOME: join(root, "thr_2"),
+            ROOM_THREAD_STORAGE: join(root, "thr_2"),
+          };
+          expect(claudeTempDir(storage, volumes(10))).toBeUndefined();
+          mkdirSync(join(root, "elsewhere"));
+          mkdirSync(join(root, "thr_3"));
+          symlinkSync(join(root, "elsewhere"), join(root, "thr_3/.cache"));
+          const linked = {
+            HOME: join(root, "thr_3"),
+            ROOM_THREAD_STORAGE: join(root, "thr_3"),
+          };
+          expect(claudeTempDir(linked, volumes(10))).toBeUndefined();
+          expect(existsSync(join(root, "elsewhere/claude-tmp"))).toBe(false);
+          expect(claudeTempDir(storage, volumes(10))).toBeUndefined();
+        });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   describe("Bash canUseTool policy", () => {
     const WORKSPACE_AUTO_DENY_POLICY = {
@@ -4648,6 +4703,10 @@ describe("bridge", () => {
     const close = vi
       .spyOn(SdkSession.prototype, "closeGracefully")
       .mockRejectedValueOnce(new Error(stopError));
+    // A tool the old Claude left keeps the turn's retry unconfirmed (#3108).
+    const retry = vi
+      .spyOn(SdkSession.prototype, "stop")
+      .mockRejectedValueOnce(new Error(stopError));
     // Only Windows holds a failed stop and retries it (#2228).
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...platform, value: "win32" });
@@ -4670,13 +4729,16 @@ describe("bridge", () => {
         description: "npm run dev",
       } as unknown as SDKMessage);
       await bridge.flushWork();
-      const endedTasks = () =>
-        assembleCapturedThreadEvents(bridge.messages, "claude-code").flatMap(
-          (event) =>
-            event.type === "item/backgroundTask/completed"
-              ? [event.item.taskStatus]
-              : [],
+      // Each completion's status, marked "new" when it isn't the first task's item.
+      const endedTasks = () => {
+        const events = assembleCapturedThreadEvents(bridge.messages, "claude-code");
+        const firstId = events.find((event) => event.type === "item/started")?.item.id;
+        return events.flatMap((event) =>
+          event.type === "item/backgroundTask/completed"
+            ? [`${event.item.id === firstId ? "" : "new "}${event.item.taskStatus}`]
+            : [],
         );
+      };
       // Stop on an idle thread releases Claude and its background commands.
       const stop = {
         threadId,
@@ -4710,17 +4772,39 @@ describe("bridge", () => {
       await expect(readNextPromptText(getLatestQueryCall())).resolves.toBe(
         "After unarchive",
       );
+      // main failed every turn here: "...Restart Cloudroom to try again."
       expect((await bridge.waitForResponse(3)).error).toBeUndefined();
-      // The retried stop confirmed the old Claude ended, and its command with it.
+      // The new Claude can't see the old command: it ends on its own item.
       expect(endedTasks()).toEqual(["stopped"]);
 
+      // The new Claude reuses the key. The old stop, confirmed later, never touches it.
+      queries[1]?.emit({
+        type: "system",
+        subtype: "task_started",
+        session_id: "provider-failed-stop",
+        task_id: "task-1",
+        task_type: "local_bash",
+        description: "npm test",
+      } as unknown as SDKMessage);
+      queries[1]?.emit({
+        type: "system",
+        subtype: "task_notification",
+        session_id: "provider-failed-stop",
+        task_id: "task-1",
+        status: "completed",
+        output_file: "",
+        summary: "done",
+      } as unknown as SDKMessage);
+      await bridge.flushWork();
       bridge.sendRequest(4, "thread/stop", stop);
       await bridge.flushWork();
       queries[1]?.finish();
       await bridge.waitForResponse(4);
+      expect(endedTasks()).toEqual(["stopped", "new completed"]);
     } finally {
       Object.defineProperty(process, "platform", platform);
       close.mockRestore();
+      retry.mockRestore();
       bridge.restore();
     }
   });

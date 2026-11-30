@@ -11,7 +11,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
     net::IpAddr,
@@ -126,14 +126,21 @@ pub struct Previews {
     /// Core's start). Monotonic, unlike the reports' own times, so a clock change can't fake a silence.
     reported: Mutex<BTreeMap<u16, Instant>>,
     reset: Mutex<Instant>,
+    /// Ports reopened while their helper reported an error (#2931): the app listens again, so that error is older than
+    /// the reopen. The preview reads pending until the helper's next report for the port.
+    reopened: Mutex<BTreeSet<u16>>,
     /// A pairing just freed for a Mac that asked for jobs waits a few seconds for it, so the device that lost it
     /// can't pair again first (#608).
     reserved: Mutex<Option<(String, Instant)>>,
     /// A hosted Cloud sandbox: the website names each one's Core `room-…` (CLOUDROOM_INSTANCE). Only these move their
     /// pairing on their own; VMs and self-hosted servers, which may use tunnels too, keep theirs (#608).
     sandbox: bool,
-    /// The computer the user picked in the chat (mac::pick, #232). Only it may pair while set. In memory only.
+    /// The computer the user picked in the chat (mac::pick, #232). Only it may pair while set.
     pinned: Mutex<Option<String>>,
+    /// The computer the user picked with Remember, saved in `pinned.json` so a Core restart keeps it (#3007). It pins
+    /// the pairing again only when a Mac command needs it, so until then pairing and previews work as without a pick.
+    /// A plain pick while it is away pins another computer for that task, and this stays.
+    remembered: Mutex<Option<String>>,
 }
 #[derive(Debug)]
 pub struct Failure(StatusCode, String);
@@ -231,6 +238,11 @@ impl Previews {
         } else {
             Saved::default()
         };
+        // Only a pick with Remember is saved (#3007).
+        let remembered = (setup.as_ref())
+            .and_then(|_| fs::read(directory.join("pinned.json")).ok())
+            .and_then(|bytes| serde_json::from_slice::<String>(&bytes).ok())
+            .filter(|device| valid_device(device));
         Ok(Arc::new(Self {
             directory,
             setup: Mutex::new(setup),
@@ -243,8 +255,10 @@ impl Previews {
             checked_in: Mutex::default(),
             reported: Mutex::default(),
             reset: Mutex::new(Instant::now()),
+            reopened: Mutex::default(),
             reserved: Mutex::default(),
             pinned: Mutex::default(),
+            remembered: Mutex::new(remembered),
             sandbox: config
                 .instance
                 .as_deref()
@@ -277,16 +291,7 @@ impl Previews {
         let Some(holder) = saved.devices.keys().next().cloned() else {
             return false;
         };
-        // Tunnels open per request, so an idle preview tab shows only as the helper's report, about every 10 s.
-        let browsing =
-            self.tunnels
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|live| live.device == holder && !live.task.is_finished())
-                || self.reports.lock().unwrap().values().any(|(at, r)| {
-                    r.device == holder && now().saturating_sub(*at) <= BROWSING_SECONDS
-                });
+        let browsing = self.browsing(&holder);
         let checked_in = self
             .checked_in
             .lock()
@@ -308,6 +313,26 @@ impl Previews {
         let _ = self.disconnect(|live| live.device == holder);
         true
     }
+    /// Whether `holder` has a preview open. Tunnels open per request, so an idle preview tab shows only as the
+    /// helper's report, about every 10 s.
+    fn browsing(&self, holder: &str) -> bool {
+        (self.tunnels.lock().unwrap())
+            .iter()
+            .any(|live| live.device == holder && !live.task.is_finished())
+            || self
+                .reports
+                .lock()
+                .unwrap()
+                .values()
+                .any(|(at, r)| r.device == holder && now().saturating_sub(*at) <= BROWSING_SECONDS)
+    }
+    /// The device that holds the pairing, unless it is `device`, and whether it has a preview open.
+    pub(crate) fn other_holder(&self, device: &str) -> Option<(String, bool)> {
+        let holder = (self.saved.lock().unwrap().devices.keys().next().cloned())
+            .filter(|holder| holder != device)?;
+        let browsing = self.browsing(&holder);
+        Some((holder, browsing))
+    }
     /// A hosted sandbox's paired device and when it last paired since Core started, for `mac` diagnostics (#2641).
     pub(crate) fn holder_seen(&self) -> Option<(String, Option<Instant>)> {
         let holder = self.saved.lock().unwrap().devices.keys().next().cloned()?;
@@ -320,12 +345,33 @@ impl Previews {
     pub(crate) fn pinned(&self) -> Option<String> {
         self.pinned.lock().unwrap().clone()
     }
-    /// Pins the computer the user picked, or clears the pin, and frees the pairing from any other device so the picked
-    /// one pairs on its next try. Returns the device it was freed from. The user's pick is the confirmation that
-    /// replacing a pairing needs (docs/scopes/local-access.md), so this applies to VMs too.
-    pub(crate) fn pin(&self, device: Option<&str>) -> Option<String> {
-        *self.pinned.lock().unwrap() = device.map(str::to_owned);
-        let device = device?;
+    /// The computer the user picked with Remember (#3007).
+    pub(crate) fn remembered(&self) -> Option<String> {
+        self.remembered.lock().unwrap().clone()
+    }
+    /// Ends the picks of `device`, here and on disk, unless the user has picked another computer since.
+    pub(crate) fn unpin(&self, device: &str) {
+        let mut pinned = self.pinned.lock().unwrap();
+        if pinned.as_deref() == Some(device) {
+            *pinned = None;
+        }
+        let mut remembered = self.remembered.lock().unwrap();
+        if remembered.as_deref() == Some(device) {
+            *remembered = None;
+            let _ = fs::remove_file(self.directory.join("pinned.json"));
+        }
+    }
+    /// Pins the computer the user picked and frees the pairing from any other device so the picked one pairs on its
+    /// next try. Returns the device it was freed from. The user's pick is the confirmation that replacing a pairing
+    /// needs (docs/scopes/local-access.md), so this applies to VMs too.
+    pub(crate) fn pin(&self, device: &str, remember: bool) -> Option<String> {
+        *self.pinned.lock().unwrap() = Some(device.to_owned());
+        // Saved only with Remember, so a Core restart (a sandbox's sleep) keeps it. A plain pick leaves it as it was.
+        if remember {
+            let mut remembered = self.remembered.lock().unwrap();
+            *remembered = Some(device.to_owned());
+            let _ = atomic(&self.directory.join("pinned.json"), &device);
+        }
         let mut saved = self.saved.lock().unwrap();
         let holder = saved.devices.keys().next().cloned()?;
         if holder == device {
@@ -351,6 +397,7 @@ impl Previews {
     }
     fn clear_reports(&self) {
         self.reports.lock().unwrap().clear();
+        self.reopened.lock().unwrap().clear();
         *self.reset.lock().unwrap() = Instant::now();
     }
     /// The device that holds this sandbox's pairing, shortened for diagnostics.
@@ -449,6 +496,20 @@ impl Previews {
             )
         })?;
         let mut saved = self.saved.lock().unwrap();
+        // The app listens again, so an error its helper reported is from before: wait for the helper's next check (#2931).
+        let failing = saved.previews.get(&port).is_some_and(|entry| {
+            let reports = self.reports.lock().unwrap();
+            let mut fresh = reports.values().filter(|(at, r)| {
+                r.port == port
+                    && r.generation == entry.generation
+                    && now().saturating_sub(*at) <= FRESH_SECONDS
+            });
+            fresh.clone().all(|(_, r)| r.local_port.is_none())
+                && fresh.any(|(_, r)| r.error.is_some())
+        });
+        if failing {
+            self.reopened.lock().unwrap().insert(port);
+        }
         if !saved.previews.contains_key(&port) {
             let mut next = saved.clone();
             let generation = format!(
@@ -491,6 +552,7 @@ impl Previews {
             .filter(|(_, r)| r.port == port && r.generation == entry.generation);
         let last = mine.clone().map(|(at, _)| now().saturating_sub(*at)).min();
         let active = mine.filter(|(at, _)| now().saturating_sub(*at) <= FRESH_SECONDS);
+        let reopened = self.reopened.lock().unwrap().contains(&port);
         // Say which wait it is (#1060). Reports for an older generation are refused, so none are stored.
         let pending = match last {
             None if saved.devices.is_empty() => {
@@ -501,6 +563,7 @@ impl Previews {
             Some(age) if age > FRESH_SECONDS => format!(
                 "The paired Mac stopped reporting this preview {age} seconds ago, so it may be asleep or offline"
             ),
+            Some(_) if reopened => "The paired Mac hasn't checked this preview since it was reopened (it checks every 10 seconds)".into(),
             Some(_) => "The paired Mac is still opening its tunnel to this preview".into(),
         } + "; check again with room-cli preview status";
         // A helper that kept pairing all along but hasn't reported this preview for SILENT is online (#1839).
@@ -527,7 +590,7 @@ impl Previews {
             None => pending,
         };
         let ready = active.clone().find(|(_, r)| r.local_port.is_some());
-        let error = active.filter_map(|(_, r)| r.error.as_ref()).next();
+        let error = (active.filter_map(|(_, r)| r.error.as_ref()).next()).filter(|_| !reopened);
         let url = ready.map(|(_, r)| {
             format!(
                 "http://p{port}-{}.localhost:{}",
@@ -631,6 +694,8 @@ impl Previews {
         next.devices.remove(device);
         self.save(&next)?;
         *saved = next;
+        // A computer that signed out no longer holds the user's pick, so their other computers may pair.
+        self.unpin(device);
         self.clear_reports();
         self.disconnect(|live| live.device == device)?;
         Ok(json!({"revoked":true}))
@@ -665,6 +730,7 @@ impl Previews {
             .lock()
             .unwrap()
             .insert(input.port, Instant::now());
+        self.reopened.lock().unwrap().remove(&input.port);
         self.reports
             .lock()
             .unwrap()
@@ -1076,6 +1142,91 @@ fn only_the_forwarded_loopback_listener_proves_ownership() {
     assert!(!agent_listener(port, uid + 1).unwrap());
     let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     assert!(agent_listener(wildcard.local_addr().unwrap().port(), uid).unwrap());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn reopening_a_failed_preview_checks_it_again() {
+    // #2931: after a sleep the helper reported the app down; the app listens again and the agent reopens the preview.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let name = format!(
+        "cloudroom-previews-{}-{}",
+        std::process::id(),
+        nanos.as_nanos()
+    );
+    let directory = std::env::temp_dir().join(name);
+    fs::create_dir(&directory).unwrap(); // Fails rather than reuse a folder this test didn't make.
+    let setup = Setup {
+        socket: "/nonexistent/preview.sock".into(),
+        host: None,
+        port: 0,
+        host_key_file: PathBuf::new(),
+        agent_uid: fs::metadata("/proc/self").unwrap().uid(),
+        tunnel: true,
+    };
+    let previews = Previews {
+        directory: directory.clone(),
+        setup: Mutex::new(Some(setup)),
+        saved: Mutex::default(),
+        reports: Mutex::default(),
+        tunnels: Mutex::default(),
+        core_port: 1,
+        active: AtomicU64::new(0),
+        pairing_seen: Mutex::default(),
+        checked_in: Mutex::default(),
+        reported: Mutex::default(),
+        reset: Mutex::new(Instant::now()),
+        reopened: Mutex::default(),
+        reserved: Mutex::default(),
+        sandbox: true,
+        pinned: Mutex::default(),
+        remembered: Mutex::default(),
+    };
+    let device = "a".repeat(32);
+    let key = format!("ssh-ed25519 {}", "A".repeat(68));
+    previews
+        .saved
+        .lock()
+        .unwrap()
+        .devices
+        .insert(device.clone(), key);
+    let app = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = app.local_addr().unwrap().port();
+    let report = |generation: &Value, error: Option<&str>| {
+        let (local_port, error) = (error.is_none().then_some(4000), error.map(Into::into));
+        let generation = generation.as_str().unwrap().to_owned();
+        let device = device.clone();
+        previews
+            .report(Report {
+                device,
+                generation,
+                port,
+                local_port,
+                error,
+            })
+            .unwrap();
+    };
+    let first = previews.register(port).await.unwrap();
+    report(&first["generation"], Some("Cloud HTTP server unavailable"));
+    // The same preview, pending until the helper checks it again; its next report decides.
+    let reopened = previews.register(port).await.unwrap();
+    assert_eq!(reopened["generation"], first["generation"]);
+    assert_eq!(reopened["state"], "pending", "{reopened}");
+    report(&first["generation"], None);
+    assert_eq!(previews.register(port).await.unwrap()["state"], "ready");
+    // An error the helper confirms after the reopen still reaches the agent.
+    report(&first["generation"], Some("Cloud HTTP server unavailable"));
+    assert_eq!(previews.register(port).await.unwrap()["state"], "pending");
+    report(&first["generation"], Some("Cloud HTTP server unavailable"));
+    let status = previews.view(port).unwrap();
+    assert_eq!(
+        (&status["state"], &status["message"]),
+        (&json!("error"), &json!("Cloud HTTP server unavailable"))
+    );
+    previews.register(port).await.unwrap();
+    previews.close(port).unwrap();
+    assert!(previews.reopened.lock().unwrap().is_empty());
+    fs::remove_dir_all(directory).unwrap();
 }
 
 pub fn authorized_keys(registry: &Path, uid: u32) -> io::Result<()> {

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  dropOwnAppImageMountPaths,
+  dropStaleAppImageMountPaths,
   ensurePackagedUserShellPath,
   type DesktopShellPathLogger,
   type ShellPathSpawnResult,
@@ -255,5 +257,35 @@ describe("desktop shell PATH loading", () => {
       reason: "unsupported-platform",
     });
     expect(env.PATH).toBe("C:\\Windows\\System32");
+  });
+
+  it("drops only earlier AppRun roots at startup, and this app's own at the update handoff (#3010)", () => {
+    const old = "/tmp/.mount_CloudrOLD123";
+    const now = "/tmp/.mount_CloudrNEW456";
+    // Shares the old root's prefix but is another directory: it stays.
+    const sibling = `${old}x/bin`;
+    // Looks like an AppRun pair but is no AppImage mount: it stays.
+    const tool = "/opt/toolchain:/opt/toolchain/usr/sbin";
+    // Another AppImage's mount in the same folder: it stays.
+    const other = "/tmp/.mount_OtherAAAAAA:/tmp/.mount_OtherAAAAAA/usr/sbin";
+    const env: NodeJS.ProcessEnv = {
+      APPDIR: now,
+      APPIMAGE: "/home/me/Cloudroom.AppImage",
+      CLOUDROOM_SHELL_PATH: `${old}:${old}/usr/sbin:/usr/bin`,
+      LD_LIBRARY_PATH: `${now}/usr/lib:${old}/usr/lib:`,
+      PATH: `${now}:${now}/usr/sbin:${old}:${old}/usr/sbin:${sibling}:${tool}:${other}:/usr/bin`,
+    };
+
+    dropStaleAppImageMountPaths(env);
+    expect(env.PATH).toBe(
+      `${now}:${now}/usr/sbin:${sibling}:${tool}:${other}:/usr/bin`,
+    );
+    expect(env.LD_LIBRARY_PATH).toBe(`${now}/usr/lib:`);
+    expect(env.CLOUDROOM_SHELL_PATH).toBe("/usr/bin");
+
+    dropOwnAppImageMountPaths(env);
+    expect(env.PATH).toBe(`${sibling}:${tool}:${other}:/usr/bin`);
+    // Only a separator was left.
+    expect(env.LD_LIBRARY_PATH).toBeUndefined();
   });
 });

@@ -19,6 +19,9 @@ let target: { dataDir: string; version: string; isQuitting: () => boolean } | nu
 let runningFile: string | null = null;
 // Windows is shutting down or logging off. It ends our processes, which isn't a crash. macOS quits apps normally.
 let sessionEnding = false;
+// Windows confirmed it is ending the session (a cancelled shutdown never gets here).
+let sessionEnded = false;
+export const isSessionEnding = () => sessionEnded;
 let startedAt = 0;
 // Set once quitting: no more writes, but each clear still retries the delete.
 let stopped = false;
@@ -68,6 +71,7 @@ export function watchWindowCrashes(window: BrowserWindow): void {
   window.on("unresponsive", () => { unresponsiveWindows.add(id); writeRunningFile(); });
   window.on("responsive", responsive);
   window.on("closed", responsive);
+  window.on("session-end", () => { sessionEnded = true; });
   window.on("query-session-end", () => {
     sessionEnding = true;
     clearRunningFile();

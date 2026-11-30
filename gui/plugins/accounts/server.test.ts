@@ -610,3 +610,109 @@ it.each(["added", "local"])("reconciles %s Claude warnings on Reload", async (lo
     vi.unstubAllEnvs();
   }
 });
+
+// A Local thread A's limit stopped never continues on B after the user picks B when B's last read said a Local turn there
+// fails: its key was rejected (401), or its full login can't be renewed. It keeps waiting for the next switch (#2678).
+// A rejected one-year token alone doesn't count when the Local turn runs on a full login Claude Code renews.
+it.each([
+  { b: "rejected", retries: 0 },
+  { b: "login ended", retries: 0 },
+  { b: "rejected, login ended", retries: 0 },
+  { b: "rejected, full login renews", retries: 1 },
+  { b: "fine", retries: 1 },
+])(
+  "a limited thread on a switch to an account that is $b",
+  async ({ b, retries }) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+    dirs.push(dataDir);
+    const retried: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        threads: {
+          get: async () => makeThreadResponse({ providerId: "claude-code" }),
+          retry: async (input) => {
+            retried.push(input);
+            return {} as never;
+          },
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h\n");
+    const home = path.join(dataDir, "plugins", "accounts");
+    await fs.mkdir(path.join(home, "secrets"), { recursive: true });
+    for (const id of ["a", "b"])
+      await fs.writeFile(
+        path.join(home, "secrets", `${id}.json`),
+        JSON.stringify({ accessToken: id, refreshToken: "", expiresAt: null }),
+      );
+    await fs.mkdir(path.join(home, "profiles", "pb"), { recursive: true });
+    await fs.writeFile(
+      path.join(home, "profiles", "pb", ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "b",
+          refreshToken: "r",
+          expiresAt: 1,
+          refreshTokenExpiresAt: b.endsWith("login ended") ? 1 : null,
+        },
+      }),
+    );
+    await bb.storage.kv.set("accounts:v1", [
+      account("a"),
+      { ...account("b"), profile: b.includes("login") ? "pb" : null },
+    ]);
+    // B is in use first, so its own read runs at start.
+    await bb.storage.kv.set("order:v1", { "claude-code": ["b", "a"] });
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) =>
+      url.endsWith("/v1/messages") &&
+      new Headers(init.headers).get("authorization") === "Bearer b" &&
+      b.startsWith("rejected")
+        ? new Response(null, { status: 401 })
+        : new Response("{}", {
+            headers: { "anthropic-ratelimit-unified-7d-utilization": "0.1" },
+          }),
+    );
+    try {
+      await plugin(bb);
+      await vi.waitFor(async () => {
+        const rows = (await harness.callRpc("accounts.list", {
+          provider: "claude-code",
+        })) as { id: string; signedOut: boolean; localSignedOut: boolean }[];
+        expect(rows.find((row) => row.id === "b")).toMatchObject({
+          signedOut: b !== "fine",
+          localSignedOut: retries === 0,
+        });
+      });
+      await harness.callRpc("accounts.use", {
+        provider: "claude-code",
+        id: "a",
+      });
+      await harness.resolveProviderEnv("claude-code", {
+        threadId: "t",
+        projectId: "p",
+        hostId: "h",
+      });
+      await harness.emitThreadEvent(
+        "turn.failed",
+        makeTurnFailedEvent({
+          threadId: "t",
+          errorInfo: {
+            category: "rate-limit",
+            providerCode: null,
+            httpStatusCode: 429,
+          },
+        }),
+      );
+      await harness.callRpc("accounts.use", {
+        provider: "claude-code",
+        id: "b",
+      });
+      expect(retried).toHaveLength(retries);
+    } finally {
+      await harness.dispose();
+      vi.unstubAllGlobals();
+    }
+  },
+);

@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -32,6 +32,9 @@ const ANSWER: Duration = Duration::from_secs(5 * 60);
 const ONE_TASK: Duration = Duration::from_secs(60);
 /// How long a command waits for the picked computer to pair and connect.
 pub(super) const PICKED: Duration = Duration::from_secs(45);
+/// How long a command waits for a remembered computer that isn't online, as after a Wi-Fi change or a closed lid.
+/// Tests wait 2 s.
+const BACK: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// Record streams from apps that can show the card send this header. Older apps can't, so they never get asked.
 pub(crate) const HEADER: &str = "x-cloudroom-computer-pick";
 
@@ -52,8 +55,6 @@ pub struct Picks {
     pending: Mutex<HashMap<String, Pending>>,
     /// Open record streams per session from apps that show the card.
     streams: Mutex<HashMap<String, usize>>,
-    /// The user ticked Remember for the pinned computer.
-    remember: AtomicBool,
     next: AtomicU64,
 }
 #[derive(Deserialize)]
@@ -176,29 +177,63 @@ fn summary(run: &super::Run) -> (&'static str, String) {
 /// command as before: one computer, a pick that still holds, or no app that can show the card.
 pub(super) async fn choose(m: &Manager, peer: Peer, run: &super::Run) -> Result<Option<Duration>> {
     let mac = &m.mac;
-    let online = online(mac);
+    let mut online = online(mac);
+    let remembered = m.previews.remembered();
     if let Some(pinned) = m.previews.pinned() {
         if online.iter().any(|(d, _, _)| *d == pinned) {
-            let recent = (mac.ended.lock().unwrap()).is_some_and(|at| at.elapsed() < ONE_TASK)
+            // With a remembered computer, a plain pick covers only its own task's next step, a big copy's next piece.
+            let task = if remembered.is_some() {
+                super::GRACE
+            } else {
+                ONE_TASK
+            };
+            let recent = (mac.ended.lock().unwrap()).is_some_and(|at| at.elapsed() < task)
                 || mac.waiting.load(Ordering::Relaxed) > 1;
-            if mac.pick.remember.load(Ordering::Relaxed) || recent {
+            if remembered.as_ref() == Some(&pinned) || recent {
                 return Ok(None);
             }
-        } else if online.len() < 2 {
-            // The picked computer is gone and only one is left: no choice to make.
-            m.previews.pin(None);
+        } else if online.len() < 2 && remembered.is_none() {
+            // The picked computer is gone and at most one is left: no choice to make.
+            m.previews.unpin(&pinned);
             return Ok(None);
         }
     }
+    // Nothing guesses a remembered computer is gone (#3007): one that isn't online gets time to come back.
+    let away = match remembered {
+        Some(device) => {
+            match tokio::time::timeout(BACK, until(m, &device, || is_online(m, &device))).await {
+                // A sign-out or another card's new pick ended the wait: the command runs as that left it.
+                Ok(false) => return Ok(None),
+                // Back, or a plain pick of another computer is over: the remembered one runs it without asking.
+                Ok(true) if movable(m, &device) => return Ok(pin(m, &device, false)),
+                _ => {}
+            }
+            // Away, or back but taking the pairing would cut another computer's previews: the user picks a computer
+            // that is online, or this one to keep waiting. Listed too, as apps show only cards with two or more.
+            online = self::online(mac);
+            if !online.iter().any(|(d, _, _)| *d == device) {
+                let os = (mac.os.lock().unwrap().clone()).filter(|(d, _)| *d == device);
+                online.push((device.clone(), mac.name_of(&device), os.map(|(_, os)| os)));
+            }
+            Some(device)
+        }
+        None => None,
+    };
+    // With no card to ask, a remembered computer's command fails as for any offline paired one, naming it. One whose
+    // stream is open but went quiet still gets it, as any paired computer's does.
+    let unasked = || match &away {
+        Some(device) if !streaming(m, device) => Err(unavailable(m, device)),
+        _ => Ok(None),
+    };
     if online.len() < 2 {
-        return Ok(None);
+        return unasked();
     }
     let Some(session) = peer
         .1
         .and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)))
         .filter(|s| mac.pick.streams.lock().unwrap().contains_key(s))
     else {
-        return Ok(None);
+        return unasked();
     };
     let id = format!(
         "pick-{}-{}",
@@ -230,15 +265,22 @@ pub(super) async fn choose(m: &Manager, peer: Peer, run: &super::Run) -> Result<
     if m.note(&session, "computer_pick", open).is_err()
         || tokio::time::timeout(UNSEEN, seen).await.is_err()
     {
-        return Ok(None);
+        return unasked();
     }
-    let answer = match tokio::time::timeout(ANSWER, answer).await {
-        Ok(Ok(answer)) => answer,
-        _ => {
-            return Err(conflict(
-                "The user didn't pick which computer runs this. Continue cloud work and ask them, or try again later.",
-            ));
-        }
+    // A remembered computer that comes back before the user answers closes the card and runs it, as helpers that
+    // didn't wake this sandbox find it within a minute or so.
+    let away = away.as_deref().unwrap_or_default();
+    let back = until(m, away, || is_online(m, away) && movable(m, away));
+    let answer = tokio::select! {
+        answer = tokio::time::timeout(ANSWER, answer) => match answer {
+            Ok(Ok(answer)) => answer,
+            _ => {
+                return Err(conflict(
+                    "The user didn't pick which computer runs this. Continue cloud work and ask them, or try again later.",
+                ));
+            }
+        },
+        back = back, if !away.is_empty() => return Ok(back.then(|| pin(m, away, false)).flatten()),
     };
     let Some(device) = answer
         .computer
@@ -249,16 +291,71 @@ pub(super) async fn choose(m: &Manager, peer: Peer, run: &super::Run) -> Result<
             "The user chose not to run this on their computer. Continue without it.",
         ));
     };
-    mac.pick.remember.store(answer.remember, Ordering::Relaxed);
-    if let Some(from) = m.previews.pin(Some(&device)) {
+    Ok(pin(m, &device, answer.remember))
+}
+
+/// Waits until `ready` (true) or until `device` is no longer remembered (false): a sign-out, another card's new pick.
+async fn until(m: &Manager, device: &str, ready: impl Fn() -> bool) -> bool {
+    let mut changed = m.mac.changed.subscribe();
+    loop {
+        if m.previews.remembered().as_deref() != Some(device) {
+            return false;
+        }
+        if ready() {
+            return true;
+        }
+        tokio::select! {
+            _ = changed.changed() => {},
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+        }
+    }
+}
+
+fn is_online(m: &Manager, device: &str) -> bool {
+    online(&m.mac).iter().any(|(d, _, _)| d == device)
+}
+
+/// Whether `device`'s helper holds the job stream, even one that went quiet.
+fn streaming(m: &Manager, device: &str) -> bool {
+    (m.mac.helper.lock().unwrap())
+        .as_ref()
+        .is_some_and(|h| h.device == device)
+}
+
+/// Whether the pairing may move to `device` on its own, by #608's rules: the computer that holds it has no preview
+/// open and isn't the Mac the user sends prompts from. Only a pick in the card moves it from those.
+fn movable(m: &Manager, device: &str) -> bool {
+    let using = m.mac.using.lock().unwrap().clone();
+    (m.previews.other_holder(device))
+        .is_none_or(|(holder, browsing)| !browsing && using.as_deref() != Some(holder.as_str()))
+}
+
+/// The usual refusal for an offline paired Mac, naming the remembered computer the user picked for this thread.
+fn unavailable(m: &Manager, device: &str) -> Failure {
+    let name = m.mac.name_of(device).map_or_else(
+        || " This sandbox uses the computer the user picked for this thread.".to_owned(),
+        |name| format!(" This sandbox uses the Mac \"{name}\"."),
+    );
+    // Online but kept off the pairing by the Mac sending prompts or one with a preview open: not offline.
+    let text = if is_online(m, device) {
+        "Mac unavailable: the computer picked for this thread is online, but another computer holds this sandbox \
+         because it sends prompts here or has a preview open. Continue cloud work; the user can send a prompt from \
+         the picked computer, then try again."
+    } else {
+        super::UNAVAILABLE
+    };
+    Failure(StatusCode::CONFLICT, format!("{text}{name}"))
+}
+
+/// Pins the pairing to `device`. Some(wait) when the command should wait that long for it to connect.
+fn pin(m: &Manager, device: &str, remember: bool) -> Option<Duration> {
+    let mac = &m.mac;
+    if let Some(from) = m.previews.pin(device, remember) {
         mac.moved(from);
     }
     // The Mac app the user is on connects at once; another computer on its next try, within about 30 s.
     mac.check.store(true, Ordering::Relaxed);
-    let connected = (mac.helper.lock().unwrap())
-        .as_ref()
-        .is_some_and(|h| h.device == device);
-    Ok((!connected).then_some(PICKED))
+    (!streaming(m, device)).then_some(PICKED)
 }
 
 /// The card names each computer by the start of its helper device ID, enough to tell one account's computers apart.

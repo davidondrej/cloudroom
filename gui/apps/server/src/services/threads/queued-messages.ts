@@ -66,6 +66,8 @@ import { attemptDispatch } from "./dispatch-attempt.js";
 import {
   deliverQueuedParentNotice,
   isChildInteractionSettled,
+  isHeardChildTell,
+  isStaleChildReport,
 } from "./child-thread-notifications.js";
 import { isUndoneQueuedOwnershipNotice } from "./thread-ownership.js";
 import {
@@ -96,6 +98,7 @@ import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
 import { isHardQueueHeld } from "./thread-parent.js";
 import { hasLiveThreadStopInFlight } from "./thread-lifecycle.js";
 import { ThreadContextClearInProgressError } from "./thread-context-mutation-guard.js";
+import { assertWorktreeCheckout } from "../environments/environment-engine.js";
 
 interface SendQueuedMessageArgs {
   claimPolicy: QueuedThreadMessageClaimPolicy;
@@ -446,8 +449,10 @@ async function sendClaimedQueuedMessage(
 
 /**
  * Drops a claimed child needs-attention notice whose interaction settled
- * while it waited, or an ownership notice whose change was undone (#2281), so
- * the automatic drain doesn't wake the parent for nothing.
+ * while it waited, an ownership notice whose change was undone (#2281), a
+ * report whose tell the parent took in a turn that completed (#2671), or a
+ * stale report (F#5952), so the automatic drain doesn't wake the parent for
+ * nothing.
  * The caller moves on to the next row itself, which keeps the order (#2452).
  */
 function dropSettledChildNotice(
@@ -464,7 +469,9 @@ function dropSettledChildNotice(
   }
   if (
     !isChildInteractionSettled(deps.db, notice.interactionId) &&
-    !isUndoneQueuedOwnershipNotice(claimed, notice)
+    !isUndoneQueuedOwnershipNotice(claimed, notice) &&
+    !isHeardChildTell(deps.db, claimed.threadId, notice.toldRequest) &&
+    !isStaleChildReport(deps.db, claimed, notice)
   )
     return false;
   const dropped = deps.db.transaction(
@@ -633,6 +640,18 @@ export async function sendQueuedMessage(
   args: SendQueuedMessageArgs,
 ): Promise<ThreadQueuedMessage> {
   const sendNow = args.claimPolicy.kind === "explicit-send";
+  // Send now hears it even while a compaction would hold the row (#2876).
+  // An unknown message still gets its 404 from the claim below.
+  const owner =
+    sendNow &&
+    getQueuedThreadMessage(deps.db, args.queuedMessageId)?.threadId ===
+      args.threadId
+      ? getThread(deps.db, args.threadId)
+      : null;
+  const environment = owner?.environmentId
+    ? getEnvironment(deps.db, owner.environmentId)
+    : null;
+  if (environment) assertWorktreeCheckout(deps, environment);
   const queuedMessage = claimQueuedThreadMessageForSend(deps, args);
   if (queuedMessage === null) {
     const existing = getQueuedThreadMessage(deps.db, args.queuedMessageId);
@@ -669,13 +688,13 @@ export async function sendQueuedMessage(
     );
   } catch (error) {
     releaseClaim(deps, queuedMessage);
+    const wait = parseStoredQueuedThreadMessageWaitingOn(queuedMessage)?.kind;
     if (
       isQueuedMessageAutoSendPausedError(error) &&
-      parseStoredQueuedThreadMessageWaitingOn(queuedMessage)?.kind ===
-        "host-offline"
+      (wait === "host-offline" || wait === "turn-starting")
     ) {
-      // The host is back and Stop holds the report now: it waits on the
-      // thread, not on a reconnect that already happened (#917).
+      // The host is back, or the turn started, and Stop holds the report now:
+      // it waits on the thread, not on what already happened (#917, #2253).
       setQueuedThreadMessageWaitingOn(deps.db, deps.hub, {
         id: queuedMessage.id,
         threadId: queuedMessage.threadId,
@@ -803,7 +822,8 @@ export function queuedMessageAwaitingAcknowledgementError(): ApiError {
 
 export async function sendNextQueuedMessageIfPresent(
   deps: LoggedPendingInteractionWorkSessionDeps,
-  args: { threadId: string },
+  /** `notices`: only the oldest notice, as a fresh one's wake (#2253). */
+  args: { threadId: string; notices?: boolean },
 ): Promise<boolean> {
   const initialThread = getThread(deps.db, args.threadId);
   if (!isQueuedMessageAutoSendCandidate(initialThread)) {
@@ -814,10 +834,17 @@ export async function sendNextQueuedMessageIfPresent(
     deps.db,
     deps.hub,
     args.threadId,
-    createAutomaticQueuedMessageEligibility(deps, {
-      now: Date.now(),
-      thread: initialThread,
-    }),
+    args.notices
+      ? (row) =>
+          row.systemNotice !== null &&
+          row.failureReason === null &&
+          isNoticeWakeWait(parseStoredQueuedThreadMessageWaitingOn(row)?.kind) &&
+          isNoticeWakeStatus(initialThread.status) &&
+          !hasLiveThreadStopInFlight(initialThread.id)
+      : createAutomaticQueuedMessageEligibility(deps, {
+          now: Date.now(),
+          thread: initialThread,
+        }),
   );
   if (!nextQueuedMessage) {
     return false;
@@ -879,7 +906,79 @@ export async function sendNextQueuedMessageIfPresent(
     }
     throw error;
   }
+  if (nextQueuedMessage.systemNotice !== null && thread.status !== "active") {
+    joinNoticesToStartingTurn(deps, nextQueuedMessage);
+  }
   return true;
+}
+
+/**
+ * A parent a fresh notice's wake may start a turn on. A starting or pending
+ * one refuses the turn, which would fail the older notice for good.
+ */
+export function isNoticeWakeStatus(status: Thread["status"]): boolean {
+  return status === "idle" || status === "error";
+}
+
+/** Waits a fresh notice's wake may clear; others belong to their own drain. */
+function isNoticeWakeWait(kind: string | undefined): boolean {
+  return (
+    kind === undefined ||
+    kind === "thread-busy" ||
+    kind === "turn-starting" ||
+    kind === "stopping"
+  );
+}
+
+/**
+ * A notice that started a turn takes the notices queued right behind it, up
+ * to the next other message, into that turn in order, as an answered
+ * interaction does (#851, #2253). Each waits for the turn to start. Skipped
+ * if a later row already waits on that start: it may be this notice, parked
+ * behind them by a racing start (#1341). Skipped too once a turn started,
+ * such as one another send started while this notice prepared: no start is
+ * left to wait for, so they wait for its end.
+ */
+function joinNoticesToStartingTurn(
+  deps: Pick<AppDeps, "db" | "hub">,
+  sent: QueuedThreadMessageRow,
+): void {
+  if (
+    getThread(deps.db, sent.threadId)?.status !== "active" ||
+    getActiveTurnId(deps, sent.threadId) !== null
+  )
+    return;
+  const wait = (row: QueuedThreadMessageRow) =>
+    parseStoredQueuedThreadMessageWaitingOn(row)?.kind;
+  const rows = listQueuedThreadMessages(deps.db, sent.threadId).filter(
+    (row) => row.sortKey > sent.sortKey,
+  );
+  const end = rows.findIndex((row) => row.systemNotice === null);
+  const joining = rows
+    .slice(0, end === -1 ? rows.length : end)
+    .filter((row) => {
+      const kind = wait(row);
+      return (
+        row.failureReason === null &&
+        (kind === undefined || kind === "thread-busy" || kind === "stopping")
+      );
+    });
+  const first = joining[0];
+  if (
+    first === undefined ||
+    rows.some(
+      (row) => wait(row) === "turn-starting" && row.sortKey > first.sortKey,
+    )
+  )
+    return;
+  for (const row of joining) {
+    setQueuedThreadMessageWaitingOn(deps.db, deps.hub, {
+      id: row.id,
+      threadId: row.threadId,
+      waitingOn: { kind: "turn-starting" },
+      sendAt: null,
+    });
+  }
 }
 
 export function releaseStaleQueuedMessageDispatchClaims(

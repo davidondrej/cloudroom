@@ -16,7 +16,9 @@ import { ApiError } from "../../errors.js";
 import {
   destroyedHostUnavailableDetails,
   destroyedThreadEnvironmentDetails,
+  hostNotConnectedError,
   inactiveHostUnavailableDetails,
+  type HostNotConnectedStep,
   throwEnvironmentNotReady,
   throwHostUnavailable,
   throwProjectUnavailable,
@@ -28,7 +30,10 @@ type HostRow = NonNullable<ReturnType<typeof getHost>>;
 type ProjectRow = NonNullable<ReturnType<typeof getProject>>;
 type ThreadRow = NonNullable<ReturnType<typeof getThread>>;
 type StandardProject = ProjectRow & { kind: "standard" };
-type HostLookupHub = Pick<NotificationHub, "getDaemonSessionIdForHost">;
+type HostLookupHub = Pick<
+  NotificationHub,
+  "getDaemonDisconnectedAt" | "getDaemonSessionIdForHost" | "hasDaemonForHost"
+>;
 
 interface HostLookupDeps {
   db: DbConnection;
@@ -157,6 +162,7 @@ export function getNonDestroyedHostWithStatus(
 export function requireConnectedHostSession(
   deps: HostLookupDeps,
   hostId: string,
+  refusal?: HostNotConnectedStep,
 ) {
   const host = getHost(deps.db, hostId);
   if (!host) {
@@ -178,6 +184,7 @@ export function requireConnectedHostSession(
     throwHostUnavailable(502, "Host is suspended", details);
   }
   if (!session) {
+    if (refusal) throw hostNotConnectedError(deps.hub, host, details, refusal);
     throwHostUnavailable(502, "Host is not connected", details);
   }
   return session;

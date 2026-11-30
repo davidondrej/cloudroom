@@ -853,6 +853,33 @@ describe("reconcilePluginFrontends", () => {
     });
   });
 
+  it("drops an invalid default shortcut without disabling the rest of the frontend", async () => {
+    const state = createPluginFrontendReconcileState();
+    const deps = makeDeps([candidate("hello", "v1")]);
+    const mount = vi.fn();
+    deps.importModule.mockResolvedValueOnce(
+      contentScriptModule((app) => {
+        app.contentScripts.register({ id: "script", mount });
+        app.commands.register({
+          id: "open",
+          title: "Open thing",
+          defaultShortcut: { key: "K", shift: true },
+          run() {},
+        });
+      }),
+    );
+    await reconcilePluginFrontends(state, deps);
+
+    expect(mount).toHaveBeenCalledTimes(1);
+    expect(
+      deps.setRegistrations.mock.calls[0]?.[1].commandPaletteActions,
+    ).toMatchObject([{ id: "open", defaultShortcut: null }]);
+    expect(state.diagnostics.get("hello")).toMatchObject({
+      status: "active",
+      shortcutWarnings: [expect.stringContaining('"Open thing"')],
+    });
+  });
+
   it("times out a stuck async mount without preventing another plugin from activating", async () => {
     const state = createPluginFrontendReconcileState();
     const deps = makeDeps([candidate("stuck", "v1"), candidate("fine", "v1")]);

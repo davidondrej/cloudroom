@@ -8,7 +8,7 @@ import type { CloudAccountAuth } from "./account-auth.js";
 import { antigravitySignInRequired, CloudroomClient, CloudroomError } from "./client.js";
 import type { CloudChildren } from "./children.js";
 import { appRequestId } from "./cloud-threads.js";
-import { CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectFollowUp, projectInitialPrompt, type StartStep } from "./events.js";
+import { CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectFollowUp, projectInitialPrompt, startStepRunning, type StartStep } from "./events.js";
 import { CHILD_HINT, cloudForkOf, codeFromOf, FORK_HINT, startCloudFork, threadCode } from "./fork.js";
 import { macHarnessVersions } from "./harness-versions.js";
 import { hedge } from "./hedge.js";
@@ -26,7 +26,7 @@ import {
   connectionFailure,
   coreModel,
   feature,
-  harnessProfile,
+  harnessProfile, isCloudThread,
   modelPickSchema,
   publicError,
   refusal,
@@ -46,13 +46,17 @@ import {
 } from "./protocol.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
-import { CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
+import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
+import { forgetSentMessage } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { baseBranch, binding, bindings, command, commands, openBinding, projectCopyProgress, saveBinding, saveCommandState, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
 import type { CloudStream } from "./stream.js";
 import { importCodexLogin, setupSync } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
+
+/** How long a Cloud child may wait to start before its parent hears (ADR 20261128-121637). */
+const SLOW_START_MS = 10 * 60_000;
 
 /**
  * Outbox scheduler and delivery pipeline:
@@ -303,15 +307,15 @@ export class CloudDelivery {
     // Recovering a thread whose previous session vanished on a fresh sandbox: never re-run old fork/side-chat/code_from,
     // and fall back to the thread's current project & settings when there is no local first command (e.g. adopted loops).
     const recovering = recovery || !initial || (initial.command === "prompt" && initial.state !== "sending");
-    const label = `Starting ${HARNESS_NAMES[harness]}`;
+    const label = `Starting ${HARNESS_NAMES[harness]}`, issue = this.rt.state(threadId).startIssue;
     let slowTimer: ReturnType<typeof setTimeout> | undefined;
     let slowNoted = false;
     const markSlow = (note: string) => {
       slowNoted = true;
-      if (!recovering) this.messaging.progress(threadId, [{ key: "agent", text: `${label} (${note})`, status: "started" }]);
+      if (!recovering && !issue) this.messaging.progress(threadId, [{ key: "agent", text: `${label} (${note})`, status: "started" }]);
     };
     if (!recovering) {
-      this.messaging.progress(threadId, [cloudStep(Boolean(sandbox), "completed"), { key: "agent", text: label, status: "started" }]);
+      this.messaging.progress(threadId, [cloudStep(Boolean(sandbox), "completed"), { key: "agent", text: issue ? `${label} (${issue})` : label, status: "started" }]);
       // A status note only: a failed write must never escape the timer and crash the server.
       slowTimer = setTimeout(() => { try { if (!slowNoted) markSlow("taking longer than usual"); } catch { /* ignore */ } }, 8_000);
       slowTimer.unref?.();
@@ -458,7 +462,7 @@ export class CloudDelivery {
       this.rt.threadStates.set(threadId, { home: null, from: null, ...prev, session: started.sessionId, actFrom: 0, history: undefined });
       this.children.syncLabel(threadId, "switch");
     }
-    entry.refusedSince = undefined;
+    entry.startIssue = undefined; this.rt.resetStartClocks(threadId);
     const updated = binding(this.rt.host.db, threadId)!;
     const landed = this.transfers.landing(threadId, client, started, files.length > 0, workspace, workspace ? Promise.resolve() : null);
     if (copy) this.transfers.copy(client, started.code ? { ...copy, forkCode: true } : copy, landed, firstSent);
@@ -686,6 +690,8 @@ export class CloudDelivery {
       return;
     }
     if (error instanceof SandboxAsleep) { this.stream.asleep(threadId); return; }
+    // A Cloud start paused by a plan limit, credits, queue, or region block is not a silent failure.
+    if (startRefused(error) || (error instanceof CloudroomError && error.code === BUDGET_LIMIT)) forgetSentMessage(threadId);
     if (ctx.client && error instanceof CloudroomError && error.code === "storage_blocked") this.stream.measureDisk(threadId, ctx.client);
     // Core's own 404 (a codeless "session not found") keeps its words; only a stale address gets the plain ones.
     const message = stale && !(error as Error).message.endsWith("session not found") ? unreachableSandbox : publicError(error);
@@ -696,12 +702,28 @@ export class CloudDelivery {
     // A start Core refuses "for now" (a failing login or model check) retries forever. After 2 minutes of that, its
     // Cloud parent hears why, once, so it doesn't wait blind or spawn a twin (#865).
     const unstarted = !binding(this.rt.host.db, threadId)?.sessionId, live = this.rt.host.getThread(threadId);
+    // Ten minutes after its first failed try, a parent on this computer hears why a start still waits, once. The start
+    // keeps going, and a Cloud parent hears from Core (ADR 20261128-121637).
+    const parent = live?.parentThreadId ? this.rt.host.getThread(live.parentThreadId) : undefined;
+    if (unstarted && !permanent && live && !live.archivedAt && !live.deletedAt && parent && !isCloudThread(parent)) {
+      entry.unstartedSince ??= Date.now(); if (!entry.slowStartTold && Date.now() - entry.unstartedSince >= SLOW_START_MS) { entry.slowStartTold = true; this.rt.host.hooks.childNotStarted?.(threadId, message); }
+    }
     // A refusal that lands after an archive or removal starts no clock: it would outlive an unarchive.
     const startingAntigravity = ctx.step === "start" && live?.providerId === "acp-antigravity";
     const refusing = unstarted && Boolean(live && !live.archivedAt && !live.deletedAt) && error instanceof CloudroomError && error.retryable && (error.status === 409 || startingAntigravity);
     if (!refusing) entry.refusedSince = undefined;
     else if (entry.refusedSince === undefined) entry.refusedSince = Date.now();
     const stuck = refusing && Date.now() - entry.refusedSince! >= 120_000;
+    // A start that can't reach Core, from its first check on, says why on the step it waits on, not only "Reconnecting…".
+    // The cause stays until the start succeeds or fails for good, whatever fails in between (#865).
+    if (!unstarted || permanent || (stuck && startingAntigravity)) entry.startIssue = undefined;
+    else if ((ctx.step === "capabilities" || ctx.step === "start") && connectionFailure(error)) entry.startIssue = message;
+    if (entry.startIssue && isCloudProvider(live?.providerId)) {
+      const cloud = cloudStep(Boolean(sandbox)), agent = startStepRunning(this.rt.host.db, threadId, "agent");
+      if (agent || startStepRunning(this.rt.host.db, threadId, "cloud")) this.messaging.progress(threadId, [agent
+        ? { key: "agent", text: `Starting ${HARNESS_NAMES[live.providerId]} (${entry.startIssue})`, status: "started" }
+        : { ...cloud, text: `${cloud.text} (${entry.startIssue})` }]);
+    }
     if (stuck && startingAntigravity) {
       this.messaging.failStart(threadId, "Antigravity could not start. Your prompt is saved. Retry when ready.", error, ctx.step);
       entry.refusedSince = undefined;

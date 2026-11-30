@@ -9,7 +9,10 @@ import {
   countClaimedQueuedThreadMessages,
   createEventId,
   events,
+  findLastRootStoredTurnStarted,
   findStoredEventRow,
+  getLastStoredTurnRequestEvent,
+  getLatestThreadSequence,
   getEnvironment,
   getThread,
   isThreadQueueAutoSendPaused,
@@ -53,10 +56,10 @@ import { buildEnvironmentProvisionCommand } from "./thread-create-helpers.js";
 import {
   prepareProviderEnvironment,
   resolveNewWorktreeOperationContext,
-  worktreeProviderInputs,
 } from "./thread-environment-placement.js";
 import {
   appendThreadEvent,
+  getActiveTurnId,
   appendThreadEventInTransaction,
 } from "./thread-events.js";
 import { historySeed } from "./thread-harness-switch.js";
@@ -96,6 +99,14 @@ const pending = new Map<string, Request>();
 const moving = new Set<string>();
 /** Moved threads whose paused Goal goes on once their next turn, which carries the move's note, starts. */
 const heldGoals = new Map<string, number>();
+/** Threads that switched to an existing checkout mid-turn, and the last event before the switch; they resume once
+ *  that turn ends, unless a turn started since (#2906). While its continue is on its way, Stop or a project move
+ *  cancels it. */
+interface DirectorySwitch {
+  since: number;
+  cancelled: boolean;
+}
+const directorySwitches = new Map<string, DirectorySwitch>();
 
 const note = (
   deps: AppDeps,
@@ -181,6 +192,57 @@ export function requestThreadWorktreeMove(
 /** True while a running thread has a self-move queued that will auto-resume right after this turn ends. */
 export function hasPendingWorktreeAutoContinue(threadId: string): boolean {
   return pending.get(threadId)?.autoContinue === true;
+}
+
+/** `update_environment_directory` switched this thread's folder during `turnId`: resume it when that turn ends. */
+export function continueAfterDirectorySwitch(
+  deps: AppDeps,
+  threadId: string,
+  turnId: string,
+): void {
+  // Folder setup can outlast the turn that asked for it; only that turn, still running, is resumed.
+  if (
+    getThread(deps.db, threadId)?.status !== "active" ||
+    getActiveTurnId(deps, threadId) !== turnId
+  )
+    return;
+  const since = getLatestThreadSequence(deps.db, { threadId });
+  directorySwitches.set(threadId, { since, cancelled: false });
+}
+
+export function hasPendingDirectorySwitch(threadId: string): boolean {
+  return directorySwitches.has(threadId);
+}
+
+/** The user's Stop or any project move: the thread doesn't resume by itself in the folder it switched to. */
+export function cancelDirectorySwitchContinue(threadId: string): void {
+  const entry = directorySwitches.get(threadId);
+  if (entry) entry.cancelled = true;
+  directorySwitches.delete(threadId);
+}
+
+/** Runs from the thread-ready hook. A Stop, a queued message or a worktree move's resume wins. */
+export async function applyPendingDirectorySwitchContinue(
+  deps: AppDeps,
+  threadId: string,
+): Promise<void> {
+  const entry = directorySwitches.get(threadId);
+  // A wake while the switching turn still runs keeps the continue for that turn's end.
+  if (entry === undefined || getThread(deps.db, threadId)?.status === "active")
+    return;
+  try {
+    await continueAfterWorktreeMove(deps, threadId, entry);
+  } finally {
+    if (directorySwitches.get(threadId) === entry)
+      directorySwitches.delete(threadId);
+  }
+}
+
+function turnCreatedSince(deps: AppDeps, threadId: string, since: number): boolean {
+  return (
+    (getLastStoredTurnRequestEvent(deps.db, threadId)?.sequence ?? 0) > since ||
+    (findLastRootStoredTurnStarted(deps.db, { threadId })?.sequence ?? 0) > since
+  );
 }
 
 /** The note the agent's next turn must carry when its last move failed or never ran. */
@@ -393,6 +455,7 @@ function canAutoContinueAfterMove(deps: AppDeps, threadId: string): Thread | nul
 async function continueAfterWorktreeMove(
   deps: AppDeps,
   threadId: string,
+  directorySwitch?: DirectorySwitch,
 ): Promise<boolean> {
   const thread = canAutoContinueAfterMove(deps, threadId);
   if (!thread) return false;
@@ -403,7 +466,7 @@ async function continueAfterWorktreeMove(
         input: [
           {
             type: "text",
-            text: "[Cloudroom] Continue the user's request in the new worktree. If moving was the entire request, confirm the new folder briefly and stop.",
+            text: `[Cloudroom] Continue the user's request in the new ${directorySwitch ? "folder" : "worktree"}. If moving was the entire request, confirm the new folder briefly and stop.`,
             mentions: [],
             visibility: "agent-only",
           },
@@ -417,9 +480,21 @@ async function continueAfterWorktreeMove(
       originPluginId: null,
       startedOnBehalfOf: null,
       trigger: "auto-dispatch",
+      ...(directorySwitch && {
+        // Never parked in the queue, where Stop and project moves can't reach it: the thread stays idle instead.
+        dropIfDeferred: true,
+        beforeDispatch: () => {
+          if (
+            directorySwitch.cancelled ||
+            turnCreatedSince(deps, threadId, directorySwitch.since)
+          )
+            throw new Error("A Stop, a project move or a newer turn came first");
+        },
+      }),
     });
     return outcome.kind === "dispatched";
   } catch (error) {
+    if (directorySwitch) return false;
     deps.logger.warn(
       { threadId, error },
       "Could not resume thread after worktree move",
@@ -433,6 +508,12 @@ async function continueAfterWorktreeMove(
 export function watchFailedTurnsForWorktreeMoves(deps: AppDeps): void {
   deps.hub.onThreadChanged((threadId, changes) => {
     if (!changes.includes("status-changed")) return;
+    // A failed turn never fires the thread-ready hook, so its folder switch must not resume a later turn.
+    if (
+      directorySwitches.has(threadId) &&
+      getThread(deps.db, threadId)?.status === "error"
+    )
+      directorySwitches.delete(threadId);
     const since = heldGoals.get(threadId);
     if (
       since !== undefined &&
@@ -456,12 +537,13 @@ async function moveToNewWorktree(deps: AppDeps, threadId: string, carry: readonl
   const head = await (local ? localHead(folder.path) : remoteHead(deps, folder));
   if (!head) throw new ApiError(409, "not_a_git_checkout", `${folder.path} is not a Git checkout with commits.`);
   const files = local ? await carriedFiles(folder.path, carry) : [];
-  // The fork's rule picks the source repo, so a thread in a nested repo gets a worktree of that repo (#971).
+  // The fork's rule picks the source repo, so a thread in a nested repo gets a worktree of that repo (#971). This
+  // process can't read another computer's folders, so there the host picks it, from the thread's folder (#2893).
   const requested = {
     type: "provider" as const,
     environmentProviderId: DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree,
     machine: { type: "existing" as const, hostId: folder.hostId },
-    inputs: worktreeProviderInputs({ kind: "named", name: head }),
+    inputs: { branch: { kind: "named", name: head }, ...(local ? {} : { threadCheckout: folder.path }) },
   };
   const { environment } = await prepareLocalForkWorktree(deps, thread, thread.projectId, requested, "cli");
   const inputs = environment.type === "provider" ? environment.inputs ?? requested.inputs : requested.inputs;

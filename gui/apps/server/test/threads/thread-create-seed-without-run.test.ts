@@ -4,7 +4,9 @@ import {
   getEnvironment,
   getThread,
   listEvents,
+  openSession,
 } from "@cloudroom/db";
+import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
 import {
   PERSONAL_PROJECT_ID,
   turnRequestEventDataSchema,
@@ -21,6 +23,7 @@ import {
   MAX_THREAD_HIERARCHY_DEPTH,
 } from "../../src/services/threads/thread-parent.js";
 import {
+  listQueuedThreadCommands,
   reportQueuedCommandSuccess,
   waitForQueuedCommand,
   waitForQueuedCommandAfter,
@@ -35,6 +38,7 @@ import {
   seedPrimaryHost,
   seedProjectWithSource,
   seedQueuedMessage,
+  seedSession,
   seedThread,
   seedThreadRuntimeState,
   seedTurnStarted,
@@ -950,6 +954,90 @@ describe("thread creation child-thread boundary validation", () => {
           parentThreadId: parent.id,
         });
       }
+    });
+  });
+
+  it("refuses a personal child retryably while its daemon reconnects, and its rerun starts it once (#2733)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, {
+        id: "host-personal-spawn-reconnect",
+        name: "Windows PC",
+      });
+      ensurePersonalProject(harness.db);
+      const parentEnvironment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/personal-spawn-reconnect",
+        projectId: PERSONAL_PROJECT_ID,
+      });
+      const parent = seedThread(harness.deps, {
+        environmentId: parentEnvironment.id,
+        projectId: PERSONAL_PROJECT_ID,
+      });
+      const spawn = () =>
+        createThreadFromRequest(harness.deps, {
+          environment: { type: "project-default" },
+          input: textInput("Child during a reconnect"),
+          origin: "cli",
+          parentThreadId: parent.id,
+          projectId: PERSONAL_PROJECT_ID,
+          providerId: "codex",
+          requestId: "req-personal-spawn-reconnect",
+          startedOnBehalfOf: null,
+        });
+      // The reconnect's session row closes the old one before its socket registers.
+      openSession(harness.db, {
+        hostId: host.id,
+        instanceId: "instance-2",
+        hostName: "Windows PC",
+        dataDir: `/tmp/bb-host-data/${host.id}`,
+        protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+        heartbeatIntervalMs: 5_000,
+        leaseTimeoutMs: 30_000,
+      });
+
+      await expect(spawn()).rejects.toMatchObject({
+        status: 502,
+        body: {
+          code: "host_unavailable",
+          message:
+            "Windows PC is not connected (its daemon is reconnecting). Nothing was sent to it (step: thread create), so it is safe to retry once it reconnects.",
+          retryable: true,
+        },
+      });
+      // A fork snapshots its source before this check, so it isn't rerunnable.
+      seedTurnStarted(harness.deps, {
+        threadId: parent.id,
+        turnId: "turn-personal-spawn-reconnect",
+        providerThreadId: "provider-personal-spawn-reconnect",
+      });
+      const forkRefusal = await createThreadFromRequest(harness.deps, {
+        environment: { type: "reuse", environmentId: parentEnvironment.id },
+        input: textInput("Fork during a reconnect"),
+        origin: "cli",
+        originKind: "fork",
+        projectId: PERSONAL_PROJECT_ID,
+        providerId: "codex",
+        sourceThreadId: parent.id,
+        startedOnBehalfOf: null,
+      }).catch((error: unknown) => error);
+      expect(forkRefusal).toBeInstanceOf(ApiError);
+      expect((forkRefusal as ApiError).body).toEqual({
+        code: "host_unavailable",
+        message:
+          "Windows PC is not connected (its daemon is reconnecting). Step: thread create.",
+        details: expect.objectContaining({ reason: "disconnected" }),
+      });
+      seedSession(harness.deps, host.id);
+      const child = await spawn();
+      expect((await spawn()).id).toBe(child.id);
+      await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.start" && command.threadId === child.id,
+      );
+      expect(
+        listQueuedThreadCommands(harness, "thread.start", child.id),
+      ).toHaveLength(1);
     });
   });
 

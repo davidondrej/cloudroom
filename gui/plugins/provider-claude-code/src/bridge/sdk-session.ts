@@ -14,8 +14,10 @@ import {
   type SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
+  experimental_describeProcessLimitHits,
   experimental_isProviderBridgeRecording,
   experimental_killPortableProcess,
+  experimental_readProcessLimitCounters,
   experimental_recordProviderChildIo,
   experimental_spawnPortableProcess,
 } from "@get-bb/plugin-sdk/provider-bridge";
@@ -98,6 +100,7 @@ interface AppendBoundedTextArgs {
 
 interface BuildSdkDoneErrorMessageArgs {
   error: unknown;
+  limitHits: string | null;
   stderrTail: string;
 }
 
@@ -129,8 +132,22 @@ function getErrorMessage(error: unknown): string {
   return claudeCliGuidance(message) ?? message;
 }
 
+/** The SDK's tags for a Claude killed by a signal, directly or behind a shell (128 + n). */
+function diedBySignal(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { errorClass, exitCode } = error as Record<string, unknown>;
+  return (
+    errorClass === "process_killed_by_signal" ||
+    (errorClass === "process_exited_nonzero" &&
+      typeof exitCode === "number" &&
+      exitCode > 128)
+  );
+}
+
 function buildSdkDoneErrorMessage(args: BuildSdkDoneErrorMessageArgs): string {
-  const errorMessage = getErrorMessage(args.error);
+  const errorMessage = args.limitHits
+    ? `${getErrorMessage(args.error)}\n\n${args.limitHits}`
+    : getErrorMessage(args.error);
   const stderrTail = args.stderrTail.trim();
   if (stderrTail.length === 0 || errorMessage.includes(stderrTail)) {
     return errorMessage;
@@ -337,6 +354,8 @@ export class SdkSession {
   private readonly completion: Promise<void>;
   private complete: (() => void) | null = null;
   private stderrTail = "";
+  /** Process limit and OOM counters when Claude started, to name one a signal exit hit (#2432). */
+  private limitsAtStart: Readonly<Record<string, number>> = {};
   /** Windows only: Claude's launcher, whose tree a stop ends first. */
   private windowsChild: ChildProcess | null = null;
   private windowsSpawnedAt = 0;
@@ -368,6 +387,24 @@ export class SdkSession {
     const child = this.windowsChild;
     return (
       child !== null && child.exitCode === null && child.signalCode === null
+    );
+  }
+
+  /**
+   * Windows only: Claude's own process is seen to have exited. Only when the
+   * file launched was Claude itself: a wrapper, or a configured
+   * BB_CLAUDE_CODE_EXECUTABLE that may be one, can exit while Claude lives on
+   * (#3108).
+   */
+  claudeExited(): boolean {
+    const child = this.windowsChild;
+    if (child === null) return true;
+    return (
+      !this.isRunning() &&
+      ![process.env, this.options.env].some((env) =>
+        env?.BB_CLAUDE_CODE_EXECUTABLE?.trim(),
+      ) &&
+      /(?:^|[\\/])claude\.exe$/iu.test(child.spawnfile ?? "")
     );
   }
 
@@ -478,6 +515,7 @@ export class SdkSession {
     }
 
     this.stderrTail = "";
+    this.limitsAtStart = experimental_readProcessLimitCounters();
     const permissionOptions = buildSdkPermissionOptions({
       permissionMode: this.options.permissionMode,
       approvedPlanPermissionMode: this.options.approvedPlanPermissionMode,
@@ -499,7 +537,11 @@ export class SdkSession {
         ? this.options.systemPrompt
         : withProjectInstructions(
             this.options.systemPrompt,
-            readProjectInstructions(this.options.cwd, env),
+            readProjectInstructions(
+              this.options.cwd,
+              env,
+              this.options.systemPrompt,
+            ),
           ),
       ...permissionOptions,
       ...claudeSpawnOptions({
@@ -825,6 +867,12 @@ export class SdkSession {
         new Error(
           buildSdkDoneErrorMessage({
             error,
+            limitHits: diedBySignal(error)
+              ? experimental_describeProcessLimitHits(
+                  this.limitsAtStart,
+                  experimental_readProcessLimitCounters(),
+                )
+              : null,
             stderrTail: this.stderrTail,
           }),
         ),

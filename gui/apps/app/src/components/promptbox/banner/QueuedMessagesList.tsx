@@ -13,7 +13,7 @@ import {
   type ReactNode,
 } from "react";
 import ReactMarkdown from "react-markdown";
-import type { Components } from "react-markdown";
+import type { Components, Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useSenderThreadMetadataById } from "@/hooks/useSenderThreadMetadataById";
 import { useSecondTick } from "@/hooks/useSecondTick";
@@ -130,6 +130,8 @@ export interface QueuedMessagesListProps {
   attachmentProjectId?: string;
   sendAction: QueuedMessageSendAction;
   sendDisabled: boolean;
+  /** An idle Cloud thread sends its queue in order, so only the first message can be sent now (#1235). */
+  sendFirstOnly?: boolean;
   actionDisabled: boolean;
   processingMessageId: string | null;
   processingAction: QueuedMessageProcessingAction | null;
@@ -161,6 +163,7 @@ interface QueuedMessageRowProps {
   showDragHandle: boolean;
   sendAction: QueuedMessageSendAction;
   sendDisabled: boolean;
+  sendBlocked: boolean;
   actionDisabled: boolean;
   mobileActionsExpanded: boolean;
   onExpandMobileActions: (id: string) => void;
@@ -170,6 +173,7 @@ interface QueuedMessageRowProps {
   compact: boolean;
 }
 
+const CLOUD_SEND_IN_ORDER = "Cloud sends queued messages in order. Send or delete the earlier messages first.";
 const COLLAPSED_HEIGHT = 36;
 const DRAWER_HEIGHT = 123;
 const DRAWER_MAX_VISIBLE_MESSAGES = 3;
@@ -277,7 +281,10 @@ function queuedMarkdownPreviewClass(compact: boolean): string {
   );
 }
 
-const QUEUED_MARKDOWN_REMARK_PLUGINS = [remarkGfm, remarkPromptMentions];
+const QUEUED_MARKDOWN_REMARK_PLUGINS: Options["remarkPlugins"] = [
+  [remarkGfm, { singleTilde: false }],
+  remarkPromptMentions,
+];
 
 function compactInline(children: ReactNode): ReactElement {
   return <span>{children} </span>;
@@ -960,6 +967,7 @@ const QueuedMessageRow = memo(function QueuedMessageRow({
   showDragHandle,
   sendAction,
   sendDisabled,
+  sendBlocked,
   actionDisabled,
   mobileActionsExpanded,
   onExpandMobileActions,
@@ -1175,18 +1183,19 @@ const QueuedMessageRow = memo(function QueuedMessageRow({
                         size="icon"
                         variant="ghost"
                         className={cn(
-                          "shrink-0 text-muted-foreground",
+                          "shrink-0 text-muted-foreground aria-disabled:cursor-default aria-disabled:opacity-50",
                           compact ? "size-7" : "size-8",
                         )}
                         disabled={actionDisabled || sendDisabled}
-                        onClick={() => onSend(queuedMessage.id)}
+                        aria-disabled={sendBlocked || undefined}
+                        onClick={sendBlocked ? undefined : () => onSend(queuedMessage.id)}
                         aria-label={sendAriaLabel}
                       >
                         <Icon name="Sent" className="size-4" aria-hidden />
                       </Button>
                     </TooltipTrigger>
                     <TooltipContent className="max-md:hidden">
-                      {sendLabel}
+                      {sendBlocked ? CLOUD_SEND_IN_ORDER : sendLabel}
                     </TooltipContent>
                   </Tooltip>
                 ) : null}
@@ -1364,6 +1373,7 @@ export function QueuedMessagesList({
   attachmentProjectId,
   sendAction,
   sendDisabled,
+  sendFirstOnly = false,
   actionDisabled,
   processingMessageId,
   processingAction,
@@ -1843,6 +1853,7 @@ export function QueuedMessagesList({
           showDragHandle={reorderable}
           sendAction={sendAction}
           sendDisabled={sendDisabled}
+          sendBlocked={sendFirstOnly && messageIndex > 0}
           actionDisabled={actionDisabled}
           mobileActionsExpanded={expandedMobileActionsId === queuedMessage.id}
           onExpandMobileActions={setExpandedMobileActionsId}

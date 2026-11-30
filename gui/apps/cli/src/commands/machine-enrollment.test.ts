@@ -114,11 +114,40 @@ describe("machine enroll", () => {
       join(h.dir, "auth.json"),
       JSON.stringify({ hostId: "host_other", hostKey: "existing" }),
     );
-    await expect(h.run()).rejects.toThrow("different machine identity");
+    const generic = /^Refusing to overwrite a different machine identity$/u;
+    await expect(h.run()).rejects.toThrow(generic);
+    // Same server, e.g. an earlier manual install: name it and the way out.
+    await writeFile(
+      join(h.dir, "config.json"),
+      JSON.stringify({ serverUrl: "https://server.example" }),
+    );
+    await expect(h.run()).rejects.toThrow(
+      "already machine host_other on https://server.example. Remove host_other in Settings → Machines, then run this here and try again: curl -q -fsSg 'https://server.example/install.sh' | sh -s -- --uninstall --host-id 'host_other'",
+    );
     expect(h.fetchFn).not.toHaveBeenCalled();
     expect(await readFile(join(h.dir, "auth.json"), "utf8")).toContain(
       "existing",
     );
+    // A different server, or a partial enrollment without auth, stays generic.
+    await writeFile(
+      join(h.dir, "config.json"),
+      JSON.stringify({ serverUrl: "https://other.example" }),
+    );
+    await expect(h.run()).rejects.toThrow(generic);
+    // A blank key is no valid auth: no hint.
+    await writeFile(
+      join(h.dir, "auth.json"),
+      JSON.stringify({ hostId: "host_other", hostKey: "  " }),
+    );
+    await expect(h.run()).rejects.toThrow("Invalid persisted machine identity");
+    await rm(join(h.dir, "auth.json"));
+    await writeFile(
+      join(h.dir, "config.json"),
+      JSON.stringify({ serverUrl: "https://server.example" }),
+    );
+    await writeFile(join(h.dir, "host-id"), "host_other\n");
+    await expect(h.run()).rejects.toThrow(generic);
+    expect(h.fetchFn).not.toHaveBeenCalled();
   });
 
   it("rejects invalid and expired bundles without exposing their input", async () => {

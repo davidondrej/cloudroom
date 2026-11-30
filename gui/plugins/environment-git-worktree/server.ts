@@ -17,6 +17,9 @@ export const worktreeInputsSchema = z
     branch: worktreeBaseBranchSchema.default({ kind: "default" }),
     // A fork of a thread working in another Git checkout starts there, not in the project checkout (#971).
     sourcePath: z.string().min(1).optional(),
+    // A move on a computer the server can't read: the thread's folder, whose repo the host uses when the project's
+    // lacks the start commit, as after a switch to another checkout (#2893).
+    threadCheckout: z.string().min(1).optional(),
     diffBase: worktreeBaseBranchSchema.optional(),
   })
   .default({ branch: { kind: "default" } });
@@ -66,6 +69,9 @@ export default async function worktreePlugin(room: BbPluginApi): Promise<void> {
             operationId,
             sourcePath:
               context.inputs.sourcePath ?? context.projectCheckout.path,
+            ...(context.inputs.threadCheckout
+              ? { threadCheckout: context.inputs.threadCheckout }
+              : {}),
             pathKey: context.pathKey,
             branchName: context.rebuild
               ? (context.previous?.environment.branchName ??

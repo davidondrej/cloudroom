@@ -20,6 +20,7 @@ import {
   setAutomationRunThread,
   REFUSED,
   THREAD_ARCHIVED_ERROR,
+  UNAVAILABLE,
   type AutomationRow,
   type AutomationRunRow,
   type Db,
@@ -272,7 +273,9 @@ export async function executeAgentRun(
             });
         })
         .catch((late: unknown) => {
-          if (db.open) settleDispatchFailure(room, db, args, late);
+          // Still no answer after the host's timeout: still the outage, not the loop's fault (#2965).
+          const outage = hostTimedOut(error) && (unanswered(late) || (late as { code?: unknown }).code === "host_unavailable");
+          if (db.open) settleDispatchFailure(room, db, args, outage ? error : late);
         })
         .finally(() =>
           publishAutomationChange(room, args.automation.projectId, [
@@ -295,12 +298,18 @@ export async function executeAgentRun(
   }
 }
 
-/** No answer, so the thread may exist: a timeout or a dropped connection. */
+/** No answer, so the thread may exist: a timeout, a dropped connection, or a host that took too long (#2965). */
 function unanswered(error: unknown): boolean {
   return (
     error instanceof TypeError ||
-    (error instanceof Error && error.name === "BbRequestTimeoutError")
+    (error instanceof Error && error.name === "BbRequestTimeoutError") ||
+    hostTimedOut(error)
   );
+}
+
+/** The loop's machine didn't answer Core in time: an outage, not the loop's fault (#2965). */
+function hostTimedOut(error: unknown): boolean {
+  return error instanceof Error && (error as { code?: unknown }).code === "command_timeout";
 }
 
 function linkSpawnedThread(
@@ -341,7 +350,8 @@ function settleDispatchFailure(
       now: Date.now(),
     });
   } else {
-    args.onFailure(error);
+    // Marked as an outage, so a cron loop stays on through it instead of pausing (data.ts).
+    args.onFailure(hostTimedOut(error) ? new Error(`${UNAVAILABLE}${message}`) : error);
   }
   room.log.error(
     `Failed to dispatch automation ${args.automation.id}: ${message}`,

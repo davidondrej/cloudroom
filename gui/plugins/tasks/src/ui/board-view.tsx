@@ -20,6 +20,8 @@ import {
   useTasksRpc,
 } from "./shared.js";
 
+const SUBTASK_CARD_STATUSES = new Set<TaskStatus>(["in_progress", "in_review", "done"]);
+
 export function TaskBoardView({ projectId }: { projectId: string }) {
   const rpc = useTasksRpc();
   const nav = useTasksNav();
@@ -54,8 +56,13 @@ export function TaskBoardView({ projectId }: { projectId: string }) {
 
   const allTasks = tasksQuery.data ?? [];
   const tasks = useMemo(
-    () => allTasks.filter((t) => t.parentTaskId === null || t.status === "done"),
+    // Subtasks get a card only while live or just finished, so queued ones don't flood Backlog/Todo.
+    () => allTasks.filter((t) => t.parentTaskId === null || SUBTASK_CARD_STATUSES.has(t.status)),
     [allTasks],
+  );
+  const titlesById = useMemo(
+    () => new Map((tasksQuery.data ?? []).map((t) => [t.id, t.title])),
+    [tasksQuery.data],
   );
   const subtaskProgress = useMemo(() => {
     const map = new Map<string, { done: number; total: number }>();
@@ -208,6 +215,12 @@ export function TaskBoardView({ projectId }: { projectId: string }) {
                         <PriorityIcon priority={task.priority} />
                       </div>
                     </div>
+                    {task.parentTaskId ? (
+                      <div className="mb-1 flex min-w-0 items-center gap-1 text-[10px] text-muted-foreground">
+                        <Icon name="CornerDownRight" className="size-3 shrink-0" />
+                        <span className="truncate">{titlesById.get(task.parentTaskId)}</span>
+                      </div>
+                    ) : null}
                     <p className="font-medium text-foreground line-clamp-2">{task.title}</p>
                     {(() => {
                       const sub = subtaskProgress.get(task.id);

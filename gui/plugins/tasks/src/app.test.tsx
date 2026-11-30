@@ -99,8 +99,9 @@ describe("tasks plugin UI", () => {
       },
     });
     // Board mode loaded from legacy bb-tasks:view-preferences, follows nextCursor, and includes done subtasks
-    await waitFor(() => expect(screen.getByText("Rewrite Tasks cleanly")).toBeTruthy());
     await waitFor(() => expect(screen.getByText("Completed subtask")).toBeTruthy());
+    // The root card plus the parent title on the subtask card.
+    expect(screen.getAllByText("Rewrite Tasks cleanly")).toHaveLength(2);
     expect(screen.getByText("1/1")).toBeTruthy();
 
     // Verify detail view upload sends x-bb-plugin-token from /api/v1/plugins/tasks/token

@@ -32,7 +32,7 @@ export const HOST_CONNECTION_INTERRUPTED = "host_connection_interrupted";
 interface CallHostOnlineRpcArgs<TCommand extends HostDaemonRpcCommand> {
   command: TCommand;
   hostId: string;
-  onSent?: () => void;
+  onSent?: (sessionId: string) => void;
   signal?: AbortSignal;
   timeoutMs: number;
 }
@@ -244,9 +244,18 @@ async function callHostOnlineRpcWithRetry(
     args.command.type === "thread.start" &&
     getThread(deps.db, args.command.threadId)?.status === "starting";
   throwIfAborted(args.signal);
+  const firstRequestId = randomUUID();
+  let firstSessionId: string | null = null;
   const response = await requestHostOnlineRpcResponse(
     deps,
-    firstAttemptArgs,
+    {
+      ...firstAttemptArgs,
+      onSent: (sessionId) => {
+        firstSessionId = sessionId;
+        args.onSent?.(sessionId);
+      },
+    },
+    firstRequestId,
   ).catch(async (error) => {
     if (error instanceof HostOnlineRpcCancelledError) {
       throw error;
@@ -288,12 +297,29 @@ async function callHostOnlineRpcWithRetry(
     if (retryTimeoutMs <= 0) {
       throwOnlineRpcError(error);
     }
-    return requestHostOnlineRpcResponse(deps, {
+    const retry = requestHostOnlineRpcResponse(deps, {
       ...args,
       timeoutMs: retryTimeoutMs,
     }).catch((retryError) => {
       throwOnlineRpcError(retryError);
     });
+    if (firstSessionId === null) return retry;
+    // A busy host may still answer the first send successfully before the
+    // deadline, so that counts too. Otherwise the retry's outcome stands (#2915).
+    const stopListening = new AbortController();
+    const lateFirstSuccess = deps.hub
+      .waitForHostOnlineRpcReply({
+        sessionId: firstSessionId,
+        requestId: firstRequestId,
+        signal: args.signal
+          ? AbortSignal.any([stopListening.signal, args.signal])
+          : stopListening.signal,
+        timeoutMs: retryTimeoutMs,
+      })
+      .then((reply) => (reply.ok ? reply : Promise.reject(reply)));
+    return Promise.any([retry, lateFirstSuccess])
+      .catch(() => retry)
+      .finally(() => stopListening.abort());
   });
 
   if (!response.ok) {
@@ -398,6 +424,7 @@ const hostSendQueues = new WeakMap<object, Map<string, Promise<void>>>();
 function requestHostOnlineRpcResponse(
   deps: Pick<WorkSessionDeps, "db" | "hub">,
   args: CallHostOnlineRpcArgs<HostDaemonRpcCommand>,
+  requestId: string = randomUUID(),
 ): Promise<HostDaemonOnlineRpcResponseMessage> {
   if (args.signal?.aborted) {
     return Promise.reject(new HostOnlineRpcCancelledError());
@@ -410,7 +437,7 @@ function requestHostOnlineRpcResponse(
       hostId: args.hostId,
       message: {
         type: "host-rpc.request",
-        requestId: randomUUID(),
+        requestId,
         command: args.command,
       },
       ...(args.onSent ? { onSent: args.onSent } : {}),

@@ -438,6 +438,8 @@ pub(super) struct Protocol {
     restart: Option<(u64, Value)>,
     /// Steering prompts the agent joins to the running turn; each is answered when that turn ends.
     steering: Vec<u64>,
+    /// Core's own `session/list` lookups. Their replies name the agent's other chats, so they are never recorded.
+    listing: Vec<u64>,
     /// The current prompt got output. A steer's new prompt starts without, so its empty end is still silent (#1721).
     replied: bool,
     /// The current prompt's agent messages and tool calls, so a quota notice counts only when it is all (#2598).
@@ -465,6 +467,7 @@ impl Protocol {
             cancel: None,
             restart: None,
             steering: Vec::new(),
+            listing: Vec::new(),
             replied: false,
             outputs: 0,
             acknowledgement: None,
@@ -554,6 +557,9 @@ impl Adapter for Protocol {
         Ok(())
     }
     fn encode(&mut self, id: u64, method: &str, params: Value, request: Option<&str>) -> Value {
+        if method == "session/list" {
+            self.listing.push(id);
+        }
         if matches!(method, "session/new" | "session/load" | "session/resume") {
             self.opening = Some(id);
             // An agent opened by its own key (OpenClaw) answers without a session ID.
@@ -598,6 +604,14 @@ impl Adapter for Protocol {
     ) -> io::Result<Vec<Event>> {
         self.responses.clear();
         self.acknowledgement = None;
+        if value.get("method").is_none()
+            && let Some(at) = value["id"]
+                .as_u64()
+                .and_then(|id| self.listing.iter().position(|listed| *listed == id))
+        {
+            self.listing.remove(at);
+            return Ok(Vec::new());
+        }
         if self.opening.is_some() && value["method"] == "session/update" {
             if self
                 .expected
@@ -971,8 +985,13 @@ impl Adapter for Protocol {
         Some((
             id,
             if let Some(error) = value.get("error") {
+                // ACP's Python SDK puts the agent's own words in `data.details`; `message` is just "Internal error".
+                let details = error["data"]["details"]
+                    .as_str()
+                    .map(|details| format!(": {details}"))
+                    .unwrap_or_default();
                 Err(invalid(&format!(
-                    "{} rejected the operation (code {}): {}",
+                    "{} rejected the operation (code {}): {}{details}",
                     self.flavor.name,
                     error["code"],
                     error["message"]

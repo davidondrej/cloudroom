@@ -61,6 +61,149 @@ const AUTO_RETRIES = 3;
 const REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const NEEDS_MAC = `This needs your ${COMPUTER} for now. Open Cloudroom on your ${COMPUTER} and try again.`;
 
+const FALLBACK_REASONING = (levels: string[]) =>
+  levels.map((reasoningEffort) => ({
+    reasoningEffort,
+    description: `${reasoningEffort} reasoning effort`,
+  }));
+
+const FALLBACK_CLOUD_PROVIDERS: Json[] = [
+  {
+    id: "claude-code",
+    pluginId: "claude-code",
+    displayName: "Claude Code",
+    logoUrl: null,
+    maintenance: { health: false, usage: false, installation: false },
+    capabilities: {
+      supportsThreadArchive: true,
+      supportsThreadRename: true,
+      supportsServiceTier: false,
+      supportsNativeUserQuestion: false,
+      supportsFork: false,
+      supportsSessionRewind: false,
+      permissionModes: ["full"],
+      modelCatalogScope: "host",
+    },
+    composerActions: [],
+    completedTurnDisplay: "collapse",
+    available: true,
+  },
+  {
+    id: "codex",
+    pluginId: "codex",
+    displayName: "Codex",
+    logoUrl: null,
+    maintenance: { health: false, usage: false, installation: false },
+    capabilities: {
+      supportsThreadArchive: true,
+      supportsThreadRename: true,
+      supportsServiceTier: false,
+      supportsNativeUserQuestion: false,
+      supportsFork: false,
+      supportsSessionRewind: false,
+      permissionModes: ["full"],
+      modelCatalogScope: "host",
+    },
+    composerActions: [],
+    completedTurnDisplay: "collapse",
+    available: true,
+  },
+];
+
+const FALLBACK_CLOUD_MODELS: Record<string, Json[]> = {
+  "claude-code": [
+    {
+      id: "claude-opus-5-5[1m]",
+      model: "claude-opus-5-5[1m]",
+      displayName: "Opus 5.5 (1M)",
+      description: "Opus 5.5 with 1M context",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]),
+      defaultReasoningEffort: "high",
+      isDefault: true,
+    },
+    {
+      id: "claude-opus-5[1m]",
+      model: "claude-opus-5[1m]",
+      displayName: "Opus 5 (1M)",
+      description: "Opus 5 with 1M context",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]),
+      defaultReasoningEffort: "high",
+      isDefault: false,
+    },
+    {
+      id: "claude-sonnet-5",
+      model: "claude-sonnet-5",
+      displayName: "Sonnet 5",
+      description: "Sonnet 5 for everyday coding",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]),
+      defaultReasoningEffort: "medium",
+      isDefault: false,
+    },
+  ],
+  codex: [
+    {
+      id: "gpt-6.1-sol",
+      model: "gpt-6.1-sol",
+      displayName: "GPT-6.1 Sol",
+      description: "GPT-6.1 Sol",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]),
+      defaultReasoningEffort: "high",
+      isDefault: true,
+    },
+    {
+      id: "gpt-6.2-astra",
+      model: "gpt-6.2-astra",
+      displayName: "GPT-6.2 Astra",
+      description: "GPT-6.2 Astra",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]),
+      defaultReasoningEffort: "high",
+      isDefault: false,
+    },
+    {
+      id: "gpt-6.1-terra",
+      model: "gpt-6.1-terra",
+      displayName: "GPT-6.1 Terra",
+      description: "GPT-6.1 Terra",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]),
+      defaultReasoningEffort: "medium",
+      isDefault: false,
+    },
+  ],
+};
+
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), {
     status,
@@ -643,9 +786,27 @@ class CloudServer {
         return json(await this.sidebar());
       if (path === "/api/v1/projects")
         return json(await this.projectsEndpoint(url));
+      if (path === "/api/v1/cloudroom")
+        return json(await this.cloudroomConnection());
       if (path === "/api/v1/cloudroom/account")
         return json(await this.account());
       if (path === "/api/v1/hosts") return json(await this.hosts(url));
+      if (path === "/api/v1/system/version")
+        return json(await this.systemVersion());
+      if (path === "/api/v1/system/providers")
+        return json(await this.systemProviders(url));
+      if (path === "/api/v1/system/execution-options")
+        return json(await this.systemExecutionOptions(url));
+      if (
+        path === "/api/v1/system/providers/state" ||
+        path === "/api/v1/system/environment-providers" ||
+        path === "/api/v1/system/machine-providers"
+      )
+        return json(
+          (await this.saved(url.pathname + url.search)) ?? { providers: [] },
+        );
+      if (path === "/api/v1/plugins")
+        return json((await this.saved(path)) ?? { plugins: [] });
       if (PLUGIN_ASSET.test(path)) return this.network(request);
       if (path === "/api/v1/preferences/ui") {
         const saved = object((await this.saved(path))?.preferences);
@@ -654,7 +815,7 @@ class CloudServer {
       if (thread) return this.threadGet(thread[1], thread[2] ?? "", url);
       if (cloudThread)
         return this.cloudThreadGet(cloudThread[1], cloudThread[2] ?? "");
-      return (await this.copy(request)) ?? needsMac();
+      return (await this.copy(request, SAVED_TIMEOUT_MS)) ?? needsMac();
     }
     const onMac =
       thread &&
@@ -903,6 +1064,82 @@ class CloudServer {
       object(config.generalSettings).telemetryEnabled === true
       ? getAppSurface()
       : undefined;
+  }
+
+  private async cloudroomConnection(): Promise<Json> {
+    const saved = await this.saved("/api/v1/cloudroom");
+    if (saved) return { ...saved, ready: true, error: null };
+    return {
+      ready: true,
+      projectId: null,
+      repository: null,
+      model: null,
+      workspaces: true,
+      teleport: false,
+      error: null,
+      harnesses: null,
+    };
+  }
+
+  private async systemVersion(): Promise<Json> {
+    const saved = await this.saved("/api/v1/system/version");
+    if (saved) return saved;
+    return {
+      currentVersion: "0.0.0",
+      latestVersion: null,
+      source: "npm",
+      updateAvailable: false,
+      isDevelopment: false,
+      upgradeCommand: "",
+    };
+  }
+
+  private async savedArray(path: string): Promise<unknown[] | null> {
+    const response = await this.copy(path, SAVED_TIMEOUT_MS);
+    const body: unknown = response?.ok
+      ? await response.json().catch(() => null)
+      : null;
+    return Array.isArray(body) ? body : null;
+  }
+
+  private async systemProviders(url: URL): Promise<unknown[]> {
+    const exact = await this.savedArray(url.pathname + url.search);
+    if (exact) return exact;
+    if (url.searchParams.get("capability") === "usage") return [];
+    const providerId = url.searchParams.get("providerId");
+    const list =
+      (url.search ? await this.savedArray(url.pathname) : null) ??
+      FALLBACK_CLOUD_PROVIDERS;
+    return providerId
+      ? list.filter((p) => object(p).id === providerId)
+      : list;
+  }
+
+  private async systemExecutionOptions(url: URL): Promise<Json> {
+    const exact = await this.saved(url.pathname + url.search);
+    if (exact) return exact;
+    const providerId = url.searchParams.get("providerId");
+    if (providerId && url.searchParams.has("projectId")) {
+      const byProvider = await this.saved(
+        `${url.pathname}?providerId=${encodeURIComponent(providerId)}`,
+      );
+      if (byProvider) return byProvider;
+    }
+    const providers =
+      (await this.savedArray("/api/v1/system/providers")) ??
+      FALLBACK_CLOUD_PROVIDERS;
+    const activeProvider =
+      providerId ||
+      (typeof object(providers[0]).id === "string"
+        ? (object(providers[0]).id as string)
+        : "claude-code");
+    return {
+      providers,
+      permissionCeiling: "full",
+      models: FALLBACK_CLOUD_MODELS[activeProvider] ?? [],
+      selectedOnlyModels: [],
+      modelLoadError: null,
+    };
   }
 
   private async account(): Promise<Json> {

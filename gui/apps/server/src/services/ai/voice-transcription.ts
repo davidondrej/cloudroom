@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { jsonValueSchema, type JsonObject, type JsonValue } from "@cloudroom/domain";
+import type { SystemVoiceTranscriptionResponse } from "@cloudroom/server-contract";
 import {
   parseProviderModelConfig,
   type ProviderModelInfo,
@@ -9,7 +10,10 @@ import { ApiError } from "../../errors.js";
 import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
 import { cloudroom } from "../cloudroom/commands.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
-import { AiServiceCallError } from "./ai-service-call.js";
+import {
+  AI_SERVICE_ERROR_CODES,
+  AiServiceCallError,
+} from "./ai-service-call.js";
 import type { AiServiceRegistration } from "./ai-service-registry.js";
 import { issueVoiceAudioToken } from "./voice-audio-store.js";
 import {
@@ -280,7 +284,14 @@ async function transcribeWithOpenAi(
 
   const payload = await readJsonValue(response);
   if (!response.ok) {
-    throw new ApiError(502, "provider_rpc_error", openAiErrorMessage(payload));
+    // A bad key is "not set up", the same as a Codex 401 (#2896).
+    throw new ApiError(
+      502,
+      response.status === 401
+        ? AI_SERVICE_ERROR_CODES.auth_required
+        : "provider_rpc_error",
+      openAiErrorMessage(payload),
+    );
   }
 
   const text = jsonStringProperty(payload, "text");
@@ -303,12 +314,12 @@ export function assertValidVoiceAudioFile(file: File): void {
 export async function transcribeVoiceInput(
   deps: LoggedWorkSessionDeps,
   args: TranscribeVoiceInputArgs,
-): Promise<string> {
+): Promise<SystemVoiceTranscriptionResponse> {
   assertValidVoiceAudioFile(args.file);
 
   try {
     const text = await transcribeWithConfiguredModel(deps, args);
-    if (text.trim()) return text;
+    if (text.trim()) return { text, source: "primary" };
     throw new ApiError(
       422,
       "empty_transcript",
@@ -332,7 +343,17 @@ export async function transcribeVoiceInput(
       runtimeErrorLogFields(deps.config, error),
       "Voice transcription used the Cloudroom backup",
     );
-    return backup;
+    // Warn only when the main service is set up and failed: signed out or off, the backup is the normal route.
+    const mainSetUp = !(
+      error instanceof ApiError &&
+      (error.body.code === "not_configured" ||
+        error.body.code === AI_SERVICE_ERROR_CODES.auth_required)
+    );
+    return {
+      text: backup,
+      source: "backup",
+      ...(mainSetUp ? { warn: true as const } : {}),
+    };
   }
 }
 

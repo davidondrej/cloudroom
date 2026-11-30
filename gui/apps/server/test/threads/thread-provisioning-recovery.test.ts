@@ -12,6 +12,7 @@ import {
   getLatestSessionForHost,
   getThread,
   listEvents,
+  openSession,
   setThreadStartupContext,
   markThreadDeleted,
 } from "@cloudroom/db";
@@ -1067,6 +1068,77 @@ it("fails workspace setup only after the setup disconnect grace", async () => {
     }
   });
 });
+
+it.each(["is reconnecting", "disconnected 30 s ago"])(
+  "fails a start whose daemon %s naming the machine, and sends nothing (#2733)",
+  async (state) => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: `host-start-away-${state.length}`,
+        name: "Windows PC",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/tmp/start-daemon-away",
+        status: "ready",
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "starting",
+      });
+      requestThreadProvision(harness.deps, {
+        thread,
+        environmentIntent: { type: "reuse", environmentId: environment.id },
+        execution: THREAD_START_EXECUTION,
+        fork: null,
+        input: textInput("start while the daemon is away"),
+        startedOnBehalfOf: null,
+        titleProvided: true,
+      });
+      if (state === "is reconnecting") {
+        // A reconnect opens its session row, closing the old one, before its
+        // socket registers, so no drop is recorded and nothing waits.
+        openSession(harness.db, {
+          hostId: host.id,
+          instanceId: "instance-2",
+          hostName: "Windows PC",
+          dataDir: `/tmp/bb-host-data/${host.id}`,
+          protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+          heartbeatIntervalMs: 5_000,
+          leaseTimeoutMs: 30_000,
+        });
+      } else {
+        harness.hub.unregisterDaemon(session.id);
+        vi.useFakeTimers({
+          now: Date.now() + DAEMON_SETUP_DISCONNECT_GRACE_MS,
+          toFake: ["Date"],
+        });
+      }
+      try {
+        await advanceThreadProvisioning(harness.deps, { threadId: thread.id });
+      } finally {
+        vi.useRealTimers();
+      }
+
+      expect(getThread(harness.db, thread.id)?.status).toBe("error");
+      expect(
+        listEvents(harness.db, { threadId: thread.id })
+          .filter((row) => row.type === "system/error")
+          .map((row) => JSON.parse(row.data).detail),
+      ).toEqual([
+        `Windows PC is not connected (its daemon ${state}). Nothing was sent to it (step: thread start), so it is safe to retry once it reconnects.`,
+      ]);
+      expect(
+        listQueuedThreadCommands(harness, "thread.start", thread.id),
+      ).toEqual([]);
+    });
+  },
+);
 
 it.each(["pending", "starting"] as const)(
   "starts a follow-up after stopping %s setup before an environment attaches",

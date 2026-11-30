@@ -364,6 +364,69 @@ describe("internal event and tool-call routes", () => {
     });
   });
 
+  // ADR 20261128-121637: the runtime's 10-minute silence warning (#977) reaches a child's parent once, batched.
+  it("tells a silent child's parent, and stops nothing", async () => {
+    await withTestHarness(async (harness) => {
+      const {
+        session,
+        project,
+        environment,
+        thread: parent,
+      } = seedThreadFixture(harness);
+      const child = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        parentThreadId: parent.id,
+        status: "active",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        threadId: parent.id,
+        environmentId: environment.id,
+        providerThreadId: "provider-parent",
+        inputText: "Manage things",
+        model: "fake-model",
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout"], shouldAdvanceTime: true });
+      try {
+        const response = await postEventBatch({
+          harness,
+          sessionId: session.id,
+          events: [
+            {
+              threadId: child.id,
+              event: {
+                type: "system/error",
+                threadId: child.id,
+                scope: threadScope(),
+                code: "provider_turn_silent",
+                message: "The provider has sent nothing for 10 minutes.",
+              },
+            },
+          ],
+        });
+        expect(response.status).toBe(200);
+        await vi.advanceTimersByTimeAsync(30_000);
+      } finally {
+        vi.useRealTimers();
+      }
+      const notices = () =>
+        [
+          ...harness.db
+            .select()
+            .from(events)
+            .where(eq(events.threadId, parent.id))
+            .all(),
+          ...listQueuedThreadMessages(harness.db, parent.id),
+        ]
+          .map((row) => JSON.stringify(row))
+          .filter((text) =>
+            text.includes("has sent nothing for 10 minutes and may be stuck"),
+          );
+      await expect.poll(notices, { timeout: 10_000 }).toHaveLength(1);
+      expect(getThread(harness.db, child.id)?.status).toBe("active");
+    });
+  }, 20_000);
+
   it("serves a small event batch response over HTTP with an exact Content-Length", async () => {
     const server = await startTestServer();
     try {

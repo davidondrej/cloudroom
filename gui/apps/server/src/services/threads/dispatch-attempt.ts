@@ -70,6 +70,7 @@ import { applyLoggedThreadLifecycleEventInTransaction } from "./lifecycle-outcom
 import { buildExecutionOptions } from "./thread-commands.js";
 import { getActiveTurnId, isManualCompactionActive } from "./thread-events.js";
 import { requireThreadCommandEnvironment } from "./thread-command-environment.js";
+import { assertWorktreeCheckout } from "../environments/environment-engine.js";
 import {
   requestThreadProvision,
   scheduleThreadProvisioningAdvance,
@@ -100,7 +101,7 @@ import { restoreInterruptedThreadStartupRequest } from "./thread-provisioning.js
 import { isHardQueueHeld } from "./thread-parent.js";
 import { resolveDeferredFirstTurnContext } from "./deferred-first-turn-context.js";
 import { checkRepeatedMessage } from "./repeated-message-guard.js";
-import { failureHold } from "./turn-failed.js";
+import { failureHold, queuedRetryAction } from "./turn-failed.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 
@@ -247,7 +248,9 @@ export interface DispatchAttemptArgs {
   /** Retry provenance, when this attempt re-submits a failed turn. */
   retryOf?: TurnRequestRetryMarker;
   /** Gets the turn request's ID when this dispatch creates one. */
-  beforeDispatch?: (requestId?: string) => void;
+  beforeDispatch?: (requestId?: string, status?: Thread["status"]) => void;
+  /** Throws instead of writing a queued row when the message can't start now. */
+  dropIfDeferred?: true;
   origin: ThreadCreateOrigin | null;
   originPluginId: string | null;
   startedOnBehalfOf: StartedOnBehalfOf | null;
@@ -363,6 +366,41 @@ async function runDispatchAttempt(
   // recover from, rather than the 409 that used to make a stop a dead end for
   // everything the user lined up behind it.
   ensureThreadIsWritable(thread, true);
+  // A queued retry whose failed turn recovered or moved on doesn't run as a retry (#2636): words the agent never got
+  // go as an ordinary message, and the rest drops, as a retry asked for now is refused (`queuedRetryAction`). Every
+  // re-decision comes back here, so a thread that recovers while a hook decides is caught too. Send now keeps a
+  // retry a retry.
+  const retryAction =
+    args.retryOf !== undefined &&
+    args.source.kind === "drain" &&
+    !args.source.sendNow
+      ? queuedRetryAction(deps.db, {
+          thread,
+          originalRequestId: args.retryOf.requestId,
+          input: payload.input,
+        })
+      : "retry";
+  // For this attempt only: a re-decision gets `args` as they came, so it decides the retry again.
+  const retryOf = retryAction === "send" ? undefined : args.retryOf;
+  const queuePayload: QueuedMessagePayload =
+    retryAction === "send" ? { kind: "inline" } : args.queuePayload;
+  if (retryAction === "drop" && args.source.kind === "drain") {
+    const { claimed } = args.source;
+    const dropped = deps.db.transaction(
+      (tx) => deleteClaimedQueuedThreadMessageInTransaction(tx, claimed),
+      { behavior: "immediate" },
+    );
+    if (dropped) {
+      deps.hub.notifyThread(thread.id, ["queue-changed"]);
+      emitPluginMessageCancelled(toThreadQueuedMessage(claimed));
+      requestQueuedMessageDispatch(deps, {
+        kind: "thread-ready",
+        threadId: thread.id,
+      });
+    }
+    // Dispatched away, like a row that vanished: the drain stops for it.
+    return { kind: "dispatched" };
+  }
   if (args.trigger === "user" && args.source.kind === "inline") {
     // Reject what can never deliver while the sender is still listening; a
     // drain has nobody to tell, and its rows were validated when they were queued.
@@ -372,6 +410,13 @@ async function runDispatchAttempt(
       projectId: thread.projectId,
     });
   }
+  // A live caller hears now, not after a busy thread queued its message (#2876).
+  const inlineEnvironment =
+    args.source.kind === "inline" && thread.environmentId !== null
+      ? getEnvironment(deps.db, thread.environmentId)
+      : null;
+  if (inlineEnvironment !== null)
+    assertWorktreeCheckout(deps, inlineEnvironment);
   const senderThreadId = resolveMessageSenderThreadId(deps, {
     ...(payload.senderThreadId !== undefined
       ? { senderThreadId: payload.senderThreadId }
@@ -410,7 +455,7 @@ async function runDispatchAttempt(
     input: payload.input,
     execution,
     senderThreadId,
-    payload: args.queuePayload,
+    payload: queuePayload,
     systemNotice: null,
   };
 
@@ -418,6 +463,7 @@ async function runDispatchAttempt(
     waitingOn: QueuedMessageWaitingOn,
     sendAt: number | null,
   ): DispatchAttemptOutcome => {
+    if (args.dropIfDeferred) throw new Error("Dropped instead of queued");
     const entry = recordQueuedMessageWait(deps, {
       thread,
       message: queuedMessage,
@@ -646,8 +692,8 @@ async function runDispatchAttempt(
       !sendNow &&
       !firstDispatch &&
       attempt === "start-turn" &&
-      args.queuePayload.kind === "inline" &&
-      !args.queuePayload.fromComposer
+      queuePayload.kind === "inline" &&
+      !queuePayload.fromComposer
     ) {
       const repeat = checkRepeatedMessage(deps.db, {
         input: payload.input,
@@ -671,7 +717,7 @@ async function runDispatchAttempt(
         claimed,
         execution,
         payload,
-        isRetry: args.retryOf !== undefined,
+        isRetry: retryOf !== undefined,
         respectManualStopPause,
         beforeDispatch: args.beforeDispatch,
         startContext: args.startContext ?? retryStartContext,
@@ -806,17 +852,19 @@ async function runDispatchAttempt(
           holdUnconfirmedQueuedMessage(deps, {
             claimed,
             requestId: savedRequestId,
-            retryOf: args.retryOf,
+            retryOf,
           });
         }
       },
-      ...(args.retryOf !== undefined ? { retryOf: args.retryOf } : {}),
+      ...(retryOf !== undefined ? { retryOf } : {}),
       ...(claimed !== null && !sendNow ? { queueDelivered: claimed.id } : {}),
       beforeAppendInTransaction: ({ tx, requestId }) => {
         saving = true;
         savedRequestId = requestId;
-        args.beforeDispatch?.(requestId);
-        if (getThread(tx, thread.id)?.status !== thread.status) {
+        // Read once: a retry's own recheck of the thread gets it too.
+        const status = getThread(tx, thread.id)?.status;
+        args.beforeDispatch?.(requestId, status);
+        if (status !== thread.status) {
           throw new DispatchThreadStatusChangedError();
         }
         if (claimed !== null) {

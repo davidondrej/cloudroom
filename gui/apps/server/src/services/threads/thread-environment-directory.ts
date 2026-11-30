@@ -35,6 +35,7 @@ import { buildEnvironmentProvisionCommand } from "./thread-create-helpers.js";
 import { findHostDataDir } from "../lib/entity-lookup.js";
 import { foreignProviderOwnedPathRefusal } from "./workspace-path-claims.js";
 import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
+import { continueAfterDirectorySwitch } from "./thread-worktree-move.js";
 import {
   getHostPathFlavorForHost,
   invalidHostPathMessage,
@@ -537,6 +538,8 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
 
   switch (attachResult.kind) {
     case "attached":
+      if (attachResult.changed)
+        continueAfterDirectorySwitch(deps, args.thread.id, args.turnId);
       return toolCallSuccess(successMessage(targetEnvironment.path));
     case "environment_changed":
       return toolCallFailure(

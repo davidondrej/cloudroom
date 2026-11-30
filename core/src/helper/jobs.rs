@@ -31,6 +31,8 @@ const SCRIPT_TYPES: [&str; 10] = [
 pub(super) const PRIVATE_TMP: &str = "/private/tmp";
 // Why a push into /tmp failed: it runs read-only (as_copy), as in client.py.
 const PUSH_HINT: &[u8] = b"\nCloudroom: a push into /tmp runs read-only, so it can land only in /tmp/cloudroom.NAME. Push there instead, such as `room-cli mac push FILE /tmp/cloudroom.NAME/`, or to a folder outside /tmp.\n";
+/// Why a local device failed with "No route to host" on macOS (#2764), as in client.py.
+pub(super) const LOCAL_NETWORK_HINT: &str = "\nCloudroom: on macOS 15 or later, if this host is on the Mac's local network, macOS may be blocking Cloudroom's Local Network access (the router often still answers). Ask the user to turn on Cloudroom in System Settings → Privacy & Security → Local Network, then try again.\n";
 const NOT_APPROVED: &str =
     "The user did not approve this command on their Mac. Do not retry it unless they ask you to.";
 const CHANGED: &str = "The folder changed after it was approved, so this command did not run.";
@@ -1979,6 +1981,15 @@ impl Jobs {
             } else {
                 b"Rerun your command with `room-cli mac run --write ...`: a read outside the sandbox downloads the file and waits for it. Or download it first with `room-cli mac run --write 'brctl download PATH'`. The user approves either.\n"
             });
+        }
+        // macOS Local Network privacy fails local connections as EHOSTUNREACH; only the DNS server, often the router, stays reachable (#2764).
+        if cfg!(target_os = "macos")
+            && failed
+            && [&b"no route to host"[..], b"ehostunreach"]
+                .iter()
+                .any(|sign| contains(&lower, sign))
+        {
+            err.extend_from_slice(LOCAL_NETWORK_HINT.as_bytes());
         }
         result["truncated"] = json!(out.len() > LIMIT || err.len() > LIMIT);
         result["stdout"] = json!(hex(&out[..out.len().min(LIMIT)]));

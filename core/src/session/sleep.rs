@@ -380,6 +380,16 @@ impl Manager {
                     }
                 }
                 local.check_browser(|| manager.terminals.running());
+                let silent = super::children::silent_children(&mut local, now);
+                drop(local);
+                for (child, key, text) in silent {
+                    tokio::spawn(super::children::tell_silent(
+                        manager.clone(),
+                        child,
+                        key,
+                        text,
+                    ));
+                }
             }
         });
     }

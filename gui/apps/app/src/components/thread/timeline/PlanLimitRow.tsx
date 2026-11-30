@@ -112,7 +112,10 @@ export function PlanLimitRow({
     cloudroomAgentMissing,
   );
   const [setup, setSetup] = useState<"running" | "failed" | null>(null);
-  const accounts = usePlanLimitAccounts(thread?.providerId ?? "");
+  const accounts = usePlanLimitAccounts(
+    thread?.providerId ?? "",
+    thread?.executionTarget !== "cloud",
+  );
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);

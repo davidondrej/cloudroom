@@ -1,8 +1,8 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroomCommands, cloudroomThreads, createThread, getProject, replaceProjectGitRemoteUrl, setProjectGithubRepo } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
@@ -36,6 +36,28 @@ it("Teleport to Cloud copies staged, unstaged, and untracked work plus ignored .
     // A committed `.env.example` comes from the clone, so its edit stays here (#1405); staged new, renamed and intent-to-add ones are sent.
     expect((await localFiles(root, "env")).sort()).toEqual([".env", ".env.ita", ".env.local", ".env.test", "apps/web/.env"]);
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("Cloud threads started together share one scan of their project folder, and a later one scans again (#267)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
+  try {
+    writeFileSync(join(root, ".env"), "x");
+    const together = await Promise.all(Array.from({ length: 20 }, () => localFiles(root, "env")));
+    expect(new Set(together).size).toBe(1);
+    writeFileSync(join(root, ".env.local"), "x");
+    expect((await localFiles(root, "env")).sort()).toEqual([".env", ".env.local"]);
+    // A scan older than the window (as a stalled one would be) is not joined: a later call runs and finishes on its own.
+    const stalled = localFiles(root, "all");
+    const later = performance.now() + 6_000;
+    vi.spyOn(performance, "now").mockReturnValue(later);
+    const own = localFiles(root, "all");
+    expect(own).not.toBe(stalled);
+    expect((await own).sort()).toEqual([".env", ".env.local"]);
+    await stalled;
+  } finally {
+    vi.restoreAllMocks();
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -111,6 +133,52 @@ it("sends a Cloud loop run's child no .env files when the run didn't pick them (
     expect(await copied(false)).toEqual([".env", ".env.local", "app.js"]);
     // Without this heartbeat, `room-cli files wait` can't tell that this computer went offline (#2168).
     expect(beats).toContain("w");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
+it.skipIf(process.platform !== "linux")("copied .env files stay untracked in a Cloud checkout, and only a commit that adds one is refused (#2824)", async () => {
+  const harness = await createTestAppHarness();
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-env-guard-"));
+  const sh = (folder: string, script: string) => spawnSync("bash", ["-c", `git() { command git -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }; ${script}`], { cwd: join(root, folder), encoding: "utf8" });
+  // The sandbox, run here by bash.
+  const client = {
+    workspace: async (folder: string) => ({ path: join(root, folder) }),
+    alive: async () => {},
+    runOnVm: async ({ command, stdin }: { command: string; stdin?: string }, _signal?: AbortSignal, bytes?: Uint8Array) => {
+      const result = spawnSync("bash", ["-c", command], { cwd: root, input: bytes ?? Buffer.from(stdin ?? "", "hex") });
+      return { code: result.status ?? 1, stdout: result.stdout.toString("hex"), stderr: result.stderr.toString("hex") };
+    },
+  } as unknown as CloudroomClient;
+  const copy = (folder: string) => new Promise<void>((resolve, reject) => copyProject(harness.deps, client, { threadId: "thr_env", workspace: folder, key: folder, localPath: join(root, "mac"), repository: "https://github.com/acme/app", clone: false, copyAll: false, teleport: false }, (error) => (error ? reject(new Error(String(error))) : resolve())));
+  try {
+    mkdirSync(join(root, "mac/apps/web"), { recursive: true });
+    sh("mac", "git init -q && echo a > a.txt && git add a.txt && git commit -qm init && echo S=1 > .env.local && echo S=2 > apps/web/.env.local");
+    for (const folder of ["plain", "tracked", "own", "hookspath"]) sh(".", `git clone -q mac ${folder}`);
+    sh("tracked", "echo T=1 > .env.local && git add .env.local && git commit -qm tracked");
+    // The project's own hooks: one husky 4 or yorkie installs, and one core.hooksPath picks.
+    const hooks = { own: ".git/hooks/pre-commit", hookspath: ".husky/pre-commit" } as const;
+    for (const [folder, hook] of Object.entries(hooks)) sh(folder, `mkdir -p .husky && printf '#!/bin/sh\\necho ${folder} >> .git/ran\\n' > ${hook} && chmod +x ${hook}`);
+    sh("hookspath", "git config core.hooksPath .husky");
+    mkdirSync(join(root, "nogit"));
+    for (const folder of ["plain", "tracked", "own", "hookspath", "nogit"]) await copy(folder);
+
+    expect(sh("plain", "git status --porcelain -uall").stdout).toBe("?? .env.local\n?? apps/web/.env.local\n");
+    const refused = sh("plain", "git add -A && git commit -qm leak");
+    expect([refused.status, refused.stderr]).toEqual([1, expect.stringContaining("Cloudroom: .env.local is a .env file Cloudroom copied here")]);
+    // A merge that brings another branch's tracked .env.local commits, as does a tracked one's edit.
+    expect(sh("plain", "git reset -q && rm .env.local && git checkout -qb other && echo X=1 > .env.local && git add .env.local && git commit -qm other --no-verify && git checkout -q - && echo b > a.txt && git commit -qam b && git merge -q --no-commit other && git commit -qm merged").status).toBe(0);
+    expect(sh("tracked", "echo T=2 > .env.local && git commit -qam edit").status).toBe(0);
+    // No hook file of the project's is written, so husky can still install its own. One there stays and runs too.
+    expect(sh("plain", "ls .git/hooks/pre-commit").status).not.toBe(0);
+    for (const [folder, hook] of Object.entries(hooks)) {
+      const result = sh(folder, `git add -A && git commit -qm leak; echo $?; cat .git/ran ${hook}`);
+      expect([result.stdout, result.stderr]).toEqual([`1\n${folder}\n#!/bin/sh\necho ${folder} >> .git/ran\n`, expect.stringContaining("Cloudroom: .env.local")]);
+    }
+    // A folder without Git gets nothing.
+    expect(sh("nogit", "ls -A").stdout).toBe(".env.local\napps\n");
   } finally {
     rmSync(root, { recursive: true, force: true });
     await harness.cleanup();

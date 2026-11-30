@@ -157,7 +157,7 @@ describe("voice transcription", () => {
       });
       await expect(
         transcribeVoiceInput(harness.deps, { file }),
-      ).resolves.toBe("long recording");
+      ).resolves.toEqual({ text: "long recording", source: "primary" });
       expect(pulledBytes).toBe(size);
       expect(browserStatus).toBe(403);
       expect(secondStatus).toBe(404);
@@ -207,6 +207,7 @@ describe("voice transcription", () => {
         id: started.id,
         status: "completed",
         text: "async transcript",
+        source: "primary",
       });
     } finally {
       await harness.cleanup();
@@ -267,6 +268,7 @@ describe("voice transcription", () => {
         id: retryId,
         status: "completed",
         text: "retried transcript",
+        source: "primary",
       });
 
       // Duplicate POST after completion returns the completed job ID without re-running.
@@ -274,6 +276,88 @@ describe("voice transcription", () => {
       expect(dupCompletedId).toBe(retryId);
       expect(harness.calls).toHaveLength(2);
     } finally {
+      await harness.cleanup();
+    }
+  });
+
+  it("warns on backup text only when the main service is set up, and reuses its job", async () => {
+    let failure: "service_unavailable" | "auth_required" =
+      "service_unavailable";
+    const harness = await createServiceTranscriptionHarness(() => ({
+      ok: false,
+      code: failure,
+      message: "HTTP 500: Error in ASR API",
+    }));
+    const backup = vi
+      .spyOn(SandboxDirectory.prototype, "transcribe")
+      .mockResolvedValue("backup text");
+    try {
+      const start = async () => {
+        const form = new FormData();
+        form.set("file", voiceFile());
+        form.set("clientId", "rec-1");
+        const res = await harness.app.request(
+          "/api/v1/system/voice-transcription/jobs",
+          { body: form, method: "POST" },
+        );
+        return ((await res.json()) as { id: string }).id;
+      };
+      const firstId = await start();
+      await expect(
+        waitForSettledVoiceJob(harness.app, firstId),
+      ).resolves.toEqual({
+        id: firstId,
+        status: "completed",
+        text: "backup text",
+        source: "backup",
+        warn: true,
+      });
+      expect(harness.calls).toHaveLength(2);
+      // An automatic re-upload with the same clientId reuses the finished job.
+      await expect(start()).resolves.toBe(firstId);
+      expect(harness.calls).toHaveLength(2);
+
+      // Signed out of the main service, the backup is the normal route: no warning.
+      failure = "auth_required";
+      await expect(
+        transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+      ).resolves.toEqual({ text: "backup text", source: "backup" });
+    } finally {
+      backup.mockRestore();
+      await harness.cleanup();
+    }
+  });
+
+  it("treats a direct OpenAI 401 as signed out, like Codex", async () => {
+    const harness = await createTestAppHarness({
+      transcriptionModel: "openai/gpt-4o-transcribe",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (): FetchResult =>
+          new Response(JSON.stringify({ error: { message: "Bad key" } }), {
+            status: 401,
+          }),
+      ),
+    );
+    const backup = vi
+      .spyOn(SandboxDirectory.prototype, "transcribe")
+      .mockResolvedValue("backup text");
+    try {
+      await expect(
+        transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+      ).resolves.toEqual({ text: "backup text", source: "backup" });
+      // When the backup fails too, the user sees the same "not set up" code as Codex.
+      backup.mockRejectedValue(new Error("backup down"));
+      await expect(
+        transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+      ).rejects.toMatchObject({
+        body: { code: "ai_service_auth_required", message: "Bad key" },
+      });
+    } finally {
+      backup.mockRestore();
+      vi.unstubAllGlobals();
       await harness.cleanup();
     }
   });
@@ -350,7 +434,7 @@ describe("voice transcription", () => {
     try {
       await expect(
         transcribeVoiceInput(harness.deps, { file: voiceFile() }),
-      ).resolves.toBe("hello openai");
+      ).resolves.toEqual({ text: "hello openai", source: "primary" });
       expect(fetchStub).toHaveBeenCalledTimes(1);
       expect(fake.voiceCalls).toHaveLength(0);
     } finally {
@@ -375,7 +459,7 @@ describe("voice transcription", () => {
     try {
       await expect(
         transcribeVoiceInput(harness.deps, { file: voiceFile() }),
-      ).resolves.toBe("hello world");
+      ).resolves.toEqual({ text: "hello world", source: "primary" });
       expect(harness.calls).toHaveLength(2);
       expect(harness.calls[0]?.input).toMatchObject({
         serviceId: "codex",
@@ -508,7 +592,7 @@ describe("voice transcription", () => {
     try {
       await expect(
         transcribeVoiceInput(harness.deps, { file: voiceFile() }),
-      ).resolves.toBe("hello openai");
+      ).resolves.toEqual({ text: "hello openai", source: "primary" });
       expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), 10_000);
       // Longer recordings get 30 s more per MB (#1338).
       const longFile = new File([Buffer.alloc(2 * 1024 * 1024)], "long.webm");

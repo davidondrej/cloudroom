@@ -22,7 +22,7 @@ afterEach(() => {
 });
 
 describe("transcribeVoiceInput", () => {
-  it("starts an async job with clientId, tolerates a transient poll 502, and resolves text", async () => {
+  it("starts an async job with clientId, tolerates a transient poll 502, and resolves text with its source and warning", async () => {
     vi.useFakeTimers();
     let pollCount = 0;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -37,7 +37,13 @@ describe("transcribeVoiceInput", () => {
         pollCount += 1;
         if (pollCount === 1) return jsonResponse({ id: "job-1", status: "pending" });
         if (pollCount === 2) return jsonResponse({ message: "bad gateway" }, 502);
-        return jsonResponse({ id: "job-1", status: "completed", text: "hello mobile" });
+        return jsonResponse({
+          id: "job-1",
+          status: "completed",
+          text: "hello mobile",
+          source: "backup",
+          warn: true,
+        });
       }
       throw new Error(`Unexpected fetch: ${url}`);
     });
@@ -45,7 +51,11 @@ describe("transcribeVoiceInput", () => {
 
     const promise = transcribeVoiceInput(sampleAudio(), "ctx", undefined, "rec-42");
     await vi.advanceTimersByTimeAsync(1_500 * 3);
-    await expect(promise).resolves.toEqual({ text: "hello mobile" });
+    await expect(promise).resolves.toEqual({
+      text: "hello mobile",
+      source: "backup",
+      warn: true,
+    });
     expect(pollCount).toBe(3);
   });
 

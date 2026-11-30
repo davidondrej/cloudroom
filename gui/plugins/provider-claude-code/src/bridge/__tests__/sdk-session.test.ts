@@ -15,13 +15,21 @@ const mockQueryInstance = {
   setPermissionMode: vi.fn(),
   [Symbol.asyncIterator]: vi.fn(),
 };
-const { execFileMock, queryMock } = vi.hoisted(() => ({
+const { execFileMock, queryMock, readLimitsMock } = vi.hoisted(() => ({
   execFileMock: vi.fn(),
   queryMock: vi.fn(),
+  readLimitsMock: vi.fn((): Record<string, number> => ({})),
 }));
 
 vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
   query: queryMock,
+}));
+
+vi.mock("@get-bb/plugin-sdk/provider-bridge", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@get-bb/plugin-sdk/provider-bridge")
+  >()),
+  experimental_readProcessLimitCounters: readLimitsMock,
 }));
 
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -215,6 +223,15 @@ describe("SdkSession", () => {
     Object.assign(session, { windowsChild: launcher, windowsSpawnedAt: 2000 });
     try {
       await expect(session.stop()).rejects.toThrow("could not confirm");
+      // Only Claude's own exit counts: a wrapper can exit while Claude runs on.
+      expect(session.claudeExited()).toBe(false);
+      Object.assign(launcher, { spawnfile: "C:\\bin\\node.exe" });
+      expect(session.claudeExited()).toBe(false);
+      Object.assign(launcher, { spawnfile: "C:\\bin\\Claude.EXE" });
+      expect(session.claudeExited()).toBe(true);
+      vi.stubEnv("BB_CLAUDE_CODE_EXECUTABLE", "C:\\bin\\Claude.EXE");
+      expect(session.claudeExited()).toBe(false);
+      vi.unstubAllEnvs();
       await expect(session.stop()).rejects.toThrow("could not confirm");
       // A failed list (no rows) keeps tracking tool 200 for the next retry.
       processes = "";
@@ -351,6 +368,52 @@ describe("SdkSession", () => {
       expect(all?.systemPrompt).toBe(defaultOptions.systemPrompt);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("does not repeat the data folder's AGENTS.md in a Personal workspace below it (#3005)", () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-claude-data-"));
+    const cwd = join(dataDir, "plugins", "workspaces", "thr_1");
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(dataDir, "AGENTS.md"), "Reply in French.");
+    writeFileSync(join(cwd, "AGENTS.md"), "Use tabs.");
+    const sent = `The following user instructions come from <dataDir>/AGENTS.md:\n\nReply in French.`;
+    const promptFor = (systemPrompt: string): string => {
+      new SdkSession(
+        {
+          ...defaultOptions,
+          cwd,
+          env: { ROOM_DATA_DIR: dataDir, HOME: dataDir },
+          systemPrompt,
+        },
+        vi.fn(),
+        vi.fn(),
+      ).start();
+      return String(queryMock.mock.calls.at(-1)?.[0]?.options?.systemPrompt);
+    };
+    try {
+      expect(promptFor(sent).split("Reply in French.")).toHaveLength(2);
+      expect(promptFor(sent)).toContain("Use tabs.");
+      // Same words inside another rule are not the server's section.
+      const rule = "Rule: Reply in French. Always.";
+      expect(promptFor(rule).split("Reply in French.")).toHaveLength(3);
+      // Workspace text quoting the header doesn't hide an older sent version.
+      const quoted = `${sent.replace("Reply in French.", "Old rule.")}\n\nThe following workspace instructions come from .bb/AGENTS.md:\n\n${sent}`;
+      expect(promptFor(quoted).split("Reply in French.")).toHaveLength(3);
+      // Nor does a quote when the server omitted its user section.
+      const omitted = `The following workspace instructions come from .bb/AGENTS.md:\n\n${sent}`;
+      expect(promptFor(omitted).split("Reply in French.")).toHaveLength(3);
+      // A workspace CLAUDE.md the data folder's AGENTS.md links to still counts.
+      if (process.platform !== "win32") {
+        writeFileSync(join(cwd, "CLAUDE.md"), "Reply in French.");
+        rmSync(join(dataDir, "AGENTS.md"));
+        symlinkSync(join(cwd, "CLAUDE.md"), join(dataDir, "AGENTS.md"));
+        const linked = promptFor(sent);
+        expect(linked).toContain(`Contents of ${join(cwd, "CLAUDE.md")}`);
+        expect(linked).not.toContain("Use tabs.");
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 
@@ -641,6 +704,34 @@ describe("SdkSession", () => {
     expect(doneError.message).toContain(
       "cannot be used with root/sudo privileges",
     );
+  });
+
+  it("names a process limit hit when Claude dies by a signal (#2432)", async () => {
+    // The SDK's tags: a signal, a shell's 128 + signal, or a plain exit.
+    const failWith = async (tags: Record<string, unknown>) => {
+      rejectSdkStream({
+        error: Object.assign(new Error("Claude ended"), tags),
+      });
+      readLimitsMock
+        .mockReturnValueOnce({ "/cg/pids.events": 2 })
+        .mockReturnValueOnce({ "/cg/pids.events": 7 });
+      const onDone = vi.fn();
+      new SdkSession(defaultOptions, vi.fn(), onDone).start();
+      await waitForAsyncWork();
+      return String(onDone.mock.calls[0]?.[0]);
+    };
+    const hint =
+      "Claude ended\n\nSince it started, the system hit its process limit (cgroup pids.max) 5 times";
+    expect(
+      await failWith({ errorClass: "process_killed_by_signal" }),
+    ).toContain(hint);
+    expect(
+      await failWith({ errorClass: "process_exited_nonzero", exitCode: 134 }),
+    ).toContain(hint);
+    expect(
+      await failWith({ errorClass: "process_exited_nonzero", exitCode: 1 }),
+    ).not.toContain("process limit");
+    readLimitsMock.mockReset();
   });
 
   it("forwards sandbox and hooks to the SDK when configured", () => {

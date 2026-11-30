@@ -24,8 +24,7 @@ import {
   CORE_OWN,
   CUT_SHORT,
   feature,
-  noAnswer,
-  staleSandboxAddress,
+  staleOrSilent,
   STALLED,
   type Landed,
 } from "./protocol.js";
@@ -50,7 +49,7 @@ export class CloudTransfers {
    *  restarts its Core. False when the error isn't one of those, or the teleport isn't going to a sandbox. */
   forgetTeleportSandbox(threadId: string, error: unknown): boolean {
     const sandbox = sandboxThread(this.teleportUrl(threadId));
-    if (!sandbox || !(staleSandboxAddress(error) || (error instanceof CloudroomError && noAnswer(error)))) return false;
+    if (!sandbox || !staleOrSilent(error)) return false;
     this.rt.sandboxes.forget(sandbox);
     return true;
   }
@@ -110,8 +109,9 @@ export class CloudTransfers {
   /** Each sandbox works on its own branch, named after the thread: room/<name>-<id> (docs/scopes/sandboxes.md).
    *  `create` switches a fresh checkout to it, and says why if it could not; later calls only rename it to match a new
    *  title, before its first push. `onKept` hears of a branch the agent made, which `create` leaves as it is. Once a
-   *  read timeout was asked again, a retry starts only until `retries` aborts, before the copy deadline (#2023). */
-  async ensureBranch(threadId: string, create: boolean, onKept?: (branch: string) => void, retries?: AbortSignal): Promise<string | null> {
+   *  read timeout was asked again, a retry starts only until `retries` aborts, before the copy deadline (#2023).
+   *  `bootstrap`: the `cloudroom/` branch a child's code just made, which the rename also moves. */
+  async ensureBranch(threadId: string, create: boolean, onKept?: (branch: string) => void, retries?: AbortSignal, bootstrap?: string): Promise<string | null> {
     const saved = binding(this.rt.host.db, threadId);
     const thread = this.rt.host.getThread(threadId);
     if (!saved?.sessionId || !thread || sandboxThread(saved.coreUrl) !== threadId) return null;
@@ -147,10 +147,23 @@ export class CloudTransfers {
       // Only the branch Cloudroom's clone or snapshot checked out moves. One the agent made or checked out itself stays,
       // with its commits and any merge in progress (#1370, #1377). With no known default branch, it moves as before.
       const kept = 3;
-      const own = `default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null); [ -z "$default" ] || [ "$current" = "\${default#origin/}" ]${base ? ` || [ "$current" = '${base}' ]` : ""} || { printf '%s\\n' "$current"; exit ${kept}; }; `;
+      const moves = `default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null); [ -z "$default" ] || [ "$current" = "\${default#origin/}" ]${base ? ` || [ "$current" = '${base}' ]` : ""} || { printf '%s\\n' "$current"; exit ${kept}; }; `;
+      // A warm snapshot can hold another thread's old branch (#930). With no local changes and no upstream, the thread
+      // starts its own branch from the base's fresh commit; the old branch stays. Otherwise, as when the switch would
+      // overwrite an ignored file such as a copied `.env`, it is renamed, as a title change or a child's code did before.
+      // This thread's own branch ends in its ID: `room/<name>-<last 4>`, or all 10 for a loop's run. No base means the
+      // remote's HEAD; `origin/topic` tries `topic` first, like the clone.
+      const id = threadId.replace(/^thr_/, "");
+      const own = ["room", "cloudroom"].flatMap((prefix) => [`${prefix}/*-'${id.slice(-4)}'`, `${prefix}/*-'${id.slice(-10)}'`]).join("|");
+      const rename = `[ "$current" = ${quoted} ] || git rev-parse -q --verify "$current@{upstream}" >/dev/null || git branch -m ${quoted}`;
+      const fetch = (ref: string) => `git fetch -q origin '${ref}' 2>/dev/null`;
+      // The default branch is fetched by name, so `origin/<default>` moves too and the Diff panel compares against it.
+      const fetchBase = !base ? `{ { origin_head=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) && git fetch -q origin "refs/heads/\${origin_head#origin/}" 2>/dev/null; } || ${fetch("HEAD")}; }` : base.startsWith("origin/") ? `{ ${fetch(`refs/heads/${base.slice(7)}`)} || ${fetch(`refs/heads/${base}`)}; }` : fetch(`refs/heads/${base}`);
+      const leftover = `case "$current" in ${own}) ;; *) { [ -z "$(git status --porcelain -uno)" ] && ! git rev-parse -q --verify "$current@{upstream}" >/dev/null && ${fetchBase} && git checkout -q --no-overwrite-ignore -b ${quoted} FETCH_HEAD 2>/dev/null; } || ${rename} ;; esac`;
       const script = create
-        ? `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in room/*|cloudroom/*) ;; *) ${own}${switchBase}git pull -q --ff-only 2>/dev/null; git checkout -q -b ${quoted} ;; esac`
-        : `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in room/*|cloudroom/*) [ "$current" = ${quoted} ] || git rev-parse -q --verify "$current@{upstream}" >/dev/null || git branch -m ${quoted} ;; esac`;
+        ? `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in room/*|cloudroom/*) ${leftover} ;; *) ${moves}${switchBase}git pull -q --ff-only 2>/dev/null; git checkout -q -b ${quoted} ;; esac`
+        // A rename moves only this thread's branch, never a leftover one setup has yet to replace.
+        : `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in ${own}${bootstrap ? `|'${bootstrap}'` : ""}) ${rename} ;; esac`;
       // One switch at a time per checkout: a retry waits for the try whose answer was lost, then finds its branch and
       // changes nothing, so the late try can't move the folder back to the base branch (#1524).
       const lock = `exec 9>>"$(git rev-parse --git-path cloudroom-branch.lock)" && flock 9; `;
@@ -209,7 +222,7 @@ export class CloudTransfers {
         : await landForkCode(current, started, stop.signal);
       // A child folder with no Git gets its repository only now, on a cloudroom/ branch: rename it to its room/ one
       // before the agent goes on.
-      if (!failure) await this.ensureBranch(threadId, false);
+      if (!failure) await this.ensureBranch(threadId, false, undefined, undefined, `cloudroom/${started.transfer}`);
       this.hooks.progress(threadId, [{ key: "fork", status: failure ? "failed" : "completed" }]);
       await finish(failure ?? missing ?? branch);
     };

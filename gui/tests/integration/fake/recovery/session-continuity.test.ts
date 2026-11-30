@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { getThreadEvents, sendTextMessage } from "../../helpers/api.js";
-import {
-  waitForHostConnected,
-  waitForThreadOutputContaining,
-  waitForThreadStatus,
-} from "../../helpers/assertions.js";
+import { getThreadEvents } from "../../helpers/api.js";
+import { waitForHostConnected } from "../../helpers/assertions.js";
 import { withHarness } from "../../helpers/harness.js";
 import { readSessionRow } from "../../helpers/queries.js";
 import { assertMonotonicSequences } from "../smoke/shared.js";
@@ -13,7 +9,7 @@ import {
   RECOVERY_TEST_TIMEOUT_MS,
   RECOVERY_TIMEOUT_MS,
   requireSessionId,
-  TURN_TIMEOUT_MS,
+  sendEchoAndWaitForIdle,
 } from "./shared.js";
 
 describe.sequential("fake provider session continuity integration", () => {
@@ -26,20 +22,10 @@ describe.sequential("fake provider session continuity integration", () => {
           "Restart Continuity",
         );
 
-        await sendTextMessage(harness.api, thread.id, {
-          text: "cursor first turn",
-        });
-        await waitForThreadOutputContaining(
+        await sendEchoAndWaitForIdle(
           harness.api,
           thread.id,
           "cursor first turn",
-          TURN_TIMEOUT_MS,
-        );
-        await waitForThreadStatus(
-          harness.api,
-          thread.id,
-          "idle",
-          TURN_TIMEOUT_MS,
         );
 
         const eventsBefore = await getThreadEvents(harness.api, thread.id);
@@ -50,20 +36,10 @@ describe.sequential("fake provider session continuity integration", () => {
         await harness.restartDaemon("cursor-restart");
         await waitForHostConnected(harness.api, RECOVERY_TIMEOUT_MS);
 
-        await sendTextMessage(harness.api, thread.id, {
-          text: "cursor second turn",
-        });
-        await waitForThreadOutputContaining(
+        await sendEchoAndWaitForIdle(
           harness.api,
           thread.id,
           "cursor second turn",
-          TURN_TIMEOUT_MS,
-        );
-        await waitForThreadStatus(
-          harness.api,
-          thread.id,
-          "idle",
-          TURN_TIMEOUT_MS,
         );
 
         const eventsAfter = await getThreadEvents(harness.api, thread.id);
@@ -102,20 +78,10 @@ describe.sequential("fake provider session continuity integration", () => {
         );
         const oldSessionId = requireSessionId(harness);
 
-        await sendTextMessage(harness.api, thread.id, {
-          text: "before session rotation",
-        });
-        await waitForThreadOutputContaining(
+        await sendEchoAndWaitForIdle(
           harness.api,
           thread.id,
           "before session rotation",
-          TURN_TIMEOUT_MS,
-        );
-        await waitForThreadStatus(
-          harness.api,
-          thread.id,
-          "idle",
-          TURN_TIMEOUT_MS,
         );
 
         await harness.restartDaemon("old-session-restart");
@@ -124,20 +90,10 @@ describe.sequential("fake provider session continuity integration", () => {
         const oldSession = readSessionRow(harness.db, oldSessionId);
         expect(oldSession?.status).toBe("closed");
 
-        await sendTextMessage(harness.api, thread.id, {
-          text: "after session restart",
-        });
-        await waitForThreadOutputContaining(
+        await sendEchoAndWaitForIdle(
           harness.api,
           thread.id,
           "after session restart",
-          TURN_TIMEOUT_MS,
-        );
-        await waitForThreadStatus(
-          harness.api,
-          thread.id,
-          "idle",
-          TURN_TIMEOUT_MS,
         );
       }),
     RECOVERY_TEST_TIMEOUT_MS,

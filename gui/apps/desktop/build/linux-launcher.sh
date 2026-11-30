@@ -7,6 +7,13 @@ self="$(readlink -f "$0")"
 appdir="${self%/*}"
 app="$self.bin"
 
+# WSL saves a full memory dump of each crashed process even with core files off (#2875): hundreds of MB
+# each, with whatever was in memory. With core files off, keep only headers. The app's children inherit this.
+read -r core_pattern 2>/dev/null < /proc/sys/kernel/core_pattern
+if [[ "$core_pattern" == "|/wsl-capture-crash"* ]] && [ "$(ulimit -c)" = 0 ]; then
+  echo 0 2>/dev/null > /proc/self/coredump_filter
+fi
+
 mounted=0
 while read -r _ _ _ _ point _; do
   [ "$point" = "${appdir// /\\040}" ] && mounted=1 && break

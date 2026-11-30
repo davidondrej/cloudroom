@@ -1173,6 +1173,212 @@ describe("acp delta translation (moved from the legacy adapter suite)", () => {
     ]);
   });
 
+  it("classifies weekly-limit errors as rate-limit without HTTP 429 and closes open tool calls", () => {
+    const harness = startedHarness();
+    const turnId = harness.openTurnId();
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-limit",
+        title: "Read file",
+        kind: "read",
+        status: "in_progress",
+      }),
+    );
+
+    const events = harness.translate({
+      jsonrpc: "2.0",
+      method: "error",
+      params: {
+        threadId: THREAD_ID,
+        message:
+          "You've hit your weekly limit · resets Nov 30 at 8pm (America/New_York)",
+      },
+    });
+    expect(events.map((event) => event.type)).toEqual([
+      "item/completed",
+      "provider/error",
+      "turn/completed",
+    ]);
+    expect(events[0]).toMatchObject({
+      type: "item/completed",
+      scope: turnScope(turnId),
+      item: { status: "failed" },
+    });
+    expect(events[1]).toMatchObject({
+      type: "provider/error",
+      scope: turnScope(turnId),
+      errorInfo: { category: "rate-limit", httpStatusCode: null },
+    });
+    expect(events[2]).toMatchObject({
+      type: "turn/completed",
+      scope: turnScope(turnId),
+      status: "failed",
+    });
+
+    const contextHarness = startedHarness();
+    const contextEvents = contextHarness.translate({
+      jsonrpc: "2.0",
+      method: "error",
+      params: {
+        threadId: THREAD_ID,
+        message: "You've hit your context limit for this conversation",
+      },
+    });
+    expect(contextEvents[0]).toMatchObject({ type: "provider/error" });
+    expect("errorInfo" in (contextEvents[0] ?? {})).toBe(false);
+  });
+
+  it("leaves open webFetch and reasoning uncompleted on bridge errors so the failed turn interrupts them", () => {
+    const harness = startedHarness();
+    const turnId = harness.openTurnId();
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-fetch",
+        title: "Fetch docs",
+        kind: "fetch",
+        status: "in_progress",
+        rawInput: { url: "https://example.com/docs" },
+      }),
+    );
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-think",
+        title: "Think",
+        kind: "think",
+        status: "in_progress",
+        rawInput: { thought: "Planning" },
+      }),
+    );
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-pwd",
+        title: "`pwd`",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: { command: "pwd" },
+      }),
+    );
+    // Grok sends exit_code 0 while the command still runs.
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-pwd",
+        status: "in_progress",
+        rawOutput: { exit_code: 0, stdout: "/workspace" },
+      }),
+    );
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "Thinking..." },
+      }),
+    );
+
+    const events = harness.translate({
+      jsonrpc: "2.0",
+      method: "error",
+      params: { threadId: THREAD_ID, message: "You've hit your weekly limit" },
+    });
+    expect(events.map((event) => event.type)).toEqual([
+      "item/reasoning/textDelta",
+      "item/completed",
+      "provider/error",
+      "turn/completed",
+    ]);
+    // The open thought keeps its text.
+    expect(events[0]).toMatchObject({ delta: "Planning" });
+    // The provider failed, not `pwd`: its exit code stays unknown and its streamed output stands.
+    expect(completedItems(events)).toEqual([
+      expect.objectContaining({ type: "commandExecution", status: "failed" }),
+    ]);
+    expect(completedItems(events)[0]).not.toHaveProperty("exitCode");
+    expect(completedItems(events)[0]).not.toHaveProperty("aggregatedOutput");
+    expect(events[3]).toMatchObject({
+      type: "turn/completed",
+      scope: turnScope(turnId),
+      status: "failed",
+    });
+  });
+
+  it("leaves an open webFetch uncompleted when Stop cancels the turn, so it shows interrupted", () => {
+    const harness = startedHarness();
+    harness.openTurnId();
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-fetch",
+        title: "Fetch docs",
+        kind: "fetch",
+        status: "in_progress",
+        rawInput: { url: "https://example.com/docs" },
+      }),
+    );
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-think",
+        title: "Think",
+        kind: "think",
+        status: "in_progress",
+        rawInput: { thought: "Planning" },
+      }),
+    );
+
+    const events = harness.translate(turnCompletedEvent("cancelled"));
+    // item/completed would show the fetch done; the thought still closes as before.
+    expect(completedItems(events)).toEqual([
+      expect.objectContaining({ type: "reasoning" }),
+    ]);
+    expect(events.at(-1)).toMatchObject({
+      type: "turn/completed",
+      status: "interrupted",
+    });
+  });
+
+  it("keeps a fetch's late URL and partial output when Stop cancels it", () => {
+    const harness = startedHarness();
+    harness.openTurnId();
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-fetch",
+        title: "Web Fetch",
+        kind: "fetch",
+        status: "pending",
+      }),
+    );
+    harness.translate(
+      updateEvent({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-fetch",
+        status: "in_progress",
+        title: "Fetch: https://example.com/docs",
+        rawInput: { url: "https://example.com/docs" },
+        content: [
+          { type: "content", content: { type: "text", text: "partial page" } },
+        ],
+      }),
+    );
+
+    const events = harness.translate(turnCompletedEvent("cancelled"));
+    // It opened as a plain tool, so it closes as one: interrupted, never a done fetch.
+    expect(completedItems(events)).toEqual([
+      expect.objectContaining({
+        type: "toolCall",
+        status: "interrupted",
+        arguments: { url: "https://example.com/docs" },
+        result: "partial page",
+        presentation: expect.objectContaining({
+          title: "Fetch: https://example.com/docs",
+        }),
+      }),
+    ]);
+  });
+
   it("marks cancelled turns interrupted and refusals failed", () => {
     const harness = startedHarness();
     const firstTurnId = harness.openTurnId();

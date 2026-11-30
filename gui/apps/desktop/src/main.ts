@@ -102,7 +102,7 @@ import {
   writeOwnedRuntimePidFile,
 } from "./owned-runtime-supervisor.js";
 import {
-  probeRoomServer,
+  probeLocalServer,
   waitForCompatibleServer,
   type CompatibleServerProbeResult,
   type ServerProbeResult,
@@ -165,7 +165,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { saveCrash, startCrashReports, watchWindowCrashes } from "./desktop-crash-report.js";
+import { isSessionEnding, saveCrash, startCrashReports, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -259,8 +259,15 @@ import {
   ROOM_DESKTOP_BROWSER_OPEN_FULL_DISK_ACCESS_SETTINGS_CHANNEL,
 } from "./desktop-browser-ipc.js";
 import { parseDesktopSystemConfig } from "./desktop-system-config.js";
-import { ensurePackagedUserShellPath } from "./desktop-shell-path.js";
-import { resolveDesktopReloadShortcut } from "./desktop-reload-shortcut.js";
+import {
+  dropOwnAppImageMountPaths,
+  dropStaleAppImageMountPaths,
+  ensurePackagedUserShellPath,
+} from "./desktop-shell-path.js";
+import {
+  reloadWhenRendererGone,
+  resolveDesktopReloadShortcut,
+} from "./desktop-reload-shortcut.js";
 import { registerAltChordMenuGuard } from "./desktop-alt-chord-menu-guard.js";
 import {
   createLogTailer,
@@ -1428,7 +1435,7 @@ async function ensureBuiltinRuntimeAttached(): Promise<boolean> {
     return false;
   }
 
-  const existingProbe = await probeRoomServer({
+  const existingProbe = await probeLocalServer({
     serverUrl: builtinServerUrl,
     timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
   });
@@ -1441,6 +1448,14 @@ async function ensureBuiltinRuntimeAttached(): Promise<boolean> {
       userDataPath: null,
     });
     return true;
+  }
+
+  // Never start a second server onto a held port, and stop nothing: showThisMac offers Try again (#2806).
+  if (existingProbe.kind === "busy") {
+    desktopLogger.warn(
+      `[desktop] ${builtinServerUrl} is in use but does not answer (${existingProbe.reason}); no server started`,
+    );
+    return false;
   }
 
   if (existingProbe.kind === "incompatible") {
@@ -1544,7 +1559,8 @@ async function showThisMac(isCurrent: () => boolean): Promise<boolean> {
     if (startupRetryUrl === null) {
       await loadStartupError({
         details:
-          `Could not connect to the local Cloudroom server on this ${COMPUTER}. Check that the port is free or that a compatible Cloudroom server is running.`,
+          `Could not connect to the local Cloudroom server on this ${COMPUTER}. Check that the port is free or that a compatible Cloudroom server is running. ` +
+          `Port ${new URL(builtinServerUrl).port || 80} is in use; if an older Cloudroom is still closing, Try again in a moment.`,
         logs: "",
         retryable: true,
         title: "Could not connect",
@@ -2687,7 +2703,7 @@ function shouldAskBeforeAttaching(): boolean {
 async function waitForServerToStop(serverUrl: string): Promise<boolean> {
   const deadline = Date.now() + FOREIGN_RUNTIME_STOP_TIMEOUT_MS;
   while (Date.now() <= deadline) {
-    const probe = await probeRoomServer({
+    const probe = await probeLocalServer({
       serverUrl,
       timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
     });
@@ -2782,7 +2798,7 @@ async function decideOnExistingServer(
 }
 
 async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
-  const existingProbe = await probeRoomServer({
+  const existingProbe = await probeLocalServer({
     serverUrl: args.serverUrl,
     timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
   });
@@ -2837,6 +2853,13 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
     return;
   }
 
+  // The normal flow checks once more and shows Could not connect with Try again; a server picked meanwhile wins.
+  if (existingProbe.kind === "busy") {
+    await args.windowsReady;
+    await applyServerTarget();
+    return;
+  }
+
   const runtime = await startOwnedRuntime({
     bridgePath: args.bridgePath,
     serverUrl: args.serverUrl,
@@ -2870,6 +2893,11 @@ async function runDesktopApp(): Promise<void> {
     );
   }
   if (app.isPackaged) {
+    if (process.platform === "linux") {
+      dropStaleAppImageMountPaths(process.env);
+      // Runs before electron-updater's own install-on-quit handler, added once an update downloads.
+      app.once("quit", () => dropOwnAppImageMountPaths(process.env));
+    }
     applyPackagedDesktopRuntimeEnv({ env: process.env, homeDir: homedir() });
   }
   if (process.platform === "darwin") {
@@ -3142,11 +3170,15 @@ async function runDesktopApp(): Promise<void> {
   ) {
     app.dock.setIcon(iconPath);
   }
-  await reapStaleOwnedRuntime({
+  const cleanup = await reapStaleOwnedRuntime({
     signal: "SIGTERM",
     timeoutMs: 5_000,
     userDataPath,
   });
+  // Kind and PID only: a process that reused the saved PID can have secrets in its command line.
+  desktopLogger.info(
+    `[desktop] Stale backend cleanup: ${"pid" in cleanup ? `${cleanup.kind} (pid ${cleanup.pid})` : cleanup.kind}`,
+  );
 
   serverTargetStore = createServerTargetStore({
     storagePath: join(userDataPath, SERVER_TARGET_FILE_NAME),
@@ -3496,6 +3528,12 @@ async function runDesktopApp(): Promise<void> {
       // Install before the factory loads the first URL, so no window is ever unguarded.
       installAppWindowNavigationGuard(window.webContents);
       watchWindowCrashes(window);
+      reloadWhenRendererGone(window, {
+        // Windows shutdown and sign-out skip before-quit.
+        isQuitting: () => quitting || isSessionEnding(),
+        beforeReload: () =>
+          desktopBrowserViewManager?.prepareWindowReload(window),
+      });
       return window;
     },
   };

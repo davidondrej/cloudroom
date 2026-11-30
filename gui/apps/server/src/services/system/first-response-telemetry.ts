@@ -41,6 +41,7 @@ interface Tracker {
   telemetry: TelemetryService;
   wokeSince: (threadId: string, at: number) => boolean;
   startupSince: (threadId: string, at: number) => ReturnType<SandboxDirectory["startupSince"]> | null;
+  isStartRefused: (threadId: string) => boolean;
 }
 
 let tracker: Tracker | null = null;
@@ -58,8 +59,9 @@ export function installFirstResponseTelemetry(
   deps: { db: DbConnection; hub: NotificationHub; telemetry: TelemetryService },
   wokeSince: Tracker["wokeSince"],
   startupSince: Tracker["startupSince"] = () => null,
+  isStartRefused: Tracker["isStartRefused"] = () => false,
 ): () => void {
-  const current: Tracker = { db: deps.db, pending: new Map(), telemetry: deps.telemetry, wokeSince, startupSince };
+  const current: Tracker = { db: deps.db, pending: new Map(), telemetry: deps.telemetry, wokeSince, startupSince, isStartRefused };
   tracker = current;
   const unsubscribe = deps.hub.onChangedMessage((message) => {
     if (message.entity !== "thread" || !message.changes.includes("events-appended")) return;
@@ -183,6 +185,7 @@ export function noteMessageSent(
 function captureSilent(current: Tracker, threadId: string, sent: SentMessage, reason: "no_reply" | "empty"): void {
   const thread = getThread(current.db, threadId);
   if (!thread || thread.deletedAt !== null || thread.status === "error") return;
+  if (reason === "no_reply" && current.isStartRefused(threadId)) return;
   const startedBy = turnStarterAfter(current.db, threadId, sent.afterSequence);
   current.telemetry.capture({
     name: "turn_silent",

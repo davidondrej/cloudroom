@@ -9,6 +9,7 @@ import {
   resolvePreferredLocalDefaultBranch,
 } from "bb-environment-provider-host/git-branches";
 import {
+  GIT_LAUNCH_FAILED_REASON,
   PLAIN_NON_GIT_DIRECTORY_REASON,
   type GitCheckoutRef,
   type WorkspaceGitOperation,
@@ -77,6 +78,8 @@ export interface GitCommandResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  /** Set when Git never started, such as "spawn git ENOTCONN" (#2972). */
+  launchError?: string;
 }
 
 type ActiveWorkspaceGitOperationKind = Exclude<
@@ -306,6 +309,9 @@ export async function runGit(
         stdout: execError?.stdout ?? "",
         stderr: execError?.stderr ?? "",
         exitCode: getExitCode(execError),
+        ...(execError?.syscall?.startsWith("spawn")
+          ? { launchError: execError.message }
+          : {}),
       };
     }
 
@@ -401,6 +407,7 @@ async function hasBareGitLayout(dir: string): Promise<boolean> {
 async function describeNonGitPathReason(
   cwd: string,
   gitStderr: string,
+  launchError: string | undefined,
 ): Promise<string> {
   let stats;
   try {
@@ -425,7 +432,9 @@ async function describeNonGitPathReason(
   while (true) {
     try {
       await fs.lstat(path.join(current, ".git"));
-      return "Git repository is unreadable or invalid";
+      return launchError === undefined
+        ? "Git repository is unreadable or invalid"
+        : `${GIT_LAUNCH_FAILED_REASON}: ${launchError}`;
     } catch (error) {
       const code = fsErrorCode(error);
       if (code !== "ENOENT" && code !== "ENOTDIR") {
@@ -453,13 +462,17 @@ async function describeNonGitPathReason(
 async function probeGitRepoKind(
   cwd: string,
   options: GitTimeoutOptions = {},
-): Promise<{ kind: GitRepoKind; stderr: string }> {
+): Promise<{ kind: GitRepoKind; stderr: string; launchError?: string }> {
   const result = await runGit(
     ["rev-parse", "--is-inside-work-tree", "--is-bare-repository"],
     { cwd, ...options, allowFailure: true },
   );
   if (result.exitCode !== 0) {
-    return { kind: "none", stderr: result.stderr };
+    return {
+      kind: "none",
+      stderr: result.stderr,
+      launchError: result.launchError,
+    };
   }
   const [insideWorkTree, bare] = trimOutput(result.stdout).split("\n");
   if (insideWorkTree === "true") {
@@ -488,7 +501,11 @@ export async function inspectGitRepoKind(
   }
   return {
     kind: "none",
-    reason: await describeNonGitPathReason(cwd, probed.stderr),
+    reason: await describeNonGitPathReason(
+      cwd,
+      probed.stderr,
+      probed.launchError,
+    ),
   };
 }
 

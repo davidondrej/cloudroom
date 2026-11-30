@@ -29,7 +29,7 @@ import {
 import { z } from "zod";
 import { hostContract, type AppIdentity, type HostStatus } from "./contract.js";
 import { inspectBrowserControl, openBrowserInspectPage } from "./browser-control.js";
-import { DRIVER, SESSION_TOOLS, assetFor } from "./driver.js";
+import { DRIVER, SESSION_TOOLS, assetFor, withoutFilteredSince } from "./driver.js";
 
 const run = promisify(execFile);
 const IDLE_STOP_MS = 2 * 60_000;
@@ -432,16 +432,21 @@ async function readPermissions(): Promise<HostStatus["permissions"]> {
   return result;
 }
 
+// The driver can print raw control characters from screen text inside JSON strings.
+function parseDriverJson(stdout: string): unknown {
+  return JSON.parse(
+    stdout.replace(
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,
+      (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    ),
+  );
+}
+
 async function saveImages(stdout: string, shotsDir: string) {
   if (!stdout.includes("_b64")) return stdout;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(
-      stdout.replace(
-        /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g,
-        (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
-      ),
-    );
+    parsed = parseDriverJson(stdout);
   } catch {
     return stdout;
   }
@@ -683,6 +688,230 @@ export async function reconcileBringToFront(
   }
 }
 
+// AppKit and SwiftUI sheet buttons can return an AX error from a press that already closed the
+// sheet. Cua Driver 0.59.5 reads back only toggles and Finder's AXOpen, so it reports a plain
+// failure that invites a second Remove (#1633). The host remembers, per window, the last snapshot
+// that showed an AXSheet and which of its rows sat under the sheet: from a full tree or an
+// elements read with an indexed sheet, kept through later `since` diffs. Only a press on one of
+// those rows gets the check; a main-window row of that snapshot can be pressed once the sheet
+// closed some other way.
+// When it fails with an error the driver itself counts as "may have acted"
+// (press_error_may_have_acted), one tree-only read of the same window decides: sheet or window
+// gone means "pressed, the sheet closed; confirm the result" (effect unverifiable). Anything else
+// stays the driver's failure, and the press is never repeated.
+const MAY_HAVE_ACTED = new Set([-25200, -25205, -25206]);
+const PRESS_FAILED =
+  /^AX action failed: AXUIElementPerformAction\((AXPress|AXConfirm|AXCancel)\) returned (-\d+)(?:\n|$)/;
+const TREE_ROW = /^((?: {2})*)- (?:\[(\d+)\] )?(\S+)/;
+const DIFF_SHEET = /^([-+~]) (?:\[\d+\] )?AXSheet\b/;
+const DIFF_ROW = /^([-+~]) \[(\d+)\] /;
+
+// `rows` are the element indices under an AXSheet in that snapshot. `depth` is the deepest
+// AXSheet row's tree depth.
+export type SheetWindow = {
+  pid: number;
+  windowId: number;
+  snapshotId: string;
+  depth: number;
+  rows: number[];
+};
+
+const rowSchema = z
+  .object({
+    role: z.string(),
+    depth: z.number().optional(),
+    element_index: z.number().optional(),
+    parent_index: z.number().optional(),
+  })
+  .passthrough();
+const windowStateSchema = z
+  .object({
+    pid: z.number(),
+    window_id: z.number(),
+    snapshot_id: z.string().optional(),
+    since: z.string().optional(),
+    truncated: z.boolean().optional(),
+    degraded: z.boolean().optional(),
+    code: z.string().optional(),
+    tree_markdown: z.string().optional(),
+    tree_diff: z.string().optional(),
+    elements: z.array(rowSchema).optional(),
+  })
+  .passthrough();
+
+type Row = { depth?: number; index?: number; role: string };
+
+function treeRows(tree: string): Row[] {
+  return tree.split("\n").flatMap((line) => {
+    const match = TREE_ROW.exec(line);
+    if (!match) return [];
+    const index = match[2] === undefined ? undefined : Number(match[2]);
+    return [{ depth: match[1]!.length / 2, index, role: match[3]! }];
+  });
+}
+
+// The driver walks depth first, so a sheet's rows follow it until the next row at its depth or above.
+function sheetRows(tree: Row[]) {
+  const rows: number[] = [];
+  let depth: number | undefined;
+  let open: number | undefined;
+  for (const row of tree) {
+    if (open !== undefined && (row.depth ?? -1) <= open) open = undefined;
+    if (row.role === "AXSheet" && row.depth !== undefined) {
+      depth = Math.max(depth ?? 0, row.depth);
+      open ??= row.depth;
+    } else if (open !== undefined && row.index !== undefined) rows.push(row.index);
+  }
+  return { rows, depth };
+}
+
+// `elements` holds only indexed rows, so depth can't say where a sheet ends. A row counts only if
+// its parent_index chain reaches the AXSheet's own index; a parent the read lacks proves nothing.
+function sheetElements(elements: z.infer<typeof rowSchema>[]) {
+  const byIndex = new Map(elements.map((row) => [row.element_index, row]));
+  const up = (row: z.infer<typeof rowSchema>) =>
+    row.parent_index === undefined ? undefined : byIndex.get(row.parent_index);
+  let depth: number | undefined;
+  const rows = elements.flatMap((row) => {
+    if (row.role === "AXSheet") {
+      if (row.depth !== undefined) depth = Math.max(depth ?? 0, row.depth);
+      return [];
+    }
+    let parent = up(row);
+    for (let hops = 0; parent && hops < elements.length; hops++) {
+      if (parent.role === "AXSheet") return row.element_index ?? [];
+      parent = up(parent);
+    }
+    return [];
+  });
+  return { rows, depth };
+}
+
+// Update `sheets` from an agent's successful get_window_state of one window.
+export function noteSheetWindow(
+  sheets: Map<string, SheetWindow>,
+  stdout: string,
+) {
+  if (sheets.size === 0 && !stdout.includes("AXSheet")) return;
+  try {
+    const state = windowStateSchema.parse(parseDriverJson(stdout));
+    if (!state.snapshot_id) return;
+    const key = `${state.pid}:${state.window_id}`;
+    const prev = sheets.get(key);
+    let depth: number | undefined;
+    let rows: number[] = [];
+    // A query that matched nothing returns an empty tree, which shows no sheet either.
+    if (state.tree_markdown !== undefined) {
+      ({ rows, depth } = sheetRows(treeRows(state.tree_markdown)));
+    } else if (state.tree_diff !== undefined) {
+      // Diff rows have no indentation and Cua lists every added row together, so a diff can't
+      // show which rows sit under a sheet, even one it opens: it only keeps its base's sheet rows.
+      // Rows the diff doesn't list keep their index unless a reindexed: line moves them.
+      const lines = state.tree_diff.split("\n");
+      const closed = lines.some((line) => DIFF_SHEET.exec(line)?.[1] === "-");
+      const listed = lines.flatMap((line) => DIFF_ROW.exec(line)?.[2] ?? []);
+      if (
+        prev !== undefined &&
+        prev.snapshotId === state.since &&
+        !closed &&
+        !/^reindexed:/m.test(state.tree_diff)
+      ) {
+        depth = prev.depth;
+        rows = prev.rows.filter((row) => !listed.includes(String(row)));
+      }
+    } else if (state.elements) {
+      if (prev?.snapshotId === state.snapshot_id) return;
+      // An unindexed sheet sits in `observations`, which can't say what's under it, so the read
+      // fails closed.
+      ({ rows, depth } = sheetElements(state.elements));
+    } else return;
+    sheets.delete(key);
+    if (depth === undefined || !rows.length) return;
+    sheets.set(key, {
+      pid: state.pid,
+      windowId: state.window_id,
+      snapshotId: state.snapshot_id,
+      depth,
+      rows,
+    });
+    if (sheets.size > 32) sheets.delete(sheets.keys().next().value!);
+  } catch {}
+}
+
+export async function reconcileSheetPress(
+  tool: string,
+  input: Record<string, unknown>,
+  result: DriverCallResult,
+  sheets: Map<string, SheetWindow>,
+  readWindow: (args: Record<string, unknown>) => Promise<DriverCallResult>,
+): Promise<DriverCallResult> {
+  if (tool !== "click" || result.exitCode === 0) return result;
+  const failed = PRESS_FAILED.exec(result.stdout.trim());
+  if (!failed || !MAY_HAVE_ACTED.has(Number(failed[2]))) return result;
+  const token =
+    typeof input.element_token === "string" ? /^(.+):(\d+)$/.exec(input.element_token) : null;
+  const sheet = [...sheets.values()].find((entry) => entry.snapshotId === token?.[1]);
+  if (
+    !sheet ||
+    !sheet.rows.includes(Number(token?.[2])) ||
+    input.pid !== sheet.pid ||
+    (input.window_id !== undefined && input.window_id !== sheet.windowId)
+  ) {
+    return result;
+  }
+  try {
+    // No session label: a read from another session leaves the agent's snapshot tokens valid.
+    // full_output skips Cua's since-history store, so this read never becomes the agent's
+    // since:"latest" baseline. full_output also walks every app menu, so max_depth stops at the
+    // sheet.
+    const fresh = await readWindow({
+      pid: sheet.pid,
+      window_id: sheet.windowId,
+      include_screenshot: false,
+      full_output: true,
+      max_elements: 250,
+      max_depth: Math.max(1, sheet.depth),
+    });
+    const state = windowStateSchema.parse(parseDriverJson(fresh.stdout));
+    if (state.pid !== sheet.pid || state.window_id !== sheet.windowId)
+      return result;
+    const windowGone =
+      fresh.exitCode !== 0 && state.code === "window_id_not_found";
+    const rows =
+      fresh.exitCode === 0 &&
+      state.truncated === false &&
+      state.degraded !== true
+        ? treeRows(state.tree_markdown ?? "")
+        : [];
+    const sheetGone =
+      rows.some((row) => row.depth === 0 && row.role === "AXWindow") &&
+      !rows.some((row) => row.role === "AXSheet");
+    if (!windowGone && !sheetGone) return result;
+    // The sheet is gone, so no token from its snapshot is in a sheet any more.
+    const key = `${sheet.pid}:${sheet.windowId}`;
+    if (sheets.get(key) === sheet) sheets.delete(key);
+    const closed = {
+      effect: "unverifiable",
+      code: "ax_press_error_sheet_closed",
+      ax_action: failed[1],
+      ax_error: Number(failed[2]),
+      pid: sheet.pid,
+      window_id: sheet.windowId,
+      summary: `Pressed ${input.element_token}, and the sheet closed, though the app returned AX error ${failed[2]}. Confirm the result with a fresh get_window_state before acting again. Don't press again.`,
+      driver_error: failed[0].trim(),
+    };
+    // The driver's error stays in driver_error; Node's "Command failed" stderr would contradict exit 0.
+    return {
+      ...result,
+      exitCode: 0,
+      stdout: `${JSON.stringify(closed, null, 2)}\n`,
+      stderr: "",
+    };
+  } catch {
+    return result;
+  }
+}
+
 export function createHostEntry() {
   let daemon: ChildProcess | null = null;
   let socket: string | null = null;
@@ -696,6 +925,8 @@ export function createHostEntry() {
   const sessions = new Set<string>();
   // Sessions ended at a turn's end while another thread kept the driver running.
   const ended = new Set<string>();
+  // Windows whose last read showed an AXSheet (#1633). Snapshot IDs restart with the driver.
+  const sheets = new Map<string, SheetWindow>();
 
   const dir = () => join(paths!.dataDir, "cua-driver", DRIVER.version);
   const binary = () => join(dir(), "cua-driver");
@@ -783,6 +1014,7 @@ export function createHostEntry() {
     }, 3_000).unref();
     sessions.clear();
     ended.clear();
+    sheets.clear();
     daemon = null;
     socket = null;
     void lease?.dispose();
@@ -873,8 +1105,9 @@ export function createHostEntry() {
           const env = driverEnv(home());
           await run(binary(), argv, { env, timeout: 10_000 }).catch(() => {});
         }
-        const args: Record<string, unknown> = { ...input.args };
-        if (SESSION_TOOLS.has(input.tool) && args.session === undefined) args.session = input.session;
+        const args = withoutFilteredSince(input.tool, { ...input.args });
+        delete args.session;
+        if (SESSION_TOOLS.has(input.tool)) args.session = input.session;
         if (input.tool === "launch_app") {
           await withBundleId(args).catch(() => {});
           const prelaunch = await openWithUserHome(args, context.signal);
@@ -918,11 +1151,20 @@ export function createHostEntry() {
             }),
           );
         const raw = await runTool(input.tool, args, 120_000);
-        const result = await reconcileBringToFront(
+        if (input.tool === "get_window_state" && raw.exitCode === 0)
+          noteSheetWindow(sheets, raw.stdout);
+        const fronted = await reconcileBringToFront(
           input.tool,
           args,
           raw,
           (pid) => runTool("list_windows", { pid }, 30_000),
+        );
+        const result = await reconcileSheetPress(
+          input.tool,
+          args,
+          fronted,
+          sheets,
+          (state) => runTool("get_window_state", state, 10_000),
         );
         lastUsed = Date.now();
         const exits = driverExits;
@@ -988,7 +1230,13 @@ export function createHostEntry() {
         const pane = kind === "accessibility" ? "Privacy_Accessibility" : "Privacy_ScreenCapture";
         await run("/usr/bin/open", [`x-apple.systempreferences:com.apple.preference.security?${pane}`]).catch(() => {});
         stopDaemon();
-        return status();
+        const next = await status();
+        // #2891: a toggle that looks on can belong to another Cloudroom build, so trust stays false.
+        if (next.permissions.accessibility !== false) return next;
+        return {
+          ...next,
+          hint: "macOS still reports Accessibility off for Cloudroom. Tell the user to turn on Cloudroom in System Settings > Privacy & Security > Accessibility. Then recheck with the same computer-use status command you used for setup. Still off while the toggle is on? The entry may be stale. Tell the user to select Cloudroom, click - to remove it, then click + to add the Cloudroom app they run and turn it on. Recheck again before you retry.",
+        };
       },
       async openBrowserInspect(_input, context) {
         paths = context.experimental_paths;

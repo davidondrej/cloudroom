@@ -34,6 +34,7 @@ import {
   bufferedTextKey,
   buildAcceptedClientRequestById,
   buildRejectedClientRequestById,
+  dropRecoveredHostLossEndings,
   getEventParentToolCallId,
   getEventProviderThreadId,
   getEventTurnId,
@@ -881,7 +882,8 @@ export function foldEvents(
       });
       state.closedTurnIds.add(completedId);
       state.openTurnIds.delete(completedId);
-      if (event.status === "interrupted") {
+      // A failed turn won't finish its open tools either, so a later turn must not show them pending again (#2690).
+      if (event.status === "interrupted" || event.status === "failed") {
         state.interruptedTurnCompletedAt.set(completedId, meta.createdAt);
       }
       const rStatus = event.status === "completed" ? "completed" : "interrupted";
@@ -1407,7 +1409,7 @@ export interface ThreadTimelineFromEventsResult {
 export function buildThreadTimelineFromEvents(
   args: BuildThreadTimelineFromEventsArgs,
 ): ThreadTimelineFromEventsResult {
-  const ordered = orderEvents(args.events);
+  const ordered = dropRecoveredHostLossEndings(orderEvents(args.events));
   const folded =
     ordered.length === 0
       ? {
@@ -1500,7 +1502,7 @@ export type ThreadTimelineTurnDetailsFromEventsResult =
 export function buildThreadTimelineTurnDetailsFromEvents(
   args: BuildThreadTimelineTurnDetailsFromEventsArgs,
 ): ThreadTimelineTurnDetailsFromEventsResult {
-  const ordered = orderEvents(args.events);
+  const ordered = dropRecoveredHostLossEndings(orderEvents(args.events));
   const folded =
     ordered.length === 0
       ? {

@@ -228,11 +228,17 @@ function normalizeRelativePath(relativePath: string): string {
   return relativePath.split(path.sep).join("/");
 }
 
-function collectSkillTreeEntries(
+interface SkillTreeFile {
+  entryPath: string;
+  path: string;
+  stat: fs.Stats;
+}
+
+function walkSkillTreeFiles(
   rootPath: string,
   currentPath = rootPath,
-): SkillTreeEntry[] {
-  const entries: SkillTreeEntry[] = [];
+): SkillTreeFile[] {
+  const files: SkillTreeFile[] = [];
   for (const entry of fs
     .readdirSync(currentPath, { withFileTypes: true })
     .sort(sortDirentsByName)) {
@@ -248,19 +254,27 @@ function collectSkillTreeEntries(
       throw new Error(`Skill tree contains a symlink: ${entryPath}`);
     }
     if (stat.isDirectory()) {
-      entries.push(...collectSkillTreeEntries(rootPath, entryPath));
+      files.push(...walkSkillTreeFiles(rootPath, entryPath));
       continue;
     }
     if (!stat.isFile()) {
       throw new Error(`Skill tree entry is not a regular file: ${entryPath}`);
     }
-    entries.push({
-      bytes: fs.readFileSync(entryPath),
-      mode: stat.mode & 0o777,
+    files.push({
+      entryPath,
       path: normalizeRelativePath(path.relative(rootPath, entryPath)),
+      stat,
     });
   }
-  return entries;
+  return files;
+}
+
+function readSkillTreeFiles(files: readonly SkillTreeFile[]): SkillTreeEntry[] {
+  return files.map((file) => ({
+    bytes: fs.readFileSync(file.entryPath),
+    mode: file.stat.mode & 0o777,
+    path: file.path,
+  }));
 }
 
 export function hashSkillTreeEntries(
@@ -284,7 +298,7 @@ export function hashSkillTreeEntries(
 }
 
 export function readSkillTreeManifest(rootPath: string): SkillTreeManifest {
-  const entries = collectSkillTreeEntries(rootPath);
+  const entries = readSkillTreeFiles(walkSkillTreeFiles(rootPath));
   return { entries, treeHash: hashSkillTreeEntries(entries) };
 }
 
@@ -305,7 +319,7 @@ interface CachedSkillFrontmatter {
   description: string;
 }
 
-const SKILL_FRONTMATTER_CACHE_MAX_ENTRIES = 512;
+const SKILL_CACHE_MAX_ENTRIES = 512;
 const skillFrontmatterCache = new Map<string, CachedSkillFrontmatter>();
 
 function readCachedSkillFrontmatter(
@@ -323,24 +337,64 @@ function readCachedSkillFrontmatter(
   return null;
 }
 
+function setBoundedCacheEntry<T>(
+  cache: Map<string, T>,
+  key: string,
+  value: T,
+): void {
+  if (cache.size >= SKILL_CACHE_MAX_ENTRIES && !cache.has(key)) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
 function writeCachedSkillFrontmatter(
   skillFilePath: string,
   stat: fs.Stats,
   data: { name: string; description: string },
 ): void {
-  if (
-    skillFrontmatterCache.size >= SKILL_FRONTMATTER_CACHE_MAX_ENTRIES &&
-    !skillFrontmatterCache.has(skillFilePath)
-  ) {
-    const oldestKey = skillFrontmatterCache.keys().next().value;
-    if (oldestKey !== undefined) skillFrontmatterCache.delete(oldestKey);
-  }
-  skillFrontmatterCache.set(skillFilePath, {
+  setBoundedCacheEntry(skillFrontmatterCache, skillFilePath, {
     mtimeMs: stat.mtimeMs,
     size: stat.size,
     name: data.name,
     description: data.description,
   });
+}
+
+// Every turn resolves the skill catalog. Hash a tree's bytes only when a
+// file's stats change, so unchanged skill files aren't reopened (and
+// rescanned by antivirus) on every prompt (#2892).
+const SKILL_TREE_SETTLED_MS = 2_000;
+const skillTreeHashCache = new Map<
+  string,
+  { signature: string; treeHash: string }
+>();
+
+function readCachedSkillTreeHash(rootPath: string): string {
+  // Sample the clock before reading stats, so a slow read can't make a file
+  // that was just written look settled.
+  const settledBefore = Date.now() - SKILL_TREE_SETTLED_MS;
+  const files = walkSkillTreeFiles(rootPath);
+  const signature = files
+    .map(
+      ({ path: filePath, stat }) =>
+        `${filePath}\0${stat.mode}\0${stat.size}\0${stat.mtimeMs}\0${stat.ctimeMs}`,
+    )
+    .join("\0");
+  const cached = skillTreeHashCache.get(rootPath);
+  if (cached?.signature === signature) return cached.treeHash;
+  const treeHash = hashSkillTreeEntries(readSkillTreeFiles(files));
+  // A same-size rewrite within one clock tick keeps the same stats, so a
+  // file changed just now is hashed again next time (like Git's racy check).
+  if (
+    files.every(
+      ({ stat }) => Math.max(stat.mtimeMs, stat.ctimeMs) < settledBefore,
+    )
+  ) {
+    setBoundedCacheEntry(skillTreeHashCache, rootPath, { signature, treeHash });
+  }
+  return treeHash;
 }
 
 function readSkillCandidate(
@@ -435,9 +489,9 @@ function readSkillCandidate(
     };
   }
 
-  let manifest: SkillTreeManifest;
+  let treeHash: string;
   try {
-    manifest = readSkillTreeManifest(args.candidatePath);
+    treeHash = readCachedSkillTreeHash(args.candidatePath);
   } catch (error) {
     logInvalidSkill({
       ...args,
@@ -446,13 +500,13 @@ function readSkillCandidate(
     });
     return null;
   }
-  args.skillTreeRegistry.register(manifest.treeHash, args.candidatePath);
+  args.skillTreeRegistry.register(treeHash, args.candidatePath);
   return {
     kind: "tree",
     sourceType: args.sourceType,
     name: validated.name,
     description: validated.description,
-    treeHash: manifest.treeHash,
+    treeHash,
     entryPath: SKILL_FILE_NAME,
   };
 }

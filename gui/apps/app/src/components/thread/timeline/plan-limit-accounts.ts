@@ -17,6 +17,7 @@ const accountsSchema = z.array(
     email: z.string().nullish(),
     inUse: z.boolean(),
     needsSignIn: z.boolean().optional(),
+    localSignedOut: z.boolean().optional(),
     limitedUntil: z.number().nullish(),
     windows: z.array(
       z.object({
@@ -69,8 +70,11 @@ export function nextAccount(
   );
 }
 
-/** The thread agent's accounts (ADR 0194). Every other signed-in account is offered, even at its limit. */
-export function usePlanLimitAccounts(providerId: string) {
+/**
+ * The thread agent's accounts (ADR 0194). Every other signed-in account is offered, even at its limit. A Local thread
+ * isn't offered one its turn would fail on at once (#2678).
+ */
+export function usePlanLimitAccounts(providerId: string, local: boolean) {
   const enabled = PROVIDERS.has(providerId);
   const queryClient = useQueryClient();
   useEffect(() => {
@@ -98,7 +102,9 @@ export function usePlanLimitAccounts(providerId: string) {
     .filter(
       (account) =>
         !account.needsSignIn &&
-        (account.inUse || account.id !== "local" || account.email),
+        (account.inUse ||
+          (!(local && account.localSignedOut) &&
+            (account.id !== "local" || account.email))),
     )
     .map((account) => ({
       id: account.id,

@@ -12,6 +12,7 @@ import type {
 } from "@cloudroom/server-contract";
 import { hostUnavailableErrorDetailsSchema } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
+import type { NotificationHub } from "../../ws/hub.js";
 
 type EnvironmentReadinessFields = Pick<Environment, "path" | "status">;
 
@@ -171,6 +172,45 @@ export function destroyedHostUnavailableDetails(
     suspendedAt: null,
     destroyedAt,
   };
+}
+
+/** The create or start step a missing daemon session stopped, and whether
+ *  the whole request may be rerun: true only when it sent and made nothing. */
+export interface HostNotConnectedStep {
+  rerun: boolean;
+  step: string;
+}
+
+/**
+ * Names the machine, the step and the daemon state this server recorded. A
+ * rerunnable refusal is marked retryable, so the app and room-cli rerun the
+ * whole request and every retry repeats main's checks (#2733).
+ */
+export function hostNotConnectedError(
+  hub: Pick<NotificationHub, "getDaemonDisconnectedAt" | "hasDaemonForHost">,
+  host: Pick<Host, "id" | "name">,
+  details: HostUnavailableErrorDetails,
+  refusal: HostNotConnectedStep,
+): ApiError {
+  const droppedAt = hub.getDaemonDisconnectedAt(host.id);
+  const state = hub.hasDaemonForHost(host.id)
+    ? "its daemon is reconnecting"
+    : droppedAt === null
+      ? "its daemon has not connected since Cloudroom started"
+      : `its daemon disconnected ${Math.round((Date.now() - droppedAt) / 1000)} s ago`;
+  return refusal.rerun
+    ? new ApiError(
+        502,
+        "host_unavailable",
+        `${host.name} is not connected (${state}). Nothing was sent to it (step: ${refusal.step}), so it is safe to retry once it reconnects.`,
+        { details, retryable: true },
+      )
+    : new ApiError(
+        502,
+        "host_unavailable",
+        `${host.name} is not connected (${state}). Step: ${refusal.step}.`,
+        { details },
+      );
 }
 
 export function throwHostUnavailable(

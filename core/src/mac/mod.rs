@@ -398,7 +398,7 @@ impl Mac {
         let reported = self.report.lock().unwrap();
         match reported.as_ref().filter(|(_, at)| at.elapsed() < REPORTED) {
             Some((AppReport { unsupported: true, .. }, _)) => ("unsupported", "Mac unavailable: the user's Cloudroom app on Windows is too old to let cloud agents use their computer. If you need it, ask them to update Cloudroom, then pick Computer access in its sidebar; otherwise continue cloud work.".into()),
-            Some((report, _)) if report.access == "off" => ("access_off", "Mac unavailable: the user turned Mac access off. If you need their Mac, ask them to turn it on in Cloudroom; otherwise continue cloud work.".into()),
+            Some((report, _)) if report.access == "off" => ("access_off", "Mac unavailable: the user turned Mac access off. If you need their Mac, ask them to turn it on in Cloudroom on that computer: Settings → Machines → its row → Mac access (Computer access on Linux and Windows), or the Off chip at the bottom of the sidebar; otherwise continue cloud work.".into()),
             Some((AppReport { problem: Some(problem), .. }, at)) if after(at) => ("mac_problem", format!("Mac unavailable: the user's Mac is online, but Mac access can't connect to Cloudroom{since}. Cloudroom shows them why in Settings → Machines, with a Check now link: {problem} Continue cloud work; mention it only if you need their Mac.")),
             Some((_, at)) if after(at) && kept_out => ("paired_away", format!("Mac unavailable: this sandbox is paired with another of the user's Macs, which is away (asleep or offline){since}. It moves to the Mac the user is on once they send this thread a message from Cloudroom there. Continue cloud work meanwhile.")),
             Some((_, at)) if after(at) => ("not_connected", format!("Mac unavailable: the user's Mac is online with Mac access on, but it isn't connected to this sandbox{since}. Cloudroom asked the Mac to reconnect; try again in a minute or two. If it still doesn't connect within a few minutes, the user can restart Cloudroom on their Mac. Continue cloud work meanwhile.")),
@@ -1538,6 +1538,118 @@ mod tests {
             !mac.kept_by_prompting_mac(Some(("a".repeat(32), old)))
                 && !mac.kept_by_prompting_mac(None)
         );
+    }
+
+    #[tokio::test]
+    async fn a_remembered_pick_survives_a_restart_and_waits_for_its_computer() {
+        // #3007: a sandbox's sleep restarts Core, which forgot Remember and asked again with two computers online.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("cloudroom-pick-{}", nanos.as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("previews")).unwrap();
+        let setup = serde_json::json!({"socket":dir.join("p.sock"),"agent_uid":0,"tunnel":true});
+        std::fs::write(dir.join("previews/setup.json"), setup.to_string()).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: std::time::Duration::from_secs(30),
+            diagnostic_upload: std::time::Duration::from_secs(1),
+            previous_exit_wait: std::time::Duration::ZERO,
+        };
+        let m = super::Manager::open(config.clone()).unwrap();
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        let key = format!("ssh-ed25519 {}", "A".repeat(68));
+        let device =
+            |d: &str| serde_json::from_value(serde_json::json!({"device":d,"public_key":key}));
+        let pair = |d: &str| m.previews.pair(device(d).unwrap());
+        let restart = || crate::preview::Previews::open(&config).unwrap();
+        let run: super::Run =
+            serde_json::from_value(serde_json::json!({"command":"true"})).unwrap();
+        let choose = || super::pick::choose(&m, super::Peer(None, None), &run);
+        let (picked, remembered) = (Some(super::pick::PICKED), Some(a.clone()));
+        pair(&a).unwrap();
+        // A plain pick is never saved, and ends when its computer is gone with at most one other online, as before.
+        m.previews.pin(&a, false);
+        assert!(restart().pinned().is_none() && restart().remembered().is_none());
+        assert!(choose().await.unwrap().is_none() && m.previews.pinned().is_none());
+        m.previews.pin(&a, true);
+        // A restart keeps it but pins nothing, so other computers pair and preview as usual until a command needs it.
+        let after = restart();
+        assert!(after.pinned().is_none() && after.remembered() == remembered);
+        // Another computer asking for jobs or to pair, even with Mac access off, never ends it.
+        let asks = serde_json::from_value(serde_json::json!({"device":b})).unwrap();
+        let stream = super::stream(axum::extract::State(m.clone()), axum::extract::Query(asks));
+        assert!(stream.await.is_err());
+        assert!(pair(&b).is_err() && m.previews.pinned() == remembered);
+        // Still away after the wait, with no card to ask: the usual refusal, never a run on the other computer.
+        let refused = choose().await.unwrap_err().1;
+        assert!(refused.starts_with("Mac unavailable") && m.previews.remembered() == remembered);
+        // One whose stream is open but went quiet still gets the command, as any paired computer's does.
+        let (events, _jobs) = tokio::sync::mpsc::channel(1);
+        let quiet = super::Helper {
+            generation: 0,
+            device: a.clone(),
+            boot: None,
+            fetch: false,
+            events,
+            stale: true,
+        };
+        *m.mac.helper.lock().unwrap() = Some(quiet);
+        assert!(choose().await.unwrap().is_none());
+        *m.mac.helper.lock().unwrap() = None;
+        // A newer pick with Remember, from another command's card, ends a command's wait for the old one at once.
+        let newer = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            m.previews.pin(&b, true);
+        };
+        let started = std::time::Instant::now();
+        assert!(tokio::join!(choose(), newer).0.unwrap().is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            m.previews.pinned() == Some(b.clone()) && m.previews.remembered() == Some(b.clone())
+        );
+        m.previews.pin(&a, true);
+        // A command while only that one is online waits for the remembered one to come back and runs there, unasked.
+        let back = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            m.mac.pick.seen(&a, None, None);
+            m.mac.touch();
+        };
+        assert_eq!(tokio::join!(choose(), back).0.unwrap(), picked);
+        assert_eq!(m.previews.pinned(), remembered);
+        // A plain pick of the other one while it was away keeps it remembered, also after a restart; once it is back,
+        // the next task's command moves the pairing back to it.
+        m.previews.pin(&b, false);
+        pair(&b).unwrap();
+        let after = restart();
+        assert!(after.pinned().is_none() && after.remembered() == remembered);
+        // That pick covers only its own task's next step, such as a big copy's next piece.
+        *m.mac.ended.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(choose().await.unwrap().is_none() && m.previews.pinned() == Some(b.clone()));
+        let over = std::time::Instant::now().checked_sub(super::GRACE);
+        *m.mac.ended.lock().unwrap() = over;
+        // The pairing never moves back on its own from the Mac the user prompts from, or one with a preview open.
+        *m.mac.using.lock().unwrap() = Some(b.clone());
+        assert!(choose().await.is_err() && m.previews.paired(&b));
+        *m.mac.using.lock().unwrap() = None;
+        assert!(choose().await.unwrap() == picked && m.previews.pinned() == remembered);
+        assert!(!m.previews.paired(&b) && m.previews.remembered() == remembered);
+        // A computer that signed out no longer holds the pick.
+        m.previews.revoke(&a).unwrap();
+        assert!(m.previews.pinned().is_none() && m.previews.remembered().is_none());
+        assert!(restart().remembered().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

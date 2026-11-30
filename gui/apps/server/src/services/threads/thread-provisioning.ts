@@ -1,6 +1,10 @@
 import { getNonDestroyedHostByLaunchKey } from "@cloudroom/db";
 import { sweepProviderMachine } from "../machines/provider-orchestration.js";
-import { cancelProviderEnvironmentCreation } from "../environments/environment-engine.js";
+import {
+  cancelProviderEnvironmentCreation,
+  lostWorktreeCheckout,
+  WORKTREE_CHECKOUT_MISSING,
+} from "../environments/environment-engine.js";
 import { getPreparingEnvironment } from "@cloudroom/db";
 import { getThread, type DbTransaction, type EnvironmentRow } from "@cloudroom/db";
 import {
@@ -150,6 +154,18 @@ async function startThreadIfEnvironmentReady(
       thread: args.thread,
       environmentId: args.environment.id,
       detail: "Environment is ready without a workspace path",
+    });
+    return;
+  }
+
+  // Every first turn, sent or queued, passes here (#2876).
+  const lost = lostWorktreeCheckout(deps, args.environment);
+  if (lost !== null) {
+    failThreadProvisioning(deps, {
+      thread: args.thread,
+      environmentId: args.environment.id,
+      detail: lost,
+      cause: WORKTREE_CHECKOUT_MISSING,
     });
     return;
   }

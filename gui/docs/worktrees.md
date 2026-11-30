@@ -186,6 +186,10 @@ worktree it made and removes the ones nothing is using:
   Unarchiving while the folder is still being removed waits for that
   (up to 20 s), then rebuilds it. If the removal failed, unarchive waits
   for its retry a minute later.
+  Unarchive returns before the rebuild ends. The environment's lifecycle
+  reads `restoring` until the folder is back and `active` once it is usable.
+  A failed rebuild stays `parked` with its `restoreError`; the next message
+  retries it.
 - A worktree nobody uses is parked the same way while its threads stay open
   ([ADR](../../docs/adr/20261121-215228-park-unused-worktrees-under-open-threads.md)).
   Below 30 GB free, that is one unused for a day, longest unused first, until

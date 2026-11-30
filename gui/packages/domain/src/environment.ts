@@ -65,7 +65,17 @@ export type DiscoveredWorkspaceProperties = z.infer<
 
 export const environmentLifecycleSchema = z.object({
   // "parked": the checkout folder was removed after archiving; `path` is where it comes back on restore.
-  phase: z.enum(["active", "parked", "retiring", "teardown", "destroyed"]),
+  // "restoring": the folder is being rebuilt. Use the folder only once the phase is "active".
+  phase: z.enum([
+    "active",
+    "parked",
+    "restoring",
+    "retiring",
+    "teardown",
+    "destroyed",
+  ]),
+  // Why the last rebuild of a parked folder failed. The thread's next message retries it.
+  restoreError: z.string().optional(),
   retireAt: z.number().nullable(),
   teardown: z
     .object({
@@ -99,6 +109,26 @@ export const environmentSchema = z.object({
   updatedAt: z.number(),
 });
 export type Environment = z.infer<typeof environmentSchema>;
+
+/** Why a parked worktree's folder can't be used yet: parked, being rebuilt, or its rebuild failed. Null otherwise. */
+export function parkedEnvironmentMessage(
+  environment: Pick<Environment, "lifecycle"> | null | undefined,
+): string | null {
+  const lifecycle = environment?.lifecycle;
+  if (lifecycle?.phase === "restoring")
+    return "Being rebuilt. Try again in a moment.";
+  if (lifecycle?.phase !== "parked") return null;
+  return lifecycle.restoreError === undefined
+    ? "Parked to save disk. Returns on your next message."
+    : `${lifecycle.restoreError} Send the thread a message to retry.`;
+}
+
+/** True while a parked worktree's folder is gone: parked, or being rebuilt. */
+export function isEnvironmentParked(
+  environment: Pick<Environment, "lifecycle"> | null | undefined,
+): boolean {
+  return parkedEnvironmentMessage(environment) !== null;
+}
 
 type EnvironmentMergeBaseBranchSource = Pick<
   Environment,

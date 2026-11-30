@@ -17,6 +17,7 @@ import {
   resetActiveThreadEventPruningState,
 } from "../services/system/event-pruning.js";
 import { applyLoggedThreadLifecycleEvent } from "../services/threads/lifecycle-outcome.js";
+import { countHostInterruptionsAfter } from "../services/threads/thread-lifecycle.js";
 
 interface ApplyTurnCompletedEventResult {
   isRootTurnCompletion: boolean;
@@ -24,26 +25,27 @@ interface ApplyTurnCompletedEventResult {
   thread: ReturnType<typeof getThread>;
 }
 
-function isLatestRun(
+/** The thread's latest request when this turn is its latest run, else null. */
+function latestRunRequest(
   deps: Pick<AppDeps, "db">,
   args: { threadId: string; turnId: string },
-): boolean {
+): { request: ReturnType<typeof getLastStoredTurnRequestEvent> } | null {
   const started = findLastRootStoredTurnStarted(deps.db, {
     threadId: args.threadId,
   });
-  if (started?.turnId !== args.turnId) return false;
+  if (started?.turnId !== args.turnId) return null;
   const completions = listStoredTurnCompletedRowsByTurnIds(deps.db, {
     threadId: args.threadId,
     turnIds: [args.turnId],
   });
   const [first, second] = completions;
   const request = getLastStoredTurnRequestEvent(deps.db, args.threadId);
-  return (
-    first === undefined ||
+  return first === undefined ||
     second === undefined ||
     request === null ||
     request.sequence < first.sequence
-  );
+    ? { request }
+    : null;
 }
 
 function lifecycleEventForTurnCompletion(
@@ -79,11 +81,28 @@ export function applyTurnCompletedEvent(
   if (!isRootTurnCompletion) {
     return { isRootTurnCompletion, nextStatus: null, thread };
   }
-  if (
-    thread.status !== "stopping" &&
-    !isLatestRun(deps, { threadId: payload.threadId, turnId })
-  ) {
+  const latest =
+    thread.status === "stopping"
+      ? null
+      : latestRunRequest(deps, { threadId: payload.threadId, turnId });
+  if (thread.status !== "stopping" && latest === null) {
     return { isRootTurnCompletion: false, nextStatus: null, thread };
+  }
+  // A lost host failed this turn, then its success landed late: it settles (#2636), whether or not a retry is queued.
+  // `error` has no way out on a success. A queued retry of it then doesn't run (`isRetryOfLatestFailedTurn`).
+  if (
+    thread.status === "error" &&
+    payload.status === "completed" &&
+    countHostInterruptionsAfter(
+      deps.db,
+      payload.threadId,
+      latest?.request?.sequence ?? 0,
+    ) > 0
+  ) {
+    applyLoggedThreadLifecycleEvent(deps, {
+      event: { type: "run.started" },
+      threadId: payload.threadId,
+    });
   }
 
   const outcome = applyLoggedThreadLifecycleEvent(deps, {

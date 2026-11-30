@@ -32,6 +32,7 @@ import {
   releaseFailedThreadRuntimeThenArchive,
   requestActiveRuntimeThreadStopIfNeeded,
 } from "./thread-lifecycle.js";
+import { unconfirmedThreadStops } from "./lifecycle-outcome.js";
 import { tellSendersOfArchivedThreadQueue } from "./queue-drain-failure.js";
 import { archiveThreadAndReleaseChildren } from "./thread-ownership.js";
 import { requireThreadHostCommandEnvironment } from "./thread-command-environment.js";
@@ -111,6 +112,7 @@ function archiveThreadWithLifecycleEffects(
   if (!archivedThread) {
     return null;
   }
+  unconfirmedThreadStops.delete(archivedThread.id);
   teleports(deps).abandon(archivedThread.id);
   // Archived threads give up browser control; the release closes pages the lease opened (#1383).
   void revokeThreadDesktopBrowserControl(deps, archivedThread.id, true);

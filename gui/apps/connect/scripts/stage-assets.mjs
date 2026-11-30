@@ -10,7 +10,7 @@ const distDir = resolve(import.meta.dirname, "../../app/dist");
 const outDir = resolve(import.meta.dirname, "../.edge-assets");
 
 try {
-  const dirty = execFileSync("git", ["status", "--porcelain", "--", "gui/apps/app"], { encoding: "utf8" }).trim();
+  const dirty = execFileSync("git", ["status", "--porcelain", "--", "../app"], { encoding: "utf8" }).trim();
   if (dirty) {
     console.warn("WARNING: gui/apps/app has uncommitted changes. For production deploys, build from a clean release commit.");
   }
@@ -18,8 +18,8 @@ try {
   // Ignore when git is unavailable.
 }
 
-if (!existsSync(distDir)) {
-  console.error(`Missing ${distDir}. Run: pnpm --filter @cloudroom/app build`);
+if (!existsSync(resolve(distDir, "index.html"))) {
+  console.error(`Missing ${resolve(distDir, "index.html")}. Run: pnpm --filter @cloudroom/app build`);
   process.exit(1);
 }
 

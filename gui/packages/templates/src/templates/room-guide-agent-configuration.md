@@ -1,9 +1,9 @@
 ---
 kind: instruction
 title: Cloudroom Guide — Agent Configuration
-summary: User and workspace files that customize agent instructions and skills.
+summary: User and workspace files that customize agent instructions and skills, and where Claude Code keeps MCP servers.
 intent: Document the user and workspace files that shape agent behavior for threads.
-editingNotes: Keep accurate against the server's agent-instructions reader and skill loader.
+editingNotes: Keep accurate against the server's agent-instructions reader and skill loader, and the Accounts plugin's src/profile.ts for MCP servers.
 ---
 Agent configuration
 
@@ -75,6 +75,27 @@ Skills (.bb/skills/):
   the settings row shows the same as a badge.
 
   Use the skill-creator skill to author and iterate on skills.
+
+Claude Code MCP servers (Local threads on this computer):
+
+  An account added with a full sign-in has its own Claude folder.
+  Local threads on it get CLAUDE_CONFIG_DIR set to that folder.
+  Use $CLAUDE_CONFIG_DIR as-is.
+  Never build that path yourself.
+  `claude mcp add -s user` run there saves the server to that account only.
+  Always use `-s user`: threads without Full access load no other scope.
+  To sign that account in to an MCP server, the user runs `claude` with that exact CLAUDE_CONFIG_DIR, then `/mcp`.
+  Sign in again gives the account a new folder.
+  Servers and sign-ins added only in the old one are lost.
+
+  The computer's own login and one-year-token accounts have no folder.
+  They use this computer's own Claude config.
+  Its servers reach every account before that account's next Local turn.
+  Its version wins a name clash.
+  It is ~/.claude.json unless Cloudroom itself runs with a CLAUDE_CONFIG_DIR.
+  With the default config, add a server for every account with `env -u CLAUDE_CONFIG_DIR claude mcp add -s user …`.
+
+  Other computers (SSH, paired) use their own Claude config.
 
 Cloudroom guide plugin:
 

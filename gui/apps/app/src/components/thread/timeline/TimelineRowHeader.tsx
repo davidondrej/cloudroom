@@ -24,6 +24,7 @@ interface TimelineLeadingIconProps {
   fallback?: IconName;
   iconUrl: string | undefined;
   style: CSSProperties | undefined;
+  className?: string;
 }
 
 export function TimelineLeadingIcon({
@@ -31,12 +32,13 @@ export function TimelineLeadingIcon({
   fallback,
   iconUrl,
   style,
+  className,
 }: TimelineLeadingIconProps) {
   if (iconUrl !== undefined) {
     return (
       <PluginCompactIconMask
         url={iconUrl}
-        className="size-3.5 text-muted-foreground"
+        className={cn("size-3.5", className ?? "text-muted-foreground")}
         style={style}
       />
     );
@@ -46,7 +48,7 @@ export function TimelineLeadingIcon({
       <Icon
         name={icon}
         fallback={fallback}
-        className="size-3.5 shrink-0 text-muted-foreground"
+        className={cn("size-3.5 shrink-0", className ?? "text-muted-foreground")}
         style={style}
         aria-hidden
       />

@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   claimAutomationScheduledRun,
   closeAutomationRun,
-  deleteAutomation,
+  deleteFinishedOnceAutomation,
   listDueAutomations,
   listFinishedOnceAutomations,
   retryPausedAutomations,
@@ -42,6 +42,10 @@ export const RECOVERY_WAIT_MS = 6 * 60 * 60_000;
 const busyThreadSchema = z
   .object({ status: z.enum(["starting", "active"]), archivedAt: z.null(), deletedAt: z.null() })
   .passthrough();
+// A steer to an ACP agent cancels its turn, which killed the command a wake was set to check (#2877), except fx's
+// (native steering) and Agent Zero's (waits for the turn: steerWaits). A loop aimed at one waits for the thread to
+// go idle, then starts its own turn.
+const steerCancelsThreadSchema = busyThreadSchema.extend({ providerId: z.string().regex(/^acp-(?!(fx|agent-zero)$)/) });
 const idleThreadSchema = z
   .object({ status: z.literal("idle"), deletedAt: z.null() })
   .passthrough();
@@ -241,6 +245,15 @@ async function processDueAutomation(
   )
     return false;
 
+  if (
+    execution.mode === "agent" &&
+    args.automation.targetThreadId !== null &&
+    steerCancelsThreadSchema.safeParse(
+      await room.sdk.threads.get({ threadId: args.automation.targetThreadId }).catch(() => null),
+    ).success
+  )
+    return false;
+
   const claim = claimAutomationScheduledRun(db, {
     automationId: args.automation.id,
     expectedNextRunAt,
@@ -322,8 +335,9 @@ export async function sweepDueAutomations(
   for (const projectId of retryPausedAutomations(db, now))
     publishAutomationChange(room, projectId, "automations-changed");
   // A timer or reminder that did its job leaves the list a week later.
-  for (const finished of listFinishedOnceAutomations(db, now - FINISHED_ONCE_KEEP_MS)) {
-    deleteAutomation(db, finished);
+  const before = now - FINISHED_ONCE_KEEP_MS;
+  for (const finished of listFinishedOnceAutomations(db, before)) {
+    if (!deleteFinishedOnceAutomation(db, { ...finished, before })) continue;
     await deleteAutomationScriptDir({
       dataDir: args.pluginDataDir,
       automationId: finished.automationId,

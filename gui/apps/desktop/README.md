@@ -353,3 +353,9 @@ writes a PID file so the next launch can reap a stale Electron-owned `bb-app`
 launcher. Hard crashes such as process aborts, segfaults, or kernel-level kills
 cannot run cleanup in the crashing process; the startup PID-file reap is the
 recovery path for those cases.
+
+If something accepts connections on the server port but does not answer (a
+Cloudroom still starting or stopping, a hung orphan, another program), the app
+starts no second server there and stops nothing. It shows Could not connect with
+Try again, naming the port, and logs the port. Any other connect error or a 5 s
+timeout counts as free. Every launch logs the PID-file reap result.

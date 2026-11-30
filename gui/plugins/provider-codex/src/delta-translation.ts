@@ -622,10 +622,39 @@ const ROUTING_DISCOVERY_RETRY = "The chat is kept: send again to retry.";
 const ROUTING_DISCOVERY_CHECK =
   "If it keeps failing, check that this computer can reach chatgpt.com (VPN, proxy or firewall).";
 
-function isRoutingDiscoveryFailure(error: CodexErrorParams["error"]) {
-  return ROUTING_DISCOVERY_PATTERN.test(
-    `${error.message}\n${error.additionalDetails ?? ""}`,
-  );
+/**
+ * Codex reloads its settings before that lookup, which runs before every model
+ * request, and names only the error kind (like "invalid data") of a local file
+ * (#2888). The same prefix covers managed and cloud configuration failures.
+ */
+const SETTINGS_LOAD_PATTERN =
+  /^failed to (?:re)?load workspace requirements: (.*)$/su;
+const LOCAL_SETTINGS_REASON_PATTERN =
+  /^(?:invalid data$|invalid configuration at )/u;
+const SETTINGS_LOAD_RETRY =
+  "Codex failed to load its settings, so this request couldn't reach the model. Earlier steps in this turn may have run: once it's fixed, continue in this thread rather than repeating the task.";
+const SETTINGS_LOAD_CHECK =
+  "Check your Codex config.toml and this project's .codex/config.toml.";
+
+/** Explains a request that failed before reaching the model, or null. */
+function preModelFailureHint(error: CodexErrorParams["error"]) {
+  const text = `${error.message}\n${error.additionalDetails ?? ""}`;
+  if (ROUTING_DISCOVERY_PATTERN.test(text)) {
+    return {
+      cause: ROUTING_DISCOVERY_CAUSE,
+      retry: ROUTING_DISCOVERY_RETRY,
+      check: ROUTING_DISCOVERY_CHECK,
+    };
+  }
+  const reason = SETTINGS_LOAD_PATTERN.exec(error.message)?.[1];
+  if (reason === undefined) return null;
+  return {
+    cause: "",
+    retry: SETTINGS_LOAD_RETRY,
+    check: LOCAL_SETTINGS_REASON_PATTERN.test(reason)
+      ? SETTINGS_LOAD_CHECK
+      : "",
+  };
 }
 
 function codexProviderErrorDelta(
@@ -645,6 +674,7 @@ function codexProviderErrorDelta(
       httpStatusCode: null,
     };
   }
+  const hint = willRetry === true ? null : preModelFailureHint(error);
   const unsupportedModel =
     willRetry !== true &&
     (errorInfo?.providerCode === "modelNotFound" ||
@@ -668,8 +698,8 @@ function codexProviderErrorDelta(
           : BARE_BAD_REQUEST_NOTE
         : null,
       unsupportedModel ? UNSUPPORTED_MODEL_NOTE : null,
-      willRetry !== true && isRoutingDiscoveryFailure(error)
-        ? `${ROUTING_DISCOVERY_CAUSE} ${ROUTING_DISCOVERY_RETRY} ${ROUTING_DISCOVERY_CHECK}`
+      hint
+        ? [hint.cause, hint.retry, hint.check].filter(Boolean).join(" ")
         : null,
     ]
       .filter(Boolean)
@@ -1278,7 +1308,8 @@ function hookProblemWarning(
 
 // Codex's Windows sandbox can fail its setup before a command starts, so every
 // command fails with "setup refresh had errors" (#1231). Warn once per thread
-// with the repair; the failed command shows as before.
+// with the repair and where Codex logs the cause; the failed command shows
+// as before.
 function windowsSandboxSetupWarning(
   state: CodexEventTranslationState,
   translation: Extract<CodexItemTranslationResult, { kind: "translated" }>,
@@ -1296,11 +1327,16 @@ function windowsSandboxSetupWarning(
     .find((text) => text.includes("setup refresh had errors"));
   if (line === undefined) return [];
   state.windowsSandboxWarned = true;
+  // The bridge starts Codex with its own env. Env-var names, not the resolved
+  // path, keep the Windows user name out of warnings that Teleport uploads.
+  const home = process.env.CODEX_HOME
+    ? "%CODEX_HOME%"
+    : "%USERPROFILE%\\.codex";
   return [
     {
       kind: "provider.warning",
       category: "general",
-      summary: `Codex can't set up its command sandbox on this Windows computer (${line.trim()}). Update Codex, or switch this thread to Full Access.`,
+      summary: `Codex can't set up its command sandbox on this Windows computer (${line.trim()}). Update Codex, or switch this thread to Full Access. Details: ${home}\\.sandbox\\sandbox.<date>.log (the "setup refresh completed with errors" line).`,
     },
   ];
 }
@@ -1414,6 +1450,7 @@ export function translateCodexEventToDeltas(
         status === "failed" && turn.error
           ? { threadId, turnId: turn.id, error: turn.error, willRetry: false }
           : null;
+      const hint = turn.error ? preModelFailureHint(turn.error) : null;
       const deltas: ThreadDelta[] =
         failure && !isTwinOfShownTerminalError(state, failure, true)
           ? [codexProviderErrorDelta(state, failure)]
@@ -1433,8 +1470,14 @@ export function translateCodexEventToDeltas(
           ...(turn.error?.message
             ? {
                 error: {
-                  message: isRoutingDiscoveryFailure(turn.error)
-                    ? `${ROUTING_DISCOVERY_RETRY}\n${turn.error.message}\n${ROUTING_DISCOVERY_CAUSE} ${ROUTING_DISCOVERY_CHECK}`
+                  message: hint
+                    ? [
+                        hint.retry,
+                        turn.error.message,
+                        [hint.cause, hint.check].filter(Boolean).join(" "),
+                      ]
+                        .filter(Boolean)
+                        .join("\n")
                     : turn.error.message,
                 },
               }

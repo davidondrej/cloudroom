@@ -7,6 +7,7 @@ import type {
 import { existsSync } from "node:fs";
 import type { RoomDesktopInfo } from "@cloudroom/desktop-contract";
 import { closeInheritedFdsOnLinux } from "./app-process.js";
+import { dropOwnAppImageMountPaths } from "./desktop-shell-path.js";
 import {
   DESKTOP_AUTO_UPDATE_FEED_CONFIG,
   type DesktopAutoUpdateFeedConfig,
@@ -215,6 +216,8 @@ export function createElectronAutoUpdaterAdapter(
     },
     quitAndInstall() {
       // Windows: show only the installer's progress window, then reopen Cloudroom.
+      // Linux (#3010): electron-updater runs `mv` and the new AppImage with this env.
+      if (process.platform === "linux") dropOwnAppImageMountPaths(process.env);
       if (process.platform === "win32") updater.quitAndInstall(false, true);
       else updater.quitAndInstall();
     },

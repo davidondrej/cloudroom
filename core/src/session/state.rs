@@ -727,6 +727,15 @@ impl Local {
                     session.startup_error = None;
                     session.startup_reason = None;
                 }
+                // The silence notice's clock: when this turn began, kept while its agent sends nothing (ADR 20261128-121637).
+                let request = record.data["request_id"].as_str();
+                session.starting_since = match session.state {
+                    SessionState::StartingTurn if session.current_request.as_deref() == request => {
+                        session.starting_since.or(record.timestamp_ms)
+                    }
+                    SessionState::StartingTurn => record.timestamp_ms,
+                    _ => None,
+                };
                 session.current_request = record.data["request_id"].as_str().map(str::to_owned);
                 session.current_turn = record.data["turn_id"].as_str().map(str::to_owned);
                 // Dispatching a queued prompt removes it from the pending queue.
@@ -886,6 +895,7 @@ impl Local {
                         session.started.insert(child.to_owned());
                     }
                     start.done |= record.data["done"] == true;
+                    start.slow |= record.data["slow"] == true;
                     if let Some(error) = record.data["error"].as_str() {
                         start.error = Some(error.to_owned());
                     }

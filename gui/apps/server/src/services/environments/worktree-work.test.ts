@@ -15,12 +15,14 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   markRemovalStarted,
   restoreWorktreeWork,
   saveWorktreeWork,
   savedBeforeRemoval,
+  undoWorktreeSave,
 } from "./worktree-work.js";
 
 const git = (cwd: string, ...args: string[]) =>
@@ -238,4 +240,315 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
       expect(await savedBeforeRemoval(tree, marker, notes)).toBe(expected);
       expect(readFileSync(path.join(notes, "plan.md"), "utf8")).toBe(note);
     }));
+});
+
+describe("partial clones and sparse checkouts (#2189)", () => {
+  const noFetchEnv = {
+    ...process.env,
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_ALLOW_PROTOCOL: "none",
+  };
+  const gitNoFetch = (cwd: string, ...args: string[]) =>
+    execFileSync("git", ["-C", cwd, ...args], {
+      stdio: "pipe",
+      env: noFetchEnv,
+    }).toString();
+
+  const withPartialOrigin = async (
+    run: (ctx: {
+      base: string;
+      originUrl: string;
+      oldBlob: string;
+      marker: string;
+      launcher: string;
+    }) => Promise<void>,
+  ) => {
+    const base = mkdtempSync(path.join(tmpdir(), "worktree-work-partial-"));
+    const origin = path.join(base, "origin");
+    const marker = path.join(base, "launcher-ran");
+    const launcher = path.join(base, "launcher.sh");
+    try {
+      execFileSync("git", ["init", "-q", "-b", "main", origin]);
+      git(origin, "config", "uploadpack.allowFilter", "true");
+      mkdirSync(path.join(origin, "sub"), { recursive: true });
+      writeFileSync(path.join(origin, "a.txt"), "v1\n");
+      writeFileSync(path.join(origin, "old.txt"), "line 1\nline 2\n");
+      writeFileSync(path.join(origin, "sub", "c.txt"), "sub content\n");
+      git(origin, "add", ".");
+      git(
+        origin,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "c1",
+      );
+      const oldBlob = git(origin, "rev-parse", "HEAD:old.txt").trim();
+      writeFileSync(path.join(origin, "a.txt"), "v2\n");
+      git(origin, "mv", "old.txt", "new.txt");
+      writeFileSync(path.join(origin, "new.txt"), "line 1\nline 2\nline 3\n");
+      git(origin, "add", ".");
+      git(
+        origin,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "c2",
+      );
+
+      writeFileSync(
+        launcher,
+        `#!/bin/sh\necho ran >> "${marker.replaceAll("\\", "/")}"\nexec git-upload-pack "$@"\n`,
+      );
+      chmodSync(launcher, 0o755);
+
+      await run({
+        base,
+        originUrl: pathToFileURL(origin).href,
+        oldBlob,
+        marker,
+        launcher,
+      });
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  };
+
+  it("never lazy-fetches or parks a blobless clone with a missing HEAD blob", () =>
+    withPartialOrigin(async ({ base, originUrl, marker, launcher }) => {
+      const repo = path.join(base, "repo");
+      const tree = path.join(base, "tree");
+      const notes = path.join(base, "notes");
+      execFileSync("git", [
+        "clone",
+        "-q",
+        "--filter=blob:none",
+        originUrl,
+        repo,
+      ]);
+      git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+      gitNoFetch(tree, "reset", "--soft", "HEAD~1");
+      git(repo, "config", "remote.origin.uploadpack", launcher);
+      const headBefore = gitNoFetch(tree, "rev-parse", "HEAD");
+      const statusBefore = gitNoFetch(
+        tree,
+        "status",
+        "--porcelain",
+        "--no-renames",
+      );
+
+      expect(
+        await saveWorktreeWork(tree, notes, "cloudroom/saved-env"),
+      ).toBeNull();
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(notes)).toBe(false);
+      expect(gitNoFetch(tree, "rev-parse", "HEAD")).toBe(headBefore);
+      expect(gitNoFetch(tree, "status", "--porcelain", "--no-renames")).toBe(
+        statusBefore,
+      );
+    }));
+
+  it("never lazy-fetches or parks a treeless clone with a missing HEAD tree", () =>
+    withPartialOrigin(async ({ base, originUrl, marker, launcher }) => {
+      const repo = path.join(base, "repo");
+      const tree = path.join(base, "tree");
+      const notes = path.join(base, "notes");
+      execFileSync("git", ["clone", "-q", "--filter=tree:0", originUrl, repo]);
+      git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+      gitNoFetch(tree, "reset", "--soft", "HEAD~1");
+      git(
+        repo,
+        "remote",
+        "set-url",
+        "origin",
+        "ssh://example.invalid/repo.git",
+      );
+      git(repo, "config", "core.sshCommand", launcher);
+
+      expect(
+        await saveWorktreeWork(tree, notes, "cloudroom/saved-env"),
+      ).toBeNull();
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(notes)).toBe(false);
+    }));
+
+  it("never lazy-fetches, parks, or mutates the index of a sparse partial clone with missing blobs", () =>
+    withPartialOrigin(async ({ base, originUrl, marker, launcher }) => {
+      const repo = path.join(base, "repo");
+      const notes = path.join(base, "notes");
+      execFileSync("git", [
+        "clone",
+        "-q",
+        "--filter=blob:none",
+        "--sparse",
+        originUrl,
+        repo,
+      ]);
+      writeFileSync(path.join(repo, "new.txt"), "staged edit\n");
+      gitNoFetch(repo, "add", "new.txt");
+      mkdirSync(path.join(repo, "sub"), { recursive: true });
+      writeFileSync(path.join(repo, "sub", "c.txt"), "outside sparse edit\n");
+      git(repo, "config", "remote.origin.uploadpack", launcher);
+      const statusBefore = gitNoFetch(
+        repo,
+        "status",
+        "--porcelain",
+        "--no-renames",
+      );
+
+      expect(
+        await saveWorktreeWork(repo, notes, "cloudroom/saved-env"),
+      ).toBeNull();
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(notes)).toBe(false);
+      expect(gitNoFetch(repo, "status", "--porcelain", "--no-renames")).toBe(
+        statusBefore,
+      );
+    }));
+
+  it("never lazy-fetches or parks when only the index references a missing blob", () =>
+    withPartialOrigin(
+      async ({ base, originUrl, oldBlob, marker, launcher }) => {
+        const repo = path.join(base, "repo");
+        const tree = path.join(base, "tree");
+        const notes = path.join(base, "notes");
+        execFileSync("git", [
+          "clone",
+          "-q",
+          "--filter=blob:none",
+          originUrl,
+          repo,
+        ]);
+        git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+        git(repo, "config", "core.autocrlf", "true");
+        gitNoFetch(
+          tree,
+          "update-index",
+          "--cacheinfo",
+          `100644,${oldBlob},new.txt`,
+        );
+        git(repo, "config", "remote.origin.uploadpack", launcher);
+
+        expect(
+          await saveWorktreeWork(tree, notes, "cloudroom/saved-env"),
+        ).toBeNull();
+        expect(existsSync(marker)).toBe(false);
+        expect(existsSync(notes)).toBe(false);
+      },
+    ));
+
+  it("never lazy-fetches in savedBeforeRemoval", () =>
+    withPartialOrigin(async ({ base, originUrl, marker, launcher }) => {
+      const repo = path.join(base, "repo");
+      const tree = path.join(base, "tree");
+      const notes = path.join(base, "notes");
+      const removing = path.join(base, "notes.removing");
+      execFileSync("git", [
+        "clone",
+        "-q",
+        "--filter=blob:none",
+        originUrl,
+        repo,
+      ]);
+      git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+      gitNoFetch(tree, "reset", "--soft", "HEAD~1");
+      const baseHead = gitNoFetch(tree, "rev-parse", "HEAD").trim();
+      writeFileSync(removing, baseHead);
+      git(repo, "config", "remote.origin.uploadpack", launcher);
+
+      expect(await savedBeforeRemoval(tree, removing, notes)).toBeNull();
+      expect(existsSync(marker)).toBe(false);
+    }));
+
+  it("never lazy-fetches in undoWorktreeSave or restoreWorktreeWork", () =>
+    withPartialOrigin(async ({ base, originUrl, marker, launcher }) => {
+      const repo = path.join(base, "repo");
+      const tree = path.join(base, "tree");
+      const notes = path.join(base, "notes");
+      execFileSync("git", [
+        "clone",
+        "-q",
+        "--filter=blob:none",
+        originUrl,
+        repo,
+      ]);
+      git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
+      gitNoFetch(tree, "reset", "--soft", "HEAD~1");
+      // Simulate a saved commit sitting above a parent commit whose blob is missing locally.
+      gitNoFetch(tree, "add", "-A");
+      gitNoFetch(
+        tree,
+        "-c",
+        "user.name=Cloudroom",
+        "-c",
+        "user.email=cloudroom@localhost",
+        "commit",
+        "--no-verify",
+        "-qm",
+        "Cloudroom: save unfinished work before removing the worktree",
+      );
+      git(repo, "config", "remote.origin.uploadpack", launcher);
+
+      await expect(undoWorktreeSave(tree, notes)).rejects.toThrow();
+      expect(existsSync(marker)).toBe(false);
+      await expect(restoreWorktreeWork(tree, notes)).rejects.toThrow();
+      expect(existsSync(marker)).toBe(false);
+    }));
+
+  it("still parks and restores a healthy blobless worktree without fetching, even beside an incomplete sibling", () =>
+    withPartialOrigin(
+      async ({ base, originUrl, oldBlob, marker, launcher }) => {
+        const repo = path.join(base, "repo");
+        const broken = path.join(base, "broken");
+        const healthy = path.join(base, "healthy");
+        const notes = path.join(base, "notes");
+        execFileSync("git", [
+          "clone",
+          "-q",
+          "--filter=blob:none",
+          originUrl,
+          repo,
+        ]);
+        git(repo, "worktree", "add", "-q", "-b", "room/broken", broken);
+        git(repo, "worktree", "add", "-q", "-b", "room/healthy", healthy);
+        gitNoFetch(
+          broken,
+          "update-index",
+          "--cacheinfo",
+          `100644,${oldBlob},new.txt`,
+        );
+        writeFileSync(path.join(broken, "draft.txt"), "draft\n");
+        writeFileSync(path.join(healthy, "new.txt"), "local edit\n");
+        writeFileSync(path.join(healthy, "draft.txt"), "draft\n");
+        writeFileSync(path.join(healthy, "HEAD"), "file named HEAD\n");
+        git(repo, "config", "remote.origin.uploadpack", launcher);
+
+        expect(
+          await saveWorktreeWork(
+            broken,
+            path.join(base, "broken-notes"),
+            "cloudroom/saved-broken",
+          ),
+        ).toBeNull();
+        expect(
+          await saveWorktreeWork(healthy, notes, "cloudroom/saved-healthy"),
+        ).toBe("room/healthy");
+        expect(existsSync(marker)).toBe(false);
+
+        git(repo, "worktree", "remove", "--force", healthy);
+        git(repo, "worktree", "add", "-q", healthy, "room/healthy");
+        await restoreWorktreeWork(healthy, notes);
+        expect(existsSync(marker)).toBe(false);
+        expect(
+          gitNoFetch(healthy, "status", "--porcelain", "--no-renames")
+            .split("\n")
+            .sort(),
+        ).toEqual(["", " M new.txt", "?? HEAD", "?? draft.txt"]);
+      },
+    ));
 });

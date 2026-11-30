@@ -10,10 +10,14 @@
 Reads metadata only: never prints or saves a secret value. Only advisory lookups leave this computer: package names
 and versions go to OSV (api.osv.dev), and the threat lists come from CISA's list on GitHub and GitHub's advisories.
 """
-import base64, calendar, concurrent.futures, glob, json, math, os, platform, plistlib, re, shutil, subprocess, sys, time
+import base64, calendar, concurrent.futures, fnmatch, glob, json, math, os, platform, plistlib, re, shutil, subprocess, sys, time
 import urllib.request, xml.parsers.expat
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "workflow-scan"))
 from readers import cli  # room-cli that also starts on Windows (room-cli.cmd, arguments in ROOM_CLI_ARGV)
+try:
+    from ssl import SSLCertVerificationError as CertError
+except ImportError:  # a Python without SSL still scans, as before (#2993)
+    CertError = ()
 
 HOME = os.path.expanduser("~")
 UA = {"User-Agent": "cloudroom-cyber-scan"}
@@ -21,6 +25,7 @@ ROOTS = ["code", "Code", "Developer", "Documents/code", "Documents/GitHub", "Git
          "work", "repos", "source/repos"]
 SKIP_DIRS = {"node_modules", "Library", ".cache", "vendor", "target", "dist", "build", ".venv", "venv", ".Trash"}
 PLIST_ERRORS = (OSError, plistlib.InvalidFileException, ValueError, xml.parsers.expat.ExpatError)  # bad XML: ExpatError (#2477)
+CERT_FAILED = set()  # hosts this Python couldn't verify HTTPS for (#2993)
 
 
 def run(args, timeout=30, env=None):
@@ -37,6 +42,12 @@ def fetch(url, data=None, timeout=30):
     req = urllib.request.Request(url, data=body, headers={**UA, **({"Content-Type": "application/json"} if body else {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
+
+
+def note_cert(e, host):
+    """Called once a lookup has finally failed: remember hosts this Python couldn't verify HTTPS for (#2993)."""
+    if any(isinstance(x, CertError) for x in (e, getattr(e, "reason", None))):
+        CERT_FAILED.add(host)
 
 
 def mode(path):
@@ -192,47 +203,113 @@ def github_name(url):
     return m.group(1) if m else None
 
 
+def room(*args):  # room-cli's JSON; a failed call is an error, not an empty answer (#2345)
+    out = cli(*args, "--json", timeout=30)
+    if out.returncode:
+        raise OSError(((out.stderr or "").strip() or f"exit code {out.returncode}").splitlines()[-1])
+    return json.loads(out.stdout)
+
+
+def home_folder(path):  # like project-copy.ts homeFolder(): home or a folder holding it, or any /home/<name> or /Users/<name>
+    folder, home = os.path.normcase(os.path.realpath(path)), os.path.normcase(os.path.realpath(HOME))
+    tops = [[x for x in os.path.splitdrive(p)[1].split(os.sep) if x] for p in (os.path.abspath(path), folder)]
+    return home == folder or home.startswith(os.path.join(folder, "")) or any(
+        len(t) < 3 and (not t or t[0].lower() in ("home", "users")) for t in tops)
+
+
 def local_repos():
-    paths, seen = set(), set()
-    for root in [os.path.join(HOME, r) for r in ROOTS]:
+    """-> (repo paths, nested paths, error). Nested: found only below this computer's Cloudroom project folders. They get the
+    local checks but never take or free a cloud reader slot, so readers clone exactly what they would without them (#2762)."""
+    paths, nested, seen = set(), set(), set()
+
+    def walk(root, found):  # repos in root and up to 3 folders below it
+        root = os.path.normpath(root)  # a trailing / would add a level
         try:  # macOS folders are case-insensitive: ~/Code and ~/code can be the same folder
             key = (os.stat(root).st_dev, os.stat(root).st_ino)
         except OSError:
-            continue
+            return
         if key in seen or not os.path.isdir(root):
-            continue
+            return
         seen.add(key)
         for top, dirs, _ in os.walk(root):
             if os.path.exists(os.path.join(top, ".git")):  # keep walking: a repo can hold other repos
-                paths.add(os.path.realpath(top))
+                found.add(os.path.realpath(top))
             if top.count(os.sep) - root.count(os.sep) >= 3:
                 dirs[:] = []
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
-    error = None
+
+    for root in ROOTS:
+        walk(os.path.join(HOME, root), paths)
+    error, sources = None, []
     try:  # Cloudroom's own projects are the user's repos too; a failed lookup is not an empty list (#2345)
-        out = cli("project", "list", "--json", timeout=30)
-        if out.returncode:
-            raise OSError(((out.stderr or "").strip() or f"exit code {out.returncode}").splitlines()[-1])
-        for p in json.loads(out.stdout):
+        for p in room("project", "list"):
             for src in p.get("sources") or [] if isinstance(p, dict) else []:
                 path = src.get("type") == "local_path" and src.get("path")
                 if path and os.path.exists(os.path.join(path, ".git")):  # only folders on this computer
                     paths.add(os.path.realpath(path))
+                sources.append(src)
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError) as e:
         error = f"Cloudroom's project list: failed to load ({e}), so project repos outside the usual code folders were not checked"
-    return sorted(paths), error
+    if sources and not error:
+        try:  # only this computer's project folders are walked; a home folder never is: protected folders, other people's clones
+            env = os.environ.get("ROOM_ENVIRONMENT_ID")  # this scan's thread: its machine is this computer
+            host = env and room("environment", "show", env).get("hostId")
+            if not host:
+                raise OSError("no Cloudroom host ID for this computer")
+            for src in sources:
+                path = src.get("type") == "local_path" and src.get("hostId") == host and src.get("path")
+                path = path and os.path.realpath(path)  # one folder for the guard and the walk, also through a symlink and ..
+                if path and not home_folder(path):
+                    walk(path, nested)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError) as e:
+            error = f"this computer's Cloudroom environment: failed to load ({e}), so repos inside project folders were not checked"
+    def unique(found, taken=()):  # one path per folder: on macOS ~/code/x and ~/Code/x are the same repo
+        out, ids = [], set(taken)
+        for path in sorted(found):
+            try:
+                key = (os.stat(path).st_dev, os.stat(path).st_ino)
+            except OSError:
+                continue
+            if key not in ids:
+                ids.add(key)
+                out.append(path)
+        return out, ids
+
+    paths, ids = unique(paths)
+    return paths, unique(nested, ids)[0], error
+
+
+def checkout_rank(path):  # a main checkout (also with --separate-git-dir) beats a linked worktree, then the newest HEAD
+    dirs = git(path, "rev-parse", "--git-dir", "--git-common-dir").splitlines()  # a worktree's two differ
+    head = git(path, "log", "-1", "--format=%ct", "HEAD")
+    return len(dirs) == 2 and len({os.path.realpath(os.path.join(path, d)) for d in dirs}) == 1, int(head) if head.isdigit() else 0
+
+
+def active_copies(paths, cutoff):  # -> {repo: [(path, last, GitHub name)]}: every active copy of each repo
+    copies = {}
+    for path in paths:  # the newest branch counts for activity
+        last = git(path, "for-each-ref", "--sort=-committerdate", "--count=1", "--format=%(committerdate:unix)", "refs/heads")
+        if last.isdigit() and int(last) >= cutoff:
+            name = github_name(git(path, "remote", "get-url", "origin"))
+            copies.setdefault(name or path, []).append((path, int(last), name))
+    return copies
+
+
+def newest(found):  # one repo's copies -> its newest checkout, by checkout_rank when copies compete; tie: first
+    return found[0] if len(found) == 1 else max(found, key=lambda c: checkout_rank(c[0]))
 
 
 def active_repos(days, limit, limit_github):
     cutoff = time.time() - days * 86400
-    repos = {}
-    paths, error = local_repos()
+    repos, copies, private = {}, {}, set()  # private: GitHub repos the user's list marks private (#2948)
+    paths, nested, error = local_repos()
     errors = [error] if error else []
     for path in paths:
         last = git(path, "for-each-ref", "--sort=-committerdate", "--count=1", "--format=%(committerdate:unix)", "refs/heads")
         if not last.isdigit() or int(last) < cutoff:
             continue
         name = github_name(git(path, "remote", "get-url", "origin"))
+        copies.setdefault(name or path, []).append((path, int(last), name))
         if name in repos and os.path.isfile(os.path.join(path, ".git")):  # keep the main checkout, not a worktree
             continue
         repos[name or path] = {"name": name or os.path.basename(path), "github": name, "path": path, "last": int(last)}
@@ -248,6 +325,8 @@ def active_repos(days, limit, limit_github):
                 raise ValueError("not a list of repos")
             for r in listed:
                 pushed = calendar.timegm(time.strptime(r["pushed_at"], "%Y-%m-%dT%H:%M:%SZ"))
+                if r.get("private"):
+                    private.add(r["full_name"].lower())
                 if pushed >= cutoff and r["full_name"] not in repos and not r.get("archived"):
                     repos[r["full_name"]] = {"name": r["full_name"], "github": r["full_name"], "path": None, "last": int(pushed),
                                              "private": r.get("private")}
@@ -257,7 +336,33 @@ def active_repos(days, limit, limit_github):
     local = sorted((r for r in repos.values() if r["path"]), key=lambda r: -r["last"])
     remote = sorted((r for r in repos.values() if not r["path"]), key=lambda r: -r["last"])
     kept = local[:limit] + remote[:limit_github]
-    return kept, len(repos) - len(kept), errors
+    # Then, in the local room left, local checks only, never a reader (#2762): a remote's newest checkout when it isn't the copy
+    # above, and repos found only inside project folders. A remote with a local copy above keeps it; one on GitHub's list
+    # keeps its GitHub entry and reader too. So readers, their ranking and the caps stay as before.
+    have, checked = {r["github"].lower() for r in local if r["github"]}, {r["path"] for r in local}
+    newer = []  # a tie with the copy above is no newer checkout
+    for key, found in copies.items():
+        best = len(found) > 1 and newest(found)
+        if best and checkout_rank(best[0]) > checkout_rank(repos[key]["path"]):
+            newer.append(best)
+    inside = active_copies(nested, cutoff)
+    extra = [c for c in newer if c[0] not in checked] + [c for c in map(newest, inside.values()) if not c[2] or c[2].lower() not in have]
+    extra.sort(key=lambda c: -c[1])
+    picked = checked | {c[0] for c in extra}  # after them, every other active checkout: its lockfiles can differ (#2882)
+    extra += sorted((c for found in [*copies.values(), *inside.values()] for c in found if c[0] not in picked), key=lambda c: -c[1])
+    room = max(0, limit - len(local))
+    added = extra[:room]
+    kept += [{"name": name or os.path.basename(path), "github": None, "path": path, "last": last} for path, last, name in added]
+    listed = {r["github"].lower() for r in kept if r["github"]}
+    held = list(dict.fromkeys(name for _, _, name in added if name and name.lower() not in listed))
+    if held:
+        errors.append(f"{len(held)} repos found only inside Cloudroom project folders were checked on this computer, with no cloud "
+                      f"code review: {', '.join(held)}")
+    cut = [(r["name"], r["path"]) for r in local[limit:]] + [(name or os.path.basename(path), path) for path, _, name in extra[room:]]
+    if cut:  # a skipped checkout's packages must not look clean (#2882)
+        errors.append(f"{len(cut)} local checkouts past the {limit}-repo limit were not checked: "
+                      + ", ".join(f"{name} ({path.replace(HOME, '~')})" for name, path in cut))
+    return kept, len(repos) + len(extra) - len(kept), errors, private
 
 
 def commit_days(repo):
@@ -276,15 +381,20 @@ def commit_days(repo):
 MAX_ADVISORIES = 1000
 LOCKFILES = {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "Cargo.lock", "go.sum",
              "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock"}
+OFF_REGISTRY = "git, file or URL"  # the version of a package from such a source: registry_package() keeps it here (#2948)
+CRATES_IO = re.compile(r'^source = "(registry\+https://github\.com/rust-lang/crates\.io-index|sparse\+https://index\.crates\.io/)"', re.M)
+YARN_OFF = re.compile(r'"?(@[^/@"]+/)?[^@"]+@(?!npm:)[^"]*[:/]')  # a range with : or / is a git, file, URL or GitHub source
 
 
 def parse_lockfile(name, text):
     out = []
     if name in ("package-lock.json", "npm-shrinkwrap.json"):
         data = json.loads(text)
-        for key, v in (data.get("packages") or {}).items():
-            if key and isinstance(v, dict) and v.get("version") and not v.get("link"):
-                out.append(("npm", v.get("name") or key.split("node_modules/")[-1], v["version"]))
+        for key, v in (data.get("packages") or {}).items():  # a key outside node_modules is a workspace folder: the user's own code
+            if "node_modules/" in key and isinstance(v, dict) and v.get("version") and not v.get("link"):
+                resolved = str(v.get("resolved") or "")  # none: bundled in a registry package
+                registry = not resolved or re.match(r"https?://[^#?]*/-/", resolved)  # a registry's tarball, not git, file: or a URL
+                out.append(("npm", v.get("name") or key.split("node_modules/")[-1], v["version"] if registry else OFF_REGISTRY))
         if not data.get("packages"):
             stack = [data.get("dependencies") or {}]
             while stack:
@@ -301,16 +411,17 @@ def parse_lockfile(name, text):
                 if m:
                     out.append(("npm", m.group(1), m.group(2)))
     elif name == "yarn.lock":
-        header = None
+        header, off = None, False
         for line in text.splitlines():
             if line and not line[0].isspace() and line.endswith(":") and not line.startswith(("#", "__metadata")):
                 first = line.rstrip(":").split(",")[0].strip().strip('"')
                 header = first[:first.index("@", 1)] if "@" in first[1:] else None
                 if "@workspace:" in line or "@patch:" in line or "@link:" in line:
                     header = None
+                off = any(YARN_OFF.match(spec.strip()) for spec in line[:-1].split(","))
             m = header and re.match(r'^\s+version:?\s+"?([^"\s]+)"?', line)
             if m:
-                out.append(("npm", header, m.group(1)))
+                out.append(("npm", header, OFF_REGISTRY if off else m.group(1)))
                 header = None
     elif name == "bun.lock":
         for m in re.finditer(r'^\s*"[^"]+":\s*\["((?:@[^@"/]+/)?[^@"]+)@([^"]+)"', text, re.M):
@@ -321,20 +432,24 @@ def parse_lockfile(name, text):
         for block in text.split("[[package]]")[1:]:
             n, v = re.search(r'^name = "([^"]+)"', block, re.M), re.search(r'^version = "([^"]+)"', block, re.M)
             local = re.search(r"^source = \{ (?:editable|virtual|path)", block, re.M) or (eco == "crates.io" and "\nsource = " not in block)
+            off = not CRATES_IO.search(block) if eco == "crates.io" else re.search(  # crates.io only: OSV knows no other registry
+                r'^source = \{ (?!registry\b)|^\[package\.source\]\s+type = "(?!legacy")', block, re.M)  # uv, then poetry
             if n and v and not local:
-                out.append((eco, n.group(1), v.group(1)))
+                out.append((eco, n.group(1), OFF_REGISTRY if off else v.group(1)))
     elif name == "go.sum":
         for line in text.splitlines():
             parts = line.split()
             if len(parts) >= 2 and not parts[1].endswith("/go.mod"):
                 out.append(("Go", parts[0], parts[1].lstrip("v").split("+")[0]))
     elif name == "Gemfile.lock":
-        for m in re.finditer(r"^    (\S+) \(([^)\s]+)\)$", text, re.M):
-            out.append(("RubyGems", m.group(1), m.group(2).split("-")[0]))
+        for section in re.split(r"^(?=\S)", text, flags=re.M):  # GEM: from a gem server; GIT; PATH: the user's own gems
+            for m in re.finditer(r"^    (\S+) \(([^)\s]+)\)$", section, re.M) if section.startswith(("GEM", "GIT")) else ():
+                out.append(("RubyGems", m.group(1), m.group(2).split("-")[0] if section.startswith("GEM") else OFF_REGISTRY))
     elif name == "composer.lock":
         data = json.loads(text)
-        for p in (data.get("packages") or []) + (data.get("packages-dev") or []):
-            out.append(("Packagist", p["name"], str(p.get("version", "")).lstrip("v")))
+        for p in (data.get("packages") or []) + (data.get("packages-dev") or []):  # path: the user's own code
+            if (p.get("dist") or {}).get("type") != "path":  # only a registry's packages have a notification-url
+                out.append(("Packagist", p["name"], str(p.get("version", "")).lstrip("v") if p.get("notification-url") else OFF_REGISTRY))
     return out
 
 
@@ -347,6 +462,26 @@ def registry_package(pkg):
     never leave this computer: they can hold tokens."""
     eco, name, version = pkg
     return bool(REGISTRY_VERSION.match(version)) and not NOT_REGISTRY.search(name) and len(name) < 215
+
+
+def go_private(private_repos):
+    """-> a test for Go module paths that name private code (#2948): ones Go's own GOPRIVATE, GONOSUMDB or GONOPROXY covers (Go
+    needs one to fetch a private module), also set with `go env -w`, and GitHub repos the user's list marks private."""
+    names = ("GOPRIVATE", "GONOSUMDB", "GONOPROXY")
+    values = [os.environ.get(n, "") for n in names]
+    if shutil.which("go"):
+        try:  # from / with GOTOOLCHAIN=local: a go.mod here can't make go download a toolchain. Stdout only: a warning is no pattern
+            values += subprocess.run(["go", "env", *names], capture_output=True, text=True, errors="replace", timeout=10,
+                                     cwd=os.path.abspath(os.sep), env={**os.environ, "GOTOOLCHAIN": "local"}).stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    globs = {g.strip().rstrip("/").replace("[^", "[!") for v in values for g in v.split(",")} - {""}  # Go's [^a] is fnmatch's [!a]
+
+    def private(path):  # globs like Go's module.MatchPrefixPatterns: one with N slashes matches the path's first N+1 elements
+        parts = path.split("/")
+        return (parts[0] == "github.com" and "/".join(parts[1:3]).lower() in private_repos
+                or any(len(parts) > g.count("/") and fnmatch.fnmatchcase("/".join(parts[:g.count("/") + 1]), g) for g in globs))
+    return private
 
 
 def requirements(text):
@@ -403,7 +538,8 @@ def label(score):
 def vuln_details(vid):
     try:
         v = retry(lambda: fetch(f"https://api.osv.dev/v1/vulns/{vid}"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as e:
+        note_cert(e, "api.osv.dev")
         return {"id": vid, "failed": True}
     if v.get("withdrawn"):
         return None
@@ -471,7 +607,8 @@ def osv(packages):
         try:
             res = retry(lambda: fetch("https://api.osv.dev/v1/querybatch", {"queries": [
                 {"package": {"ecosystem": e, "name": n}, "version": v} for e, n, v in chunk]}, timeout=60))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            note_cert(e, "api.osv.dev")
             failed += len(chunk)
             continue
         for pkg, r in zip(chunk, res.get("results") or []):
@@ -535,8 +672,8 @@ def threats():
         kev = fetch("https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json", timeout=60)
         for v in sorted(kev.get("vulnerabilities", []), key=lambda v: v.get("dateAdded", ""), reverse=True)[:30]:
             out["kev"].append({k: v.get(k) for k in ("cveID", "vendorProject", "product", "vulnerabilityName", "dateAdded")})
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as e:
+        note_cert(e, "raw.githubusercontent.com")
     try:
         raw = run(["gh", "api", "advisories?type=reviewed&severity=critical&per_page=30&sort=published"]) if shutil.which("gh") else ""
         adv = json.loads(raw) if raw.startswith("[") else fetch("https://api.github.com/advisories?type=reviewed&severity=critical&per_page=30&sort=published")
@@ -544,8 +681,8 @@ def threats():
             pkgs = sorted({f"{(x.get('package') or {}).get('ecosystem')}:{(x.get('package') or {}).get('name')}" for x in a.get("vulnerabilities") or []})
             out["github_critical"].append({"id": a.get("cve_id") or a.get("ghsa_id"), "summary": (a.get("summary") or "")[:120],
                                            "published": (a.get("published_at") or "")[:10], "packages": pkgs[:3]})
-    except (OSError, ValueError, TypeError):
-        pass
+    except (OSError, ValueError, TypeError) as e:
+        note_cert(e, "api.github.com")
     return out
 
 
@@ -574,7 +711,7 @@ def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
     started = time.time()
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         computer_f, threats_f = pool.submit(mac), pool.submit(threats)
-        repos, skipped, discovery_errors = active_repos(days, max_repos, max_github)
+        repos, skipped, discovery_errors, private_repos = active_repos(days, max_repos, max_github)
         for r in repos:
             r["packages"] = repo_packages(r["path"]) if r["path"] else []
             r["secrets"] = repo_secrets(r["path"]) if r["path"] else []
@@ -582,27 +719,40 @@ def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
             r["commits"] = sum(r["days"][-days:])
         repos.sort(key=lambda r: (-r["commits"], -r["last"]))  # busiest first: they get the cloud readers
         packages = sorted({p for r in repos for p in r["packages"]})
-        checkable = [p for p in packages if registry_package(p)]
+        private = go_private(private_repos)
+        checkable = [p for p in packages if registry_package(p) and not (p[0] == "Go" and private(p[1]))]
         hits, osv_failed = osv(checkable)
         all_ids = sorted({i for v in hits.values() for i in v})
         results = [d for d in pool.map(vuln_details, all_ids[:MAX_ADVISORIES]) if d]
         details = {d["id"]: d for d in results if not d.get("failed")}
         computer, recent = computer_f.result(), threats_f.result()
-    counts = ((len(packages) - len(checkable), "packages from git, file or URL sources (never sent out)"),
+    counts = ((len(packages) - len(checkable), "packages from private, git, file or URL sources (never sent out)"),
               (osv_failed, "packages: the OSV lookup failed"),
               (sum(1 for d in results if d.get("failed")), "advisories: their details failed to load"),
               (max(0, len(all_ids) - MAX_ADVISORIES), f"advisories past the first {MAX_ADVISORIES}"))
     unchecked = [f"{n} {text}" for n, text in counts if n] + discovery_errors
-    remote = [r["name"] for r in repos if not r["path"]]  # no copy on this computer: no lockfiles to read (#2445)
+    copies = {r["name"].lower() for r in repos if r["path"]}  # a project folder's copy is checked as its own entry (#2762)
+    remote = [r["name"] for r in repos if not r["path"] and r["name"].lower() not in copies]  # no copy: no lockfiles (#2445)
     if remote:
         unchecked.append(f"{len(remote)} GitHub-only repos (no copy on this computer), so their packages were not checked: "
                          + ", ".join(remote))
     unchecked += [f"{name}: failed to load" for name, ok in (("CISA's exploited list", recent["kev"]),
                                                               ("GitHub's critical advisories", recent["github_critical"])) if not ok]
+    if CERT_FAILED:  # the fix is in this Python, not the network (#2993)
+        py = (sys.executable or "?").replace(HOME, "~").encode("utf-8", "replace").decode()  # summary.md is UTF-8
+        unchecked.append(f"this Python ({py}) could not verify HTTPS certificates for "
+                         f"{', '.join(sorted(CERT_FAILED))}, so those lookups failed. "
+                         + ("Run Install Certificates.command in its /Applications/Python 3.x folder, or rerun with another Python"
+                            if sys.platform == "darwin" else "Repair its certificates or rerun with another Python")
+                         + " that can verify HTTPS")
     if sys.platform != "darwin":  # mac() reads macOS only: missing computer facts must not look clean
         unchecked.append(f"this computer ({platform.system()}): disk encryption, firewall, pending updates, ports open to the network, "
                          "startup items, key and token files, and installed app versions: these checks run on macOS only")
-    for r in repos:
+    seen = {}  # one repo's checkouts list each advisory per package version, and each secret, once; its reader's copy first (#2882)
+    for r in sorted(repos, key=lambda r: not r["github"]):
+        done = seen.setdefault(r["name"].lower() if "/" in r["name"] else r["path"], set())  # owner/repo; a folder name has no /
+        r["secrets"] = [s for s in r["secrets"] if s not in done]
+        done.update(r["secrets"])
         vulns = []
         for pkg in r["packages"]:
             for vid in hits.get(pkg, []):
@@ -610,11 +760,11 @@ def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
                 if d:
                     vulns.append({**{k: x for k, x in d.items() if k != "ranges"}, "package": f"{pkg[0]}:{pkg[1]}",
                                   "version": pkg[2], "fixed": fix_for(d["ranges"].get(pkg[1], []), pkg[2])})
-        seen, r["vulns"] = set(), []
+        r["vulns"] = []
         for v in sorted(vulns, key=lambda v: -(v["score"] or {"CRITICAL": 9, "HIGH": 7, "MEDIUM": 4}.get(v["severity"], 0))):
-            key = (v["cve"] or v["id"], v["package"])
-            if key not in seen:
-                seen.add(key)
+            key = (v["cve"] or v["id"], v["package"], v["version"])  # another version needs its own fix
+            if key not in done:
+                done.add(key)
                 r["vulns"].append(v)
         r["package_count"] = len(r.pop("packages")) if r["path"] else None  # None: not checked, unlike 0 packages
     computer["kev_matches"] = kev_matches(recent["kev"], computer.get("apps") or [])

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ClientTurnRequestId, ThreadEvent } from "@cloudroom/domain";
-import { threadScope, turnScope } from "@cloudroom/domain";
+import {
+  encodeClientTurnRequestIdNumber,
+  threadScope,
+  turnScope,
+} from "@cloudroom/domain";
 import type { DeltaItemShape, ThreadDelta } from "../thread-delta.js";
 import {
   createDeltaAssembler,
@@ -54,6 +58,29 @@ describe("delta assembler", () => {
       scope: events[0]?.scope,
     });
   });
+
+  it("drains a large accepted-input backlog without quadratic delay", () => {
+    const assembler = createAssembler();
+    const deltas: ThreadDelta[] = Array.from(
+      { length: 200_000 },
+      (_, index) => ({
+        kind: "input.accepted",
+        clientRequestId: encodeClientTurnRequestIdNumber({ value: index }),
+      }),
+    );
+    expect(assembler.assemble({ threadId: THREAD_ID, deltas })).toEqual([]);
+
+    const events = assemble(assembler, { kind: "turn.open" });
+    expect(events).toHaveLength(deltas.length + 1);
+    expect(events[1]).toMatchObject({
+      clientRequestId: encodeClientTurnRequestIdNumber({ value: 0 }),
+    });
+    expect(events.at(-1)).toMatchObject({
+      clientRequestId: encodeClientTurnRequestIdNumber({
+        value: deltas.length - 1,
+      }),
+    });
+  }, 1_000);
 
   it("emits accepted input immediately into an already-open turn", () => {
     const assembler = createAssembler();
@@ -633,6 +660,138 @@ describe("delta assembler", () => {
       }),
     ]);
     expect(assembler.getOpenTurnId(THREAD_ID)).toBeUndefined();
+  });
+
+  it("a settling error flushes text and closes open turn items before failing the turn", () => {
+    let nowMs = 0;
+    const assembler = createDeltaAssembler({
+      providerId: "pi",
+      entropyPrefix: "as-test",
+      now: () => nowMs,
+      textDeltaFlushMs: 100,
+    });
+    assemble(assembler, { kind: "turn.open" }, bashOpen("cmd-open"));
+    const turnId = assembler.getOpenTurnId(THREAD_ID) ?? "";
+    assemble(assembler, {
+      kind: "item.textDelta",
+      key: { channel: "assistant" },
+      channel: "agentMessage",
+      text: "partial",
+    });
+    nowMs += 10;
+    expect(
+      assemble(assembler, {
+        kind: "item.textDelta",
+        key: { channel: "assistant" },
+        channel: "agentMessage",
+        text: " reply",
+      }),
+    ).toEqual([]);
+
+    const events = assemble(assembler, {
+      kind: "provider.error",
+      message: "Provider error",
+      detail: "You've hit your weekly limit",
+      settlesTurn: true,
+    });
+    expect(events.map((event) => event.type)).toEqual([
+      "item/agentMessage/delta",
+      "item/completed",
+      "item/completed",
+      "provider/error",
+      "turn/completed",
+    ]);
+    expect(events[0]).toMatchObject({ delta: " reply" });
+    expect(events[1]).toMatchObject({
+      type: "item/completed",
+      scope: turnScope(turnId),
+      item: { type: "commandExecution", status: "failed" },
+    });
+    expect(events[2]).toMatchObject({
+      type: "item/completed",
+      scope: turnScope(turnId),
+      item: { type: "agentMessage", text: "partial reply" },
+    });
+    expect(events[4]).toMatchObject({
+      type: "turn/completed",
+      scope: turnScope(turnId),
+      status: "failed",
+    });
+  });
+
+  it("a late settling error for an earlier turn leaves the open turn's items alone", () => {
+    const assembler = createAssembler();
+    assemble(
+      assembler,
+      { kind: "turn.open", providerTurnId: "turn-1" },
+      { kind: "turn.boundary", providerTurnId: "turn-1", status: "completed" },
+    );
+    assemble(assembler, { kind: "turn.open" }, bashOpen("cmd-open"));
+    const events = assemble(assembler, {
+      kind: "provider.error",
+      message: "Provider error",
+      providerTurnId: "turn-1",
+      settlesTurn: true,
+    });
+    expect(events.map((event) => event.type)).not.toContain("item/completed");
+    expect(assembler.getOpenTurnId(THREAD_ID)).toBeDefined();
+  });
+
+  it("does not emit item/completed for open contextCompaction, webFetch, or reasoning on settling error", () => {
+    const compactionOpen: ThreadDelta = {
+      kind: "item.open",
+      key: { providerItemId: "comp-1" },
+      item: { type: "compaction" },
+    };
+    const fetchOpen: ThreadDelta = {
+      kind: "item.open",
+      key: { providerItemId: "fetch-1" },
+      item: {
+        type: "webFetch",
+        url: "https://example.com",
+        prompt: null,
+        pattern: null,
+      },
+    };
+
+    let nowMs = 0;
+    const failAssembler = createDeltaAssembler({
+      providerId: "pi",
+      entropyPrefix: "as-test",
+      now: () => nowMs,
+      textDeltaFlushMs: 100,
+    });
+    assemble(failAssembler, { kind: "turn.open" }, compactionOpen, fetchOpen);
+    assemble(failAssembler, {
+      kind: "item.textDelta",
+      key: { channel: "reasoning" },
+      channel: "reasoningText",
+      text: "step 1",
+    });
+    nowMs += 10;
+    assemble(failAssembler, {
+      kind: "item.textDelta",
+      key: { channel: "reasoning" },
+      channel: "reasoningText",
+      text: " step 2",
+    });
+    const failedEvents = assemble(failAssembler, {
+      kind: "provider.error",
+      message: "Context compaction failed",
+      detail: "Overflow during compaction",
+      settlesTurn: true,
+    });
+    expect(failedEvents.map((event) => event.type)).toEqual([
+      "item/reasoning/textDelta",
+      "provider/error",
+      "turn/completed",
+    ]);
+    expect(failedEvents[0]).toMatchObject({ delta: " step 2" });
+
+    const endAssembler = createAssembler();
+    assemble(endAssembler, { kind: "turn.open" }, compactionOpen);
+    const endedEvents = assemble(endAssembler, { kind: "session.ended" });
+    expect(endedEvents.map((event) => event.type)).toEqual(["turn/completed"]);
   });
 
   it("a settling error claims a turn through pending accepted input", () => {

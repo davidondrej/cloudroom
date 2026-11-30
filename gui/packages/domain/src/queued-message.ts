@@ -225,6 +225,12 @@ export const queuedMessageSystemNoticeSchema = z.object({
     .optional(),
   /** A child's needs-attention notice: the interaction it reports (#2452). */
   interactionId: z.string().optional(),
+  /**
+   * A child report that repeats the child's own tell: that tell's request on
+   * the parent, so the report is dropped once the turn that took it completed
+   * (#2671).
+   */
+  toldRequest: z.object({ id: z.string(), sequence: z.number() }).optional(),
 });
 export type QueuedMessageSystemNotice = z.infer<
   typeof queuedMessageSystemNoticeSchema

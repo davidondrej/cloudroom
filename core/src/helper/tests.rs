@@ -855,6 +855,35 @@ async fn nested_room_cli_reaches_the_app_that_owns_the_helper() {
 }
 
 #[tokio::test]
+async fn no_route_on_macos_points_to_local_network_access() {
+    let _alone = FORKS.lock().await;
+    // #2764: macOS Local Network privacy failed LAN commands with only "No route to host", and no word on where to allow it.
+    let root = folder("no-route");
+    let jobs = jobs::Jobs::new(std::sync::Arc::new(super::net::Shared::new(root.clone())));
+    let core = awake(&jobs);
+    // Older macOS has no such setting.
+    assert!(jobs::LOCAL_NETWORK_HINT.starts_with("\nCloudroom: on macOS 15 or later, "));
+    let mac = cfg!(target_os = "macos");
+    for (command, hint) in [
+        ("echo 'ping: sendto: No route to host' >&2; exit 1", mac),
+        (
+            "echo 'connect EHOSTUNREACH 192.168.12.5:21' >&2; exit 1",
+            mac,
+        ),
+        // Only a failed command, only this error, only on macOS.
+        ("echo 'No route to host' >&2", false),
+        ("echo 'Connection refused' >&2; exit 1", false),
+    ] {
+        let job = json!({"id": "lan", "command": command});
+        let result = jobs.run(&job, &core, false, &root, None, None).await;
+        let stderr = super::unhex(result["stderr"].as_str().unwrap()).unwrap();
+        let ends = stderr.ends_with(jobs::LOCAL_NETWORK_HINT.as_bytes());
+        assert_eq!(ends, hint, "{command}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn a_fake_core_gets_no_more_kept_than_core_sends() {
     // Security fix: a sandbox's agent has root, so it can answer the helper in place of Core, with jobs and input of any
     // size. The helper keeps no more than a real Core sends.

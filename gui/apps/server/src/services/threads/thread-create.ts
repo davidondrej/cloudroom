@@ -1035,13 +1035,19 @@ export async function createThreadFromRequest(
     ...requestRest
   } = requestInput;
   const checkoutInspectionCache = createCheckoutInspectionCache();
+  // A create refused for a machine that isn't connected sent and made nothing,
+  // so it may be rerun whole. A fork snapshotted its source first (#2733).
+  const hostRefusal = { rerun: originKind === null, step: "thread create" };
+  const readyCreateHost = (hostId: string) =>
+    ensureHostSessionReadyForWork(deps, { hostId, refusal: hostRefusal });
   let readyHostId: string | null = null;
   const requestedEnvironment = await resolveCreateThreadEnvironment(deps, {
     checkoutInspectionCache,
+    hostRefusal,
     readyHost: async (hostId) => {
       // A fork to the wrong host fails before that host is woken.
       assertForkSourceHost(deps, { childHostId: hostId, originKind, sourceThread });
-      await ensureHostSessionReadyForWork(deps, { hostId });
+      await readyCreateHost(hostId);
       readyHostId = hostId;
     },
     parentThread:
@@ -1101,7 +1107,7 @@ export async function createThreadFromRequest(
     sourceThread,
   });
   if (childHostId !== null && childHostId !== readyHostId) {
-    await ensureHostSessionReadyForWork(deps, { hostId: childHostId });
+    await readyCreateHost(childHostId);
   }
   let modelCatalogCwd: string | undefined;
   if (resolvedEnvironment !== null) {

@@ -33,6 +33,23 @@ export function cursorAuthFile(
   return null;
 }
 
+/** Hermes Agent's data folder: HERMES_HOME, else %LOCALAPPDATA%\hermes on Windows (falling back to ~/.hermes when only that exists), else ~/.hermes. */
+export function hermesHome(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+  exists: (path: string) => boolean = existsSync,
+): string {
+  const configured = env.HERMES_HOME?.trim();
+  if (configured) return configured;
+  if (platform === "win32") {
+    const native = win32.join(env.LOCALAPPDATA?.trim() || win32.join(home, "AppData", "Local"), "hermes");
+    const legacy = win32.join(home, ".hermes");
+    return !exists(native) && exists(legacy) ? legacy : native;
+  }
+  return posix.join(home, ".hermes");
+}
+
 /** A Windows app's environment as `NAME=value` entries: the user's variables come from the system there, not a login shell. */
 export function userEnvironmentEntries(env: NodeJS.ProcessEnv = process.env): string[] {
   return Object.entries(env).map(([name, value]) => `${name}=${value ?? ""}`);

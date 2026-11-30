@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { appToast } from "@/components/ui/app-toast";
+import { appToast, type AppToastOptions } from "@/components/ui/app-toast";
 import {
   buildAudioInputConstraints,
   useAudioInputDevicePreferenceValue,
@@ -21,6 +21,7 @@ import {
   deleteVoiceRecording,
   downloadVoiceRecording,
   loadVoiceRecordings,
+  markVoiceRecordingKept,
   releaseVoiceRecording,
   saveVoiceChunk,
   startVoiceRecording,
@@ -31,10 +32,11 @@ type VoiceInputState = "idle" | "recording" | "transcribing" | "error";
 /**
  * Puts one recording's text where it belongs. `submit`: the user tapped send.
  * `shown`: this composer still shows the recording, so the text can go in at the cursor.
+ * `replace`: the text this recording put in before; swap it out while the user hasn't changed it.
  */
 type TranscriptDelivery = (
   transcript: string,
-  how: { submit: boolean; shown: boolean },
+  how: { submit: boolean; shown: boolean; replace?: string },
 ) => void;
 
 interface UseVoiceInputOptions {
@@ -50,7 +52,7 @@ interface UseVoiceInputOptions {
     signal?: AbortSignal;
     clientId?: string;
     isShown?: () => boolean;
-  }) => Promise<string>;
+  }) => Promise<{ text: string; source?: "primary" | "backup"; warn?: true }>;
   getPromptContext?: () => string | undefined;
 }
 
@@ -72,6 +74,71 @@ const offeredRecordingIds = new Set<number>();
 // Recordings with a live Retry. Retry sends to their own thread, so a new composer must not re-offer them.
 const retryRecordingIds = new Set<number>();
 const recordingToastId = (id: number) => `voice-recording-backup-${id}`;
+// The audio behind each live toast. Toasts keep their callbacks after closing, so they hold only the ID.
+const savedAudio = new Map<number, File>();
+// Recordings kept after backup text, with the text each last put in. Only a main-service result or Discard ends them (#2896).
+const keptText = new Map<number, string>();
+
+function forgetRecording(id: number): void {
+  retryRecordingIds.delete(id);
+  keptText.delete(id);
+  savedAudio.delete(id);
+  void deleteVoiceRecording(id);
+}
+
+// Closing a toast with X or a swipe lets go of its audio; IndexedDB keeps the copy a reload offers again.
+const releaseSavedAudio = (id: number) => () => savedAudio.delete(id);
+
+function downloadSavedRecording(
+  event: { preventDefault: () => void },
+  id: number,
+) {
+  event.preventDefault();
+  const file = savedAudio.get(id);
+  if (file) downloadVoiceRecording(file, id);
+}
+
+interface TranscriptionAttempt {
+  submit: boolean;
+  promptContext?: string;
+}
+
+type TranscribeRecording = (
+  id: number,
+  file: File,
+  deliver: TranscriptDelivery,
+  attempt: TranscriptionAttempt,
+) => Promise<void>;
+
+/** Runs again from the saved audio. Built out here so the closure can't capture a transcription's audio. */
+function retryFromSaved(
+  transcribe: TranscribeRecording,
+  id: number,
+  deliver: TranscriptDelivery,
+  attempt: TranscriptionAttempt,
+): () => void {
+  return () => {
+    const file = savedAudio.get(id);
+    if (file) void transcribe(id, file, deliver, attempt);
+  };
+}
+
+/** Retry, Download, and Discard for a saved recording. Only Discard deletes it. */
+function recoveryToast(id: number, retry: () => void): AppToastOptions {
+  return {
+    id: recordingToastId(id),
+    action: { label: "Retry", onClick: retry },
+    extraActions: [
+      {
+        label: "Download",
+        onClick: (event) => downloadSavedRecording(event, id),
+      },
+    ],
+    cancel: { label: "Discard", onClick: () => forgetRecording(id) },
+    onClose: releaseSavedAudio(id),
+    onDismiss: releaseSavedAudio(id),
+  };
+}
 
 function normalizeTranscript(rawText: string): string {
   return rawText.replace(/\s+/g, " ").trim();
@@ -166,11 +233,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   const [stream, setStream] = useState<MediaStream | null>(null);
 
   const showError = useCallback(
-    (
-      message: string,
-      recordingId?: number,
-      retry?: { file: File; run: () => void },
-    ) => {
+    (message: string, recordingId?: number, retry?: () => void) => {
       // A recording that finishes in the background must not flag the composer the user moved to.
       if (recordingId === undefined || shownIdRef.current === recordingId) {
         setState("error");
@@ -178,27 +241,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       appToast.error("Voice input failed", {
         description: message,
         ...(retry && recordingId !== undefined
-          ? {
-              id: recordingToastId(recordingId),
-              action: { label: "Retry", onClick: retry.run },
-              extraActions: [
-                {
-                  label: "Download",
-                  onClick: (event) => {
-                    event.preventDefault();
-                    downloadVoiceRecording(retry.file, recordingId);
-                  },
-                },
-              ],
-              cancel: {
-                label: "Discard",
-                onClick: () => {
-                  retryRecordingIds.delete(recordingId);
-                  void deleteVoiceRecording(recordingId);
-                },
-              },
-              duration: Infinity,
-            }
+          ? { ...recoveryToast(recordingId, retry), duration: Infinity }
           : {}),
       });
     },
@@ -209,10 +252,20 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     async function transcribeRecording(
       recordingId: number,
       file: File,
-      deliver: (transcript: string, shown: boolean) => void,
-      promptContext?: string,
+      deliver: TranscriptDelivery,
+      attempt: TranscriptionAttempt,
     ): Promise<void> {
       const isShown = () => shownIdRef.current === recordingId;
+      savedAudio.set(recordingId, file);
+      const replace = keptText.get(recordingId);
+      const kept = replace !== undefined;
+      // Kept audio already has a backup result on the server, so each run gets a fresh ID; automatic re-uploads reuse it.
+      const clientId =
+        recordingId <= 0
+          ? undefined
+          : kept
+            ? `${recordingId}-${Date.now()}`
+            : String(recordingId);
       const settle = (next: VoiceInputState) => {
         if (isShown()) setState(next);
       };
@@ -226,36 +279,69 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       }
       settle("transcribing");
       try {
-        const transcript = await retryTransient(() =>
+        const transcription = await retryTransient(() =>
           options.onTranscribe({
             file,
-            promptContext,
+            promptContext: attempt.promptContext,
             signal: abortController.signal,
             isShown,
-            ...(recordingId > 0 ? { clientId: String(recordingId) } : {}),
+            ...(clientId ? { clientId } : {}),
           }),
         );
-        const normalized = normalizeTranscript(transcript);
+        const normalized = normalizeTranscript(transcription.text);
         if (normalized.length === 0) {
           throw new Error("Voice transcription returned an empty result.");
         }
-        deliver(normalized, isShown());
-        retryRecordingIds.delete(recordingId);
-        void deleteVoiceRecording(recordingId);
+        deliver(normalized, {
+          submit: attempt.submit,
+          shown: isShown(),
+          ...(kept ? { replace } : {}),
+        });
+        if (
+          transcription.source === "primary" ||
+          (!kept && transcription.warn !== true)
+        ) {
+          forgetRecording(recordingId);
+        } else {
+          // The backup can return fluent but wrong text: keep the audio until Discard or a main-service redo (#2896).
+          // Its Retry lets the user check the text before sending.
+          keptText.set(recordingId, normalized);
+          // In case the clicked toast's dismissal let go of the audio.
+          savedAudio.set(recordingId, file);
+          // A reload must still run it fresh and swap its text.
+          void markVoiceRecordingKept(recordingId, normalized);
+          offeredRecordingIds.add(recordingId);
+          retryRecordingIds.add(recordingId);
+          appToast.warning("Check the voice text", {
+            description:
+              "The main transcription failed, so a backup wrote it. If it looks wrong, Retry or Download the audio.",
+            duration: Infinity,
+            ...recoveryToast(
+              recordingId,
+              retryFromSaved(transcribeRecording, recordingId, deliver, {
+                ...attempt,
+                submit: false,
+              }),
+            ),
+          });
+        }
         settle("idle");
       } catch (error) {
+        // Cancel already gave its toast the audio; closing that toast must free it for good.
         if (error instanceof DOMException && error.name === "AbortError") {
           settle("idle");
           return;
         }
+        // The next toast offers this audio again, even if the clicked one's dismissal let go of it.
+        savedAudio.set(recordingId, file);
         offeredRecordingIds.add(recordingId);
         retryRecordingIds.add(recordingId);
         // Retry shows progress only if this composer still shows the recording.
-        showError(resolveRecordingErrorMessage(error), recordingId, {
-          file,
-          run: () =>
-            void transcribeRecording(recordingId, file, deliver, promptContext),
-        });
+        showError(
+          resolveRecordingErrorMessage(error),
+          recordingId,
+          retryFromSaved(transcribeRecording, recordingId, deliver, attempt),
+        );
       } finally {
         releaseVoiceRecording(recordingId);
         if (transcriptionRef.current?.abort === abortController) {
@@ -269,15 +355,15 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   const onTranscriptRef = useLatestRef(options.onTranscript);
 
   const showUnsentRecordingToast = useCallback(
-    (id: number, file: File) => {
+    (id: number) => {
       offeredRecordingIds.add(id);
       retryRecordingIds.delete(id);
-      appToast.warning("Unsent voice recording", {
+      appToast.warning("Voice recording saved on this device", {
         id: recordingToastId(id),
         description:
           id > 0
-            ? `Recorded ${new Date(id).toLocaleString()}, never transcribed.`
-            : "Your last recording was never transcribed.",
+            ? `Recorded ${new Date(id).toLocaleString()}.`
+            : "Your last recording.",
         duration: Infinity,
         action: {
           label: "Transcribe",
@@ -286,24 +372,25 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
             if (!recordingRef.current && !transcriptionRef.current) {
               shownIdRef.current = id;
             }
-            void transcribeRef.current(id, file, (text, shown) =>
-              onTranscriptRef.current(text, { submit: false, shown }),
+            const file = savedAudio.get(id);
+            if (!file) return;
+            void transcribeRef.current(
+              id,
+              file,
+              (text, how) => onTranscriptRef.current(text, how),
+              { submit: false },
             );
           },
         },
         extraActions: [
           {
             label: "Download",
-            onClick: (event) => {
-              event.preventDefault();
-              downloadVoiceRecording(file, id);
-            },
+            onClick: (event) => downloadSavedRecording(event, id),
           },
         ],
-        cancel: {
-          label: "Discard",
-          onClick: () => void deleteVoiceRecording(id),
-        },
+        cancel: { label: "Discard", onClick: () => forgetRecording(id) },
+        onClose: releaseSavedAudio(id),
+        onDismiss: releaseSavedAudio(id),
       });
     },
     [onTranscriptRef, transcribeRef],
@@ -311,11 +398,13 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
 
   useEffect(() => {
     void loadVoiceRecordings().then((saved) => {
-      for (const { id, file } of saved) {
+      for (const { id, file, keptText: text } of saved) {
         if (retryRecordingIds.has(id)) continue;
         const toastId = recordingToastId(id);
         if (offeredRecordingIds.has(id) && !appToast.isOpen(toastId)) continue;
-        showUnsentRecordingToast(id, file);
+        savedAudio.set(id, file);
+        if (text !== undefined && !keptText.has(id)) keptText.set(id, text);
+        showUnsentRecordingToast(id);
       }
     });
   }, [showUnsentRecordingToast]);
@@ -512,13 +601,10 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
         const recordedMimeType =
           recorder.mimeType || preferredMimeType || "audio/webm";
         const audioFile = createRecordingFile(chunks, recordedMimeType);
-        const submit = recording.submit;
-        await transcribe(
-          id,
-          audioFile,
-          (text, shown) => recording.deliver(text, { submit, shown }),
+        await transcribe(id, audioFile, recording.deliver, {
+          submit: recording.submit,
           promptContext,
-        );
+        });
       };
 
       recorder.start(CHUNK_TIMESLICE_MS);
@@ -589,7 +675,9 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       shownIdRef.current = null;
       setState("idle");
       if (transcription) {
-        showUnsentRecordingToast(transcription.id, transcription.file);
+        // This toast owns the audio now, even if the clicked one's dismissal let go of it.
+        savedAudio.set(transcription.id, transcription.file);
+        showUnsentRecordingToast(transcription.id);
       }
     }
   }, [showError, showUnsentRecordingToast, state]);

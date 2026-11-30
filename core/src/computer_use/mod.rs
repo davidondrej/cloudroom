@@ -337,6 +337,14 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             .map_err(|_| "Tool arguments must be one JSON object, e.g. '{\"pid\":123}'.")?,
         None => serde_json::Map::new(),
     };
+    // Cua 0.59.5 calls a filtered diff "no change" when rows only shift index (#910), so read in full.
+    let filtered = args
+        .get("query")
+        .and_then(Value::as_str)
+        .is_some_and(|q| !q.is_empty());
+    if tool == "get_window_state" && filtered {
+        args.remove("since");
+    }
     if SESSION_TOOLS.contains(&tool) && !args.contains_key("session") {
         args.insert("session".into(), SESSION.into());
     }
@@ -361,21 +369,54 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             return Err(error);
         }
     };
-    let output = desktop_env(&mut Command::new(DRIVER))
-        .args([
-            "call",
-            "--socket",
-            &socket,
-            tool,
-            &serde_json::Value::Object(args).to_string(),
-        ])
-        .stderr(Stdio::inherit())
-        .output()?;
-    std::io::Write::write_all(&mut std::io::stdout(), &output.stdout)?;
+    let run = |args: &serde_json::Map<String, Value>, stderr: Stdio| {
+        desktop_env(&mut Command::new(DRIVER))
+            .args([
+                "call",
+                "--socket",
+                &socket,
+                tool,
+                &Value::Object(args.clone()).to_string(),
+            ])
+            .stderr(stderr)
+            .output()
+    };
+    let output = run(&args, Stdio::inherit())?;
     let code = output.status.code().unwrap_or(1);
+    let (mut stdout, mut exit) = (output.stdout.clone(), code);
+    // X11 can't capture a hidden, minimized, off-screen or resizing window (#833). Keep its tree and say how to fix it.
+    if tool == "get_window_state" && wants_shot && code != 0 && x11_match(&stdout) {
+        args.insert("include_screenshot".into(), false.into());
+        args.remove("screenshot_out_file");
+        // A failed retry's own error is dropped: the first one is what the caller sees.
+        if let Ok(retry) = run(&args, Stdio::piped())
+            && retry.status.success()
+            && let Ok(Value::Object(mut state)) = serde_json::from_slice(&retry.stdout)
+        {
+            state.insert("screenshot_error".into(), SCREENSHOT_ERROR.into());
+            stdout = serde_json::to_vec_pretty(&state)?;
+            stdout.push(b'\n');
+            exit = 0;
+        }
+    }
+    std::io::Write::write_all(&mut std::io::stdout(), &stdout)?;
+    // Diagnostics still see the failed capture.
     report(tool, app, &output.stdout, code, started).await;
-    Ok(code)
+    Ok(exit)
 }
+
+/// Whether every capture backend failed on X11's GetImage Match error, which a hidden, minimized, off-screen or
+/// resizing window causes. Other capture failures, such as an unsupported pixel format, keep the driver's error.
+fn x11_match(stdout: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stdout);
+    text.contains("window capture backends failed")
+        && text.contains("GetImage")
+        && (text.contains("error_kind: Match") || text.contains("X11 Match"))
+}
+
+const SCREENSHOT_ERROR: &str = "Screenshot failed: the window was hidden, minimized, off-screen or changing size. Call \
+get_window_state again; if it keeps failing, show it or move it on screen with set_window_frame, or restore it with \
+bring_to_front.";
 
 /// Core pauses the shared browser while nothing uses it (#610). Every command, and browser-harness before each run,
 /// resumes it through Core, which holds it outside a turn; directly when Core doesn't answer within 2 s (an older or
@@ -460,5 +501,16 @@ pub async fn cli(args: &[String]) -> Result<i32, Error> {
         }
         Some("call") => call(args.get(1).ok_or(USAGE)?, args.get(2)).await,
         _ => Err(USAGE.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn retries_only_on_x11_match() {
+        let shm = "Capture error: window screenshot failed for window 8388610: all Linux window capture backends failed\n- XGetImage: get_image reply: X11 error X11Error { error_kind: Match, error_code: 8, request_name: Some(\"GetImage\") }";
+        assert!(super::x11_match(shm.as_bytes()));
+        let format = "Capture error: all Linux window capture backends failed\n- XGetImage: unsupported pixel format depth 30";
+        assert!(!super::x11_match(format.as_bytes()));
     }
 }

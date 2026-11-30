@@ -19,7 +19,9 @@ import {
 } from "./contract.js";
 import {
   BLOCKED_TOOLS,
+  BROWSER_TOOLS,
   CLIPBOARD,
+  FREE_TOOLS,
   ISOLATED_BROWSER,
   LIME_CURSOR_SUFFIX,
   PID_REQUIRED_TOOLS,
@@ -42,7 +44,7 @@ export const commands = [
   },
   {
     name: "tools",
-    summary: "List every Cua Driver tool, or describe one",
+    summary: "List the Cua Driver tools agents can call, or describe one",
     usage: "room-cli computer-use tools [<tool>]",
   },
   {
@@ -80,7 +82,8 @@ export function decideGate(args: {
       ? { kind: "name", name }
       : { kind: "error", message: "launch_app needs bundle_id or name." };
   }
-  if (tool === "get_desktop_state" || tool === "move_cursor") return { kind: "screen" };
+  if (tool === "get_desktop_state" || tool === "move_cursor" || tool === "start_recording")
+    return { kind: "screen" };
   // The clipboard can hold passwords and tokens, and a write replaces what the user copied (#1960).
   if (tool === "clipboard_read" || tool === "clipboard_write")
     return { kind: "clipboard" };
@@ -89,7 +92,10 @@ export function decideGate(args: {
   if (PID_REQUIRED_TOOLS.has(tool))
     return { kind: "error", message: `${tool} needs a pid so Cloudroom knows which app you are controlling. Find it with list_apps or list_windows.` };
   if (input.delivery_mode === "foreground") return { kind: "screen" };
-  return { kind: "free" };
+  if (BROWSER_TOOLS.has(tool) || tool.startsWith("browser_"))
+    return { kind: "isolated_browser" };
+  if (FREE_TOOLS.has(tool)) return { kind: "free" };
+  return { kind: "screen" };
 }
 
 const CLOUDROOM_BUNDLE_ID = "dev.cloudroom.gui";
@@ -164,6 +170,16 @@ const sessionFor = (threadId: string) => `cr-${threadId.slice(-24)}${LIME_CURSOR
 
 function fail(code: string, message: string, exitCode = 1): PluginCliResult {
   return { exitCode, stdout: `${JSON.stringify({ error: code, message })}\n` };
+}
+
+// `tools` must not offer what `call` refuses (#2929): drop "name: summary" and "  name" lines of blocked tools.
+function withoutBlockedTools(text: string): string {
+  return text
+    .split("\n")
+    .filter(
+      (line) => !BLOCKED_TOOLS.has(/^\s*(\w+)(?::|\s*$)/.exec(line)?.[1] ?? ""),
+    )
+    .join("\n");
 }
 
 // Cloudroom starts Cua Driver without --grant existing-profile, so it refuses the user's own browser profile (#1555).
@@ -507,9 +523,10 @@ export default async function computerUsePlugin(room: BbPluginApi) {
     if (tool !== "end_session") markActive(threadId, hostId, app?.name ?? null);
     const session = sessionFor(threadId);
     const shotsKey = threadId.replace(/[^A-Za-z0-9_-]/g, "_");
+    const { session: _ignoredSession, ...toolArgs } = input;
     const result = await host.call(
       "call",
-      { tool, args: input, session, shotsKey, ...(cloud ? { inline: true as const } : {}) },
+      { tool, args: toolArgs, session, shotsKey, ...(cloud ? { inline: true as const } : {}) },
       { hostId, timeoutMs: 150_000, ...(ctx.signal ? { signal: ctx.signal } : {}) },
     );
     if (tool === "end_session") {
@@ -668,8 +685,23 @@ export default async function computerUsePlugin(room: BbPluginApi) {
         return { exitCode: 0, stdout: `${JSON.stringify(status, null, 2)}\n` };
       }
       case "tools": {
-        const text = await host.call("describe", { tool: argv[1] ?? null }, { hostId, timeoutMs: 10 * 60_000 });
-        return { exitCode: 0, stdout: text };
+        const tool = argv[1] ?? null;
+        if (tool && BLOCKED_TOOLS.has(tool))
+          return fail(
+            "tool_unavailable",
+            `${tool} is not available to agents in Cloudroom.`,
+          );
+        // An unknown name makes the driver fail with its full "Available tools" list.
+        const text = await host
+          .call("describe", { tool }, { hostId, timeoutMs: 10 * 60_000 })
+          .catch((error: unknown) => {
+            throw new Error(
+              withoutBlockedTools(
+                error instanceof Error ? error.message : String(error),
+              ),
+            );
+          });
+        return { exitCode: 0, stdout: tool ? text : withoutBlockedTools(text) };
       }
       case "call":
         return trackedCall(argv, ctx, threadId, hostId, provider, cloud);

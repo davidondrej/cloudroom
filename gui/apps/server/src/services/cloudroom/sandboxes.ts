@@ -7,7 +7,7 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
-import { cursorAuthFile, execPortableFile, findCliExecutable, killPortableProcess, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
+import { cursorAuthFile, execPortableFile, findCliExecutable, hermesHome, killPortableProcess, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
 import { rawThreadIdSchema, reasoningLevelSchema, COMPUTER, type ThreadCreateOrigin } from "@cloudroom/domain";
 import { z } from "zod";
 import { threadCreditMinutesSchema } from "./thread-credits.js";
@@ -485,7 +485,7 @@ function withoutComments(text: string): string {
 
 /** This computer's Hermes login, API keys, and providers, or null when Hermes has none here. */
 async function macHermesLogin(): Promise<string | null> {
-  const home = process.env.HERMES_HOME || join(homedir(), ".hermes");
+  const home = hermesHome();
   const read = (file: string) => readFile(join(home, file), "utf8").catch(() => "");
   const [auth, env, config] = await Promise.all([read("auth.json"), read(".env").then(withoutComments), read("config.yaml").then(withoutComments)]);
   const login = Object.fromEntries(Object.entries({ auth, env, config }).filter(([, value]) => value.trim()));
@@ -1683,6 +1683,11 @@ export class SandboxDirectory {
     // A refused start shows its reason, never "Reconnecting…" (F#6505); unlike WAIT_CODES it keeps its own retry.
     return refusal && (WAIT_CODES.has(refusal.code ?? "") || startRefused(refusal) || refusal.code === BUDGET_LIMIT) && !this.isAwake(thread) ? refusal.message : null;
   }
+  /** Whether a Cloud start is held by a plan limit, credits, queue, or region block (not a silent failure). */
+  isStartRefused(thread: string): boolean {
+    const refusal = this.backoff.get(thread)?.refusal;
+    return Boolean(refusal && (startRefused(refusal) || refusal.code === BUDGET_LIMIT) && !this.isAwake(thread));
+  }
 
   /** Saves a thread's title, project name, harness, model, Core session ID, and the thread that started it on the
    *  website (ADR 0182, 0239, 0256). A `v: 2` label (#237) changes only the fields it sends, and its session only fills
@@ -1790,7 +1795,7 @@ export class SandboxDirectory {
   }
 
   /** Settings > Cloud > Thread access (ADR 0286), saved and enforced on the website. */
-  async threadAccess(body: { action: "get" } | { action: "set"; level: string }): Promise<unknown> {
+  async threadAccess(body: { action: "get" } | { action: "set" | "lower"; level: string }): Promise<unknown> {
     return this.call(body, "thread-access");
   }
 

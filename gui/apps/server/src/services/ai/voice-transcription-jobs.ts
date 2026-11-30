@@ -3,6 +3,7 @@ import type {
   SystemVoiceTranscriptionJobError,
   SystemVoiceTranscriptionJobResponse,
   SystemVoiceTranscriptionJobStartResponse,
+  SystemVoiceTranscriptionResponse,
 } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { LoggedWorkSessionDeps } from "../../types.js";
@@ -20,14 +21,13 @@ type VoiceJobRecord =
       createdAt: number;
       finishedAt: null;
     }
-  | {
+  | (SystemVoiceTranscriptionResponse & {
       id: string;
       clientId?: string;
       status: "completed";
-      text: string;
       createdAt: number;
       finishedAt: number;
-    }
+    })
   | {
       id: string;
       clientId?: string;
@@ -137,12 +137,12 @@ export function startVoiceTranscriptionJob(
     file: args.file,
     prompt: args.prompt,
   }).then(
-    (text) => {
+    (result) => {
       store.set(id, {
         id,
         clientId,
         status: "completed",
-        text,
+        ...result,
         createdAt: now,
         finishedAt: Date.now(),
       });
@@ -180,7 +180,13 @@ export function getVoiceTranscriptionJob(
     return { id: job.id, status: "pending" };
   }
   if (job.status === "completed") {
-    return { id: job.id, status: "completed", text: job.text };
+    return {
+      id: job.id,
+      status: "completed",
+      text: job.text,
+      source: job.source,
+      ...(job.warn ? { warn: true as const } : {}),
+    };
   }
   return { id: job.id, status: "failed", error: job.error };
 }

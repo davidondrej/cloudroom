@@ -1,5 +1,10 @@
 import { and, eq } from "drizzle-orm";
-import { events } from "@cloudroom/db";
+import {
+  events,
+  listEvents,
+  listQueuedThreadMessages,
+  threads,
+} from "@cloudroom/db";
 import {
   turnRequestEventDataSchema,
   type SystemMessageKind,
@@ -9,6 +14,7 @@ import {
 import { describe, expect, it } from "vitest";
 import {
   queueChildThreadNeedsAttentionNotificationBestEffort,
+  queueChildThreadStuckNotice,
   queueChildThreadTurnNotificationBestEffort,
 } from "../../src/services/threads/child-thread-notifications.js";
 import { handleThreadOwnershipChange } from "../../src/services/threads/thread-ownership.js";
@@ -262,6 +268,70 @@ describe("Family B emit-site discriminator stamping", () => {
         threadId: child.id,
         threadName: "Released child",
       });
+    });
+  });
+
+  // ADR 20261128-121637.
+  it("tells a parent once about its stuck children, leaving out one that moved on", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedParentFixture(harness, "host-stuck-children");
+      const child = (title: string, status: "active" | "idle" | "pending") =>
+        seedThread(harness.deps, {
+          projectId: fixture.projectId,
+          parentThreadId: fixture.parentThreadId,
+          status,
+          title,
+        });
+      const silent = [child("Silent A", "active"), child("Silent B", "active")];
+      const finished = child("Finished", "idle");
+      const moved = child("Moved", "active");
+      const unstarted = child("Unstarted", "pending");
+      for (const { id } of [...silent, finished, moved]) {
+        queueChildThreadStuckNotice(
+          harness.deps,
+          { childThreadId: id, kind: "silent" },
+          0,
+        );
+      }
+      queueChildThreadStuckNotice(
+        harness.deps,
+        {
+          childThreadId: unstarted.id,
+          kind: "not-started",
+          reason: "You used this month's 10 Cloud threads.",
+        },
+        0,
+      );
+      // It moves to another parent before the notice goes out.
+      harness.db
+        .update(threads)
+        .set({ parentThreadId: silent[0]!.id })
+        .where(eq(threads.id, moved.id))
+        .run();
+      const told = () =>
+        [
+          ...listEvents(harness.db, {
+            threadId: fixture.parentThreadId,
+          }).filter((row) => row.type === "client/turn/requested"),
+          ...listQueuedThreadMessages(harness.db, fixture.parentThreadId),
+        ]
+          .map((row) => JSON.stringify(row))
+          .filter((text) => text.includes("[system]"));
+      await expect.poll(told, { timeout: 4_000 }).toHaveLength(2);
+      const [batch, single] = [
+        told().find((text) => text.includes(silent[0]!.id)),
+        told().find((text) => text.includes(unstarted.id)),
+      ];
+      expect(batch).toContain(silent[1]!.id);
+      expect(batch).toContain(
+        "has sent nothing for 10 minutes and may be stuck",
+      );
+      expect(batch).not.toContain(finished.id);
+      expect(batch).not.toContain(moved.id);
+      expect(single).toContain(
+        "has not started after 10 minutes: You used this month's 10 Cloud threads.",
+      );
+      expect(single).toContain("don't spawn a duplicate");
     });
   });
 });

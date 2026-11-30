@@ -240,7 +240,15 @@ def opencode(cutoff):
 
 
 def hermes(cutoff):
-    path = f"{H}/.hermes/state.db"
+    hermes_home = os.environ.get("HERMES_HOME", "").strip()
+    if not hermes_home:
+        if sys.platform == "win32":
+            native = os.path.join(os.environ.get("LOCALAPPDATA", "").strip() or os.path.join(H, "AppData", "Local"), "hermes")
+            legacy = os.path.join(H, ".hermes")
+            hermes_home = legacy if not os.path.exists(native) and os.path.exists(legacy) else native
+        else:
+            hermes_home = os.path.join(H, ".hermes")
+    path = os.path.join(hermes_home, "state.db")
     if not os.path.exists(path):
         return
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)

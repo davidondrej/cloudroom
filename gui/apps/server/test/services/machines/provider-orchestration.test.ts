@@ -32,6 +32,7 @@ import {
   hasPendingProjectSourceSetupOnHost,
 } from "../../../src/services/projects/project-source-setup.js";
 import { setPluginMachineProviderBridge } from "../../../src/services/plugins/plugin-machine-provider-registry.js";
+import { setServerAccessBridge } from "../../../src/services/plugins/plugin-server-access-registry.js";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../../../src/services/environments/environment-provider-ids.js";
 import {
   reportQueuedCommandError,
@@ -53,7 +54,38 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   setPluginMachineProviderBridge(undefined);
+  setServerAccessBridge(undefined);
 });
+
+function installRelay(release: () => Promise<void>) {
+  setServerAccessBridge({
+    list: () => [
+      {
+        pluginId: "access-plugin",
+        provider: {
+          id: "relay",
+          displayName: "Relay",
+          description: "Use a managed relay.",
+          availability: () => ({ status: "available" }),
+          acquire: async () => ({ status: "failed", message: "unused" }),
+          release,
+        },
+      },
+    ],
+    invoke: async (_pluginId, run) => run(),
+  });
+}
+
+function grantRelayAccess(
+  harness: { db: Parameters<typeof getHost>[0] },
+  hostId: string,
+) {
+  harness.db
+    .update(hosts)
+    .set({ serverAccessProviderId: "relay", serverAccessGrantId: "grant" })
+    .where(eq(hosts.id, hostId))
+    .run();
+}
 
 describe("machine creation hosts", () => {
   it("recovers a persisted creating host with its original launch key", async () =>
@@ -682,6 +714,153 @@ describe("machine retirement", () => {
       await sweepMachineLifecycles(harness.deps);
       expect(remove).toHaveBeenCalledTimes(2);
       expect(getHost(harness.db, id)?.phase).toBe("destroyed");
+    }));
+
+  it("names a disabled machine provider and finishes removal once it is back", async () =>
+    withTestHarness(async (harness) => {
+      const remove = vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          setPluginMachineProviderBridge(undefined);
+          throw new Error("plugin stopped");
+        })
+        .mockResolvedValueOnce({ status: "removed" as const });
+      installMachineProvider({ remove });
+      const { host } = seedHostSession(harness.deps);
+      updateHost(harness.db, harness.hub, host.id, {
+        machineProviderId: "test-machine",
+        resource: { allocation: "blocked" },
+        phase: "active",
+      });
+      expect(requestMachineRemoval(harness.deps, host.id)).toBe(true);
+      await sweepProviderMachine(harness.deps, host.id);
+      expect(getHost(harness.db, host.id)).toMatchObject({
+        teardownStatus: "failed",
+        statusMessage: "plugin stopped",
+      });
+      await sweepProviderMachine(harness.deps, host.id);
+      expect(getHost(harness.db, host.id)?.statusMessage).toBe(
+        "plugin stopped",
+      );
+
+      await retryMachineCleanup(harness.deps, host.id);
+      expect(getHost(harness.db, host.id)).toMatchObject({
+        phase: "removing",
+        teardownStatus: "failed",
+        statusMessage: expect.stringContaining(
+          '"test-machine" machine provider',
+        ),
+      });
+      await expect(retryMachineCleanup(harness.deps, "")).rejects.toMatchObject(
+        {
+          status: 404,
+        },
+      );
+
+      installMachineProvider({ remove });
+      await retryMachineCleanup(harness.deps, host.id);
+      expect(remove).toHaveBeenCalledTimes(2);
+      expect(getHost(harness.db, host.id)?.phase).toBe("destroyed");
+    }));
+
+  it("keeps compute removal when access release fails and retries only the rest", async () =>
+    withTestHarness(async (harness) => {
+      const remove = vi.fn(async () => ({ status: "removed" as const }));
+      const reconcileCleanup = vi.fn(async () => ({
+        status: "removed" as const,
+      }));
+      installMachineProvider({ remove, reconcileCleanup });
+      const release = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("relay unavailable"))
+        .mockResolvedValueOnce(undefined);
+      installRelay(release);
+      const { host } = seedHostSession(harness.deps);
+      updateHost(harness.db, harness.hub, host.id, {
+        machineProviderId: "test-machine",
+        resource: { allocation: "removed-once" },
+        phase: "active",
+      });
+      grantRelayAccess(harness, host.id);
+      expect(requestMachineRemoval(harness.deps, host.id)).toBe(true);
+      await sweepProviderMachine(harness.deps, host.id);
+      expect(getHost(harness.db, host.id)).toMatchObject({
+        phase: "removing",
+        resource: null,
+        teardownStatus: "failed",
+        statusMessage:
+          'Couldn\'t release machine access through "Relay" (plugin "access-plugin"): relay unavailable',
+      });
+
+      await retryMachineCleanup(harness.deps, host.id);
+      expect(remove).toHaveBeenCalledOnce();
+      expect(reconcileCleanup).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledTimes(2);
+      expect(getHost(harness.db, host.id)?.phase).toBe("destroyed");
+    }));
+
+  it("refuses to forget a machine whose provider is disabled before retiring anything", async () =>
+    withTestHarness(async (harness) => {
+      installFakeGitWorktreeProvider();
+      const host = seedHost(harness.deps);
+      updateHost(harness.db, harness.hub, host.id, {
+        machineProviderId: "test-machine",
+        type: "persistent",
+        phase: "active",
+        resource: { allocation: "persistent" },
+      });
+      harness.db
+        .update(hosts)
+        .set({ lastSeenAt: 1 })
+        .where(eq(hosts.id, host.id))
+        .run();
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        providerOwnsPath: true,
+        environmentProviderId: DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree,
+        environmentProviderPluginId: "environment-git-worktree",
+      });
+      expect(requestMachineRemoval(harness.deps, host.id)).toBe(true);
+      await sweepProviderMachine(harness.deps, host.id);
+      expect(getHost(harness.db, host.id)?.teardownStatus).toBe("failed");
+      await expect(forgetMachine(harness.deps, host.id)).rejects.toMatchObject({
+        body: { code: "machine_provider_unavailable" },
+      });
+      expect(getEnvironment(harness.db, environment.id)?.status).not.toBe(
+        "destroyed",
+      );
+    }));
+
+  it("releases access with its acquisition key after the machine plugin is disabled mid-removal", async () =>
+    withTestHarness(async (harness) => {
+      installMachineProvider({
+        remove: async () => {
+          setPluginMachineProviderBridge(undefined);
+          return { status: "removed" as const };
+        },
+      });
+      const release = vi.fn(async () => {});
+      installRelay(release);
+      const { host } = seedHostSession(harness.deps);
+      updateHost(harness.db, harness.hub, host.id, {
+        machineProviderId: "test-machine",
+        launchKey: "launch",
+        resource: { allocation: "disabled-mid-way" },
+        phase: "active",
+      });
+      grantRelayAccess(harness, host.id);
+      expect(requestMachineRemoval(harness.deps, host.id)).toBe(true);
+      await sweepProviderMachine(harness.deps, host.id);
+      expect(release).toHaveBeenCalledWith({
+        key: JSON.stringify(["test-machine-plugin", "launch"]),
+        grantId: "grant",
+        hostId: host.id,
+      });
+      expect(getHost(harness.db, host.id)?.phase).toBe("destroyed");
     }));
 });
 

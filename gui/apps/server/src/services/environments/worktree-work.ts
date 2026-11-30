@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { gitSafetyArgs } from "@cloudroom/host-workspace";
+import { GIT_NO_FETCH_ENV, gitSafetyArgs } from "@cloudroom/host-workspace";
 
 const execGit = promisify(execFile);
 const SAVE_MESSAGE =
@@ -22,6 +22,19 @@ const STATUS = [
   "--porcelain",
   "--untracked-files=all",
   "--ignore-submodules=none",
+];
+// Verifies HEAD's commit, trees, and blobs plus this worktree's index objects
+// exist locally without triggering a promisor fetch (#2189).
+const CHECK_OBJECTS = [
+  "rev-list",
+  "--objects",
+  "--missing=error",
+  "--no-walk",
+  "--quiet",
+  "--single-worktree",
+  "--indexed-objects",
+  "HEAD",
+  "--",
 ];
 // More missing tracked files than an agent plausibly deletes: the folder is
 // half removed (a cut-off removal being retried) or half checked out.
@@ -57,10 +70,12 @@ export const ownIgnoredDir = (notesDir: string) => `${notesDir}.ignored`;
 
 async function git(folder: string, args: string[]): Promise<string> {
   // Big enough that a long list of ignored files is never cut off.
+  // Never lazy-fetch from a promisor remote during automatic parking (#2189).
   return (
     await execGit("git", [...gitSafetyArgs(), "-C", folder, ...args], {
       timeout: 60_000,
       maxBuffer: 64 * 1024 * 1024,
+      env: { ...process.env, ...GIT_NO_FETCH_ENV },
     })
   ).stdout;
 }
@@ -123,6 +138,9 @@ export async function saveWorktreeWork(
 ): Promise<string | null> {
   let committed = false;
   try {
+    // Refuse to park a partial clone or sparse checkout whose HEAD or index
+    // objects are missing locally, before touching notes, HEAD, or the index (#2189).
+    await git(folder, CHECK_OBJECTS);
     const own = await ownIgnoredFiles(folder).catch(() => null);
     if (own === null && mustKeepIgnored) return null;
     const status = await git(folder, STATUS);

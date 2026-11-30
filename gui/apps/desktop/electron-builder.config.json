@@ -53,9 +53,11 @@
     "notarize": false,
     "extendInfo": {
       "CFBundleAlternateNames": ["Room"],
+      "NSAppleEventsUsageDescription": "Cloudroom agents control other apps when you ask them to.",
       "NSDesktopFolderUsageDescription": "Cloudroom agents read and write files you ask them to work on.",
       "NSDocumentsFolderUsageDescription": "Cloudroom agents read and write files you ask them to work on.",
-      "NSDownloadsFolderUsageDescription": "Cloudroom agents read and write files you ask them to work on."
+      "NSDownloadsFolderUsageDescription": "Cloudroom agents read and write files you ask them to work on.",
+      "NSLocalNetworkUsageDescription": "Cloudroom agents connect to devices on your local network when you ask them to."
     },
     "extraResources": [
       {

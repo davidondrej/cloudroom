@@ -1,4 +1,7 @@
+import { and, desc, eq, exists, notExists, sql, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/sqlite-core";
 import {
+  events,
   getLastStoredTurnRequestEvent,
   getLatestStoredRateLimitsEventForProvider,
   getLatestStoredThreadEventOfTypes,
@@ -16,7 +19,9 @@ import {
   systemThreadInterruptedEventDataSchema,
   type ClientTurnRequestId,
   type ProviderErrorInfo,
+  type PromptInput,
   type ProviderRateLimitState,
+  type SystemThreadInterruptedEventData,
   type Thread,
   type TurnRequestEventData,
 } from "@cloudroom/domain";
@@ -96,6 +101,144 @@ export function retryChain(request: TurnRequestEventData): {
     attemptNumber: request.retryAttempt ?? 1,
     originalRequestId: request.retryOfRequestId ?? request.requestId,
   };
+}
+
+// What a block says, whoever may see it: a retry row holds its request's input marked agent-only.
+function blockContent(block: PromptInput): string {
+  const content =
+    block.type === "text"
+      ? block.text
+      : block.type === "image"
+        ? block.url
+        : block.path;
+  return `${block.type}:${content}`;
+}
+
+/**
+ * What a queued retry of this original request does when it reaches dispatch (#2636). It runs as a retry while the
+ * thread is in `error` on that request's turn, and always unless the host lost that turn. Once a lost turn recovered
+ * or moved on, Cloudroom's own nudge drops, and so do the request's unedited words the agent took after all (accepted
+ * late, after the retry queued). Other words, like a user's edit, go as an ordinary message, unless a newer request
+ * ran since.
+ */
+export function queuedRetryAction(
+  db: DbConnection,
+  args: {
+    thread: Thread;
+    originalRequestId: ClientTurnRequestId;
+    input: readonly PromptInput[];
+  },
+): "retry" | "drop" | "send" {
+  const nudge = isRetryNudge(args.input);
+  const loaded =
+    args.thread.status === "error" || !nudge
+      ? loadFailedTurn(db, args.thread.id)
+      : null;
+  const failed =
+    loaded !== null &&
+    retryChain(loaded.request).originalRequestId === args.originalRequestId
+      ? loaded
+      : null;
+  if (args.thread.status === "error" && failed !== null) return "retry";
+  // Other retries, like a refused start's requeue (#1584) or a rate-limit retry, run as they always did.
+  if (
+    !wasRetriedTurnLostByHost(db, {
+      threadId: args.thread.id,
+      originalRequestId: args.originalRequestId,
+    })
+  ) {
+    return "retry";
+  }
+  // A newer request ran since, so this one's words may already have gone: drop, as a retry asked for now is refused.
+  if (nudge || failed === null) return "drop";
+  return args.input.map(blockContent).join("\n") ===
+    failed.request.input.map(blockContent).join("\n") &&
+    wasFailedTurnInputAccepted(db, { threadId: args.thread.id, failed })
+    ? "drop"
+    : "send";
+}
+
+/**
+ * Whether a host loss ended the turn a queued retry re-runs: the agent took the chain's last attempt (its acceptance
+ * may land after the loss), and a loss came after that attempt, before any newer request. An attempt the agent never
+ * took, like a refused start's requeue (#1584), had no turn to lose: a loss then ended another turn.
+ */
+function wasRetriedTurnLostByHost(
+  db: DbConnection,
+  args: { threadId: string; originalRequestId: ClientTurnRequestId },
+): boolean {
+  const attempt = alias(events, "retried_attempt");
+  const lastAttempt = (value: SQL | typeof attempt.sequence) =>
+    db
+      .select({ value })
+      .from(attempt)
+      .where(
+        and(
+          eq(attempt.threadId, args.threadId),
+          eq(attempt.type, "client/turn/requested"),
+          sql`coalesce(json_extract(${attempt.data}, '$.retryOfRequestId'), json_extract(${attempt.data}, '$.requestId')) = ${args.originalRequestId}`,
+        ),
+      )
+      .orderBy(desc(attempt.sequence))
+      .limit(1);
+  const attemptSequence = lastAttempt(attempt.sequence);
+  const accepted = alias(events, "retried_attempt_accepted");
+  const newer = alias(events, "newer_request");
+  return (
+    db
+      .select({ sequence: events.sequence })
+      .from(events)
+      .where(
+        and(
+          eq(events.threadId, args.threadId),
+          eq(events.type, "system/thread/interrupted"),
+          sql`json_extract(${events.data}, '$.reason') = 'host-daemon-restarted'`,
+          sql`${events.sequence} > (${attemptSequence})`,
+          exists(
+            db
+              .select({ sequence: accepted.sequence })
+              .from(accepted)
+              .where(
+                and(
+                  eq(accepted.threadId, args.threadId),
+                  eq(accepted.type, "turn/input/accepted"),
+                  sql`${accepted.sequence} > (${attemptSequence})`,
+                  sql`json_extract(${accepted.data}, '$.clientRequestId') = (${lastAttempt(sql<string>`json_extract(${attempt.data}, '$.requestId')`)})`,
+                ),
+              ),
+          ),
+          notExists(
+            db
+              .select({ sequence: newer.sequence })
+              .from(newer)
+              .where(
+                and(
+                  eq(newer.threadId, args.threadId),
+                  eq(newer.type, "client/turn/requested"),
+                  sql`${newer.sequence} > (${attemptSequence})`,
+                  sql`${newer.sequence} < ${events.sequence}`,
+                ),
+              ),
+          ),
+        ),
+      )
+      .limit(1)
+      .get() !== undefined
+  );
+}
+
+// How Cloudroom's own nudge to continue an accepted turn starts (`retryInput`).
+export const RETRY_NUDGE_PREFIX = "[Cloudroom] Automatic retry:";
+
+/** Cloudroom's own continuation nudge, which carries no words of the user's (#2636). */
+export function isRetryNudge(input: readonly PromptInput[]): boolean {
+  const [block] = input;
+  return (
+    input.length === 1 &&
+    block?.type === "text" &&
+    block.visibility === "agent-only" &&
+    block.text.startsWith(RETRY_NUDGE_PREFIX)
+  );
 }
 
 /**
@@ -277,19 +420,29 @@ function turnStarter(request: TurnRequestEventData): TurnStarter | null {
   return request.appSurface === "api" ? "script" : "person";
 }
 
-function interruptionCode(
+/** The stop Cloudroom recorded for the failed turn, if it recorded one. */
+export function loadFailedTurnInterruption(
   db: DbConnection,
   args: { threadId: string; failed: FailedTurnRecord },
-): string | null {
+): SystemThreadInterruptedEventData | null {
   const row = getLatestStoredThreadEventOfTypes(db, {
     threadId: args.threadId,
     types: ["system/thread/interrupted"],
     afterSequence: args.failed.requestSequence,
   });
-  const data = row
-    ? systemThreadInterruptedEventDataSchema.safeParse(parseRowData(row)).data
-    : undefined;
-  if (data === undefined) return null;
+  if (row === null) return null;
+  return (
+    systemThreadInterruptedEventDataSchema.safeParse(parseRowData(row)).data ??
+    null
+  );
+}
+
+function interruptionCode(
+  db: DbConnection,
+  args: { threadId: string; failed: FailedTurnRecord },
+): string | null {
+  const data = loadFailedTurnInterruption(db, args);
+  if (data === null) return null;
   switch (data.reason) {
     case "host-daemon-restarted":
       return data.cause ?? "host-disconnected";
@@ -412,16 +565,7 @@ function interruptionReason(
   db: DbConnection,
   args: { threadId: string; failed: FailedTurnRecord },
 ): PluginTurnFailedEvent["interruptionReason"] {
-  const row = getLatestStoredThreadEventOfTypes(db, {
-    threadId: args.threadId,
-    types: ["system/thread/interrupted"],
-    afterSequence: args.failed.requestSequence,
-  });
-  if (row === null) return null;
-  return (
-    systemThreadInterruptedEventDataSchema.safeParse(parseRowData(row)).data
-      ?.reason ?? null
-  );
+  return loadFailedTurnInterruption(db, args)?.reason ?? null;
 }
 
 function latestRateLimits(

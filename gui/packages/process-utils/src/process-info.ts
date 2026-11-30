@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -93,4 +94,74 @@ export function parseElapsedSeconds(rawElapsed: string): number | null {
   const minutes = Number(match[3]);
   const seconds = Number(match[4]);
   return ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+}
+
+/** Linux cgroup v2 counters, by file, of limits that stop processes. */
+export type ProcessLimitCounters = Readonly<Record<string, number>>;
+
+/**
+ * This process's cgroup v2 counters (#2432): its `memory.events` `oom_kill`
+ * and `pids.events` `max`, plus each parent's own `pids.events.local` `max`
+ * (from Linux 6.13 a parent's pids.max counts there, not in the child). Empty
+ * off Linux, on cgroup v1, or where the files can't be read. Read-only.
+ */
+export function readProcessLimitCounters(
+  root = "/sys/fs/cgroup",
+  selfCgroupFile = "/proc/self/cgroup",
+): ProcessLimitCounters {
+  const counters: Record<string, number> = {};
+  const add = (file: string, key: "max" | "oom_kill"): void => {
+    try {
+      const match = readFileSync(file, "utf8").match(
+        new RegExp(`^${key} (\\d+)$`, "mu"),
+      );
+      if (match) counters[file] = Number(match[1]);
+    } catch {}
+  };
+  let parts: string[] = [];
+  try {
+    const cgroup = readFileSync(selfCgroupFile, "utf8").match(/^0::(\/.*)$/mu);
+    if (!cgroup) return counters;
+    parts = cgroup[1]!.split("/").filter((part) => part.length > 0);
+  } catch {
+    return counters;
+  }
+  // Outside its cgroup namespace a process sees "/../..": nothing to read.
+  if (parts.includes("..")) return counters;
+  add(path.join(root, ...parts, "memory.events"), "oom_kill");
+  add(path.join(root, ...parts, "pids.events"), "max");
+  for (let depth = parts.length - 1; depth >= 0; depth -= 1) {
+    add(path.join(root, ...parts.slice(0, depth), "pids.events.local"), "max");
+  }
+  return counters;
+}
+
+/**
+ * Which limits stopped processes between two reads, for the error of a
+ * provider process that died by a signal; null when none did. A file the
+ * first read missed has no baseline, so it proves nothing.
+ */
+export function describeProcessLimitHits(
+  before: ProcessLimitCounters,
+  after: ProcessLimitCounters,
+): string | null {
+  let pids = 0;
+  let oomKills = 0;
+  for (const [file, value] of Object.entries(after)) {
+    const rise = value - (before[file] ?? value);
+    if (file.endsWith("memory.events")) oomKills = Math.max(oomKills, rise);
+    else pids = Math.max(pids, rise);
+  }
+  const hits: string[] = [];
+  if (pids > 0) {
+    hits.push(
+      `Since it started, the system hit its process limit (cgroup pids.max) ${pids} time${pids === 1 ? "" : "s"}: new processes and threads could not start, which makes programs abort. Raise the limit or run fewer threads at once.`,
+    );
+  }
+  if (oomKills > 0) {
+    hits.push(
+      `Since it started, the system ran out of memory and killed ${oomKills} process${oomKills === 1 ? "" : "es"}. Free memory or raise the memory limit.`,
+    );
+  }
+  return hits.length === 0 ? null : hits.join("\n");
 }

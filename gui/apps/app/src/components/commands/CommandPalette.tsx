@@ -455,7 +455,8 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
       <DialogContent
         hideCloseButton
         aria-describedby={undefined}
-        className="top-[12%] max-w-xl translate-y-0 gap-0 overflow-hidden p-0"
+        overlayClassName="data-[state=open]:animate-none! data-[state=closed]:animate-none!"
+        className="top-[12%] max-w-xl translate-y-0 gap-0 overflow-hidden p-0 data-[state=open]:animate-none! data-[state=closed]:animate-none!"
         onAfterCloseAutoFocus={handleAfterCloseAutoFocus}
         data-testid="command-palette"
       >

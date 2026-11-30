@@ -121,6 +121,14 @@ async function deleteThreadQueuedMessageOrConfirmMissing({
   }
 }
 
+function isHostNotConnectedRefusal(error: unknown): boolean {
+  return (
+    error instanceof BbHttpError &&
+    error.code === "host_unavailable" &&
+    (error.body as { retryable?: unknown } | null)?.retryable === true
+  );
+}
+
 export function useCreateThread() {
   const queryClient = useQueryClient();
 
@@ -138,7 +146,10 @@ export function useCreateThread() {
             originKind: request.originKind ?? null,
             startedOnBehalfOf: request.startedOnBehalfOf ?? null,
           }),
-        request.requestId ? 3 : 1,
+        request.requestId || !request.originKind ? 3 : 1,
+        // Without a request ID only a refusal that made nothing reruns; a fork
+        // snapshots its source before the host check, so it never does (#2733).
+        request.requestId ? undefined : isHostNotConnectedRefusal,
       ),
     onMutate: async () => beginCreateThreadTransaction({ queryClient }),
     onSuccess: (thread, variables) => {

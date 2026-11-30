@@ -304,6 +304,17 @@ describe("MarkdownPreview", () => {
     expect(container.textContent).toContain("$x$");
   });
 
+  it("needs double tildes for strikethrough, so pasted shell prompts stay literal", () => {
+    const { container } = render(
+      <MarkdownPreview content={"[~] $ pwd\n/example\n[~] $ ls ~~removed~~"} />,
+    );
+
+    expect(
+      Array.from(container.querySelectorAll("del"), (del) => del.textContent),
+    ).toEqual(["removed"]);
+    expect(container.textContent).toContain("[~] $ pwd\n/example\n[~] $ ls");
+  });
+
   it("renders display LaTeX math blocks with KaTeX", async () => {
     const { container } = render(
       <MarkdownPreview content={"$$\n\\frac{1}{2} + \\frac{1}{2} = 1\n$$"} />,

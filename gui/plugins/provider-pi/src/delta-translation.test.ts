@@ -626,6 +626,35 @@ describe("pi delta translation equivalence", () => {
     );
   });
 
+  it("does not complete open contextCompaction when overflow compaction fails on agent_end (#1876)", () => {
+    const harness = createHarness();
+    harness.translate(loadFixture("agent-start.json"));
+    const turnId = harness.openTurnId();
+    harness.translate({
+      type: "compaction_start",
+      reason: "overflow",
+    } satisfies AgentSessionEvent);
+
+    const events = harness.translate({
+      type: "agent_end",
+      messages: [],
+      recoveryError: "Context limit exceeded during auto-compaction",
+    });
+    expect(events).toEqual([
+      expect.objectContaining({
+        type: "provider/error",
+        scope: turnScope(turnId),
+        message: "Context compaction failed",
+        detail: "Context limit exceeded during auto-compaction",
+      }),
+      expect.objectContaining({
+        type: "turn/completed",
+        scope: turnScope(turnId),
+        status: "failed",
+      }),
+    ]);
+  });
+
   function translateManualCompaction(args: {
     aborted: boolean;
     errorMessage?: string;

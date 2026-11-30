@@ -10,6 +10,7 @@ import {
   requestThreadStopForCurrentState,
   stopThreadForCurrentState,
 } from "../../src/services/threads/thread-lifecycle.js";
+import { archiveThreadAndChildren } from "../../src/services/threads/thread-archive.js";
 import {
   internalAuthHeaders,
   listQueuedThreadCommands,
@@ -19,6 +20,7 @@ import {
 } from "../helpers/commands.js";
 import {
   seedEnvironment,
+  seedHost,
   seedHostSession,
   seedProjectWithSource,
   seedThread,
@@ -218,6 +220,120 @@ describe("thread stop dispatch", () => {
       expect(getThread(harness.db, thread.id)?.status).toBe("stopping");
     });
   });
+
+  it("reports thread_stop_unconfirmed instead of ok when Stop hits an offline host on an active thread (#2690)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = seedHost(harness.deps, {
+        id: "host-thread-stop-offline-2690",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/thread-stop-offline-2690",
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/tmp/thread-stop-offline-2690",
+        status: "ready",
+      });
+      const activeThread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "active",
+      });
+      const idleThread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "idle",
+      });
+      const warnMessages: string[] = [];
+      const originalWarn = harness.deps.logger.warn.bind(harness.deps.logger);
+      harness.deps.logger.warn = ((...args: unknown[]) => {
+        warnMessages.push(String(args[args.length - 1]));
+        return originalWarn(...(args as Parameters<typeof originalWarn>));
+      }) as typeof harness.deps.logger.warn;
+
+      const activeStop = await stopThreadForCurrentState(
+        harness.deps,
+        activeThread,
+        environment,
+      ).catch((error: unknown) => error);
+      expect(activeStop).toMatchObject({
+        status: 502,
+        body: { code: "thread_stop_unconfirmed" },
+      });
+      expect(getThread(harness.db, activeThread.id)?.status).toBe("stopping");
+      expect(hasLiveThreadStopInFlight(activeThread.id)).toBe(false);
+
+      // A repeated Stop while still offline stays stopping and never starts a
+      // confirming background retry loop.
+      const secondStop = await stopThreadForCurrentState(
+        harness.deps,
+        getThread(harness.db, activeThread.id)!,
+        environment,
+      ).catch((error: unknown) => error);
+      expect(secondStop).toMatchObject({
+        status: 502,
+        body: { code: "thread_stop_unconfirmed" },
+      });
+      expect(getThread(harness.db, activeThread.id)?.status).toBe("stopping");
+      expect(warnMessages).not.toContain("Thread stop could not be confirmed");
+
+      // Releasing an already-idle thread still succeeds while offline.
+      await expect(
+        stopThreadForCurrentState(harness.deps, idleThread, environment),
+      ).resolves.toBeUndefined();
+      expect(getThread(harness.db, idleThread.id)?.status).toBe("idle");
+    });
+  });
+
+  it.each(["archive", "delete"] as const)(
+    "forgets an offline Stop on %s, so a later Stop settles the thread (#2690)",
+    async (how) => {
+      await withTestHarness(async (harness) => {
+        const host = seedHost(harness.deps, { id: `host-offline-${how}` });
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: host.id,
+          path: `/tmp/thread-stop-offline-${how}`,
+        });
+        const environment = seedEnvironment(harness.deps, {
+          hostId: host.id,
+          projectId: project.id,
+          path: `/tmp/thread-stop-offline-${how}`,
+          status: "ready",
+        });
+        const thread = seedThread(harness.deps, {
+          projectId: project.id,
+          environmentId: environment.id,
+          status: "active",
+        });
+        await expect(
+          stopThreadForCurrentState(harness.deps, thread, environment),
+        ).rejects.toMatchObject({ body: { code: "thread_stop_unconfirmed" } });
+
+        if (how === "archive") {
+          archiveThreadAndChildren(harness.deps, {
+            parentThread: getThread(harness.db, thread.id)!,
+            includeLive: true,
+          });
+        } else {
+          markThreadDeleted(harness.db, harness.deps.hub, {
+            threadId: thread.id,
+          });
+          requestThreadStorageDeletion(harness.deps, thread, environment);
+        }
+        await waitForStopRpcIdle({ threadId: thread.id });
+
+        // Still tracked, this would ask the offline host again and fail.
+        await stopThreadForCurrentState(
+          harness.deps,
+          getThread(harness.db, thread.id)!,
+          environment,
+        );
+        expect(getThread(harness.db, thread.id)?.status).toBe("idle");
+      });
+    },
+  );
 
   it("settles a stopped thread when the host reports no runtime exists", async () => {
     await withTestHarness(async (harness) => {

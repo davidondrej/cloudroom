@@ -161,6 +161,67 @@ pub(super) const FINISHED: [&str; 5] = [
 ];
 /// How long a child stays quiet before its parent hears of the turns it began itself (#217).
 pub(super) const QUIET_MS: u64 = 2 * 60 * 1000;
+/// How long a child's turn may go with its agent sending nothing before its parent hears (ADR 20261128-121637).
+const SILENT_MS: u64 = 10 * 60 * 1000;
+
+/// Children whose turn began 10 minutes ago with nothing from their agent since, once per turn: each one's session,
+/// the key its message to its parent goes with, and the message. Nothing is stopped: a slow agent may still answer
+/// (ADR 20261128-121637).
+pub(super) fn silent_children(local: &mut Local, now: u64) -> Vec<(String, String, String)> {
+    let mut silent = Vec::new();
+    for s in local.sessions.values_mut() {
+        let (Some(request), Some(since)) = (s.current_request.clone(), s.starting_since) else {
+            continue;
+        };
+        let child = s.parent_session.is_some() || s.parent_thread().is_some();
+        if !child
+            || s.archived
+            || now.saturating_sub(since) < SILENT_MS
+            || s.silent_told.as_ref() == Some(&request)
+        {
+            continue;
+        }
+        let me = s.thread_id().unwrap_or(&s.session_id).to_owned();
+        // A tell key: letters, digits and hyphens, 40 at most. A request ID's end is its unique part.
+        let id: String = request
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        let key = format!("silent-{}", &id[id.len().saturating_sub(33)..]);
+        silent.push((s.session_id.clone(), key, format!(
+            "[Cloudroom] Child thread {me} has sent nothing for 10 minutes since its turn began. Its agent may be stuck. Cloudroom has not stopped it, so it may still finish. Check it with `room-cli thread show {me}`. If it is stuck, stop it with `room-cli thread stop {me}` and retry with another agent."
+        )));
+        s.silent_told = Some(request);
+    }
+    silent
+}
+
+/// Sends a silent child's message to its parent. A website or network error tries again with the same key, so the
+/// parent gets it once; a refusal (say, an archived parent) ends it (ADR 20261128-121637).
+pub(super) async fn tell_silent(m: Arc<Manager>, child: String, key: String, text: String) {
+    for wait in [30, 60, 120, 300, 0] {
+        let sent = super::thread::send_tell(
+            &m,
+            child.clone(),
+            "parent".into(),
+            text.clone(),
+            key.clone(),
+            false,
+        );
+        match sent.await {
+            Err((status, _))
+                if wait > 0
+                    && !m.is_stopping()
+                    && (status.is_server_error()
+                        || status == axum::http::StatusCode::TOO_MANY_REQUESTS) =>
+            {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+            _ => return,
+        }
+    }
+}
+
 /// Self-started turns that ended before this (ms) report at once: the sandbox was about to sleep (`flush_held`).
 static FLUSH_BEFORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -175,10 +236,19 @@ fn replied(r: &Receipt) -> Option<u64> {
 /// once, and so does one the harness began itself (#217) that failed. One that replied waits until the child has been
 /// quiet for `QUIET_MS` (no turn running, none it began itself ending), so a child polling a job doesn't wake its
 /// parent on every check; then only the newest reports, and older ones count as told with it. An empty one never
-/// reports (F#427), nor one from an older Core, which lacks `report`: an update never sends them.
+/// reports (F#427), nor one from an older Core, which lacks `report`: an update never sends them. Nor does a failure
+/// that a later turn's completion settled: the parent hears that one instead (F#6649).
 pub(super) fn untold(s: &Session, told: impl Fn(&Receipt) -> bool) -> Vec<(&Receipt, u64)> {
+    let ended_at = |r: &Receipt| r.input["ended"].as_u64();
+    let turn = |r: &&Receipt| matches!(r.command.as_str(), "prompt" | "auto");
+    let completed = (s.receipts.values().filter(turn))
+        .filter(|r| r.state == "completed")
+        .filter_map(ended_at)
+        .max();
+    let settled =
+        |r: &Receipt| failure(r) && ended_at(r).is_some_and(|at| completed.is_some_and(|c| c > at));
     let (told, owed): (Vec<_>, Vec<_>) = (s.receipts.values())
-        .filter(|r| FINISHED.contains(&r.state.as_str()))
+        .filter(|r| FINISHED.contains(&r.state.as_str()) && !settled(r))
         .filter(|r| {
             r.command == "prompt"
                 || (r.command == "auto"
@@ -211,20 +281,34 @@ pub(super) fn untold(s: &Session, told: impl Fn(&Receipt) -> bool) -> Vec<(&Rece
         .collect();
     // Oldest first, as the turns ended, not by request ID (`auto_` sorts first): after a retry too, the parent's last
     // word is the newest. Ones from an older Core, without `ended`, go first.
-    owed.sort_by_key(|(r, _)| r.input["ended"].as_u64().unwrap_or(0));
+    owed.sort_by_key(|(r, _)| ended_at(r).unwrap_or(0));
     owed
 }
 
+/// A turn that failed or whose outcome is uncertain.
+fn failure(r: &Receipt) -> bool {
+    !matches!(r.state.as_str(), "completed" | "interrupted")
+}
+
 /// How a due turn reaches its parent (#1395): `None` when its reply only repeats the one the parent last got, so it is
-/// marked reported, unsent; else the key to remember once it is sent (null for a failure, interruption or empty reply).
-/// A turn a message from its parent started or steered, and an archived or closing child's, always reports.
+/// marked reported, unsent; else the key to remember once it is sent (null for an interruption or empty reply).
+/// A turn a message from its parent started or steered, and an archived or closing child's, always reports, except a
+/// failure with the same cause as the last one its parent got: a crash ends every queued prompt alike (#700).
 pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
-    let reply = (s.replies.iter())
-        .find(|(id, _)| *id == r.request_id)
-        .map(|(_, text)| text.split_whitespace().collect::<Vec<_>>().join(" "));
-    let key = reply
-        .filter(|text| r.state == "completed" && r.error.is_none() && !text.is_empty())
-        .map(|text| format!("{:016x}", fnv(&text)));
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let key = if failure(r) {
+        Some(format!(
+            "{}\n{}",
+            r.state,
+            words(r.error.as_deref().unwrap_or_default())
+        ))
+    } else {
+        (s.replies.iter())
+            .find(|(id, _)| *id == r.request_id && r.state == "completed" && r.error.is_none())
+            .map(|(_, text)| words(text))
+            .filter(|text| !text.is_empty())
+    }
+    .map(|text| format!("{:016x}", fnv(&text)));
     let from_parent = |input: &Value| {
         input["from_parent"] == true
             || (input["sender_thread_id"].as_str()).is_some_and(|t| Some(t) == s.parent_thread())
@@ -237,8 +321,7 @@ pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
     let repeat = key.is_some()
         && key == s.told_reply
         && !(s.archived || s.close_request.is_some() || s.state == SessionState::Closed)
-        && !from_parent(&r.input)
-        && !s.receipts.values().any(steered);
+        && (failure(r) || (!from_parent(&r.input) && !s.receipts.values().any(steered)));
     (!repeat).then(|| json!(key))
 }
 
@@ -541,6 +624,9 @@ fn moved_out(local: &Local, caller: &str, child: &Session) -> bool {
             .any(|parent| reaches(local, caller, Some(parent)))
 }
 
+/// `thread show --self` when the website couldn't say who this thread's parent is now (#2785).
+const PARENT_UNCONFIRMED: &str = "Cloudroom's website didn't answer, so `parent` is the one this thread started with; the user may have moved it since. Retry to confirm.";
+
 pub(super) const MOVED_OUT: &str = "this child was moved to the top level, out of this thread's tree, so this thread can no longer read, tell or stop it";
 
 pub(super) const NOT_IN_TREE: &str = "not in this thread's tree: tell reaches its subagents, its parent (`room-cli thread tell --parent TEXT`) and the threads under its parent";
@@ -632,12 +718,21 @@ pub(super) fn local_parent(local: &Local, sender: &str, id: &str) -> Option<Stri
 
 /// The calling thread under the app's thread ID, as `ROOM_THREAD_ID`, spawn and the website name it, not Core's
 /// session ID (#1803). A shared child or an older start has none: its session ID, which its parent's commands take,
-/// stays.
-fn this_thread(local: &Local, id: &str) -> Option<Value> {
+/// stays. The sandbox's own thread names the parent the website saves now, as `thread list` does, not its start's,
+/// which a move left behind (#2785); `missing`: the website didn't answer, so the start's shows with a note.
+fn this_thread(local: &Local, id: &str, parent: Option<Value>, missing: bool) -> Option<Value> {
     let session = local.sessions.get(id)?;
     let mut thread = item(local, session);
     if let Some(thread_id) = session.thread_id() {
         thread["id"] = json!(thread_id);
+    }
+    // A child started in this sandbox (still one once detached) or a side chat keeps its parent here (relay.rs).
+    if !session.shared_child() && fork_of(session).is_none() {
+        match parent {
+            Some(parent) => thread["parent"] = parent,
+            None if missing => thread["note"] = json!(PARENT_UNCONFIRMED),
+            None => {}
+        }
     }
     // The app names a top-level thread, so Core often has no title: leave it out instead of saying null.
     if thread["title"].is_null() {
@@ -1359,8 +1454,8 @@ impl Manager {
     }
 
     /// The calling thread itself, for `room-cli status` and `thread show`.
-    pub(crate) fn thread(&self, id: &str) -> Option<Value> {
-        this_thread(&self.local.lock().unwrap(), id)
+    pub(crate) fn thread(&self, id: &str, parent: Option<Value>, missing: bool) -> Option<Value> {
+        this_thread(&self.local.lock().unwrap(), id, parent, missing)
     }
 
     /// The caller's children, or one child with its latest reply: live when idle, else its last completed one.
@@ -1452,19 +1547,43 @@ mod tests {
                 json!({"thread_id":"thr_own","parent_thread":"thr_boss"}),
             ),
             ("cr_old", json!({})),
+            ("cr_side", json!({"fork":{"session":"cr_top"}})),
         ] {
             let start =
                 json!({"request_id":"s","command":"start","state":"completed","input":input});
             local.append(id, "receipt", start, None).unwrap();
         }
         let ids = |id| {
-            let t = this_thread(&local, id).unwrap();
+            let t = this_thread(&local, id, None, false).unwrap();
             (t["id"].clone(), t["parent"].clone())
         };
         assert_eq!(ids("cr_top"), (json!("thr_top"), json!(null)));
         assert_eq!(ids("cr_sub_kid"), (json!("cr_sub_kid"), json!("thr_top")));
         assert_eq!(ids("cr_own"), (json!("thr_own"), json!("thr_boss")));
         assert_eq!(ids("cr_old"), (json!("cr_old"), json!(null)));
+        // #2785: the website's current parent, null once the user made it top-level, replaces the start's; one it
+        // couldn't say keeps the start's with a note. A shared child or side chat keeps its parent here.
+        let shown = |id, parent, missing| {
+            let t = this_thread(&local, id, parent, missing).unwrap();
+            (t["parent"].clone(), t["note"].is_string())
+        };
+        assert_eq!(
+            shown("cr_own", Some(json!(null)), false),
+            (json!(null), false)
+        );
+        assert_eq!(
+            shown("cr_own", Some(json!("thr_new")), false),
+            (json!("thr_new"), false)
+        );
+        assert_eq!(shown("cr_own", None, true), (json!("thr_boss"), true));
+        assert_eq!(
+            shown("cr_sub_kid", Some(json!(null)), true),
+            (json!("thr_top"), false)
+        );
+        assert_eq!(
+            shown("cr_side", Some(json!("thr_x")), true),
+            (json!(null), false)
+        );
         // `thread tell` to the parent `status` printed reaches the parent session here, not the website.
         let parent = ids("cr_sub_kid").1;
         let tell = |sender, id| local_parent(&local, sender, id);
@@ -1484,6 +1603,44 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// ADR 20261128-121637: a child turn whose agent sent nothing for 10 minutes tells its parent once. A top-level
+    /// thread, and a child whose agent answered, tell nobody.
+    #[test]
+    fn a_silent_child_turn_tells_its_parent_once() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-silent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        for (id, input) in [
+            ("top", json!({})),
+            (
+                "kid",
+                json!({"thread_id":"thr_kid","parent_thread":"thr_top"}),
+            ),
+            ("answered", json!({"parent_session":"top"})),
+        ] {
+            let start =
+                json!({"request_id":"s","command":"start","state":"completed","input":input});
+            local.append(id, "receipt", start, None).unwrap();
+            let turn = json!({"state":"starting_turn","request_id":"app_0123456789ab_p1"});
+            local.append(id, "state", turn, None).unwrap();
+        }
+        let running = json!({"state":"running","request_id":"app_0123456789ab_p1"});
+        local.append("answered", "state", running, None).unwrap();
+        let since = local.sessions["kid"].starting_since.unwrap();
+        assert!(silent_children(&mut local, since + SILENT_MS - 1).is_empty());
+        let silent = silent_children(&mut local, since + SILENT_MS);
+        let [(session, key, text)] = silent.as_slice() else {
+            panic!("one silent child: {silent:?}")
+        };
+        assert_eq!(session, "kid");
+        assert!(key.len() <= 40 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        assert!(
+            text.contains("room-cli thread stop thr_kid") && text.contains("has not stopped it")
+        );
+        assert!(silent_children(&mut local, since + 2 * SILENT_MS).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// #2060: inspection and child notices name a thread by its latest title, also after a restart, not its start's.
     #[test]
     fn a_renamed_thread_shows_its_new_title() {
@@ -1497,7 +1654,10 @@ mod tests {
         local
             .append("cr_kid", "title", json!({"title":"B"}), None)
             .unwrap();
-        assert_eq!(this_thread(&local, "cr_kid").unwrap()["title"], "B");
+        assert_eq!(
+            this_thread(&local, "cr_kid", None, false).unwrap()["title"],
+            "B"
+        );
         drop(local);
         let mut local = Local::open(&dir).unwrap();
         assert_eq!(title(&local.sessions["cr_kid"]).as_deref(), Some("B"));

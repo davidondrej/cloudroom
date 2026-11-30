@@ -1,17 +1,19 @@
-import type { EnvironmentStatus } from "@cloudroom/domain";
+import type { EnvironmentRow } from "@cloudroom/db";
+import { parkedEnvironmentMessage } from "@cloudroom/domain";
 import type { WorkspaceContext } from "@cloudroom/host-daemon-contract";
 import { ApiError } from "../../errors.js";
 import { throwEnvironmentNotReady } from "../lib/lifecycle-api-errors.js";
+import { toEnvironmentResponse } from "./environment-response.js";
 
-export const WORKTREE_PARKED_MESSAGE =
+const WORKTREE_PARKED_MESSAGE =
   "Parked to save disk. Returns on your next message.";
 
-interface WorkspaceCommandTargetEnvironment {
-  hostId: string;
-  id: string;
-  path: string | null;
-  status: EnvironmentStatus;
-  parkedAt?: number | null;
+/** Why a parked worktree's folder can't be read: parked, being rebuilt, or its rebuild failed. */
+export function parkedWorktreeMessage(environment: EnvironmentRow): string {
+  return (
+    parkedEnvironmentMessage(toEnvironmentResponse(environment)) ??
+    WORKTREE_PARKED_MESSAGE
+  );
 }
 
 interface WorkspaceCommandTargetPath {
@@ -33,14 +35,18 @@ export function workspaceContextFromPath(
 }
 
 export function requireWorkspaceCommandTarget(
-  environment: WorkspaceCommandTargetEnvironment,
+  environment: EnvironmentRow,
 ): WorkspaceCommandTarget {
   if (environment.status !== "ready" || !environment.path) {
     throwEnvironmentNotReady(environment);
   }
   // Its folder is gone until the thread's next message rebuilds it.
-  if (environment.parkedAt != null)
-    throw new ApiError(409, "environment_parked", WORKTREE_PARKED_MESSAGE);
+  if (environment.parkedAt !== null)
+    throw new ApiError(
+      409,
+      "environment_parked",
+      parkedWorktreeMessage(environment),
+    );
 
   return {
     environmentId: environment.id,

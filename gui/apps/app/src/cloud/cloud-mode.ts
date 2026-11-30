@@ -34,27 +34,43 @@ export const tunnelOffline = (response: Response) =>
   response.status === 503 &&
   response.headers.get("x-bb-tunnel-offline") === "1";
 
+export const tunnelTimedOut = (response: Response) =>
+  response.status === 504 &&
+  response.headers.get("x-cloudroom-tunnel-error") === "1";
+
 let bootMac: string | null | undefined;
 const nativeFetch = window.fetch.bind(window);
 
 export const startupMac = () => bootMac ?? null;
 
-const probeMac = async (timeoutMs = 4000) => {
-  const response = await nativeFetch("/api/v1/system/version", {
-    cache: "no-store",
-    signal: AbortSignal.timeout(timeoutMs),
-  }).catch(() => null);
-  if (bootMac === undefined && response) {
-    bootMac =
-      response.headers.get("x-cloudroom-mac") ??
-      (isPhoneApp() ? null : window.location.hostname);
-    tellWorkerMac();
-    navigator.serviceWorker?.addEventListener(
-      "controllerchange",
-      tellWorkerMac,
-    );
+type ProbeResult =
+  | { kind: "response"; response: Response }
+  | { kind: "timeout" }
+  | { kind: "error" };
+
+const probeMac = async (timeoutMs = 4000): Promise<ProbeResult> => {
+  try {
+    const response = await nativeFetch("/api/v1/system/version", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (bootMac === undefined) {
+      bootMac =
+        response.headers.get("x-cloudroom-mac") ??
+        (isPhoneApp() ? null : window.location.hostname);
+      tellWorkerMac();
+      navigator.serviceWorker?.addEventListener(
+        "controllerchange",
+        tellWorkerMac,
+      );
+    }
+    return { kind: "response", response };
+  } catch (error) {
+    return error instanceof DOMException &&
+      (error.name === "TimeoutError" || error.name === "AbortError")
+      ? { kind: "timeout" }
+      : { kind: "error" };
   }
-  return response;
 };
 
 const tellWorkerMac = () =>
@@ -64,11 +80,23 @@ const tellWorkerMac = () =>
   });
 
 export const macOffline = async () => {
-  const response = await probeMac();
-  return response !== null && tunnelOffline(response);
+  const result = await probeMac();
+  if (result.kind === "timeout") return true;
+  return (
+    result.kind === "response" &&
+    (tunnelOffline(result.response) || tunnelTimedOut(result.response))
+  );
 };
 
-export const macOnline = async () => (await probeMac())?.ok === true;
+export const macOnline = async () => {
+  const result = await probeMac();
+  return result.kind === "response" && result.response.ok;
+};
+
+export function registerPhoneWorker(): void {
+  if (!("serviceWorker" in navigator)) return;
+  void navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+}
 
 export function keepOfflineCopy(): void {
   if (!("serviceWorker" in navigator)) return;
@@ -201,7 +229,7 @@ export function reloadWhenMacGoesOffline(): void {
     if (write) writes++;
     try {
       const response = await network(input, init);
-      if (tunnelOffline(response)) check();
+      if (tunnelOffline(response) || tunnelTimedOut(response)) check();
       return response;
     } finally {
       if (write) writes--;

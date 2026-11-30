@@ -2,6 +2,7 @@ import { operationEnvironment } from "./operation-environment.js";
 import { fork, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
+import { Socket } from "node:net";
 import { isAbsolute } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -18,6 +19,7 @@ import {
   sanitizeInheritedChildProcessEnv,
 } from "@cloudroom/process-utils";
 import type { HostDaemonLogger } from "./logger.js";
+import { isRetryableArtifactFetchError } from "./node-artifact-cache.js";
 import { ensureCachedPluginHostArtifact } from "./plugin-host-artifact-cache.js";
 import { runInSerialLane } from "./serial-lane.js";
 
@@ -43,11 +45,16 @@ interface PendingCall {
   cancellationError: Error | null;
 }
 
+type WorkerStartupStage = "spawning" | "importing" | "ready";
+
 interface WorkerState {
   pluginId: string;
   generation: string;
   digest: string;
   startedAtMs: number;
+  startupStage: WorkerStartupStage;
+  importStartedAtMs: number | null;
+  pluginLoadDurationMs: number | null;
   readyAtMs: number | null;
   child: ChildProcess;
   closed: Promise<void>;
@@ -82,6 +89,20 @@ interface WorkerWatchState {
 interface ActiveCallState {
   cancelled: boolean;
   inputByteLength: number;
+  onCancel?: () => void;
+}
+
+interface StartupControl {
+  readonly liveWaiters: Set<symbol>;
+  aborted: boolean;
+  abortCurrentAttempt: (() => void) | null;
+}
+
+interface InFlightStartup {
+  generation: string;
+  digest: string;
+  promise: Promise<WorkerState>;
+  control: StartupControl;
 }
 
 interface ActiveCallAdmission {
@@ -106,14 +127,17 @@ interface PluginHostManagerOptions {
   }) => void;
   shellEnv?: () => NodeJS.ProcessEnv;
   hostWatcher?: Pick<HostWatcher, "watchPathRoot">;
+  workerStartTimeoutMs?: number;
   workerIdleTimeoutMs?: number;
   workerStopGraceMs?: number;
   maxActiveCallsPerPlugin?: number;
   maxActiveCallInputBytesPerPlugin?: number;
 }
 
-const START_TIMEOUT_MS = 10_000;
+const DEFAULT_WORKER_START_TIMEOUT_MS = 12_000;
+const MAX_WORKER_START_ATTEMPTS = 2;
 const CANCEL_GRACE_MS = 5_000;
+const EXITED_STDERR_GRACE_MS = 1_000;
 const HOST_WORKER_PROTOCOL_VERSION = 2;
 const DEFAULT_WORKER_IDLE_TIMEOUT_MS = 5 * 60_000;
 const MAX_ACTIVE_CALLS_PER_PLUGIN = 256;
@@ -129,8 +153,57 @@ const MAX_WATCH_WAIT_MS = 30_000;
 const HOST_DIAGNOSTIC_LINE_MAX_BYTES = 16 * 1024;
 const HOST_DIAGNOSTIC_MAX_LINES = 1_000;
 
+class WorkerStartupTimeoutError extends Error {
+  constructor(pluginId: string) {
+    super(`host plugin ${pluginId} startup timed out`);
+    this.name = "WorkerStartupTimeoutError";
+  }
+}
+
+class WorkerStartupEarlyExitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkerStartupEarlyExitError";
+  }
+}
+
+class WorkerStartupAbortedError extends Error {
+  constructor(pluginId: string) {
+    super(`host plugin ${pluginId} startup aborted`);
+    this.name = "WorkerStartupAbortedError";
+  }
+}
+
+function isRetryableWorkerStartupError(error: unknown): boolean {
+  return (
+    error instanceof WorkerStartupTimeoutError ||
+    error instanceof WorkerStartupEarlyExitError
+  );
+}
+
 function elapsedMs(startedAtMs: number): number {
   return Math.max(0, Math.round(performance.now() - startedAtMs));
+}
+
+function workerStartupTimings(worker: WorkerState): Record<string, unknown> {
+  const processStartMs =
+    worker.importStartedAtMs === null
+      ? null
+      : Math.max(0, Math.round(worker.importStartedAtMs - worker.startedAtMs));
+  const importToReadyMs =
+    worker.importStartedAtMs !== null && worker.readyAtMs !== null
+      ? Math.max(0, Math.round(worker.readyAtMs - worker.importStartedAtMs))
+      : null;
+  const readyReceiveMs =
+    importToReadyMs !== null && worker.pluginLoadDurationMs !== null
+      ? Math.max(0, importToReadyMs - worker.pluginLoadDurationMs)
+      : null;
+  return {
+    startupStage: worker.startupStage,
+    processStartMs,
+    pluginLoadMs: worker.pluginLoadDurationMs,
+    readyReceiveMs,
+  };
 }
 
 function workerLogContext(worker: WorkerState): Record<string, unknown> {
@@ -170,7 +243,7 @@ function errorMessage(error: unknown): string {
 function observeBoundedStderr(
   source: Readable,
   onLine: (line: string) => void,
-): void {
+): () => void {
   let tail = Buffer.alloc(0);
   let emittedLines = 0;
   let truncated = false;
@@ -199,7 +272,7 @@ function observeBoundedStderr(
     onLine(tail.toString("utf8").replace(/\r$/u, ""));
     tail = Buffer.alloc(0);
   };
-  source.on("data", (chunk: Buffer) => {
+  const onData = (chunk: Buffer): void => {
     if (truncated) return;
     let remaining = chunk;
     while (remaining.length > 0 && !truncated) {
@@ -212,8 +285,17 @@ function observeBoundedStderr(
       emit();
       remaining = remaining.subarray(newline + 1);
     }
-  });
+  };
+  source.on("data", onData);
   source.on("end", emit);
+  // Stops logging without closing the pipe: later output is drained and dropped.
+  return () => {
+    source.off("data", onData);
+    source.off("end", emit);
+    emit();
+    source.resume();
+    if (source instanceof Socket) source.unref();
+  };
 }
 
 function sendToWorker(child: ChildProcess, message: object): boolean {
@@ -228,6 +310,7 @@ function sendToWorker(child: ChildProcess, message: object): boolean {
 
 export class PluginHostManager {
   private readonly workers = new Map<string, WorkerState>();
+  private readonly inFlightStartups = new Map<string, Set<InFlightStartup>>();
   private readonly activeCalls = new Map<string, ActiveCallState>();
   private readonly activeCallAdmissions = new Map<
     string,
@@ -240,23 +323,27 @@ export class PluginHostManager {
   constructor(private readonly options: PluginHostManagerOptions) {}
 
   async call(command: PluginHostCallCommand): Promise<PluginHostCallResult> {
-    if (this.shuttingDown) {
-      throw new Error("host plugin manager is shutting down");
-    }
+    this.assertGenerationLive(command);
     const { callKey, callState } = this.admitCall(command);
     const deadlineMonotonicMs = performance.now() + command.timeoutMs;
-    const workerStartup = this.ensureWorker(command);
+    const { startup: workerStartup, releaseWaiter } =
+      this.acquireWorkerStartup(command);
     let activeWorker: WorkerState | undefined;
     try {
-      const worker = await this.awaitBeforeDeadline(
+      const worker = await this.awaitStartup(
         workerStartup,
+        callState,
+        command.callId,
         deadlineMonotonicMs,
-        `host plugin call ${command.callId} reached its deadline before dispatch`,
+        releaseWaiter,
       );
       activeWorker = worker;
+      this.cancelWorkerIdleTimer(worker);
       worker.activeCallCount += 1;
       await worker.ready;
       if (callState.cancelled) throw this.cancelledCallError(command.callId);
+      // A queued newer generation may have retired this one since its startup settled.
+      this.assertGenerationLive(command);
       const remainingMs = deadlineMonotonicMs - performance.now();
       if (remainingMs <= 0) {
         throw new Error(
@@ -330,7 +417,11 @@ export class PluginHostManager {
   cancel(command: PluginHostCancelCommand): { cancelled: boolean } {
     const callState = this.activeCalls.get(this.callKey(command));
     if (callState === undefined) return { cancelled: false };
+    const wasCancelled = callState.cancelled;
     callState.cancelled = true;
+    if (!wasCancelled) {
+      callState.onCancel?.();
+    }
     const worker = this.workers.get(command.pluginId);
     if (
       worker !== undefined &&
@@ -349,6 +440,12 @@ export class PluginHostManager {
   async dispose(
     command: PluginHostDisposeCommand,
   ): Promise<{ disposed: boolean }> {
+    this.retireGeneration(command.pluginId, command.generation);
+    for (const inFlight of this.inFlightStartups.get(command.pluginId) ?? []) {
+      if (inFlight.generation === command.generation) {
+        this.abortStartup(command.pluginId, inFlight);
+      }
+    }
     return this.enqueueWorkerMutation(command.pluginId, async () => {
       this.retireGeneration(command.pluginId, command.generation);
       const worker = this.workers.get(command.pluginId);
@@ -362,6 +459,9 @@ export class PluginHostManager {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    for (const [pluginId, startups] of this.inFlightStartups) {
+      for (const inFlight of startups) this.abortStartup(pluginId, inFlight);
+    }
     await Promise.allSettled([...this.workerMutationTails.values()]);
     await Promise.all(
       [...this.workers.values()].map((worker) =>
@@ -379,6 +479,16 @@ export class PluginHostManager {
     const activeByPlugin = new Map(
       activeGenerations.map((entry) => [entry.pluginId, entry.generation]),
     );
+    // An unchanged generation keeps starting and an aborted stale one ends on
+    // its own; waiting on either's download would hold up reconnect.
+    for (const [pluginId, startups] of this.inFlightStartups) {
+      for (const inFlight of startups) {
+        if (activeByPlugin.get(pluginId) !== inFlight.generation) {
+          this.retireGeneration(pluginId, inFlight.generation);
+          this.abortStartup(pluginId, inFlight);
+        }
+      }
+    }
     await Promise.all(
       [...this.workers.keys()].map((pluginId) =>
         this.enqueueWorkerMutation(pluginId, async () => {
@@ -399,22 +509,129 @@ export class PluginHostManager {
     );
   }
 
-  private ensureWorker(command: PluginHostCallCommand): Promise<WorkerState> {
-    return this.enqueueWorkerMutation(command.pluginId, () =>
-      this.ensureWorkerNow(command),
+  private acquireWorkerStartup(command: PluginHostCallCommand): {
+    startup: Promise<WorkerState>;
+    releaseWaiter: () => void;
+  } {
+    const waiter = Symbol("startup-waiter");
+    const startups = this.inFlightStartups.get(command.pluginId) ?? new Set();
+    let joinable: InFlightStartup | undefined;
+    for (const inFlight of startups) {
+      if (inFlight.generation !== command.generation) {
+        // A later startup for another generation will replace this one.
+        joinable = undefined;
+      } else if (
+        !inFlight.control.aborted &&
+        inFlight.digest === command.artifact.digest
+      ) {
+        joinable = inFlight;
+      }
+    }
+    if (joinable !== undefined) {
+      const inFlight = joinable;
+      inFlight.control.liveWaiters.add(waiter);
+      return {
+        startup: inFlight.promise,
+        releaseWaiter: () =>
+          this.releaseStartupWaiter(command.pluginId, inFlight, waiter),
+      };
+    }
+    const control: StartupControl = {
+      liveWaiters: new Set([waiter]),
+      aborted: false,
+      abortCurrentAttempt: null,
+    };
+    const startup = this.enqueueWorkerMutation(command.pluginId, () =>
+      this.ensureWorkerNow(command, control),
+    );
+    const entry: InFlightStartup = {
+      generation: command.generation,
+      digest: command.artifact.digest,
+      promise: startup,
+      control,
+    };
+    startups.add(entry);
+    this.inFlightStartups.set(command.pluginId, startups);
+    const clear = (): void => {
+      this.forgetStartup(command.pluginId, entry);
+      control.liveWaiters.clear();
+    };
+    void startup.then(clear, clear);
+    return {
+      startup,
+      releaseWaiter: () =>
+        this.releaseStartupWaiter(command.pluginId, entry, waiter),
+    };
+  }
+
+  private releaseStartupWaiter(
+    pluginId: string,
+    entry: InFlightStartup,
+    waiter: symbol,
+  ): void {
+    if (!entry.control.liveWaiters.delete(waiter)) return;
+    if (entry.control.liveWaiters.size > 0 || entry.control.aborted) return;
+    this.abortStartup(pluginId, entry);
+  }
+
+  // Kills a booting worker now so teardown never waits out the start timeout.
+  private abortStartup(pluginId: string, entry: InFlightStartup): void {
+    this.forgetStartup(pluginId, entry);
+    entry.control.aborted = true;
+    entry.control.abortCurrentAttempt?.();
+  }
+
+  private forgetStartup(pluginId: string, entry: InFlightStartup): void {
+    const startups = this.inFlightStartups.get(pluginId);
+    if (startups?.delete(entry) && startups.size === 0) {
+      this.inFlightStartups.delete(pluginId);
+    }
+  }
+
+  private isGenerationLive(command: PluginHostCallCommand): boolean {
+    return (
+      !this.shuttingDown &&
+      !this.retiredGenerations.get(command.pluginId)?.has(command.generation)
     );
   }
 
-  private async ensureWorkerNow(
+  private canContinueStartup(
     command: PluginHostCallCommand,
-  ): Promise<WorkerState> {
-    if (
-      this.retiredGenerations.get(command.pluginId)?.has(command.generation)
-    ) {
+    control: StartupControl,
+  ): boolean {
+    return (
+      this.isGenerationLive(command) &&
+      !control.aborted &&
+      control.liveWaiters.size > 0
+    );
+  }
+
+  private assertGenerationLive(command: PluginHostCallCommand): void {
+    if (this.shuttingDown) {
+      throw new Error("host plugin manager is shutting down");
+    }
+    if (!this.isGenerationLive(command)) {
       throw new Error(
         `host plugin ${command.pluginId} generation ${command.generation} is retired`,
       );
     }
+  }
+
+  private assertStartupActive(
+    command: PluginHostCallCommand,
+    control: StartupControl,
+  ): void {
+    this.assertGenerationLive(command);
+    if (control.aborted || control.liveWaiters.size === 0) {
+      throw new WorkerStartupAbortedError(command.pluginId);
+    }
+  }
+
+  private async ensureWorkerNow(
+    command: PluginHostCallCommand,
+    control: StartupControl,
+  ): Promise<WorkerState> {
+    this.assertStartupActive(command, control);
     const current = this.workers.get(command.pluginId);
     if (
       current !== undefined &&
@@ -437,18 +654,65 @@ export class PluginHostManager {
     if (current !== undefined) {
       this.retireGeneration(command.pluginId, current.generation);
       await this.stopWorker(current, "host artifact generation replaced");
+      this.assertStartupActive(command, control);
     }
 
-    const artifactPath = await this.materializeArtifact(command);
+    const artifactPath = await this.materializeArtifact(command, control);
+    this.assertStartupActive(command, control);
     const dataDir = await ensurePluginProcessDataDir({
       daemonDataDir: this.options.dataDir,
       pluginId: command.pluginId,
       kind: "host-data",
     });
+
+    for (let attempt = 1; attempt <= MAX_WORKER_START_ATTEMPTS; attempt += 1) {
+      this.assertStartupActive(command, control);
+      const canRetry = attempt < MAX_WORKER_START_ATTEMPTS;
+      try {
+        const worker = await this.startWorkerAttempt({
+          command,
+          artifactPath,
+          dataDir,
+          attempt,
+          canRetry,
+          control,
+        });
+        if (!this.isGenerationLive(command)) {
+          await this.stopWorker(worker, "host plugin generation retired");
+          this.assertStartupActive(command, control);
+        }
+        return worker;
+      } catch (error) {
+        if (
+          isRetryableWorkerStartupError(error) &&
+          canRetry &&
+          this.canContinueStartup(command, control)
+        ) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new WorkerStartupTimeoutError(command.pluginId);
+  }
+
+  private async startWorkerAttempt(args: {
+    command: PluginHostCallCommand;
+    artifactPath: string;
+    dataDir: string;
+    attempt: number;
+    canRetry: boolean;
+    control: StartupControl;
+  }): Promise<WorkerState> {
+    const { command, artifactPath, dataDir, attempt, canRetry, control } = args;
     const tempDir = await createPluginProcessTempDir({
       prefix: "bb-host",
       dataDir,
     });
+    if (!this.canContinueStartup(command, control)) {
+      await rm(tempDir, { recursive: true, force: true });
+      this.assertStartupActive(command, control);
+    }
     const shellPath = this.options.shellEnv?.().PATH;
     const startedAtMs = performance.now();
     let child: ChildProcess;
@@ -470,6 +734,8 @@ export class PluginHostManager {
           pluginId: command.pluginId,
           generation: command.generation,
           digest: command.artifact.digest,
+          attempt,
+          maxAttempts: MAX_WORKER_START_ATTEMPTS,
           err: error,
         },
         "Failed to start host plugin worker",
@@ -477,7 +743,22 @@ export class PluginHostManager {
       await rm(tempDir, { recursive: true, force: true });
       throw error;
     }
-    const closed = new Promise<void>((resolve) => child.once("close", resolve));
+    let resolveClosed!: () => void;
+    const closed = new Promise<void>((resolve) => {
+      resolveClosed = resolve;
+    });
+    child.once("close", () => resolveClosed());
+    let detachStderr = (): void => {};
+    // A helper the plugin spawned can inherit stderr and hold it open after the
+    // worker exits. Stop waiting for it, but never close its pipe.
+    child.once("exit", () => {
+      const timer = setTimeout(() => {
+        detachStderr();
+        resolveClosed();
+      }, EXITED_STDERR_GRACE_MS);
+      timer.unref?.();
+      void closed.then(() => clearTimeout(timer));
+    });
     void closed
       .then(() => rm(tempDir, { recursive: true, force: true }))
       .catch((error) => {
@@ -497,6 +778,9 @@ export class PluginHostManager {
       generation: command.generation,
       digest: command.artifact.digest,
       startedAtMs,
+      startupStage: "spawning",
+      importStartedAtMs: null,
+      pluginLoadDurationMs: null,
       readyAtMs: null,
       child,
       closed,
@@ -512,9 +796,11 @@ export class PluginHostManager {
       watches: new Map(),
     };
     let unexpectedExitReported = false;
+    let startupSettled = false;
     const failWorker = (
       reason: string,
       details: Record<string, unknown> = {},
+      readyError: Error = new Error(reason),
     ): void => {
       this.cancelWorkerIdleTimer(worker);
       if (!worker.disposing && !unexpectedExitReported) {
@@ -530,7 +816,7 @@ export class PluginHostManager {
           generation: worker.generation,
         });
       }
-      worker.rejectReady(new Error(reason));
+      worker.rejectReady(readyError);
       this.rejectPendingCalls(worker, reason);
       void this.stopAllWorkerWatches(worker);
       if (this.workers.get(worker.pluginId) === worker) {
@@ -539,13 +825,103 @@ export class PluginHostManager {
     };
 
     this.workers.set(command.pluginId, worker);
-    const startTimer = setTimeout(() => {
-      failWorker(`host plugin ${command.pluginId} startup timed out`);
+    let timeoutConfirmTimer: NodeJS.Immediate | null = null;
+    const clearStartupTimers = (): void => {
+      clearTimeout(startTimer);
+      if (timeoutConfirmTimer !== null) {
+        clearImmediate(timeoutConfirmTimer);
+        timeoutConfirmTimer = null;
+      }
+    };
+    const abortAttempt = (): void => {
+      if (startupSettled || worker.readyAtMs !== null || worker.disposing) {
+        return;
+      }
+      startupSettled = true;
+      clearStartupTimers();
+      clearAbortHook();
+      unexpectedExitReported = true;
+      this.cancelWorkerIdleTimer(worker);
+      if (this.workers.get(worker.pluginId) === worker) {
+        this.workers.delete(worker.pluginId);
+      }
+      worker.rejectReady(new WorkerStartupAbortedError(command.pluginId));
       child.kill("SIGKILL");
-    }, START_TIMEOUT_MS);
+    };
+    const clearAbortHook = (): void => {
+      if (control.abortCurrentAttempt === abortAttempt) {
+        control.abortCurrentAttempt = null;
+      }
+    };
+    control.abortCurrentAttempt = abortAttempt;
+
+    const retryOrFailStartup = (failure: {
+      reason: string;
+      retryError: Error;
+      details?: Record<string, unknown>;
+      killChild?: boolean;
+    }): void => {
+      if (startupSettled || worker.readyAtMs !== null || worker.disposing) {
+        return;
+      }
+      startupSettled = true;
+      clearStartupTimers();
+      clearAbortHook();
+      if (control.aborted || control.liveWaiters.size === 0) {
+        unexpectedExitReported = true;
+        this.cancelWorkerIdleTimer(worker);
+        if (this.workers.get(worker.pluginId) === worker) {
+          this.workers.delete(worker.pluginId);
+        }
+        worker.rejectReady(new WorkerStartupAbortedError(command.pluginId));
+        if (failure.killChild) child.kill("SIGKILL");
+        return;
+      }
+      const willRetry = canRetry && this.canContinueStartup(command, control);
+      if (willRetry) {
+        unexpectedExitReported = true;
+        this.cancelWorkerIdleTimer(worker);
+        if (this.workers.get(worker.pluginId) === worker) {
+          this.workers.delete(worker.pluginId);
+        }
+        worker.rejectReady(failure.retryError);
+        if (failure.killChild) child.kill("SIGKILL");
+      } else {
+        failWorker(
+          failure.reason,
+          {
+            ...workerStartupTimings(worker),
+            ...failure.details,
+            attempt,
+            maxAttempts: MAX_WORKER_START_ATTEMPTS,
+          },
+          failure.retryError,
+        );
+        if (failure.killChild) child.kill("SIGKILL");
+      }
+    };
+
+    const startTimeoutMs =
+      this.options.workerStartTimeoutMs ?? DEFAULT_WORKER_START_TIMEOUT_MS;
+    const startTimer = setTimeout(() => {
+      if (startupSettled || worker.readyAtMs !== null || worker.disposing) {
+        return;
+      }
+      // Let one poll phase drain any already-buffered "ready" IPC message
+      // before timing out (e.g. after an event-loop stall or system wake).
+      timeoutConfirmTimer = setImmediate(() => {
+        timeoutConfirmTimer = null;
+        const timeoutError = new WorkerStartupTimeoutError(command.pluginId);
+        retryOrFailStartup({
+          reason: timeoutError.message,
+          retryError: timeoutError,
+          killChild: true,
+        });
+      });
+    }, startTimeoutMs);
     startTimer.unref?.();
     if (child.stderr !== null) {
-      observeBoundedStderr(child.stderr, (line) => {
+      detachStderr = observeBoundedStderr(child.stderr, (line) => {
         this.options.logger.warn(
           {
             pluginId: worker.pluginId,
@@ -557,8 +933,24 @@ export class PluginHostManager {
       });
     }
     child.once("error", (error) => {
-      clearTimeout(startTimer);
-      failWorker(`host plugin worker failed: ${errorMessage(error)}`, {
+      clearStartupTimers();
+      const reason = `host plugin worker failed: ${errorMessage(error)}`;
+      if (!startupSettled && worker.readyAtMs === null && !worker.disposing) {
+        retryOrFailStartup({
+          reason,
+          retryError: new WorkerStartupEarlyExitError(reason),
+          details: { err: error },
+        });
+        return;
+      }
+      failWorker(reason, {
+        ...(worker.readyAtMs === null
+          ? {
+              ...workerStartupTimings(worker),
+              attempt,
+              maxAttempts: MAX_WORKER_START_ATTEMPTS,
+            }
+          : {}),
         err: error,
       });
     });
@@ -566,13 +958,41 @@ export class PluginHostManager {
       if (typeof message !== "object" || message === null) return;
       const record = Object.fromEntries(Object.entries(message));
       if (
+        record.type === "startup-stage" &&
+        record.stage === "importing" &&
+        record.protocolVersion === HOST_WORKER_PROTOCOL_VERSION &&
+        record.pluginId === worker.pluginId &&
+        record.generation === worker.generation
+      ) {
+        if (worker.startupStage === "spawning") {
+          worker.startupStage = "importing";
+          worker.importStartedAtMs = performance.now();
+        }
+        return;
+      }
+      if (
         record.type === "ready" &&
         record.protocolVersion === HOST_WORKER_PROTOCOL_VERSION &&
         record.pluginId === worker.pluginId &&
         record.generation === worker.generation
       ) {
-        clearTimeout(startTimer);
+        if (startupSettled || worker.disposing) return;
+        // A retired generation must never turn ready and serve calls.
+        if (!this.isGenerationLive(command)) {
+          abortAttempt();
+          return;
+        }
+        startupSettled = true;
+        clearStartupTimers();
+        clearAbortHook();
         worker.readyAtMs = performance.now();
+        worker.startupStage = "ready";
+        worker.pluginLoadDurationMs =
+          typeof record.pluginLoadDurationMs === "number" &&
+          Number.isFinite(record.pluginLoadDurationMs) &&
+          record.pluginLoadDurationMs >= 0
+            ? Math.round(record.pluginLoadDurationMs)
+            : null;
         this.options.logger.info(
           {
             pluginId: worker.pluginId,
@@ -584,14 +1004,26 @@ export class PluginHostManager {
         return;
       }
       if (record.type === "ready") {
-        clearTimeout(startTimer);
-        failWorker(`host plugin ${worker.pluginId} worker identity mismatch`);
+        startupSettled = true;
+        clearStartupTimers();
+        clearAbortHook();
+        failWorker(`host plugin ${worker.pluginId} worker identity mismatch`, {
+          ...workerStartupTimings(worker),
+          attempt,
+          maxAttempts: MAX_WORKER_START_ATTEMPTS,
+        });
         worker.child.kill("SIGKILL");
         return;
       }
       if (record.type === "startup-error" && typeof record.error === "string") {
-        clearTimeout(startTimer);
-        failWorker(record.error);
+        startupSettled = true;
+        clearStartupTimers();
+        clearAbortHook();
+        failWorker(record.error, {
+          ...workerStartupTimings(worker),
+          attempt,
+          maxAttempts: MAX_WORKER_START_ATTEMPTS,
+        });
         return;
       }
       if (
@@ -649,16 +1081,36 @@ export class PluginHostManager {
       }
     });
     child.once("exit", (code, signal) => {
-      clearTimeout(startTimer);
-      failWorker(`host plugin worker exited (${code ?? signal ?? "unknown"})`, {
+      clearStartupTimers();
+      const reason = `host plugin worker exited (${code ?? signal ?? "unknown"})`;
+      if (!startupSettled && worker.readyAtMs === null && !worker.disposing) {
+        retryOrFailStartup({
+          reason,
+          retryError: new WorkerStartupEarlyExitError(reason),
+          details: { exitCode: code, signal },
+        });
+        return;
+      }
+      failWorker(reason, {
+        ...(worker.readyAtMs === null
+          ? {
+              ...workerStartupTimings(worker),
+              attempt,
+              maxAttempts: MAX_WORKER_START_ATTEMPTS,
+            }
+          : {}),
         exitCode: code,
         signal,
       });
     });
+    // A retire or abort that landed before the abort hook existed.
+    if (!this.canContinueStartup(command, control)) abortAttempt();
     try {
       await ready;
       return worker;
     } catch (error) {
+      clearStartupTimers();
+      clearAbortHook();
       await this.stopWorker(worker, errorMessage(error));
       throw error;
     }
@@ -957,15 +1409,31 @@ export class PluginHostManager {
 
   private async materializeArtifact(
     command: PluginHostCallCommand,
+    control: StartupControl,
   ): Promise<string> {
-    return ensureCachedPluginHostArtifact({
-      dataDir: this.options.dataDir,
-      pluginId: command.pluginId,
-      digest: command.artifact.digest,
-      byteLength: command.artifact.byteLength,
-      fetchArtifact: this.options.fetchArtifact,
-      logger: this.options.logger,
-    });
+    for (let attempt = 1; attempt <= MAX_WORKER_START_ATTEMPTS; attempt += 1) {
+      this.assertStartupActive(command, control);
+      try {
+        return await ensureCachedPluginHostArtifact({
+          dataDir: this.options.dataDir,
+          pluginId: command.pluginId,
+          digest: command.artifact.digest,
+          byteLength: command.artifact.byteLength,
+          fetchArtifact: this.options.fetchArtifact,
+          logger: this.options.logger,
+        });
+      } catch (error) {
+        if (
+          isRetryableArtifactFetchError(error) &&
+          attempt < MAX_WORKER_START_ATTEMPTS &&
+          this.canContinueStartup(command, control)
+        ) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new Error(`host plugin ${command.pluginId} artifact download failed`);
   }
 
   private async stopWorker(worker: WorkerState, reason: string): Promise<void> {
@@ -1111,23 +1579,47 @@ export class PluginHostManager {
     });
   }
 
-  private awaitBeforeDeadline<T>(
-    promise: Promise<T>,
+  private awaitStartup(
+    promise: Promise<WorkerState>,
+    callState: ActiveCallState,
+    callId: string,
     deadlineMonotonicMs: number,
-    message: string,
-  ): Promise<T> {
+    releaseWaiter: () => void,
+  ): Promise<WorkerState> {
+    if (callState.cancelled) {
+      releaseWaiter();
+      return Promise.reject(this.cancelledCallError(callId));
+    }
+    const deadlineMessage = `host plugin call ${callId} reached its deadline before dispatch`;
     const remainingMs = deadlineMonotonicMs - performance.now();
-    if (remainingMs <= 0) return Promise.reject(new Error(message));
-    return new Promise<T>((resolve, reject) => {
+    if (remainingMs <= 0) {
+      releaseWaiter();
+      return Promise.reject(new Error(deadlineMessage));
+    }
+    return new Promise<WorkerState>((resolve, reject) => {
       let settled = false;
       const finish = (callback: () => void): void => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (callState.onCancel === onCancel) {
+          callState.onCancel = undefined;
+        }
         callback();
       };
+      const onCancel = (): void => {
+        finish(() => {
+          releaseWaiter();
+          reject(this.cancelledCallError(callId));
+        });
+      };
+      callState.onCancel = onCancel;
       const timer = setTimeout(
-        () => finish(() => reject(new Error(message))),
+        () =>
+          finish(() => {
+            releaseWaiter();
+            reject(new Error(deadlineMessage));
+          }),
         Math.max(1, remainingMs),
       );
       timer.unref?.();

@@ -124,6 +124,7 @@ import {
   type AcpPermissionOption,
 } from "../wire.js";
 import {
+  AcpAgentExitedError,
   AcpAgentResponseError,
   agentErrorHttpStatus,
   createAcpAgentConnection,
@@ -215,6 +216,9 @@ interface AcpThreadSession {
   loadingSessionId: string | undefined;
   pendingLoadUsageUpdate: AcpUsageUpdate | undefined;
   stopping: boolean;
+  stopPromise: Promise<void> | undefined;
+  promptErrorEmitted: boolean;
+  exitReportPending: boolean;
   turnSettled: Promise<void> | undefined;
   pendingPermissions: Set<PendingAcpPermission>;
   pendingToolCalls: Set<AbortController>;
@@ -1927,18 +1931,36 @@ async function startAgentSession(
       handleAgentRequest(session, method, requestParams, responder),
     onExit: (info) => {
       const wasCurrent = sessionsByRoomThreadId.get(roomThreadId) === session;
+      const hadPendingPrompt = session.promptRequestPending;
       cancelPendingPermissions(session);
-      removeSession(session);
+      if (!session.stopping) {
+        removeSession(session);
+      }
       if (!wasCurrent || session.stopping || session.providerThreadId === "") {
         return;
       }
       void releaseCursorMcpApproval(session);
-      emitSessionError(
-        session,
-        `ACP agent "${agentLabel}" exited unexpectedly` +
-          `${info.code !== null ? ` (code ${info.code})` : ""}` +
-          `${info.stderrTail ? `: ${info.stderrTail}` : ""}`,
-      );
+      const reportExit = (): void => {
+        session.exitReportPending = false;
+        if (session.stopping || session.promptErrorEmitted) {
+          return;
+        }
+        emitSessionError(
+          session,
+          `ACP agent "${agentLabel}" exited unexpectedly` +
+            `${info.code !== null ? ` (code ${info.code})` : ""}` +
+            `${info.stderrTail ? `: ${info.stderrTail}` : ""}`,
+        );
+        session.activePromptKind = null;
+        session.wake.disarm();
+      };
+      if (hadPendingPrompt) {
+        // Give an already-delivered JSON-RPC error response one microtask to settle first.
+        session.exitReportPending = true;
+        queueMicrotask(reportExit);
+      } else {
+        reportExit();
+      }
     },
   });
   session = {
@@ -1976,6 +1998,7 @@ async function startAgentSession(
       isNotice: dialect.isNotice,
       openTurn: () => {
         session.activePromptKind = "turn";
+        session.promptErrorEmitted = false;
         emitForSession(session, ACP_TURN_STARTED_METHOD, {
           threadId: roomThreadId,
         });
@@ -1993,6 +2016,9 @@ async function startAgentSession(
     loadingSessionId: undefined,
     pendingLoadUsageUpdate: undefined,
     stopping: false,
+    stopPromise: undefined,
+    promptErrorEmitted: false,
+    exitReportPending: false,
     turnSettled: undefined,
     pendingPermissions: new Set(),
     pendingToolCalls: new Set(),
@@ -2296,6 +2322,7 @@ async function recoverSession(
   } catch (error) {
     if (!stop.signal.aborted && !sessionsByRoomThreadId.has(old.bbThreadId)) {
       old.stopping = false;
+      old.stopPromise = undefined;
       sessionsByRoomThreadId.set(old.bbThreadId, old);
       roomThreadIdByProviderThreadId.set(old.providerThreadId, old.bbThreadId);
       console.error("ACP session recovery failed:", error);
@@ -2315,36 +2342,46 @@ async function stopSession(
   session: AcpThreadSession,
   killOptions?: { tree?: boolean },
 ): Promise<void> {
-  if (session.stopping) {
-    return;
+  if (session.stopPromise) {
+    return session.stopPromise;
   }
   session.stopping = true;
-  dropQueuedTurnInputs(
-    session,
-    "ACP session stopped before the steer was sent",
-  );
-  cancelPendingPermissions(session);
+  session.wake.disarm();
+  const work = (async () => {
+    dropQueuedTurnInputs(
+      session,
+      "ACP session stopped before the steer was sent",
+    );
+    cancelPendingPermissions(session);
 
-  if (session.activePromptKind !== null && !session.connection.exited) {
-    session.connection.notify("session/cancel", {
-      sessionId: session.providerThreadId,
-    });
-    if (session.turnSettled) {
-      await Promise.race([
-        session.turnSettled,
-        new Promise<void>((resolveTimeout) =>
-          setTimeout(resolveTimeout, THREAD_STOP_CANCEL_TIMEOUT_MS),
-        ),
-      ]);
+    if (session.activePromptKind !== null && !session.connection.exited) {
+      session.connection.notify("session/cancel", {
+        sessionId: session.providerThreadId,
+      });
+      if (session.turnSettled) {
+        await Promise.race([
+          session.turnSettled,
+          new Promise<void>((resolveTimeout) =>
+            setTimeout(resolveTimeout, THREAD_STOP_CANCEL_TIMEOUT_MS),
+          ),
+        ]);
+      }
     }
-  }
-  settleInterruptedPrompt(session);
+    settleInterruptedPrompt(session);
 
-  const exited = session.connection.kill(
-    session.dialect.stopEndsCommands ? { ...killOptions, descendants: true } : killOptions,
-  );
-  removeSession(session);
-  await Promise.all([exited, releaseCursorMcpApproval(session)]);
+    const exited = session.connection.kill(
+      session.dialect.stopEndsCommands
+        ? { ...killOptions, descendants: true }
+        : killOptions,
+    );
+    try {
+      await Promise.all([exited, releaseCursorMcpApproval(session)]);
+    } finally {
+      removeSession(session);
+    }
+  })();
+  session.stopPromise = work;
+  return work;
 }
 
 function settleInterruptedPrompt(session: AcpThreadSession): void {
@@ -2361,22 +2398,27 @@ function settleInterruptedPrompt(session: AcpThreadSession): void {
 }
 
 async function releaseSession(session: AcpThreadSession): Promise<void> {
-  if (session.stopping) {
-    return;
+  if (session.stopPromise) {
+    return session.stopPromise;
   }
   session.stopping = true;
-  dropQueuedTurnInputs(
-    session,
-    "ACP session released before the steer was sent",
-  );
-  cancelPendingPermissions(session);
-  // A turn the agent started itself has no prompt to end it.
-  if (session.wake.active) {
-    finishTurn(session, "cancelled");
-  }
-  const exited = session.connection.kill();
-  removeSession(session);
-  await Promise.all([exited, releaseCursorMcpApproval(session)]);
+  session.wake.disarm();
+  const work = (async () => {
+    dropQueuedTurnInputs(
+      session,
+      "ACP session released before the steer was sent",
+    );
+    cancelPendingPermissions(session);
+    settleInterruptedPrompt(session);
+    const exited = session.connection.kill();
+    try {
+      await Promise.all([exited, releaseCursorMcpApproval(session)]);
+    } finally {
+      removeSession(session);
+    }
+  })();
+  session.stopPromise = work;
+  return work;
 }
 
 function joinSteer(
@@ -2563,6 +2605,7 @@ function runPrompts(
 
       let stopReason: z.infer<typeof acpStopReasonSchema>;
       session.cancelRequested = false;
+      session.promptErrorEmitted = false;
       // Only this prompt's output counts: a follow-up sent after a steer's
       // cancel must not borrow the earlier reply's (#1721).
       session.turnOutput = false;
@@ -2577,6 +2620,9 @@ function runPrompts(
           params: { sessionId: session.providerThreadId, prompt },
           resultSchema: acpPromptResultSchemaFor(session.dialect),
         });
+        if (session.connection.exited) {
+          await promptResult;
+        }
         acceptTurnInput(session, pending);
         if (session.queuedInputs.length > 0) {
           requestSteerCancel(session);
@@ -2594,7 +2640,11 @@ function runPrompts(
           stopReason = (await joined) ?? stopReason;
         }
       } catch (error) {
-        session.wake.promptEnded();
+        if (session.stopping || session.connection.exited) {
+          session.wake.disarm();
+        } else {
+          session.wake.promptEnded();
+        }
         session.promptRequestPending = false;
         dropTurnInput(pending, "ACP turn failed before the prompt was sent");
         dropQueuedTurnInputs(
@@ -2602,7 +2652,16 @@ function runPrompts(
           "ACP turn failed before the steer was sent",
         );
         session.cancelRequested = false;
-        if (!session.stopping && !session.connection.exited) {
+        if (session.stopping) {
+          finishTurn(session, "cancelled");
+          return;
+        }
+        if (error instanceof AcpAgentExitedError && session.exitReportPending) {
+          // Deferred reportExit still needs activePromptKind !== null to emit
+          // the settling provider/error + turn/completed (failed).
+          return;
+        }
+        if (!(error instanceof AcpAgentExitedError)) {
           const message = error instanceof Error ? error.message : String(error);
           const code =
             error instanceof AcpAgentResponseError ? error.code : undefined;
@@ -2639,6 +2698,7 @@ function runPrompts(
                   : message,
             agentErrorHttpStatus(data),
           );
+          session.promptErrorEmitted = true;
         }
         session.activePromptKind = null;
         return;
@@ -2690,6 +2750,7 @@ function startCompaction(
   pending: AcpPendingTurnInput,
 ): void {
   session.activePromptKind = "compaction";
+  session.promptErrorEmitted = false;
   session.compactionAgentMessage = "";
   emitForSession(session, ACP_COMPACTION_STARTED_METHOD, {
     threadId: session.bbThreadId,
@@ -2726,10 +2787,14 @@ function startCompaction(
       );
     })
     .catch((error: unknown) => {
-      finish({
-        status: "failed",
-        error: error instanceof Error ? error.message : String(error),
-      });
+      finish(
+        session.stopping
+          ? { status: "interrupted" }
+          : {
+              status: "failed",
+              error: error instanceof Error ? error.message : String(error),
+            },
+      );
     });
 }
 

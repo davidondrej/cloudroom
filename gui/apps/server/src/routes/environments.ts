@@ -58,7 +58,7 @@ import {
 } from "./path-list-policy.js";
 import {
   requireWorkspaceCommandTarget,
-  WORKTREE_PARKED_MESSAGE,
+  parkedWorktreeMessage,
   type WorkspaceCommandTarget,
 } from "../services/environments/workspace-command-target.js";
 import {
@@ -381,7 +381,7 @@ export function registerEnvironmentRoutes(app: Hono, deps: AppDeps): void {
         failure: {
           code: "unknown",
           workspacePath: environment.path ?? "",
-          message: WORKTREE_PARKED_MESSAGE,
+          message: parkedWorktreeMessage(environment),
         },
       });
     const target = requireWorkspaceCommandTarget(environment);
@@ -421,7 +421,7 @@ export function registerEnvironmentRoutes(app: Hono, deps: AppDeps): void {
     if (environment.parkedAt !== null)
       return context.json({
         outcome: "unavailable",
-        message: WORKTREE_PARKED_MESSAGE,
+        message: parkedWorktreeMessage(environment),
       });
     const target = requireWorkspaceCommandTarget(environment);
     const result = await deps.workspaceReadCaches.pullRequest.read({

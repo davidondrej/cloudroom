@@ -148,6 +148,8 @@ class CloudroomService {
   set archiveRequest(fn) { this.host.hooks.archiveRequest = fn; }
   get childTurnEnded() { return this.host.hooks.childTurnEnded; }
   set childTurnEnded(fn) { this.host.hooks.childTurnEnded = fn; }
+  get childNotStarted() { return this.host.hooks.childNotStarted; }
+  set childNotStarted(fn) { this.host.hooks.childNotStarted = fn; }
   get moveRequest() { return this.host.hooks.moveRequest; }
   set moveRequest(fn) { this.host.hooks.moveRequest = fn; }
   get childTold() { return this.host.hooks.childTold; }

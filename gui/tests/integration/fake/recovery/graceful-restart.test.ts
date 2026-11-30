@@ -1,10 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { sendTextMessage } from "../../helpers/api.js";
 import {
   waitForHostConnected,
   waitForHostDisconnected,
-  waitForThreadOutputContaining,
-  waitForThreadStatus,
 } from "../../helpers/assertions.js";
 import { withHarness } from "../../helpers/harness.js";
 import {
@@ -12,7 +9,7 @@ import {
   RECOVERY_TEST_TIMEOUT_MS,
   RECOVERY_TIMEOUT_MS,
   requireSessionId,
-  TURN_TIMEOUT_MS,
+  sendEchoAndWaitForIdle,
 } from "./shared.js";
 
 describe.sequential("fake provider graceful recovery integration", () => {
@@ -26,20 +23,10 @@ describe.sequential("fake provider graceful recovery integration", () => {
         );
         const oldSessionId = requireSessionId(harness);
 
-        await sendTextMessage(harness.api, thread.id, {
-          text: "before graceful restart",
-        });
-        await waitForThreadOutputContaining(
+        await sendEchoAndWaitForIdle(
           harness.api,
           thread.id,
           "before graceful restart",
-          TURN_TIMEOUT_MS,
-        );
-        await waitForThreadStatus(
-          harness.api,
-          thread.id,
-          "idle",
-          TURN_TIMEOUT_MS,
         );
 
         await harness.shutdownDaemon("graceful-restart");
@@ -54,20 +41,10 @@ describe.sequential("fake provider graceful recovery integration", () => {
         const newSessionId = requireSessionId(harness);
         expect(newSessionId).not.toBe(oldSessionId);
 
-        await sendTextMessage(harness.api, thread.id, {
-          text: "after graceful restart",
-        });
-        await waitForThreadOutputContaining(
+        await sendEchoAndWaitForIdle(
           harness.api,
           thread.id,
           "after graceful restart",
-          TURN_TIMEOUT_MS,
-        );
-        await waitForThreadStatus(
-          harness.api,
-          thread.id,
-          "idle",
-          TURN_TIMEOUT_MS,
         );
       }),
     RECOVERY_TEST_TIMEOUT_MS,

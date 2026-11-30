@@ -209,6 +209,34 @@ describe("tasks plugin server", () => {
     expect(removed.deleted).toBe(true);
   });
 
+  it("enforces the invoking thread's permission ceiling on task presets", async () => {
+    const { bb, harness } = setupHost();
+    await registerTasksPlugin(bb);
+    const agent = { threadId: "thr_agent_1" };
+    harness.sdk.stub("threads.defaultExecutionOptions", () => ({ permissionMode: "auto" }));
+
+    const preset = ["preset", "create", "--provider", "claude-code", "--model", "sonnet", "--reasoning", "medium"];
+    expect((await harness.runCli(["project", "create", "--name", "Test", "--prefix", "TST", "--link-bb-project", "proj_main"])).exitCode).toBe(0);
+    expect((await harness.runCli(["create", "--project", "TST", "--title", "Check presets"])).exitCode).toBe(0);
+    expect((await harness.runCli([...preset, "--name", "Owner", "--permission", "full"])).exitCode).toBe(0);
+    expect((await harness.runCli([...preset, "--name", "Worker", "--permission", "auto"], agent)).exitCode).toBe(0);
+
+    const dispatch = ["dispatch", "TST-1", "--preset"];
+    expect((await harness.runCli([...dispatch, "Owner"], agent)).exitCode).toBe(1);
+    expect(harness.sdk.callsTo("threads.spawn")).toEqual([]);
+    expect((await harness.runCli([...preset, "--name", "Extra", "--permission", "full"], agent)).exitCode).toBe(1);
+    expect((await harness.runCli(["preset", "update", "Owner", "--name", "Renamed"], agent)).exitCode).toBe(1);
+    expect((await harness.runCli(["preset", "update", "Worker", "--permission", "full"], agent)).exitCode).toBe(1);
+
+    harness.sdk.stub("threads.defaultExecutionOptions", () => null);
+    expect((await harness.runCli([...dispatch, "Worker"], agent)).exitCode).toBe(1);
+    expect(harness.sdk.callsTo("threads.spawn")).toEqual([]);
+    harness.sdk.stub("threads.defaultExecutionOptions", () => ({ permissionMode: "auto" }));
+    expect((await harness.runCli([...dispatch, "Worker"], agent)).exitCode).toBe(0);
+    expect(harness.sdk.callsTo("threads.spawn")[0]?.[0]).toMatchObject({ permissionMode: "auto" });
+    await harness.dispose();
+  });
+
   it("delegates tasks, reconciles thread lifecycle events, steers comments, and runs CLI commands", async () => {
     const { bb, harness, sendMock } = setupHost();
     await registerTasksPlugin(bb);
