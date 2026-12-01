@@ -4,9 +4,9 @@ import type {
   ExperimentalAiServiceErrorCode,
   ExperimentalAiVoiceTranscribeInput,
   ExperimentalAiVoiceTranscribeOutput,
-} from "@get-bb/plugin-sdk/ai-services";
-import type { JsonValue } from "@get-bb/plugin-sdk";
-import type { JsonObject } from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/ai-services";
+import type { JsonValue } from "@cloudroom/plugin-sdk";
+import type { JsonObject } from "@cloudroom/plugin-sdk/provider-bridge";
 import { fetchChatGpt, isCloudflareChallenge } from "./chatgpt-fetch.js";
 import {
   parseJsonValue,
@@ -164,7 +164,7 @@ function createChatGptHeaders(auth: CodexChatGptAuthCredentials): Headers {
   headers.set("Authorization", `Bearer ${auth.accessToken}`);
   headers.set("chatgpt-account-id", auth.accountId);
   headers.set("originator", "bb");
-  headers.set("User-Agent", "bb-host-daemon");
+  headers.set("User-Agent", "cloudroom-host-daemon");
   if (auth.isFedrampAccount) {
     headers.set("X-OpenAI-Fedramp", "true");
   }
@@ -174,7 +174,7 @@ function createChatGptHeaders(auth: CodexChatGptAuthCredentials): Headers {
 function createOpenAiHeaders(auth: CodexOpenAiApiKeyCredentials): Headers {
   const headers = new Headers();
   headers.set("Authorization", `Bearer ${auth.apiKey}`);
-  headers.set("User-Agent", "bb-host-daemon");
+  headers.set("User-Agent", "cloudroom-host-daemon");
   return headers;
 }
 
@@ -428,8 +428,8 @@ function isHtmlResponse(response: Response): boolean {
 }
 
 const CODEX_API_KEY_ROUTE_HINT: Record<CodexRequestOperation, string> = {
-  inference: "BB_INFERENCE",
-  transcription: "BB_TRANSCRIPTION",
+  inference: "ROOM_INFERENCE",
+  transcription: "ROOM_TRANSCRIPTION",
 };
 
 async function createCodexHttpError({
@@ -877,7 +877,7 @@ function resolveAudioPullUrl(audioUrl: string): string {
   if (!audioUrl.startsWith("/")) {
     return audioUrl;
   }
-  const serverUrl = process.env.ROOM_SERVER_URL ?? process.env.BB_SERVER_URL;
+  const serverUrl = process.env.ROOM_SERVER_URL ?? process.env.ROOM_SERVER_URL;
   if (!serverUrl) {
     throw new AiServiceFailure(
       "request_failed",

@@ -2,7 +2,7 @@ import { useContext, useState } from "react";
 import type {
   NewThreadComposerProps as PluginComposerProps,
   NewThreadRequest,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   NewThreadComposer,

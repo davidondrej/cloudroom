@@ -245,6 +245,8 @@ export const THREAD_HARNESS_SWITCH_OPERATION = "harness_switch";
 /** Another account of the same agent continued a turn its plan limit stopped (ADR 20261107-082836). Hidden; the limit row shows it. */
 export const THREAD_ACCOUNT_SWITCH_OPERATION = "account_switch";
 export const THREAD_IMPORT_OPERATION = "import";
+/** Exit plan mode on a Codex thread: only this ends its Plan mode, not a Stop (#3077). Hidden. */
+export const THREAD_PLAN_EXIT_OPERATION = "plan_exit";
 /** Teleport moved the thread from Cloud to this computer. Hidden; its seed tells the next turn what moved (#1818). */
 export const THREAD_TELEPORT_LOCAL_OPERATION = "teleport_local";
 
@@ -304,6 +306,8 @@ export const systemThreadInterruptedEventDataSchema = z.object({
   memory: z
     .object({ usedBytes: z.number(), totalBytes: z.number() })
     .optional(),
+  /** Archiving the thread stopped it, not a Stop (#2880). */
+  archived: z.literal(true).optional(),
 });
 export type SystemThreadInterruptedEventData = z.infer<
   typeof systemThreadInterruptedEventDataSchema

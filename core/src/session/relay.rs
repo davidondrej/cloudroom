@@ -583,6 +583,12 @@ async fn receive(
         prompt["sender_thread_id"] = json!(sender);
     }
     let queue = input.action == "tell" && request.ends_with(QUEUE);
+    // Its thread, kept with it: a newer message from that thread never passes it while it waits (#3074). A tell's is
+    // the website's header, else its tag. A tell sent with `--mode queue` holds nothing back.
+    let named = prompt["sender_thread_id"].as_str().map(str::to_owned);
+    if let Some(thread) = named.or(from.clone()).filter(|t| thread_id(t) && !queue) {
+        prompt["relay_from"] = json!(thread);
+    }
     // A retry an earlier session of this thread already took isn't sent again; one still being steered there is
     // retried, as below.
     match earlier {

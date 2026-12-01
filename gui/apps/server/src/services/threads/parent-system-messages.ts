@@ -28,6 +28,7 @@ import {
   prepareTurnSubmitCommandPayload,
   type PreparedTurnSubmitCommandPayload,
 } from "./thread-commands.js";
+import { planStamp } from "../providers/provider-plan-command.js";
 import {
   ensureThreadCanStartRequest,
   prepareReadyThreadTurnCommand,
@@ -332,6 +333,10 @@ function queueActiveParentSystemMessageInTransaction(
   const expectedSteerTurnId = getActiveTurnId({ db: tx }, args.thread.id);
   const request = appendClientTurnEventInTransaction(tx, {
     ...parentSystemTurnRequestFields(args),
+    ...planStamp(
+      args.thread.providerId,
+      args.preparedCommand.options.promptMode,
+    ),
     target: {
       kind: "auto",
       expectedTurnId: expectedSteerTurnId,
@@ -519,6 +524,10 @@ async function queueReadyParentSystemMessage(
       ensureThreadCanStartRequest(args.thread);
       appendPreparedClientTurnRequestedEventWithNotificationInTransaction(tx, {
         ...parentSystemTurnRequestFields(args),
+        ...planStamp(
+          args.thread.providerId,
+          command.command.options.promptMode,
+        ),
         target: { kind: "new-turn" },
         requestId,
       });

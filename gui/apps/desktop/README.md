@@ -1,7 +1,7 @@
 # @cloudroom/desktop
 
 macOS, Linux, and Windows Electron shell for bb. The desktop app loads the existing bb
-web UI and uses the packaged `bb-app` launcher for server and host-daemon
+web UI and uses the packaged `room-runtime` launcher for server and host-daemon
 lifecycle.
 
 ## Development
@@ -13,14 +13,14 @@ live UI updates. In a second terminal, start the Electron shell:
 pnpm exec turbo run dev --filter=@cloudroom/desktop
 ```
 
-The dev script builds `bb-app`, compiles the Electron main/preload files, and
+The dev script builds `room-runtime`, compiles the Electron main/preload files, and
 opens Electron directly. By default it uses the same checkout-scoped
 `~/.bb-dev/<checkout-instance>` data directory and deterministic high ports as
 `pnpm dev`; it prints the resolved data dir, server URL, and
 Electron user-data dir at startup. It intentionally overwrites inherited
-`BB_DATA_DIR`, `BB_SERVER_PORT`, `BB_SERVER_URL`, and `BB_HOST_DAEMON_PORT` so a
+`ROOM_DATA_DIR`, `ROOM_SERVER_PORT`, `ROOM_SERVER_URL`, and `ROOM_HOST_DAEMON_PORT` so a
 desktop dev run launched from an existing bb session still targets the current
-checkout. Set `BB_DESKTOP_USER_DATA_DIR` to override only Electron's user-data
+checkout. Set `ROOM_DESKTOP_USER_DATA_DIR` to override only Electron's user-data
 directory.
 
 The launcher probes the checkout's Vite app port at startup and adapts:
@@ -30,11 +30,11 @@ The launcher probes the checkout's Vite app port at startup and adapts:
   needed. It still attaches to the same running server/daemon for all API/WS
   traffic. The launcher prints `app <url> (Vite dev server — live reload)`. This
   is the fast loop for iterating on the desktop UI.
-- **`pnpm dev` is not running**: the shell starts its own `bb-app` runtime and
+- **`pnpm dev` is not running**: the shell starts its own `room-runtime` runtime and
   loads the built UI it serves, so you must rebuild (re-run this task) to pick up
-  source changes. The launcher prints `app (own bb-app runtime — …)`.
+  source changes. The launcher prints `app (own room-runtime — …)`.
 
-The override is plumbed via `BB_DESKTOP_APP_URL`, which the launcher only sets
+The override is plumbed via `ROOM_DESKTOP_APP_URL`, which the launcher only sets
 when Vite is confirmed reachable; it is never set in packaged builds, so
 production always loads the server's own built UI.
 
@@ -47,7 +47,7 @@ pnpm exec turbo run start --filter=@cloudroom/desktop
 ```
 
 Electron is pinned to `44.11.5`. macOS builds require macOS 13 (Ventura) or
-newer. The bundled `bb-app` runtime uses `better-sqlite3@13.0.3`, whose N-API
+newer. The bundled `room-runtime` runtime uses `better-sqlite3@13.0.3`, whose N-API
 binaries work with Electron without an ABI-specific rebuild. The packaging
 hook opens an in-memory database with Electron before accepting the packaged
 SQLite module; older ABI-specific modules still use the prebuild fallback.
@@ -55,9 +55,9 @@ SQLite module; older ABI-specific modules still use the prebuild fallback.
 ## Validation
 
 ```bash
-pnpm exec turbo run typecheck --filter=@cloudroom/desktop --filter=bb-app
+pnpm exec turbo run typecheck --filter=@cloudroom/desktop --filter=room-runtime
 pnpm exec turbo run build --filter=@cloudroom/desktop
-pnpm exec turbo run test --filter=@cloudroom/desktop --filter=bb-app --force
+pnpm exec turbo run test --filter=@cloudroom/desktop --filter=room-runtime --force
 pnpm exec turbo run dev --filter=@cloudroom/desktop
 ```
 
@@ -100,7 +100,7 @@ pnpm exec turbo run smoke:packaged-npm --filter=@cloudroom/desktop -- /absolute/
 ```
 
 On Linux, the optional argument is the executable inside `linux-unpacked/` or
-an extracted AppImage. The check resolves npm from packaged `bb-app`, audits
+an extracted AppImage. The check resolves npm from packaged `room-runtime`, audits
 required dependency edges and version ranges in npm's entire bundled tree using
 both CJS and ESM resolution, rejects paths outside packaged resources, imports npm's ESM display
 dependencies, and verifies its version. It then uses bundled Electron and npm
@@ -111,7 +111,7 @@ HOME/cache/config, and disabled lifecycle scripts. No system Node/npm or user
 store is used by the child processes. It also hashes ASAR and unpacked resources
 before and after to reject bundle mutations. Fixtures are removed afterward.
 
-The bb-app tarball smoke covers a different packaging pipeline and cannot
+The room-runtime tarball smoke covers a different packaging pipeline and cannot
 detect Electron artifact omissions. A source build or `npm --version` alone
 does not verify a desktop plugin dependency install.
 
@@ -217,7 +217,7 @@ push code to Linux clients. Treat the release token accordingly.
 
 ## Releasing
 
-The release version is the `vN` from `web/app/changelog/releases.ts`. Release builds stamp it into the app bundle (`N.0.0`) and the bundled `bb-app/package.json`; source checkouts stay `0.0.0-dev`.
+The release version is the `vN` from `web/app/changelog/releases.ts`. Release builds stamp it into the app bundle (`N.0.0`) and the bundled `room-runtime/package.json`; source checkouts stay `0.0.0-dev`.
 
 Cloudroom releases are built and published by the root
 `.github/workflows/release-gui.yml` workflow (see the `release-gui` skill and
@@ -226,7 +226,7 @@ Cloudroom releases are built and published by the root
 ## Nightly channel
 
 No workflow publishes nightly builds. A build made with
-`BB_DESKTOP_RELEASE_CHANNEL=nightly` (see below) still gets the nightly identity.
+`ROOM_DESKTOP_RELEASE_CHANNEL=nightly` (see below) still gets the nightly identity.
 
 The nightly desktop is a separate installation:
 
@@ -245,7 +245,7 @@ directories; the embedded bb runtime still uses the normal `~/.bb` data and
 default server port unless the corresponding environment variables are
 overridden.
 
-Nightly builds set `BB_DESKTOP_RELEASE_CHANNEL=nightly` at build time. The value
+Nightly builds set `ROOM_DESKTOP_RELEASE_CHANNEL=nightly` at build time. The value
 is baked into the Electron main/preload bundles and selects the nightly product
 identity, yellow icon, and update URLs. Omit the variable (or set it to
 `latest`) for stable and local builds.
@@ -264,8 +264,8 @@ the facts into the bundles:
 
 | Variable                | Default when unset                                    |
 | ----------------------- | ----------------------------------------------------- |
-| `BB_DESKTOP_COMMIT`     | `GITHUB_SHA`, else `git rev-parse HEAD`, else unknown |
-| `BB_DESKTOP_BUILD_DATE` | The build's own timestamp, ISO 8601                   |
+| `ROOM_DESKTOP_COMMIT`     | `GITHUB_SHA`, else `git rev-parse HEAD`, else unknown |
+| `ROOM_DESKTOP_BUILD_DATE` | The build's own timestamp, ISO 8601                   |
 
 The plugin SDK version is read from `packages/plugin-sdk/package.json` at build
 time. A checkout with no git metadata reports `Commit: unknown` rather than
@@ -293,7 +293,7 @@ Cloudroom updates itself. `electron-updater` reads `latest-mac.yml` from the lat
 builds write `latest-*.yml`, so releases must be marked latest, not prerelease. The
 `cloudroom.dev/download/latest` version check stays as the fallback: it shows
 **Download** when the in-app updater cannot install. Local dev builds skip
-Electron auto-update unless `BB_DESKTOP_AUTO_UPDATE=1` is set.
+Electron auto-update unless `ROOM_DESKTOP_AUTO_UPDATE=1` is set.
 
 On Mac, Squirrel.Mac cancels the install ("App Still Running") if the old version opens before it's done,
 e.g. from the Dock right after **Restart to update**. That old version quits once and lets it finish. A restart that
@@ -315,7 +315,7 @@ and reopens Cloudroom when it finishes. Before anything stops, it checks the dow
 is still on disk. If the installer can't start, Cloudroom reopens on the old
 version; if that failure comes after Cloudroom has quit, the next launch sees
 the old version and offers the download again. To test updates against a local feed, build both versions with
-`BB_DESKTOP_UPDATE_BASE_URL=http://127.0.0.1:PORT/`; it is read only at build
+`ROOM_DESKTOP_UPDATE_BASE_URL=http://127.0.0.1:PORT/`; it is read only at build
 time.
 
 `bb Nightly` follows the equivalent isolated `desktop-nightly` release and
@@ -331,25 +331,25 @@ codesign --verify --deep --strict --verbose=2 /path/to/bb.app
 ## Debugging
 
 Use the View menu to toggle DevTools. To open them automatically on launch, set
-`BB_DESKTOP_OPEN_DEVTOOLS=1`:
+`ROOM_DESKTOP_OPEN_DEVTOOLS=1`:
 
 ```bash
-BB_DESKTOP_OPEN_DEVTOOLS=1 apps/desktop/release.noindex/mac-arm64/bb.app/Contents/MacOS/bb
+ROOM_DESKTOP_OPEN_DEVTOOLS=1 apps/desktop/release.noindex/mac-arm64/bb.app/Contents/MacOS/bb
 ```
 
-When the desktop app spawns `bb-app`, server and daemon logs land under
-`~/.bb/logs/` or `$BB_DATA_DIR/logs/` when `BB_DATA_DIR` is set.
+When the desktop app spawns `room-runtime`, server and daemon logs land under
+`~/.bb/logs/` or `$ROOM_DATA_DIR/logs/` when `ROOM_DATA_DIR` is set.
 
 To verify attach-if-found manually, start a compatible bb first, then launch the
 desktop app:
 
 ```bash
-npx bb-app@latest
+npx room-runtime@latest
 pnpm exec turbo run dev --filter=@cloudroom/desktop
 ```
 
 The desktop supervisor handles normal quits plus `SIGINT` and `SIGTERM`, and it
-writes a PID file so the next launch can reap a stale Electron-owned `bb-app`
+writes a PID file so the next launch can reap a stale Electron-owned `room-runtime`
 launcher. Hard crashes such as process aborts, segfaults, or kernel-level kills
 cannot run cleanup in the crashing process; the startup PID-file reap is the
 recovery path for those cases.

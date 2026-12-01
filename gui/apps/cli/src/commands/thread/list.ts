@@ -1,7 +1,7 @@
 import { Command } from "commander";
 import { CALLER_PROOF_TIMED_OUT_MESSAGE } from "@cloudroom/config/caller-proof";
 import { threadStatusValues } from "@cloudroom/domain";
-import { BbRequestTimeoutError } from "@cloudroom/sdk";
+import { RoomRequestTimeoutError } from "@cloudroom/sdk";
 import { action } from "../../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
 import { resolveExplicitIdFlag } from "../../context-env.js";
@@ -179,7 +179,7 @@ export function registerListCommand(
           .list({ includePersonal: false })
           .catch((err: unknown) => {
             if (
-              err instanceof BbRequestTimeoutError ||
+              err instanceof RoomRequestTimeoutError ||
               getErrorMessage(err).includes(CALLER_PROOF_TIMED_OUT_MESSAGE)
             ) {
               throw err;

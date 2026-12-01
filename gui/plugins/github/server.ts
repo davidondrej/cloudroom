@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { githubRpcContract, positiveIntSchema, repoSlugSchema, type RepoBinding } from "./src/contract.js";
 import { buildAgentPrompt, GhClient, isGhMissingOrOffline, parsePullUrl, splitExtraRepos, type CommandRunner } from "./src/gh.js";
@@ -22,7 +22,7 @@ export interface GithubPluginDeps {
   runner?: CommandRunner;
 }
 
-export default async function registerGithubPlugin(api: BbPluginApi, deps?: GithubPluginDeps) {
+export default async function registerGithubPlugin(api: RoomPluginApi, deps?: GithubPluginDeps) {
   const gh = new GhClient(deps?.runner);
   const store = new GithubStore(api);
 

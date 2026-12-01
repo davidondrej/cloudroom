@@ -115,6 +115,8 @@ export const createThreadRequestSchema = z
     baseBranch: z.string().regex(/^(?!-)[\w./-]{1,255}$/).optional(),
     /** Cloud only: the user picked their own VPS or Cloud (ADR 0319). Omitted lets the account's VPS setting decide. */
     cloudTarget: z.enum(["vps", "cloud"]).optional(),
+    /** Cloud only: optional named Cloud environment override (ADR 20261201-163000). Omitted auto-matches by repo/org. */
+    cloudEnvironmentId: z.string().regex(/^cenv_[a-z0-9]{12,32}$/).nullable().optional(),
     providerId: z.string().min(1).optional(),
     origin: threadCreateOriginSchema,
     originPluginId: z.string().min(1).optional(),

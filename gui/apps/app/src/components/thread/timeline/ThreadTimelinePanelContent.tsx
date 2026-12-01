@@ -5,7 +5,7 @@ import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { ConversationTimeline } from "@/components/ui/conversation.js";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { BbHttpError } from "@/lib/sdk";
+import { RoomHttpError } from "@/lib/sdk";
 import { BackgroundCommandBubbles } from "./BackgroundCommandBubble.js";
 import {
   ThreadTimelineSurface,
@@ -82,7 +82,7 @@ export function ThreadTimelinePanelContent({
           backgroundOnlyIndicatorLabel !== undefined)));
   const timelineRows = resolvedTimeline.timelineRows;
   const isChildThreadMissing =
-    threadQuery.error instanceof BbHttpError &&
+    threadQuery.error instanceof RoomHttpError &&
     threadQuery.error.status === 404;
 
   if (isChildThreadMissing) {

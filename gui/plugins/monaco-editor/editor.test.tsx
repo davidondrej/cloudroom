@@ -2,8 +2,8 @@
 
 import { cleanup, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import type { PluginFileOpenerProps } from "@get-bb/plugin-sdk/app";
+import { loadPluginApp, renderSlot } from "@cloudroom/plugin-sdk/testing/app";
+import type { PluginFileOpenerProps } from "@cloudroom/plugin-sdk/app";
 import { convertToMonacoTheme, detectLanguage } from "./src/monaco.js";
 import { createFileTree, filterFileTree, parentDirs } from "./src/file-tree.js";
 

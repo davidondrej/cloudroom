@@ -44,7 +44,7 @@ async function installDeclaredDependencies(targetDir: string): Promise<void> {
     const target = join(targetDir, "node_modules", name);
     await mkdir(dirname(target), { recursive: true });
     const source =
-      name === "@get-bb/plugin-sdk"
+      name === "@cloudroom/plugin-sdk"
         ? pluginSdkRoot
         : workspacePackageRoot(name);
     await symlink(source, target, "dir");
@@ -99,7 +99,7 @@ describe("scaffold typechecks the runtime-shimmed imports (#2072)", () => {
     await scaffoldPlugin({
       targetDir,
       packageName: "bb-plugin-toasty",
-      bbVersion: "0.39.0",
+      roomVersion: "0.39.0",
     });
     await installDeclaredDependencies(targetDir);
   });

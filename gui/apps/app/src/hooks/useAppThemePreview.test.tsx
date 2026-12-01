@@ -35,7 +35,7 @@ function deferred<T>() {
 }
 
 function styleText(): string | null {
-  return document.getElementById("bb-app-theme")?.textContent ?? null;
+  return document.getElementById("room-app-theme")?.textContent ?? null;
 }
 
 function renderPreviewHook() {

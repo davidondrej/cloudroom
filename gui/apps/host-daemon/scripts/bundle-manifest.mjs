@@ -30,7 +30,7 @@ export const ROOM_CLI_HASHBANG = [
 ].join("\n");
 
 // The same for cmd.exe and PowerShell, from
-// <app>\resources\app.asar.unpacked\node_modules\bb-app\host-daemon\dist.
+// <app>\resources\app.asar.unpacked\node_modules\room-runtime\host-daemon\dist.
 // %* stays outside parentheses: a ")" in an argument would end the block.
 // When Windows won't start Cloudroom.exe, cmd.exe sets its error: 4551 for Smart App Control or
 // App Control, 1260 for a group policy. The CLI never exits with these, so run it on node (#1583).
@@ -118,7 +118,7 @@ export const bundleTargets = [
     label: "room-cli",
     outfile: resolve(packageRoot, "dist", "room-cli"),
     // The CLI `import()`s each command group on demand; chunks land in
-    // dist/room-cli-chunks, which packages/bb-app ships next to this entry.
+    // dist/room-cli-chunks, which packages/room-runtime ships next to this entry.
     splitting: true,
     // The packaged CLI has no workspace on disk, so `bb plugin types` for a
     // vendored-layout plugin gets the SDK declarations inlined (see
@@ -127,7 +127,7 @@ export const bundleTargets = [
     inlinePluginSdkDeclarations: true,
   },
   {
-    // Forked child that runs @parcel/watcher in isolation (BB_WATCHER_SUBPROCESS=1).
+    // Forked child that runs @parcel/watcher in isolation (ROOM_WATCHER_SUBPROCESS=1).
     // Emitted next to the daemon bundle so fork-channel resolves it as a sibling.
     banner: NODE_ESM_REQUIRE_BANNER,
     entryPoint: resolve(

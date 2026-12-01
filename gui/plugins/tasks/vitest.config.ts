@@ -7,7 +7,7 @@ export default defineWorkspaceTestConfig({
     setupFiles: ["./vitest.setup.ts"],
     projects: sharedWorkerProjects({
       pkgDir: __dirname,
-      name: "bb-plugin-tasks",
+      name: "room-plugin-tasks",
       include: ["src/**/*.test.{ts,tsx}"],
       exclude: ["node_modules/**"],
     }),

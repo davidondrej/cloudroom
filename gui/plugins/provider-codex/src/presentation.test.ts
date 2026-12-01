@@ -185,7 +185,7 @@ describe("every codex lifecycle delta carries a presentation", () => {
         type: "dynamicToolCall",
         id: "d1",
         namespace: null,
-        tool: "bb_workflow_run",
+        tool: "room_workflow_run",
         arguments: {},
         status: "inProgress",
         contentItems: null,

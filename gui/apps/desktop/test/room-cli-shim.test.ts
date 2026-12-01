@@ -56,7 +56,7 @@ describe("room-cli shim", () => {
         "/Applications/Cloudroom.app/Contents/Resources/app.asar",
       ),
     ).toBe(
-      "/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/room-cli",
+      "/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/room-runtime/host-daemon/dist/room-cli",
     );
   });
 

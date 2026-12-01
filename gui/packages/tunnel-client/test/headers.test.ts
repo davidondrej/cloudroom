@@ -34,23 +34,23 @@ describe("headersForLoopbackRequest", () => {
         ...rewrite,
         enforceGateAuth: true,
       }),
-    ).toEqual({ Accept: "application/json", "x-bb-gate-auth": "session" });
+    ).toEqual({ Accept: "application/json", "x-room-gate-auth": "session" });
 
     expect(
       headersForLoopbackRequest(
         [["X-BB-Gate-Auth", "local"]],
         { ...rewrite, enforceGateAuth: true },
       ),
-    ).toEqual({ "x-bb-gate-auth": "session" });
+    ).toEqual({ "x-room-gate-auth": "session" });
 
     expect(
       headersForLoopbackRequest(
         [
           ["X-BB-Gate-Auth", "machine"],
-          ["x-bb-gate-auth", "session"],
+          ["x-room-gate-auth", "session"],
         ],
         { ...rewrite, enforceGateAuth: true },
       ),
-    ).toEqual({ "x-bb-gate-auth": "machine" });
+    ).toEqual({ "x-room-gate-auth": "machine" });
   });
 });

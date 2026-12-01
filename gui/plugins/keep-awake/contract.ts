@@ -1,4 +1,4 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 /** `awake` lets the screen sleep; `display` keeps the screen on too. */

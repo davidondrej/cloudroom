@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import {
@@ -121,7 +121,7 @@ type Usage = {
   at: number;
 };
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   const kv = room.storage.kv;
   const telemetry = accountTelemetry(room);
   const secretsDir = path.join(

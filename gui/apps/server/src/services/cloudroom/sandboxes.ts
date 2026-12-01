@@ -71,7 +71,7 @@ export type SandboxTrigger = "app_launch" | "app_activity" | "composer" | "threa
 /** Why a sleeping thread wakes before any work is sent: the user opened it or started typing (ADR 0176), or its work
  *  leaves Cloud (`teleport_local`: Teleport to Local, Copy to Mac, Fork to Local), which may pass the credit limit once a day. */
 export type SandboxWakeTrigger = Extract<SandboxTrigger, "thread_typing" | "thread_view" | "teleport_local">;
-type FirstWake = { target?: "vps" | "cloud"; launch?: ThreadCreateOrigin; launcher?: string; harness?: string };
+type FirstWake = { target?: "vps" | "cloud"; launch?: ThreadCreateOrigin; launcher?: string; harness?: string; environment_id?: string | null };
 /** Logins the website keeps for every sandbox of an account (ADR 0145). */
 export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "opencode" | "mcp" | "hermes" | "devin" | "kimi" | "antigravity" | "openclaw" | "agent-zero";
 /** GitHub projects also name their repository and cloud folder, so the website can build a template. */
@@ -690,6 +690,26 @@ const configUploadReplySchema = z.union([
   z.object({ skipped: z.literal(true), owner: skillsSourceSchema }),
   z.object({ url: z.string().url(), owner: skillsSourceSchema.optional() }),
 ]);
+const commitSigningSchema = z.object({ enabled: z.boolean(), publicKey: z.string().optional() });
+const cloudEnvironmentSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  githubAccountId: z.string().nullable(),
+  matchOrgs: z.array(z.string()).default([]),
+  matchRepos: z.array(z.string()).default([]),
+  inheritSkills: z.boolean().default(true),
+  skills: z.array(z.string()).default([]),
+  updatedAt: z.string(),
+});
+const cloudGithubAccountSummarySchema = z.object({
+  id: z.string(),
+  login: z.string(),
+  name: z.string().nullable(),
+  avatarUrl: z.string().nullable(),
+  reposUrl: z.string().startsWith("https://github.com/").optional(),
+  missingWorkflowScope: z.boolean().optional(),
+  isDefault: z.boolean().optional(),
+});
 const environmentSchema = z.object({
   variables: z.array(z.object({ name: z.string(), hint: z.string() })), setup: z.string(),
   repos: z.array(z.string()).default([]), mcp: z.array(z.string()).default([]), available: z.array(z.string()).optional(), pushed: z.record(z.string(), z.number()).optional(), ids: z.record(z.string(), z.number()).optional(), login: z.string().optional(),
@@ -697,25 +717,42 @@ const environmentSchema = z.object({
   repoSync: z.array(z.object({ repo: z.string(), branch: z.string(), every: z.number(), on: z.boolean() })).default([]),
   branches: z.array(z.string()).optional(),
   commitEmail: z.string().default(""),
+  commitSigning: commitSigningSchema.optional(),
   skillsSource: skillsSourceSchema.optional(),
+  envId: z.string().nullable().optional(),
+  envName: z.string().optional(),
+  githubAccountId: z.string().nullable().optional(),
+  matchOrgs: z.array(z.string()).optional(),
+  matchRepos: z.array(z.string()).optional(),
+  inheritSkills: z.boolean().optional(),
+  skills: z.array(z.string()).optional(),
+  environments: z.array(cloudEnvironmentSummarySchema).optional(),
+  githubAccounts: z.array(cloudGithubAccountSummarySchema).optional(),
 });
 export type CloudEnvironment = z.infer<typeof environmentSchema>;
+const envIdField = z.string().nullable().optional();
 export const cloudEnvironmentRequestSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("get") }),
-  z.object({ action: z.literal("set"), variables: z.record(z.string(), z.string()) }),
-  z.object({ action: z.literal("remove"), name: z.string().min(1) }),
-  z.object({ action: z.literal("setup"), setup: z.string() }),
-  z.object({ action: z.literal("commitEmail"), email: z.string().max(1000) }),
-  z.object({ action: z.literal("addRepo"), repo: z.string().min(1) }),
-  z.object({ action: z.literal("removeRepo"), repo: z.string().min(1) }),
-  z.object({ action: z.literal("githubRepos") }),
+  z.object({ action: z.literal("get"), envId: envIdField }),
+  z.object({ action: z.literal("set"), envId: envIdField, variables: z.record(z.string(), z.string()) }),
+  z.object({ action: z.literal("remove"), envId: envIdField, name: z.string().min(1) }),
+  z.object({ action: z.literal("setup"), envId: envIdField, setup: z.string() }),
+  z.object({ action: z.literal("commitEmail"), envId: envIdField, email: z.string().max(1000) }),
+  z.object({ action: z.literal("commitSigning"), envId: envIdField, mode: z.enum(["enable", "disable", "rotate"]) }),
+  z.object({ action: z.literal("addRepo"), envId: envIdField, repo: z.string().min(1) }),
+  z.object({ action: z.literal("removeRepo"), envId: envIdField, repo: z.string().min(1) }),
+  z.object({ action: z.literal("githubRepos"), envId: envIdField }),
   // RepoSync (docs/scopes/repo-sync.md): one repo's row, and the branches its picker offers.
-  z.object({ action: z.literal("repoSync"), repo: z.string().min(1), on: z.boolean().optional(), branch: z.string().min(1).optional(), every: z.number().optional(), remove: z.boolean().optional() }),
-  z.object({ action: z.literal("githubBranches"), repo: z.string().min(1) }),
+  z.object({ action: z.literal("repoSync"), envId: envIdField, repo: z.string().min(1), on: z.boolean().optional(), branch: z.string().min(1).optional(), every: z.number().optional(), remove: z.boolean().optional() }),
+  z.object({ action: z.literal("githubBranches"), envId: envIdField, repo: z.string().min(1) }),
+  // Multiple named Cloud environments (ADR 20261201-163000).
+  z.object({ action: z.literal("createEnv"), name: z.string().min(1).max(80), githubAccountId: z.string().nullable().optional(), matchOrgs: z.array(z.string()).optional(), matchRepos: z.array(z.string()).optional(), inheritSkills: z.boolean().optional(), skills: z.array(z.string()).optional() }),
+  z.object({ action: z.literal("updateEnv"), envId: z.string().min(1), name: z.string().min(1).max(80).optional(), githubAccountId: z.string().nullable().optional(), matchOrgs: z.array(z.string()).optional(), matchRepos: z.array(z.string()).optional(), inheritSkills: z.boolean().optional(), skills: z.array(z.string()).optional() }),
+  z.object({ action: z.literal("deleteEnv"), envId: z.string().min(1) }),
+  z.object({ action: z.literal("removeGithubAccount"), envId: envIdField, accountId: z.string().min(1) }),
 ]);
 /** One MCP server in Claude Code's format, as the website stores it for sandboxes. */
 export type McpServer = { type: "stdio"; command: string; args: string[]; env: Record<string, string> } | { type: "http" | "sse"; url: string; headers: Record<string, string> };
-type McpChange = { action: "mcp"; servers: Record<string, McpServer>; remove: string[] };
+type McpChange = { action: "mcp"; envId?: string | null; servers: Record<string, McpServer>; remove: string[] };
 export type CloudEnvironmentRequest = z.infer<typeof cloudEnvironmentRequestSchema>;
 
 let cachedMacVars: { values: Record<string, string>; at: number } | null = null;
@@ -1617,6 +1654,7 @@ export class SandboxDirectory {
     this.mcpDigest = "";
     this.deepapiNext = 0;
     this.deepapi = null;
+    this.deepapiKey = null;
     this.views.clear();
     this.burning.clear();
     this.awake = new Map();
@@ -1793,23 +1831,40 @@ export class SandboxDirectory {
   /** A `background` save (not one the user just asked for) is dropped while the login is disconnected (ADR 0327).
    *  `chosen` marks a GitHub login the user just connected by hand: only that may replace a picked-repos login (#2084).
    *  Answers whether the website now holds the value. */
-  saveLogin(name: SandboxLogin, value: string, only?: AccountRequest, background = false, chosen = false): Promise<boolean> {
+  saveLogin(
+    name: SandboxLogin,
+    value: string,
+    only?: AccountRequest,
+    background = false,
+    chosen = false,
+    extra?: { accountMode?: "add"; envId?: string | null },
+  ): Promise<boolean> {
     const signal = this.session.signal;
     return this.withLogins(async () => {
       if (background && (await this.skipLogins()).has(name)) return false;
-      await this.putLogin(name, value, only ?? await this.bind(signal), chosen);
+      await this.putLogin(name, value, only ?? await this.bind(signal), chosen, extra);
       return true;
     });
   }
 
-  private async putLogin(name: SandboxLogin, value: string, only: AccountRequest, chosen = false): Promise<void> {
+  private async putLogin(
+    name: SandboxLogin,
+    value: string,
+    only: AccountRequest,
+    chosen = false,
+    extra?: { accountMode?: "add"; envId?: string | null },
+  ): Promise<void> {
     const digest = createHash("sha256").update(value).digest("hex");
-    // Explicit user actions (`chosen`) always upload, even if this computer sent the same login earlier and another computer disconnected it.
-    if (!chosen && this.uploaded.get(name) === digest) return;
+    // Explicit user actions (`chosen` or adding another GitHub account) always upload.
+    if (!chosen && !extra?.accountMode && this.uploaded.get(name) === digest) return;
     const session = this.session.signal;
-    await this.call(chosen ? { name, value, chosen } : { name, value }, "logins", only);
+    const body: Record<string, unknown> = { name, value };
+    if (chosen) body.chosen = true;
+    if (extra?.accountMode) body.accountMode = extra.accountMode;
+    if (extra?.envId) body.envId = extra.envId;
+    await this.call(body, "logins", only);
     // A caller-bound save outlives a reset, but its digest never fills the next account's cache.
-    if (!session.aborted) this.uploaded.set(name, digest);
+    if (!session.aborted && !extra?.accountMode) this.uploaded.set(name, digest);
   }
 
   /** The account's Codex accounts, which only the website renews (codex-accounts.ts). Sent to `account` or nowhere. */
@@ -1820,7 +1875,8 @@ export class SandboxDirectory {
   /** The account's Cloud environment, shared with the website: variables (names only), repos, and the setup script. */
   async environment(request: CloudEnvironmentRequest | McpChange): Promise<CloudEnvironment> {
     const environment = environmentSchema.parse(await this.call(request, "environment"));
-    this.mcpNames = environment.mcp;
+    const scoped = "envId" in request && Boolean(request.envId);
+    if (!scoped) this.mcpNames = environment.mcp;
     if (environment.skillsSource) this.configOwner = environment.skillsSource;
     return environment;
   }
@@ -1942,11 +1998,12 @@ export class SandboxDirectory {
   private mcpAt = 0;
   private mcpDigest = "";
   /** Adds MCP servers from this Mac to the Cloud environment, or removes them. */
-  async setMacMcp(names: string[], cloud: boolean): Promise<CloudEnvironment> {
-    if (!cloud) return this.environment({ action: "mcp", servers: {}, remove: names });
+  async setMacMcp(names: string[], cloud: boolean, envId?: string | null): Promise<CloudEnvironment> {
+    const target = envId ? { envId } : {};
+    if (!cloud) return this.environment({ action: "mcp", ...target, servers: {}, remove: names });
     const servers = Object.fromEntries((await macMcpServers()).flatMap(({ name, server }) => server && names.includes(name) ? [[name, server]] : []));
     if (!Object.keys(servers).length) throw new CloudroomError(`Those MCP servers only work on this ${COMPUTER}.`, 400);
-    return this.environment({ action: "mcp", servers, remove: [] });
+    return this.environment({ action: "mcp", ...target, servers, remove: [] });
   }
   /** Copies edits to this Mac's MCP servers, such as a new key, to the ones already in the cloud. At most once a minute;
    *  never removes one, so a server missing for a moment stays in the cloud. */
@@ -2155,9 +2212,25 @@ export class SandboxDirectory {
 
   private deepapiNext = 0;
   private deepapi: DeepapiState | null = null;
+  private deepapiKey: string | null = null;
   /** The DeepAPI switch, from the last key check. Null hides the switch: signed out, before the website
    *  offers it, or when this computer uses its own DeepAPI setup. */
   deepapiState(): DeepapiState | null { return this.deepapi; }
+
+  /** The account's DeepAPI key for Local threads on other computers, which have no `~/.deepapi` from this app (#3119).
+   *  Only while the switch is on; a reset (sign-out, another account) drops it. Their own DeepAPI key wins there. */
+  deepapiEnvironment(): HostDaemonContributedEnvEntry[] {
+    if (!this.deepapi?.enabled || !this.deepapiKey) return [];
+    const marks = {
+      source: { core: "machine-environment" as const },
+      reason: "Cloudroom DeepAPI key (Settings → General → DeepAPI)",
+      deepapiFallback: true as const,
+    };
+    return [
+      { name: "DEEPAPI_API_BASE_URL", value: "https://deepapi.co", ...marks },
+      { name: "DEEPAPI_API_KEY", value: this.deepapiKey, ...marks },
+    ];
+  }
 
   /** Gives this computer the signed-in account's DeepAPI key for the built-in DeepAPI skill, paid from Cloud Credits
    *  (ADR 20261115-235507). Our files name their account, so another account's key is replaced. The user's own DeepAPI
@@ -2181,6 +2254,7 @@ export class SandboxDirectory {
     const answer = z.object({ key: z.string().regex(/^[\w-]+$/).nullable(), enabled: z.boolean().optional() })
       .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }) }, "logins", only));
     this.deepapi = answer.enabled === undefined || theirs ? null : { enabled: answer.enabled };
+    this.deepapiKey = answer.key;
     this.deepapiNext = Date.now() + DEEPAPI_RECHECK_MS;
     if (theirs) return;
     const names = Object.keys(files), wanted = answer.key;

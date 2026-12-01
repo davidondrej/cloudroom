@@ -1,10 +1,10 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import {
   PLUGIN_GUIDE_SURFACE_PROVIDER_ID,
   pluginSurfaceAgentContext,
 } from "@cloudroom/plugin-api-map/agent-reference";
 
-export default function plugin(room: BbPluginApi) {
+export default function plugin(room: RoomPluginApi) {
   room.ui.registerMentionProvider({
     id: PLUGIN_GUIDE_SURFACE_PROVIDER_ID,
     label: "Plugin Guide",

@@ -299,7 +299,7 @@ describe("electron-builder signing config", () => {
     );
   });
 
-  it("unpacks the ESM bb-app bridge with an explicit module extension", async () => {
+  it("unpacks the ESM room-runtime bridge with an explicit module extension", async () => {
     const configText = await readFile(
       resolve(desktopPackageRoot, "electron-builder.config.json"),
       "utf8",
@@ -414,8 +414,8 @@ describe("electron-builder signing config", () => {
 
     expect(config.files).toContainEqual({
       filter: ["**/*"],
-      from: "node_modules/bb-app/server/dist/app-scaffold-template",
-      to: "node_modules/bb-app/server/dist/app-scaffold-template",
+      from: "node_modules/room-runtime/server/dist/app-scaffold-template",
+      to: "node_modules/room-runtime/server/dist/app-scaffold-template",
     });
   });
 
@@ -479,7 +479,7 @@ describe("electron-builder signing config", () => {
     const appOutDir = await mkdtemp(resolve(tmpdir(), "bb-desktop-napi-"));
     const nodeModules = resolve(appOutDir, "node_modules");
     const requireFromRuntime = createRequire(
-      resolve(desktopPackageRoot, "../../packages/bb-app/package.json"),
+      resolve(desktopPackageRoot, "../../packages/room-runtime/package.json"),
     );
     // Verification only runs against the installed Electron, so pass its version.
     const electronVersion = createRequire(
@@ -579,7 +579,7 @@ describe("electron-builder signing config", () => {
     expect(config.win.target).toEqual([{ arch: ["x64"], target: "nsis" }]);
     expect(config.nsis).toEqual({ include: "build/installer.nsh", oneClick: true, perMachine: false });
     expect(config.win.extraResources[0].to).toBe(
-      "app.asar.unpacked/node_modules/bb-app/server/dist/assets/python",
+      "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python",
     );
     expect(config.extraMetadata.name).toBe("Cloudroom");
     expect(JSON.parse(linux.stdout).extraMetadata.name).toBeUndefined();
@@ -616,7 +616,7 @@ describe("electron-builder signing config", () => {
       config.win,
       { config, debugLogger: { isEnabled: false } },
     ).createFilter();
-    const pinoRoll = createRequire(resolve(desktopPackageRoot, "node_modules/bb-app/package.json")).resolve("pino-roll");
+    const pinoRoll = createRequire(resolve(desktopPackageRoot, "node_modules/room-runtime/package.json")).resolve("pino-roll");
     const dateFnsRoot = dirname(createRequire(pinoRoll).resolve("date-fns/package.json"));
     const loaded = await new Promise<string>((done, fail) => {
       const child = spawn(process.execPath, [
@@ -698,7 +698,7 @@ describe("electron-builder signing config", () => {
 
   it("creates a separate nightly fork identity without enabling publication", async () => {
     const { config } = await readResolvedConfig({
-      BB_DESKTOP_RELEASE_CHANNEL: "nightly",
+      ROOM_DESKTOP_RELEASE_CHANNEL: "nightly",
     });
     const nightlyRelease = createDesktopReleaseInfo("nightly");
 
@@ -727,8 +727,8 @@ describe("electron-builder signing config", () => {
       await writeFile(resolve(packageRoot, ".cloudroom-version"), "v17\n");
       for (const channel of ["latest", "nightly"]) {
         const result = await runConfigScript({
-          BB_CLOUDROOM_STAMP: "1",
-          BB_DESKTOP_RELEASE_CHANNEL: channel,
+          ROOM_CLOUDROOM_STAMP: "1",
+          ROOM_DESKTOP_RELEASE_CHANNEL: channel,
         }, ["--ad-hoc"], packageRoot);
         expect(result.exitCode).toBe(0);
         const config = JSON.parse(result.stdout);
@@ -739,7 +739,7 @@ describe("electron-builder signing config", () => {
           : "gui-cloudroom-nightly-v17-${arch}.${ext}");
         expect(config.publish).toBeNull();
       }
-      const release = await runConfigScript({ BB_CLOUDROOM_STAMP: "1" }, [], packageRoot);
+      const release = await runConfigScript({ ROOM_CLOUDROOM_STAMP: "1" }, [], packageRoot);
       expect(release.exitCode).toBe(0);
       expect(JSON.parse(release.stdout).publish).toEqual({
         provider: "generic",
@@ -753,12 +753,12 @@ describe("electron-builder signing config", () => {
 
   it("rejects unknown desktop release channels", async () => {
     const result = await runConfigScript({
-      BB_DESKTOP_RELEASE_CHANNEL: "canary",
+      ROOM_DESKTOP_RELEASE_CHANNEL: "canary",
     });
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain(
-      "BB_DESKTOP_RELEASE_CHANNEL must be latest or nightly",
+      "ROOM_DESKTOP_RELEASE_CHANNEL must be latest or nightly",
     );
   });
 
@@ -787,7 +787,7 @@ describe("electron-builder signing config", () => {
     expect(config.mac.notarize).toBe(false);
     expect(config.mac.extraResources).toContainEqual({
       from: ".bundled-runtimes/python",
-      to: "app.asar.unpacked/node_modules/bb-app/server/dist/assets/python",
+      to: "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python",
       filter: ["**/*", "!**/__pycache__/**", "!**/*.pyc"],
     });
     expect(config.mac.extraResources).toContainEqual({ from: ".bundled-runtimes/git", to: "git" });

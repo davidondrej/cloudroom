@@ -7,9 +7,9 @@
   the _palette_ only; light/dark _mode_ is a separate per-client setting that the
   palette layers on top of.
 - **Custom themes live on disk** under the app data dir, one folder per theme:
-  `<bb-data-dir>/theme/<name>/theme.css` (the packaged app uses `~/.bb/theme/…`).
+  `<room-data-dir>/theme/<name>/theme.css` (the packaged app uses `~/.gui-cloudroom/theme/…`).
   The folder name _is_ the theme id. This mirrors how user skills live under
-  `<bb-data-dir>/skills/<name>/`.
+  `<room-data-dir>/skills/<name>/`.
 - All theme commands support `--json`.
 - Commands:
   - `room-cli theme list` — built-in and custom themes and which palette is active.
@@ -34,9 +34,9 @@
 ### Creating or editing a custom theme
 
 This is the Cloudroom habit: custom app-theme work belongs in
-`<bb-data-dir>/theme/<name>/theme.css` — never a stray `.css` file elsewhere.
+`<room-data-dir>/theme/<name>/theme.css` — never a stray `.css` file elsewhere.
 
-1. Find the directory: `room-cli theme dir` (e.g. `~/.bb/theme`).
+1. Find the directory: `room-cli theme dir` (e.g. `~/.gui-cloudroom/theme`).
 2. Write the stylesheet to `<that-dir>/<name>/theme.css` (create the folder). Use
    a name of at most 64 characters. Start with a letter or digit. After that,
    use letters, digits, dots, underscores, or hyphens. Avoid a built-in ID.

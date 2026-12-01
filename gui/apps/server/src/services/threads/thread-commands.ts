@@ -43,7 +43,10 @@ import {
 } from "./thread-execution-plan.js";
 import { clampPermissionModeToHost } from "../hosts/permission-ceiling.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
-import { resolveProviderPlanCommand } from "../providers/provider-plan-command.js";
+import {
+  getStickyPlanTurnId,
+  resolveProviderPlanCommand,
+} from "../providers/provider-plan-command.js";
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import {
   requireBridgeLaunchForProviderId,
@@ -181,15 +184,23 @@ function providerSupportsThreadArchiveForwarding(
 }
 
 function resolvePromptMode(
-  registry: ProviderRegistryService,
-  args: { input: PromptInput[]; providerId: string },
+  deps: RuntimeExecutionOptionsArgs["deps"],
+  args: { input: PromptInput[]; providerId: string; threadId: string },
 ): PromptMode | undefined {
-  const planCommand = resolveProviderPlanCommand(registry, args.providerId);
+  const planCommand = resolveProviderPlanCommand(
+    deps.providerRegistry,
+    args.providerId,
+  );
   if (planCommand === null) return undefined;
+  // Codex keeps every turn in Plan mode until the user exits it (#3077).
   return promptInputHasCommandMention(args.input, {
     trigger: planCommand.trigger,
     name: planCommand.name,
-  })
+  }) ||
+    getStickyPlanTurnId(deps.db, {
+      id: args.threadId,
+      providerId: args.providerId,
+    }) !== null
     ? "plan"
     : undefined;
 }
@@ -202,9 +213,10 @@ function toRuntimeExecutionOptions(
     permissionMode: args.execution.permissionMode,
     providerId: args.providerId,
   });
-  const promptMode = resolvePromptMode(args.deps.providerRegistry, {
+  const promptMode = resolvePromptMode(args.deps, {
     input: args.input,
     providerId: args.providerId,
+    threadId: args.threadId,
   });
   const providerOptions =
     args.deps.providerRegistry.get(args.providerId)?.deriveProviderOptions({

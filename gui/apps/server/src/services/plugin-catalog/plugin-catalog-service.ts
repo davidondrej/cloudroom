@@ -389,7 +389,7 @@ export function createPluginCatalogService(deps: {
     return {
       manifest,
       problem: compatibilityProblem({
-        sdkRange: manifest.bbPluginSdkRange,
+        sdkRange: manifest.pluginSdkRange,
       }),
     };
   }
@@ -471,7 +471,7 @@ export function createPluginCatalogService(deps: {
       manifest === null
         ? null
         : compatibilityProblem({
-            sdkRange: manifest.bbPluginSdkRange,
+            sdkRange: manifest.pluginSdkRange,
           });
     const metadata = catalogEntryMetadata({
       manifest: catalog,
@@ -935,14 +935,13 @@ export function createPluginCatalogService(deps: {
         (total, row) => total + (catalogOf(row)?.plugins.length ?? 0),
         0,
       );
+      const includedCatalogCount = bundledPlugins.filter(
+        (plugin) => plugin.autoInstall && plugin.official !== false,
+      ).length;
       return {
         pluginCount: marketplaceEntryCount,
-        includedPluginCount: bundledPlugins.filter(
-          (plugin) => plugin.autoInstall,
-        ).length,
-        optionalPluginCount:
-          marketplaceEntryCount -
-          bundledPlugins.filter((plugin) => plugin.autoInstall).length,
+        includedPluginCount: includedCatalogCount,
+        optionalPluginCount: marketplaceEntryCount - includedCatalogCount,
       };
     },
 

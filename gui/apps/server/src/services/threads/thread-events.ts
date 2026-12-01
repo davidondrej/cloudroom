@@ -31,6 +31,7 @@ import type {
   ClientTurnRequestId,
   ClientTurnLifecycleEventData,
   PromptInput,
+  PromptMode,
   ProvisioningTranscriptEntry,
   RecordedThreadExecutionOptions,
   SystemThreadProvisioningStatus,
@@ -89,6 +90,8 @@ interface ClientTurnRequestedEventArgs {
   initiator: ThreadTurnInitiator;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
+  /** Set when a Codex turn is sent in Plan mode: the next turns stay in it (#3077). */
+  promptMode?: PromptMode;
   requestMethod: "thread/start" | "turn/start";
   senderThreadId: string | null;
   source: "spawn" | "tell";
@@ -166,6 +169,7 @@ interface AppendThreadInterruptedEventArgs {
   reason: SystemThreadInterruptedReason;
   threadId: string;
   memory?: SystemThreadInterruptedEventData["memory"];
+  archived?: true;
 }
 
 const LEGACY_THREAD_START_TARGET = {
@@ -209,6 +213,14 @@ function buildClientTurnRequestedEventData(
 ): TurnRequestEventData {
   return {
     ...buildClientTurnBaseEventData(args),
+    ...(args.promptMode !== undefined
+      ? {
+          request: {
+            method: args.requestMethod,
+            params: { promptMode: args.promptMode },
+          },
+        }
+      : {}),
     requestId,
     ...(args.retryOf !== undefined
       ? {
@@ -748,6 +760,7 @@ export function appendThreadInterruptedEventInTransaction(
     data: {
       reason: args.reason,
       ...(args.memory ? { memory: args.memory } : {}),
+      ...(args.archived ? { archived: true } : {}),
     },
   });
 }

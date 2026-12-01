@@ -117,7 +117,7 @@ type PluginSidebarNavRow = {
 
 export interface BuiltInSidebarNavEntry {
   kind: "built-in";
-  pluginId: "__bb__";
+  pluginId: "__room__";
   id: string;
   title: string;
   icon: ReactNode;
@@ -148,7 +148,7 @@ export function PluginNavSidebarItems(props: {
         kind: "plugin" as const,
         pluginId:
           chrome.pluginId === AUTOMATIONS_PLUGIN_ID
-            ? "__bb__"
+            ? "__room__"
             : chrome.pluginId,
         id:
           chrome.pluginId === AUTOMATIONS_PLUGIN_ID ? "automations" : chrome.id,

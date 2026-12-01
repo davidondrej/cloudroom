@@ -76,11 +76,11 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Get its own URL, so the page can be linked to and Cloudroom's back and forward buttons work",
           "Register tabs in the panel to the right of its page, beside Cloudroom's own Browser and Terminal tabs",
           "Show a short status right after its sidebar title, with an optional hover card, through experimental_sidebarLabel",
-          "Open Cloudroom's Add project flow, the sidebar's New project, with useBbNavigate().experimental_openAddProject()",
+          "Open Cloudroom's Add project flow, the sidebar's New project, with useRoomNavigate().experimental_openAddProject()",
         ],
         apiSymbols: [
           "PluginNavPanelRegistration",
-          "BbNavigate.experimental_openAddProject",
+          "RoomNavigate.experimental_openAddProject",
         ],
         firstParty: ["Loops", "GitHub", "Tasks"],
       },
@@ -694,7 +694,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Be told to shut down cleanly before it reloads or is disabled",
           "Run one-time setup right after the user installs it with onInstall",
         ],
-        apiSymbols: ["PluginBackground", "BbPluginApi.onInstall"],
+        apiSymbols: ["PluginBackground", "RoomPluginApi.onInstall"],
         firstParty: [
           "Loops",
           "GitHub",
@@ -932,7 +932,7 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Call recheck when access is gained or lost; refreshed configuration checks availability for Machines settings, manual setup and creation banners",
           "Return { id, serverUrl, headers? }; machines attach headers to all server requests without provider-specific redemption",
           "Choose a General default; core retains the selection for each machine; automatic selection uses the first registered provider, or direct when none are registered",
-          "Use the Server URL reachable by machines setting or BB_EXTERNAL_URL fallback; the URL is not a reachability guarantee",
+          "Use the Server URL reachable by machines setting or ROOM_EXTERNAL_URL fallback; the URL is not a reachability guarantee",
           "Return { status: 'failed', message } for a user-safe recovery message; persist acquisition intent and keep credentials in secret storage; release receives key, hostId and a nullable grantId to reconcile interrupted acquisitions before enrollment",
         ],
         apiSymbols: [
@@ -1030,12 +1030,12 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Read or toggle plugin safe mode with sdk.plugins.experimental_getSafeMode and experimental_setSafeMode; safe mode stops every installed plugin that doesn't ship with Cloudroom and restores the enabled ones when it ends, reporting any that fail to start",
         ],
         apiSymbols: [
-          "BbPluginApi",
+          "RoomPluginApi",
           "PluginServerApi",
           "PluginsArea.experimental_getSafeMode",
           "PluginsArea.experimental_setSafeMode",
           "useSdk",
-          "PluginBrowserBbSdk",
+          "PluginBrowserRoomSdk",
         ],
         firstParty: [
           "Loops",
@@ -1063,10 +1063,10 @@ export const SURFACE_GROUPS: SurfaceGroup[] = [
           "Keep up to 256 KiB of JSON per namespace; a patch that would exceed it fails and leaves the namespace unchanged",
         ],
         apiSymbols: [
-          "PluginBbSdk",
+          "PluginRoomSdk",
           "PluginAgentConfigurationContext",
           "ReadonlyJsonValue",
-          "BbPluginApi",
+          "RoomPluginApi",
         ],
       },
       {

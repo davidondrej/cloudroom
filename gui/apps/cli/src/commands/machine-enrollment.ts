@@ -152,12 +152,15 @@ async function allocateDaemonPort(dataDir: string): Promise<void> {
 }
 
 async function ensureHostRuntimeReady(dataDir: string): Promise<void> {
-  const binary = join(dataDir, "npm", "bin", "bb-app");
-  await access(binary).catch(() => {
-    throw new Error(
-      `Cloudroom's host package is missing at ${binary}. Rerun the machine installer.`,
-    );
-  });
+  const binary = join(dataDir, "npm", "bin", "room-runtime");
+  const legacyBinary = join(dataDir, "npm", "bin", "bb-app");
+  await access(binary).catch(() =>
+    access(legacyBinary).catch(() => {
+      throw new Error(
+        `Cloudroom's host package is missing at ${binary}. Rerun the machine installer.`,
+      );
+    }),
+  );
   await allocateDaemonPort(dataDir);
 }
 
@@ -169,16 +172,23 @@ function resolveEnrollmentDir(
 ): string {
   const defaultSlug = new URL(bootstrapUrl).host.replace(/[^a-zA-Z0-9.-]/gu, "-");
   const dataDir = resolve(
-    env.ROOM_DATA_DIR ?? join(home, ".bb-machines", defaultSlug),
+    env.ROOM_DATA_DIR ?? join(home, ".cloudroom-machines", defaultSlug),
   );
-  if (dataDir === resolve(home, ".bb")) {
+  if (
+    dataDir === resolve(home, ".gui-cloudroom") ||
+    dataDir === resolve(home, ".bb")
+  ) {
     throw new Error(
-      "Machine enrollment cannot use the default BB data directory",
+      "Machine enrollment cannot use the default Cloudroom data directory",
     );
   }
-  if (platform === "darwin" && dirname(dataDir) !== resolve(home, ".bb-machines")) {
+  if (
+    platform === "darwin" &&
+    dirname(dataDir) !== resolve(home, ".cloudroom-machines") &&
+    dirname(dataDir) !== resolve(home, ".bb-machines")
+  ) {
     throw new Error(
-      "On macOS, machine enrollment needs a data directory inside ~/.bb-machines, where Read-only Mac access hides its keys",
+      "On macOS, machine enrollment needs a data directory inside ~/.cloudroom-machines, where Read-only Mac access hides its keys",
     );
   }
   return dataDir;
@@ -351,9 +361,13 @@ export async function enrollMachine(
   }
 
   const insecure = !isSecureOrLoopbackUrl(serverUrl);
-  if (insecure && env.BB_ALLOW_INSECURE_SERVER_URL !== "1") {
+  if (
+    insecure &&
+    env.ROOM_ALLOW_INSECURE_SERVER_URL !== "1" &&
+    env.BB_ALLOW_INSECURE_SERVER_URL !== "1"
+  ) {
     throw new Error(
-      `Refusing to send this machine's enrollment credential to ${serverUrl} over plain HTTP. Use an https:// server address, or, on a network you trust, set BB_ALLOW_INSECURE_SERVER_URL=1.`,
+      `Refusing to send this machine's enrollment credential to ${serverUrl} over plain HTTP. Use an https:// server address, or, on a network you trust, set ROOM_ALLOW_INSECURE_SERVER_URL=1.`,
     );
   }
   if (bootstrap.expiresAt <= Date.now()) {
@@ -381,7 +395,7 @@ export async function enrollMachine(
       read: async () => JSON.parse((await readFileIfPresent(envPath)) ?? "{}"),
       mutate: (current) => ({
         ...current,
-        env: { ...current.env, BB_ALLOW_INSECURE_SERVER_URL: "1" },
+        env: { ...current.env, ROOM_ALLOW_INSECURE_SERVER_URL: "1" },
       }),
     });
   }

@@ -27,7 +27,7 @@ import { CloudClaudeStrip, useCloudClaudeMissing } from "./banner/CloudClaudeStr
 import { CloudCapacityCard, CloudLimitCard, CloudQueueCard, FreePlanTip } from "@/components/CloudQueue";
 import { OneClickScans } from "@/components/ActivationChecklist";
 import { TryCloudHint } from "@/components/promptbox/TryCloudHint";
-import { CloudBranchPicker } from "./CloudBranchPicker";
+import { CloudBranchPicker, CloudEnvPicker } from "./CloudBranchPicker";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
@@ -57,7 +57,7 @@ import {
 import type {
   NewThreadRequest,
   PluginEnvironmentProviderInputsChange,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type {
   CreateThreadRequest,
   CreateExecutionInputSources,
@@ -81,7 +81,7 @@ import {
 import { useComposerTypeahead } from "@/components/thread/embedded-chat/useComposerTypeahead";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { type PluginComposerHost } from "@/components/plugin/plugin-composer-host";
-import type { ExperimentalComposerSubmitOptions } from "@get-bb/plugin-sdk";
+import type { ExperimentalComposerSubmitOptions } from "@cloudroom/plugin-sdk";
 import { newThreadEnvironmentArgsToSeed } from "@/components/plugin/new-thread-environment-seed";
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
 import { usePluginSlots } from "@/lib/plugin-slots";
@@ -242,6 +242,7 @@ export interface NewThreadComposerSubmission extends NewThreadRequest {
   pluginSubmission?: CreateThreadRequest["pluginSubmission"];
   sendAt?: number;
   cloudTarget?: "vps" | "cloud";
+  cloudEnvironmentId?: string | null;
 }
 
 export interface NewThreadComposerProps {
@@ -619,6 +620,7 @@ export function NewThreadComposer({
     projectId: string | null;
     branch: string | null;
   }>({ projectId: null, branch: null });
+  const [cloudEnvironmentId, setCloudEnvironmentId] = useState<string | null>(null);
   useEffect(() => {
     const selectCloud = () => {
       setExecutionTarget("cloud");
@@ -1932,7 +1934,7 @@ export function NewThreadComposer({
         reasoningLevel,
         permissionMode: executionTarget === "cloud" ? "full" : permissionMode,
         ...(executionTarget === "cloud"
-          ? { executionTarget, serviceTier: cloudFastSupported && threadTier ? threadTier : "default", ...(cloudBaseBranch ? { baseBranch: cloudBaseBranch } : {}), ...(vpsConnected ? { cloudTarget: wantedCloudTarget } : {}) }
+          ? { executionTarget, serviceTier: cloudFastSupported && threadTier ? threadTier : "default", ...(cloudBaseBranch ? { baseBranch: cloudBaseBranch } : {}), ...(vpsConnected ? { cloudTarget: wantedCloudTarget } : {}), ...(cloudEnvironmentId ? { cloudEnvironmentId } : {}) }
           : supportsServiceTier && serviceTier
             ? { serviceTier }
             : {}),
@@ -2013,6 +2015,7 @@ export function NewThreadComposer({
       supportsServiceTier,
       cloudFastSupported,
       cloudBaseBranch,
+      cloudEnvironmentId,
       vpsConnected,
       wantedCloudTarget,
       seededMachine,
@@ -2191,22 +2194,32 @@ export function NewThreadComposer({
             environmentProviderInputsSlot,
             machineProviderInputsSlot: machineProviderInputs.control,
             cloudInputsSlot:
-              cloudBranchPickerShown && !locks.baseBranch && projectId !== null ? (
-                <CloudBranchPicker
-                  gitlab={gitlabProject}
-                  projectId={projectId}
-                  hostId={primaryHostId}
-                  fromRemote={
-                    gitlabProject || !primaryHostId ||
-                    !findLocalPathProjectSourceForHost(
-                      projectSources,
-                      primaryHostId,
-                    )
-                  }
-                  value={cloudBaseBranch}
-                  onChange={(branch) => setCloudBranch({ projectId, branch })}
-                  disabled={environmentLocked}
-                />
+              executionTarget === "cloud" ? (
+                <>
+                  {cloudBranchPickerShown && !locks.baseBranch && projectId !== null ? (
+                    <CloudBranchPicker
+                      gitlab={gitlabProject}
+                      projectId={projectId}
+                      hostId={primaryHostId}
+                      fromRemote={
+                        gitlabProject || !primaryHostId ||
+                        !findLocalPathProjectSourceForHost(
+                          projectSources,
+                          primaryHostId,
+                        )
+                      }
+                      value={cloudBaseBranch}
+                      onChange={(branch) => setCloudBranch({ projectId, branch })}
+                      disabled={environmentLocked}
+                    />
+                  ) : null}
+                  <CloudEnvPicker
+                    enabled={executionTarget === "cloud"}
+                    value={cloudEnvironmentId}
+                    onChange={setCloudEnvironmentId}
+                    disabled={environmentLocked}
+                  />
+                </>
               ) : null,
             footer: cloudQueue ? (
               <CloudQueueCard
@@ -2437,6 +2450,7 @@ export function NewThreadComposer({
       cloudBranchPickerShown,
       gitlabProject,
       cloudBaseBranch,
+      cloudEnvironmentId,
       vps.data,
       vpsBusy,
       vpsConnected,

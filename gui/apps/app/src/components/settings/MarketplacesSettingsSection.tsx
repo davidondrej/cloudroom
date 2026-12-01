@@ -140,7 +140,7 @@ export function MarketplacesSettingsSection() {
                 </span>
                 {marketplace.official ? (
                   <Badge variant="outline" className="text-2xs font-normal">
-                    {marketplace.name === "bb-official"
+                    {marketplace.name === "room-official"
                       ? "By Cloudroom"
                       : "By BB"}
                   </Badge>

@@ -7,7 +7,7 @@ import {
   type ServiceTier,
   buildShellEnvOverrides,
   experimental_privateDataPaths as privateDataPaths,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import fs from "node:fs";
 import path from "node:path";
 import type { ReasoningEffort as CodexReasoningEffort } from "./generated/codex-app-server/schema/ReasoningEffort.js";

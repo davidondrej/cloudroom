@@ -3,7 +3,7 @@ import type {
   PluginHosts,
   PluginKvStorage,
   PluginLogger,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import {
   ShareHostNotFoundError,
   type ShareHost,

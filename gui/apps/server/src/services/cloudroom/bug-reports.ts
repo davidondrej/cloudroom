@@ -21,7 +21,7 @@ export async function reportBug(deps: AppDeps, input: { message: string; threadI
   });
   const privateProvider = thread ? privacy.isPrivateProvider(thread.providerId) : false;
   const context = {
-    app: deps.config.appVersion, cloudroom: process.env.BB_DESKTOP_VERSION ?? null, os: `${process.platform} ${release()} ${arch()}`,
+    app: deps.config.appVersion, cloudroom: process.env.ROOM_DESKTOP_VERSION ?? null, os: `${process.platform} ${release()} ${arch()}`,
     ...(thread ? {
       thread: thread.id,
       project: thread.projectId,

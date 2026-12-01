@@ -11,11 +11,11 @@ import {
   definePluginApp,
   experimental_ProviderIcon as ProviderIcon,
   experimental_useProviders as useProviders,
-  useBbNavigate,
+  useRoomNavigate,
   useRealtime,
   useRpc,
   useSdk,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   Dialog,
@@ -431,7 +431,7 @@ function SignInRow({
   rpc: Rpc;
   close: () => void;
 }) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [step, setStep] = useState<{
     sessionId: string;
     url: string;
@@ -576,7 +576,7 @@ function SignInRow({
 
 /** Cursor accounts are added with a user API key, Cursor's own way to use a second account. */
 function KeyRow({ rpc, close }: { rpc: Rpc; close: () => void }) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -643,7 +643,7 @@ function KeyRow({ rpc, close }: { rpc: Rpc; close: () => void }) {
 
 /** Antigravity accounts sign in with Google like Cloud does: the link opens, and Google shows a code to paste back. */
 function CodeRow({ rpc, close }: { rpc: Rpc; close: () => void }) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [session, setSession] = useState<{ id: string; url: string } | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);

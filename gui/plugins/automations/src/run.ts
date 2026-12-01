@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   closeAutomationRun,
@@ -35,24 +35,24 @@ import type { AutomationExecution } from "./rpc-types.js";
 type RunFailureHandler = (error: unknown) => void;
 type AgentThreadsSdk = {
   get(
-    args: Parameters<BbPluginApi["sdk"]["threads"]["get"]>[0],
+    args: Parameters<RoomPluginApi["sdk"]["threads"]["get"]>[0],
   ): Promise<unknown>;
   send(
-    args: Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0],
+    args: Parameters<RoomPluginApi["sdk"]["threads"]["send"]>[0],
   ): Promise<unknown>;
   spawn(
-    args: Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0],
+    args: Parameters<RoomPluginApi["sdk"]["threads"]["spawn"]>[0],
   ): Promise<unknown>;
   output?(
-    args: Parameters<BbPluginApi["sdk"]["threads"]["output"]>[0],
+    args: Parameters<RoomPluginApi["sdk"]["threads"]["output"]>[0],
   ): Promise<{ output?: string | null }>;
   events?: {
     list(
-      args: Parameters<BbPluginApi["sdk"]["threads"]["events"]["list"]>[0],
+      args: Parameters<RoomPluginApi["sdk"]["threads"]["events"]["list"]>[0],
     ): Promise<unknown>;
   };
 };
-export type AgentRunApi = Pick<BbPluginApi, "realtime" | "log"> & {
+export type AgentRunApi = Pick<RoomPluginApi, "realtime" | "log"> & {
   sdk: FallbackSdk & { threads: AgentThreadsSdk };
 };
 
@@ -302,7 +302,7 @@ export async function executeAgentRun(
 function unanswered(error: unknown): boolean {
   return (
     error instanceof TypeError ||
-    (error instanceof Error && error.name === "BbRequestTimeoutError") ||
+    (error instanceof Error && error.name === "RoomRequestTimeoutError") ||
     hostTimedOut(error)
   );
 }
@@ -329,7 +329,7 @@ function linkSpawnedThread(
 }
 
 function settleDispatchFailure(
-  room: Pick<BbPluginApi, "log">,
+  room: Pick<RoomPluginApi, "log">,
   db: Db,
   args: AgentRunArgs,
   error: unknown,
@@ -442,7 +442,7 @@ async function reuseTargetThreadForRun(
 }
 
 function closeRunForUnusableTargetThread(
-  room: Pick<BbPluginApi, "log">,
+  room: Pick<RoomPluginApi, "log">,
   db: Db,
   args: AgentRunArgs & { targetThreadId: string; detail: string },
 ): void {
@@ -463,7 +463,7 @@ function closeRunForUnusableTargetThread(
 }
 
 export async function executeScriptRun(
-  room: Pick<BbPluginApi, "realtime" | "log">,
+  room: Pick<RoomPluginApi, "realtime" | "log">,
   db: Db,
   args: {
     pluginDataDir: string;
@@ -609,6 +609,7 @@ type TurnEvent = {
   data: {
     status?: string;
     reason?: string;
+    archived?: boolean;
     parentToolCallId?: string;
     clientRequestId?: string;
     requestId?: string;
@@ -689,8 +690,8 @@ async function stoppedRunSkip(
       end?.data.status === "interrupted" ? stop?.data.reason : null;
     if (reason !== "manual-stop" && reason !== "memory-limit") return null;
     const archived =
-      live && reason === "manual-stop" &&
-      (await archiveAfterReport(room, run.id, threadId, stop?.createdAt));
+      live && reason === "manual-stop" && stop?.data.archived === true &&
+      (await archiveAfterReport(room, run.id, threadId));
     if (archived) return null;
     return {
       status: "skipped",
@@ -703,18 +704,16 @@ async function stoppedRunSkip(
   }
 }
 
-/** The stop came from archiving the thread (#1561): archive marks it archived, then stops it, so `archivedAt` is at
- *  or before the stop. And the run's own report (ADR 0298) is saved, by run ID. Unreadable or over 3 s: false. */
+/** The stop came from archiving the thread (#1561), as its event says (#2880: not a Stop during a self-archive's wait),
+ *  the thread is still archived, and the run's own report (ADR 0298) is saved, by run ID. Unreadable or over 3 s: false. */
 async function archiveAfterReport(
   room: AgentRunApi,
   runId: string,
   threadId: string,
-  stoppedAt: number | undefined,
 ): Promise<boolean> {
   const check = async () => {
     const thread = sdkThreadSchema.parse(await room.sdk.threads.get({ threadId }));
     if (thread.deletedAt !== null || thread.archivedAt === null) return false;
-    if (stoppedAt === undefined || thread.archivedAt > stoppedAt) return false;
     return (await savedReports(room, [runId], [])).runs.has(runId);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -832,7 +831,7 @@ async function reconcileOutcome(
 }
 
 export function resumeAutomationsForUnarchivedThread(
-  room: Pick<BbPluginApi, "realtime" | "log">,
+  room: Pick<RoomPluginApi, "realtime" | "log">,
   db: Db,
   threadId: string,
 ): void {
@@ -886,7 +885,7 @@ export async function reconcileArchivePausedAutomations(
 }
 
 export function disableAutomationsForDeletedThreadEvent(
-  room: Pick<BbPluginApi, "realtime">,
+  room: Pick<RoomPluginApi, "realtime">,
   db: Db,
   threadId: string,
 ): void {

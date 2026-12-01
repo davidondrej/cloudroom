@@ -5,12 +5,12 @@ import { buildAutomationEditThreadPrompt } from "@cloudroom/shared-ui/resource-e
 import {
   definePluginApp,
   experimental_useProviders as useProviders,
-  useBbNavigate,
+  useRoomNavigate,
   useRealtime,
   useRpc,
   useSdk,
   type PluginNavPanelProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import type { automationRpcContract } from "./src/rpc.js";
 import { toast } from "sonner";
 import type {
@@ -215,7 +215,7 @@ function useOverview(): {
 
 function useReview(): LoopReviewState {
   const rpc = useRpc<typeof automationRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [state, setState] = useState<{
     data: ReviewResponse | null;
     error: string | null;
@@ -469,7 +469,7 @@ function DeleteAutomationDialog({
 function useTemplates(onAdded: () => void): LoopTemplatesState {
   const rpc = useRpc<typeof automationRpcContract>();
   const sdk = useSdk();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const { providers } = useProviders();
   const [projects, setProjects] = useState(lastLoaded.projects);
   const [plan, setPlan] = useState(lastLoaded.plan);
@@ -626,7 +626,7 @@ function OverviewView({
   openRoute: DetailRoute | null;
   onCloseRoute: () => void;
 }) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const sdk = useSdk();
   const { entries, error, refetch } = useOverview();
   const cloud = useCloudAutomations();
@@ -833,7 +833,7 @@ function LocalLoopDialog({
   onClose: () => void;
 }) {
   const rpc = useRpc<typeof automationRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const { automation, error, refetch } = useAutomation(route);
   const ownRuns = useRuns(route);
   const mutations = useMutations();
@@ -1094,7 +1094,7 @@ function AutomationsPageFrame({
 }
 
 function AutomationsPanel({ subPath }: PluginNavPanelProps) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const parsedRoute = useMemo(() => parseSubPath(subPath), [subPath]);
   const collectionMode: AutomationCollectionMode =
     subPath === "review" || subPath === "templates" || subPath === "scans"

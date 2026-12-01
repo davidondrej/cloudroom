@@ -5,7 +5,7 @@ import type {
   PluginRpcContract,
   StandardSchemaV1,
   StandardSchemaV1Result,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type { JsonValue } from "@cloudroom/domain";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";

@@ -47,7 +47,7 @@ import {
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { usePluginSlots } from "@/lib/plugin-slots";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { PluginMachineServerAccessNotice } from "@/components/machines/MachineServerAccessNotice";
 import { invalidateMachineProviders } from "@/hooks/cache-owners/system-cache-effects";
 import {
@@ -484,7 +484,7 @@ export function PluginSettingsForm({ pluginId }: { pluginId: string }) {
     return (
       <div className="flex items-center justify-between gap-3" role="alert">
         <p className="min-w-0 break-words text-xs text-destructive">
-          {viewQuery.error instanceof BbHttpError
+          {viewQuery.error instanceof RoomHttpError
             ? getMutationErrorMessage({
                 error: viewQuery.error,
                 fallbackMessage: SETTINGS_LOAD_FAILED,

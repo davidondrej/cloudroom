@@ -946,6 +946,7 @@ describe("active thread disconnect reconciliation triggers", () => {
           activeThreadIds: [thread.id],
           turnEndedThreadIds: [thread.id],
           hostId: host.id,
+          sessionId,
           sameDaemonInstance: true,
         });
       await listEnded();

@@ -156,7 +156,7 @@ function pushEntry(id, names) {
   );
 }
 pushEntry(
-  "@get-bb/plugin-sdk/app",
+  "@cloudroom/plugin-sdk/app",
   await sourceModuleExports(
     path.join(scriptDir, "..", "..", "plugin-sdk", "src", "app.ts"),
   ),

@@ -253,18 +253,19 @@ export const showingEarlier = new Set<string>();
 /** A status change is new activity only as on Local: a turn ended, or anything failed (a start that never ran needs the user too).
  *  A wake (starting, then idle) or a stop moves nothing in the sidebar and shows no unread dot. `at`: Core's time for the
  *  change, which may be long before the app saw it (the Mac slept). */
-export function saveStatus(db: DbQueryConnection, threadId: string, status: typeof threads.$inferSelect["status"], cloud?: CloudFailure, at?: number): void {
+export function saveStatus(db: DbQueryConnection, threadId: string, status: typeof threads.$inferSelect["status"], cloud?: CloudFailure, at?: number): boolean {
   const before = db.select({ status: threads.status }).from(threads).where(eq(threads.id, threadId)).get();
-  if (!before || before.status === status) return;
+  if (!before || before.status === status) return false;
   const now = Date.now(), attention = status === "error" || statusTransitionNeedsAttention({ currentStatus: before.status, newStatus: status });
   const thread = db.update(threads).set({ status, updatedAt: now, ...(attention ? { latestAttentionAt: now } : {}) })
     .where(and(eq(threads.id, threadId), eq(threads.status, before.status))).returning().get();
-  if (!thread || showingEarlier.has(thread.id)) return;
+  if (!thread || showingEarlier.has(thread.id)) return false;
   emitPluginThreadStatusEntered(thread);
   notePlanLimitStatus(thread.id, thread.status, at);
-  if (thread.status !== "error" || cloudTurnsElsewhere.has(thread.id)) return;
+  if (thread.status !== "error" || cloudTurnsElsewhere.has(thread.id)) return true;
   // Noted now, by Core's reason and clock: a catch-up after the Mac slept replays the limit and its resume together.
   if (cloud?.message?.includes(CORE_PLAN_LIMIT)) notePlanLimit(thread.id, { provider: thread.providerId, execution: "cloud_sandbox", child: thread.parentThreadId !== null }, at);
   else notePlanLimitEnded(thread.id);
   noteTurnFailed(thread.id, cloud);
+  return true;
 }

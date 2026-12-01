@@ -181,7 +181,7 @@ const systemVersion = {
   source: "npm",
   updateAvailable: false,
   isDevelopment: false,
-  upgradeCommand: "npx bb-app@latest",
+  upgradeCommand: "npx room-runtime@latest",
 } satisfies SystemVersionResponse;
 
 const systemProviders = [

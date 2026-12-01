@@ -91,6 +91,9 @@ importers:
       '@cloudroom/host-daemon-contract':
         specifier: workspace:*
         version: link:../../packages/host-daemon-contract
+      '@cloudroom/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
       '@cloudroom/sdk':
         specifier: workspace:*
         version: link:../../packages/sdk
@@ -112,9 +115,6 @@ importers:
       '@fontsource-variable/inter':
         specifier: ^5.2.8
         version: 5.2.8
-      '@get-bb/plugin-sdk':
-        specifier: workspace:*
-        version: link:../../packages/plugin-sdk
       '@hugeicons/core-free-icons':
         specifier: ^4.1.3
         version: 4.1.3
@@ -281,12 +281,12 @@ importers:
       babel-plugin-react-compiler:
         specifier: ^1.0.0
         version: 1.0.0
-      bb-plugin-automations:
-        specifier: workspace:*
-        version: link:../../plugins/automations
       oniguruma-to-es:
         specifier: ^4.3.4
         version: 4.3.4(patch_hash=c894e70dbf504d1ae06fcd4e714310092460e78f6804ab489ed066c151ee2817)
+      room-plugin-automations:
+        specifier: workspace:*
+        version: link:../../plugins/automations
       sharp:
         specifier: ^0.34.5
         version: 0.34.5
@@ -400,12 +400,12 @@ importers:
       '@cloudroom/host-daemon-contract':
         specifier: workspace:*
         version: link:../../packages/host-daemon-contract
-      bb-app:
-        specifier: workspace:*
-        version: link:../../packages/bb-app
       electron-updater:
         specifier: ^6.8.11
         version: 6.8.11
+      room-runtime:
+        specifier: workspace:*
+        version: link:../../packages/room-runtime
       ws:
         specifier: ^8.19.0
         version: 8.21.0
@@ -509,9 +509,6 @@ importers:
       '@parcel/watcher':
         specifier: 2.5.6
         version: 2.5.6
-      bb-environment-provider-host:
-        specifier: workspace:*
-        version: link:../../packages/environment-provider-host
       node-pty:
         specifier: 1.2.0-beta.15
         version: 1.2.0-beta.15
@@ -521,6 +518,9 @@ importers:
       proper-lockfile:
         specifier: ^4.1.2
         version: 4.1.2
+      room-environment-provider-host:
+        specifier: workspace:*
+        version: link:../../packages/environment-provider-host
       ws:
         specifier: ^8.19.0
         version: 8.21.0
@@ -591,6 +591,9 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
+      '@cloudroom/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
       '@cloudroom/process-utils':
         specifier: workspace:*
         version: link:../../packages/process-utils
@@ -612,9 +615,6 @@ importers:
       '@earendil-works/pi-ai':
         specifier: 0.84.0
         version: 0.84.0(@modelcontextprotocol/sdk@1.32.1(zod@4.6.7))(ws@8.21.0)(zod@4.6.7)
-      '@get-bb/plugin-sdk':
-        specifier: workspace:*
-        version: link:../../packages/plugin-sdk
       '@hono/node-server':
         specifier: ^2.1.3
         version: 2.1.9(hono@4.13.16)
@@ -725,7 +725,7 @@ importers:
 
   examples/plugins/composer-customization:
     devDependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../../packages/plugin-sdk
       '@types/react':
@@ -740,19 +740,19 @@ importers:
 
   examples/plugins/content-script:
     devDependencies:
+      '@cloudroom/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../../packages/plugin-sdk
       '@cloudroom/tsconfig':
         specifier: workspace:*
         version: link:../../../packages/tsconfig
-      '@get-bb/plugin-sdk':
-        specifier: workspace:*
-        version: link:../../../packages/plugin-sdk
       typescript:
         specifier: npm:@typescript/typescript6@^6.0.2
         version: '@typescript/typescript6@6.0.2'
 
   examples/plugins/echo-provider:
     dependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../../packages/plugin-sdk
       zod:
@@ -768,7 +768,7 @@ importers:
 
   examples/plugins/replacement-lab-alpha:
     devDependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../../packages/plugin-sdk
       '@types/react':
@@ -783,7 +783,7 @@ importers:
 
   examples/plugins/replacement-lab-beta:
     devDependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../../packages/plugin-sdk
       '@types/react':
@@ -798,7 +798,7 @@ importers:
 
   examples/plugins/sidebar-navigation:
     devDependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../../packages/plugin-sdk
       '@types/react':
@@ -813,7 +813,7 @@ importers:
 
   examples/plugins/slack-bot:
     devDependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../../packages/plugin-sdk
       '@types/node':
@@ -825,7 +825,7 @@ importers:
 
   examples/plugins/thread-chat-demo:
     devDependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../../packages/plugin-sdk
       '@types/react':
@@ -856,15 +856,15 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../plugin-build
+      '@cloudroom/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
       '@cloudroom/test-helpers':
         specifier: workspace:*
         version: link:../test-helpers
       '@cloudroom/tsconfig':
         specifier: workspace:*
         version: link:../tsconfig
-      '@get-bb/plugin-sdk':
-        specifier: workspace:*
-        version: link:../plugin-sdk
       '@types/node':
         specifier: ^22.0.0
         version: 22.19.10
@@ -878,178 +878,135 @@ importers:
         specifier: ^4.1.1
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.10)(jsdom@29.0.1(@noble/hashes@2.4.0))(vite@8.1.7(@types/node@22.19.10)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.1)(yaml@2.9.0))
 
-  packages/bb-app:
-    dependencies:
-      '@parcel/watcher':
-        specifier: 2.5.6
-        version: 2.5.6
-      better-sqlite3:
-        specifier: 13.0.3
-        version: 13.0.3
-      fs-native-extensions:
-        specifier: 1.5.0
-        version: 1.5.0
-      hono:
-        specifier: ^4.13.16
-        version: 4.13.16
-      jiti:
-        specifier: ^2.6.1
-        version: 2.7.0
-      node-pty:
-        specifier: 1.2.0-beta.15
-        version: 1.2.0-beta.15
-      npm:
-        specifier: 11.21.2
-        version: 11.21.2
-      pino-roll:
-        specifier: ^4.0.0
-        version: 4.0.0
-      zod:
-        specifier: 4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@cloudroom/config':
-        specifier: workspace:*
-        version: link:../config
-      '@cloudroom/tsconfig':
-        specifier: workspace:*
-        version: link:../tsconfig
-      '@types/node':
-        specifier: ^22.0.0
-        version: 22.19.10
-      typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
-        version: '@typescript/typescript6@6.0.2'
-      vitest:
-        specifier: ^4.1.1
-        version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.10)(jsdom@29.0.1(@noble/hashes@2.4.0))(vite@8.1.7(@types/node@22.19.10)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.1)(yaml@2.9.0))
-
   packages/bundled-plugins:
     dependencies:
-      bb-plugin-accounts:
+      room-plugin-accounts:
         specifier: workspace:*
         version: link:../../plugins/accounts
-      bb-plugin-ask-user-question:
+      room-plugin-ask-user-question:
         specifier: workspace:*
         version: link:../../plugins/ask-user-question
-      bb-plugin-automations:
+      room-plugin-automations:
         specifier: workspace:*
         version: link:../../plugins/automations
-      bb-plugin-cloudroom-guide:
+      room-plugin-backup-login:
+        specifier: workspace:*
+        version: link:../../plugins/backup-login
+      room-plugin-cloudroom-guide:
         specifier: workspace:*
         version: link:../../plugins/cloudroom-guide
-      bb-plugin-computer-use:
+      room-plugin-computer-use:
         specifier: workspace:*
         version: link:../../plugins/computer-use
-      bb-plugin-connect:
+      room-plugin-connect:
         specifier: workspace:*
         version: link:../../plugins/connect
-      bb-plugin-custom-instructions:
+      room-plugin-custom-instructions:
         specifier: workspace:*
         version: link:../../plugins/custom-instructions
-      bb-plugin-director:
+      room-plugin-director:
         specifier: workspace:*
         version: link:../../plugins/director
-      bb-plugin-drafts:
+      room-plugin-drafts:
         specifier: workspace:*
         version: link:../../plugins/drafts
-      bb-plugin-environment-git-worktree:
+      room-plugin-environment-git-worktree:
         specifier: workspace:*
         version: link:../../plugins/environment-git-worktree
-      bb-plugin-environment-personal-workspace:
+      room-plugin-environment-personal-workspace:
         specifier: workspace:*
         version: link:../../plugins/environment-personal-workspace
-      bb-plugin-environment-project-checkout:
+      room-plugin-environment-project-checkout:
         specifier: workspace:*
         version: link:../../plugins/environment-project-checkout
-      bb-plugin-github:
+      room-plugin-github:
         specifier: workspace:*
         version: link:../../plugins/github
-      bb-plugin-gpu:
+      room-plugin-gpu:
         specifier: workspace:*
         version: link:../../plugins/gpu
-      bb-plugin-inline-vis:
+      room-plugin-inline-vis:
         specifier: workspace:*
         version: link:../../plugins/inline-vis
-      bb-plugin-internet-watch:
+      room-plugin-internet-watch:
         specifier: workspace:*
         version: link:../../plugins/internet-watch
-      bb-plugin-keep-awake:
+      room-plugin-keep-awake:
         specifier: workspace:*
         version: link:../../plugins/keep-awake
-      bb-plugin-machine-ssh:
+      room-plugin-machine-ssh:
         specifier: workspace:*
         version: link:../../plugins/machine-ssh
-      bb-plugin-monaco-editor:
+      room-plugin-monaco-editor:
         specifier: workspace:*
         version: link:../../plugins/monaco-editor
-      bb-plugin-organization:
+      room-plugin-organization:
         specifier: workspace:*
         version: link:../../plugins/organization
-      bb-plugin-pdf-preview:
+      room-plugin-pdf-preview:
         specifier: workspace:*
         version: link:../../plugins/pdf-preview
-      bb-plugin-plugin-api-docs:
+      room-plugin-plugin-api-docs:
         specifier: workspace:*
         version: link:../../plugins/plugin-api-docs
-      bb-plugin-plugin-api-tester:
+      room-plugin-plugin-api-tester:
         specifier: workspace:*
         version: link:../../plugins/plugin-api-tester
-      bb-plugin-provider-acp:
+      room-plugin-provider-acp:
         specifier: workspace:*
         version: link:../../plugins/provider-acp
-      bb-plugin-provider-claude-code:
+      room-plugin-provider-claude-code:
         specifier: workspace:*
         version: link:../../plugins/provider-claude-code
-      bb-plugin-provider-cloudroom-agent:
+      room-plugin-provider-cloudroom-agent:
         specifier: workspace:*
         version: link:../../plugins/provider-cloudroom-agent
-      bb-plugin-provider-codex:
+      room-plugin-provider-codex:
         specifier: workspace:*
         version: link:../../plugins/provider-codex
-      bb-plugin-provider-pi:
+      room-plugin-provider-pi:
         specifier: workspace:*
         version: link:../../plugins/provider-pi
-      bb-plugin-provider-retry:
+      room-plugin-provider-retry:
         specifier: workspace:*
         version: link:../../plugins/provider-retry
-      bb-plugin-provider-usage:
+      room-plugin-provider-usage:
         specifier: workspace:*
         version: link:../../plugins/provider-usage
-      bb-plugin-push-notifications:
+      room-plugin-push-notifications:
         specifier: workspace:*
         version: link:../../plugins/push-notifications
-      bb-plugin-repo-sync:
+      room-plugin-repo-sync:
         specifier: workspace:*
         version: link:../../plugins/repo-sync
-      bb-plugin-scheduled-send:
+      room-plugin-scheduled-send:
         specifier: workspace:*
         version: link:../../plugins/scheduled-send
-      bb-plugin-secrets:
+      room-plugin-secrets:
         specifier: workspace:*
         version: link:../../plugins/secrets
-      bb-plugin-shared-projects:
+      room-plugin-shared-projects:
         specifier: workspace:*
         version: link:../../plugins/shared-projects
-      bb-plugin-side-chat:
+      room-plugin-side-chat:
         specifier: workspace:*
         version: link:../../plugins/side-chat
-      bb-plugin-snippets:
+      room-plugin-snippets:
         specifier: workspace:*
         version: link:../../plugins/snippets
-      bb-plugin-tasks:
+      room-plugin-tasks:
         specifier: workspace:*
         version: link:../../plugins/tasks
-      bb-plugin-theme-preview:
+      room-plugin-theme-preview:
         specifier: workspace:*
         version: link:../../plugins/theme-preview
-      bb-plugin-time-in-cloudroom:
+      room-plugin-time-in-cloudroom:
         specifier: workspace:*
         version: link:../../plugins/time-in-cloudroom
-      bb-plugin-wallpaper:
+      room-plugin-wallpaper:
         specifier: workspace:*
         version: link:../../plugins/wallpaper
-      bb-plugin-workflows:
+      room-plugin-workflows:
         specifier: workspace:*
         version: link:../../plugins/workflows
 
@@ -1221,7 +1178,7 @@ importers:
 
   packages/environment-provider-host:
     dependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../plugin-sdk
       zod:
@@ -1330,7 +1287,7 @@ importers:
       '@cloudroom/process-utils':
         specifier: workspace:*
         version: link:../process-utils
-      bb-environment-provider-host:
+      room-environment-provider-host:
         specifier: workspace:*
         version: link:../environment-provider-host
     devDependencies:
@@ -1439,12 +1396,12 @@ importers:
       '@cloudroom/domain':
         specifier: workspace:*
         version: link:../domain
+      '@cloudroom/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
       '@cloudroom/process-utils':
         specifier: workspace:*
         version: link:../process-utils
-      '@get-bb/plugin-sdk':
-        specifier: workspace:*
-        version: link:../plugin-sdk
       npm:
         specifier: 11.21.2
         version: 11.21.2
@@ -1764,6 +1721,52 @@ importers:
         specifier: workspace:*
         version: link:../thread-view
     devDependencies:
+      '@cloudroom/tsconfig':
+        specifier: workspace:*
+        version: link:../tsconfig
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.19.10
+      typescript:
+        specifier: npm:@typescript/typescript6@^6.0.2
+        version: '@typescript/typescript6@6.0.2'
+      vitest:
+        specifier: ^4.1.1
+        version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.10)(jsdom@29.0.1(@noble/hashes@2.4.0))(vite@8.1.7(@types/node@22.19.10)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.1)(yaml@2.9.0))
+
+  packages/room-runtime:
+    dependencies:
+      '@parcel/watcher':
+        specifier: 2.5.6
+        version: 2.5.6
+      better-sqlite3:
+        specifier: 13.0.3
+        version: 13.0.3
+      fs-native-extensions:
+        specifier: 1.5.0
+        version: 1.5.0
+      hono:
+        specifier: ^4.13.16
+        version: 4.13.16
+      jiti:
+        specifier: ^2.6.1
+        version: 2.7.0
+      node-pty:
+        specifier: 1.2.0-beta.15
+        version: 1.2.0-beta.15
+      npm:
+        specifier: 11.21.2
+        version: 11.21.2
+      pino-roll:
+        specifier: ^4.0.0
+        version: 4.0.0
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@cloudroom/config':
+        specifier: workspace:*
+        version: link:../config
       '@cloudroom/tsconfig':
         specifier: workspace:*
         version: link:../tsconfig
@@ -2126,7 +2129,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -2160,7 +2163,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2209,7 +2212,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@radix-ui/react-dialog':
@@ -2258,12 +2261,43 @@ importers:
         specifier: ^4.1.1
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.10)(jsdom@29.0.1(@noble/hashes@2.4.0))(vite@8.1.7(@types/node@22.19.10)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.1)(yaml@2.9.0))
 
+  plugins/backup-login:
+    dependencies:
+      '@cloudroom/shared-ui':
+        specifier: workspace:*
+        version: link:../../packages/shared-ui
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@cloudroom/plugin-build':
+        specifier: workspace:*
+        version: link:../../packages/plugin-build
+      '@cloudroom/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+      '@types/node':
+        specifier: ^22.0.0
+        version: 22.19.10
+      '@types/react':
+        specifier: ^19.0.0
+        version: 19.2.13
+      react:
+        specifier: ^19.0.0
+        version: 19.2.4
+      typescript:
+        specifier: npm:@typescript/typescript6@^6.0.2
+        version: '@typescript/typescript6@6.0.2'
+      vitest:
+        specifier: ^4.1.1
+        version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.19.10)(jsdom@29.0.1(@noble/hashes@2.4.0))(vite@8.1.7(@types/node@22.19.10)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.1)(yaml@2.9.0))
+
   plugins/cloudroom-guide:
     devDependencies:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -2288,7 +2322,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2343,7 +2377,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@radix-ui/react-dialog':
@@ -2395,7 +2429,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -2423,7 +2457,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -2454,7 +2488,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2487,7 +2521,7 @@ importers:
 
   plugins/environment-git-worktree:
     dependencies:
-      bb-environment-provider-host:
+      room-environment-provider-host:
         specifier: workspace:*
         version: link:../../packages/environment-provider-host
       zod:
@@ -2497,7 +2531,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2534,7 +2568,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -2555,7 +2589,7 @@ importers:
       '@cloudroom/shared-ui':
         specifier: workspace:*
         version: link:../../packages/shared-ui
-      bb-environment-provider-host:
+      room-environment-provider-host:
         specifier: workspace:*
         version: link:../../packages/environment-provider-host
       zod:
@@ -2565,7 +2599,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2605,7 +2639,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@radix-ui/react-dialog':
@@ -2654,7 +2688,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2694,7 +2728,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2727,7 +2761,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -2755,7 +2789,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -2783,7 +2817,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -2808,7 +2842,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2857,7 +2891,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -2881,7 +2915,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2918,7 +2952,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/react':
@@ -2936,7 +2970,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -2966,7 +3000,7 @@ importers:
 
   plugins/provider-acp:
     dependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       smol-toml:
@@ -2997,7 +3031,7 @@ importers:
       '@anthropic-ai/claude-agent-sdk':
         specifier: ^0.3.245
         version: 0.3.245(@anthropic-ai/sdk@0.93.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.1(zod@4.6.7))(zod@4.6.7)
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@modelcontextprotocol/sdk':
@@ -3031,10 +3065,10 @@ importers:
 
   plugins/provider-cloudroom-agent:
     dependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
-      bb-plugin-provider-pi:
+      room-plugin-provider-pi:
         specifier: workspace:*
         version: link:../provider-pi
     devDependencies:
@@ -3050,7 +3084,7 @@ importers:
 
   plugins/provider-codex:
     dependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       undici:
@@ -3081,12 +3115,12 @@ importers:
 
   plugins/provider-pi:
     dependencies:
+      '@cloudroom/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
       '@cloudroom/shared-ui':
         specifier: workspace:*
         version: link:../../packages/shared-ui
-      '@get-bb/plugin-sdk':
-        specifier: workspace:*
-        version: link:../../packages/plugin-sdk
       zod:
         specifier: 4.6.7
         version: 4.6.7
@@ -3146,7 +3180,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -3180,7 +3214,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -3220,7 +3254,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -3263,7 +3297,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -3291,7 +3325,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -3340,7 +3374,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -3371,7 +3405,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -3405,7 +3439,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -3448,7 +3482,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -3518,7 +3552,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -3561,7 +3595,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@radix-ui/react-dialog':
@@ -3609,7 +3643,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -3637,7 +3671,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@types/node':
@@ -3680,7 +3714,7 @@ importers:
       '@cloudroom/plugin-build':
         specifier: workspace:*
         version: link:../../packages/plugin-build
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       '@testing-library/react':
@@ -3802,7 +3836,7 @@ importers:
 
   tests/scripted-echo-provider:
     dependencies:
-      '@get-bb/plugin-sdk':
+      '@cloudroom/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
       zod:

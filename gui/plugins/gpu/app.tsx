@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { definePluginApp, experimental_Icon as Icon, type PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_Icon as Icon, type PluginPendingInteractionProps } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { APPROVAL_RENDERER_ID, approvalPayloadSchema } from "./contract.js";
 

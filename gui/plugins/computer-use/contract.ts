@@ -1,4 +1,4 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 export const APPROVAL_RENDERER_ID = "computer-use-approval";

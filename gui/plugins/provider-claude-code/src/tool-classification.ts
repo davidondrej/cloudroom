@@ -10,7 +10,7 @@ import {
   experimental_webSearchPresentation as webSearchPresentation,
   toOptionalRecord,
   toOptionalString,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import {
   builtinToolPresentation,
@@ -38,9 +38,11 @@ export interface ClaudeInjectedTool {
   presentation?: DeltaPresentation;
 }
 
-export const ROOM_BRIDGE_MCP_SERVER_NAME = "bb-bridge";
+export const ROOM_BRIDGE_MCP_SERVER_NAME = "room-bridge";
 
-const ROOM_TOOL_SERVER = "bb";
+const LEGACY_BRIDGE_MCP_SERVER_NAME = "bb-bridge";
+
+const ROOM_TOOL_SERVER = "room";
 
 const claudeBackgroundFlagSchema = z
   .object({ run_in_background: z.boolean().optional() })
@@ -455,7 +457,10 @@ export function classifyClaudeToolUse(args: {
       if (mcp === null) {
         return genericTool(toolName, input);
       }
-      if (mcp.server === ROOM_BRIDGE_MCP_SERVER_NAME) {
+      if (
+        mcp.server === ROOM_BRIDGE_MCP_SERVER_NAME ||
+        mcp.server === LEGACY_BRIDGE_MCP_SERVER_NAME
+      ) {
         return roomTool(mcp.tool, input, args.injectedTools.get(mcp.tool));
       }
       return mcpTool(toolName, mcp.server, mcp.tool, input);

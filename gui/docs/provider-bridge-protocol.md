@@ -594,7 +594,7 @@ must not leak their own inherited env downward (#1366, #1545).
 
 ## Record mode
 
-Set `BB_PROVIDER_BRIDGE_RECORD_DIR` to a directory and every bridge process
+Set `ROOM_PROVIDER_BRIDGE_RECORD_DIR` to a directory and every bridge process
 tees the lines that cross its two boundaries into NDJSON files. The bootstrap
 (`bridge-worker-entry.ts`) records the runtime wire for every bridge, first-
 or third-party. A bridge that spawns its provider child records the provider

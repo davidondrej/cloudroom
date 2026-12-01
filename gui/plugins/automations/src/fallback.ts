@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { MODEL_LEVELS } from "@cloudroom/domain";
 import {
   listAutomationRuns,
@@ -14,9 +14,9 @@ import type {
 
 type AgentExecution = Extract<AutomationExecution, { mode: "agent" }>;
 export type FallbackSdk = {
-  system?: Pick<BbPluginApi["sdk"]["system"], "usageLimits" | "providerStates">;
-  cloudroom?: Pick<BbPluginApi["sdk"]["cloudroom"], "automations"> &
-    Partial<Pick<BbPluginApi["sdk"]["cloudroom"], "status">>;
+  system?: Pick<RoomPluginApi["sdk"]["system"], "usageLimits" | "providerStates">;
+  cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
+    Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "status">>;
   threads: {
     get?(args: { threadId: string }): Promise<unknown>;
     stop?(args: { threadId: string }): Promise<unknown>;

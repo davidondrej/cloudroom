@@ -18,7 +18,7 @@ import {
 } from "./RemotePathBrowser";
 
 vi.mock("@/lib/sdk", () => ({
-  BbHttpError: class BbHttpError extends Error {},
+  RoomHttpError: class RoomHttpError extends Error {},
   sdk: {
     files: { mkdir: vi.fn() },
     hosts: { directory: vi.fn() },

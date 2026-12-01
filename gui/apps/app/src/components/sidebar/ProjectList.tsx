@@ -61,7 +61,7 @@ import { useRenderedSectionThreadDnd } from "./useRenderedSectionThreadDnd";
 import { getRootComposeRoutePath } from "@/lib/route-paths";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -482,7 +482,7 @@ function getSectionMutationErrorMessage(
   error: unknown,
   fallbackMessage: string,
 ): string {
-  if (error instanceof BbHttpError && error.code === "section_name_conflict") {
+  if (error instanceof RoomHttpError && error.code === "section_name_conflict") {
     return "Section name already exists.";
   }
   return getMutationErrorMessage({ error, fallbackMessage });

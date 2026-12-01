@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => ({ list: vi.fn() }));
 vi.mock("@/lib/sdk", async () => {
   const actual = await import("@cloudroom/sdk/browser");
   return {
-    BbHttpError: actual.BbHttpError,
+    RoomHttpError: actual.RoomHttpError,
     sdk: { system: { uiPreferences: { list: mocks.list } } },
   };
 });

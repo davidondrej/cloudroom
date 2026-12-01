@@ -21,7 +21,10 @@ export type MoreHarness = "pi" | "acp-hermes-agent" | "t3code" | "conductor";
 
 const APPS: Record<MoreHarness, string> = { pi: "Pi", "acp-hermes-agent": "Hermes Agent", t3code: "T3 Code", conductor: "Conductor" };
 const piAgentDir = () => process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
-const piBridgeDir = () => process.env.BB_PI_BRIDGE_SESSION_DIR?.trim() || join(homedir(), ".bb", "pi-bridge-sessions");
+const piBridgeDir = () =>
+  process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
+  process.env.BB_PI_BRIDGE_SESSION_DIR?.trim() ||
+  join(homedir(), ".gui-cloudroom", "pi-bridge-sessions");
 const hermesDb = () => join(hermesHome(), "state.db");
 const t3Db = () => join(process.env.T3CODE_HOME?.trim() || join(homedir(), ".t3"), "userdata", "statev2.sqlite");
 const T3_HARNESSES: Record<string, string> = { claudeAgent: "claude-code", codex: "codex", cursor: "acp-cursor", opencode: "acp-opencode", grok: "acp-grok", pi: "pi" };

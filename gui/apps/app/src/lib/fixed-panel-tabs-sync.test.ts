@@ -25,7 +25,7 @@ import {
   useRemoveFixedRightTerminalTab,
   useUpdateFixedPanelTabsState,
 } from "@/components/right-panel/store/panel-atoms";
-import { BbHttpError } from "./sdk";
+import { RoomHttpError } from "./sdk";
 import { setCachedThreadTabs } from "@/hooks/cache-owners/thread-tabs-cache-owner";
 import { scheduleThreadTabsPersistence } from "./thread-tabs-sync";
 
@@ -315,7 +315,7 @@ describe("fixed panel tab server sync", () => {
       .mockResolvedValueOnce({ revision: 0, tabs: [] })
       .mockResolvedValueOnce({ revision: 1, tabs: [serverTab] });
     apiMocks.updateThreadTabs.mockRejectedValueOnce(
-      new BbHttpError({
+      new RoomHttpError({
         body: null,
         code: "thread_tabs_conflict",
         message: "changed",
@@ -405,7 +405,7 @@ describe("fixed panel tab server sync", () => {
         tabs: [originalTab, concurrentTab],
       });
     apiMocks.updateThreadTabs.mockRejectedValueOnce(
-      new BbHttpError({
+      new RoomHttpError({
         body: null,
         code: "thread_tabs_conflict",
         message: "changed",

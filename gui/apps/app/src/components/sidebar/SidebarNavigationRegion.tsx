@@ -9,7 +9,7 @@ import type {
   ExperimentalSidebarNavigationAction,
   ExperimentalSidebarNavigationActivationOptions,
   ExperimentalSidebarNavigationItem,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { useLocation, useNavigate } from "react-router";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {

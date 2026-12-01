@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   addReviewThread,
@@ -40,10 +40,10 @@ const reviewThreadSchema = z
   .passthrough();
 type ReviewThread = z.infer<typeof reviewThreadSchema>;
 
-type ReviewApi = Pick<BbPluginApi, "log"> & {
+type ReviewApi = Pick<RoomPluginApi, "log"> & {
   sdk: {
-    threads: Pick<BbPluginApi["sdk"]["threads"], "get">;
-    cloudroom?: Pick<BbPluginApi["sdk"]["cloudroom"], "automations">;
+    threads: Pick<RoomPluginApi["sdk"]["threads"], "get">;
+    cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations">;
     projects: {
       list(input: {
         includePersonal?: boolean;
@@ -337,7 +337,7 @@ export function recordCloudRun(db: Db, raw: unknown): boolean {
 }
 
 export async function backfillCloudRuns(
-  room: { sdk: { threads: Pick<BbPluginApi["sdk"]["threads"], "list"> } },
+  room: { sdk: { threads: Pick<RoomPluginApi["sdk"]["threads"], "list"> } },
   db: Db,
   now = Date.now(),
 ): Promise<void> {

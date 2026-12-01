@@ -3,11 +3,11 @@ import {
   getGitCommonDir,
   runGit,
   type GitCommandResult,
-} from "bb-environment-provider-host/git";
+} from "room-environment-provider-host/git";
 import {
   runGitWithWorktreeMetadataLock,
   withWorktreeMetadataLock,
-} from "bb-environment-provider-host/locks";
+} from "room-environment-provider-host/locks";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";

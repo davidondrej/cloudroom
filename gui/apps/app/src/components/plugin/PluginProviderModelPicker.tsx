@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo } from "react";
 import type {
   ExperimentalProviderModelPickerProps,
   ExperimentalProviderModelPickerValue,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type { ServiceTier } from "@cloudroom/domain";
 import { ModelReasoningPicker } from "@/components/pickers/ModelReasoningPicker";
 import {

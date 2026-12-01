@@ -10,12 +10,12 @@ export interface DesktopUpdateMetadataFileNames {
 }
 
 export interface DesktopReleaseConfig {
-  appId: "dev.bb.desktop" | "dev.bb.desktop.nightly";
-  applicationName: "bb" | "bb Nightly";
+  appId: "dev.cloudroom.gui" | "dev.cloudroom.gui.nightly";
+  applicationName: "Cloudroom" | "Cloudroom Nightly";
   artifactName: string;
   iconFileName: "icon.png" | "icon-nightly.png";
   linuxDesktopName: "cloudroom.desktop" | "cloudroom-nightly.desktop";
-  linuxExecutableName: "bb" | "bb-nightly";
+  linuxExecutableName: "gui-cloudroom" | "gui-cloudroom-nightly";
   macIconPath: "assets/icon.icns" | "assets/icon-nightly.icns";
   releaseTag: "desktop-latest" | "desktop-nightly";
   updateMetadataFileNames: DesktopUpdateMetadataFileNames;

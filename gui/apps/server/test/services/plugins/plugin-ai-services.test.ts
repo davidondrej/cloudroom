@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createConnection, migrate, type DbConnection } from "@cloudroom/db";
 import type { Logger } from "@cloudroom/logger";
-import { experimental_aiServicesHostContract } from "@get-bb/plugin-sdk/ai-services";
+import { experimental_aiServicesHostContract } from "@cloudroom/plugin-sdk/ai-services";
 import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
 import { PluginHostArtifactRegistry } from "../../../src/services/plugins/plugin-host-artifact-registry.js";
 import {
@@ -279,11 +279,14 @@ describe("the AI service host binding", () => {
     }),
   );
 
+  const completeInference = vi.fn(async () => ({ summary: "Hi" }));
+
   beforeEach(async () => {
     db = createConnection(":memory:");
     migrate(db);
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-ai-binding-test-"));
     callPluginHost.mockClear();
+    completeInference.mockClear();
     aiServices = createAiServiceRegistry();
     service = createPluginService({
       aiServices,
@@ -300,6 +303,7 @@ describe("the AI service host binding", () => {
       appVersion: "0.9.0",
       loadTimeoutMs: 2000,
       callPluginHost,
+      completeInference,
       disposePluginHost: async () => undefined,
     });
   });
@@ -372,12 +376,67 @@ describe("the AI service host binding", () => {
       }),
     );
   });
+
+  it("gives plugins a text-only completion with a deadline and never passes a folder through (#2803)", async () => {
+    await service.installPath(
+      await writePlugin(workDir, {
+        name: "bb-plugin-summarizer",
+        serverSource: `
+          export default function plugin(bb: any) {
+            void bb.experimental_aiServices.complete({
+              prompt: "Summarize: hi",
+              outputSchema: { type: "object" },
+              model: "claude-code/claude-haiku-5-5",
+              folder: "/",
+            });
+            void bb.experimental_aiServices.complete({
+              prompt: "Summarize: zero",
+              outputSchema: { type: "object" },
+              timeoutMs: 0,
+            });
+            void bb.experimental_aiServices.complete({
+              prompt: "Summarize: long",
+              outputSchema: { type: "object" },
+              timeoutMs: 999_999.5,
+            });
+            void bb.experimental_aiServices.complete({
+              prompt: "Summarize: fraction",
+              outputSchema: { type: "object" },
+              timeoutMs: 1500.2,
+            });
+          }
+        `,
+        withHost: false,
+      }),
+    );
+    expect(completeInference).toHaveBeenCalledWith({
+      prompt: "Summarize: hi",
+      outputSchema: { type: "object" },
+      model: "claude-code/claude-haiku-5-5",
+      timeoutMs: 30_000,
+    });
+    expect(completeInference).toHaveBeenCalledWith({
+      prompt: "Summarize: zero",
+      outputSchema: { type: "object" },
+      timeoutMs: 30_000,
+    });
+    expect(completeInference).toHaveBeenCalledWith({
+      prompt: "Summarize: long",
+      outputSchema: { type: "object" },
+      timeoutMs: 120_000,
+    });
+    expect(completeInference).toHaveBeenCalledWith({
+      prompt: "Summarize: fraction",
+      outputSchema: { type: "object" },
+      timeoutMs: 1501,
+    });
+  });
 });
 
 describe("server-direct AI service ids", () => {
   it("the SDK's static list matches pi-ai's builtin inference providers plus openai transcription", async () => {
     const { SERVER_DIRECT_AI_SERVICE_IDS } =
-      await import("@get-bb/plugin-sdk/internal/host-policy");
+      await import("@cloudroom/plugin-sdk/internal/host-policy");
     const { builtinModels } =
       await import("@earendil-works/pi-ai/providers/all");
     const live = new Set<string>([

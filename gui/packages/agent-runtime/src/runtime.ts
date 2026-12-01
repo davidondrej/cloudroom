@@ -236,9 +236,21 @@ interface RequireProviderRequestPlanArgs {
 }
 
 const DEFAULT_THREAD_CREATION_REQUEST_TIMEOUT_MS = 2 * 60_000;
+/** Hermes Python + plugin cold boots often beat the 30 s default RPC timeout on resume/rebuild. */
+const HERMES_SLOW_STARTUP_TIMEOUT_MS = 90_000;
 /** Notification (no reply): a Stop or Archive waits behind this thread's command. */
 const THREAD_STOP_REQUESTED_METHOD = "thread/stopRequested";
 const FAILED_CONSTRUCTION_RELEASE_TIMEOUT_MS = 5_000;
+
+/** Scoped longer RPC timeout for slow-boot providers; leaves other ACP agents at 30 s for offline retry. */
+export function slowProviderRpcTimeoutMs(
+  providerId: string,
+  configuredTimeoutMs?: number,
+): number | undefined {
+  return providerId === "acp-hermes-agent"
+    ? (configuredTimeoutMs ?? HERMES_SLOW_STARTUP_TIMEOUT_MS)
+    : undefined;
+}
 
 async function delay(ms: number): Promise<void> {
   await new Promise<void>((resolve) => {
@@ -275,6 +287,11 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
   const threadCreationRequestTimeoutMs =
     options.threadCreation?.requestTimeoutMs ??
     DEFAULT_THREAD_CREATION_REQUEST_TIMEOUT_MS;
+  const providerRpcTimeoutMs = (providerId: string): number | undefined =>
+    slowProviderRpcTimeoutMs(
+      providerId,
+      options.threadCreation?.requestTimeoutMs,
+    );
   const threadsAwaitingBridgeRestart = new Map<
     string,
     AgentRuntimeProviderRecoveryHint
@@ -1343,6 +1360,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     return resolveThreadEnvironment({
       baseShellEnv: options.shellEnv,
       contributedEnv: args.contributedEnv,
+      ownEnv: { ...process.env, ...options.env },
       environmentId: args.environmentId,
       projectId: args.projectId,
       threadStoragePath: resolveThreadStoragePath({
@@ -2090,10 +2108,14 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
 
           let resolved: string;
           try {
+            const resumeTimeoutMs = providerRpcTimeoutMs(providerId);
             const result = await sendCommand({
               proc,
               message: plan,
               resultSchema: threadIdentityResultSchema,
+              ...(resumeTimeoutMs !== undefined
+                ? { timeoutMs: resumeTimeoutMs }
+                : {}),
               recovery: {
                 providerId,
                 providerThreadId: adapterCommand.providerThreadId,
@@ -2195,10 +2217,14 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
           });
           markProviderSessionNotIdle(threadId);
           try {
+            const turnTimeoutMs = providerRpcTimeoutMs(pid);
             await sendCommand({
               proc,
               message: cmd,
               resultSchema: ignoredJsonRpcResultSchema,
+              ...(turnTimeoutMs !== undefined
+                ? { timeoutMs: turnTimeoutMs }
+                : {}),
               recovery: {
                 providerId: pid,
                 providerThreadId: adapterCommand.providerThreadId,
@@ -2306,10 +2332,14 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             providerId: pid,
           });
           try {
+            const turnTimeoutMs = providerRpcTimeoutMs(pid);
             await sendCommand({
               proc,
               message: cmd,
               resultSchema: ignoredJsonRpcResultSchema,
+              ...(turnTimeoutMs !== undefined
+                ? { timeoutMs: turnTimeoutMs }
+                : {}),
               recovery: {
                 providerId: pid,
                 providerThreadId: adapterCommand.providerThreadId,

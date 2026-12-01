@@ -385,19 +385,19 @@ describe("bb-app launcher", () => {
 
   it("honors explicit production ports and data directory", () => {
     const env = {
-      BB_DATA_DIR: "~/custom-bb",
-      BB_HOST_DAEMON_PORT: "48887",
-      BB_SERVER_PORT: "48886",
+      ROOM_DATA_DIR: "~/custom-bb",
+      ROOM_HOST_DAEMON_PORT: "48887",
+      ROOM_SERVER_PORT: "48886",
     };
 
     expect(resolveDataDir(env, "/home/tester")).toBe(
       "/home/tester/custom-bb",
     );
     expect(
-      resolvePortFromEnv({ defaultPort: 1, env, name: "BB_SERVER_PORT" }),
+      resolvePortFromEnv({ defaultPort: 1, env, name: "ROOM_SERVER_PORT" }),
     ).toBe(48886);
     expect(
-      resolvePortFromEnv({ defaultPort: 1, env, name: "BB_HOST_DAEMON_PORT" }),
+      resolvePortFromEnv({ defaultPort: 1, env, name: "ROOM_HOST_DAEMON_PORT" }),
     ).toBe(48887);
   });
 
@@ -436,16 +436,16 @@ describe("bb-app launcher", () => {
     const dataDir = mkdtempSync(join(tmpdir(), "bb-app-bind-host-"));
     const runtime = await resolveRuntime({
       entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js").href,
-      env: { BB_DATA_DIR: dataDir },
+      env: { ROOM_DATA_DIR: dataDir },
       homeDir: "/home/tester",
       options: parsedArgs.options,
       mode: "local",
     });
 
     expect(parsedArgs.options.serverBindHost).toBe("0.0.0.0");
-    expect(runtime.serverEnv.BB_SERVER_BIND_HOST).toBe("0.0.0.0");
+    expect(runtime.serverEnv.ROOM_SERVER_BIND_HOST).toBe("0.0.0.0");
     expect(
-      serverListenerUrl(runtime.serverEnv.BB_SERVER_BIND_HOST, runtime.context.serverPort),
+      serverListenerUrl(runtime.serverEnv.ROOM_SERVER_BIND_HOST, runtime.context.serverPort),
     ).toBe("http://0.0.0.0:39886");
     expect(runtime.context.serverUrl).toBe("http://127.0.0.1:39886");
   });
@@ -455,31 +455,32 @@ describe("bb-app launcher", () => {
     const runtime = await resolveRuntime({
       entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js").href,
       env: {
-        BB_DATA_DIR: dataDir,
-        BB_ENVIRONMENT_ID: "env_parent",
-        BB_PROJECT_ID: "proj_parent",
-        BB_THREAD_ID: "thr_parent",
-        BB_THREAD_STORAGE: "/home/tester/.bb/thread-storage/thr_parent",
+        ROOM_DATA_DIR: dataDir,
+        ROOM_ENVIRONMENT_ID: "env_parent",
+        ROOM_PROJECT_ID: "proj_parent",
+        ROOM_THREAD_ID: "thr_parent",
+        ROOM_THREAD_STORAGE: "/home/tester/.bb/thread-storage/thr_parent",
       },
       homeDir: "/home/tester",
       options: { help: false },
       mode: "local",
     });
 
-    expect(runtime.serverEnv.BB_ENVIRONMENT_ID).toBeUndefined();
-    expect(runtime.serverEnv.BB_THREAD_ID).toBeUndefined();
-    expect(runtime.serverEnv.BB_THREAD_STORAGE).toBeUndefined();
-    expect(runtime.serverEnv.BB_PROJECT_ID).toBe("proj_parent");
+    expect(runtime.serverEnv.ROOM_ENVIRONMENT_ID).toBeUndefined();
+    expect(runtime.serverEnv.ROOM_THREAD_ID).toBeUndefined();
+    expect(runtime.serverEnv.ROOM_THREAD_STORAGE).toBeUndefined();
+    expect(runtime.serverEnv.ROOM_PROJECT_ID).toBeUndefined();
 
     const daemonEnv = createDaemonEnv(runtime.context, runtime.env, runtime.context.serverUrl);
-    expect(daemonEnv.BB_ENVIRONMENT_ID).toBeUndefined();
-    expect(daemonEnv.BB_THREAD_ID).toBeUndefined();
-    expect(daemonEnv.BB_THREAD_STORAGE).toBeUndefined();
-    expect(daemonEnv.BB_PROJECT_ID).toBe("proj_parent");
+    expect(daemonEnv.ROOM_ENVIRONMENT_ID).toBeUndefined();
+    expect(daemonEnv.ROOM_THREAD_ID).toBeUndefined();
+    expect(daemonEnv.ROOM_THREAD_STORAGE).toBeUndefined();
+    expect(daemonEnv.ROOM_PROJECT_ID).toBeUndefined();
 
-    expect(runtime.env.BB_ENVIRONMENT_ID).toBe("env_parent");
-    expect(runtime.env.BB_THREAD_ID).toBe("thr_parent");
-    expect(runtime.env.BB_THREAD_STORAGE).toBe(
+    expect(runtime.env.ROOM_ENVIRONMENT_ID).toBe("env_parent");
+    expect(runtime.env.ROOM_PROJECT_ID).toBe("proj_parent");
+    expect(runtime.env.ROOM_THREAD_ID).toBe("thr_parent");
+    expect(runtime.env.ROOM_THREAD_STORAGE).toBe(
       "/home/tester/.bb/thread-storage/thr_parent",
     );
 
@@ -490,7 +491,7 @@ describe("bb-app launcher", () => {
 
     await expect(
       runApp(["--data-dir", dataDir, "--server-bind-host", "localhost"]),
-    ).rejects.toThrow('BB_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0"');
+    ).rejects.toThrow('ROOM_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0"');
   });
 
   it("uses a supplied join code without requesting a loopback enroll key", async () => {
@@ -498,15 +499,15 @@ describe("bb-app launcher", () => {
     const context = { ...createTestStartContext(), dataDir };
 
     const env = await createJoinEnv(context, {
-        BB_HOST_ENROLL_KEY: "bbde_supplied",
-        BB_HOST_ID: "host_remote",
-        BB_CONNECT_MACHINE_CREDENTIAL: "bbcm_machine",
-        BB_CONNECT_MACHINE_ID: "machine-1",
+        ROOM_HOST_ENROLL_KEY: "bbde_supplied",
+        ROOM_HOST_ID: "host_remote",
+        ROOM_CONNECT_MACHINE_CREDENTIAL: "bbcm_machine",
+        ROOM_CONNECT_MACHINE_ID: "machine-1",
       }, "https://bb.example.test");
 
     expect(env).toMatchObject({
-      BB_HOST_ENROLL_KEY: "bbde_supplied",
-      BB_HOST_ID: "host_remote",
+      ROOM_HOST_ENROLL_KEY: "bbde_supplied",
+      ROOM_HOST_ID: "host_remote",
     });
     expect(
       JSON.parse(readFileSync(join(dataDir, "config.json"), "utf8")),
@@ -521,7 +522,7 @@ describe("bb-app launcher", () => {
     const dataDir = mkdtempSync(join(tmpdir(), "bb-app-remote-join-"));
 
     await expect(
-      createJoinEnv({ ...createTestStartContext(), dataDir }, { BB_HOST_ENROLL_KEY: "bbde_supplied" }, "https://bb.example.test"),
+      createJoinEnv({ ...createTestStartContext(), dataDir }, { ROOM_HOST_ENROLL_KEY: "bbde_supplied" }, "https://bb.example.test"),
     ).rejects.toThrow("--host-id is required when --join-code is supplied");
   });
 
@@ -537,7 +538,7 @@ describe("bb-app launcher", () => {
       await resolveRuntime({
         entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js")
           .href,
-        env: { BB_DATA_DIR: dataDir },
+        env: { ROOM_DATA_DIR: dataDir },
         homeDir: "/home/tester",
         options: { help: false },
         mode: "remote",
@@ -551,13 +552,13 @@ describe("bb-app launcher", () => {
     const dataDir = mkdtempSync(join(tmpdir(), "bb-app-human-click-"));
     writeFileSync(
       join(dataDir, "env.json"),
-      JSON.stringify({ env: { CLOUDROOM_HUMAN_CLICK_KEY: "", BB_TELEMETRY: "0" } }),
+      JSON.stringify({ env: { CLOUDROOM_HUMAN_CLICK_KEY: "", ROOM_TELEMETRY: "0" } }),
       "utf8",
     );
 
     const runtime = await resolveRuntime({
       entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js").href,
-      env: { BB_DATA_DIR: dataDir, CLOUDROOM_HUMAN_CLICK_KEY: "desktop-key" },
+      env: { ROOM_DATA_DIR: dataDir, CLOUDROOM_HUMAN_CLICK_KEY: "desktop-key" },
       homeDir: "/home/tester",
       options: { help: false },
       mode: "local",
@@ -565,7 +566,7 @@ describe("bb-app launcher", () => {
 
     expect(runtime.serverEnv.CLOUDROOM_HUMAN_CLICK_KEY).toBe("desktop-key");
     // Other saved settings still apply.
-    expect(runtime.serverEnv.BB_TELEMETRY).toBe("0");
+    expect(runtime.serverEnv.ROOM_TELEMETRY).toBe("0");
   });
 
   it("uses managed config server URL over ambient env", async () => {
@@ -579,8 +580,8 @@ describe("bb-app launcher", () => {
     const runtime = await resolveRuntime({
       entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js").href,
       env: {
-        BB_DATA_DIR: dataDir,
-        BB_SERVER_URL: "https://ambient.example.test",
+        ROOM_DATA_DIR: dataDir,
+        ROOM_SERVER_URL: "https://ambient.example.test",
       },
       homeDir: "/home/tester",
       options: { help: false },
@@ -588,7 +589,7 @@ describe("bb-app launcher", () => {
     });
 
     expect(runtime.context.serverUrl).toBe("https://stored.example.test");
-    expect(runtime.env.BB_SERVER_URL).toBe("https://stored.example.test");
+    expect(runtime.env.ROOM_SERVER_URL).toBe("https://stored.example.test");
   });
 
   it("keeps the machine's server access headers out of every process environment", async () => {
@@ -605,15 +606,15 @@ describe("bb-app launcher", () => {
 
     const runtime = await resolveRuntime({
       entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js").href,
-      env: { BB_DATA_DIR: dataDir },
+      env: { ROOM_DATA_DIR: dataDir },
       homeDir: "/home/tester",
       options: { help: false },
       mode: "remote",
     });
     const daemonEnv = createDaemonEnv(runtime.context, {
         ...runtime.env,
-        BB_SERVER_HEADERS: '{"x-bb-connect-machine":"private-inherited"}',
-        BB_CONNECT_MACHINE_CREDENTIAL: "private-legacy-join",
+        ROOM_SERVER_HEADERS: '{"x-bb-connect-machine":"private-inherited"}',
+        ROOM_CONNECT_MACHINE_CREDENTIAL: "private-legacy-join",
       }, runtime.context.serverUrl);
 
     expect(JSON.stringify([runtime.env, daemonEnv])).not.toContain("private-");
@@ -631,7 +632,7 @@ describe("bb-app launcher", () => {
       await resolveRuntime({
         entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js")
           .href,
-        env: { BB_DATA_DIR: dataDir },
+        env: { ROOM_DATA_DIR: dataDir },
         homeDir: "/home/tester",
         options: { help: false },
         mode: "local",
@@ -647,8 +648,8 @@ describe("bb-app launcher", () => {
       join(dataDir, "config.json"),
       JSON.stringify({
         config: {
-          BB_APP_URL: "https://bb.example.test",
-          BB_LOG_LEVEL: "debug",
+          ROOM_APP_URL: "https://bb.example.test",
+          ROOM_LOG_LEVEL: "debug",
         },
       }),
       "utf8",
@@ -665,16 +666,16 @@ describe("bb-app launcher", () => {
 
     const runtime = await resolveRuntime({
       entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js").href,
-      env: { BB_DATA_DIR: dataDir, OPENAI_API_KEY: "ambient-openai-key" },
+      env: { ROOM_DATA_DIR: dataDir, OPENAI_API_KEY: "ambient-openai-key" },
       homeDir: "/home/tester",
       options: { help: false },
       mode: "local",
     });
 
-    expect(runtime.env.BB_APP_URL).toBe("https://bb.example.test");
-    expect(runtime.env.BB_LOG_LEVEL).toBe("debug");
+    expect(runtime.env.ROOM_APP_URL).toBe("https://bb.example.test");
+    expect(runtime.env.ROOM_LOG_LEVEL).toBe("debug");
     expect(runtime.env.OPENAI_API_KEY).toBe("stored-openai-key");
-    expect(runtime.serverEnv.BB_LOG_LEVEL).toBe("debug");
+    expect(runtime.serverEnv.ROOM_LOG_LEVEL).toBe("debug");
     expect(runtime.serverEnv.OPENAI_API_KEY).toBe("stored-openai-key");
   });
 
@@ -700,10 +701,10 @@ describe("bb-app launcher", () => {
       writeFileSync(join(dataDir, "env.json"), stored);
       try {
         const runtime = await resolveRuntime({
-          entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js")
+          entrypointUrl: pathToFileURL("/repo/packages/room-runtime/dist/room-runtime.js")
             .href,
           env: {
-            BB_APP_SURFACE: "desktop",
+            ROOM_APP_SURFACE: "desktop",
             ...(packaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
             BB_DATA_DIR: dataDir,
             BB_SERVER_PORT: "38886",
@@ -721,8 +722,11 @@ describe("bb-app launcher", () => {
         });
         for (const env of [runtime.env, runtime.serverEnv]) {
           expect(env.OPENAI_API_KEY).toBe("stored-provider-key");
+          expect(env.ROOM_SERVER_BIND_HOST).toBe(
+            packaged ? "127.0.0.1" : undefined,
+          );
           expect(env.BB_SERVER_BIND_HOST).toBe(
-            packaged ? "127.0.0.1" : "0.0.0.0",
+            packaged ? undefined : "0.0.0.0",
           );
           expect(env.BB_HOST_ID).toBe(packaged ? undefined : "host_bb");
           expect(env.BB_HOST_ENROLL_KEY).toBe(
@@ -743,23 +747,23 @@ describe("bb-app launcher", () => {
       join(dataDir, "env.json"),
       JSON.stringify({
         env: {
-          BB_DATA_DIR: storedDataDir,
-          BB_DEV_APP_PORT: "4173",
-          BB_HOST_DAEMON_PORT: "48887",
-          BB_INHERITED_SKILLS_ROOTS: "/stored/skills",
-          BB_SERVER_BIND_HOST: "0.0.0.0",
-          BB_SERVER_PORT: "48886",
-          BB_TELEMETRY: "true",
+          ROOM_DATA_DIR: storedDataDir,
+          ROOM_DEV_APP_PORT: "4173",
+          ROOM_HOST_DAEMON_PORT: "48887",
+          ROOM_INHERITED_SKILLS_ROOTS: "/stored/skills",
+          ROOM_SERVER_BIND_HOST: "0.0.0.0",
+          ROOM_SERVER_PORT: "48886",
+          ROOM_TELEMETRY: "true",
           OPENAI_API_KEY: "stored-openai-key",
         },
       }),
       "utf8",
     );
     const worktreeEnv: NodeJS.ProcessEnv = {
-      BB_DATA_DIR: dataDir,
-      BB_HOST_DAEMON_PORT: "47887",
-      BB_INHERITED_SKILLS_ROOTS: "/worktree/skills",
-      BB_SERVER_PORT: "47886",
+      ROOM_DATA_DIR: dataDir,
+      ROOM_HOST_DAEMON_PORT: "47887",
+      ROOM_INHERITED_SKILLS_ROOTS: "/worktree/skills",
+      ROOM_SERVER_PORT: "47886",
     };
 
     const runtime = await resolveRuntime({
@@ -779,15 +783,15 @@ describe("bb-app launcher", () => {
     });
     for (const env of [runtime.env, runtime.serverEnv]) {
       expect(env).toMatchObject({
-        BB_DATA_DIR: dataDir,
-        BB_HOST_DAEMON_PORT: "47887",
-        BB_INHERITED_SKILLS_ROOTS: "/worktree/skills",
-        BB_SERVER_BIND_HOST: "127.0.0.1",
-        BB_SERVER_PORT: "47886",
-        BB_TELEMETRY: "false",
+        ROOM_DATA_DIR: dataDir,
+        ROOM_HOST_DAEMON_PORT: "47887",
+        ROOM_INHERITED_SKILLS_ROOTS: "/worktree/skills",
+        ROOM_SERVER_BIND_HOST: "127.0.0.1",
+        ROOM_SERVER_PORT: "47886",
+        ROOM_TELEMETRY: "false",
         OPENAI_API_KEY: "stored-openai-key",
       });
-      expect(env.BB_DEV_APP_PORT).toBeUndefined();
+      expect(env.ROOM_DEV_APP_PORT).toBeUndefined();
     }
   });
 
@@ -802,8 +806,8 @@ describe("bb-app launcher", () => {
     const runtime = await resolveRuntime({
       entrypointUrl: pathToFileURL("/repo/packages/bb-app/dist/bb-app.js").href,
       env: {
-        BB_DATA_DIR: dataDir,
-        BB_SERVER_URL: "https://ambient.example.test",
+        ROOM_DATA_DIR: dataDir,
+        ROOM_SERVER_URL: "https://ambient.example.test",
       },
       homeDir: "/home/tester",
       options: {
@@ -814,7 +818,7 @@ describe("bb-app launcher", () => {
     });
 
     expect(runtime.context.serverUrl).toBe("https://flag.example.test");
-    expect(runtime.env.BB_SERVER_URL).toBe("https://flag.example.test");
+    expect(runtime.env.ROOM_SERVER_URL).toBe("https://flag.example.test");
   });
 
   it("observes child processes that exited before wait registration", async () => {
@@ -1179,7 +1183,7 @@ describe("bb-app launcher", () => {
       }
 
       const missingChunks =
-        /^Missing bundled room CLI chunks at .*\/host-daemon\/dist\/room-cli-chunks\. Rebuild bb-app/;
+        /^Missing bundled room CLI chunks at .*\/host-daemon\/dist\/room-cli-chunks\. Rebuild room-runtime/;
       expect(() => assertArtifacts(context, "app")).toThrow(missingChunks);
 
       const chunkDir = join(context.daemonBundleDir, "room-cli-chunks");
@@ -1236,13 +1240,13 @@ describe("bb-app launcher", () => {
   it("keeps the desktop app surface the desktop shell passes to the server", () => {
     const context = createTestStartContext();
 
-    const desktopServerEnv = createServerEnv(context, { BB_APP_SURFACE: "desktop" });
+    const desktopServerEnv = createServerEnv(context, { ROOM_APP_SURFACE: "desktop" });
     const webServerEnv = createServerEnv(context, {});
-    const invalidSurfaceServerEnv = createServerEnv(context, { BB_APP_SURFACE: "bogus" });
+    const invalidSurfaceServerEnv = createServerEnv(context, { ROOM_APP_SURFACE: "bogus" });
 
-    expect(desktopServerEnv.BB_APP_SURFACE).toBe("desktop");
-    expect(webServerEnv.BB_APP_SURFACE).toBe("web");
-    expect(invalidSurfaceServerEnv.BB_APP_SURFACE).toBe("web");
+    expect(desktopServerEnv.ROOM_APP_SURFACE).toBe("desktop");
+    expect(webServerEnv.ROOM_APP_SURFACE).toBe("web");
+    expect(invalidSurfaceServerEnv.ROOM_APP_SURFACE).toBe("web");
   });
 });
 

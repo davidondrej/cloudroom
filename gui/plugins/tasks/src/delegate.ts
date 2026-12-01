@@ -1,4 +1,4 @@
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, PluginRpcHandlers } from "@cloudroom/plugin-sdk";
 import {
   delegationRpcContract,
   errText,
@@ -16,8 +16,8 @@ import type { TasksDb } from "./store.js";
 const RECONCILE_ACTIVE_MS = 5 * 60_000;
 const RECONCILE_IDLE_MS = 60_000;
 
-type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
-type SpawnEnv = Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0]["environment"];
+type SdkThread = Awaited<ReturnType<RoomPluginApi["sdk"]["threads"]["get"]>>;
+type SpawnEnv = Parameters<RoomPluginApi["sdk"]["threads"]["spawn"]>[0]["environment"];
 
 export function mapSdkLiveStatus(thread: Pick<SdkThread, "status" | "deletedAt">): TaskThreadLiveStatus {
   if (thread.status === "error") return "failed";
@@ -39,7 +39,7 @@ export function buildDelegationPrompt(input: {
   const parts: string[] = [
     `# ${input.task.key} · ${input.task.title}`,
     `## Description\n\n${input.task.description.trim() || "No description provided."}`,
-    `## Project context\n\n- Name: ${input.project.name}\n- Linked Cloudroom project: ${input.project.linkedBbProjectId ?? "Not linked"}`,
+    `## Project context\n\n- Name: ${input.project.name}\n- Linked Cloudroom project: ${input.project.linkedRoomProjectId ?? "Not linked"}`,
     `## Sub-tasks\n\n${
       input.subtasks.length
         ? input.subtasks.map((s) => `- ${s.key} · ${s.title} (${s.status})`).join("\n")
@@ -69,7 +69,7 @@ export function buildDelegationPrompt(input: {
   return `${parts.join("\n\n")}\n`;
 }
 
-async function resolveSpawnEnvironment(api: BbPluginApi, preset: Preset): Promise<SpawnEnv> {
+async function resolveSpawnEnvironment(api: RoomPluginApi, preset: Preset): Promise<SpawnEnv> {
   if (preset.environmentKind === "project-default") return { type: "project-default" };
   const hostId = preset.machineId ?? (await api.sdk.system.config()).primaryHostId;
   if (!hostId) {
@@ -86,7 +86,7 @@ async function resolveSpawnEnvironment(api: BbPluginApi, preset: Preset): Promis
 }
 
 export async function notifyLatestAgent(
-  api: BbPluginApi,
+  api: RoomPluginApi,
   store: TasksDb,
   input: { taskId: string; commentId: string; authorName: string; body: string },
 ): Promise<number> {
@@ -114,7 +114,7 @@ export async function notifyLatestAgent(
 }
 
 export function createDelegationHandlers(
-  api: BbPluginApi,
+  api: RoomPluginApi,
   store: TasksDb,
 ): PluginRpcHandlers<typeof delegationRpcContract> {
   const publishThreads = (taskId: string) => api.realtime.publish("threads:changed", { taskId });
@@ -127,7 +127,7 @@ export function createDelegationHandlers(
       if (!task) throw new Error(`Task not found: ${input.taskId}`);
       const project = store.getProject(task.projectId);
       if (!project) throw new Error(`Project not found: ${task.projectId}`);
-      if (!project.linkedBbProjectId) {
+      if (!project.linkedRoomProjectId) {
         throw new Error(`Task project "${project.name}" is not linked to a Cloudroom project`);
       }
       const preset = store.getPreset(input.presetId);
@@ -148,7 +148,7 @@ export function createDelegationHandlers(
 
       const environment = await resolveSpawnEnvironment(api, preset);
       const spawned = await api.sdk.threads.spawn({
-        projectId: project.linkedBbProjectId,
+        projectId: project.linkedRoomProjectId,
         environment,
         providerId: preset.providerId,
         model: preset.modelId,
@@ -259,7 +259,7 @@ export function createDelegationHandlers(
   };
 }
 
-function transitionThread(api: BbPluginApi, store: TasksDb, tracked: TaskThread, nextStatus: TaskThreadLiveStatus): void {
+function transitionThread(api: RoomPluginApi, store: TasksDb, tracked: TaskThread, nextStatus: TaskThreadLiveStatus): void {
   if (tracked.liveStatus === nextStatus || tracked.liveStatus === "completed") return;
   store.tx(() => {
     store.updateTaskThreadStatus(tracked.id, nextStatus);
@@ -294,7 +294,7 @@ function sleepAbortable(signal: AbortSignal, ms: number): Promise<void> {
   });
 }
 
-export async function registerLifecycle(api: BbPluginApi, store: TasksDb): Promise<void> {
+export async function registerLifecycle(api: RoomPluginApi, store: TasksDb): Promise<void> {
   const applyStatus = (threadId: string, status: TaskThreadLiveStatus) => {
     for (const row of store.listTaskThreadsByThread(threadId)) {
       transitionThread(api, store, row, status);

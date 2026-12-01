@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-director",
+  "name": "room-plugin-director",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "One agent that wakes on a timer, reads your stopped threads, and unblocks the obvious ones.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
+  "room": {
     "name": "Director",
     "description": "One agent that wakes on a timer, reads your stopped threads, and unblocks the obvious ones.",
     "branding": {
@@ -17,11 +17,11 @@
     "app": "./app.tsx"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "@cloudroom/domain": "workspace:*",
@@ -30,7 +30,7 @@
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

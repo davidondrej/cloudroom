@@ -465,16 +465,27 @@ async fn push_places_only_its_named_item() {
 fn read_only_hides_every_cloudroom_folder_with_keys() {
     // Security fix: a Read-only command could read the relay key of the Mac this Mac runs threads for.
     let home = folder("read-only");
-    let (data, machines, disk) = (
+    let (data, machines, legacy_machines, disk) = (
         home.join("data"),
+        home.join(".cloudroom-machines"),
         home.join(".bb-machines"),
         home.join("disk"),
     );
     std::fs::create_dir_all(machines.join("pro.cloudroom.run")).unwrap();
+    std::fs::create_dir_all(legacy_machines.join("legacy.cloudroom.run")).unwrap();
     std::fs::create_dir_all(disk.join("air")).unwrap();
     std::os::unix::fs::symlink(disk.join("air"), machines.join("air.cloudroom.run")).unwrap();
     let agents = home.join("Library/LaunchAgents");
     std::fs::create_dir_all(&agents).unwrap();
+    let new_plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>EnvironmentVariables</key><dict><key>ROOM_DATA_DIR</key><string>{}</string></dict></dict></plist>",
+        home.join("new-machine").display()
+    );
+    std::fs::write(
+        agents.join("dev.cloudroom.host-daemon.new.plist"),
+        new_plist,
+    )
+    .unwrap();
     let plist = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>EnvironmentVariables</key><dict><key>BB_DATA_DIR</key><string>{}</string></dict></dict></plist>",
         home.join("old-machine").display()
@@ -529,7 +540,10 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
         sorted(vec![
             machines.clone(),
             machines.join("pro.cloudroom.run"),
+            legacy_machines.clone(),
+            legacy_machines.join("legacy.cloudroom.run"),
             disk.join("air"),
+            home.join("new-machine"),
             home.join("old-machine")
         ])
     );

@@ -163,7 +163,7 @@ async function reportUpdateAttempt(dataDir: string): Promise<void> {
   const attempt = await updateAttempt;
   if (attempt === null) return;
   await rm(join(dataDir, "update-attempt.json"), { force: true });
-  const version = process.env.BB_DESKTOP_VERSION ?? null;
+  const version = process.env.ROOM_DESKTOP_VERSION ?? null;
   const failed = version === attempt.from;
   const lines = failed ? await shipItLines(attempt.at) : [];
   capture("update_install", () => ({
@@ -179,7 +179,7 @@ export function reportAppReady(): void {
   if (appReadySeen) return;
   appReadySeen = true;
   void updateAttempt.then(attempt => {
-    if (attempt === null || attempt.from === (process.env.BB_DESKTOP_VERSION ?? null)) return;
+    if (attempt === null || attempt.from === (process.env.ROOM_DESKTOP_VERSION ?? null)) return;
     capture("update_ready", () => ({ from: attempt.from, to: attempt.to, ms: Date.now() - attempt.at }));
   });
 }

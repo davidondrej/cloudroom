@@ -2,13 +2,14 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   createNodeRoomSdk,
   createRequestTimeoutFetch,
-  DEFAULT_BB_REQUEST_TIMEOUT_MS,
-  type BbSdk,
+  DEFAULT_ROOM_REQUEST_TIMEOUT_MS,
+  type RoomSdk,
   type FetchImplementation,
 } from "@cloudroom/sdk";
-import type { ExperimentalPluginRpcCaller } from "@get-bb/plugin-sdk";
+import type { ExperimentalPluginRpcCaller } from "@cloudroom/plugin-sdk";
 
-export const PLUGIN_RPC_CALLER_HEADER = "x-bb-plugin-caller";
+export const PLUGIN_RPC_CALLER_HEADER = "x-room-plugin-caller";
+export const LEGACY_PLUGIN_RPC_CALLER_HEADER = "x-bb-plugin-caller";
 
 export interface PluginRpcCallerCredential {
   readonly token: string;
@@ -59,7 +60,7 @@ const LONG_PLUGIN_SDK_CALL_MS = 1_000;
 let countedPluginSdkCalls = 0;
 const waitingPluginSdkCalls: Array<() => void> = [];
 const requestTimeoutFetch = createRequestTimeoutFetch({
-  timeoutMs: DEFAULT_BB_REQUEST_TIMEOUT_MS,
+  timeoutMs: DEFAULT_ROOM_REQUEST_TIMEOUT_MS,
 });
 
 function admitWaitingPluginSdkCalls(): void {
@@ -100,7 +101,7 @@ export function createPluginRpcCallerSdk(args: {
   baseUrl: string;
   callerToken?: string;
   token: string;
-}): BbSdk {
+}): RoomSdk {
   return createNodeRoomSdk({
     baseUrl: args.baseUrl,
     callerToken: args.callerToken,

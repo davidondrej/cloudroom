@@ -1,4 +1,4 @@
-import type { ExperimentalPluginBrowserPage } from "@get-bb/plugin-sdk";
+import type { ExperimentalPluginBrowserPage } from "@cloudroom/plugin-sdk";
 import { PluginSlotMount } from "./PluginSlotMount";
 import { usePluginSlots } from "@/lib/plugin-slots";
 

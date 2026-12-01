@@ -210,7 +210,7 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             )
             .await?;
     }
-    let inline = if handle.kind == Kind::Antigravity {
+    let inline = if matches!(handle.kind, Kind::Antigravity | Kind::Hermes) {
         images(handle, input).await?
     } else {
         Vec::new()
@@ -1133,6 +1133,9 @@ impl Adapter for Protocol {
                 // ACP's Python SDK puts the agent's own words in `data.details`; `message` is just "Internal error".
                 let details = error["data"]["details"]
                     .as_str()
+                    .or_else(|| error["data"].as_str())
+                    .map(str::trim)
+                    .filter(|details| !details.is_empty())
                     .map(|details| format!(": {details}"))
                     .unwrap_or_default();
                 Err(invalid(&format!(
@@ -1173,6 +1176,9 @@ impl Adapter for Protocol {
     }
     fn closed(&mut self, _: &Value) -> bool {
         self.closing && self.prompt.is_none() && self.compaction.is_none()
+    }
+    fn ignores_non_json_stdout(&self) -> bool {
+        true
     }
 }
 

@@ -2,7 +2,7 @@ import type { ThreadListEntry } from "@cloudroom/domain";
 import type {
   PluginSidebarThread,
   PluginSidebarThreadIndicator,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import {
   getThreadListIndicatorLabel,
   resolveThreadListIndicator,

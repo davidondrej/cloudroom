@@ -1,5 +1,5 @@
-import type { MachineBootstrapApi } from "@get-bb/plugin-sdk";
-import type { PluginMachineProviderProgress } from "@get-bb/plugin-sdk/machine-provider";
+import type { MachineBootstrapApi } from "@cloudroom/plugin-sdk";
+import type { PluginMachineProviderProgress } from "@cloudroom/plugin-sdk/machine-provider";
 import type { EnrollmentBootstrap, MachineEnrollments } from "./enrollments.js";
 import { readFile } from "node:fs/promises";
 import { insecureMachineUrlAllowed } from "./server-access.js";
@@ -14,7 +14,7 @@ installer_url=$1
 # Mac commands and sandboxed agents can change. Without HOME, find it as the installer does.
 home=\${HOME:-}
 [ -n "$home" ] || home=$(node -e 'const home = require("node:os").homedir(); if (!require("node:path").isAbsolute(home)) process.exit(1); process.stdout.write(home);')
-installer_file=$(mktemp "$home/.bb-machine-install.XXXXXX")
+installer_file=$(mktemp "$home/.room-machine-install.XXXXXX")
 trap 'rm -f "$installer_file"' EXIT HUP INT TERM
 # A stalled or cut download is retried. Run it only when complete: --output lets
 # curl overwrite a partial file, and the end marker catches a body cut without error.
@@ -29,19 +29,19 @@ until printf '%s' "$bundle" | node -e 'for (const [name,value] of Object.entries
   echo "Retrying the installer download (attempt $attempt of 4)" >&2
   sleep 2
 done
-BB_ENROLLMENT=$bundle sh "$installer_file" --bootstrap-env BB_ENROLLMENT
+ROOM_ENROLLMENT=$bundle sh "$installer_file" --bootstrap-env ROOM_ENROLLMENT
 `;
 
 function installerCommand(bootstrap: EnrollmentBootstrap) {
   return {
     command: [
       ...(insecureMachineUrlAllowed(bootstrap.serverUrl)
-        ? ["env", "BB_ALLOW_INSECURE_SERVER_URL=1"]
+        ? ["env", "ROOM_ALLOW_INSECURE_SERVER_URL=1"]
         : []),
       "sh",
       "-c",
       installerScript,
-      "bb-machine-install",
+      "room-machine-install",
       new URL("/install.sh", bootstrap.serverUrl).href,
     ],
     stdin: JSON.stringify(bootstrap),

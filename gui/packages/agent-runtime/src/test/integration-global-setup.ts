@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPluginHost, resolvePluginBuildToolchain } from "@cloudroom/plugin-build";
 import { ensurePluginProcessDataDir } from "@cloudroom/process-utils";
-import type { NormalizedPluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import type { NormalizedPluginProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
 import {
   captureFirstPartyProviderDeclarations,
   firstPartyPluginRootDir,

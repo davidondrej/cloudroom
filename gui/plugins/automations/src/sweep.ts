@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   claimAutomationScheduledRun,
@@ -90,7 +90,7 @@ type SweepApi = AgentRunApi &
       hosts: { list(): Promise<unknown> };
       threads: {
         queue?: {
-          list(args: Parameters<BbPluginApi["sdk"]["threads"]["queue"]["list"]>[0]): Promise<unknown>;
+          list(args: Parameters<RoomPluginApi["sdk"]["threads"]["queue"]["list"]>[0]): Promise<unknown>;
         };
       };
     };
@@ -293,7 +293,7 @@ async function processDueAutomation(
 }
 
 async function hasConnectedHost(
-  room: Pick<BbPluginApi, "log"> & {
+  room: Pick<RoomPluginApi, "log"> & {
     sdk: { hosts: { list(): Promise<unknown> } };
   },
 ): Promise<boolean> {

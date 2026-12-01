@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync, renameSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { captureDesktopBrowserPage } from "./desktop-browser-capture.js";
@@ -139,7 +139,9 @@ function guardMainFrameNavigation(
   });
 }
 
-const ROOM_BROWSER_PARTITION = "persist:bb-browser";
+const ROOM_BROWSER_PARTITION = "persist:room-browser";
+const LEGACY_BROWSER_PARTITION_DIR = "bb-browser";
+const ROOM_BROWSER_PARTITION_DIR = "room-browser";
 const AUTOMATION_PARTITION_PREFIX = "room-browser-auto-";
 const LEGACY_AUTOMATION_PARTITION_PREFIX = "bb-browser-automation-";
 
@@ -468,6 +470,13 @@ export function createDesktopBrowserViewManager(
   // reopened once its last tab closes or the app restarts. Listed before this run makes any (#1672).
   if (args.sessionDataPath !== undefined) {
     const root = join(args.sessionDataPath, "Partitions");
+    const legacyPartitionDir = join(root, LEGACY_BROWSER_PARTITION_DIR);
+    const nextPartitionDir = join(root, ROOM_BROWSER_PARTITION_DIR);
+    if (existsSync(legacyPartitionDir) && !existsSync(nextPartitionDir)) {
+      try {
+        renameSync(legacyPartitionDir, nextPartitionDir);
+      } catch {}
+    }
     let stale: string[] = [];
     try {
       stale = readdirSync(root).filter(

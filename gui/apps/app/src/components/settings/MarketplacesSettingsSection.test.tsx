@@ -126,7 +126,7 @@ describe("MarketplacesSettingsSection", () => {
 
   it("offers Remove only for third-party marketplaces", async () => {
     stubFetch([
-      { ...OFFICIAL, name: "bb-official", displayName: "Cloudroom Official" },
+      { ...OFFICIAL, name: "room-official", displayName: "Cloudroom Official" },
       OFFICIAL,
       ACME,
     ]);

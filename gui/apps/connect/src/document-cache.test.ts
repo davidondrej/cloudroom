@@ -106,7 +106,7 @@ async function get(
   });
   return {
     status: res.status,
-    cacheMarker: res.headers.get("x-bb-cache"),
+    cacheMarker: res.headers.get("x-room-cache"),
     cacheControl: res.headers.get("cache-control"),
     etag: res.headers.get("etag"),
     body: Buffer.from(await res.arrayBuffer()).toString("utf8"),

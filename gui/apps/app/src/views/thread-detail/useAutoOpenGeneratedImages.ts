@@ -12,7 +12,7 @@ import { normalizeAbsoluteFilePath } from "@/lib/absolute-file-path";
 import { withLocalStorage } from "@/lib/browser-storage";
 
 const MAX_AUTO_OPENED_IMAGES = 5;
-const AUTO_OPENED_IMAGES_STORAGE_PREFIX = "bb.thread.autoOpenedImages";
+const AUTO_OPENED_IMAGES_STORAGE_PREFIX = "room.thread.autoOpenedImages";
 const MARKDOWN_CODE_PATTERN = /```[\s\S]*?```|`[^`\n]*`/g;
 // Allow one level of nested `[...]` inside link/image labels (e.g. `![chart [v2]](...)`).
 const MARKDOWN_IMAGE_PATTERN =

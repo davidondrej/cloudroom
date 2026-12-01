@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makeHostResponse,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
 import { usageListMethod, usageFetchMethod } from "./usage-source-contract.js";
 
@@ -707,5 +707,66 @@ it("persists ok measurements, rolls expired windows, survives unloaded plugins, 
     ).toBe(true);
   } finally {
     await harness.dispose();
+  }
+});
+
+// F#5405: two services on one agent keep their own names, even with a blank email.
+it("keeps a host resource label that differs from its provider name", async () => {
+  const resource = (id: string, label: string) => ({
+    id,
+    providerId: "acp-opencode",
+    label,
+    scope: { kind: "host", hostId: "host", hostName: "Host" },
+  });
+  const { bb, harness } = createFakePluginHost({
+    sdk: {
+      system: { config: async () => ({ primaryHostId: null }) },
+      hosts: {
+        list: async () => [makeHostResponse({ id: "host", status: "connected" })],
+      },
+      providers: {
+        list: async () => [
+          { id: "acp-opencode", displayName: "OpenCode", logoUrl: null },
+        ],
+      },
+      plugins: {
+        experimental_discoverRpc: async () => [
+          { pluginId: "adapter", displayName: "Adapter" },
+        ],
+        callRpc: async ({ method }) =>
+          method === usageListMethod
+            ? {
+                resources: [
+                  resource("same", "opencode"),
+                  resource("ollama", "Ollama Cloud"),
+                ],
+              }
+            : {
+                observedAt: 1,
+                usage: { status: "ok", accountEmail: "", planLabel: null, windows: [] },
+              },
+      },
+    },
+  });
+  try {
+    plugin(bb);
+    const snapshot = await harness.behavior.callRpc("getUsage", {
+      force: false,
+      machineIds: ["host"],
+      providerId: null,
+      maxAgeMs: 0,
+    });
+    expect(snapshot).toMatchObject({
+      machines: [
+        {
+          providers: [
+            { id: "adapter:same", accountLabel: null },
+            { id: "adapter:ollama", accountLabel: "Ollama Cloud" },
+          ],
+        },
+      ],
+    });
+  } finally {
+    await harness.lifecycle.dispose();
   }
 });

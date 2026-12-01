@@ -75,6 +75,7 @@ interface ValidatePortNumberArgs {
 interface ResolvePortFromEnvArgs {
   defaultPort: number;
   env: NodeJS.ProcessEnv;
+  legacyName?: string;
   name: string;
 }
 
@@ -95,12 +96,13 @@ const DEV_CLOUD_PORT_BASE = 35_000;
 const DEV_CLOUD_WORKER_PORT_BASE = 43_000;
 const THREAD_CONTEXT_ENV_KEYS: readonly string[] = [
   "BB_ENVIRONMENT_ID",
+  "BB_PROJECT_ID",
   "BB_THREAD_ID",
   "BB_THREAD_STORAGE",
   "ROOM_ENVIRONMENT_ID",
+  "ROOM_PROJECT_ID",
   "ROOM_THREAD_ID",
   "ROOM_THREAD_STORAGE",
-  "ROOM_PROJECT_ID",
 ];
 
 const MANAGED_WORKTREE_DIR_NAME = "worktrees";
@@ -224,10 +226,24 @@ export function applyPackagedDesktopRuntimeEnv(args: {
           rawDataDir: settings.ROOM_DATA_DIR,
         });
   for (const key of [
+    "ROOM_HOST_ID",
+    "ROOM_HOST_NAME",
+    "ROOM_HOST_ENROLL_KEY",
+    "ROOM_SERVER_HEADERS",
+    "ROOM_CLI_DIR",
+    "ROOM_BRIDGE_DIR",
+    "ROOM_APP_URL",
+    "ROOM_EXTERNAL_URL",
+    "ROOM_DEV_APP_PORT",
     "BB_HOST_ID",
     "BB_HOST_NAME",
     "BB_HOST_ENROLL_KEY",
     "BB_SERVER_HEADERS",
+    "BB_DATA_DIR",
+    "BB_SERVER_PORT",
+    "BB_SERVER_URL",
+    "BB_SERVER_BIND_HOST",
+    "BB_HOST_DAEMON_PORT",
     "BB_CLI_DIR",
     "BB_BRIDGE_DIR",
     "BB_APP_URL",
@@ -237,13 +253,10 @@ export function applyPackagedDesktopRuntimeEnv(args: {
   ])
     delete args.env[key];
   Object.assign(args.env, {
-    BB_DATA_DIR: dataDir,
     ROOM_DATA_DIR: dataDir,
-    BB_SERVER_PORT: serverPort,
-    BB_SERVER_URL: `http://${ROOM_LOOPBACK_HOST}:${serverPort}`,
+    ROOM_SERVER_PORT: serverPort,
     ROOM_SERVER_URL: `http://${ROOM_LOOPBACK_HOST}:${serverPort}`,
-    BB_SERVER_BIND_HOST: ROOM_LOOPBACK_HOST,
-    BB_HOST_DAEMON_PORT: String(daemonPort),
+    ROOM_SERVER_BIND_HOST: ROOM_LOOPBACK_HOST,
     ROOM_HOST_DAEMON_PORT: String(daemonPort),
   });
 }
@@ -251,7 +264,7 @@ export function applyPackagedDesktopRuntimeEnv(args: {
 export function parseDataDirEnvValue(args: ParseDataDirEnvValueArgs): string {
   const trimmedDataDir = args.rawDataDir.trim();
   if (trimmedDataDir.length === 0) {
-    throw new Error("BB_DATA_DIR must not be empty");
+    throw new Error("ROOM_DATA_DIR must not be empty");
   }
 
   return expandHomeDirectory(trimmedDataDir, args.homeDir);
@@ -260,7 +273,7 @@ export function parseDataDirEnvValue(args: ParseDataDirEnvValueArgs): string {
 export function resolveConfiguredDataDir(
   args: ResolveConfiguredDataDirArgs,
 ): string {
-  const rawDataDir = args.env.BB_DATA_DIR;
+  const rawDataDir = args.env.ROOM_DATA_DIR ?? args.env.BB_DATA_DIR;
   if (rawDataDir === undefined) {
     return args.defaultDataDir;
   }
@@ -331,10 +344,11 @@ export function resolveInheritedDevSkillsRootPaths(
 }
 
 export function resolveRuntimeDataDir(args: ResolveRuntimeDataDirArgs): string {
-  if (args.env.BB_DATA_DIR !== undefined) {
+  const rawDataDir = args.env.ROOM_DATA_DIR ?? args.env.BB_DATA_DIR;
+  if (rawDataDir !== undefined) {
     return parseDataDirEnvValue({
       homeDir: args.homeDir,
-      rawDataDir: args.env.BB_DATA_DIR,
+      rawDataDir,
     });
   }
 
@@ -343,7 +357,7 @@ export function resolveRuntimeDataDir(args: ResolveRuntimeDataDirArgs): string {
   }
 
   if (args.repoRoot === undefined) {
-    throw new Error("repoRoot is required to resolve development BB_DATA_DIR");
+    throw new Error("repoRoot is required to resolve development ROOM_DATA_DIR");
   }
 
   return resolveDevInstanceConfig({
@@ -379,7 +393,9 @@ export function validatePortNumber(args: ValidatePortNumberArgs): number {
 }
 
 export function resolvePortFromEnv(args: ResolvePortFromEnvArgs): number {
-  const rawPort = args.env[args.name];
+  const rawPort =
+    args.env[args.name] ??
+    (args.legacyName !== undefined ? args.env[args.legacyName] : undefined);
   if (rawPort === undefined) {
     return args.defaultPort;
   }
@@ -408,16 +424,13 @@ export function toDevProcessEnv(args: DevProcessEnvArgs): NodeJS.ProcessEnv {
   });
   return {
     ...env,
-    BB_DATA_DIR: args.config.dataDir,
-    BB_DEV_APP_PORT: String(args.config.ports.appPort),
-    BB_DEV_CONNECT_BASE_URL: `http://bb.localhost:${args.config.ports.cloudPort}`,
-    BB_HOST_DAEMON_PORT: String(args.config.ports.hostDaemonPort),
-    BB_INHERITED_SKILLS_ROOTS: inheritedSkillsRootPaths.join(delimiter),
-    BB_SERVER_PORT: String(args.config.ports.serverPort),
-    BB_SERVER_URL: args.config.serverUrl,
-    ROOM_SERVER_URL: args.config.serverUrl,
-    ROOM_HOST_DAEMON_PORT: String(args.config.ports.hostDaemonPort),
     ROOM_DATA_DIR: args.config.dataDir,
+    ROOM_DEV_APP_PORT: String(args.config.ports.appPort),
+    ROOM_DEV_CONNECT_BASE_URL: `http://room.localhost:${args.config.ports.cloudPort}`,
+    ROOM_HOST_DAEMON_PORT: String(args.config.ports.hostDaemonPort),
+    ROOM_INHERITED_SKILLS_ROOTS: inheritedSkillsRootPaths.join(delimiter),
+    ROOM_SERVER_PORT: String(args.config.ports.serverPort),
+    ROOM_SERVER_URL: args.config.serverUrl,
     ROOM_CLI: join(args.config.repoRoot, "apps", "cli", "bin", "room-cli"),
     NODE_ENV: "development",
   };

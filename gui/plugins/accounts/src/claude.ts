@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { PluginClaudeSetupTokenRun } from "@get-bb/plugin-sdk";
+import type { PluginClaudeSetupTokenRun } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   execPortableFile,

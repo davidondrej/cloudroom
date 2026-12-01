@@ -10,6 +10,8 @@ import {
 } from "./plugin-manifest.js";
 import {
   describeUnresolvedSdkImport,
+  LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
+  LEGACY_PLUGIN_SDK_PACKAGE_NAME,
   PLUGIN_SDK_PACKAGE_NAME,
 } from "./plugin-sdk-install.js";
 import {
@@ -17,11 +19,10 @@ import {
   type PluginBuildToolchain,
 } from "./toolchain.js";
 
-const LEGACY_PLUGIN_SDK_SPECIFIER = "@bb/plugin-sdk";
-
 export const PLUGIN_SERVER_EXTERNALS: readonly string[] = [
   PLUGIN_SDK_PACKAGE_NAME,
-  LEGACY_PLUGIN_SDK_SPECIFIER,
+  LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
+  LEGACY_PLUGIN_SDK_PACKAGE_NAME,
   "better-sqlite3",
 ];
 
@@ -32,7 +33,7 @@ export const PLUGIN_SERVER_EXTERNALS: readonly string[] = [
  * each loading 500 KB of it.
  */
 export const HOST_ZOD_SPECIFIER = "cloudroom:zod";
-const HOST_ZOD_RESOLVE_MARK = "bb-server-host-zod";
+const HOST_ZOD_RESOLVE_MARK = "room-server-host-zod";
 
 export interface PluginServerBuildOptions {
   /**
@@ -45,9 +46,11 @@ export interface PluginServerBuildOptions {
   shareZodWith?: string;
 }
 
-const PLUGIN_SDK_ROOT_FILTER = /^@get-bb\/plugin-sdk$|^@bb\/plugin-sdk$/;
-const PLUGIN_SDK_SUBPATH_FILTER = /^@get-bb\/plugin-sdk\//;
-const PLUGIN_SDK_SUBPATH_RESOLVE_MARK = "bb-server-sdk-subpath";
+const PLUGIN_SDK_ROOT_FILTER =
+  /^@cloudroom\/plugin-sdk$|^@get-bb\/plugin-sdk$|^@bb\/plugin-sdk$/;
+const PLUGIN_SDK_SUBPATH_FILTER =
+  /^@cloudroom\/plugin-sdk\/|^@get-bb\/plugin-sdk\//;
+const PLUGIN_SDK_SUBPATH_RESOLVE_MARK = "room-server-sdk-subpath";
 
 interface PluginServerConfig {
   serverEntry: string;
@@ -60,9 +63,16 @@ async function readPluginServerConfig(
 ): Promise<PluginServerConfig> {
   const packageJsonPath = join(rootDir, "package.json");
   const json = await readPluginPackageJsonFile(packageJsonPath);
-  if (!isRecord(json) || !isRecord(json.bb) || json.bb.server === undefined) {
+  const manifestSection = isRecord(json)
+    ? isRecord(json.room)
+      ? json.room
+      : isRecord(json.bb)
+        ? json.bb
+        : null
+    : null;
+  if (manifestSection === null || manifestSection.server === undefined) {
     throw new Error(
-      `no server entry: ${packageJsonPath} has no "bb": { "server": "./server.ts" } field`,
+      `no server entry: ${packageJsonPath} has no "room": { "server": "./server.ts" } field`,
     );
   }
   const manifest = await validatePluginBuildManifest(
@@ -72,8 +82,8 @@ async function readPluginServerConfig(
   );
   const serverEntry = await resolveManifestEntryFile(
     rootDir,
-    manifest.bb.server,
-    "bb.server",
+    manifest.room.server,
+    `${manifest.manifestKey}.server`,
   );
   return {
     serverEntry,
@@ -125,7 +135,7 @@ export async function buildPluginServer(
       ),
       plugins: [
         {
-          name: "bb-plugin-sdk-resolution",
+          name: "room-plugin-sdk-resolution",
           setup(build) {
             build.onResolve({ filter: PLUGIN_SDK_ROOT_FILTER }, (args) => ({
               path: args.path,
@@ -174,7 +184,7 @@ export async function buildPluginServer(
                       text: await describeUnresolvedSdkImport({
                         specifier: args.path,
                         resolveDir: args.resolveDir,
-                        need: `a server entry's "${args.path}" import is bundled from the plugin's own SDK install (bb serves only the bare "${PLUGIN_SDK_PACKAGE_NAME}" at load time), so the plugin needs`,
+                        need: `a server entry's "${args.path}" import is bundled from the plugin's own SDK install (Cloudroom serves only the bare "${PLUGIN_SDK_PACKAGE_NAME}" at load time), so the plugin needs`,
                         esbuildErrors: installed.errors,
                       }),
                     },
@@ -190,7 +200,7 @@ export async function buildPluginServer(
     await writeFile(
       stagedMetaPath,
       JSON.stringify(
-        createPluginArtifactMeta({ packageName, pluginVersion, bbVersion: roomVersion }),
+        createPluginArtifactMeta({ packageName, pluginVersion, roomVersion }),
         null,
         2,
       ) + "\n",

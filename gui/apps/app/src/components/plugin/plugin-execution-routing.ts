@@ -1,5 +1,5 @@
 import type { SystemProvidersQuery } from "@cloudroom/server-contract";
-import type { ExperimentalProviderModelPickerRouting } from "@get-bb/plugin-sdk";
+import type { ExperimentalProviderModelPickerRouting } from "@cloudroom/plugin-sdk";
 
 export interface ResolvedPluginExecutionRouting {
   key: string;

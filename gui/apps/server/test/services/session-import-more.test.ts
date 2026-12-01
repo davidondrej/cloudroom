@@ -27,7 +27,7 @@ async function fixtures() {
   for (const dir of [project, piDir, join(root, "hermes"), join(root, "hermes-project"), join(root, "claude-project"), join(root, "claude", "projects", "-claude-project")]) {
     await mkdir(dir, { recursive: true });
   }
-  for (const [name, value] of [["PI_CODING_AGENT_DIR", "pi"], ["BB_PI_BRIDGE_SESSION_DIR", "pi-bridge"], ["HERMES_HOME", "hermes"], ["CLAUDE_CONFIG_DIR", "claude"], ["CODEX_HOME", "codex"], ["T3CODE_HOME", "t3"]]) {
+  for (const [name, value] of [["PI_CODING_AGENT_DIR", "pi"], ["ROOM_PI_BRIDGE_SESSION_DIR", "pi-bridge"], ["HERMES_HOME", "hermes"], ["CLAUDE_CONFIG_DIR", "claude"], ["CODEX_HOME", "codex"], ["T3CODE_HOME", "t3"]]) {
     vi.stubEnv(name!, join(root, value!));
   }
   const at = (second: number) => `2026-10-01T10:00:0${second}.000Z`;
@@ -623,7 +623,7 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     const root = await mkdtemp(join(tmpdir(), "import-dates-"));
     await mkdir(join(root, "claude", "projects", "p"), { recursive: true });
     await mkdir(join(root, "claude", "projects", "p-alias"), { recursive: true });
-    for (const name of ["PI_CODING_AGENT_DIR", "BB_PI_BRIDGE_SESSION_DIR", "HERMES_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name === "CLAUDE_CONFIG_DIR" ? "claude" : name));
+    for (const name of ["PI_CODING_AGENT_DIR", "ROOM_PI_BRIDGE_SESSION_DIR", "HERMES_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name === "CLAUDE_CONFIG_DIR" ? "claude" : name));
     const at = (month: number, minute: number) => `2026-0${month}-01T10:0${minute}:00.000Z`;
     for (const month of [1, 2, 3]) {
       await writeFile(join(root, "claude", "projects", "p", `chat-${month}.jsonl`), [{ type: "user", cwd: root, timestamp: at(month, 0), message: { role: "user", content: `Chat ${month}` } },

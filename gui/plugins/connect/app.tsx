@@ -5,7 +5,7 @@ import {
   UrlLink as UrlLink,
   useRealtime,
   useRpc,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import type { connectRpcContract } from "./src/rpc.js";
 import { COMPUTER_PICK_RENDERER_ID, ComputerPickCard } from "./computer-pick.js";
 import { Button } from "@cloudroom/shared-ui/button";

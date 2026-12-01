@@ -7,7 +7,7 @@ import {
   type PreparedProviderCommandDispatch,
   type ProviderPostInitializeRequest,
   type ProviderRuntimeEvent,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import {
   applyCodexRateLimitUpdate,

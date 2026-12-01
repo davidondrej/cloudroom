@@ -167,6 +167,7 @@ interface ToolCallCompletedArgs extends ProviderTurnEventOptions {
   itemId?: string;
   presentation?: ThreadEventItemPresentation;
   result?: JsonValue;
+  server?: string;
   status?: "pending" | "completed" | "failed" | "interrupted";
   tool?: string;
 }
@@ -1072,6 +1073,7 @@ export function createTimelineEventFactory(
           item: {
             type: "toolCall",
             id: args.itemId ?? `tool-${base.seq}`,
+            ...(args.server === undefined ? {} : { server: args.server }),
             tool: args.tool ?? "exec_command",
             arguments: args.arguments,
             result: args.result,
@@ -1138,6 +1140,7 @@ export function createTimelineEventFactory(
           item: {
             type: "toolCall",
             id: args.itemId ?? `tool-${base.seq}`,
+            ...(args.server === undefined ? {} : { server: args.server }),
             tool: args.tool ?? "exec_command",
             arguments: args.arguments,
             result: args.result,

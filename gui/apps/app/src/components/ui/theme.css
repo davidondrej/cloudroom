@@ -390,16 +390,16 @@
     color: color-mix(in oklab, #38bdf8 78%, var(--muted-foreground));
   }
 
-  .bb-sidebar-hover-actions {
+  .room-sidebar-hover-actions {
     pointer-events: none;
     opacity: 0;
     transition-property: opacity;
     transition-duration: 0ms;
   }
 
-  .bb-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
-    .bb-sidebar-hover-actions,
-  .bb-sidebar-hover-actions[data-sidebar-hover-actions-open="true"] {
+  .room-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
+    .room-sidebar-hover-actions,
+  .room-sidebar-hover-actions[data-sidebar-hover-actions-open="true"] {
     pointer-events: auto;
     opacity: 1;
   }
@@ -408,54 +408,54 @@
    * (the thread row's archive button sits left of the menu trigger). Reserve
    * one action width under the same row states that reveal the overlay, so the
    * title truncates instead of running under the button. */
-  .bb-sidebar-hover-actions-inset {
+  .room-sidebar-hover-actions-inset {
     transition-property: padding;
     transition-duration: 0ms;
   }
 
-  .bb-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
-    .bb-sidebar-hover-actions-inset,
-  .bb-sidebar-hover-actions-row:has(
-      .bb-sidebar-hover-actions[data-sidebar-hover-actions-open="true"]
+  .room-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
+    .room-sidebar-hover-actions-inset,
+  .room-sidebar-hover-actions-row:has(
+      .room-sidebar-hover-actions[data-sidebar-hover-actions-open="true"]
     )
-    .bb-sidebar-hover-actions-inset {
+    .room-sidebar-hover-actions-inset {
     padding-right: calc(var(--spacing) * 7.5);
   }
 
-  .bb-sidebar-hover-actions-fade {
+  .room-sidebar-hover-actions-fade {
     opacity: 1;
     transition-property: opacity;
     transition-duration: 0ms;
   }
 
-  .bb-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
-    .bb-sidebar-hover-actions-fade,
-  .bb-sidebar-hover-actions-fade[data-sidebar-hover-actions-open="true"] {
+  .room-sidebar-hover-actions-row:is(:hover, :has(:focus-visible))
+    .room-sidebar-hover-actions-fade,
+  .room-sidebar-hover-actions-fade[data-sidebar-hover-actions-open="true"] {
     opacity: 0;
   }
 
   @media (max-width: 767px) and (pointer: coarse) {
     /* Coarse phones always show the thread menu beside the status slot. */
-    .bb-sidebar-hover-actions-row .bb-sidebar-hover-actions-inset {
+    .room-sidebar-hover-actions-row .room-sidebar-hover-actions-inset {
       padding-right: calc(var(--spacing) * 9);
     }
 
-    .bb-sidebar-hover-actions-row:hover:not(:has(:focus-visible))
-      .bb-sidebar-hover-actions:not(
+    .room-sidebar-hover-actions-row:hover:not(:has(:focus-visible))
+      .room-sidebar-hover-actions:not(
         [data-sidebar-hover-actions-open="true"]
       ):not([data-sidebar-hover-actions-mobile="always"]) {
       pointer-events: none;
       opacity: 0;
     }
 
-    .bb-sidebar-hover-actions-row:hover:not(:has(:focus-visible))
-      .bb-sidebar-hover-actions-fade:not(
+    .room-sidebar-hover-actions-row:hover:not(:has(:focus-visible))
+      .room-sidebar-hover-actions-fade:not(
         [data-sidebar-hover-actions-open="true"]
       ) {
       opacity: 1;
     }
 
-    .bb-sidebar-hover-actions[data-sidebar-hover-actions-mobile="always"] {
+    .room-sidebar-hover-actions[data-sidebar-hover-actions-mobile="always"] {
       pointer-events: auto;
       opacity: 1;
     }
@@ -1074,7 +1074,7 @@
 }
 
 @layer utilities {
-  .bb-thread-title {
+  .room-thread-title {
     @apply flex min-w-0 items-baseline;
   }
 

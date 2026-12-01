@@ -5,7 +5,7 @@ import {
   pendingInteractionNetworkPermissionsSchema,
   type PendingInteractionCommandAction,
   jsonRpcEnvelopeSchema,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import type { CodexErrorInfo as GeneratedCodexErrorInfo } from "./generated/codex-app-server/schema/v2/CodexErrorInfo.js";
 

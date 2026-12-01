@@ -76,7 +76,7 @@ const FIXTURE_PACKAGE_JSON = JSON.stringify(
 const FIXTURE_APP_TSX = `
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import { definePluginApp } from "@get-bb/plugin-sdk/app";
+import { definePluginApp } from "@cloudroom/plugin-sdk/app";
 
 void createRoot;
 
@@ -158,7 +158,7 @@ describe("buildPluginApp", () => {
       pluginId: "fixture",
       pluginVersion: "0.1.0",
       builtWith: {
-        bbVersion: TEST_ROOM_VERSION,
+        roomVersion: TEST_ROOM_VERSION,
         pluginSdkVersion: PLUGIN_SDK_VERSION,
       },
     });
@@ -204,7 +204,7 @@ describe("buildPluginApp", () => {
     const url = pathToFileURL(jsPath).href;
 
     await expect(import(/* @vite-ignore */ url)).rejects.toThrow(
-      /must be loaded by the BB app/,
+      /must be loaded by Cloudroom/,
     );
 
     (globalThis as { __bbPluginRuntime?: unknown }).__bbPluginRuntime = {
@@ -363,7 +363,7 @@ describe("buildPluginApp", () => {
     await scaffoldPlugin({
       targetDir,
       packageName: "bb-plugin-scaffolded",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
     await linkScaffoldDeps(targetDir, ["@hugeicons/core-free-icons"]);
     const result = await buildPluginApp(
@@ -390,7 +390,7 @@ describe("buildPluginApp", () => {
           __bbPluginApp: true,
           setup,
         }),
-        useBbContext: () => ({ projectId: null, threadId: null }),
+        useRoomContext: () => ({ projectId: null, threadId: null }),
       },
     };
     try {

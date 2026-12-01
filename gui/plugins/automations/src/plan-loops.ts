@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { formatModelName, PERSONAL_PROJECT_ID } from "../lib/format-schedule.js";
 import { LOOP_TEMPLATES, type LoopTemplate } from "../templates.js";
 import { forgetCloud } from "./paused.js";
@@ -13,8 +13,8 @@ import { runsBetween } from "./usage.js";
 // It shows for 7 days after the purchase, until it is answered, and only while a GitHub repo still lacks a loop.
 
 export type PlanLoopsDeps = {
-  sdk: Pick<BbPluginApi["sdk"], "cloudroom" | "projects" | "providers">;
-  kv: BbPluginApi["storage"]["kv"];
+  sdk: Pick<RoomPluginApi["sdk"], "cloudroom" | "projects" | "providers">;
+  kv: RoomPluginApi["storage"]["kv"];
   service: Pick<AutomationService, "list">;
   track: (action: "viewed" | "enabled" | "later" | "closed", properties?: Record<string, string | number>) => void;
 };

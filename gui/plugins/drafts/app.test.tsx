@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { loadPluginApp } from "@get-bb/plugin-sdk/testing/app";
+import { loadPluginApp } from "@cloudroom/plugin-sdk/testing/app";
 import type {
   ComposerSubmitOptions,
   PluginComposerApi,
   PluginComposerScope,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 
 const app = await loadPluginApp(() => import("./app"));
 const customization = app.composerCustomizations[0]!;

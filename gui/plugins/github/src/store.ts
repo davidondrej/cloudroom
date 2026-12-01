@@ -1,7 +1,7 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { CachedItem, ThreadLink } from "./contract.js";
 
-type PluginDb = ReturnType<BbPluginApi["storage"]["database"]>;
+type PluginDb = ReturnType<RoomPluginApi["storage"]["database"]>;
 
 // Preserves the exact byte-for-byte migration SQL hashed by host-policy.ts on existing user installs.
 export const GITHUB_MIGRATIONS: readonly string[] = [
@@ -63,9 +63,9 @@ const toItem = (r: RawRow): CachedItem => ({
 
 export class GithubStore {
   #db: PluginDb;
-  #kv: BbPluginApi["storage"]["kv"];
+  #kv: RoomPluginApi["storage"]["kv"];
 
-  constructor(api: BbPluginApi) {
+  constructor(api: RoomPluginApi) {
     this.#db = api.storage.database();
     api.storage.migrate(this.#db, [...GITHUB_MIGRATIONS]);
     this.#kv = api.storage.kv;

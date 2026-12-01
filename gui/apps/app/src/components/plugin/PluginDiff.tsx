@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import type { DiffProps } from "@get-bb/plugin-sdk";
+import type { DiffProps } from "@cloudroom/plugin-sdk";
 import { DiffHost } from "@/components/code/DiffHost";
 import { normalizeFilePatch } from "@/components/diff/patch-utils";
 import { cn } from "@cloudroom/shared-ui/lib/utils";

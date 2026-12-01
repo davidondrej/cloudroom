@@ -90,6 +90,7 @@ import {
   prepareTurnSubmitCommandPayload,
   dispatchArchivedThreadProviderArchiveCommand,
   dispatchThreadRenameCommand,
+  scheduleArchivedThreadProcessStop,
   sendThreadProcessesStop,
   type ThreadStartCommandArgs,
   type ThreadStopCommandArgs,
@@ -243,6 +244,7 @@ interface HasProviderTurnCompletedEventAtOrAfterArgs {
 interface RequestThreadStopArgs extends Omit<ThreadStopCommandArgs, "intent"> {
   interruptionReason: SystemThreadInterruptedReason;
   memory?: SystemThreadInterruptedEventData["memory"];
+  archived?: true;
 }
 
 const AWAITED_THREAD_STOP_TIMEOUT_MS = 60_000;
@@ -323,6 +325,7 @@ interface ReconcileDaemonReportedThreadsArgs {
   /** Listed only because their turn's end is still on its way (#2636). */
   turnEndedThreadIds: readonly string[];
   hostId: string;
+  sessionId: string;
   sameDaemonInstance: boolean;
 }
 
@@ -495,6 +498,7 @@ interface MarkThreadStopRequestedWithEventArgs {
   reason: SystemThreadInterruptedReason;
   threadId: string;
   memory?: SystemThreadInterruptedEventData["memory"];
+  archived?: true;
 }
 
 function hasActiveThreadProvisioningContext(
@@ -593,6 +597,7 @@ function markThreadStoppingWithEventInTransaction(
     threadId: args.threadId,
     reason: args.reason,
     memory: args.memory,
+    archived: args.archived,
   });
   deps.hub.notifyThread(args.threadId, ["events-appended"], {
     eventTypes: ["system/thread/interrupted"],
@@ -1594,6 +1599,7 @@ function markThreadStopRequested(
           reason: args.interruptionReason,
           threadId: args.threadId,
           memory: args.memory,
+          archived: args.archived,
         },
       );
     },
@@ -2076,6 +2082,7 @@ export function requestActiveRuntimeThreadStopIfNeeded(
     hostId: environment.hostId,
     interruptionReason: "manual-stop",
     threadId: thread.id,
+    archived: true,
   });
 }
 
@@ -2462,6 +2469,67 @@ export function finalizeStoppedThreadInTransaction(
   }
 }
 
+/** The threads each host's daemon session reported running at its open, until its socket registers (#2880). */
+const reportedRunningByHost = new Map<string, { sessionId: string; threadIds: readonly string[] }>();
+
+/** A closed session's socket will never register: its list goes. */
+export function forgetReportedRunningThreads(sessionId: string): void {
+  for (const [hostId, reported] of reportedRunningByHost)
+    if (reported.sessionId === sessionId) reportedRunningByHost.delete(hostId);
+}
+
+/** Archived Local threads still at work on a host whose daemon just registered its socket: a self-archive's wait
+ *  for its turn (#2880) doesn't survive a restart, so stop them as archive does (an errored one gets archive's
+ *  release), and end their processes as archive does. Only threads this session reported running at its open, and
+ *  only once its socket can carry the stop. */
+export function stopArchivedThreadsStillRunning(
+  deps: CommandResultSideEffectsDeps & RequestThreadStopForCurrentStateDeps,
+  hostId: string,
+  sessionId: string,
+): void {
+  const reported = reportedRunningByHost.get(hostId);
+  if (reported?.sessionId !== sessionId) return;
+  reportedRunningByHost.delete(hostId);
+  if (!reported.threadIds.length) return;
+  const archived = deps.db
+    .select({
+      archivedAt: threads.archivedAt,
+      environmentId: environments.id,
+      id: threads.id,
+      status: threads.status,
+    })
+    .from(threads)
+    .innerJoin(environments, eq(threads.environmentId, environments.id))
+    .where(
+      and(
+        eq(environments.hostId, hostId),
+        inArray(threads.status, ["active", "stopping", "error"]),
+        isNotNull(threads.archivedAt),
+        isNull(threads.deletedAt),
+        inArray(threads.id, [...reported.threadIds]),
+      ),
+    )
+    .all();
+  for (const thread of archived) {
+    const environment = { id: thread.environmentId, hostId };
+    if (thread.status === "error")
+      releaseFailedThreadRuntimeThenArchive(deps, thread.id, environment);
+    else
+      requestThreadStop(deps, {
+        environmentId: environment.id,
+        hostId,
+        interruptionReason: "manual-stop",
+        threadId: thread.id,
+        archived: true,
+      });
+    scheduleArchivedThreadProcessStop(deps, {
+      threadId: thread.id,
+      archivedAt: thread.archivedAt!,
+      environment,
+    });
+  }
+}
+
 // A thread kept or revived at reconnect for a turn the host already ended waits this long for that end (#2636).
 const TURN_END_DEADLINE_MS = 30_000;
 // Each keeps the request whose turn it waits for: a message sent after a Stop starts a turn it must not fail.
@@ -2531,6 +2599,10 @@ export async function reconcileDaemonReportedThreads(
     (threadId) => !turnEnded.has(threadId),
   );
   const activeThreadIdSet = new Set(runningThreadIds);
+  reportedRunningByHost.set(args.hostId, {
+    sessionId: args.sessionId,
+    threadIds: runningThreadIds,
+  });
   // A turn runs on the host again: the deadline of the one that ended must not fail it.
   for (const threadId of runningThreadIds) clearTurnEndDeadline(threadId);
 

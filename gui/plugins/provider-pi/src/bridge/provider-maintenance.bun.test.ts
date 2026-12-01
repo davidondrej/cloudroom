@@ -16,9 +16,9 @@ vi.stubGlobal(
   ),
 );
 
-vi.mock("@get-bb/plugin-sdk/provider-bridge", async (importOriginal) => {
+vi.mock("@cloudroom/plugin-sdk/provider-bridge", async (importOriginal) => {
   const original =
-    await importOriginal<typeof import("@get-bb/plugin-sdk/provider-bridge")>();
+    await importOriginal<typeof import("@cloudroom/plugin-sdk/provider-bridge")>();
   return {
     ...original,
     experimental_commandOutput: vi.fn(async () => probeState.bunBin),

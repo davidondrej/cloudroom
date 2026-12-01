@@ -48,7 +48,7 @@ describe("local desktop views", () => {
       const html = decodeLocalViewHtml({ viewModel: testCase.viewModel });
 
       expect(html).toContain(
-        '<div class="titlebar-drag-region" data-testid="bb-local-view-window-drag-region" aria-hidden="true"></div>',
+        '<div class="titlebar-drag-region" data-testid="room-local-view-window-drag-region" aria-hidden="true"></div>',
       );
       expect(html).toMatch(
         /\.titlebar-drag-region\s+\{[\s\S]*app-region: drag;[\s\S]*-webkit-app-region: drag;[\s\S]*background: transparent;[\s\S]*border: 0;[\s\S]*height: 28px;/u,
@@ -99,8 +99,8 @@ describe("local desktop views", () => {
       },
     });
 
-    expect(retryableHtml).toContain('data-testid="bb-startup-retry"');
+    expect(retryableHtml).toContain('data-testid="room-startup-retry"');
     expect(retryableHtml).toContain(">Try again</button>");
-    expect(fatalHtml).not.toContain('data-testid="bb-startup-retry"');
+    expect(fatalHtml).not.toContain('data-testid="room-startup-retry"');
   });
 });

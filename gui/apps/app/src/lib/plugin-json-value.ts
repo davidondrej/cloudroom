@@ -1,5 +1,5 @@
 import { jsonValueSchema } from "@cloudroom/domain";
-import type { JsonValue } from "@get-bb/plugin-sdk";
+import type { JsonValue } from "@cloudroom/plugin-sdk";
 
 export function serializePluginPanelParams(
   params: JsonValue | undefined,

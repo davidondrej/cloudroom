@@ -30,7 +30,7 @@ import {
   truncateTimelineResponseOutputs,
 } from "../../src/services/threads/timeline-output-truncation.js";
 
-export const SNAPSHOT_MODE_ENV = "BB_PROVIDER_CORPUS_SNAPSHOT";
+export const SNAPSHOT_MODE_ENV = "ROOM_PROVIDER_CORPUS_SNAPSHOT";
 
 export type SnapshotMode = "write" | "compare";
 

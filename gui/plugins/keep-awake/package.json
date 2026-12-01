@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-keep-awake",
+  "name": "room-plugin-keep-awake",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Keeps selected macOS, Linux and Windows hosts awake while agents work, or always.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
+  "room": {
     "name": "Keep Awake",
     "description": "Keeps selected macOS, Linux and Windows hosts awake while agents work, or always.",
     "branding": {
@@ -20,7 +20,7 @@
   "scripts": {
     "typecheck": "bun check",
     "test": "vitest run --config vitest.config.ts",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "@cloudroom/domain": "workspace:*",
@@ -29,7 +29,7 @@
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",

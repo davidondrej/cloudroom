@@ -51,7 +51,7 @@ async function runLoggerInSubprocess(args: {
 
   const childEnv: NodeJS.ProcessEnv = {
     ...process.env,
-    BB_DATA_DIR: args.dataDir,
+    ROOM_DATA_DIR: args.dataDir,
     TZ: args.timezone,
   };
   delete childEnv.VITEST;
@@ -153,7 +153,7 @@ describe("createLogger", () => {
   it("writes structured JSON to the component log file", async () => {
     const dataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({ component: "server" });
@@ -174,7 +174,7 @@ describe("createLogger", () => {
   it("keeps parent context on child loggers", async () => {
     const dataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({ component: "host-daemon" });
@@ -196,7 +196,7 @@ describe("createLogger", () => {
   it("rotates files when the active log exceeds the configured size", async () => {
     const dataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({ component: "server" });
@@ -246,7 +246,7 @@ describe("createLogger", () => {
     const envDataDir = createTempDir();
     const explicitDataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", envDataDir);
+    vi.stubEnv("ROOM_DATA_DIR", envDataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({
@@ -276,7 +276,7 @@ describe("createLogger", () => {
   it("serializes nested error causes", async () => {
     const dataDir = createTempDir();
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("BB_DATA_DIR", dataDir);
+    vi.stubEnv("ROOM_DATA_DIR", dataDir);
 
     const { createLogger } = await importFreshLogger();
     const logger = createLogger({ component: "server" });

@@ -77,7 +77,7 @@ import { type ThreadResponse } from "@cloudroom/server-contract";
 import {
   type PluginEnvironmentProviderCreateResult,
   type PluginEnvironmentProviderProgress,
-} from "@get-bb/plugin-sdk/environment-provider";
+} from "@cloudroom/plugin-sdk/environment-provider";
 import {
   type ThreadProvisioningDeps,
   ensureWorkspaceReadyEventInTransaction,

@@ -13,7 +13,7 @@ export const cloudroomVersionPath = resolve(
 );
 
 export function stampRequested(env) {
-  return env.BB_CLOUDROOM_STAMP === "1";
+  return env.ROOM_CLOUDROOM_STAMP === "1" || env.BB_CLOUDROOM_STAMP === "1";
 }
 
 export function nextCloudroomVersion(current) {

@@ -45,7 +45,7 @@ Making your repo work with bb:
   fails with a message naming it. The hook
   inherits the host daemon's sanitized environment: NODE_ENV and every BB_*
   variable are removed, and cloudroom does not inject ROOM_PROJECT_ID, ROOM_ENVIRONMENT_ID,
-  or BB_SOURCE_PATH.
+  or ROOM_SOURCE_PATH.
 
   Core admits and claims the path before hooks, and runs hooks only
   after create confirms ownsPath: true. Attached project

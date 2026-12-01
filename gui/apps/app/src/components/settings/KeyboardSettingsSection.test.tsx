@@ -15,7 +15,7 @@ import {
   type AppDefaultKeybindings,
   type AppKeybindingOverrides,
 } from "@cloudroom/domain";
-import { collectPluginAppRegistrations } from "@get-bb/plugin-sdk/internal/plugin-app-collector";
+import { collectPluginAppRegistrations } from "@cloudroom/plugin-sdk/internal/plugin-app-collector";
 import {
   setPluginSlotRegistrations,
   removePluginSlotRegistrations,

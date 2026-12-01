@@ -16,6 +16,14 @@ use tokio::{
 pub(super) const MAX_LINE: usize = 16 * 1024 * 1024;
 const STDERR_BYTES: usize = 16 * 1024;
 
+fn append_stderr_bytes(tail: &mut ExitDetails, chunk: &[u8]) {
+    tail.stderr_bytes = tail.stderr_bytes.saturating_add(chunk.len() as u64);
+    let chunk = &chunk[chunk.len().saturating_sub(STDERR_BYTES)..];
+    let discard = (tail.stderr.len() + chunk.len()).saturating_sub(STDERR_BYTES);
+    tail.stderr.drain(..discard);
+    tail.stderr.extend_from_slice(chunk);
+}
+
 struct StderrCapture {
     task: tokio::task::JoinHandle<()>,
     tail: Arc<Mutex<ExitDetails>>,
@@ -37,16 +45,17 @@ impl StderrCapture {
                     }
                     Ok(n) => {
                         let mut tail = captured.lock().unwrap();
-                        tail.stderr_bytes = tail.stderr_bytes.saturating_add(n as u64);
-                        let discard = (tail.stderr.len() + n).saturating_sub(STDERR_BYTES);
-                        tail.stderr.drain(..discard);
-                        tail.stderr.extend_from_slice(&bytes[..n]);
+                        append_stderr_bytes(&mut tail, &bytes[..n]);
                     }
                     Err(_) => break, // Preserve partial bytes; never log the untrusted error text.
                 }
             }
         });
         Self { task, tail }
+    }
+
+    fn tail_handle(&self) -> Arc<Mutex<ExitDetails>> {
+        self.tail.clone()
     }
 
     async fn finish(mut self) -> ExitDetails {
@@ -83,6 +92,7 @@ pub(super) struct Process {
     stop: watch::Sender<bool>,
     pid: u32,
     group: Option<Arc<linux::Workload>>,
+    stderr_tail: Arc<Mutex<ExitDetails>>,
 }
 
 async fn write(input: &mut tokio::process::ChildStdin, value: &Value) -> io::Result<()> {
@@ -126,6 +136,7 @@ impl Process {
                 .take()
                 .ok_or_else(|| io::Error::other("missing stderr"))?,
         );
+        let stderr_tail = stderr.tail_handle();
         let (calls, mut receiver) = mpsc::channel::<Call>(16);
         let (events, incoming) = mpsc::channel(128);
         let (progress, observed) = watch::channel(Progress::default());
@@ -190,7 +201,12 @@ impl Process {
                         if !matches!(result, Ok(n) if n > 0) { break "harness stdout closed"; }
                         if line.len() > MAX_LINE || !line.ends_with(b"\n") { break "invalid or oversized harness frame"; }
                         let raw = match String::from_utf8(std::mem::take(&mut line)) { Ok(s) => s, Err(_) => break "invalid harness UTF-8" };
-                        let value: Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => break "malformed harness JSON" };
+                        let value: Value = match serde_json::from_str::<Value>(&raw) {
+                            Ok(v) if !adapter.ignores_non_json_stdout() || v.is_object() => v,
+                            // Keep ExitDetails.stderr pure stderr so stdout chatter never crowds out crash diagnostics.
+                            _ if adapter.ignores_non_json_stdout() => continue,
+                            _ => break "malformed harness JSON",
+                        };
                         let records = match adapter.receive(&value, raw, &mut state) { Ok(r) => r, Err(e) => { cause = Some(e.to_string()); break "invalid native state" } };
                         progress.send_replace(state.clone());
                         let mut disconnected = false;
@@ -284,6 +300,7 @@ impl Process {
                 stop,
                 pid,
                 group,
+                stderr_tail,
             },
             incoming,
         ))
@@ -291,6 +308,9 @@ impl Process {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+    pub(super) fn stderr_tail(&self) -> String {
+        String::from_utf8_lossy(&self.stderr_tail.lock().unwrap().stderr).into_owned()
     }
     /// Processes in this harness's workload, including background jobs. None without containment.
     pub fn process_count(&self) -> Option<usize> {

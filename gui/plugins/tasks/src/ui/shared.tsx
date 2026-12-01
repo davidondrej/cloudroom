@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import { useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { useRoomNavigate, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
 import type { FullTasksRpcContract, TaskPriority, TaskStatus, TaskThreadLiveStatus } from "../contract.js";
 
 export const TASKS_PANEL_PATH = "tasks";
@@ -54,7 +54,7 @@ export function routeToSubPath(route: TasksRoute): string {
 }
 
 export function useTasksNav() {
-  const nav = useBbNavigate();
+  const nav = useRoomNavigate();
   return useMemo(
     () => ({
       go(route: TasksRoute, opts?: { replace?: boolean }) {

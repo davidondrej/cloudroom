@@ -1,6 +1,6 @@
 import { connectCredentialSchema } from "@cloudroom/connect-client";
 import type { ConnectCredential } from "@cloudroom/connect-client";
-import type { PluginKvStorage } from "@get-bb/plugin-sdk";
+import type { PluginKvStorage } from "@cloudroom/plugin-sdk";
 
 export interface CredentialStore {
   read(): Promise<ConnectCredential | null>;

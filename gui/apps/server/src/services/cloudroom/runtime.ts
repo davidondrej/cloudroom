@@ -13,7 +13,7 @@ import { CloudSync, type SyncHost } from "./cloud-sync.js";
 import { appRequestId, CloudThreadStates, installTag, tagOf, type CloudThreadState } from "./cloud-threads.js";
 import { CodexAccounts } from "./codex-accounts.js";
 import { uploadInParts } from "./fork.js";
-import { CloudGitError, savedWorkspacePath } from "./git.js";
+import { CloudGitError, CloudThreadUnstarted, savedWorkspacePath } from "./git.js";
 import { GpuApprovals } from "./gpu.js";
 import { ComputerPicks } from "./computer-picks.js";
 import { CloudHostBridge, createKeyedLock } from "./host-bridge.js";
@@ -610,7 +610,7 @@ export class CloudRuntime implements SyncHost {
   /** Runs a read-only Git script in a cloud thread's checkout. Never wakes the sandbox: a sleeping one throws SandboxAsleep. */
   async runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal): Promise<Buffer> {
     const saved = binding(this.host.db, threadId);
-    if (!saved?.sessionId) throw new CloudGitError("The cloud thread has not started yet.", null);
+    if (!saved?.sessionId) throw new CloudThreadUnstarted();
     const client = await this.client(saved, false);
     const path = savedWorkspacePath(saved.lastWorkspace) ?? (await client.sessionWorkspace(saved.sessionId, signal)).path;
     // A start mark skips anything the login shell prints before the script runs.

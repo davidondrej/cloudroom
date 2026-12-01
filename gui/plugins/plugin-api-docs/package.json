@@ -1,18 +1,14 @@
 {
-  "name": "bb-plugin-plugin-api-docs",
+  "name": "room-plugin-plugin-api-docs",
   "version": "0.1.0",
-  "author": {
-    "name": "BB",
-    "url": "https://github.com/get-bb/bb"
-  },
   "private": true,
   "type": "module",
   "description": "Browse the Cloudroom plugin API as an annotated map of the product.",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.3"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.3"
   },
-  "bb": {
+  "room": {
     "name": "Plugin Guide",
     "description": "Browse the Cloudroom plugin API as an annotated map of the product.",
     "branding": {
@@ -23,18 +19,18 @@
     "skills": []
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "@cloudroom/plugin-api-map": "workspace:*"
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2"

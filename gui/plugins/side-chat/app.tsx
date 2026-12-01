@@ -10,7 +10,7 @@ import {
   type PluginThreadPanelActionContext,
   type PluginThreadPanelProps,
   type ThreadChatMessageAction,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import type { sideChatRpcContract } from "./server.js";
 
 const PLUGIN_ID = "side-chat";

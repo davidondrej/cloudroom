@@ -284,7 +284,7 @@ describe("claude item presentation", () => {
     const translator = createClaudeDeltaTranslator({ sandboxEnabled: false });
     translator.configureInjectedTools([
       {
-        name: "bb_workflow_result",
+        name: "room_workflow_result",
         presentation: {
           label: {
             pending: "Reading workflow result",
@@ -305,7 +305,7 @@ describe("claude item presentation", () => {
             {
               type: "tool_use",
               id: "bb-1",
-              name: "mcp__bb-bridge__bb_workflow_result",
+              name: "mcp__bb-bridge__room_workflow_result",
               input: { runId: "wfr_1" },
             },
             {
@@ -331,7 +331,7 @@ describe("claude item presentation", () => {
       expect.objectContaining({
         item: {
           type: "tool",
-          tool: "bb_workflow_result",
+          tool: "room_workflow_result",
           server: "bb",
           args: { runId: "wfr_1" },
         },

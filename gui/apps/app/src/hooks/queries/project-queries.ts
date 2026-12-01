@@ -66,6 +66,8 @@ interface UseProjectCommandsArgs {
   providerId: string | undefined;
   environmentId: string | null;
   hostId: string | null;
+  /** A Cloud thread, whose sandbox's repo skills join the list (#2629). */
+  threadId?: string | null;
 }
 
 const PROJECT_SOURCE_BRANCHES_LIMIT = 50;
@@ -320,12 +322,14 @@ export function projectCommandsQueryOptions(args: UseProjectCommandsArgs) {
       args.providerId,
       args.environmentId,
       args.hostId,
+      args.threadId ?? null,
     ),
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const response = await sdk.projects.commands({
         projectId: requireProjectId(args.projectId, "useProjectCommands"),
         provider: requireProviderId(args.providerId, "useProjectCommands"),
         signal,
+        ...(args.threadId ? { threadId: args.threadId } : {}),
         ...(args.environmentId !== null
           ? { environmentId: args.environmentId }
           : args.hostId !== null

@@ -48,7 +48,7 @@ export function roomBinaryCandidates(env: NodeJS.ProcessEnv): string[] {
   if (fromCli !== undefined && fromCli.length > 0) {
     pushIfAbsolute(fromCli);
   }
-  const fromCliDir = env.BB_CLI_DIR?.trim();
+  const fromCliDir = env.ROOM_CLI_DIR?.trim();
   if (fromCliDir !== undefined && fromCliDir.length > 0) {
     pushIfAbsolute(join(fromCliDir, "room-cli"));
   }
@@ -493,8 +493,8 @@ export async function executeStoredScript(args: {
       .join(delimiter),
     ROOM_SERVER_URL: args.serverUrl,
     ROOM_PROJECT_ID: args.projectId,
-    BB_AUTOMATION_ID: args.automationId,
-    BB_AUTOMATION_RUN_ID: args.runId,
+    ROOM_AUTOMATION_ID: args.automationId,
+    ROOM_AUTOMATION_RUN_ID: args.runId,
     ROOM_LOOP_UNAVAILABLE_FILE: unavailableFile,
   };
   if (roomPath !== null) {

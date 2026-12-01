@@ -66,8 +66,8 @@ function mcpConfig(threadId = "thread-1"): AcpMcpServerConfig {
     command: "/usr/local/bin/node",
     args: ["/app/bridge.js", "--mcp-stdio"],
     env: [
-      { name: "BB_TOKEN", value: "secret" },
-      { name: "BB_THREAD", value: threadId },
+      { name: "ROOM_TOKEN", value: "secret" },
+      { name: "ROOM_THREAD", value: threadId },
     ],
   };
 }

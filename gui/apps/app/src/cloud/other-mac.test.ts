@@ -7,8 +7,8 @@ vi.mock("@/lib/ws", () => ({
   wsManager: { getConnectionState: () => "connected" },
 }));
 
-const offline = () =>
-  new Response("", { status: 503, headers: { "x-bb-tunnel-offline": "1" } });
+const offline = (header = "x-room-tunnel-offline") =>
+  new Response("", { status: 503, headers: { [header]: "1" } });
 
 describe("keepOtherMacOnScreen", () => {
   const original = window.fetch;
@@ -20,8 +20,8 @@ describe("keepOtherMacOnScreen", () => {
   it("sends a request again when the relay says the Mac is offline, and passes the Mac's own errors on", async () => {
     vi.useFakeTimers();
     const answers = [
-      offline(),
-      offline(),
+      offline("x-room-tunnel-offline"),
+      offline("x-bb-tunnel-offline"),
       new Response("sent"),
       new Response("", { status: 503 }),
     ];

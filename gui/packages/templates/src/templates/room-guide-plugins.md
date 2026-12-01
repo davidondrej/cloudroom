@@ -16,7 +16,7 @@ runtimes.
 
 Plugins are on by default. Builtin plugins (`builtin:<name>`) ship with Cloudroom;
 user-installed plugins come from `room-cli plugin install` or the official store.
-Plugin state lives under `<bb-data-dir>/plugins/<id>/` (per-plugin SQLite file,
+Plugin state lives under `<room-data-dir>/plugins/<id>/` (per-plugin SQLite file,
 secrets, logs).
 
 The builtin Custom instructions plugin adds a multiline editor under Settings
@@ -275,7 +275,7 @@ added/updated/unchanged counts.
                                  cached icons are deleted; plugins installed
                                  from it keep running as direct installs and
                                  keep checking for updates from their recorded
-                                 source. bb-official and bb-community cannot
+                                 source. room-official and bb-community cannot
                                  be removed
 
 Multi-plugin repositories
@@ -315,7 +315,7 @@ rollback, and remove keep working per plugin.
 
 Cloudroom Official plugins
 
-Cloudroom's official plugins ship inside the app. The reserved `bb-official`
+Cloudroom's official plugins ship inside the app. The reserved `room-official`
 marketplace describes these plugins with the standard v2 format. Its catalog
 uses a local path. It never uses the network. `room-cli marketplace list` shows it
 first. You cannot add or remove it.
@@ -323,14 +323,14 @@ first. You cannot add or remove it.
 The plugins appear in the first Browse shelf, Cloudroom Official. They also appear in
 their category shelves. Install a plugin by its bare name or its qualified name.
 For example, use
-`room-cli plugin install tasks` or `room-cli plugin install tasks@bb-official`. cloudroom copies the
+`room-cli plugin install tasks` or `room-cli plugin install tasks@room-official`. cloudroom copies the
 plugin from the app bundle. An app update also updates the bundled copy.
 
 The BB Marketplace has the reserved name `bb-community`. It lists
 reviewed plugins that live outside the app bundle. cloudroom requests the v2 manifest
 from https://getbb.app/marketplace/v2/marketplace.json. A 404 response makes
 cloudroom request the v1 manifest. Other errors do not cause this fallback. Set
-BB_MARKETPLACE_URL to override the URL. cloudroom reads the manifest at startup and
+ROOM_MARKETPLACE_URL to override the URL. cloudroom reads the manifest at startup and
 every two hours.
 
 cloudroom stores the last catalog that it validated. An invalid manifest keeps that
@@ -364,7 +364,7 @@ path:<directory> on the cloudroom server's machine:
   room-cli marketplace add path:/work/acme-marketplace
 
 The manifest `name` is the marketplace identity. cloudroom refuses a duplicate name.
-The `bb-official` and `bb-community` names are reserved. You cannot add or
+The `room-official` and `bb-community` names are reserved. You cannot add or
 remove them. A third-party marketplace can use manifest v1 or v2. A git or
 path marketplace reads icons
 from its checkout. An HTTPS marketplace resolves relative icon URLs against
@@ -450,7 +450,7 @@ it has both, the install fails and asks you to choose. Write
 version tags such as `v1` and `v1.2.3` are always the literal tag.
 
 `room-cli plugin search <query>` matches an id, name, description, category, or tag.
-It searches bb-official and each other registered marketplace. The output has a
+It searches room-official and each other registered marketplace. The output has a
 Category column. Status shows installed, compatible, or requires newer Cloudroom.
 Install a bundled plugin by its bare name. Direct
 HTTP(S) Git repository URLs, `path:`, `npm:`, `git:`, and `builtin:`

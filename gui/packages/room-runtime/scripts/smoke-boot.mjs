@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const launcherEntry = join(packageRoot, "dist", "bb-app.js");
+const launcherEntry = join(packageRoot, "dist", "room-runtime.js");
 const cliEntry = join(packageRoot, "dist", "room-cli.js");
 
 const EXPECTED_RUNNING_BUILTIN_PLUGINS = [
@@ -186,7 +186,7 @@ async function stopProcessTree(child) {
   await Promise.race([
     exited,
     delay(STOP_TIMEOUT_MS).then(() => {
-      throw new Error("bb-app did not exit after it was stopped");
+      throw new Error("room-runtime did not exit after it was stopped");
     }),
   ]);
 }
@@ -205,7 +205,7 @@ async function removeDirectory(directory) {
   }
 }
 
-const dataDir = await mkdtemp(join(tmpdir(), "bb-app-boot-smoke-"));
+const dataDir = await mkdtemp(join(tmpdir(), "room-runtime-boot-smoke-"));
 const serverPort = await reserveFreePort();
 const daemonPort = await reserveFreePort();
 const serverUrl = `http://127.0.0.1:${serverPort}`;
@@ -213,7 +213,7 @@ const cliEnv = {
   ROOM_DATA_DIR: dataDir,
   ROOM_HOST_DAEMON_PORT: String(daemonPort),
   ROOM_SERVER_URL: serverUrl,
-  BB_TELEMETRY: "false",
+  ROOM_TELEMETRY: "false",
 };
 let output = "";
 const launcher = spawn(
@@ -229,7 +229,7 @@ const launcher = spawn(
   ],
   {
     detached: process.platform !== "win32",
-    env: { ...process.env, BB_TELEMETRY: "false", NODE_ENV: "production" },
+    env: { ...process.env, ROOM_TELEMETRY: "false", NODE_ENV: "production" },
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   },
@@ -241,24 +241,24 @@ try {
   const healthDeadline = Date.now() + HEALTH_TIMEOUT_MS;
   while (!(await isHealthy(serverUrl))) {
     if (launcher.exitCode !== null) {
-      throw new Error(`bb-app exited with ${launcher.exitCode} before /health`);
+      throw new Error(`room-runtime exited with ${launcher.exitCode} before /health`);
     }
     if (Date.now() > healthDeadline) {
       throw new Error("Timed out waiting for the server /health");
     }
     await delay(POLL_INTERVAL_MS);
   }
-  process.stdout.write(`bb-app boot smoke: server healthy at ${serverUrl}\n`);
+  process.stdout.write(`room-runtime boot smoke: server healthy at ${serverUrl}\n`);
 
   const status = await runCli(["status"], cliEnv);
   if (!status.includes(dataDir)) {
     throw new Error(`room-cli status did not report the data dir:\n${status}`);
   }
-  process.stdout.write("bb-app boot smoke: bundled room-cli answered status\n");
+  process.stdout.write("room-runtime boot smoke: bundled room-cli answered status\n");
 
   const pluginCount = await waitForBuiltinPlugins(cliEnv);
   process.stdout.write(
-    `bb-app boot smoke: ${pluginCount} plugins listed, expected builtins running\n`,
+    `room-runtime boot smoke: ${pluginCount} plugins listed, expected builtins running\n`,
   );
 
   const hosts = JSON.parse(await runCli(["machine", "list", "--json"], cliEnv));
@@ -267,14 +267,14 @@ try {
       `Expected one connected machine, got ${JSON.stringify(hosts)}`,
     );
   }
-  process.stdout.write("bb-app boot smoke: host daemon connected\n");
+  process.stdout.write("room-runtime boot smoke: host daemon connected\n");
 
   await checkProjectPaths(cliEnv);
   process.stdout.write(
-    "bb-app boot smoke: project opened; wrong-format paths refused\n",
+    "room-runtime boot smoke: project opened; wrong-format paths refused\n",
   );
 } catch (error) {
-  process.stderr.write(`bb-app output:\n${output}\n`);
+  process.stderr.write(`room-runtime output:\n${output}\n`);
   throw error;
 } finally {
   await stopProcessTree(launcher);
@@ -282,6 +282,6 @@ try {
 }
 
 if (await isHealthy(serverUrl)) {
-  throw new Error("The server kept answering after bb-app was stopped");
+  throw new Error("The server kept answering after room-runtime was stopped");
 }
-process.stdout.write("bb-app boot smoke: passed\n");
+process.stdout.write("room-runtime boot smoke: passed\n");

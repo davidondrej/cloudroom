@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useBbNavigate, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
+import { useRoomNavigate, useRpc, useSdk } from "@cloudroom/plugin-sdk/app";
 import { toast } from "sonner";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -153,7 +153,7 @@ export function useCloudAutomations(): {
 } {
   const rpc = useRpc<typeof automationRpcContract>();
   const sdk = useSdk();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [rows, setRows] = useState(() => lastLoaded.rows ?? []);
   // True once the last list request succeeded, so an empty list means no Cloud loops.
   const [loaded, setLoaded] = useState(() => lastLoaded.rows !== null);

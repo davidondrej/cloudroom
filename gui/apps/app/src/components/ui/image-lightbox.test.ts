@@ -63,4 +63,15 @@ describe("ImageLightbox", () => {
       }),
     ).toBe("close");
   });
+
+  it("zooms only with Cmd or Ctrl held", () => {
+    for (const key of ["=", "+", "-", "0"]) {
+      expect(
+        getImageLightboxKeyAction({
+          event: createKeyboardEvent(key),
+          hasNavigation: false,
+        }),
+      ).toBeNull();
+    }
+  });
 });

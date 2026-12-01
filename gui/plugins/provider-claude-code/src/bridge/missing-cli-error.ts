@@ -1,6 +1,6 @@
 const MISSING_NATIVE_CLI_PATTERN = /Native CLI binary for .+ not found/;
 const MISSING_CLAUDE_CLI_GUIDANCE =
-  "Cloudroom could not find the Claude Code CLI on this machine. Install Claude Code (https://claude.com/claude-code), or set BB_CLAUDE_CODE_EXECUTABLE to the full path of the claude binary, then restart Cloudroom.";
+  "Cloudroom could not find the Claude Code CLI on this machine. Install Claude Code (https://claude.com/claude-code), or set ROOM_CLAUDE_CODE_EXECUTABLE to the full path of the claude binary, then restart Cloudroom.";
 // npm 12 skips Claude Code's postinstall unless allowed, leaving the package's
 // own placeholder as `claude`, which macOS won't run (#1074).
 const PLACEHOLDER_PATTERN = /\bspawn ENOEXEC\b/;

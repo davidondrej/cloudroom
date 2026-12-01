@@ -619,8 +619,12 @@ describe("slow query index plans", () => {
     expect(details).toMatch(
       /SEARCH root_start (?:EXISTS )?USING (?:COVERING )?INDEX events_thread_turn_type_item_sequence_idx \(thread_id=\? AND turn_id=\? AND type=\?\)/u,
     );
+    // Items with children first, then their root rows by item id (#2898).
     expect(details).toMatch(
-      /SEARCH events USING (?:COVERING )?INDEX events_delegating_item_lookup_idx/u,
+      /SEARCH events USING COVERING INDEX events_parent_tool_call_thread_parent_sequence_idx/u,
+    );
+    expect(details).toMatch(
+      /SEARCH parent USING INDEX events_delegating_item_lookup_idx \(thread_id=\? AND item_id=\?/u,
     );
 
     db.$client.close();

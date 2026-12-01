@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-agent-enrichment",
+  "name": "room-plugin-agent-enrichment",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.3"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.3"
   },
-  "bb": {
+  "room": {
     "name": "Agent enrichment",
     "description": "Demonstrate plugin-provided agent tools, skills, settings, and mentions.",
     "branding": {
@@ -16,7 +16,7 @@
     "server": "./server.ts"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "dependencies": {
     "zod": "^4.0.0"

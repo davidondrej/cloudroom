@@ -1,4 +1,4 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 export const REPLY_SEED_PREFIX =
@@ -83,7 +83,7 @@ export const sideChatRpcContract = defineRpcContract({
   },
 });
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   room.rpc.register(sideChatRpcContract, {
     async createSideChat({
       sourceThreadId,

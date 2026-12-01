@@ -18,7 +18,7 @@ import {
 } from "@cloudroom/domain";
 import {
   pluginCliCall,
-  RESERVED_BB_CLI_COMMANDS,
+  RESERVED_ROOM_CLI_COMMANDS,
 } from "@cloudroom/domain/plugin-cli";
 import {
   buildPluginApp,
@@ -29,7 +29,7 @@ import {
   resolvePluginBuildToolchain,
   type PluginBuildToolchain,
 } from "@cloudroom/plugin-build";
-import { BbHttpError, pluginMutationResponseSchema } from "@cloudroom/sdk";
+import { RoomHttpError, pluginMutationResponseSchema } from "@cloudroom/sdk";
 import type {
   InstalledPlugin,
   PluginApplyUpdateResult,
@@ -57,7 +57,7 @@ import {
 } from "./helpers.js";
 
 const PLUGIN_NAME_RE =
-  /^(?:@[a-z0-9][a-z0-9-]*\/)?bb-plugin-[a-z0-9][a-z0-9-]*$/;
+  /^(?:@[a-z0-9][a-z0-9-]*\/)?(?:room|bb)-plugin-[a-z0-9][a-z0-9-]*$/;
 const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)*$/;
 const QUALIFIED_CATALOG_RE = /^([a-z0-9][a-z0-9-]*)@([a-z0-9][a-z0-9-]*)$/u;
 const NEGATIVE_NUM_RE = /^-(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
@@ -90,15 +90,20 @@ const pkgMetaSchema = z.object({
   name: z.string().optional(),
   version: z.string().optional(),
 });
-const manifestSchema = z.object({
-  bb: z
-    .object({
-      server: z.unknown().optional(),
-      app: z.unknown().optional(),
-      host: z.unknown().optional(),
-    })
-    .optional(),
+const manifestSectionSchema = z.object({
+  server: z.unknown().optional(),
+  app: z.unknown().optional(),
+  host: z.unknown().optional(),
 });
+const manifestSchema = z.object({
+  room: manifestSectionSchema.optional(),
+  bb: manifestSectionSchema.optional(),
+});
+function manifestSection(
+  manifest: z.infer<typeof manifestSchema> | null | undefined,
+): z.infer<typeof manifestSectionSchema> | undefined {
+  return manifest?.room ?? manifest?.bb;
+}
 const secretFlagSchema = z.object({ set: z.boolean().optional() });
 const scaffoldDepsSchema = z.object({
   dependencies: z.record(z.string(), z.string()).default({}),
@@ -121,13 +126,16 @@ export function resolveNewPluginTarget(
 ): { directoryName: string; packageName: string } | null {
   const pkg = name.startsWith("@")
     ? name
-    : name.startsWith("bb-plugin-")
+    : name.startsWith("room-plugin-") || name.startsWith("bb-plugin-")
       ? name
-      : `bb-plugin-${name}`;
+      : `room-plugin-${name}`;
   if (!PLUGIN_NAME_RE.test(pkg)) return null;
   const id = derivePluginId(pkg);
-  if (RESERVED_BB_CLI_COMMANDS.includes(id)) return null;
-  return { packageName: pkg, directoryName: `bb-plugin-${id}` };
+  if (RESERVED_ROOM_CLI_COMMANDS.includes(id)) return null;
+  return {
+    packageName: pkg,
+    directoryName: pkg.slice(pkg.indexOf("/") + 1),
+  };
 }
 
 function getToolchainRoot(): string {
@@ -178,9 +186,9 @@ async function assertValidPluginDir(
     );
     process.exit(1);
   }
-  if (typeof manifest.bb?.server !== "string") {
+  if (typeof manifestSection(manifest)?.server !== "string") {
     console.error(
-      `${rootDir} is not a room-cli plugin — package.json has no "bb.server" entry.`,
+      `${rootDir} is not a Cloudroom plugin — package.json has no "room.server" entry.`,
     );
     process.exit(1);
   }
@@ -192,7 +200,7 @@ function checkStaleSdkPin(pin: string | null): void {
     return;
   }
   console.warn(
-    `This plugin pins @get-bb/plugin-sdk ${pin}; this Cloudroom pins ${PLUGIN_SDK_NPM_VERSION} — \`room-cli plugin types\` updates the pin.`,
+    `This plugin pins @cloudroom/plugin-sdk ${pin}; this Cloudroom pins ${PLUGIN_SDK_NPM_VERSION} — \`room-cli plugin types\` updates the pin.`,
   );
 }
 
@@ -219,7 +227,7 @@ async function syncTypesIfVendored(
     );
   }
   console.log(
-    "This plugin vendors types/ — `room-cli plugin migrate` switches it to the @get-bb/plugin-sdk npm package.",
+    "This plugin vendors types/ — `room-cli plugin migrate` switches it to the @cloudroom/plugin-sdk npm package.",
   );
 }
 
@@ -239,7 +247,7 @@ async function checkNpmSdkPublished(): Promise<void> {
   let state: "published" | "missing" | "unknown";
   try {
     const { stdout } = await runNpm(
-      ["view", `@get-bb/plugin-sdk@${PLUGIN_SDK_NPM_VERSION}`, "version", "--json"],
+      ["view", `@cloudroom/plugin-sdk@${PLUGIN_SDK_NPM_VERSION}`, "version", "--json"],
       { timeout: 5_000, killSignal: "SIGKILL" },
     );
     state = stdout.trim() ? "published" : "missing";
@@ -260,7 +268,7 @@ async function checkNpmSdkPublished(): Promise<void> {
   if (state === "published") return;
   if (state === "unknown") {
     console.warn(
-      `Warning: could not reach the npm registry to verify that @get-bb/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — is published.`,
+      `Warning: could not reach the npm registry to verify that @cloudroom/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — is published.`,
     );
     console.warn(
       "  If `npm install` fails to resolve it, the version may not be on your registry yet.",
@@ -268,7 +276,7 @@ async function checkNpmSdkPublished(): Promise<void> {
     return;
   }
   console.warn(
-    `Warning: @get-bb/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — was not found on npm.`,
+    `Warning: @cloudroom/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — was not found on npm.`,
   );
   console.warn(
     "  `npm install` in the new plugin will fail until that version publishes.",
@@ -277,9 +285,9 @@ async function checkNpmSdkPublished(): Promise<void> {
     "  To work around it, pack the SDK from a cloudroom checkout and point the",
   );
   console.warn("  devDependency at the tarball:");
-  console.warn("    (cd <bb-repo>/packages/plugin-sdk && npm pack)");
+  console.warn("    (cd <cloudroom-repo>/gui/packages/plugin-sdk && npm pack)");
   console.warn(
-    `    npm pkg set devDependencies.@get-bb/plugin-sdk="file:/abs/path/to/get-bb-plugin-sdk-${PLUGIN_SDK_VERSION}.tgz"`,
+    `    npm pkg set devDependencies.@cloudroom/plugin-sdk="file:/abs/path/to/cloudroom-plugin-sdk-${PLUGIN_SDK_VERSION}.tgz"`,
   );
 }
 
@@ -458,7 +466,7 @@ function renderPluginSummary(p: InstalledPlugin): void {
     );
   }
   if (p.cliCommand) {
-    const clash = RESERVED_BB_CLI_COMMANDS.includes(p.cliCommand.name)
+    const clash = RESERVED_ROOM_CLI_COMMANDS.includes(p.cliCommand.name)
       ? ` (core command "room-cli ${p.cliCommand.name}" takes precedence)`
       : "";
     console.log(
@@ -642,7 +650,7 @@ function describeInstallPlan(plan: PluginCatalogInstallPlan): string {
     return `Installing ${plan.displayName}, bundled with Cloudroom (${plan.source})`;
   }
   if (plan.official) {
-    return `Installing ${plan.displayName} from the ${plan.marketplaceDisplayName} marketplace, reviewed by BB (${plan.source})`;
+    return `Installing ${plan.displayName} from the ${plan.marketplaceDisplayName} marketplace, reviewed by Cloudroom (${plan.source})`;
   }
   const author =
     plan.author.url !== null
@@ -659,17 +667,17 @@ function describeInstallPlan(plan: PluginCatalogInstallPlan): string {
 function renderMigrationSteps(plan: PluginPackageLayoutMigration): void {
   if (plan.pin) {
     console.log(
-      `  package.json   devDependencies "@get-bb/plugin-sdk": ${plan.pin.from ?? "(none)"} → ${plan.pin.to}`,
+      `  package.json   devDependencies "@cloudroom/plugin-sdk": ${plan.pin.from ?? "(none)"} → ${plan.pin.to}`,
     );
   }
   if (plan.movedFromDependencies) {
     console.log(
-      '  package.json   move "@get-bb/plugin-sdk" from dependencies to devDependencies',
+      '  package.json   move "@cloudroom/plugin-sdk" from dependencies to devDependencies',
     );
   }
   if (plan.enginesFloor) {
     console.log(
-      `  package.json   engines.bbPluginSdk: ${plan.enginesFloor.from ?? "(none)"} → ${plan.enginesFloor.to}`,
+      `  package.json   engines.roomPluginSdk: ${plan.enginesFloor.from ?? "(none)"} → ${plan.enginesFloor.to}`,
     );
   }
   for (const k of plan.removedPathMaps) {
@@ -684,13 +692,13 @@ function renderMigrationSteps(plan: PluginPackageLayoutMigration): void {
   }
   for (const f of plan.rewrittenImports) {
     console.log(
-      `  rewrite        ${f.path} (${f.imports} import${f.imports === 1 ? "" : "s"} of "@bb/plugin-sdk" → "@get-bb/plugin-sdk")`,
+      `  rewrite        ${f.path} (${f.imports} legacy SDK import${f.imports === 1 ? "" : "s"} → "@cloudroom/plugin-sdk")`,
     );
   }
 }
 
 function stripHttpPrefix(err: unknown): string {
-  if (err instanceof BbHttpError) return err.message.replace(/^HTTP \d+: /u, "");
+  if (err instanceof RoomHttpError) return err.message.replace(/^HTTP \d+: /u, "");
   return getErrorMessage(err);
 }
 
@@ -813,7 +821,7 @@ function registerPluginCatalogSubcommands(
   plugin
     .command("search <query>")
     .description(
-      "Search every plugin the store lists: the plugins bundled with the app, the reserved bb-community marketplace catalog BB reviews, and any third-party marketplace added on this host. The Marketplace column names the source; only bb-community is reviewed by BB",
+      "Search every plugin the store lists: the plugins bundled with the app, the reserved cloudroom-community marketplace catalog Cloudroom reviews, and any third-party marketplace added on this host. The Marketplace column names the source; only cloudroom-community is reviewed by Cloudroom",
     )
     .option("--json", "Output JSON")
     .action(
@@ -906,9 +914,12 @@ function registerPluginCatalogSubcommands(
         }
         if (src.registry) console.log(`  registry: ${src.registry}`);
         if (src.integrity) console.log(`  integrity: ${src.integrity}`);
-        if (src.engines.bb) console.log(`  engines.bb: ${src.engines.bb}`);
-        if (src.engines.bbPluginSdk) {
-          console.log(`  engines.bbPluginSdk: ${src.engines.bbPluginSdk}`);
+        const roomEngine = src.engines.room ?? src.engines.bb;
+        const sdkEngine =
+          src.engines.roomPluginSdk ?? src.engines.bbPluginSdk;
+        if (roomEngine) console.log(`  engines.room: ${roomEngine}`);
+        if (sdkEngine) {
+          console.log(`  engines.roomPluginSdk: ${sdkEngine}`);
         }
         if (src.installedAt !== undefined) {
           console.log(`  installed: ${fmtIso(src.installedAt)}`);
@@ -935,7 +946,7 @@ function registerPluginCatalogSubcommands(
     )
     .option(
       "--plugin <name>",
-      "Install the .bb/plugins.json entry with this name (git:/path: repositories)",
+      "Install the .cloudroom/plugins.json entry with this name (git:/path: repositories)",
     )
     .option(
       "--tag-prefix <prefix>",
@@ -959,7 +970,7 @@ function registerPluginCatalogSubcommands(
         ) => {
           if (opts.subdirectory !== undefined && opts.plugin !== undefined) {
             throw new Error(
-              "Use --subdirectory or --plugin, not both: --plugin resolves a name from .bb/plugins.json to a subdirectory.",
+              "Use --subdirectory or --plugin, not both: --plugin resolves a name from .cloudroom/plugins.json to a subdirectory.",
             );
           }
           const url = getUrl();
@@ -1184,14 +1195,14 @@ function registerPluginAuthoringSubcommands(
   plugin
     .command("new <name>")
     .description(
-      "Scaffold a plugin in ./bb-plugin-<name>; accepts @scope/bb-plugin-<name>",
+      "Scaffold a plugin in ./room-plugin-<name>; accepts @scope/room-plugin-<name>",
     )
     .action(
       action(async (name: string) => {
         const target = resolveNewPluginTarget(name);
         if (!target) {
           console.error(
-            `Invalid or reserved plugin name "${name}" — use a non-core name, bb-plugin-name, or @scope/bb-plugin-name.`,
+            `Invalid or reserved plugin name "${name}" — use a non-core name, room-plugin-name, or @scope/room-plugin-name.`,
           );
           process.exit(1);
         }
@@ -1199,7 +1210,7 @@ function registerPluginAuthoringSubcommands(
         await scaffoldPlugin({
           targetDir,
           packageName: target.packageName,
-          bbVersion: resolveRoomCliVersion(),
+          roomVersion: resolveRoomCliVersion(),
         });
         console.log(`Created ${target.directoryName}/ (${target.packageName}).`);
         await checkNpmSdkPublished();
@@ -1214,7 +1225,7 @@ function registerPluginAuthoringSubcommands(
   plugin
     .command("types [path]")
     .description(
-      "Sync a plugin's @get-bb/plugin-sdk surface to the running Cloudroom (default: cwd): repin the npm devDependency and the type-only devDependencies of the packages cloudroom shims at runtime (sonner, vaul, the portal radix families, ...) for plugins that depend on the package, or rewrite the vendored types/ declarations for plugins that still carry them",
+      "Sync a plugin's @cloudroom/plugin-sdk surface to the running Cloudroom (default: cwd): repin the npm devDependency and the type-only devDependencies of the packages cloudroom shims at runtime (sonner, vaul, the portal radix families, ...) for plugins that depend on the package, or rewrite the vendored types/ declarations for plugins that still carry them",
     )
     .option(
       "--check",
@@ -1224,13 +1235,13 @@ function registerPluginAuthoringSubcommands(
       action(async (dirArg: string | undefined, opts: { check?: boolean }) => {
         const rootDir = resolve(process.cwd(), dirArg ?? ".");
         const manifest = await assertValidPluginDir(rootDir);
-        const hasApp = typeof manifest.bb?.app === "string";
+        const hasApp = typeof manifestSection(manifest)?.app === "string";
         const layout = await resolvePluginSdkLayout(rootDir);
 
         if (layout.kind === "package") {
           if (opts.check) {
             console.log(
-              `This plugin uses the npm package @get-bb/plugin-sdk; pin is ${layout.pin ?? "not declared"}, host is ${PLUGIN_SDK_VERSION}.`,
+              `This plugin uses the npm package @cloudroom/plugin-sdk; pin is ${layout.pin ?? "not declared"}, host is ${PLUGIN_SDK_VERSION}.`,
             );
             const diff = await setPluginSdkPin({
               rootDir,
@@ -1240,15 +1251,15 @@ function registerPluginAuthoringSubcommands(
             });
             if (!diff) {
               console.log(
-                "The declarations are in node_modules/@get-bb/plugin-sdk/bundled-types/ — read them for exact signatures.",
+                "The declarations are in node_modules/@cloudroom/plugin-sdk/bundled-types/ — read them for exact signatures.",
               );
               return;
             }
             if (diff.pin !== null || diff.movedFromDependencies) {
               console.error(
                 diff.pin === null
-                  ? 'Move "@get-bb/plugin-sdk" from dependencies to devDependencies — cloudroom provides its runtime (`room-cli plugin types` does it for you).'
-                  : `Set "@get-bb/plugin-sdk" to ${PLUGIN_SDK_NPM_VERSION} in devDependencies and re-run npm install (\`room-cli plugin types\` does it for you).`,
+                  ? 'Move "@cloudroom/plugin-sdk" from dependencies to devDependencies — cloudroom provides its runtime (`room-cli plugin types` does it for you).'
+                  : `Set "@cloudroom/plugin-sdk" to ${PLUGIN_SDK_NPM_VERSION} in devDependencies and re-run npm install (\`room-cli plugin types\` does it for you).`,
               );
             }
             for (const shim of diff.shimmedTypePins) {
@@ -1268,21 +1279,21 @@ function registerPluginAuthoringSubcommands(
           });
           if (!updated) {
             console.log(
-              `@get-bb/plugin-sdk is already pinned to ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins${hasApp ? ", and the runtime-shimmed packages are at this Cloudroom's versions" : ""}.`,
+              `@cloudroom/plugin-sdk is already pinned to ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins${hasApp ? ", and the runtime-shimmed packages are at this Cloudroom's versions" : ""}.`,
             );
             console.log(
-              "The declarations are in node_modules/@get-bb/plugin-sdk/bundled-types/ — read them for exact signatures.",
+              "The declarations are in node_modules/@cloudroom/plugin-sdk/bundled-types/ — read them for exact signatures.",
             );
             return;
           }
           if (updated.pin) {
             console.log(
-              `@get-bb/plugin-sdk: ${updated.pin.from ?? "(not declared)"} → ${updated.pin.to} in devDependencies.`,
+              `@cloudroom/plugin-sdk: ${updated.pin.from ?? "(not declared)"} → ${updated.pin.to} in devDependencies.`,
             );
           }
           if (updated.movedFromDependencies) {
             console.log(
-              "Moved @get-bb/plugin-sdk from dependencies to devDependencies.",
+              "Moved @cloudroom/plugin-sdk from dependencies to devDependencies.",
             );
           }
           for (const shim of updated.shimmedTypePins) {
@@ -1321,7 +1332,7 @@ function registerPluginAuthoringSubcommands(
   plugin
     .command("migrate [path]")
     .description(
-      "Switch a plugin that vendors types/ to the @get-bb/plugin-sdk npm package (default: cwd): pin the devDependency, drop the tsconfig path map, delete the vendored declarations, and rewrite pre-rename @bb/plugin-sdk imports in the plugin's sources; prints the plan and asks first",
+      "Switch a plugin that vendors types/ to the @cloudroom/plugin-sdk npm package (default: cwd): pin the devDependency, drop the tsconfig path map, delete the vendored declarations, and rewrite legacy SDK imports in the plugin's sources; prints the plan and asks first",
     )
     .option("--yes", "Skip the confirmation prompt")
     .action(
@@ -1340,14 +1351,14 @@ function registerPluginAuthoringSubcommands(
         });
         if (!preview.changed) {
           console.log(
-            `Already migrated: this plugin uses the @get-bb/plugin-sdk npm package (pin ${layout.pin ?? "not declared"}).`,
+            `Already migrated: this plugin uses the @cloudroom/plugin-sdk npm package (pin ${layout.pin ?? "not declared"}).`,
           );
           return;
         }
         console.log(
           layout.kind === "vendored"
-            ? `${rootDir} vendors its SDK declarations. Migrating to the @get-bb/plugin-sdk npm package will:`
-            : `${rootDir} is missing part of the @get-bb/plugin-sdk npm package layout. Completing the migration will:`,
+            ? `${rootDir} vendors its SDK declarations. Migrating to the @cloudroom/plugin-sdk npm package will:`
+            : `${rootDir} is missing part of the @cloudroom/plugin-sdk npm package layout. Completing the migration will:`,
         );
         renderMigrationSteps(preview);
         await requireConfirmation(
@@ -1366,7 +1377,7 @@ function registerPluginAuthoringSubcommands(
           process.exit(1);
         }
         const applied = await migratePluginToPackageLayout(common);
-        console.log("Migrated to the @get-bb/plugin-sdk npm package.");
+        console.log("Migrated to the @cloudroom/plugin-sdk npm package.");
         if (preview.removedTypesDir && !applied.removedTypesDir) {
           console.warn(
             `Warning: ${join(rootDir, "types")} still exists — a file appeared in it during the migration, so it was left in place along with the tsconfig "types" include.`,
@@ -1382,16 +1393,17 @@ function registerPluginAuthoringSubcommands(
   plugin
     .command("build [path]")
     .description(
-      "Compile the plugin into dist/: the bb.server backend bundle (server.js, server.meta.json), plus, when declared, the bb.app frontend bundle (app.js, app.css, app.meta.json) and the self-contained bb.host daemon bundle (host.js, host.js.map, host.meta.json) — which carries the plugin's host RPC entry, its provider bridge, or both; each *.meta.json stamps SDK/identity metadata; no server required",
+      "Compile the plugin into dist/: the room.server backend bundle (server.js, server.meta.json), plus, when declared, the room.app frontend bundle (app.js, app.css, app.meta.json) and the self-contained room.host daemon bundle (host.js, host.js.map, host.meta.json) — which carries the plugin's host RPC entry, its provider bridge, or both; each *.meta.json stamps SDK/identity metadata; no server required",
     )
     .action(
       action(async (dirArg: string | undefined) => {
         const rootDir = resolve(process.cwd(), dirArg ?? ".");
         const version = resolveRoomCliVersion();
         const manifest = await readManifestFile(rootDir);
-        const hasApp = typeof manifest?.bb?.app === "string";
-        const hasHost = typeof manifest?.bb?.host === "string";
-        if (typeof manifest?.bb?.server === "string") {
+        const section = manifestSection(manifest);
+        const hasApp = typeof section?.app === "string";
+        const hasHost = typeof section?.host === "string";
+        if (typeof section?.server === "string") {
           await syncTypesIfVendored(rootDir, hasApp);
         }
         const tc = await loadBuildToolchain();
@@ -1420,8 +1432,9 @@ function registerPluginAuthoringSubcommands(
       action(async (dirArg: string | undefined) => {
         const rootDir = resolve(process.cwd(), dirArg ?? ".");
         const manifest = await assertValidPluginDir(rootDir);
-        const hasApp = typeof manifest.bb?.app === "string";
-        const hasHost = typeof manifest.bb?.host === "string";
+        const section = manifestSection(manifest);
+        const hasApp = typeof section?.app === "string";
+        const hasHost = typeof section?.host === "string";
         await syncTypesIfVendored(rootDir, hasApp);
 
         const realDir = await realpath(rootDir).catch(() => rootDir);
@@ -1439,10 +1452,10 @@ function registerPluginAuthoringSubcommands(
         const devLoop = createPluginDevLoop({
           pluginId: installed.id,
           targets: async () => {
-            const latest = await assertValidPluginDir(rootDir);
+            const latest = manifestSection(await assertValidPluginDir(rootDir));
             return {
-              hasApp: typeof latest.bb?.app === "string",
-              hasHost: typeof latest.bb?.host === "string",
+              hasApp: typeof latest?.app === "string",
+              hasHost: typeof latest?.host === "string",
             };
           },
           buildApp: async () => {
@@ -1725,7 +1738,7 @@ function registerPluginRuntimeSubcommands(
 
   plugin
     .command("logs <id>")
-    .description("Print a plugin's log (bb.log output)")
+    .description("Print a plugin's log (room.log output)")
     .option("-n, --lines <count>", "Number of lines to show", "100")
     .option("-f, --follow", "Poll for new lines every second (Ctrl+C to stop)")
     .action(

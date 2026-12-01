@@ -1,1 +1,1 @@
-import "bb-app/dist/bb-app.js";
+import "room-runtime/dist/room-runtime.js";

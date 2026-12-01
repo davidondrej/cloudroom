@@ -52,8 +52,8 @@ import { listClaudeCodeBridgeModels } from "../model-list.js";
 import {
   experimental_assembleCapturedThreadEvents as assembleCapturedThreadEvents,
   experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness,
-} from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { BridgeJsonRpcOutputMessage } from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { BridgeJsonRpcOutputMessage } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 
 import { BRIDGE_INBOUND_REQUEST_METHODS } from "@cloudroom/provider-bridge-protocol";
 
@@ -1140,7 +1140,7 @@ describe("bridge", () => {
         permissionScope: "workspace",
       },
       {
-        BB_CLAUDE_CODE_EXECUTABLE: executablePath,
+        ROOM_CLAUDE_CODE_EXECUTABLE: executablePath,
         PATH: "/usr/bin",
       },
     );
@@ -1161,7 +1161,7 @@ describe("bridge", () => {
         permissionScope: "workspace",
       },
       {
-        BB_CLAUDE_CODE_EXECUTABLE: `  ${executablePath}  `,
+        ROOM_CLAUDE_CODE_EXECUTABLE: `  ${executablePath}  `,
         PATH: "/usr/bin",
       },
     );
@@ -1186,11 +1186,11 @@ describe("bridge", () => {
           permissionScope: "workspace",
         },
         {
-          BB_CLAUDE_CODE_EXECUTABLE: executablePath,
+          ROOM_CLAUDE_CODE_EXECUTABLE: executablePath,
           PATH: "/usr/bin",
         },
       ),
-    ).toThrow("BB_CLAUDE_CODE_EXECUTABLE must point to an executable");
+    ).toThrow("ROOM_CLAUDE_CODE_EXECUTABLE must point to an executable");
   });
 
   const WEAKER_FALSE = '{"sandbox":{"enableWeakerNetworkIsolation":false}}';
@@ -5673,7 +5673,7 @@ describe("canonical model context-window hint", () => {
       // Each Claude gets its own bridge MCP server: on Windows the replaced Claude still holds the old one while it stops (#2597).
       const [oldServer, newServer] = queryMock.mock.calls
         .slice(-2)
-        .map(([call]) => call.options.mcpServers["bb-bridge"].instance);
+        .map(([call]) => call.options.mcpServers["room-bridge"].instance);
       expect(newServer).toBeDefined();
       expect(newServer).not.toBe(oldServer);
       await expect(readNextPromptText(getLatestQueryCall())).resolves.toBe(

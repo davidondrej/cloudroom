@@ -537,11 +537,11 @@ function createFileSink(logDir: string, component: string): Sink {
 export function createLogger(options: CreateLoggerOptions): Logger {
   const component = sanitizeComponentName(options.component);
   const loggerConfig = loadLoggerConfig({ dataDir: options.dataDir });
-  const logDir = join(loggerConfig.BB_DATA_DIR, "logs");
+  const logDir = join(loggerConfig.ROOM_DATA_DIR, "logs");
   mkdirSync(logDir, { recursive: true });
-  const minLevel = LEVEL_VALUES[loggerConfig.BB_LOG_LEVEL];
+  const minLevel = LEVEL_VALUES[loggerConfig.ROOM_LOG_LEVEL];
   if (minLevel === undefined) {
-    throw new Error(`Unknown log level ${loggerConfig.BB_LOG_LEVEL}`);
+    throw new Error(`Unknown log level ${loggerConfig.ROOM_LOG_LEVEL}`);
   }
   const sinks = [createFileSink(logDir, component)];
   if (!process.env.VITEST) sinks.push(createConsoleStream());

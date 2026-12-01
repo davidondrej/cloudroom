@@ -136,7 +136,7 @@ export function ThreadDetailHeader({
           <p
             className={cn(
               "relative min-w-0 text-xs font-normal text-foreground/70 transition-colors",
-              isEditing ? "overflow-visible" : "bb-thread-title",
+              isEditing ? "overflow-visible" : "room-thread-title",
               usesDesktopChrome && MACOS_WINDOW_NO_DRAG_CLASS,
               isSplitPaneHeader &&
                 !isFocused &&

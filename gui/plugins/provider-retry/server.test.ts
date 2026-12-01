@@ -4,8 +4,8 @@ import {
   makeQueueEntry,
   makeTurnFailedEvent,
   type CreateFakePluginHostOptions,
-} from "@get-bb/plugin-sdk/testing";
-import type { PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk/testing";
+import type { PluginTurnFailedEvent } from "@cloudroom/plugin-sdk";
 import plugin from "./server.js";
 import {
   MAX_RETRY_ATTEMPTS,
@@ -581,6 +581,30 @@ describe("provider retry plugin", () => {
     const cancelled = await host.harness.runCli(["cancel", THREAD_ID]);
     expect(cancelled.exitCode).toBe(1);
     expect(host.deleted).toEqual([]);
+    await host.harness.dispose();
+  });
+
+  it("ignores Cloud plan-limit failures handled by Core's own resume loop", async () => {
+    const host = createHost();
+    await plugin(host.bb);
+
+    await host.harness.behavior.emitThreadEvent("turn.failed", {
+      threadId: THREAD_ID,
+      requestId: "cloud-plan-limit",
+      turnId: null,
+      errorInfo: {
+        category: "rate-limit",
+        providerCode: "cloud_plan_limit",
+        httpStatusCode: null,
+      },
+      inputAccepted: false,
+      rateLimits: null,
+      attemptNumber: 1,
+      interruptionReason: null,
+      turnStartedBeforeBoot: false,
+    });
+
+    expect(host.retries).toEqual([]);
     await host.harness.dispose();
   });
 });

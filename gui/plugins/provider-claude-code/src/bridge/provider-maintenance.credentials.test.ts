@@ -55,9 +55,9 @@ vi.mock("node:fs/promises", () => ({
   },
 }));
 
-vi.mock("@get-bb/plugin-sdk/provider-bridge", async (importOriginal) => ({
+vi.mock("@cloudroom/plugin-sdk/provider-bridge", async (importOriginal) => ({
   ...(await importOriginal<
-    typeof import("@get-bb/plugin-sdk/provider-bridge")
+    typeof import("@cloudroom/plugin-sdk/provider-bridge")
   >()),
   experimental_resolveExecutablePath: () => Promise.resolve("/test/claude"),
   experimental_readCliVersion: () => Promise.resolve("2.1.318"),

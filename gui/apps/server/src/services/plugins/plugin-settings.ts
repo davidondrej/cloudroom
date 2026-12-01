@@ -9,8 +9,8 @@ import type {
   PluginSettingDescriptor,
   PluginSettingDescriptors,
   PluginSettingValue,
-} from "@get-bb/plugin-sdk";
-import { coerceStoredPluginSettingValue } from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk";
+import { coerceStoredPluginSettingValue } from "@cloudroom/plugin-sdk/internal/host-policy";
 import type { PluginSettingDescriptor as PublicPluginSettingDescriptor } from "@cloudroom/server-contract";
 import { deleteSecretFile, writeSecretFile } from "@cloudroom/secret-storage";
 

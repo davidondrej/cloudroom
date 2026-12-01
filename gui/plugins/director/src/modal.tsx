@@ -1,7 +1,7 @@
 // The Director's settings modal, opened from the three dots on its sidebar row.
 // One quiet surface like the chat input: settings on the left, the two prompts on the right, all visible at once.
 import { useEffect, useState, type ReactNode } from "react";
-import { experimental_ProviderModelPicker as AgentPicker, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { experimental_ProviderModelPicker as AgentPicker, useRoomNavigate } from "@cloudroom/plugin-sdk/app";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, MaxThreads, Meter, Minutes, Prompt, Tile, WeakModel, timeLeft, useSettings, type Config } from "./parts.js";
@@ -158,7 +158,7 @@ function AutoCompact({ view, config, save }: Ready) {
 }
 
 function Footer({ run, scan, busy, config, view, error, onClose }: Ready) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   return (
     <div className="flex flex-wrap items-center gap-2">
       <Quiet onClick={() => run("pingNow")} disabled={busy}>

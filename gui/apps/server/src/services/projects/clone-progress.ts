@@ -1,4 +1,4 @@
-import type { PluginEnvironmentProviderProgress } from "@get-bb/plugin-sdk/environment-provider";
+import type { PluginEnvironmentProviderProgress } from "@cloudroom/plugin-sdk/environment-provider";
 import { stripTextGitUrlCredentials } from "@cloudroom/domain";
 
 export function createCloneProgressReporter(

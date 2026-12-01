@@ -54,7 +54,7 @@ import {
   type NormalizedPluginProviderDeclaration,
 } from "../internal/host-policy.js";
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   PluginAgentConfiguration,
   PluginAgentConfigurationContext,
   PluginAgentToolContext,
@@ -115,7 +115,7 @@ import type {
   ExperimentalPluginRpcHandlerContext,
   StandardSchemaV1,
   JsonValue,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import {
   createFakeSdk,
   type FakeSdkHarness,
@@ -125,7 +125,7 @@ import {
 /**
  * `createFakePluginHost` — an in-process stand-in for the BB server's plugin
  * runtime (apps/server/src/services/plugins/plugin-api.ts), for unit-testing
- * a plugin's `server.ts` without a server. `bb` satisfies {@link BbPluginApi};
+ * a plugin's `server.ts` without a server. `bb` satisfies {@link RoomPluginApi};
  * `harness` drives and inspects it.
  *
  * Faithful where a plugin can observe it: registration name validation and
@@ -471,7 +471,7 @@ export interface FakePluginLifecycleControls {
    * services/hooks are disposed and the returned host becomes current.
    */
   reload(
-    factory: (bb: BbPluginApi) => void | Promise<void>,
+    factory: (bb: RoomPluginApi) => void | Promise<void>,
   ): Promise<FakePluginHost>;
   /**
    * Dispose like a host reload/disable: abort services started via
@@ -557,7 +557,7 @@ export interface CreateFakePluginHostOptions {
 }
 
 export interface FakePluginHost {
-  bb: BbPluginApi;
+  bb: RoomPluginApi;
   harness: FakePluginHarness;
 }
 
@@ -1015,6 +1015,9 @@ function createFakePluginHostInternal(
       disposeHooks.push(dispose);
       return { dispose };
     },
+    async complete() {
+      throw new Error("AI completions are unavailable in the fake plugin host");
+    },
   };
 
   const agents: PluginAgents = {
@@ -1431,7 +1434,7 @@ function createFakePluginHostInternal(
   const experimental_environments: PluginEnvironments = {
     register(
       declaration:
-        | import("@get-bb/plugin-sdk").PluginEnvironmentProviderDeclaration
+        | import("@cloudroom/plugin-sdk").PluginEnvironmentProviderDeclaration
         | NormalizedPluginEnvironmentComposition,
     ) {
       assertLive();
@@ -1500,7 +1503,7 @@ function createFakePluginHostInternal(
     },
   };
 
-  const bb: BbPluginApi = {
+  const bb: RoomPluginApi = {
     pluginId,
     log,
     settings,

@@ -38,14 +38,14 @@ import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { getProviderIconInfo } from "@/lib/provider-icon";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing";
 
-type ResourceProviderFilter = "bb" | SkillProvider;
+type ResourceProviderFilter = "room" | SkillProvider;
 export type ProviderRoster = ReadonlyMap<string, ProviderInfo>;
-type ResourceSkillSourceFilter = "included" | "bb-official" | "user";
+type ResourceSkillSourceFilter = "included" | "room-official" | "user";
 type ResourceSortDirection = "asc" | "desc";
 
 const RESOURCE_SKILL_SOURCE_FILTERS: readonly ResourceSkillSourceFilter[] = [
   "included",
-  "bb-official",
+  "room-official",
   "user",
 ];
 
@@ -63,27 +63,27 @@ function providerLabel(
 }
 
 function skillProviderFilterId(skill: SkillSummary): ResourceProviderFilter {
-  return skill.provider ?? "bb";
+  return skill.provider ?? "room";
 }
 
 function providerFilterLabel(
   provider: ResourceProviderFilter,
   providerRoster: ProviderRoster,
 ): string {
-  return provider === "bb"
+  return provider === "room"
     ? "Cloudroom"
     : providerLabel(provider, providerRoster);
 }
 
 function skillSourceFilterId(skill: SkillSummary): ResourceSkillSourceFilter {
-  if (skill.scope === "bb-builtin") return "bb-official";
+  if (skill.scope === "room-builtin") return "room-official";
   if (skill.scope === "plugin") return "included";
   return "user";
 }
 
 function skillSourceFilterLabel(source: ResourceSkillSourceFilter): string {
   switch (source) {
-    case "bb-official":
+    case "room-official":
       return "Cloudroom Official";
     case "included":
       return "Included in plugin";
@@ -95,7 +95,7 @@ function skillSourceFilterLabel(source: ResourceSkillSourceFilter): string {
 function isResourceSkillSourceFilter(
   value: string,
 ): value is ResourceSkillSourceFilter {
-  return value === "included" || value === "bb-official" || value === "user";
+  return value === "included" || value === "room-official" || value === "user";
 }
 
 function isResourceProviderFilter(
@@ -145,7 +145,7 @@ export function SkillProvenanceTooltip({
     <span className="inline-flex items-center gap-1.5">
       <span>{prefix}</span>
       <span
-        data-provider-icon={providerId ?? "bb"}
+        data-provider-icon={providerId ?? "room"}
         aria-hidden="true"
         className="flex size-3.5 shrink-0 items-center justify-center"
       >
@@ -274,7 +274,7 @@ function skillMutationDisabledReason(
   skill: SkillSummary,
   providerRoster: ProviderRoster,
 ): string {
-  if (skill.scope === "bb-builtin") return "Built-in skill";
+  if (skill.scope === "room-builtin") return "Built-in skill";
   if (skill.scope === "plugin") return "Bundled with plugin";
   return `Bundled with ${providerLabel(skill.provider, providerRoster)}`;
 }
@@ -323,7 +323,7 @@ function SkillRow({
         }
         title={skill.name}
         titleMeta={
-          skill.scope === "bb-builtin" ? (
+          skill.scope === "room-builtin" ? (
             <ProvenancePill label="Cloudroom Official" />
           ) : skill.scope === "plugin" ? (
             <ProvenancePill
@@ -418,13 +418,13 @@ export function SkillsOverview({
   }, [groups]);
   const providerOptions = useMemo(() => {
     const present = new Set<ResourceProviderFilter>([
-      "bb",
+      "room",
       ...providerCounts.keys(),
       ...providerFilters,
     ]);
     const ordered = [...present].sort((left, right) =>
-      left === "bb" || right === "bb"
-        ? Number(left !== "bb") - Number(right !== "bb")
+      left === "room" || right === "room"
+        ? Number(left !== "room") - Number(right !== "room")
         : providerFilterLabel(left, providerRoster).localeCompare(
             providerFilterLabel(right, providerRoster),
           ),
@@ -433,7 +433,7 @@ export function SkillsOverview({
       id: provider,
       label: providerFilterLabel(provider, providerRoster),
       leading:
-        provider === "bb" ? (
+        provider === "room" ? (
           <RoomLogo className="size-4" />
         ) : (
           <ProviderLogo
@@ -472,10 +472,10 @@ export function SkillsOverview({
       if (skill !== undefined) rows.push({ group, skill });
     }
     return rows.sort((left, right) => {
-      if (providerFilters.length === 1 && providerFilters[0] === "bb") {
+      if (providerFilters.length === 1 && providerFilters[0] === "room") {
         const officialResult =
-          Number(left.skill.scope !== "bb-builtin") -
-          Number(right.skill.scope !== "bb-builtin");
+          Number(left.skill.scope !== "room-builtin") -
+          Number(right.skill.scope !== "room-builtin");
         if (officialResult !== 0) return officialResult;
       }
       const base = left.group.name.localeCompare(right.group.name);
@@ -751,7 +751,7 @@ export function SkillDetailDialogView({
       title={skill.name}
       path={skill.filePath}
       titleBadge={
-        skill.scope === "bb-builtin"
+        skill.scope === "room-builtin"
           ? {
               label: "Cloudroom Official",
               tooltip: "Ships with Cloudroom",

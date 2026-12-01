@@ -457,7 +457,7 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
       findProviderEnvironmentContainingPath(deps.db, rootDir) !== null
     ) {
       logger.warn(
-        `plugin "${rootDir}" is installed from inside a bb-managed workspace; ` +
+        `plugin "${rootDir}" is installed from inside a Cloudroom-managed workspace; ` +
           "its source will be deleted when that environment is destroyed (e.g. when the owning thread is archived). " +
           "Reinstall from a stable path outside the managed workspace to avoid losing it.",
       );

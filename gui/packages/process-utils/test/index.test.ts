@@ -307,8 +307,8 @@ describe("process utils", () => {
 
   it("scrubs inherited bb runtime env vars and node mode", () => {
     const env: NodeJS.ProcessEnv = {
-      BB_DATA_DIR: "/tmp/bb-data",
-      BB_HOST_DAEMON_PORT: "38887",
+      ROOM_DATA_DIR: "/tmp/bb-data",
+      ROOM_HOST_DAEMON_PORT: "38887",
       ROOM_SERVER_URL: "http://127.0.0.1:39886",
       ROOM_THREAD_ID: "parent_thread",
       ROOM_CLI_REEXEC: "1",
@@ -336,8 +336,8 @@ describe("process utils", () => {
       CODEX_OPENAI_BASE_URL: "http://127.0.0.1:38886/pool/http/v1",
       CODEX_POOL_AUTH_TOKEN: "parent-hub-token",
       ENABLE_TOOL_SEARCH: "true",
-      BB_ACCOUNT_POOL_PARENT_URL: "http://127.0.0.1:38886/pool/http",
-      BB_ACCOUNT_POOL_PARENT_TOKEN: "parent-hub-token",
+      ROOM_ACCOUNT_POOL_PARENT_URL: "http://127.0.0.1:38886/pool/http",
+      ROOM_ACCOUNT_POOL_PARENT_TOKEN: "parent-hub-token",
       PATH: "/bin",
     };
 
@@ -353,7 +353,7 @@ describe("process utils", () => {
 
   it("does not mutate the inherited env", () => {
     const env: NodeJS.ProcessEnv = {
-      BB_DATA_DIR: "/tmp/bb-data",
+      ROOM_DATA_DIR: "/tmp/bb-data",
       NODE_ENV: "development",
       PATH: "/bin",
     };

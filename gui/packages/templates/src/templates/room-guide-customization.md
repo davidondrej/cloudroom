@@ -13,7 +13,7 @@ Theming — the app-wide palette and typography
 typography, persisted server-side and applied live to every open window.
 Light/dark mode is a separate per-client setting the theme layers on top of.
 Custom themes live on
-disk, one folder per theme, at <bb-data-dir>/theme/<name>/theme.css (the packaged
+disk, one folder per theme, at <room-data-dir>/theme/<name>/theme.css (the packaged
 app uses ~/.bb/theme/…). The folder name is the theme id.
 
   room-cli theme list                  Built-in and custom themes; shows the active one
@@ -49,21 +49,21 @@ Add --json to any theme command for machine-readable output.
 Packaged launcher settings
 
 Saved settings live in the data folder: `config.json` (under `"config"`, such
-as `BB_APP_URL`, `BB_INFERENCE`, `BB_INFERENCE_FALLBACK`, `BB_TRANSCRIPTION`,
-`BB_LOG_LEVEL`) and `env.json` (provider credentials and environment). Edit the
+as `ROOM_APP_URL`, `ROOM_INFERENCE`, `ROOM_INFERENCE_FALLBACK`, `ROOM_TRANSCRIPTION`,
+`ROOM_LOG_LEVEL`) and `env.json` (provider credentials and environment). Edit the
 JSON, then restart the app. Until then, changing or removing
-`BB_SERVER_BIND_HOST` does not close a previous `0.0.0.0` listener.
+`ROOM_SERVER_BIND_HOST` does not close a previous `0.0.0.0` listener.
 
 With `--server-bind-host 0.0.0.0`, the startup listener and `app` rows show
 `http://0.0.0.0:<port>`. Health checks and the colocated daemon still connect
 through loopback; this does not narrow the IPv4 wildcard listener. Containers
 must also publish the port to the host.
 
-Server helper completions use `BB_INFERENCE` first, then
-`BB_INFERENCE_FALLBACK` after a transient timeout, rate limit, or
+Server helper completions use `ROOM_INFERENCE` first, then
+`ROOM_INFERENCE_FALLBACK` after a transient timeout, rate limit, or
 service-unavailable failure. Both default to `codex/gpt-5.6-luna`.
 
-  config.json: {"config": {"BB_INFERENCE": "<provider/model>", "BB_INFERENCE_FALLBACK": "<provider/model>"}}
+  config.json: {"config": {"ROOM_INFERENCE": "<provider/model>", "ROOM_INFERENCE_FALLBACK": "<provider/model>"}}
 
 Server-backed General settings
 
@@ -129,7 +129,7 @@ branches cloudroom creates after the change.
   room-cli settings reload
 
 `room-cli settings ai-services` shows the helper-inference and voice-transcription
-settings (`BB_INFERENCE`, `BB_INFERENCE_FALLBACK`, `BB_TRANSCRIPTION`, set in
+settings (`ROOM_INFERENCE`, `ROOM_INFERENCE_FALLBACK`, `ROOM_TRANSCRIPTION`, set in
 `config.json`) and the plugin-registered AI services they may name as
 `<service>/<model>`.
 
@@ -175,7 +175,7 @@ machine-only pickers with more than five machines. Enable it with
 `room-cli settings experiment multiMachinePicker true`.
 
 Thread timeline pages select complete conversation groups using
-`BB_FF_TIMELINE_WINDOW_EVENT_BUDGET` (default 1500) as a selection budget.
+`ROOM_FF_TIMELINE_WINDOW_EVENT_BUDGET` (default 1500) as a selection budget.
 Oversized groups paginate their contents with stable summary identities.
 Grouping can load more than the budget to preserve lifecycle and delegation
 context; it is not a hard CPU or memory cap. Older activity loads on scroll.
@@ -233,9 +233,9 @@ Host files and voice transcription
   room-cli file read|write|list|paths|mkdir|move|remove ...
   room-cli voice transcribe <audio-file> [--prompt <context>]
 
-Voice transcription uses the `BB_TRANSCRIPTION` model, which defaults to
+Voice transcription uses the `ROOM_TRANSCRIPTION` model, which defaults to
 `codex/gpt-transcribe`. Override it with
-`BB_TRANSCRIPTION` in `config.json`, then restart the app.
+`ROOM_TRANSCRIPTION` in `config.json`, then restart the app.
 
 `room-cli file` supports `--host` for remote machines and `--root` on mutating
 commands to confine access beneath an absolute directory. `room-cli file list` and
@@ -297,12 +297,12 @@ Client-local UI preferences
 Some Settings values live only in the current browser/client. Sidebar width
 and open state stay local because they depend on the window size. The Voice Input
 microphone picker stores the selected browser MediaDevices device id in
-localStorage as `bb.voiceInput.audioInputDeviceId`; it does not have a `room-cli`
+localStorage as `room.voiceInput.audioInputDeviceId`; it does not have a `room-cli`
 command and does not change the server-side transcription model.
 
 Usage telemetry can be disabled in Settings → General → Privacy & diagnostics → Share usage data and setup errors,
 or with `room-cli settings general telemetryEnabled false`. The saved server-wide preference
 takes effect immediately and persists across restarts. SDK callers can use
 `system.updateGeneralSettings` with `telemetryEnabled`. `CLOUDROOM_TELEMETRY=false`,
-`BB_TELEMETRY=false`, or `DO_NOT_TRACK=1` always disables telemetry, even when the saved
+`ROOM_TELEMETRY=false`, or `DO_NOT_TRACK=1` always disables telemetry, even when the saved
 preference is enabled. Details: https://cloudroom.dev/privacy.

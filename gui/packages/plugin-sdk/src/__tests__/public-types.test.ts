@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   JsonValue,
   PluginAgentConfigurationContext,
   PluginEnvironmentProviderDeclaration,
@@ -45,6 +45,7 @@ type ExpectedBbPluginApiKey =
 
 const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "BbPluginApi",
+  "RoomPluginApi",
   "MessageDispatchHookContext",
   "MessageDispatchHookDecision",
   "PluginAgents",
@@ -67,6 +68,7 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "PluginAgentToolSelection",
   "PluginBackground",
   "PluginBbSdk",
+  "PluginRoomSdk",
   "PluginClaudeSetupTokenRun",
   "PluginCli",
   "PluginCliCommandInfo",
@@ -97,6 +99,7 @@ const EXPECTED_BACKEND_ROOT_TYPE_EXPORTS = [
   "PluginHttp",
   "PluginHttpAuthMode",
   "PluginHttpHandler",
+  "PluginInstructionContext",
   "PluginInteractionCancelReason",
   "PluginInteractionDescription",
   "PluginInteractionRequest",
@@ -247,8 +250,8 @@ function rootExportNames(
 }
 
 describe("backend plugin SDK public surface", () => {
-  it("snapshots every BbPluginApi root member", () => {
-    expectTypeOf<keyof BbPluginApi>().toEqualTypeOf<ExpectedBbPluginApiKey>();
+  it("snapshots every RoomPluginApi root member", () => {
+    expectTypeOf<keyof RoomPluginApi>().toEqualTypeOf<ExpectedBbPluginApiKey>();
   });
 
   it("types configure plugin metadata as deep-readonly JSON", () => {
@@ -277,7 +280,7 @@ describe("backend plugin SDK public surface", () => {
     const [backendContract, declarations] = await Promise.all([
       readFile(new URL("../backend-contract.ts", import.meta.url), "utf8"),
       readFile(
-        new URL("../../bundled-types/bb-plugin-sdk.d.ts", import.meta.url),
+        new URL("../../bundled-types/room-plugin-sdk.d.ts", import.meta.url),
         "utf8",
       ),
     ]);
@@ -308,7 +311,7 @@ describe("backend plugin SDK public surface", () => {
     const [rpcContract, declarations] = await Promise.all([
       readFile(new URL("../rpc-contract.ts", import.meta.url), "utf8"),
       readFile(
-        new URL("../../bundled-types/bb-plugin-sdk.d.ts", import.meta.url),
+        new URL("../../bundled-types/room-plugin-sdk.d.ts", import.meta.url),
         "utf8",
       ),
     ]);
@@ -337,7 +340,7 @@ describe("backend plugin SDK public surface", () => {
     const [cliSpec, declarations] = await Promise.all([
       readFile(new URL("../cli-spec.ts", import.meta.url), "utf8"),
       readFile(
-        new URL("../../bundled-types/bb-plugin-sdk.d.ts", import.meta.url),
+        new URL("../../bundled-types/room-plugin-sdk.d.ts", import.meta.url),
         "utf8",
       ),
     ]);
@@ -370,7 +373,7 @@ describe("backend plugin SDK public surface", () => {
     const [hostContract, declarations] = await Promise.all([
       readFile(new URL("../host-contract.ts", import.meta.url), "utf8"),
       readFile(
-        new URL("../../bundled-types/bb-plugin-sdk.d.ts", import.meta.url),
+        new URL("../../bundled-types/room-plugin-sdk.d.ts", import.meta.url),
         "utf8",
       ),
     ]);

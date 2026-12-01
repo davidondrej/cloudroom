@@ -18,6 +18,7 @@ import type {
 } from "@cloudroom/domain";
 import { renderTemplate } from "@cloudroom/templates";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
+import { emitPluginThreadParentChanged } from "../plugins/plugin-thread-events.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import {
   buildParentSystemInputFromTemplateSlot,
@@ -246,6 +247,10 @@ export async function handleThreadOwnershipChange(
   ) {
     return;
   }
+  emitPluginThreadParentChanged(
+    args.updatedThread,
+    args.previousThread.parentThreadId,
+  );
 
   appendThreadOwnershipChangeEvent(deps, {
     threadId: args.updatedThread.id,

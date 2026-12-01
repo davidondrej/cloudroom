@@ -200,7 +200,7 @@ const systemThreadStartClaudeMissing: TimelineNonOperationSystemRow = systemRow(
     systemKind: "error",
     title: "Command thread.start failed",
     detail:
-      "Cloudroom could not find the Claude Code CLI on this machine. Install Claude Code (https://claude.com/claude-code), or set BB_CLAUDE_CODE_EXECUTABLE to the full path of the claude binary, then restart Cloudroom.",
+      "Cloudroom could not find the Claude Code CLI on this machine. Install Claude Code (https://claude.com/claude-code), or set ROOM_CLAUDE_CODE_EXECUTABLE to the full path of the claude binary, then restart Cloudroom.",
     status: "error",
   },
 );

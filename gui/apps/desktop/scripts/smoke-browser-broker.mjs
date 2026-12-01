@@ -78,8 +78,8 @@ try {
     HOME: process.env.HOME,
     LANG: process.env.LANG ?? "C.UTF-8",
     NODE_ENV: "test",
-    BB_DATA_DIR: join(artifacts, "bb-data"),
-    BB_SERVER_URL: "http://127.0.0.1:1",
+    ROOM_DATA_DIR: join(artifacts, "bb-data"),
+    ROOM_SERVER_URL: "http://127.0.0.1:1",
   };
   const child = spawn(
     process.execPath,

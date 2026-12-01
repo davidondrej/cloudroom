@@ -9,7 +9,7 @@ import {
   updateQueuedThreadMessage,
 } from "@cloudroom/db";
 import type { ThreadQueuedMessage } from "@cloudroom/domain";
-import type { PluginHookName } from "@get-bb/plugin-sdk";
+import type { PluginHookName } from "@cloudroom/plugin-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   invokePluginInline,
@@ -92,6 +92,7 @@ function recordTurnFailedAnnouncements(): string[] {
     emitMessageDispatched: () => {},
     emitMessageCancelled: () => {},
     emitThreadUnarchived: () => {},
+    emitThreadParentChanged: () => {},
     emitTurnFailed: (threadId) => announced.push(threadId),
     turnFailuresSettled: () => null,
   });
@@ -698,6 +699,41 @@ describe("retrying a failed turn", () => {
           },
         },
       });
+      const seedFailure = (
+        type: "provider/error" | "system/error",
+        turnId: string,
+        data: Record<string, unknown>,
+      ) =>
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId: "provider-session",
+          sequence:
+            getLatestThreadSequence(harness.db, { threadId: thread.id }) + 1,
+          type,
+          scope: { kind: "turn", turnId },
+          data: { providerThreadId: "provider-session", ...data },
+        });
+      const overloaded = {
+        message: "Provider error",
+        errorInfo: {
+          category: "overloaded",
+          providerCode: null,
+          httpStatusCode: 503,
+        },
+      };
+      // An earlier turn's error doesn't explain this failure (#3031).
+      seedFailure("provider/error", "turn-0", overloaded);
+      // Nor does an error the turn recovered from on its own.
+      seedFailure("provider/error", "turn-1", {
+        ...overloaded,
+        willRetry: true,
+      });
+      // A thread-wide system error may be another turn's: only a provider error from this turn names a reason.
+      seedFailure("system/error", "turn-1", {
+        message: "Failed",
+        code: "provider_process_exited",
+      });
       failThread(harness, thread.id);
 
       const result = await retryFailedTurn(harness.deps, {
@@ -727,7 +763,38 @@ describe("retrying a failed turn", () => {
       expect(data.input[0]?.text).toContain(
         'The last reply the user saw from you starts: "Checking the build"',
       );
+      expect(data.input[0]?.text).toContain(
+        "stopped with an error before it finished",
+      );
+      expect(data.input[0]?.text).not.toMatch(/overloaded|exited/);
       expect(data.input[0]?.visibility).toBe("agent-only");
+
+      // The retry's own turn fails with an overload: the notice names it, and that its actions may have run (#3031).
+      seedInputAccepted(harness, {
+        environmentId: environment.id,
+        threadId: thread.id,
+        requestId: data.requestId,
+      });
+      seedFailure("provider/error", "turn-1", overloaded);
+      // A later error from another turn doesn't hide this turn's own.
+      seedFailure("provider/error", "turn-0", {
+        ...overloaded,
+        errorInfo: { ...overloaded.errorInfo, category: "rate-limit" },
+      });
+      failThread(harness, thread.id);
+      await retryFailedTurn(harness.deps, {
+        thread: requireThread(harness, thread.id),
+        request: {
+          turnRequestId: data.requestId,
+          sendAt: null,
+          reason: "Provider overloaded",
+        },
+      });
+      const again = lastTurnRequest(harness, thread.id).input[0]?.text;
+      expect(again).toContain(
+        "stopped with an error (overloaded) before it finished",
+      );
+      expect(again).toContain("check which ones did");
     });
   });
 

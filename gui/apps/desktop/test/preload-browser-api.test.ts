@@ -152,7 +152,7 @@ interface EmitIpcPayloadArgs {
 async function loadPreload(): Promise<RoomDesktopApi> {
   electronMock.reset();
   vi.resetModules();
-  process.env.BB_DESKTOP_VERSION = "0.0.0-test";
+  process.env.ROOM_DESKTOP_VERSION = "0.0.0-test";
   await import("../src/preload.js");
   const api = electronMock.exposedApi;
   expect(electronMock.exposedName).toBe("roomDesktop");

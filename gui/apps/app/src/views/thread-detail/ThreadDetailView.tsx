@@ -1,4 +1,4 @@
-import { BbHttpError } from "@/lib/sdk";
+import { RoomHttpError } from "@/lib/sdk";
 import {
   useCallback,
   useEffect,
@@ -2725,7 +2725,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   if (!thread) {
     if (!isPaneVisible) return null;
     const body =
-      error instanceof BbHttpError
+      error instanceof RoomHttpError
         ? (error.body as {
             message?: unknown;
             error?: { code?: unknown };

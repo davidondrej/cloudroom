@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { definePluginApp, experimental_Icon as Icon, Markdown, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_Icon as Icon, Markdown, useRoomNavigate, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { STATE_CHANNEL, type OrgMessage, type orgRpcContract, type OrgState, type SharedThread } from "./contract.js";
 import { Board } from "./board.js";
@@ -22,7 +22,7 @@ function useOrg(): [View | null, (view: View) => void] {
 
 function OrgPanel() {
   const rpc = useRpc<typeof orgRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [view, setView] = useOrg();
   const [tab, setTab] = useState<"settings" | "threads">("settings");
   const [threads, setThreads] = useState<SharedThread[] | null>(null);

@@ -108,7 +108,7 @@ async function connectLikeOpenCode(port: number): Promise<Client> {
     if (value !== undefined) env[key] = value;
   }
   for (const { name, value } of config.env) env[name] = value;
-  env.BB_ACP_DYNAMIC_TOOL_PROGRESS_INTERVAL_MS = "200";
+  env.ROOM_ACP_DYNAMIC_TOOL_PROGRESS_INTERVAL_MS = "200";
   const transport = new StdioClientTransport({
     command: config.command,
     args: config.args,
@@ -118,7 +118,7 @@ async function connectLikeOpenCode(port: number): Promise<Client> {
   const client = new Client({ name: "opencode-like", version: "0" });
   await client.connect(transport);
   transport.stderr?.on("data", (chunk: Buffer) => {
-    process.stderr.write(`[bb-bridge mcp] ${chunk.toString()}`);
+    process.stderr.write(`[room-bridge mcp] ${chunk.toString()}`);
   });
   cleanups.push(() => client.close());
   return client;

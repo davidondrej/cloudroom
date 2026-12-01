@@ -6,7 +6,7 @@ import { z } from "zod";
 import { createConnection, migrate, type DbConnection } from "@cloudroom/db";
 import { encodeClientTurnRequestIdNumber } from "@cloudroom/domain";
 import type { Logger } from "@cloudroom/logger";
-import { RESERVED_AGENT_TOOL_NAMES } from "@get-bb/plugin-sdk/internal/host-policy";
+import { RESERVED_AGENT_TOOL_NAMES } from "@cloudroom/plugin-sdk/internal/host-policy";
 import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
 import {
   createPluginService,

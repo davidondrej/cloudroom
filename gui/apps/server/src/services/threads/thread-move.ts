@@ -45,6 +45,10 @@ import { setThreadReadyHook } from "./queued-message-dispatch.js";
 import { historySeed } from "./thread-harness-switch.js";
 import { stopThreadForCurrentState } from "./thread-lifecycle.js";
 import {
+  applyPendingThreadTeleport,
+  installThreadTeleports,
+} from "./thread-teleport.js";
+import {
   applyPendingDirectorySwitchContinue,
   cancelDirectorySwitchContinue,
   applyPendingThreadWorktreeMove,
@@ -142,7 +146,9 @@ export function installThreadMoves(deps: AppDeps): void {
     await applyPendingThreadMove(deps, threadId);
     await applyPendingThreadWorktreeMove(deps, threadId);
     await applyPendingDirectorySwitchContinue(deps, threadId);
+    await applyPendingThreadTeleport(deps, threadId);
   });
+  installThreadTeleports(deps);
   watchFailedTurnsForWorktreeMoves(deps);
   deps.hub.onThreadChanged((threadId, changes) => {
     if (!changes.includes("status-changed") || !pendingMoves.has(threadId))

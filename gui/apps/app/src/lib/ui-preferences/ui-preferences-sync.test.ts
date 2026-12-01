@@ -3,7 +3,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { createStore } from "jotai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import {
   defaultUiPreferences,
   type UiPreferenceKey,
@@ -32,7 +32,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/sdk", async () => {
   const actual = await import("@cloudroom/sdk/browser");
   return {
-    BbHttpError: actual.BbHttpError,
+    RoomHttpError: actual.RoomHttpError,
     sdk: {
       system: {
         uiPreferences: {
@@ -65,8 +65,8 @@ function serverResponse(
   return { preferences: { ...preferences, ...overrides } };
 }
 
-function conflict(currentRevision: number): BbHttpError {
-  return new BbHttpError({
+function conflict(currentRevision: number): RoomHttpError {
+  return new RoomHttpError({
     body: { code: "ui_preference_conflict", details: { currentRevision } },
     code: "ui_preference_conflict",
     message: "UI preference changed on another client",

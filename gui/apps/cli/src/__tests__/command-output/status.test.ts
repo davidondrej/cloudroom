@@ -9,7 +9,7 @@ import {
 import type { CommandRegistrar } from "../helpers/command-output-harness.js";
 import * as fixtures from "../helpers/command-output-fixtures.js";
 import { registerStatusCommand } from "../../commands/status.js";
-import { BbRequestTimeoutError } from "@cloudroom/sdk";
+import { RoomRequestTimeoutError } from "@cloudroom/sdk";
 
 describe("room-cli status command output", () => {
   setupCommandOutputTestEnvironment();
@@ -148,7 +148,7 @@ describe("room-cli status command output", () => {
     vi.mocked(fetch).mockImplementation(async (input) => {
       const id = String(input).split("/").pop()!;
       asked.push(id);
-      if (id === "slow") throw new BbRequestTimeoutError(5_000);
+      if (id === "slow") throw new RoomRequestTimeoutError(5_000);
       const answer = id === "stuck" ? { model: "m", reasoning: "low", error: null, reconnecting: true } : { model: "m", reasoning: "low", error: null, reconnecting: false };
       return new Response(JSON.stringify(answer), { headers: { "Content-Type": "application/json" } });
     });

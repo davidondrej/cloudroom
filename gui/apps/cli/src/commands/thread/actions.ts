@@ -10,13 +10,13 @@ import {
   type ThreadVisibility,
 } from "@cloudroom/domain";
 import {
-  BbHttpError,
+  RoomHttpError,
   type ThreadRetryResult,
   type ThreadSendResult,
 } from "@cloudroom/sdk";
 import {
-  BbRequestTimeoutError,
-  DEFAULT_BB_REQUEST_TIMEOUT_MS,
+  RoomRequestTimeoutError,
+  DEFAULT_ROOM_REQUEST_TIMEOUT_MS,
 } from "@cloudroom/sdk/node";
 import { action } from "../../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
@@ -35,6 +35,7 @@ import {
   requireThreadIdOrSelf,
 } from "../helpers.js";
 import { archiveMany } from "./archive-many.js";
+import { registerTeleportSubcommand } from "../cloudroom.js";
 import {
   buildPromptInputs,
   parsePermissionMode,
@@ -102,7 +103,7 @@ async function classifySendFailure(
   lookupRetryId: () => Promise<string | undefined>,
 ): Promise<unknown> {
   const clearlyNotSent =
-    err instanceof BbHttpError
+    err instanceof RoomHttpError
       ? err.code === CALLER_PROOF_REQUIRED_CODE
       : failedBeforeConnecting(err);
   if (clearlyNotSent) {
@@ -110,7 +111,7 @@ async function classifySendFailure(
       `The message was not sent; sending it again is safe. ${getErrorMessage(err)}`,
     );
   }
-  if (err instanceof BbHttpError && err.status < 500) {
+  if (err instanceof RoomHttpError && err.status < 500) {
     // Surface server errorId on 4xx replies so users can match the failure in app logs (#2755).
     const errId = (err.body as { errorId?: unknown } | null)?.errorId;
     if (typeof errId === "string") {
@@ -125,12 +126,12 @@ async function classifySendFailure(
     : "";
   // Include server errorId on 5xx unconfirmed sends (#1341) and warn about server-side lag after timeouts (#1832).
   const errId =
-    err instanceof BbHttpError
+    err instanceof RoomHttpError
       ? (err.body as { errorId?: unknown } | null)?.errorId
       : undefined;
-  const timedOut = err instanceof BbRequestTimeoutError;
+  const timedOut = err instanceof RoomRequestTimeoutError;
   const detail = timedOut
-    ? `no answer within ${DEFAULT_BB_REQUEST_TIMEOUT_MS / 1000} seconds; it may be busy`
+    ? `no answer within ${DEFAULT_ROOM_REQUEST_TIMEOUT_MS / 1000} seconds; it may be busy`
     : `${getErrorMessage(err)}${typeof errId === "string" ? `, error ID ${errId}` : ""}`;
   const lagTip = timedOut
     ? " The server may still be handling it, so an empty log and queue don't prove it wasn't sent: wait a minute and check again before resending."
@@ -159,7 +160,7 @@ export async function postThreadMessage(args: {
 }): Promise<PostMessageResult> {
   requirePromptContent(args);
   const url = args.getUrl();
-  const sdk = createCliRoomSdk(url, DEFAULT_BB_REQUEST_TIMEOUT_MS);
+  const sdk = createCliRoomSdk(url, DEFAULT_ROOM_REQUEST_TIMEOUT_MS);
 
   const thread =
     args.mode === undefined || args.requestId !== undefined
@@ -214,7 +215,7 @@ export async function postThreadMessage(args: {
     .catch(async (err: unknown) => {
       if (
         args.requestId !== undefined &&
-        err instanceof BbHttpError &&
+        err instanceof RoomHttpError &&
         err.code === "request_conflict"
       ) {
         throw new Error(
@@ -293,7 +294,11 @@ export function describeThreadTellOutcome(
     if (qm.waitingOn?.kind === "time") {
       return `${prefix}; it dispatches at that time on its own. Do not run ${sendCmd}: it sends the message now.`;
     }
-    return `${prefix}; it dispatches when that clears unless Stop pauses the queue, then run ${sendCmd}`;
+    if (qm.waitingOn?.kind === "repeated-message") {
+      return `${prefix}. Leave it for a person to send or delete: don't resend it or run ${sendCmd}.`;
+    }
+    // An agent that ran `queue send` as the drain sent it saw "not found", then resent it (#2755).
+    return `${prefix}; it dispatches on its own when that clears, so don't resend it. Run ${sendCmd} only if \`room-cli thread queue list ${threadId}\` shows it paused by Stop.`;
   }
   // Clarify that delivery succeeded at the server, not yet confirmed by the agent runtime (#1536).
   return `Thread ${threadId} message sent; the agent has not confirmed it yet. If it fails, \`room-cli thread show ${threadId}\` shows status error and why.`;
@@ -504,6 +509,8 @@ export function registerActionsCommands(
         },
       ),
     );
+
+  registerTeleportSubcommand(parent, getUrl, { autoTarget: true });
 
   parent
     .command("archive [ids...]")
@@ -844,7 +851,7 @@ export function registerActionsCommands(
             }
             // Emit structured JSON for non-writable threads so callers see the exact thread and reason (#1276).
             if (
-              err instanceof BbHttpError &&
+              err instanceof RoomHttpError &&
               err.code === "thread_not_writable"
             ) {
               outputJson(opts, {
@@ -1002,7 +1009,7 @@ export function registerActionsCommands(
                 })
                 .catch((err: unknown) => {
                   if (
-                    err instanceof BbHttpError &&
+                    err instanceof RoomHttpError &&
                     err.code === "thread_stop_unconfirmed"
                   ) {
                     throw new Error(`${err.message} (${err.code})`);

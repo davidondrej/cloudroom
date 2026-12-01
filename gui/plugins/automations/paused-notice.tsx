@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { SyntheticEvent } from "react";
 import {
   experimental_useSidebarThreadIds,
-  useBbNavigate,
-} from "@get-bb/plugin-sdk/app";
+  useRoomNavigate,
+} from "@cloudroom/plugin-sdk/app";
 import {
   HoverCard,
   HoverCardContent,
@@ -118,7 +118,7 @@ export const loginOf = (loop: Pick<PausedLoop, "kind" | "reason">) =>
   loop.kind === "cloud" ? cloudLoginProvider(loop.reason) : null;
 
 export function PausedLoopsLabel() {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [loops, setLoops] = useState<PausedLoop[]>([]);
   const [done, setDone] = useState<Record<string, string>>({});
   const [offset, setOffset] = useState(14);

@@ -8,7 +8,7 @@ export default defineWorkspaceTestConfig({
     },
   },
   test: {
-    name: "bb-plugin-connect",
+    name: "room-plugin-connect",
     environment: "node",
     include: ["**/*.test.{ts,tsx}"],
     exclude: ["node_modules/**"],

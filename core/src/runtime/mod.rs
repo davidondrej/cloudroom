@@ -82,6 +82,18 @@ impl Kind {
         let name = name.strip_prefix("acp-").unwrap_or(name);
         serde_json::from_value(json!(name.strip_suffix("-agent").unwrap_or(name))).ok()
     }
+    /// Whether this harness is an ACP agent whose GUI default sentinel is `acp-default`.
+    pub fn is_acp(self) -> bool {
+        !matches!(self, Kind::Codex | Kind::Pi | Kind::Claude)
+    }
+    /// Translates the GUI's `acp-default` sentinel to Core's `default` for ACP harnesses.
+    pub fn normalize_model(self, model: &str) -> &str {
+        if self.is_acp() && model == "acp-default" {
+            "default"
+        } else {
+            model
+        }
+    }
     /// Harnesses that accept a per-turn `fast` service tier. Claude Fast stays off (ADR 0133).
     pub fn fast(self) -> bool {
         matches!(self, Kind::Codex | Kind::Cursor)
@@ -112,8 +124,8 @@ pub struct Model {
 /// accepts what Local accepts (ADR 0133) and Claude itself reports an unknown model.
 pub fn reasoning_levels<'a>(kind: Kind, models: &'a [Model], model: &str) -> Option<Vec<&'a str>> {
     let model = match kind {
-        Kind::Cursor => cursor_models::catalog_name(model),
-        _ => model,
+        Kind::Cursor => cursor_models::catalog_name(kind.normalize_model(model)),
+        _ => kind.normalize_model(model),
     };
     if let Some(entry) = models.iter().find(|entry| entry.model == model) {
         return Some(entry.reasoning_levels.iter().map(String::as_str).collect());
@@ -180,7 +192,7 @@ pub use openclaw::REASONING_LEVELS as OPENCLAW_REASONING_LEVELS;
 pub use opencode::REASONING_LEVELS as OPENCODE_REASONING_LEVELS;
 pub use opencode::import as import_opencode;
 
-/// Readies what a harness shares between sessions before one starts: OpenClaw's Gateway.
+/// Readies what a harness shares between sessions before one starts (OpenClaw, Hermes v0.23+ gateways).
 pub async fn prepare(
     config: &Config,
     kind: Kind,
@@ -188,6 +200,7 @@ pub async fn prepare(
 ) -> io::Result<()> {
     match kind {
         Kind::OpenClaw => openclaw::prepare(config, storage).await,
+        Kind::Hermes => hermes::prepare(config, storage).await,
         Kind::Antigravity => antigravity::prepare(config, storage).await,
         _ => Ok(()),
     }
@@ -196,8 +209,10 @@ pub async fn prepare(
 /// Stops what `prepare` started, once every session has closed.
 pub async fn shutdown() {
     openclaw::stop().await;
+    hermes::stop().await;
 }
 
+pub use hermes::gateway_pid as hermes_gateway_pid;
 pub use openclaw::gateway_pid as openclaw_gateway_pid;
 
 pub async fn claude_auth_ready(config: &Config) -> io::Result<bool> {
@@ -461,6 +476,10 @@ trait Adapter: Send {
     fn clean_exit(&self, code: Option<i32>) -> bool {
         code == Some(0)
     }
+    /// ACP harnesses can leak plain-text diagnostics onto stdout; skip non-JSON lines instead of killing the turn.
+    fn ignores_non_json_stdout(&self) -> bool {
+        false
+    }
 }
 
 /// `ROOM_THREAD_ID` and `ROOM_PROJECT_ID` for the agent's shells, the names Local uses (#199).
@@ -629,6 +648,10 @@ impl Handle {
             if saved.provider.is_some() {
                 profile.provider = saved.provider.clone();
             }
+        }
+        // Older desktop apps sent the GUI sentinel `acp-default` verbatim for ACP harnesses (e.g. Hermes).
+        if kind.normalize_model(&profile.model) != profile.model {
+            profile.model = "default".into();
         }
         let file_identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
         // Read before the command does, so a login saved in between causes a restart, never a miss.
@@ -846,6 +869,10 @@ impl Handle {
     pub fn pid(&self) -> u32 {
         self.process.pid()
     }
+    /// Snapshot of recent harness stderr for classifying opaque startup errors. Never emit raw.
+    pub(super) fn stderr_tail(&self) -> String {
+        self.process.stderr_tail()
+    }
     /// A new Claude sign-in or API key was saved after this agent started.
     pub fn login_changed(&self, config: &Config) -> bool {
         self.login
@@ -938,6 +965,9 @@ impl Handle {
     pub async fn prepare_turn(&self) -> io::Result<()> {
         if self.kind == Kind::OpenClaw {
             return openclaw::refresh(self).await;
+        }
+        if self.kind == Kind::Hermes {
+            return hermes::refresh(self).await;
         }
         if self.kind == Kind::Fx {
             return fx::prepare_turn(self).await;

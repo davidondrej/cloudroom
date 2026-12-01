@@ -2,8 +2,8 @@ import { Buffer } from "node:buffer";
 import { Command } from "commander";
 import { TERMINAL_DATA_MAX_BYTES } from "@cloudroom/domain";
 import {
-  BbHttpError,
-  type BbSdk,
+  RoomHttpError,
+  type RoomSdk,
   type TerminalCreateScope,
   type TerminalListScope,
 } from "@cloudroom/sdk";
@@ -298,7 +298,7 @@ function makeExitedBeforeMatchError(terminalId: string): CliExitError {
 }
 
 async function fetchOutputForWait(
-  sdk: BbSdk,
+  sdk: RoomSdk,
   terminalId: string,
   query: ReturnType<typeof buildOutputParams>,
 ) {
@@ -306,7 +306,7 @@ async function fetchOutputForWait(
     return await sdk.terminals.output({ terminalId, ...query });
   } catch (err: unknown) {
     if (
-      err instanceof BbHttpError &&
+      err instanceof RoomHttpError &&
       err.status === 409 &&
       err.code === "terminal_output_unavailable"
     ) {

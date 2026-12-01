@@ -40,9 +40,22 @@ function sampleWave(): CreditsWave {
   };
   const perHour = (from: number) => THREADS.map(([name]) => ({ name, points: hours.slice(from).map((hour) => hour.threads.find((thread) => thread.name === name)?.credits ?? 0) }));
   const perDay = THREADS.map(([name]) => ({ name, points: Array.from({ length: 30 }, (_, d) => hours.reduce((total, hour, i) => total + (day(i) === d ? hour.threads.find((thread) => thread.name === name)?.credits ?? 0 : 0), 0)) }));
+  const breakdownOf = (total: number, since: string, idleShare: number) => {
+    const categories = [
+      { key: "subagents", name: "Subagents", credits: Math.round(total * 0.44) },
+      { key: "threads", name: "Threads", credits: Math.round(total * 0.28) },
+      { key: "loops", name: "Loops", credits: Math.round(total * 0.16) },
+      { key: "deepapi", name: "DeepAPI", credits: Math.round(total * 0.12) },
+    ];
+    return { since, total, categories, idleBurn: Math.round(total * idleShare) };
+  };
+  const split24 = splitOf(perHour(144), new Date(start + 144 * 3_600_000).toISOString());
+  const split7 = splitOf(perHour(0), new Date(start).toISOString());
+  const split30 = splitOf(perDay, new Date(start).toISOString());
   return { start: new Date(start).toISOString(), hours: hours.map(({ credits, top }) => ({ credits, top })), days, daysStart: new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 10),
     standouts: [{ at: 24 + 15, name: "Fine-tune the ranker", credits: 2700 }, { at: 3 * 24 + 21, name: "Speed up cold starts", credits: 1560 }], standouts24h: [],
-    split: { "24h": splitOf(perHour(144), new Date(start + 144 * 3_600_000).toISOString()), "7d": splitOf(perHour(0), new Date(start).toISOString()), "30d": splitOf(perDay, new Date(start).toISOString()) } };
+    split: { "24h": split24, "7d": split7, "30d": split30 },
+    breakdown: { "24h": breakdownOf(split24.credits, split24.since, 0.09), "7d": breakdownOf(split7.credits, split7.since, 0.12), "30d": breakdownOf(split30.credits, split30.since, 0.11) } };
 }
 
 const SKILLS: [string, number][] = [["self-archive", 1907], ["room-cli", 1503], ["read-prod-database", 1290], ["deepapi", 942], ["rename", 913], ["triage-bug-reports", 681], ["gpt-review", 490], ["state", 389]];

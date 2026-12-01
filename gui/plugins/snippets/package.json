@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-snippets",
+  "name": "room-plugin-snippets",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Save, expand, and share text snippets in Cloudroom chats.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
+  "room": {
     "name": "Snippets",
     "description": "Save, expand, and share text snippets in Cloudroom chats.",
     "branding": {
@@ -20,11 +20,11 @@
     ]
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "@cloudroom/shared-ui": "workspace:*",
@@ -32,7 +32,7 @@
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",

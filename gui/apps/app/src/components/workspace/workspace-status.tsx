@@ -1,7 +1,7 @@
 import { assertNever } from "@cloudroom/core-ui";
 import type { WorkspaceStatus } from "@cloudroom/domain";
 import type { WorkspaceResolutionFailure } from "@cloudroom/host-daemon-contract";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { describeLifecycleError } from "@/lib/lifecycle-errors";
 
 export interface ThreadGitStatusDisplay {
@@ -109,7 +109,7 @@ export function getGitStatusDisplay(
     }
 
     const isPathNotFound =
-      options?.error instanceof BbHttpError &&
+      options?.error instanceof RoomHttpError &&
       options.error.code === "path_not_found";
     if (options?.workspaceDeleted || isPathNotFound) {
       return plainDisplay("Unknown", "Workspace not found.");

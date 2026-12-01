@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { definePluginApp, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRoomNavigate, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { HugeiconsIcon } from "@cloudroom/shared-ui/hugeicons-icon";
 import { Moon02Icon, Sun03Icon } from "@hugeicons/core-free-icons";
@@ -59,7 +59,7 @@ function resolveTokensInDom(root: HTMLElement): {
 
 function ThemePreviewPanel({ subPath }: { subPath?: string }) {
   const rpc = useRpc<typeof rpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const reqSeqRef = useRef(0);
 
@@ -144,12 +144,12 @@ function ThemePreviewPanel({ subPath }: { subPath?: string }) {
 
   const toggleMode = () => {
     const next = mode === "dark" ? "light" : "dark";
-    const prev = typeof localStorage !== "undefined" ? localStorage.getItem("bb.theme") : null;
+    const prev = typeof localStorage !== "undefined" ? localStorage.getItem("room.theme") : null;
     try {
-      localStorage.setItem("bb.theme", next);
+      localStorage.setItem("room.theme", next);
       window.dispatchEvent(
         new StorageEvent("storage", {
-          key: "bb.theme",
+          key: "room.theme",
           oldValue: prev,
           newValue: next,
           storageArea: localStorage,

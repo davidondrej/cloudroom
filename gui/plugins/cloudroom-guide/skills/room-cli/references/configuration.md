@@ -40,7 +40,7 @@
 
 ## Agent Instructions
 
-- Add `AGENTS.md` to the cloudroom data dir (usually `~/.bb/AGENTS.md`) to inject
+- Add `AGENTS.md` to the cloudroom data dir (usually `~/.gui-cloudroom/AGENTS.md`) to inject
   user-level default instructions for every provider-backed thread across all
   projects.
 - Add `.bb/AGENTS.md` at a workspace root to inject repo-specific instructions
@@ -109,7 +109,7 @@ installed `room-cli` commands and `.bb-env-setup.sh`.
 ## Machine access and isolated data
 
 Machine access `machineServerUrl` is the URL reachable by machines; unset uses
-`BB_EXTERNAL_URL`. `defaultMachineAccess` selects an access provider; unset
+`ROOM_EXTERNAL_URL`. `defaultMachineAccess` selects an access provider; unset
 uses the first registered access provider, or direct when none are registered.
 Inspect effective values
 with `room-cli settings show --json` and change them with `room-cli settings general`.

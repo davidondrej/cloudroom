@@ -2,7 +2,7 @@ import { getAppSettings, getHost, hosts } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
 import { isSecureOrLoopbackUrl } from "@cloudroom/config/loopback";
 import { z } from "zod";
-import type { ServerAccessGrant } from "@get-bb/plugin-sdk";
+import type { ServerAccessGrant } from "@cloudroom/plugin-sdk";
 import type { ServerAccessStatus } from "@cloudroom/server-contract";
 import { decideWithinBox } from "../threads/dispatch-hooks.js";
 import type { WorkSessionDeps } from "../../types.js";
@@ -52,6 +52,7 @@ const availabilitySchema = z.discriminatedUnion("status", [
 export function insecureMachineUrlAllowed(url: string): boolean {
   return (
     !isSecureOrLoopbackUrl(url) &&
+    process.env.ROOM_ALLOW_INSECURE_SERVER_URL === "1" ||
     process.env.BB_ALLOW_INSECURE_SERVER_URL === "1"
   );
 }
@@ -59,16 +60,16 @@ export function insecureMachineUrlAllowed(url: string): boolean {
 function assertMachineUrl(url: string): void {
   if (
     !isSecureOrLoopbackUrl(url) &&
-    process.env.BB_ALLOW_INSECURE_SERVER_URL !== "1"
+    process.env.ROOM_ALLOW_INSECURE_SERVER_URL !== "1"
   )
     throw new Error(
-      "Use an https:// server URL. Plain HTTP would send machine keys unencrypted; on a network you trust, set BB_ALLOW_INSECURE_SERVER_URL=1 on this server.",
+      "Use an https:// server URL. Plain HTTP would send machine keys unencrypted; on a network you trust, set ROOM_ALLOW_INSECURE_SERVER_URL=1 on this server.",
     );
 }
 
 export function machineServerUrl(deps: Dependencies) {
   const configured = getAppSettings(deps.db).machineServerUrl;
-  const raw = configured ?? process.env.BB_EXTERNAL_URL ?? null;
+  const raw = configured ?? process.env.ROOM_EXTERNAL_URL ?? null;
   const parsed = reachableUrlSchema.safeParse(raw);
   return {
     url: parsed.success ? parsed.data.replace(/\/$/u, "") : null,
@@ -76,7 +77,7 @@ export function machineServerUrl(deps: Dependencies) {
       configured !== null
         ? ("setting" as const)
         : raw !== null
-          ? ("BB_EXTERNAL_URL" as const)
+          ? ("ROOM_EXTERNAL_URL" as const)
           : null,
   };
 }

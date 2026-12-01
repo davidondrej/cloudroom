@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { failurePause, QUIET_AFTER_MS } from "../lib/paused.js";
 import { REVIEW_RETENTION_MS, type Db } from "./data.js";
@@ -69,7 +69,7 @@ let generation = 0;
 
 /** One read of the account's Cloud loops serves the paused label, the purpose cards' loop names, and the Scan card. A failed read keeps the last answer. */
 async function readCloud(
-  cloudroom: Pick<BbPluginApi["sdk"]["cloudroom"], "automations">,
+  cloudroom: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations">,
   now: number,
 ): Promise<CloudRead> {
   if (reading) return reading;
@@ -90,7 +90,7 @@ async function readCloud(
 }
 
 async function fetchCloud(
-  cloudroom: Pick<BbPluginApi["sdk"]["cloudroom"], "automations">,
+  cloudroom: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations">,
   now: number,
 ): Promise<CloudRead | null> {
   const result = await cloudroom

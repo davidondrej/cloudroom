@@ -1362,6 +1362,28 @@ class RecoveryTests(unittest.TestCase):
         # A retry of the report adds nothing.
         self.assertEqual(self.service.request("POST", "/v1/sessions/cr_seed/relay", report)["state"], "completed")
 
+    def test_a_childs_report_never_passes_its_own_queued_tell(self):
+        # #3074: a child's help request that couldn't join the parent's turn queued, and its later report joined it.
+        self.seed(); self.start(); self.ready()
+        self.prompt("running", "hold")
+        self.wait(lambda: self.status()["state"] == "running", "running turn")
+        relay = lambda body, sender=None: self.service.request("POST", "/v1/sessions/cr_seed/relay", body, headers={"X-Cloudroom-Sender": sender} if sender else None)
+        report = lambda key, child, title=None: relay({"request_id": key, "action": "report", "child": child, "state": "completed", "title": title})
+        (self.repo / "steer-refuse").touch()
+        relay({"request_id": "help", "action": "tell", "text": "[bb message from thread:thr_kid]\n\nhelp"})
+        report("n_one", "thr_one", "Review (thr_other) logs\nmore")  # Its title names another child and runs on.
+        # The website's header names a tell's sender; a tag it forwards names someone else.
+        relay({"request_id": "fwd", "action": "tell", "text": "[message from thread:thr_other]\n\nfyi"}, "thr_two")
+        (self.repo / "steer-refuse").unlink()
+        relay({"request_id": "later_queue", "action": "tell", "text": "[message from thread:thr_three]\n\nlater"})  # --mode queue
+        report("n_kid", "thr_kid"); report("n_one_2", "thr_one"); report("n_other", "thr_other")
+        relay({"request_id": "fwd_2", "action": "tell", "text": "more"}, "thr_two"); report("n_three", "thr_three")
+        # Each thread's newer message queues behind its own older one; another's, or one behind a `--mode queue` tell,
+        # still joins the running turn.
+        self.assertEqual(self.status()["queue"], ["help", "n_one", "fwd", "later_queue", "n_kid", "n_one_2", "fwd_2"])
+        for key in ["n_other", "n_three"]:
+            self.assertEqual(self.status()["receipts"][key + "_steer"]["state"], "completed", key)
+
     def test_a_parent_tell_retries_a_child_whose_agent_never_started(self):
         # #2036: a child whose agent failed to start before any turn refused every tell, which the website called busy.
         codex = self.root / "codex"; codex.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" "$@"\n')

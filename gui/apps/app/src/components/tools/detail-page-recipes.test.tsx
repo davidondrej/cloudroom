@@ -14,9 +14,9 @@ import type { SkillSummary } from "@cloudroom/server-contract";
 import type {
   ExperimentalPermissionModePickerProps,
   ExperimentalProviderModelPickerProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 
-vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({
+vi.mock("@cloudroom/plugin-sdk/app", async (importOriginal) => ({
   ...(await importOriginal()),
   experimental_ProviderIcon: (await import("@/components/plugin/ProviderIcon"))
     .ProviderIcon,

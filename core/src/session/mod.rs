@@ -808,18 +808,23 @@ impl Manager {
                 .find(|s| s.handle.as_ref().is_some_and(|h| h.pid() == *pid))
                 .map(|s| s.session_id.clone())
         });
-        // OpenClaw runs every session's tools under its shared Gateway: the caller belongs to the OpenClaw
-        // session running a turn, or, with several, to the one whose folder the caller works in.
-        if direct.is_some() || !runtime::openclaw_gateway_pid().is_some_and(|g| pids.contains(&g)) {
+        // OpenClaw and Hermes v0.23+ run session tools under a shared gateway: attribute callers to
+        // that harness's active session (or, with several, to the one whose folder the caller works in).
+        let gateway_kind = if runtime::openclaw_gateway_pid().is_some_and(|g| pids.contains(&g)) {
+            Some(runtime::Kind::OpenClaw)
+        } else if runtime::hermes_gateway_pid().is_some_and(|g| pids.contains(&g)) {
+            Some(runtime::Kind::Hermes)
+        } else {
+            None
+        };
+        let Some(gateway_kind) = gateway_kind.filter(|_| direct.is_none()) else {
             return direct;
-        }
+        };
         let busy: Vec<_> = local
             .sessions
             .values()
             .filter(|s| {
-                s.harness == runtime::Kind::OpenClaw
-                    && s.handle.is_some()
-                    && s.current_request.is_some()
+                s.harness == gateway_kind && s.handle.is_some() && s.current_request.is_some()
             })
             .collect();
         let cwd = std::fs::read_link(format!("/proc/{}/cwd", pids.first()?)).ok();
@@ -2456,6 +2461,19 @@ impl Manager {
             {
                 return Err(Error::Conflict(
                     "steer target is no longer the active request",
+                ));
+            }
+            // A relayed message never joins the turn past an older one from its thread still queued, such as a
+            // child's help request that couldn't: it queues behind it (#3074).
+            let queued = |from: &str| {
+                (session.queue.iter())
+                    .filter(|r| session.current_request.as_ref() != Some(*r))
+                    .filter_map(|r| session.prompts.get(r).filter(|p| !p.cancelled))
+                    .any(|p| p.input["relay_from"] == from)
+            };
+            if command == "steer" && input["relay_from"].as_str().is_some_and(queued) {
+                return Err(Error::Conflict(
+                    "an older message from its thread is still queued",
                 ));
             }
             if matches!(command, "compact" | "rewind" | "steer" | "goal")

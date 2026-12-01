@@ -1,5 +1,5 @@
 import { isStandaloneBuiltinCompactCommand, type PromptInput } from "@cloudroom/domain";
-import { BbHttpError, BbRequestTimeoutError } from "@cloudroom/sdk/browser";
+import { RoomHttpError, RoomRequestTimeoutError } from "@cloudroom/sdk/browser";
 import { sendMessageResponseSchema, type SendMessageResponse } from "@cloudroom/server-contract";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { OtherMacUnavailableError, onMacConnectionChange, otherMacLostAt, relayConnectionError } from "./mac-connection";
@@ -12,8 +12,8 @@ export function canRecoverCloudSend(input: readonly PromptInput[]): boolean {
 
 function lostReply(error: unknown): boolean {
   return error instanceof OtherMacUnavailableError || error instanceof TypeError ||
-    error instanceof BbRequestTimeoutError || (error instanceof DOMException && error.name === "TimeoutError") ||
-    (error instanceof BbHttpError && !error.code && (error.status === 502 || error.status === 504));
+    error instanceof RoomRequestTimeoutError || (error instanceof DOMException && error.name === "TimeoutError") ||
+    (error instanceof RoomHttpError && !error.code && (error.status === 502 || error.status === 504));
 }
 
 // A reconnect wakes the check immediately. The timer also handles an HTTP outage with an open socket.

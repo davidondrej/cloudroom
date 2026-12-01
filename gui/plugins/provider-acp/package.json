@@ -1,18 +1,14 @@
 {
-  "name": "bb-plugin-provider-acp",
+  "name": "room-plugin-provider-acp",
   "version": "0.1.0",
-  "author": {
-    "name": "BB",
-    "url": "https://github.com/get-bb/bb"
-  },
   "private": true,
   "type": "module",
   "description": "Run Cloudroom threads with ACP agents (supports Cursor, opencode, omp and more).",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.90"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.90"
   },
-  "bb": {
+  "room": {
     "name": "ACP providers",
     "description": "Run Cloudroom threads with ACP agents (supports Cursor, opencode, omp and more).",
     "branding": {
@@ -38,12 +34,12 @@
     "host": "./src/host.ts"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
@@ -52,7 +48,7 @@
     "vitest": "^4.1.1"
   },
   "dependencies": {
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "smol-toml": "^1.9.1",
     "yaml": "^2.9.0",
     "zod": "^4.3.6"

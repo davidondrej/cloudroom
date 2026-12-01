@@ -392,7 +392,7 @@ function buildTerminalEnv(args: BuildTerminalEnvArgs): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...sanitizeInheritedChildProcessEnv({ env: process.env }),
     ...shellEnv,
-    BB_TERMINAL_SESSION_ID: args.terminalId,
+    ROOM_TERMINAL_SESSION_ID: args.terminalId,
     COLORTERM: "truecolor",
     DISABLE_AUTO_TITLE: "true",
     FORCE_HYPERLINK: "1",

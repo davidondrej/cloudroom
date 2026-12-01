@@ -14,7 +14,7 @@ const repoRoot = resolve(
 export async function expectedCliVersion(): Promise<string> {
   const packageJson: unknown = JSON.parse(
     await readFile(
-      join(repoRoot, "packages", "bb-app", "package.json"),
+      join(repoRoot, "packages", "room-runtime", "package.json"),
       "utf8",
     ),
   );
@@ -26,5 +26,5 @@ export async function expectedCliVersion(): Promise<string> {
   ) {
     return formatCloudroomVersion(packageJson.version);
   }
-  throw new Error("packages/bb-app/package.json has no version");
+  throw new Error("packages/room-runtime/package.json has no version");
 }

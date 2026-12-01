@@ -52,7 +52,7 @@ function voiceTimeoutMs(args: TranscribeVoiceInputArgs): number {
 
 function parseTranscriptionModel(model: string): ProviderModelInfo {
   return parseProviderModelConfig({
-    name: "BB_TRANSCRIPTION",
+    name: "ROOM_TRANSCRIPTION",
     value: model,
   });
 }

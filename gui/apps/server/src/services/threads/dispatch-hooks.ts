@@ -21,7 +21,7 @@ import type {
   PluginDispatchEnvironmentIntent,
   PluginDispatchExecution,
   PluginDispatchExecutionSources,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
@@ -100,6 +100,7 @@ export interface MessageDispatchHookPassRequest {
   startedOnBehalfOf: StartedOnBehalfOf | null;
   parentThreadId: string | null;
   senderThreadId: string | null;
+  fromComposer: boolean;
   /** The queued row being re-attempted; null for an inline first attempt. */
   queuedMessage: ThreadQueuedMessage | null;
   pluginSubmission: MessageDispatchHookContext["experimental_submission"];
@@ -337,6 +338,7 @@ function buildHookContext(
     parentThreadId: request.parentThreadId,
     initiator: dispatchInitiator(request),
     senderThreadId: dispatchSenderThreadId(request),
+    fromComposer: request.fromComposer,
     queuedMessages: request.queuedMessage === null ? [] : [request.queuedMessage],
     queuedMessage: request.queuedMessage,
     experimental_submission: request.pluginSubmission,

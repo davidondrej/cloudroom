@@ -16,6 +16,7 @@
  * - FAKE_ACP_FORK_REUSE_SOURCE_ID=1
  *                            → return the source session id from session/fork
  * - FAKE_ACP_USAGE_ON_LOAD=1 → report context usage during session/load
+ * - FAKE_ACP_REPLY_ON_LOAD=1 → replay an earlier agent reply during session/load
  * - FAKE_ACP_USAGE_SESSION_ID
  *                            → override the usage notification session id
  * - FAKE_ACP_MODEL_LINES     → stdout for the agent's `--list-models` mode
@@ -39,6 +40,10 @@
  * - FAKE_ACP_SET_CONFIG_MODEL_ERROR=1
  *                            → fail session/set_config_option for model values
  * - FAKE_ACP_NO_SET_MODEL=1  → answer session/set_model with "Method not found"
+ * - FAKE_ACP_MODEL_REJECTS=<n>
+ *                            → answer the first n model requests with agy's
+ *                              "Unknown model ID", as while its list loads,
+ *                              then take a fake model even if none was listed
  * - FAKE_ACP_SET_CONFIG_FAST_ERROR=1
  *                            → fail session/set_config_option for Fast values
  * - FAKE_ACP_CURSOR_PARAMETERIZED_MODELS=1
@@ -70,7 +75,8 @@
  * - FAKE_ACP_LAUNCH_LOG      → append one line per process launch (used to
  *                              count model-discovery spawns in cache/TTL tests)
  * - FAKE_ACP_PROMPT_LOG      → append one JSON-encoded prompt text per request
- * - FAKE_ACP_PROMPT_ERROR=1  → reject every session/prompt request
+ * - FAKE_ACP_PROMPT_ERROR=1  → reject every session/prompt request (or a
+ *                              JSON error object to reject them with)
  * - FAKE_ACP_CLOSED_STREAM_FILE
  *                            → like Cursor (#890): the first launch (file not
  *                              yet written) fails every prompt after the first
@@ -116,6 +122,8 @@ const acceptNativeReasoning =
 const setConfigModelError = process.env.FAKE_ACP_SET_CONFIG_MODEL_ERROR === "1";
 const setConfigFastError = process.env.FAKE_ACP_SET_CONFIG_FAST_ERROR === "1";
 const noSetModel = process.env.FAKE_ACP_NO_SET_MODEL === "1";
+let modelRejects = Number(process.env.FAKE_ACP_MODEL_REJECTS ?? "0");
+const modelListLoadsLate = modelRejects > 0;
 const cursorParameterizedModels =
   process.env.FAKE_ACP_CURSOR_PARAMETERIZED_MODELS === "1";
 const requestLog = process.env.FAKE_ACP_REQUEST_LOG;
@@ -505,12 +513,16 @@ async function handlePrompt(message) {
     return;
   }
 
-  if (process.env.FAKE_ACP_PROMPT_ERROR === "1") {
+  const promptError = process.env.FAKE_ACP_PROMPT_ERROR;
+  if (promptError === "1" || promptError?.startsWith("{")) {
     activePromptId = null;
     send({
       jsonrpc: "2.0",
       id: message.id,
-      error: { code: -32000, message: "Fake prompt failure" },
+      error:
+        promptError === "1"
+          ? { code: -32000, message: "Fake prompt failure" }
+          : JSON.parse(promptError),
     });
     return;
   }
@@ -855,6 +867,12 @@ async function handleMessage(message) {
             usageSessionId ?? message.params?.sessionId,
           );
         }
+        if (process.env.FAKE_ACP_REPLY_ON_LOAD === "1") {
+          notifyUpdate(
+            messageChunk("earlier reply"),
+            message.params?.sessionId,
+          );
+        }
         if (failLoad) {
           send({
             jsonrpc: "2.0",
@@ -902,6 +920,15 @@ async function handleMessage(message) {
       return;
     case "session/set_model": {
       const modelId = message.params?.modelId;
+      if (modelRejects > 0) {
+        modelRejects -= 1;
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32602, message: `Unknown model ID: ${modelId}` },
+        });
+        return;
+      }
       const availableModels = cursorParameterizedModels
         ? cursorModelOptions()
         : fakeModels;
@@ -914,7 +941,10 @@ async function handleMessage(message) {
         return;
       }
       if (
-        (!cursorParameterizedModels && !modelConfig && !modelsField) ||
+        (!cursorParameterizedModels &&
+          !modelConfig &&
+          !modelsField &&
+          !modelListLoadsLate) ||
         typeof modelId !== "string" ||
         !availableModels.some((model) => model.value === modelId)
       ) {
@@ -933,6 +963,15 @@ async function handleMessage(message) {
       const configId = message.params?.configId;
       const value = message.params?.value;
       if (configId === "model") {
+        if (modelRejects > 0) {
+          modelRejects -= 1;
+          send({
+            jsonrpc: "2.0",
+            id: message.id,
+            error: { code: -32602, message: `Unknown model ID: ${value}` },
+          });
+          return;
+        }
         if (setConfigModelError) {
           send({
             jsonrpc: "2.0",
@@ -945,7 +984,7 @@ async function handleMessage(message) {
           ? cursorModelOptions()
           : fakeModels;
         if (
-          (!cursorParameterizedModels && !modelConfig) ||
+          (!cursorParameterizedModels && !modelConfig && !modelListLoadsLate) ||
           typeof value !== "string" ||
           !availableModels.some((model) => model.value === value)
         ) {

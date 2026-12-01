@@ -75,7 +75,7 @@ function formatDuration(ms: number): string {
 export class RoomRequestTimeoutError extends Error {
   constructor(timeoutMs: number) {
     super(`Cloudroom request timed out after ${formatDuration(timeoutMs)}.`);
-    this.name = "BbRequestTimeoutError";
+    this.name = "RoomRequestTimeoutError";
   }
 }
 
@@ -86,7 +86,7 @@ export class RoomHttpError extends Error {
 
   constructor(args: RoomHttpErrorArgs) {
     super(`HTTP ${args.status}: ${args.message}`);
-    this.name = "BbHttpError";
+    this.name = "RoomHttpError";
     this.body = args.body;
     this.code = args.code;
     this.status = args.status;

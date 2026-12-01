@@ -36,7 +36,7 @@ export function pluginImprovedByCloudroom(
   entry: Pick<PluginCatalogSearchEntry, "author" | "marketplace">,
 ): boolean {
   return (
-    entry.marketplace === "bb-official" &&
+    entry.marketplace === "room-official" &&
     entry.author !== null &&
     entry.author.name !== "Cloudroom"
   );

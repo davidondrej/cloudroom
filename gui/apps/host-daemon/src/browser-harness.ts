@@ -437,7 +437,7 @@ if [ -n "$ROOM_THREAD_ID" ] && [ -n "$ROOM_SERVER_URL" ]; then
           bh_cli=$ROOM_CLI
           [ -x "$bh_cli" ] || bh_cli=$(command -v room-cli 2>/dev/null || true)
           [ -x "$bh_cli" ] || bh_cli="$HOME/.local/bin/room-cli"
-          [ -x "$bh_cli" ] || bh_cli=/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/room-cli
+          [ -x "$bh_cli" ] || bh_cli=/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/room-runtime/host-daemon/dist/room-cli
           if [ -x "$bh_cli" ]; then
             if [ -n "$bh_app" ]; then
               ("$bh_cli" computer-use browser-active --app "$bh_app" </dev/null >/dev/null 2>&1 &)

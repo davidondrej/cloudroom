@@ -1,7 +1,7 @@
 import {
   experimental_sanitizeInheritedChildProcessEnv as sanitizeInheritedChildProcessEnv,
   experimental_spawnPortableOutputProcess as spawnPortableOutputProcess,
-} from "@get-bb/plugin-sdk/host";
+} from "@cloudroom/plugin-sdk/host";
 import path from "node:path";
 import { createGitBranchQueries } from "./git-branches.js";
 

@@ -188,7 +188,7 @@ function normalizeGeneratedThreadMetadata(
   return { title };
 }
 
-/** A configured BB_INFERENCE_FALLBACK wins. Otherwise naming falls back to the other harness, so one signed-out
+/** A configured ROOM_INFERENCE_FALLBACK wins. Otherwise naming falls back to the other harness, so one signed-out
  *  harness never blocks it; the primary still gets a final retry. */
 export function namingFallbackModel(
   config: AppDeps["config"],

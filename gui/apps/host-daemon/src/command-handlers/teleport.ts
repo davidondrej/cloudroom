@@ -84,21 +84,29 @@ async function nativePath(
 ): Promise<string | null> {
   let found: string[] = [];
   if (harness === "pi") {
-    const root = resolve(
-      process.env.BB_PI_BRIDGE_SESSION_DIR ||
-        join(homedir(), ".bb", "pi-bridge-sessions"),
-    );
-    for (const id of [nativeId, threadId]) {
-      const path = join(root, `${id.replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`);
-      if (
-        await stat(path).then(
-          (s) => s.isFile(),
-          () => false,
-        )
-      ) {
-        found = [path];
-        break;
+    const configured =
+      process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
+      process.env.BB_PI_BRIDGE_SESSION_DIR?.trim();
+    const roots = configured
+      ? [resolve(configured)]
+      : [
+          join(homedir(), ".gui-cloudroom", "pi-bridge-sessions"),
+          join(homedir(), ".bb", "pi-bridge-sessions"),
+        ];
+    for (const root of roots) {
+      for (const id of [nativeId, threadId]) {
+        const path = join(root, `${id.replace(/[^A-Za-z0-9._-]/g, "_")}.jsonl`);
+        if (
+          await stat(path).then(
+            (s) => s.isFile(),
+            () => false,
+          )
+        ) {
+          found = [path];
+          break;
+        }
       }
+      if (found.length) break;
     }
   } else if (harness === "claude-code") {
     const root = join(

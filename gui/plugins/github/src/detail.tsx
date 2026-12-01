@@ -3,10 +3,10 @@ import {
   experimental_Diff as Diff,
   experimental_FileLink as FileLink,
   UrlLink,
-  useBbNavigate,
+  useRoomNavigate,
   useRpc,
   type PluginThreadPanelProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { Badge } from "@cloudroom/shared-ui/badge";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
@@ -34,7 +34,7 @@ function ExternalAuthorWarning({ author }: { author: string }) {
 }
 
 function LinkedThreads({ links }: { links: readonly ThreadLink[] }) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   if (links.length === 0) return null;
   return (
     <div className="flex flex-wrap items-center gap-1.5">
@@ -66,7 +66,7 @@ export function IssueDetailView({
   onBack: () => void;
 }) {
   const rpc = useRpc<typeof githubRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [issue, setIssue] = useState<IssueDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -262,7 +262,7 @@ export function PullDetailView({
   onBack?: () => void;
 }) {
   const rpc = useRpc<typeof githubRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [pull, setPull] = useState<PullDetail | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);

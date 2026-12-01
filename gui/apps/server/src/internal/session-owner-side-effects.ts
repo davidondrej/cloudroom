@@ -20,6 +20,7 @@ import type {
   LoggedPendingInteractionWorkSessionDeps,
 } from "../types.js";
 import {
+  forgetReportedRunningThreads,
   interruptActiveThreadsForHost,
   reconcileDaemonReportedThreads,
 } from "../services/threads/thread-lifecycle.js";
@@ -196,6 +197,7 @@ export async function handleHostSessionOpened(
       .filter((thread) => thread.turnEnded)
       .map((thread) => thread.threadId),
     hostId: args.hostId,
+    sessionId: args.openedSession.id,
     sameDaemonInstance,
   });
   if (lost) {
@@ -212,6 +214,7 @@ export function handleDaemonSocketClosed(
   deps.logger.info({ sessionId: args.sessionId }, "Daemon WebSocket closed");
   deps.hub.unregisterDaemon(args.sessionId);
   deps.sharedPorts.clearHostConnectCapability(args.sessionId);
+  forgetReportedRunningThreads(args.sessionId);
 
   const session = deps.db
     .select()
@@ -315,6 +318,7 @@ export function handleHostRemoved(
   }
 
   closeSession(deps.db, deps.hub, args.sessionId, "expired");
+  forgetReportedRunningThreads(args.sessionId);
   deps.hub.closeDaemonSession(args.sessionId, "expired");
   deps.terminalSessions.handleDaemonSessionClosed({
     sessionId: args.sessionId,

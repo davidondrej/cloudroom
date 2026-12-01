@@ -7,6 +7,7 @@ import {
   sweepProviderMachine,
 } from "../machines/provider-orchestration.js";
 import {
+  getThread,
   isThreadQueueAutoSendPaused,
   listHiddenSourceThreads,
   listLiveThreadsInEnvironment,
@@ -55,6 +56,8 @@ interface ArchiveThreadWithLifecycleEffectsArgs {
   thread: Pick<Thread, "environmentId" | "id" | "status" | "executionTarget">;
   /** The website already has it archived (#237): only this computer's copy changes. */
   fromWebsite?: boolean;
+  /** Its own agent asked mid-turn (#2880): the runtime stops once that turn ends. */
+  afterTurn?: boolean;
 }
 
 interface ResolveArchiveThreadEnvironmentArgs {
@@ -71,6 +74,8 @@ interface ArchiveThreadAndChildrenArgs {
   liveThreadIds?: readonly string[];
   /** The website already has the parent archived (an agent's own archive, #237): only its children go out. */
   websiteHasRoot?: boolean;
+  /** The parent's own agent asked (`room-cli thread archive --self`). */
+  self?: boolean;
   checkOwner?: (owner: string | null | undefined) => void;
 }
 
@@ -138,24 +143,22 @@ function archiveThreadWithLifecycleEffects(
       archivedThread.id,
       args.environment,
     );
-  } else {
-    if (args.environment !== null) {
-      requestActiveRuntimeThreadStopIfNeeded(
-        deps,
-        archivedThread,
-        args.environment,
-      );
+    if (archivedThread.archivedAt !== null) {
+      scheduleArchivedThreadProcessStop(deps, {
+        threadId: archivedThread.id,
+        archivedAt: archivedThread.archivedAt,
+        environment: args.environment,
+      });
     }
-    dispatchSettledArchivedThreadProviderArchiveCommand(deps, {
-      threadId: archivedThread.id,
-    });
-  }
-  if (args.environment !== null && archivedThread.archivedAt !== null) {
-    scheduleArchivedThreadProcessStop(deps, {
-      threadId: archivedThread.id,
-      archivedAt: archivedThread.archivedAt,
-      environment: args.environment,
-    });
+  } else if (
+    args.afterTurn &&
+    args.environment !== null &&
+    archivedThread.status === "active" &&
+    archivedThread.archivedAt !== null
+  ) {
+    stopAfterTurn(deps, archivedThread.id, archivedThread.archivedAt, args.environment);
+  } else {
+    stopArchivedRuntime(deps, archivedThread, args.environment);
   }
   resetActiveThreadEventPruningState(archivedThread.id);
   pruneThreadEventHistoryBestEffort(deps, {
@@ -181,6 +184,55 @@ function archiveThreadWithLifecycleEffects(
   emitPluginThreadArchived(archivedThread);
 
   return archivedThread;
+}
+
+/** What archive does to a Local thread's runtime: interrupt its turn, archive the provider's session once settled,
+ *  and end the processes it left running. */
+function stopArchivedRuntime(
+  deps: AppDeps,
+  thread: Thread,
+  environment: ArchiveThreadEnvironment | null,
+): void {
+  if (environment !== null) {
+    requestActiveRuntimeThreadStopIfNeeded(deps, thread, environment);
+  }
+  dispatchSettledArchivedThreadProviderArchiveCommand(deps, {
+    threadId: thread.id,
+  });
+  if (environment !== null && thread.archivedAt !== null) {
+    scheduleArchivedThreadProcessStop(deps, {
+      threadId: thread.id,
+      archivedAt: thread.archivedAt,
+      environment,
+    });
+  }
+}
+
+/** A self-archive waits up to this long for the agent's last reply (#2880), then stops it like any archive. */
+const SELF_ARCHIVE_TURN_WAIT_MS = 2 * 60_000;
+
+/** An agent archiving its own thread is still in the turn that ran the command, and its final reply (a loop's
+ *  Loop note) comes after it. So the runtime stops once that turn ends, or after 2 minutes. A restore cancels it. */
+function stopAfterTurn(
+  deps: AppDeps,
+  threadId: string,
+  archivedAt: number,
+  environment: ArchiveThreadEnvironment,
+): void {
+  const deadline = Date.now() + SELF_ARCHIVE_TURN_WAIT_MS;
+  const timer = setInterval(() => {
+    try {
+      const thread = getThread(deps.db, threadId);
+      if (thread?.archivedAt !== archivedAt) return clearInterval(timer);
+      if (thread.status === "active" && Date.now() < deadline) return;
+      clearInterval(timer);
+      stopArchivedRuntime(deps, thread, environment);
+    } catch (error) {
+      clearInterval(timer);
+      deps.logger.warn({ error, threadId }, "Stopping a self-archived thread failed");
+    }
+  }, 1_000);
+  timer.unref();
 }
 
 export function archiveEnvironmentThreads(
@@ -308,6 +360,7 @@ export function archiveThreadAndChildren(
       environment,
       thread,
       fromWebsite: args.websiteHasRoot === true && thread.id === args.parentThread.id,
+      afterTurn: args.self === true && thread.id === args.parentThread.id,
     });
     if (!result) {
       continue;

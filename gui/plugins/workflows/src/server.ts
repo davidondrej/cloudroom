@@ -1,4 +1,4 @@
-import type { BbPluginApi, PluginAgentToolResult } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, PluginAgentToolResult } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { registerWorkflowCli } from "./cli.js";
 import {
@@ -27,7 +27,7 @@ const resultToolSchema = z.object({ value: z.unknown() }).strict();
 
 const toolErr = (msg: string): PluginAgentToolResult => ({ content: [{ type: "text", text: msg }], isError: true });
 
-export default async function registerWorkflowsPlugin(api: BbPluginApi) {
+export default async function registerWorkflowsPlugin(api: RoomPluginApi) {
   const settingsHandle = api.settings.define(SETTING_DESCRIPTORS);
   const db = api.storage.database();
   api.storage.migrate(db, [...WORKFLOW_MIGRATIONS]);
@@ -77,7 +77,7 @@ export default async function registerWorkflowsPlugin(api: BbPluginApi) {
   });
 
   api.agents.registerTool({
-    name: "bb_workflow_run",
+    name: "room_workflow_run",
     description:
       "Run a durable workflow script in the background. Returns runId and previewDirective; print previewDirective once on its own line so Cloudroom renders live progress.",
     parameters: runToolSchema,
@@ -103,7 +103,7 @@ export default async function registerWorkflowsPlugin(api: BbPluginApi) {
   });
 
   api.agents.registerTool({
-    name: "bb_workflow_result",
+    name: "room_workflow_result",
     presentation: {
       label: { pending: "Returning structured result", completed: "Returned structured result" },
       icon: { glyph: "Workflow" },
@@ -125,23 +125,23 @@ export default async function registerWorkflowsPlugin(api: BbPluginApi) {
     const worker = engine.agentConfigForThread(ctx.thread.id);
     if (worker) {
       return {
-        tools: worker.terminal || !worker.outputSchema ? [] : ["bb_workflow_result"],
+        tools: worker.terminal || !worker.outputSchema ? [] : ["room_workflow_result"],
         skills: [],
         ...(worker.instructions ? { instructions: worker.instructions } : {}),
       };
     }
     if (ctx.origin.pluginId === api.pluginId) {
       return {
-        tools: ["bb_workflow_result"],
+        tools: ["room_workflow_result"],
         skills: [],
-        instructions: "You are a Cloudroom workflow worker. Follow the prompt; call bb_workflow_result once if structured output is requested.",
+        instructions: "You are a Cloudroom workflow worker. Follow the prompt; call room_workflow_result once if structured output is requested.",
       };
     }
     return {
-      tools: ["bb_workflow_run"],
+      tools: ["room_workflow_run"],
       skills: ["workflows"],
       instructions:
-        "After bb_workflow_run succeeds, emit its previewDirective once on its own line. Use `room-cli workflows status <run-id>` and `room-cli workflows history <run-id>` to inspect runs.",
+        "After room_workflow_run succeeds, emit its previewDirective once on its own line. Use `room-cli workflows status <run-id>` and `room-cli workflows history <run-id>` to inspect runs.",
     };
   });
 

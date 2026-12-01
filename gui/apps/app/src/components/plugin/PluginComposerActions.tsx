@@ -3,7 +3,7 @@ import type {
   ComposerPlusMenuItem,
   ComposerView,
   PluginComposerApi,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { COARSE_POINTER_PROMPT_ICON_ACTION_BUTTON_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
 import { DropdownMenuItem } from "@cloudroom/shared-ui/dropdown-menu";

@@ -1,5 +1,5 @@
 import type { ThreadTimelinePendingTodos } from "@cloudroom/domain";
-import { BbRequestTimeoutError } from "@cloudroom/sdk";
+import { RoomRequestTimeoutError } from "@cloudroom/sdk";
 import type { Command } from "commander";
 import { action } from "../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../client.js";
@@ -63,7 +63,7 @@ export function registerStatusCommand(
           out.dataDir = (await sdk.system.config()).dataDir;
           online = true;
         } catch (err) {
-          if (err instanceof BbRequestTimeoutError) throw err;
+          if (err instanceof RoomRequestTimeoutError) throw err;
         }
 
         if (online) {

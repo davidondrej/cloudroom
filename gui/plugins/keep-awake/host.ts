@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import {
   experimental_defineHostEntry,
   type ExperimentalHostWorkerLease,
-} from "@get-bb/plugin-sdk/host";
+} from "@cloudroom/plugin-sdk/host";
 import { keepAwakeHostContract, type HostState } from "./contract.js";
 
 const REASON = "Keep Awake is on in Cloudroom";

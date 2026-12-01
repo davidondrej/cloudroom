@@ -1,4 +1,4 @@
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, PluginRpcHandlers } from "@cloudroom/plugin-sdk";
 import { AttachmentInUseError, type AttachmentService } from "./attachments.js";
 import {
   humanizeToken,
@@ -54,7 +54,7 @@ function diffLabels(before: readonly string[], after: readonly string[]): boolea
   return before.some((id) => !set.has(id));
 }
 
-async function hydrateComments(api: BbPluginApi, comments: readonly Comment[]): Promise<DisplayComment[]> {
+async function hydrateComments(api: RoomPluginApi, comments: readonly Comment[]): Promise<DisplayComment[]> {
   const threadIds = [...new Set(comments.filter((c) => c.kind === "agent" && c.threadId).map((c) => c.threadId!))];
   const threadMeta = new Map<string, { title: string | null; providerId: string }>();
 
@@ -104,7 +104,7 @@ async function hydrateComments(api: BbPluginApi, comments: readonly Comment[]): 
 }
 
 async function resolvePullRequests(
-  api: BbPluginApi,
+  api: RoomPluginApi,
   store: TasksDb,
   taskId: string,
 ): Promise<{ pullRequests: TaskPullRequest[]; unavailableThreadIds: string[] }> {
@@ -180,7 +180,7 @@ async function resolvePullRequests(
 }
 
 export async function postComment(
-  api: BbPluginApi,
+  api: RoomPluginApi,
   store: TasksDb,
   input: {
     taskId: string;
@@ -216,7 +216,7 @@ export async function postComment(
 }
 
 export function createTasksHandlers(
-  api: BbPluginApi,
+  api: RoomPluginApi,
   store: TasksDb,
   attachments: AttachmentService,
 ): PluginRpcHandlers<typeof tasksRpcContract> {
@@ -512,9 +512,9 @@ export function createTasksHandlers(
           .map((t) => ({ id: t.id, title: t.title ?? t.titleFallback ?? "Untitled thread", status: t.status })),
       };
     },
-    async listBbProjects() {
+    async listRoomProjects() {
       const list = await api.sdk.projects.list({ includePersonal: true });
-      return { bbProjects: list.map((p) => ({ id: p.id, name: p.name })) };
+      return { roomProjects: list.map((p) => ({ id: p.id, name: p.name })) };
     },
     sidebarOpenTaskCount() {
       return { openTaskCount: store.openTaskCount() };
@@ -525,7 +525,7 @@ export function createTasksHandlers(
   };
 }
 
-export function registerTaskMentions(api: BbPluginApi, store: TasksDb): void {
+export function registerTaskMentions(api: RoomPluginApi, store: TasksDb): void {
   api.ui.registerMentionProvider({
     id: "task",
     label: "Tasks",
@@ -533,7 +533,7 @@ export function registerTaskMentions(api: BbPluginApi, store: TasksDb): void {
       const pattern = `%${escapeLike(query.trim())}%`;
       const rows = store.db
         .prepare<
-          { bbProjectId: string | null; pattern: string },
+          { roomProjectId: string | null; pattern: string },
           { id: string; key: string; title: string; project_name: string; status: Task["status"] }
         >(
           `SELECT t.id, p.prefix || '-' || t.number AS key, t.title, p.name AS project_name, t.status
@@ -542,11 +542,11 @@ export function registerTaskMentions(api: BbPluginApi, store: TasksDb): void {
               OR (p.prefix || '-' || t.number) LIKE @pattern ESCAPE '\\'
               OR CAST(t.number AS TEXT) LIKE @pattern ESCAPE '\\'
               OR t.title LIKE @pattern ESCAPE '\\'
-           ORDER BY CASE WHEN @bbProjectId IS NOT NULL AND p.linked_bb_project_id = @bbProjectId THEN 0 ELSE 1 END,
+           ORDER BY CASE WHEN @roomProjectId IS NOT NULL AND p.linked_room_project_id = @roomProjectId THEN 0 ELSE 1 END,
                     t.updated_at DESC, t.id DESC
            LIMIT 10`,
         )
-        .all({ bbProjectId: projectId, pattern });
+        .all({ roomProjectId: projectId, pattern });
       return rows.map((r) => ({
         id: r.id,
         title: `${r.key} · ${r.title}`,

@@ -354,7 +354,8 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
 export function coreModel(harness: CloudProvider, model: string, capabilities: Capabilities): { model: string; provider?: string } {
   const profile = harnessProfile(capabilities, harness);
   if (!profile) throw new ApiError(400, "cloudroom_harness", `Configure ${harness} on the cloud VM first.`);
-  if (harness !== "pi") return { model };
+  // GUI ACP threads use "acp-default" for the agent's default model; Core expects "default".
+  if (harness !== "pi") return { model: isAcpProvider(harness) && model === "acp-default" ? "default" : model };
   const separator = model.indexOf("/");
   const provider = model.slice(0, separator);
   if (separator <= 0 || separator === model.length - 1) throw new ApiError(400, "cloudroom_model", "Select a Pi provider and model.");
@@ -364,14 +365,15 @@ export function coreModel(harness: CloudProvider, model: string, capabilities: C
 
 export function reasoningLevels(harness: string, model: string, capabilities: Capabilities): string[] | undefined {
   const profile = harnessProfile(capabilities, harness);
-  if (harness === "acp-opencode" && (model === "default" || profile?.models === null)) return profile?.reasoning_levels;
-  if (harness === "acp-antigravity") return profile?.models?.find((item) => item.model === model)?.reasoning_levels ?? profile?.reasoning_levels;
+  const resolved = isAcpProvider(harness) && model === "acp-default" ? "default" : model;
+  if (harness === "acp-opencode" && (resolved === "default" || profile?.models === null)) return profile?.reasoning_levels;
+  if (harness === "acp-antigravity") return profile?.models?.find((item) => item.model === resolved)?.reasoning_levels ?? profile?.reasoning_levels;
   // Claude runs exact models its catalog omits, such as claude-opus-5-5[1m]; core allows any VM level (ADR 0133),
   // and `none`, which runs any model without an effort override (#1059).
   const anyLevel = harness === "claude-code"
     ? [...new Set(["none", ...(profile?.models ?? []).flatMap((item) => item.reasoning_levels)])]
     : undefined;
-  return profile?.models ? (profile.models.find((item) => item.model === model)?.reasoning_levels ?? anyLevel) : profile?.reasoning_levels;
+  return profile?.models ? (profile.models.find((item) => item.model === resolved)?.reasoning_levels ?? anyLevel) : profile?.reasoning_levels;
 }
 
 /** The model's own catalog row takes no effort, such as Claude's Haiku (#1059). */

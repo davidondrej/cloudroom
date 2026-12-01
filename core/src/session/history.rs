@@ -70,10 +70,36 @@ impl Api {
     }
 
     async fn send(request: RequestBuilder) -> Result<Response, ApiError> {
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ApiError::Network(e.without_url().to_string()))?;
+        // #1975: reqwest says only "error sending request". Name the kind of failure in fixed words: a cause's own
+        // text can carry a hostname or a certificate's URLs.
+        let response = request.send().await.map_err(|e| {
+            let e = e.without_url();
+            let causes: Vec<_> =
+                std::iter::successors(std::error::Error::source(&e), |c| c.source()).collect();
+            let why = if e.is_timeout() {
+                "timed out"
+            } else if causes.iter().any(|c| {
+                c.downcast_ref::<hyper::Error>()
+                    .is_some_and(hyper::Error::is_incomplete_message)
+            }) {
+                "connection closed before response"
+            } else if !e.is_connect() {
+                ""
+            } else if causes.iter().any(|c| c.to_string() == "dns error") {
+                "DNS lookup failed"
+            } else if causes.iter().any(|c| {
+                c.downcast_ref::<io::Error>()
+                    .is_some_and(|c| c.kind() == io::ErrorKind::ConnectionRefused)
+            }) {
+                "connection refused"
+            } else {
+                "could not connect"
+            };
+            ApiError::Network(match why {
+                "" => e.to_string(),
+                why => format!("{e}: {why}"),
+            })
+        })?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -407,6 +433,43 @@ mod tests {
             for_database(&codex).unwrap(),
             serde_json::to_string(&codex).unwrap()
         );
+    }
+
+    /// #1975: a failed request said only "error sending request"; it names the kind of failure in fixed words.
+    #[tokio::test]
+    async fn a_failed_request_says_why() {
+        let api = |port: u16| Api {
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_millis(300))
+                .build()
+                .unwrap(),
+            base: format!("http://127.0.0.1:{port}"),
+            token: "fake".into(),
+            store: "store".into(),
+            instance: None,
+        };
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        // Takes the request, then hangs up before answering.
+        let hangs_up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hangs_up_port = hangs_up.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = hangs_up.accept().unwrap();
+            let _ = io::Read::read(&mut stream, &mut [0; 1024]);
+        });
+        for (port, why) in [
+            (silent.local_addr().unwrap().port(), "timed out"),
+            (closed_port, "connection refused"),
+            (hangs_up_port, "connection closed before response"),
+        ] {
+            let error = api(port).post("automation", &json!({})).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("unreachable: error sending request: {why}")
+            );
+        }
     }
 
     #[test]

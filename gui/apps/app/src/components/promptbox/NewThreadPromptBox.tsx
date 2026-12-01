@@ -13,7 +13,7 @@ import type {
   SystemEnvironmentProvider,
   SystemMachineProvider,
 } from "@cloudroom/server-contract";
-import type { ComposerView } from "@get-bb/plugin-sdk";
+import type { ComposerView } from "@cloudroom/plugin-sdk";
 import { OverlayCloseFocusContext } from "@cloudroom/shared-ui/overlay-trigger";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
 import { ComposerBannersSlot } from "@/components/plugin/PluginComposerBanners";

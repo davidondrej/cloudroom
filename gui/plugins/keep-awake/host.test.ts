@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+import { experimental_createHostEntryHarness } from "@cloudroom/plugin-sdk/testing/host";
 import { afterEach, expect, it, vi } from "vitest";
 import hostEntry, { keepAwakeCommand } from "./host.js";
 

@@ -1,8 +1,8 @@
 import { getEventListeners } from "node:events";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { experimental_acpAgentProbeSchema } from "@get-bb/plugin-sdk/provider-bridge/acp";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { experimental_acpAgentProbeSchema } from "@cloudroom/plugin-sdk/provider-bridge/acp";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { z } from "zod";
 import { acpHostContract } from "./src/contract.js";
 import { KNOWN_ACP_AGENTS } from "./src/known-agents.js";

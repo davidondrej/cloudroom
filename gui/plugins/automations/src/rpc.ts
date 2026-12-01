@@ -20,7 +20,7 @@ import {
 } from "./rpc-types.js";
 import { z } from "zod";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { AutomationService } from "./service.js";
 import type { Db } from "./data.js";
 import type { TrackScan } from "./rpc-types.js";
@@ -209,7 +209,7 @@ export const automationRpcContract = defineRpcContract({
   plan_loops_event: { input: planLoopsEventInputSchema, output: z.null() },
 });
 
-type Sdk = Pick<BbPluginApi["sdk"], "cloudroom" | "system" | "threads">;
+type Sdk = Pick<RoomPluginApi["sdk"], "cloudroom" | "system" | "threads">;
 type Cloud = Sdk["cloudroom"];
 type CloudAutomation = NonNullable<
   Awaited<ReturnType<Cloud["automations"]>>["automation"]
@@ -281,7 +281,7 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
 const connected = (auth: { state: string } | null) =>
   auth?.state === "connected" || auth?.state === "limited";
 
-type Kv = BbPluginApi["storage"]["kv"];
+type Kv = RoomPluginApi["storage"]["kv"];
 const SCAN_TITLE = "Workflow scan";
 /** Cloud readers a Free plan's scan may start: about 300 chats, leaving most of its 10 threads a month (#2645). */
 const FREE_SCAN_READERS = 3;

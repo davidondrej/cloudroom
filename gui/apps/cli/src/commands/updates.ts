@@ -135,7 +135,7 @@ export function registerUpdatesCommands(
           ver.currentVersion,
           ver.latestVersion,
         );
-        renderStatusTable(["bb-app", appVer, appState], snapshots);
+        renderStatusTable(["cloudroom", appVer, appState], snapshots);
       }),
     );
 

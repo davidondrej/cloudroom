@@ -34,9 +34,9 @@ const MEMORY_ENTRY: PluginCatalogSearchEntry = {
   publishedAt: "2026-08-20T00:00:00Z",
   source: "builtin:memory",
   repositoryUrl: null,
-  marketplace: "bb-official",
+  marketplace: "room-official",
   marketplaceDisplayName: "Cloudroom Official",
-  publisherKey: "bb-official",
+  publisherKey: "room-official",
   publisherLabel: "Cloudroom Official",
   official: true,
   author: {
@@ -287,7 +287,7 @@ describe("BrowsePluginsTab", () => {
     expect(onInstall).toHaveBeenCalledWith({
       entryId: "memory",
       pluginId: "memory",
-      marketplace: "bb-official",
+      marketplace: "room-official",
       publisherLabel: "Cloudroom Official",
       displayName: "Memory",
       icon: "Brain",
@@ -302,7 +302,7 @@ describe("BrowsePluginsTab", () => {
     expect(onOpenPlugin).toHaveBeenCalledWith(
       "memory",
       open,
-      "bb-official",
+      "room-official",
       "",
     );
   });

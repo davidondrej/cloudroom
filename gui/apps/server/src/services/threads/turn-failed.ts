@@ -26,8 +26,9 @@ import {
   type TurnRequestEventData,
 } from "@cloudroom/domain";
 import os from "node:os";
-import type { PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
+import type { PluginTurnFailedEvent } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
+import { CORE_PLAN_LIMIT } from "../system/plan-limit-telemetry.js";
 import { parseStoredTurnRequestEvent } from "./thread-events.js";
 
 /** The message shapes the fallback query can return, by event type. */
@@ -304,6 +305,27 @@ function doorRejectionErrorInfo(
   }
 }
 
+function cloudPlanLimitErrorInfo(
+  db: DbConnection,
+  args: { threadId: string; afterSequence: number },
+): ProviderErrorInfo | null {
+  const row = getLatestStoredThreadEventOfTypes(db, {
+    threadId: args.threadId,
+    types: ["system/error"],
+    afterSequence: args.afterSequence,
+  });
+  if (row === null) return null;
+  const parsed = systemErrorEventDataSchema.safeParse(parseRowData(row));
+  if (!parsed.success || !parsed.data.message.includes(CORE_PLAN_LIMIT)) {
+    return null;
+  }
+  return {
+    category: "rate-limit",
+    providerCode: "cloud_plan_limit",
+    httpStatusCode: null,
+  };
+}
+
 /**
  * The `turn.failed` payload: ids and failure facts, assembled from the failed
  * turn's own records so a listener never replays the event log itself.
@@ -325,7 +347,22 @@ export function buildTurnFailedEvent(
     return null;
   }
   const failed = loadFailedTurn(db, threadId);
-  if (failed === null) return null;
+  if (failed === null) {
+    if (thread.executionTarget !== "cloud") return null;
+    const cloudError = cloudPlanLimitErrorInfo(db, { threadId, afterSequence: 0 });
+    if (cloudError === null) return null;
+    return {
+      threadId,
+      requestId: "cloud-plan-limit",
+      turnId: null,
+      errorInfo: cloudError,
+      inputAccepted: false,
+      rateLimits: latestRateLimits(db, thread, 0, null),
+      attemptNumber: 1,
+      interruptionReason: null,
+      turnStartedBeforeBoot: false,
+    };
+  }
   const providerError = loadProviderError(db, { threadId, failed });
   return {
     threadId,
@@ -333,7 +370,13 @@ export function buildTurnFailedEvent(
     turnId: providerError?.turnId ?? null,
     errorInfo:
       providerError?.errorInfo ??
-      doorRejectionErrorInfo(db, { threadId, failed }),
+      doorRejectionErrorInfo(db, { threadId, failed }) ??
+      (thread.executionTarget === "cloud"
+        ? cloudPlanLimitErrorInfo(db, {
+            threadId,
+            afterSequence: failed.requestSequence,
+          })
+        : null),
     inputAccepted: wasFailedTurnInputAccepted(db, { threadId, failed }),
     rateLimits: latestRateLimits(db, thread, failed.requestSequence, providerError?.turnId),
     attemptNumber: retryChain(failed.request).attemptNumber,

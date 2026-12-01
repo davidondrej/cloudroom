@@ -2,7 +2,7 @@
 set -u
 
 log() {
-  printf '%s\n' "[bb-env-setup] $*"
+  printf '%s\n' "[room-env-setup] $*"
 }
 
 run_step() {
@@ -22,7 +22,7 @@ run_step() {
 # Hash of the inputs that decide what `pnpm install` would do. Stored inside
 # node_modules so it travels with an installed tree (copy-on-write
 # environments) and disappears with it (fresh worktrees).
-INSTALL_STAMP="node_modules/.bb-env-setup-install-hash"
+INSTALL_STAMP="node_modules/.room-env-setup-install-hash"
 INSTALL_INPUTS="pnpm-lock.yaml pnpm-workspace.yaml package.json .npmrc"
 
 install_inputs_hash() {

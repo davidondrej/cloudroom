@@ -1,18 +1,18 @@
 {
-  "name": "bb-app",
+  "name": "room-runtime",
   "private": true,
   "version": "0.0.0-dev",
   "description": "Cloudroom launcher: runs the server and host daemon",
   "type": "module",
   "exports": {
-    "./dist/bb-app.js": "./dist/bb-app.js"
+    "./dist/room-runtime.js": "./dist/room-runtime.js"
   },
   "os": [
     "darwin",
     "linux"
   ],
   "bin": {
-    "bb-app": "dist/bb-app.js",
+    "room-runtime": "dist/room-runtime.js",
     "room-cli": "dist/room-cli.js"
   },
   "files": [

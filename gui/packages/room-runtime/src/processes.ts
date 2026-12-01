@@ -335,7 +335,7 @@ export async function readSavedHostId(dataDir: string, includeAuth = false): Pro
 }
 
 export async function expectedHostId(dataDir: string, env: NodeJS.ProcessEnv): Promise<string> {
-  const hostId = toOptionalString(env.BB_HOST_ID) ?? (await readSavedHostId(dataDir, true));
+  const hostId = toOptionalString(env.ROOM_HOST_ID) ?? (await readSavedHostId(dataDir, true));
   if (hostId === null) throw new Error("Could not resolve the expected host daemon ID");
   return hostId;
 }
@@ -360,9 +360,9 @@ export async function requestEnrollKey(serverUrl: string, hostId: string | null)
 
 /** A fresh data folder enrolls its own host daemon with the local server on first start. */
 export async function withAutoJoin(dataDir: string, serverUrl: string, env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
-  if (toOptionalString(env.BB_HOST_ENROLL_KEY) !== undefined || existsSync(join(dataDir, HOST_AUTH_FILE))) return env;
-  const key = await requestEnrollKey(serverUrl, toOptionalString(env.BB_HOST_ID) ?? (await readSavedHostId(dataDir)));
-  return { ...env, BB_HOST_ENROLL_KEY: key.enrollKey, BB_HOST_ID: key.hostId };
+  if (toOptionalString(env.ROOM_HOST_ENROLL_KEY) !== undefined || existsSync(join(dataDir, HOST_AUTH_FILE))) return env;
+  const key = await requestEnrollKey(serverUrl, toOptionalString(env.ROOM_HOST_ID) ?? (await readSavedHostId(dataDir)));
+  return { ...env, ROOM_HOST_ENROLL_KEY: key.enrollKey, ROOM_HOST_ID: key.hostId };
 }
 
 export function forwardTerminationSignals(callback: (signal: NodeJS.Signals) => void): () => void {

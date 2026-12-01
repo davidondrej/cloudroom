@@ -20,12 +20,12 @@ describe("scaffoldPlugin SDK dependency", () => {
     await rm(workDir, { recursive: true, force: true });
   });
 
-  it("pins @get-bb/plugin-sdk exactly and vendors no declarations", async () => {
+  it("pins @cloudroom/plugin-sdk exactly and vendors no declarations", async () => {
     const targetDir = join(workDir, "bb-plugin-todo");
     await scaffoldPlugin({
       targetDir,
       packageName: "bb-plugin-todo",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
 
     await expect(access(join(targetDir, "types"))).rejects.toThrow();
@@ -46,15 +46,15 @@ describe("scaffoldPlugin SDK dependency", () => {
     const pkg = JSON.parse(
       await readFile(join(targetDir, "package.json"), "utf8"),
     );
-    expect(pkg.devDependencies["@get-bb/plugin-sdk"]).toBe(
+    expect(pkg.devDependencies["@cloudroom/plugin-sdk"]).toBe(
       PLUGIN_SDK_NPM_VERSION,
     );
-    expect(pkg.dependencies["@get-bb/plugin-sdk"]).toBeUndefined();
+    expect(pkg.dependencies["@cloudroom/plugin-sdk"]).toBeUndefined();
     expect(pkg.engines).toEqual({
-      bb: ">=0.9",
-      bbPluginSdk: `>=${PLUGIN_SDK_VERSION}`,
+      room: ">=0.9",
+      roomPluginSdk: `>=${PLUGIN_SDK_VERSION}`,
     });
-    expect(pkg.bb).toMatchObject({
+    expect(pkg.room).toMatchObject({
       name: "Todo",
       branding: { icon: "ListTodo" },
       server: "./server.ts",
@@ -66,7 +66,7 @@ describe("scaffoldPlugin SDK dependency", () => {
 
     const readme = await readFile(join(targetDir, "README.md"), "utf8");
     expect(readme).toContain(
-      "node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts",
+      "node_modules/@cloudroom/plugin-sdk/bundled-types/room-plugin-sdk.d.ts",
     );
     expect(readme).toContain(
       "sync this plugin's SDK surface to the running Cloudroom",
@@ -77,8 +77,8 @@ describe("scaffoldPlugin SDK dependency", () => {
     const components = JSON.parse(
       await readFile(join(targetDir, "components.json"), "utf8"),
     );
-    expect(components.registries["@bb"]).toBe(
-      "https://raw.githubusercontent.com/get-bb/bb/desktop-v0.9.0/packages/plugin-registry/r/{name}.json",
+    expect(components.registries["@cloudroom"]).toBe(
+      "https://raw.githubusercontent.com/davidondrej/cloudroom/desktop-v0.9.0/gui/packages/plugin-registry/r/{name}.json",
     );
     expect(pkg.dependencies["@radix-ui/react-slot"]).toBeUndefined();
     expect(pkg.dependencies["@radix-ui/react-checkbox"]).toBeUndefined();
@@ -91,7 +91,7 @@ describe("scaffoldPlugin SDK dependency", () => {
     await scaffoldPlugin({
       targetDir,
       packageName: "bb-plugin-todo",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
 
     const overview = await readFile(
@@ -109,22 +109,22 @@ describe("scaffoldPlugin SDK dependency", () => {
 
     const readme = await readFile(join(targetDir, "README.md"), "utf8");
     expect(readme).toContain("## Store listing");
-    expect(readme).toContain("BB Marketplace requires the file");
+    expect(readme).toContain("The submission to the public marketplace requires the file");
   });
 
   it("uses the canonical id in a scoped package scaffold", async () => {
-    const targetDir = join(workDir, "bb-plugin-scoped");
+    const targetDir = join(workDir, "room-plugin-scoped");
     await scaffoldPlugin({
       targetDir,
-      packageName: "@acme/bb-plugin-scoped",
-      bbVersion: "0.9.0",
+      packageName: "@acme/room-plugin-scoped",
+      roomVersion: "0.9.0",
     });
 
     const pkg = JSON.parse(
       await readFile(join(targetDir, "package.json"), "utf8"),
     );
-    expect(pkg.name).toBe("@acme/bb-plugin-scoped");
-    expect(pkg.bb.name).toBe("Scoped");
+    expect(pkg.name).toBe("@acme/room-plugin-scoped");
+    expect(pkg.room.name).toBe("Scoped");
 
     const readme = await readFile(join(targetDir, "README.md"), "utf8");
     expect(readme).toContain("room-cli plugin reload scoped");
@@ -162,7 +162,7 @@ describe("resolvePluginSdkLayout", () => {
     await scaffoldPlugin({
       targetDir,
       packageName: "bb-plugin-new-style",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
 
     await expect(resolvePluginSdkLayout(targetDir)).resolves.toEqual({
@@ -176,16 +176,16 @@ describe("resolvePluginSdkLayout", () => {
     await scaffoldPlugin({
       targetDir,
       packageName: "bb-plugin-legacy",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
     const pkgPath = join(targetDir, "package.json");
     const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
-    delete pkg.devDependencies["@get-bb/plugin-sdk"];
+    delete pkg.devDependencies["@cloudroom/plugin-sdk"];
     await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
     const tsconfigPath = join(targetDir, "tsconfig.json");
     const tsconfig = JSON.parse(await readFile(tsconfigPath, "utf8"));
     tsconfig.compilerOptions.paths = {
-      "@get-bb/plugin-sdk": ["./types/bb-plugin-sdk.d.ts"],
+      "@cloudroom/plugin-sdk": ["./types/bb-plugin-sdk.d.ts"],
     };
     await writeFile(tsconfigPath, `${JSON.stringify(tsconfig, null, 2)}\n`);
 
@@ -196,13 +196,13 @@ describe("resolvePluginSdkLayout", () => {
 
     const files = await syncPluginTypes({ rootDir: targetDir, app: false });
     expect(files).toEqual([
-      { path: "types/bb-plugin-sdk.d.ts", outcome: "written" },
+      { path: "types/room-plugin-sdk.d.ts", outcome: "written" },
     ]);
     const vendored = await readFile(
-      join(targetDir, "types", "bb-plugin-sdk.d.ts"),
+      join(targetDir, "types", "room-plugin-sdk.d.ts"),
       "utf8",
     );
-    expect(vendored).toContain("interface BbPluginApi");
+    expect(vendored).toContain("interface RoomPluginApi");
   });
 
   it("stays vendored while declarations exist but the path map is gone", async () => {
@@ -210,7 +210,7 @@ describe("resolvePluginSdkLayout", () => {
     await scaffoldPlugin({
       targetDir,
       packageName: "bb-plugin-half-migrated",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
     await syncPluginTypes({ rootDir: targetDir, app: false });
 

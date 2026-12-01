@@ -12,9 +12,9 @@ import {
   type Thread,
 } from "@cloudroom/domain";
 import {
-  BbHttpError,
-  BbRequestTimeoutError,
-  DEFAULT_BB_REQUEST_TIMEOUT_MS,
+  RoomHttpError,
+  RoomRequestTimeoutError,
+  DEFAULT_ROOM_REQUEST_TIMEOUT_MS,
 } from "@cloudroom/sdk/node";
 import type {
   CreateThreadEnvironmentArgs,
@@ -327,7 +327,7 @@ async function resolveCallerPreferredModel(
     const opts = await sdk.threads.defaultExecutionOptions({ threadId: selfId });
     return opts?.model === `${requestedModel}[1m]` ? opts.model : requestedModel;
   } catch (err) {
-    if (err instanceof BbRequestTimeoutError) throw err;
+    if (err instanceof RoomRequestTimeoutError) throw err;
     return requestedModel;
   }
 }
@@ -354,7 +354,7 @@ function resolveParentId(opts: {
 // Server rejected before dispatch because the host daemon was reconnecting, so a rerun can't duplicate (#2733).
 function hostNotConnectedYet(err: unknown): boolean {
   return (
-    err instanceof BbHttpError &&
+    err instanceof RoomHttpError &&
     err.code === "host_unavailable" &&
     (err.body as { retryable?: unknown } | null)?.retryable === true
   );
@@ -363,7 +363,7 @@ function hostNotConnectedYet(err: unknown): boolean {
 // Treat 504 and codeless 502 proxy errors as unknown spawn outcomes so readback/retry avoids duplicates (#2448).
 function isGatewayLostAnswer(err: unknown): boolean {
   return (
-    err instanceof BbHttpError &&
+    err instanceof RoomHttpError &&
     (err.status === 504 || (err.status === 502 && err.code === null))
   );
 }
@@ -385,7 +385,7 @@ async function pollPendingReadback(
       });
     } catch (err) {
       found =
-        err instanceof BbHttpError && err.code === "thread_not_found"
+        err instanceof RoomHttpError && err.code === "thread_not_found"
           ? "missing"
           : null;
     }
@@ -716,7 +716,7 @@ export function registerSpawnCommand(
             : null;
 
         const requestId = opts.requestId ?? randomUUID();
-        const sdk = createCliRoomSdk(url, DEFAULT_BB_REQUEST_TIMEOUT_MS);
+        const sdk = createCliRoomSdk(url, DEFAULT_ROOM_REQUEST_TIMEOUT_MS);
 
         let thread: ThreadResponse;
         try {
@@ -772,11 +772,11 @@ export function registerSpawnCommand(
               thread = await sdk.threads.spawn(spawnPayload);
               break;
             } catch (err) {
-              const timedOut = err instanceof BbRequestTimeoutError;
+              const timedOut = err instanceof RoomRequestTimeoutError;
               const outcomeUnknown =
                 timedOut || err instanceof TypeError || isGatewayLostAnswer(err);
               const reason = timedOut
-                ? `no answer within ${DEFAULT_BB_REQUEST_TIMEOUT_MS / 1000} seconds; it may be busy`
+                ? `no answer within ${DEFAULT_ROOM_REQUEST_TIMEOUT_MS / 1000} seconds; it may be busy`
                 : getErrorMessage(err);
 
               const expectedId = requestThreadId(projectId, requestId);
@@ -835,7 +835,7 @@ export function registerSpawnCommand(
             }
           }
 
-          const automationRunId = process.env.BB_AUTOMATION_RUN_ID?.trim();
+          const automationRunId = process.env.ROOM_AUTOMATION_RUN_ID?.trim();
           if (automationRunId) {
             await sdk.plugins
               .callRpc({

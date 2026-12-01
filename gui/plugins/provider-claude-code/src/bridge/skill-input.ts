@@ -9,7 +9,7 @@ import {
   relative,
   resolve,
 } from "node:path";
-import type { PromptInput } from "@get-bb/plugin-sdk/provider-bridge";
+import type { PromptInput } from "@cloudroom/plugin-sdk/provider-bridge";
 import { resolveClaudeNativeRoots } from "../native-roots.js";
 import type { SdkSessionOptions } from "./sdk-session.js";
 

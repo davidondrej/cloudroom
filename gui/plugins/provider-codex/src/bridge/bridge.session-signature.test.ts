@@ -2,7 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { createBuiltinPlanCommandTextInput } from "@cloudroom/domain";
+import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 import { z } from "zod";
 import { handleLine } from "./bridge.js";
 import {
@@ -81,6 +82,51 @@ it("keeps the constructed session for a turn whose options carry no envVars", as
   ).toEqual([]);
 }, 30_000);
 
+// Codex sets agent shells' env only when a session starts, so the DeepAPI key an enrolled host gets with each turn
+// must rebuild it, or the switch going off would not reach an open thread (#3119).
+it("rebuilds the session when the DeepAPI key in the thread env goes away", async () => {
+  const deepapi = {
+    DEEPAPI_API_BASE_URL: "https://deepapi.co",
+    DEEPAPI_API_KEY: "dk_account",
+  };
+  harness.sendRequest(1, "thread/start", {
+    threadId: THREAD_ID,
+    cwd: workspaceDir,
+    instructionMode: "append",
+    options: { ...FULL_ACCESS_SESSION_OPTIONS, envVars: deepapi },
+  });
+  const { providerThreadId } = z
+    .object({ providerThreadId: z.string() })
+    .parse((await harness.waitForResponse(1)).result);
+  const turn = (id: number, envVars: Record<string, string>) => {
+    harness.sendRequest(id, "turn/start", {
+      threadId: THREAD_ID,
+      providerThreadId,
+      clientRequestId: `creq_deepapikz${id}`,
+      input: [{ type: "text", text: "say hello", mentions: [] }],
+      options: { ...FULL_ACCESS_SESSION_OPTIONS, envVars },
+    });
+    return harness.waitForResponse(id);
+  };
+  const replaced = () =>
+    harness.messages.filter((message) => message.method === "session/replaced")
+      .length;
+
+  expect((await turn(2, deepapi)).error).toBeUndefined();
+  expect(replaced()).toBe(0);
+  expect((await turn(3, {})).error).toBeUndefined();
+  expect(replaced()).toBe(1);
+  const sessions = recordedRequests().filter((request) =>
+    ["thread/start", "thread/resume"].includes(request.method),
+  );
+  expect(sessions.map((request) => request.method)).toEqual([
+    "thread/start",
+    "thread/resume",
+  ]);
+  expect(JSON.stringify(sessions[0])).toContain("dk_account");
+  expect(JSON.stringify(sessions[1])).not.toContain("dk_account");
+}, 30_000);
+
 it("keeps an auto-reviewed session when only escalation intent changes", async () => {
   harness.sendRequest(1, "thread/start", {
     threadId: THREAD_ID,
@@ -111,7 +157,11 @@ it("keeps an auto-reviewed session when only escalation intent changes", async (
 function recordedRequests() {
   const schema = z.object({
     method: z.string(),
-    params: z.looseObject({ serviceTier: z.string().nullable().optional() }),
+    params: z.looseObject({
+      serviceTier: z.string().nullable().optional(),
+      input: z.array(z.looseObject({ text: z.string() })).optional(),
+      collaborationMode: z.object({ mode: z.string() }).optional(),
+    }),
   });
   return readFileSync(requestLogPath, "utf8")
     .trim()
@@ -233,3 +283,143 @@ it.each([
   },
   10_000,
 );
+
+const CURRENT_CODEX = "bb/0.172.0 (Debian 12.0.0; x86_64)";
+
+async function constructPlanThread(
+  kind: "start" | "resume",
+  userAgent = CURRENT_CODEX,
+): Promise<string> {
+  writeFileSync(
+    join(workspaceDir, "script.json"),
+    JSON.stringify({ requestLogPath, userAgent }),
+  );
+  harness.sendRequest(1, `thread/${kind}`, {
+    threadId: THREAD_ID,
+    ...(kind === "resume" ? { providerThreadId: "provider-saved" } : {}),
+    cwd: workspaceDir,
+    instructionMode: "append",
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  const started = await harness.waitForResponse(1);
+  return z.object({ providerThreadId: z.string() }).parse(started.result)
+    .providerThreadId;
+}
+
+function sendPlanThreadTurn(
+  id: number,
+  providerThreadId: string,
+  text: string,
+  plan: boolean,
+  method: "turn/start" | "turn/steer" = "turn/start",
+) {
+  harness.sendRequest(id, method, {
+    threadId: THREAD_ID,
+    providerThreadId,
+    clientRequestId: `creq_pxanturn${id}x`,
+    ...(method === "turn/steer" ? { expectedTurnId: "turn-fx-1" } : {}),
+    input: [
+      plan
+        ? createBuiltinPlanCommandTextInput(text)
+        : { type: "text", text, mentions: [] },
+    ],
+    options: {
+      ...FULL_ACCESS_SESSION_OPTIONS,
+      model: "gpt-5.5",
+      ...(plan ? { promptMode: "plan" } : {}),
+    },
+  });
+  return harness.waitForResponse(id);
+}
+
+function sentTurnStarts() {
+  return recordedRequests()
+    .filter((request) => request.method === "turn/start")
+    .map(({ params }) => [
+      params.input?.[0]?.text,
+      params.collaborationMode?.mode ?? null,
+    ]);
+}
+
+// #3077: a turn sent in Plan runs in Codex's Plan mode; the first one after it
+// (the server sends Plan until the user exits it) switches back to Default.
+it("runs a /plan turn in Codex's Plan mode and the next turn in Default", async () => {
+  const providerThreadId = await constructPlanThread("start");
+  for (const [id, text, plan] of [
+    [2, "Add multiply", true],
+    [3, "Approved, implement it", false],
+    [4, "Thanks", false],
+  ] as const) {
+    const turn = await sendPlanThreadTurn(id, providerThreadId, text, plan);
+    expect(turn.error).toBeUndefined();
+  }
+  expect(sentTurnStarts()).toEqual([
+    ["Add multiply", "plan"],
+    ["Approved, implement it", "default"],
+    ["Thanks", null],
+  ]);
+}, 30_000);
+
+it.each(["a resume", "a failed /plan turn/start"])(
+  "switches Codex back to Default when its mode is unknown after %s",
+  async (cause) => {
+    const resumed = cause === "a resume";
+    const providerThreadId = await constructPlanThread(
+      resumed ? "resume" : "start",
+    );
+    if (!resumed) {
+      const failed = await sendPlanThreadTurn(
+        2,
+        providerThreadId,
+        "/fail-turn-start",
+        true,
+      );
+      expect(failed.error?.message).toContain("turn/start failed");
+    }
+    await sendPlanThreadTurn(3, providerThreadId, "Go ahead", false);
+    expect(sentTurnStarts().at(-1)).toEqual(["Go ahead", "default"]);
+  },
+  30_000,
+);
+
+it.each([
+  [
+    "turn/start",
+    "bb/0.135.0 (Debian 12.0.0; x86_64)",
+    "Update Codex to 0.136.0",
+  ],
+  ["turn/steer", CURRENT_CODEX, "can't switch a running turn to Plan mode"],
+] as const)(
+  "refuses a /plan %s Codex can't run in Plan mode",
+  async (method, userAgent, message) => {
+    const providerThreadId = await constructPlanThread("start", userAgent);
+    const turn = await sendPlanThreadTurn(
+      2,
+      providerThreadId,
+      "Add multiply",
+      true,
+      method,
+    );
+    expect(turn.error?.message).toContain(message);
+    expect(recordedRequests().map((request) => request.method)).not.toContain(
+      method,
+    );
+  },
+  30_000,
+);
+
+it("lets a message join a turn already in Plan mode (#3077)", async () => {
+  const providerThreadId = await constructPlanThread("start");
+  await sendPlanThreadTurn(2, providerThreadId, "Add multiply", true);
+  const steer = await sendPlanThreadTurn(
+    3,
+    providerThreadId,
+    "Include tests",
+    true,
+    "turn/steer",
+  );
+  expect(steer.error).toBeUndefined();
+  expect(recordedRequests().map((request) => request.method)).toContain(
+    "turn/steer",
+  );
+}, 30_000);

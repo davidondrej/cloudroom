@@ -43,7 +43,7 @@ export function BuiltInSidebarNavigation({
   const builtInEntries: BuiltInSidebarNavEntry[] = [
     {
       kind: "built-in",
-      pluginId: "__bb__",
+      pluginId: "__room__",
       id: "new-thread",
       title: "New thread",
       icon: <Icon name="MessageSquarePlus" aria-hidden="true" />,
@@ -65,7 +65,7 @@ export function BuiltInSidebarNavigation({
     },
     {
       kind: "built-in",
-      pluginId: "__bb__",
+      pluginId: "__room__",
       id: "search-threads",
       title: "Search threads",
       icon: <Icon name="Search" aria-hidden="true" />,
@@ -80,7 +80,7 @@ export function BuiltInSidebarNavigation({
     },
     {
       kind: "built-in",
-      pluginId: "__bb__",
+      pluginId: "__room__",
       id: "extensions",
       title: "Plugins",
       icon: <Icon name="Plug02" aria-hidden="true" />,
@@ -99,7 +99,7 @@ export function BuiltInSidebarNavigation({
     },
     {
       kind: "built-in",
-      pluginId: "__bb__",
+      pluginId: "__room__",
       id: "skills",
       title: "Skills",
       icon: <Icon name="Zap" aria-hidden="true" />,

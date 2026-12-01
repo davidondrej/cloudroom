@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { PluginMessageDirectiveProps } from "@get-bb/plugin-sdk/app";
+import type { PluginMessageDirectiveProps } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Glyph, message, useDirector } from "./parts.js";
 import { MAX_SCAN_CREDIT, type ScanItem } from "./scan.js";

@@ -1,4 +1,4 @@
-import { definePluginApp } from "@get-bb/plugin-sdk/app";
+import { definePluginApp } from "@cloudroom/plugin-sdk/app";
 import "./app.css";
 
 const EDITABLE_SELECTOR = 'input, textarea, [contenteditable="true"]';

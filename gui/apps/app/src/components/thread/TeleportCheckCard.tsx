@@ -5,7 +5,7 @@ import { PromptStackCard, PROMPT_STACK_CARD_ROW_HEIGHT, PROMPT_STACK_INLAY_SEGME
 import { BannerActionSlot, PromptBannerActionButton } from "@/components/promptbox/banner/prompt-banner-actions";
 import type { ModelPickerOption } from "@/components/pickers/model-picker-option";
 import { reasoningLevelLabel } from "@/lib/reasoning-labels";
-import { BbHttpError } from "@/lib/sdk";
+import { RoomHttpError } from "@/lib/sdk";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 
 type Choice = { model: string; reasoning: string };
@@ -31,7 +31,7 @@ export function TeleportCheckCard({ error, models, reasoning, usedTokens, levels
   const [model, setModel] = useState<string | null>(null);
   const [level, setLevel] = useState<string | null>(null);
   if (!error) return null;
-  const pickModel = error instanceof BbHttpError && error.code === "teleport_model_unavailable";
+  const pickModel = error instanceof RoomHttpError && error.code === "teleport_model_unavailable";
   const selected = choices.find((choice) => choice.option.value === model) ?? choices[0];
   const levels = selected?.levels ?? [];
   const effort = level && levels.includes(level) ? level : levels.includes(reasoning) ? reasoning : levels.includes("high") ? "high" : levels[0];

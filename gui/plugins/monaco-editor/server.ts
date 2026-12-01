@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 const MAX_FILE_SIZE = 8 * 1024 * 1024;
@@ -89,12 +89,12 @@ async function locateMonacoAssets(logInfo: (msg: string) => void): Promise<strin
 
   const built = findBuilt();
   if (!built) {
-    throw new Error("Monaco assets missing after build; run `pnpm --filter bb-plugin-monaco-editor build:monaco`");
+    throw new Error("Monaco assets missing after build; run `pnpm --filter room-plugin-monaco-editor build:monaco`");
   }
   return built;
 }
 
-export default async function registerFileEditor(api: BbPluginApi) {
+export default async function registerFileEditor(api: RoomPluginApi) {
   let cachedLease: { baseUrl: string; expiresAtMs: number } | null = null;
 
   async function resolveFileTarget(

@@ -872,7 +872,7 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
         "rounded-md transition-colors",
         isProjectedSourceEmpty ? "space-y-0" : "space-y-0.5",
         isDropTargetActive &&
-          "[&_.bb-sidebar-hover-actions-row]:!bg-sidebar-accent [&_.bb-sidebar-hover-actions-row]:!text-sidebar-accent-foreground",
+          "[&_.room-sidebar-hover-actions-row]:!bg-sidebar-accent [&_.room-sidebar-hover-actions-row]:!text-sidebar-accent-foreground",
       )}
     >
       <SidebarSectionRow

@@ -1,4 +1,4 @@
-import { checkCommand } from "@get-bb/plugin-sdk/internal/command-guard";
+import { checkCommand } from "@cloudroom/plugin-sdk/internal/command-guard";
 
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
 const inspectCloudroomCommand = (${checkCommand.toString()});

@@ -66,7 +66,7 @@ describe("plugin SDK deprecated aliases", () => {
     const openUrl = vi.fn(() => true);
     const results: unknown[] = [];
     function Probe() {
-      const navigate = pluginSdkAppImplementation.useBbNavigate();
+      const navigate = pluginSdkAppImplementation.useRoomNavigate();
       const legacyOpenUrl = Reflect.get(navigate, "experimental_openUrl");
       return (
         <button

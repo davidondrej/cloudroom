@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { DEFAULT_SETTINGS, type RunStatus, type WorkflowSettings } from "./contract.js";
 
-export type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
+export type PluginDatabase = ReturnType<RoomPluginApi["storage"]["database"]>;
 
 // Preserves the exact 8-step migration history hashed by the plugin host.
 export const WORKFLOW_MIGRATIONS: string[] = [

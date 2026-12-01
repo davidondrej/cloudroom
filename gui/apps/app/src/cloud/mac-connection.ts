@@ -9,7 +9,9 @@ export class OtherMacUnavailableError extends Error {
 }
 
 export const relayConnectionError = (response: Response) =>
-  (response.status === 503 && response.headers.get("x-bb-tunnel-offline") === "1") ||
+  (response.status === 503 &&
+    (response.headers.get("x-room-tunnel-offline") === "1" ||
+      response.headers.get("x-bb-tunnel-offline") === "1")) ||
   (response.status >= 502 && response.status <= 504 && response.headers.get("x-cloudroom-tunnel-error") === "1");
 
 let relayOffline = false;

@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 const locatorSchema = z.tuple([z.string().min(1), z.string().min(1)]);
@@ -13,7 +13,7 @@ interface CachedMeasurement {
 export function experimental_createHostUsageSource<
   Measurement extends CachedMeasurement,
 >(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   source: { pluginId: string; providerId?: string },
   schemas: {
     usagePlanSchema: z.ZodType;

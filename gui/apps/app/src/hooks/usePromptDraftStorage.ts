@@ -17,7 +17,7 @@ import {
   serializePromptDraftStorage,
 } from "@cloudroom/client-core";
 
-const PROMPT_DRAFT_STORAGE_PREFIX = "bb.promptbox.contents";
+const PROMPT_DRAFT_STORAGE_PREFIX = "room.promptbox.contents";
 const PROMPT_DRAFT_STORAGE_VERSION = "3";
 const PROMPT_DRAFT_PERSIST_DEBOUNCE_MS = 250;
 

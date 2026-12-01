@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
-import { definePluginApp, experimental_Icon as Icon, Markdown, useBbNavigate, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_Icon as Icon, Markdown, useRoomNavigate, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
 import { usePortalScopeProps } from "@cloudroom/shared-ui/lib/portal-scope";
 import { useSidebarCards } from "@cloudroom/shared-ui/lib/sidebar-cards";
 import { STATE_CHANNEL, type Invite, type Person, type SharedMessage, type SharedThread, type SharePage, type sharesRpcContract, type Teammate } from "./contract.js";
@@ -17,7 +17,7 @@ type View = { name: string; repo: string | null; page: SharePage | null };
 
 function ShareProjectPage({ projectId }: { projectId: string }) {
   const rpc = useRpc<typeof sharesRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [view, setView] = useState<View | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -217,7 +217,7 @@ function LockButton({ threadId }: { threadId: string }) {
 
 function InviteCard() {
   const rpc = useRpc<typeof sharesRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [invites, setInvites] = useState<Invite[]>([]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);

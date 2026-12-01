@@ -1,4 +1,4 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 // The website's answers (web/lib/org.ts) and the RPC between this plugin's page and its server.

@@ -99,7 +99,7 @@ calls it for each matching session and turn with the thread, project, and host
 ids, and with only the host id for helper inference (thread naming, purposes), validates at most 32 environment entries, resolves registration conflicts
 in plugin load order, and sends the winning values to the host. A value may be
 a literal string or a server-relative path that the host expands against its
-authenticated `BB_SERVER_URL`. Contributions override the shell environment and
+authenticated `ROOM_SERVER_URL`. Contributions override the shell environment and
 their values are reported as-is in provider environment events. The resolver
 receives `ExperimentalPluginProviderEnvContext` and returns
 `ExperimentalPluginProviderEnvEntry` values.
@@ -1049,11 +1049,11 @@ origin.
 ## `bb.server.experimental_appUrl`
 
 **What it does.** This value gives plugins the operator-configured public app
-URL from `BB_APP_URL`. It is `null` when the operator did not configure that
+URL from `ROOM_APP_URL`. It is `null` when the operator did not configure that
 value. Plugins can read it before the server starts to listen.
 
-**Audit before stabilizing.** Decide whether `BB_EXTERNAL_URL` or the bb
-connect URL should supply this value when `BB_APP_URL` is empty. Confirm that
+**Audit before stabilizing.** Decide whether `ROOM_EXTERNAL_URL` or the bb
+connect URL should supply this value when `ROOM_APP_URL` is empty. Confirm that
 one public URL has clear behavior when a server has several access paths.
 
 ## `bb.server.experimental_claudeSetupToken`
@@ -1072,7 +1072,7 @@ into one server-side runner, then delete this member instead of stabilizing it.
 **Kept experimental (2026-08-22).** the recording entry shape is now consumed by the public testing kit, so it is a de-facto fixture format that must be frozen together with `experimental_readBridgeRecording` / `replayRecording`; the `{ threadId | null }` scope is untested against a multiplexing bridge.
 
 **What it does.** `experimental_recordProviderChildIo` tees a provider
-child's stdio into the bridge record mode (`BB_PROVIDER_BRIDGE_RECORD_DIR`),
+child's stdio into the bridge record mode (`ROOM_PROVIDER_BRIDGE_RECORD_DIR`),
 scoped to the bb thread the child serves. It is a no-op when record mode is
 off, so a bridge calls it unconditionally after `spawn()`.
 `experimental_isProviderBridgeRecording` reports whether record mode is on,
@@ -2385,7 +2385,7 @@ structured value out; `reasoningEffort` is `none`, `low`, `medium`, or `high`, w
 service during the factory and lands it when the load commits; the host entry
 implements `experimental_aiServicesHostContract` (`ai.inference.complete`,
 `ai.voice.transcribe`), both carrying `serviceId`. Core routes the user's
-`BB_INFERENCE` / `BB_TRANSCRIPTION` (`<serviceId>/<model>`) to the plugin
+`ROOM_INFERENCE` / `ROOM_TRANSCRIPTION` (`<serviceId>/<model>`) to the plugin
 through the generic host RPC call on the primary host; failures ride the result
 (`{ ok: false, code }`) so core's retry/fallback policy stays generic. Ids the
 server serves itself (`openai` transcription, the builtin inference providers)
@@ -2396,10 +2396,14 @@ call. The
 codex plugin is the first registrant (its ChatGPT client moved out of the
 daemon); `GET /system/config` and `bb settings ai-services` list the registered
 options.
+`bb.experimental_aiServices.complete({ prompt, outputSchema, model?, reasoningEffort?, timeoutMs? })`
+(added 2026-11-28, #2803) lets a plugin run the same no-folder helper inference
+for text-only jobs instead of a hidden thread: no tools, hooks, MCP servers,
+project instructions, or saved transcript. `model` defaults to `BB_INFERENCE`.
 
 **Audit before stabilizing.**
 
-1. **Chooser.** Confirm `BB_INFERENCE` / `BB_TRANSCRIPTION` strings stay the
+1. **Chooser.** Confirm `ROOM_INFERENCE` / `ROOM_TRANSCRIPTION` strings stay the
    setting, or move to a structured core setting whose options are the
    registered services (a picker needs per-service model lists, which the
    contract does not carry yet).
@@ -2885,7 +2889,7 @@ Machines attach these optional headers to enrollment, HTTP, WebSocket and runtim
 requests. A direct grant omits headers; access providers own credential redemption.
 Core chooses the configured access provider and retains it for the machine. Core persists only
 provider id and grant id per host; credentials travel in bootstrap delivery.
-Direct access reads machineServerUrl with BB_EXTERNAL_URL fallback.
+Direct access reads machineServerUrl with ROOM_EXTERNAL_URL fallback.
 defaultMachineAccess selects a provider; otherwise core uses the first registered
 provider, or direct when none are registered. Access covers account-pool and other
 runtime requests after enrolment. Connect redeems Cloud codes server-side and persists connectMachineId with the

@@ -11,7 +11,7 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { MachineExecutor } from "@get-bb/plugin-sdk";
+import type { MachineExecutor } from "@cloudroom/plugin-sdk";
 import type { MachineEnrollments, EnrollmentBootstrap } from "./enrollments.js";
 import { createMachineBootstrapApi } from "./bootstrap.js";
 
@@ -96,7 +96,7 @@ describe("machine bootstrap", () => {
       // The first download is cut off without a curl error: it must be retried, never run.
       write(
         "curl",
-        `#!/bin/sh\ncat >"${dir}/curl-config"\nwhile [ "$1" != --output ]; do shift; done\nif [ ! -e "${dir}/cut" ]; then touch "${dir}/cut"; echo 'touch "${dir}/ran-partial"' >"$2"; exit 0; fi\ncat >"$2" <<'EOF'\nprintf '%s %s' "$BB_ENROLLMENT" "$*" >"${dir}/installer-input"\nprintf '%s' "$0" >"${dir}/installer-path"\n# end of install.sh\nEOF\n`,
+        `#!/bin/sh\ncat >"${dir}/curl-config"\nwhile [ "$1" != --output ]; do shift; done\nif [ ! -e "${dir}/cut" ]; then touch "${dir}/cut"; echo 'touch "${dir}/ran-partial"' >"$2"; exit 0; fi\ncat >"$2" <<'EOF'\nprintf '%s %s' "$ROOM_ENROLLMENT" "$*" >"${dir}/installer-input"\nprintf '%s' "$0" >"${dir}/installer-path"\n# end of install.sh\nEOF\n`,
       );
       const result = spawnSync(command[0]!, command.slice(1), {
         input: stdin,
@@ -108,7 +108,7 @@ describe("machine bootstrap", () => {
         'header = "x-bb-connect-machine: private-relay-key"\n',
       );
       expect(readFileSync(join(dir, "installer-input"), "utf8")).toBe(
-        `${stdin} --bootstrap-env BB_ENROLLMENT`,
+        `${stdin} --bootstrap-env ROOM_ENROLLMENT`,
       );
       expect(existsSync(join(dir, "node-env-leaks"))).toBe(false);
       expect(existsSync(join(dir, "ran-partial"))).toBe(false);

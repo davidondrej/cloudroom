@@ -11,7 +11,7 @@ import { atom, useAtom, useAtomValue, useStore } from "jotai";
 import { atomFamily } from "jotai-family";
 import type { Host, JsonValue } from "@cloudroom/domain";
 import { jsonValueSchema } from "@cloudroom/domain";
-import type { PluginFixedTabDeclaration } from "@get-bb/plugin-sdk";
+import type { PluginFixedTabDeclaration } from "@cloudroom/plugin-sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import { COARSE_POINTER_HEADER_ICON_BUTTON_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";

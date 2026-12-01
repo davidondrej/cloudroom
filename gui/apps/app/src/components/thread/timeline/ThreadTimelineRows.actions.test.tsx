@@ -15,7 +15,7 @@ import { MemoryRouter, useNavigate } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { COMPACT_VIEWPORT_QUERY } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { POINTER_COARSE_QUERY } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
-import type { PluginMessageActionRegistration } from "@get-bb/plugin-sdk";
+import type { PluginMessageActionRegistration } from "@cloudroom/plugin-sdk";
 import {
   conversationRow,
   delegationRow,
@@ -1061,7 +1061,7 @@ describe("ThreadTimelineRows actions", () => {
     expect(
       container
         .querySelector('[data-timeline-row-id="side_chat_message"]')
-        ?.classList.contains("bb-search-flash"),
+        ?.classList.contains("room-search-flash"),
     ).toBe(false);
   });
 
@@ -1122,9 +1122,9 @@ describe("ThreadTimelineRows actions", () => {
     });
 
     await waitFor(() =>
-      expect(nestedRow.classList.contains("bb-search-flash")).toBe(true),
+      expect(nestedRow.classList.contains("room-search-flash")).toBe(true),
     );
-    expect(parentRow?.classList.contains("bb-search-flash")).toBe(false);
+    expect(parentRow?.classList.contains("room-search-flash")).toBe(false);
   });
 
   it("cancels the follow-up search reveals when the rows unmount", () => {
@@ -1211,7 +1211,7 @@ describe("ThreadTimelineRows actions", () => {
     });
 
     await waitFor(() =>
-      expect(olderRow.classList.contains("bb-search-flash")).toBe(true),
+      expect(olderRow.classList.contains("room-search-flash")).toBe(true),
     );
   });
 
@@ -1572,7 +1572,7 @@ describe("ThreadTimelineRows actions", () => {
     });
 
     await waitFor(() =>
-      expect(nestedRow.classList.contains("bb-search-flash")).toBe(true),
+      expect(nestedRow.classList.contains("room-search-flash")).toBe(true),
     );
   });
 });

@@ -22,7 +22,7 @@ import {
   type PluginServiceDeps,
   type PluginService,
 } from "../../../src/services/plugins/plugin-service.js";
-import type { BbPluginApi } from "../../../src/services/plugins/plugin-api.js";
+import type { RoomPluginApi } from "../../../src/services/plugins/plugin-api.js";
 import {
   seedHostSession,
   seedEnvironment,
@@ -36,7 +36,7 @@ import {
 } from "../../helpers/commands.js";
 import { PluginHostArtifactRegistry } from "../../../src/services/plugins/plugin-host-artifact-registry.js";
 import { startTestServer, testLogger } from "../../helpers/test-app.js";
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { createNoopTelemetryService } from "../../../src/services/system/telemetry.js";
 
@@ -69,7 +69,7 @@ async function writePlugin(
   return rootDir;
 }
 
-function requireApi(service: PluginService, pluginId: string): BbPluginApi {
+function requireApi(service: PluginService, pluginId: string): RoomPluginApi {
   const api = service.getApi(pluginId);
   if (!api) throw new Error(`plugin ${pluginId} is not running`);
   return api;
@@ -499,7 +499,7 @@ describe("plugin bb.sdk bind gate", () => {
     const rootDir = await writePlugin(workDir, {
       name: "bb-plugin-eager-host-client",
       serverSource: `
-        import { defineRpcContract } from "@get-bb/plugin-sdk";
+        import { defineRpcContract } from "@cloudroom/plugin-sdk";
         const schema = { "~standard": { validate(value: unknown) { return { value }; } } };
         const contract = defineRpcContract({ ping: { input: schema, output: schema } });
         export default async function plugin(bb: any) {
@@ -732,7 +732,7 @@ describe("plugin bb.sdk against a running server", () => {
           remove: ["x"],
         }),
       ).rejects.toMatchObject({
-        name: "BbHttpError",
+        name: "RoomHttpError",
         status: 400,
         code: "invalid_request",
         message: expect.stringContaining("set and remove overlap"),
@@ -743,7 +743,7 @@ describe("plugin bb.sdk against a running server", () => {
           remove: ["x", "x"],
         }),
       ).rejects.toMatchObject({
-        name: "BbHttpError",
+        name: "RoomHttpError",
         status: 400,
         code: "invalid_request",
         message: expect.stringContaining("remove contains duplicate keys"),
@@ -761,7 +761,7 @@ describe("plugin bb.sdk against a running server", () => {
           set: { smallAdditionalValue: "valid" },
         }),
       ).rejects.toMatchObject({
-        name: "BbHttpError",
+        name: "RoomHttpError",
         status: 413,
         code: "invalid_request",
       });
@@ -807,10 +807,86 @@ describe("plugin bb.sdk against a running server", () => {
       await expect(
         api.sdk.threads.getPluginMetadata({ threadId: other.id }),
       ).rejects.toMatchObject({
-        name: "BbHttpError",
+        name: "RoomHttpError",
         status: 404,
         code: "thread_not_found",
       });
+    } finally {
+      await server.pluginService.stop();
+      await rm(workDir, { recursive: true, force: true });
+      await server.close();
+    }
+  });
+
+  it("lists descendants once each, with archived and hidden ones opt-in (#3121)", async () => {
+    const server = await startTestServer();
+    const workDir = await mkdtemp(join(tmpdir(), "bb-plugin-descendants-"));
+    try {
+      const { host } = seedHostSession(server.deps);
+      seedPrimaryHost(server.deps, host.id);
+      const { project } = seedProjectWithSource(server.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(server.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      server.pluginService.bindSdk({ baseUrl: server.baseUrl });
+      const rootDir = await writePlugin(workDir, {
+        name: "bb-plugin-family",
+        serverSource: `export default function plugin() {}`,
+      });
+      await server.pluginService.installPath(rootDir);
+      const api = requireApi(server.pluginService, "family");
+      const spawn = (parentThreadId: string | null, visibility?: "hidden") =>
+        createThread(server.db, server.deps.hub, {
+          projectId: project.id,
+          environmentId: environment.id,
+          providerId: "codex",
+          status: "idle",
+          parentThreadId,
+          ...(visibility ? { visibility } : {}),
+        }).id;
+      const root = spawn(null);
+      const child = spawn(root);
+      const archived = spawn(child);
+      archiveThread(server.db, server.deps.hub, archived);
+      const underArchived = spawn(archived);
+      const hidden = spawn(child, "hidden");
+      const deleted = spawn(root);
+      markThreadDeleted(server.db, server.deps.hub, { threadId: deleted });
+
+      const list = (opts: {
+        includeArchived?: boolean;
+        includeHidden?: boolean;
+      }) =>
+        api.sdk.threads.experimental_listDescendants({
+          threadIds: [root, child, root, deleted, "thr_unknown", child],
+          ...opts,
+        });
+      const sorted = (ids: string[]) => [...ids].sort();
+      const plain = await list({});
+      expect(plain.threads.map((t) => t.threadId)).toEqual([root, child]);
+      expect(plain.threads[0]!.descendantIds[0]).toBe(child);
+      expect(sorted(plain.threads[0]!.descendantIds)).toEqual(
+        sorted([child, underArchived]),
+      );
+      const all = await list({ includeArchived: true, includeHidden: true });
+      expect(sorted(all.threads[0]!.descendantIds)).toEqual(
+        sorted([child, archived, underArchived, hidden]),
+      );
+      expect(all.threads[0]!.descendantIds.at(-1)).toBe(underArchived);
+      // The shared subtree under `child` is listed for both roots.
+      expect(sorted(all.threads[1]!.descendantIds)).toEqual(
+        sorted([archived, underArchived, hidden]),
+      );
+
+      const moved: unknown[] = [];
+      api.events.on("experimental_thread.parentChanged", (event) => {
+        moved.push([event.thread.id, event.previousParentThreadId]);
+      });
+      await api.sdk.threads.update({ threadId: hidden, parentThreadId: root });
+      await vi.waitFor(() => expect(moved).toEqual([[hidden, child]]));
     } finally {
       await server.pluginService.stop();
       await rm(workDir, { recursive: true, force: true });

@@ -62,9 +62,9 @@ type Start = () => Promise<ManagedProcessRun>;
 const HELP = `Cloudroom launcher
 
 Usage:
-  bb-app [--data-dir <path>] [--server-bind-host <host>] [--server-port <port>] [--host-daemon-port <port>]
-  bb-app host-daemon [--server-url <url>] [--host-daemon-port <port>] [--host-id <id>] [--enroll-key <key>] [--auto-update]
-  bb-app host-daemon join --server-url <url> [--host-daemon-port <port>] [--join-code <code> --host-id <id>] [--auto-update]
+  room-runtime [--data-dir <path>] [--server-bind-host <host>] [--server-port <port>] [--host-daemon-port <port>]
+  room-runtime host-daemon [--server-url <url>] [--host-daemon-port <port>] [--host-id <id>] [--enroll-key <key>] [--auto-update]
+  room-runtime host-daemon join --server-url <url> [--host-daemon-port <port>] [--join-code <code> --host-id <id>] [--auto-update]
 `;
 
 /** Starts the server and waits for /health to echo this launch's ID. */
@@ -79,7 +79,7 @@ export async function startServerProcess(args: {
   const run = spawnManaged({
     processName: "server",
     entry: args.context.serverEntry,
-    env: { ...args.env, BB_SERVER_LAUNCH_ID: launchId },
+    env: { ...args.env, ROOM_SERVER_LAUNCH_ID: launchId },
     logDir: args.context.logDir,
   });
   args.processes.server = run;
@@ -231,7 +231,7 @@ function printReady(context: AppContext, listenerUrl: string): void {
   log(" ", dim("Press Ctrl+C to stop"));
 }
 
-/** `bb-app`: the desktop app and `pnpm start` run this. `bb-app host-daemon` runs a joined machine. */
+/** `room-runtime`: the desktop app and `pnpm start` run this. `room-runtime host-daemon` runs a joined machine. */
 export async function runApp(cliArgs: string[] = process.argv.slice(2), options: RunAppOptions = {}): Promise<void> {
   const { options: flags, positionals } = parseLauncherArgs(cliArgs);
   const [command = "start", ...rest] = positionals;
@@ -247,7 +247,7 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
     return;
   }
   if (command !== "start" || rest.length > 0) {
-    process.stderr.write(`Unknown bb-app command: ${positionals.join(" ")}\n\n${HELP}`);
+    process.stderr.write(`Unknown room-runtime command: ${positionals.join(" ")}\n\n${HELP}`);
     process.exitCode = 1;
     return;
   }
@@ -261,7 +261,7 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
     worktreePolicy: options.worktreePolicy ?? null,
   });
   const { context } = runtime;
-  const bindHost = runtime.serverEnv.BB_SERVER_BIND_HOST;
+  const bindHost = runtime.serverEnv.ROOM_SERVER_BIND_HOST;
   if (bindHost !== undefined) parseServerBindHost(bindHost);
   if (options.dryRun) {
     process.stdout.write(`${JSON.stringify({ dryRun: true, ...context, serverBindHost: bindHost ?? ROOM_LOOPBACK_HOST }, null, 2)}\n`);

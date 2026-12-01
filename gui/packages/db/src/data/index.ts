@@ -323,6 +323,7 @@ export {
   findStoredTimelineWindowByteBudgetFloor,
   isTimelineCursorSequencePresent,
   listStoredClientTurnRequestIdsInRange,
+  getStampedPlanTurnId,
   listStoredClientTurnRequestRowsByKeys,
   listStoredEventRowsByParentToolCallIds,
   listStoredEventRows,

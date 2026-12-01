@@ -22,19 +22,29 @@ const ROOM_APP_CONFIG_FILE_NAME = "config.json";
 const ROOM_APP_ENV_FILE_NAME = "env.json";
 
 export type RoomAppManagedConfigKey =
-  | "BB_APP_URL"
-  | "BB_INFERENCE"
-  | "BB_INFERENCE_FALLBACK"
-  | "BB_LOG_LEVEL"
-  | "BB_TRANSCRIPTION";
+  | "ROOM_APP_URL"
+  | "ROOM_INFERENCE"
+  | "ROOM_INFERENCE_FALLBACK"
+  | "ROOM_LOG_LEVEL"
+  | "ROOM_TRANSCRIPTION";
 
 export const ROOM_APP_MANAGED_CONFIG_KEYS: RoomAppManagedConfigKey[] = [
-  "BB_APP_URL",
-  "BB_INFERENCE",
-  "BB_INFERENCE_FALLBACK",
-  "BB_LOG_LEVEL",
-  "BB_TRANSCRIPTION",
+  "ROOM_APP_URL",
+  "ROOM_INFERENCE",
+  "ROOM_INFERENCE_FALLBACK",
+  "ROOM_LOG_LEVEL",
+  "ROOM_TRANSCRIPTION",
 ];
+
+const LEGACY_MANAGED_CONFIG_KEY_MAP: Readonly<
+  Record<string, RoomAppManagedConfigKey>
+> = {
+  BB_APP_URL: "ROOM_APP_URL",
+  BB_INFERENCE: "ROOM_INFERENCE",
+  BB_INFERENCE_FALLBACK: "ROOM_INFERENCE_FALLBACK",
+  BB_LOG_LEVEL: "ROOM_LOG_LEVEL",
+  BB_TRANSCRIPTION: "ROOM_TRANSCRIPTION",
+};
 
 export const PORTABLE_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const CUSTOM_ACP_AGENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/u;
@@ -50,11 +60,11 @@ interface ParseRoomAppManagedConfigOptions {
 
 const roomAppManagedConfigValuesSchema = z
   .object({
-    BB_APP_URL: z.string().optional(),
-    BB_INFERENCE: z.string().optional(),
-    BB_INFERENCE_FALLBACK: z.string().optional(),
-    BB_LOG_LEVEL: z.string().optional(),
-    BB_TRANSCRIPTION: z.string().optional(),
+    ROOM_APP_URL: z.string().optional(),
+    ROOM_INFERENCE: z.string().optional(),
+    ROOM_INFERENCE_FALLBACK: z.string().optional(),
+    ROOM_LOG_LEVEL: z.string().optional(),
+    ROOM_TRANSCRIPTION: z.string().optional(),
   })
   .strict();
 
@@ -234,11 +244,46 @@ function parseCustomModels(
   return customModels;
 }
 
+function normalizeLegacyManagedConfigKeys(rawConfig: unknown): unknown {
+  if (
+    typeof rawConfig !== "object" ||
+    rawConfig === null ||
+    Array.isArray(rawConfig)
+  ) {
+    return rawConfig;
+  }
+  const obj = rawConfig as Record<string, unknown>;
+  if (
+    typeof obj.config !== "object" ||
+    obj.config === null ||
+    Array.isArray(obj.config)
+  ) {
+    return rawConfig;
+  }
+  const rawValues = obj.config as Record<string, unknown>;
+  let changed = false;
+  const normalized: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawValues)) {
+    const mapped = LEGACY_MANAGED_CONFIG_KEY_MAP[k];
+    if (mapped !== undefined) {
+      changed = true;
+      if (!(mapped in rawValues)) {
+        normalized[mapped] = v;
+      }
+    } else {
+      normalized[k] = v;
+    }
+  }
+  return changed ? { ...obj, config: normalized } : rawConfig;
+}
+
 export function parseRoomAppManagedConfig(
   rawConfig: unknown,
   options: ParseRoomAppManagedConfigOptions = {},
 ): RoomAppManagedConfig {
-  const parsed = roomAppManagedConfigBoundarySchema.parse(rawConfig);
+  const parsed = roomAppManagedConfigBoundarySchema.parse(
+    normalizeLegacyManagedConfigKeys(rawConfig),
+  );
   const customAcpAgents = parseCustomAcpAgents(parsed.customAcpAgents, options);
   const customModels = parseCustomModels(parsed.customModels, options);
   const config: RoomAppManagedConfig = {};
@@ -290,7 +335,10 @@ export async function readRoomAppServerHeaders(
     config.serverHeaders ??
     (config.machineCredential === undefined
       ? undefined
-      : { "x-bb-connect-machine": config.machineCredential })
+      : {
+          "x-room-connect-machine": config.machineCredential,
+          "x-bb-connect-machine": config.machineCredential,
+        })
   );
 }
 

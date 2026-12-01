@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   definePluginApp,
-  useBbNavigate,
+  useRoomNavigate,
   useRealtime,
   useRpc,
   type PluginNavPanelProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { Badge } from "@cloudroom/shared-ui/badge";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Input } from "@cloudroom/shared-ui/input";
@@ -46,7 +46,7 @@ function PanelHeader() {
 
 function GithubPanel({ subPath = "" }: PluginNavPanelProps) {
   const rpc = useRpc<typeof githubRpcContract>();
-  const nav = useBbNavigate();
+  const nav = useRoomNavigate();
   const route = useMemo(() => parseRoute(subPath), [subPath]);
 
   const [status, setStatus] = useState<{

@@ -706,7 +706,7 @@ export class PluginHostManager {
   }): Promise<WorkerState> {
     const { command, artifactPath, dataDir, attempt, canRetry, control } = args;
     const tempDir = await createPluginProcessTempDir({
-      prefix: "bb-host",
+      prefix: "room-host",
       dataDir,
     });
     if (!this.canContinueStartup(command, control)) {

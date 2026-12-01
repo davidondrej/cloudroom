@@ -1,15 +1,15 @@
 import os from "node:os";
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import {
   experimental_aiServicesHostContract,
   type ExperimentalAiVoiceTranscribeOutput,
-} from "@get-bb/plugin-sdk/ai-services";
-import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
+} from "@cloudroom/plugin-sdk/ai-services";
+import { experimental_defineHostEntry } from "@cloudroom/plugin-sdk/host";
 import { resolveClaudeNativeRoots } from "./native-roots.js";
 import { claudeLoginHostContract } from "./login-contract.js";
 import { ClaudeLogin } from "./host-login.js";
 import { completeClaudeInference } from "./ai-inference.js";
-import type { ExperimentalHostWorkerLease } from "@get-bb/plugin-sdk/host";
+import type { ExperimentalHostWorkerLease } from "@cloudroom/plugin-sdk/host";
 
 let lease: ExperimentalHostWorkerLease | null = null;
 const login = new ClaudeLogin(() => {

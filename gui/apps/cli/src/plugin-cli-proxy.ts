@@ -80,7 +80,7 @@ function inspectNetworkError(root: unknown): NetDiagnosis {
 
     if (code === "EPERM" || code === "EACCES") blocked ??= code;
     if (code && TRANSIENT_NET_CODES.has(code)) hasTransientCode = true;
-    if (rec.name === "TimeoutError" || rec.name === "AbortError" || rec.name === "BbRequestTimeoutError") {
+    if (rec.name === "TimeoutError" || rec.name === "AbortError" || rec.name === "RoomRequestTimeoutError") {
       timedOut = true;
     }
     if (typeof rec.message === "string" && rec.message.length > 0) notes.push(rec.message);

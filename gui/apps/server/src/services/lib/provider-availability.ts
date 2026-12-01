@@ -1,5 +1,5 @@
 import { jsonValueSchema } from "@cloudroom/domain";
-import type { StandardSchemaV1 } from "@get-bb/plugin-sdk";
+import type { StandardSchemaV1 } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import type { PluginHookInvocation } from "../plugins/plugin-hook-registry.js";
 

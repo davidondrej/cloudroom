@@ -13,7 +13,7 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import type { PluginCliRegistration } from "@get-bb/plugin-sdk";
+import type { PluginCliRegistration } from "@cloudroom/plugin-sdk";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   claimAutomationScheduledRun,
@@ -380,11 +380,13 @@ describe("startup reconciliation", () => {
     const [turn, status] = token.split(":");
     const named: Record<string, string> = {
       stop: "system/thread/interrupted",
+      archive: "system/thread/interrupted",
       out: "item/completed",
     };
     const type = named[token] ?? (status ? "turn/completed" : "turn/started");
     const parentToolCallId = turn === "k+" ? "c1" : undefined;
-    const data = { status, reason: "manual-stop", parentToolCallId };
+    const archived = token === "archive" || undefined;
+    const data = { status, reason: "manual-stop", parentToolCallId, archived };
     return { type, createdAt: 1500, scope: { turnId: turn!.replace("+", "") }, data };
   }
 
@@ -498,12 +500,13 @@ describe("startup reconciliation", () => {
       ["unreadable", "idle", "boom", "outcome unavailable: boom", 2],
       ["target", "idle", "r+ stop r:interrupted", "succeeded", 0],
       ["follow_up_failed", "failed", "r+ r:failed", "failed", 3],
-      // Archived after its report (#1561): succeeded. A Stop, a Stop then archive, a thread read over 3 s, or the
-      // startup check stays as before.
-      ["archived_reported", "idle", "r+ out stop r:interrupted", "succeeded", 0],
+      // Archived after its report (#1561): succeeded. A Stop, a Stop then archive, a Stop while a self-archive waits
+      // for its turn to end (#2880), a thread read over 3 s, or the startup check stays as before.
+      ["archived_reported", "idle", "r+ out archive r:interrupted", "succeeded", 0],
       ["stop_reported", "idle", "r+ out stop r:interrupted", stopped, 2],
       ["stop_then_archived_reported", "idle", "r+ out stop r:interrupted", stopped, 2],
-      ["archived_slow_reported", "idle", "r+ out stop r:interrupted", stopped, 2],
+      ["archived_then_stop_reported", "idle", "r+ out stop r:interrupted", stopped, 2],
+      ["archived_slow_reported", "idle", "r+ out archive r:interrupted", stopped, 2],
       ["archived_late_reported", "restart", "r+ stop r:interrupted", "interrupted: thread archived_late_reported was archived", 0],
     ] as const;
     // A loop's target thread predates its runs; a spawned thread does not.
@@ -890,7 +893,7 @@ describe("automation data access", () => {
     const spawn = async (input: { requestId: string }) => {
       asked.push(input.requestId);
       // The host times out, then the second ask runs past the SDK's own deadline.
-      throw asked.length % 2 ? fail("BbHttpError", "command_timeout") : fail("BbRequestTimeoutError", "late");
+      throw asked.length % 2 ? fail("RoomHttpError", "command_timeout") : fail("RoomRequestTimeoutError", "late");
     };
     const room = { ...base, sdk: { ...base.sdk, threads: { ...base.sdk.threads, spawn } } } as never;
     for (let now = 1; now <= 11; now += 1) {
@@ -2512,10 +2515,10 @@ describe("room CLI injection for script runs", () => {
     expect(
       roomBinaryCandidates({
         ROOM_CLI: "/daemon/bundle/room-cli",
-        BB_CLI_DIR: "/other/dir",
+        ROOM_CLI_DIR: "/other/dir",
       })[0],
     ).toBe("/daemon/bundle/room-cli");
-    expect(roomBinaryCandidates({ BB_CLI_DIR: "/daemon/bundle" })[0]).toBe(
+    expect(roomBinaryCandidates({ ROOM_CLI_DIR: "/daemon/bundle" })[0]).toBe(
       "/daemon/bundle/room-cli",
     );
   });
@@ -2540,12 +2543,12 @@ describe("room CLI injection for script runs", () => {
       "/usr/local/bin/room-cli",
     ]);
     expect(
-      roomBinaryCandidates({ ROOM_CLI: "  ", BB_CLI_DIR: "", PATH: "" }),
+      roomBinaryCandidates({ ROOM_CLI: "  ", ROOM_CLI_DIR: "", PATH: "" }),
     ).toEqual(["/opt/homebrew/bin/room-cli", "/usr/local/bin/room-cli"]);
     expect(
       roomBinaryCandidates({
         ROOM_CLI: "./room",
-        BB_CLI_DIR: "rel/dir",
+        ROOM_CLI_DIR: "rel/dir",
         PATH: "",
       }),
     ).toEqual(["/opt/homebrew/bin/room-cli", "/usr/local/bin/room-cli"]);

@@ -15,7 +15,7 @@ const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDirectory, "..", "..", "..");
 
 function resolveDesktopUserDataDir(env, dataDir) {
-  const rawUserDataDir = env.BB_DESKTOP_USER_DATA_DIR?.trim();
+  const rawUserDataDir = env.ROOM_DESKTOP_USER_DATA_DIR?.trim();
   if (rawUserDataDir === undefined || rawUserDataDir.length === 0) {
     return join(dataDir, "desktop");
   }
@@ -29,14 +29,14 @@ function createElectronAppEnv(env, config) {
     baseEnv: env,
     config,
   });
-  childEnv.BB_DESKTOP_NODE_EXEC_PATH = process.execPath;
+  childEnv.ROOM_DESKTOP_NODE_EXEC_PATH = process.execPath;
   delete childEnv.ELECTRON_RUN_AS_NODE;
   return childEnv;
 }
 
 // Detect whether `pnpm dev` is already serving the Vite app on its port. When it
 // is, the desktop shell loads that URL (live source + HMR) instead of the built
-// UI; when it is not, the desktop falls back to starting its own bb-app runtime.
+// UI; when it is not, the desktop falls back to starting its own room-runtime.
 async function isViteDevServerReachable(appUrl) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), VITE_PROBE_TIMEOUT_MS);
@@ -72,7 +72,7 @@ if (shared && !viteReachable) {
   );
 }
 if (viteReachable) {
-  childEnv.BB_DESKTOP_APP_URL = appUrl;
+  childEnv.ROOM_DESKTOP_APP_URL = appUrl;
 }
 
 process.stdout.write(`@cloudroom/desktop: instance ${devConfig.instanceId}\n`);
@@ -86,13 +86,13 @@ process.stdout.write(
 process.stdout.write(
   viteReachable
     ? `@cloudroom/desktop: app ${appUrl} (Vite dev server — live reload)\n`
-    : `@cloudroom/desktop: app (own bb-app runtime — no Vite dev server on ${appUrl})\n`,
+    : `@cloudroom/desktop: app (own room-runtime — no Vite dev server on ${appUrl})\n`,
 );
 process.stdout.write(`@cloudroom/desktop: user-data ${desktopUserDataDir}\n`);
 
 // Extra Chromium/Electron switches for dev automation (e.g.
-// BB_DESKTOP_ELECTRON_ARGS="--remote-debugging-port=9223" for CDP-driven QA).
-const extraElectronArgs = (process.env.BB_DESKTOP_ELECTRON_ARGS ?? "")
+// ROOM_DESKTOP_ELECTRON_ARGS="--remote-debugging-port=9223" for CDP-driven QA).
+const extraElectronArgs = (process.env.ROOM_DESKTOP_ELECTRON_ARGS ?? "")
   .split(" ")
   .map((arg) => arg.trim())
   .filter((arg) => arg.length > 0);

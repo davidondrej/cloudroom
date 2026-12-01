@@ -15,7 +15,20 @@ import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { useImageLightboxZoom } from "./image-lightbox-zoom";
 
-type ImageLightboxKeyAction = "close" | "next" | "previous";
+type ImageLightboxKeyAction =
+  | "close"
+  | "next"
+  | "previous"
+  | "zoomIn"
+  | "zoomOut"
+  | "resetZoom";
+
+const ZOOM_KEY_ACTIONS: Record<string, ImageLightboxKeyAction> = {
+  "+": "zoomIn",
+  "=": "zoomIn",
+  "-": "zoomOut",
+  "0": "resetZoom",
+};
 
 const IMAGE_TRANSPARENCY_CHECKER_BASE =
   "color-mix(in oklch, var(--ink) 5%, var(--canvas))";
@@ -60,13 +73,13 @@ export function getImageLightboxKeyAction({
   event,
   hasNavigation,
 }: ImageLightboxKeyActionInput): ImageLightboxKeyAction | null {
-  if (
-    event.defaultPrevented ||
-    event.altKey ||
-    event.ctrlKey ||
-    event.metaKey
-  ) {
+  if (event.defaultPrevented || event.altKey) {
     return null;
+  }
+
+  // Cmd/Ctrl +, −, 0 zoom the image, since app zoom can't enlarge it.
+  if (event.ctrlKey || event.metaKey) {
+    return ZOOM_KEY_ACTIONS[event.key] ?? null;
   }
 
   if (event.key === "Escape") {
@@ -131,6 +144,7 @@ export function ImageLightbox({
     requestClose,
   });
   const zoom = useImageLightboxZoom(panelRef, isVisible ? imageSrc : null);
+  const { zoomByKey } = zoom;
   const hasNavigation =
     hasMultipleImages && onPrevious !== undefined && onNext !== undefined;
 
@@ -173,12 +187,17 @@ export function ImageLightbox({
           event.preventDefault();
           onNext();
           return;
+        case "zoomIn":
+        case "zoomOut":
+        case "resetZoom":
+          if (zoomByKey(action)) event.preventDefault();
+          return;
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [hasNavigation, isVisible, onClose, onNext, onPrevious, nextDisabled, previousDisabled]);
+  }, [hasNavigation, isVisible, onClose, onNext, onPrevious, nextDisabled, previousDisabled, zoomByKey]);
 
   if (!isVisible) {
     return null;

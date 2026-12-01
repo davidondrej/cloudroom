@@ -53,6 +53,7 @@ import {
 import { applyLoggedThreadLifecycleEvent } from "./lifecycle-outcome.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { recordAcceptedPromptHistoryEntry } from "../prompt-history.js";
+import { planStampForInput } from "../providers/provider-plan-command.js";
 
 interface RequestThreadProvisionArgs {
   environmentIntent: ThreadProvisionEnvironmentIntent;
@@ -248,6 +249,7 @@ export function requestThreadProvision(
       environmentId: args.thread.environmentId,
       type: "client/turn/requested",
       input: args.input,
+      ...planStampForInput(deps.db, args.thread, args.input),
       execution: args.execution,
       initiator,
       senderThreadId,
@@ -350,6 +352,7 @@ function appendReprovisionTurnRequest(
             ...(args.inputGroups !== undefined
               ? { inputGroups: args.inputGroups }
               : {}),
+            ...planStampForInput(tx, args.thread, args.input),
             execution: args.execution,
             initiator: args.initiator,
             senderThreadId: args.senderThreadId,

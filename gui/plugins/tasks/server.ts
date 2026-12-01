@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { createTasksHandlers, registerTaskMentions } from "./src/api.js";
 import { AttachmentService } from "./src/attachments.js";
 import { registerTasksCli } from "./src/cli.js";
@@ -8,7 +8,7 @@ import { TasksDb } from "./src/store.js";
 
 export const TASKS_PLUGIN_VERSION = TASKS_VERSION;
 
-export default async function registerTasksPlugin(api: BbPluginApi): Promise<void> {
+export default async function registerTasksPlugin(api: RoomPluginApi): Promise<void> {
   api.log.info(`Tasks ${TASKS_VERSION} loaded`);
 
   const store = new TasksDb(api.storage.database());

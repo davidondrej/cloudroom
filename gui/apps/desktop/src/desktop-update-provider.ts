@@ -5,9 +5,9 @@ import {
 
 type DesktopReleaseChannel = "latest" | "nightly";
 
-// BB_DESKTOP_UPDATE_BASE_URL is set only at build time, for update tests against a local feed.
+// ROOM_DESKTOP_UPDATE_BASE_URL is set only at build time, for update tests against a local feed.
 export const CLOUDROOM_UPDATE_BASE_URL =
-  process.env.BB_DESKTOP_UPDATE_BASE_URL ||
+  process.env.ROOM_DESKTOP_UPDATE_BASE_URL ||
   "https://github.com/davidondrej/cloudroom/releases/latest/download/";
 
 interface DesktopReleaseInfo {
@@ -49,7 +49,7 @@ function resolveBuiltDesktopReleaseChannel(
 }
 
 export const DESKTOP_RELEASE_CHANNEL = resolveBuiltDesktopReleaseChannel(
-  process.env.BB_DESKTOP_RELEASE_CHANNEL,
+  process.env.ROOM_DESKTOP_RELEASE_CHANNEL,
 );
 export const DESKTOP_RELEASE_INFO = createDesktopReleaseInfo(
   DESKTOP_RELEASE_CHANNEL,

@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { Db } from "./data.js";
 import {
   automationOriginSchema,
@@ -110,8 +110,8 @@ export const legacyImportFileSchema = z
   .strict();
 
 type LegacyImportApi = {
-  storage: { kv: Pick<BbPluginApi["storage"]["kv"], "get" | "set"> };
-  log: Pick<BbPluginApi["log"], "info">;
+  storage: { kv: Pick<RoomPluginApi["storage"]["kv"], "get" | "set"> };
+  log: Pick<RoomPluginApi["log"], "info">;
 };
 
 async function fileExists(path: string): Promise<boolean> {

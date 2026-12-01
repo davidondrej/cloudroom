@@ -6,7 +6,7 @@ import {
   makeThreadResponse,
   makeTurnFailedEvent,
   type CreateFakePluginHostOptions,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
 import plugin, {
   GAVE_UP_MESSAGE,
   MAX_WAIT_MS,

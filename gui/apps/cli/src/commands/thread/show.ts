@@ -11,9 +11,9 @@ import {
   type WorkspaceStatus,
 } from "@cloudroom/domain";
 import {
-  BbHttpError,
-  BbRequestTimeoutError,
-  type BbSdk,
+  RoomHttpError,
+  RoomRequestTimeoutError,
+  type RoomSdk,
   type CloudroomThreadCredits,
 } from "@cloudroom/sdk";
 import {
@@ -93,7 +93,7 @@ type CreditsOutcome =
 const PR_SKIPPED: PullRequestOutcome = { status: "skipped", pullRequest: null };
 
 async function loadExecutionInfo(
-  sdk: BbSdk,
+  sdk: RoomSdk,
   thread: Thread,
   signal: AbortSignal,
 ): Promise<{ cloud: CloudIssue | null; execution: ExecutionSummary }> {
@@ -116,13 +116,13 @@ async function loadExecutionInfo(
       cloud: null,
     };
   } catch (err) {
-    if (err instanceof BbRequestTimeoutError) throw err;
+    if (err instanceof RoomRequestTimeoutError) throw err;
     return { execution: null, cloud: null };
   }
 }
 
 async function loadCredits(
-  sdk: BbSdk,
+  sdk: RoomSdk,
   threadId: string,
 ): Promise<CreditsOutcome> {
   try {
@@ -144,7 +144,7 @@ async function loadCredits(
 }
 
 async function loadWorkStatus(
-  sdk: BbSdk,
+  sdk: RoomSdk,
   environmentId: string,
   mergeBaseBranch: string,
 ): Promise<WorkStatusOutcome> {
@@ -162,7 +162,7 @@ async function loadWorkStatus(
 }
 
 async function loadGitDiff(
-  sdk: BbSdk,
+  sdk: RoomSdk,
   environmentId: string,
   query: EnvironmentDiffQuery,
 ): Promise<GitDiffOutcome> {
@@ -177,7 +177,7 @@ async function loadGitDiff(
 }
 
 async function loadPullRequest(
-  sdk: BbSdk,
+  sdk: RoomSdk,
   environmentId: string,
 ): Promise<PullRequestOutcome> {
   try {
@@ -193,7 +193,7 @@ async function loadPullRequest(
     }
     return { status: "none", pullRequest: null };
   } catch (err) {
-    if (err instanceof BbRequestTimeoutError) throw err;
+    if (err instanceof RoomRequestTimeoutError) throw err;
     const isTimeout = err instanceof Error && err.name === "TimeoutError";
     return {
       status: "unavailable",
@@ -357,7 +357,7 @@ function resolveLogFormat(opts: LogFlags): ThreadTimelineTextFormat {
 }
 
 async function fetchEventChunk(
-  sdk: BbSdk,
+  sdk: RoomSdk,
   threadId: string,
   limit: number,
   afterSeq: string | undefined,
@@ -373,7 +373,7 @@ async function fetchEventChunk(
       return { pageSize: size, rows };
     } catch (err) {
       const tooLarge =
-        err instanceof BbHttpError &&
+        err instanceof RoomHttpError &&
         err.status === 413 &&
         err.code === "event_data_too_large";
       if (!tooLarge || size === 1) throw err;
@@ -383,7 +383,7 @@ async function fetchEventChunk(
 }
 
 async function fetchEvents(
-  sdk: BbSdk,
+  sdk: RoomSdk,
   threadId: string,
   limit: number | null,
   afterSeq: string | undefined,
@@ -519,7 +519,7 @@ export function registerShowCommand(
           opts.credits ? loadCredits(sdk, threadId) : null,
           opts.json
             ? getEnv(detail).catch((err: unknown) => {
-                if (err instanceof BbRequestTimeoutError) throw err;
+                if (err instanceof RoomRequestTimeoutError) throw err;
                 return null;
               })
             : null,
@@ -707,7 +707,9 @@ export function registerShowCommand(
 
   parent
     .command("output [id]")
-    .description("Get the final output of a thread")
+    .description(
+      "Get a thread's latest output (marked while the thread is busy)",
+    )
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
     .option("--json", "Print machine-readable JSON output")
     .action(
@@ -723,6 +725,9 @@ export function registerShowCommand(
           ).threads.output({ threadId });
           if (outputJson(opts, res)) return;
           console.log(res.output || "(no output)");
+          if (res.output && res.outputInProgress) {
+            console.log("\n(The thread is still busy: this may be progress, not the final answer.)");
+          }
           if (res.partialOutput) {
             console.log(
               `\n(Still writing a newer message:)\n${res.partialOutput}`,

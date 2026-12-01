@@ -1,18 +1,14 @@
 {
-  "name": "bb-plugin-plugin-api-tester",
+  "name": "room-plugin-plugin-api-tester",
   "version": "0.1.0",
-  "author": {
-    "name": "BB",
-    "url": "https://github.com/get-bb/bb"
-  },
   "private": true,
   "type": "module",
   "description": "Exercise and inspect Cloudroom plugin API surfaces during development.",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.10"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.10"
   },
-  "bb": {
+  "room": {
     "name": "Plugin API Tester",
     "description": "Exercise and inspect Cloudroom plugin API surfaces during development.",
     "branding": {
@@ -22,16 +18,16 @@
     "app": "./app.tsx"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@testing-library/react": "^16.3.2",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",

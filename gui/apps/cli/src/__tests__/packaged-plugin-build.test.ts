@@ -74,7 +74,7 @@ describe("packaged CLI plugin build", () => {
     await writeFile(
       join(pluginRoot, "app.ts"),
       [
-        'import { definePluginApp, experimental_useBranches, experimental_useCheckoutState, useComposerView } from "@get-bb/plugin-sdk/app";',
+        'import { definePluginApp, experimental_useBranches, experimental_useCheckoutState, useComposerView } from "@cloudroom/plugin-sdk/app";',
         "function ComposerProbe() {",
         '  const branches = experimental_useBranches({ hostId: "host_fixture", projectId: "proj_fixture" });',
         '  const checkout = experimental_useCheckoutState({ hostId: "host_fixture", projectId: "proj_fixture" });',
@@ -98,7 +98,7 @@ describe("packaged CLI plugin build", () => {
       ROOM_CLI_REEXEC: "1",
     };
     delete childEnv.ROOM_CLI;
-    delete childEnv.BB_APP_VERSION;
+    delete childEnv.ROOM_APP_VERSION;
 
     expect(await readdir(join(tempRoot, "cli-chunks"))).not.toHaveLength(0);
     const { stdout: versionOutput } = await execFileAsync(

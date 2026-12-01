@@ -35,7 +35,8 @@ export const markMacOff = () => {
 
 export const tunnelOffline = (response: Response) =>
   response.status === 503 &&
-  response.headers.get("x-bb-tunnel-offline") === "1";
+  (response.headers.get("x-room-tunnel-offline") === "1" ||
+    response.headers.get("x-bb-tunnel-offline") === "1");
 
 export const tunnelTimedOut = (response: Response) =>
   response.status === 504 &&

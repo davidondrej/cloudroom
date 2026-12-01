@@ -2,7 +2,7 @@ import type {
   ThreadTimelinePendingTodos,
   ThreadTimelinePendingTodoItemStatus,
 } from "@cloudroom/domain";
-import { BbRequestTimeoutError, type BbSdk } from "@cloudroom/sdk";
+import { RoomRequestTimeoutError, type RoomSdk } from "@cloudroom/sdk";
 
 const MARKERS: Record<ThreadTimelinePendingTodoItemStatus, string> = {
   in_progress: "[>]",
@@ -17,7 +17,7 @@ const ORDER: Record<ThreadTimelinePendingTodoItemStatus, number> = {
 };
 
 export async function fetchThreadPendingTodos(args: {
-  sdk: Pick<BbSdk, "threads">;
+  sdk: Pick<RoomSdk, "threads">;
   threadId: string;
   signal?: AbortSignal;
 }): Promise<ThreadTimelinePendingTodos | null> {
@@ -29,7 +29,7 @@ export async function fetchThreadPendingTodos(args: {
     });
     return timeline.pendingTodos;
   } catch (err) {
-    if (err instanceof BbRequestTimeoutError) throw err;
+    if (err instanceof RoomRequestTimeoutError) throw err;
     return null;
   }
 }

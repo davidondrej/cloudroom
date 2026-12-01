@@ -3,7 +3,7 @@ import {
   environmentCompositionSchema,
   validateServerAccessProviderDeclaration,
   type NormalizedPluginEnvironmentComposition,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import { createMachineBootstrapApi } from "../machines/bootstrap.js";
 import type { MachineEnrollments } from "../machines/enrollments.js";
 import { listServerAccessProviders } from "./plugin-server-access-registry.js";
@@ -17,16 +17,18 @@ import {
   getHost,
   listPluginKvKeys,
   setPluginKvValue,
+  threads as threadsTable,
   type DbConnection,
 } from "@cloudroom/db";
+import { and, inArray, isNull, sql } from "drizzle-orm";
 import type { JsonValue } from "@cloudroom/domain";
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   PluginAgentConfiguration,
   PluginAgentConfigurationContext,
   PluginAgentToolContext,
   PluginAgentToolPresentation,
-  PluginBbSdk,
+  PluginRoomSdk,
   PluginAgentToolResult,
   PluginAgents,
   PluginBackground,
@@ -77,7 +79,7 @@ import type {
   PluginUi,
   StandardSchemaV1,
   PluginRpcContract,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import {
   KV_VALUE_MAX_BYTES,
   normalizeAgentToolRegistration,
@@ -107,15 +109,15 @@ import {
   validateSettingsUpdate,
   validatePluginAiServiceDeclaration,
   validatePluginProviderDeclaration,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import type {
   AiServiceHostBinding,
   NormalizedPluginEnvironmentProvider,
   NormalizedPluginMachineProvider,
   NormalizedPluginProviderDeclaration,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import type {
-  BbSdk,
+  RoomSdk,
   ThreadForkArgs,
   ThreadPluginMetadataArgs,
   ThreadPluginMetadataUpdateArgs,
@@ -137,7 +139,7 @@ import {
 } from "./plugin-settings.js";
 
 export type {
-  BbPluginApi,
+  RoomPluginApi,
   PluginAgentConfigurationContext,
   PluginAgentToolContext,
   PluginCliCommandInfo,
@@ -145,7 +147,7 @@ export type {
   PluginMentionTrigger,
   PluginThreadEventName,
   PluginThreadEventPayloads,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 
 export class PluginContextStaleError extends Error {
   constructor(readonly pluginId: string) {
@@ -197,7 +199,7 @@ export interface PluginRpcHandler {
   outputSchema: StandardSchemaV1;
   handler: (
     input: unknown,
-    context: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext,
+    context: import("@cloudroom/plugin-sdk").ExperimentalPluginRpcHandlerContext,
   ) => unknown;
 }
 
@@ -254,7 +256,7 @@ type PluginSettingsListener = (
 ) => void;
 
 export interface PluginApiHandle {
-  api: BbPluginApi;
+  api: RoomPluginApi;
   disposeHooks: Array<() => void | Promise<void>>;
   /** Handlers recorded by `bb.onInstall`; run once after a fresh install. */
   installHandlers: Array<() => void | Promise<void>>;
@@ -271,7 +273,7 @@ export interface PluginApiHandle {
   machineProviders: Map<string, NormalizedPluginMachineProvider>;
   serverAccessProviders: Map<
     string,
-    import("@get-bb/plugin-sdk").ServerAccessProviderDeclaration
+    import("@cloudroom/plugin-sdk").ServerAccessProviderDeclaration
   >;
   /** HTTP routes recorded by `bb.http.route`; dropped with the handle. */
   httpRoutes: PluginHttpRouteRecord[];
@@ -341,11 +343,85 @@ function withPluginThreadAttribution<
   return { ...args, ...attribution };
 }
 
+/**
+ * BB's `threads.experimental_listDescendants`. One recursive query reads the
+ * forest under the distinct live roots, each thread once; each root's
+ * descendants are then listed children first from memory.
+ */
+function listThreadDescendants(
+  db: DbConnection,
+  args: Parameters<PluginRoomSdk["threads"]["experimental_listDescendants"]>[0],
+) {
+  if (args.threadIds.length < 1 || args.threadIds.length > 200) {
+    throw new Error("threadIds must list 1 to 200 thread ids");
+  }
+  args.signal?.throwIfAborted();
+  const live = new Set(
+    db
+      .select({ id: threadsTable.id })
+      .from(threadsTable)
+      .where(
+        and(
+          inArray(threadsTable.id, [...args.threadIds]),
+          isNull(threadsTable.deletedAt),
+        ),
+      )
+      .all()
+      .map((row) => row.id),
+  );
+  const roots = [...new Set(args.threadIds)].filter((id) => live.has(id));
+  if (roots.length === 0) return { threads: [] };
+  const rows = db.all<{
+    id: string;
+    parentThreadId: string;
+    archivedAt: number | null;
+    visibility: string;
+  }>(sql`
+    WITH RECURSIVE tree(id, parent_thread_id, archived_at, visibility) AS (
+      SELECT id, parent_thread_id, archived_at, visibility FROM threads
+      WHERE parent_thread_id IN (${sql.join(
+        roots.map((id) => sql`${id}`),
+        sql`, `,
+      )}) AND deleted_at IS NULL
+      UNION
+      SELECT t.id, t.parent_thread_id, t.archived_at, t.visibility FROM threads t
+      JOIN tree ON t.parent_thread_id = tree.id WHERE t.deleted_at IS NULL
+    )
+    SELECT id, parent_thread_id AS parentThreadId, archived_at AS archivedAt, visibility FROM tree
+  `);
+  const childrenOf = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const siblings = childrenOf.get(row.parentThreadId);
+    if (siblings) siblings.push(row);
+    else childrenOf.set(row.parentThreadId, [row]);
+  }
+  return {
+    threads: roots.map((threadId) => {
+      const seen = new Set([threadId]);
+      const descendantIds: string[] = [];
+      for (let level = [threadId]; level.length > 0;) {
+        const next: string[] = [];
+        for (const child of level.flatMap((id) => childrenOf.get(id) ?? [])) {
+          if (seen.has(child.id)) continue;
+          seen.add(child.id);
+          next.push(child.id);
+          if (child.archivedAt !== null && !args.includeArchived) continue;
+          if (child.visibility === "hidden" && !args.includeHidden) continue;
+          descendantIds.push(child.id);
+        }
+        level = next;
+      }
+      return { threadId, descendantIds };
+    }),
+  };
+}
+
 function wrapSdkForPlugin(
-  sdk: BbSdk,
+  sdk: RoomSdk,
   pluginId: string,
-  rpcCallerSdk: BbSdk,
-): PluginBbSdk {
+  rpcCallerSdk: RoomSdk,
+  db: DbConnection,
+): PluginRoomSdk {
   return {
     ...sdk,
     plugins: {
@@ -382,6 +458,9 @@ function wrapSdkForPlugin(
           })),
         );
         return { threads };
+      },
+      async experimental_listDescendants(args) {
+        return listThreadDescendants(db, args);
       },
       async updatePluginMetadata(
         args: Omit<ThreadPluginMetadataUpdateArgs, "pluginId"> & {
@@ -487,12 +566,13 @@ export function createPluginApi(options: {
   logger: ServerLogger;
   db: DbConnection;
   dataDir: string;
-  getSdk: () => BbSdk | undefined;
+  getSdk: () => RoomSdk | undefined;
   getMachineEnrollments: () => MachineEnrollments;
   getAppUrl: () => string | null;
   getLoopbackBaseUrl: () => string | undefined;
   getCallerToken: () => string | undefined;
   claudeSetupToken?: () => PluginClaudeSetupTokenRun;
+  completeInference?: PluginAiServices["complete"] | undefined;
   rpcCaller: PluginRpcCallerCredential;
   publishSignal: (channel: string, payload: unknown) => void;
   settingsChanged: () => void;
@@ -593,7 +673,7 @@ export function createPluginApi(options: {
   } = options;
   let invalidated = false;
   let activated = false;
-  let wrappedSdk: PluginBbSdk | undefined;
+  let wrappedSdk: PluginRoomSdk | undefined;
   let pendingNeedsConfiguration: string | null = null;
   const pendingAgentToolProblems: string[] = [];
   const pendingSharedPorts = new Map<string, readonly number[]>();
@@ -637,7 +717,7 @@ export function createPluginApi(options: {
   const machineProviders = new Map<string, NormalizedPluginMachineProvider>();
   const serverAccessProviders = new Map<
     string,
-    import("@get-bb/plugin-sdk").ServerAccessProviderDeclaration
+    import("@cloudroom/plugin-sdk").ServerAccessProviderDeclaration
   >();
   const httpRoutes: PluginHttpRouteRecord[] = [];
   const websocketRoutes: PluginWebSocketRouteRecord[] = [];
@@ -1203,7 +1283,7 @@ export function createPluginApi(options: {
   const experimental_environments: PluginEnvironments = {
     register(
       declaration:
-        | import("@get-bb/plugin-sdk").PluginEnvironmentProviderDeclaration
+        | import("@cloudroom/plugin-sdk").PluginEnvironmentProviderDeclaration
         | NormalizedPluginEnvironmentComposition,
     ) {
       assertLive();
@@ -1257,7 +1337,7 @@ export function createPluginApi(options: {
     },
   };
 
-  const experimental_serverAccess: import("@get-bb/plugin-sdk").PluginServerAccess =
+  const experimental_serverAccess: import("@cloudroom/plugin-sdk").PluginServerAccess =
     {
       register(declaration) {
         assertLive();
@@ -1335,6 +1415,24 @@ export function createPluginApi(options: {
   });
   const experimental_aiServices: PluginAiServices = {
     register: aiServiceRegistrations.register,
+    async complete({ prompt, outputSchema, model, reasoningEffort, timeoutMs }) {
+      assertLive();
+      if (!options.completeInference) {
+        throw new Error("AI completions are unavailable in this plugin host");
+      }
+      // Picked one by one: a plugin bundle can skip the types, and an extra `folder` would add file tools.
+      return options.completeInference({
+        prompt,
+        outputSchema,
+        ...(model !== undefined && { model }),
+        ...(reasoningEffort !== undefined && { reasoningEffort }),
+        // Always a sane deadline: server-direct models have none without one, and 0 or NaN would disable it.
+        timeoutMs:
+          typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+            ? Math.ceil(Math.min(timeoutMs, 120_000))
+            : 30_000,
+      });
+    },
   };
 
   const experimental_telemetry: PluginTelemetry = {
@@ -1354,7 +1452,7 @@ export function createPluginApi(options: {
     },
   };
 
-  const api: BbPluginApi = {
+  const api: RoomPluginApi = {
     pluginId,
     log,
     settings,
@@ -1377,7 +1475,7 @@ export function createPluginApi(options: {
     hosts,
     experimental_aiServices,
     experimental_telemetry,
-    get sdk(): PluginBbSdk {
+    get sdk(): PluginRoomSdk {
       assertLive();
       const sdk = getSdk();
       const loopbackBaseUrl = getLoopbackBaseUrl();
@@ -1395,6 +1493,7 @@ export function createPluginApi(options: {
           callerToken: getCallerToken(),
           token: rpcCaller.token,
         }),
+        db,
       );
       return wrappedSdk;
     },

@@ -86,7 +86,7 @@ interface ResolveRoomAppProcessRuntimeArgs {
 }
 
 const APPIMAGE_BRIDGE_RELATIVE_PATH_ENV =
-  "BB_DESKTOP_APPIMAGE_BRIDGE_RELATIVE_PATH";
+  "ROOM_DESKTOP_APPIMAGE_BRIDGE_RELATIVE_PATH";
 
 async function runAppImageBridgeSupervisor(
   bridgeRelativePathEnv: string,
@@ -255,10 +255,10 @@ export function resolveRoomAppProcessRuntime(
     };
   }
 
-  const rawNodeExecPath = args.env.BB_DESKTOP_NODE_EXEC_PATH?.trim();
+  const rawNodeExecPath = args.env.ROOM_DESKTOP_NODE_EXEC_PATH?.trim();
   if (rawNodeExecPath === undefined || rawNodeExecPath.length === 0) {
     throw new Error(
-      "BB_DESKTOP_NODE_EXEC_PATH is required in desktop dev mode. Launch through apps/desktop/scripts/run-electron-dev.mjs.",
+      "ROOM_DESKTOP_NODE_EXEC_PATH is required in desktop dev mode. Launch through apps/desktop/scripts/run-electron-dev.mjs.",
     );
   }
 
@@ -294,7 +294,7 @@ export function createRoomAppProcessLaunch(
     bridgeRelativePath === ".." ||
     bridgeRelativePath.startsWith("../")
   ) {
-    throw new Error("bb-app bridge path must be inside the AppImage mount");
+    throw new Error("room-runtime bridge path must be inside the AppImage mount");
   }
 
   return {
@@ -322,7 +322,7 @@ interface CloseInheritedFdsArgs {
 
 const LINUX_BASH_PATH = "/bin/bash";
 // bash reads these before the script runs: they could stop startup or skip
-// the fd cleanup, so with any of them set bb-app spawns directly.
+// the fd cleanup, so with any of them set room-runtime spawns directly.
 const BASH_STARTUP_ENV_KEYS = ["BASH_ENV", "BASHOPTS", "ENV", "SHELLOPTS"];
 // Vars bash adds when the parent did not set them. Its exec still adds
 // SHLVL=0, which a login shell treats the same as an unset SHLVL.
@@ -330,7 +330,7 @@ const BASH_ADDED_ENV_KEYS = ["OLDPWD", "PWD"];
 
 // Electron's main process holds many descriptors without close-on-exec
 // (Chromium shared memory, .pak files, sockets), and Node's spawn keeps them
-// open in the child. bb-app, the host daemon, terminals and agent tools all
+// open in the child. room-runtime, the host daemon, terminals and agent tools all
 // inherited them (#1089). On Linux, close every fd above stdio in a bash that
 // then execs the real command, keeping the same PID. dash cannot close fds
 // above 9, so without bash this spawns directly, as before.
@@ -403,7 +403,7 @@ export function startRoomAppProcess(args: StartRoomAppProcessArgs): RoomAppProce
   }
   const pid = childProcess.pid;
   if (pid === undefined) {
-    throw new Error("bb-app child process did not expose a PID");
+    throw new Error("room-runtime child process did not expose a PID");
   }
 
   if (childProcess.stdout !== null) {

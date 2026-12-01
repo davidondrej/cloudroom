@@ -3,7 +3,7 @@ import {
   claudeLoginRpcContract,
 } from "./src/login-contract.js";
 import { registerUsageSource } from "./src/usage-source.js";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import {
   CLAUDE_CODE_ACTIVE_CATALOG_DATA,
   CLAUDE_XHIGH_CAPABLE_REASONING_EFFORT_DATA,
@@ -12,7 +12,7 @@ import {
 } from "./src/model-catalog-data.js";
 import { CLAUDE_NATIVE_ROOTS_DECLARATION } from "./src/native-roots.js";
 
-export default function plugin(room: BbPluginApi) {
+export default function plugin(room: RoomPluginApi) {
   registerUsageSource(room);
   // The provider skill is only useful in this provider's own threads.
   room.agents.configure(({ provider }) => ({ tools: [], skills: provider.id === "claude-code" ? ["claude-code-provider"] : [] }));
@@ -116,7 +116,9 @@ export default function plugin(room: BbPluginApi) {
       { id: "max", label: "Max" },
     ],
     composerActions: ["plan"],
-    env: { passthrough: ["BB_CLAUDE_CODE_EXECUTABLE"] },
+    env: {
+      passthrough: ["ROOM_CLAUDE_CODE_EXECUTABLE", "BB_CLAUDE_CODE_EXECUTABLE"],
+    },
     models: {
       scope: "host",
       fallback: CLAUDE_CODE_ACTIVE_CATALOG_DATA.map((entry) => ({
@@ -147,7 +149,7 @@ export default function plugin(room: BbPluginApi) {
 /** `claude auth status` sees only the Mac's own login. Threads can also run on a login Cloudroom supplies, like the
  *  account's cloud Claude login (ADR 0175); provider health counts those. */
 async function hasSuppliedClaudeLogin(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   hostId: string,
 ): Promise<boolean> {
   try {

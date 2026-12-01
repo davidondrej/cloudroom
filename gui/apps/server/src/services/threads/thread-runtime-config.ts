@@ -20,6 +20,7 @@ import { cloudroom } from "../cloudroom/commands.js";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { throwEnvironmentNotReady } from "../lib/lifecycle-api-errors.js";
 import { requireLiveThreadStoragePath } from "./thread-storage.js";
+import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import {
   listPluginAgentTools,
   listPluginInstructionContributions,
@@ -193,6 +194,12 @@ export async function resolveThreadRuntimeCommandConfig(
   });
   const contributedEnv = mergeHostAndProviderEnvironment(
     [
+      // This app's `~/.deepapi` exists only on this computer, so other computers' threads get the key here (#3119).
+      // A machine setting of the same name comes later and wins.
+      ...(readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir }) ===
+      host.id
+        ? []
+        : cloudroom(deps).sandboxes.deepapiEnvironment()),
       ...(await resolveHostEnvironment(deps, {
         hostId: host.id,
         projectId: project.id,

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import type { BbPluginApi, MachineExecutor } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, MachineExecutor } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import type { PhoneRelay } from "./phone.js";
 
@@ -163,7 +163,7 @@ function macExecutor(phone: PhoneRelay, handle: string): MachineExecutor {
   };
 }
 
-export function registerMacs(room: BbPluginApi, phone: PhoneRelay) {
+export function registerMacs(room: RoomPluginApi, phone: PhoneRelay) {
   let queue = Promise.resolve();
   function updateLinks(change: (links: Links) => void): Promise<void> {
     const next = queue.then(async () => {

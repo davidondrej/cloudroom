@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { listEnabledWebhookAutomations, type Db } from "./data.js";
 import { errorMessage } from "./run.js";
 import type { AutomationService } from "./service.js";
@@ -11,8 +11,8 @@ import { sleep } from "./sweep.js";
 // and its ID names the run, so it never runs twice and a failed run is tried again.
 
 const DEFAULT_WAIT_MS = 60_000;
-type HookApi = Pick<BbPluginApi, "log"> & {
-  sdk: { cloudroom: Pick<BbPluginApi["sdk"]["cloudroom"], "automations"> };
+type HookApi = Pick<RoomPluginApi, "log"> & {
+  sdk: { cloudroom: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> };
 };
 type HookEvent = { kind: string | null; body: string; received_at: string };
 

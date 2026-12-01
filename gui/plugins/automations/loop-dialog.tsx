@@ -11,7 +11,7 @@ import {
   useRpc,
   type ExperimentalProviderModelPickerRouting,
   type ExperimentalProviderModelPickerValue,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   Dialog,

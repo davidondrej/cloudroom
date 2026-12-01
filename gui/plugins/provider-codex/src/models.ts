@@ -5,7 +5,7 @@ import {
   type ModelReasoningEffort,
   type ReasoningLevel,
   type ServiceTier,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 
 const DEFAULT_REASONING_EFFORTS: readonly ModelReasoningEffort[] =

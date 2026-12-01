@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { DEFAULT_SETTINGS } from "./contract.js";
 import { computeWorkflowCallCacheKey } from "./engine.js";
 import { parseWorkflowScript, runInSandbox, validateJsonSchema } from "./sandbox.js";
@@ -274,7 +274,7 @@ describe("workflows plugin server, store & CLI", () => {
     const valid = await harness.runCli(["validate", "--name", "deploy-check"], { projectId: "proj_1", threadId: "thr_origin" });
     expect(valid.exitCode).toBe(0);
     expect(readMock).toHaveBeenCalledWith({
-      path: "/workspace/repo/.bb/workflows/deploy-check.js",
+      path: "/workspace/repo/.cloudroom/workflows/deploy-check.js",
       rootPath: "/workspace/repo",
       hostId: "host_remote",
     });
@@ -294,6 +294,12 @@ describe("workflows plugin server, store & CLI", () => {
     expect(otherHistory.exitCode).toBe(1);
     const otherStop = await harness.runCli(["stop", runId], { projectId: "proj_2", threadId: "thr_other" });
     expect(otherStop.exitCode).toBe(1);
+    expect(otherStop.stderr).toBe(`Unknown workflow run ${runId}\n`);
+    // A native Claude Code Workflow ID points at its thread (#1899).
+    const native = await harness.runCli(["stop", "task-native"], { projectId: "proj_1", threadId: "thr_origin" });
+    expect(native.exitCode).toBe(1);
+    expect(native.stderr).toContain("room-cli thread show <thread-id> --json counts it in thread.activeWorkflowCount");
+    expect(native.stderr).toContain("room-cli thread stop <thread-id>");
 
     // list returns a bare JSON array
     const listOut = await harness.runCli(["list"], { projectId: "proj_1", threadId: "thr_origin" });
@@ -404,7 +410,7 @@ describe("workflows plugin server, store & CLI", () => {
       `return await agent("score it", { phase: "Score", schema: { type: "object", required: ["score"], properties: { score: { type: "number" } } } });`,
     ].join("\n");
 
-    const toolRes = await harness.callAgentTool("bb_workflow_run", { script }, { projectId: "proj_1", threadId: "thr_origin" });
+    const toolRes = await harness.callAgentTool("room_workflow_run", { script }, { projectId: "proj_1", threadId: "thr_origin" });
     const { runId } = JSON.parse(toolRes as string) as { runId: string };
 
     await vi.waitFor(() => expect(spawnCalls).toHaveLength(1));
@@ -412,18 +418,18 @@ describe("workflows plugin server, store & CLI", () => {
       reasoningLevel: "high",
       permissionMode: "accept-edits",
     });
-    expect(String(spawnCalls[0]?.prompt)).toContain("bb_workflow_result");
+    expect(String(spawnCalls[0]?.prompt)).toContain("room_workflow_result");
     expect(String(spawnCalls[0]?.prompt)).toContain('"score"');
 
     const bad = await harness.callAgentTool(
-      "bb_workflow_result",
+      "room_workflow_result",
       { value: { score: "not-a-number" } },
       { projectId: "proj_1", threadId: "thr_worker_1" },
     );
     expect(bad).toMatchObject({ isError: true });
 
     const good = JSON.parse(
-      (await harness.callAgentTool("bb_workflow_result", { value: { score: 99 } }, { projectId: "proj_1", threadId: "thr_worker_1" })) as string,
+      (await harness.callAgentTool("room_workflow_result", { value: { score: 99 } }, { projectId: "proj_1", threadId: "thr_worker_1" })) as string,
     );
     expect(good.accepted).toBe(true);
     await harness.emitThreadEvent("thread.idle", { thread: { id: "thr_worker_1" } as never, lastAssistantText: "done" });

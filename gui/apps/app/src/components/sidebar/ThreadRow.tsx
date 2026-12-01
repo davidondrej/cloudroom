@@ -16,7 +16,7 @@ import {
   type PendingInteraction,
   type ThreadListEntry,
 } from "@cloudroom/domain";
-import type { PluginComposerThreadRowStatus } from "@get-bb/plugin-sdk";
+import type { PluginComposerThreadRowStatus } from "@cloudroom/plugin-sdk";
 import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
@@ -842,7 +842,7 @@ function ThreadRowComponent({
         aria-hidden
         className={cn(
           "size-3.5 text-primary [&_path]:stroke-[1.9]",
-          teleportDirection === "cloud" ? "bb-teleport-up" : "bb-teleport-down",
+          teleportDirection === "cloud" ? "room-teleport-up" : "room-teleport-down",
         )}
       />
     </span>
@@ -966,7 +966,7 @@ function ThreadRowComponent({
         ) : (
           <span
             className={cn(
-              "bb-thread-title",
+              "room-thread-title",
               waiting && "flex-col font-semibold text-foreground",
             )}
             title={sidebarCard ? undefined : labelTitle}

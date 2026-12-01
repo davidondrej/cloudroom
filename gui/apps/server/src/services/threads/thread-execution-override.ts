@@ -72,13 +72,19 @@ export function resolveThreadExecutionOverrideUpdate(
         (candidate) => candidate.model === patch.model,
       );
       if (!target) {
-        throw new ApiError(
-          400,
-          "invalid_request",
-          `Model "${patch.model}" is not available in this thread's ${providerId} model catalog. Choose a model offered by ${providerId}.`,
-        );
+        // Store "acp-default" so thread-execution-plan does not fall back to a rejected lastExecution.model (#2822).
+        if (providerId.startsWith("acp-") && patch.model === "acp-default") {
+          nextModel = "acp-default";
+        } else {
+          throw new ApiError(
+            400,
+            "invalid_request",
+            `Model "${patch.model}" is not available in this thread's ${providerId} model catalog. Choose a model offered by ${providerId}.`,
+          );
+        }
+      } else {
+        nextModel = patch.model;
       }
-      nextModel = patch.model;
     }
   }
 

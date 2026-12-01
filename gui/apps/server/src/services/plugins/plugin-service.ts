@@ -32,7 +32,7 @@ import {
   type ExperimentalPluginProviderEnvContext,
   type ExperimentalPluginProviderEnvHealthContext,
   type PluginRpcError,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import {
   enforcePluginCliOutputLimit,
   normalizePluginAgentConfiguration,
@@ -42,7 +42,7 @@ import {
   validatePluginProviderEnvEntries,
   validateRpcValue,
   validateSettingsUpdate,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import {
   buildPluginApp,
   buildPluginHost,
@@ -122,7 +122,7 @@ import {
 } from "./builtin-registry.js";
 import { createPluginUsageTelemetry } from "./plugin-usage-telemetry.js";
 import {
-  type BbPluginApi,
+  type RoomPluginApi,
   type PluginAgentConfigurationContext,
   type PluginAgentToolContext,
   type PluginAgentToolRecord,
@@ -287,7 +287,7 @@ export interface PluginService {
   reload(id?: string): Promise<PluginReloadOutcome>;
   getSafeMode(): boolean;
   setSafeMode(enabled: boolean): Promise<PluginSafeModeUpdateResponse>;
-  getApi(id: string): BbPluginApi | undefined;
+  getApi(id: string): RoomPluginApi | undefined;
   /**
    * Whether this plugin's runtime is live right now. Core uses it to decide
    * whether a `plugin:<id>` owner still exists — a queue wait whose owner is
@@ -1005,6 +1005,18 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     return capabilities;
   }
 
+  function isOfficialBuiltinPlugin(
+    row: Pick<InstalledPluginRow, "id" | "sourceKind" | "sourceBuiltinName">,
+  ): boolean {
+    const match = bundledPlugins.find(
+      (bundled) =>
+        bundled.pluginId === row.id ||
+        (row.sourceKind === "builtin" &&
+          bundled.name === row.sourceBuiltinName),
+    );
+    return match?.official !== false;
+  }
+
   function isAlwaysEnabledPlugin(
     row: Pick<InstalledPluginRow, "id" | "sourceKind" | "sourceBuiltinName">,
   ): boolean {
@@ -1052,6 +1064,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
             provenance: row.provenance,
             catalogMarketplaceName: row.catalogMarketplaceName,
             labels: catalogData.publisherLabels,
+            officialBuiltin: isOfficialBuiltinPlugin(row),
           }),
           isOrphanedBuiltin:
             row.sourceKind === "builtin" &&
@@ -1323,6 +1336,12 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       emitThreadUnarchived(thread) {
         emitThreadEvent("thread.unarchived", () => ({
           thread: buildThreadDto(thread),
+        }));
+      },
+      emitThreadParentChanged(thread, previousParentThreadId) {
+        emitThreadEvent("experimental_thread.parentChanged", () => ({
+          thread: buildThreadDto(thread),
+          previousParentThreadId,
         }));
       },
       emitThreadDeleted(thread) {

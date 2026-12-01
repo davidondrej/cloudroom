@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { definePluginApp, useRpc, type StandardSchemaV1InferOutput } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRpc, type StandardSchemaV1InferOutput } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Command, CommandInput, CommandItem, CommandList } from "@cloudroom/shared-ui/command";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@cloudroom/shared-ui/dropdown-menu";

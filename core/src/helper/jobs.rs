@@ -601,37 +601,42 @@ pub(super) fn as_copy(job: &mut Value, home: &Path, tmp: &Path) -> Option<String
 }
 
 /// Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
-/// machine install here for another Mac (~/.bb-machines), which holds that Mac's relay key. An install can be a link.
-/// Older installs could use another folder; their LaunchAgent names it.
+/// machine install here for another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's
+/// relay key. An install can be a link. Older installs could use another folder; their LaunchAgent names it.
 fn hidden_folders(data: &Path, home: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut machines = vec![home.join(".bb-machines")];
-    if let Ok(entries) = std::fs::read_dir(&machines[0]) {
-        machines.extend(entries.flatten().map(|entry| entry.path()));
+    let mut machines = vec![home.join(".cloudroom-machines"), home.join(".bb-machines")];
+    for root in machines.clone() {
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            machines.extend(entries.flatten().map(|entry| entry.path()));
+        }
     }
     if let Ok(entries) = std::fs::read_dir(home.join("Library/LaunchAgents")) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !(name.starts_with("app.getbb.host-daemon.") && name.ends_with(".plist")) {
+            let is_agent = (name.starts_with("dev.cloudroom.host-daemon.")
+                || name.starts_with("app.getbb.host-daemon."))
+                && name.ends_with(".plist");
+            if !is_agent {
                 continue;
             }
             // A broken plist must not stop Read-only commands.
-            let found = std::process::Command::new("/usr/bin/plutil")
-                .args([
-                    "-extract",
-                    "EnvironmentVariables.BB_DATA_DIR",
-                    "raw",
-                    "-o",
-                    "-",
-                ])
-                .arg(entry.path())
-                .output();
-            if let Ok(found) = found
-                && found.status.success()
-            {
-                let folder =
-                    PathBuf::from(String::from_utf8_lossy(&found.stdout).trim_end_matches('\n'));
-                if folder.is_absolute() {
-                    machines.push(folder);
+            for key in [
+                "EnvironmentVariables.ROOM_DATA_DIR",
+                "EnvironmentVariables.BB_DATA_DIR",
+            ] {
+                let found = std::process::Command::new("/usr/bin/plutil")
+                    .args(["-extract", key, "raw", "-o", "-"])
+                    .arg(entry.path())
+                    .output();
+                if let Ok(found) = found
+                    && found.status.success()
+                {
+                    let folder = PathBuf::from(
+                        String::from_utf8_lossy(&found.stdout).trim_end_matches('\n'),
+                    );
+                    if folder.is_absolute() {
+                        machines.push(folder);
+                    }
                 }
             }
         }
@@ -1408,50 +1413,60 @@ impl Jobs {
         if !core.sandbox {
             return None;
         }
-        let _one = self.checking.lock().await;
-        let known = self.lists.lock().unwrap().get(&core.key).copied();
-        let limited = match known {
-            Some(limited) => limited,
-            None => {
-                let answer: Result<Value> = async {
-                    let token = text(&core.connection, "sandboxToken")
-                        .ok_or_else(|| Error::value("No sign-in to check"))?;
-                    let thread = core
-                        .thread
-                        .as_deref()
-                        .ok_or_else(|| Error::value("No thread to check"))?;
-                    let headers = net::basic(&core.connection, token)
-                        .ok_or_else(|| Error::value("Invalid account"))?;
-                    let url = format!("{}/api/desktop/sandboxes", core.website()?);
-                    let answer = self
-                        .shared
-                        .control(
-                            &url,
-                            Some(&json!({"action": "secrets", "thread": thread})),
-                            Some("POST"),
-                            &headers,
-                            Duration::from_secs(5),
-                        )
-                        .await?;
-                    let secrets = answer
-                        .get("secrets")
-                        .ok_or_else(|| Error::value("Unconfirmed key list"))?;
-                    if answer["found"] != json!(true) || !(secrets.is_null() || secrets.is_array())
-                    {
-                        return Err(Error::value("Unconfirmed key list"));
-                    }
-                    Ok(answer)
-                }
-                .await;
-                let Ok(answer) = answer else {
-                    return Some(UNCONFIRMED_KEYS.into());
-                };
-                let limited = !answer["secrets"].is_null();
-                self.lists.lock().unwrap().insert(core.key.clone(), limited);
-                limited
+        let mut tries = 0;
+        loop {
+            // A known answer needs no lock, so one sandbox's check never holds up another's.
+            if let Some(limited) = self.lists.lock().unwrap().get(&core.key).copied() {
+                return limited.then(|| LIMITED.into());
             }
-        };
-        limited.then(|| LIMITED.into())
+            let one = self.checking.lock().await;
+            if self.lists.lock().unwrap().contains_key(&core.key) {
+                continue;
+            }
+            let answer: Result<Value> = async {
+                let token = text(&core.connection, "sandboxToken")
+                    .ok_or_else(|| Error::value("No sign-in to check"))?;
+                let thread = core
+                    .thread
+                    .as_deref()
+                    .ok_or_else(|| Error::value("No thread to check"))?;
+                let headers = net::basic(&core.connection, token)
+                    .ok_or_else(|| Error::value("Invalid account"))?;
+                let url = format!("{}/api/desktop/sandboxes", core.website()?);
+                let answer = self
+                    .shared
+                    .control(
+                        &url,
+                        Some(&json!({"action": "secrets", "thread": thread})),
+                        Some("POST"),
+                        &headers,
+                        Duration::from_secs(5),
+                    )
+                    .await?;
+                let secrets = answer
+                    .get("secrets")
+                    .ok_or_else(|| Error::value("Unconfirmed key list"))?;
+                if answer["found"] != json!(true) || !(secrets.is_null() || secrets.is_array()) {
+                    return Err(Error::value("Unconfirmed key list"));
+                }
+                Ok(answer)
+            }
+            .await;
+            tries += 1;
+            match answer {
+                Ok(answer) => {
+                    let limited = !answer["secrets"].is_null();
+                    self.lists.lock().unwrap().insert(core.key.clone(), limited);
+                }
+                // A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
+                // decides at once.
+                Err(Error::Net { .. } | Error::Http(408 | 429 | 500..)) if tries < 3 => {
+                    drop(one);
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(_) => return Some(UNCONFIRMED_KEYS.into()),
+            }
+        }
     }
 
     /// The access level, and why this sandbox may not use the Mac at all now (Off or a key list), or None.
@@ -1461,7 +1476,14 @@ impl Jobs {
         if current == "off" {
             return (current, Some(OFF.into()));
         }
-        (current, self.limited(core).await)
+        let limited = self.limited(core).await;
+        // The key check can wait on the website, so the level picked meanwhile decides (#2059).
+        let current = level(&self.enabled().unwrap_or(Value::Null));
+        self.track(current);
+        if current == "off" {
+            return (current, Some(OFF.into()));
+        }
+        (current, limited)
     }
 
     /// Why this job may not run as asked, or None. Everything else that is not full access runs read-only.

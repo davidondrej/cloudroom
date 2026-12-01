@@ -38,6 +38,14 @@ export function emitPluginThreadUnarchived(thread: Thread): void {
   emitter?.emitThreadUnarchived(thread);
 }
 
+/** Called after a `threads.update` that moved the thread to another parent commits. */
+export function emitPluginThreadParentChanged(
+  thread: Thread,
+  previousParentThreadId: string | null,
+): void {
+  emitter?.emitThreadParentChanged(thread, previousParentThreadId);
+}
+
 export function emitPluginThreadDeleted(thread: Thread): void {
   emitter?.emitThreadDeleted(thread);
 }

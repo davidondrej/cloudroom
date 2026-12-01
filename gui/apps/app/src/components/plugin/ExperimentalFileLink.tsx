@@ -6,7 +6,7 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import type { ExperimentalFileLinkProps } from "@get-bb/plugin-sdk";
+import type { ExperimentalFileLinkProps } from "@cloudroom/plugin-sdk";
 import {
   ContextMenu,
   ContextMenuContent,

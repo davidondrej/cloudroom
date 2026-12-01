@@ -4,7 +4,7 @@ import {
   type PluginMachineProviderInputsSlot,
 } from "@/lib/plugin-slots";
 import type { JsonValue } from "@cloudroom/domain";
-import type { PluginMachineProviderInputsChange } from "@get-bb/plugin-sdk";
+import type { PluginMachineProviderInputsChange } from "@cloudroom/plugin-sdk";
 import { useCallback, useState, type ReactNode } from "react";
 
 export interface MachineProviderInputsDescriptor {

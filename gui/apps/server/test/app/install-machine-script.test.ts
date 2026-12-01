@@ -27,7 +27,7 @@ const FIXTURE_ARTIFACT_DIGEST = createHash("sha256")
   .digest("hex");
 
 function createFixture(): { binDir: string; dataDir: string; homeDir: string } {
-  const root = mkdtempSync(join(tmpdir(), "bb-install-script-test-"));
+  const root = mkdtempSync(join(tmpdir(), "room-install-script-test-"));
   createdDirectories.push(root);
   const binDir = join(root, "bin");
   const dataDir = join(root, "data");
@@ -53,7 +53,7 @@ function createScriptEnv(
 ): NodeJS.ProcessEnv {
   return {
     ...process.env,
-    BB_DATA_DIR: fixture.dataDir,
+    ROOM_DATA_DIR: fixture.dataDir,
     HOME: fixture.homeDir,
     PATH: [fixture.binDir, "/usr/bin", "/bin"].join(delimiter),
     ...env,
@@ -77,12 +77,12 @@ const JOIN_ARGS = [
   "--host-id",
   "host-test",
   "--server",
-  "https://machine.getbb.app",
+  "https://machine.cloudroom.dev",
 ];
 
 function writeJoinedState(
   fixture: ReturnType<typeof createFixture>,
-  serverUrl = "https://machine.getbb.app",
+  serverUrl = "https://machine.cloudroom.dev",
   hostId = "host-test",
 ): void {
   writeFileSync(
@@ -114,7 +114,7 @@ const option = (name) => {
   return index === -1 ? undefined : cliArgs[index + 1];
 };
 ${recordInvocation}
-const dataDir = process.env.BB_DATA_DIR;
+const dataDir = process.env.ROOM_DATA_DIR;
 const hostId = ${JSON.stringify(args.hostId)};
 const port = Number(option("--host-daemon-port"));
 const serverUrl = option("--server-url");
@@ -178,7 +178,7 @@ case "$*" in
       attempt=$((attempt + 1))
     done
     printf '%s\n' '${artifactStatus}' >>"${curlAttemptsLog}"
-    [ -z "$headers" ] || printf '%s\n' 'HTTP/1.1 ${artifactStatus}' 'x-bb-artifact-sha256: ${artifactDigest}' >"$headers"
+    [ -z "$headers" ] || printf '%s\n' 'HTTP/1.1 ${artifactStatus}' 'x-room-artifact-sha256: ${artifactDigest}' >"$headers"
     if [ "$unchanged" = yes ] && [ '${artifactStatus}' = 200 ]; then
       printf '%s' 304
     else
@@ -189,7 +189,7 @@ case "$*" in
 esac
 `,
   );
-  const roomAppTemplatePath = join(fixture.dataDir, "bb-app-template");
+  const roomAppTemplatePath = join(fixture.dataDir, "room-runtime-template");
   writeExecutable(
     roomAppTemplatePath,
     createEnrollingRoomAppScript({ hostId: "host-test" }),
@@ -204,16 +204,16 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$prefix" ] || exit 2
 mkdir -p "$prefix/bin"
-cp "${roomAppTemplatePath}" "$prefix/bin/bb-app"
-chmod +x "$prefix/bin/bb-app"
+cp "${roomAppTemplatePath}" "$prefix/bin/room-runtime"
+chmod +x "$prefix/bin/room-runtime"
 cp "${roomAppTemplatePath}" "$prefix/bin/room-cli"
 chmod +x "$prefix/bin/room-cli"
-mkdir -p "$prefix/lib/node_modules/bb-app/host-daemon/dist"
-printf '%s\n' 'fixture' >"$prefix/lib/node_modules/bb-app/host-daemon/dist/daemon-bundle.mjs"
+mkdir -p "$prefix/lib/node_modules/room-runtime/host-daemon/dist"
+printf '%s\n' 'fixture' >"$prefix/lib/node_modules/room-runtime/host-daemon/dist/daemon-bundle.mjs"
 for module in node-pty @parcel/watcher; do
-  mkdir -p "$prefix/lib/node_modules/bb-app/node_modules/$module"
+  mkdir -p "$prefix/lib/node_modules/room-runtime/node_modules/$module"
   if [ -z "$FAKE_NPM_SKIP_NATIVE_MODULES" ]; then
-    printf '%s\n' 'module.exports = {};' >"$prefix/lib/node_modules/bb-app/node_modules/$module/index.js"
+    printf '%s\n' 'module.exports = {};' >"$prefix/lib/node_modules/room-runtime/node_modules/$module/index.js"
   fi
 done
 `,
@@ -221,7 +221,7 @@ done
 }
 
 function writeNpmInstallingFixtureRoomApp(fixture: Fixture): void {
-  const roomApp = join(fixture.binDir, "bb-app");
+  const roomApp = join(fixture.binDir, "room-runtime");
   const cli = join(fixture.binDir, "room-cli");
   writeExecutable(
     join(fixture.binDir, "npm"),
@@ -232,11 +232,11 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$prefix" ] || exit 2
 mkdir -p "$prefix/bin"
-cp "${roomApp}" "$prefix/bin/bb-app"
+cp "${roomApp}" "$prefix/bin/room-runtime"
 if [ -x "${cli}" ]; then cp "${cli}" "$prefix/bin/room-cli"; else cp "${roomApp}" "$prefix/bin/room-cli"; fi
 for module in node-pty @parcel/watcher; do
-  mkdir -p "$prefix/lib/node_modules/bb-app/node_modules/$module"
-  printf '%s\n' 'module.exports = {};' >"$prefix/lib/node_modules/bb-app/node_modules/$module/index.js"
+  mkdir -p "$prefix/lib/node_modules/room-runtime/node_modules/$module"
+  printf '%s\n' 'module.exports = {};' >"$prefix/lib/node_modules/room-runtime/node_modules/$module/index.js"
 done
 `,
   );
@@ -249,7 +249,7 @@ function writeEnrollingRoomApp(
   statusServerUrl?: string,
 ): void {
   writeExecutable(
-    join(fixture.binDir, "bb-app"),
+    join(fixture.binDir, "room-runtime"),
     createEnrollingRoomAppScript({ hostId, invocationPath, statusServerUrl }),
   );
   writeNpmInstallingFixtureRoomApp(fixture);
@@ -341,21 +341,21 @@ exec '${process.execPath}' "$@"
 
   it("stops and uninstalls an owned Linux service through installer flags", () => {
     const fixture = createFixture();
-    mkdirSync(join(fixture.homeDir, ".bb-machines", "owned"), {
+    mkdirSync(join(fixture.homeDir, ".cloudroom-machines", "owned"), {
       recursive: true,
     });
     const dataDir = realpathSync(
-      join(fixture.homeDir, ".bb-machines", "owned"),
+      join(fixture.homeDir, ".cloudroom-machines", "owned"),
     );
     writeJoinedState({ ...fixture, dataDir });
     writeFileSync(join(dataDir, "host-daemon-port"), "40000\n");
     const serviceDir = join(fixture.homeDir, ".config", "systemd", "user");
-    const serviceName = "bb-host-daemon-machine-getbb-app-host-test.service";
+    const serviceName = "cloudroom-host-daemon-machine-cloudroom-dev-host-test.service";
     const servicePath = join(serviceDir, serviceName);
     mkdirSync(serviceDir, { recursive: true });
     writeFileSync(
       servicePath,
-      `[Service]\nEnvironment="BB_DATA_DIR=${dataDir}"\n`,
+      `[Service]\nEnvironment="ROOM_DATA_DIR=${dataDir}"\n`,
     );
     writeExecutable(
       join(fixture.binDir, "uname"),
@@ -403,13 +403,13 @@ exec '${process.execPath}' "$@"
 
   it("stops a clashing install before touching the old detached daemon's folder (#1027)", () => {
     const home = createFixture();
-    mkdirSync(join(home.homeDir, ".bb-machines", "machine.getbb.app"), {
+    mkdirSync(join(home.homeDir, ".cloudroom-machines", "machine.cloudroom.dev"), {
       recursive: true,
     });
     const fixture = {
       ...home,
       dataDir: realpathSync(
-        join(home.homeDir, ".bb-machines", "machine.getbb.app"),
+        join(home.homeDir, ".cloudroom-machines", "machine.cloudroom.dev"),
       ),
     };
     writeCurlArtifactMock(fixture, 200);
@@ -422,7 +422,7 @@ exec '${process.execPath}' "$@"
       runScript(
         [...JOIN_ARGS.slice(0, 3), hostId, ...JOIN_ARGS.slice(4)],
         fixture,
-        { BB_INSTALL_SKIP_SERVICE: "1" },
+        { ROOM_INSTALL_SKIP_SERVICE: "1" },
       );
     const pidPath = join(fixture.dataDir, "install-daemon.pid");
     expect(install("host-old").status).toBe(0);
@@ -433,7 +433,7 @@ exec '${process.execPath}' "$@"
       const clash = install("host-new");
       expect(clash.status).toBe(1);
       expect(clash.stderr).toContain(
-        "Remove host-old in Settings → Machines, then run this here and try again: curl -q -fsSg 'https://machine.getbb.app/install.sh' | sh -s -- --uninstall --host-id 'host-old'",
+        "Remove host-old in Settings → Machines, then run this here and try again: curl -q -fsSg 'https://machine.cloudroom.dev/install.sh' | sh -s -- --uninstall --host-id 'host-old'",
       );
       expect(readFileSync(portPath, "utf8")).toBe(port);
       // No systemd here: a detached uninstall must not need it.
@@ -494,7 +494,7 @@ exec '${process.execPath}' "$@"
     const fixture = createFixture();
     writeServerInstallTools(fixture, 200);
     writeExecutable(join(fixture.binDir, "npm"), "#!/bin/sh\nexit 19\n");
-    runScript(JOIN_ARGS, fixture, { BB_INSTALL_SKIP_SERVICE: "1" });
+    runScript(JOIN_ARGS, fixture, { ROOM_INSTALL_SKIP_SERVICE: "1" });
     const shim = join(fixture.homeDir, ".local", "bin", "room-cli");
     // A rerun adds the marker line to an older wrapper (#2430).
     const marked = readFileSync(shim, "utf8");
@@ -503,11 +503,11 @@ exec '${process.execPath}' "$@"
       shim,
       marked.replace(/\n# Cloudroom machine installer.*/u, ""),
     );
-    runScript(JOIN_ARGS, fixture, { BB_INSTALL_SKIP_SERVICE: "1" });
+    runScript(JOIN_ARGS, fixture, { ROOM_INSTALL_SKIP_SERVICE: "1" });
     expect(readFileSync(shim, "utf8")).toBe(marked);
     const olderCli = join(
       fixture.homeDir,
-      ".bb-machines",
+      ".cloudroom-machines",
       "older",
       "npm",
       "bin",
@@ -530,7 +530,7 @@ exec '${process.execPath}' "$@"
     expect(explicit.stdout).toBe(fixture.dataDir);
     writeExecutable(installedCli, "#!/bin/sh\necho current-installation\n");
     const env = createScriptEnv(fixture, {});
-    delete env.BB_DATA_DIR;
+    delete env.ROOM_DATA_DIR;
     const selected = spawnSync(shim, ["machine", "enroll"], {
       env,
       encoding: "utf8",
@@ -544,13 +544,13 @@ exec '${process.execPath}' "$@"
     writeServerInstallTools(fixture, 200);
     writeExecutable(join(fixture.binDir, "npm"), "#!/bin/sh\nexit 19\n");
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("Could not install bb-app");
+    expect(result.stderr).toContain("Could not install room-runtime");
     expect(
       readdirSync(fixture.dataDir).filter((name) =>
-        name.startsWith("bb-app-download"),
+        name.startsWith("room-runtime-download"),
       ),
     ).toEqual([]);
     const shim = join(fixture.homeDir, ".local", "bin", "room-cli");
@@ -617,12 +617,12 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
         );
       }
       const result = runScript(["--bootstrap-env", "TEST_BUNDLE"], fixture, {
-        BB_INSTALL_SKIP_SERVICE: container ? "0" : "1",
+        ROOM_INSTALL_SKIP_SERVICE: container ? "0" : "1",
         TMPDIR: tempDir,
         TEST_BUNDLE: JSON.stringify({
           hostId: "host-test",
-          serverUrl: "https://machine.getbb.app",
-          headers: { "x-bb-connect-machine": "relay-key-test" },
+          serverUrl: "https://machine.cloudroom.dev",
+          headers: { "x-room-connect-machine": "relay-key-test" },
           credential: "private-bootstrap-test",
           expiresAt: Date.now() + 60_000,
         }),
@@ -640,7 +640,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
           "private-bootstrap-test",
         );
         expect(readFileSync(join(fixture.dataDir, "curl-stdin"), "utf8")).toBe(
-          'header = "x-bb-connect-machine: relay-key-test"\n',
+          'header = "x-room-connect-machine: relay-key-test"\n',
         );
         expect(
           readFileSync(join(fixture.dataDir, "curl-key-files"), "utf8"),
@@ -675,7 +675,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     writeCurlArtifactMock(fixture, 200);
     writeEnrollingRoomApp(fixture, invocationPath);
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(
@@ -697,7 +697,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
       "--host-id",
       "host-test",
       "--server-url",
-      "https://machine.getbb.app",
+      "https://machine.cloudroom.dev",
     ]);
     expect(
       JSON.parse(readFileSync(join(fixture.dataDir, "auth.json"), "utf8")),
@@ -717,7 +717,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     writeJoinedState(fixture);
 
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(result.status, result.stderr).toBe(0);
@@ -730,7 +730,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
         "--host-daemon-port",
         readFileSync(join(fixture.dataDir, "host-daemon-port"), "utf8").trim(),
         "--server-url",
-        "https://machine.getbb.app",
+        "https://machine.cloudroom.dev",
       ]);
     } finally {
       if (existsSync(daemonPidPath)) {
@@ -759,7 +759,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
         "http://localhost:20101",
       ],
       fixture,
-      { BB_INSTALL_SKIP_SERVICE: "1" },
+      { ROOM_INSTALL_SKIP_SERVICE: "1" },
     );
 
     expect(result.status, result.stderr).toBe(0);
@@ -769,12 +769,12 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     process.kill(daemonPid, "SIGTERM");
   });
 
-  it("installs the server tarball even when a same-version bb-app is on PATH", () => {
+  it("installs the server tarball even when a same-version room-runtime is on PATH", () => {
     const fixture = createFixture();
     writeServerInstallTools(fixture, 200);
-    writeExecutable(join(fixture.binDir, "bb-app"), "#!/bin/sh\nexit 99\n");
+    writeExecutable(join(fixture.binDir, "room-runtime"), "#!/bin/sh\nexit 99\n");
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(result.status, result.stderr).toBe(0);
@@ -783,7 +783,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
       "utf8",
     );
     expect(npmInvocation).toMatch(
-      /^install -g --allow-scripts=better-sqlite3,node-pty,@parcel\/watcher --prefix \/.*\/data\/npm \/.*\/data\/bb-app-download\.[^/]+\/bb-app\.tgz$/mu,
+      /^install -g --allow-scripts=better-sqlite3,node-pty,@parcel\/watcher --prefix \/.*\/data\/npm \/.*\/data\/room-runtime-download\.[^/]+\/room-runtime\.tgz$/mu,
     );
     const daemonPid = Number(
       readFileSync(join(fixture.dataDir, "install-daemon.pid"), "utf8"),
@@ -791,11 +791,11 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     process.kill(daemonPid, "SIGTERM");
   });
 
-  it("prefers the server-matched tarball when bb-app is absent", () => {
+  it("prefers the server-matched tarball when room-runtime is absent", () => {
     const fixture = createFixture();
     writeServerInstallTools(fixture, 200);
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(result.status, result.stderr).toBe(0);
@@ -806,34 +806,34 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     // npm runs the package's install scripts outside any sandbox, so the
     // package waits in the data folder, never the OS temp folder.
     expect(npmInvocation).toMatch(
-      /^install -g --allow-scripts=better-sqlite3,node-pty,@parcel\/watcher --prefix \/.*\/data\/npm \/.*\/data\/bb-app-download\.[^/]+\/bb-app\.tgz$/mu,
+      /^install -g --allow-scripts=better-sqlite3,node-pty,@parcel\/watcher --prefix \/.*\/data\/npm \/.*\/data\/room-runtime-download\.[^/]+\/room-runtime\.tgz$/mu,
     );
     expect(
       readdirSync(fixture.dataDir).filter((name) =>
-        name.startsWith("bb-app-download"),
+        name.startsWith("room-runtime-download"),
       ),
     ).toEqual([]);
-    expect(npmInvocation).not.toContain("bb-app\n");
+    expect(npmInvocation).not.toContain("room-runtime\n");
     expect(readFileSync(join(fixture.dataDir, "curl.log"), "utf8")).toContain(
       "--silent --show-error --location --connect-timeout 10 --max-time 300 --retry 3",
     );
     expect(result.stdout).toContain(
-      "Setting up this machine as host-test for https://machine.getbb.app",
+      "Setting up this machine as host-test for https://machine.cloudroom.dev",
     );
     expect(result.stdout).toContain("\n  Cloudroom machine setup\n\n");
     expect(result.stdout).toContain(
-      "  ○  Setting up this machine as host-test for https://machine.getbb.app",
+      "  ○  Setting up this machine as host-test for https://machine.cloudroom.dev",
     );
     expect(result.stdout).toContain(
-      "Downloading the server's bb-app package (timeout: 5 minutes)",
+      "Downloading the server's room-runtime package (timeout: 5 minutes)",
     );
     expect(result.stdout).toContain(
-      "  ✓  Downloaded the server's bb-app package",
+      "  ✓  Downloaded the server's room-runtime package",
     );
     expect(result.stdout).toContain(
-      "  ○  Installing the server's bb-app build",
+      "  ○  Installing the server's room-runtime build",
     );
-    expect(result.stdout).toContain("  ✓  Installed the server's bb-app build");
+    expect(result.stdout).toContain("  ✓  Installed the server's room-runtime build");
     expect(result.stdout).toContain(
       "Waiting for the temporary host daemon to connect",
     );
@@ -849,7 +849,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     writeServerInstallTools(fixture, 200, FIXTURE_ARTIFACT_DIGEST, 1);
 
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(result.status, result.stderr).toBe(0);
@@ -858,7 +858,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
         .trim()
         .split("\n"),
     ).toEqual(["504", "200"]);
-    expect(result.stdout).toContain("Downloaded the server's bb-app package");
+    expect(result.stdout).toContain("Downloaded the server's room-runtime package");
     const daemonPid = Number(
       readFileSync(join(fixture.dataDir, "install-daemon.pid"), "utf8"),
     );
@@ -869,12 +869,12 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     const fixture = createFixture();
     writeServerInstallTools(fixture, 200);
     const first = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
     expect(first.status, first.stderr).toBe(0);
 
     const second = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(second.status, second.stderr).toBe(0);
@@ -901,7 +901,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     writeServerInstallTools(fixture, 200, "a".repeat(64));
 
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(result.status).toBe(1);
@@ -927,19 +927,19 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
 
   it("never falls back to other software when the server has no package", () => {
     const fixture = createFixture();
-    const pathRoomAppRan = join(fixture.dataDir, "path-bb-app-ran");
+    const pathRoomAppRan = join(fixture.dataDir, "path-room-runtime-ran");
     writeServerInstallTools(fixture, 404);
     writeExecutable(
-      join(fixture.binDir, "bb-app"),
+      join(fixture.binDir, "room-runtime"),
       `#!/bin/sh\n: >"${pathRoomAppRan}"\n`,
     );
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      "Could not download the server's bb-app package",
+      "Could not download the server's room-runtime package",
     );
     expect(existsSync(join(fixture.dataDir, "npm.log"))).toBe(false);
     expect(existsSync(pathRoomAppRan)).toBe(false);
@@ -949,13 +949,13 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     const fixture = createFixture();
     writeServerInstallTools(fixture, 200);
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
       FAKE_NPM_SKIP_NATIVE_MODULES: "1",
     });
 
     expect(result.status, result.stderr).toBe(1);
     expect(result.stderr).toContain(
-      "npm installed bb-app, but its host native add-ons (node-pty, @parcel/watcher) did not load.",
+      "npm installed room-runtime, but its host native add-ons (node-pty, @parcel/watcher) did not load.",
     );
     expect(result.stderr).toContain(
       "npm_config_allow_scripts=better-sqlite3,node-pty,@parcel/watcher",
@@ -963,18 +963,18 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     expect(existsSync(join(fixture.dataDir, "install-daemon.pid"))).toBe(false);
   });
 
-  it("defaults the data dir to a per-server directory under ~/.bb-machines", () => {
+  it("defaults the data dir to a per-server directory under ~/.cloudroom-machines", () => {
     const fixture = createFixture();
     writeServerInstallTools(fixture, 200);
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_DATA_DIR: "",
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_DATA_DIR: "",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(result.status, result.stderr).toBe(0);
     const defaultDataDir = join(
       fixture.homeDir,
-      ".bb-machines/machine.getbb.app",
+      ".cloudroom-machines/machine.cloudroom.dev",
     );
     expect(
       JSON.parse(readFileSync(join(defaultDataDir, "auth.json"), "utf8")),
@@ -985,14 +985,43 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     process.kill(daemonPid, "SIGTERM");
   });
 
+  it("reuses an existing legacy ~/.bb-machines/<host> enrollment instead of creating a duplicate install", () => {
+    const fixture = createFixture();
+    writeServerInstallTools(fixture, 200);
+    const legacyDataDir = join(
+      fixture.homeDir,
+      ".bb-machines/machine.cloudroom.dev",
+    );
+    mkdirSync(legacyDataDir, { recursive: true });
+    writeFileSync(
+      join(legacyDataDir, "auth.json"),
+      JSON.stringify({ hostId: "host-test", hostKey: "secret", hostType: "persistent" }),
+    );
+    writeFileSync(
+      join(legacyDataDir, "config.json"),
+      JSON.stringify({ serverUrl: "https://machine.cloudroom.dev" }),
+    );
+    const result = runScript(JOIN_ARGS, fixture, {
+      ROOM_DATA_DIR: "",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(existsSync(join(fixture.homeDir, ".cloudroom-machines/machine.cloudroom.dev"))).toBe(false);
+    const daemonPid = Number(
+      readFileSync(join(legacyDataDir, "install-daemon.pid"), "utf8"),
+    );
+    process.kill(daemonPid, "SIGTERM");
+  });
+
   it("refuses a data dir enrolled for a different host instead of faking success", () => {
     const fixture = createFixture();
     writeCurlArtifactMock(fixture, 200);
-    writeExecutable(join(fixture.binDir, "bb-app"), "#!/bin/sh\nexit 99\n");
+    writeExecutable(join(fixture.binDir, "room-runtime"), "#!/bin/sh\nexit 99\n");
     writeNpmInstallingFixtureRoomApp(fixture);
-    writeJoinedState(fixture, "https://machine.getbb.app", "host-other");
+    writeJoinedState(fixture, "https://machine.cloudroom.dev", "host-other");
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(result.status).toBe(1);
@@ -1027,7 +1056,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
 
     try {
       const result = runScript(JOIN_ARGS, fixture, {
-        BB_INSTALL_SKIP_SERVICE: "1",
+        ROOM_INSTALL_SKIP_SERVICE: "1",
       });
 
       expect(result.status, result.stderr).toBe(0);
@@ -1056,7 +1085,7 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     const fixture = createFixture();
     writeCurlArtifactMock(fixture, 200);
     writeExecutable(
-      join(fixture.binDir, "bb-app"),
+      join(fixture.binDir, "room-runtime"),
       `#!/usr/bin/env node
 setInterval(() => {}, 1000);
 `,
@@ -1065,7 +1094,7 @@ setInterval(() => {}, 1000);
     writeExecutable(join(fixture.binDir, "sleep"), "#!/bin/sh\nexit 0\n");
 
     const result = runScript(JOIN_ARGS, fixture, {
-      BB_INSTALL_SKIP_SERVICE: "1",
+      ROOM_INSTALL_SKIP_SERVICE: "1",
     });
 
     expect(result.status).toBe(1);
@@ -1099,7 +1128,7 @@ if [ "$1" = bootout ] && [ -f "${join(fixture.dataDir, "service-daemon.pid")}" ]
 fi
 if [ "$1" = bootstrap ]; then
   port=$(sed -n '1p' "${join(fixture.dataDir, "host-daemon-port")}")
-  BB_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/bb-app")}" host-daemon --host-daemon-port "$port" --server-url https://machine.getbb.app >/dev/null 2>&1 &
+  ROOM_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/room-runtime")}" host-daemon --host-daemon-port "$port" --server-url https://machine.cloudroom.dev >/dev/null 2>&1 &
   echo $! >"${join(fixture.dataDir, "service-daemon.pid")}"
   printf 'start\n' >>"${join(fixture.dataDir, "launchctl-starts.log")}"
 fi
@@ -1118,7 +1147,7 @@ fi
         "--host-id",
         "host-test",
         "--server",
-        "https://machine.getbb.app",
+        "https://machine.cloudroom.dev",
       ],
       fixture,
     );
@@ -1135,23 +1164,23 @@ fi
     expect(secondResult.status, secondResult.stderr).toBe(0);
     expect(secondResult.stdout).toContain("already joined");
     expect(secondResult.stdout).toContain("  ●  Cloudroom machine is ready");
-    expect(secondResult.stdout).toContain("server  https://machine.getbb.app");
+    expect(secondResult.stdout).toContain("server  https://machine.cloudroom.dev");
     expect(secondResult.stdout).toContain(
       "service " +
         join(
           fixture.homeDir,
-          "Library/LaunchAgents/app.getbb.host-daemon.machine-getbb-app-host-test.plist",
+          "Library/LaunchAgents/dev.cloudroom.host-daemon.machine-cloudroom-dev-host-test.plist",
         ),
     );
     const plist = readFileSync(
       join(
         fixture.homeDir,
-        "Library/LaunchAgents/app.getbb.host-daemon.machine-getbb-app-host-test.plist",
+        "Library/LaunchAgents/dev.cloudroom.host-daemon.machine-cloudroom-dev-host-test.plist",
       ),
       "utf8",
     );
     expect(plist).toContain(
-      "<string>app.getbb.host-daemon.machine-getbb-app-host-test</string>",
+      "<string>dev.cloudroom.host-daemon.machine-cloudroom-dev-host-test</string>",
     );
     expect(plist).toContain("<key>RunAtLoad</key><true/>");
     expect(plist).toContain("<key>KeepAlive</key><true/>");
@@ -1164,13 +1193,13 @@ fi
     expect(plist).toContain(
       `<string>--host-daemon-port</string>\n    <string>${selectedPort}</string>`,
     );
-    expect(plist).toContain("<string>https://machine.getbb.app</string>");
+    expect(plist).toContain("<string>https://machine.cloudroom.dev</string>");
     expect(plist).toContain(
-      `<key>BB_APP_NPM_PREFIX</key><string>${realpathSync(fixture.dataDir)}/npm</string>`,
+      `<key>ROOM_APP_NPM_PREFIX</key><string>${realpathSync(fixture.dataDir)}/npm</string>`,
     );
     const serviceFile = join(
       fixture.homeDir,
-      "Library/LaunchAgents/app.getbb.host-daemon.machine-getbb-app-host-test.plist",
+      "Library/LaunchAgents/dev.cloudroom.host-daemon.machine-cloudroom-dev-host-test.plist",
     );
     const domain = `gui/${process.getuid?.()}`;
     expect(readFileSync(join(fixture.dataDir, "launchctl.log"), "utf8")).toBe(
@@ -1190,14 +1219,14 @@ fi
     mkdirSync(serviceDir, { recursive: true });
     const legacyServiceFile = join(
       serviceDir,
-      "app.getbb.host-daemon.machine-getbb-app.plist",
+      "app.getbb.host-daemon.machine-cloudroom-dev.plist",
     );
     writeFileSync(join(fixture.dataDir, "host-daemon-port"), "45123\n");
     writeFileSync(
       legacyServiceFile,
       `<plist><dict>
 <key>ProgramArguments</key><array><string>host-daemon</string><string>--host-daemon-port</string><string>45123</string></array>
-<key>EnvironmentVariables</key><dict><key>BB_DATA_DIR</key><string>${fixture.dataDir}</string></dict>
+<key>EnvironmentVariables</key><dict><key>ROOM_DATA_DIR</key><string>${fixture.dataDir}</string></dict>
 </dict></plist>
 `,
     );
@@ -1206,7 +1235,7 @@ fi
       `#!/bin/sh
 printf '%s\n' "$*" >>"${join(fixture.dataDir, "launchctl.log")}"
 if [ "$1" = bootstrap ]; then
-  BB_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/bb-app")}" host-daemon --host-daemon-port 45123 --server-url https://machine.getbb.app >/dev/null 2>&1 &
+  ROOM_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/room-runtime")}" host-daemon --host-daemon-port 45123 --server-url https://machine.cloudroom.dev >/dev/null 2>&1 &
   echo $! >"${join(fixture.dataDir, "service-daemon.pid")}"
 fi
 `,
@@ -1218,10 +1247,10 @@ fi
     expect(existsSync(legacyServiceFile)).toBe(false);
     expect(
       readdirSync(serviceDir).filter((file) => file.endsWith(".plist")),
-    ).toEqual(["app.getbb.host-daemon.machine-getbb-app-host-test.plist"]);
+    ).toEqual(["dev.cloudroom.host-daemon.machine-cloudroom-dev-host-test.plist"]);
     const serviceFile = join(
       serviceDir,
-      "app.getbb.host-daemon.machine-getbb-app-host-test.plist",
+      "dev.cloudroom.host-daemon.machine-cloudroom-dev-host-test.plist",
     );
     const domain = `gui/${process.getuid?.()}`;
     expect(readFileSync(join(fixture.dataDir, "launchctl.log"), "utf8")).toBe(
@@ -1249,7 +1278,7 @@ fi
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      "Could not register the Cloudroom host-daemon launch agent app.getbb.host-daemon.machine-getbb-app-host-test.",
+      "Could not register the Cloudroom host-daemon launch agent dev.cloudroom.host-daemon.machine-cloudroom-dev-host-test.",
     );
     expect(result.stderr).toContain("launchctl: fixture bootstrap failure");
   });
@@ -1271,7 +1300,7 @@ printf '%s\n' "$*" >>"${join(fixture.dataDir, "launchctl.log")}"
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
-      "The Cloudroom host-daemon launch agent started but did not connect to https://machine.getbb.app.",
+      "The Cloudroom host-daemon launch agent started but did not connect to https://machine.cloudroom.dev.",
     );
     expect(result.stderr).toContain(
       `See ${fixture.dataDir}/logs/launchd.log for the daemon error.`,
@@ -1290,9 +1319,9 @@ printf '%s\n' "$*" >>"${join(fixture.dataDir, "launchctl.log")}"
       join(fixture.binDir, "systemctl"),
       `#!/bin/sh
 printf '%s\n' "$*" >>"${join(fixture.dataDir, "systemctl.log")}"
-if [ "$*" = "--user restart bb-host-daemon-machine-getbb-app-host-test.service" ]; then
+if [ "$*" = "--user restart cloudroom-host-daemon-machine-cloudroom-dev-host-test.service" ]; then
   port=$(sed -n '1p' "${join(fixture.dataDir, "host-daemon-port")}")
-  BB_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/bb-app")}" host-daemon --host-daemon-port "$port" --server-url https://machine.getbb.app >/dev/null 2>&1 &
+  ROOM_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/room-runtime")}" host-daemon --host-daemon-port "$port" --server-url https://machine.cloudroom.dev >/dev/null 2>&1 &
   echo $! >"${join(fixture.dataDir, "service-daemon.pid")}"
 fi
 `,
@@ -1305,7 +1334,7 @@ fi
         "--host-id",
         "host-test",
         "--server",
-        "https://machine.getbb.app",
+        "https://machine.cloudroom.dev",
       ],
       fixture,
     );
@@ -1318,7 +1347,7 @@ fi
     const unit = readFileSync(
       join(
         fixture.homeDir,
-        ".config/systemd/user/bb-host-daemon-machine-getbb-app-host-test.service",
+        ".config/systemd/user/cloudroom-host-daemon-machine-cloudroom-dev-host-test.service",
       ),
       "utf8",
     );
@@ -1327,13 +1356,13 @@ fi
       "utf8",
     ).trim();
     expect(unit).toContain(
-      `host-daemon --auto-update --host-daemon-port "${selectedPort}" --server-url "https://machine.getbb.app"`,
+      `host-daemon --auto-update --host-daemon-port "${selectedPort}" --server-url "https://machine.cloudroom.dev"`,
     );
     expect(unit).toContain(
-      `Environment="BB_APP_NPM_PREFIX=${realpathSync(fixture.dataDir)}/npm"`,
+      `Environment="ROOM_APP_NPM_PREFIX=${realpathSync(fixture.dataDir)}/npm"`,
     );
     expect(readFileSync(join(fixture.dataDir, "systemctl.log"), "utf8")).toBe(
-      "--user daemon-reload\n--user enable bb-host-daemon-machine-getbb-app-host-test.service\n--user restart bb-host-daemon-machine-getbb-app-host-test.service\n",
+      "--user daemon-reload\n--user enable cloudroom-host-daemon-machine-cloudroom-dev-host-test.service\n--user restart cloudroom-host-daemon-machine-cloudroom-dev-host-test.service\n",
     );
   });
 
@@ -1355,9 +1384,9 @@ fi
         join(fixture.binDir, "systemctl"),
         `#!/bin/sh
 printf '%s\n' "$*" >>"${join(fixture.dataDir, "systemctl.log")}"
-if [ "$*" = "${scope} restart bb-host-daemon-machine-getbb-app-host-test.service" ]; then
+if [ "$*" = "${scope} restart cloudroom-host-daemon-machine-cloudroom-dev-host-test.service" ]; then
   port=$(sed -n '1p' "${join(fixture.dataDir, "host-daemon-port")}")
-  BB_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/bb-app")}" host-daemon --host-daemon-port "$port" --server-url https://machine.getbb.app >/dev/null 2>&1 &
+  ROOM_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/room-runtime")}" host-daemon --host-daemon-port "$port" --server-url https://machine.cloudroom.dev >/dev/null 2>&1 &
   echo $! >"${join(fixture.dataDir, "service-daemon.pid")}"
 fi
 `,
@@ -1370,7 +1399,7 @@ fi
           "--host-id",
           "host-test",
           "--server",
-          "https://machine.getbb.app",
+          "https://machine.cloudroom.dev",
         ],
         fixture,
       );
@@ -1384,11 +1413,11 @@ fi
         container
           ? join(
               fixture.homeDir,
-              ".config/systemd/user/bb-host-daemon-machine-getbb-app-host-test.service",
+              ".config/systemd/user/cloudroom-host-daemon-machine-cloudroom-dev-host-test.service",
             )
           : join(
               fixture.dataDir,
-              "systemd/bb-host-daemon-machine-getbb-app-host-test.service",
+              "systemd/cloudroom-host-daemon-machine-cloudroom-dev-host-test.service",
             ),
         "utf8",
       );
@@ -1397,22 +1426,22 @@ fi
         "utf8",
       ).trim();
       expect(unit).toContain(
-        `host-daemon --auto-update --host-daemon-port "${selectedPort}" --server-url "https://machine.getbb.app"`,
+        `host-daemon --auto-update --host-daemon-port "${selectedPort}" --server-url "https://machine.cloudroom.dev"`,
       );
       expect(unit).toContain(
-        `Environment="BB_APP_NPM_PREFIX=${realpathSync(fixture.dataDir)}/npm"`,
+        `Environment="ROOM_APP_NPM_PREFIX=${realpathSync(fixture.dataDir)}/npm"`,
       );
       expect(unit).toContain(
         container ? "WantedBy=default.target" : "WantedBy=multi-user.target",
       );
       const enableUnit = container
-        ? "bb-host-daemon-machine-getbb-app-host-test.service"
+        ? "cloudroom-host-daemon-machine-cloudroom-dev-host-test.service"
         : join(
             realpathSync(fixture.dataDir),
-            "systemd/bb-host-daemon-machine-getbb-app-host-test.service",
+            "systemd/cloudroom-host-daemon-machine-cloudroom-dev-host-test.service",
           );
       expect(readFileSync(join(fixture.dataDir, "systemctl.log"), "utf8")).toBe(
-        `${scope} daemon-reload\n${scope} enable ${enableUnit}\n${scope} restart bb-host-daemon-machine-getbb-app-host-test.service\n`,
+        `${scope} daemon-reload\n${scope} enable ${enableUnit}\n${scope} restart cloudroom-host-daemon-machine-cloudroom-dev-host-test.service\n`,
       );
     },
   );
@@ -1426,22 +1455,22 @@ fi
     mkdirSync(serviceDir, { recursive: true });
     const legacyServiceFile = join(
       serviceDir,
-      "bb-host-daemon-machine-getbb-app.service",
+      "bb-host-daemon-machine-cloudroom-dev.service",
     );
     writeFileSync(join(fixture.dataDir, "host-daemon-port"), "45123\n");
     writeFileSync(
       legacyServiceFile,
       `[Service]
-ExecStart="node" "bb-app" host-daemon --auto-update --host-daemon-port "45123" --server-url "https://machine.getbb.app"
-Environment="BB_DATA_DIR=${fixture.dataDir}"
+ExecStart="node" "bb-app" host-daemon --auto-update --host-daemon-port "45123" --server-url "https://machine.cloudroom.dev"
+Environment="ROOM_DATA_DIR=${fixture.dataDir}"
 `,
     );
     writeExecutable(
       join(fixture.binDir, "systemctl"),
       `#!/bin/sh
 printf '%s\n' "$*" >>"${join(fixture.dataDir, "systemctl.log")}"
-if [ "$*" = "--user restart bb-host-daemon-machine-getbb-app-host-test.service" ]; then
-  BB_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/bb-app")}" host-daemon --host-daemon-port 45123 --server-url https://machine.getbb.app >/dev/null 2>&1 &
+if [ "$*" = "--user restart cloudroom-host-daemon-machine-cloudroom-dev-host-test.service" ]; then
+  ROOM_DATA_DIR="${fixture.dataDir}" "${join(fixture.dataDir, "npm/bin/room-runtime")}" host-daemon --host-daemon-port 45123 --server-url https://machine.cloudroom.dev >/dev/null 2>&1 &
   echo $! >"${join(fixture.dataDir, "service-daemon.pid")}"
 fi
 `,
@@ -1453,9 +1482,9 @@ fi
     expect(existsSync(legacyServiceFile)).toBe(false);
     expect(
       readdirSync(serviceDir).filter((file) => file.endsWith(".service")),
-    ).toEqual(["bb-host-daemon-machine-getbb-app-host-test.service"]);
+    ).toEqual(["cloudroom-host-daemon-machine-cloudroom-dev-host-test.service"]);
     expect(readFileSync(join(fixture.dataDir, "systemctl.log"), "utf8")).toBe(
-      "--user disable --now bb-host-daemon-machine-getbb-app.service\n--user daemon-reload\n--user enable bb-host-daemon-machine-getbb-app-host-test.service\n--user restart bb-host-daemon-machine-getbb-app-host-test.service\n",
+      "--user disable --now bb-host-daemon-machine-cloudroom-dev.service\n--user daemon-reload\n--user enable cloudroom-host-daemon-machine-cloudroom-dev-host-test.service\n--user restart cloudroom-host-daemon-machine-cloudroom-dev-host-test.service\n",
     );
   });
 });

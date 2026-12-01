@@ -36,6 +36,8 @@ import {
   inArray,
   isNull,
   max,
+  notExists,
+  or,
   sql,
   type SQLWrapper,
 } from "drizzle-orm";
@@ -79,6 +81,8 @@ export interface ChildThreadTurnNotificationBatchItem {
    */
   continued?: { failureSequence: number };
   failureReason?: string | null;
+  /** Reported by the server for a Local child, not by the Cloud hook (#2887). */
+  local?: true;
   /** The recorded stop that ended an interrupted turn, read at flush (#1159). */
   interruption?: SystemThreadInterruptedEventData | null;
   /** Messages the stop ended the child before it read (#2137). */
@@ -131,6 +135,8 @@ interface QueueChildThreadTurnNotificationArgs {
   /** The turn that just ended; its reply is the only one worth reporting. */
   turnId?: string;
   turnStatus: ThreadEventTurnStatus;
+  /** Reported by the Cloud runtime's hook: the server doesn't own that turn's events (#2887). */
+  cloud?: true;
 }
 
 interface QueueChildThreadNeedsAttentionNotificationArgs {
@@ -208,11 +214,12 @@ const CHILD_THREAD_CONTINUED_GUIDANCE =
   "Don't start a replacement; it will report again when it finishes.";
 const CHILD_THREAD_BATCH_CONTINUED_GUIDANCE =
   "Don't start replacements for threads that continued; they will report again when they finish.";
-/** The last report each child's parent got (#1395): its reply's hash (null for none), where its turn started, and whether work still ran or it failed. */
+/** The last report each child's parent got (#1395): its reply's hash ("empty" for an empty reply, null for none), where its turn started, whether work still ran or it failed, and, for an empty reply, whether the child was Local (#2887). */
 const lastChildReports = new Map<
   string,
   {
     failed: boolean;
+    local: boolean;
     parentThreadId: string;
     reply: string | null;
     since: number;
@@ -1045,11 +1052,16 @@ export interface ChildTurnReport {
   failure?: string | null | undefined;
   /** Background commands or workflows still ran when it ended (#862). */
   waiting?: boolean;
+  /** The turn ran Local and the server reported it (#2887). */
+  local?: boolean;
 }
 
 /** Whitespace is ignored and nothing else is (#1395). */
 const words = (text: string | null | undefined) =>
   text?.trim().split(/\s+/u).join(" ") ?? "";
+
+/** A completed turn's empty reply: a repeat only when the child did nothing else either (#2887). */
+const EMPTY_REPLY_KEY = "empty";
 
 function replyKey(report: ChildTurnReport): string | null {
   const text =
@@ -1058,15 +1070,94 @@ function replyKey(report: ChildTurnReport): string | null {
       : report.turnStatus === "failed" && words(report.failure)
         ? `failed\n${words(report.failure)}`
         : "";
-  return text ? createHash("sha256").update(text).digest("hex") : null;
+  if (!text) return report.turnStatus === "completed" ? EMPTY_REPLY_KEY : null;
+  return createHash("sha256").update(text).digest("hex");
+}
+
+/**
+ * Whether a Local child, Local at its last report too, got no message and
+ * finished no tool, background task, or delegation after event `since`, and
+ * has no delegation still open (#2887). A Cloud child never counts as idle: a
+ * rewind there reuses event numbers, and its reports can miss a relayed parent
+ * message or pending work.
+ */
+function isIdleLocalChild(
+  db: DbConnection,
+  childThreadId: string,
+  last: { local: boolean; since: number },
+): boolean {
+  if (!last.local) return false;
+  if (getThread(db, childThreadId)?.executionTarget !== "local") return false;
+  // Two queries, so each uses its own index on a long thread.
+  const acted = db
+    .select({ sequence: events.sequence })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, childThreadId),
+        sql`${events.sequence} > ${last.since}`,
+        or(
+          // Any sender: a cold start can save a parent's message without its ID.
+          eq(events.type, "client/turn/requested"),
+          and(
+            inArray(events.type, [
+              "item/completed",
+              "item/backgroundTask/completed",
+              "item/delegation/completed",
+            ]),
+            sql`${events.itemKind} NOT IN ('agentMessage', 'reasoning', 'userMessage')`,
+          ),
+          and(
+            eq(events.itemKind, "delegation"),
+            inArray(events.type, ["item/started", "item/delegation/progress"]),
+          ),
+        ),
+      ),
+    )
+    .limit(1)
+    .get();
+  if (acted) return false;
+  const done = alias(events, "delegation_done");
+  // Open: no completion after it, so a reopened one counts too.
+  const open = db
+    .select({ sequence: events.sequence })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, childThreadId),
+        inArray(events.type, ["item/started", "item/delegation/progress"]),
+        eq(events.itemKind, "delegation"),
+        notExists(
+          db
+            .select({ sequence: done.sequence })
+            .from(done)
+            .where(
+              and(
+                eq(done.threadId, events.threadId),
+                inArray(done.type, [
+                  "item/completed",
+                  "item/delegation/completed",
+                ]),
+                eq(done.itemKind, "delegation"),
+                eq(done.itemId, events.itemId),
+                sql`${done.sequence} > ${events.sequence}`,
+              ),
+            ),
+        ),
+      ),
+    )
+    .limit(1)
+    .get();
+  return open === undefined;
 }
 
 /**
  * A finished turn whose reply repeats, word for word, the one its parent last
  * got ("No change.") tells it nothing new: it neither wakes the parent nor
  * shows in its chat (#1395). So does a failure with the same cause as the last
- * report (#700). Interruptions, a changed reply or cause, work still running,
- * and any turn after the parent messaged the child report.
+ * report (#700), and a Local child's second empty reply when no tool or task
+ * finished across both turns (#2887). Interruptions, a changed reply or cause,
+ * work still running, and any turn after the parent messaged the child report.
  */
 export function isRepeatedChildReport(
   db: DbConnection,
@@ -1082,7 +1173,10 @@ export function isRepeatedChildReport(
     !last.waiting &&
     last.parentThreadId === report.parentThreadId &&
     last.reply === key &&
-    !hasParentMessageSince(db, report, last.since),
+    !hasParentMessageSince(db, report, last.since) &&
+    (key !== EMPTY_REPLY_KEY ||
+      (report.local === true &&
+        isIdleLocalChild(db, report.childThreadId, last))),
   );
 }
 
@@ -1105,10 +1199,12 @@ export function rememberChildReport(
         .limit(1)
         .get()?.sequence
     : undefined;
+  const reply = replyKey(report);
   lastChildReports.set(report.childThreadId, {
     failed: report.turnStatus === "failed",
+    local: reply === EMPTY_REPLY_KEY && report.local === true,
     parentThreadId: report.parentThreadId,
-    reply: replyKey(report),
+    reply,
     // From the reported turn's start, so a message steered into it counts
     // too; without one, from now, never from the spawn prompt.
     since:
@@ -1235,9 +1331,11 @@ function findChildTell(
 ): ToldRequest | null {
   const report = childTurnReport(parentThreadId, item);
   const turnId = item.turnId;
+  const key = replyKey(report);
   if (
     item.turnStatus !== "completed" ||
-    !replyKey(report) ||
+    !key ||
+    key === EMPTY_REPLY_KEY ||
     report.waiting ||
     !turnId
   )
@@ -1373,6 +1471,7 @@ function childTurnReport(
     turnStatus: item.turnStatus,
     // A "continued" line is no failure of its own (#2255).
     failure: item.continued ? null : item.failureReason,
+    local: item.local === true,
     waiting:
       item.activeWorkflowCount + (item.activeBackgroundCommandCount ?? 0) > 0,
   };
@@ -1388,6 +1487,7 @@ function queueChildThreadTurnNotificationBatchItem(
     ...getChildThreadRunningTaskCounts(deps, args),
     childThread: args.childThread,
     failureReason: getChildThreadFailureReason(deps, args),
+    ...(args.cloud ? {} : { local: true as const }),
     ...(args.turnId === undefined ? {} : { turnId: args.turnId }),
     terminalOutput: getChildThreadCompletionOutput(deps, args),
     turnStatus: args.turnStatus,

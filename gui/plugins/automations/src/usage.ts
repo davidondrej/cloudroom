@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { CronExpressionParser } from "cron-parser";
 import { getAutomation, type Db } from "./data.js";
 import { LOOP_TEMPLATES } from "../templates.js";
@@ -10,7 +10,7 @@ import { LOOP_TEMPLATES } from "../templates.js";
 const WEEK_MS = 7 * 24 * 60 * 60_000;
 const LIMIT_NAMES: Record<string, string> = { "claude-code": "Claude", codex: "Codex" };
 
-type Sdk = Pick<BbPluginApi["sdk"], "cloudroom" | "system" | "threads">;
+type Sdk = Pick<RoomPluginApi["sdk"], "cloudroom" | "system" | "threads">;
 type Week = { usedPercent: number; start: number };
 export type LoopUsage = { limit: string; percents: Record<string, number> } | null;
 export type TemplateUsage = Record<string, { limit: string; percent: number }>;

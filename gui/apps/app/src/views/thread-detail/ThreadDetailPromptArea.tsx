@@ -66,7 +66,7 @@ import type {
   TimelineWorkflowWorkRow,
   UpdateThreadRequest,
 } from "@cloudroom/server-contract";
-import type { ExperimentalComposerSubmitOptions } from "@get-bb/plugin-sdk";
+import type { ExperimentalComposerSubmitOptions } from "@cloudroom/plugin-sdk";
 import type { ChildThreadPendingAttention } from "@/hooks/queries/child-thread-pending-interactions";
 import { ThreadPendingInteractionBanner } from "@/components/thread/pending-interactions/ThreadPendingInteractionBanner";
 import { isChatCardPluginInteraction } from "@/lib/plugin-slot-resolvers";

@@ -95,7 +95,7 @@ describe("desktop shell PATH loading", () => {
       {
         args: [
           "-ilc",
-          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$BB_TELEMETRY"',
+          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
         ],
         command: "/bin/zsh",
         timeoutMs: 4_000,
@@ -106,7 +106,7 @@ describe("desktop shell PATH loading", () => {
   it("imports telemetry opt-out variables from the login shell without overriding explicit ones", async () => {
     const env: NodeJS.ProcessEnv = {
       PATH: "/usr/bin:/bin",
-      BB_TELEMETRY: "true",
+      ROOM_TELEMETRY: "true",
     };
     const shellPath = "/opt/homebrew/bin:/usr/bin:/bin";
     const fakeSpawn = createFakeSpawn({
@@ -126,7 +126,7 @@ describe("desktop shell PATH loading", () => {
     expect(env.PATH).toBe(shellPath);
     expect(env.DO_NOT_TRACK).toBe("1");
     expect(env.CLOUDROOM_TELEMETRY).toBe("false");
-    expect(env.BB_TELEMETRY).toBe("true");
+    expect(env.ROOM_TELEMETRY).toBe("true");
   });
 
   it("leaves PATH alone in desktop dev mode", async () => {
@@ -216,7 +216,7 @@ describe("desktop shell PATH loading", () => {
       {
         args: [
           "-ilc",
-          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$BB_TELEMETRY"',
+          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
         ],
         command: "/usr/bin/fish",
         timeoutMs: 4_000,

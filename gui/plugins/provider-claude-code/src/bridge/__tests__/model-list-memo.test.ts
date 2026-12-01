@@ -3,9 +3,9 @@ import { describe, expect, it, vi } from "vitest";
 const readCliVersion = vi.hoisted(() =>
   vi.fn<(command: string) => Promise<string | null>>(),
 );
-vi.mock("@get-bb/plugin-sdk/provider-bridge", async (importOriginal) => ({
+vi.mock("@cloudroom/plugin-sdk/provider-bridge", async (importOriginal) => ({
   ...(await importOriginal<
-    typeof import("@get-bb/plugin-sdk/provider-bridge")
+    typeof import("@cloudroom/plugin-sdk/provider-bridge")
   >()),
   experimental_readCliVersion: readCliVersion,
 }));

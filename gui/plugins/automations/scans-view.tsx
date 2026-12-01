@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import { useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { showLoopError } from "./cloud-view";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -78,7 +78,7 @@ export function ScansTabLabel() {
 
 export function ScansView() {
   const rpc = useRpc<typeof automationRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [agents, setAgents] = useState<Agent[] | null>(null);
   const [plan, setPlan] = useState<string | null | undefined>(undefined);
   const [starting, setStarting] = useState<ScanKind | null>(null);

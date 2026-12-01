@@ -25,7 +25,7 @@ import {
   experimental_defineHostEntry,
   type ExperimentalHostRpcContext,
   type ExperimentalHostWorkerLease,
-} from "@get-bb/plugin-sdk/host";
+} from "@cloudroom/plugin-sdk/host";
 import { z } from "zod";
 import { hostContract, type AppIdentity, type HostStatus } from "./contract.js";
 import { inspectBrowserControl, openBrowserInspectPage } from "./browser-control.js";

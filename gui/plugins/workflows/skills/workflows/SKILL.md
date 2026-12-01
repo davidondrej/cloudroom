@@ -18,5 +18,5 @@ Write a self-contained JS script starting with `export const meta = { name, desc
 
 ## Running and inspecting
 
-Start with `bb_workflow_run` and emit the returned `previewDirective` once on its own line.
+Start with `room_workflow_run` and emit the returned `previewDirective` once on its own line.
 Inspect runs with `room-cli workflows status <run-id>` and `room-cli workflows history <run-id> --cursor 0 --limit 25`.

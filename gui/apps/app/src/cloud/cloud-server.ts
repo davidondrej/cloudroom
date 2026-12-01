@@ -1192,6 +1192,7 @@ class CloudServer {
       target: optional(body.cloudTarget),
       base_branch: optional(body.baseBranch),
       ...(hasAttachments ? { defer_prompt: true } : {}),
+      environment_id: optional(body.cloudEnvironmentId),
       surface,
     }).catch((failure: unknown) => {
       if (!(failure instanceof CloudError)) throw failure;

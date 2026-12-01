@@ -2,7 +2,7 @@ import {
   normalizeUsageMeasurement,
   selectUsageResources,
 } from "./usage-normalization.js";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   usageSnapshotSchema,
@@ -141,7 +141,7 @@ function normalizedUsage(
 }
 
 type Provider = Awaited<
-  ReturnType<BbPluginApi["sdk"]["providers"]["list"]>
+  ReturnType<RoomPluginApi["sdk"]["providers"]["list"]>
 >[number];
 
 function normalizedProvider(
@@ -180,6 +180,11 @@ function resourceProvider(
   const metadata = providers.find(
     (provider) => provider.id === resource.providerId,
   );
+  // A host resource named after its provider adds nothing; any other name says which service it is (F#5405).
+  const named =
+    resource.scope.kind === "shared" ||
+    resource.label.toLowerCase() !==
+      (metadata?.displayName ?? resource.providerId).toLowerCase();
   return {
     ...normalizedProvider(
       metadata ?? {
@@ -198,10 +203,9 @@ function resourceProvider(
         }
       : {}),
     id: `${pluginId}:${resource.id}`,
-    accountLabel:
-      resource.scope.kind === "shared"
-        ? (measurement?.usage.accountEmail ?? resource.label)
-        : null,
+    accountLabel: named
+      ? measurement?.usage.accountEmail?.trim() || resource.label
+      : null,
   };
 }
 
@@ -242,7 +246,7 @@ function accountUsage(
   };
 }
 
-export default function providerUsagePlugin(room: BbPluginApi): void {
+export default function providerUsagePlugin(room: RoomPluginApi): void {
   type AccountListEntry = {
     providerId: (typeof ACCOUNT_PROVIDERS)[number];
     accounts: z.infer<typeof accountViewsSchema>;
@@ -357,7 +361,8 @@ export default function providerUsagePlugin(room: BbPluginApi): void {
               nativeObservedAt >= macNewest);
           return {
             ...entry,
-            accountLabel: (sameLogin ? mac.name : null) ?? entry.accountLabel,
+            // Main's label: this merge can show the local login's quota, so no service name here (#2029).
+            accountLabel: (sameLogin ? mac.name : null) ?? (entry.id.startsWith("accounts:") ? entry.accountLabel : null),
             usage:
               providerId === CLAUDE_PROVIDER_ID &&
               mac.email &&

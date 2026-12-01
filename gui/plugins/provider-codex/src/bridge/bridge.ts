@@ -6,10 +6,11 @@ import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { prepareCodexGuard } from "@get-bb/plugin-sdk/internal/command-guard";
+import { prepareCodexGuard } from "@cloudroom/plugin-sdk/internal/command-guard";
 import {
   isRecord,
   isStandaloneBuiltinCompactCommand,
+  removeCommandMentionsFromPromptInput,
   backgroundTaskItemStatus,
   LOCAL_BASH_TASK_TYPE,
   approvalInteractionOutcomeSchema,
@@ -62,7 +63,7 @@ import {
   experimental_describeProcessLimitHits as describeProcessLimitHits,
   experimental_readProcessLimitCounters as readProcessLimitCounters,
   type ProviderRecoveryHint,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import {
   CODEX_MACOS_PERMISSION_EXTENSION_KIND,
@@ -88,6 +89,7 @@ import {
   resolveCodexInstructionOverrides,
   toCodexDynamicTools,
   toCodexPermissionSettings,
+  toCodexReasoningEffort,
   toCodexServiceTier,
   usesPrivateDataDenyProfile,
   toCodexThreadPermissionSettings,
@@ -97,6 +99,7 @@ import {
   type CodexSessionOptions,
 } from "../session-params.js";
 import type { ThreadResumeParams } from "../generated/codex-app-server/schema/v2/ThreadResumeParams.js";
+import type { CollaborationMode } from "../generated/codex-app-server/schema/CollaborationMode.js";
 import {
   createCodexEventTranslator,
   type CodexEventTranslator,
@@ -302,8 +305,8 @@ function sendRuntimeRequest(
   return responsePromise;
 }
 
-const CODEX_APP_SERVER_COMMAND_ENV = "BB_CODEX_BRIDGE_APP_SERVER_COMMAND";
-const CODEX_APP_SERVER_ARGS_ENV = "BB_CODEX_BRIDGE_APP_SERVER_ARGS";
+const CODEX_APP_SERVER_COMMAND_ENV = "ROOM_CODEX_BRIDGE_APP_SERVER_COMMAND";
+const CODEX_APP_SERVER_ARGS_ENV = "ROOM_CODEX_BRIDGE_APP_SERVER_ARGS";
 const CLOUDROOM_CODEX_ACCESS_TOKEN_ENV = "CLOUDROOM_CODEX_ACCESS_TOKEN";
 const CLOUDROOM_CODEX_ACCOUNT_ID_ENV = "CLOUDROOM_CODEX_ACCOUNT_ID";
 const CLOUDROOM_CODEX_PLAN_TYPE_ENV = "CLOUDROOM_CODEX_PLAN_TYPE";
@@ -348,6 +351,10 @@ const MCP_RELOAD_INTERVAL_MS = 60_000;
 // restarts only failed or changed ones (openai/codex #35204, #35213). On
 // 0.146.x the next turn still waits a hung server's full startup timeout.
 const CODEX_MCP_RELOAD_MINIMUM_VERSION = "0.147.0";
+// From 0.136.0, the oldest Codex Cloudroom starts, turn/start takes a
+// collaborationMode and fills a null developer_instructions with Codex's own
+// Plan or Default prompt (#3077).
+const CODEX_PLAN_MODE_MINIMUM_VERSION = "0.136.0";
 const INTERRUPT_SETTLEMENT_TIMEOUT_MS = 5_000;
 const CODEX_ARCHIVED_SESSION_ERROR_PATTERN =
   /\b(?:session|thread)\s+(\S+)\s+is archived\b/i;
@@ -505,6 +512,20 @@ interface CodexSessionConstruction {
   dynamicTools: DynamicTool[] | undefined;
 }
 
+/** Codex's collaboration mode for a thread, and whether it runs Plan mode (#3077). */
+interface CodexCollaborationState {
+  planSupported: boolean;
+  /** The mode Codex reported or a turn set; null when unknown, like a resume on older Codex. */
+  mode: string | null;
+  /** The model and effort Codex reported, for a mode's settings. */
+  model: string | null;
+  effort: string | null;
+}
+
+function unknownCollaboration(): CodexCollaborationState {
+  return { planSupported: false, mode: null, model: null, effort: null };
+}
+
 interface CodexBridgeSession {
   bbThreadId: string;
   codexThreadId: string | null;
@@ -519,6 +540,7 @@ interface CodexBridgeSession {
   identityAnnounced: boolean;
   pendingPreIdentityDeltas: ThreadDelta[];
   rebuildBeforeNextTurnReason: string | null;
+  collaboration: CodexCollaborationState;
   /** Failed MCP servers and the reason last shown for each (#1045). */
   mcpFailures: Map<string, string>;
   /** Codex reported a failed MCP server since the last reload. */
@@ -639,12 +661,16 @@ function constructionSignature(
   sessionOptions: CodexSessionOptions,
 ): string {
   const permissionSettings = toCodexThreadPermissionSettings(sessionOptions);
-  const accountToken = sessionOptions.envVars?.[CLOUDROOM_CODEX_ACCESS_TOKEN_ENV];
+  const hash = (value: string | undefined) =>
+    value === undefined
+      ? null
+      : createHash("sha256").update(value).digest("hex");
   return JSON.stringify({
-    account:
-      accountToken === undefined
-        ? null
-        : createHash("sha256").update(accountToken).digest("hex"),
+    account: hash(sessionOptions.envVars?.[CLOUDROOM_CODEX_ACCESS_TOKEN_ENV]),
+    // Codex sets agent shells' env only at session start, but enrolled hosts get the account's DeepAPI key with
+    // each turn, so the key arriving, changing, or going (the switch) rebuilds the session (#3119).
+    deepapi: hash(sessionOptions.envVars?.DEEPAPI_API_KEY),
+    deepapiBaseUrl: sessionOptions.envVars?.DEEPAPI_API_BASE_URL ?? null,
     cwd,
     reasoningLevel: sessionOptions.reasoningLevel ?? null,
     memoryEnabled: sessionOptions.memoryEnabled ?? null,
@@ -1259,6 +1285,13 @@ const codexThreadIdentityResultSchema = z
         path: z.string().nullish().catch(null),
       })
       .passthrough(),
+    model: z.string().min(1).nullish().catch(null),
+    reasoningEffort: z.string().nullish().catch(null),
+    collaborationMode: z
+      .object({ mode: z.string() })
+      .passthrough()
+      .nullish()
+      .catch(null),
   })
   .passthrough();
 
@@ -1433,6 +1466,7 @@ async function constructThreadSession(
     identityAnnounced: false,
     pendingPreIdentityDeltas: [],
     rebuildBeforeNextTurnReason: null,
+    collaboration: unknownCollaboration(),
     mcpFailures: new Map(),
     mcpRetryPending: false,
     nextMcpReloadAt: 0,
@@ -1656,6 +1690,17 @@ async function constructThreadSession(
     nextStep("finish");
     const codexThreadId = result.thread.id;
     session.codexThreadId = codexThreadId;
+    session.collaboration = {
+      planSupported:
+        codexVersion !== null &&
+        compareVersions(codexVersion, CODEX_PLAN_MODE_MINIMUM_VERSION) >= 0,
+      // A new thread starts in Default; a resumed one keeps its saved mode.
+      mode:
+        result.collaborationMode?.mode ??
+        (args.request.kind === "start" ? "default" : null),
+      model: result.model ?? null,
+      effort: result.reasoningEffort ?? null,
+    };
     if (args.request.kind !== "start") {
       const missing = await toolsMissingFromCodexThread(
         result.thread.path,
@@ -1743,6 +1788,7 @@ function registerResumableSession(session: CodexBridgeSession): void {
     identityAnnounced: session.identityAnnounced,
     pendingPreIdentityDeltas: [],
     rebuildBeforeNextTurnReason: null,
+    collaboration: unknownCollaboration(),
     mcpFailures: new Map(),
     mcpRetryPending: false,
     nextMcpReloadAt: 0,
@@ -2000,6 +2046,43 @@ function scheduleZeroWorkTurnSettlement(args: {
   timer.unref?.();
 }
 
+const PLAN_COMMAND = { trigger: "/", name: "plan" } as const;
+const CODEX_PLAN_STEER_ERROR =
+  "Codex can't switch a running turn to Plan mode, so this /plan message was not sent. Send it again after the turn ends.";
+
+/**
+ * The built-in /plan runs in Codex's own Plan mode: Codex explores without
+ * editing and ends with a proposed plan. The server keeps sending Plan until
+ * the user exits it, then the first turn without it switches Codex back to
+ * Default (#3077). A turn on a thread already in Default sends none.
+ */
+function collaborationModeForTurn(
+  state: CodexCollaborationState,
+  options: BridgeExecutionOptions,
+): CollaborationMode | undefined {
+  const plan = options.promptMode === "plan";
+  if (!plan && state.mode === "default") return undefined;
+  // Codex names the thread's model in every thread/start|resume|fork reply.
+  const model = options.model ?? state.model;
+  if (plan && (!state.planSupported || model === null)) {
+    throw new Error(
+      `This Codex can't run /plan in its Plan mode, so the message was not sent. Update Codex to ${CODEX_PLAN_MODE_MINIMUM_VERSION} or newer, or send it without /plan.`,
+    );
+  }
+  if (model === null) return undefined;
+  return {
+    mode: plan ? "plan" : "default",
+    settings: {
+      model,
+      reasoning_effort:
+        options.reasoningLevel === undefined
+          ? state.effort
+          : toCodexReasoningEffort(options.reasoningLevel),
+      developer_instructions: null,
+    },
+  };
+}
+
 async function handleTurnStart(
   id: string | number,
   params: TurnStartParamsShape,
@@ -2047,6 +2130,10 @@ async function handleTurnStart(
         ),
         options: decoded.sessionOptions,
       });
+      const collaborationMode = collaborationModeForTurn(
+        session.collaboration,
+        params.options,
+      );
       if (session.mcpRetryPending && Date.now() >= session.nextMcpReloadAt) {
         // Codex keeps a failed MCP server down for the thread. Reloading makes
         // this turn retry it, so a sign-in or config fix takes effect. A server
@@ -2064,20 +2151,30 @@ async function handleTurnStart(
             session.mcpRetryPending = true;
           });
       }
+      // A failed turn/start may still have switched the mode.
+      if (collaborationMode) session.collaboration.mode = null;
       const result = await connection.request({
         method: "turn/start",
         params: {
           threadId: codexThreadId,
-          input: toCodexUserInput(input),
+          input: toCodexUserInput(
+            collaborationMode?.mode === "plan"
+              ? removeCommandMentionsFromPromptInput(input, PLAN_COMMAND)
+              : input,
+          ),
           approvalPolicy: permissionSettings.approvalPolicy,
           approvalsReviewer: permissionSettings.approvalsReviewer,
           sandboxPolicy: permissionSettings.sandboxPolicy,
           model: decoded.sessionOptions.model ?? undefined,
           serviceTier: toCodexServiceTier(decoded.sessionOptions.serviceTier),
+          ...(collaborationMode ? { collaborationMode } : {}),
         },
         resultSchema: turnStartResultSchema,
         timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
       });
+      if (collaborationMode) {
+        session.collaboration.mode = collaborationMode.mode;
+      }
       startedCodexTurnId = result.turn?.id ?? null;
     }
     sendResult(id, { threadId: params.threadId });
@@ -2115,6 +2212,14 @@ async function handleTurnSteer(
       BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
       `No active codex session for thread "${params.threadId}"`,
     );
+    return;
+  }
+  // A message to a turn already in Plan mode joins it; another can't switch.
+  if (
+    params.options.promptMode === "plan" &&
+    session.collaboration.mode !== "plan"
+  ) {
+    sendError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, CODEX_PLAN_STEER_ERROR);
     return;
   }
   try {

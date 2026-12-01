@@ -1,6 +1,6 @@
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { attachmentUrl, errText, MAX_ATTACHMENT_BYTES } from "./contract.js";
 import type { StoredAttachment, TasksDb } from "./store.js";
 
@@ -33,7 +33,7 @@ export class AttachmentInUseError extends Error {
   }
 }
 
-function dbRootDir(api: BbPluginApi): string {
+function dbRootDir(api: RoomPluginApi): string {
   const rows = api.storage.database().prepare<[], { name: string; file: string }>("PRAGMA database_list").all();
   const main = rows.find((r) => r.name === "main");
   if (!main?.file) throw new Error("Tasks attachment storage requires a file-backed database");
@@ -127,11 +127,11 @@ async function readLimitedBody(req: Request): Promise<Uint8Array> {
 }
 
 export class AttachmentService {
-  readonly #api: BbPluginApi;
+  readonly #api: RoomPluginApi;
   readonly #store: TasksDb;
   readonly #root: string;
 
-  constructor(api: BbPluginApi, store: TasksDb) {
+  constructor(api: RoomPluginApi, store: TasksDb) {
     this.#api = api;
     this.#store = store;
     this.#root = dbRootDir(api);

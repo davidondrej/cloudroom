@@ -1,9 +1,9 @@
 import { registerUsageSource } from "./src/usage-source.js";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { codexExtensionKinds } from "./src/extension-kinds.js";
 import { CODEX_NATIVE_ROOTS_DECLARATION } from "./src/native-roots.js";
 
-export default function plugin(room: BbPluginApi) {
+export default function plugin(room: RoomPluginApi) {
   registerUsageSource(room);
   // The provider skill is only useful in this provider's own threads.
   room.agents.configure(({ provider }) => ({ tools: [], skills: provider.id === "codex" ? ["codex-provider"] : [] }));

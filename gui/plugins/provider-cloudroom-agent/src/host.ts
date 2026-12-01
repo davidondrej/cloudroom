@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { experimental_defineProviderBridge } from "@get-bb/plugin-sdk/provider-bridge";
-import { piProviderBridgeDefinition } from "bb-plugin-provider-pi/src/bridge/bridge.js";
+import { experimental_defineProviderBridge } from "@cloudroom/plugin-sdk/provider-bridge";
+import { piProviderBridgeDefinition } from "room-plugin-provider-pi/src/bridge/bridge.js";
 
 // Cloudroom Agent is Pi with one model, the one Cloudroom hosts (docs/scopes/cloudroom-agent.md). It runs the Pi
 // provider's own bridge, in a Pi home of its own: it never reads or changes the user's Pi logins, models, or settings,

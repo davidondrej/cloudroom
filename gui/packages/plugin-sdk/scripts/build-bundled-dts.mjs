@@ -1,10 +1,10 @@
-// Generates the self-contained `.d.ts` bundles that `bb plugin new` ships into
-// a scaffolded plugin's `types/` directory, so authors get real BbPluginApi /
-// @get-bb/plugin-sdk/app types WITHOUT the (unpublished) @cloudroom/* workspace packages
+// Generates the self-contained `.d.ts` bundles that `room-cli plugin new` ships into
+// a scaffolded plugin's `types/` directory, so authors get real RoomPluginApi /
+// @cloudroom/plugin-sdk/app types WITHOUT the (unpublished) @cloudroom/* workspace packages
 // on disk.
 //
-// rollup-plugin-dts flattens @get-bb/plugin-sdk's own contracts plus every @cloudroom/*
-// type it references (BbSdk, PromptInput, ThreadResponse, …) into the root
+// rollup-plugin-dts flattens @cloudroom/plugin-sdk's own contracts plus every @cloudroom/*
+// type it references (RoomSdk, PromptInput, ThreadResponse, …) into the root
 // file. Testing subpaths reuse that already-portable root declaration through
 // the package's own public name instead of flattening the same contracts a
 // second time. Genuine npm packages remain external imports and resolve from
@@ -12,7 +12,7 @@
 //
 // The output, bundled-types/*.d.ts, is NOT committed. It is the package's
 // published `types` surface and a build output of the turbo task
-// `@get-bb/plugin-sdk#build:types`; @cloudroom/templates reads it at scaffold-embed
+// `@cloudroom/plugin-sdk#build:types`; @cloudroom/templates reads it at scaffold-embed
 // time by file path (no package edge, to avoid a dependency cycle), and the
 // in-repo plugins typecheck against it. Unchanged files are not rewritten so
 // mtimes stay stable for watchers.
@@ -64,6 +64,7 @@ const outputs = Object.fromEntries(
 // Real npm packages the bundle imports from — kept external so they resolve
 // from the scaffold's devDependencies rather than being inlined.
 const EXTERNAL = [
+  /^@cloudroom\/plugin-sdk$/,
   /^@get-bb\/plugin-sdk$/,
   /^node:/,
   /^@testing-library\/react($|\/)/,
@@ -75,9 +76,10 @@ const EXTERNAL = [
 ];
 
 /** Resolve any `@cloudroom/<pkg>[/<sub>]` to its `source` export target on disk. */
-function resolveBbSource(id) {
+function resolveRoomSource(id) {
   const match = /^@cloudroom\/([^/]+)(\/.*)?$/.exec(id);
   if (!match) return null;
+  if (match[1] === "plugin-sdk" && !match[2]) return null;
   const pkgDir = path.join(pkgsDir, match[1]);
   const manifestPath = path.join(pkgDir, "package.json");
   if (!existsSync(manifestPath)) return null;
@@ -92,7 +94,7 @@ function resolveBbSource(id) {
 }
 
 const inlineWorkspace = {
-  name: "inline-bb-workspace",
+  name: "inline-room-workspace",
   resolveId(id, importer) {
     // Redirect server-contract's non-portable modules to their loose stubs,
     // whether imported by bare specifier or by a sibling's relative path.
@@ -106,7 +108,7 @@ const inlineWorkspace = {
     }
     const stub = STUBBED_MODULES.get(id);
     if (stub) return stub;
-    return resolveBbSource(id);
+    return resolveRoomSource(id);
   },
 };
 
@@ -137,12 +139,12 @@ async function bundle(input) {
 }
 
 const HEADER = [
-  "// Portable type declarations for `@get-bb/plugin-sdk`. Unpublished BB",
+  "// Portable type declarations for `@cloudroom/plugin-sdk`. Unpublished Cloudroom",
   "// workspace contracts are flattened; public subpaths may reuse the",
   "// package root without requiring any other @cloudroom/* package.",
   "//",
-  "// Confused by the API, or need a symbol that isn't here? Clone the BB repo",
-  "// and read the real source: https://github.com/get-bb/bb",
+  "// Confused by the API, or need a symbol that isn't here? Clone the Cloudroom repo",
+  "// and read the real source: https://github.com/davidondrej/cloudroom",
 ].join("\n");
 
 function generateBundle(entry) {

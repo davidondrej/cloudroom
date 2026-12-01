@@ -110,7 +110,7 @@ const RELATIVE_JS_SPECIFIER = /["'](\.\.?\/[^"']+\.js)["']/g;
  * clearing it, so build A -> build B -> cache-hit restore of A leaves both
  * generations' content-hashed chunks side by side. The entry only references
  * its own hashes, so the extra files are dead weight, but packaging copies
- * the directory wholesale. bb-app prunes that copy during its build.
+ * the directory wholesale. room-runtime prunes that copy during its build.
  *
  * Refuses (throws) when the entry reaches no chunk at all. Reachability is a
  * regex over quoted `./x.js` specifiers, so a chunk layout it does not

@@ -23,7 +23,7 @@ import type {
   PluginFileOpenerProps,
   PluginNewThreadPanelProps,
   PluginThreadPanelProps,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { createPluginPanelFixedPanelTab } from "@/components/right-panel/store/tab-model";
 import {
   resetPluginSlotStoreForTest,

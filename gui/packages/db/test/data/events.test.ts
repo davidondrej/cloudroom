@@ -1704,6 +1704,46 @@ describe("events", () => {
       { rowId: `${thread.id}:user-seed:4`, sequence: 4 },
       { rowId: `${thread.id}:user-seed:2`, sequence: 2 },
     ]);
+
+    // Context clears and requests are read per type, then merged by sequence.
+    insertEvents(db, noopNotifier, [
+      {
+        threadId: thread.id,
+        sequence: 12,
+        type: "system/operation",
+        ...threadEventFields,
+        data: JSON.stringify({
+          operation: THREAD_CONTEXT_CLEAR_OPERATION,
+          status: "completed",
+        }),
+      },
+      {
+        threadId: thread.id,
+        sequence: 13,
+        type: "client/turn/requested",
+        ...threadEventFields,
+        data: JSON.stringify({
+          initiator: "user",
+          input: textInput("after clear"),
+          target: { kind: "new-turn" },
+        }),
+      },
+    ]);
+    const clearId = findStoredEventRow(db, {
+      threadId: thread.id,
+      type: "system/operation",
+    })?.id;
+    expect(
+      listTimelineSegmentAnchorsDescending(db, {
+        limit: 3,
+        sequenceStart: 0,
+        threadId: thread.id,
+      }),
+    ).toEqual([
+      { rowId: `${thread.id}:user-seed:13`, sequence: 13 },
+      { rowId: clearId, sequence: 12 },
+      { rowId: `${thread.id}:user-seed:11`, sequence: 11 },
+    ]);
   });
 
   it.each<{

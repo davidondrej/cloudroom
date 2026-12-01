@@ -1,9 +1,9 @@
 import path from "node:path";
 import {
   defineRpcContract,
-  type BbPluginApi,
+  type RoomPluginApi,
   type MarkdownProps,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 export const MAX_PREVIEW_BYTES = 5 * 1024 * 1024;
@@ -152,7 +152,7 @@ export const inlineVisRpcContract = defineRpcContract({
   },
 });
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   room.rpc.register(inlineVisRpcContract, {
     async preparePreview({ threadId, file, source }) {
       let rootPath: string;

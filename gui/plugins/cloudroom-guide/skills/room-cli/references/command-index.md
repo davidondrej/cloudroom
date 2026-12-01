@@ -25,7 +25,7 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud cursor key`
 - `room-cli cloud pi`
 - `room-cli cloud pi key`
-- `room-cli cloud teleport THREAD [--check|--wait [--timeout SECONDS]|--status|--cancel|--to-local]`
+- `room-cli cloud teleport [THREAD] [--self] [--to local|cloud|--to-local] [--check|--wait [--timeout SECONDS]|--status|--cancel]`
 - `room-cli cloud retry-start`
 - `room-cli cloud clear-disk THREAD`
 - `room-cli cloud thread-workspace`
@@ -34,6 +34,7 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud repo add|remove OWNER/NAME`
 - `room-cli cloud setup set`
 - `room-cli cloud commit-email [email|private]`
+- `room-cli cloud commit-signing [on|off|rotate]`
 - `room-cli cloud auto-delete [30|90|180|365|never]`
 - `room-cli cloud thread-access [off|read|full]`
 
@@ -231,6 +232,7 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli thread tabs set`
 - `room-cli thread update`
 - `room-cli thread move`
+- `room-cli thread teleport [THREAD] [--self] [--to local|cloud]`
 - `room-cli thread archive`
 - `room-cli thread unarchive`
 - `room-cli thread pin`

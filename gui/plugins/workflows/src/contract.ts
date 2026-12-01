@@ -1,4 +1,4 @@
-import { defineRpcContract, type PluginSettingDescriptors } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type PluginSettingDescriptors } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 export type JsonPrimitive = string | number | boolean | null;

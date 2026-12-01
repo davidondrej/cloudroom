@@ -2,7 +2,7 @@ import { useMemo, type ReactNode } from "react";
 import type { OpenInTargetContext } from "@cloudroom/host-daemon-contract";
 import type { SidebarProject } from "@/hooks/queries/project-queries";
 import { findLocalPathProjectSourceForHost } from "@cloudroom/domain";
-import type { PluginFileOpenerSource } from "@get-bb/plugin-sdk";
+import type { PluginFileOpenerSource } from "@cloudroom/plugin-sdk";
 import type {
   PluginPanelFixedPanelTab,
   SecondaryFileFixedPanelTab,

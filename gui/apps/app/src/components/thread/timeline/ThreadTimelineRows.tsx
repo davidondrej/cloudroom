@@ -25,7 +25,7 @@ import type {
   TimelineRow,
   TimelineSystemOperationKind,
 } from "@cloudroom/server-contract";
-import type { ThreadChatMessageReference } from "@get-bb/plugin-sdk";
+import type { ThreadChatMessageReference } from "@cloudroom/plugin-sdk";
 import {
   activityIntentTitleGlyph,
   analyzeComputerUseChapter,

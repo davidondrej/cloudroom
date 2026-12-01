@@ -3,13 +3,13 @@ import type {
   ExperimentalAiInferenceCompleteInput,
   ExperimentalAiInferenceCompleteOutput,
   ExperimentalAiServiceErrorCode,
-} from "@get-bb/plugin-sdk/ai-services";
+} from "@cloudroom/plugin-sdk/ai-services";
 import { withoutBlankAccountEnv } from "./bridge/bridge.js";
 import { spawnClaude } from "./bridge/provider-maintenance.js";
 import {
   experimental_killPortableProcess,
   withoutBridgeRuntimeEnv,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 
 type InferenceValue = Extract<
   ExperimentalAiInferenceCompleteOutput,

@@ -26,9 +26,9 @@ import {
   withoutBridgeRuntimeEnv,
   type BridgeToolCallRequest,
   experimental_defineProviderBridge,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { randomUUID } from "node:crypto";
-import { checkCommand } from "@get-bb/plugin-sdk/internal/command-guard";
+import { checkCommand } from "@cloudroom/plugin-sdk/internal/command-guard";
 import { join as joinPath } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {

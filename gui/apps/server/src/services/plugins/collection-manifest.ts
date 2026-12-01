@@ -8,8 +8,11 @@ import {
 } from "./install-sources.js";
 import { readPluginManifest } from "./manifest.js";
 
-const COLLECTION_MANIFEST_PATH = ".bb/plugins.json";
+const COLLECTION_MANIFEST_PATH = ".cloudroom/plugins.json";
+const LEGACY_COLLECTION_MANIFEST_PATH = ".bb/plugins.json";
 export const COLLECTION_SCHEMA_URL =
+  "https://cloudroom.dev/schemas/plugins.schema.json";
+const LEGACY_COLLECTION_SCHEMA_URL =
   "https://getbb.app/schemas/plugins.schema.json";
 
 const COLLECTION_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
@@ -41,7 +44,9 @@ const collectionEntrySchema = z
 
 const pluginCollectionManifestSchema = z
   .object({
-    $schema: z.literal(COLLECTION_SCHEMA_URL).optional(),
+    $schema: z
+      .enum([COLLECTION_SCHEMA_URL, LEGACY_COLLECTION_SCHEMA_URL])
+      .optional(),
     schemaVersion: z.literal(1),
     name: z.string().regex(COLLECTION_NAME_PATTERN),
     plugins: z.array(collectionEntrySchema).min(1),
@@ -97,27 +102,30 @@ export function parsePluginCollectionManifest(
 export async function readPluginCollectionManifest(
   checkoutDir: string,
 ): Promise<PluginCollectionManifest | null> {
-  let realPath: string;
-  try {
-    realPath = await realPathInside(
-      checkoutDir,
-      join(checkoutDir, ".bb", "plugins.json"),
-      COLLECTION_MANIFEST_PATH,
-    );
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      "code" in error &&
-      (error.code === "ENOENT" || error.code === "ENOTDIR")
-    ) {
-      return null;
+  for (const [segments, label] of [
+    [[".cloudroom", "plugins.json"], COLLECTION_MANIFEST_PATH],
+    [[".bb", "plugins.json"], LEGACY_COLLECTION_MANIFEST_PATH],
+  ] as const) {
+    let realPath: string;
+    try {
+      realPath = await realPathInside(
+        checkoutDir,
+        join(checkoutDir, ...segments),
+        label,
+      );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        "code" in error &&
+        (error.code === "ENOENT" || error.code === "ENOTDIR")
+      ) {
+        continue;
+      }
+      throw error;
     }
-    throw error;
+    return parsePluginCollectionManifest(await readFile(realPath, "utf8"), label);
   }
-  return parsePluginCollectionManifest(
-    await readFile(realPath, "utf8"),
-    COLLECTION_MANIFEST_PATH,
-  );
+  return null;
 }
 
 export function subdirectoryForCollectionEntry(

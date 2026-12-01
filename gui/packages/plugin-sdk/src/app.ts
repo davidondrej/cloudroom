@@ -20,7 +20,7 @@ export type {
 } from "./rpc-contract.js";
 
 /**
- * `@get-bb/plugin-sdk/app` — typed facade over the BB app's plugin runtime.
+ * `@cloudroom/plugin-sdk/app` — typed facade over the BB app's plugin runtime.
  *
  * This module's runtime is never bundled into plugins: `bb plugin build`
  * swaps the specifier for a shim reading
@@ -44,6 +44,7 @@ interface PluginRuntimeReact {
 }
 
 interface PluginRuntimeHost {
+  __roomPluginRuntime?: { pluginSdkApp?: unknown; react?: PluginRuntimeReact };
   __bbPluginRuntime?: { pluginSdkApp?: unknown; react?: PluginRuntimeReact };
 }
 
@@ -55,8 +56,9 @@ type RuntimeFunctionName = {
     : never;
 }[keyof PluginSdkApp];
 
-function runtimeHost(): PluginRuntimeHost["__bbPluginRuntime"] {
-  return (globalThis as PluginRuntimeHost).__bbPluginRuntime;
+function runtimeHost(): PluginRuntimeHost["__roomPluginRuntime"] {
+  const host = globalThis as PluginRuntimeHost;
+  return host.__roomPluginRuntime ?? host.__bbPluginRuntime;
 }
 
 // The global is the genuinely unknowable boundary here: the host app
@@ -71,7 +73,7 @@ function runtimeMember<Name extends keyof PluginSdkApp>(
   const member = installedApp()?.[name] as PluginSdkApp[Name] | undefined;
   if (member === undefined) {
     throw new Error(
-      `@get-bb/plugin-sdk/app: ${name} needs the bb app's plugin runtime. In tests, call installTestPluginRuntime() from @get-bb/plugin-sdk/testing/app first.`,
+      `@cloudroom/plugin-sdk/app: ${name} needs the Cloudroom app's plugin runtime. In tests, call installTestPluginRuntime() from @cloudroom/plugin-sdk/testing/app first.`,
     );
   }
   return member;
@@ -92,7 +94,7 @@ function runtimeComponent<Name extends keyof PluginSdkApp>(
     const react = runtimeHost()?.react;
     if (react === undefined) {
       throw new Error(
-        `@get-bb/plugin-sdk/app: ${name} needs React on the bb plugin runtime. In tests, call installTestPluginRuntime() from @get-bb/plugin-sdk/testing/app first.`,
+        `@cloudroom/plugin-sdk/app: ${name} needs React on the Cloudroom plugin runtime. In tests, call installTestPluginRuntime() from @cloudroom/plugin-sdk/testing/app first.`,
       );
     }
     return react.createElement(runtimeMember(name), props);
@@ -113,7 +115,7 @@ export const definePluginApp: PluginSdkApp["definePluginApp"] = (setup) => {
   if (typeof setup !== "function") {
     throw new Error("definePluginApp expects a setup function");
   }
-  return Object.freeze({ __bbPluginApp: true as const, setup });
+  return Object.freeze({ __roomPluginApp: true as const, setup });
 };
 export const ThreadChat = runtimeComponent("ThreadChat");
 export const Markdown = runtimeComponent("Markdown");
@@ -151,6 +153,8 @@ export const useRealtimeConnectionState = runtimeFunction(
   "useRealtimeConnectionState",
 );
 export const useSettings = runtimeFunction("useSettings");
+export const useRoomContext = runtimeFunction("useRoomContext");
+/** @deprecated Use {@link useRoomContext}. Kept for BB-compatible plugins. */
 export const useBbContext = runtimeFunction("useBbContext");
 export const experimental_usePluginId = runtimeFunction(
   "experimental_usePluginId",
@@ -158,6 +162,8 @@ export const experimental_usePluginId = runtimeFunction(
 export const experimental_useQuestionFormHost = runtimeFunction(
   "experimental_useQuestionFormHost",
 );
+export const useRoomNavigate = runtimeFunction("useRoomNavigate");
+/** @deprecated Use {@link useRoomNavigate}. Kept for BB-compatible plugins. */
 export const useBbNavigate = runtimeFunction("useBbNavigate");
 export const experimental_useAppPanel = runtimeFunction(
   "experimental_useAppPanel",

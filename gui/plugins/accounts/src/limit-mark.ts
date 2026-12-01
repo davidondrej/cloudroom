@@ -1,4 +1,4 @@
-import type { PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
+import type { PluginTurnFailedEvent } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { claudeWindowKey, type ClaudeUsage } from "./claude.js";
 import type { UsageWindow } from "./contract.js";

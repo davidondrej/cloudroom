@@ -9,8 +9,8 @@ import { createPluginCatalogService } from "../../../src/services/plugin-catalog
 import { refreshCuratedMarketplace } from "../../helpers/plugin-catalog.js";
 import { BUNDLED_CURATED_MARKETPLACE } from "../../../src/services/plugin-catalog/curated-marketplace.js";
 import {
-  BUILTIN_PLUGINS,
-  BUNDLED_PLUGINS,
+  OFFICIAL_BUILTIN_PLUGINS,
+  OFFICIAL_BUNDLED_PLUGINS,
   OFFICIAL_PLUGINS,
 } from "../../../src/services/plugins/builtin-registry.js";
 
@@ -69,8 +69,8 @@ describe("plugin catalog routes", () => {
     const status = await app.request("/plugin-catalog");
     await expect(status.json()).resolves.toMatchObject({
       catalog: {
-        pluginCount: BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
-        includedPluginCount: BUILTIN_PLUGINS.length,
+        pluginCount: OFFICIAL_BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
+        includedPluginCount: OFFICIAL_BUILTIN_PLUGINS.length,
         optionalPluginCount: OFFICIAL_PLUGINS.length + SEED_ENTRY_COUNT,
       },
     });
@@ -79,7 +79,7 @@ describe("plugin catalog routes", () => {
     );
     await expect(search.json()).resolves.toMatchObject({
       results: [{ entryId: "github", installed: false }],
-      collections: [{ id: "bb-official", displayName: "Cloudroom Official" }],
+      collections: [{ id: "room-official", displayName: "Cloudroom Official" }],
     });
 
     const refresh = await app.request("/plugin-catalog/refresh", {
@@ -217,7 +217,7 @@ describe("plugin catalog routes", () => {
       const listed = await app.request("/marketplaces");
       await expect(listed.json()).resolves.toMatchObject({
         marketplaces: [
-          { name: "bb-official", official: true, sourceKind: "path" },
+          { name: "room-official", official: true, sourceKind: "path" },
           { name: "bb-community" },
           { name: "acme-plugins" },
         ],

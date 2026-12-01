@@ -619,7 +619,7 @@ export function createManagedPluginArtifacts(
       const manifest = await readPluginManifest(realRoot);
       assertExpectedPluginId(args.context, manifest.id, args.source);
       const compatibility = evaluateCompatibility({
-        sdkRange: manifest.bbPluginSdkRange,
+        sdkRange: manifest.pluginSdkRange,
         appVersion: deps.appVersion,
       });
       return compatibility.effective.length > 0
@@ -1154,7 +1154,7 @@ export function createManagedPluginArtifacts(
       );
       const manifest = await readPluginManifest(targetRealRoot);
       const compatibility = evaluateCompatibility({
-        sdkRange: manifest.bbPluginSdkRange,
+        sdkRange: manifest.pluginSdkRange,
         appVersion: deps.appVersion,
       });
       if (args.activationSelector === undefined) {
@@ -1236,7 +1236,7 @@ export function createManagedPluginArtifacts(
         };
       }
       const compatibility = evaluateCompatibility({
-        sdkRange: manifest.bbPluginSdkRange,
+        sdkRange: manifest.pluginSdkRange,
         appVersion: deps.appVersion,
       });
       if (compatibility.effective.length > 0) {

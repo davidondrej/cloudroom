@@ -23,7 +23,7 @@ import * as classVarianceAuthority from "class-variance-authority";
 import * as sharedUiIcon from "@cloudroom/shared-ui/icon";
 import * as browserDimming from "@/hooks/useBrowserDimmingModal";
 import { createDebouncedCallbackScheduler } from "@cloudroom/domain";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import type { QueryClient } from "@tanstack/react-query";
 import { markEnabledPluginListStale } from "@/hooks/cache-owners/plugin-cache-owner";
 import { pluginListQueryOptions } from "@/hooks/queries/plugin-settings-queries";
@@ -37,8 +37,8 @@ import type {
   PluginContentScriptDisposer,
   PluginContentScriptRegistration,
   PluginSdkApp,
-} from "@get-bb/plugin-sdk";
-import { normalizePluginThreadRowStatus } from "@get-bb/plugin-sdk/internal/composer-customization-validation";
+} from "@cloudroom/plugin-sdk";
+import { normalizePluginThreadRowStatus } from "@cloudroom/plugin-sdk/internal/composer-customization-validation";
 import { resetCrashedPluginSlots } from "@/components/plugin/PluginSlotMount";
 import { runWithPluginDomIsolationAsync } from "./foreign-dom-mutation-guard";
 import { applyPluginCss, retainPluginCss } from "./plugin-css";
@@ -210,12 +210,16 @@ interface RoomPluginRuntime {
   browserDimming: typeof browserDimming;
 }
 
-type RuntimeHost = typeof globalThis & { __bbPluginRuntime?: RoomPluginRuntime };
+type RuntimeHost = typeof globalThis & {
+  __roomPluginRuntime?: RoomPluginRuntime;
+  /** Compat mirror for pre-built third-party BB plugins reading `__bbPluginRuntime`. */
+  __bbPluginRuntime?: RoomPluginRuntime;
+};
 
 export function installPluginRuntime(): void {
   const host = globalThis as RuntimeHost;
-  if (host.__bbPluginRuntime !== undefined) return;
-  host.__bbPluginRuntime = {
+  if (host.__roomPluginRuntime !== undefined) return;
+  const runtime: RoomPluginRuntime = {
     react,
     reactDom,
     reactDomClient,
@@ -243,6 +247,8 @@ export function installPluginRuntime(): void {
     questionFormHost,
     browserDimming,
   };
+  host.__roomPluginRuntime = runtime;
+  host.__bbPluginRuntime = runtime;
 }
 
 export async function fetchFrontendCandidates(
@@ -256,7 +262,7 @@ export async function fetchFrontendCandidates(
   } catch (error) {
     setServerPluginsStarting(false);
     if (
-      error instanceof BbHttpError &&
+      error instanceof RoomHttpError &&
       (error.status === 401 || error.status === 403)
     ) {
       setPluginLogoUrls(new Map());
@@ -704,7 +710,7 @@ async function reconcileCandidates(
         const definition = record.module.default;
         if (!isPluginAppDefinition(definition)) {
           throw new Error(
-            "the bundle's default export is not definePluginApp(...) from @get-bb/plugin-sdk/app",
+            "the bundle's default export is not definePluginApp(...) from @cloudroom/plugin-sdk/app",
           );
         }
         collected = collectPluginAppRegistrations(

@@ -1,9 +1,9 @@
 import { createDeferredPromise } from "@cloudroom/test-helpers";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getHost, setAppSettings, updateHost, upsertHost } from "@cloudroom/db";
 import { defaultAppSettings } from "@cloudroom/domain";
-import type { ServerAccessProviderDeclaration } from "@get-bb/plugin-sdk";
+import type { ServerAccessProviderDeclaration } from "@cloudroom/plugin-sdk";
 import {
   serverAccess,
   serverAccessStatus,
@@ -81,7 +81,7 @@ describe("machine server access", () => {
   });
   it("prefers the first registered provider and respects an explicit direct default", async () => {
     await withTestHarness(async ({ deps }) => {
-      vi.stubEnv("BB_EXTERNAL_URL", "https://direct.example.com");
+      vi.stubEnv("ROOM_EXTERNAL_URL", "https://direct.example.com");
       expect((await serverAccessStatus(deps)).defaultProviderId).toBe("direct");
       installProvider(provider());
       expect((await serverAccessStatus(deps)).defaultProviderId).toBe("relay");
@@ -108,7 +108,7 @@ describe("machine server access", () => {
 
   it("requires provider setup instead of silently falling back to a configured URL", async () => {
     await withTestHarness(async ({ deps }) => {
-      vi.stubEnv("BB_EXTERNAL_URL", "https://direct.example.com");
+      vi.stubEnv("ROOM_EXTERNAL_URL", "https://direct.example.com");
       const availability = vi.fn(() => ({
         status: "setup-required" as const,
         message: "Set up the relay",
@@ -142,7 +142,7 @@ describe("machine server access", () => {
 
   it("returns direct access without headers", async () => {
     await withTestHarness(async ({ deps }) => {
-      vi.stubEnv("BB_EXTERNAL_URL", "https://direct.example.com");
+      vi.stubEnv("ROOM_EXTERNAL_URL", "https://direct.example.com");
       const host = upsertHost(deps.db, deps.hub, { name: "direct" })!;
       const grant = await serverAccess.resolve(deps, {
         key: "direct",
@@ -153,12 +153,12 @@ describe("machine server access", () => {
         id: host.id,
         serverUrl: "https://direct.example.com",
       });
-      vi.stubEnv("BB_EXTERNAL_URL", "http://192.0.2.10:38886");
+      vi.stubEnv("ROOM_EXTERNAL_URL", "http://192.0.2.10:38886");
       const plain = { key: "plain", hostId: host.id, signal };
       await expect(serverAccess.resolve(deps, plain)).rejects.toThrow(
         "Use an https:// server URL",
       );
-      vi.stubEnv("BB_ALLOW_INSECURE_SERVER_URL", "1");
+      vi.stubEnv("ROOM_ALLOW_INSECURE_SERVER_URL", "1");
       await expect(serverAccess.resolve(deps, plain)).resolves.toMatchObject({
         serverUrl: "http://192.0.2.10:38886",
       });
@@ -232,7 +232,7 @@ describe("machine server access", () => {
   });
 
   it("uses the explicit machine URL before the environment fallback", async () => {
-    vi.stubEnv("BB_EXTERNAL_URL", "https://fallback.example.com");
+    vi.stubEnv("ROOM_EXTERNAL_URL", "https://fallback.example.com");
     await withTestHarness(async ({ deps }) => {
       setAppSettings(deps.db, {
         ...defaultAppSettings,
@@ -245,7 +245,7 @@ describe("machine server access", () => {
       setAppSettings(deps.db, defaultAppSettings);
       expect(await serverAccessStatus(deps)).toMatchObject({
         effectiveUrl: "https://fallback.example.com",
-        urlSource: "BB_EXTERNAL_URL",
+        urlSource: "ROOM_EXTERNAL_URL",
       });
     });
   });

@@ -10,7 +10,7 @@ import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
 import { resolveContextThreadId } from "../context-env.js";
 import { resolveLocalHostId } from "../daemon.js";
-import { outputJson, type JsonOutputOptions } from "./helpers.js";
+import { outputJson, requireThreadIdOrSelf, type JsonOutputOptions } from "./helpers.js";
 import { VPS_HINT_TIMEOUT_MS, vpsDiskLine } from "./machine.js";
 
 /** VM paths may start with ~ (the agent home); everything else stays literal. */
@@ -390,12 +390,13 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
   };
   const env = group.command("env").description("API keys every cloud thread gets as environment variables");
   env.command("list").description("Show key names (values stay hidden), GitHub repos, and the setup script").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
-    const { variables, repos, setup, commitEmail } = await createCliRoomSdk(getUrl()).cloudroom.environment();
-    if (outputJson(options, { variables, repos, setup, commitEmail })) return;
+    const { variables, repos, setup, commitEmail, commitSigning } = await createCliRoomSdk(getUrl()).cloudroom.environment();
+    if (outputJson(options, { variables, repos, setup, commitEmail, commitSigning })) return;
     console.log(`API keys:${variables.map(({ name, hint }) => `\n  ${name}${hint ? `  …${hint}` : ""}`).join("") || " none"}`);
     console.log(`GitHub repos:${repos.map((repo) => `\n  ${repo}`).join("") || " none"}`);
     console.log(`Setup script:${setup ? `\n${setup.replace(/^/gm, "  ")}` : " none"}`);
     console.log(`Commit email: ${commitEmail || "your private GitHub address"}`);
+    console.log(`Commit signing: ${commitSigning?.enabled ? `enabled (${commitSigning.publicKey})` : "off"}`);
   }));
   env.command("set <name>").description("Read the value from stdin, never a command argument").option("--json", "Print JSON").action(action(async (name: string, options: JsonOutputOptions) => {
     // Core keeps a Cloud Claude login over an app's key; only the commands Claude runs get the key (#1340).
@@ -426,6 +427,23 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const own = email.trim() === "private" ? "" : email.trim();
     await change({ action: "commitEmail", email: own }, options, own ? `Saved. Cloud agents commit as ${own}.` : "Cloud agents commit with your private GitHub address.");
   }));
+  group.command("commit-signing [mode]").description("Show, enable, rotate, or disable SSH commit signing for Cloud sandboxes (on|off|rotate)").option("--json", "Print JSON").action(action(async (mode: string | undefined, options: JsonOutputOptions) => {
+    const sdk = createCliRoomSdk(getUrl()).cloudroom;
+    if (mode === undefined) {
+      const { commitSigning } = await sdk.environment();
+      if (!outputJson(options, { commitSigning: commitSigning ?? { enabled: false } })) {
+        console.log(commitSigning?.enabled ? `Enabled.\nPublic key (GitHub Key type: Signing Key · GitLab Usage type: Signing):\n${commitSigning.publicKey}` : "Commit signing is off.");
+      }
+      return;
+    }
+    const map: Record<string, "enable" | "disable" | "rotate"> = { on: "enable", enable: "enable", off: "disable", disable: "disable", rotate: "rotate" };
+    const picked = map[mode.trim().toLowerCase()];
+    if (!picked) throw new Error("Use: on, off, or rotate.");
+    const environment = await sdk.updateEnvironment({ action: "commitSigning", mode: picked });
+    if (outputJson(options, environment)) return;
+    if (picked === "disable") console.log("Commit signing disabled. Signing key deleted.");
+    else console.log(`${picked === "rotate" ? "Rotated" : "Enabled"} commit signing.\nAdd to GitHub (https://github.com/settings/ssh/new — Key type: Signing Key) or GitLab (Usage type: Signing):\n${environment.commitSigning?.publicKey ?? ""}`);
+  }));
   group.command("auto-delete [days]").description("Show or set how long unused cloud threads are kept: 30, 90, 180, 365, or never (as long as your plan allows)").option("--json", "Print JSON").action(action(async (days: string | undefined, options: JsonOutputOptions) => {
     const sdk = createCliRoomSdk(getUrl()).cloudroom;
     if (days !== undefined && !AUTO_DELETE_CHOICES.includes(days)) throw new Error(`Pick one of: ${AUTO_DELETE_CHOICES.join(", ")}.`);
@@ -453,37 +471,7 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
       if (!outputJson(options, { ok: true })) console.log(name === "logout" ? "Signed out of this app. Cloud agents keep running." : "Sign-in cancelled.");
     }));
   }
-  group.command("teleport <thread-id>").description(`Move a local Codex, Pi, Claude Code, or opencode thread to Cloud without changing its conversation. Checks first that Cloud can run the same model and effort. Use --to-local to bring a Cloud Codex, Pi, Claude Code, opencode, or Cursor thread back to ${THIS_COMPUTER}`)
-    .option("--to-local", `Move a Cloud thread back to ${THIS_COMPUTER} with its conversation and code changes`)
-    .option("--cancel", "Cancel before cloud execution starts")
-    .option("--status", "Read transfer progress without changing it")
-    .option("--check", "Check whether Teleport would work, without moving anything")
-    .option("--model <model>", "Run in Cloud on this model instead (requires --reasoning)")
-    .option("--reasoning <level>", "Reasoning level for --model")
-    .option("--wait", "Wait until the transfer completes, is cancelled, or fails")
-    .option("--timeout <seconds>", "Stop waiting after this many seconds (with --wait)", "600")
-    .option("--json", "Print JSON")
-    .action(action(async (threadId: string, options: JsonOutputOptions & { cancel?: boolean; status?: boolean; model?: string; reasoning?: string; toLocal?: boolean; wait?: boolean; timeout: string; check?: boolean }) => {
-      const sdk = createCliRoomSdk(getUrl());
-      if (options.toLocal) {
-        const moved = await sdk.cloudroom.teleportLocal(threadId);
-        if (!outputJson(options, moved)) console.log(`Moved to ${THIS_COMPUTER}.${moved.conflicts ? ` ${moved.conflicts} changed files were kept in both versions; cloud copies are in .cloudroom/teleport/.` : ""}`);
-        return;
-      }
-      if (Boolean(options.model) !== Boolean(options.reasoning)) throw new Error("Use --model and --reasoning together.");
-      const choice = options.model && options.reasoning ? { model: options.model, reasoning: options.reasoning } : undefined;
-      if (options.check) {
-        const checked = await sdk.cloudroom.teleportCheck(threadId, choice);
-        if (!outputJson(options, checked)) console.log([`Ready: Cloud can run ${checked.model} at ${checked.reasoning} effort.`, ...checked.warnings].join("\n"));
-        return;
-      }
-      const timeoutSeconds = Number(options.timeout);
-      if (!(timeoutSeconds > 0)) throw new Error("--timeout must be a positive number of seconds.");
-      let result = options.status ? await sdk.cloudroom.teleportStatus(threadId) : await sdk.cloudroom.teleport(threadId, options.cancel ? "cancel" : "start", choice);
-      if (options.wait) result = await waitForTeleport(() => sdk.cloudroom.teleportStatus(threadId), result, timeoutSeconds * 1000, options.json === true);
-      if (!outputJson(options, result)) console.log(result ? `${result.phase}: ${result.completed}/${result.total} files${result.error ? `\n${result.error}` : ""}${result.phase === "complete" ? "\nRunning in cloud. You can close your laptop." : ""}${options.wait && !TELEPORT_DONE.includes(result.phase) ? "\nStill running. Check with --status." : ""}` : "No Teleport transfer.");
-      if (options.wait && result?.phase !== (options.cancel ? "cancelled" : "complete")) process.exitCode = 1;
-    }));
+  registerTeleportSubcommand(group, getUrl, { autoTarget: false });
   group.command("share <thread-id>").description("Make a read-only link to a thread's messages, or update its shared copy. Tool output and files stay private; secrets are removed.")
     .option("--status", "Show the link without changing it")
     .option("--stop", "Turn the link off and delete the shared copy")
@@ -513,6 +501,105 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
 }
 
 const TELEPORT_DONE = ["complete", "cancelled", "error"];
+
+export function registerTeleportSubcommand(
+  parent: Command,
+  getUrl: () => string,
+  { autoTarget }: { autoTarget: boolean },
+): void {
+  parent
+    .command("teleport [thread-id]")
+    .description(
+      autoTarget
+        ? `Move a thread between ${THIS_COMPUTER} and Cloud without losing its conversation or work. With no --to, moves to the opposite side. Self-teleport waits until the current turn ends`
+        : `Move a local Codex, Pi, Claude Code, opencode, or Antigravity thread to Cloud without changing its conversation. Use --to local (or --to-local) to bring a Cloud thread back to ${THIS_COMPUTER}`,
+    )
+    .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
+    .option("--to <target>", "Direction: local or cloud")
+    .option("--to-local", `Move a Cloud thread back to ${THIS_COMPUTER} with its conversation and code changes`)
+    .option("--cancel", "Cancel before cloud execution starts")
+    .option("--status", "Read transfer progress without changing it")
+    .option("--check", "Check whether Teleport would work, without moving anything")
+    .option("--model <model>", "Run in Cloud on this model instead (requires --reasoning)")
+    .option("--reasoning <level>", "Reasoning level for --model")
+    .option("--wait", "Wait until the transfer completes, is cancelled, or fails")
+    .option("--timeout <seconds>", "Stop waiting after this many seconds (with --wait)", "600")
+    .option("--json", "Print JSON")
+    .action(action(async (
+      id: string | undefined,
+      options: JsonOutputOptions & {
+        self?: boolean;
+        to?: string;
+        toLocal?: boolean;
+        cancel?: boolean;
+        status?: boolean;
+        model?: string;
+        reasoning?: string;
+        wait?: boolean;
+        timeout: string;
+        check?: boolean;
+      },
+    ) => {
+      const threadId = requireThreadIdOrSelf(id, options);
+      const rawTo = options.to?.trim().toLowerCase();
+      if (rawTo !== undefined && rawTo !== "local" && rawTo !== "cloud") {
+        throw new Error("Use --to local or --to cloud.");
+      }
+      if (rawTo === "cloud" && options.toLocal) {
+        throw new Error("Use either --to cloud or --to local, not both.");
+      }
+      const explicitTarget: "local" | "cloud" | undefined =
+        rawTo === "local" || options.toLocal ? "local" : rawTo === "cloud" ? "cloud" : undefined;
+
+      const sdk = createCliRoomSdk(getUrl());
+      const cloudOnlyFlag = Boolean(options.cancel || options.status || options.check);
+      if (explicitTarget === "local" && cloudOnlyFlag) {
+        throw new Error("--check, --status, and --cancel apply to Teleport to Cloud.");
+      }
+
+      let toLocal = explicitTarget === "local";
+      if (!explicitTarget && autoTarget && !cloudOnlyFlag) {
+        const thread = await sdk.threads.get({ threadId });
+        toLocal = thread.executionTarget === "cloud";
+      }
+
+      if (toLocal) {
+        const moved = await sdk.cloudroom.teleportLocal(threadId);
+        if (!outputJson(options, moved)) {
+          console.log(
+            `Moved to ${THIS_COMPUTER}.${moved.conflicts ? ` ${moved.conflicts} changed files were kept in both versions; cloud copies are in .cloudroom/teleport/.` : ""}`,
+          );
+        }
+        return;
+      }
+
+      if (Boolean(options.model) !== Boolean(options.reasoning)) throw new Error("Use --model and --reasoning together.");
+      const choice = options.model && options.reasoning ? { model: options.model, reasoning: options.reasoning } : undefined;
+      if (options.check) {
+        const checked = await sdk.cloudroom.teleportCheck(threadId, choice);
+        if (!outputJson(options, checked)) console.log([`Ready: Cloud can run ${checked.model} at ${checked.reasoning} effort.`, ...checked.warnings].join("\n"));
+        return;
+      }
+      const timeoutSeconds = Number(options.timeout);
+      if (!(timeoutSeconds > 0)) throw new Error("--timeout must be a positive number of seconds.");
+      const isSelf = resolveContextThreadId() === threadId;
+      const startOptions = !options.cancel && isSelf ? { ...choice, defer: true } : choice;
+      let result = options.status
+        ? await sdk.cloudroom.teleportStatus(threadId)
+        : await sdk.cloudroom.teleport(threadId, options.cancel ? "cancel" : "start", startOptions);
+      if (result && "deferred" in result && result.deferred) {
+        if (!outputJson(options, result)) {
+          console.log(
+            "Teleport to Cloud queued for when this turn ends. End your turn now; Cloudroom will move this thread to Cloud once your turn finishes.",
+          );
+        }
+        return;
+      }
+      if (options.wait) result = await waitForTeleport(() => sdk.cloudroom.teleportStatus(threadId), result, timeoutSeconds * 1000, options.json === true);
+      if (!outputJson(options, result)) console.log(result ? `${result.phase}: ${result.completed}/${result.total} files${result.error ? `\n${result.error}` : ""}${result.phase === "complete" ? "\nRunning in cloud. You can close your laptop." : ""}${options.wait && !TELEPORT_DONE.includes(result.phase) ? "\nStill running. Check with --status." : ""}` : "No Teleport transfer.");
+      if (options.wait && result?.phase !== (options.cancel ? "cancelled" : "complete")) process.exitCode = 1;
+    }));
+}
 
 async function waitForTeleport<T extends { phase: string }>(read: () => Promise<T | null>, first: T | null, timeoutMs: number, quiet: boolean): Promise<T | null> {
   const deadline = Date.now() + timeoutMs;

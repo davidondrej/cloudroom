@@ -45,10 +45,11 @@ for (const id of EDGE_PLUGINS) {
     : resolve(pluginRoot, "dist");
   const jsPath = resolve(builtDir, "app.js");
   if (!existsSync(jsPath)) {
-    console.error(`Missing edge plugin ${id}: ${jsPath}. Run: pnpm exec turbo run prepare:bundled --filter=bb-plugin-${id}`);
+    console.error(`Missing edge plugin ${id}: ${jsPath}. Run: pnpm exec turbo run prepare:bundled --filter=room-plugin-${id}`);
     process.exit(1);
   }
   const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
+  const manifest = pkg.room ?? pkg.bb;
   const jsBytes = await readFile(jsPath);
   const cssPath = resolve(builtDir, "app.css");
   const hasCss = existsSync(cssPath);
@@ -60,9 +61,9 @@ for (const id of EDGE_PLUGINS) {
   edgePlugins.push({
     id,
     version: typeof pkg.version === "string" ? pkg.version : "0.1.0",
-    name: typeof pkg.bb?.name === "string" ? pkg.bb.name : id,
-    description: typeof pkg.bb?.description === "string" ? pkg.bb.description : typeof pkg.description === "string" ? pkg.description : null,
-    icon: typeof pkg.bb?.branding?.icon === "string" ? pkg.bb.branding.icon : null,
+    name: typeof manifest?.name === "string" ? manifest.name : id,
+    description: typeof manifest?.description === "string" ? manifest.description : typeof pkg.description === "string" ? pkg.description : null,
+    icon: typeof manifest?.branding?.icon === "string" ? manifest.branding.icon : null,
     hasCss,
     jsBytes: jsBytes.length,
     hash,

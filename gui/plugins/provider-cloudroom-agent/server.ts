@@ -1,4 +1,4 @@
-import type { BbPluginApi, JsonValue } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, JsonValue } from "@cloudroom/plugin-sdk";
 
 // Cloudroom Agent (docs/scopes/cloudroom-agent.md): Pi, on a model Cloudroom hosts and sells for Cloud Credits. This
 // side registers the agent and keeps a token that can only buy inference. The token rides to the computer that runs
@@ -19,7 +19,7 @@ function parseGrant(value: unknown): Grant {
   return { token: grant.token, expiresAt: grant.expiresAt, baseUrl: grant.baseUrl, model: grant.model };
 }
 
-export default function plugin(room: BbPluginApi): void {
+export default function plugin(room: RoomPluginApi): void {
   let grant: Grant | null = null;
   let problem = "Cloudroom Agent is still starting. Try again in a moment.";
   let checking = false;
@@ -51,7 +51,7 @@ export default function plugin(room: BbPluginApi): void {
     },
     experimental_modelDiscoveryRestart: true,
     maintenance: { health: true, usage: false, installation: true },
-    env: { passthrough: ["BB_PI_BRIDGE_COMMAND", "BB_PI_BRIDGE_ARGS"] },
+    env: { passthrough: ["ROOM_PI_BRIDGE_COMMAND", "ROOM_PI_BRIDGE_ARGS"] },
     // The same on every folder of a computer: Cloudroom Agent has one model, and no project can add more.
     models: {
       scope: "host",

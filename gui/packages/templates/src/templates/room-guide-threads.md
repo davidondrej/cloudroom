@@ -323,6 +323,9 @@ Messaging:
   Code and Codex threads). Plain "/plan ..." text is not recognized; it reaches
   the provider as literal text. Approve or deny the proposed plan with
   `room-cli thread interactions`; `room-cli thread cancel-plan` leaves Plan mode early.
+  Codex stays in Plan mode across messages, even after a Stop, until
+  `room-cli thread cancel-plan` (Exit plan mode); then send a normal message to
+  approve and implement.
   SDK callers build the same input with
   `createBuiltinPlanCommandTextInput(text)` from `@cloudroom/sdk` and pass it as
   `input` to `threads.spawn` or `threads.send`.

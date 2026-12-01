@@ -288,12 +288,12 @@ describe("SkillsOverview", () => {
         makeSkill({
           name: "aa-user-skill",
           provider: null,
-          scope: "bb-user",
+          scope: "room-user",
         }),
         makeSkill({
           name: "zz-official-skill",
           provider: null,
-          scope: "bb-builtin",
+          scope: "room-builtin",
           manageable: false,
         }),
       ],
@@ -317,7 +317,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "official-skill",
             provider: null,
-            scope: "bb-builtin",
+            scope: "room-builtin",
             manageable: false,
           }),
           makeSkill({
@@ -330,7 +330,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "user-skill",
             provider: null,
-            scope: "bb-user",
+            scope: "room-user",
           }),
         ]}
         isLoading={false}
@@ -399,7 +399,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "official-skill",
             provider: null,
-            scope: "bb-builtin",
+            scope: "room-builtin",
             manageable: false,
           }),
         ]}
@@ -490,7 +490,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "official-skill",
             provider: null,
-            scope: "bb-builtin",
+            scope: "room-builtin",
             manageable: false,
           }),
           makeSkill({
@@ -542,7 +542,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "official-skill",
             provider: null,
-            scope: "bb-builtin",
+            scope: "room-builtin",
             manageable: false,
           }),
         ]}
@@ -701,7 +701,7 @@ describe("SkillsOverview", () => {
           makeSkill({
             name: "bb-skill",
             provider: null,
-            scope: "bb-user",
+            scope: "room-user",
           }),
           makeSkill({ name: "claude-skill", provider: "claude-code" }),
         ]}
@@ -761,7 +761,7 @@ describe("SkillsOverview", () => {
         id: `skill_${"b".repeat(64)}`,
         name: "bb-skill",
         provider: null,
-        scope: "bb-user",
+        scope: "room-user",
       }),
       makeSkill({ name: "claude-skill", provider: "claude-code" }),
     ];
@@ -799,7 +799,7 @@ describe("SkillsOverview", () => {
             id: `skill_${"c".repeat(64)}`,
             name: "new-bb-skill",
             provider: null,
-            scope: "bb-user",
+            scope: "room-user",
           }),
         ]}
         isLoading={false}
@@ -819,7 +819,7 @@ describe("SkillsOverview", () => {
         makeSkill({
           name: "bb-skill",
           provider: null,
-          scope: "bb-user",
+          scope: "room-user",
           manageable: true,
         }),
         makeSkill({ name: "provider-skill" }),
@@ -838,7 +838,7 @@ describe("SkillsOverview", () => {
       renderDom(
         <SkillsOverview
           providerRoster={NO_PROVIDER_ROSTER}
-          skills={[makeSkill({ provider: null, scope: "bb-user" })]}
+          skills={[makeSkill({ provider: null, scope: "room-user" })]}
           isLoading={false}
           hasError={false}
           onCreateSkill={() => {}}
@@ -1517,7 +1517,7 @@ describe("RegistrySkillDetailView reference creation", () => {
         localSkill={makeSkill({
           name: registrySkill.skillId,
           provider: null,
-          scope: "bb-user",
+          scope: "room-user",
           registrySkillId: registrySkill.id,
         })}
         localPath="/home/u/.bb/skills/useful-skill/SKILL.md"
@@ -1537,7 +1537,7 @@ describe("SkillDetailDialogView", () => {
     const skill = makeSkill({
       name: "bb-cli",
       provider: null,
-      scope: "bb-builtin",
+      scope: "room-builtin",
       manageable: false,
     });
     renderSkillDetailDialog(skill);
@@ -1626,7 +1626,7 @@ describe("SkillDetailDialogView", () => {
     const skill = makeSkill({
       name: "bb-skill",
       provider: null,
-      scope: "bb-user",
+      scope: "room-user",
       manageable: true,
       filePath: "/home/u/.bb/skills/bb-skill/SKILL.md",
     });

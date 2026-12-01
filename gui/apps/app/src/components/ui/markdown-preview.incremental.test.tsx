@@ -12,7 +12,7 @@ import {
   it,
   vi,
 } from "vitest";
-import type { PluginMessageDirectiveProps } from "@get-bb/plugin-sdk";
+import type { PluginMessageDirectiveProps } from "@cloudroom/plugin-sdk";
 import { makeThreadListEntry } from "@cloudroom/test-helpers/domain-fixtures";
 import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
 import { threadQueryKey } from "@/hooks/queries/query-keys";

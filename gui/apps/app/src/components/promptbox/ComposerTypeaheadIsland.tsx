@@ -125,6 +125,8 @@ function LiveTypeaheadIsland({
     promptActions: live.promptActions,
     environmentId: live.environmentId,
     hostId: live.hostId ?? null,
+    // Only a Cloud thread's sandbox answers for its id.
+    threadId: live.environmentId ? null : (live.currentThreadId ?? null),
     query: commandQuery,
     composerFocused: hasComposerFocused,
     filter: false,

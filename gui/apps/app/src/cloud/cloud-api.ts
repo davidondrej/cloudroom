@@ -118,6 +118,7 @@ export interface CloudCreate {
   target?: string;
   base_branch?: string;
   defer_prompt?: boolean;
+  environment_id?: string;
   /** Set only while usage data is on: the website then counts the message as sent from this surface. */
   surface?: string;
 }

@@ -159,7 +159,7 @@ Never put credentials in machine inputs, resources, or progress output.
 Machines settings select the default. Without a saved selection, core uses the
 first registered provider, or direct when none are registered. Core retains the
 selected provider for subsequent enrollment of the same machine. The direct provider reads
-machineServerUrl, falling back to BB_EXTERNAL_URL. Declaring a URL does not
+machineServerUrl, falling back to ROOM_EXTERNAL_URL. Declaring a URL does not
 prove reachability from a sandbox.
 
 Call `recheck()` when access is gained or lost. It broadcasts a configuration-change

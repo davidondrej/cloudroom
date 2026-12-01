@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { loadPluginApp, renderSlot } from "@cloudroom/plugin-sdk/testing/app";
 
 const SAMPLE_PROJECT = {
   id: "01J00000000000000000000001",
@@ -10,7 +10,7 @@ const SAMPLE_PROJECT = {
   nextTaskNumber: 2,
   color: "blue",
   folderId: null,
-  linkedBbProjectId: "proj_1",
+  linkedRoomProjectId: "proj_1",
   createdAt: "2026-11-27T10:00:00.000Z",
 };
 
@@ -104,7 +104,7 @@ describe("tasks plugin UI", () => {
     expect(screen.getAllByText("Rewrite Tasks cleanly")).toHaveLength(2);
     expect(screen.getByText("1/1")).toBeTruthy();
 
-    // Verify detail view upload sends x-bb-plugin-token from /api/v1/plugins/tasks/token
+    // Verify detail view upload sends x-room-plugin-token from /api/v1/plugins/tasks/token
     cleanup();
     const calls: Array<{ url: string; headers?: Record<string, string> }> = [];
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -135,7 +135,7 @@ describe("tasks plugin UI", () => {
     fireEvent.change(fileInput, { target: { files: [new File(["hello"], "note.txt", { type: "text/plain" })] } });
     await waitFor(() => expect(calls.some((c) => c.url.includes("/attachments/upload"))).toBe(true));
     const uploadCall = calls.find((c) => c.url.includes("/attachments/upload"))!;
-    expect(uploadCall.headers?.["x-bb-plugin-token"]).toBe("tok_secret_123");
+    expect(uploadCall.headers?.["x-room-plugin-token"]).toBe("tok_secret_123");
     fetchSpy.mockRestore();
   });
 });

@@ -53,7 +53,7 @@ const requiredSigningEnvironmentKeys = [
 ];
 
 const printConfigFlag = "--print-config";
-// Same as BB_CLOUDROOM_STAMP=1, for package scripts that run in cmd.exe.
+// Same as ROOM_CLOUDROOM_STAMP=1, for package scripts that run in cmd.exe.
 const stampFlag = "--stamp";
 
 // The release workflow only signs here. scripts/notarize-once.sh then sends just the DMG to Apple.

@@ -38,7 +38,7 @@ export interface AcpInjectedTool {
   presentation?: DeltaPresentation;
 }
 
-const ROOM_TOOL_SERVER = "bb";
+const ROOM_TOOL_SERVER = "room";
 
 export function isInjectedToolCandidate(
   event: AcpToolCallUpdateEvent,

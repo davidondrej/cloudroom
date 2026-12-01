@@ -54,7 +54,7 @@ const EXTERNAL_DEPENDENCIES = [
 
 const BACKEND_TEST = `
 import { describe, expect, it } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server";
 
 describe("scaffold backend", () => {
@@ -89,7 +89,7 @@ const FRONTEND_TEST = `
 // @vitest-environment jsdom
 import { fireEvent } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { loadPluginApp, renderSlot } from "@cloudroom/plugin-sdk/testing/app";
 
 describe("scaffold frontend", () => {
   it("loads and renders the Example todos page through the packed harness", async () => {
@@ -144,7 +144,7 @@ export default defineConfig({
 `;
 
 const REPRESENTATIVE_SERVER = `
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 export const rpcContract = defineRpcContract({
@@ -154,7 +154,7 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-async function verifyFullSdk(bb: BbPluginApi) {
+async function verifyFullSdk(bb: RoomPluginApi) {
   const thread = await bb.sdk.threads.spawn({
     projectId: "proj_fixture",
     environment: { type: "project-default" },
@@ -185,7 +185,7 @@ async function verifyFullSdk(bb: BbPluginApi) {
   return { attachmentPath, outcome, projectName, sha256, sourceId, threadId };
 }
 
-export default function plugin(bb: BbPluginApi) {
+export default function plugin(bb: RoomPluginApi) {
   void verifyFullSdk;
   bb.rpc.register(rpcContract, {
     async projectName({ projectId }) {
@@ -198,7 +198,7 @@ export default function plugin(bb: BbPluginApi) {
 `;
 
 const REPRESENTATIVE_APP = `
-import { definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRpc } from "@cloudroom/plugin-sdk/app";
 import type { rpcContract } from "./server";
 
 function Panel() {
@@ -285,7 +285,7 @@ async function scaffoldSdkPin(targetDir: string): Promise<string | undefined> {
   const manifest = JSON.parse(
     await readFile(join(targetDir, "package.json"), "utf8"),
   ) as { devDependencies?: Record<string, string> };
-  return manifest.devDependencies?.["@get-bb/plugin-sdk"];
+  return manifest.devDependencies?.["@cloudroom/plugin-sdk"];
 }
 
 async function includeTestsInTypecheck(targetDir: string): Promise<void> {
@@ -346,7 +346,7 @@ describe("external plugin scaffold types", () => {
     await scaffoldPlugin({
       targetDir: templateDir,
       packageName: "bb-plugin-external-template",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
     await installPackedSdk(templateDir, tarball);
     await linkExternalDependencies(templateDir);
@@ -370,7 +370,7 @@ describe("external plugin scaffold types", () => {
     await scaffoldPlugin({
       targetDir,
       packageName: "bb-plugin-external",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
     await writeFile(join(targetDir, "server.ts"), REPRESENTATIVE_SERVER);
     await writeFile(join(targetDir, "app.tsx"), REPRESENTATIVE_APP);
@@ -388,17 +388,17 @@ describe("external plugin scaffold types", () => {
     expect(tsconfig.compilerOptions.skipLibCheck).toBe(false);
     expect(Object.keys(tsconfig.compilerOptions.paths ?? {})).toEqual(["@/*"]);
     await expect(
-      access(join(targetDir, "types", "bb-plugin-sdk.d.ts")),
+      access(join(targetDir, "types", "room-plugin-sdk.d.ts")),
     ).rejects.toThrow();
     await expect(
       access(
         join(
           targetDir,
           "node_modules",
-          "@get-bb",
+          "@cloudroom",
           "plugin-sdk",
           "bundled-types",
-          "bb-plugin-sdk.d.ts",
+          "room-plugin-sdk.d.ts",
         ),
       ),
     ).resolves.toBeUndefined();
@@ -413,10 +413,10 @@ describe("external plugin scaffold types", () => {
     expect(packedListing).toContain("package/dist/testing/index.js");
     expect(packedListing).toContain("package/dist/testing/app.js");
     expect(packedListing).toContain(
-      "package/bundled-types/bb-plugin-sdk-testing.d.ts",
+      "package/bundled-types/room-plugin-sdk-testing.d.ts",
     );
     expect(packedListing).toContain(
-      "package/bundled-types/bb-plugin-sdk-testing-app.d.ts",
+      "package/bundled-types/room-plugin-sdk-testing-app.d.ts",
     );
     expect(
       packedListing.some((entry) => entry.startsWith("package/src/")),
@@ -429,19 +429,19 @@ describe("external plugin scaffold types", () => {
     await scaffoldPlugin({
       targetDir: backendDir,
       packageName: "bb-plugin-external-backend",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
     await useInstalledNodeModules(backendDir);
     await writeFile(join(backendDir, "server.test.ts"), BACKEND_TEST);
     await includeTestsInTypecheck(backendDir);
 
-    expect(await readdir(join(backendDir, "node_modules", "@get-bb"))).toEqual([
+    expect(await readdir(join(backendDir, "node_modules", "@cloudroom"))).toEqual([
       "plugin-sdk",
     ]);
     const installedSdk = join(
       backendDir,
       "node_modules",
-      "@get-bb",
+      "@cloudroom",
       "plugin-sdk",
     );
     const installedManifest = JSON.parse(
@@ -475,9 +475,9 @@ describe("external plugin scaffold types", () => {
         "utf8",
       );
       const roomImports = [
-        ...declarations.matchAll(/from ['"](@(?:get-)?bb\/[^'"]+)['"]/gu),
+        ...declarations.matchAll(/from ['"](@cloudroom\/[^'"]+)['"]/gu),
       ].map((match) => match[1]);
-      expect(new Set(roomImports)).toEqual(new Set(["@get-bb/plugin-sdk"]));
+      expect(new Set(roomImports)).toEqual(new Set(["@cloudroom/plugin-sdk"]));
       expect(declarations).not.toContain("@cloudroom/sdk");
       expect(declarations).not.toContain("@cloudroom/server-contract");
     }
@@ -504,7 +504,7 @@ describe("external plugin scaffold types", () => {
     await scaffoldPlugin({
       targetDir: frontendDir,
       packageName: "bb-plugin-external-frontend",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
     await useInstalledNodeModules(frontendDir);
     await writeFile(join(frontendDir, "app.test.tsx"), FRONTEND_TEST);

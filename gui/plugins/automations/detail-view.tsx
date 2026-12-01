@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { UIEvent } from "react";
 import type { AgentEnvironment, AutomationExecution } from "./src/rpc-types";
-import type { ExperimentalProviderModelPickerRouting } from "@get-bb/plugin-sdk/app";
+import type { ExperimentalProviderModelPickerRouting } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { ResourceDetailPanel } from "@cloudroom/shared-ui/resource-list";
 import { Switch } from "@cloudroom/shared-ui/switch";

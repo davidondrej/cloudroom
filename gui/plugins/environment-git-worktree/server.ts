@@ -1,6 +1,6 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { PluginEnvironmentProviderProgress } from "@get-bb/plugin-sdk/environment-provider";
-import { reportHostProgress } from "bb-environment-provider-host/progress";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import type { PluginEnvironmentProviderProgress } from "@cloudroom/plugin-sdk/environment-provider";
+import { reportHostProgress } from "room-environment-provider-host/progress";
 import { z } from "zod";
 import {
   worktreeBaseBranchSchema,
@@ -29,7 +29,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export default async function worktreePlugin(room: BbPluginApi): Promise<void> {
+export default async function worktreePlugin(room: RoomPluginApi): Promise<void> {
   const host = room.hosts.experimental_client({
     contract: worktreeHostContract,
     experimental_signals: worktreeHostSignals,

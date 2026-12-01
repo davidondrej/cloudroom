@@ -23,7 +23,7 @@ const ELECTRON_STARTUP_TIMEOUT_MS = 15_000;
 const ELECTRON_EXIT_TIMEOUT_MS = 5_000;
 const ELECTRON_POST_READY_SETTLE_MS = 300;
 
-// The app logs this when a window shows during a test (BB_DESKTOP_HIDE_WINDOWS).
+// The app logs this when a window shows during a test (ROOM_DESKTOP_HIDE_WINDOWS).
 function expectNoWindowShown(output: string[]): void {
   expect(output.join(""), "A test window showed on screen").not.toContain(
     "TEST_WINDOW_SHOWN",
@@ -351,10 +351,10 @@ describe("desktop build", () => {
     expect(mainSource).toContain(`version: getDesktopVersion("${desktopVersion}")`);
 
     expect(preloadSource).toContain(`version: getDesktopVersion("${desktopVersion}")`);
-    expect(preloadSource).not.toContain("BB_DESKTOP_VERSION");
+    expect(preloadSource).not.toContain("ROOM_DESKTOP_VERSION");
     expect(preloadSource).not.toContain("getDesktopVersion(process.env");
 
-    expect(bridgeSource).toContain('import "bb-app/dist/bb-app.js"');
+    expect(bridgeSource).toContain('import "room-runtime/dist/room-runtime.js"');
 
     for (const mapPath of [
       "main.js.map",
@@ -380,15 +380,15 @@ describe("desktop build", () => {
     const stderr: string[] = [];
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
-      BB_DATA_DIR: join(smokeRoot, "data"),
-      BB_DESKTOP_AUTO_UPDATE: "0",
-      BB_DESKTOP_HIDE_WINDOWS: "1",
-      BB_DESKTOP_OPEN_DEVTOOLS: "0",
-      BB_DESKTOP_VERSION_CHECK: "0",
-      BB_SERVER_PORT: String(smokeServer.port),
+      ROOM_DATA_DIR: join(smokeRoot, "data"),
+      ROOM_DESKTOP_AUTO_UPDATE: "0",
+      ROOM_DESKTOP_HIDE_WINDOWS: "1",
+      ROOM_DESKTOP_OPEN_DEVTOOLS: "0",
+      ROOM_DESKTOP_VERSION_CHECK: "0",
+      ROOM_SERVER_PORT: String(smokeServer.port),
     };
-    delete childEnv.BB_DESKTOP_APP_URL;
-    delete childEnv.BB_DESKTOP_NODE_EXEC_PATH;
+    delete childEnv.ROOM_DESKTOP_APP_URL;
+    delete childEnv.ROOM_DESKTOP_NODE_EXEC_PATH;
     delete childEnv.ELECTRON_RUN_AS_NODE;
 
     const child = spawn(
@@ -452,8 +452,8 @@ describe("desktop build", () => {
             cwd: desktopPackageRoot,
             env: {
               ...childEnv,
-              BB_STARTUP_SMOKE_APP_PATH: desktopPackageRoot,
-              BB_STARTUP_SMOKE_SCENARIO: scenario,
+              ROOM_STARTUP_SMOKE_APP_PATH: desktopPackageRoot,
+              ROOM_STARTUP_SMOKE_SCENARIO: scenario,
             },
           },
         );

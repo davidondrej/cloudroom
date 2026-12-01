@@ -193,7 +193,7 @@ it("codex provider applies rotated and removed contributions on the next turn", 
   const threadId = newThreadId();
   const contribution = (value: string) => [
     {
-      name: "BB_MACHINE_ROTATION_TEST",
+      name: "ROOM_MACHINE_ROTATION_TEST",
       value,
       reason: "Verify next-turn rotation",
       source: { core: "machine-git" as const },
@@ -223,7 +223,7 @@ it("codex provider applies rotated and removed contributions on the next turn", 
         input: [
           promptTextInput({
             text: createCapturePrompt(
-              `if [ "\${BB_MACHINE_ROTATION_TEST-}" = '${value}' ]; then printf PASS; else printf FAIL; fi > ${fileName}`,
+              `if [ "\${ROOM_MACHINE_ROTATION_TEST-}" = '${value}' ]; then printf PASS; else printf FAIL; fi > ${fileName}`,
             ),
           }),
         ],

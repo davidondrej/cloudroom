@@ -39,7 +39,7 @@ describe("foreignProviderOwnedPathRefusal", () => {
           projectId: project.id,
         }),
       ).toBe(
-        "Workspace path is a bb-managed workspace owned by another project",
+        "Workspace path is a Cloudroom-managed workspace owned by another project",
       );
     });
   });
@@ -135,7 +135,7 @@ describe("foreignProviderOwnedPathRefusal for provider-produced environments", (
             projectId: other.id,
           }),
         ).toBe(
-          "Workspace path is a bb-managed workspace owned by another project",
+          "Workspace path is a Cloudroom-managed workspace owned by another project",
         );
       }
       expect(

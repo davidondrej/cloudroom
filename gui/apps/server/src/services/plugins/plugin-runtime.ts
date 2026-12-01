@@ -4,7 +4,7 @@ import {
   assertAiServiceRegistrable,
   providerWithoutBridgeMessage,
   type NormalizedPluginProviderDeclaration,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import { createHash, randomUUID } from "node:crypto";
 import {
   createReadStream,
@@ -37,8 +37,8 @@ import {
 } from "@cloudroom/plugin-build";
 import { PluginHostArtifactRegistry } from "./plugin-host-artifact-registry.js";
 import { getPluginBuildToolchain } from "./build-toolchain.js";
-import { createNodeRoomSdk, type BbSdk } from "@cloudroom/sdk";
-import { experimental_aiServicesHostContract } from "@get-bb/plugin-sdk/ai-services";
+import { createNodeRoomSdk, type RoomSdk } from "@cloudroom/sdk";
+import { experimental_aiServicesHostContract } from "@cloudroom/plugin-sdk/ai-services";
 import {
   getInstalledPlugin,
   getPluginSafeMode,
@@ -74,7 +74,7 @@ import type {
   PluginHookName,
   PluginSettingDescriptors,
   PluginTelemetryValue,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type { PluginHookRegistration } from "./plugin-hook-registry.js";
 import type { PluginEnvironmentProviderRecord } from "./plugin-environment-provider-registry.js";
 import type { PluginMachineProviderRecord } from "./plugin-machine-provider-registry.js";
@@ -86,7 +86,7 @@ import {
   createPluginApi,
   isNeedsConfigurationError,
   PluginContextStaleError,
-  type BbPluginApi,
+  type RoomPluginApi,
   type PluginApiHandle,
   type PluginThreadEventName,
   type PluginThreadEventPayloads,
@@ -113,9 +113,18 @@ const pluginSdkRuntimePath = join(
   dirname(fileURLToPath(import.meta.url)),
   "plugin-sdk-runtime.js",
 );
-const PLUGIN_SDK_SPECIFIER = "@get-bb/plugin-sdk";
+const PLUGIN_SDK_SPECIFIER = "@cloudroom/plugin-sdk";
 
+const LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER = "@get-bb/plugin-sdk";
 const LEGACY_PLUGIN_SDK_SPECIFIER = "@bb/plugin-sdk";
+
+function isPluginSdkSpecifier(specifier: string): boolean {
+  return (
+    specifier === PLUGIN_SDK_SPECIFIER ||
+    specifier === LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER ||
+    specifier === LEGACY_PLUGIN_SDK_SPECIFIER
+  );
+}
 
 async function hashFile(
   path: string,
@@ -132,6 +141,7 @@ async function hashFile(
 export function pluginSdkAliasFor(runtimePath: string): Record<string, string> {
   return {
     [PLUGIN_SDK_SPECIFIER]: runtimePath,
+    [LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER]: runtimePath,
     [LEGACY_PLUGIN_SDK_SPECIFIER]: runtimePath,
   };
 }
@@ -160,7 +170,7 @@ interface MutableRoot {
 }
 
 const mutableRoots = new Map<string, MutableRoot>();
-const MUTABLE_ROOT_MARKER = /[?&]bbPluginLoad=(\d+)\.(\d+)/;
+const MUTABLE_ROOT_MARKER = /[?&](?:room|bb)PluginLoad=(\d+)\.(\d+)/;
 let nextMutableRootId = 1;
 let nextMutableRootEpoch = 1;
 let mutableRootHooks: { deregister: () => void } | null = null;
@@ -187,8 +197,7 @@ function registerMutableRootHooks(): void {
       }
       if (
         pluginSdkRuntimeUrl !== null &&
-        (specifier === PLUGIN_SDK_SPECIFIER ||
-          specifier === LEGACY_PLUGIN_SDK_SPECIFIER) &&
+        isPluginSdkSpecifier(specifier) &&
         mutableRootFor(context.parentURL ?? "") !== undefined
       ) {
         return { url: pluginSdkRuntimeUrl, shortCircuit: true };
@@ -206,7 +215,7 @@ function registerMutableRootHooks(): void {
       const separator = resolved.url.includes("?") ? "&" : "?";
       return {
         ...resolved,
-        url: `${resolved.url}${separator}bbPluginLoad=${match.id}.${epoch}`,
+        url: `${resolved.url}${separator}roomPluginLoad=${match.id}.${epoch}`,
         shortCircuit: true,
       };
     },
@@ -401,7 +410,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     string,
     { attempt: number; timer: NodeJS.Timeout }
   >();
-  let boundSdk: BbSdk | undefined;
+  let boundSdk: RoomSdk | undefined;
   let boundLoopbackBaseUrl: string | undefined;
   let boundCallerToken: string | undefined;
 
@@ -923,9 +932,9 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   }
 
   function checkPluginSdkRange(manifest: PluginManifest): string | undefined {
-    if (!manifest.bbPluginSdkRange) return undefined;
-    if (!isPluginSdkRangeSatisfied(manifest.bbPluginSdkRange)) {
-      return pluginSdkRangeProblem(manifest.bbPluginSdkRange);
+    if (!manifest.pluginSdkRange) return undefined;
+    if (!isPluginSdkRangeSatisfied(manifest.pluginSdkRange)) {
+      return pluginSdkRangeProblem(manifest.pluginSdkRange);
     }
     return undefined;
   }
@@ -961,8 +970,8 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   }
 
   async function runFactoryTimeBoxed(
-    factory: (api: BbPluginApi) => unknown,
-    api: BbPluginApi,
+    factory: (api: RoomPluginApi) => unknown,
+    api: RoomPluginApi,
   ): Promise<void> {
     await raceTimeout(
       Promise.resolve(factory(api)),
@@ -1548,6 +1557,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
       getLoopbackBaseUrl: () => boundLoopbackBaseUrl,
       getCallerToken: () => boundCallerToken,
       ...(row.id === "accounts" && { claudeSetupToken: deps.claudeSetupToken }),
+      completeInference: deps.completeInference,
       rpcCaller: rpcCallers.issue(row.id),
       publishSignal: (channel, payload) => {
         deps.hub.notifyPluginSignal(row.id, channel, payload);
@@ -1750,7 +1760,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
         );
       }
       await runFactoryTimeBoxed(
-        factory as (api: BbPluginApi) => unknown,
+        factory as (api: RoomPluginApi) => unknown,
         handle.api,
       );
     } catch (error) {

@@ -1321,9 +1321,10 @@ export function projectToolEvent(
   ) {
     if (event.item.id) {
       const isEnd = event.type === "item/completed";
-      // Bridges tag Cloudroom plugin tools with server "bb"; never display it.
+      // Bridges tag Cloudroom plugin tools with server "room" (or legacy "bb"); never display it.
       const server = event.item.server;
-      const prefix = server && server !== "bb" ? `${server}:` : "";
+      const prefix =
+        server && server !== "room" && server !== "bb" ? `${server}:` : "";
       const result = event.item.result;
       const output =
         typeof result === "string"

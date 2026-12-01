@@ -2,8 +2,8 @@
 // host for. Cheap ones are real; the sidebar-replacement and thread-action
 // surfaces (BB's navigation rail, not ported) return empty, neutral state so
 // plugins load and render without them.
-import type { PluginSdkApp } from "@get-bb/plugin-sdk";
-import { experimental_THREAD_ACTION_GROUPS } from "@get-bb/plugin-sdk/app";
+import type { PluginSdkApp } from "@cloudroom/plugin-sdk";
+import { experimental_THREAD_ACTION_GROUPS } from "@cloudroom/plugin-sdk/app";
 import { useMemo } from "react";
 import { usePluginId } from "@/components/plugin/plugin-context";
 import { useComposer } from "./plugin-sdk-hooks";

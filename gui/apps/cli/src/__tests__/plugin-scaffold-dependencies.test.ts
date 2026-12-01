@@ -91,7 +91,7 @@ async function scaffoldWithDependencies(workDir: string): Promise<{
   await scaffoldPlugin({
     targetDir,
     packageName,
-    bbVersion: "0.9.0",
+    roomVersion: "0.9.0",
   });
   const manifest: {
     dependencies?: Record<string, string>;

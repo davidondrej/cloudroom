@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { PluginEnvironmentProviderProgress } from "@get-bb/plugin-sdk/environment-provider";
-import { reportHostProgress } from "bb-environment-provider-host/progress";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import type { PluginEnvironmentProviderProgress } from "@cloudroom/plugin-sdk/environment-provider";
+import { reportHostProgress } from "room-environment-provider-host/progress";
 import { z } from "zod";
 import {
   checkoutBranchSelectionSchema,
@@ -36,7 +36,7 @@ export const checkoutInputsSchema = z.object({
   branch: checkoutBranchSelectionSchema.optional(),
 });
 
-export default async function checkoutPlugin(room: BbPluginApi): Promise<void> {
+export default async function checkoutPlugin(room: RoomPluginApi): Promise<void> {
   const host = room.hosts.experimental_client({
     contract: checkoutHostContract,
     experimental_signals: checkoutHostSignals,

@@ -198,6 +198,8 @@ export const hostDaemonContributedEnvEntrySchema = z
         .strict(),
     ]),
     reason: z.string(),
+    /** Cloudroom's DeepAPI key for a host without its own; the host drops it when it has one (#3119). */
+    deepapiFallback: z.literal(true).optional(),
   })
   .strict();
 export type HostDaemonContributedEnvEntry = z.infer<
@@ -759,16 +761,36 @@ const hostListCommandsCommandSchema = z
   })
   .strict();
 
-const skillRootKindSchema = z.enum([
-  "bb-project",
-  "bb-data-dir",
-  "bb-builtin",
-  "provider-project",
-  "provider-user",
-  "shared-project",
-  "shared-user",
-  "plugin",
-]);
+const LEGACY_SKILL_ROOT_KIND_MAP = {
+  "bb-project": "room-project",
+  "bb-data-dir": "room-data-dir",
+  "bb-builtin": "room-builtin",
+} as const;
+
+const skillRootKindSchema = z
+  .enum([
+    "room-project",
+    "room-data-dir",
+    "room-builtin",
+    "bb-project",
+    "bb-data-dir",
+    "bb-builtin",
+    "provider-project",
+    "provider-user",
+    "shared-project",
+    "shared-user",
+    "plugin",
+  ])
+  .transform((value) =>
+    value in LEGACY_SKILL_ROOT_KIND_MAP
+      ? LEGACY_SKILL_ROOT_KIND_MAP[
+          value as keyof typeof LEGACY_SKILL_ROOT_KIND_MAP
+        ]
+      : (value as Exclude<
+          typeof value,
+          keyof typeof LEGACY_SKILL_ROOT_KIND_MAP
+        >),
+  );
 export type SkillRootKind = z.infer<typeof skillRootKindSchema>;
 
 const discoveredSkillSchema = z.object({
@@ -792,12 +814,25 @@ const hostListSkillsCommandSchema = z
   })
   .strict();
 
-export const deletableSkillScopeSchema = z.enum([
-  "bb-user",
-  "bb-project",
-  "provider-user",
-  "provider-project",
-]);
+const LEGACY_SKILL_SCOPE_MAP = {
+  "bb-user": "room-user",
+  "bb-project": "room-project",
+} as const;
+
+export const deletableSkillScopeSchema = z
+  .enum([
+    "room-user",
+    "room-project",
+    "bb-user",
+    "bb-project",
+    "provider-user",
+    "provider-project",
+  ])
+  .transform((value) =>
+    value in LEGACY_SKILL_SCOPE_MAP
+      ? LEGACY_SKILL_SCOPE_MAP[value as keyof typeof LEGACY_SKILL_SCOPE_MAP]
+      : (value as Exclude<typeof value, keyof typeof LEGACY_SKILL_SCOPE_MAP>),
+  );
 
 const hostDeleteSkillCommandSchema = z
   .object({
@@ -809,20 +844,20 @@ const hostDeleteSkillCommandSchema = z
   })
   .strict()
   .superRefine((command, context) => {
-    if (command.scope === "bb-project" && command.cwd === null) {
+    if (command.scope === "room-project" && command.cwd === null) {
       context.addIssue({
         code: "custom",
         path: ["cwd"],
-        message: "cwd is required to delete a bb-project skill",
+        message: "cwd is required to delete a room-project skill",
       });
     }
     const isRoomScope =
-      command.scope === "bb-user" || command.scope === "bb-project";
+      command.scope === "room-user" || command.scope === "room-project";
     if (isRoomScope && command.rootPath !== null) {
       context.addIssue({
         code: "custom",
         path: ["rootPath"],
-        message: "rootPath must be null for a bb skill",
+        message: "rootPath must be null for a room skill",
       });
     }
     if (!isRoomScope && command.rootPath === null) {
@@ -834,7 +869,13 @@ const hostDeleteSkillCommandSchema = z
     }
   });
 
-const writableRoomSkillScopeSchema = z.enum(["bb-user", "bb-project"]);
+const writableRoomSkillScopeSchema = z
+  .enum(["room-user", "room-project", "bb-user", "bb-project"])
+  .transform((value) =>
+    value in LEGACY_SKILL_SCOPE_MAP
+      ? LEGACY_SKILL_SCOPE_MAP[value as keyof typeof LEGACY_SKILL_SCOPE_MAP]
+      : (value as Exclude<typeof value, keyof typeof LEGACY_SKILL_SCOPE_MAP>),
+  );
 
 const hostWriteSkillCommandSchema = z
   .object({
@@ -847,11 +888,11 @@ const hostWriteSkillCommandSchema = z
   })
   .strict()
   .superRefine((command, context) => {
-    if (command.scope === "bb-project" && command.cwd === null) {
+    if (command.scope === "room-project" && command.cwd === null) {
       context.addIssue({
         code: "custom",
         path: ["cwd"],
-        message: "cwd is required to edit a bb-project skill",
+        message: "cwd is required to edit a room-project skill",
       });
     }
   });

@@ -17,7 +17,7 @@ import { appRequestId, installTag, readInstallTag } from "../../src/services/clo
 import { binding, command, coreStates, saveBinding, saveCommandState, saveStatus, saveTeleportProgress, teleportProgress } from "../../src/services/cloudroom/store.js";
 import { appendStartProgress, projectRecords } from "../../src/services/cloudroom/events.js";
 import type { SessionRecord } from "../../src/services/cloudroom/client.js";
-import { getLastThreadOutput } from "../../src/services/threads/thread-data.js";
+import { getLastThreadOutput, getOpenTurnWarning } from "../../src/services/threads/thread-data.js";
 import { teleports } from "../../src/services/cloudroom/teleport.js";
 import { SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
@@ -506,6 +506,8 @@ it("routes Cloud through the core, projects conversations, pauses queues, and re
     await expect.poll(() => getThread(harness.db, thread.id)?.status).toBe("active");
     // Codex retries, then recovers: the retry folds into the finished turn, not a stale Reconnecting row (#949).
     native("error", { turnId: active, willRetry: true, error: { message: "Reconnecting... 1/5", codexErrorInfo: null, additionalDetails: "stream disconnected" } });
+    // A parent's `thread wait --children` says the child is retrying, not just running (#2676).
+    await expect.poll(() => getOpenTurnWarning(harness.db, thread.id)).toBe("The provider is retrying: Reconnecting... 1/5: stream disconnected");
     finish();
     await expect.poll(() => getThread(harness.db, thread.id)?.status).toBe("idle");
     expect((await (await request(`/threads/${thread.id}/timeline`)).json()).rows.filter((row: { systemKind?: string }) => row.systemKind === "reconnect")).toEqual([]);
@@ -2476,5 +2478,72 @@ it("blocks dev builds from auto-syncing with production cloudroom.dev unless CLO
   } finally {
     if (saved === undefined) delete process.env.CLOUDROOM_DEV_SYNC;
     else process.env.CLOUDROOM_DEV_SYNC = saved;
+  }
+});
+
+it("emits a classified turn.failed event for live Cloud plan limits after storing system/error", async () => {
+  const { setPluginThreadEventEmitter } = await import("../../src/services/plugins/plugin-thread-events.js");
+  const { buildTurnFailedEvent } = await import("../../src/services/threads/turn-failed.js");
+  const { projectRecords } = await import("../../src/services/cloudroom/events.js");
+  const harness = await createTestAppHarness();
+  const emitted: Array<{ threadId: string; event: ReturnType<typeof buildTurnFailedEvent> }> = [];
+  setPluginThreadEventEmitter({
+    emitThreadEvents: () => {},
+    emitTerminalInput: () => {},
+    emitThreadCreated: () => {},
+    emitThreadActive: () => {},
+    emitThreadIdle: () => {},
+    emitThreadFailed: () => {},
+    emitThreadArchived: () => {},
+    emitThreadUnarchived: () => {},
+    emitThreadParentChanged: () => {},
+    emitThreadDeleted: () => {},
+    emitInteractionPending: () => {},
+    emitMessageQueued: () => {},
+    emitMessageDispatched: () => {},
+    emitMessageCancelled: () => {},
+    emitTurnFailed: (threadId) => {
+      emitted.push({ threadId, event: buildTurnFailedEvent(harness.db, threadId) });
+    },
+    turnFailuresSettled: () => null,
+  });
+  try {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const limit = "Claude's plan limit (not Cloudroom's). Switch accounts to keep working.";
+
+    const live = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "active" });
+    harness.db.insert(cloudroomThreads).values({ threadId: live.id, coreUrl: `sandbox:${live.id}`, sessionId: "cr_live", startRequestId: "start_live", nativeId: "nat_live", model: "claude-opus-5-5", reasoning: "medium" }).run();
+    projectRecords(harness.db, live.id, [
+      { sequence: 1, timestamp_ms: 1000, session_id: "cr_live", kind: "state", data: { state: "failed", reason: limit } },
+    ]);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({
+      threadId: live.id,
+      event: {
+        threadId: live.id,
+        errorInfo: { category: "rate-limit", providerCode: "cloud_plan_limit", httpStatusCode: null },
+      },
+    });
+
+    // Catch-up batch where the thread already resumed to idle must not emit turn.failed.
+    const caughtUp = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "active" });
+    harness.db.insert(cloudroomThreads).values({ threadId: caughtUp.id, coreUrl: `sandbox:${caughtUp.id}`, sessionId: "cr_old", startRequestId: "start_old", nativeId: "nat_old", model: "claude-opus-5-5", reasoning: "medium" }).run();
+    projectRecords(harness.db, caughtUp.id, [
+      { sequence: 1, timestamp_ms: 1000, session_id: "cr_old", kind: "state", data: { state: "failed", reason: limit } },
+      { sequence: 2, timestamp_ms: 2000, session_id: "cr_old", kind: "state", data: { state: "idle" } },
+    ]);
+    expect(emitted).toHaveLength(1);
+
+    // Non-plan-limit Cloud failure must not emit turn.failed.
+    const crash = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "active" });
+    harness.db.insert(cloudroomThreads).values({ threadId: crash.id, coreUrl: `sandbox:${crash.id}`, sessionId: "cr_crash", startRequestId: "start_crash", nativeId: "nat_crash", model: "claude-opus-5-5", reasoning: "medium" }).run();
+    projectRecords(harness.db, crash.id, [
+      { sequence: 1, timestamp_ms: 1000, session_id: "cr_crash", kind: "state", data: { state: "failed", reason: "sandbox crashed" } },
+    ]);
+    expect(emitted).toHaveLength(1);
+  } finally {
+    setPluginThreadEventEmitter(undefined);
+    await harness.cleanup();
   }
 });

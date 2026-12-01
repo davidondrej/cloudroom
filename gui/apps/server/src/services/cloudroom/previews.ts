@@ -121,8 +121,8 @@ const roomCliFolder = () => (process.platform === "win32" && process.env.ROOM_CL
 // The server's own credentials never reach the preview helper (which stays resident on Windows).
 function helperEnv(deps: Deps): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, CLOUDROOM_SERVER_URL: `http://127.0.0.1:${deps.config.serverPort}`, ...roomCliFolder() };
-  delete env.BB_SERVER_HEADERS;
-  delete env.BB_CONNECT_MACHINE_CREDENTIAL;
+  delete env.ROOM_SERVER_HEADERS;
+  delete env.ROOM_CONNECT_MACHINE_CREDENTIAL;
   return env;
 }
 

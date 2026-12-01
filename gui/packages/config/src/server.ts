@@ -49,20 +49,20 @@ import { loadServerPortConfig, type ServerPortConfig } from "./server-port.js";
 
 export interface ServerConfig
   extends CommonConfig, DatabaseConfig, ServerPortConfig {
-  BB_APP_URL: string;
-  BB_APP_SURFACE: AppSurface;
-  BB_APP_VERSION: string;
-  BB_DEV_APP_PORT?: number;
-  BB_EXTERNAL_URL: string;
-  BB_HOST_DAEMON_PORT: number;
-  BB_INHERITED_SKILLS_ROOTS: string[];
-  BB_INFERENCE: string;
-  BB_INFERENCE_FALLBACK: string;
-  BB_MARKETPLACE_URL: string;
-  BB_SERVER_BIND_HOST: ServerBindHost;
-  BB_SERVER_LAUNCH_ID?: string;
-  BB_TELEMETRY: boolean;
-  BB_TRANSCRIPTION: string;
+  ROOM_APP_URL: string;
+  ROOM_APP_SURFACE: AppSurface;
+  ROOM_APP_VERSION: string;
+  ROOM_DEV_APP_PORT?: number;
+  ROOM_EXTERNAL_URL: string;
+  ROOM_HOST_DAEMON_PORT: number;
+  ROOM_INHERITED_SKILLS_ROOTS: string[];
+  ROOM_INFERENCE: string;
+  ROOM_INFERENCE_FALLBACK: string;
+  ROOM_MARKETPLACE_URL: string;
+  ROOM_SERVER_BIND_HOST: ServerBindHost;
+  ROOM_SERVER_LAUNCH_ID?: string;
+  ROOM_TELEMETRY: boolean;
+  ROOM_TRANSCRIPTION: string;
   OPENAI_API_KEY: string;
   featureFlags: FeatureFlags;
 }
@@ -104,67 +104,67 @@ export function loadServerConfig(
     ...commonConfig,
     ...databaseConfig,
     ...serverPortConfig,
-    BB_APP_URL: readEnvVarWithDefault({
+    ROOM_APP_URL: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_APP_URL,
       definition: ROOM_APP_URL_ENV,
       env: loader.env,
     }),
-    BB_APP_SURFACE: readEnvVarWithDefault({
+    ROOM_APP_SURFACE: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_APP_SURFACE,
       definition: ROOM_APP_SURFACE_ENV,
       env: loader.env,
     }),
-    BB_APP_VERSION: readEnvVarWithDefault({
+    ROOM_APP_VERSION: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_APP_VERSION,
       definition: ROOM_APP_VERSION_ENV,
       env: loader.env,
     }),
-    BB_EXTERNAL_URL: readEnvVarWithDefault({
+    ROOM_EXTERNAL_URL: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_EXTERNAL_URL,
       definition: ROOM_EXTERNAL_URL_ENV,
       env: loader.env,
     }),
-    BB_HOST_DAEMON_PORT: loadHostDaemonPortValue({
+    ROOM_HOST_DAEMON_PORT: loadHostDaemonPortValue({
       env: loader.env,
       homeDir: loader.context.homeDir,
       mode: loader.mode,
       repoRoot: args.repoRoot,
     }),
-    BB_INHERITED_SKILLS_ROOTS: readEnvVarWithDefault({
+    ROOM_INHERITED_SKILLS_ROOTS: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: [],
       definition: ROOM_INHERITED_SKILLS_ROOTS_ENV,
       env: loader.env,
     }),
-    BB_INFERENCE: readEnvVarWithDefault({
+    ROOM_INFERENCE: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_INFERENCE,
       definition: ROOM_INFERENCE_ENV,
       env: loader.env,
     }),
-    BB_INFERENCE_FALLBACK: readEnvVarWithDefault({
+    ROOM_INFERENCE_FALLBACK: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_INFERENCE_FALLBACK,
       definition: ROOM_INFERENCE_FALLBACK_ENV,
       env: loader.env,
     }),
-    BB_MARKETPLACE_URL: readEnvVarWithDefault({
+    ROOM_MARKETPLACE_URL: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_MARKETPLACE_URL,
       definition: ROOM_MARKETPLACE_URL_ENV,
       env: loader.env,
     }),
-    BB_SERVER_BIND_HOST: readEnvVarWithDefault({
+    ROOM_SERVER_BIND_HOST: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_SERVER_BIND_HOST,
       definition: ROOM_SERVER_BIND_HOST_ENV,
       env: loader.env,
     }),
-    BB_TELEMETRY:
+    ROOM_TELEMETRY:
       readEnvVarWithDefault({
         context: loader.context,
         defaultValue: DEFAULT_ROOM_TELEMETRY,
@@ -183,7 +183,7 @@ export function loadServerConfig(
         definition: DO_NOT_TRACK_ENV,
         env: loader.env,
       }),
-    BB_TRANSCRIPTION: readEnvVarWithDefault({
+    ROOM_TRANSCRIPTION: readEnvVarWithDefault({
       context: loader.context,
       defaultValue: DEFAULT_ROOM_TRANSCRIPTION,
       definition: ROOM_TRANSCRIPTION_ENV,
@@ -203,12 +203,12 @@ export function loadServerConfig(
   };
 
   assignIfDefined({
-    key: "BB_DEV_APP_PORT",
+    key: "ROOM_DEV_APP_PORT",
     target: config,
-    value: devAppConfig.BB_DEV_APP_PORT,
+    value: devAppConfig.ROOM_DEV_APP_PORT,
   });
   assignIfDefined({
-    key: "BB_SERVER_LAUNCH_ID",
+    key: "ROOM_SERVER_LAUNCH_ID",
     target: config,
     value: readOptionalEnvVar({
       context: loader.context,

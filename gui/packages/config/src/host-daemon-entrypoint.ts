@@ -14,12 +14,12 @@ import {
 import { assignIfDefined } from "./objects.js";
 
 export interface HostDaemonEntrypointConfig {
-  BB_BRIDGE_DIR?: string;
-  BB_CLI_DIR?: string;
-  BB_HOST_ENROLL_KEY?: string;
-  BB_HOST_DAEMON_AUTO_UPDATE?: boolean;
-  BB_HOST_ID?: string;
-  BB_HOST_NAME?: string;
+  ROOM_BRIDGE_DIR?: string;
+  ROOM_CLI_DIR?: string;
+  ROOM_HOST_ENROLL_KEY?: string;
+  ROOM_HOST_DAEMON_AUTO_UPDATE?: boolean;
+  ROOM_HOST_ID?: string;
+  ROOM_HOST_NAME?: string;
 }
 
 type LoadHostDaemonEntrypointConfigArgs = EnvLoaderArgs;
@@ -61,32 +61,32 @@ export function loadHostDaemonEntrypointConfig(
   });
 
   assignIfDefined({
-    key: "BB_BRIDGE_DIR",
+    key: "ROOM_BRIDGE_DIR",
     target: config,
     value: bridgeDir,
   });
   assignIfDefined({
-    key: "BB_CLI_DIR",
+    key: "ROOM_CLI_DIR",
     target: config,
     value: cliDir,
   });
   assignIfDefined({
-    key: "BB_HOST_DAEMON_AUTO_UPDATE",
+    key: "ROOM_HOST_DAEMON_AUTO_UPDATE",
     target: config,
     value: autoUpdate,
   });
   assignIfDefined({
-    key: "BB_HOST_ENROLL_KEY",
+    key: "ROOM_HOST_ENROLL_KEY",
     target: config,
     value: enrollKey,
   });
   assignIfDefined({
-    key: "BB_HOST_ID",
+    key: "ROOM_HOST_ID",
     target: config,
     value: hostId,
   });
   assignIfDefined({
-    key: "BB_HOST_NAME",
+    key: "ROOM_HOST_NAME",
     target: config,
     value: hostName,
   });

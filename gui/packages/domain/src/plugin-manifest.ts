@@ -110,12 +110,29 @@ export const pluginPackageJsonSchema = z
     version: requiredManifestString,
     engines: z
       .object({
+        room: requiredManifestString.optional(),
+        roomPluginSdk: requiredManifestString.optional(),
         bb: requiredManifestString.optional(),
         bbPluginSdk: requiredManifestString.optional(),
       })
       .optional(),
-    bb: pluginRoomManifestSchema,
+    room: pluginRoomManifestSchema.optional(),
+    bb: pluginRoomManifestSchema.optional(),
   })
-  .passthrough();
+  .passthrough()
+  .superRefine((pkg, ctx) => {
+    if (pkg.room === undefined && pkg.bb === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["room"],
+        message: "Required",
+      });
+    }
+  })
+  .transform((pkg) => ({
+    ...pkg,
+    room: (pkg.room ?? pkg.bb)!,
+    manifestKey: pkg.room !== undefined ? ("room" as const) : ("bb" as const),
+  }));
 
 export type PluginPackageJson = z.infer<typeof pluginPackageJsonSchema>;

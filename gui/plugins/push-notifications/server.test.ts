@@ -1,7 +1,7 @@
 import {
   createFakePluginHost,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
 import type { Interaction, Thread } from "./rules.js";
 import { createPushNotificationsPlugin } from "./server.js";

@@ -108,6 +108,31 @@ describe("buildCommandListResponse", () => {
     ]);
   });
 
+  it("lets a Cloud sandbox skill replace the Mac's same-named catalog and host skills", () => {
+    const response = buildCommandListResponse({
+      commands: [skill("deploy", { origin: "project", description: "Mac" })],
+      includeBuiltinCompact: false,
+      skillCatalog: [
+        {
+          provenance: { kind: "project" },
+          runtimeSource: {
+            kind: "tree",
+            sourceType: "data-dir",
+            name: "deploy",
+            description: "Mac catalog",
+            treeHash: "abc123",
+            entryPath: "SKILL.md",
+          },
+        },
+      ],
+      sandboxCommands: [skill("deploy", { description: "Sandbox" })],
+    });
+
+    expect(
+      response.commands.filter((command) => command.name === "deploy"),
+    ).toEqual([skill("deploy", { description: "Sandbox" })]);
+  });
+
   it("omits the built-in compact row for unsupported providers", () => {
     const response = buildCommandListResponse({
       commands: [],

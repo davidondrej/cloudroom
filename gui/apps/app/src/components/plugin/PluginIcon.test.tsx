@@ -129,10 +129,13 @@ it("resolves every named branding.icon the shipped plugins declare", async () =>
   const declared: Array<[string, string]> = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const manifest: { bb?: { branding?: { icon?: string } } } = JSON.parse(
+    const manifest: {
+      room?: { branding?: { icon?: string } };
+      bb?: { branding?: { icon?: string } };
+    } = JSON.parse(
       await readFile(join(pluginsDir, entry.name, "package.json"), "utf8"),
     );
-    const icon = manifest.bb?.branding?.icon;
+    const icon = (manifest.room ?? manifest.bb)?.branding?.icon;
     if (icon === undefined || icon.startsWith("./")) continue;
     declared.push([entry.name, icon]);
   }

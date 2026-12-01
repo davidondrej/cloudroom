@@ -10,13 +10,13 @@ import {
 } from "@cloudroom/shared-ui/workflow-progress";
 import {
   definePluginApp,
-  useBbNavigate,
+  useRoomNavigate,
   useComposer,
   useRealtime,
   useRpc,
   type PluginMessageDirectiveProps,
   type PluginThreadPanelProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import {
   WORKFLOW_PANEL_ID,
   WORKFLOW_REALTIME_CHANNEL,
@@ -177,7 +177,7 @@ function ActiveRunsBanner() {
 
 function WorkflowPreviewCard({ attributes, message }: PluginMessageDirectiveProps) {
   const runId = typeof attributes.run === "string" && attributes.run.trim() ? attributes.run.trim() : null;
-  const nav = useBbNavigate();
+  const nav = useRoomNavigate();
   const { run } = useLiveRun(message.threadId, runId);
   const view = useMemo(() => (run ? toProgressSnapshot(run) : null), [run]);
 
@@ -215,7 +215,7 @@ function WorkflowPreviewCard({ attributes, message }: PluginMessageDirectiveProp
 function WorkflowInspectorPanel({ threadId, params }: PluginThreadPanelProps) {
   const rawRunId = params && typeof params === "object" && !Array.isArray(params) ? params.runId : null;
   const requestedId = typeof rawRunId === "string" && rawRunId.trim() ? rawRunId.trim() : null;
-  const nav = useBbNavigate();
+  const nav = useRoomNavigate();
   const { run, stop, stopping } = useLiveRun(threadId, requestedId);
   const view = useMemo(() => (run ? toProgressSnapshot(run) : null), [run]);
 

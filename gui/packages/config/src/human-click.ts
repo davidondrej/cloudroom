@@ -14,7 +14,7 @@ import {
 export const HUMAN_CLICK_HEADER = "x-cloudroom-human-click";
 export const HUMAN_CLICK_PUBLIC_KEY_ENV = "CLOUDROOM_HUMAN_CLICK_KEY";
 export const HUMAN_CLICK_REQUIRED_CODE = "human_click_required";
-/** The thread whose agent asks, so the app can say who wants it. Informational only. */
+/** The thread whose agent asks, so the app can say who wants it, and archive can tell an agent's own (#2880). */
 export const HUMAN_CLICK_THREAD_HEADER = "x-cloudroom-asking-thread";
 
 const MAX_AGE_MS = 30_000;

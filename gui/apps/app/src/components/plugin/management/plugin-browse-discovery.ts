@@ -9,7 +9,7 @@ import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
 export type PluginListFilter = "all" | "installed" | "updates" | "cloudroom";
 
 /** The catalog of the plugins Cloudroom builds itself. */
-export const OFFICIAL_MARKETPLACE = "bb-official";
+export const OFFICIAL_MARKETPLACE = "room-official";
 
 export function pluginListFilter(value: string | null): PluginListFilter {
   return value === "installed" || value === "updates" || value === "cloudroom"

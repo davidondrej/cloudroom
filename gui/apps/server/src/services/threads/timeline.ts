@@ -24,6 +24,7 @@ import type {
   CompletedTurnDisplay,
   ProviderComposerCommand,
   Thread,
+  ThreadTimelineActivePromptMode,
   ThreadEvent,
   ThreadEventItemType,
 } from "@cloudroom/domain";
@@ -103,6 +104,10 @@ import {
   type ThreadTimelinePageRequest,
 } from "./timeline-pagination.js";
 import { DEFAULT_MAX_INLINE_OUTPUT_CHARS } from "./timeline-output-truncation.js";
+import {
+  getStickyPlanTurnId,
+  planModeStaysOn,
+} from "../providers/provider-plan-command.js";
 
 interface TimelineTurnSummarySelection {
   sourceSeqEnd: number;
@@ -1292,6 +1297,16 @@ function withContextWindowUsageHistory(
   };
 }
 
+/** Codex's Plan banner follows its Plan state, wherever its /plan is (#3077). */
+function codexActivePromptMode(
+  db: DbConnection,
+  thread: Thread,
+  onPage: ThreadTimelineActivePromptMode | null,
+): ThreadTimelineActivePromptMode | null {
+  if (getStickyPlanTurnId(db, thread) === null) return null;
+  return onPage ?? { mode: "plan", providerId: thread.providerId, prompt: "" };
+}
+
 function buildThreadTimelineInternal(
   db: DbConnection,
   thread: Thread,
@@ -1496,7 +1511,11 @@ function buildThreadTimelineInternal(
     contextBoundarySeq,
     completedTurnDisplay: options.completedTurnDisplay,
     activePromptMode:
-      options.page.kind === "latest" ? timeline.activePromptMode : null,
+      options.page.kind !== "latest"
+        ? null
+        : planModeStaysOn(thread.providerId)
+          ? codexActivePromptMode(db, thread, timeline.activePromptMode)
+          : timeline.activePromptMode,
     activeThinking:
       options.page.kind === "latest" ? timeline.activeThinking : null,
     activeWorkflows:

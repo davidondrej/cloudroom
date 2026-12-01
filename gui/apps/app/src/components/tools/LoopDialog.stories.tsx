@@ -3,7 +3,7 @@ import {
   LoopDialog,
   type LoopDialogContext,
   type LoopDialogLoop,
-} from "bb-plugin-automations/loop-dialog";
+} from "room-plugin-automations/loop-dialog";
 import { PluginContext } from "../plugin/plugin-context";
 import { ModelPickerStoryQueryProvider } from "../../../.ladle/model-picker-query-provider";
 

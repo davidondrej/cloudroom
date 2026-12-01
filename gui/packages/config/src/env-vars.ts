@@ -4,6 +4,7 @@ import { DEFAULTS } from "./defaults.js";
 import { defineEnvVar, type EnvVarParseArgs } from "./env.js";
 import {
   APP_SURFACE_ENV_NAME,
+  LEGACY_APP_SURFACE_ENV_NAME,
   APP_SURFACE_WEB,
   formatAppSurfaceValues,
   parseAppSurface,
@@ -100,7 +101,7 @@ export function parseServerBindHost(value: string): ServerBindHost {
     return trimmedValue;
   }
 
-  throw new Error('BB_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0"');
+  throw new Error('ROOM_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0"');
 }
 
 function parseServerBindHostEnvValue(args: EnvVarParseArgs): ServerBindHost {
@@ -141,92 +142,106 @@ function parseTranscriptionModelValue(args: EnvVarParseArgs): string {
 
 export const ROOM_LOG_LEVEL_ENV = defineEnvVar<string>({
   description: "Log level: trace, debug, info, warn, error, fatal",
-  name: "BB_LOG_LEVEL",
+  name: "ROOM_LOG_LEVEL",
+  legacyName: "BB_LOG_LEVEL",
   parse: parseLogLevelValue,
 });
 
 export const ROOM_SERVER_PORT_ENV = defineEnvVar<number>({
   description: "HTTP port for the server",
-  name: "BB_SERVER_PORT",
+  name: "ROOM_SERVER_PORT",
+  legacyName: "BB_SERVER_PORT",
   parse: parsePortEnvValue,
 });
 
 export const ROOM_SERVER_BIND_HOST_ENV = defineEnvVar<ServerBindHost>({
   description: "HTTP bind host for the server",
-  name: "BB_SERVER_BIND_HOST",
+  name: "ROOM_SERVER_BIND_HOST",
+  legacyName: "BB_SERVER_BIND_HOST",
   parse: parseServerBindHostEnvValue,
 });
 
 export const ROOM_HOST_DAEMON_PORT_ENV = defineEnvVar<number>({
   description: "Port the host daemon listens on for local API requests",
-  name: "BB_HOST_DAEMON_PORT",
+  name: "ROOM_HOST_DAEMON_PORT",
+  legacyName: "BB_HOST_DAEMON_PORT",
   parse: parsePortEnvValue,
 });
 
 export const ROOM_SERVER_URL_ENV = defineEnvVar<string>({
   description: "URL of the bb server",
-  name: "BB_SERVER_URL",
+  name: "ROOM_SERVER_URL",
+  legacyName: "BB_SERVER_URL",
   parse: parseRequiredUrlEnvValue,
 });
 
 export const ROOM_APP_VERSION_ENV = defineEnvVar<string>({
   description:
-    "Version of the running bb-app package. The bb-app launcher sets this from packages/bb-app/package.json; defaults to a sentinel for dev/source runs.",
-  name: "BB_APP_VERSION",
+    "Version of the running room-runtime package. The room-runtime launcher sets this from packages/room-runtime/package.json; defaults to a sentinel for dev/source runs.",
+  name: "ROOM_APP_VERSION",
+  legacyName: "BB_APP_VERSION",
   parse: parseNonEmptyStringEnvValue,
 });
 
 export const ROOM_SERVER_LAUNCH_ID_ENV = defineEnvVar<string>({
   description:
-    "Internal per-spawn identity the bb-app launcher hands its server child. The server echoes it on /health so the launcher can tell its own child apart from another bb server that already owns the port.",
-  name: "BB_SERVER_LAUNCH_ID",
+    "Internal per-spawn identity the room-runtime launcher hands its server child. The server echoes it on /health so the launcher can tell its own child apart from another Cloudroom server that already owns the port.",
+  name: "ROOM_SERVER_LAUNCH_ID",
+  legacyName: "BB_SERVER_LAUNCH_ID",
   parse: parseNonEmptyStringEnvValue,
 });
 
 export const ROOM_APP_SURFACE_ENV = defineEnvVar<AppSurface>({
   description:
-    "Internal launcher marker for telemetry attribution. Set by bb-app and desktop launchers.",
+    "Internal launcher marker for telemetry attribution. Set by room-runtime and desktop launchers.",
   name: APP_SURFACE_ENV_NAME,
+  legacyName: LEGACY_APP_SURFACE_ENV_NAME,
   parse: parseAppSurfaceEnvValue,
 });
 
 export const ROOM_APP_URL_ENV = defineEnvVar<string>({
   description:
     "Human-facing app/server base URL used for generated links and allowed browser origins. Does not control which host or port the server binds to.",
-  name: "BB_APP_URL",
+  name: "ROOM_APP_URL",
+  legacyName: "BB_APP_URL",
   parse: parseOptionalUrlEnvValue,
 });
 
 export const ROOM_EXTERNAL_URL_ENV = defineEnvVar<string>({
   description:
     "Internet-facing HTTPS base URL used for generated public links. Does not control which host or port the server binds to.",
-  name: "BB_EXTERNAL_URL",
+  name: "ROOM_EXTERNAL_URL",
+  legacyName: "BB_EXTERNAL_URL",
   parse: parseOptionalUrlEnvValue,
 });
 
 export const ROOM_MARKETPLACE_URL_ENV = defineEnvVar<string>({
   description:
     "Manifest URL of the reserved bb-community plugin marketplace, which lists as BB Community. Point it at a local file server to test catalog refreshes.",
-  name: "BB_MARKETPLACE_URL",
+  name: "ROOM_MARKETPLACE_URL",
+  legacyName: "BB_MARKETPLACE_URL",
   parse: parseOptionalUrlEnvValue,
 });
 
 export const ROOM_INFERENCE_ENV = defineEnvVar<string>({
   description: "Inference model used for server-side completions",
-  name: "BB_INFERENCE",
+  name: "ROOM_INFERENCE",
+  legacyName: "BB_INFERENCE",
   parse: parseInferenceModelValue,
 });
 
 export const ROOM_INFERENCE_FALLBACK_ENV = defineEnvVar<string>({
   description:
     "Fallback inference model used after a transient server-side completion failure",
-  name: "BB_INFERENCE_FALLBACK",
+  name: "ROOM_INFERENCE_FALLBACK",
+  legacyName: "BB_INFERENCE_FALLBACK",
   parse: parseInferenceFallbackModelValue,
 });
 
 export const ROOM_TRANSCRIPTION_ENV = defineEnvVar<string>({
   description: "Speech-to-text model used for voice transcription",
-  name: "BB_TRANSCRIPTION",
+  name: "ROOM_TRANSCRIPTION",
+  legacyName: "BB_TRANSCRIPTION",
   parse: parseTranscriptionModelValue,
 });
 
@@ -255,13 +270,14 @@ function parseDoNotTrackEnvValue(args: EnvVarParseArgs): boolean {
 export const ROOM_TELEMETRY_ENV = defineEnvVar<boolean>({
   description:
     "Usage telemetry and setup diagnostics (app starts, thread and message counts, Local token totals, active minutes, plugin installs, and scrubbed errors). Set to false to opt out (or use CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1).",
-  name: "BB_TELEMETRY",
+  name: "ROOM_TELEMETRY",
+  legacyName: "BB_TELEMETRY",
   parse: parseBooleanEnvValue,
 });
 
 export const CLOUDROOM_TELEMETRY_ENV = defineEnvVar<boolean>({
   description:
-    "Alias for BB_TELEMETRY. Set to false to opt out of usage telemetry and setup diagnostics.",
+    "Alias for ROOM_TELEMETRY. Set to false to opt out of usage telemetry and setup diagnostics.",
   name: "CLOUDROOM_TELEMETRY",
   parse: parseBooleanEnvValue,
 });
@@ -276,76 +292,87 @@ export const DO_NOT_TRACK_ENV = defineEnvVar<boolean>({
 export const ROOM_FF_PLACEHOLDER_ENV = defineEnvVar<boolean>({
   description:
     "Permanent placeholder feature flag. Non-functional keep-alive so the flag system has at least one entry; do not gate behavior on it.",
-  name: "BB_FF_PLACEHOLDER",
+  name: "ROOM_FF_PLACEHOLDER",
+  legacyName: "BB_FF_PLACEHOLDER",
   parse: parseBooleanEnvValue,
 });
 
 export const ROOM_FF_TIMELINE_WINDOW_EVENT_BUDGET_ENV = defineEnvVar<number>({
   description:
     "Max events one thread-timeline window may span. Raise far above the default to restore unbounded windows.",
-  name: "BB_FF_TIMELINE_WINDOW_EVENT_BUDGET",
+  name: "ROOM_FF_TIMELINE_WINDOW_EVENT_BUDGET",
+  legacyName: "BB_FF_TIMELINE_WINDOW_EVENT_BUDGET",
   parse: parsePositiveIntegerEnvValue,
 });
 
 export const ROOM_DEV_APP_HOST_ENV = defineEnvVar<string>({
   description:
     "Development-only Vite bind host override for apps/app. Defaults to 127.0.0.1 when unset.",
-  name: "BB_DEV_APP_HOST",
+  name: "ROOM_DEV_APP_HOST",
+  legacyName: "BB_DEV_APP_HOST",
   parse: parseStringEnvValue,
 });
 
 export const ROOM_DEV_APP_PORT_ENV = defineEnvVar<number | undefined>({
   description: "Development-only Vite port for apps/app.",
-  name: "BB_DEV_APP_PORT",
+  name: "ROOM_DEV_APP_PORT",
+  legacyName: "BB_DEV_APP_PORT",
   parse: parseOptionalPortEnvValue,
 });
 
 export const ROOM_CLI_DIR_ENV = defineEnvVar<string | undefined>({
   description:
     "Directory containing the bb CLI executable to inject into runtime shells",
-  name: "BB_CLI_DIR",
+  name: "ROOM_CLI_DIR",
+  legacyName: "BB_CLI_DIR",
   parse: parseOptionalTrimmedStringEnvValue,
 });
 
 export const ROOM_INHERITED_SKILLS_ROOTS_ENV = defineEnvVar<string[]>({
   description:
     "Development-only path list of lower-priority inherited bb skill roots",
-  name: "BB_INHERITED_SKILLS_ROOTS",
+  name: "ROOM_INHERITED_SKILLS_ROOTS",
+  legacyName: "BB_INHERITED_SKILLS_ROOTS",
   parse: parsePathListEnvValue,
 });
 
 export const ROOM_BRIDGE_DIR_ENV = defineEnvVar<string | undefined>({
   description:
     "Directory containing provider bridge bundles for the host daemon runtime",
-  name: "BB_BRIDGE_DIR",
+  name: "ROOM_BRIDGE_DIR",
+  legacyName: "BB_BRIDGE_DIR",
   parse: parseOptionalTrimmedStringEnvValue,
 });
 
 export const ROOM_HOST_ENROLL_KEY_ENV = defineEnvVar<string | undefined>({
   description:
     "One-time enrollment token used to bootstrap a host daemon with the bb server",
-  name: "BB_HOST_ENROLL_KEY",
+  name: "ROOM_HOST_ENROLL_KEY",
+  legacyName: "BB_HOST_ENROLL_KEY",
   parse: parseOptionalTrimmedStringEnvValue,
 });
 
 export const ROOM_HOST_DAEMON_AUTO_UPDATE_ENV = defineEnvVar<boolean>({
   description:
-    "Allow a remote host daemon to install the exact bb-app package served by its server on a newer protocol mismatch",
-  name: "BB_HOST_DAEMON_AUTO_UPDATE",
+    "Allow a remote host daemon to install the exact room-runtime package served by its server on a newer protocol mismatch",
+  name: "ROOM_HOST_DAEMON_AUTO_UPDATE",
+  legacyName: "BB_HOST_DAEMON_AUTO_UPDATE",
   parse: parseBooleanEnvValue,
 });
 
 export const ROOM_HOST_ID_ENV = defineEnvVar<string | undefined>({
   description:
     "Preferred host ID to persist for the daemon instead of generating one locally",
-  name: "BB_HOST_ID",
+  name: "ROOM_HOST_ID",
+  legacyName: "BB_HOST_ID",
   parse: parseOptionalTrimmedStringEnvValue,
 });
 
 export const ROOM_HOST_NAME_ENV = defineEnvVar<string | undefined>({
   description:
     "Preferred host name to report instead of detecting the local hostname",
-  name: "BB_HOST_NAME",
+  name: "ROOM_HOST_NAME",
+  legacyName: "BB_HOST_NAME",
   parse: parseOptionalTrimmedStringEnvValue,
 });
 

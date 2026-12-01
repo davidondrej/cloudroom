@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-thread-chat-demo",
+  "name": "room-plugin-thread-chat-demo",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.10"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.10"
   },
-  "bb": {
+  "room": {
     "name": "ThreadChat demo",
     "description": "Demonstrate the SDK ThreadChat component and the messageAction slot.",
     "branding": {
@@ -17,10 +17,10 @@
     "server": "./server.ts"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "devDependencies": {
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2"

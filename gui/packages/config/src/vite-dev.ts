@@ -26,15 +26,15 @@ export function loadViteDevConfig(
   args: LoadViteDevConfigArgs = {},
 ): ViteDevConfig {
   const devAppConfig = loadDevAppConfig(args);
-  const appPort = devAppConfig.BB_DEV_APP_PORT;
+  const appPort = devAppConfig.ROOM_DEV_APP_PORT;
   if (appPort === undefined) {
-    throw new Error("BB_DEV_APP_PORT is required to run the app dev server");
+    throw new Error("ROOM_DEV_APP_PORT is required to run the app dev server");
   }
 
   const serverPortConfig = loadServerPortConfig(args);
-  const serverPort = serverPortConfig.BB_SERVER_PORT;
+  const serverPort = serverPortConfig.ROOM_SERVER_PORT;
   return {
-    appHost: resolveViteDevAppHost(devAppConfig.BB_DEV_APP_HOST),
+    appHost: resolveViteDevAppHost(devAppConfig.ROOM_DEV_APP_HOST),
     appPort,
     serverHttpOrigin: `http://${ROOM_LOOPBACK_HOST}:${serverPort}`,
     serverPort,

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import registerGithubPlugin from "./server.js";
 import { parseGithubRemote, parsePullUrl, splitExtraRepos, type CommandRunner } from "./src/gh.js";
 import { GITHUB_MIGRATIONS } from "./src/store.js";

@@ -1,4 +1,4 @@
-import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { makeThreadResponse } from "@cloudroom/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
 import {
   resolveNotification,

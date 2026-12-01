@@ -453,7 +453,11 @@ export class CloudroomClient {
       // The relay in front of a VPS sandbox (gui/apps/connect) marks its own answers. These two say the command never
       // reached Core: no tunnel to the VPS, or Core's port refused the connection. Its caller may send it again (#2958).
       const relay = !json && response.headers.get("x-cloudroom-tunnel-error") === "1" ? await read(response, 4096).catch(() => null) : null;
-      const offline = !json && response.status === 503 && response.headers.get("x-bb-tunnel-offline") === "1";
+      const offline =
+        !json &&
+        response.status === 503 &&
+        (response.headers.get("x-cloudroom-tunnel-offline") === "1" ||
+          response.headers.get("x-bb-tunnel-offline") === "1");
       const { error } = json ? await rejection(response) : { error: null };
       await response.body?.cancel().catch(() => {});
       if (offline || (response.status === 502 && relay?.includes("connect ECONNREFUSED"))) {

@@ -14,6 +14,7 @@ import {
   deleteProjectSource,
   getProjectSourceByHost,
   getProjectSourceForProject,
+  getThread,
   listProjectExecutionDefaultsByProjectIds,
   listPublicProjects,
   listProjectSourcesByProjectIds,
@@ -97,6 +98,7 @@ import {
 import { projectRemote } from "../services/cloudroom/project-copy.js";
 import { deleteProjectFromCloud, syncProjectToCloud } from "../services/cloudroom/project-sync.js";
 import { stopSharingDeleted } from "../services/cloudroom/shares.js";
+import { cloudroom, isCloudThread } from "../services/cloudroom/commands.js";
 import { resolveDefaultWorktreeBaseBranch } from "../services/projects/worktree-base-branch.js";
 import {
   listCommandUsage,
@@ -118,7 +120,10 @@ import {
   invalidateCommandCatalog,
   resolveSkillCatalog,
 } from "../services/skills/skill-catalog.js";
-import { resolveWorkspaceProjectSkills } from "../services/skills/workspace-skills.js";
+import {
+  listSandboxSkills,
+  resolveWorkspaceProjectSkills,
+} from "../services/skills/workspace-skills.js";
 import { resolveSharedSkills } from "../services/skills/shared-skills.js";
 import {
   providerHasNativeRootSurface,
@@ -722,7 +727,10 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       },
       (result) =>
         createDaemonFileContentResponse(result, {
-          headers: { "x-bb-content-encoding": result.contentEncoding },
+          headers: {
+            "x-room-content-encoding": result.contentEncoding,
+            "x-bb-content-encoding": result.contentEncoding,
+          },
           ifNoneMatch: context.req.header("if-none-match"),
         }),
       {
@@ -800,6 +808,22 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       environmentId: query.environmentId,
       hostId: query.hostId,
     });
+    const cloudThread =
+      query.threadId === undefined || query.environmentId !== undefined
+        ? undefined
+        : getThread(deps.db, query.threadId);
+    // It never fails: a sandbox that can't answer leaves its last list.
+    const sandboxSkills =
+      cloudThread &&
+      isCloudThread(cloudThread) &&
+      cloudThread.projectId === projectId
+        ? listSandboxSkills({
+            threadId: cloudThread.id,
+            roots: registration.nativeSkillRoots,
+            run: (script) =>
+              cloudroom(deps).runInCheckout(cloudThread.id, script),
+          })
+        : Promise.resolve([]);
     const cacheKey = JSON.stringify([
       projectId,
       query.provider,
@@ -877,6 +901,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
     return context.json(
       buildCommandListResponse({
         commands,
+        sandboxCommands: await sandboxSkills,
         commandUsage: listCommandUsage(deps),
         includeBuiltinCompact: deps.providerRegistry.supportsManualCompaction(
           query.provider,

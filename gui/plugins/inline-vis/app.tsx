@@ -10,11 +10,11 @@ import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import {
   definePluginApp,
   Markdown,
-  useBbNavigate,
+  useRoomNavigate,
   useRpc,
   type PluginMessageDirectiveProps,
   type MarkdownProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import type { inlineVisRpcContract } from "./server.js";
 
 type PreviewSource = "workspace" | "thread-storage";
@@ -276,7 +276,7 @@ function HtmlFrame({
   maxHeight: number | null;
   onOpenInSidebar: (() => void) | null;
 }) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const boxRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
   const [srcDoc, setSrcDoc] = useState<string | null>(null);

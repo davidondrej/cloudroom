@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import {
   CLIENT_NOTIFICATION_CHANNEL,
   clientChannelSchema,
@@ -33,7 +33,7 @@ export function createPushNotificationsPlugin(options: PluginOptions = {}) {
   const now = options.now ?? Date.now;
 
   return async function pushNotificationsPlugin(
-    room: BbPluginApi,
+    room: RoomPluginApi,
   ): Promise<void> {
     const settings = room.settings.define({
       webEnabled: {

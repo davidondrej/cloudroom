@@ -1,9 +1,9 @@
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   PluginCliContext,
   PluginCliResult,
   PluginInteractionResult,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   ACTIVE_CHANGED_CHANNEL,
@@ -238,7 +238,7 @@ const grantedThreadInfoSchema = z.object({
 
 const THREAD_GRANTED_PREFIX = "thread-granted/";
 
-export default async function computerUsePlugin(room: BbPluginApi) {
+export default async function computerUsePlugin(room: RoomPluginApi) {
   const host = room.hosts.experimental_client({ contract: hostContract });
   const pending = new Map<string, { settled: Promise<ApprovalOutcome>; startedAt: number }>();
   const pendingBrowserSetup = new Map<

@@ -803,7 +803,7 @@ function MarkdownCode({
         <div className="sticky top-2 z-[2] mt-2 h-0">
           <MarkdownCodeCopyButton codeText={codeText} />
         </div>
-        <pre className="bb-code-highlight overflow-x-auto px-3 pb-3 pr-12 pt-3">
+        <pre className="room-code-highlight overflow-x-auto px-3 pb-3 pr-12 pt-3">
           {highlightedMarkup === null ? (
             <code className="font-mono text-xs" {...props}>
               {codeText}
@@ -1778,13 +1778,13 @@ function getStaticMarkdownComponents({
   }
   const components: Components = { ...BASE_MARKDOWN_COMPONENTS };
   if (hasThreadMentions) {
-    components["bb-thread-mention"] = MarkdownThreadMention;
+    components["room-thread-mention"] = MarkdownThreadMention;
   }
   if (hasPromptMentions) {
-    components["bb-prompt-mention"] = MarkdownPromptMention;
+    components["room-prompt-mention"] = MarkdownPromptMention;
   }
   if (hasMessageDirectives) {
-    components["bb-message-directive"] = MarkdownMessageDirective;
+    components["room-message-directive"] = MarkdownMessageDirective;
   }
   STATIC_MARKDOWN_COMPONENTS_BY_MASK.set(mask, components);
   return components;

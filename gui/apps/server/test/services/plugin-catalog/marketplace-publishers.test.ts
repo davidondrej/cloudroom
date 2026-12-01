@@ -99,7 +99,7 @@ describe("marketplace publisher labels", () => {
 
     expect(
       marketplacePublisherLabel({
-        marketplaceName: "bb-official",
+        marketplaceName: "room-official",
         displayName: "BB Official",
       }),
     ).toBe("Cloudroom Official");
@@ -112,6 +112,15 @@ describe("marketplace publisher labels", () => {
         labels,
       }),
     ).toBe("Cloudroom Official");
+    expect(
+      pluginPublisherLabel({
+        sourceKind: "builtin",
+        provenance: "builtin",
+        catalogMarketplaceName: null,
+        labels,
+        officialBuiltin: false,
+      }),
+    ).toBeNull();
     expect(
       pluginPublisherLabel({
         sourceKind: "git",

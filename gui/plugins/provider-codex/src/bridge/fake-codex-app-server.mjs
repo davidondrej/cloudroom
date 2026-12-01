@@ -74,6 +74,9 @@ const LATE_TURN_START_DELAY_MS = 60;
 const SLOW_TURN_START_PROMPT_TEXT = "/slow-start";
 const SLOW_TURN_START_DELAY_MS = 400;
 
+/** A prompt whose turn/start fails, as when Codex refuses the turn. */
+const FAILED_TURN_START_PROMPT_TEXT = "/fail-turn-start";
+
 /** A prompt that stays open until the client sends turn/interrupt. */
 const INTERRUPTIBLE_PROMPT_TEXT = "/wait-for-interrupt";
 
@@ -149,6 +152,8 @@ const scriptPath = process.argv[2];
 const script = scriptPath ? JSON.parse(readFileSync(scriptPath, "utf8")) : null;
 const scriptedTurns = script?.turns ?? null;
 const requestLogPath = script?.requestLogPath ?? null;
+/** `userAgent`: initialize's userAgent, which names the Codex version. */
+const userAgent = script?.userAgent ?? null;
 const modelListFailOnceMarkerPath = script?.modelListFailOnceMarkerPath ?? null;
 /**
  * `archiveStatePath`: a JSON file of archived thread ids shared by every fake
@@ -349,7 +354,7 @@ async function handleRequest(message) {
   }
   switch (method) {
     case "initialize":
-      respond(id, {});
+      respond(id, userAgent === null ? {} : { userAgent });
       return;
     case "configRequirements/read":
       // "hang" never answers, like a stuck app-server; absent is unknown method.
@@ -475,6 +480,10 @@ async function handleRequest(message) {
       // output can open or settle a bb turn (#1431).
       if (firstInputText(params.input) === ZERO_WORK_PROMPT_TEXT) {
         respond(id, {});
+        return;
+      }
+      if (firstInputText(params.input) === FAILED_TURN_START_PROMPT_TEXT) {
+        respondError(id, -32603, "turn/start failed");
         return;
       }
       if (firstInputText(params.input) === SUBAGENT_THEN_CRASH_PROMPT_TEXT) {

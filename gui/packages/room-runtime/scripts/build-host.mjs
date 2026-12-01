@@ -40,7 +40,7 @@ const dependencies = Object.fromEntries(
   dependencyNames.map((name) => {
     const version = sourcePackageJson.dependencies?.[name];
     if (typeof version !== "string") {
-      throw new Error(`Missing bb host dependency ${name}`);
+      throw new Error(`Missing Cloudroom host dependency ${name}`);
     }
     return [name, version];
   }),
@@ -49,9 +49,9 @@ const dependencies = Object.fromEntries(
 await rm(hostPackageRoot, { force: true, recursive: true });
 await buildNodeEsmEntry({
   cleanDist: true,
-  entryPoint: resolve(packageRoot, "src", "bin", "bb-app.ts"),
+  entryPoint: resolve(packageRoot, "src", "bin", "room-runtime.ts"),
   executable: true,
-  outfile: resolve(hostPackageRoot, "dist", "bb-app.js"),
+  outfile: resolve(hostPackageRoot, "dist", "room-runtime.js"),
   packageRoot: hostPackageRoot,
   sourcemap: false,
 });
@@ -106,7 +106,7 @@ await writeFile(
       os: sourcePackageJson.os,
       bin: {
         "room-cli": "dist/room-cli.js",
-        "bb-app": "dist/bb-app.js",
+        "room-runtime": "dist/room-runtime.js",
       },
       files: ["dist", "host-daemon", "README.md"],
       engines: sourcePackageJson.engines,
@@ -117,4 +117,4 @@ await writeFile(
   )}\n`,
 );
 
-process.stdout.write("bb-app: built enrolled host package\n");
+process.stdout.write("room-runtime: built enrolled host package\n");

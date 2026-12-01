@@ -1,4 +1,4 @@
-import { experimental_killProcessesWithCwdUnder } from "@get-bb/plugin-sdk/host";
+import { experimental_killProcessesWithCwdUnder } from "@cloudroom/plugin-sdk/host";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -15,14 +15,14 @@ import {
   WorkspaceError,
   type GitCommandResult,
   type GitProcessOptions,
-} from "bb-environment-provider-host/git";
+} from "room-environment-provider-host/git";
 import {
   ProcessLocalQueuedLockTimeoutError,
   runGitWithWorktreeMetadataLock,
   tryWithCheckoutMutationLock,
   withGitRefMutationLock,
   withWorktreeMetadataLock,
-} from "bb-environment-provider-host/locks";
+} from "room-environment-provider-host/locks";
 import {
   createProvisionCancelledError,
   emitCwd,
@@ -32,7 +32,7 @@ import {
   isProvisionAbortError,
   throwIfProvisionAborted,
   type ProgressCallback,
-} from "bb-environment-provider-host/transcript";
+} from "room-environment-provider-host/transcript";
 import {
   copyWorktreeIncludeFiles,
   WORKTREE_INCLUDE_FILE_NAME,

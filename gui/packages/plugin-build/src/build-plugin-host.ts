@@ -18,6 +18,8 @@ import {
 } from "./plugin-manifest.js";
 import {
   describeUnresolvedSdkImport,
+  LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
+  LEGACY_PLUGIN_SDK_PACKAGE_NAME,
   PLUGIN_SDK_PACKAGE_NAME,
 } from "./plugin-sdk-install.js";
 import {
@@ -25,7 +27,7 @@ import {
   type PluginBuildToolchain,
 } from "./toolchain.js";
 
-const PLUGIN_SDK_HOST_RUNTIME_NAMESPACE = "bb-host-sdk-runtime";
+const PLUGIN_SDK_HOST_RUNTIME_NAMESPACE = "room-host-sdk-runtime";
 const HOST_STAGE_DIRECTORY_PREFIX = ".host-stage-";
 const HOST_STAGE_STALE_AFTER_MS = 60 * 60 * 1_000;
 
@@ -46,11 +48,31 @@ export const PLUGIN_CLI_OUTPUT_MAX_BYTES = 1024 * 1024;
 export function defineRpcContract(contract) { return contract; }
 ${PLUGIN_SDK_DEFINE_HOST_ENTRY_RUNTIME}`;
 
-const PLUGIN_SDK_HOST_FALLBACK_SPECIFIER = "@get-bb/plugin-sdk/host";
+const PLUGIN_SDK_ROOT_SPECIFIERS = [
+  PLUGIN_SDK_PACKAGE_NAME,
+  LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
+  LEGACY_PLUGIN_SDK_PACKAGE_NAME,
+] as const;
+const PLUGIN_SDK_HOST_FALLBACK_SPECIFIERS = [
+  `${PLUGIN_SDK_PACKAGE_NAME}/host`,
+  `${LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME}/host`,
+  `${LEGACY_PLUGIN_SDK_PACKAGE_NAME}/host`,
+] as const;
 const PLUGIN_SDK_HOST_FALLBACK_EXPORTS: ReadonlySet<string> = new Set([
   "experimental_defineHostEntry",
 ]);
-const PLUGIN_SDK_HOST_FALLBACK_NAMESPACE = "bb-host-sdk-fallback";
+const PLUGIN_SDK_HOST_FALLBACK_NAMESPACE = "room-host-sdk-fallback";
+
+function isPrivateCloudroomPackage(name: string | null | undefined): boolean {
+  if (name === null || name === undefined) return false;
+  if (
+    name === PLUGIN_SDK_PACKAGE_NAME ||
+    name.startsWith(`${PLUGIN_SDK_PACKAGE_NAME}/`)
+  ) {
+    return false;
+  }
+  return name === "@cloudroom" || name.startsWith("@cloudroom/");
+}
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
@@ -233,7 +255,7 @@ function describeImportedNames(names: readonly string[]): string {
 }
 
 function privateRoomImportError(specifier: string): string {
-  return `host entries cannot import private Cloudroom workspace package "${specifier}"; use @get-bb/plugin-sdk, Node APIs, or a regular plugin dependency`;
+  return `host entries cannot import private Cloudroom workspace package "${specifier}"; use @cloudroom/plugin-sdk, Node APIs, or a regular plugin dependency`;
 }
 
 async function owningPackageName(
@@ -282,9 +304,16 @@ async function readPluginHostConfig(rootDir: string): Promise<{
   } catch {
     throw new Error(`no readable valid package.json at ${packageJsonPath}`);
   }
-  if (!isRecord(json) || !isRecord(json.bb) || json.bb.host === undefined) {
+  const manifestSection = isRecord(json)
+    ? isRecord(json.room)
+      ? json.room
+      : isRecord(json.bb)
+        ? json.bb
+        : null
+    : null;
+  if (manifestSection === null || manifestSection.host === undefined) {
     throw new Error(
-      `no host entry: ${packageJsonPath} has no "bb": { "host": "./host.ts" } field`,
+      `no host entry: ${packageJsonPath} has no "room": { "host": "./host.ts" } field`,
     );
   }
   const manifest = await validatePluginBuildManifest(
@@ -292,11 +321,15 @@ async function readPluginHostConfig(rootDir: string): Promise<{
     rootDir,
     packageJsonPath,
   );
-  const host = manifest.bb.host;
+  const host = manifest.room.host;
   if (host === undefined) {
     throw new Error(`no host entry in ${packageJsonPath}`);
   }
-  const hostEntry = await resolveManifestEntryFile(rootDir, host, "bb.host");
+  const hostEntry = await resolveManifestEntryFile(
+    rootDir,
+    host,
+    `${manifest.manifestKey}.host`,
+  );
   return {
     hostEntry,
     packageName: manifest.name,
@@ -363,7 +396,7 @@ export async function buildPluginHost(
           name: "provide-public-host-sdk-runtime",
           setup(build) {
             const rootFilter = new RegExp(
-              `^${escapeRegex(PLUGIN_SDK_PACKAGE_NAME)}$`,
+              `^(?:${PLUGIN_SDK_ROOT_SPECIFIERS.map(escapeRegex).join("|")})$`,
             );
             build.onResolve({ filter: rootFilter }, (args) => ({
               path: args.path,
@@ -374,7 +407,7 @@ export async function buildPluginHost(
               () => ({ contents: PLUGIN_SDK_ROOT_RUNTIME, loader: "js" }),
             );
             const hostFilter = new RegExp(
-              `^${escapeRegex(PLUGIN_SDK_HOST_FALLBACK_SPECIFIER)}$`,
+              `^(?:${PLUGIN_SDK_HOST_FALLBACK_SPECIFIERS.map(escapeRegex).join("|")})$`,
             );
             build.onResolve({ filter: hostFilter }, async (args) => {
               if (args.pluginData === PLUGIN_SDK_HOST_FALLBACK_NAMESPACE) {
@@ -403,7 +436,7 @@ export async function buildPluginHost(
                   errors: [
                     {
                       text: await describeUnresolvedSdkImport({
-                        specifier: PLUGIN_SDK_HOST_FALLBACK_SPECIFIER,
+                        specifier: args.path,
                         resolveDir: args.resolveDir,
                         need: `a host entry that imports ${describeImportedNames(beyondStub)} needs`,
                         esbuildErrors: installed.errors,
@@ -427,24 +460,27 @@ export async function buildPluginHost(
           },
         },
         {
-          name: "reject-private-bb-host-imports",
+          name: "reject-private-room-host-imports",
           setup(build) {
-            build.onResolve({ filter: /^@cloudroom(?:\/|$)/ }, (args) => ({
-              errors: [{ text: privateRoomImportError(args.path) }],
-            }));
+            build.onResolve({ filter: /^@cloudroom(?:\/|$)/ }, (args) => {
+              if (!isPrivateCloudroomPackage(args.path)) return undefined;
+              return {
+                errors: [{ text: privateRoomImportError(args.path) }],
+              };
+            });
             build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
               const owner = await owningPackageName(
                 args.path,
                 packageNameByDirectory,
               );
-              if (owner === "@cloudroom" || owner?.startsWith("@cloudroom/")) {
+              if (isPrivateCloudroomPackage(owner)) {
                 return {
-                  errors: [{ text: privateRoomImportError(owner) }],
+                  errors: [{ text: privateRoomImportError(owner!) }],
                 };
               }
               const source = await readFile(args.path, "utf8");
               for (const specifier of sourceImportSpecifiers(source)) {
-                if (specifier === "@cloudroom" || specifier.startsWith("@cloudroom/")) {
+                if (isPrivateCloudroomPackage(specifier)) {
                   return {
                     errors: [{ text: privateRoomImportError(specifier) }],
                   };
@@ -464,12 +500,9 @@ export async function buildPluginHost(
                   resolvedImport.path,
                   packageNameByDirectory,
                 );
-                if (
-                  importedOwner === "@cloudroom" ||
-                  importedOwner?.startsWith("@cloudroom/")
-                ) {
+                if (isPrivateCloudroomPackage(importedOwner)) {
                   return {
-                    errors: [{ text: privateRoomImportError(importedOwner) }],
+                    errors: [{ text: privateRoomImportError(importedOwner!) }],
                   };
                 }
               }
@@ -493,7 +526,7 @@ export async function buildPluginHost(
           ...createPluginArtifactMeta({
             packageName,
             pluginVersion,
-            bbVersion: roomVersion,
+            roomVersion,
           }),
           artifactDigest,
         },

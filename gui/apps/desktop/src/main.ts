@@ -308,7 +308,7 @@ const FOREIGN_RUNTIME_KILL_TIMEOUT_MS = 3_000;
 const REMOTE_SYSTEM_CONFIG_POLL_INTERVAL_MS = 5 * 60 * 1000;
 
 interface DesktopRuntime {
-  bbProcess: RoomAppProcess | null;
+  roomProcess: RoomAppProcess | null;
   ownership: RuntimeOwnership;
   serverUrl: string;
   userDataPath: string | null;
@@ -495,7 +495,7 @@ let serverUrlDialogPreloadPath: string | null = null;
 let existingServerDialogPreloadPath: string | null = null;
 
 function resolveDesktopServerUrl(args: ResolveDesktopServerUrlArgs): string {
-  const rawPort = args.env.BB_SERVER_PORT?.trim();
+  const rawPort = args.env.ROOM_SERVER_PORT?.trim();
   if (rawPort === undefined || rawPort.length === 0) {
     return DEFAULT_ROOM_SERVER_URL;
   }
@@ -505,11 +505,11 @@ function resolveDesktopServerUrl(args: ResolveDesktopServerUrlArgs): string {
     return `http://127.0.0.1:${port}`;
   }
 
-  throw new Error("BB_SERVER_PORT must be a valid TCP port");
+  throw new Error("ROOM_SERVER_PORT must be a valid TCP port");
 }
 
 function resolveDesktopWindowUrl(args: ResolveDesktopWindowUrlArgs): string {
-  const rawAppUrl = args.env.BB_DESKTOP_APP_URL?.trim();
+  const rawAppUrl = args.env.ROOM_DESKTOP_APP_URL?.trim();
   if (rawAppUrl === undefined || rawAppUrl.length === 0) {
     return args.serverUrl;
   }
@@ -517,10 +517,10 @@ function resolveDesktopWindowUrl(args: ResolveDesktopWindowUrlArgs): string {
   try {
     parsedAppUrl = new URL(rawAppUrl);
   } catch {
-    throw new Error("BB_DESKTOP_APP_URL must be a valid URL");
+    throw new Error("ROOM_DESKTOP_APP_URL must be a valid URL");
   }
   if (parsedAppUrl.protocol !== "http:" && parsedAppUrl.protocol !== "https:") {
-    throw new Error("BB_DESKTOP_APP_URL must be an http(s) URL");
+    throw new Error("ROOM_DESKTOP_APP_URL must be an http(s) URL");
   }
   return rawAppUrl;
 }
@@ -541,7 +541,7 @@ function canReplaceAppImage(appImagePath: string): boolean {
 function resolveDesktopUpdateFeedUrl(
   args: ResolveDesktopUpdateFeedUrlArgs,
 ): string {
-  const rawFeedUrl = args.env.BB_DESKTOP_VERSION_FEED_URL?.trim();
+  const rawFeedUrl = args.env.ROOM_DESKTOP_VERSION_FEED_URL?.trim();
   if (rawFeedUrl === undefined || rawFeedUrl.length === 0) {
     return createDesktopUpdateFeedUrl(args.platform);
   }
@@ -551,16 +551,16 @@ function resolveDesktopUpdateFeedUrl(
 function readDesktopAboutFacts(applicationName: string): DesktopAboutFacts {
   return {
     applicationName,
-    buildDate: process.env.BB_DESKTOP_BUILD_DATE ?? "",
+    buildDate: process.env.ROOM_DESKTOP_BUILD_DATE ?? "",
     channel: DESKTOP_RELEASE_CHANNEL,
-    commit: process.env.BB_DESKTOP_COMMIT ?? "",
+    commit: process.env.ROOM_DESKTOP_COMMIT ?? "",
     electronVersion: process.versions.electron,
     osArch: arch(),
     osRelease: release(),
     osType: osType(),
     platform: process.platform,
-    pluginSdkVersion: process.env.BB_DESKTOP_PLUGIN_SDK_VERSION ?? "",
-    version: getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+    pluginSdkVersion: process.env.ROOM_DESKTOP_PLUGIN_SDK_VERSION ?? "",
+    version: getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
   };
 }
 
@@ -713,7 +713,7 @@ function sendDesktopWindowStateChanged(
   );
 }
 
-const hideWindowsForTests = process.env.BB_DESKTOP_HIDE_WINDOWS === "1";
+const hideWindowsForTests = process.env.ROOM_DESKTOP_HIDE_WINDOWS === "1";
 
 // Linux launchers can exit and close the pipe behind stdout/stderr. The next
 // log write then fails (EPIPE) and Electron shows a crash dialog. Logs are
@@ -754,7 +754,7 @@ const otherMacRequestLog = createOtherMacRequestLog({
 });
 
 function resolveDataDirFromEnv(args: ResolveDataDirFromEnvArgs): string {
-  const rawDataDir = args.env.BB_DATA_DIR?.trim();
+  const rawDataDir = args.env.ROOM_DATA_DIR?.trim();
   if (rawDataDir === undefined || rawDataDir.length === 0) {
     return join(args.homeDir, ".gui-cloudroom");
   }
@@ -1442,7 +1442,7 @@ async function ensureBuiltinRuntimeAttached(): Promise<boolean> {
 
   if (existingProbe.kind === "compatible") {
     setCurrentRuntime({
-      bbProcess: null,
+      roomProcess: null,
       ownership: "attached",
       serverUrl: existingProbe.serverUrl,
       userDataPath: null,
@@ -2118,7 +2118,7 @@ async function loadRoomApp(serverUrl: string): Promise<void> {
 }
 
 function shouldOpenDevTools(): boolean {
-  return process.env.BB_DESKTOP_OPEN_DEVTOOLS === "1";
+  return process.env.ROOM_DESKTOP_OPEN_DEVTOOLS === "1";
 }
 
 async function createApplicationWindow(
@@ -2147,7 +2147,7 @@ async function stopOwnedRuntime(): Promise<void> {
 
   setCurrentRuntime(null);
   try {
-    await runtime.bbProcess?.stop({
+    await runtime.roomProcess?.stop({
       killSignal: "SIGKILL",
       killTimeoutMs: OWNED_RUNTIME_KILL_TIMEOUT_MS,
       signal: "SIGTERM",
@@ -2269,7 +2269,7 @@ async function installDownloadedUpdate(): Promise<void> {
     if (process.platform === "win32" && pendingVersion) {
       await saveWindowsUpdateMarker(
         app.getPath("userData"),
-        getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+        getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
         pendingVersion,
       ).catch((error: unknown) => {
         desktopLogger.error(`Saving the update marker failed: ${String(error)}`);
@@ -2280,7 +2280,7 @@ async function installDownloadedUpdate(): Promise<void> {
       // reasons Squirrel.Mac never installs, so the failure report carries them.
       await saveUpdateAttempt(
         attemptDir,
-        getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+        getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
         displayVersion(pendingVersion),
         { location: macAppLocation(process.execPath), needs_password: installNeedsPassword(process.execPath) },
       ).catch((error: unknown) => {
@@ -2562,8 +2562,8 @@ async function startOwnedRuntime(
       [APP_SURFACE_ENV_NAME]: APP_SURFACE_DESKTOP,
       // Only the public half: the server it starts trusts this app's clicks (ADR 0260).
       [HUMAN_CLICK_PUBLIC_KEY_ENV]: humanClickSigner.publicKey,
-      BB_DESKTOP_VERSION: process.env.BB_DESKTOP_VERSION,
-      BB_DESKTOP_UPDATE_NEEDS_PASSWORD: appUpdateNeedsPassword() ? "1" : undefined,
+      ROOM_DESKTOP_VERSION: process.env.ROOM_DESKTOP_VERSION,
+      ROOM_DESKTOP_UPDATE_NEEDS_PASSWORD: appUpdateNeedsPassword() ? "1" : undefined,
     },
     logLineLimit: PROCESS_LOG_LINE_LIMIT,
     runtime: resolveRoomAppProcessRuntime({
@@ -2574,7 +2574,7 @@ async function startOwnedRuntime(
     }),
   });
   const runtime: DesktopRuntime = {
-    bbProcess: roomProcess,
+    roomProcess,
     ownership: "spawned",
     serverUrl: args.serverUrl,
     userDataPath: args.userDataPath,
@@ -2694,10 +2694,10 @@ function shouldAskBeforeAttaching(): boolean {
   ) {
     return false;
   }
-  if (process.env.BB_DESKTOP_ATTACH_WITHOUT_PROMPT === "1") {
+  if (process.env.ROOM_DESKTOP_ATTACH_WITHOUT_PROMPT === "1") {
     return false;
   }
-  return (process.env.BB_DESKTOP_APP_URL ?? "").trim().length === 0;
+  return (process.env.ROOM_DESKTOP_APP_URL ?? "").trim().length === 0;
 }
 
 async function waitForServerToStop(serverUrl: string): Promise<boolean> {
@@ -2826,7 +2826,7 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
     }
 
     setCurrentRuntime({
-      bbProcess: null,
+      roomProcess: null,
       ownership: "attached",
       serverUrl: existingProbe.serverUrl,
       userDataPath: null,
@@ -2967,7 +2967,7 @@ async function runDesktopApp(): Promise<void> {
       : null;
   const restartFailed =
     updateAttempt !== null &&
-    updateAttempt.from === getDesktopVersion(process.env.BB_DESKTOP_VERSION);
+    updateAttempt.from === getDesktopVersion(process.env.ROOM_DESKTOP_VERSION);
   // Squirrel.Mac cancels the install if this old version opens before it's done ("App Still Running"),
   // e.g. from the Dock right after Restart to update. Quit once and let it finish; the helper reopens whichever version is installed.
   if (
@@ -3105,7 +3105,7 @@ async function runDesktopApp(): Promise<void> {
   const serverUrl = resolveDesktopServerUrl({ env: process.env });
   builtinServerUrl = serverUrl;
   desktopBridgePath = bridgePath;
-  const desktopVersion = getDesktopVersion(process.env.BB_DESKTOP_VERSION);
+  const desktopVersion = getDesktopVersion(process.env.ROOM_DESKTOP_VERSION);
   const desktopPlatform = resolveRoomDesktopPlatform(process.platform);
   const desktopUpdateFeedUrl = resolveDesktopUpdateFeedUrl({
     env: process.env,
@@ -3117,7 +3117,7 @@ async function runDesktopApp(): Promise<void> {
     await clearRendererCacheOnVersionChange(userDataPath, desktopVersion);
   }
 
-  assertPathExists({ label: "bb-app bridge", path: bridgePath });
+  assertPathExists({ label: "room-runtime bridge", path: bridgePath });
   assertPathExists({
     label: "existing server dialog preload script",
     path: resolvedExistingServerDialogPreloadPath,
@@ -3309,7 +3309,7 @@ async function runDesktopApp(): Promise<void> {
         isPackaged: app.isPackaged,
       }),
     forceDevUpdateConfig:
-      !app.isPackaged && process.env.BB_DESKTOP_AUTO_UPDATE === "1",
+      !app.isPackaged && process.env.ROOM_DESKTOP_AUTO_UPDATE === "1",
     installNeedsPassword: updateNeedsPassword,
     logger: desktopLogger,
     platform: desktopPlatform,
@@ -3519,7 +3519,7 @@ async function runDesktopApp(): Promise<void> {
 
   startCrashReports(
     resolveDataDirFromEnv({ env: process.env, homeDir: homedir() }),
-    getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+    getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
     () => quitting,
   );
   const browserWindowCreator: DesktopBrowserWindowCreator = {

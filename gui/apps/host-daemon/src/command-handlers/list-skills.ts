@@ -27,14 +27,14 @@ type SkillRootResolution = DeclaredScanRootResolution;
 
 function createRoomSkillScanRoot(
   rootPath: string,
-  rootKind: Extract<SkillRootKind, `bb-${string}`>,
+  rootKind: Extract<SkillRootKind, `room-${string}`>,
 ): SkillScanRoot {
   return {
     rootPath,
     shape: "skill",
     namePrefix: "",
     source: "skill",
-    origin: rootKind === "bb-project" ? "project" : "user",
+    origin: rootKind === "room-project" ? "project" : "user",
     identitySeed: rootKind,
     rootKind,
   };
@@ -47,8 +47,12 @@ function resolveRoomSkillScanRoots(
   if (resolution.cwd !== null) {
     roots.push(
       createRoomSkillScanRoot(
+        path.join(resolution.cwd, ".cloudroom", "skills"),
+        "room-project",
+      ),
+      createRoomSkillScanRoot(
         path.join(resolution.cwd, ".bb", "skills"),
-        "bb-project",
+        "room-project",
       ),
     );
   }
@@ -128,26 +132,32 @@ function isSafeSkillName(name: string): boolean {
   );
 }
 
-function resolveDeletableSkillRoot(args: {
+function resolveDeletableSkillRoots(args: {
   scope: CommandOf<"host.delete_skill">["scope"];
   cwd: string | null;
   rootPath: string | null;
-}): string {
-  if (args.scope === "bb-user") {
-    return resolveUserSkillsRootPath(os.homedir());
+}): string[] {
+  if (args.scope === "room-user") {
+    return [resolveUserSkillsRootPath(os.homedir())];
   }
-  if (args.scope === "bb-project") {
+  if (args.scope === "room-project") {
     const cwd = args.cwd;
     if (cwd === null) {
       throw new CommandDispatchError(
         "invalid_path",
-        "cwd is required for a bb-project skill",
+        "cwd is required for a room-project skill",
       );
     }
     if (!path.isAbsolute(cwd)) {
       throw new CommandDispatchError("invalid_path", "cwd must be absolute");
     }
-    return path.join(cwd, ".bb", "skills");
+    if (
+      args.rootPath === path.join(cwd, ".bb", "skills") ||
+      args.rootPath === path.join(cwd, ".cloudroom", "skills")
+    ) {
+      return [args.rootPath];
+    }
+    return [path.join(cwd, ".cloudroom", "skills"), path.join(cwd, ".bb", "skills")];
   }
   if (args.rootPath === null || !path.isAbsolute(args.rootPath)) {
     throw new CommandDispatchError(
@@ -155,7 +165,7 @@ function resolveDeletableSkillRoot(args: {
       "rootPath must be absolute for a provider skill",
     );
   }
-  return args.rootPath;
+  return [args.rootPath];
 }
 
 async function realpathOrNull(targetPath: string): Promise<string | null> {
@@ -176,15 +186,22 @@ export async function deleteHostSkill(
       "Skill name must be a single path segment",
     );
   }
-  const root = resolveDeletableSkillRoot({
+  const roots = resolveDeletableSkillRoots({
     scope: command.scope,
     cwd: command.cwd,
     rootPath: command.rootPath,
   });
-  const skillDirPath = path.join(root, command.name);
-
-  const realRoot = await realpathOrNull(root);
-  const realTarget = await realpathOrNull(skillDirPath);
+  let realRoot: string | null = null;
+  let realTarget: string | null = null;
+  for (const root of roots) {
+    const candidateRoot = await realpathOrNull(root);
+    const candidateTarget = await realpathOrNull(path.join(root, command.name));
+    if (candidateRoot !== null && candidateTarget !== null) {
+      realRoot = candidateRoot;
+      realTarget = candidateTarget;
+      break;
+    }
+  }
   if (realRoot === null || realTarget === null) {
     throw new ExpectedCommandDispatchError(
       "skill_not_found",
@@ -229,13 +246,22 @@ export async function writeHostSkill(
       "Skill name must be a single path segment",
     );
   }
-  const root = resolveDeletableSkillRoot({
+  const roots = resolveDeletableSkillRoots({
     scope: command.scope,
     cwd: command.cwd,
     rootPath: null,
   });
-  const realRoot = await realpathOrNull(root);
-  const realTarget = await realpathOrNull(path.join(root, command.name));
+  let realRoot: string | null = null;
+  let realTarget: string | null = null;
+  for (const root of roots) {
+    const candidateRoot = await realpathOrNull(root);
+    const candidateTarget = await realpathOrNull(path.join(root, command.name));
+    if (candidateRoot !== null && candidateTarget !== null) {
+      realRoot = candidateRoot;
+      realTarget = candidateTarget;
+      break;
+    }
+  }
   if (realRoot === null || realTarget === null) {
     throw new ExpectedCommandDispatchError(
       "skill_not_found",

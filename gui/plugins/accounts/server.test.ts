@@ -6,7 +6,7 @@ import {
   createFakePluginHost,
   makeThreadResponse,
   makeTurnFailedEvent,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
 
 const dirs: string[] = [];

@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 180
+
+One Cloud setup per team or repo (2026-12-01)
+
+### Changes
+
+- Set up several named Cloud environments, each with its own GitHub accounts. Cloudroom picks the right one for each repo or organization.
+- Codex /plan now uses Codex's own Plan mode, and it stays on until you exit it.
+- Typing / in a Cloud thread lists every skill in its sandbox, for every agent.
+- Long threads open faster, and unchanged skills are no longer re-read on every prompt.
+- Hermes and Antigravity run the model you picked and explain startup errors clearly.
+- Security fixes.
+
 ## 179
 
 Teleport works inside monorepos (2026-11-30)

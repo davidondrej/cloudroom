@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { CHANGED, DEFAULT_LOOK, MAX_BYTES, MIMES, type WallpaperState } from "./model.js";
 
@@ -28,7 +28,7 @@ const SIGNATURES: Record<(typeof MIMES)[number], string> = {
 
 interface Row { slot: number; active: number; version: string; mime: string; look: string }
 
-export default function wallpaper(room: BbPluginApi) {
+export default function wallpaper(room: RoomPluginApi) {
   const db = room.storage.database();
   room.storage.migrate(db, [
     "CREATE TABLE wallpaper (slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 1 AND 6), active INTEGER NOT NULL DEFAULT 0, version TEXT NOT NULL, mime TEXT NOT NULL, look TEXT NOT NULL, image BLOB NOT NULL)",

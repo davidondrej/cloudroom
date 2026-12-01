@@ -1,10 +1,10 @@
 import { clampPermissionModeToCeiling } from "@cloudroom/domain";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { AgentEnvironment, PermissionMode } from "./rpc-types.js";
 
 type ProviderPermissionApi = {
   sdk: {
-    providers: Pick<BbPluginApi["sdk"]["providers"], "list">;
+    providers: Pick<RoomPluginApi["sdk"]["providers"], "list">;
   };
 };
 

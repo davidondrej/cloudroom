@@ -110,7 +110,7 @@ function createInitialDesktopInfo(): RoomDesktopInfo {
     platform: resolveRoomDesktopPlatform(process.platform),
     updateAvailable: false,
     updateDownloaded: false,
-    version: getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+    version: getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
   };
 }
 
@@ -579,7 +579,7 @@ forwardParsed(
 if (typeof window !== "undefined" && typeof document !== "undefined") {
   window.addEventListener("DOMContentLoaded", () => {
     document
-      .querySelector('[data-testid="bb-startup-retry"]')
+      .querySelector('[data-testid="room-startup-retry"]')
       ?.addEventListener("click", () => {
         ipcRenderer.send(STARTUP_RETRY_CHANNEL);
       });

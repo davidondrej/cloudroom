@@ -208,8 +208,8 @@ inspect the side-chat origin.
 Cloudroom's own AI services — the server-side helper completions behind thread
 titles and commit messages, and voice transcription — are served by plugins.
 Register a service in `server.ts` and implement the shared contract in the
-plugin's `bb.host` entry; the user selects it with `BB_INFERENCE` /
-`BB_TRANSCRIPTION` set to `<id>/<model>` (`room-cli settings ai-services` lists
+plugin's `bb.host` entry; the user selects it with `ROOM_INFERENCE` /
+`ROOM_TRANSCRIPTION` set to `<id>/<model>` (`room-cli settings ai-services` lists
 the options). The server reserves `openai` and every direct inference provider
 id in its current provider registry. This includes `anthropic`, `google`,
 `openrouter`, and their regional or gateway variants. Registration rejects
@@ -289,8 +289,8 @@ fake-host tests; after `room-cli plugin install .`,
 Report failures in the result, not by throwing: `{ ok: false, code, message }`
 with `code` one of `timeout`, `rate_limited`, `service_unavailable`,
 `auth_required`, `request_failed`, `invalid_response`. Generic inference
-retries the first three codes and then uses `BB_INFERENCE_FALLBACK`. Voice
-retries the configured `BB_TRANSCRIPTION` model. Exhausted voice timeouts map
+retries the first three codes and then uses `ROOM_INFERENCE_FALLBACK`. Voice
+retries the configured `ROOM_TRANSCRIPTION` model. Exhausted voice timeouts map
 to `transcription_timeout`. Exhausted rate-limit or availability failures map
 to `transcription_unavailable`. Every call carries `serviceId`, so one host
 entry may serve several registered ids. The registration needs a `bb.host`
@@ -304,6 +304,6 @@ that the provider with the service's id runs its threads on; pass it to the
 CLI you start. Plugin-served voice input accepts up to 25 MB: clips up to 5 MB
 arrive inline in `audioBase64`, while larger clips (5–25 MB) arrive as a
 single-use internal pull URL in `audioUrl` (resolved against `ROOM_SERVER_URL`
-or `BB_SERVER_URL`). Voice input includes `serviceId`, `model`, `audioBase64`
+or `ROOM_SERVER_URL`). Voice input includes `serviceId`, `model`, `audioBase64`
 or `audioUrl`, `mimeType`, `filename`, `prompt`, and `timeoutMs`. The inference
 success value must be a JSON object. Voice `prompt` can be `null`.

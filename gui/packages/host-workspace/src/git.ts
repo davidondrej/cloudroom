@@ -3,11 +3,11 @@ import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { gitSafetyArgs } from "bb-environment-provider-host/git";
+import { gitSafetyArgs } from "room-environment-provider-host/git";
 import {
   createGitBranchQueries,
   resolvePreferredLocalDefaultBranch,
-} from "bb-environment-provider-host/git-branches";
+} from "room-environment-provider-host/git-branches";
 import {
   GIT_LAUNCH_FAILED_REASON,
   PLAIN_NON_GIT_DIRECTORY_REASON,

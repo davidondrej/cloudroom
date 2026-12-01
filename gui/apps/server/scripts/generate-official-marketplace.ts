@@ -19,7 +19,7 @@ import {
   BUNDLED_MARKETPLACE_NAME,
 } from "../src/services/plugin-catalog/bundled-marketplace-paths.js";
 import {
-  BUNDLED_PLUGINS,
+  OFFICIAL_BUNDLED_PLUGINS,
   WINDOWS_HIDDEN_PLUGIN_NAMES,
 } from "../src/services/plugins/builtin-registry.js";
 
@@ -101,7 +101,7 @@ export function parseRoomOfficialCatalogFields(
         : [`unknown bundled plugin blocks: ${extra.join(", ")}`]),
     ];
     throw new Error(
-      `invalid bb-official catalog fields: ${problems.join("; ")}`,
+      `invalid room-official catalog fields: ${problems.join("; ")}`,
     );
   }
   return fields;
@@ -121,13 +121,13 @@ export async function readPluginGitDates(args: {
     const [inside, shallow] = state.stdout.trim().split(/\s+/u);
     if (inside !== "true" || shallow === "true") {
       args.warn(
-        "bb-official marketplace dates were omitted because complete Git history is unavailable",
+        "room-official marketplace dates were omitted because complete Git history is unavailable",
       );
       return new Map();
     }
   } catch {
     args.warn(
-      "bb-official marketplace dates were omitted because complete Git history is unavailable",
+      "room-official marketplace dates were omitted because complete Git history is unavailable",
     );
     return new Map();
   }
@@ -148,7 +148,7 @@ export async function readPluginGitDates(args: {
     historyText = history.stdout.toString();
   } catch {
     args.warn(
-      "bb-official marketplace dates were omitted because complete Git history is unavailable",
+      "room-official marketplace dates were omitted because complete Git history is unavailable",
     );
     return new Map();
   }
@@ -260,7 +260,7 @@ export async function generateRoomOfficialMarketplace(args: {
           `bundled plugin ${plugin.name} has registry id ${plugin.pluginId}, but its manifest produces ${id}`,
         );
       }
-      const declaredIcon = manifest.bb.branding.icon;
+      const declaredIcon = manifest.room.branding.icon;
       if (declaredIcon === undefined) {
         throw new Error(`bundled plugin ${plugin.name} has no manifest icon`);
       }
@@ -271,8 +271,8 @@ export async function generateRoomOfficialMarketplace(args: {
       const gitDates = dates.get(plugin.name);
       return {
         id,
-        displayName: manifest.bb.name,
-        description: manifest.bb.description,
+        displayName: manifest.room.name,
+        description: manifest.room.description,
         icon: marketplaceIcon(plugin.name, declaredIcon),
         tags: [],
         author: bundledAuthorSchema.parse(
@@ -294,7 +294,7 @@ export async function generateRoomOfficialMarketplace(args: {
     categories: PLUGIN_CATALOG_CATEGORIES,
     collections: [
       {
-        id: "bb-official",
+        id: "room-official",
         displayName: "Cloudroom Official",
         pluginIds: entries.map((entry) => entry.id),
       },
@@ -320,9 +320,9 @@ const outputPath = path.join(
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   await generateRoomOfficialMarketplace({
     repositoryRoot,
-    catalogFieldsPath: path.join(repositoryRoot, "plugins", "bb-official.json"),
+    catalogFieldsPath: path.join(repositoryRoot, "plugins", "room-official.json"),
     outputPath,
-    plugins: BUNDLED_PLUGINS,
+    plugins: OFFICIAL_BUNDLED_PLUGINS,
     warn: (message) => process.stderr.write(`warning: ${message}\n`),
   });
 }

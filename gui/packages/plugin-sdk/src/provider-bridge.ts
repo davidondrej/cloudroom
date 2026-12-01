@@ -1,5 +1,5 @@
 /**
- * `@get-bb/plugin-sdk/provider-bridge` — the published authoring surface for a provider
+ * `@cloudroom/plugin-sdk/provider-bridge` — the published authoring surface for a provider
  * bridge.
  *
  * A provider bridge ships inside its plugin's `bb.host` artifact, and a host
@@ -7,7 +7,7 @@
  * plugin cannot resolve them. Everything a bridge needs therefore has to be
  * reachable through this package, which is why this module exists — it is the
  * bridge half of the same facade the root export already is for
- * `BbPluginApi`/`@cloudroom/domain` types.
+ * `RoomPluginApi`/`@cloudroom/domain` types.
  *
  * Curated by hand, never `export *`. The list below is the surface bb promises
  * bridge authors; a name that is not here is bb-internal and may move. It is
@@ -32,7 +32,7 @@
  * them, exactly as the root export already does for `PromptInput` and
  * friends.
  *
- * Runtime, not stubs: unlike `@get-bb/plugin-sdk` and `@get-bb/plugin-sdk/host`
+ * Runtime, not stubs: unlike `@cloudroom/plugin-sdk` and `@cloudroom/plugin-sdk/host`
  * — whose host-artifact members are build-time stubs because their real
  * implementations belong to the server — everything here is pure schema and
  * pure helper code with no daemon-pinned behavior, so a bridge artifact simply
@@ -449,7 +449,7 @@ export type {
  * The ACP launch spec and its normalizer, once a host-daemon wire shape. The
  * schema now lives with the ACP bridge kit — a plugin that declares an ACP
  * agent reads `experimental_acpLaunchSpecSchema` / `AcpLaunchSpec` from
- * `@get-bb/plugin-sdk/provider-bridge/acp` instead.
+ * `@cloudroom/plugin-sdk/provider-bridge/acp` instead.
  */
 export {
   acpLaunchSpecSchema as hostDaemonAcpLaunchSpecSchema,

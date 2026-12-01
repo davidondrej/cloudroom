@@ -396,7 +396,7 @@ function showAppToast({
     ),
     {
       ...sonnerOptions,
-      className: cn("bb-app-toast", className),
+      className: cn("room-app-toast", className),
       dismissible,
       duration: nextDuration,
     },

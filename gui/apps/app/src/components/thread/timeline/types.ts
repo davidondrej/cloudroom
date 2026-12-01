@@ -1,4 +1,4 @@
-import type { ThreadChatMessageReference } from "@get-bb/plugin-sdk";
+import type { ThreadChatMessageReference } from "@cloudroom/plugin-sdk";
 import type { PromptInput } from "@cloudroom/domain";
 import type {
   MarkdownPreviewLocalFileLink,

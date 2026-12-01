@@ -5,7 +5,7 @@ import type { ClaudeLoginInput, ClaudeLoginStatus } from "./login-contract.js";
 import {
   experimental_execPortableFile,
   experimental_killPortableProcess,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { claudeExecutable, spawnClaude } from "./bridge/provider-maintenance.js";
 
 const lifetime = 10 * 60_000;

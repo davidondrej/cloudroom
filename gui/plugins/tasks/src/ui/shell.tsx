@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { PluginMessageDirectiveProps, PluginNavPanelProps, PluginThreadPanelProps } from "@get-bb/plugin-sdk/app";
-import { useBbNavigate, useRealtime } from "@get-bb/plugin-sdk/app";
+import type { PluginMessageDirectiveProps, PluginNavPanelProps, PluginThreadPanelProps } from "@cloudroom/plugin-sdk/app";
+import { useRoomNavigate, useRealtime } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
@@ -34,7 +34,7 @@ import {
   type ViewMode,
 } from "./shared.js";
 
-const VIEW_PREF_KEY = "bb-tasks:view-preferences";
+const VIEW_PREF_KEY = "room-tasks:view-preferences";
 
 interface StoredViewPrefs {
   version: 1;
@@ -371,7 +371,7 @@ type EmbedState = { kind: "loading" } | { kind: "found"; task: Task } | { kind: 
 
 export function TaskDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
   const rpc = useTasksRpc();
-  const nav = useBbNavigate();
+  const nav = useRoomNavigate();
   const rawKey = attributes.key?.trim() ?? "";
   const fallbackTitle = attributes.title?.trim() || null;
   const valid = TASK_KEY_RE.test(rawKey);
@@ -474,7 +474,7 @@ export function TaskDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
 }
 
 export function TaskEmbedPanel({ params }: PluginThreadPanelProps) {
-  const nav = useBbNavigate();
+  const nav = useRoomNavigate();
   const key =
     params && typeof params === "object" && !Array.isArray(params) && typeof params.taskKey === "string"
       ? params.taskKey.trim()

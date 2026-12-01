@@ -10,14 +10,14 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { AutomationOverviewView } from "bb-plugin-automations/overview-view";
+import { AutomationOverviewView } from "room-plugin-automations/overview-view";
 import { focusWithKeyboard } from "@/test/keyboard-focus";
 import type {
   AutomationResponse,
   AutomationsOverviewResponse,
-} from "bb-plugin-automations/rpc-types";
+} from "room-plugin-automations/rpc-types";
 
-vi.mock("@get-bb/plugin-sdk/app", () => ({
+vi.mock("@cloudroom/plugin-sdk/app", () => ({
   experimental_ProviderIcon: ({ provider }: { provider: { id: string } }) => (
     <span data-provider-icon={provider.id} />
   ),

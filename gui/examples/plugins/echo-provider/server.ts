@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import {
   ECHO_GREETING_ENV,
   ECHO_MODEL,
@@ -11,7 +11,7 @@ import {
   type EchoProviderOptions,
 } from "./src/vocabulary.js";
 
-export default function plugin(bb: BbPluginApi) {
+export default function plugin(bb: RoomPluginApi) {
   bb.settings.define({
     shout: {
       type: "boolean",

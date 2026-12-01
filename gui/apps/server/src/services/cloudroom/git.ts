@@ -22,6 +22,11 @@ export class CloudGitError extends Error {
   constructor(message: string, readonly exitCode: number | null) { super(message); }
 }
 
+/** The thread has no session yet, so there is no sandbox to ask. */
+export class CloudThreadUnstarted extends CloudGitError {
+  constructor() { super("The cloud thread has not started yet.", null); }
+}
+
 const SNAPSHOTS = 5;
 
 /** Core's binary in every sandbox. */

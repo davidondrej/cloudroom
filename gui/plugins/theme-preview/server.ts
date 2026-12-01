@@ -1,7 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 const FONT_SANS = '"Inter Variable", Inter, sans-serif';
@@ -198,9 +198,10 @@ async function resolveThemeFile(
     if (!dir) return null;
     try {
       const pkg = JSON.parse(await readFile(resolve(dir, "package.json"), { encoding: "utf8", signal })) as {
+        room?: { themes?: Array<{ id?: string; css?: string }> };
         bb?: { themes?: Array<{ id?: string; css?: string }> };
       };
-      const match = pkg.bb?.themes?.find((t) => t.id === pm[2]);
+      const match = (pkg.room ?? pkg.bb)?.themes?.find((t) => t.id === pm[2]);
       return match?.css ? resolve(dir, match.css) : null;
     } catch {
       signal?.throwIfAborted();
@@ -260,7 +261,7 @@ export async function assembleCatalog(
   return { activeThemeId, themes, revision: 0 };
 }
 
-export function createThemeCoordinator(api: BbPluginApi) {
+export function createThemeCoordinator(api: RoomPluginApi) {
   const TIMEOUT_MS = 15_000;
   const SLOW_MS = 5_000;
   const fileStamps = new Map<string, string>();
@@ -371,7 +372,7 @@ export function createThemeCoordinator(api: BbPluginApi) {
   return { getCatalog, selectTheme };
 }
 
-export default async function registerThemePreview(api: BbPluginApi) {
+export default async function registerThemePreview(api: RoomPluginApi) {
   const coordinator = createThemeCoordinator(api);
 
   api.background.service("theme-watch", {

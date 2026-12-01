@@ -28,7 +28,7 @@ import {
 import type {
   PluginEnvironmentProviderAvailability,
   PluginEnvironmentProviderAvailabilityContext,
-} from "@get-bb/plugin-sdk/environment-provider";
+} from "@cloudroom/plugin-sdk/environment-provider";
 import { resolveDefaultWorktreeBaseBranch } from "../projects/worktree-base-branch.js";
 import { decideWithinBox } from "../threads/dispatch-hooks.js";
 

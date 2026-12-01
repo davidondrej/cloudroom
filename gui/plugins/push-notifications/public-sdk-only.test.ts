@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { experimental_scanPublicSdkOnly as scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
+import { experimental_scanPublicSdkOnly as scanPublicSdkOnly } from "@cloudroom/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
 
 const scan = scanPublicSdkOnly(dirname(fileURLToPath(import.meta.url)), {

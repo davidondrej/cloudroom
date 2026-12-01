@@ -2,7 +2,7 @@
  * The rule a plugin proves about itself: it reaches every capability through
  * the public SDK alone. No file in the package may import a private `@cloudroom/*`
  * workspace package — not the plugin code, not the tests — and nothing may
- * import outside the allowlist: `@get-bb/plugin-sdk` and its published
+ * import outside the allowlist: `@cloudroom/plugin-sdk` and its published
  * subpaths, `zod`, node built-ins, the package's own files, plus whatever
  * public packages the plugin names in `allow`; test files may add the
  * published testing subpaths and the test runner.
@@ -24,11 +24,20 @@ const SKIPPED_DIRECTORIES = new Set(["node_modules", "dist"]);
 const SOURCE_EXTENSIONS = /\.(?:[cm]?[jt]s|tsx)$/u;
 const TEST_FILE_PATTERN = /\.test\.[cm]?[jt]sx?$/u;
 const PRIVATE_PACKAGE_PREFIX = "@cloudroom/";
+const PUBLIC_SDK_PACKAGE = "@cloudroom/plugin-sdk";
+
+function isPrivateCloudroomPackage(specifier: string): boolean {
+  return (
+    specifier.startsWith(PRIVATE_PACKAGE_PREFIX) &&
+    specifier !== PUBLIC_SDK_PACKAGE &&
+    !specifier.startsWith(`${PUBLIC_SDK_PACKAGE}/`)
+  );
+}
 
 /** Specifiers plugin code (server, host, bridge, app) may import. */
 const PLUGIN_IMPORT_ALLOWLIST: readonly RegExp[] = [
-  /^@get-bb\/plugin-sdk$/u,
-  /^@get-bb\/plugin-sdk\/(?:host|app|provider-usage|provider-bridge|provider-bridge\/acp)$/u,
+  /^@(?:cloudroom|get-bb)\/plugin-sdk$/u,
+  /^@(?:cloudroom|get-bb)\/plugin-sdk\/(?:host|app|provider-usage|provider-bridge|provider-bridge\/acp)$/u,
   /^zod$/u,
   /^node:/u,
   /^\.\.?\//u,
@@ -36,7 +45,7 @@ const PLUGIN_IMPORT_ALLOWLIST: readonly RegExp[] = [
 
 /** What a test file may import beyond the plugin allowlist. */
 const TEST_IMPORT_ALLOWLIST: readonly RegExp[] = [
-  /^@get-bb\/plugin-sdk\/(?:testing|testing\/app|testing\/host|provider-bridge\/testing)$/u,
+  /^@(?:cloudroom|get-bb)\/plugin-sdk\/(?:testing|testing\/app|testing\/host|provider-bridge\/testing)$/u,
   /^vitest$/u,
 ];
 
@@ -140,7 +149,7 @@ export function scanPublicSdkOnly(
     for (const { specifier, dynamic } of references) {
       if (dynamic) {
         violations.push({ file, specifier, reason: "dynamic-specifier" });
-      } else if (specifier.startsWith(PRIVATE_PACKAGE_PREFIX)) {
+      } else if (isPrivateCloudroomPackage(specifier)) {
         violations.push({ file, specifier, reason: "private-package" });
       } else if (
         RELATIVE_SPECIFIER_PATTERN.test(specifier) &&
@@ -156,8 +165,8 @@ export function scanPublicSdkOnly(
   return {
     files,
     violations,
-    privateDependencies: declaredDependencyNames(packageRoot).filter((name) =>
-      name.startsWith(PRIVATE_PACKAGE_PREFIX),
+    privateDependencies: declaredDependencyNames(packageRoot).filter(
+      isPrivateCloudroomPackage,
     ),
   };
 }

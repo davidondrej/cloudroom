@@ -14,9 +14,9 @@ import {
   experimental_useSidebarThreads,
   type ExperimentalSidebarFooterDisclosureProps,
   UrlLink,
-  useBbContext,
+  useRoomContext,
   useRealtime,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
@@ -1151,7 +1151,7 @@ function ProviderUsageStatus(props: ExperimentalSidebarFooterDisclosureProps) {
     getStoreSnapshot,
     getStoreSnapshot,
   );
-  const { threadId } = useBbContext();
+  const { threadId } = useRoomContext();
   const sidebarThreads = experimental_useSidebarThreads();
   const threadMachineId = useMemo(
     () =>

@@ -150,7 +150,14 @@ async fn automation(
         ),
         error => fail(
             StatusCode::SERVICE_UNAVAILABLE,
-            &format!("Could not save the automation: {error}{again}"),
+            &format!(
+                "Could not {}: {error}{again}",
+                if matches!(input.action.as_str(), "list" | "runs") {
+                    "read the loops"
+                } else {
+                    "save the automation"
+                }
+            ),
         ),
     })
 }

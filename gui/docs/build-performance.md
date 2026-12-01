@@ -28,13 +28,13 @@ dependency contents, actual Node version, platform, architecture, Node options
 and execution flags, Vite mode and production status, and Babel/Node
 environment. Dependency and plugin versions are represented by the lockfile.
 This actual runtime identity is used even when a direct Turbo invocation omits
-`BB_BUILD_TOOLCHAIN`.
+`ROOM_BUILD_TOOLCHAIN`.
 
 Development serves continue through the original uncached transform.
 `BABEL_SHOW_CONFIG_FOR` and `ENABLE_REACT_COMPILER_TIMINGS=1` also bypass the
 disk cache so diagnostic behavior is preserved. Turbo hashes Node options,
 Babel settings, compiler timing mode, Vite settings, dotenv files, and the
-existing root `BB_BUILD_TOOLCHAIN` input.
+existing root `ROOM_BUILD_TOOLCHAIN` input.
 
 ## Verification method
 

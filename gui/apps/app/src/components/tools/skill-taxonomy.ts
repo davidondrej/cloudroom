@@ -8,9 +8,9 @@ const SKILL_ROOT_LABELS: Record<
   Exclude<SkillScope, "provider-user" | "provider-project">,
   string
 > = {
-  "bb-builtin": "Built-in",
-  "bb-user": "Cloudroom · user",
-  "bb-project": "Cloudroom · project",
+  "room-builtin": "Built-in",
+  "room-user": "Cloudroom · user",
+  "room-project": "Cloudroom · project",
   "shared-user": "Shared · user",
   "shared-project": "Shared · project",
   plugin: "Plugin",
@@ -34,15 +34,15 @@ export function isSkillEditable(
   skill: SkillSummary,
 ): skill is SkillSummary & { scope: EditableSkillScope } {
   switch (skill.scope) {
-    case "bb-user":
-    case "bb-project":
+    case "room-user":
+    case "room-project":
       return true;
     case "provider-user":
     case "provider-project":
       return skill.manageable;
     case "shared-user":
     case "shared-project":
-    case "bb-builtin":
+    case "room-builtin":
     case "plugin":
       return false;
   }
@@ -57,16 +57,16 @@ export interface SkillGroup {
 
 function skillLevel(skill: SkillSummary): string {
   switch (skill.scope) {
-    case "bb-builtin":
+    case "room-builtin":
       return "builtin";
     case "plugin":
       // Two plugins can each ship a different skill with the same name.
       return `plugin:${skill.pluginId ?? ""}`;
-    case "bb-project":
+    case "room-project":
     case "provider-project":
     case "shared-project":
       return "project";
-    case "bb-user":
+    case "room-user":
     case "provider-user":
     case "shared-user":
       return "user";

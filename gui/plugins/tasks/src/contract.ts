@@ -1,4 +1,4 @@
-import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { defineRpcContract } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 export const TASKS_VERSION = "0.2.0";
@@ -107,7 +107,7 @@ const projectSchema = z
     nextTaskNumber: z.number().int().positive(),
     color: z.string(),
     folderId: ulidSchema.nullable(),
-    linkedBbProjectId: z.string().startsWith("proj_").nullable(),
+    linkedRoomProjectId: z.string().startsWith("proj_").nullable(),
     createdAt: z.string(),
   })
   .strict();
@@ -342,7 +342,7 @@ export const tasksRpcContract = defineRpcContract({
         prefix: prefixSchema,
         color: nonBlank,
         folderId: ulidSchema.nullable().default(null),
-        linkedBbProjectId: z.string().startsWith("proj_").nullable().default(null),
+        linkedRoomProjectId: z.string().startsWith("proj_").nullable().default(null),
       })
       .strict(),
     output: z.object({ project: projectSchema }).strict(),
@@ -354,10 +354,10 @@ export const tasksRpcContract = defineRpcContract({
         name: nonBlank.optional(),
         color: nonBlank.optional(),
         folderId: ulidSchema.nullable().optional(),
-        linkedBbProjectId: z.string().startsWith("proj_").nullable().optional(),
+        linkedRoomProjectId: z.string().startsWith("proj_").nullable().optional(),
       })
       .strict()
-      .refine((v) => v.name !== undefined || v.color !== undefined || v.folderId !== undefined || v.linkedBbProjectId !== undefined, {
+      .refine((v) => v.name !== undefined || v.color !== undefined || v.folderId !== undefined || v.linkedRoomProjectId !== undefined, {
         message: "Provide at least one project field to update",
       }),
     output: z.object({ project: projectSchema }).strict(),
@@ -591,9 +591,9 @@ export const tasksRpcContract = defineRpcContract({
       })
       .strict(),
   },
-  listBbProjects: {
+  listRoomProjects: {
     input: z.null(),
-    output: z.object({ bbProjects: z.array(z.object({ id: z.string().startsWith("proj_"), name: z.string() }).strict()) }).strict(),
+    output: z.object({ roomProjects: z.array(z.object({ id: z.string().startsWith("proj_"), name: z.string() }).strict()) }).strict(),
   },
   sidebarOpenTaskCount: {
     input: z.null(),

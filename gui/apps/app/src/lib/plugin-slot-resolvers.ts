@@ -2,7 +2,7 @@ import type {
   ComposerCustomization,
   ComposerPlusMenuItem,
   PluginComposerScope,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type {
   PluginComposerCustomizationSlot,
   PluginFileOpenerSlot,

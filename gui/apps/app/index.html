@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" class="bb-app-shell-root">
+<html lang="en" class="room-app-shell-root">
   <head>
     <meta charset="UTF-8" />
     <meta
@@ -47,6 +47,28 @@
     />
     <script>
       (function () {
+        // One-time migration of legacy localStorage keys (bb.* -> room.*, bb-tasks:* -> room-tasks:*).
+        try {
+          var legacyKeys = [];
+          for (var i = 0; i < localStorage.length; i++) {
+            var k = localStorage.key(i);
+            if (k && (k.indexOf("bb.") === 0 || k.indexOf("bb-tasks:") === 0)) {
+              legacyKeys.push(k);
+            }
+          }
+          for (var j = 0; j < legacyKeys.length; j++) {
+            var oldKey = legacyKeys[j];
+            var newKey =
+              oldKey.indexOf("bb.") === 0
+                ? "room." + oldKey.slice(3)
+                : "room-tasks:" + oldKey.slice(9);
+            if (localStorage.getItem(newKey) === null) {
+              var val = localStorage.getItem(oldKey);
+              if (val !== null) localStorage.setItem(newKey, val);
+            }
+            localStorage.removeItem(oldKey);
+          }
+        } catch {}
         var dev = "%MODE%" === "development";
         function setFavicon(dark) {
           var s = dev ? "-dev" : dark ? "-dark" : "";
@@ -63,7 +85,7 @@
           });
         function getFaviconColorSuffix() {
           try {
-            var color = localStorage.getItem("bb.faviconColor");
+            var color = localStorage.getItem("room.faviconColor");
             return /^(red|orange|yellow|green|teal|blue|purple|pink)$/.test(
               color,
             )
@@ -80,11 +102,11 @@
           "/apple-touch-icon" + faviconColorSuffix + ".png?v=room";
         // Pre-paint browser-chrome color so PWA/status-bar chrome doesn't
         // flash the wrong shade before the app boots; useTheme.ts owns the
-        // meta tag afterwards. Mirrors the bb.theme preference resolution and
+        // meta tag afterwards. Mirrors the room.theme preference resolution and
         // the --canvas values in theme.css (#101010 = oklch(0.175 0 0), #f4f4f4 = oklch(0.968 0 0)).
         var theme = null;
         try {
-          theme = localStorage.getItem("bb.theme");
+          theme = localStorage.getItem("room.theme");
         } catch {}
         var darkTheme = theme === "dark" || (theme !== "light" && mq.matches);
         document.getElementById("theme-color").content = darkTheme
@@ -99,7 +121,7 @@
       })();
     </script>
   </head>
-  <body class="bb-app-shell">
+  <body class="room-app-shell">
     <div id="root"></div>
     <script>
       // Pre-paint the palette (Nord, Dracula, a custom theme, ...) cached by
@@ -112,11 +134,11 @@
       (function () {
         var css = null;
         try {
-          css = localStorage.getItem("bb.appThemeCss");
+          css = localStorage.getItem("room.appThemeCss");
         } catch {}
         if (!css) return;
         var style = document.createElement("style");
-        style.id = "bb-app-theme";
+        style.id = "room-app-theme";
         style.textContent = css;
         document.head.appendChild(style);
       })();

@@ -1,5 +1,11 @@
-import { getLastStoredProviderThreadId, getThread, listEvents } from "@cloudroom/db";
 import {
+  getLastStoredProviderThreadId,
+  getThread,
+  listEvents,
+  listQueuedThreadMessages,
+} from "@cloudroom/db";
+import {
+  createBuiltinPlanCommandTextInput,
   encodeClientTurnRequestIdNumber,
   threadScope,
   turnScope,
@@ -78,7 +84,11 @@ function seedBannerFixture(
   };
 }
 
-function seedActivePlan(harness: TestAppHarness, fixture: BannerFixture): void {
+function seedActivePlan(
+  harness: TestAppHarness,
+  fixture: BannerFixture,
+  params: Record<string, string> = { promptMode: "plan" },
+): void {
   const requestId = encodeClientTurnRequestIdNumber({ value: 1 });
   seedEvent(harness.deps, {
     threadId: fixture.threadId,
@@ -120,15 +130,22 @@ function seedActivePlan(harness: TestAppHarness, fixture: BannerFixture): void {
       },
       initiator: "user",
       senderThreadId: null,
-      request: { method: "turn/start", params: {} },
+      request: { method: "turn/start", params },
       source: "tell",
     },
+  });
+  seedTurnStarted(harness.deps, {
+    environmentId: fixture.environmentId,
+    providerThreadId: "provider-thread-1",
+    sequence: 2,
+    threadId: fixture.threadId,
+    turnId: "turn-plan-1",
   });
   seedEvent(harness.deps, {
     threadId: fixture.threadId,
     environmentId: fixture.environmentId,
     providerThreadId: "provider-thread-1",
-    sequence: 2,
+    sequence: 3,
     type: "turn/input/accepted",
     scope: turnScope("turn-plan-1"),
     data: {
@@ -136,12 +153,20 @@ function seedActivePlan(harness: TestAppHarness, fixture: BannerFixture): void {
       clientRequestId: requestId,
     },
   });
-  seedTurnStarted(harness.deps, {
+}
+
+function seedPlanTurnCompleted(
+  harness: TestAppHarness,
+  fixture: BannerFixture,
+): void {
+  seedEvent(harness.deps, {
+    threadId: fixture.threadId,
     environmentId: fixture.environmentId,
     providerThreadId: "provider-thread-1",
-    sequence: 3,
-    threadId: fixture.threadId,
-    turnId: "turn-plan-1",
+    sequence: 4,
+    type: "turn/completed",
+    scope: turnScope("turn-plan-1"),
+    data: { providerThreadId: "provider-thread-1", status: "completed" },
   });
 }
 
@@ -267,6 +292,152 @@ describe("public thread banner actions", () => {
     });
   });
 
+  it("queues a /plan for a busy Codex thread instead of steering it (#3077)", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedBannerFixture(harness, { status: "active" });
+      seedTurnStarted(harness.deps, {
+        environmentId: fixture.environmentId,
+        threadId: fixture.threadId,
+        turnId: "turn-1",
+      });
+      const responder = registerHostRpcResponder(harness, {
+        hostId: fixture.hostId,
+        sessionId: fixture.sessionId,
+        handle: () => ({ ok: true, result: { appliedAs: "steer" } }),
+      });
+      const plan = [createBuiltinPlanCommandTextInput("Add multiply")];
+
+      const response = await harness.app.request(
+        `/api/v1/threads/${fixture.threadId}/send`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "steer-if-active",
+            input: plan,
+            model: "gpt-5",
+          }),
+        },
+      );
+
+      expect(response.status).toBe(200);
+      expect(responder.requests).toHaveLength(0);
+      expect(
+        listQueuedThreadMessages(harness.db, fixture.threadId).map((row) =>
+          JSON.parse(row.content),
+        ),
+      ).toEqual([plan]);
+    });
+  });
+
+  it.each([
+    ["sent in Plan", { promptMode: "plan" }, "plan"],
+    ["from before the Plan stamp", {}, undefined],
+  ] as const)(
+    "keeps a Codex thread whose last turn was %s in that mode (#3077)",
+    async (_, params, promptMode) => {
+      await withTestHarness(async (harness) => {
+        const fixture = seedBannerFixture(harness, { status: "idle" });
+        seedActivePlan(harness, fixture, params);
+        seedPlanTurnCompleted(harness, fixture);
+        const responder = registerHostRpcResponder(harness, {
+          hostId: fixture.hostId,
+          sessionId: fixture.sessionId,
+          handle: ({ command }) =>
+            command.type === "host.list_files"
+              ? { ok: true, result: { files: [], truncated: false } }
+              : command.type === "host.read_file"
+                ? { ok: false, errorCode: "ENOENT", errorMessage: "missing" }
+                : { ok: true, result: { appliedAs: "new-turn" } },
+        });
+
+        const response = await harness.app.request(
+          `/api/v1/threads/${fixture.threadId}/send`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              mode: "steer-if-active",
+              input: [{ type: "text", text: "Also cover docs", mentions: [] }],
+              model: "gpt-5",
+            }),
+          },
+        );
+
+        expect(response.status).toBe(200);
+        const [submit] = responder.requests.filter(
+          ({ command }) => command.type === "turn.submit",
+        );
+        expect(
+          submit?.command.type === "turn.submit" &&
+            submit.command.options.promptMode,
+        ).toBe(promptMode);
+      });
+    },
+  );
+
+  it("keeps an idle Codex thread in Plan across a Stop; Exit ends it quietly (#3077)", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedBannerFixture(harness, { status: "idle" });
+      seedActivePlan(harness, fixture);
+      seedPlanTurnCompleted(harness, fixture);
+      seedEvent(harness.deps, {
+        threadId: fixture.threadId,
+        environmentId: fixture.environmentId,
+        sequence: 5,
+        type: "system/thread/interrupted",
+        scope: threadScope(),
+        data: { reason: "manual-stop" },
+      });
+      const banner = async () => {
+        const response = await harness.app.request(
+          `/api/v1/threads/${fixture.threadId}/timeline`,
+        );
+        return ((await readJson(response)) as { activePromptMode: unknown })
+          .activePromptMode;
+      };
+      const exit = () =>
+        harness.app.request(`/api/v1/threads/${fixture.threadId}/plan/cancel`, {
+          method: "POST",
+        });
+
+      await expect(banner()).resolves.toMatchObject({ mode: "plan" });
+      expect((await exit()).status).toBe(200);
+      await expect(banner()).resolves.toBeNull();
+      expect((await exit()).status).toBe(409);
+      expect(
+        listEvents(harness.db, { threadId: fixture.threadId })
+          .filter((event) => event.sequence > 5)
+          .map((event) => [event.type, JSON.parse(event.data).operation]),
+      ).toEqual([["system/operation", "plan_exit"]]);
+    });
+  });
+
+  it("exits Plan on a running Codex thread with the Stop button's stop (#3077)", async () => {
+    await withTestHarness(async (harness) => {
+      const fixture = seedBannerFixture(harness, { status: "active" });
+      seedActivePlan(harness, fixture);
+      const responder = registerHostRpcResponder(harness, {
+        hostId: fixture.hostId,
+        sessionId: fixture.sessionId,
+        handle: () => ({ ok: true, result: { providerCheckpointId: null } }),
+      });
+
+      const response = await harness.app.request(
+        `/api/v1/threads/${fixture.threadId}/plan/cancel`,
+        { method: "POST" },
+      );
+
+      expect(response.status).toBe(200);
+      expect(responder.requests.map(({ command }) => command)).toMatchObject([
+        { type: "thread.stop", keepSession: true },
+      ]);
+      expect(
+        listEvents(harness.db, { threadId: fixture.threadId }).at(-1)?.type,
+      ).toBe("system/operation");
+    });
+  });
+
   it("rejects a send while an in-place context clear is in flight", async () => {
     await withTestHarness(async (harness) => {
       const fixture = seedBannerFixture(harness, { status: "idle" });
@@ -326,7 +497,10 @@ describe("public thread banner actions", () => {
 
   it("persists a successful Plan cancellation and returns zero after refetch", async () => {
     await withTestHarness(async (harness) => {
-      const fixture = seedBannerFixture(harness, { status: "active" });
+      const fixture = seedBannerFixture(harness, {
+        status: "active",
+        providerId: "claude-code",
+      });
       seedActivePlan(harness, fixture);
       const responder = registerHostRpcResponder(harness, {
         hostId: fixture.hostId,
@@ -366,7 +540,10 @@ describe("public thread banner actions", () => {
 
   it("keeps Plan active when provider cancellation fails", async () => {
     await withTestHarness(async (harness) => {
-      const fixture = seedBannerFixture(harness, { status: "active" });
+      const fixture = seedBannerFixture(harness, {
+        status: "active",
+        providerId: "claude-code",
+      });
       seedActivePlan(harness, fixture);
       registerHostRpcResponder(harness, {
         hostId: fixture.hostId,
@@ -395,7 +572,10 @@ describe("public thread banner actions", () => {
 
   it("does not finalize the thread when a stale Plan cancellation finds a newer turn", async () => {
     await withTestHarness(async (harness) => {
-      const fixture = seedBannerFixture(harness, { status: "active" });
+      const fixture = seedBannerFixture(harness, {
+        status: "active",
+        providerId: "claude-code",
+      });
       seedActivePlan(harness, fixture);
       const responder = registerHostRpcResponder(harness, {
         hostId: fixture.hostId,
@@ -431,7 +611,10 @@ describe("public thread banner actions", () => {
 
   it("does not finalize a newer server turn when the daemon reports the Plan turn cancelled", async () => {
     await withTestHarness(async (harness) => {
-      const fixture = seedBannerFixture(harness, { status: "active" });
+      const fixture = seedBannerFixture(harness, {
+        status: "active",
+        providerId: "claude-code",
+      });
       seedActivePlan(harness, fixture);
       registerHostRpcResponder(harness, {
         hostId: fixture.hostId,
@@ -472,7 +655,10 @@ describe("public thread banner actions", () => {
 
   it("accepts a stale Plan cancellation only after provider events show the Plan turn ended", async () => {
     await withTestHarness(async (harness) => {
-      const fixture = seedBannerFixture(harness, { status: "active" });
+      const fixture = seedBannerFixture(harness, {
+        status: "active",
+        providerId: "claude-code",
+      });
       seedActivePlan(harness, fixture);
       registerHostRpcResponder(harness, {
         hostId: fixture.hostId,

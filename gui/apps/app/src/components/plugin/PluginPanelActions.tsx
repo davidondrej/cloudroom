@@ -1,5 +1,5 @@
 import { useMemo, type ReactNode } from "react";
-import type { PluginPanelActionOpenOptions } from "@get-bb/plugin-sdk";
+import type { PluginPanelActionOpenOptions } from "@cloudroom/plugin-sdk";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import {
   usePluginSlots,

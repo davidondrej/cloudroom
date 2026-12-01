@@ -2,11 +2,11 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
   PLUGIN_CLI_OUTPUT_MAX_BYTES,
-  type BbPluginApi,
+  type RoomPluginApi,
   type PluginAgentConfigurationContext,
 } from "../../backend-contract.js";
 import { defineRpcContract } from "../../rpc-contract.js";
-import { RESERVED_BB_CLI_COMMANDS } from "../../internal/host-policy.js";
+import { RESERVED_ROOM_CLI_COMMANDS } from "../../internal/host-policy.js";
 import {
   createFakePluginHost,
   makeHostResponse,
@@ -337,7 +337,7 @@ describe("storage", () => {
 });
 
 describe("settings", () => {
-  function defineSettings(bb: BbPluginApi) {
+  function defineSettings(bb: RoomPluginApi) {
     return bb.settings.define({
       token: { type: "string", label: "Token", secret: true },
       mode: {
@@ -860,7 +860,7 @@ describe("cli", () => {
   });
 
   it("uses the production host's reserved CLI names", () => {
-    for (const name of RESERVED_BB_CLI_COMMANDS) {
+    for (const name of RESERVED_ROOM_CLI_COMMANDS) {
       const reservedHost = createFakePluginHost();
       expect(() =>
         reservedHost.bb.cli.register({
@@ -1718,7 +1718,7 @@ describe("realtime and status", () => {
 describe("providers.register", () => {
   function agentDeclaration(
     overrides: Record<string, unknown> = {},
-  ): Parameters<BbPluginApi["providers"]["register"]>[0] {
+  ): Parameters<RoomPluginApi["providers"]["register"]>[0] {
     return {
       id: "my-agent",
       displayName: "My Agent",
@@ -1736,7 +1736,7 @@ describe("providers.register", () => {
       },
       composerActions: ["plan"],
       ...overrides,
-    } as Parameters<BbPluginApi["providers"]["register"]>[0];
+    } as Parameters<RoomPluginApi["providers"]["register"]>[0];
   }
 
   it("rejects malformed declarations with the shared host policy", () => {

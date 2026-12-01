@@ -24,7 +24,7 @@ const MAC_HEADERS: [string, string][] = [
   ["cache-control", "no-store"],
   ["set-cookie", `planted=1; Domain=${BASE}; Path=/`],
   ["clear-site-data", '"cookies"'],
-  ["x-bb-artifact-sha256", DIGEST],
+  ["x-room-artifact-sha256", DIGEST],
 ];
 const seen: { path: string; headers: Record<string, string>; target?: string }[] = [];
 type Seen = (typeof seen)[number];
@@ -252,6 +252,7 @@ describe("Cloudroom Connect relay", () => {
     const downloads = {
       "/install.sh": "text/x-shellscript; charset=utf-8",
       "/install/version": "application/json",
+      "/install/room-runtime.tgz": "application/gzip",
       "/install/bb-app.tgz": "application/gzip",
     };
     for (const [path, type] of Object.entries(downloads)) {
@@ -261,12 +262,12 @@ describe("Cloudroom Connect relay", () => {
         "content-type": type,
         "content-security-policy": "sandbox, frame-ancestors 'self'",
         "x-content-type-options": "nosniff",
-        "x-bb-artifact-sha256": DIGEST,
+        "x-room-artifact-sha256": DIGEST,
       });
       expect(download.headers.get("set-cookie")).toBeNull();
       expect(download.headers.get("clear-site-data")).toBeNull();
     }
-    const unchanged = await fetchRelay(`${mac}/install/bb-app.tgz`, { headers: { "if-none-match": '"sha256-1"' } });
+    const unchanged = await fetchRelay(`${mac}/install/room-runtime.tgz`, { headers: { "if-none-match": '"sha256-1"' } });
     expect(unchanged.status).toBe(304);
     expect(unchanged.headers.get("etag")).toBe('"sha256-1"');
   });
@@ -281,7 +282,7 @@ describe("Cloudroom Connect relay", () => {
     for (const [url, cookie] of [[`https://${handle}.${BASE}/assets/mac.js`, await signInPhone()], [`https://app.${BASE}/assets/app.js`, appCookie]]) {
       for (const cache of ["miss", "hit"]) {
         const asset = await fetchRelay(url, { headers: { cookie, "accept-encoding": "gzip" } });
-        expect(asset.headers.get("x-bb-cache")).toBe(cache);
+        expect(asset.headers.get("x-room-cache")).toBe(cache);
         expect(await asset.text()).toBe(`mac:app:${new URL(url).pathname}`);
         policies.push(asset.headers.get("content-security-policy"));
       }
@@ -717,7 +718,7 @@ describe("Cloudroom Connect relay", () => {
     for (let i = 0; i < 2; i += 1) {
       const res = await fetchRelay(`${app}/api/v1/cache-probe`, { headers: { cookie: appCookie } });
       expect(res.status).toBe(200);
-      expect(res.headers.get("x-bb-cache")).toBeNull();
+      expect(res.headers.get("x-room-cache")).toBeNull();
     }
     expect(seen.length - beforeApi).toBe(2);
 
@@ -725,7 +726,7 @@ describe("Cloudroom Connect relay", () => {
     for (let i = 0; i < 2; i += 1) {
       const res = await fetchRelay(`${app}/custom-data`, { headers: { cookie: appCookie } });
       expect(res.status).toBe(200);
-      expect(res.headers.get("x-bb-cache")).toBeNull();
+      expect(res.headers.get("x-room-cache")).toBeNull();
     }
     expect(seen.length - beforeOther).toBe(2);
 
@@ -735,7 +736,7 @@ describe("Cloudroom Connect relay", () => {
     for (let i = 0; i < 2; i += 1) {
       const res = await fetchRelay(`https://${handle}--3000.${BASE}/assets/dev.js`, { headers: { cookie: shareCookie } });
       expect(res.status).toBe(200);
-      expect(res.headers.get("x-bb-cache")).toBeNull();
+      expect(res.headers.get("x-room-cache")).toBeNull();
     }
     expect(seen.length - beforeShare).toBe(2);
   });
@@ -1429,6 +1430,7 @@ describe("Cloudroom Connect relay", () => {
         headers: { ...HTML, cookie },
       });
       expect(apiVersion.status).toBe(503);
+      expect(apiVersion.headers.get("x-room-tunnel-offline")).toBe("1");
       expect(apiVersion.headers.get("x-bb-tunnel-offline")).toBe("1");
     } finally {
       edgeHtml = false;

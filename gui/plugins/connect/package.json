@@ -1,18 +1,14 @@
 {
-  "name": "bb-plugin-connect",
+  "name": "room-plugin-connect",
   "version": "0.1.0",
-  "author": {
-    "name": "BB",
-    "url": "https://github.com/get-bb/bb"
-  },
   "private": true,
   "type": "module",
   "description": "Use Cloudroom from your phone.",
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.10"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.10"
   },
-  "bb": {
+  "room": {
     "name": "Cloudroom Connect",
     "description": "Use Cloudroom from your phone.",
     "branding": {
@@ -22,12 +18,12 @@
     "app": "./app.tsx"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "typecheck": "bun check",
     "test": "vitest run --config vitest.config.ts",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "@cloudroom/domain": "workspace:*",
@@ -40,7 +36,7 @@
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@radix-ui/react-dialog": "^1.1.19",
     "@testing-library/react": "^16.3.2",
     "@types/better-sqlite3": "^7.6.12",

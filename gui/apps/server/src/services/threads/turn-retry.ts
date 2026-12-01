@@ -1,4 +1,4 @@
-import { and, eq, gt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
 import {
   createEventId,
   deleteQueuedThreadMessage,
@@ -9,9 +9,11 @@ import {
   getLatestThreadSequence,
   getThread,
   hasQueuedRetryOfTurnRequest,
+  listStoredTurnInputAcceptedRowsByClientRequestIds,
 } from "@cloudroom/db";
 import {
   permissionModeSchema,
+  providerErrorCategorySchema,
   THREAD_ACCOUNT_SWITCH_OPERATION,
   THREAD_HARNESS_SWITCH_OPERATION,
   threadScope,
@@ -152,6 +154,44 @@ function continueAfterHostLossText(
   return `${RETRY_NUDGE_PREFIX} ${lost ? "Cloudroom lost its connection to the computer you run on" : "Cloudroom restarted"} during your last turn. This is not a message from the user. ${saw}${refusals} Commands you had running, background ones too, may have stopped: check their output before you rerun them. Continue the task that was in progress.`;
 }
 
+// Why the failed turn stopped, so the agent isn't told to resume blind (#3031). A provider error counts only when it
+// came from the turn that took this request: another turn's error, even a later one, says nothing about this one.
+function failureReason(
+  deps: Pick<TurnRetryDeps, "db">,
+  args: { threadId: string; failed: FailedTurnRecord },
+): string {
+  const turnId = listStoredTurnInputAcceptedRowsByClientRequestIds(deps.db, {
+    threadId: args.threadId,
+    clientRequestIds: [args.failed.request.requestId],
+    afterSequence: args.failed.requestSequence,
+  })[0]?.turnId;
+  // That turn's last error it didn't recover from on its own.
+  const row =
+    turnId == null
+      ? undefined
+      : deps.db
+          .select({
+            category: sql<unknown>`json_extract(${events.data}, '$.errorInfo.category')`,
+          })
+          .from(events)
+          .where(
+            and(
+              eq(events.threadId, args.threadId),
+              eq(events.type, "provider/error"),
+              eq(events.turnId, turnId),
+              gt(events.sequence, args.failed.requestSequence),
+              sql`coalesce(json_extract(${events.data}, '$.willRetry'), 0) != 1`,
+            ),
+          )
+          .orderBy(desc(events.sequence))
+          .limit(1)
+          .get();
+  const category = providerErrorCategorySchema.safeParse(row?.category).data;
+  return category === undefined || category === "unknown"
+    ? ""
+    : ` (${category})`;
+}
+
 /**
  * What the re-attempt sends, decided by the provider's own acceptance record.
  *
@@ -182,7 +222,7 @@ function retryInput(
           text:
             stop?.reason === "host-daemon-restarted"
               ? continueAfterHostLossText(stop, args.providerId, saw)
-              : `${RETRY_NUDGE_PREFIX} your last turn stopped with an error before it finished. This is not a message from the user. ${saw} Continue the task that was in progress.`,
+              : `${RETRY_NUDGE_PREFIX} your last turn stopped with an error${failureReason(deps, args)} before it finished. This is not a message from the user. ${saw} Actions in that turn may have succeeded: check which ones did before you repeat any, and if the task is done, say so. Continue the task that was in progress.`,
           mentions: [],
           visibility: "agent-only",
         },

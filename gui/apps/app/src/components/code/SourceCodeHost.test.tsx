@@ -2,7 +2,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PluginSourceCodeRendererProps } from "@get-bb/plugin-sdk";
+import type { PluginSourceCodeRendererProps } from "@cloudroom/plugin-sdk";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,

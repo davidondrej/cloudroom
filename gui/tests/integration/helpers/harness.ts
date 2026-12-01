@@ -249,7 +249,7 @@ async function startIntegrationServer(
   const appVersion = createAppVersionService({ config });
   const serverDeps = {
     appVersion,
-    bbAppManagedConfig: roomAppManagedConfig,
+    roomAppManagedConfig,
     callerProofs: await createCallerProofIssuer({ dataDir: serverDataDir }),
     providerRegistry,
     providerNativeRoots: createProviderNativeRootsCache(),

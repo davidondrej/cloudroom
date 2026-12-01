@@ -9,4 +9,4 @@ export const sdk = createBrowserRoomSdk({
   fetch: fetchWithAppSurface,
 });
 
-export { BbHttpError } from "@cloudroom/sdk/browser";
+export { RoomHttpError } from "@cloudroom/sdk/browser";

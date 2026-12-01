@@ -80,7 +80,7 @@ bb.providers.register({
   models: { fallback: [], scope: "host" }, // cold-cache placeholder; scope is
                                  // "host" | "workspace" (default): how far one
                                  // model/list answer travels
-  env: { passthrough: ["BB_CLAUDE_CODE_EXECUTABLE"] },
+  env: { passthrough: ["ROOM_CLAUDE_CODE_EXECUTABLE"] },
   deriveProviderOptions(ctx) {   // called on every command
     // ctx: { threadId, projectId, model, permissionMode, promptMode?, settings }
     return {};                   // opaque JSON handed to this plugin's bridge
@@ -420,7 +420,7 @@ are plugin-served too. A plugin registers
 implements `experimental_aiServicesHostContract`
 (`@get-bb/plugin-sdk/ai-services`: `ai.inference.complete`,
 `ai.voice.transcribe`, each carrying `serviceId`) in its `bb.host` entry. The
-user chooses with `BB_INFERENCE` / `BB_TRANSCRIPTION` = `<serviceId>/<model>`;
+user chooses with `ROOM_INFERENCE` / `ROOM_TRANSCRIPTION` = `<serviceId>/<model>`;
 core calls the registered plugin on the primary host and applies its own
 retry/fallback policy to the `{ ok: false, code }` results. The codex plugin
 serves `codex` from the codex CLI's own credentials; there is no daemon-bundled

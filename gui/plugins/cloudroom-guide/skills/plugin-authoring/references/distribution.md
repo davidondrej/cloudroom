@@ -197,7 +197,7 @@ Overview section never disagree.
 A marketplace submission copies the file into the marketplace repository as
 `overview/<plugin-id>.md` and references it from the entry with
 `"overview": "./overview/<plugin-id>.md"`. A bundled Cloudroom plugin uses the same
-file, and the bb-official generator folds it into the built catalog.
+file, and the room-official generator folds it into the built catalog.
 
 Follow these rules. Marketplace CI rejects a file that breaks one.
 

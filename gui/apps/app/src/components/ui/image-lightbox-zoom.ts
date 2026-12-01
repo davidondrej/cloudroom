@@ -14,6 +14,7 @@ const MAX_SCALE = 8;
 const PINCH_SPEED = 0.01;
 const LINE_HEIGHT_PX = 16;
 const DRAG_THRESHOLD_PX = 3;
+const KEY_ZOOM_STEP = 1.5;
 
 export interface ImageZoom {
   scale: number;
@@ -140,6 +141,36 @@ export function useImageLightboxZoom(
     };
   }, [containerRef, resetKey, setZoom]);
 
+  // Keyboard zoom toward the viewport center. Returns false when the image
+  // isn't loaded or can't zoom further, so the key falls through to app zoom.
+  const zoomByKey = useCallback(
+    (action: "zoomIn" | "zoomOut" | "resetZoom") => {
+      const image = imageRef.current;
+      const container = containerRef.current;
+      const current = zoomRef.current;
+      if (!image || !container || !image.complete || image.naturalWidth === 0) {
+        return false;
+      }
+      if (action === "resetZoom") {
+        if (current.scale <= MIN_SCALE) return false;
+        setZoom(NO_ZOOM);
+        return true;
+      }
+      const box = container.getBoundingClientRect();
+      const factor = action === "zoomIn" ? KEY_ZOOM_STEP : 1 / KEY_ZOOM_STEP;
+      const next = zoomImageAt(
+        current,
+        current.scale * factor,
+        { x: box.left + box.width / 2, y: box.top + box.height / 2 },
+        image.getBoundingClientRect(),
+      );
+      if (next.scale === current.scale) return false;
+      setZoom(next);
+      return true;
+    },
+    [containerRef, setZoom],
+  );
+
   const isZoomed = zoom.scale > MIN_SCALE;
 
   const onPointerDown = (event: ReactPointerEvent<HTMLImageElement>) => {
@@ -192,6 +223,7 @@ export function useImageLightboxZoom(
     imageRef,
     imageStyle,
     isZoomed,
+    zoomByKey,
     consumeDragClick,
     imageHandlers: {
       onPointerDown,

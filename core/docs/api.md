@@ -1,6 +1,6 @@
 # HTTP API reference
 
-Every Cloudroom feature is available over this API. It is plain HTTP on `127.0.0.1:9840` by default; put an HTTPS proxy in front for remote clients ([setup](setup.md)). The TypeScript client in `integrations/bb/client.ts` wraps it.
+Every Cloudroom feature is available over this API. It is plain HTTP on `127.0.0.1:9840` by default; put an HTTPS proxy in front for remote clients ([setup](setup.md)). The TypeScript client in `integrations/client/client.ts` wraps it.
 
 ## Conventions
 

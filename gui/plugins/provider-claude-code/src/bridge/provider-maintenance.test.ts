@@ -210,7 +210,7 @@ describe("Claude Code provider maintenance", () => {
         ].join(windows ? "\r\n" : "\n"),
         { mode: 0o755 },
       );
-      vi.stubEnv("BB_CLAUDE_CODE_EXECUTABLE", stub);
+      vi.stubEnv("ROOM_CLAUDE_CODE_EXECUTABLE", stub);
       // No npm and no network: no release tags. Windows still needs cmd.exe.
       vi.stubEnv(
         "PATH",
@@ -243,14 +243,14 @@ describe("Claude Code provider maintenance", () => {
       'echo "Error: claude native binary not installed." >&2\nexit 1\n',
       { mode: 0o755 },
     );
-    vi.stubEnv("BB_CLAUDE_CODE_EXECUTABLE", stub);
+    vi.stubEnv("ROOM_CLAUDE_CODE_EXECUTABLE", stub);
     try {
       expect(await getClaudeProviderHealth()).toMatchObject({
         health: { status: "not_installed" },
       });
       // An explicit override can't fall back, so the start names the variable.
       expect(() => resolveClaudeCodeExecutable({ env: process.env })).toThrow(
-        "BB_CLAUDE_CODE_EXECUTABLE points to npm's unfinished Claude Code placeholder",
+        "ROOM_CLAUDE_CODE_EXECUTABLE points to npm's unfinished Claude Code placeholder",
       );
     } finally {
       vi.unstubAllEnvs();

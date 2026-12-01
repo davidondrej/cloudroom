@@ -384,3 +384,49 @@ describe("grok dialect", () => {
     expect(identity({ "other.vendor/tool": { name: "x" } })).toBeUndefined();
   });
 });
+
+describe("hermes dialect", () => {
+  it("resolves by dialectId or hermes binary name", () => {
+    expect(resolveAcpDialect({ dialectId: "hermes", command: "node" })).toBe(
+      HERMES_ACP_DIALECT,
+    );
+    expect(resolveAcpDialect({ command: "/usr/local/bin/hermes" })).toBe(
+      HERMES_ACP_DIALECT,
+    );
+    expect(HERMES_ACP_DIALECT.switchesModelInPlace).toBe(true);
+  });
+
+  it("formats known Hermes gateway and startup errors clearly", () => {
+    expect(
+      HERMES_ACP_DIALECT.startError?.(
+        "Internal error: Gateway draining: update_paused",
+        "hermes",
+      ),
+    ).toContain("updating its background gateway");
+    expect(
+      HERMES_ACP_DIALECT.startError?.(
+        "ModuleNotFoundError: No module named 'anthropic'",
+        "hermes",
+      ),
+    ).toContain("hermes pm install --extra anthropic");
+    expect(
+      HERMES_ACP_DIALECT.startError?.(
+        'Model "custom:x" rejected: Permission denied',
+        "hermes",
+      ),
+    ).toBeUndefined();
+    expect(
+      HERMES_ACP_DIALECT.formatTurnError?.(
+        "Internal error: admitted_turn_failed",
+      ),
+    ).toContain("Hermes's gateway failed to complete the turn");
+    expect(
+      HERMES_ACP_DIALECT.formatTurnError?.(
+        "Internal error: Gateway disconnected; turn outcome is unknown.",
+      ),
+    ).toContain("Your session is kept");
+    expect(
+      HERMES_ACP_DIALECT.formatTurnError?.("Internal error: acp_content_invalid"),
+    ).toContain("attachment format or size");
+  });
+});

@@ -36,7 +36,11 @@ const HOST_DAEMON_FILES = [
 const HOST_PACKAGE_FILES = ["dist", "host-daemon", "README.md"] as const;
 const HOST_BINS = {
   "room-cli": "dist/room-cli.js",
-  "bb-app": "dist/bb-app.js",
+  "room-runtime": "dist/room-runtime.js",
+} as const;
+const LEGACY_HOST_BINS = {
+  "bb-app": "dist/room-runtime.js",
+  ...HOST_BINS,
 } as const;
 const HOST_EXECUTABLES: ReadonlySet<string> = new Set([
   ...Object.values(HOST_BINS),
@@ -49,6 +53,8 @@ const IGNORE_FILES = /^\.(npmignore|gitignore)$/iu;
 const NEVER_PACKED =
   /^(\.npmrc|\.git|\.svn|\.hg|CVS|node_modules|\.DS_Store|npm-debug\.log|\._.*|\..*\.swp|.*\.orig)$/iu;
 
+export type HostArtifactVariant = "room-runtime" | "bb-app";
+
 export interface RoomAppArtifact {
   digest: string;
   path: string;
@@ -56,7 +62,7 @@ export interface RoomAppArtifact {
 }
 
 export interface RoomAppArtifactService {
-  getArtifact(): Promise<RoomAppArtifact>;
+  getArtifact(variant?: HostArtifactVariant): Promise<RoomAppArtifact>;
   getVersion(): Promise<string>;
 }
 
@@ -74,7 +80,7 @@ interface CreateRoomAppArtifactServiceOptions {
 interface RoomAppPackageJson {
   dependencies: Record<string, string>;
   engines: { node: string };
-  name: "bb-app";
+  name: "room-runtime";
   os: string[];
   version: string;
 }
@@ -110,7 +116,7 @@ async function readRoomAppPackageJson(
     parsed === null ||
     typeof parsed !== "object" ||
     !("name" in parsed) ||
-    parsed.name !== "bb-app" ||
+    parsed.name !== "room-runtime" ||
     !("version" in parsed) ||
     typeof parsed.version !== "string" ||
     !("dependencies" in parsed) ||
@@ -124,7 +130,7 @@ async function readRoomAppPackageJson(
     !Array.isArray(parsed.os) ||
     !parsed.os.every((entry) => typeof entry === "string")
   ) {
-    throw new Error(`Expected a bb-app package at ${packageRoot}`);
+    throw new Error(`Expected a room-runtime package at ${packageRoot}`);
   }
   return {
     dependencies: parsed.dependencies,
@@ -149,7 +155,7 @@ export async function resolveRoomAppPackage(
     { layout: "packaged", root: resolve(serverEntryDir, "../..") },
     {
       layout: "repo",
-      root: resolve(serverEntryDir, "../../../packages/bb-app"),
+      root: resolve(serverEntryDir, "../../../packages/room-runtime"),
     },
   ];
   for (const candidate of candidates) {
@@ -159,29 +165,32 @@ export async function resolveRoomAppPackage(
     } catch {}
   }
   throw new Error(
-    `Unable to locate the bb-app package from ${serverEntryDir}; tried ${candidates
+    `Unable to locate the room-runtime package from ${serverEntryDir}; tried ${candidates
       .map((candidate) => candidate.root)
       .join(", ")}`,
   );
 }
 
-function hostPackageJson(packageJson: RoomAppPackageJson): object {
+function hostPackageJson(
+  packageJson: RoomAppPackageJson,
+  variant: HostArtifactVariant = "room-runtime",
+): object {
   const dependencies = Object.fromEntries(
     HOST_DEPENDENCIES.map((name) => {
       const version = packageJson.dependencies[name];
       if (version === undefined) {
-        throw new Error(`bb-app is missing host dependency ${name}`);
+        throw new Error(`room-runtime is missing host dependency ${name}`);
       }
       return [name, version];
     }),
   );
   return {
-    name: packageJson.name,
+    name: variant,
     version: packageJson.version,
     description: "Cloudroom enrolled host runtime",
     type: "module",
     os: packageJson.os,
-    bin: HOST_BINS,
+    bin: variant === "bb-app" ? LEGACY_HOST_BINS : HOST_BINS,
     files: HOST_PACKAGE_FILES,
     engines: packageJson.engines,
     dependencies,
@@ -338,12 +347,19 @@ function paxRecord(key: string, value: string | number): string {
 const padTo512 = (bytes: Buffer) =>
   Buffer.concat([bytes, Buffer.alloc((512 - (bytes.length % 512)) % 512)]);
 
-async function* tarBlocks(root: string, files: string[]) {
+async function* tarBlocks(
+  root: string,
+  files: string[],
+  overrides?: ReadonlyMap<string, Buffer>,
+) {
   for (const file of files) {
-    const stats = await lstat(join(root, file));
-    const data = await readFile(join(root, file));
+    const override = overrides?.get(file);
+    const stats = override === undefined ? await lstat(join(root, file)) : null;
+    const data = override ?? (await readFile(join(root, file)));
     // Windows has no exec bit, so every mode is set explicitly.
-    const executable = HOST_EXECUTABLES.has(file) || (stats.mode & 0o111) !== 0;
+    const executable =
+      HOST_EXECUTABLES.has(file) ||
+      (stats !== null && (stats.mode & 0o111) !== 0);
     const path = `package/${file}`;
     const header = tarHeader(
       path,
@@ -369,11 +385,12 @@ async function* tarBlocks(root: string, files: string[]) {
 
 export async function packHostPackage(
   hostPackageRoot: string,
+  overrides?: ReadonlyMap<string, Buffer>,
 ): Promise<Buffer> {
   const files = await listPackageFiles(hostPackageRoot);
   const chunks: Buffer[] = [];
   await pipeline(
-    tarBlocks(hostPackageRoot, files),
+    tarBlocks(hostPackageRoot, files, overrides),
     createGzip({ level: 9 }),
     async (gzipped: AsyncIterable<Buffer>) => {
       for await (const chunk of gzipped) chunks.push(chunk);
@@ -396,26 +413,38 @@ export function createRoomAppArtifactService(
   const protocolVersion =
     options.protocolVersion ?? HOST_DAEMON_PROTOCOL_VERSION;
   let resolvedPackagePromise: Promise<ResolvedRoomAppPackage> | undefined;
-  let artifactPromise: Promise<RoomAppArtifact> | undefined;
+  let repoBuildPromise: Promise<void> | undefined;
+  const artifactPromises = new Map<HostArtifactVariant, Promise<RoomAppArtifact>>();
 
   function getResolvedPackage(): Promise<ResolvedRoomAppPackage> {
     resolvedPackagePromise ??= resolveRoomAppPackage(options.serverEntryUrl);
     return resolvedPackagePromise;
   }
 
-  async function buildArtifact(): Promise<RoomAppArtifact> {
+  function ensureRepoHostBuilt(packageRoot: string): Promise<void> {
+    repoBuildPromise ??= commandRunner(
+      "pnpm",
+      ["exec", "turbo", "run", "build:host", "--filter=room-runtime"],
+      resolve(packageRoot, "../.."),
+    )
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        repoBuildPromise = undefined;
+        throw error;
+      });
+    return repoBuildPromise;
+  }
+
+  async function buildArtifact(
+    variant: HostArtifactVariant,
+  ): Promise<RoomAppArtifact> {
     const resolved = await getResolvedPackage();
     const { packageJson, root: packageRoot } = resolved;
     await mkdir(cacheDir, { recursive: true });
     let temporaryHostPackageRoot: string | undefined;
     let hostPackageRoot: string;
     if (resolved.layout === "repo") {
-      const repoRoot = resolve(packageRoot, "../..");
-      await commandRunner(
-        "pnpm",
-        ["exec", "turbo", "run", "build:host", "--filter=bb-app"],
-        repoRoot,
-      );
+      await ensureRepoHostBuilt(packageRoot);
       hostPackageRoot = join(packageRoot, "host-package");
     } else {
       temporaryHostPackageRoot = await materializePackagedHostPackage(
@@ -427,11 +456,22 @@ export function createRoomAppArtifactService(
     }
 
     try {
-      const bytes = await packHostPackage(hostPackageRoot);
+      const overrides =
+        variant === "bb-app"
+          ? new Map([
+              [
+                "package.json",
+                Buffer.from(
+                  `${JSON.stringify(hostPackageJson(packageJson, "bb-app"), null, 2)}\n`,
+                ),
+              ],
+            ])
+          : undefined;
+      const bytes = await packHostPackage(hostPackageRoot, overrides);
       const digest = sha256(bytes);
       const artifactPath = join(
         cacheDir,
-        `bb-app-host-${packageJson.version}-protocol-${protocolVersion}-${digest}.tgz`,
+        `${variant}-host-${packageJson.version}-protocol-${protocolVersion}-${digest}.tgz`,
       );
       const temporaryArtifactPath = `${artifactPath}.${process.pid}.tmp`;
       await writeFile(temporaryArtifactPath, bytes);
@@ -445,12 +485,18 @@ export function createRoomAppArtifactService(
   }
 
   return {
-    getArtifact(): Promise<RoomAppArtifact> {
-      artifactPromise ??= buildArtifact().catch((error: unknown) => {
-        artifactPromise = undefined;
-        throw error;
-      });
-      return artifactPromise;
+    getArtifact(
+      variant: HostArtifactVariant = "room-runtime",
+    ): Promise<RoomAppArtifact> {
+      let pending = artifactPromises.get(variant);
+      if (pending === undefined) {
+        pending = buildArtifact(variant).catch((error: unknown) => {
+          artifactPromises.delete(variant);
+          throw error;
+        });
+        artifactPromises.set(variant, pending);
+      }
+      return pending;
     },
     async getVersion(): Promise<string> {
       return (await getResolvedPackage()).packageJson.version;

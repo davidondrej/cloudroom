@@ -469,7 +469,7 @@ async function killIsolatedProcesses({ dataDir, userDataDir }) {
     const processInfo = await readProcess(pid);
     if (
       processInfo !== null &&
-      (processInfo.environment.BB_DATA_DIR === dataDir ||
+      (processInfo.environment.ROOM_DATA_DIR === dataDir ||
         processInfo.command.includes(`--user-data-dir=${userDataDir}`))
     ) {
       try {
@@ -490,7 +490,7 @@ async function killIsolatedProcesses({ dataDir, userDataDir }) {
 
 // The AppImage's AppRun adds --no-sandbox, which Node mode rejects, so check the extracted binary.
 async function assertAppImageBrotli(appImage) {
-  const dir = await mkdtemp(join(tmpdir(), "bb-appimage-brotli-"));
+  const dir = await mkdtemp(join(tmpdir(), "room-appimage-brotli-"));
   try {
     await promisify(execFile)(appImage, ["--appimage-extract"], {
       cwd: dir,
@@ -514,7 +514,7 @@ async function smokeLinuxAppImageLifecycle() {
   const appImage = await resolveAppImage();
   await assertAppImageBrotli(appImage);
   const smokeRoot = await mkdtemp(
-    join(tmpdir(), "bb-appimage-lifecycle-smoke-"),
+    join(tmpdir(), "room-appimage-lifecycle-smoke-"),
   );
   const dataDir = join(smokeRoot, "data");
   const userDataDir = join(smokeRoot, "user-data");
@@ -531,15 +531,15 @@ async function smokeLinuxAppImageLifecycle() {
     const childEnv = {
       ...process.env,
       ROOM_DATA_DIR: dataDir,
-      BB_DESKTOP_AUTO_UPDATE: "0",
-      BB_DESKTOP_OPEN_DEVTOOLS: "0",
-      BB_DESKTOP_VERSION_CHECK: "0",
+      ROOM_DESKTOP_AUTO_UPDATE: "0",
+      ROOM_DESKTOP_OPEN_DEVTOOLS: "0",
+      ROOM_DESKTOP_VERSION_CHECK: "0",
       ROOM_HOST_DAEMON_PORT: String(daemonPort),
       ROOM_SERVER_URL: `http://127.0.0.1:${serverPort}`,
     };
     delete childEnv.APPIMAGE_EXTRACT_AND_RUN;
-    delete childEnv.BB_DESKTOP_APP_URL;
-    delete childEnv.BB_DESKTOP_NODE_EXEC_PATH;
+    delete childEnv.ROOM_DESKTOP_APP_URL;
+    delete childEnv.ROOM_DESKTOP_NODE_EXEC_PATH;
     delete childEnv.ELECTRON_RUN_AS_NODE;
 
     child = spawn(

@@ -1,5 +1,5 @@
 /**
- * `@get-bb/plugin-sdk/ai-services` — the contract between bb's AI-services
+ * `@cloudroom/plugin-sdk/ai-services` — the contract between bb's AI-services
  * feature (server-side helper inference: thread titles, commit messages;
  * voice transcription) and a plugin that serves them from a host.
  *
@@ -7,7 +7,7 @@
  * `bb.experimental_aiServices.register({ id, displayName, kinds })` in its
  * `server.ts`, and implements the methods below in its `bb.host` entry
  * (`experimental_defineHostEntry({ contract: experimental_aiServicesHostContract, ... })`).
- * Core routes the user's configured `BB_INFERENCE` / `BB_TRANSCRIPTION`
+ * Core routes the user's configured `ROOM_INFERENCE` / `ROOM_TRANSCRIPTION`
  * (`<serviceId>/<model>`) to the plugin that registered `serviceId` and calls
  * the method on the primary host. The `serviceId` travels on every call so one
  * plugin can serve several services from one host entry.

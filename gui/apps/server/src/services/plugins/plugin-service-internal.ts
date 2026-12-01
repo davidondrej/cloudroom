@@ -133,10 +133,12 @@ export interface PluginServiceDeps {
     path: string;
   }) => Promise<void>;
   onArtifactMaterialize?: (args: { path: string }) => void;
-  claudeSetupToken?: () => import("@get-bb/plugin-sdk").PluginClaudeSetupTokenRun;
+  claudeSetupToken?: () => import("@cloudroom/plugin-sdk").PluginClaudeSetupTokenRun;
+  /** Backs `room.experimental_aiServices.complete`. */
+  completeInference?: import("@cloudroom/plugin-sdk").PluginAiServices["complete"];
   callPluginHost?: (args: {
     pluginId: string;
-    contract: import("@get-bb/plugin-sdk").PluginRpcContract;
+    contract: import("@cloudroom/plugin-sdk").PluginRpcContract;
     method: string;
     input: unknown;
     hostId: string;
@@ -158,7 +160,7 @@ export interface PluginAgentToolContribution {
 
 export interface PluginInstructionContribution {
   pluginId: string;
-  provider: (ctx: import("@get-bb/plugin-sdk").PluginInstructionContext) => string | null;
+  provider: (ctx: import("@cloudroom/plugin-sdk").PluginInstructionContext) => string | null;
 }
 
 export interface PluginResolvedAgentConfiguration {
@@ -219,6 +221,10 @@ export interface PluginThreadEventEmitter {
   emitThreadFailed(thread: Thread): void;
   emitThreadArchived(thread: Thread): void;
   emitThreadUnarchived(thread: Thread): void;
+  emitThreadParentChanged(
+    thread: Thread,
+    previousParentThreadId: string | null,
+  ): void;
   emitThreadDeleted(thread: Thread): void;
   emitInteractionPending(thread: Thread, interaction: PendingInteraction): void;
   /**

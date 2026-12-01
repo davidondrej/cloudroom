@@ -15,7 +15,7 @@ interface PluginArtifactMeta {
   pluginId?: string;
   pluginVersion?: string;
   builtWith?: {
-    bbVersion: string;
+    roomVersion: string;
     pluginSdkVersion: string;
   };
 }
@@ -107,7 +107,7 @@ async function loadPluginIconAsset(
   path: string,
 ): Promise<PluginBrandingAssetSnapshot> {
   const bytes = await readFile(path);
-  assertValidPluginIconSvg(bytes, `bb.branding.experimental_icons["${name}"]`);
+  assertValidPluginIconSvg(bytes, `room.branding.experimental_icons["${name}"]`);
   const hash = brandingAssetHash(bytes);
   return {
     url: `/api/v1/plugins/${encodeURIComponent(pluginId)}/assets/icons/${encodeURIComponent(name)}.svg?h=${hash}`,
@@ -212,16 +212,21 @@ function parsePluginArtifactMeta(raw: string): PluginArtifactMetaParseResult {
     return { meta: null, error: "builtWith must be an object" };
   }
   const builtWith = Object.fromEntries(Object.entries(meta.builtWith));
+  const builtRoomVersion =
+    typeof builtWith.roomVersion === "string" && builtWith.roomVersion.length > 0
+      ? builtWith.roomVersion
+      : typeof builtWith.bbVersion === "string" && builtWith.bbVersion.length > 0
+        ? builtWith.bbVersion
+        : null;
   if (
-    typeof builtWith.bbVersion !== "string" ||
-    builtWith.bbVersion.length === 0 ||
+    builtRoomVersion === null ||
     typeof builtWith.pluginSdkVersion !== "string" ||
     semver.valid(builtWith.pluginSdkVersion) === null
   ) {
     return {
       meta: null,
       error:
-        "builtWith.bbVersion must be non-empty and builtWith.pluginSdkVersion must be a valid semver",
+        "builtWith.roomVersion must be non-empty and builtWith.pluginSdkVersion must be a valid semver",
     };
   }
   if (builtWith.pluginSdkVersion !== meta.sdkVersion) {
@@ -238,7 +243,7 @@ function parsePluginArtifactMeta(raw: string): PluginArtifactMetaParseResult {
       pluginId: meta.pluginId,
       pluginVersion: meta.pluginVersion,
       builtWith: {
-        bbVersion: builtWith.bbVersion,
+        roomVersion: builtRoomVersion,
         pluginSdkVersion: builtWith.pluginSdkVersion,
       },
     },

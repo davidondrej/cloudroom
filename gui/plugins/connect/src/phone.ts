@@ -1,6 +1,6 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
 import { connectCredentialSchema, deriveConnectBaseUrl } from "@cloudroom/connect-client";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { ConnectTunnel } from "./tunnel.js";
 
 const ACCOUNT_KV_KEY = "relay-account";
@@ -15,7 +15,7 @@ export class PhoneRelay {
   private checking: Promise<void> | null = null;
 
   constructor(
-    private readonly room: Pick<BbPluginApi, "sdk" | "storage" | "log">,
+    private readonly room: Pick<RoomPluginApi, "sdk" | "storage" | "log">,
     private readonly tunnel: ConnectTunnel,
     private readonly onChange: () => void,
     private readonly isEnabled: () => boolean = () => true,

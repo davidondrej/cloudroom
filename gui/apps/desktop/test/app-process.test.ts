@@ -326,12 +326,12 @@ process.stdout.write(\`grandchild=\${grandchild.pid}\\n\`);
         platform: "linux",
         processExecPath: "/path/to/electron",
       }),
-    ).toThrow("BB_DESKTOP_NODE_EXEC_PATH is required");
+    ).toThrow("ROOM_DESKTOP_NODE_EXEC_PATH is required");
 
     expect(
       resolveRoomAppProcessRuntime({
         env: {
-          BB_DESKTOP_NODE_EXEC_PATH: "/usr/local/bin/node",
+          ROOM_DESKTOP_NODE_EXEC_PATH: "/usr/local/bin/node",
         },
         isPackaged: false,
         platform: "linux",

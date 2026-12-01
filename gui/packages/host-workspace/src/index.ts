@@ -3,11 +3,11 @@ export { coreGitTarget, coreWith } from "./core-git.js";
 export type { HostWorkspace, ProvisionWorkspaceArgs } from "./provision.js";
 
 export type { PullRequestActionOptions } from "./provision.js";
-export { withGitRefMutationLock } from "bb-environment-provider-host/process-local-lock";
+export { withGitRefMutationLock } from "room-environment-provider-host/process-local-lock";
 export {
   GIT_NO_FETCH_ENV,
   gitSafetyArgs,
-} from "bb-environment-provider-host/git";
+} from "room-environment-provider-host/git";
 
 export {
   WorkspaceError,

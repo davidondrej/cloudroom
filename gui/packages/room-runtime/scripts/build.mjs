@@ -18,7 +18,7 @@ async function assertPathExists(pathToCheck, label) {
     await access(pathToCheck);
   } catch {
     throw new Error(
-      `Missing ${label} at ${pathToCheck}. Build @cloudroom/app, @cloudroom/server, and @cloudroom/host-daemon before packaging bb-app.`,
+      `Missing ${label} at ${pathToCheck}. Build @cloudroom/app, @cloudroom/server, and @cloudroom/host-daemon before packaging room-runtime.`,
     );
   }
 }
@@ -29,13 +29,13 @@ async function copyBuildOutput({ from, label, to }) {
 }
 
 const entrypoints = [
-  ["bb-app", "bb-app.js"],
+  ["room-runtime", "room-runtime.js"],
   ["room-cli", "room-cli.js"],
 ];
 
 for (const [sourceName, outputName] of entrypoints) {
   await buildNodeEsmEntry({
-    cleanDist: sourceName === "bb-app",
+    cleanDist: sourceName === "room-runtime",
     entryPoint: resolve(packageRoot, "src", "bin", `${sourceName}.ts`),
     executable: true,
     outfile: resolve(packageRoot, "dist", outputName),
@@ -105,4 +105,4 @@ const pruneRun = await execFileAsync(
 );
 process.stderr.write(pruneRun.stderr);
 
-process.stdout.write("bb-app: built package assets\n");
+process.stdout.write("room-runtime: built package assets\n");

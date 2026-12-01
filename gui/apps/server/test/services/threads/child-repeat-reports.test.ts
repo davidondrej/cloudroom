@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
+import { describe, expect, it } from "vitest";
 import { createQueuedThreadMessage, threads } from "@cloudroom/db";
 import { threadScope, turnScope, type QueuedMessageSystemNotice } from "@cloudroom/domain";
 import {
@@ -32,7 +32,7 @@ describe("repeated child reports", () => {
       const turn = (reply: string | null, extra: Partial<ChildTurnReport> = {}) => {
         const turnId = `t${++turns}`;
         event("turn/started", {}, turnId);
-        const report = { childThreadId: child.id, parentThreadId: parent.id, reply, turnId, turnStatus: "completed", ...extra };
+        const report = { childThreadId: child.id, parentThreadId: parent.id, reply, turnId, turnStatus: "completed", local: true, ...extra };
         if (isRepeatedChildReport(db, report)) return false;
         rememberChildReport(db, report);
         return true;
@@ -56,6 +56,37 @@ describe("repeated child reports", () => {
       expect(turn("Shipped.")).toBe(true);
       expect(turn("Shipped.", { turnId: undefined })).toBe(true); // no turn: never judged
       expect(turn("Shipped.", { parentThreadId: "thr_new_parent" })).toBe(true);
+      // #2887: a second empty reply is dropped only when no tool or task finished across both turns.
+      expect(turn(null)).toBe(true);
+      expect(turn("  ")).toBe(false);
+      const item = (type: "item/started" | "item/completed" | "item/delegation/completed", id: string, kind: "commandExecution" | "delegation") =>
+        seedStoredEvent(harness.deps, {
+          createdAt: Date.now(), threadId: child.id, sequence: ++seq, type, data: { item: { id, type: kind } },
+          itemId: id, itemKind: kind, scope: turnScope(`t${turns}`),
+        });
+      item("item/completed", "cmd", "commandExecution");
+      expect(turn(null)).toBe(true);
+      expect(turn(null)).toBe(false);
+      message(null); // any message counts, even one saved without its sender
+      expect(turn(null)).toBe(true);
+      item("item/started", "agent", "delegation");
+      item("item/delegation/completed", "agent", "delegation");
+      item("item/started", "agent", "delegation"); // reopened: its older completion doesn't close it
+      expect(turn(null)).toBe(true);
+      expect(turn(null)).toBe(true);
+      item("item/delegation/completed", "agent", "delegation");
+      expect(turn(null)).toBe(true);
+      expect(turn(null)).toBe(false);
+      expect(turn(null, { turnStatus: "interrupted" })).toBe(true);
+      // A Cloud child's empty replies always report: the server doesn't own its events or pending work.
+      db.update(threads).set({ executionTarget: "cloud" }).where(eq(threads.id, child.id)).run();
+      expect(turn(null, { local: false })).toBe(true);
+      expect(turn(null, { local: false })).toBe(true);
+      // Back on Local, a report cached while it ran in Cloud is never the one repeated.
+      db.update(threads).set({ executionTarget: "local" }).where(eq(threads.id, child.id)).run();
+      expect(turn(null, { local: false })).toBe(true); // a delayed Cloud report, flushed after the move
+      expect(turn(null)).toBe(true);
+      expect(turn(null)).toBe(false);
     });
   });
 

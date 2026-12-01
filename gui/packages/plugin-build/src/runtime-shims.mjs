@@ -1,4 +1,4 @@
-// The one list of modules `bb plugin build` swaps for host-runtime shims.
+// The one list of modules `room-cli plugin build` swaps for host-runtime shims.
 //
 // Plain ESM on purpose: the build engine (build-plugin-app.ts) imports it as
 // a module, and two generator scripts that run under bare `node` before any
@@ -11,13 +11,13 @@
 // (#2072). The sibling runtime-shims.d.mts declares its shape for tsc.
 
 /** The SDK app subpath plugin sources import. */
-export const PLUGIN_SDK_APP_SPECIFIER = "@get-bb/plugin-sdk/app";
+export const PLUGIN_SDK_APP_SPECIFIER = "@cloudroom/plugin-sdk/app";
 
 /**
- * Legacy alias for {@link PLUGIN_SDK_APP_SPECIFIER}, kept so pre-rename plugin
- * sources still build. It resolves to the same runtime slot and the same
- * export list; a later change removes it.
+ * Legacy aliases for {@link PLUGIN_SDK_APP_SPECIFIER}, kept so BB-compatible
+ * third-party plugin sources still build.
  */
+export const LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER = "@get-bb/plugin-sdk/app";
 export const LEGACY_PLUGIN_SDK_APP_SPECIFIER = "@bb/plugin-sdk/app";
 
 /**
@@ -42,7 +42,7 @@ export const LEGACY_SHIM_SPECIFIERS = Object.freeze({
 });
 
 /**
- * Runtime slot on `globalThis.__bbPluginRuntime` per shimmed specifier.
+ * Runtime slot on `globalThis.__roomPluginRuntime` per shimmed specifier.
  * Shim policy (plugin design §5.5), two admission rules:
  *
  * 1. Singleton/global behavior — one React, the portaling radix families
@@ -80,6 +80,7 @@ export const RUNTIME_SLOT_BY_SPECIFIER = Object.freeze({
   "react/jsx-runtime": "jsxRuntime",
   "react/jsx-dev-runtime": "jsxDevRuntime",
   [PLUGIN_SDK_APP_SPECIFIER]: "pluginSdkApp",
+  [LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER]: "pluginSdkApp",
   [LEGACY_PLUGIN_SDK_APP_SPECIFIER]: "pluginSdkApp",
   "@pierre/diffs": "pierreDiffs",
   "@pierre/diffs/react": "pierreDiffsReact",
@@ -113,11 +114,12 @@ function packageNameOf(specifier) {
 
 /**
  * Shimmed modules that are not npm packages a plugin would install: the SDK
- * facade (pinned separately, as `@get-bb/plugin-sdk`) and the workspace-only
+ * facade (pinned separately, as `@cloudroom/plugin-sdk`) and the workspace-only
  * shared-ui icon module.
  */
 const NON_NPM_SHIM_PACKAGES = new Set([
   packageNameOf(PLUGIN_SDK_APP_SPECIFIER),
+  packageNameOf(LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER),
   packageNameOf(LEGACY_PLUGIN_SDK_APP_SPECIFIER),
   packageNameOf(SHARED_UI_ICON_SPECIFIER),
 ]);

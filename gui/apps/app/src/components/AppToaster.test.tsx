@@ -268,7 +268,7 @@ describe("AppToaster", () => {
           />
         ),
         {
-          className: "bb-app-toast",
+          className: "room-app-toast",
           duration: Number.POSITIVE_INFINITY,
           id: "archive-swipe-test",
           onDismiss,

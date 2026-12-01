@@ -403,6 +403,7 @@ describe("readBbAppServerHeaders", () => {
         writeFileSync(join(dataDir, "config.json"), JSON.stringify(config));
       write({ machineCredential: "legacy-key" });
       await expect(readRoomAppServerHeaders(dataDir)).resolves.toEqual({
+        "x-room-connect-machine": "legacy-key",
         "x-bb-connect-machine": "legacy-key",
       });
       write({

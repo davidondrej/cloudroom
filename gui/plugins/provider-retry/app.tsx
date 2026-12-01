@@ -3,7 +3,7 @@ import {
   definePluginApp,
   experimental_ProviderIcon as ProviderIcon,
   useRpc,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import type { loopFallbackRpcContract } from "./server.js";

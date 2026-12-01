@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { experimental_Icon as Icon, useRpc } from "@get-bb/plugin-sdk/app";
+import { experimental_Icon as Icon, useRpc } from "@cloudroom/plugin-sdk/app";
 import type { OrgChange, orgRpcContract, OrgSettings } from "./contract.js";
 
 type Org = NonNullable<OrgSettings["org"]>;

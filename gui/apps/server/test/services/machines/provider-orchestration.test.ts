@@ -15,7 +15,7 @@ import {
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { eq } from "drizzle-orm";
 import type { JsonValue } from "@cloudroom/domain";
-import type { PluginMachineProviderDeclaration } from "@get-bb/plugin-sdk";
+import type { PluginMachineProviderDeclaration } from "@cloudroom/plugin-sdk";
 import {
   askMachineLaunch,
   forgetMachine,

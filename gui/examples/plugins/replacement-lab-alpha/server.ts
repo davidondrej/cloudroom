@@ -1,5 +1,5 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
-export default function replacementLabAlpha(bb: BbPluginApi) {
+export default function replacementLabAlpha(bb: RoomPluginApi) {
   bb.log.info("Replacement Lab Alpha loaded");
 }

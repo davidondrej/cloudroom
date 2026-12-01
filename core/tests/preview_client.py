@@ -163,9 +163,10 @@ class Json(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        body = json.dumps({'echo': json.loads(self.rfile.read(int(self.headers['Content-Length'])))}).encode()
+        echo = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        body = json.dumps({'echo': echo}).encode()
         self.send_response(200)
-        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Content-Length', str(len(body) + ('cut' in echo)))  # A `cut` answer ends one byte early.
         self.end_headers(); self.wfile.write(body)
 
 
@@ -177,6 +178,8 @@ class ControlTests(unittest.TestCase):
         self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
         url = f'http://127.0.0.1:{server.server_address[1]}/api/desktop/sandboxes'
         self.assertEqual(preview.control(url, {'action': 'awake'}, 'POST', {}), {'echo': {'action': 'awake'}})
+        with self.assertRaises(OSError):  # A cut-off answer is a network failure, retried (#2059).
+            preview.control(url, {'cut': True}, 'POST', {})
 
     def test_malformed_sandbox_entries_do_not_crash_the_helper(self):
         account = str(uuid.uuid4())
@@ -486,16 +489,18 @@ class MacJobTests(unittest.TestCase):
                                        config={'connectionFile': str(folder / 'cloudroom.json')},
                                        connection={'account': {'id': '11111111-1111-4111-8111-111111111111'}, 'sandboxToken': 'a' * 64})
             jobs, downloads = preview.MacJobs(folder), []
-            jobs.wanted = {'run', 'next wake', 'vm'}
+            jobs.wanted = {'run', 'blip', 'next wake', 'vm'}
             def run(name, on):
                 jobs.execute(on, 'mac', {'id': name, 'command': f'touch {folder}/{name}', 'stdin_bytes': 5})
                 return results[-1]['code'], bytes.fromhex(results[-1]['stderr']).decode()
-            run_sandbox, next_wake, vm = core('run'), core('next wake'), core('vm', sandbox=False)
+            run_sandbox, blip, next_wake, vm = core('run'), core('blip'), core('next wake'), core('vm', sandbox=False)
             unconfirmed = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
             with mock.patch.object(preview, 'control', control), mock.patch.object(preview, 'review', lambda *_: None), \
                     mock.patch.object(preview, 'mac_stdin', lambda core, device, job: downloads.append(job['id']) or ''):
-                # Failed, from an older website, without a sandbox row, or garbled: each refuses and asks again next time.
-                answers[:] = [preview.ControlError(503), {'secrets': None}, {'secrets': None, 'found': False}, {'secrets': '.env', 'found': True}]
+                # Failed three times (#2059), from an older website, without a sandbox row, or garbled: each refuses and asks
+                # again next time.
+                answers[:] = [TimeoutError(), preview.ControlError(503), TimeoutError(), {'secrets': None},
+                              {'secrets': None, 'found': False}, {'secrets': '.env', 'found': True}]
                 for name in ('failed', 'old', 'missing', 'garbled'):
                     self.assertEqual(run(name, run_sandbox), (126, unconfirmed))
                 # Parallel first jobs ask once. Any list refuses, also one with .env, at every level and before any popup.
@@ -512,12 +517,15 @@ class MacJobTests(unittest.TestCase):
                 # A sandbox the website found without a list, and the paired VM, run as before.
                 answers[:] = [{'secrets': None, 'found': True}]
                 self.assertEqual(run('allowed', next_wake)[0], 0)
+                # One network blip is asked again before the job (#2059).
+                answers[:] = [TimeoutError(), {'secrets': None, 'found': True}]
+                self.assertEqual(run('blip', blip)[0], 0)
                 self.assertEqual(run('vm', vm)[0], 0)
-            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 6)
+            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 10)
             self.assertTrue(all(url == 'https://www.cloudroom.dev/api/desktop/sandboxes' for url, _ in asked))
-            self.assertEqual(sorted(path.name for path in folder.iterdir() if path.suffix != '.json'), ['allowed', 'vm'])
+            self.assertEqual(sorted(path.name for path in folder.iterdir() if path.suffix != '.json'), ['allowed', 'blip', 'vm'])
             # A sandbox refused for its key list never makes the Mac download a job's input.
-            self.assertEqual(downloads, ['allowed', 'vm'])
+            self.assertEqual(downloads, ['allowed', 'blip', 'vm'])
 
     def test_a_fake_core_gets_no_more_kept_than_core_sends(self):
         # Security fix: a sandbox's agent has root, so it can answer the helper in place of Core, with jobs, input, and
@@ -585,12 +593,17 @@ class MacJobTests(unittest.TestCase):
         # Security fix: a Read-only command could read the relay key of the Mac this Mac runs threads for.
         with tempfile.TemporaryDirectory() as home:
             home = Path(home).resolve()
-            data, machines, disk = home / 'data', home / '.bb-machines', home / 'disk'
+            data, machines, legacy_machines, disk = (
+                home / 'data', home / '.cloudroom-machines', home / '.bb-machines', home / 'disk'
+            )
             (machines / 'pro.cloudroom.run').mkdir(parents=True)
+            (legacy_machines / 'legacy.cloudroom.run').mkdir(parents=True)
             (disk / 'air').mkdir(parents=True)
             (machines / 'air.cloudroom.run').symlink_to(disk / 'air')
             agents = home / 'Library' / 'LaunchAgents'
             agents.mkdir(parents=True)
+            (agents / 'dev.cloudroom.host-daemon.new.plist').write_bytes(
+                plistlib.dumps({'EnvironmentVariables': {'ROOM_DATA_DIR': str(home / 'new-machine')}}))
             (agents / 'app.getbb.host-daemon.old.plist').write_bytes(
                 plistlib.dumps({'EnvironmentVariables': {'BB_DATA_DIR': str(home / 'old-machine')}}))
             (agents / 'app.getbb.host-daemon.broken.plist').write_text('<?xml version="1.0"?><plist><dict>')
@@ -599,7 +612,10 @@ class MacJobTests(unittest.TestCase):
         params = dict(args[n + 1].split('=', 1) for n, arg in enumerate(args) if arg == '-D')
         group = lambda name: {Path(path) for key, path in params.items() if key.startswith(name)}
         self.assertEqual(group('FOLDER_'), {data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev'})
-        self.assertEqual(group('MACHINE_'), {machines, machines / 'pro.cloudroom.run', disk / 'air', home / 'old-machine'})
+        self.assertEqual(group('MACHINE_'), {
+            machines, machines / 'pro.cloudroom.run', legacy_machines, legacy_machines / 'legacy.cloudroom.run',
+            disk / 'air', home / 'new-machine', home / 'old-machine',
+        })
         profile = args[args.index('-p') + 1]
         # #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
         self.assertEqual(params['TEMP'], str(home / 'temp'))

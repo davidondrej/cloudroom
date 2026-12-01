@@ -1,9 +1,9 @@
 import { registerUsageSource } from "./src/usage-source.js";
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   PluginProviderDeclaration,
-} from "@get-bb/plugin-sdk";
-import type { AcpAgentProbe } from "@get-bb/plugin-sdk/provider-bridge/acp";
+} from "@cloudroom/plugin-sdk";
+import type { AcpAgentProbe } from "@cloudroom/plugin-sdk/provider-bridge/acp";
 import { z } from "zod";
 import { type AcpAgentDefinition } from "./src/agents.js";
 import { resolveConfiguredAcpAgents } from "./src/configured-agents.js";
@@ -42,7 +42,7 @@ async function sleepUntilAbort(ms: number, signal: AbortSignal): Promise<void> {
 }
 
 export default async function acpProvidersPlugin(
-  room: BbPluginApi,
+  room: RoomPluginApi,
 ): Promise<void> {
   registerUsageSource(room);
   // The ACP skill is only useful in ACP threads: every provider but the three with their own plugin.

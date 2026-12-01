@@ -13,9 +13,9 @@ export default defineConfig({
     hookTimeout: 0,
     silent: false,
     env: {
-      BB_DATA_DIR: "/tmp/cloudroom-stream-writes-data",
-      BB_SERVER_PORT: "49171",
-      BB_HOST_DAEMON_PORT: "49172",
+      ROOM_DATA_DIR: "/tmp/cloudroom-stream-writes-data",
+      ROOM_SERVER_PORT: "49171",
+      ROOM_HOST_DAEMON_PORT: "49172",
     },
   },
 });

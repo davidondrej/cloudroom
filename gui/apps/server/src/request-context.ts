@@ -2,14 +2,17 @@ import { getConnInfo } from "@hono/node-server/conninfo";
 import {
   APP_SURFACE_API,
   APP_SURFACE_HEADER_NAME,
+  LEGACY_APP_SURFACE_HEADER_NAME,
   parseRequestAppSurface,
   type RequestAppSurface,
 } from "@cloudroom/config/app-surface";
 import type { Context } from "hono";
 
-export const TRUSTED_REMOTE_ADDRESS_CONTEXT_KEY = "bbTrustedRemoteAddress";
-const GATE_AUTH_HEADER_NAME = "x-bb-gate-auth";
-const GATE_MACHINE_ID_HEADER_NAME = "x-bb-gate-machine-id";
+export const TRUSTED_REMOTE_ADDRESS_CONTEXT_KEY = "roomTrustedRemoteAddress";
+const GATE_AUTH_HEADER_NAME = "x-room-gate-auth";
+const LEGACY_GATE_AUTH_HEADER_NAME = "x-bb-gate-auth";
+const GATE_MACHINE_ID_HEADER_NAME = "x-room-gate-machine-id";
+const LEGACY_GATE_MACHINE_ID_HEADER_NAME = "x-bb-gate-machine-id";
 type GateAuthKind = "machine" | "session";
 
 export interface GateAuthHeaderReader {
@@ -46,18 +49,25 @@ export function getTrustedRemoteAddress(
 export function getGateAuthKind(
   context: GateAuthHeaderReader,
 ): GateAuthKind | null {
-  const value = context.req.header(GATE_AUTH_HEADER_NAME);
+  const value =
+    context.req.header(GATE_AUTH_HEADER_NAME) ??
+    context.req.header(LEGACY_GATE_AUTH_HEADER_NAME);
   return value === "machine" || value === "session" ? value : null;
 }
 
 export function getGateMachineId(context: GateAuthHeaderReader): string | null {
-  const value = context.req.header(GATE_MACHINE_ID_HEADER_NAME)?.trim();
+  const value = (
+    context.req.header(GATE_MACHINE_ID_HEADER_NAME) ??
+    context.req.header(LEGACY_GATE_MACHINE_ID_HEADER_NAME)
+  )?.trim();
   return value ? value : null;
 }
 
 export function resolveRequestAppSurface(context: Context): RequestAppSurface {
   return (
-    parseRequestAppSurface(context.req.header(APP_SURFACE_HEADER_NAME)) ??
-    APP_SURFACE_API
+    parseRequestAppSurface(
+      context.req.header(APP_SURFACE_HEADER_NAME) ??
+        context.req.header(LEGACY_APP_SURFACE_HEADER_NAME),
+    ) ?? APP_SURFACE_API
   );
 }

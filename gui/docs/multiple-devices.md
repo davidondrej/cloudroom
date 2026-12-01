@@ -23,8 +23,8 @@ through Tailscale Serve:
 tailscale serve --bg --https=443 http://127.0.0.1:38886
 ```
 
-Then set `BB_APP_URL` to `https://<machine>.<tailnet>.ts.net` in the data folder's
-`config.json` (`{"config": {"BB_APP_URL": "…"}}`) and restart the app.
+Then set `ROOM_APP_URL` to `https://<machine>.<tailnet>.ts.net` in the data folder's
+`config.json` (`{"config": {"ROOM_APP_URL": "…"}}`) and restart the app.
 
 Start bb with `npx bb-app` and open the HTTPS URL. Tailscale ACLs are the access
 boundary for this route; do not expose the server through Funnel or the public
@@ -38,9 +38,9 @@ Settings → Machines so its installer records the cloudroom.run route. The
 private alternative is to open bb through the Tailscale Serve URL and re-run
 the Add machine installer from there. Machines refuse a non-loopback
 `http://` server URL. On a trusted network only, set
-`BB_ALLOW_INSECURE_SERVER_URL=1` in the server's `env.json`; new install
+`ROOM_ALLOW_INSECURE_SERVER_URL=1` in the server's `env.json`; new install
 commands pass it on, and an existing machine needs it in its own `env.json`
-(in `~/.bb-machines/<server-host>`).
+(in `~/.cloudroom-machines/<server-host>`).
 
 For compatibility only, `npx bb-app --server-bind-host 0.0.0.0` restores direct
 IPv4 network access. The public API is unauthenticated and permits command
@@ -84,7 +84,7 @@ If Settings reports that it cannot connect to the helper:
 2. Confirm the browser allows local network access for the bb page.
 3. A helper enrolled with this exact server trusts its origin automatically.
    For a separate local bb helper serving a custom HTTPS or Tailscale browser,
-   set that exact origin as `BB_APP_URL` in `config.json` and restart the app.
+   set that exact origin as `ROOM_APP_URL` in `config.json` and restart the app.
 4. Return to Settings → Files and choose **Retry**.
 
 Phones and tablets need no helper; editor-launch actions are simply unavailable.
@@ -138,26 +138,26 @@ the loopback listener is not directly reachable from another machine. When this
 Mac is signed out and the server URL is a loopback or unspecified address, the
 dialog does not show an installer.
 
-The installer always installs the exact host-only `bb-app` package exposed by
-that server at `/install/bb-app.tgz`. The package contains the host daemon,
+The installer always installs the exact host-only `room-runtime` package exposed by
+that server at `/install/room-runtime.tgz`. The package contains the host daemon,
 provider/plugin workers, native host dependencies, and bundled `bb` CLI, but no
 web app or server. If the server provides no package, installation stops with
-an error; it never reuses a `bb-app` on PATH or installs from npm. Version strings cannot
+an error; it never reuses a `room-runtime` on PATH or installs from npm. Version strings cannot
 distinguish unpublished builds, so the route also publishes a SHA-256 digest.
 The installer verifies that digest and uses a conditional request on later runs
 to skip an identical installed artifact. The package route is public like
-`/install.sh`: `bb-app` is public software, and exposing an unpublished build
+`/install.sh`: `room-runtime` is public software, and exposing an unpublished build
 slightly early through a paired tunnel is an accepted tradeoff. npm installs
 the package into the machine's bb data directory, not its system-wide global
 prefix, so enrollment needs neither `sudo` nor a PATH change.
 
 Each joined server gets its own daemon instance, data directory
-(`~/.bb-machines/<server-host>`, override with `BB_DATA_DIR` when running the
+(`~/.cloudroom-machines/<server-host>`, override with `ROOM_DATA_DIR` when running the
 installer), local API port, and launchd/systemd service. The installer persists
 the selected port in that data directory. Subsequent runs reuse it; pass
 `--host-daemon-port <port>` to the installer to override the selection. One machine can therefore
 serve several bb servers at once, and joining never touches a full local bb
-install's `~/.bb`. Each instance keeps its own `bb-app` under that data
+install's `~/.bb`. Each instance keeps its own `room-runtime` under that data
 directory and self-updates against its own server, so servers running different
 bb versions on one machine remain isolated.
 
@@ -172,8 +172,8 @@ exponential retry backoff from 5 seconds to 5 minutes. Settings → Machines and
 `bb machine retry-update <id-or-name>` can bypass the current backoff. A daemon
 never downgrades itself to an older server protocol. To opt out, remove
 `--auto-update` from
-`~/Library/LaunchAgents/app.getbb.host-daemon.<server>.plist` or
-`~/.config/systemd/user/bb-host-daemon-<server>.service`, then reload the
+`~/Library/LaunchAgents/dev.cloudroom.host-daemon.<server>.plist` or
+`~/.config/systemd/user/cloudroom-host-daemon-<server>.service`, then reload the
 service.
 
 After it connects:

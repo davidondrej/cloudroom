@@ -1,4 +1,4 @@
-import type { PluginProviderIconRegistration } from "@get-bb/plugin-sdk/app";
+import type { PluginProviderIconRegistration } from "@cloudroom/plugin-sdk/app";
 import type { CSSProperties, ComponentType } from "react";
 import { createElement } from "react";
 import { isPresentationTintColor, type ProviderInfo } from "@cloudroom/domain";

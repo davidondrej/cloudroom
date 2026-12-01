@@ -17,7 +17,7 @@ export type NpmSpecKind = "default" | "exact" | "tag" | "range";
 export type GitRefKind = "branch" | "tag" | "commit";
 
 export interface CompatibilityProblem {
-  engine: "bbPluginSdk";
+  engine: "roomPluginSdk";
   required: string;
   actual: string;
   message: string;
@@ -69,8 +69,8 @@ export interface NpmSourceIntentForResolution {
 export interface NpmResolvedCandidate extends PluginResolvedUpdateVersion {
   integrity: string;
   engines: {
-    bb: string | undefined;
-    bbPluginSdk: string | undefined;
+    room: string | undefined;
+    roomPluginSdk: string | undefined;
   };
 }
 
@@ -78,6 +78,8 @@ const packumentVersionSchema = z.object({
   version: z.string(),
   engines: z
     .object({
+      room: z.string().optional(),
+      roomPluginSdk: z.string().optional(),
       bb: z.string().optional(),
       bbPluginSdk: z.string().optional(),
     })
@@ -220,14 +222,14 @@ export function evaluateCompatibility(args: {
   if (args.sdkRange !== undefined) {
     if (semver.validRange(args.sdkRange) === null) {
       sdkProblems.push({
-        engine: "bbPluginSdk",
+        engine: "roomPluginSdk",
         required: args.sdkRange,
         actual: PLUGIN_SDK_VERSION,
-        message: `declares invalid engines.bbPluginSdk range ${JSON.stringify(args.sdkRange)}`,
+        message: `declares invalid engines.roomPluginSdk range ${JSON.stringify(args.sdkRange)}`,
       });
     } else if (!isPluginSdkRangeSatisfied(args.sdkRange)) {
       sdkProblems.push({
-        engine: "bbPluginSdk",
+        engine: "roomPluginSdk",
         required: args.sdkRange,
         actual: PLUGIN_SDK_VERSION,
         message: pluginSdkRangeProblem(args.sdkRange),
@@ -302,12 +304,13 @@ export async function selectNpmCandidate(args: {
       display: npmDisplay(args.intent.packageName, version),
       integrity: metadata.dist?.integrity ?? "",
       engines: {
-        bb: metadata.engines?.bb,
-        bbPluginSdk: metadata.engines?.bbPluginSdk,
+        room: metadata.engines?.room ?? metadata.engines?.bb,
+        roomPluginSdk:
+          metadata.engines?.roomPluginSdk ?? metadata.engines?.bbPluginSdk,
       },
     };
     const problems = evaluateCompatibility({
-      sdkRange: candidate.engines.bbPluginSdk,
+      sdkRange: candidate.engines.roomPluginSdk,
       appVersion: args.appVersion,
     });
     newestCandidate ??= candidate;

@@ -1,9 +1,9 @@
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   MessageDispatchHookContext,
   MessageDispatchHookDecision,
   PluginTurnFailedEvent,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import {
   STABLE_STEPS_MS,
   createInternetMonitor,
@@ -125,7 +125,7 @@ export function createDispatchPolicy(
 }
 
 export default function plugin(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   options: { probe?: () => Promise<boolean> } = {},
 ): void {
   const probe = options.probe ?? probeInternet;
@@ -216,14 +216,14 @@ export default function plugin(
       {
         name: "status",
         summary: "Show the internet state and threads waiting for it",
-        usage: "bb internet-watch status [--json]",
+        usage: "room-cli internet-watch status [--json]",
       },
     ],
     async run(argv) {
       if (argv[0] !== "status") {
         return {
           exitCode: 2,
-          stderr: "Usage: bb internet-watch status [--json]\n",
+          stderr: "Usage: room-cli internet-watch status [--json]\n",
         };
       }
       const rows = await room.sdk.threads.queue.list({});

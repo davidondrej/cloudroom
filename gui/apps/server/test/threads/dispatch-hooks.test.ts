@@ -7,8 +7,8 @@ import {
 } from "@cloudroom/db";
 import type { ThreadQueuedMessage } from "@cloudroom/domain";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
-import type { PluginHookName } from "@get-bb/plugin-sdk";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import type { PluginHookName } from "@cloudroom/plugin-sdk";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import draftsPlugin from "../../../../plugins/drafts/server.js";
 import { ApiError } from "../../src/errors.js";
@@ -784,6 +784,50 @@ describe("dispatch hooks and the no-hook path", () => {
       expect(seen).toEqual([
         { initiator: "agent", senderThreadId: sender.id },
         { initiator: "user", senderThreadId: null },
+      ]);
+    });
+  });
+
+  it("tells a message-box send from a tell with no sender thread (#2092)", async () => {
+    await withTestHarness(async (harness) => {
+      const seen: unknown[] = [];
+      const registry = emptyRegistry();
+      registry["message.dispatch"].push({
+        pluginId: "audit",
+        handler: (context) => {
+          const { initiator, senderThreadId, fromComposer } = context;
+          seen.push({ initiator, senderThreadId, fromComposer });
+          return { action: "reject", message: "recorded" } as const;
+        },
+      });
+      installHooks(registry);
+      const { thread } = seedRunnableThread(harness, {
+        hostId: "host-hook-composer",
+        status: "idle",
+      });
+      const send = (fromComposer?: true) =>
+        expectApiError(() =>
+          acceptThreadSendRequest(harness.deps, {
+            payload: { input: textInput("hi"), mode: "auto", fromComposer },
+            thread,
+          }),
+        );
+
+      await send(true);
+      await send();
+      // A queued row keeps the flag for its drain.
+      await createQueuedMessageForThread(harness.deps, {
+        payload: { input: textInput("later"), fromComposer: true },
+        thread,
+      });
+      await expectApiError(() =>
+        sendNextQueuedMessageIfPresent(harness.deps, { threadId: thread.id }),
+      );
+
+      expect(seen).toEqual([
+        { initiator: "user", senderThreadId: null, fromComposer: true },
+        { initiator: "user", senderThreadId: null, fromComposer: false },
+        { initiator: "user", senderThreadId: null, fromComposer: true },
       ]);
     });
   });

@@ -1,5 +1,5 @@
 // A joined machine runs only the host daemon, connected to a server elsewhere.
-// install-machine.sh starts `bb-app host-daemon join …` once, then `bb-app host-daemon --auto-update …` as a service.
+// install-machine.sh starts `room-runtime host-daemon join …` once, then `room-runtime host-daemon --auto-update …` as a service.
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -38,7 +38,7 @@ import {
 
 /** Saves which server this machine joined, keeping any other saved settings. */
 async function saveJoin(dataDir: string, join: Record<string, string>): Promise<void> {
-  validateOptionalUrl("BB_SERVER_URL", join.serverUrl);
+  validateOptionalUrl("ROOM_SERVER_URL", join.serverUrl);
   const path = formatRoomAppConfigPath(dataDir);
   await mutateManagedJsonFile<Record<string, unknown>>({
     path,
@@ -57,10 +57,10 @@ async function saveJoin(dataDir: string, join: Record<string, string>): Promise<
 
 /** `join`: use the given join code, or ask the server for an enroll key, then remember the server. */
 export async function createJoinEnv(context: AppContext, env: NodeJS.ProcessEnv, serverUrl: string): Promise<NodeJS.ProcessEnv> {
-  const hostId = toOptionalString(env.BB_HOST_ID) ?? (await readSavedHostId(context.dataDir));
-  const joinCode = toOptionalString(env.BB_HOST_ENROLL_KEY);
-  const machineCredential = toOptionalString(env.BB_CONNECT_MACHINE_CREDENTIAL);
-  const connectMachineId = toOptionalString(env.BB_CONNECT_MACHINE_ID);
+  const hostId = toOptionalString(env.ROOM_HOST_ID) ?? (await readSavedHostId(context.dataDir));
+  const joinCode = toOptionalString(env.ROOM_HOST_ENROLL_KEY);
+  const machineCredential = toOptionalString(env.ROOM_CONNECT_MACHINE_CREDENTIAL);
+  const connectMachineId = toOptionalString(env.ROOM_CONNECT_MACHINE_ID);
   let key: { enrollKey: string; hostId: string };
   if (joinCode !== undefined) {
     if (hostId === null) throw new Error("--host-id is required when --join-code is supplied");
@@ -73,7 +73,7 @@ export async function createJoinEnv(context: AppContext, env: NodeJS.ProcessEnv,
     ...(machineCredential !== undefined ? { machineCredential } : {}),
     ...(connectMachineId !== undefined ? { connectMachineId } : {}),
   });
-  return { ...env, BB_HOST_ENROLL_KEY: key.enrollKey, BB_HOST_ID: key.hostId };
+  return { ...env, ROOM_HOST_ENROLL_KEY: key.enrollKey, ROOM_HOST_ID: key.hostId };
 }
 
 /** A Cloudroom Connect address answers 404 at enrollment unless the caller has a machine relay key, which a join code never carries. install-machine.sh checks the same (#1057). A key given now or saved by an earlier join skips the check. */
@@ -83,15 +83,15 @@ async function hidesEnrollment(
   serverUrl: string,
 ): Promise<boolean> {
   if (
-    toOptionalString(env.BB_HOST_ENROLL_KEY) === undefined ||
-    toOptionalString(env.BB_CONNECT_MACHINE_CREDENTIAL) !== undefined ||
+    toOptionalString(env.ROOM_HOST_ENROLL_KEY) === undefined ||
+    toOptionalString(env.ROOM_CONNECT_MACHINE_CREDENTIAL) !== undefined ||
     existsSync(join(dataDir, HOST_AUTH_FILE)) ||
     (await readRoomAppServerHeaders(dataDir)) !== undefined
   )
     return false;
   const enrollUrl = new URL(
     "/internal/hosts/enroll",
-    validateOptionalUrl("BB_SERVER_URL", serverUrl),
+    validateOptionalUrl("ROOM_SERVER_URL", serverUrl),
   );
   const response = await fetch(enrollUrl, {
     body: "{}",
@@ -104,12 +104,12 @@ async function hidesEnrollment(
 
 export async function runHostDaemon(args: string[], flags: LauncherOptions, entrypointUrl: string): Promise<void> {
   if (args.length > 1 || (args.length === 1 && args[0] !== "join")) {
-    throw new Error("bb-app host-daemon accepts no subcommand except join");
+    throw new Error("room-runtime host-daemon accepts no subcommand except join");
   }
   const runtime = await resolveRuntime({ entrypointUrl, env: process.env, homeDir: homedir(), options: flags, mode: "remote" });
   const { context } = runtime;
   assertArtifacts(context, "host");
-  const serverUrl = toOptionalString(runtime.env.BB_SERVER_URL) ?? context.serverUrl;
+  const serverUrl = toOptionalString(runtime.env.ROOM_SERVER_URL) ?? context.serverUrl;
   process.stdout.write(`\n  ${bold("Cloudroom host daemon")}\n\n`);
   if (
     args[0] === "join" &&
@@ -138,9 +138,9 @@ export async function runHostDaemon(args: string[], flags: LauncherOptions, entr
   const enrolled = existsSync(join(context.dataDir, HOST_AUTH_FILE));
 
   if (existsSync(context.daemonLockDir)) log(yellow("!"), `Daemon lock exists - waiting or reclaiming if stale: ${context.daemonLockDir}`);
-  if (!enrolled && toOptionalString(env.BB_HOST_ENROLL_KEY) === undefined) {
-    endStep(red("✗"), `Not enrolled - set BB_HOST_ENROLL_KEY to join ${serverUrl}`);
-    log(" ", dim(`Run: bb-app host-daemon join --server-url ${serverUrl}`));
+  if (!enrolled && toOptionalString(env.ROOM_HOST_ENROLL_KEY) === undefined) {
+    endStep(red("✗"), `Not enrolled - set ROOM_HOST_ENROLL_KEY to join ${serverUrl}`);
+    log(" ", dim(`Run: room-runtime host-daemon join --server-url ${serverUrl}`));
     process.exitCode = 1;
     return;
   }
@@ -188,11 +188,14 @@ export function resolveBundledCliLaunch(args: { args: string[]; cliPath: string;
     : { command: args.cliPath, args: args.args };
 }
 
-/** install-machine.sh puts bb-app in <dataDir>/npm; that machine's daemon publishes its agent proxy there (#1564). */
+/** install-machine.sh puts room-runtime in <dataDir>/npm; that machine's daemon publishes its agent proxy there (#1564). */
 function installedMachineProxyUrl(): string | null {
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const npmPrefix = resolve(packageRoot, "../../..");
-  const installed = basename(npmPrefix) === "npm" && packageRoot === join(npmPrefix, "lib", "node_modules", "bb-app");
+  const installed =
+    basename(npmPrefix) === "npm" &&
+    (packageRoot === join(npmPrefix, "lib", "node_modules", "room-runtime") ||
+      packageRoot === join(npmPrefix, "lib", "node_modules", "bb-app"));
   return installed ? readMachineProxyUrl(dirname(npmPrefix)) : null;
 }
 
@@ -216,10 +219,10 @@ export async function runRoomCli(cliArgs: string[] = process.argv.slice(2)): Pro
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("BB_")));
   const proxyUrl = env.ROOM_SERVER_URL === undefined && env.ROOM_DATA_DIR === undefined ? installedMachineProxyUrl() : null;
   // The installer's plain-HTTP opt-in must reach `machine enroll` (#2194).
-  if (process.env.BB_ALLOW_INSECURE_SERVER_URL === "1") env.BB_ALLOW_INSECURE_SERVER_URL = "1";
-  if (env.ROOM_DATA_DIR !== undefined) env.BB_DATA_DIR = env.ROOM_DATA_DIR;
-  if (env.ROOM_HOST_DAEMON_PORT !== undefined) env.BB_HOST_DAEMON_PORT = env.ROOM_HOST_DAEMON_PORT;
-  if (env.ROOM_SERVER_URL !== undefined) env.BB_SERVER_URL = env.ROOM_SERVER_URL;
+  if (process.env.ROOM_ALLOW_INSECURE_SERVER_URL === "1") env.ROOM_ALLOW_INSECURE_SERVER_URL = "1";
+  if (env.ROOM_DATA_DIR !== undefined) env.ROOM_DATA_DIR = env.ROOM_DATA_DIR;
+  if (env.ROOM_HOST_DAEMON_PORT !== undefined) env.ROOM_HOST_DAEMON_PORT = env.ROOM_HOST_DAEMON_PORT;
+  if (env.ROOM_SERVER_URL !== undefined) env.ROOM_SERVER_URL = env.ROOM_SERVER_URL;
   const runtime = await resolveRuntime({ entrypointUrl: import.meta.url, env, homeDir: homedir(), options: {}, mode: "remote" });
   const { context } = runtime;
   assertArtifacts(context, "host");
@@ -242,7 +245,7 @@ export async function runRoomCli(cliArgs: string[] = process.argv.slice(2)): Pro
     env: {
       ...runtime.env,
       ...(override === undefined ? {} : { ROOM_CLI_REEXEC: "1" }),
-      BB_APP_VERSION: context.appVersion,
+      ROOM_APP_VERSION: context.appVersion,
       ROOM_HOST_DAEMON_PORT: runtime.env.ROOM_HOST_DAEMON_PORT ?? String(context.daemonPort),
       ROOM_DATA_DIR: runtime.env.ROOM_DATA_DIR ?? context.dataDir,
       ROOM_SERVER_URL: serverUrl,

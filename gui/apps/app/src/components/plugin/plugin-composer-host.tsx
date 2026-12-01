@@ -15,8 +15,8 @@ import type {
   ExperimentalComposerSubmitOptions,
   JsonValue,
   PluginComposerScope,
-} from "@get-bb/plugin-sdk";
-import { isComposerDraftEmpty } from "@get-bb/plugin-sdk/internal/composer-view";
+} from "@cloudroom/plugin-sdk";
+import { isComposerDraftEmpty } from "@cloudroom/plugin-sdk/internal/composer-view";
 import type { PromptDraftState } from "@cloudroom/client-core";
 
 export interface PluginComposerHost {

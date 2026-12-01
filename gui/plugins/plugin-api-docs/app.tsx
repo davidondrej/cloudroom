@@ -4,7 +4,7 @@ import {
   ProductMap,
 } from "@cloudroom/plugin-api-map";
 import { useCallback, useEffect, useState } from "react";
-import { definePluginApp, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRoomNavigate } from "@cloudroom/plugin-sdk/app";
 
 function useResolvablePluginIds(): ReadonlySet<string> | null {
   const [ids, setIds] = useState<ReadonlySet<string> | null>(null);
@@ -43,7 +43,7 @@ function useResolvablePluginIds(): ReadonlySet<string> | null {
 
 function PluginApiMapPage({ subPath }: { subPath: string }) {
   const resolvable = useResolvablePluginIds();
-  const roomNavigate = useBbNavigate();
+  const roomNavigate = useRoomNavigate();
   const pluginPageHref = useCallback(
     (displayName: string) => {
       const id = firstPartyPluginId(displayName);

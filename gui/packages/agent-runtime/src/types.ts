@@ -30,6 +30,8 @@ export interface AgentRuntimeContributedEnvEntry {
   value: string | { serverPath: string };
   source: { plugin: string } | { core: "machine-git" | "machine-environment" };
   reason: string;
+  /** Cloudroom's DeepAPI key, dropped when this computer has its own (#3119). */
+  deepapiFallback?: true;
 }
 
 export type AgentRuntimeExecutionOptions = RuntimeThreadExecutionOptions;

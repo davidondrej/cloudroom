@@ -1586,6 +1586,53 @@ export function listOpenTurnInputAcceptedRowsByThreadIds(
   );
 }
 
+/**
+ * The turn of the thread's newest accepted turn-starting request if the server
+ * sent it in Plan mode (`request.params.promptMode`) and no Plan exit came after
+ * it, else null. Codex stays in Plan mode until that exit (#3077); requests from
+ * before the stamp never count. Reads back to the exit at most.
+ */
+export function getStampedPlanTurnId(
+  db: DbQueryConnection,
+  args: { threadId: string; exitOperation: string },
+): string | null {
+  const acceptedType = "turn/input/accepted" satisfies ThreadEventType;
+  const operationType = "system/operation" satisfies ThreadEventType;
+  // Named in full: Drizzle leaves select-list columns unqualified.
+  const acceptedTurnId = sql<string | null>`(
+    SELECT accepted.turn_id FROM events accepted
+    WHERE accepted.thread_id = events.thread_id
+      AND accepted.type = ${acceptedType}
+      AND accepted.sequence > events.sequence
+      AND json_extract(accepted.data, '$.clientRequestId') = json_extract(events.data, '$.requestId')
+    LIMIT 1
+  )`;
+  const row = db
+    .select({
+      turnId: acceptedTurnId,
+      promptMode: sql<string | null>`json_extract(events.data, '$.request.params.promptMode')`,
+    })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, args.threadId),
+        eq(events.type, "client/turn/requested"),
+        sql`${events.sequence} > COALESCE((
+          SELECT MAX(exit.sequence) FROM events exit
+          WHERE exit.thread_id = ${args.threadId}
+            AND exit.type = ${operationType}
+            AND json_extract(exit.data, '$.operation') = ${args.exitOperation}
+        ), -1)`,
+        sql`json_extract(${events.data}, '$.target.kind') <> 'steer'`,
+        isNotNull(acceptedTurnId),
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(1)
+    .get();
+  return row?.promptMode === "plan" ? row.turnId : null;
+}
+
 export function listStoredClientTurnRequestRowsByKeys(
   db: DbQueryConnection,
   args: ListStoredClientTurnRequestRowsByKeysArgs,
@@ -2889,6 +2936,12 @@ function timelineSegmentAnchorSelection() {
   };
 }
 
+// The only event types timelineSegmentAnchorConditions accepts.
+const TIMELINE_SEGMENT_ANCHOR_TYPES = [
+  "client/turn/requested",
+  "system/operation",
+] as const satisfies readonly ThreadEventType[];
+
 function timelineSegmentAnchorConditions(threadId: string): SQL | undefined {
   return and(
     eq(events.threadId, threadId),
@@ -3054,32 +3107,35 @@ export function getFirstParentedTimelineBoundarySequence(
   db: DbConnection,
   args: { threadId: string; sequenceStart: number; maxSeq: number },
 ): number | null {
+  // Start from the items that have children (an index-only scan), not from
+  // every root tool call: a span without children never matches, and reading
+  // each tool call's row took seconds on long threads in big databases (#2898).
+  // CROSS JOIN keeps that order.
   const result = db.get<{ sequence: number | null }>(sql`
-    WITH parents AS MATERIALIZED (
-      SELECT item_id, turn_id, min(sequence) AS start
-      FROM events INDEXED BY events_delegating_item_lookup_idx
+    WITH child_ends AS MATERIALIZED (
+      SELECT parent_tool_call_id AS item_id, max(sequence) AS end
+      FROM events INDEXED BY events_parent_tool_call_thread_parent_sequence_idx
       WHERE thread_id = ${args.threadId}
-        AND item_kind IN ('toolCall', 'delegation')
-        AND parent_tool_call_id IS NULL
-        AND sequence >= ${args.sequenceStart} AND sequence <= ${args.maxSeq}
+        AND parent_tool_call_id IS NOT NULL
+        AND sequence <= ${args.maxSeq}
+      GROUP BY parent_tool_call_id
+    ), spans AS MATERIALIZED (
+      SELECT min(parent.sequence) AS start, child_ends.end AS end
+      FROM child_ends CROSS JOIN events AS parent INDEXED BY events_delegating_item_lookup_idx
+      WHERE parent.thread_id = ${args.threadId}
+        AND parent.item_id = child_ends.item_id
+        AND parent.item_kind IN ('toolCall', 'delegation')
+        AND parent.parent_tool_call_id IS NULL
+        AND parent.sequence >= ${args.sequenceStart} AND parent.sequence <= ${args.maxSeq}
         AND EXISTS (
           SELECT 1 FROM events AS root_start INDEXED BY events_thread_turn_type_item_sequence_idx
-          WHERE root_start.thread_id = events.thread_id
-            AND root_start.turn_id = events.turn_id
+          WHERE root_start.thread_id = parent.thread_id
+            AND root_start.turn_id = parent.turn_id
             AND root_start.type = 'turn/started'
             AND root_start.parent_tool_call_id IS NULL
             AND root_start.sequence <= ${args.maxSeq}
         )
-      GROUP BY item_id, turn_id
-    ), spans AS MATERIALIZED (
-      SELECT start, (
-        SELECT max(child.sequence)
-        FROM events AS child INDEXED BY events_parent_tool_call_thread_parent_sequence_idx
-        WHERE child.thread_id = ${args.threadId}
-          AND child.parent_tool_call_id IS NOT NULL
-          AND child.parent_tool_call_id = parents.item_id
-          AND child.sequence <= ${args.maxSeq}
-      ) AS end FROM parents
+      GROUP BY parent.item_id, parent.turn_id
     )
     SELECT min(${events.sequence}) AS sequence
     FROM events INNER JOIN spans
@@ -3095,21 +3151,33 @@ export function listTimelineSegmentAnchorsDescending(
   db: DbConnection,
   args: ListTimelineSegmentAnchorsDescendingArgs,
 ): StandardTimelineSegmentAnchorRow[] {
-  const conditions = and(
-    timelineSegmentAnchorConditions(args.threadId),
-    gte(events.sequence, args.sequenceStart),
+  // One index range per anchor type, each stopping after `limit` rows. With
+  // one OR, SQLite walked every event of the window and loaded each row to
+  // test its type, which took seconds on long threads in big databases (#2898).
+  const { rowId, sequence } = timelineSegmentAnchorSelection();
+  const branches = TIMELINE_SEGMENT_ANCHOR_TYPES.map(
+    (type) => sql`SELECT * FROM (
+      SELECT ${rowId} AS row_id, ${sequence} AS sequence
+      FROM ${events} INDEXED BY events_thread_type_sequence_idx
+      WHERE ${and(
+        eq(events.type, type),
+        timelineSegmentAnchorConditions(args.threadId),
+        gte(events.sequence, args.sequenceStart),
+        args.beforeSequence === undefined
+          ? undefined
+          : lt(events.sequence, args.beforeSequence),
+      )}
+      ORDER BY ${events.sequence} DESC
+      LIMIT ${args.limit}
+    )`,
   );
-  const where =
-    args.beforeSequence === undefined
-      ? conditions
-      : and(conditions, lt(events.sequence, args.beforeSequence));
   return db
-    .select(timelineSegmentAnchorSelection())
-    .from(events)
-    .where(where)
-    .orderBy(desc(events.sequence))
-    .limit(args.limit)
-    .all();
+    .all<{ row_id: string; sequence: number }>(
+      sql`SELECT row_id, sequence FROM (${sql.join(branches, sql` UNION ALL `)})
+        ORDER BY sequence DESC
+        LIMIT ${args.limit}`,
+    )
+    .map((row) => ({ rowId: row.row_id, sequence: row.sequence }));
 }
 
 export interface TimelineSegmentAnchorLookupArgs {

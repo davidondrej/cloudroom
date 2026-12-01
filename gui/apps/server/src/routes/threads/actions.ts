@@ -1,6 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { HUMAN_CLICK_THREAD_HEADER } from "@cloudroom/config/human-click";
 import { refreshProviderRetirement, restoreParkedWorktree } from "../../services/environments/environment-engine.js";
 import {
+  createEventId,
   deleteQueuedThreadMessage,
   getEnvironment,
   getQueuedThreadMessage,
@@ -23,8 +25,10 @@ import {
 } from "@cloudroom/server-contract";
 import type { Hono } from "hono";
 import {
+  THREAD_PLAN_EXIT_OPERATION,
   createStandaloneBuiltinCompactCommandInput,
   isStandaloneBuiltinTeleportCommand,
+  threadScope,
   type Thread,
   type ThreadQueuedMessage,
 } from "@cloudroom/domain";
@@ -66,6 +70,7 @@ import {
   installThreadMoves,
   moveThreadToProject,
 } from "../../services/threads/thread-move.js";
+import { cancelPendingThreadTeleport } from "../../services/threads/thread-teleport.js";
 import {
   cancelDirectorySwitchContinue,
   requestThreadWorktreeMove,
@@ -77,6 +82,7 @@ import {
   setThreadGoal,
 } from "../../services/threads/thread-commands.js";
 import {
+  appendThreadEvent,
   appendThreadInterruptedEventInTransaction,
   getLastProviderThreadId,
   isManualCompactionActive,
@@ -87,6 +93,10 @@ import {
   queueFirst,
 } from "../../services/threads/compact-follow-up.js";
 import { stopThreadForCurrentState } from "../../services/threads/thread-lifecycle.js";
+import {
+  getStickyPlanTurnId,
+  planModeStaysOn,
+} from "../../services/providers/provider-plan-command.js";
 import {
   getThreadPromptBannerActivity,
   toThreadListEntryResponses,
@@ -414,6 +424,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
       thread,
     });
     teleports(deps).abandon(thread.id);
+    cancelPendingThreadTeleport(deps.db, thread.id);
     const cancelledRetries = cancelRetriesForExplicitStop(deps, thread.id);
     cancelDirectorySwitchContinue(thread.id);
     cancelInterruptedThreadStartInput(deps.db, thread.id);
@@ -454,6 +465,33 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.cancelPlan, async (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    if (planModeStaysOn(thread.providerId)) {
+      // Codex stays in Plan mode until this exit; a Stop doesn't end it (#3077).
+      if (getStickyPlanTurnId(deps.db, thread) === null) {
+        throw new ApiError(409, "invalid_request", "Plan mode is not active");
+      }
+      if (thread.status === "active") {
+        const environment = requireThreadHostCommandEnvironment({
+          db: deps.db,
+          thread,
+        });
+        await stopThreadForCurrentState(deps, thread, environment, {
+          keepSession: true,
+        });
+      }
+      appendThreadEvent(deps, {
+        threadId: thread.id,
+        type: "system/operation",
+        scope: threadScope(),
+        data: {
+          operation: THREAD_PLAN_EXIT_OPERATION,
+          operationId: createEventId(),
+          status: "completed",
+          message: "Exited Plan mode",
+        },
+      });
+      return context.json({ ok: true });
+    }
     const activity = getThreadPromptBannerActivity(deps, thread);
     if (activity.activePlanModeCount === 0) {
       throw new ApiError(409, "invalid_request", "Plan mode is not active");
@@ -638,12 +676,14 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     const family = listThreadWithDescendants(deps, thread);
     const includeLive = query.includeLive === "true";
+    // `room-cli thread archive --self` (#2880): the thread's own agent asks, so its turn may end first.
+    const self = context.req.header(HUMAN_CLICK_THREAD_HEADER) === thread.id;
     if (!family.some(item => isCloudThread(item) && item.archivedAt === null)) {
-      return context.json({ ok: true, ...archiveThreadAndChildren(deps, { parentThread: thread, includeLive }, family) });
+      return context.json({ ok: true, ...archiveThreadAndChildren(deps, { parentThread: thread, includeLive, self }, family) });
     }
     const checkOwner = await cloudroom(deps).threadOwnerCheck();
     // A child may have joined or been archived during the account read.
-    const result = archiveThreadAndChildren(deps, { parentThread: requirePublicThread(deps.db, thread.id), includeLive, checkOwner });
+    const result = archiveThreadAndChildren(deps, { parentThread: requirePublicThread(deps.db, thread.id), includeLive, self, checkOwner });
     return context.json({ ok: true, ...result });
   });
 

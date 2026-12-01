@@ -1,5 +1,5 @@
 import type * as Monaco from "monaco-editor";
-import type { PluginCodeThemeData } from "@get-bb/plugin-sdk/app";
+import type { PluginCodeThemeData } from "@cloudroom/plugin-sdk/app";
 import { toast } from "sonner";
 
 // Grouped extension → Monaco grammar ID mapping (~86 claimed file types)

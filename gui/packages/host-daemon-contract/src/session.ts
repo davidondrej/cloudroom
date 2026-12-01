@@ -32,7 +32,8 @@ import {
 } from "./commands.js";
 import { hostPlatformSchema } from "./local.js";
 
-const HOST_DAEMON_WEBSOCKET_PROTOCOL = "bb-host-daemon.v1";
+const HOST_DAEMON_WEBSOCKET_PROTOCOL = "room-host-daemon.v1";
+const LEGACY_HOST_DAEMON_WEBSOCKET_PROTOCOL = "bb-host-daemon.v1";
 
 export const hostDaemonActiveThreadSchema = z.object({
   threadId: z.string().min(1),
@@ -967,14 +968,19 @@ export function buildHostDaemonWebSocketAuthorizationHeader(
 }
 
 export function buildHostDaemonWebSocketProtocols(): string[] {
-  return [HOST_DAEMON_WEBSOCKET_PROTOCOL];
+  return [
+    HOST_DAEMON_WEBSOCKET_PROTOCOL,
+    LEGACY_HOST_DAEMON_WEBSOCKET_PROTOCOL,
+  ];
 }
 
 export function hasHostDaemonWebSocketProtocol(
   protocolHeader: string | undefined,
 ): boolean {
-  return parseProtocolHeader(protocolHeader).includes(
-    HOST_DAEMON_WEBSOCKET_PROTOCOL,
+  const protocols = parseProtocolHeader(protocolHeader);
+  return (
+    protocols.includes(HOST_DAEMON_WEBSOCKET_PROTOCOL) ||
+    protocols.includes(LEGACY_HOST_DAEMON_WEBSOCKET_PROTOCOL)
   );
 }
 

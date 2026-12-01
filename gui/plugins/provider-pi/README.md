@@ -59,7 +59,7 @@ Not listed, by design:
 
 ## Environment
 
-`BB_PI_BRIDGE_COMMAND` and `BB_PI_BRIDGE_ARGS` point the bridge (and its
+`ROOM_PI_BRIDGE_COMMAND` and `ROOM_PI_BRIDGE_ARGS` point the bridge (and its
 version probe) at a pi executable other than the `pi` on `PATH` — a pinned
 install in a temporary prefix, say. The plugin declares them as environment
 passthrough, so a value set on the host daemon's environment reaches the

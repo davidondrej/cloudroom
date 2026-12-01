@@ -14,7 +14,8 @@ const PICK_REPOS_MS = 15 * 60_000;
 const idle: CodexAuthStatus = { state: "missing", email: null, plan: null, message: null, login_id: null, verification_url: null, user_code: null };
 const codeSchema = z.object({ device_code: z.string().min(1).max(256), user_code: z.string().regex(/^[A-Z0-9-]{1,32}$/), verification_uri: z.string().startsWith("https://github.com/"), expires_in: z.number().positive(), interval: z.number().positive() });
 
-type Login = { id: string; abort: AbortController; status: CodexAuthStatus | null };
+type LoginOptions = { mode?: "default" | "add"; envId?: string | null };
+type Login = { id: string; abort: AbortController; status: CodexAuthStatus | null; options?: LoginOptions };
 let login: Login | null = null;
 let failure: CodexAuthStatus | null = null;
 // A failed switch (to picked repos, or another account) leaves the older login working. The card still says what
@@ -43,8 +44,8 @@ export type GithubAuthStatus = CodexAuthStatus & { local_github?: { login: strin
 /** GitHub login for cloud sandboxes. Cloud's saved login is the source of truth; local `gh` is detected locally
  *  and never uploaded until the user clicks Use @handle (ADR 20261124-215124). Device login always uses the
  *  Cloudroom Agents GitHub App and waits for the user to pick repos on GitHub (all or selected) unless installed. */
-export async function githubAuth(deps: AppDeps, action?: "login" | "cancel", requestId = ""): Promise<GithubAuthStatus> {
-  if (action === "login") return start(deps, requestId);
+export async function githubAuth(deps: AppDeps, action?: "login" | "cancel", requestId = "", options?: LoginOptions): Promise<GithubAuthStatus> {
+  if (action === "login") return start(deps, requestId, options);
   if (action === "cancel" && login?.id === requestId) cancelGithubLogin();
   if (login?.status) return login.status;
   const connected: GithubAuthStatus = { ...idle, state: "connected", message: failure && Date.now() - failedAt < FAILURE_SHOWN_MS ? failure.message : null };
@@ -93,12 +94,12 @@ export async function disconnectGithub(deps: AppDeps): Promise<void> {
   });
 }
 
-async function start(deps: AppDeps, requestId: string): Promise<CodexAuthStatus> {
+async function start(deps: AppDeps, requestId: string, options?: LoginOptions): Promise<CodexAuthStatus> {
   const account = await cloudroom(deps).sandboxes.account();
   if (!account) throw new ApiError(409, "github_auth_unavailable", "Sign in to Cloudroom first.");
   if (login?.id === requestId && login.status) return login.status;
   cancelGithubLogin();
-  const current: Login = { id: requestId, abort: new AbortController(), status: null };
+  const current: Login = { id: requestId, abort: new AbortController(), status: null, options };
   login = current;
   let value: Record<string, unknown> | null = null;
   try {
@@ -151,7 +152,14 @@ async function poll(deps: AppDeps, current: Login, account: SandboxAccount, { de
       if (!await reposPicked(current, token)) return end({ ...idle, state: "expired", message: "No repos were picked on GitHub. Try again. If your organization has to approve Cloudroom Agents, ask an owner first." });
       const entry = await sandboxGithubLogin(token);
       signal.throwIfAborted();
-      await cloudroom(deps).sandboxes.saveLogin("github", entry, { account, signal }, false, true);
+      await cloudroom(deps).sandboxes.saveLogin(
+        "github",
+        entry,
+        { account, signal },
+        false,
+        true,
+        current.options?.mode === "add" ? { accountMode: "add", envId: current.options.envId ?? null } : undefined,
+      );
       return end(null);
     }
     end({ ...idle, state: "expired", message: "The GitHub code expired. Try again." });

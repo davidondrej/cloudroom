@@ -19,10 +19,10 @@ export function resolveCliExecution(
   let args = ["apps/cli/dist/index.js", ...forwardedArgs];
   if (process.env.NODE_ENV !== "production") {
     const devEnv = resolveCurrentDevProcessEnv(repoRoot, process.env);
-    env.ROOM_SERVER_URL = process.env.ROOM_SERVER_URL ?? devEnv.BB_SERVER_URL;
+    env.ROOM_SERVER_URL = process.env.ROOM_SERVER_URL ?? devEnv.ROOM_SERVER_URL;
     env.ROOM_HOST_DAEMON_PORT =
-      process.env.ROOM_HOST_DAEMON_PORT ?? devEnv.BB_HOST_DAEMON_PORT;
-    env.ROOM_DATA_DIR = process.env.ROOM_DATA_DIR ?? devEnv.BB_DATA_DIR;
+      process.env.ROOM_HOST_DAEMON_PORT ?? devEnv.ROOM_HOST_DAEMON_PORT;
+    env.ROOM_DATA_DIR = process.env.ROOM_DATA_DIR ?? devEnv.ROOM_DATA_DIR;
     args = [
       "--conditions=source",
       "--import",

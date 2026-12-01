@@ -3,7 +3,7 @@ import type { ThreadEvent, ThreadEventWithItem } from "@cloudroom/domain";
 import { isThreadEventWithItem, parseNamespacedGlyph } from "@cloudroom/domain";
 import type { HostDaemonEventEnvelope } from "@cloudroom/host-daemon-contract";
 import { findPluginAgentTool } from "../services/plugins/plugin-agent-contributions.js";
-import { undeclaredIconProblem } from "@get-bb/plugin-sdk/internal/host-policy";
+import { undeclaredIconProblem } from "@cloudroom/plugin-sdk/internal/host-policy";
 import type { AppDeps } from "../types.js";
 
 export type PresentationIconValidationDeps = Pick<
@@ -11,7 +11,8 @@ export type PresentationIconValidationDeps = Pick<
   "db" | "logger" | "providerRegistry"
 >;
 
-const ROOM_TOOL_SERVER = "bb";
+const ROOM_TOOL_SERVER = "room";
+const LEGACY_TOOL_SERVER = "bb";
 
 interface PresentationIconSite {
   glyph: string;
@@ -38,7 +39,10 @@ function presentationIconSiteOf(
 
 function isRegisteredRoomToolIcon(site: PresentationIconSite): boolean {
   const { item } = site.event;
-  if (item.type !== "toolCall" || item.server !== ROOM_TOOL_SERVER) {
+  if (
+    item.type !== "toolCall" ||
+    (item.server !== ROOM_TOOL_SERVER && item.server !== LEGACY_TOOL_SERVER)
+  ) {
     return false;
   }
   const tool = findPluginAgentTool(item.tool);

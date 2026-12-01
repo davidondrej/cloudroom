@@ -2,7 +2,7 @@ import { useMemo, useState, type FormEvent } from "react";
 import {
   definePluginApp,
   type PluginPendingInteractionProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {

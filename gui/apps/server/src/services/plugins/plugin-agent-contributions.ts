@@ -1,6 +1,6 @@
 import type { ToolCallResponse } from "@cloudroom/domain";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
-import type { ExperimentalPluginProviderEnvContext } from "@get-bb/plugin-sdk";
+import type { ExperimentalPluginProviderEnvContext } from "@cloudroom/plugin-sdk";
 import type {
   PluginAgentConfigurationContext,
   PluginAgentToolContext,

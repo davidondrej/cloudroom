@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { handoffSchema, messageSchema, pageSchema, sharesRpcContract, STATE_CHANNEL, stateSchema, type SharedMessage, type SharesState } from "./contract.js";
 
@@ -19,7 +19,7 @@ function takeoverInput(handoff: z.infer<typeof handoffSchema>) {
   ];
 }
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   let state: SharesState | null = null;
   let repos = new Map<string, string>();
   let wake: (() => void) | null = null;

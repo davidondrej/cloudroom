@@ -5,7 +5,7 @@ import { WebSocket as NodeWebSocket, WebSocketServer } from "ws";
 import {
   createFakePluginHost,
   type FakePluginHost,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
 import { decodeFrame, encodeFrame, type Frame } from "@cloudroom/tunnel-contract";
 import {
   headersForLoopbackRequest,

@@ -313,7 +313,9 @@ export function createProjectsArea({ transport }: CreateSdkAreaArgs): ProjectsAr
         proj()[":id"].files.content.$get({ param: { id: projectId }, query }, ...withSignal(signal)),
       );
       const bytes = new Uint8Array(await res.arrayBuffer());
-      const enc = res.headers.get("x-bb-content-encoding");
+      const enc =
+        res.headers.get("x-room-content-encoding") ??
+        res.headers.get("x-bb-content-encoding");
       if (enc !== "utf8" && enc !== "base64") {
         throw new Error("Project file response is missing its content encoding");
       }

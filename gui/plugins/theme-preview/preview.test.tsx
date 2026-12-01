@@ -2,7 +2,7 @@
 
 import { cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { loadPluginApp, renderSlot } from "@cloudroom/plugin-sdk/testing/app";
 import { contrastGrade, wcagContrast } from "./src/contrast.js";
 
 if (typeof globalThis.ResizeObserver === "undefined") {

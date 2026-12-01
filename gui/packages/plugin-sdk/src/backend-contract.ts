@@ -24,7 +24,7 @@ import type {
 } from "@cloudroom/domain";
 import type { ProviderFork } from "@cloudroom/domain/provider-fork";
 import type {
-  BbSdk,
+  RoomSdk,
   PluginThreadMetadataListArgs,
   PluginThreadMetadataListResult,
   ThreadPluginMetadataArgs,
@@ -56,7 +56,7 @@ import type {
  * (apps/server/src/services/plugins/plugin-api.ts), which imports these
  * shapes so the contract and the implementation cannot drift. Plugin authors
  * import them type-only (`import type { BbPluginApi } from
- * "@get-bb/plugin-sdk"`); the import is erased when BB loads the file.
+ * "@cloudroom/plugin-sdk"`); the import is erased when BB loads the file.
  *
  * Runtime classes stay host-side. NeedsConfigurationError in particular is
  * matched by NAME, so plugin code needs no runtime import:
@@ -689,12 +689,28 @@ export interface MessageDispatchHookContext {
    * The thread that sent every message in this dispatch: a thread id, null
    * when none of them has a sender, or the literal `"mixed"` when the rows
    * disagree. A thread-start names its requesting thread; a message a human
-   * typed and a core-driven retry have no sender. Null therefore still means
-   * "nobody sent this" rather than "bb could not tell", so a handler may key
-   * a human-versus-agent policy on it; `queuedMessages` names each row's own
+   * typed, a CLI or API send with no thread context, and a core-driven retry
+   * have no sender. Null means no thread sent it, not that a person did: see
+   * `fromComposer`. `queuedMessages` names each row's own
    * sender. Thread ids are prefixed, so no id collides with `"mixed"`.
    */
   senderThreadId: string | "mixed" | null;
+  /**
+   * True when the Cloudroom app sent a follow-up through its message-box send:
+   * text typed in the message box, and also prompts some app buttons send
+   * for the person (Fix checks, Address review, and a side chat's Send to
+   * main thread from the full thread view; the same action from the side-chat
+   * panel reports false). Not proof the text was typed, and not a way to tell
+   * app buttons apart: don't rely on it for that. False for everything else,
+   * including `room-cli thread tell` with no thread context (also a null
+   * sender), retries, rows Teleport moved from Cloud, and a new thread's
+   * first message. For that first message, `origin` names the client only on
+   * the creation attempt; a later drain of it reports null `origin`
+   * and false `fromComposer`.
+   * Attribution only: the client says so, and any local process can send it,
+   * so it is not proof that a person approved anything.
+   */
+  fromComposer: boolean;
   /**
    * All queued rows this attempt is re-trying, in dispatch order. Empty for
    * an inline attempt. Each row retains its own content, author, and origin; `input`
@@ -725,8 +741,8 @@ export interface MessageDispatchHookContext {
   } | null;
   /**
    * How the dispatch was requested; null for internal/core-driven sends, which
-   * includes every follow-up, steer and retry. Persisted with the queued row,
-   * so a drained re-attempt reads what its first attempt read. For a grouped
+   * includes every follow-up, steer and retry. Set only on a thread's creation
+   * attempt: a drained re-attempt, even of that first message, reads null. For a grouped
    * dispatch, each field is its shared value or `"mixed"` when rows differ,
    * including a value versus null. Each queued row exposes its own origin.
    */
@@ -877,7 +893,7 @@ export interface PluginHttp {
    * - "local": Origin/Host must be a local BB app origin; non-GET requires
    *   content-type application/json (forces a CORS preflight).
    * - "token": requires the per-plugin token (`bb plugin token <id>`) via
-   *   the x-bb-plugin-token header or ?token=.
+   *   the x-room-plugin-token header or ?token=.
    * - "none": no checks — only for signature-verified webhooks.
    */
   route(
@@ -1425,7 +1441,7 @@ export interface PluginProviderOptionsContext {
    */
   promptMode?: "plan";
   /**
-   * This plugin's own settings values (`bb.settings.define`), read at call
+   * This plugin's own settings values (`room.settings.define`), read at call
    * time. Secret settings are omitted — provider options ride the daemon
    * wire and are persisted with the session, so a secret must never be
    * derived into them.
@@ -1648,7 +1664,7 @@ export interface PluginProviderDeclaration {
   experimental_nativeCommandRoots?: PluginProviderNativeRoots;
   /**
    * This plugin's `bb.host` entry implements
-   * `experimental_nativeRootsHostContract` (`@get-bb/plugin-sdk/host`): core
+   * `experimental_nativeRootsHostContract` (`@cloudroom/plugin-sdk/host`): core
    * calls `resolveNativeRoots({ cwd })` on the workspace host when it lists
    * commands or skills, and scans what comes back beside the declared roots.
    * This is where a provider's host-only knowledge goes — a config-moved
@@ -1942,7 +1958,7 @@ export interface PluginEvents {
 
 export interface PluginServerApi {
   /**
-   * The operator-configured public app URL from `BB_APP_URL`, or `null` when
+   * The operator-configured public app URL from `ROOM_APP_URL`, or `null` when
    * the operator has not configured one. This value is not bind-gated.
    */
   readonly experimental_appUrl: string | null;
@@ -2095,6 +2111,22 @@ export interface PluginAiServices {
    * when this plugin already registered the id.
    */
   register(declaration: PluginAiServiceDeclaration): { dispose(): void };
+  /**
+   * Answer one prompt with a JSON object, on the login the model's provider
+   * threads use. For text-only jobs like summaries: unlike a hidden thread,
+   * the model gets no tools, hooks, MCP servers or project instructions, and
+   * no transcript is kept. Rejects when the model cannot answer.
+   */
+  complete(args: {
+    readonly prompt: string;
+    /** A JSON Schema object the answer must match. */
+    readonly outputSchema: { [key: string]: JsonValue };
+    /** `<serviceId>/<model>`, like `claude-code/claude-haiku-5-5`. Defaults to the user's inference model. */
+    readonly model?: string;
+    readonly reasoningEffort?: "none" | "low" | "medium" | "high" | "xhigh";
+    /** Defaults to 30 seconds; at most 2 minutes. */
+    readonly timeoutMs?: number;
+  }): Promise<{ [key: string]: JsonValue }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2164,9 +2196,9 @@ export interface PluginStatusApi {
  * patch whose merged namespace would exceed 256 KiB fails with HTTP 413 and
  * leaves the namespace unchanged.
  */
-export type PluginBbSdk = Omit<BbSdk, "threads"> & {
+export type PluginRoomSdk = Omit<RoomSdk, "threads"> & {
   threads: Omit<
-    BbSdk["threads"],
+    RoomSdk["threads"],
     "getPluginMetadata" | "updatePluginMetadata" | "experimental_listPluginMetadata"
   > & {
     getPluginMetadata(
@@ -2182,15 +2214,32 @@ export type PluginBbSdk = Omit<BbSdk, "threads"> & {
         pluginId?: string;
       },
     ): Promise<ThreadPluginMetadataResult>;
+    /**
+     * Each of `threadIds` (1–200 per request) that exists and is not deleted,
+     * with `descendantIds` for every thread below it by `parentThreadId`,
+     * children first (empty for a leaf). Archived and hidden descendants are
+     * omitted unless `includeArchived` / `includeHidden` is true; threads below
+     * them are still returned. Deleted threads and unknown ids are omitted.
+     * Matches BB's method of the same name.
+     */
+    experimental_listDescendants(args: {
+      threadIds: readonly string[];
+      includeArchived?: boolean;
+      includeHidden?: boolean;
+      signal?: AbortSignal;
+    }): Promise<{ threads: { threadId: string; descendantIds: string[] }[] }>;
   };
 };
 
+/** @deprecated Use {@link PluginRoomSdk}. Kept for BB-compatible plugins. */
+export type PluginBbSdk = PluginRoomSdk;
+
 /**
  * The API object handed to a plugin's factory (design §4). Implemented by
- * the BB server; this contract is what plugin `server.ts` files compile
+ * the Cloudroom server; this contract is what plugin `server.ts` files compile
  * against.
  */
-export interface BbPluginApi {
+export interface RoomPluginApi {
   /** The plugin's own id (namespaces storage, routes, commands). */
   readonly pluginId: string;
   /** Leveled, plugin-scoped logger. */
@@ -2260,7 +2309,7 @@ export interface BbPluginApi {
    * Seeding `pluginMetadata` always attributes the new thread to this plugin,
    * overriding an explicit `origin` or `originPluginId`.
    */
-  readonly sdk: PluginBbSdk;
+  readonly sdk: PluginRoomSdk;
   /**
    * Register cleanup to run on reload/disable/shutdown. Hooks run LIFO.
    * The sanctioned place to clear timers and close connections.
@@ -2269,7 +2318,7 @@ export interface BbPluginApi {
   /**
    * Run a handler once, right after this plugin is installed and its server
    * entry has loaded: for example to pick its own sidebar slots with
-   * `bb.sdk.system.uiPreferences`. It does not run on update, reload,
+   * `room.sdk.system.uiPreferences`. It does not run on update, reload,
    * enable, or server restart, nor for bundled plugins; reinstalling after
    * removal runs it again. Register it while the entry loads. A handler that
    * throws is logged and the install still succeeds; the install waits at
@@ -2277,3 +2326,6 @@ export interface BbPluginApi {
    */
   onInstall(handler: () => void | Promise<void>): void;
 }
+
+/** @deprecated Use {@link RoomPluginApi}. Kept for BB-compatible plugins. */
+export type BbPluginApi = RoomPluginApi;

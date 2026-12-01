@@ -304,7 +304,7 @@ function MachineAccessDetails({
             ) : parseUrl((draft ?? value).trim())?.protocol === "http:" ? (
               <span className="text-warning-text">
                 Plain HTTP sends machine keys unencrypted, so adding machines
-                fails unless this server sets BB_ALLOW_INSECURE_SERVER_URL=1.
+                fails unless this server sets ROOM_ALLOW_INSECURE_SERVER_URL=1.
                 Use an https:// address.
               </span>
             ) : (

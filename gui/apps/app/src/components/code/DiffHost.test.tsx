@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ExperimentalDiffFullFileContents,
   PluginDiffRendererProps,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { defaultResolvedCodeTheme } from "@cloudroom/domain";
 import { applyResolvedCodeTheme } from "@/lib/code-theme";
 import {

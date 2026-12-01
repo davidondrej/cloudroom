@@ -171,6 +171,7 @@ function createService(args: {
   builtinName?: string;
   autoInstall?: boolean;
   defaultEnabled?: boolean;
+  official?: boolean;
   includeBuiltin?: boolean;
   pluginId?: string;
   rootDir?: string;
@@ -198,6 +199,7 @@ function createService(args: {
               autoInstall: args.autoInstall ?? true,
               rootDir: args.rootDir ?? fixtureRoot,
               defaultEnabled: args.defaultEnabled ?? true,
+              ...(args.official === undefined ? {} : { official: args.official }),
             },
           ],
     watchBuiltinPluginSources: args.watchBuiltinPluginSources,
@@ -267,12 +269,39 @@ describe("builtin plugin reconciliation", () => {
       expect(BUILTIN_PLUGINS.map((plugin) => plugin.name)).not.toContain(name);
     }
     expect(OFFICIAL_PLUGINS.every((plugin) => !plugin.autoInstall)).toBe(true);
+    const backupLogin = BUILTIN_PLUGINS.find(
+      (plugin) => plugin.name === "backup-login",
+    );
+    expect(backupLogin).toMatchObject({
+      pluginId: "backup-login",
+      autoInstall: true,
+      defaultEnabled: false,
+      official: false,
+    });
+  });
+
+  it("omits the Cloudroom Official publisher label for non-official bundled plugins", async () => {
+    service = createService({
+      dataDir: join(workDir, "data"),
+      db,
+      defaultEnabled: false,
+      official: false,
+    });
+    await service.start();
+    const listed = service.list();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({
+      id: "builtin-fixture",
+      enabled: false,
+      publisherLabel: null,
+    });
   });
 
   it("gives every builtin plugin a deliberate settings icon", async () => {
     const expectedIcons = new Map([
       ["cloudroom-guide", "Explore"],
       ["accounts", "Layers"],
+      ["backup-login", "DataTransfer"],
       ["ask-user-question", "MessageQuestion"],
       ["automations", "Repeat"],
       ["connect", "Smartphone"],
@@ -368,7 +397,7 @@ describe("builtin plugin reconciliation", () => {
     upsertInstalledPlugin(db, {
       id: "simple-notes",
       source: "builtin:docs",
-      provenance: { kind: "catalog", marketplace: "bb-official", entryId: "docs" },
+      provenance: { kind: "catalog", marketplace: "room-official", entryId: "docs" },
       sourceIntent: { kind: "builtin", name: "docs" },
       exactResolution: { kind: "builtin" },
       updateState: {

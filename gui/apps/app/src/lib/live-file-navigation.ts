@@ -1,8 +1,8 @@
-import type { ExperimentalFileLocation } from "@get-bb/plugin-sdk";
+import type { ExperimentalFileLocation } from "@cloudroom/plugin-sdk";
 export {
   normalizeExperimentalFileOpenOptions,
   normalizeExperimentalLiveFileTarget,
-} from "@get-bb/plugin-sdk/internal/file-navigation-validation";
+} from "@cloudroom/plugin-sdk/internal/file-navigation-validation";
 import type { FilePreviewLineRange } from "@cloudroom/client-core";
 
 export function getExperimentalFileLocationStart(

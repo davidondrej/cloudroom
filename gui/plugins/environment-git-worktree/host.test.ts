@@ -14,10 +14,10 @@ import fsPromises, {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+import { experimental_createHostEntryHarness } from "@cloudroom/plugin-sdk/testing/host";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWorktreeHostEntry } from "./host.js";
-import { withWorktreeMetadataLock } from "bb-environment-provider-host/locks";
+import { withWorktreeMetadataLock } from "room-environment-provider-host/locks";
 import { allowLongPaths } from "./host/worktree.js";
 
 const execFileAsync = promisify(execFile);

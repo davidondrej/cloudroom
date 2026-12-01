@@ -67,6 +67,7 @@ async function readServerBrokerDescriptor(args: {
   );
   const dataDirs = new Set([
     args.dataDir,
+    join(args.homeDir, ".cloudroom-machines", serverHost),
     join(args.homeDir, ".bb-machines", serverHost),
   ]);
   for (const dataDir of dataDirs) {

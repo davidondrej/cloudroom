@@ -243,7 +243,7 @@ export class CloudMessaging {
       });
     }
     if (created && sandbox) {
-      this.rt.sandboxes.firstWakeHints(thread.id, { ...(request.cloudTarget ? { target: request.cloudTarget } : {}), launch: request.origin, ...(request.launcherThreadId ? { launcher: request.launcherThreadId } : {}), harness: thread.providerId });
+      this.rt.sandboxes.firstWakeHints(thread.id, { ...(request.cloudTarget ? { target: request.cloudTarget } : {}), ...(request.cloudEnvironmentId ? { environment_id: request.cloudEnvironmentId } : {}), launch: request.origin, ...(request.launcherThreadId ? { launcher: request.launcherThreadId } : {}), harness: thread.providerId });
     }
     this.rt.notify(thread.id, ["client/turn/requested", "system/thread-provisioning"]);
     void this.statusPreviews.selectOnboardingProject(project.id).catch(() => {});

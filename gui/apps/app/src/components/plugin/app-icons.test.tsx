@@ -4,8 +4,8 @@ import { useState } from "react";
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { Icon, preloadExtendedIcons } from "@cloudroom/shared-ui/icon";
-import { collectPluginAppRegistrations } from "@get-bb/plugin-sdk/internal/plugin-app-collector";
-import type { ExperimentalIconRegistration } from "@get-bb/plugin-sdk/app";
+import { collectPluginAppRegistrations } from "@cloudroom/plugin-sdk/internal/plugin-app-collector";
+import type { ExperimentalIconRegistration } from "@cloudroom/plugin-sdk/app";
 import {
   beginPluginSlotBatch,
   getPluginSlotSnapshot,

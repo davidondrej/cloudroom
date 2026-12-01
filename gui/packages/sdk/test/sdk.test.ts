@@ -2157,7 +2157,7 @@ describe("@cloudroom/sdk", () => {
               name: "local-skill",
               description: null,
               provider: null,
-              scope: "bb-user",
+              scope: "room-user",
               pluginId: null,
               filePath: "/skills/local-skill/SKILL.md",
               manageable: true,

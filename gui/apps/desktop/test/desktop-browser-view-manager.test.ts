@@ -1976,7 +1976,7 @@ describe("DesktopBrowserViewManager", () => {
     await mkdir(join(root, "Partitions", "bb-browser"));
     createDesktopBrowserViewManager({ sessionDataPath: root });
     await vi.waitFor(async () =>
-      expect(await readdir(join(root, "Partitions"))).toEqual(["bb-browser"]),
+      expect(await readdir(join(root, "Partitions"))).toEqual(["room-browser"]),
     );
     await rm(root, { recursive: true, force: true });
   });

@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { isReviewThread, migrations, releaseSignInHolds } from "./data.js";
 import { ingestLegacyImport } from "./legacy-import.js";
 import { pluginDataDirFromDb } from "./path.js";
@@ -23,7 +23,7 @@ function resolveServerUrl(): string {
   return process.env.ROOM_SERVER_URL?.trim() || "http://127.0.0.1:39886";
 }
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   const db = room.storage.database();
   room.storage.migrate(db, migrations);
   const pluginDataDir = pluginDataDirFromDb(db);

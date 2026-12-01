@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import registerFileEditor from "./server.js";
 
 function createTestHost(executionTarget: "local" | "cloud" = "local") {

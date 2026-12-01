@@ -82,7 +82,7 @@ const GITHUB_PLUGIN = makePluginListItem({
 
 const GITHUB_CATALOG_ENTRY = {
   entryId: "github",
-  marketplace: "bb-official",
+  marketplace: "room-official",
   pluginId: "github",
   displayName: "GitHub",
   description: "Browse GitHub issues and pull requests in BB.",
@@ -95,7 +95,7 @@ const GITHUB_CATALOG_ENTRY = {
   source: "builtin:github",
   repositoryUrl: null,
   marketplaceDisplayName: "Cloudroom Official",
-  publisherKey: "bb-official",
+  publisherKey: "room-official",
   publisherLabel: "Cloudroom Official",
   official: true,
   author: null,
@@ -527,7 +527,7 @@ describe("PluginDetail official catalog lifecycle", () => {
       source: "builtin:automations",
       provenance: "builtin" as const,
       catalogEntryId: null,
-      publisherKey: "bb-official",
+      publisherKey: "room-official",
       publisherLabel: "Cloudroom Official",
     };
     const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
@@ -870,7 +870,7 @@ describe("Cloudroom Official plugin detail routing", () => {
     );
     expect(await screen.findByText("GitHub", { selector: "h1" })).toBeTruthy();
     expect(screen.getByTestId("route-search").textContent).toBe(
-      "?query=git&marketplace=bb-official",
+      "?query=git&marketplace=room-official",
     );
     fireEvent.click(screen.getByRole("button", { name: "Browse plugins" }));
     await waitFor(() => {
@@ -916,7 +916,7 @@ describe("Cloudroom Official plugin detail routing", () => {
               plugins: [
                 {
                   ...GITHUB_PLUGIN,
-                  catalogMarketplaceName: "bb-official",
+                  catalogMarketplaceName: "room-official",
                   iconUrl: null,
                   screenshots: [],
                   collections: [],
@@ -992,7 +992,7 @@ describe("Cloudroom Official plugin detail routing", () => {
       );
     });
     expect(screen.getByTestId("route-search").textContent).toBe(
-      "?marketplace=bb-official",
+      "?marketplace=room-official",
     );
     expect(
       await screen.findByText("Automations", { selector: "h1" }),
@@ -1025,7 +1025,7 @@ describe("Cloudroom Official plugin detail routing", () => {
             ? [
                 {
                   ...GITHUB_PLUGIN,
-                  catalogMarketplaceName: "bb-official",
+                  catalogMarketplaceName: "room-official",
                   iconUrl: null,
                   screenshots: [],
                   collections: [],
@@ -1076,7 +1076,7 @@ describe("Cloudroom Official plugin detail routing", () => {
       new URLSearchParams(
         screen.getByTestId("route-search").textContent ?? "",
       ).get("author"),
-    ).toBe("11:bb-official:github:cloudroom-dev");
+    ).toBe("11:room-official:github:cloudroom-dev");
   });
 });
 
@@ -1301,7 +1301,7 @@ describe("PluginDetail runtime health", () => {
       source: "builtin:github",
       provenance: "builtin" as const,
       catalogEntryId: null,
-      publisherKey: "bb-official",
+      publisherKey: "room-official",
       publisherLabel: "Cloudroom Official",
       status,
       statusDetail: "The runtime reported a problem.",

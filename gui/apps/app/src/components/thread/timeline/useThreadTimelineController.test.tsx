@@ -26,7 +26,7 @@ import {
   BottomAnchorContext,
   type BottomAnchorContextValue,
 } from "@/components/ui/bottom-anchored-scroll-body.js";
-import { BbHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/sdk";
 import { OPTIMISTIC_TIMELINE_ROW_ID_PREFIX } from "@cloudroom/client-core";
 import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
@@ -122,8 +122,8 @@ function rowIds(controller: UseThreadTimelineControllerResult): string[] {
   return controller.timelineRows.map((row) => row.id);
 }
 
-function makeServerError(): BbHttpError {
-  return new BbHttpError({
+function makeServerError(): RoomHttpError {
+  return new RoomHttpError({
     body: null,
     code: null,
     message: "Server error",
@@ -176,7 +176,7 @@ async function renderControllerWithPendingOlderPage() {
       await olderRequest;
     });
   };
-  const failOlderPage = async (error: BbHttpError) => {
+  const failOlderPage = async (error: RoomHttpError) => {
     olderPage.reject(error);
     await act(async () => {
       await expect(olderRequest).rejects.toBe(error);
@@ -633,7 +633,7 @@ describe("useThreadTimelineController", () => {
     );
 
     await waitFor(() => {
-      expect(result.current.timelineError).toBeInstanceOf(BbHttpError);
+      expect(result.current.timelineError).toBeInstanceOf(RoomHttpError);
     });
 
     startTimelineRefetch(queryClient);
@@ -749,7 +749,7 @@ describe("useThreadTimelineController", () => {
         }),
       )
       .mockRejectedValueOnce(
-        new BbHttpError({
+        new RoomHttpError({
           body: null,
           code: "invalid_request",
           message: "Stale timeline cursor",

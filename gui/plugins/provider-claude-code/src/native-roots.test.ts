@@ -4,7 +4,7 @@ import path from "node:path";
 import type {
   ExperimentalClaudePluginRoots,
   ExperimentalVendorPluginRoots,
-} from "@get-bb/plugin-sdk/host";
+} from "@cloudroom/plugin-sdk/host";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   filterClaudeNativeRoots,

@@ -1,14 +1,14 @@
 {
   "$schema": "https://turbo.build/schema.json",
   "globalDependencies": [".bun-version"],
-  "globalEnv": ["BB_BUILD_TOOLCHAIN"],
+  "globalEnv": ["ROOM_BUILD_TOOLCHAIN"],
   "tasks": {
     "@cloudroom/db#db:generate": { "cache": false },
     "@cloudroom/desktop#smoke:browser-broker": {
       "cache": false,
       "dependsOn": [
         "@cloudroom/templates#generate:templates",
-        "@get-bb/plugin-sdk#build:types",
+        "@cloudroom/plugin-sdk#build:types",
         "@cloudroom/cli#build"
       ],
       "outputs": []
@@ -135,7 +135,7 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/build-utils.mjs",
         "$TURBO_ROOT$/scripts/build-node-entry.mjs",
-        "$TURBO_ROOT$/packages/bb-app/package.json"
+        "$TURBO_ROOT$/packages/room-runtime/package.json"
       ],
       "outputs": ["dist/**"]
     },
@@ -162,7 +162,7 @@
       ],
       "outputs": ["dist/**"]
     },
-    "bb-app#build": {
+    "room-runtime#build": {
       "cache": false,
       "dependsOn": [
         "@cloudroom/app#build",
@@ -171,14 +171,14 @@
         "@cloudroom/host-daemon#build",
         "@cloudroom/cli#build",
         "@cloudroom/sdk#build",
-        "@get-bb/plugin-sdk#build"
+        "@cloudroom/plugin-sdk#build"
       ],
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/packages/bb-app/package.json",
-        "$TURBO_ROOT$/packages/bb-app/scripts/**",
-        "$TURBO_ROOT$/packages/bb-app/src/**",
-        "$TURBO_ROOT$/packages/bb-app/tsconfig.json",
+        "$TURBO_ROOT$/packages/room-runtime/package.json",
+        "$TURBO_ROOT$/packages/room-runtime/scripts/**",
+        "$TURBO_ROOT$/packages/room-runtime/src/**",
+        "$TURBO_ROOT$/packages/room-runtime/tsconfig.json",
         "$TURBO_ROOT$/packages/sdk/package.json",
         "$TURBO_ROOT$/packages/sdk/src/**",
         "$TURBO_ROOT$/packages/sdk/tsconfig.json",
@@ -190,15 +190,15 @@
       ],
       "outputs": ["app/**", "dist/**", "host-daemon/**", "server/**"]
     },
-    "bb-app#build:host": {
+    "room-runtime#build:host": {
       "dependsOn": ["@cloudroom/host-daemon#build"],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/apps/host-daemon/dist/**",
-        "$TURBO_ROOT$/packages/bb-app/package.json",
-        "$TURBO_ROOT$/packages/bb-app/scripts/build-host.mjs",
-        "$TURBO_ROOT$/packages/bb-app/src/**",
-        "$TURBO_ROOT$/packages/bb-app/tsconfig.json",
+        "$TURBO_ROOT$/packages/room-runtime/package.json",
+        "$TURBO_ROOT$/packages/room-runtime/scripts/build-host.mjs",
+        "$TURBO_ROOT$/packages/room-runtime/src/**",
+        "$TURBO_ROOT$/packages/room-runtime/tsconfig.json",
         "$TURBO_ROOT$/packages/config/package.json",
         "$TURBO_ROOT$/packages/config/src/**",
         "$TURBO_ROOT$/packages/config/tsconfig.json",
@@ -207,19 +207,19 @@
       ],
       "outputs": ["host-package/**"]
     },
-    "bb-plugin-tasks#build": {
-      // The tasks plugin's app bundle imports the @get-bb/plugin-sdk root at
+    "room-plugin-tasks#build": {
+      // The tasks plugin's app bundle imports the @cloudroom/plugin-sdk root at
       // runtime (shared RPC contract), so the SDK dist must exist first.
-      "dependsOn": ["topo", "@get-bb/plugin-sdk#build"]
+      "dependsOn": ["topo", "@cloudroom/plugin-sdk#build"]
     },
     "@cloudroom/desktop#build": {
       "cache": false,
-      "dependsOn": ["bb-app#build", "topo"],
-      "env": ["BB_CLOUDROOM_STAMP", "BB_DESKTOP_RELEASE_CHANNEL"],
+      "dependsOn": ["room-runtime#build", "topo"],
+      "env": ["ROOM_CLOUDROOM_STAMP", "ROOM_DESKTOP_RELEASE_CHANNEL"],
       "inputs": [
         "$TURBO_DEFAULT$",
         ".cloudroom-version",
-        "$TURBO_ROOT$/packages/bb-app/package.json",
+        "$TURBO_ROOT$/packages/room-runtime/package.json",
         "$TURBO_ROOT$/packages/plugin-sdk/package.json",
         "$TURBO_ROOT$/pnpm-lock.yaml",
         "$TURBO_ROOT$/pnpm-workspace.yaml",
@@ -236,19 +236,19 @@
       ]
     },
     "@cloudroom/desktop#desktop:build": {
-      "dependsOn": ["bb-app#build", "@cloudroom/desktop#build"],
+      "dependsOn": ["room-runtime#build", "@cloudroom/desktop#build"],
       "cache": false,
       "outputs": ["release.noindex/**"],
       "passThroughEnv": ["*"]
     },
     "@cloudroom/desktop#desktop:build:linux": {
-      "dependsOn": ["bb-app#build", "@cloudroom/desktop#build"],
+      "dependsOn": ["room-runtime#build", "@cloudroom/desktop#build"],
       "cache": false,
       "outputs": ["release.noindex/**"],
       "passThroughEnv": ["*"]
     },
     "@cloudroom/desktop#desktop:build:win": {
-      "dependsOn": ["bb-app#build", "@cloudroom/desktop#build"],
+      "dependsOn": ["room-runtime#build", "@cloudroom/desktop#build"],
       "cache": false,
       "outputs": ["release.noindex/**"],
       "passThroughEnv": ["*"]
@@ -265,7 +265,7 @@
     "@cloudroom/desktop#smoke:packaged-npm": {
       "cache": false,
       "outputs": [],
-      "passThroughEnv": ["BB_DESKTOP_RELEASE_CHANNEL"]
+      "passThroughEnv": ["ROOM_DESKTOP_RELEASE_CHANNEL"]
     },
     "@cloudroom/desktop#package": {
       "dependsOn": [],
@@ -291,13 +291,13 @@
       "passThroughEnv": ["*"]
     },
     "@cloudroom/desktop#dev": {
-      "dependsOn": ["bb-app#build"],
+      "dependsOn": ["room-runtime#build"],
       "cache": false,
       "persistent": true,
       "passThroughEnv": ["*"]
     },
     "@cloudroom/desktop#start": {
-      "dependsOn": ["bb-app#build"],
+      "dependsOn": ["room-runtime#build"],
       "cache": false,
       "persistent": true,
       "passThroughEnv": ["*"]
@@ -334,13 +334,13 @@
     "@cloudroom/server#dev": {
       // The server installs first-party provider plugins during startup and
       // builds their host artifacts. Those builds resolve the published
-      // `@get-bb/plugin-sdk/provider-bridge` entry from the SDK dist, so a
+      // `@cloudroom/plugin-sdk/provider-bridge` entry from the SDK dist, so a
       // clean worktree must build that runtime before the server starts.
       "dependsOn": [
         "@cloudroom/server#generate:official-marketplace",
         "@cloudroom/templates#generate:templates",
         "@cloudroom/plugin-build#generate",
-        "@get-bb/plugin-sdk#build:runtime"
+        "@cloudroom/plugin-sdk#build:runtime"
       ],
       "cache": false,
       "persistent": true,
@@ -415,11 +415,11 @@
     },
     "@cloudroom/server#topo": {
       "dependsOn": ["^topo", "@cloudroom/server#generate:official-marketplace"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/../core/integrations/bb/client.ts", "$TURBO_ROOT$/vitest.shared.ts"]
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/../core/integrations/client/client.ts", "$TURBO_ROOT$/vitest.shared.ts"]
     },
     // The SDK imports Core's Command Guard, so every task that resolves the SDK's
     // sources hashes it.
-    "@get-bb/plugin-sdk#topo": {
+    "@cloudroom/plugin-sdk#topo": {
       "dependsOn": ["^topo"],
       "inputs": [
         "$TURBO_DEFAULT$",
@@ -439,9 +439,9 @@
         "$TURBO_ROOT$/packages/domain/src/plugin-manifest.ts",
         "$TURBO_ROOT$/plugins/*/package.json",
         "$TURBO_ROOT$/plugins/*/PLUGIN_OVERVIEW.md",
-        "$TURBO_ROOT$/plugins/bb-official.json"
+        "$TURBO_ROOT$/plugins/room-official.json"
       ],
-      "outputs": ["src/generated/bb-official-marketplace/marketplace.json"]
+      "outputs": ["src/generated/room-official-marketplace/marketplace.json"]
     },
     "@cloudroom/templates#generate:templates": {
       "dependsOn": [],
@@ -503,7 +503,7 @@
     },
     "@cloudroom/plugin-build#typecheck": {
       "dependsOn": ["topo"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/bb-app/package.json"]
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/room-runtime/package.json"]
     },
     "@cloudroom/scripts#typecheck": {
       "dependsOn": ["topo"],
@@ -513,7 +513,7 @@
     // bundles for `bb plugin types` on vendored-layout plugins; see
     // scripts/bundle-manifest.mjs and packages/templates/src/plugin-sdk-dts.ts.
     "@cloudroom/host-daemon#build": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"],
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/package.json",
@@ -533,7 +533,7 @@
     "@cloudroom/cli#test": {
       "dependsOn": [
         "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build:types",
+        "@cloudroom/plugin-sdk#build:types",
         "topo"
       ],
       "inputs": [
@@ -543,10 +543,10 @@
       ]
     },
     // Integration tests typecheck without the `source` condition, so
-    // @get-bb/plugin-sdk (reached through apps/server sources) resolves to the
+    // @cloudroom/plugin-sdk (reached through apps/server sources) resolves to the
     // package's published `types`: bundled-types/.
     "@cloudroom/integration-tests#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"],
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/apps/server/package.json",
@@ -609,19 +609,19 @@
       ]
     },
     // syncPluginTypes reads packages/plugin-sdk/bundled-types at runtime, and
-    // plugin-scaffold-external packs @get-bb/plugin-sdk (prepack rebuilds its
+    // plugin-scaffold-external packs @cloudroom/plugin-sdk (prepack rebuilds its
     // dist), so the SDK build is a dependency.
     "@cloudroom/templates#test": {
       "dependsOn": [
         "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build",
+        "@cloudroom/plugin-sdk#build",
         "topo"
       ],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/vitest.shared.ts"]
     },
     // Installs first-party provider plugins, which makes the plugin runtime
     // build their host artifacts. esbuild resolves the plugin sources'
-    // `@get-bb/plugin-sdk/provider-bridge` import through the package export
+    // `@cloudroom/plugin-sdk/provider-bridge` import through the package export
     // map to `packages/plugin-sdk/dist/provider-bridge.js` — the `source`
     // condition that lets vitest read `src/` does not apply inside that
     // bundling step — so the SDK dist must exist before the suite runs.
@@ -630,7 +630,7 @@
       "dependsOn": [
         "@cloudroom/agent-runtime#generate:test-bridges",
         "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build",
+        "@cloudroom/plugin-sdk#build",
         "topo"
       ],
       "inputs": [
@@ -650,7 +650,7 @@
     "@cloudroom/host-daemon#test": {
       "dependsOn": [
         "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build",
+        "@cloudroom/plugin-sdk#build",
         "topo"
       ],
       "inputs": [
@@ -661,16 +661,16 @@
       ]
     },
     // The provider-corpus gates read a private corpus through
-    // BB_PROVIDER_CORPUS_DIR and write snapshots next to it, so the task is
+    // ROOM_PROVIDER_CORPUS_DIR and write snapshots next to it, so the task is
     // uncacheable and must see those two variables (strict env mode strips
     // everything undeclared). Without the variable the suites skip.
     "@cloudroom/server#test:provider-corpus": {
       "dependsOn": ["//#ensure-native-modules", "topo"],
       "cache": false,
       "passThroughEnv": [
-        "BB_PROVIDER_CORPUS_DIR",
-        "BB_PROVIDER_CORPUS_SNAPSHOT",
-        "BB_PROVIDER_CORPUS_ROW_CLASSES"
+        "ROOM_PROVIDER_CORPUS_DIR",
+        "ROOM_PROVIDER_CORPUS_SNAPSHOT",
+        "ROOM_PROVIDER_CORPUS_ROW_CLASSES"
       ]
     },
     // Builds real plugin host artifacts (the builtin artifacts suite, plus the
@@ -679,7 +679,7 @@
     "@cloudroom/plugin-build#test": {
       "dependsOn": [
         "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build",
+        "@cloudroom/plugin-sdk#build",
         "topo"
       ],
       // The SVG validator suite reads every first-party branding SVG.
@@ -723,7 +723,7 @@
     "@cloudroom/agent-runtime#test:integration": {
       "dependsOn": [
         "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build",
+        "@cloudroom/plugin-sdk#build",
         "topo"
       ],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/vitest.shared.ts"]
@@ -735,11 +735,11 @@
     },
     // Boots the real server, which installs the first-party provider plugins
     // and builds their host artifacts; those bundles resolve
-    // `@get-bb/plugin-sdk/provider-bridge` to the SDK dist.
+    // `@cloudroom/plugin-sdk/provider-bridge` to the SDK dist.
     "@cloudroom/integration-tests#test": {
       "dependsOn": [
         "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build",
+        "@cloudroom/plugin-sdk#build",
         "topo"
       ],
       "inputs": [
@@ -762,7 +762,7 @@
     "@cloudroom/integration-tests#test:smoke": {
       "dependsOn": [
         "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build",
+        "@cloudroom/plugin-sdk#build",
         "topo"
       ],
       "inputs": [
@@ -786,7 +786,7 @@
       "dependsOn": [
         "//#ensure-native-modules",
         "@cloudroom/agent-runtime#test:integration",
-        "@get-bb/plugin-sdk#build",
+        "@cloudroom/plugin-sdk#build",
         "topo"
       ],
       "inputs": [
@@ -805,30 +805,30 @@
     // into vendored-layout plugins. ~20s (rollup-plugin-dts), so only real
     // consumers depend on it. Generated modules are excluded from the hash:
     // they are derived from sources already hashed here.
-    "@get-bb/plugin-sdk#build:types": {
+    "@cloudroom/plugin-sdk#build:types": {
       "dependsOn": ["topo"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/scripts/build-utils.mjs"],
       "outputs": ["bundled-types/**"]
     },
     // `build` = runtime dist + types (prepack runs both outside turbo).
-    "@get-bb/plugin-sdk#build": {
-      "dependsOn": ["topo", "@get-bb/plugin-sdk#build:types"],
+    "@cloudroom/plugin-sdk#build": {
+      "dependsOn": ["topo", "@cloudroom/plugin-sdk#build:types"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/scripts/build-utils.mjs"],
       "outputs": ["dist/**"]
     },
-    "@get-bb/plugin-sdk#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "@cloudroom/plugin-sdk#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     // Several suites read bundled-types/*.d.ts from disk.
-    "@get-bb/plugin-sdk#test": {
+    "@cloudroom/plugin-sdk#test": {
       "dependsOn": [
         "//#ensure-native-modules",
-        "@get-bb/plugin-sdk#build:types",
+        "@cloudroom/plugin-sdk#build:types",
         "topo"
       ],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/vitest.shared.ts"]
     },
-    "@get-bb/plugin-sdk#build:runtime": {
+    "@cloudroom/plugin-sdk#build:runtime": {
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/scripts/build-utils.mjs"],
       "outputs": ["dist/**"],
       "dependsOn": ["topo"]
@@ -836,154 +836,157 @@
     // ---- In-repo plugins typecheck against the SDK's bundled .d.ts ----------
     // Either through a tsconfig `paths` map or through the workspace symlink's
     // package `types` field; both land on bundled-types/, a build output.
-    "bb-plugin-composer-customization#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-composer-customization#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-plugin-api-docs#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-plugin-api-docs#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-echo-provider#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-echo-provider#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-scripted-echo-provider#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-scripted-echo-provider#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-replacement-lab-alpha#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-replacement-lab-alpha#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-replacement-lab-beta#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-replacement-lab-beta#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-sidebar-navigation#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-sidebar-navigation#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-thread-chat-demo#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-thread-chat-demo#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-ask-user-question#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-ask-user-question#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-accounts#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-accounts#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-automations#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-automations#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-environment-project-checkout#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-environment-project-checkout#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-environment-git-worktree#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-environment-git-worktree#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-environment-personal-workspace#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-environment-personal-workspace#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-connect#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-connect#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-cloudroom-guide#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-cloudroom-guide#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-director#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-director#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-custom-instructions#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-custom-instructions#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-github#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-github#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-inline-vis#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-inline-vis#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-push-notifications#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-push-notifications#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-keep-awake#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-keep-awake#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-repo-sync#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-backup-login#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-gpu#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-repo-sync#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-computer-use#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-gpu#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-machine-ssh#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-computer-use#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-monaco-editor#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-machine-ssh#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-pdf-preview#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-monaco-editor#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-plugin-api-tester#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-pdf-preview#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-provider-acp#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-plugin-api-tester#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-provider-claude-code#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-provider-acp#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-provider-codex#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-provider-claude-code#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-provider-pi#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-provider-codex#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-provider-cloudroom-agent#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-provider-pi#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-provider-usage#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"],
+    "room-plugin-provider-cloudroom-agent#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
+    "room-plugin-provider-usage#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/app/.ladle/**"]
     },
-    "bb-plugin-provider-retry#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-provider-retry#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-internet-watch#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-internet-watch#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-organization#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-organization#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-shared-projects#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-shared-projects#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-time-in-cloudroom#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-time-in-cloudroom#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-snippets#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-snippets#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-wallpaper#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-wallpaper#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-secrets#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-secrets#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-scheduled-send#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-scheduled-send#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-drafts#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-drafts#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-side-chat#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-side-chat#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-theme-preview#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-theme-preview#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "bb-plugin-tasks#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"],
+    "room-plugin-tasks#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/db/src/**"]
     },
-    "bb-plugin-workflows#typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"]
+    "room-plugin-workflows#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     "@cloudroom/plugin-registry#typecheck": {
       "dependsOn": ["topo"],

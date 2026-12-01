@@ -11,7 +11,7 @@ import {
 import type { AvailableModel, ProviderInfo, ReasoningLevel } from "@cloudroom/domain";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import type { SystemExecutionOptionsResponse } from "@cloudroom/server-contract";
-import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk";
+import type { ExperimentalProviderModelPickerValue } from "@cloudroom/plugin-sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { systemExecutionOptionsQueryKey } from "@/hooks/queries/query-keys";
 import {

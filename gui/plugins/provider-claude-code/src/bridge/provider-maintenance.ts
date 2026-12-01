@@ -32,7 +32,7 @@ import {
   experimental_resolveExecutablePath as resolveExecutablePath,
   experimental_spawnPortableProcess as spawnPortableProcess,
   experimental_versionFrom as versionFrom,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import { fetchWithProxyFallback } from "./proxy-fallback.js";
 
@@ -228,7 +228,7 @@ const claudeAccountSchema = z.object({
 
 export function claudeExecutable(): string {
   return (
-    process.env.BB_CLAUDE_CODE_EXECUTABLE?.trim() ||
+    process.env.ROOM_CLAUDE_CODE_EXECUTABLE?.trim() ||
     findCliExecutable("claude") ||
     "claude"
   );

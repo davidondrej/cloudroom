@@ -16,8 +16,8 @@ import {
 } from "react";
 import { act, render, type RenderResult } from "@testing-library/react";
 import {
-  type BbContext,
-  type BbNavigate,
+  type RoomContext,
+  type RoomNavigate,
   type BranchesState,
   type ComposerCustomization,
   type ComposerAttachment,
@@ -67,7 +67,7 @@ import {
   type PluginSidebarThreadShortcut,
   type PluginSidebarThreadSplit,
   type PluginProvidersState,
-  type PluginBrowserBbSdk,
+  type PluginBrowserRoomSdk,
   type PluginSidebarThreadsState,
   type PluginSourceCodeRendererRegistration,
   type PluginThreadHeaderActionRegistration,
@@ -106,7 +106,7 @@ import {
   type DiffProps,
   type SourceCodeProps,
   type JsonValue,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { isComposerDraftEmpty } from "../internal/composer-view.js";
 import {
   appendComposerDraft,
@@ -124,14 +124,14 @@ import {
 } from "../internal/plugin-app-collector.js";
 
 /**
- * `@get-bb/plugin-sdk/testing/app` — the frontend plugin test harness. Tests a
+ * `@cloudroom/plugin-sdk/testing/app` — the frontend plugin test harness. Tests a
  * plugin's `app.tsx` source directly under vitest + jsdom, without the bb
  * host or the esbuild bundle:
  *
  * - {@link installTestPluginRuntime} fills `globalThis.__bbPluginRuntime.
- *   pluginSdkApp` with a test implementation of the `@get-bb/plugin-sdk/app`
+ *   pluginSdkApp` with a test implementation of the `@cloudroom/plugin-sdk/app`
  *   surface (the same seam `bb plugin build` shims to the real app). The
- *   `@get-bb/plugin-sdk/app` exports look the runtime up when they are called
+ *   `@cloudroom/plugin-sdk/app` exports look the runtime up when they are called
  *   or rendered, so import order does not matter: install the runtime any time
  *   before the first hook runs ({@link loadPluginApp} and {@link renderSlot}
  *   install it for you).
@@ -173,12 +173,12 @@ type PluginSdkFakeTree<T> = {
  * methods the slot calls; a call to anything else throws with the missing
  * dot-path so the test fails loudly instead of returning undefined.
  */
-export type PluginSdkTestFakes = PluginSdkFakeTree<PluginBrowserBbSdk>;
+export type PluginSdkTestFakes = PluginSdkFakeTree<PluginBrowserRoomSdk>;
 export type NavigateCall =
   | {
       method: "toThread";
       threadId: string;
-      options?: Parameters<BbNavigate["toThread"]>[1];
+      options?: Parameters<RoomNavigate["toThread"]>[1];
     }
   | { method: "toProject"; projectId: string }
   | {
@@ -188,11 +188,11 @@ export type NavigateCall =
     }
   | {
       method: "toCompose";
-      options?: Parameters<BbNavigate["toCompose"]>[0];
+      options?: Parameters<RoomNavigate["toCompose"]>[0];
     }
   | {
       method: "openThreadPanel";
-      options: Parameters<BbNavigate["openThreadPanel"]>[0];
+      options: Parameters<RoomNavigate["openThreadPanel"]>[0];
     }
   | { method: "openUrl"; url: string }
   | { method: "experimental_openAddProject" }
@@ -206,7 +206,7 @@ export type NavigateCall =
     }
   | {
       method: "experimental_openTerminal";
-      options: Parameters<BbNavigate["experimental_openTerminal"]>[0];
+      options: Parameters<RoomNavigate["experimental_openTerminal"]>[0];
     };
 
 export interface ExperimentalFixedTabOpenCall {
@@ -275,10 +275,10 @@ interface SlotEnv {
   realtimeHandlers: Map<string, Set<(payload: unknown) => void>>;
   realtimeConnection: TestRealtimeConnectionStore;
   settingsState: PluginSettingsState;
-  bbContext: BbContext;
+  bbContext: RoomContext;
   pluginId: string;
   questionFormHost: ExperimentalQuestionFormHost;
-  navigate: BbNavigate;
+  navigate: RoomNavigate;
   navigateCalls: NavigateCall[];
   appPanel: ExperimentalAppPanel;
   experimental_fixedTabOpenCalls: ExperimentalFixedTabOpenCall[];
@@ -297,7 +297,7 @@ interface SlotEnv {
   sidebarShortcuts: ReadonlyMap<string, PluginSidebarThreadShortcut>;
   sidebarSplitLayout: PluginSidebarSplitLayout | null;
   environmentProviders: PluginEnvironmentProvidersState;
-  sdk: PluginBrowserBbSdk;
+  sdk: PluginBrowserRoomSdk;
   sdkCalls: SdkCall[];
   providers: PluginProvidersState;
   codeTheme: PluginCodeThemeState;
@@ -414,8 +414,8 @@ function createSdkFakeNode(
 function createSdkFake(
   fakes: PluginSdkTestFakes,
   calls: SdkCall[],
-): PluginBrowserBbSdk {
-  return createSdkFakeNode(fakes, "", calls) as PluginBrowserBbSdk;
+): PluginBrowserRoomSdk {
+  return createSdkFakeNode(fakes, "", calls) as PluginBrowserRoomSdk;
 }
 
 function TestThreadTitle({ threadId }: { threadId: string }) {
@@ -650,7 +650,7 @@ function useSlotEnv(hook: string): SlotEnv {
   const env = useContext(SlotEnvContext);
   if (!env) {
     throw new Error(
-      `${hook}() needs the test slot environment — mount the component via renderSlot(...) from @get-bb/plugin-sdk/testing/app`,
+      `${hook}() needs the test slot environment — mount the component via renderSlot(...) from @cloudroom/plugin-sdk/testing/app`,
     );
   }
   return env;
@@ -664,22 +664,23 @@ function useTestSidebarThreadIds(): readonly string[] {
 }
 
 // ---------------------------------------------------------------------------
-// The fake @get-bb/plugin-sdk/app runtime.
+// The fake @cloudroom/plugin-sdk/app runtime.
 // ---------------------------------------------------------------------------
 
-/** Same shape (and checks) as the BB app's real definePluginApp. */
+/** Same shape (and checks) as the Cloudroom app's real definePluginApp. */
 function definePluginApp(setup: PluginAppSetup): PluginAppDefinition {
   if (typeof setup !== "function") {
     throw new Error("definePluginApp expects a setup function");
   }
-  return Object.freeze({ __bbPluginApp: true as const, setup });
+  return Object.freeze({ __roomPluginApp: true as const, setup });
 }
 
 function isPluginAppDefinition(value: unknown): value is PluginAppDefinition {
   return (
     typeof value === "object" &&
     value !== null &&
-    (value as { __bbPluginApp?: unknown }).__bbPluginApp === true &&
+    ((value as { __roomPluginApp?: unknown }).__roomPluginApp === true ||
+      (value as { __bbPluginApp?: unknown }).__bbPluginApp === true) &&
     typeof (value as { setup?: unknown }).setup === "function"
   );
 }
@@ -1239,7 +1240,10 @@ const testPluginSdkApp = {
   useSettings(): PluginSettingsState {
     return useSlotEnv("useSettings").settingsState;
   },
-  useBbContext(): BbContext {
+  useRoomContext(): RoomContext {
+    return useSlotEnv("useRoomContext").bbContext;
+  },
+  useBbContext(): RoomContext {
     return useSlotEnv("useBbContext").bbContext;
   },
   experimental_usePluginId(): string {
@@ -1248,7 +1252,10 @@ const testPluginSdkApp = {
   experimental_useQuestionFormHost(): ExperimentalQuestionFormHost {
     return useSlotEnv("experimental_useQuestionFormHost").questionFormHost;
   },
-  useBbNavigate(): BbNavigate {
+  useRoomNavigate(): RoomNavigate {
+    return useSlotEnv("useRoomNavigate").navigate;
+  },
+  useBbNavigate(): RoomNavigate {
     return useSlotEnv("useBbNavigate").navigate;
   },
   experimental_useAppPanel(): ExperimentalAppPanel {
@@ -1442,7 +1449,7 @@ const testPluginSdkApp = {
   useEnvironmentProviders(): PluginEnvironmentProvidersState {
     return useSlotEnv("useEnvironmentProviders").environmentProviders;
   },
-  useSdk(): PluginBrowserBbSdk {
+  useSdk(): PluginBrowserRoomSdk {
     return useSlotEnv("useSdk").sdk;
   },
   experimental_useSidebarThreadPullRequest(
@@ -1482,23 +1489,27 @@ const testPluginSdkApp = {
 } satisfies PluginSdkApp;
 
 interface PluginRuntimeHost {
+  __roomPluginRuntime?: { pluginSdkApp?: unknown; react?: unknown };
   __bbPluginRuntime?: { pluginSdkApp?: unknown; react?: unknown };
 }
 
 /**
- * Install the test runtime at `globalThis.__bbPluginRuntime.pluginSdkApp`,
- * plus the React the `@get-bb/plugin-sdk/app` components render through.
+ * Install the test runtime at `globalThis.__roomPluginRuntime.pluginSdkApp`
+ * (and mirror to `globalThis.__bbPluginRuntime` for BB-compatible plugins),
+ * plus the React the `@cloudroom/plugin-sdk/app` components render through.
  * Idempotent per module instance. Call it before the first SDK hook runs or
  * SDK component renders; when the plugin's modules are imported does not
  * matter.
  */
 export function installTestPluginRuntime(): void {
   const host = globalThis as PluginRuntimeHost;
-  host.__bbPluginRuntime = {
-    ...host.__bbPluginRuntime,
-    react: host.__bbPluginRuntime?.react ?? React,
+  const runtime = {
+    ...host.__roomPluginRuntime,
+    react: host.__roomPluginRuntime?.react ?? host.__bbPluginRuntime?.react ?? React,
     pluginSdkApp: testPluginSdkApp,
   };
+  host.__roomPluginRuntime = runtime;
+  host.__bbPluginRuntime = runtime;
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,7 +1568,7 @@ export async function loadPluginApp(
     : (resolved as PluginAppModule).default;
   if (!isPluginAppDefinition(definition)) {
     throw new Error(
-      "the bundle's default export is not definePluginApp(...) from @get-bb/plugin-sdk/app",
+      "the bundle's default export is not definePluginApp(...) from @cloudroom/plugin-sdk/app",
     );
   }
   return collectPluginAppRegistrations(definition);
@@ -1834,7 +1845,7 @@ export interface RenderSlotOptions<
   sdk?: PluginSdkTestFakes;
   /** Host acceptance for `useBbNavigate().openThreadPanel`. */
   openThreadPanel?: (
-    options: Parameters<BbNavigate["openThreadPanel"]>[0],
+    options: Parameters<RoomNavigate["openThreadPanel"]>[0],
   ) => boolean;
   /** Host acceptance for URL intents from the hook or `UrlLink`. */
   openUrl?: (url: string) => boolean;
@@ -1844,7 +1855,7 @@ export interface RenderSlotOptions<
   openFileExternally?: (options: ExperimentalFileOpenOptions) => boolean;
   /** Host acceptance for `useBbNavigate().experimental_openTerminal`. */
   openTerminal?: (
-    options: Parameters<BbNavigate["experimental_openTerminal"]>[0],
+    options: Parameters<RoomNavigate["experimental_openTerminal"]>[0],
   ) => boolean;
   /** Host acceptance for an owner-scoped fixed-tab selection. */
   experimental_openFixedTab?: (call: ExperimentalFixedTabOpenCall) => boolean;
@@ -2161,7 +2172,7 @@ export function renderSlot<
       sidebarActionCalls.push({ method: "requestDelete", threadId });
     },
   };
-  const navigate: BbNavigate = {
+  const navigate: RoomNavigate = {
     toThread(threadId, threadOptions) {
       navigateCalls.push({
         method: "toThread",

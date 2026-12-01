@@ -613,8 +613,11 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
       thread.status === "active"
         ? getUnfinishedAgentMessageText(deps.db, thread.id)
         : null;
+    // A busy thread's newest message may be progress, not a final answer (#3025).
+    const outputInProgress = thread.status !== "idle" && thread.status !== "error";
     return context.json({
       output: getLastThreadOutput(deps.db, thread.id),
+      ...(outputInProgress ? { outputInProgress } : {}),
       ...(partialOutput === null ? {} : { partialOutput }),
       // `thread show` reports why a thread failed (feedback #571, #390), or
       // that an active one may be stalled (#977) or is retrying (#1853).

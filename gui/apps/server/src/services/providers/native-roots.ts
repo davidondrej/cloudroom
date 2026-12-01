@@ -9,7 +9,7 @@ import type {
   HostDaemonOnlineRpcResultForCommand,
   HostDaemonRetryableOnlineRpcCommand,
 } from "@cloudroom/host-daemon-contract";
-import { experimental_nativeRootsHostContract } from "@get-bb/plugin-sdk/host";
+import { experimental_nativeRootsHostContract } from "@cloudroom/plugin-sdk/host";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import type { AppDeps, WorkSessionDeps } from "../../types.js";
 import {

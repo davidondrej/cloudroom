@@ -162,8 +162,8 @@ export function ManageView({
   const refresh = useTasksRefresh();
   const [error, setError] = useState<string | null>(null);
 
-  const bbProjectsQuery = useAsyncData(
-    async () => (await rpc.call("listBbProjects", null)).bbProjects,
+  const roomProjectsQuery = useAsyncData(
+    async () => (await rpc.call("listRoomProjects", null)).roomProjects,
     [rpc],
   );
   const machinesQuery = useAsyncData(
@@ -202,7 +202,7 @@ export function ManageView({
         prefix: projPrefix.trim().toUpperCase(),
         color: projColor,
         folderId: projFolderId || null,
-        linkedBbProjectId: projLinkedId || null,
+        linkedRoomProjectId: projLinkedId || null,
       });
       setProjName("");
       setProjPrefix("");
@@ -278,7 +278,7 @@ export function ManageView({
                   <ColorDot color={p.color} />
                   <span className="font-mono font-medium">{p.prefix}</span>
                   <span className="truncate text-foreground">{p.name}</span>
-                  {p.linkedBbProjectId ? (
+                  {p.linkedRoomProjectId ? (
                     <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
                       Linked
                     </span>
@@ -329,7 +329,7 @@ export function ManageView({
           </select>
           <select value={projLinkedId} onChange={(e) => setProjLinkedId(e.target.value)} className="rounded border border-border bg-background px-2 py-1">
             <option value="">No repo link</option>
-            {(bbProjectsQuery.data ?? []).map((bp: RoomProjectOption) => (
+            {(roomProjectsQuery.data ?? []).map((bp: RoomProjectOption) => (
               <option key={bp.id} value={bp.id}>
                 {bp.name}
               </option>

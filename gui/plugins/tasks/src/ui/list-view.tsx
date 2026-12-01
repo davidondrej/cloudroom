@@ -26,7 +26,7 @@ import {
   useTasksRpc,
 } from "./shared.js";
 
-const LIST_PREF_KEY = "bb-tasks:list-preferences";
+const LIST_PREF_KEY = "room-tasks:list-preferences";
 
 interface StoredScopePref {
   filters?: { statuses?: TaskStatus[]; priorities?: TaskPriority[]; search?: string };

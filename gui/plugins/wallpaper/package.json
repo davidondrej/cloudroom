@@ -1,13 +1,13 @@
 {
-  "name": "bb-plugin-wallpaper",
+  "name": "room-plugin-wallpaper",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Put your own image or GIF behind New thread and your chats. Save six and switch in one click.",
   "engines": {
-    "bb": ">=0.0"
+    "room": ">=0.0"
   },
-  "bb": {
+  "room": {
     "name": "Wallpaper",
     "description": "Put your own image or GIF behind New thread and your chats. Save six and switch in one click.",
     "branding": {
@@ -17,11 +17,11 @@
     "app": "./app.tsx"
   },
   "keywords": [
-    "bb-plugin"
+    "room-plugin"
   ],
   "scripts": {
     "typecheck": "bun check",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
     "@cloudroom/shared-ui": "workspace:*",
@@ -29,7 +29,7 @@
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",

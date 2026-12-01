@@ -4,7 +4,7 @@ import {
   experimental_useCodeTheme,
   useRpc,
   type PluginFileOpenerProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import type * as Monaco from "monaco-editor";
 import type { rpcContract } from "./server.js";
 import { FileTreeDrawer, type PathEntry } from "./src/file-tree.js";

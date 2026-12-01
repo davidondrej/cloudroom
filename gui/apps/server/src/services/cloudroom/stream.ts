@@ -395,6 +395,8 @@ export class CloudStream {
     }
     // Home runs an agent's move it missed while asleep, as on main: the agent was told it would happen.
     const move = fresh && acts(record) && record.kind === "move" && this.rt.isHome(saved.threadId) && z.object({ project: z.string().min(1) }).safeParse(record.data);
+    const teleportLocal = fresh && acts(record) && record.kind === "teleport_local" && this.rt.isHome(saved.threadId);
+    const teleportLocalExpired = teleportLocal && !young(record);
     const ended = fresh ? endedTurn(record) : null;
     const turn = ended ? z.object({ request_id: z.string() }).catch({ request_id: String(record.sequence) }).parse(record.data).request_id : "";
     // The computer that owns a turn reports it to a Cloud parent; one that only shows it doesn't.
@@ -450,6 +452,7 @@ export class CloudStream {
       else this.rt.host.hooks.archiveRequest?.(saved.threadId, live);
     }
     if (move && move.success) this.rt.host.hooks.moveRequest?.(saved.threadId, move.data.project);
+    if (teleportLocal) this.rt.host.hooks.teleportLocalRequest?.(saved.threadId, { expired: teleportLocalExpired });
     if (record.kind === "secret_request") this.rt.secrets.follow(client, saved.threadId, record);
     if (record.kind === "computer_pick") this.rt.computerPicks.follow(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);

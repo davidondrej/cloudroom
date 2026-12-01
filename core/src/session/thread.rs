@@ -29,6 +29,7 @@ room-cli thread update --self [--title TITLE] [--reasoning-level LEVEL]
 room-cli thread pin --self|CHILD_ID
 room-cli thread archive --self
 room-cli thread move --self --project PROJECT
+room-cli thread teleport --self [--to local]
 room-cli thread stop --self
 room-cli thread compact --self|CHILD_ID [--then TEXT|--no-then]
 room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--pin] [--shared-sandbox|--top-level] --prompt TEXT|--prompt-file PATH
@@ -42,7 +43,7 @@ room-cli thread tell THREAD_ID|--parent [--mode queue|steer|auto] [--request-id 
 room-cli thread stop CHILD_ID
 room-cli thread archive CHILD_ID...
 Flags go in any order.";
-const ABOUT: &str = "Shows, renames, pins, archives, moves, compacts or changes the effort of this cloud thread, or starts, checks, pins, compacts, stops and archives its child threads. `compact` waits for a running turn to end, then sends the --then message (by default, keep going). --top-level starts a top-level thread instead of a child, only when the user asks for one. `search`, `output`, `log` and `tell` also reach the user's other threads, Local and Cloud, when Settings > Cloud > Thread access allows it. `tell` to a child you stopped starts it again; one the user stopped waits for the user. `tell` prints a request_id: to send the same message again after an unclear answer, rerun the exact command with --request-id ID, and it is delivered once.";
+const ABOUT: &str = "Shows, renames, pins, archives, moves, teleports, compacts or changes the effort of this cloud thread, or starts, checks, pins, compacts, stops and archives its child threads. `teleport --self` moves this thread to your computer once your turn ends (scoped loops or lower Mac access ask for one click to approve). `compact` waits for a running turn to end, then sends the --then message (by default, keep going). --top-level starts a top-level thread instead of a child, only when the user asks for one. `search`, `output`, `log` and `tell` also reach the user's other threads, Local and Cloud, when Settings > Cloud > Thread access allows it. `tell` to a child you stopped starts it again; one the user stopped waits for the user. `tell` prints a request_id: to send the same message again after an unclear answer, rerun the exact command with --request-id ID, and it is delivered once.";
 /// `room-cli thread` commands only the app on the user's computer has.
 const LOCAL_ONLY: [&str; 25] = [
     "count",
@@ -270,6 +271,7 @@ pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
         .route("/pin", post(pin_self))
         .route("/archive", post(archive))
         .route("/move", post(move_project))
+        .route("/teleport", post(teleport_local))
         .route("/children", get(list).post(spawn))
         .route("/working", get(working))
         .route("/fork", post(fork))
@@ -448,6 +450,35 @@ async fn move_project(
     Ok(Json(json!({
         "project": project,
         "note": "Cloudroom moves this thread when this turn ends. End your turn now; the next one runs in that project's folder.",
+    })))
+}
+
+/// The app teleports this cloud thread to the user's computer once its turn ends. Scoped loops or lower Mac access
+/// ask the user for one click in the desktop app first.
+async fn teleport_local(
+    State(m): State<Arc<Manager>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+) -> Result<Json<Value>, Failure> {
+    let session = caller(&m, peer, "thread teleport")?;
+    let is_child = m
+        .local
+        .lock()
+        .unwrap()
+        .sessions
+        .get(&session)
+        .is_some_and(|s| s.parent_session.is_some() || s.parent_thread().is_some());
+    if is_child {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Teleport to Local only works on a top-level Cloud thread, not a subagent.",
+        ));
+    }
+    let id = random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
+    let _ = record(&m, &session, "teleport_local", json!({"id": id}))?;
+    Ok(Json(json!({
+        "requested": true,
+        "target": "local",
+        "note": "Asked your open Cloudroom app to move this thread to Local once your turn ends (scoped loops or lower Mac access ask for one click to approve). End your turn now; if the app is offline, older, or declined, the thread stays in Cloud.",
     })))
 }
 
@@ -1651,7 +1682,7 @@ fn missing_value<'a>(words: &[&'a str]) -> Option<&'a str> {
         SPAWN_VALUES.contains(&word)
             || matches!(
                 word,
-                "--message-file" | "--mode" | "--then" | "--input" | "--offset"
+                "--message-file" | "--mode" | "--then" | "--input" | "--offset" | "--to"
             )
     };
     (0..words.len())
@@ -1874,6 +1905,45 @@ fn plain<'a>(
         }
     }
     Ok(plain)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TeleportArgError {
+    Usage,
+    Message(String),
+}
+
+/// Validates `room-cli thread teleport` arguments inside a Cloud thread.
+fn parse_teleport(rest: &[&str], own_thread_id: Option<&str>) -> Result<(), TeleportArgError> {
+    let ids = plain(rest, &["--to"], &["--self"]).map_err(|word| {
+        TeleportArgError::Message(format!(
+            "Unknown option {word}. Cloud threads take only the options in `room-cli thread --help`."
+        ))
+    })?;
+    if let Some(target) = flag(rest, "--to") {
+        match target.trim().to_ascii_lowercase().as_str() {
+            "local" => {}
+            "cloud" => {
+                return Err(TeleportArgError::Message(
+                    "This thread is already in Cloud. Omit --to or use --to local to move it to your computer.".into(),
+                ));
+            }
+            _ => {
+                return Err(TeleportArgError::Message(
+                    "Use --to local or --to cloud.".into(),
+                ));
+            }
+        }
+    }
+    let has_self = rest.contains(&"--self");
+    match (has_self, ids.as_slice()) {
+        (true, []) => Ok(()),
+        (false, [id]) if own_thread_id.is_some_and(|own| !own.is_empty() && own == *id) => Ok(()),
+        (_, [id, ..]) => Err(TeleportArgError::Message(format!(
+            "A Cloud thread can teleport only itself; {id} can't be moved from here. Use --self, or run `room-cli thread teleport {id}` on your computer."
+        ))),
+        (false, []) => Err(TeleportArgError::Usage),
+    }
 }
 
 async fn call(method: &str, path: &str, body: Option<Value>) -> io::Result<Value> {
@@ -2233,6 +2303,17 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             }
             _ => return usage(),
         },
+        "teleport" => {
+            let own_id = std::env::var("ROOM_THREAD_ID").ok();
+            match parse_teleport(rest, own_id.as_deref()) {
+                Ok(()) => call("POST", "/teleport", None).await?,
+                Err(TeleportArgError::Usage) => return usage(),
+                Err(TeleportArgError::Message(msg)) => {
+                    eprintln!("{msg}");
+                    return Ok(2);
+                }
+            }
+        }
         "compact" => {
             let ids = match own(&["--then"], &["--self", "--no-then"]) {
                 Ok(ids) => ids,
@@ -2303,8 +2384,8 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        first_key, mark_note, mark_waited, mention, missing_value, not_running, plain, resumed,
-        session_id,
+        TeleportArgError, first_key, mark_note, mark_waited, mention, missing_value, not_running,
+        parse_teleport, plain, resumed, session_id,
     };
     use serde_json::json;
 
@@ -2456,5 +2537,31 @@ mod tests {
             let shown: Vec<bool> = children.iter().map(|c| c["waited"] == true).collect();
             assert_eq!((children.len(), &shown[..]), (3, marked));
         }
+    }
+
+    #[test]
+    fn thread_teleport_validates_target_and_direction() {
+        assert_eq!(parse_teleport(&["--self"], None), Ok(()));
+        assert_eq!(parse_teleport(&["--self", "--to", "local"], None), Ok(()));
+        assert_eq!(parse_teleport(&["--to", "LOCAL", "--self"], None), Ok(()));
+        assert_eq!(parse_teleport(&["thr_me"], Some("thr_me")), Ok(()));
+        assert_eq!(
+            parse_teleport(&["thr_me", "--to", "local"], Some("thr_me")),
+            Ok(())
+        );
+        assert_eq!(parse_teleport(&[], None), Err(TeleportArgError::Usage));
+        assert!(matches!(
+            parse_teleport(&["--self", "--to", "cloud"], None),
+            Err(TeleportArgError::Message(m)) if m.contains("already in Cloud")
+        ));
+        assert!(matches!(
+            parse_teleport(&["--self", "--to", "mars"], None),
+            Err(TeleportArgError::Message(m)) if m.contains("Use --to local or --to cloud")
+        ));
+        assert!(matches!(
+            parse_teleport(&["thr_other"], Some("thr_me")),
+            Err(TeleportArgError::Message(m)) if m.contains("teleport only itself")
+        ));
+        assert_eq!(missing_value(&["teleport", "--self", "--to"]), Some("--to"));
     }
 }

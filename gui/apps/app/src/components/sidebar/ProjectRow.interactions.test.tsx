@@ -139,7 +139,7 @@ describe("ProjectRow interactions", () => {
     const trigger = screen.getByRole("button", {
       name: "Test project actions",
     });
-    const actions = trigger.closest(".bb-sidebar-hover-actions");
+    const actions = trigger.closest(".room-sidebar-hover-actions");
     expect(actions?.getAttribute("data-sidebar-hover-actions-mobile")).toBe(
       "always",
     );

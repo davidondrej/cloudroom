@@ -18,7 +18,7 @@
   "dependencies": {
     "@cloudroom/domain": "workspace:*",
     "@cloudroom/process-utils": "workspace:*",
-    "bb-environment-provider-host": "workspace:*"
+    "room-environment-provider-host": "workspace:*"
   },
   "devDependencies": {
     "@cloudroom/test-helpers": "workspace:*",

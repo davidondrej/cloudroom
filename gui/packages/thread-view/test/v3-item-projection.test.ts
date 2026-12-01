@@ -608,4 +608,47 @@ describe("v3 item projection", () => {
       "Do it",
     ]);
   });
+
+  it("hides the room and legacy bb MCP server prefixes on plugin tool calls while keeping external server prefixes", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const rendered = renderTimelineFixture({
+      events: [
+        event.turnStarted({ turnId: "turn-1", createdAt: 0 }),
+        event.toolCallCompleted({
+          turnId: "turn-1",
+          itemId: "tool-room",
+          server: "room",
+          tool: "create_task",
+          createdAt: 1_000,
+        }),
+        event.toolCallCompleted({
+          turnId: "turn-1",
+          itemId: "tool-bb",
+          server: "bb",
+          tool: "legacy_tool",
+          createdAt: 2_000,
+        }),
+        event.toolCallCompleted({
+          turnId: "turn-1",
+          itemId: "tool-ext",
+          server: "linear",
+          tool: "get_issue",
+          createdAt: 3_000,
+        }),
+      ],
+      projectionOptions: {
+        threadStatus: "idle",
+        turnMessageDetail: "full",
+      },
+    });
+    expect(workRow(rendered.rows, "tool", "tool-room").toolName).toBe(
+      "create_task",
+    );
+    expect(workRow(rendered.rows, "tool", "tool-bb").toolName).toBe(
+      "legacy_tool",
+    );
+    expect(workRow(rendered.rows, "tool", "tool-ext").toolName).toBe(
+      "linear:get_issue",
+    );
+  });
 });

@@ -192,6 +192,8 @@ export type ThreadSearchResult = ThreadSearchResponse;
 export type ThreadResolveMentionsResult = ResolveThreadMentionsResponse;
 export interface ThreadOutputResponse {
   output: string | null;
+  /** The thread is busy (not idle or error), so `output` may be progress, not a final answer (#3025). */
+  outputInProgress?: true;
   /** A newer reply an active thread is still writing, not yet in `output` (#2451). */
   partialOutput?: string;
   error?: string | null;

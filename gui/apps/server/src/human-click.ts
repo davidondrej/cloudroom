@@ -54,6 +54,7 @@ const TOO_MANY_MESSAGE =
   "Too many requests are already waiting for a click in the Cloudroom app. Ask the user to answer them first.";
 
 type Status = "waiting" | "running" | "done" | "declined" | "expired";
+type ClickRequestAction = HumanClickAction | "teleport-local";
 
 interface Row {
   label: string;
@@ -63,7 +64,7 @@ interface Row {
 /** What a kept request would do, worked out here: the app prints it as is. */
 interface Described {
   title: string;
-  verb: "Install" | "Update";
+  verb: "Install" | "Update" | "Teleport";
   rows: Row[];
   /** The checked request a click runs, never the asker's raw path or body. */
   path: string;
@@ -72,7 +73,7 @@ interface Described {
 
 interface ClickRequest extends Described {
   id: string;
-  action: HumanClickAction;
+  action: ClickRequestAction;
   /** The asking thread's title, when room-cli ran in one. The asker says which, so it is only a hint. */
   askedBy: string | null;
   createdAt: number;
@@ -80,6 +81,36 @@ interface ClickRequest extends Described {
   status: Status;
   /** What the action answered, once a person approved it. */
   response: { status: number; body: unknown } | null;
+  onSettled?: (outcome: "declined" | "expired") => void;
+}
+
+export interface InternalHumanClickInput extends Described {
+  action: "teleport-local";
+  askedBy: string | null;
+  onSettled?: (outcome: "declined" | "expired") => void;
+}
+
+interface HumanClickRegistry {
+  enqueue(input: InternalHumanClickInput): { id: string } | null;
+  dismiss(filter: { action: "teleport-local"; path: string }): boolean;
+}
+
+const humanClickRegistries = new WeakMap<object, HumanClickRegistry>();
+
+/** Queues a one-click approval dialog from a trusted server hook (e.g. scoped Cloud agent requesting Teleport to Local). */
+export function enqueueHumanClickRequest(
+  db: object,
+  input: InternalHumanClickInput,
+): { id: string } | null {
+  return humanClickRegistries.get(db)?.enqueue(input) ?? null;
+}
+
+/** Dismisses waiting internal approval dialogs matching `action` and `path` (e.g. when a user stops or cancels). */
+export function dismissHumanClickRequests(
+  db: object,
+  filter: { action: "teleport-local"; path: string },
+): boolean {
+  return humanClickRegistries.get(db)?.dismiss(filter) ?? false;
 }
 
 interface HumanClickReader {
@@ -257,12 +288,69 @@ export function installHumanClick(
   const dispatch = app.fetch;
   const changed = (): void => deps.hub.notifySystem(["plugins-changed"]);
 
+  humanClickRegistries.set(deps.db, {
+    enqueue(input) {
+      sweep();
+      const existing = [...requests.values()].find(
+        (request) =>
+          request.status === "waiting" &&
+          request.action === input.action &&
+          request.path === input.path,
+      );
+      if (existing !== undefined) return { id: existing.id };
+      const waiting = [...requests.values()].filter(
+        (request) => request.status === "waiting",
+      );
+      if (waiting.length >= MAX_WAITING) return null;
+      const request: ClickRequest = {
+        ...input,
+        id: randomUUID(),
+        createdAt: Date.now(),
+        answeredAt: null,
+        status: "waiting",
+        response: null,
+      };
+      requests.set(request.id, request);
+      if (request.onSettled) {
+        const timer = setTimeout(() => sweep(), WAIT_MS + 1_000);
+        timer.unref?.();
+      }
+      changed();
+      return { id: request.id };
+    },
+    dismiss(filter) {
+      sweep();
+      let dismissed = false;
+      const now = Date.now();
+      for (const request of requests.values()) {
+        if (
+          request.status === "waiting" &&
+          request.action === filter.action &&
+          request.path === filter.path
+        ) {
+          request.status = "declined";
+          request.answeredAt = now;
+          dismissed = true;
+        }
+      }
+      if (dismissed) changed();
+      return dismissed;
+    },
+  });
+
   function sweep(): void {
     const now = Date.now();
+    let expiredAny = false;
     for (const request of requests.values()) {
       if (request.status === "waiting" && now - request.createdAt > WAIT_MS) {
         request.status = "expired";
         request.answeredAt = now;
+        expiredAny = true;
+        try {
+          request.onSettled?.("expired");
+        } catch {
+          // Expiry notifications must never break sweeping.
+        }
       }
       if (
         request.answeredAt !== null &&
@@ -271,6 +359,7 @@ export function installHumanClick(
         requests.delete(request.id);
       }
     }
+    if (expiredAny) changed();
   }
 
   const refuse = (
@@ -369,6 +458,7 @@ export function installHumanClick(
     answeredAt: _answeredAt,
     path: _path,
     body: _body,
+    onSettled: _onSettled,
     ...shown
   }: ClickRequest) => shown;
 
@@ -429,6 +519,11 @@ export function installHumanClick(
     if (request.status === "waiting") {
       request.status = "declined";
       request.answeredAt = Date.now();
+      try {
+        request.onSettled?.("declined");
+      } catch {
+        // Decline notifications must never block answering the dialog.
+      }
       changed();
     }
     return context.json(view(request));

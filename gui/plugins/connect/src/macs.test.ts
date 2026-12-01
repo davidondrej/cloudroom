@@ -17,11 +17,11 @@ async function finished(jobs: SetupJobs, jobId: string) {
 
 describe("setup jobs another Mac starts here", () => {
   it("runs the installer with stdin, reports output and exit code, and keeps Cloudroom's own settings out", async () => {
-    vi.stubEnv("BB_DATA_DIR", "/Users/me/.cloudroom");
+    vi.stubEnv("ROOM_DATA_DIR", "/Users/me/.cloudroom");
     vi.stubEnv("ROOM_THREAD_ID", "thr_secret");
     const jobs = new SetupJobs();
     const { jobId } = jobs.start(
-      ["sh", "-c", 'cat; echo "data=${BB_DATA_DIR:-none} thread=${ROOM_THREAD_ID:-none}"; exit 3'],
+      ["sh", "-c", 'cat; echo "data=${ROOM_DATA_DIR:-none} thread=${ROOM_THREAD_ID:-none}"; exit 3'],
       "payload\n",
     );
     expect(() => jobs.start(["sh", "-c", "true"], "")).toThrow(/already being set up/);

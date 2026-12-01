@@ -23,7 +23,7 @@ for (const [label, pathToCheck] of [
     await access(pathToCheck);
   } catch {
     throw new Error(
-      `Missing ${label} at ${pathToCheck}: run from packages/bb-app after building it.`,
+      `Missing ${label} at ${pathToCheck}: run from packages/room-runtime after building it.`,
     );
   }
 }
@@ -34,6 +34,6 @@ if (removed.length > 0) {
   // own, and `npm pack --json` (which scripts/smoke-tarball.mjs parses)
   // must stay pure JSON.
   process.stderr.write(
-    `bb-app: pruned ${removed.length} stale bb CLI chunk file(s)\n`,
+    `room-runtime: pruned ${removed.length} stale room-cli chunk file(s)\n`,
   );
 }

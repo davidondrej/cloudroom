@@ -4,7 +4,7 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { PersistentResponsiveDrawerShell } from "@cloudroom/shared-ui/responsive-overlay";
 import { useInstallPercent } from "@/components/ClaudeConnection";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
-import { BbHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/sdk";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 
@@ -22,7 +22,7 @@ export function openChildSignIn(provider: "codex" | "cursor", target: { child: s
   window.dispatchEvent(new CustomEvent(provider === "cursor" ? "cloudroom:connect-cursor" : eventName, { detail: target }));
 }
 export function openTeleportLogin(error: unknown, providerId: string): boolean {
-  if (!(error instanceof BbHttpError) || error.code !== "teleport_login_required") return false;
+  if (!(error instanceof RoomHttpError) || error.code !== "teleport_login_required") return false;
   if (providerId === "acp-cursor") openCursorConnection();
   else if (providerId === "codex") openCodexConnection();
   else return false;

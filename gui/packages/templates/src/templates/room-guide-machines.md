@@ -20,6 +20,7 @@ The SDK equivalents are `sdk.cloudroom.signIn`, `.status`, `.cancel`, and `.logo
 manage the API keys, repos, and setup script every new cloud sandbox gets; values
 come from stdin. `room-cli cloud commit-email [email|private]` shows or sets the email
 cloud agents commit with; `private` is the GitHub account's private address, the default.
+`room-cli cloud commit-signing [on|off|rotate]` shows, enables, disables, or rotates opt-in SSH commit signing for Cloud sandboxes.
 `room-cli cloud auto-delete [days|never]` shows or sets how long
 unused cloud threads are kept. `room-cli cloud thread-access [off|read|full]` shows or
 sets whether Cloud agents may read or message the user's other threads.
@@ -49,9 +50,9 @@ a server access provider: paired Cloudroom Connect, or a configured direct URL r
 from the target, such as a private Tailscale Serve URL. A configured URL alone
 does not prove reachability.
 
-The Settings installer first uses the exact `bb-app` tarball served by that Cloudroom
-server at `/install/bb-app.tgz`. If that download fails, installation stops with
-an error; it never falls back to npm or another installed bb-app. npm installs bb-app under this
+The Settings installer first uses the exact `room-runtime` tarball served by that Cloudroom
+server at `/install/room-runtime.tgz`. If that download fails, installation stops with
+an error; it never falls back to npm or another installed room-runtime. npm installs room-runtime under this
 machine enrollment's cloudroom data directory, so the installer needs neither `sudo`
 nor a global npm configuration. Installed launchd/systemd services pass
 `--auto-update`. On a newer server protocol mismatch, the daemon downloads that
@@ -62,10 +63,10 @@ protocol. Use Settings → Machines or `room-cli machine retry-update` to bypass
 current backoff after a transient failure.
 
 To opt out, remove `--auto-update` from the launchd plist or systemd user unit
-and reload that service. Foreground/manual `bb-app host-daemon` runs leave it off
+and reload that service. Foreground/manual `room-runtime host-daemon` runs leave it off
 unless you pass `--auto-update` explicitly.
 
-The launcher (`bb-app`, including `bb-app host-daemon`) captures service stdout and stderr
+The launcher (`room-runtime`, including `room-runtime host-daemon`) captures service stdout and stderr
 directly under the selected data directory in `logs/server-stdio.log` and
 `logs/host-daemon-stdio.log`. These files append across restarts and contain
 console output and startup errors. Over 10 MiB, their last 10 MiB move to
@@ -151,7 +152,7 @@ Updates commands
 One consolidated view of Cloudroom and provider CLI updates across machines — the
 CLI counterpart of Settings → Updates and the sidebar Updates badge.
 
-room-cli updates [status] Show bb-app and provider CLI update
+room-cli updates [status] Show Cloudroom and provider CLI update
 status for every machine
 --machine <id-or-name> Limit to one machine
 --json Print the aggregate as JSON
@@ -204,7 +205,7 @@ instead of `--path` to clone the project's Git remote there; `--remote-url` and
 ## Server access
 
 Set Machines → Server URL reachable by machines, or run `room-cli settings general
-machineServerUrl https://cloudroom.example.com`. An unset value uses BB_EXTERNAL_URL.
+machineServerUrl https://cloudroom.example.com`. An unset value uses ROOM_EXTERNAL_URL.
 Select Manual to show the URL input. Set Default machine access with
 `room-cli settings general defaultMachineAccess direct` or `connect`; `null` uses
 the first registered access provider, or direct when none is registered. An
@@ -224,7 +225,7 @@ The plugin skill documents SSH prerequisites and safe endpoint cleanup.
 
 `install-machine.sh --start|--stop|--uninstall --host-id <id>` starts, stops or removes an
 owned local installation. Optional `--server-url <url>` and `--data-dir <path>`
-assert the expected installation. The installer's internal BB_DATA_DIR is treated as an assertion too.
+assert the expected installation. The installer's internal ROOM_DATA_DIR is treated as an assertion too.
 An identity mismatch refuses the operation. These commands are local machine
 primitives; `room-cli machine remove` asks the server to remove the provider resource.
 They verify the canonical installer-owned directory, enrolled identity, and
@@ -238,9 +239,9 @@ is paused. `room-cli machine resume` likewise waits for provider restore and boo
 
 `room-cli machine enroll --bootstrap-file <path>` consumes a versioned private enrollment bundle prepared by core, from a private file or `/dev/stdin` with the bundle piped in. It never takes the bundle from an environment variable: on macOS other programs of the same user can read a program's environment. Files remain under the caller's ownership. The command never prints the bundle or credentials.
 
-The CLI refuses another host or server identity in the selected machine directory. Repeating enrollment with the same persisted identity succeeds without exchanging the credential again, including when the original bundle expired. Machine data defaults to `~/.bb-machines/<server-host>`; `ROOM_DATA_DIR` can select another isolated machine directory, but enrollment refuses the default `~/.bb` directory. On macOS the directory must be inside `~/.bb-machines`, which Read-only Mac access hides.
+The CLI refuses another host or server identity in the selected machine directory. Repeating enrollment with the same persisted identity succeeds without exchanging the credential again, including when the original bundle expired. Machine data defaults to `~/.cloudroom-machines/<server-host>`; `ROOM_DATA_DIR` can select another isolated machine directory, but enrollment refuses the default `~/.gui-cloudroom` directory. On macOS the directory must be inside `~/.cloudroom-machines` (or legacy `~/.bb-machines`), which Read-only Mac access hides.
 
-The manual copy command fetches `/install.sh` using a short-lived `X-BB-Enrollment` header. The server supplies the bootstrap only for a pending, unexpired, uncancelled manual enrollment whose credential has not been consumed; downloaded responses are not cached. The command contains no bootstrap JSON or access-provider credentials.
+The manual copy command fetches `/install.sh` using a short-lived `X-Room-Enrollment` header. The server supplies the bootstrap only for a pending, unexpired, uncancelled manual enrollment whose credential has not been consumed; downloaded responses are not cached. The command contains no bootstrap JSON or access-provider credentials.
 
 The installer accepts `--bootstrap-env <NAME>`, takes the bundle out of its environment before starting any other program, and pipes it to the same enrollment command. It installs a private CLI and supplies `~/.local/bin/room-cli`, replacing only its own wrapper for the same machine directory, never another file or link. Non-login transports can use `command -v cloudroom` with `~/.local/bin/cloudroom` as a fallback. Linux machines without a systemd user session run a detached daemon; systemd and launchd machines receive a persistent service.
 
@@ -304,7 +305,7 @@ the CLI or closing the dialog only stops following; creation continues.
 Manual machines never idle-suspend or automatically retire and do not expose
 suspend/resume. Removing one revokes its server access without executing on the
 machine. Run the original installer with `--uninstall --host-id <host-id>` on that box, with its
-original `BB_DATA_DIR` if explicitly configured, to remove its installation.
+original `ROOM_DATA_DIR` if explicitly configured, to remove its installation.
 
 ## Machine environment
 

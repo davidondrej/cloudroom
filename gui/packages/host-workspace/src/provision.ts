@@ -8,7 +8,7 @@ import type {
   WorkspaceStatus,
 } from "@cloudroom/domain";
 import { pathExists } from "@cloudroom/process-utils";
-import { GIT_NO_FETCH_ENV } from "bb-environment-provider-host/git";
+import { GIT_NO_FETCH_ENV } from "room-environment-provider-host/git";
 import { withCheckoutMutationLock } from "./checkout-mutation-lock.js";
 import { coreGit, coreGitTarget } from "./core-git.js";
 import {

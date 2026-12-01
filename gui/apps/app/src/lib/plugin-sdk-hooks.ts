@@ -10,8 +10,8 @@ import { useQuery } from "@tanstack/react-query";
 import { matchPath, useLocation, useNavigate } from "react-router";
 import type { PromptTextMention } from "@cloudroom/domain";
 import type {
-  BbContext,
-  BbNavigate,
+  RoomContext,
+  RoomNavigate,
   ComposerDraftSnapshot,
   ComposerMention,
   ComposerView,
@@ -20,7 +20,7 @@ import type {
   PluginRealtimeConnectionState,
   PluginRpcContract,
   PluginRpcClient,
-  PluginBrowserBbSdk,
+  PluginBrowserRoomSdk,
   PluginProvidersState,
   PluginSettingsState,
   ExperimentalAppPanel,
@@ -28,7 +28,7 @@ import type {
   ExperimentalFixedTabTargetState,
   ExperimentalPluginFixedTabReference,
   JsonValue,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { jsonValueSchema } from "@cloudroom/domain";
 import {
   PluginSlotOwnershipContext,
@@ -270,7 +270,7 @@ export function useSettings(): PluginSettingsState {
 
 const EMPTY_PROVIDERS: readonly never[] = [];
 
-export function useSdk(): PluginBrowserBbSdk {
+export function useSdk(): PluginBrowserRoomSdk {
   const pluginId = usePluginId();
   return getPluginBoundSdk(sdk, pluginId);
 }
@@ -290,7 +290,7 @@ export function useProviders(): PluginProvidersState {
   );
 }
 
-export function useRoomContext(): BbContext {
+export function useRoomContext(): RoomContext {
   const { projectId, threadId } = useRouteState();
   return useMemo(
     () => ({ projectId: projectId ?? null, threadId: threadId ?? null }),
@@ -298,11 +298,11 @@ export function useRoomContext(): BbContext {
   );
 }
 
-interface RoomNavigateWithDeprecatedAliases extends BbNavigate {
-  experimental_openUrl: BbNavigate["openUrl"];
+interface RoomNavigateWithDeprecatedAliases extends RoomNavigate {
+  experimental_openUrl: RoomNavigate["openUrl"];
 }
 
-export function useRoomNavigate(): BbNavigate {
+export function useRoomNavigate(): RoomNavigate {
   const pluginId = usePluginId();
   const location = useLocation();
   const openThreadPanelHandler = usePluginThreadPanelOpenHandler();
@@ -345,7 +345,7 @@ export function useRoomNavigate(): BbNavigate {
     },
     [navigate, pluginId],
   );
-  const toCompose = useCallback<BbNavigate["toCompose"]>(
+  const toCompose = useCallback<RoomNavigate["toCompose"]>(
     (options) => {
       const replacesAutomationEditRoute =
         pluginId === AUTOMATIONS_PLUGIN_ID &&
@@ -372,11 +372,11 @@ export function useRoomNavigate(): BbNavigate {
     },
     [location.pathname, navigate, pluginId, setRootComposeProjectId],
   );
-  const openThreadPanel = useCallback<BbNavigate["openThreadPanel"]>(
+  const openThreadPanel = useCallback<RoomNavigate["openThreadPanel"]>(
     (options) => openThreadPanelHandler?.({ ...options, pluginId }) ?? false,
     [openThreadPanelHandler, pluginId],
   );
-  const openUrl = useCallback<BbNavigate["openUrl"]>(
+  const openUrl = useCallback<RoomNavigate["openUrl"]>(
     (url) => appNavigation.openUrl({ url }),
     [appNavigation],
   );
@@ -387,7 +387,7 @@ export function useRoomNavigate(): BbNavigate {
     return true;
   }, []);
   const experimental_openFilePreview = useCallback<
-    BbNavigate["experimental_openFilePreview"]
+    RoomNavigate["experimental_openFilePreview"]
   >(
     (options) => {
       const normalized = normalizeExperimentalFileOpenOptions(options);
@@ -396,7 +396,7 @@ export function useRoomNavigate(): BbNavigate {
     [appNavigation],
   );
   const experimental_openFileExternally = useCallback<
-    BbNavigate["experimental_openFileExternally"]
+    RoomNavigate["experimental_openFileExternally"]
   >(
     (options) => {
       const normalized = normalizeExperimentalFileOpenOptions(options);

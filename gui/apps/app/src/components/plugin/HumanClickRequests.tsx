@@ -22,7 +22,7 @@ interface ClickRequest {
   id: string;
   action: string;
   title: string;
-  verb: "Install" | "Update";
+  verb: "Install" | "Update" | "Teleport";
   rows: { label: string; value: string }[];
   askedBy: string | null;
   response: { status: number; body: unknown } | null;
@@ -33,6 +33,9 @@ const ARM_DELAY_MS = 500;
 
 const isSkill = (request: ClickRequest): boolean =>
   request.action === "skill-registry-install";
+
+const isTeleport = (request: ClickRequest): boolean =>
+  request.action === "teleport-local";
 
 const text = (value: unknown): string | null =>
   typeof value === "string" && value.length > 0 ? value : null;
@@ -79,6 +82,23 @@ export function HumanClickRequests() {
     onSuccess: (answered, args) => {
       if (!args.approve) return;
       const result = answered.response;
+      if (isTeleport(answered)) {
+        if (result !== null && result.status < 400) {
+          const deferred = record(result.body).deferred === true;
+          appToast.success(
+            deferred
+              ? "Teleport to Local queued for when the turn ends"
+              : "Moving thread to Local",
+          );
+          return;
+        }
+        const failure = record(result?.body);
+        appToast.error("Could not move thread to Local", {
+          description:
+            text(failure.error) ?? text(failure.message) ?? "Unknown error",
+        });
+        return;
+      }
       const done = answered.verb === "Update" ? "updated" : "installed";
       const noun = isSkill(answered) ? "Skill" : "Plugin";
       if (result !== null && result.status < 400) {
@@ -142,7 +162,13 @@ export function HumanClickRequests() {
             </div>
           ))}
         </dl>
-        {isSkill(shown) ? (
+        {isTeleport(shown) ? (
+          <p className="text-2xs leading-snug text-subtle-foreground">
+            Moving to Local copies cloud code changes into your project folder.
+            Later turns and loop runs will run directly on this computer with
+            access to your local files and keys.
+          </p>
+        ) : isSkill(shown) ? (
           <p className="text-2xs leading-snug text-subtle-foreground">
             Agents follow a skill's instructions in any thread. Only install
             from sources you trust.
@@ -163,7 +189,7 @@ export function HumanClickRequests() {
             onClick={() => answer.mutate({ request: shown, approve: true })}
           >
             {answer.isPending && answer.variables?.approve
-              ? `${shown.verb === "Update" ? "Updating" : "Installing"}…`
+              ? `${shown.verb === "Update" ? "Updating" : shown.verb === "Teleport" ? "Moving" : "Installing"}…`
               : shown.verb}
           </Button>
         </DialogFooter>

@@ -1,5 +1,5 @@
 {
-  "name": "bb-plugin-tasks",
+  "name": "room-plugin-tasks",
   "version": "0.2.0",
   "description": "Plan and track work in Cloudroom, delegate tasks to agent threads, and keep task context synced.",
   "private": true,
@@ -14,10 +14,10 @@
     "README.md"
   ],
   "engines": {
-    "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.84"
+    "room": ">=0.0",
+    "roomPluginSdk": ">=0.4.84"
   },
-  "bb": {
+  "room": {
     "name": "Tasks",
     "description": "Plan and track work in Cloudroom, delegate tasks to agent threads, and keep task context synced.",
     "branding": {
@@ -37,11 +37,11 @@
     "build": "node --conditions=source --import tsx ../../scripts/build-official-plugins.mjs tasks",
     "typecheck": "bun check",
     "test": "vitest run --config vitest.config.ts",
-    "prepare:bundled": "bb-plugin-build prepare-bundled"
+    "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "devDependencies": {
     "@cloudroom/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@testing-library/react": "^16.3.2",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",

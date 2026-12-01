@@ -387,6 +387,7 @@ export function projectCommandsQueryKey(
   providerId: string | undefined,
   environmentId: string | null,
   hostId: string | null,
+  threadId: string | null = null,
 ) {
   return [
     PROJECT_COMMANDS_QUERY_KEY,
@@ -394,6 +395,7 @@ export function projectCommandsQueryKey(
     providerId,
     environmentId,
     hostId,
+    threadId,
   ] as const;
 }
 

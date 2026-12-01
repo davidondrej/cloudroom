@@ -1,4 +1,4 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { keepAwakeHostContract, type HostState } from "./contract.js";
 
@@ -71,7 +71,7 @@ export const keepAwakeRpcContract = defineRpcContract({
   setConfiguration: { input: configurationSchema, output: viewSchema },
 });
 
-export default async function keepAwakePlugin(room: BbPluginApi): Promise<void> {
+export default async function keepAwakePlugin(room: RoomPluginApi): Promise<void> {
   const host = room.hosts.experimental_client({ contract: keepAwakeHostContract });
   let config = loadConfiguration(await room.storage.kv.get<unknown>(STORAGE_KEY));
   /** When each machine may sleep again under "While agents work". */

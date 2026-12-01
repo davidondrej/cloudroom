@@ -9,7 +9,7 @@ import {
   TunnelSession,
   type StreamOriginResult,
 } from "@cloudroom/tunnel-client";
-import type { PluginLogger } from "@get-bb/plugin-sdk";
+import type { PluginLogger } from "@cloudroom/plugin-sdk";
 import {
   deriveConnectBaseUrl,
   type ConnectCredential,

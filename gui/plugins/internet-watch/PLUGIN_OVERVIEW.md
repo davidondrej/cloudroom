@@ -16,4 +16,4 @@ The plugin reacts to turns that failed on a network error: Claude Code's "Can't 
 
 ## CLI
 
-- `bb internet-watch status [--json]`: show the internet state and the threads waiting for it.
+- `room-cli internet-watch status [--json]`: show the internet state and the threads waiting for it.

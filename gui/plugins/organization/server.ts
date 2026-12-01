@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { cloudPullRequests, type BoardPr } from "./cloud-prs.js";
 import { boardCardSchema, boardSchema, handoffSchema, messageSchema, orgRpcContract, settingsSchema, sharedThreadSchema, STATE_CHANNEL, stateSchema, type OrgMessage, type OrgState } from "./contract.js";
@@ -36,7 +36,7 @@ export function boardStatus(thread: { status: string; archivedAt: number | null;
   return thread.purpose?.percent === 100 || pull?.state === "merged" ? "done" as const : "idle" as const;
 }
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   let state: OrgState | null = null;
   let changes = 0;
   let error: string | null = null;

@@ -74,6 +74,8 @@ export interface AcpDialect {
   openSession?(opening: AcpSessionOpening): Promise<string>;
   sessionMcpServers?: false;
   hidesModel?(id: string): boolean;
+  // Its model config option's id, set even when a new session lists no models (#3036).
+  unlistedModelConfigId?: string;
   // The effort a new thread starts at when the model offers it, instead of the agent's own saved level.
   defaultReasoningLevel?: ReasoningLevel;
   // Args, from the launch's, that delete a session; model discovery's probe session would otherwise stay in the user's list.
@@ -103,6 +105,10 @@ export interface AcpDialect {
   limitNotices?: readonly string[];
   // A clearer error when the agent fails to start; `command` is the launched executable.
   startError?(message: string, command: string): string | undefined;
+  // A clearer error when a turn fails with an opaque JSON-RPC error response.
+  formatTurnError?(message: string): string | undefined;
+  // Switch model/reasoning in place via session/set_model without tearing down the session.
+  switchesModelInPlace?: boolean;
   stopReasons?: Readonly<Record<string, AcpStopReason>>;
   steerMeta?: string;
   resumeSession?: boolean;
@@ -559,6 +565,8 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   prepareLaunch: prepareAntigravityLaunch,
   prepareRestore: moveAntigravitySession,
   defaultReasoningLevel: "high",
+  // agy 1.5.12 lists no models when its own model list failed to load, yet takes one a second later, effort included.
+  unlistedModelConfigId: "model",
   // agy reports its quota as a plain reply ("⚠ Individual quota reached. … Resets in 24m24s."), not an error, so
   // the Accounts plugin never saw the limit and its switch kept offering spent accounts.
   limitNotices: ["Individual quota reached", "Third-party quota reached"],
@@ -579,6 +587,53 @@ export const AGENT_ZERO_ACP_DIALECT: AcpDialect = {
 // Hermes keeps its default model in config.yaml, as `model: <name>` or under `model.default`. Swapping the `acp`
 // subcommand keeps `--profile` on the same profile.
 const MODEL_NAME_PATTERN = /^\S{1,200}$/;
+
+function hermesStartError(message: string): string | undefined {
+  if (/^Model ".*" rejected:/i.test(message)) {
+    return undefined;
+  }
+  if (/Gateway draining:\s*update_paused|\bupdate_paused\b/i.test(message)) {
+    return `Hermes is updating its background gateway right now (${message}). Wait a few seconds and retry.`;
+  }
+  if (/\bmodel_resolution_failed\b/i.test(message)) {
+    return `Hermes could not resolve the selected model (${message}). Check that its provider is configured and signed in in Hermes.`;
+  }
+  if (
+    /No module named 'anthropic'|pm install --extra anthropic/i.test(message) ||
+    (/lazy installs are disabled/i.test(message) && /anthropic/i.test(message))
+  ) {
+    return `Hermes needs its optional 'anthropic' Python extra for this provider. Run 'hermes pm install --extra anthropic' and retry. (${message})`;
+  }
+  if (
+    /\b(?:invalid_grant|refresh token|token has been revoked)\b/i.test(message)
+  ) {
+    return `Hermes's provider OAuth login expired or was revoked. Run 'hermes login' to sign in again. (${message})`;
+  }
+  if (/\bstorage_unavailable\b/i.test(message)) {
+    return `Hermes's local session database (~/.hermes/state.db) is temporarily locked or unavailable. Wait a moment and retry. (${message})`;
+  }
+  return undefined;
+}
+
+function hermesTurnError(message: string): string | undefined {
+  if (/\badmitted_turn_failed\b/i.test(message)) {
+    return `Hermes's gateway failed to complete the turn (${message}). Check your model/provider auth or Hermes logs (~/.hermes/logs/), then retry.`;
+  }
+  if (/Gateway draining:\s*update_paused|\bGateway draining\b/i.test(message)) {
+    return `Hermes's gateway paused for an update (${message}). Wait a few seconds and send your message again.`;
+  }
+  if (/Gateway disconnected/i.test(message)) {
+    return `Hermes's gateway disconnected mid-turn, so the outcome is unknown. Your session is kept — check the thread or retry. (${message})`;
+  }
+  if (/\bacp_content_invalid\b/i.test(message)) {
+    return `Hermes rejected the prompt content (${message}), usually because an attachment format or size isn't supported by the active model.`;
+  }
+  if (/\bmodel_resolution_failed\b/i.test(message)) {
+    return `Hermes could not resolve the selected model (${message}). Check that its provider is configured and signed in in Hermes.`;
+  }
+  return undefined;
+}
+
 export const HERMES_ACP_DIALECT: AcpDialect = {
   id: "hermes",
   defaultModelArgs: (launchArgs) => {
@@ -599,6 +654,11 @@ export const HERMES_ACP_DIALECT: AcpDialect = {
       ? trimmed
       : undefined;
   },
+  isBusySession: (message) =>
+    /Session is busy|Gateway draining:\s*update_paused/i.test(message),
+  startError: hermesStartError,
+  formatTurnError: hermesTurnError,
+  switchesModelInPlace: true,
 };
 
 const DIALECTS_BY_ID: ReadonlyMap<string, AcpDialect> = new Map([
@@ -625,6 +685,7 @@ const DIALECT_IDS_BY_COMMAND: Readonly<Record<string, string>> = {
   agy: ANTIGRAVITY_ACP_DIALECT.id,
   a0: AGENT_ZERO_ACP_DIALECT.id,
   hermes: HERMES_ACP_DIALECT.id,
+  "hermes-acp": HERMES_ACP_DIALECT.id,
 };
 
 export function resolveAcpDialect(launch: {

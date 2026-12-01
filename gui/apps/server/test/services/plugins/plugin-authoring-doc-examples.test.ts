@@ -93,15 +93,15 @@ function probeSource(
   fences: readonly SdkFence[],
 ): string {
   return [
-    `import type { BbPluginApi } from "@get-bb/plugin-sdk";`,
-    `type Sdk = BbPluginApi["sdk"];`,
+    `import type { RoomPluginApi } from "@cloudroom/plugin-sdk";`,
+    `type Sdk = RoomPluginApi["sdk"];`,
     `type Callable = (...args: never[]) => unknown;`,
     `type AssertCallable<F extends Callable> = F;`,
     ...references.map(
       (reference) =>
         `type SdkReferenceAtLine${reference.line} = AssertCallable<Sdk${typeIndex(reference.path)}>;`,
     ),
-    `declare const bb: BbPluginApi;`,
+    `declare const bb: RoomPluginApi;`,
     `type SpawnArgs = Parameters<Sdk["threads"]["spawn"]>[0];`,
     `declare const projectId: SpawnArgs["projectId"];`,
     `declare const threadId: Parameters<Sdk["threads"]["get"]>[0]["threadId"];`,
@@ -131,7 +131,7 @@ const PROBE_TSCONFIG = {
     noEmit: true,
     skipLibCheck: true,
     types: [],
-    paths: { "@get-bb/plugin-sdk": [pluginSdkEntry] },
+    paths: { "@cloudroom/plugin-sdk": [pluginSdkEntry] },
   },
   files: ["probe.ts"],
 };

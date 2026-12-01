@@ -1,4 +1,4 @@
-import type { BbPluginApi, PluginCliContext, PluginCliResult } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, PluginCliContext, PluginCliResult } from "@cloudroom/plugin-sdk";
 import { coerceJsonValue, truncateUtf8 } from "./contract.js";
 import type { WorkflowEngine } from "./engine.js";
 import type { RunRow } from "./store.js";
@@ -61,12 +61,17 @@ function parseJsonSafe(raw: string | null): unknown {
 function ownedRun(engine: WorkflowEngine, runId: string, projectId: string): RunRow {
   const run = engine.getRun(runId);
   if (!run || run.project_id !== projectId) {
-    throw new Error(`Unknown workflow run ${runId}`);
+    // Claude Code's own Workflow tool runs in its thread, not here (#1899).
+    throw new Error(
+      runId.startsWith("wfr_")
+        ? `Unknown workflow run ${runId}`
+        : `Unknown workflow run ${runId}. room-cli workflows only knows runs started by room-cli workflows run (IDs start with wfr_). A Claude Code Workflow tool run belongs to its thread: room-cli thread show <thread-id> --json counts it in thread.activeWorkflowCount, and room-cli thread stop <thread-id> ends it along with the rest of that thread's work.`,
+    );
   }
   return run;
 }
 
-export function registerWorkflowCli(api: BbPluginApi, engine: WorkflowEngine): void {
+export function registerWorkflowCli(api: RoomPluginApi, engine: WorkflowEngine): void {
   api.cli.register({
     name: "workflows",
     summary: "Validate, run, inspect, and stop durable workflows",

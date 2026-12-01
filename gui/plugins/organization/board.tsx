@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { experimental_Icon as Icon, useRpc } from "@get-bb/plugin-sdk/app";
+import { experimental_Icon as Icon, useRpc } from "@cloudroom/plugin-sdk/app";
 import type { Board as BoardData, BoardCard, orgRpcContract } from "./contract.js";
 import { errorText } from "./settings.js";
 

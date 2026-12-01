@@ -25,7 +25,7 @@ it("masks the ACP tool token in new recordings and exports of older recordings",
   const recorder = createBridgeRecorder({ dir: raw });
   const marker = "fixture-marker";
   const env = [
-    { name: "BB_ACP_DYNAMIC_TOOL_TOKEN", value: marker },
+    { name: "ROOM_ACP_DYNAMIC_TOOL_TOKEN", value: marker },
     { name: "LANG", value: "en_US" },
     { name: "EMPTY_TOKEN", value: "" },
   ];

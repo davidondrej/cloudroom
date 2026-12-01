@@ -31,7 +31,7 @@ mkdirSync(bin);
 mkdirSync(home);
 try { linkSync(process.execPath, join(bin, "node.exe")); } catch { symlinkSync(process.execPath, join(bin, "node.exe")); }
 writeFileSync(join(home, "node.exe"), "not node");
-vi.stubEnv("BB_CLAUDE_CODE_EXECUTABLE", join(root, "claude.cmd"));
+vi.stubEnv("ROOM_CLAUDE_CODE_EXECUTABLE", join(root, "claude.cmd"));
 vi.stubEnv("PATHEXT", ".com;.exe;.bat;.cmd");
 vi.stubEnv("PATH", bin);
 vi.stubEnv("HOME", home);

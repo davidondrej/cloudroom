@@ -13,8 +13,8 @@ import { countThreads, type DbQueryConnection } from "@cloudroom/db";
 import type {
   PluginProviderExtensionKindDeclaration,
   PluginProviderOptionsContext,
-} from "@get-bb/plugin-sdk";
-import { providerAlreadyRegisteredMessage } from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk";
+import { providerAlreadyRegisteredMessage } from "@cloudroom/plugin-sdk/internal/host-policy";
 
 export interface ProviderHealthCacheKey {
   hostId: string;

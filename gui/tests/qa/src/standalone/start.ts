@@ -102,11 +102,11 @@ async function main() {
       env: buildStandaloneRuntimeEnv({
         baseEnv: standaloneBaseEnv,
         overrides: {
-          BB_DATA_DIR: roomRoot,
-          BB_HOST_DAEMON_PORT: String(daemonPort),
-          BB_HOST_ENROLL_KEY: enrollKey.enrollKey,
-          BB_HOST_ID: enrollKey.hostId,
-          BB_SERVER_URL: serverUrl,
+          ROOM_DATA_DIR: roomRoot,
+          ROOM_HOST_DAEMON_PORT: String(daemonPort),
+          ROOM_HOST_ENROLL_KEY: enrollKey.enrollKey,
+          ROOM_HOST_ID: enrollKey.hostId,
+          ROOM_SERVER_URL: serverUrl,
           [STANDALONE_INSTANCE_ENV]: instanceId,
           [STANDALONE_PARENT_PID_ENV]: String(parentPid),
         },
@@ -140,9 +140,9 @@ async function main() {
     });
 
     const cliEnv = {
-      BB_HOST_DAEMON_PORT: String(daemonPort),
-      BB_PROJECT_ID: project.id,
-      BB_SERVER_URL: serverUrl,
+      ROOM_HOST_DAEMON_PORT: String(daemonPort),
+      ROOM_PROJECT_ID: project.id,
+      ROOM_SERVER_URL: serverUrl,
     };
 
     const setupEnv = {

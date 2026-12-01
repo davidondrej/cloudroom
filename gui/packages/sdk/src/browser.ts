@@ -40,17 +40,17 @@ export function createBrowserRoomSdk(args: CreateBrowserRoomSdkArgs = {}): Brows
 }
 
 export {
-  RoomHttpError as BbHttpError,
-  RoomRequestTimeoutError as BbRequestTimeoutError,
-  createRoomSdk as createBbSdk,
+  RoomHttpError,
+  RoomRequestTimeoutError,
+  createRoomSdk,
   createBuiltinPlanCommandTextInput,
   createHttpTransport,
 };
 export type {
-  RoomHttpErrorArgs as BbHttpErrorArgs,
-  RoomSdk as BbSdk,
-  RoomSdkAreas as BbSdkAreas,
-  RoomSdkContext as BbSdkContext,
-  RoomSdkTransport as BbSdkTransport,
+  RoomHttpErrorArgs,
+  RoomSdk,
+  RoomSdkAreas,
+  RoomSdkContext,
+  RoomSdkTransport,
 };
 export type * from "./public-types.js";

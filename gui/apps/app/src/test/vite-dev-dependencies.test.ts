@@ -1,4 +1,4 @@
-import { experimental_compareVersions as compareVersions } from "@get-bb/plugin-sdk/provider-bridge";
+import { experimental_compareVersions as compareVersions } from "@cloudroom/plugin-sdk/provider-bridge";
 import { rolldownVersion, version as viteVersion } from "vite";
 import { expect, it } from "vitest";
 

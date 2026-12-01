@@ -13,7 +13,7 @@ import {
 } from "@cloudroom/domain";
 import type { IconName } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
-import type { ComposerView } from "@get-bb/plugin-sdk";
+import type { ComposerView } from "@cloudroom/plugin-sdk";
 import type { ComponentType, ReactNode, Ref } from "react";
 import type { VoiceUnsupportedReason } from "@/hooks/voice-input-support";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";

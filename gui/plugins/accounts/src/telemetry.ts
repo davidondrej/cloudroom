@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import type { Provider, SwitchWhere } from "./contract.js";
 
 /**
@@ -33,7 +33,7 @@ export function errorCode(error: unknown): string {
   return CODES.find(([pattern]) => pattern.test(message))?.[1] ?? "other";
 }
 
-export function accountTelemetry(room: BbPluginApi) {
+export function accountTelemetry(room: RoomPluginApi) {
   const capture = (name: string, properties: Record<string, Value>) => {
     try {
       room.experimental_telemetry.capture(name, properties);

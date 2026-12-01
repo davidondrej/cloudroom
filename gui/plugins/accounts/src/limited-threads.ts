@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { providerSchema, type Provider } from "./contract.js";
 
@@ -25,7 +25,7 @@ const code = (error: unknown) => Reflect.get(Object(error), "code");
  * any thread or Settings, continues every one of them on it (ADR 20261107-082836). Cloud threads are Core's (ADR 0117).
  */
 export async function limitedThreads(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   label: (provider: Provider, account: string) => Promise<string>,
   localSignedOut: (account: string) => boolean,
 ) {

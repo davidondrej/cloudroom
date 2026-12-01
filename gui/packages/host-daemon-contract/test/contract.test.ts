@@ -300,7 +300,7 @@ const ONLINE_RPC_RESPONSE_RESULT_FIXTURES: OnlineRpcResponseResultFixtures = {
         name: "review",
         description: "Review the current diff",
         filePath: "/home/user/.bb/skills/review/SKILL.md",
-        rootKind: "bb-data-dir",
+        rootKind: "room-data-dir",
         linked: false,
       },
     ],
@@ -2146,7 +2146,7 @@ describe("host-daemon command schemas", () => {
         fork: "tip",
       },
       providerOptions: { launch: { command: "echo-agent" } },
-      envPassthrough: ["BB_ECHO_AGENT_EXECUTABLE"],
+      envPassthrough: ["ROOM_ECHO_AGENT_EXECUTABLE"],
     };
 
     const providerListModelsCommand = {
@@ -2626,7 +2626,7 @@ describe("host-daemon command schemas", () => {
     expect(
       hostDaemonOnlineRpcCommandSchema.safeParse({
         ...base,
-        scope: "bb-user",
+        scope: "room-user",
       }).success,
     ).toBe(true);
     expect(
@@ -3875,5 +3875,60 @@ describe("host-daemon session schemas", () => {
     const client = createHostDaemonClient("http://localhost:3334", "secret");
 
     expect(client.session.open.$url().pathname).toBe("/internal/session/open");
+  });
+
+  it("normalizes legacy bb-* skill scopes and rootKinds to room-* for protocol compat", () => {
+    const listed = hostDaemonOnlineRpcResultSchemaByType["host.list_skills"].parse({
+      skills: [
+        {
+          id: `skill_${"a".repeat(64)}`,
+          name: "alpha",
+          description: null,
+          filePath: "/repo/.bb/skills/alpha/SKILL.md",
+          rootKind: "bb-project",
+          linked: false,
+        },
+        {
+          id: `skill_${"b".repeat(64)}`,
+          name: "beta",
+          description: null,
+          filePath: "/home/.gui-cloudroom/skills/beta/SKILL.md",
+          rootKind: "bb-data-dir",
+          linked: false,
+        },
+        {
+          id: `skill_${"c".repeat(64)}`,
+          name: "gamma",
+          description: null,
+          filePath: "/app/skills/gamma/SKILL.md",
+          rootKind: "bb-builtin",
+          linked: false,
+        },
+      ],
+    });
+    expect(listed.skills.map((s) => s.rootKind)).toEqual([
+      "room-project",
+      "room-data-dir",
+      "room-builtin",
+    ]);
+
+    const del = hostDaemonOnlineRpcCommandSchema.parse({
+      type: "host.delete_skill",
+      scope: "bb-user",
+      name: "alpha",
+      cwd: null,
+      rootPath: null,
+    });
+    expect(del).toMatchObject({ type: "host.delete_skill", scope: "room-user" });
+
+    const write = hostDaemonOnlineRpcCommandSchema.parse({
+      type: "host.write_skill",
+      scope: "bb-project",
+      name: "alpha",
+      cwd: "/repo",
+      content: "# skill",
+      expectedSha256: "a".repeat(64),
+    });
+    expect(write).toMatchObject({ type: "host.write_skill", scope: "room-project" });
   });
 });

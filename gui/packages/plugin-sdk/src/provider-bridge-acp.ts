@@ -1,5 +1,5 @@
 /**
- * `@get-bb/plugin-sdk/provider-bridge/acp` — the published ACP bridge kit.
+ * `@cloudroom/plugin-sdk/provider-bridge/acp` — the published ACP bridge kit.
  *
  * The Agent Client Protocol (https://agentclientprotocol.com) is one wire
  * protocol spoken by many agents, so bb runs all of them through one generic
@@ -11,7 +11,7 @@
  * ```ts
  * // host.ts (the plugin's `bb.host` entry)
  * export { experimental_acpProviderBridge as experimental_providerBridge }
- *   from "@get-bb/plugin-sdk/provider-bridge/acp";
+ *   from "@cloudroom/plugin-sdk/provider-bridge/acp";
  *
  * // server.ts
  * bb.providers.register({

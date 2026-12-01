@@ -1,7 +1,7 @@
 import {
   experimental_defineHostEntry,
   experimental_sanitizeInheritedChildProcessEnv,
-} from "@get-bb/plugin-sdk/host";
+} from "@cloudroom/plugin-sdk/host";
 import { type ChildProcess, execFile } from "node:child_process";
 import { resolve as resolvePath } from "node:path";
 import { readdir } from "node:fs/promises";
@@ -10,8 +10,8 @@ import {
   gitSafetyArgs,
   hasRef,
   WorkspaceError,
-} from "bb-environment-provider-host/git";
-import { createHostProgress } from "bb-environment-provider-host/progress";
+} from "room-environment-provider-host/git";
+import { createHostProgress } from "room-environment-provider-host/progress";
 import {
   worktreeHostContract,
   worktreeHostSignals,

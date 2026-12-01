@@ -39,7 +39,7 @@ export interface ServerRuntimeConfig {
   openAiApiKey: string;
   serverPort: number;
   sharedSkillRoots: ProviderNativeSkillRoots;
-  /** False when opted out via BB_TELEMETRY=false, CLOUDROOM_TELEMETRY=false, or DO_NOT_TRACK=1. */
+  /** False when opted out via ROOM_TELEMETRY=false, CLOUDROOM_TELEMETRY=false, or DO_NOT_TRACK=1. */
   telemetryAllowed?: boolean;
   transcriptionModel: string;
   /** Cloudroom's own user skills folder, `~/.cloudroom/skills`. */
@@ -71,7 +71,7 @@ export interface AppDeps {
 
 export interface ServerAppDeps extends AppDeps {
   appVersion: AppVersionService;
-  bbAppManagedConfig: RoomAppManagedConfigReloader;
+  roomAppManagedConfig: RoomAppManagedConfigReloader;
   callerProofs: CallerProofIssuer;
 }
 

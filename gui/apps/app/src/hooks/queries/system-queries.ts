@@ -35,7 +35,7 @@ import type {
   ProviderUsage,
   ProviderUsageResponse,
 } from "@cloudroom/host-daemon-contract";
-import { BbHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/sdk";
 import { isAbortLikeError } from "@/lib/mutation-errors";
 import { createLastKnownCache } from "@/lib/last-known-cache";
 import {
@@ -197,7 +197,7 @@ function shouldRetrySystemExecutionOptions(
     return false;
   }
 
-  if (error instanceof BbHttpError) {
+  if (error instanceof RoomHttpError) {
     return error.status === 408 || error.status === 429 || error.status >= 500;
   }
 

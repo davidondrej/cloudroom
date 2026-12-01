@@ -3,7 +3,7 @@ import {
   parsePackageJsonWithVersion,
   writeFilesAtomically,
 } from "./lib/package-version.mjs";
-// Bumps @get-bb/plugin-sdk in the two files that must always agree:
+// Bumps @cloudroom/plugin-sdk in the two files that must always agree:
 //
 //   packages/domain/src/plugin-sdk-version.ts  (PLUGIN_SDK_VERSION)
 //   packages/plugin-sdk/package.json           (version)
@@ -127,12 +127,12 @@ export async function bumpPluginSdk(options) {
   });
 
   log(
-    `Bumped: @get-bb/plugin-sdk ${manifestVersion} → ${newVersion} (${MANIFEST_PATH} + ${VERSION_MODULE_PATH})`,
+    `Bumped: @cloudroom/plugin-sdk ${manifestVersion} → ${newVersion} (${MANIFEST_PATH} + ${VERSION_MODULE_PATH})`,
   );
 }
 
 async function main() {
-  const repoRoot = process.env.BB_BUMP_PLUGIN_SDK_REPO_ROOT ?? defaultRepoRoot;
+  const repoRoot = process.env.ROOM_BUMP_PLUGIN_SDK_REPO_ROOT ?? defaultRepoRoot;
 
   await bumpPluginSdk({
     args: process.argv.slice(2),

@@ -13,7 +13,7 @@ import {
   DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS,
   DEFAULT_THREAD_WAIT_TIMEOUT_MS,
 } from "@cloudroom/sdk";
-import type { BbSdk } from "@cloudroom/sdk/node";
+import type { RoomSdk } from "@cloudroom/sdk/node";
 import { joinValues } from "../helpers.js";
 
 export const THREAD_WAIT_EXIT_CODE_TIMEOUT = 2;
@@ -101,7 +101,7 @@ async function detectMimeType(
 export async function uploadClientAttachmentInputs(args: {
   input: PromptInput[];
   resolveProjectId: () => Promise<string>;
-  sdk: BbSdk;
+  sdk: RoomSdk;
 }): Promise<PromptInput[]> {
   const localPaths = args.input.map((item) =>
     item.type === "localImage" || item.type === "localFile"

@@ -293,7 +293,7 @@ describe("public project local host routes", () => {
       });
       seedThread(harness.deps, {
         projectId: project.id,
-        originPluginId: "bb-plugin-automations",
+        originPluginId: "room-plugin-automations",
       });
       expect(await visibleIds()).not.toContain(project.id);
 

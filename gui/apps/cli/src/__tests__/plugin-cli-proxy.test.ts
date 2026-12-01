@@ -7,7 +7,7 @@ import {
   CALLER_PROOF_REQUIRED_CODE,
   CALLER_PROOF_REQUIRED_MESSAGE,
 } from "@cloudroom/config/caller-proof";
-import { RESERVED_BB_CLI_COMMANDS } from "@cloudroom/domain/plugin-cli";
+import { RESERVED_ROOM_CLI_COMMANDS } from "@cloudroom/domain/plugin-cli";
 
 import { CLI_READ_TIMEOUT_MS } from "../client.js";
 import {
@@ -35,7 +35,7 @@ describe("pluginProxyCandidate", () => {
     const names = new Set(CORE_COMMAND_GROUPS.map((group) => group.name));
     names.add("help");
     for (const moved of ["automation", "connect"]) {
-      expect(RESERVED_BB_CLI_COMMANDS).not.toContain(moved);
+      expect(RESERVED_ROOM_CLI_COMMANDS).not.toContain(moved);
       expect(pluginProxyCandidate(moved, names)).toBe(moved);
     }
   });

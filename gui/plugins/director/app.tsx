@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { definePluginApp, experimental_ProviderModelPicker as AgentPicker, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_ProviderModelPicker as AgentPicker, useRoomNavigate } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Checkbox } from "@cloudroom/shared-ui/checkbox";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -13,7 +13,7 @@ import { DirectorScanCard } from "./src/scan-card.js";
 /** The sidebar row above Pinned. It opens the Director's thread. */
 function Row() {
   const { rpc, view, refresh } = useDirector();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [slot, setSlot] = useState<Element | null>(null);
   const [, redraw] = useState(0);
   const [opening, setOpening] = useState(false);
@@ -75,7 +75,7 @@ function Row() {
         // 10px below: the sticky label under it paints a 10px sidebar-colored strip above itself.
         <div className="mb-2.5" data-room-plugin="director">
           <div
-            className={`bb-sidebar-hover-actions-row group/director relative flex h-[var(--room-sidebar-row-height)] items-center rounded-md text-sm text-sidebar-foreground max-md:pointer-coarse:h-[var(--room-sidebar-row-height-coarse)] ${active || settings ? lit : "[--director-near:34%] [--director-mid:12%] hover:[--director-near:46%] hover:[--director-mid:20%]"}`}
+            className={`room-sidebar-hover-actions-row group/director relative flex h-[var(--room-sidebar-row-height)] items-center rounded-md text-sm text-sidebar-foreground max-md:pointer-coarse:h-[var(--room-sidebar-row-height-coarse)] ${active || settings ? lit : "[--director-near:34%] [--director-mid:12%] hover:[--director-near:46%] hover:[--director-mid:20%]"}`}
             style={{ backgroundImage: `linear-gradient(90deg, ${glow("--director-near")} 0%, ${glow("--director-mid")} 55%, var(--sidebar) 100%)` }}
           >
             <button type="button" onClick={open} disabled={opening} aria-label="Open the Director" className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md pl-2 pr-2.5">
@@ -95,7 +95,7 @@ function Row() {
               </span>
             </button>
             {/* The same three dots a thread row shows on hover; here they open the settings. */}
-            <span className="bb-sidebar-hover-actions absolute inset-y-0 right-0.5 flex items-center" data-sidebar-hover-actions-open={settings ? "true" : undefined} data-sidebar-hover-actions-mobile="always">
+            <span className="room-sidebar-hover-actions absolute inset-y-0 right-0.5 flex items-center" data-sidebar-hover-actions-open={settings ? "true" : undefined} data-sidebar-hover-actions-mobile="always">
               <button
                 type="button"
                 aria-label="Director settings"
@@ -157,7 +157,7 @@ function Field({ title, hint, children }: { title: string; hint?: string; childr
 
 function Settings() {
   const { view, save, run, scan, forget, busy, switching, error } = useSettings();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   if (view === null) return <p className="text-sm text-muted-foreground">Loading…</p>;
   const { config } = view;
   const watched = config.projectIds;

@@ -14,7 +14,7 @@ import type {
   GitDiffFileChangeKind,
   DiffFileEntry,
 } from "@cloudroom/server-contract";
-import type { ExperimentalDiffFullFileContents } from "@get-bb/plugin-sdk";
+import type { ExperimentalDiffFullFileContents } from "@cloudroom/plugin-sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";

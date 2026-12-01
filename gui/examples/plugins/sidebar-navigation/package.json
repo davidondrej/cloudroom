@@ -1,12 +1,12 @@
 {
-  "name": "bb-plugin-sidebar-navigation",
+  "name": "room-plugin-sidebar-navigation",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "engines": {
-    "bbPluginSdk": ">=0.4.33"
+    "roomPluginSdk": ">=0.4.33"
   },
-  "bb": {
+  "room": {
     "name": "Sidebar Navigation Example",
     "description": "Replaces the bounded sidebar navigation controls with a compact grid.",
     "branding": {
@@ -19,7 +19,7 @@
     "typecheck": "bun check"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2"

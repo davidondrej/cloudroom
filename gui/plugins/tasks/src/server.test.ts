@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import registerTasksPlugin, { TASKS_PLUGIN_VERSION } from "../server.js";
 
 function setupHost(overrides: Record<string, unknown> = {}) {
@@ -100,7 +100,7 @@ describe("tasks plugin server", () => {
       prefix: "CORE",
       color: "blue",
       folderId: folder.id,
-      linkedBbProjectId: "proj_main",
+      linkedRoomProjectId: "proj_main",
     })) as { project: { id: string; prefix: string } };
 
     const { label } = (await harness.callRpc("createLabel", { projectId: project.id, name: "bug", color: "red" })) as {
@@ -241,7 +241,7 @@ describe("tasks plugin server", () => {
     const { bb, harness, sendMock } = setupHost();
     await registerTasksPlugin(bb);
 
-    const projCli = await harness.runCli(["project", "create", "--name", "App", "--prefix", "APP", "--link-bb-project", "proj_main", "--json"]);
+    const projCli = await harness.runCli(["project", "create", "--name", "App", "--prefix", "APP", "--link-room-project", "proj_main", "--json"]);
     expect(projCli.exitCode).toBe(0);
 
     const taskCli = await harness.runCli(["create", "--project", "APP", "--title", "Build UI", "--status", "todo", "--json"]);

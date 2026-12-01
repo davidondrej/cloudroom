@@ -13,7 +13,7 @@ import type {
   EnvironmentDiffFileResponse,
 } from "@cloudroom/server-contract";
 import type { EnvironmentDiffFileArgs } from "@cloudroom/sdk/browser";
-import type { JsonValue } from "@get-bb/plugin-sdk";
+import type { JsonValue } from "@cloudroom/plugin-sdk";
 import type { AppFixedTabDestination } from "@/lib/app-fixed-tab-navigation";
 import type { AppFixedTabReference } from "@/lib/app-navigation-host";
 import { environmentDiffFileQueryKey } from "@/hooks/queries/query-keys";

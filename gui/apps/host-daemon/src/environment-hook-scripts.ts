@@ -6,6 +6,8 @@ import { promisify } from "node:util";
 import {
   DEFAULT_ENV_SETUP_SCRIPT_NAME,
   DEFAULT_ENV_TEARDOWN_SCRIPT_NAME,
+  ENV_SETUP_SCRIPT_NAMES,
+  ENV_TEARDOWN_SCRIPT_NAMES,
 } from "@cloudroom/domain";
 import { runGit } from "@cloudroom/host-workspace";
 import {
@@ -16,7 +18,7 @@ import {
   emitOutput,
   throwIfProvisionAborted,
   type ProgressCallback,
-} from "bb-environment-provider-host/transcript";
+} from "room-environment-provider-host/transcript";
 
 /**
  * An environment's lifecycle hooks as Cloudroom may run them: read from Git at
@@ -382,27 +384,45 @@ export async function captureEnvironmentHookScripts(args: {
     return none(base.name, `this checkout shares no commit with ${base.name}.`);
 
   throwIfProvisionAborted(args.signal);
+  let setupScriptName: string = DEFAULT_ENV_SETUP_SCRIPT_NAME;
+  let setup: Buffer | null = null;
+  for (const candidate of ENV_SETUP_SCRIPT_NAMES) {
+    setup = await readCommittedScript(commit, prefix, candidate, options, note);
+    if (setup !== null) {
+      setupScriptName = candidate;
+      break;
+    }
+  }
+  let teardown: Buffer | null = null;
+  for (const candidate of ENV_TEARDOWN_SCRIPT_NAMES) {
+    teardown = await readCommittedScript(commit, prefix, candidate, options, note);
+    if (teardown !== null) break;
+  }
   const scripts: EnvironmentHookScripts = {
     commit,
     base: base.name,
     // At the folder's own path in the repo, where the hooks were looked for before.
-    setup: await readCommittedScript(commit, prefix, DEFAULT_ENV_SETUP_SCRIPT_NAME, options, note),
-    teardown: await readCommittedScript(commit, prefix, DEFAULT_ENV_TEARDOWN_SCRIPT_NAME, options, note),
+    setup,
+    teardown,
   };
-  await noteChangedCopy({
-    workspacePath: args.workspacePath,
-    scriptName: DEFAULT_ENV_SETUP_SCRIPT_NAME,
-    committed: scripts.setup,
-    at: `${commit.slice(0, 7)} on ${base.name}`,
-    note,
-  });
+  const namesToCheck =
+    scripts.setup !== null ? [setupScriptName] : ENV_SETUP_SCRIPT_NAMES;
+  for (const scriptName of namesToCheck) {
+    await noteChangedCopy({
+      workspacePath: args.workspacePath,
+      scriptName,
+      committed: scripts.setup,
+      at: `${commit.slice(0, 7)} on ${base.name}`,
+      note,
+    });
+  }
   throwIfProvisionAborted(args.signal);
   await saveEnvironmentHookScripts(args.dataDir, args.environmentId, scripts);
   return scripts;
 }
 
 async function hasWorkspaceHook(workspacePath: string): Promise<boolean> {
-  for (const name of [DEFAULT_ENV_SETUP_SCRIPT_NAME, DEFAULT_ENV_TEARDOWN_SCRIPT_NAME]) {
+  for (const name of [...ENV_SETUP_SCRIPT_NAMES, ...ENV_TEARDOWN_SCRIPT_NAMES]) {
     if (await fs.lstat(path.join(workspacePath, name)).then(() => true, () => false))
       return true;
   }

@@ -23,8 +23,8 @@ import {
 } from "../../../src/services/plugin-catalog/marketplace-manifest.js";
 import { BUNDLED_CURATED_MARKETPLACE } from "../../../src/services/plugin-catalog/curated-marketplace.js";
 import {
-  BUILTIN_PLUGINS,
-  BUNDLED_PLUGINS,
+  OFFICIAL_BUILTIN_PLUGINS,
+  OFFICIAL_BUNDLED_PLUGINS,
   OFFICIAL_PLUGINS,
   listBundledPluginRegistrations,
 } from "../../../src/services/plugins/builtin-registry.js";
@@ -157,7 +157,7 @@ describe("plugin catalog service", () => {
       source: `builtin:${args.name}`,
       provenance: {
         kind: "catalog",
-        marketplace: "bb-official",
+        marketplace: "room-official",
         entryId: args.name,
       },
       sourceIntent: { kind: "builtin", name: args.name },
@@ -178,15 +178,15 @@ describe("plugin catalog service", () => {
   it("lists bundled plugins and the seeded official catalog", async () => {
     const catalog = service();
     expect(catalog.status()).toEqual({
-      pluginCount: BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
-      includedPluginCount: BUILTIN_PLUGINS.length,
+      pluginCount: OFFICIAL_BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
+      includedPluginCount: OFFICIAL_BUILTIN_PLUGINS.length,
       optionalPluginCount: OFFICIAL_PLUGINS.length + SEED_ENTRY_COUNT,
     });
 
     const results = await catalog.search("");
     expect(results.map((entry) => entry.entryId).sort()).toEqual(
       [
-        ...BUNDLED_PLUGINS.map((plugin) => plugin.name),
+        ...OFFICIAL_BUNDLED_PLUGINS.map((plugin) => plugin.name),
         ...BUNDLED_CURATED_MARKETPLACE.plugins.map((entry) => entry.id),
       ].sort(),
     );
@@ -200,26 +200,26 @@ describe("plugin catalog service", () => {
       screenshots: [],
       collections: [
         {
-          id: "bb-official",
-          rank: BUNDLED_PLUGINS.findIndex(
+          id: "room-official",
+          rank: OFFICIAL_BUNDLED_PLUGINS.findIndex(
             (plugin) => plugin.pluginId === "tasks",
           ),
         },
       ],
       source: "builtin:tasks",
-      marketplace: "bb-official",
+      marketplace: "room-official",
       marketplaceDisplayName: "Cloudroom Official",
-      publisherKey: "bb-official",
+      publisherKey: "room-official",
       publisherLabel: "Cloudroom Official",
-      author: { name: "BB", url: "https://github.com/get-bb/bb" },
+      author: { name: "Cloudroom", url: null },
       installed: false,
       compatible: true,
     });
     expect(catalog.collections()).toEqual([
       {
-        id: "bb-official",
+        id: "room-official",
         displayName: "Cloudroom Official",
-        pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
+        pluginIds: OFFICIAL_BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
       },
     ]);
     for (const category of PLUGIN_CATALOG_CATEGORIES) {
@@ -334,17 +334,17 @@ describe("plugin catalog service", () => {
       (entry) => entry.entryId === withGlyph.name,
     );
     expect(svgEntry?.icon?.startsWith("./")).toBe(true);
-    const icon = await catalog.icon("bb-official", withSvg.name);
+    const icon = await catalog.icon("room-official", withSvg.name);
     expect(icon?.contentType).toBe("image/svg+xml");
     expect(svgEntry?.iconUrl).toBe(
-      `/api/v1/plugin-catalog/icons/bb-official/${withSvg.name}?h=${icon?.hash}`,
+      `/api/v1/plugin-catalog/icons/room-official/${withSvg.name}?h=${icon?.hash}`,
     );
     expect(new TextDecoder().decode(icon?.bytes)).toContain("<svg");
     expect(svgEntry?.iconTinted).toBe(true);
 
     expect(glyphEntry?.iconUrl).toBeNull();
     expect(glyphEntry?.iconTinted).toBe(false);
-    expect(await catalog.icon("bb-official", withGlyph.name)).toBeUndefined();
+    expect(await catalog.icon("room-official", withGlyph.name)).toBeUndefined();
   });
 
   describe("refresh", () => {
@@ -560,9 +560,9 @@ describe("plugin catalog service", () => {
       expect(uncategorized?.collections).toEqual([]);
       expect(catalog.collections()).toEqual([
         {
-          id: "bb-official",
+          id: "room-official",
           displayName: "Cloudroom Official",
-          pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
+          pluginIds: OFFICIAL_BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
         },
         {
           id: "new-and-notable",
@@ -604,9 +604,9 @@ describe("plugin catalog service", () => {
       expect((await catalog.search("widgets"))[0]?.collections).toEqual([]);
       expect(catalog.collections()).toEqual([
         {
-          id: "bb-official",
+          id: "room-official",
           displayName: "Cloudroom Official",
-          pluginIds: BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
+          pluginIds: OFFICIAL_BUNDLED_PLUGINS.map((plugin) => plugin.pluginId),
         },
       ]);
     });
@@ -622,7 +622,7 @@ describe("plugin catalog service", () => {
           manifestV2([], {
             collections: [
               {
-                id: "bb-official",
+                id: "room-official",
                 displayName: "Duplicate",
                 pluginIds: [],
               },
@@ -638,7 +638,7 @@ describe("plugin catalog service", () => {
       });
 
       expect(() => service()).toThrow(
-        'duplicate reserved marketplace collection id "bb-official" in "bb-official" and "bb-community"',
+        'duplicate reserved marketplace collection id "room-official" in "room-official" and "bb-community"',
       );
     });
 
@@ -767,7 +767,7 @@ describe("plugin catalog service", () => {
         "HTTP 503",
       );
       expect((await catalog.search("")).length).toBe(
-        BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
+        OFFICIAL_BUNDLED_PLUGINS.length + SEED_ENTRY_COUNT,
       );
       expect(getPluginMarketplace(db, "bb-community")?.lastError).toContain(
         "HTTP 503",

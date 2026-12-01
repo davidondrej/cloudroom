@@ -1,4 +1,6 @@
-import { lstatSync, readlinkSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, symlinkSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { diagnosticShellEnvValue } from "@cloudroom/domain";
 import type {
   AgentRuntimeContributedEnvEntry,
@@ -73,6 +75,20 @@ export interface DroppedThreadEnvironmentContribution {
 interface ResolveThreadEnvironmentArgs extends ThreadShellEnvironmentArgs {
   baseShellEnv: AgentRuntimeShellEnvironment | undefined;
   contributedEnv: readonly AgentRuntimeContributedEnvEntry[];
+  /** The environment the agent starts with on this computer: its user's own variables. */
+  ownEnv?: Readonly<Record<string, string | undefined>>;
+}
+
+/** This computer's own DeepAPI setup, in its user's environment or `~/.deepapi`, wins over the key Cloudroom sends (#3119). */
+function hasOwnDeepapi(
+  env: Readonly<Record<string, string | undefined>>,
+): boolean {
+  return (
+    Boolean(env.DEEPAPI_API_KEY) ||
+    ["env", "env.ps1"].some((name) =>
+      existsSync(join(homedir(), ".deepapi", name)),
+    )
+  );
 }
 
 export function resolveThreadEnvironment(args: ResolveThreadEnvironmentArgs): {
@@ -89,7 +105,13 @@ export function resolveThreadEnvironment(args: ResolveThreadEnvironmentArgs): {
       value: diagnosticShellEnvValue(name, value),
     }),
   );
+  let ownDeepapi: boolean | undefined;
   for (const contribution of args.contributedEnv) {
+    if (contribution.deepapiFallback) {
+      // The login shell's env counts too: a key exported in the user's shell profile is theirs.
+      ownDeepapi ??= hasOwnDeepapi({ ...args.baseShellEnv, ...args.ownEnv });
+      if (ownDeepapi) continue;
+    }
     let value: string;
     if (typeof contribution.value === "string") {
       value = contribution.value;

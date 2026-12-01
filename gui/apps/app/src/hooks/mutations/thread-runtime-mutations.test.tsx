@@ -10,7 +10,7 @@ import type {
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { makeThreadQueuedMessage as makeThreadQueuedMessageFixture } from "@cloudroom/test-helpers/domain-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BbHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/sdk";
 import { wsManager } from "@/lib/ws";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
@@ -183,7 +183,7 @@ describe("thread runtime mutations", () => {
       message: "Windows PC is not connected (its daemon is reconnecting).",
       retryable: true,
     };
-    const refusal = new BbHttpError({ ...body, body, status: 502 });
+    const refusal = new RoomHttpError({ ...body, body, status: 502 });
     vi.mocked(sdk.threads.spawn).mockRejectedValueOnce(refusal);
     const { wrapper } = createQueryClientTestHarness();
     const { result } = renderHook(() => useCreateThread(), { wrapper });
@@ -484,7 +484,7 @@ describe("thread runtime mutations", () => {
       makeQueuedMessage({ id: "qmsg-2" }),
     ]);
     vi.mocked(sdk.threads.queuedMessages.delete).mockRejectedValue(
-      new BbHttpError({
+      new RoomHttpError({
         status: 404,
         code: "invalid_request",
         message: "Queued message not found",

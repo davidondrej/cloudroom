@@ -13,7 +13,7 @@ import type { WSContext, WSMessageReceive, WSEvents } from "hono/ws";
 import type {
   ExperimentalPluginWebSocket,
   ExperimentalPluginWebSocketHandlers,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type { ServerRuntimeConfig } from "../types.js";
 import { ApiError } from "../errors.js";
 import {
@@ -33,7 +33,10 @@ import {
   ALWAYS_ENABLED_PLUGIN_ERROR,
   BUNDLED_PLUGINS,
 } from "../services/plugins/builtin-registry.js";
-import { PLUGIN_RPC_CALLER_HEADER } from "../services/plugins/plugin-rpc-caller.js";
+import {
+  LEGACY_PLUGIN_RPC_CALLER_HEADER,
+  PLUGIN_RPC_CALLER_HEADER,
+} from "../services/plugins/plugin-rpc-caller.js";
 import { getGateAuthKind } from "../request-context.js";
 import {
   createAppAssetCompressionCache,
@@ -174,7 +177,9 @@ async function tokenAuthProblem(
   id: string,
 ): Promise<WireAuthProblem | null> {
   const presented =
-    context.req.header("x-bb-plugin-token") ?? context.req.query("token");
+    context.req.header("x-room-plugin-token") ??
+    context.req.header("x-bb-plugin-token") ??
+    context.req.query("token");
   const expected = await plugins.httpToken(id);
   if (
     expected === undefined ||
@@ -184,7 +189,7 @@ async function tokenAuthProblem(
     return {
       status: 401,
       error:
-        'missing or invalid plugin token — send it as the "x-bb-plugin-token" header ' +
+        'missing or invalid plugin token — send it as the "x-room-plugin-token" header ' +
         "or ?token=; print it with `room-cli plugin token " +
         `${id}\``,
     };
@@ -930,7 +935,8 @@ export function registerPluginRoutes(
       }
     }
     const callerResolution = plugins.resolveRpcCaller(
-      context.req.header(PLUGIN_RPC_CALLER_HEADER),
+      context.req.header(PLUGIN_RPC_CALLER_HEADER) ??
+      context.req.header(LEGACY_PLUGIN_RPC_CALLER_HEADER),
     );
     if (!callerResolution.ok) {
       return context.json(

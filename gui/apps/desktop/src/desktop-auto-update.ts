@@ -139,7 +139,7 @@ function formatCheckedAt(now: () => number): string {
 export function shouldEnableDesktopAutoUpdate(
   args: ShouldEnableDesktopAutoUpdateArgs,
 ): boolean {
-  return args.isPackaged || args.env.BB_DESKTOP_AUTO_UPDATE === "1";
+  return args.isPackaged || args.env.ROOM_DESKTOP_AUTO_UPDATE === "1";
 }
 
 interface SquirrelUpdater {
@@ -167,7 +167,7 @@ export function createElectronAutoUpdaterAdapter(
 ): DesktopAutoUpdaterAdapter {
   // Linux: electron-updater starts the new AppImage with Node's spawn, which hands it every fd
   // Electron left open, the old AppImage's keepalive pipe included, so each update left the
-  // old mount behind (#2155). Start it through the same fd cleanup as bb-app (#1089).
+  // old mount behind (#2155). Start it through the same fd cleanup as room-runtime (#1089).
   const spawner = updater as unknown as { spawnLog?: SpawnLog };
   const spawnLog = spawner.spawnLog?.bind(updater);
   if (process.platform === "linux" && spawnLog) {

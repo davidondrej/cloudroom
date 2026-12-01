@@ -16,6 +16,7 @@ import {
   getThread,
   queuedThreadMessages,
   setThreadExecutionOverride,
+  threads,
 } from "@cloudroom/db";
 import {
   encodeClientTurnRequestIdNumber,
@@ -2231,12 +2232,38 @@ describe("public thread data routes", () => {
         partialOutput: "Handoff: start validation",
       });
 
+      // A finished message in the still-open turn is marked as progress (#3025).
       seed("turn-2", "item/completed", "msg-2", "Handoff: start validation");
       await expect(read()).resolves.toEqual({
         output: "Handoff: start validation",
+        outputInProgress: true,
         error: null,
         interruption: null,
       });
+      // So is a subagent's reply from its own nested turn while the root turn runs.
+      seed("child-1", "item/completed", "msg-3", "Subagent reply", "call-2");
+      await expect(read()).resolves.toMatchObject({
+        output: "Subagent reply",
+        outputInProgress: true,
+      });
+      // A nested turn can still post after the root turn completed; the thread is busy until idle.
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "provider-output",
+        scope: turnScope("turn-2"),
+        sequence: ++sequence,
+        type: "turn/completed",
+        data: { status: "completed" },
+      } as never);
+      seed("child-2", "item/completed", "msg-4", "Late subagent update", "call-3");
+      await expect(read()).resolves.toMatchObject({ outputInProgress: true });
+      const setStatus = (status: "stopping" | "idle") =>
+        harness.deps.db.update(threads).set({ status }).where(eq(threads.id, thread.id)).run();
+      setStatus("stopping");
+      await expect(read()).resolves.toMatchObject({ outputInProgress: true });
+      setStatus("idle");
+      await expect(read()).resolves.not.toHaveProperty("outputInProgress");
     });
   });
 

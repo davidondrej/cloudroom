@@ -53,7 +53,7 @@ const ALIVE = ".cloudroom-files-alive";
 const BEAT = 60_000;
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
-/** The Core workspace and folder a project's Cloud threads use. */
+/** The Core workspace and folder a project's Cloud threads use. Kept as bb_ on the wire for existing VMs and templates. */
 export const workspaceId = (projectId: string) => `bb_${projectId}`;
 export const workspaceName = (name: string) => name.replace(/[^a-zA-Z0-9_.-]/g, "-").replace(/^\.+/, "").slice(0, 80) || "project";
 

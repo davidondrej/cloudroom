@@ -60,7 +60,7 @@ import type {
   ProviderEnvironmentArgs,
   UnmanagedBranchSpec,
 } from "@cloudroom/server-contract";
-import { summarizeStandardIssues } from "@get-bb/plugin-sdk/internal/host-policy";
+import { summarizeStandardIssues } from "@cloudroom/plugin-sdk/internal/host-policy";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import {

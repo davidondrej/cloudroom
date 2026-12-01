@@ -22,7 +22,7 @@ function installPlanFor(url: string): unknown {
   const entryId = params.get("entryId") ?? "";
   const marketplace = params.get("marketplace") ?? "bb-community";
   const official =
-    marketplace === "bb-community" || marketplace === "bb-official";
+    marketplace === "bb-community" || marketplace === "room-official";
   return {
     kind: "marketplace",
     entryId,
@@ -30,13 +30,13 @@ function installPlanFor(url: string): unknown {
     displayName: entryId,
     marketplace,
     marketplaceDisplayName:
-      marketplace === "bb-official"
+      marketplace === "room-official"
         ? "Cloudroom Official"
         : marketplace === "bb-community"
           ? "BB Community"
           : "Acme Plugins",
     publisherLabel:
-      marketplace === "bb-official"
+      marketplace === "room-official"
         ? "Cloudroom Official"
         : marketplace === "bb-community"
           ? "BB Community"
@@ -227,7 +227,7 @@ describe("AddPluginDialog", () => {
     const { unmount } = renderDialog({
       entryId: "linear",
       pluginId: "linear",
-      marketplace: "bb-official",
+      marketplace: "room-official",
       publisherLabel: "Cloudroom Official",
       displayName: "Linear",
       icon: "Github",
@@ -303,7 +303,7 @@ describe("AddPluginDialog", () => {
     renderDialog({
       entryId: "linear",
       pluginId: "linear",
-      marketplace: "bb-official",
+      marketplace: "room-official",
       publisherLabel: "Cloudroom Official",
       displayName: "Linear",
       icon: "Github",
@@ -324,7 +324,7 @@ describe("AddPluginDialog", () => {
       expect(post).toBeDefined();
       expect(JSON.parse(String(post?.init?.body))).toEqual({
         entryId: "linear",
-        marketplace: "bb-official",
+        marketplace: "room-official",
       });
     });
   });
@@ -360,7 +360,7 @@ describe("AddPluginDialog", () => {
         initial={{
           entryId: "linear",
           pluginId: "linear",
-          marketplace: "bb-official",
+          marketplace: "room-official",
           publisherLabel: "Cloudroom Official",
           displayName: "Linear",
           icon: "Github",
@@ -398,7 +398,7 @@ describe("AddPluginDialog", () => {
     renderDialog({
       entryId: "linear",
       pluginId: "linear",
-      marketplace: "bb-official",
+      marketplace: "room-official",
       publisherLabel: "Cloudroom Official",
       displayName: "Linear",
       icon: null,
@@ -487,7 +487,7 @@ describe("AddPluginDialog", () => {
     renderDialog({
       entryId: "linear",
       pluginId: "linear",
-      marketplace: "bb-official",
+      marketplace: "room-official",
       publisherLabel: "Cloudroom Official",
       displayName: "Linear",
       icon: "Github",

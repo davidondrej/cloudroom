@@ -7,6 +7,7 @@ import type { DbConnection, DbTransaction, EnvironmentRow } from "@cloudroom/db"
 import type {
   ClientTurnRequestId,
   PromptInput,
+  PromptMode,
   ResolvedThreadExecutionOptions,
   Thread,
   ThreadTurnInitiator,
@@ -51,6 +52,7 @@ import {
   resolveThreadRuntimeState,
 } from "./thread-runtime-display.js";
 import { recordAcceptedPromptHistoryEntry } from "../prompt-history.js";
+import { planStamp } from "../providers/provider-plan-command.js";
 import { ensureHostSessionReadyForWork } from "../hosts/host-lifecycle.js";
 import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
@@ -167,6 +169,8 @@ interface AppendAndQueueSendThreadMessageArgs {
   initiator: ThreadTurnInitiator;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
+  /** The mode the turn's command was sent in, for Codex's Plan mode (#3077). */
+  promptMode?: PromptMode;
   queueInTransaction: SendThreadMessageQueueRequest;
   requestId: ClientTurnRequestId;
   senderThreadId: string | null;
@@ -437,6 +441,7 @@ function appendAndQueueSendThreadMessageInTransaction({
   initiator,
   input,
   inputGroups,
+  promptMode,
   queueInTransaction,
   requestId,
   senderThreadId,
@@ -458,6 +463,7 @@ function appendAndQueueSendThreadMessageInTransaction({
             ...(queueDelivered ? { queueDelivered } : {}),
             input,
             ...(inputGroups !== undefined ? { inputGroups } : {}),
+            ...planStamp(thread.providerId, promptMode),
             execution,
             initiator,
             senderThreadId,
@@ -766,6 +772,7 @@ async function sendThreadMessageWithoutContextClear(
       initiator,
       input,
       inputGroups,
+      promptMode: command.command.options.promptMode,
       queueInTransaction: ({ tx }) => {
         const dispatchKind = command.mode;
         const currentThread = getThread(tx, thread.id);
@@ -856,6 +863,7 @@ async function sendThreadMessageWithoutContextClear(
     initiator,
     input,
     inputGroups,
+    promptMode: command.options.promptMode,
     queueInTransaction: () => {
       return { activeThread: null };
     },

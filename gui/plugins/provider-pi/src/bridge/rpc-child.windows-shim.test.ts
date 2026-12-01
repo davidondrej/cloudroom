@@ -121,8 +121,8 @@ function managedPi(script: string): string {
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "bb-pi-win-shim-"));
-  vi.stubEnv("BB_PI_BRIDGE_COMMAND", "");
-  vi.stubEnv("BB_PI_BRIDGE_ARGS", "");
+  vi.stubEnv("ROOM_PI_BRIDGE_COMMAND", "");
+  vi.stubEnv("ROOM_PI_BRIDGE_ARGS", "");
   vi.stubEnv("PATHEXT", ".com;.exe;.bat;.cmd");
 });
 

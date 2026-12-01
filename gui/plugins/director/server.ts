@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { PERSONAL_PROJECT_ID, reasoningLevelSchema, serviceTierSchema } from "@cloudroom/domain";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { KEEP_LEARNING, LEARNING_MODE, askFirst, learnedSchema, lessonsFor, lessonsText, type Learned } from "./src/learn.js";
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
@@ -164,7 +164,7 @@ const contextPercent = (usage: { usedTokens: number; modelContextWindow: number 
     ? Math.round(Math.min(Math.max(usage.usedTokens / usage.modelContextWindow, 0), 1) * 100)
     : null;
 
-export default async function directorPlugin(room: BbPluginApi): Promise<void> {
+export default async function directorPlugin(room: RoomPluginApi): Promise<void> {
   const kv = room.storage.kv;
   const stored: Partial<Config> = (await kv.get<object>("config")) ?? {};
   // Once: a Director still on the old default look (Target, the app's color) moves to the new default.

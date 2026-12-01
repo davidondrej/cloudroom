@@ -13,7 +13,7 @@ import type {
   PluginSidebarThreadActions,
   PluginSidebarThreadPullRequestState,
   PluginSidebarThreadsState,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { PluginContext } from "@/components/plugin/plugin-context";
 import { useThreadActions } from "@/components/thread/ThreadActionsProvider";
 import {

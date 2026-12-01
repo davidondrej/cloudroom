@@ -1,4 +1,4 @@
-import type { BbPluginApi, PluginCliResult } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, PluginCliResult } from "@cloudroom/plugin-sdk";
 import type { ShareHostResolver } from "./hosts.js";
 import { parseSharePort } from "./shares.js";
 import type { ConnectTunnel } from "./tunnel.js";
@@ -107,7 +107,7 @@ function notPairedError(): string {
 }
 
 export function registerConnectCli(args: {
-  bb: Pick<BbPluginApi, "cli">;
+  bb: Pick<RoomPluginApi, "cli">;
   relay: ConnectTunnel;
   phone: PhoneRelay;
   status: () => ConnectStatus;

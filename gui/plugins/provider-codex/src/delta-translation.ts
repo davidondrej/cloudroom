@@ -1,4 +1,4 @@
-import { commandGuardBlockReason } from "@get-bb/plugin-sdk/internal/command-guard";
+import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
 import {
   type ProviderErrorCategory,
   type ProviderErrorInfo,
@@ -23,7 +23,7 @@ import {
   getRecordProperty,
   getStringProperty,
   isRecord,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import {
   codexBridgeEnvelopeSchema,
   codexHandledEventSchema,
@@ -981,7 +981,7 @@ function toolStatusFields(status: CodexItemStatus): {
 
 const PLAN_STEPS_CHANNEL = "planSteps";
 
-const ROOM_TOOL_SERVER = "bb";
+const ROOM_TOOL_SERVER = "room";
 
 function isTerminalCodexItemStatus(status: CodexItemStatus): boolean {
   return status !== "inProgress";

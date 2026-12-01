@@ -173,6 +173,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["GitHub repos", "clone repositories sandbox"],
     ["Setup script", "install sandbox startup cli clis tools"],
     ["Commit email", "git author email private noreply github work company commits"],
+    ["Commit signing", "git sign ssh gpg verified commits signature key"],
     ["Cloud suggestions", "laptop hints battery memory disk internet nudge hide"],
   ]),
   ...entries("auto-delete", "Auto-delete", [

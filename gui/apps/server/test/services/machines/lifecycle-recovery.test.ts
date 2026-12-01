@@ -12,7 +12,7 @@ import {
   listThreadIdsWithHostOfflineQueueWaits,
   updateHost,
 } from "@cloudroom/db";
-import { validatePluginEnvironmentProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import { validatePluginEnvironmentProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
 import {
   requestMachineRemoval,
   requestMachineSuspension,

@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { SERVER_DIRECT_AI_SERVICE_IDS } from "@get-bb/plugin-sdk/internal/host-policy";
-import type { ExperimentalAiInferenceCompleteInput } from "@get-bb/plugin-sdk/ai-services";
+import { SERVER_DIRECT_AI_SERVICE_IDS } from "@cloudroom/plugin-sdk/internal/host-policy";
+import type { ExperimentalAiInferenceCompleteInput } from "@cloudroom/plugin-sdk/ai-services";
 import { jsonObjectSchema, type JsonObject, type JsonValue } from "@cloudroom/domain";
 import {
   parseProviderModelConfig,
@@ -339,7 +339,7 @@ export async function inferenceComplete<T extends TSchema>(
   const configuredModel = args.model ?? deps.config.inferenceModel;
   const modelInfo = parseProviderModelConfig({
     name:
-      args.model === undefined ? "BB_INFERENCE" : "inference model override",
+      args.model === undefined ? "ROOM_INFERENCE" : "inference model override",
     value: configuredModel,
   });
   if (

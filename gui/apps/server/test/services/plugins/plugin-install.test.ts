@@ -191,7 +191,7 @@ function artifactMeta(args: {
     pluginId: args.pluginId,
     pluginVersion: args.pluginVersion ?? "0.1.0",
     builtWith: {
-      bbVersion: "0.9.0-test",
+      roomVersion: "0.9.0-test",
       pluginSdkVersion: sdkVersion,
     },
   });
@@ -1077,11 +1077,11 @@ describe("plugin install flows", () => {
         await writePluginFixture(repoDir, {
           name: "bb-plugin-host-with-dev-sdk-omitted",
           devDependencies: {
-            "@get-bb/plugin-sdk": "file:./sdk-type-fixture",
+            "@cloudroom/plugin-sdk": "file:./sdk-type-fixture",
           },
           hostSource: `
-            import { defineRpcContract } from "@get-bb/plugin-sdk";
-            import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
+            import { defineRpcContract } from "@cloudroom/plugin-sdk";
+            import { experimental_defineHostEntry } from "@cloudroom/plugin-sdk/host";
             const schema = { "~standard": { validate(value) { return { value }; } } };
             const contract = defineRpcContract({ echo: { input: schema, output: schema } });
             export default experimental_defineHostEntry({
@@ -1094,7 +1094,7 @@ describe("plugin install flows", () => {
         await writeFile(
           join(repoDir, "sdk-type-fixture", "package.json"),
           JSON.stringify({
-            name: "@get-bb/plugin-sdk",
+            name: "@cloudroom/plugin-sdk",
             version: "0.0.0-test",
             private: true,
           }),
@@ -1803,7 +1803,7 @@ describe("plugin install flows", () => {
     await scaffoldPlugin({
       targetDir,
       packageName: "bb-plugin-scaffolded",
-      bbVersion: "0.9.0",
+      roomVersion: "0.9.0",
     });
     await stat(join(targetDir, "skills", "example-todos", "SKILL.md"));
     await stat(join(targetDir, ".gitignore"));
@@ -1819,7 +1819,7 @@ describe("plugin install flows", () => {
       scaffoldPlugin({
         targetDir,
         packageName: "bb-plugin-scaffolded",
-        bbVersion: "0.9.0",
+        roomVersion: "0.9.0",
       }),
     ).rejects.toThrowError(/already exists/);
   });

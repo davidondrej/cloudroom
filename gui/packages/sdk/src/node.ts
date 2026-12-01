@@ -92,13 +92,13 @@ export async function fetchLocalHostId(args: FetchLocalHostIdArgs = {}): Promise
 }
 
 export {
-  createRoomSdk as createBbSdk,
+  createRoomSdk,
   createHttpTransport,
   createRequestTimeoutFetch,
-  DEFAULT_ROOM_REQUEST_TIMEOUT_MS as DEFAULT_BB_REQUEST_TIMEOUT_MS,
+  DEFAULT_ROOM_REQUEST_TIMEOUT_MS,
   linuxSandboxRefusedMessage,
-  RoomHttpError as BbHttpError,
-  RoomRequestTimeoutError as BbRequestTimeoutError,
+  RoomHttpError,
+  RoomRequestTimeoutError,
   pluginMutationResponseSchema,
   createBuiltinPlanCommandTextInput,
   createGuideArea,
@@ -110,14 +110,14 @@ export {
 };
 export type {
   PluginMutationResponse,
-  RoomSdk as BbSdk,
-  RoomSdkAreas as BbSdkAreas,
-  RoomSdkContext as BbSdkContext,
-  RoomSdkTransport as BbSdkTransport,
+  RoomSdk,
+  RoomSdkAreas,
+  RoomSdkContext,
+  RoomSdkTransport,
   FetchImplementation,
-  RoomRealtimeSocket as BbRealtimeSocket,
-  RoomRealtimeSocketFactory as BbRealtimeSocketFactory,
-  RoomRealtimeSocketMessageEvent as BbRealtimeSocketMessageEvent,
-  RoomHttpErrorArgs as BbHttpErrorArgs,
+  RoomRealtimeSocket,
+  RoomRealtimeSocketFactory,
+  RoomRealtimeSocketMessageEvent,
+  RoomHttpErrorArgs,
 };
 export type * from "./public-types.js";

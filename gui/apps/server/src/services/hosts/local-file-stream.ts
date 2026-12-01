@@ -295,10 +295,9 @@ export async function tryServeColocatedLocalFile(
       fileStat.size > 0 &&
       fileStat.size <= UTF8_PROBE_MAX_BYTES;
     if (options.includeContentEncodingHeader === true && !needsUtf8Probe) {
-      headers.set(
-        "x-bb-content-encoding",
-        fileStat.size === 0 ? "utf8" : "base64",
-      );
+      const encoding = fileStat.size === 0 ? "utf8" : "base64";
+      headers.set("x-room-content-encoding", encoding);
+      headers.set("x-bb-content-encoding", encoding);
     }
 
     if (helpers.requestMatchesEntityTag(target.ifNoneMatch, entityTag)) {
@@ -307,7 +306,9 @@ export async function tryServeColocatedLocalFile(
 
     if (needsUtf8Probe) {
       const buffer = await handle.readFile();
-      headers.set("x-bb-content-encoding", isUtf8(buffer) ? "utf8" : "base64");
+      const encoding = isUtf8(buffer) ? "utf8" : "base64";
+      headers.set("x-room-content-encoding", encoding);
+      headers.set("x-bb-content-encoding", encoding);
       headers.set("content-length", String(buffer.byteLength));
       return new Response(buffer as unknown as BodyInit, {
         status: 200,

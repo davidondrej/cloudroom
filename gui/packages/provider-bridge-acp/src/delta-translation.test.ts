@@ -2778,7 +2778,7 @@ describe("acp delta translation (bb-injected tools)", () => {
     const translator = createAcpDeltaTranslator({ cwd: SESSION_CWD });
     translator.configureInjectedTools([
       { name: "ask_user_question", presentation: ASK_PRESENTATION },
-      { name: "bb_workflow_run" },
+      { name: "room_workflow_run" },
     ]);
     const assembler = harness.assembler;
     const translate = (event: ProviderRuntimeEvent) =>
@@ -2828,7 +2828,7 @@ describe("acp delta translation (bb-injected tools)", () => {
 
   it("holds a proxied call until the agent announces it, and presents an unknown definition generically", () => {
     const { translate, translator } = injectedHarness();
-    translator.noteInjectedToolCall(THREAD_ID, "bb_workflow_run");
+    translator.noteInjectedToolCall(THREAD_ID, "room_workflow_run");
     translator.noteInjectedToolCall(THREAD_ID, "not_configured");
 
     const first = completedItems(
@@ -2844,11 +2844,11 @@ describe("acp delta translation (bb-injected tools)", () => {
     expect(first[0]).toMatchObject({
       type: "toolCall",
       server: "bb",
-      tool: "bb_workflow_run",
+      tool: "room_workflow_run",
       presentation: {
         label: {
-          pending: "Running bb_workflow_run",
-          completed: "Ran bb_workflow_run",
+          pending: "Running room_workflow_run",
+          completed: "Ran room_workflow_run",
         },
         icon: { glyph: "Toolbox" },
       },
@@ -2897,7 +2897,7 @@ describe("acp delta translation (bb-injected tools)", () => {
       item: { type: "toolCall", server: "bb", tool: "ask_user_question" },
     });
 
-    translator.noteInjectedToolCall(THREAD_ID, "bb_workflow_run");
+    translator.noteInjectedToolCall(THREAD_ID, "room_workflow_run");
     const settled = completedItems(translate(turnCompletedEvent("end_turn")));
     expect(settled.map((item) => item.type)).toEqual([
       "commandExecution",

@@ -27,7 +27,7 @@ import {
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const productionApp = "/Applications/Cloudroom.app";
 const migrationsPath =
-  "Contents/Resources/app.asar.unpacked/node_modules/bb-app/server/dist/drizzle";
+  "Contents/Resources/app.asar.unpacked/node_modules/room-runtime/server/dist/drizzle";
 const hasNoindexParent = (path) =>
   dirname(path)
     .split(sep)

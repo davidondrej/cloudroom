@@ -60,13 +60,13 @@ import { HostSharedPortCoordinator } from "./ws/host-shared-ports.js";
 
 interface StartHttpListenerArgs {
   fetch: Parameters<typeof serve>[0]["fetch"];
-  serverConfig: Pick<ServerConfig, "BB_SERVER_BIND_HOST" | "BB_SERVER_PORT">;
+  serverConfig: Pick<ServerConfig, "ROOM_SERVER_BIND_HOST" | "ROOM_SERVER_PORT">;
 }
 
 export function startHttpListener(args: StartHttpListenerArgs) {
   return serve({
-    hostname: args.serverConfig.BB_SERVER_BIND_HOST,
-    port: args.serverConfig.BB_SERVER_PORT,
+    hostname: args.serverConfig.ROOM_SERVER_BIND_HOST,
+    port: args.serverConfig.ROOM_SERVER_PORT,
     fetch: args.fetch,
   });
 }
@@ -74,10 +74,10 @@ export function startHttpListener(args: StartHttpListenerArgs) {
 export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const logger = createLogger({
     component: "server",
-    dataDir: serverConfig.BB_DATA_DIR,
+    dataDir: serverConfig.ROOM_DATA_DIR,
   });
   const db = initDb(serverConfig.databasePath, {
-    dataDir: serverConfig.BB_DATA_DIR,
+    dataDir: serverConfig.ROOM_DATA_DIR,
     logger,
   });
   const hub = new NotificationHub();
@@ -85,7 +85,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const sharedPorts = new HostSharedPortCoordinator({ db, hub });
   const workspaceReadCaches = new WorkspaceReadCaches({ hub });
   const lifecycleDedupers = createLifecycleDedupers();
-  const appUrl = toOptionalString(serverConfig.BB_APP_URL);
+  const appUrl = toOptionalString(serverConfig.ROOM_APP_URL);
 
   const selfDir = dirname(fileURLToPath(import.meta.url));
   const appDir = resolve(selfDir, "../../app");
@@ -101,23 +101,23 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const humanClickPublicKey = process.env[HUMAN_CLICK_PUBLIC_KEY_ENV];
   delete process.env[HUMAN_CLICK_PUBLIC_KEY_ENV];
   const runtimeConfig: ServerRuntimeConfig = {
-    appVersion: serverConfig.BB_APP_VERSION,
+    appVersion: serverConfig.ROOM_APP_VERSION,
     builtinSkillsRootPath: resolveBuiltinSkillsRootPath(),
-    marketplaceUrl: serverConfig.BB_MARKETPLACE_URL,
+    marketplaceUrl: serverConfig.ROOM_MARKETPLACE_URL,
     customModels: [],
-    dataDir: serverConfig.BB_DATA_DIR,
+    dataDir: serverConfig.ROOM_DATA_DIR,
     featureFlags: serverConfig.featureFlags,
-    hostDaemonPort: serverConfig.BB_HOST_DAEMON_PORT,
+    hostDaemonPort: serverConfig.ROOM_HOST_DAEMON_PORT,
     humanClickPublicKey,
-    inheritedSkillsRootPaths: serverConfig.BB_INHERITED_SKILLS_ROOTS,
-    inferenceFallbackModel: serverConfig.BB_INFERENCE_FALLBACK,
-    inferenceModel: serverConfig.BB_INFERENCE,
+    inheritedSkillsRootPaths: serverConfig.ROOM_INHERITED_SKILLS_ROOTS,
+    inferenceFallbackModel: serverConfig.ROOM_INFERENCE_FALLBACK,
+    inferenceModel: serverConfig.ROOM_INFERENCE,
     isDevelopment: !isProduction,
     openAiApiKey: serverConfig.OPENAI_API_KEY,
-    serverPort: serverConfig.BB_SERVER_PORT,
+    serverPort: serverConfig.ROOM_SERVER_PORT,
     sharedSkillRoots: { user: [], project: [] },
-    telemetryAllowed: serverConfig.BB_TELEMETRY,
-    transcriptionModel: serverConfig.BB_TRANSCRIPTION,
+    telemetryAllowed: serverConfig.ROOM_TELEMETRY,
+    transcriptionModel: serverConfig.ROOM_TRANSCRIPTION,
     userSkillsRootPath: resolveUserSkillsRootPath(homedir()),
   };
   await moveLegacyUserSkills({
@@ -144,11 +144,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   if (appUrl !== undefined) {
     runtimeConfig.appUrl = appUrl;
   }
-  if (serverConfig.BB_DEV_APP_PORT !== undefined) {
-    runtimeConfig.devAppPort = serverConfig.BB_DEV_APP_PORT;
+  if (serverConfig.ROOM_DEV_APP_PORT !== undefined) {
+    runtimeConfig.devAppPort = serverConfig.ROOM_DEV_APP_PORT;
   }
-  if (serverConfig.BB_SERVER_LAUNCH_ID !== undefined) {
-    runtimeConfig.launchId = serverConfig.BB_SERVER_LAUNCH_ID;
+  if (serverConfig.ROOM_SERVER_LAUNCH_ID !== undefined) {
+    runtimeConfig.launchId = serverConfig.ROOM_SERVER_LAUNCH_ID;
   }
   const terminalSessions = new TerminalSessionLifecycle({
     cloudTerminal: (threadId) =>
@@ -174,17 +174,17 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     logger.warn({ err: error }, "Failed to mirror Mac-command review setting");
   });
   const telemetry = await createTelemetryService({
-    appSurface: serverConfig.BB_APP_SURFACE,
-    appVersion: serverConfig.BB_APP_VERSION,
-    dataDir: serverConfig.BB_DATA_DIR,
-    desktopVersion: process.env.BB_DESKTOP_VERSION,
-    enabled: serverConfig.BB_TELEMETRY && isProduction,
+    appSurface: serverConfig.ROOM_APP_SURFACE,
+    appVersion: serverConfig.ROOM_APP_VERSION,
+    dataDir: serverConfig.ROOM_DATA_DIR,
+    desktopVersion: process.env.ROOM_DESKTOP_VERSION,
+    enabled: serverConfig.ROOM_TELEMETRY && isProduction,
     telemetryEnabled: initialSettings.telemetryEnabled,
     logger,
   });
 
   const machineAuth = await createMachineAuthService({
-    dataDir: serverConfig.BB_DATA_DIR,
+    dataDir: serverConfig.ROOM_DATA_DIR,
     db,
     logger,
   });
@@ -210,11 +210,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   pendingInteractions.start();
 
   const callerProofs = await createCallerProofIssuer({
-    dataDir: serverConfig.BB_DATA_DIR,
+    dataDir: serverConfig.ROOM_DATA_DIR,
   });
   const appVersion = createAppVersionService({
     config: runtimeConfig,
-    desktopVersion: process.env.BB_DESKTOP_VERSION,
+    desktopVersion: process.env.ROOM_DESKTOP_VERSION,
   });
   const {
     app,
@@ -225,7 +225,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   } = createApp(
     {
       appVersion,
-      bbAppManagedConfig: roomAppManagedConfig,
+      roomAppManagedConfig,
       callerProofs,
       config: runtimeConfig,
       db,
@@ -266,7 +266,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       : { website: configuredWebsite() };
   });
   const stopFirstResponseTelemetry = installFirstResponseTelemetry({ db, hub, telemetry }, (threadId, at) => cloud.sandboxes.wokeSince(threadId, at), (threadId, at) => cloud.sandboxes.startupSince(threadId, at), (threadId) => cloud.sandboxes.isStartRefused(threadId));
-  const stopAuthFailureTelemetry = installAuthFailureTelemetry({ db, logger, telemetry, telemetryAllowed: serverConfig.BB_TELEMETRY });
+  const stopAuthFailureTelemetry = installAuthFailureTelemetry({ db, logger, telemetry, telemetryAllowed: serverConfig.ROOM_TELEMETRY });
   const stopPlanLimitTelemetry = installPlanLimitTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
   const stopTokenTelemetry = installTokenTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
   const stopSkillTelemetry = installSkillTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
@@ -297,9 +297,9 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     logger.error({ err: error }, "Startup recovery sweep failed");
   });
 
-  if (!isLoopbackHostname(serverConfig.BB_SERVER_BIND_HOST)) {
+  if (!isLoopbackHostname(serverConfig.ROOM_SERVER_BIND_HOST)) {
     logger.warn(
-      { bindHost: serverConfig.BB_SERVER_BIND_HOST },
+      { bindHost: serverConfig.ROOM_SERVER_BIND_HOST },
       "SECURITY WARNING: The public API is unauthenticated and permits command execution and file reads. Wildcard server binding must only be used behind a trusted network boundary.",
     );
   }
@@ -316,9 +316,9 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
 
   logger.info(
     {
-      bindHost: serverConfig.BB_SERVER_BIND_HOST,
-      port: serverConfig.BB_SERVER_PORT,
-      dataDir: serverConfig.BB_DATA_DIR,
+      bindHost: serverConfig.ROOM_SERVER_BIND_HOST,
+      port: serverConfig.ROOM_SERVER_PORT,
+      dataDir: serverConfig.ROOM_DATA_DIR,
     },
     "Server listening",
   );
@@ -326,14 +326,14 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     name: "app_started",
     properties: {
       // Set by the desktop app when this Mac user can't write Cloudroom.app.
-      update_needs_password: process.env.BB_DESKTOP_UPDATE_NEEDS_PASSWORD === "1",
+      update_needs_password: process.env.ROOM_DESKTOP_UPDATE_NEEDS_PASSWORD === "1",
     },
   });
 
-  startSetupTelemetry({ telemetry, config: runtimeConfig, logger, db, sandboxes: cloud.sandboxes, telemetryAllowed: serverConfig.BB_TELEMETRY });
+  startSetupTelemetry({ telemetry, config: runtimeConfig, logger, db, sandboxes: cloud.sandboxes, telemetryAllowed: serverConfig.ROOM_TELEMETRY });
 
   pluginService.bindSdk({
-    baseUrl: `http://127.0.0.1:${serverConfig.BB_SERVER_PORT}`,
+    baseUrl: `http://127.0.0.1:${serverConfig.ROOM_SERVER_PORT}`,
     callerToken: callerProofs.issueInternal(),
   });
   void pluginService

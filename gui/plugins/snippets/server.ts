@@ -1,4 +1,4 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { commands, parseCommand } from "./library.ts";
 import {
@@ -20,7 +20,7 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-export default function snippets(room: BbPluginApi) {
+export default function snippets(room: RoomPluginApi) {
   const db = room.storage.database();
   room.storage.migrate(db, [
     "CREATE TABLE library (owner TEXT PRIMARY KEY, value TEXT NOT NULL)",

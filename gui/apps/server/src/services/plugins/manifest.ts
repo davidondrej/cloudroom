@@ -33,8 +33,8 @@ export interface PluginManifest {
     };
     icons: ReadonlyMap<string, string>;
   };
-  bbEngineRange: string | undefined;
-  bbPluginSdkRange: string | undefined;
+  roomEngineRange: string | undefined;
+  pluginSdkRange: string | undefined;
   serverEntry: string;
   appEntry: string | undefined;
   hostEntry: string | undefined;
@@ -87,25 +87,25 @@ export async function readPluginManifest(
       `invalid plugin package.json${path ? ` (${path})` : ""}: ${issue?.message ?? "unknown error"}`,
     );
   }
-  const { name: packageName, version, engines, bb } = parsed.data;
-  if (
-    engines?.bbPluginSdk !== undefined &&
-    semver.validRange(engines.bbPluginSdk) === null
-  ) {
+  const { name: packageName, version, engines, room, manifestKey } = parsed.data;
+  const sdkRange = engines?.roomPluginSdk ?? engines?.bbPluginSdk;
+  const sdkEngineKey =
+    engines?.roomPluginSdk !== undefined ? "engines.roomPluginSdk" : "engines.bbPluginSdk";
+  if (sdkRange !== undefined && semver.validRange(sdkRange) === null) {
     throw new Error(
-      "invalid plugin package.json (engines.bbPluginSdk): must be a valid semver range",
+      `invalid plugin package.json (${sdkEngineKey}): must be a valid semver range`,
     );
   }
   const serverEntry = await resolveManifestEntryFile(
     rootDir,
-    bb.server,
-    "bb.server",
+    room.server,
+    `${manifestKey}.server`,
   );
-  const hostEntry = bb.host
-    ? await resolveManifestEntryFile(rootDir, bb.host, "bb.host")
+  const hostEntry = room.host
+    ? await resolveManifestEntryFile(rootDir, room.host, `${manifestKey}.host`)
     : undefined;
-  const skillsRootPaths = (bb.skills ?? ["skills"]).map((entry) =>
-    resolveManifestPath(rootDir, entry.replace(/\/\*$/, ""), "bb.skills"),
+  const skillsRootPaths = (room.skills ?? ["skills"]).map((entry) =>
+    resolveManifestPath(rootDir, entry.replace(/\/\*$/, ""), `${manifestKey}.skills`),
   );
   const resolveBrandingAsset = (entry: string, label: string): string => {
     if (!/\.(svg|png|webp)$/i.test(entry)) {
@@ -116,42 +116,42 @@ export async function readPluginManifest(
     return resolveManifestPath(rootDir, entry, label);
   };
   const brandingLogo =
-    bb.branding.logo === undefined
+    room.branding.logo === undefined
       ? undefined
       : {
           lightPath: resolveBrandingAsset(
-            bb.branding.logo.light,
-            "bb.branding.logo.light",
+            room.branding.logo.light,
+            `${manifestKey}.branding.logo.light`,
           ),
-          ...(bb.branding.logo.dark === undefined
+          ...(room.branding.logo.dark === undefined
             ? {}
             : {
                 darkPath: resolveBrandingAsset(
-                  bb.branding.logo.dark,
-                  "bb.branding.logo.dark",
+                  room.branding.logo.dark,
+                  `${manifestKey}.branding.logo.dark`,
                 ),
               }),
         };
   const brandingCompactIconPath =
-    bb.branding.icon !== undefined && isPluginOwnedIconPath(bb.branding.icon)
-      ? resolveBrandingAsset(bb.branding.icon, "bb.branding.icon")
+    room.branding.icon !== undefined && isPluginOwnedIconPath(room.branding.icon)
+      ? resolveBrandingAsset(room.branding.icon, `${manifestKey}.branding.icon`)
       : undefined;
   for (const [label, assetPath] of [
-    ["bb.branding.icon", brandingCompactIconPath],
-    ["bb.branding.logo.light", brandingLogo?.lightPath],
-    ["bb.branding.logo.dark", brandingLogo?.darkPath],
+    [`${manifestKey}.branding.icon`, brandingCompactIconPath],
+    [`${manifestKey}.branding.logo.light`, brandingLogo?.lightPath],
+    [`${manifestKey}.branding.logo.dark`, brandingLogo?.darkPath],
   ] as const) {
     if (assetPath === undefined) continue;
     const realAsset = await resolveManifestAssetFile(rootDir, assetPath, label);
-    if (label === "bb.branding.icon") {
+    if (label === `${manifestKey}.branding.icon`) {
       assertValidPluginCompactIconSvg(await readFile(realAsset), label);
     }
   }
   const brandingIcons = new Map<string, string>();
   for (const [name, entry] of Object.entries(
-    bb.branding.experimental_icons ?? {},
+    room.branding.experimental_icons ?? {},
   )) {
-    const label = `bb.branding.experimental_icons["${name}"]`;
+    const label = `${manifestKey}.branding.experimental_icons["${name}"]`;
     const realAsset = await resolveManifestAssetFile(
       rootDir,
       resolveManifestPath(rootDir, entry, label),
@@ -161,14 +161,14 @@ export async function readPluginManifest(
     brandingIcons.set(name, realAsset);
   }
   const themeIds = new Set<string>();
-  const themes = (bb.themes ?? []).map((theme) => {
+  const themes = (room.themes ?? []).map((theme) => {
     if (themeIds.has(theme.id)) {
-      throw new Error(`manifest bb.themes contains duplicate id "${theme.id}"`);
+      throw new Error(`manifest ${manifestKey}.themes contains duplicate id "${theme.id}"`);
     }
     themeIds.add(theme.id);
     if (!theme.css.toLowerCase().endsWith(".css")) {
       throw new Error(
-        `manifest bb.themes theme "${theme.id}" must point at a .css file`,
+        `manifest ${manifestKey}.themes theme "${theme.id}" must point at a .css file`,
       );
     }
     const codeTheme = theme.codeTheme ?? null;
@@ -196,7 +196,7 @@ export async function readPluginManifest(
       id: theme.id,
       name: theme.name,
       description: theme.description ?? null,
-      cssPath: resolveManifestPath(rootDir, theme.css, `bb.themes.${theme.id}.css`),
+      cssPath: resolveManifestPath(rootDir, theme.css, `${manifestKey}.themes.${theme.id}.css`),
       codeTheme,
       codeThemePaths,
     };
@@ -206,7 +206,7 @@ export async function readPluginManifest(
       await stat(theme.cssPath);
     } catch {
       throw new Error(
-        `manifest bb.themes theme "${theme.id}" points at a missing file`,
+        `manifest ${manifestKey}.themes theme "${theme.id}" points at a missing file`,
       );
     }
     for (const [side, path] of Object.entries(theme.codeThemePaths)) {
@@ -214,7 +214,7 @@ export async function readPluginManifest(
         await stat(path);
       } catch {
         throw new Error(
-          `manifest bb.themes theme "${theme.id}" codeTheme.${side} points at a missing file`,
+          `manifest ${manifestKey}.themes theme "${theme.id}" codeTheme.${side} points at a missing file`,
         );
       }
     }
@@ -223,20 +223,22 @@ export async function readPluginManifest(
     id: derivePluginId(packageName),
     packageName,
     version,
-    name: bb.name,
-    description: bb.description,
+    name: room.name,
+    description: room.description,
     branding: {
-      ...(bb.branding.icon === undefined ? {} : { icon: bb.branding.icon }),
+      ...(room.branding.icon === undefined ? {} : { icon: room.branding.icon }),
       ...(brandingCompactIconPath === undefined
         ? {}
         : { compactIconPath: brandingCompactIconPath }),
       ...(brandingLogo === undefined ? {} : { logo: brandingLogo }),
       icons: brandingIcons,
     },
-    bbEngineRange: engines?.bb,
-    bbPluginSdkRange: engines?.bbPluginSdk,
+    roomEngineRange: engines?.room ?? engines?.bb,
+    pluginSdkRange: sdkRange,
     serverEntry,
-    appEntry: bb.app ? resolveManifestPath(rootDir, bb.app, "bb.app") : undefined,
+    appEntry: room.app
+      ? resolveManifestPath(rootDir, room.app, `${manifestKey}.app`)
+      : undefined,
     hostEntry,
     themes,
     skillsRootPaths,

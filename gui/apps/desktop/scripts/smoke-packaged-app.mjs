@@ -339,13 +339,13 @@ async function runPackagedSmoke(appBinary, smokeRoot) {
     // The smoke server answers the bb probe, so a packaged build treats it as a
     // foreign bb and asks before attaching. No one is here to click, so opt out
     // and keep exercising the real attach path.
-    BB_DESKTOP_ATTACH_WITHOUT_PROMPT: "1",
-    BB_DESKTOP_OPEN_DEVTOOLS: "0",
-    BB_DESKTOP_VERSION_FEED_URL: `${serverUrl}/desktop-version.json`,
+    ROOM_DESKTOP_ATTACH_WITHOUT_PROMPT: "1",
+    ROOM_DESKTOP_OPEN_DEVTOOLS: "0",
+    ROOM_DESKTOP_VERSION_FEED_URL: `${serverUrl}/desktop-version.json`,
     ROOM_SERVER_URL: serverUrl,
   };
-  delete childEnv.BB_DESKTOP_APP_URL;
-  delete childEnv.BB_DESKTOP_NODE_EXEC_PATH;
+  delete childEnv.ROOM_DESKTOP_APP_URL;
+  delete childEnv.ROOM_DESKTOP_NODE_EXEC_PATH;
   delete childEnv.ELECTRON_RUN_AS_NODE;
 
   const child = spawn(

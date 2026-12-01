@@ -324,16 +324,18 @@ export const projectCommandsQuerySchema = z
   .object({
     ...projectWorkspaceRoutingFields,
     provider: z.string().min(1),
+    /** A Cloud thread: its sandbox's repo skills join the list (#2629). */
+    threadId: z.string().min(1),
   })
-  .partial({ hostId: true, environmentId: true })
+  .partial({ hostId: true, environmentId: true, threadId: true })
   .strict()
   .superRefine(rejectMultipleWorkspaceSelectors);
 export type ProjectCommandsQuery = z.infer<typeof projectCommandsQuerySchema>;
 
 export const skillScopeSchema = z.enum([
-  "bb-builtin",
-  "bb-user",
-  "bb-project",
+  "room-builtin",
+  "room-user",
+  "room-project",
   "provider-user",
   "provider-project",
   "shared-user",
@@ -378,8 +380,8 @@ export const projectSkillsQuerySchema = z.object({
 export type ProjectSkillsQuery = z.infer<typeof projectSkillsQuerySchema>;
 
 export const editableSkillScopeSchema = z.enum([
-  "bb-user",
-  "bb-project",
+  "room-user",
+  "room-project",
   "provider-user",
   "provider-project",
 ]);

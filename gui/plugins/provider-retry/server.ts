@@ -1,4 +1,4 @@
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { registerProviderRetryCli } from "./src/cli.js";
 import { DEFAULT_MAXIMUM_WAIT_MS, decideRetry } from "./src/retry-policy.js";
@@ -27,7 +27,7 @@ function maximumWaitMs(value: string): number | null {
   }
 }
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   const settings = room.settings.define({
     maximumWait: {
       type: "select",
@@ -53,6 +53,10 @@ export default async function plugin(room: BbPluginApi) {
    * schedule and the re-attempt, so asking for the retry IS scheduling it.
    */
   room.events.on("turn.failed", async (event) => {
+    // Cloud plan limits use Core's own resume loop, not Local provider-retry.
+    if (event.errorInfo?.providerCode === "cloud_plan_limit") {
+      return;
+    }
     const decision = decideRetry({
       failure: event,
       maximumWaitMs: maximumWait,

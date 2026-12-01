@@ -28,12 +28,12 @@ function windowsHostPathContainsForSql(
 
 export function registerHostPathSqlFunctions(sqlite: Database.Database): void {
   sqlite.function(
-    "bb_host_path_key",
+    "room_host_path_key",
     { deterministic: true },
     hostPathComparisonKeyForSql,
   );
   sqlite.function(
-    "bb_host_path_contains",
+    "room_host_path_contains",
     { deterministic: true },
     windowsHostPathContainsForSql,
   );
@@ -41,13 +41,13 @@ export function registerHostPathSqlFunctions(sqlite: Database.Database): void {
 
 export function hostPathEquals(column: SQLiteColumn, path: string): SQL {
   return isWindowsHostPath(path)
-    ? sql`bb_host_path_key(${column}) = ${getHostPathComparisonKey(path) ?? path}`
+    ? sql`room_host_path_key(${column}) = ${getHostPathComparisonKey(path) ?? path}`
     : eq(column, path);
 }
 
 export function hostPathContains(column: SQLiteColumn, path: string): SQL {
   return isWindowsHostPath(path)
-    ? sql`bb_host_path_contains(${column}, ${path}) = 1`
+    ? sql`room_host_path_contains(${column}, ${path}) = 1`
     : or(eq(column, path), sql`${path} LIKE ${column} || '/%'`)!;
 }
 

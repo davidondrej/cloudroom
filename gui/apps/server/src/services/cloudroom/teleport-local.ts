@@ -948,7 +948,12 @@ async function installCursor(nativeId: string, archive: Buffer, cwd: string) {
 
 async function nativeTarget(harness: Harness, nativeId: string, name: string, cwd: string): Promise<string> {
   if (harness === "pi")
-    return join(process.env.BB_PI_BRIDGE_SESSION_DIR?.trim() || join(homedir(), ".bb", "pi-bridge-sessions"), `${nativeId}.jsonl`);
+    return join(
+      process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
+        process.env.BB_PI_BRIDGE_SESSION_DIR?.trim() ||
+        join(homedir(), ".gui-cloudroom", "pi-bridge-sessions"),
+      `${nativeId}.jsonl`,
+    );
   if (harness === "claude-code")
     return join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${nativeId}.jsonl`);
   const sessions = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "sessions");

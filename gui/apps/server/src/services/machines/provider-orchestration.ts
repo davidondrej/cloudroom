@@ -29,8 +29,8 @@ import type {
   PluginMachineProviderCreateResult,
   PluginMachineProviderResource,
   PluginMachineProviderProgress,
-} from "@get-bb/plugin-sdk/machine-provider";
-import { summarizeStandardIssues } from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/machine-provider";
+import { summarizeStandardIssues } from "@cloudroom/plugin-sdk/internal/host-policy";
 import { ApiError } from "../../errors.js";
 import type { ThreadProvisioningDeps } from "../threads/thread-provisioning-environment.js";
 import { decideWithinBox } from "../threads/dispatch-hooks.js";

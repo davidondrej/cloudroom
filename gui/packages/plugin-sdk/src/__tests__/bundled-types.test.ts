@@ -4,11 +4,11 @@ import { describe, expect, it } from "vitest";
 describe("bundled plugin SDK declarations", () => {
   it("use portable named SDK results without workspace imports", async () => {
     const declarations = await readFile(
-      new URL("../../bundled-types/bb-plugin-sdk.d.ts", import.meta.url),
+      new URL("../../bundled-types/room-plugin-sdk.d.ts", import.meta.url),
       "utf8",
     );
 
-    expect(declarations).not.toMatch(/from ['"]@cloudroom\//u);
+    expect(declarations).not.toMatch(/from ['"]@cloudroom\/(?!plugin-sdk['"])/u);
     expect(declarations).not.toContain("PublicApiOutput");
     expect(declarations).not.toContain("PublicApiSchema");
     expect(declarations).toContain("type ThreadSpawnResult = ThreadResponse;");
@@ -44,11 +44,11 @@ describe("bundled plugin SDK declarations", () => {
     );
 
     const appDeclarations = await readFile(
-      new URL("../../bundled-types/bb-plugin-sdk-app.d.ts", import.meta.url),
+      new URL("../../bundled-types/room-plugin-sdk-app.d.ts", import.meta.url),
       "utf8",
     );
-    expect(appDeclarations).not.toMatch(/from ['"]@cloudroom\//u);
-    expect(appDeclarations).toContain("useSdk(): PluginBrowserBbSdk;");
+    expect(appDeclarations).not.toMatch(/from ['"]@cloudroom\/(?!plugin-sdk['"])/u);
+    expect(appDeclarations).toContain("useSdk(): PluginBrowserRoomSdk;");
     expect(appDeclarations).toContain("interface ThreadSectionsArea");
     expect(appDeclarations).toContain("threadSections: ThreadSectionsArea;");
     expect(appDeclarations).toContain("interface PluginCatalogArea");
@@ -72,13 +72,13 @@ describe("bundled plugin SDK declarations", () => {
 
   it("ships portable declarations for every exported subpath", async () => {
     const fileNames = [
-      "bb-plugin-sdk.d.ts",
-      "bb-plugin-sdk-app.d.ts",
-      "bb-plugin-sdk-host.d.ts",
-      "bb-plugin-sdk-testing.d.ts",
-      "bb-plugin-sdk-testing-app.d.ts",
-      "bb-plugin-sdk-testing-host.d.ts",
-      "bb-plugin-sdk-environment-provider.d.ts",
+      "room-plugin-sdk.d.ts",
+      "room-plugin-sdk-app.d.ts",
+      "room-plugin-sdk-host.d.ts",
+      "room-plugin-sdk-testing.d.ts",
+      "room-plugin-sdk-testing-app.d.ts",
+      "room-plugin-sdk-testing-host.d.ts",
+      "room-plugin-sdk-environment-provider.d.ts",
     ];
     const declarations = await Promise.all(
       fileNames.map((fileName) =>
@@ -89,14 +89,14 @@ describe("bundled plugin SDK declarations", () => {
       ),
     );
     for (const content of declarations.slice(0, 3)) {
-      expect(content).not.toMatch(/from ['"]@cloudroom\//u);
-      expect(content).not.toMatch(/import\(['"]@cloudroom\//u);
+      expect(content).not.toMatch(/from ['"]@cloudroom\/(?!plugin-sdk['"])/u);
+      expect(content).not.toMatch(/import\(['"]@cloudroom\/(?!plugin-sdk['"])/u);
     }
     for (const content of declarations.slice(3)) {
-      const bbImports = [
-        ...content.matchAll(/from ['"](@(?:get-)?bb\/[^'"]+)['"]/gu),
+      const roomImports = [
+        ...content.matchAll(/from ['"](@cloudroom\/[^'"]+)['"]/gu),
       ].map((match) => match[1]);
-      expect(new Set(bbImports)).toEqual(new Set(["@get-bb/plugin-sdk"]));
+      expect(new Set(roomImports)).toEqual(new Set(["@cloudroom/plugin-sdk"]));
       expect(content).not.toContain("@cloudroom/sdk");
       expect(content).not.toContain("@cloudroom/server-contract");
     }
@@ -114,13 +114,13 @@ describe("bundled plugin SDK declarations", () => {
   it("names the canonical event vocabulary in the provider-bridge testing kit", async () => {
     const testing = await readFile(
       new URL(
-        "../../bundled-types/bb-plugin-sdk-provider-bridge-testing.d.ts",
+        "../../bundled-types/room-plugin-sdk-provider-bridge-testing.d.ts",
         import.meta.url,
       ),
       "utf8",
     );
-    expect(testing).not.toMatch(/from ['"]@cloudroom\//u);
-    expect(testing).not.toMatch(/import\(['"]@cloudroom\//u);
+    expect(testing).not.toMatch(/from ['"]@cloudroom\/(?!plugin-sdk['"])/u);
+    expect(testing).not.toMatch(/import\(['"]@cloudroom\/(?!plugin-sdk['"])/u);
     for (const name of [
       "ThreadEvent",
       "ThreadEventItem",

@@ -57,15 +57,15 @@ async function runHostDaemonEntrypoint(): Promise<void> {
   }
   const hostDaemonModule = await import("./start-host-daemon.js");
   const daemon = await hostDaemonModule.startHostDaemon({
-    bbExecutableDirectory: hostDaemonEntrypointConfig.BB_CLI_DIR,
+    bbExecutableDirectory: hostDaemonEntrypointConfig.ROOM_CLI_DIR,
     bridgeBundleDir:
-      hostDaemonEntrypointConfig.BB_BRIDGE_DIR ??
+      hostDaemonEntrypointConfig.ROOM_BRIDGE_DIR ??
       resolveEntrypointBridgeBundleDir(),
     serverHeaders: await readRoomAppServerHeaders(hostDaemonStartConfig.dataDir),
-    autoUpdate: hostDaemonEntrypointConfig.BB_HOST_DAEMON_AUTO_UPDATE,
-    enrollKey: hostDaemonEntrypointConfig.BB_HOST_ENROLL_KEY,
-    hostId: hostDaemonEntrypointConfig.BB_HOST_ID,
-    hostName: hostDaemonEntrypointConfig.BB_HOST_NAME,
+    autoUpdate: hostDaemonEntrypointConfig.ROOM_HOST_DAEMON_AUTO_UPDATE,
+    enrollKey: hostDaemonEntrypointConfig.ROOM_HOST_ENROLL_KEY,
+    hostId: hostDaemonEntrypointConfig.ROOM_HOST_ID,
+    hostName: hostDaemonEntrypointConfig.ROOM_HOST_NAME,
   });
   await daemon.waitUntilStopped();
 }

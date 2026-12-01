@@ -9,7 +9,7 @@ import {
   getNonDestroyedHostByLaunchKey,
   type DbConnection,
 } from "@cloudroom/db";
-import type { ServerAccessGrant } from "@get-bb/plugin-sdk";
+import type { ServerAccessGrant } from "@cloudroom/plugin-sdk";
 import {
   DAEMON_ENROLL_CONFIG_ID,
   DAEMON_HOST_CONFIG_ID,

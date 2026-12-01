@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { personalProjectAllowsEnvironment } from "@cloudroom/domain";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   createAutomation,
@@ -78,16 +78,16 @@ import {
 import { currentTurnSentIds, errorMessage, executeAgentRun, executeScriptRun, signedOut } from "./run.js";
 import { listLiveProjects } from "./sweep.js";
 
-type ServiceApi = Pick<BbPluginApi, "realtime" | "log"> & {
+type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
   sdk: {
-    projects: Pick<BbPluginApi["sdk"]["projects"], "get" | "list"> &
-      Partial<Pick<BbPluginApi["sdk"]["projects"], "defaultExecutionOptions">>;
-    providers: Pick<BbPluginApi["sdk"]["providers"], "list">;
-    threads: Pick<BbPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
-      Partial<Pick<BbPluginApi["sdk"]["threads"], "output">>;
+    projects: Pick<RoomPluginApi["sdk"]["projects"], "get" | "list"> &
+      Partial<Pick<RoomPluginApi["sdk"]["projects"], "defaultExecutionOptions">>;
+    providers: Pick<RoomPluginApi["sdk"]["providers"], "list">;
+    threads: Pick<RoomPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
+      Partial<Pick<RoomPluginApi["sdk"]["threads"], "output">>;
     // Webhook loops' URLs live on the website (ADR 0262).
-    cloudroom?: Pick<BbPluginApi["sdk"]["cloudroom"], "automations"> &
-      Partial<Pick<BbPluginApi["sdk"]["cloudroom"], "status">>;
+    cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
+      Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "status">>;
   };
 };
 
@@ -273,7 +273,7 @@ function withStoredScriptPath(
 }
 
 type ProjectExecutionDefaults = Awaited<
-  ReturnType<BbPluginApi["sdk"]["projects"]["defaultExecutionOptions"]>
+  ReturnType<RoomPluginApi["sdk"]["projects"]["defaultExecutionOptions"]>
 >;
 
 async function overviewScriptAgents(

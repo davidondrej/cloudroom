@@ -6,7 +6,7 @@ import {
   isPluginOwnedIconPath,
   parseNamespacedGlyph,
 } from "@cloudroom/domain/plugin-icon";
-import { RESERVED_BB_CLI_COMMANDS } from "@cloudroom/domain/plugin-cli";
+import { RESERVED_ROOM_CLI_COMMANDS } from "@cloudroom/domain/plugin-cli";
 import {
   PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES,
   PLUGIN_INTERACTION_MAX_TIMEOUT_MS,
@@ -79,13 +79,13 @@ import type {
  * unit tests are not lying about load-time behavior.
  */
 
-export { RESERVED_BB_CLI_COMMANDS };
+export { RESERVED_ROOM_CLI_COMMANDS };
 
 export function pluginCliCollisionWarning(
   pluginId: string,
   commandName: string,
 ): string | null {
-  if (!RESERVED_BB_CLI_COMMANDS.includes(commandName)) return null;
+  if (!RESERVED_ROOM_CLI_COMMANDS.includes(commandName)) return null;
   return `CLI command "${commandName}" collides with core command "room-cli ${commandName}"; core keeps the short form. Use "room-cli plugin run ${pluginId}" to invoke this plugin.`;
 }
 

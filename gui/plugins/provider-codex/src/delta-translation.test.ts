@@ -3,9 +3,9 @@ import { threadScope, turnScope, type ThreadEvent } from "@cloudroom/domain";
 import {
   experimental_COMPACTION_PRESENTATION as COMPACTION_PRESENTATION,
   experimental_REASONING_PRESENTATION as REASONING_PRESENTATION,
-} from "@get-bb/plugin-sdk/provider-bridge";
-import { experimental_createDeltaAssembler as createDeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { DeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@cloudroom/plugin-sdk/provider-bridge";
+import { experimental_createDeltaAssembler as createDeltaAssembler } from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { DeltaAssembler } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 import type { ServerNotification as CodexServerNotification } from "./generated/codex-app-server/schema/ServerNotification.js";
 import type { RateLimitSnapshot } from "./generated/codex-app-server/schema/v2/RateLimitSnapshot.js";
 import type { Turn } from "./generated/codex-app-server/schema/v2/Turn.js";
@@ -1007,7 +1007,7 @@ describe("codex item translation", () => {
     const harness = createHarness();
     harness.translator.configureInjectedTools([
       {
-        name: "bb_workflow_run",
+        name: "room_workflow_run",
         presentation: {
           label: {
             pending: "Starting workflow",
@@ -1026,7 +1026,7 @@ describe("codex item translation", () => {
           type: "dynamicToolCall",
           id: "dyn-bb-1",
           namespace: null,
-          tool: "bb_workflow_run",
+          tool: "room_workflow_run",
           arguments: { name: "review" },
           status: "inProgress",
           contentItems: null,
@@ -1042,7 +1042,7 @@ describe("codex item translation", () => {
           type: "toolCall",
           id: harness.itemId("dyn-bb-1"),
           server: "bb",
-          tool: "bb_workflow_run",
+          tool: "room_workflow_run",
           arguments: { name: "review" },
           status: "pending",
           presentation: {

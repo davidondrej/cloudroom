@@ -69,7 +69,7 @@ describe("validatePluginBuildManifest: bb.branding assets", () => {
       dir,
       join(dir, "package.json"),
     );
-    expect(parsed.bb.branding.experimental_icons).toEqual({
+    expect(parsed.room.branding.experimental_icons).toEqual({
       receipt: "./icons/receipt.svg",
     });
   });

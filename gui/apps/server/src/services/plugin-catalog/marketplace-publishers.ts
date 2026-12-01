@@ -29,9 +29,10 @@ export function pluginPublisherLabel(args: {
   provenance: "builtin" | "direct" | "catalog";
   catalogMarketplaceName: string | null;
   labels: ReadonlyMap<string, string>;
+  officialBuiltin?: boolean;
 }): string | null {
   if (args.sourceKind === "builtin" || args.provenance === "builtin") {
-    return BUILTIN_PUBLISHER_LABEL;
+    return args.officialBuiltin === false ? null : BUILTIN_PUBLISHER_LABEL;
   }
   if (args.provenance !== "catalog") return null;
   const name = args.catalogMarketplaceName;

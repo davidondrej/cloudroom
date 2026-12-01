@@ -33,19 +33,18 @@ async function writeRuntimePackageJson(args: {
     path.join(args.sourceRoot, "package.json"),
     "utf8",
   );
-  const packageJson = pluginPackageJsonSchema.parse(JSON.parse(raw));
+  const { manifestKey: _manifestKey, bb: _legacyBb, ...rest } =
+    pluginPackageJsonSchema.parse(JSON.parse(raw));
   await writeFile(
     path.join(args.targetDir, "package.json"),
     `${JSON.stringify(
       {
-        ...packageJson,
-        bb: {
-          ...packageJson.bb,
+        ...rest,
+        room: {
+          ...rest.room,
           server: "./dist/server.js",
-          ...(packageJson.bb.app === undefined ? {} : { app: "./dist/app.js" }),
-          ...(packageJson.bb.host === undefined
-            ? {}
-            : { host: "./dist/host.js" }),
+          ...(rest.room.app === undefined ? {} : { app: "./dist/app.js" }),
+          ...(rest.room.host === undefined ? {} : { host: "./dist/host.js" }),
         },
       },
       null,
@@ -83,12 +82,14 @@ export async function copyPluginRuntime(args: {
       await readFile(path.join(args.sourceRoot, "package.json"), "utf8"),
     ),
   );
-  const logo = packageJson.bb.branding.logo;
-  const compactIcon = isPluginOwnedIconPath(packageJson.bb.branding.icon ?? "")
-    ? packageJson.bb.branding.icon
+  const logo = packageJson.room.branding.logo;
+  const compactIcon = isPluginOwnedIconPath(
+    packageJson.room.branding.icon ?? "",
+  )
+    ? packageJson.room.branding.icon
     : undefined;
   const declaredIcons = Object.values(
-    packageJson.bb.branding.experimental_icons ?? {},
+    packageJson.room.branding.experimental_icons ?? {},
   );
   for (const asset of [
     compactIcon,
@@ -116,7 +117,7 @@ export async function copyPluginRuntime(args: {
 export async function preparePluginRuntime(args: {
   sourceRoot: string;
   targetDir: string;
-  bbVersion: string;
+  roomVersion: string;
   toolchain: PluginBuildToolchain;
   shareZodWith?: string;
 }): Promise<void> {
@@ -142,13 +143,13 @@ export async function preparePluginRuntime(args: {
     const manifest = pluginPackageJsonSchema.parse(
       JSON.parse(await readFile(path.join(buildRoot, "package.json"), "utf8")),
     );
-    await buildPluginServer(buildRoot, args.bbVersion, args.toolchain, {
+    await buildPluginServer(buildRoot, args.roomVersion, args.toolchain, {
       shareZodWith: args.shareZodWith,
     });
-    if (manifest.bb.app !== undefined)
-      await buildPluginApp(buildRoot, args.bbVersion, args.toolchain);
-    if (manifest.bb.host !== undefined)
-      await buildPluginHost(buildRoot, args.bbVersion, args.toolchain);
+    if (manifest.room.app !== undefined)
+      await buildPluginApp(buildRoot, args.roomVersion, args.toolchain);
+    if (manifest.room.host !== undefined)
+      await buildPluginHost(buildRoot, args.roomVersion, args.toolchain);
     await runStageAssets(buildRoot);
     await copyPluginRuntime({
       sourceRoot: buildRoot,

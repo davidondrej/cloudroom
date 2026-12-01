@@ -295,12 +295,29 @@ network()
 def control(url, body, method, headers, timeout=5):
     request = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
                                      method=method, headers={**headers, 'Content-Type': 'application/json'})
+    deadline = time.monotonic() + timeout  # One deadline for the whole answer, as Rust's (#2059).
     try:
         with NET['opener'].open(request, timeout=timeout) as response:
-            raw = response.read(256 * 1024 + 1)
+            raw = b''
+            while len(raw) <= 256 * 1024 and (left := deadline - time.monotonic()) > 0:
+                # Read each time: Python 3.12+ closes the socket once the whole Content-Length is in.
+                if sock := getattr(getattr(response.fp, 'raw', None), '_sock', None):
+                    sock.settimeout(left)  # So a slow body ends at the deadline.
+                if not (chunk := response.read1(65536)):
+                    break
+                raw += chunk
             if len(raw) > 256 * 1024:
                 raise ValueError('Preview response is too large')
-            return json.loads(raw)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Preview control timed out')
+            if response.length:  # Cut off before its Content-Length: a network failure, as in Rust.
+                raise http.client.IncompleteRead(raw, response.length)
+            try:
+                return json.loads(raw)
+            except ValueError:
+                if response.length is None and not response.chunked:  # No framing: maybe cut off, even in its headers.
+                    raise http.client.IncompleteRead(raw) from None
+                raise
     except urllib.error.HTTPError as error:
         error.close()
         raise ControlError(error.code) from None
@@ -984,18 +1001,24 @@ def real_paths(paths):
 
 def hidden_folders(data):
     """Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
-    machine install here for another Mac (~/.bb-machines), which holds that Mac's relay key. An install can be a link.
-    Older installs could use another folder; their LaunchAgent names it (install-machine.sh)."""
+    machine install here for another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's
+    relay key. An install can be a link. Older installs could use another folder; their LaunchAgent names it."""
     home = Path.home()
-    machines = [home / '.bb-machines']
+    roots = [home / '.cloudroom-machines', home / '.bb-machines']
+    machines = list(roots)
+    for root in roots:
+        with contextlib.suppress(OSError):
+            machines += list(root.iterdir())
     with contextlib.suppress(OSError):
-        machines += list(machines[0].iterdir())
-    with contextlib.suppress(OSError):
-        for agent in (home / 'Library' / 'LaunchAgents').glob('app.getbb.host-daemon.*.plist'):
-            with contextlib.suppress(Exception):  # A broken plist must not stop Read-only commands.
-                folder = Path(plistlib.loads(agent.read_bytes())['EnvironmentVariables']['BB_DATA_DIR'])
-                if folder.is_absolute():
-                    machines.append(folder)
+        for pattern in ('dev.cloudroom.host-daemon.*.plist', 'app.getbb.host-daemon.*.plist'):
+            for agent in (home / 'Library' / 'LaunchAgents').glob(pattern):
+                with contextlib.suppress(Exception):  # A broken plist must not stop Read-only commands.
+                    env_vars = plistlib.loads(agent.read_bytes()).get('EnvironmentVariables', {})
+                    raw = env_vars.get('ROOM_DATA_DIR') or env_vars.get('BB_DATA_DIR')
+                    if raw:
+                        folder = Path(raw)
+                        if folder.is_absolute():
+                            machines.append(folder)
     return real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']), real_paths(machines)
 
 
@@ -1555,22 +1578,31 @@ class MacJobs:
         new token, so the answer is kept per core. A failed check refuses and asks again at the next job."""
         if not core.sandbox:
             return None
-        with self.checking:
-            limited = self.lists.get(core.key)
+        for attempt in range(3):
+            limited = self.lists.get(core.key)  # A known answer needs no lock, so one sandbox's check never holds up another's.
             if limited is None:
-                try:
-                    account, token = (core.connection.get('account') or {}).get('id'), core.connection.get('sandboxToken')
-                    uuid.UUID(account)
-                    if not token or not core.thread:
-                        raise ValueError('No thread or sign-in to check')
-                    credential = base64.b64encode((account + ':' + token).encode()).decode()
-                    answer = control(website(core.config, core.connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
-                                     'POST', {'Authorization': 'Basic ' + credential})
-                    if answer.get('found') is not True or answer['secrets'] is not None and not isinstance(answer['secrets'], list):
-                        raise ValueError('Unconfirmed key list')
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    return "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
-                limited = self.lists[core.key] = answer['secrets'] is not None
+                with self.checking:
+                    limited = self.lists.get(core.key)
+                    try:
+                        if limited is None:
+                            account, token = (core.connection.get('account') or {}).get('id'), core.connection.get('sandboxToken')
+                            uuid.UUID(account)
+                            if not token or not core.thread:
+                                raise ValueError('No thread or sign-in to check')
+                            credential = base64.b64encode((account + ':' + token).encode()).decode()
+                            answer = control(website(core.config, core.connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
+                                             'POST', {'Authorization': 'Basic ' + credential})
+                            if answer.get('found') is not True or answer['secrets'] is not None and not isinstance(answer['secrets'], list):
+                                raise ValueError('Unconfirmed key list')
+                            limited = self.lists[core.key] = answer['secrets'] is not None
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                        # A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
+                        # decides at once.
+                        if attempt == 2 or not (isinstance(error, OSError) or isinstance(error, ControlError) and (error.code in (408, 429) or error.code >= 500)):
+                            return "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
+            if limited is not None:
+                break
+            time.sleep(1)
         if limited:
             return ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
                     'If the loop needs the Mac, the user can give it all secrets in its Secrets row. That applies from its next run.')
@@ -1578,9 +1610,15 @@ class MacJobs:
 
     def closed(self, core):
         """The access level, and why this sandbox may not use the Mac at all now (Off or a key list), or None."""
-        level = mac_level(self.enabled() or {})
-        self.track(level)
-        return level, 'Mac access is off.' if level == 'off' else self.limited(core)
+        def current():
+            level = mac_level(self.enabled() or {})
+            self.track(level)
+            return level
+        if current() == 'off':
+            return 'off', 'Mac access is off.'
+        limited = self.limited(core)
+        level = current()  # The key check can wait on the website, so the level picked meanwhile decides (#2059).
+        return level, 'Mac access is off.' if level == 'off' else limited
 
     def refusal(self, core, job):
         """Why this job may not run as asked, or None. Everything else that is not full access runs read-only."""

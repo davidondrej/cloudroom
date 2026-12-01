@@ -8,6 +8,7 @@ export interface BundledPluginDefinition {
   autoInstall: boolean;
   defaultEnabled: boolean;
   alwaysEnabled?: boolean;
+  official?: boolean;
   refuseMachineCli?: boolean;
   refuseMachineCliSubcommands?: readonly string[];
   relayRefusedRpcs?: Readonly<Record<string, "machine" | "all">>;
@@ -54,6 +55,12 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "accounts",
     defaultEnabled: true,
     alwaysEnabled: true,
+  },
+  {
+    name: "backup-login",
+    pluginId: "backup-login",
+    defaultEnabled: false,
+    official: false,
   },
   {
     name: "ask-user-question",
@@ -207,6 +214,7 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "gpu",
     defaultEnabled: true,
     alwaysEnabled: true,
+    refuseMachineCliSubcommands: ["push", "pull"],
   },
   {
     name: "keep-awake",
@@ -321,6 +329,12 @@ export const BUNDLED_PLUGINS: readonly BundledPluginDefinition[] = [
   ...BUILTIN_PLUGINS,
   ...OFFICIAL_PLUGINS,
 ];
+
+export const OFFICIAL_BUILTIN_PLUGINS: readonly BundledPluginDefinition[] =
+  BUILTIN_PLUGINS.filter((plugin) => plugin.official !== false);
+
+export const OFFICIAL_BUNDLED_PLUGINS: readonly BundledPluginDefinition[] =
+  BUNDLED_PLUGINS.filter((plugin) => plugin.official !== false);
 
 /**
  * Bundled plugins the app used to ship. On start, an installed copy is marked

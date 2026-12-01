@@ -18,8 +18,8 @@ import {
   createThreadStartup,
 } from "../../../src/services/threads/thread-startup-store.js";
 import { z } from "zod";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
 import { handleUpdateEnvironmentDirectoryToolCall } from "../../../src/services/threads/thread-environment-directory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
@@ -40,8 +40,8 @@ import {
 } from "@cloudroom/db";
 import type { JsonValue } from "@cloudroom/domain";
 import { makeHost } from "@cloudroom/test-helpers/domain-fixtures";
-import type { PluginEnvironmentProviderDeclaration } from "@get-bb/plugin-sdk";
-import { validatePluginEnvironmentProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import type { PluginEnvironmentProviderDeclaration } from "@cloudroom/plugin-sdk";
+import { validatePluginEnvironmentProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
 import {
   advanceEnvironmentProvisioning,
   markProviderEnvironmentAttached,
@@ -1064,7 +1064,7 @@ describe("core environment orchestration", () => {
       });
       const module = z
         .object({
-          default: z.custom<(room: BbPluginApi) => Promise<void>>(
+          default: z.custom<(room: RoomPluginApi) => Promise<void>>(
             (value) => typeof value === "function",
           ),
         })
@@ -1126,7 +1126,7 @@ describe("core environment orchestration", () => {
       });
       const module = z
         .object({
-          default: z.custom<(room: BbPluginApi) => Promise<void>>(
+          default: z.custom<(room: RoomPluginApi) => Promise<void>>(
             (value) => typeof value === "function",
           ),
         })
@@ -2163,7 +2163,7 @@ it("serializes concurrent branchless checkout attaches until the first thread is
     try {
       const module = z
         .object({
-          default: z.custom<(room: BbPluginApi) => Promise<void>>(
+          default: z.custom<(room: RoomPluginApi) => Promise<void>>(
             (value) => typeof value === "function",
           ),
         })

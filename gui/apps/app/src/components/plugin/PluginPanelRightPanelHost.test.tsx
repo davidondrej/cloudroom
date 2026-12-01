@@ -37,7 +37,7 @@ interface TestFixedTabRegistration {
   icon: string;
   component: (props: { subPath: string }) => ReactNode;
   experimental_target?: {
-    validate(value: import("@get-bb/plugin-sdk").JsonValue): boolean;
+    validate(value: import("@cloudroom/plugin-sdk").JsonValue): boolean;
   };
   layout?: "padded" | "flush";
 }
@@ -56,7 +56,7 @@ interface TestNewThreadPanelActionRegistration {
   title: string;
   component: (props: {
     projectId: string | null;
-    params: import("@get-bb/plugin-sdk").JsonValue | null;
+    params: import("@cloudroom/plugin-sdk").JsonValue | null;
   }) => ReactNode;
   layout?: "padded" | "flush";
   pluginId: string;

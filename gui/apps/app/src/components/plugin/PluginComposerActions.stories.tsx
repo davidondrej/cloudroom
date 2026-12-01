@@ -6,7 +6,7 @@ import {
   type ComponentType,
 } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ComposerView } from "@get-bb/plugin-sdk";
+import type { ComposerView } from "@cloudroom/plugin-sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";

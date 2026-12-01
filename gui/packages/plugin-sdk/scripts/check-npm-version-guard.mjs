@@ -1,6 +1,6 @@
 // Keeps npm from lagging the plugin SDK.
 //
-// npm never republishes a version, so @get-bb/plugin-sdk ships only when
+// npm never republishes a version, so @cloudroom/plugin-sdk ships only when
 // PLUGIN_SDK_VERSION is absent from npm. That is safe exactly as long as a
 // released version's *published content* never changes underneath it.
 // Declarations alone are not enough: a runtime-only change (dist/ output, an
@@ -41,7 +41,7 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(here, "..");
 const repoRoot = path.resolve(pkgRoot, "..", "..");
-const PACKAGE_NAME = "@get-bb/plugin-sdk";
+const PACKAGE_NAME = "@cloudroom/plugin-sdk";
 const REGISTRY_URL = "https://registry.npmjs.org/@get-bb%2Fplugin-sdk";
 
 /**

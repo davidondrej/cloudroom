@@ -22,7 +22,7 @@
   },
   "dependencies": {
     "@cloudroom/agent-runtime": "workspace:*",
-    "bb-environment-provider-host": "workspace:*",
+    "room-environment-provider-host": "workspace:*",
     "@cloudroom/cli": "workspace:*",
     "@cloudroom/connect-client": "workspace:*",
     "@cloudroom/config": "workspace:*",

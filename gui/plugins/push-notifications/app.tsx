@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
-  useBbNavigate,
+  useRoomNavigate,
   useRealtime,
   useRpc,
   useSettings,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import {
   CLIENT_NOTIFICATION_CHANNEL,
   type pushNotificationsRpcContract,
@@ -35,7 +35,7 @@ function useChannelEnabled(): boolean {
 }
 
 function NotificationDelivery() {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const enabled = useChannelEnabled();
   const navigateRef = useRef(navigate);
   useEffect(() => {

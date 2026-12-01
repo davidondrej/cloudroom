@@ -246,7 +246,7 @@ describe("third-party marketplaces", () => {
         getPluginMarketplaceIcon(db, "acme-plugins", "notes"),
       ).toBeUndefined();
       expect(catalog.listMarketplaces().map((row) => row.name)).toEqual([
-        "bb-official",
+        "room-official",
         "bb-community",
       ]);
 
@@ -334,7 +334,7 @@ describe("third-party marketplaces", () => {
           entry(),
         ]),
         "https://official-impostor.test/marketplace.json": manifest(
-          "bb-official",
+          "room-official",
           [entry()],
         ),
         "https://other.test/marketplace.json": manifest("acme-plugins", [
@@ -352,15 +352,15 @@ describe("third-party marketplaces", () => {
     ).rejects.toThrow(/"bb-community" is reserved/);
     await expect(
       catalog.addMarketplace("https://official-impostor.test/marketplace.json"),
-    ).rejects.toThrow(/"bb-official" is reserved/);
+    ).rejects.toThrow(/"room-official" is reserved/);
     await expect(catalog.removeMarketplace("bb-community")).rejects.toThrow(
       /cannot be removed/,
     );
-    await expect(catalog.removeMarketplace("bb-official")).rejects.toThrow(
+    await expect(catalog.removeMarketplace("room-official")).rejects.toThrow(
       /cannot be removed/,
     );
     expect(catalog.listMarketplaces().map((row) => row.name)).toEqual([
-      "bb-official",
+      "room-official",
       "bb-community",
       "acme-plugins",
     ]);
@@ -414,7 +414,7 @@ describe("third-party marketplaces", () => {
     ]);
   });
 
-  it("names a bundled official plugin with <id>@bb-official", async () => {
+  it("names a bundled official plugin with <id>@room-official", async () => {
     const catalog = createPluginCatalogService({
       db,
       appVersion: "1.0.0",
@@ -437,7 +437,7 @@ describe("third-party marketplaces", () => {
     });
 
     await expect(
-      catalog.install({ entryId: "tasks", marketplace: "bb-official" }),
+      catalog.install({ entryId: "tasks", marketplace: "room-official" }),
     ).rejects.toThrow(/bundled installation stopped by test/u);
     await expect(
       catalog.install({ entryId: "tasks", marketplace: "acme-plugins" }),
@@ -634,7 +634,7 @@ describe("third-party marketplaces", () => {
 
     const results = await catalog.refreshMarketplaces({ attemptedAt: 2_000 });
     expect(results).toMatchObject([
-      { name: "bb-official", ok: true },
+      { name: "room-official", ok: true },
       { name: "bb-community", ok: true },
       { name: "acme-plugins", ok: false },
     ]);
@@ -642,7 +642,7 @@ describe("third-party marketplaces", () => {
 
     const marketplaces = catalog.listMarketplaces();
     expect(marketplaces[0]).toMatchObject({
-      name: "bb-official",
+      name: "room-official",
       lastRefreshAt: 2_000,
       lastError: null,
     });

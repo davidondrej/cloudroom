@@ -3,6 +3,11 @@ import { OFFLINE_HEADER, codePage, messagePage, offlinePage, reconnectingPage } 
 import {
   GATE_AUTH_HEADER,
   GATE_MACHINE_ID_HEADER,
+  LEGACY_GATE_AUTH_HEADER,
+  LEGACY_GATE_MACHINE_ID_HEADER,
+  LEGACY_MACHINE_CREDENTIAL_HEADER,
+  LEGACY_TUNNEL_SESSION_HEADER,
+  LEGACY_TUNNEL_TARGET_HEADER,
   MACHINE_CREDENTIAL_HEADER,
   PHONE_SESSION_HEADER,
   RELAY_SIGNAL_HEADER,
@@ -57,7 +62,7 @@ import {
   type Server,
   type Session,
 } from "./store.js";
-import { TUNNEL_ERROR_HEADER, TUNNEL_OFFLINE_HEADER, TunnelDO, type Env } from "./tunnel-do.js";
+import { LEGACY_TUNNEL_OFFLINE_HEADER, TUNNEL_ERROR_HEADER, TUNNEL_OFFLINE_HEADER, TunnelDO, type Env } from "./tunnel-do.js";
 import { RelayTimeout, timedDb, withTimeout } from "./timeout.js";
 
 export { TunnelDO };
@@ -73,10 +78,11 @@ const PUBLIC_APP_FILES =
 const INSTALL_FILES = new Map([
   ["/install.sh", "text/x-shellscript; charset=utf-8"],
   ["/install/version", "application/json"],
+  ["/install/room-runtime.tgz", "application/gzip"],
   ["/install/bb-app.tgz", "application/gzip"],
 ]);
 /** The only Mac headers a download keeps, so no Mac can answer it with a web page or a cookie for cloudroom.run. */
-const INSTALL_HEADERS = new Set(["cache-control", "content-encoding", "content-length", "etag", "vary", "x-bb-artifact-sha256"]);
+const INSTALL_HEADERS = new Set(["cache-control", "content-encoding", "content-length", "etag", "vary", "x-room-artifact-sha256", "x-bb-artifact-sha256"]);
 const MAC_ONLY_CONNECT_RPCS = new Set(["relayCredential", "revokeMachine", "remoteAccess", "runSetupJob", "setupJobStatus", "macs", "listSessions", "revokeSession", "signOutPhones"]);
 /** Phones never run Mac-to-Mac host setup jobs; only the desktop app's Mac-to-Mac session calls them. */
 const PHONE_REFUSED_CONNECT_RPCS = new Set(["runSetupJob", "setupJobStatus"]);
@@ -257,11 +263,16 @@ export function requestForTunnelDo(
   const headers = new Headers(request.headers);
   for (const name of [
     TUNNEL_TARGET_HEADER,
+    LEGACY_TUNNEL_TARGET_HEADER,
     TUNNEL_SESSION_HEADER,
+    LEGACY_TUNNEL_SESSION_HEADER,
     TUNNEL_MACHINE_HEADER,
     MACHINE_CREDENTIAL_HEADER,
+    LEGACY_MACHINE_CREDENTIAL_HEADER,
     GATE_AUTH_HEADER,
+    LEGACY_GATE_AUTH_HEADER,
     GATE_MACHINE_ID_HEADER,
+    LEGACY_GATE_MACHINE_ID_HEADER,
     TUNNEL_VPS_HEADER,
     RELAY_SIGNAL_HEADER,
   ]) {
@@ -278,13 +289,16 @@ export function requestForTunnelDo(
   const upgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
   if (machineId !== null) {
     headers.set(GATE_AUTH_HEADER, "machine");
+    headers.set(LEGACY_GATE_AUTH_HEADER, "machine");
     headers.set(GATE_MACHINE_ID_HEADER, machineId);
+    headers.set(LEGACY_GATE_MACHINE_ID_HEADER, machineId);
     if (upgrade) headers.set(TUNNEL_MACHINE_HEADER, machineId);
     return new Request(request, { headers });
   }
   const token = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
   if (upgrade && token) headers.set(TUNNEL_SESSION_HEADER, token);
   headers.set(GATE_AUTH_HEADER, "session");
+  headers.set(LEGACY_GATE_AUTH_HEADER, "session");
   return new Request(request, { headers });
 }
 
@@ -451,7 +465,7 @@ async function vpsRegister(request: Request, env: Env): Promise<Response> {
  *  only carries the bytes: no phone session, cookie, or cache, since cached responses would skip those tokens. */
 function vpsForward(request: Request, env: Env, server: Server, target: string): Promise<Response> {
   const headers = new Headers(request.headers);
-  for (const name of [TUNNEL_SESSION_HEADER, TUNNEL_MACHINE_HEADER, MACHINE_CREDENTIAL_HEADER, GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, RELAY_SIGNAL_HEADER, "cookie"]) {
+  for (const name of [TUNNEL_SESSION_HEADER, LEGACY_TUNNEL_SESSION_HEADER, TUNNEL_MACHINE_HEADER, MACHINE_CREDENTIAL_HEADER, LEGACY_MACHINE_CREDENTIAL_HEADER, GATE_AUTH_HEADER, LEGACY_GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, LEGACY_GATE_MACHINE_ID_HEADER, RELAY_SIGNAL_HEADER, "cookie"]) {
     headers.delete(name);
   }
   headers.set(TUNNEL_TARGET_HEADER, target);
@@ -461,7 +475,12 @@ function vpsForward(request: Request, env: Env, server: Server, target: string):
 
 /** A remote host's daemon asks for its own address, which carries the ports it shares. */
 async function machineLabel(request: Request, env: Env): Promise<Response> {
-  const machine = await machineByCredential(env.DB, request.headers.get(MACHINE_CREDENTIAL_HEADER) ?? "");
+  const machine = await machineByCredential(
+    env.DB,
+    request.headers.get(MACHINE_CREDENTIAL_HEADER) ??
+      request.headers.get(LEGACY_MACHINE_CREDENTIAL_HEADER) ??
+      "",
+  );
   if (!machine) return json({ error: "unauthorized" }, 401);
   const name = computerName((await readJson(request)).desiredName);
   if (name !== null && name !== machine.name) await setServerName(env.DB, machine.id, name).catch(() => {});
@@ -761,7 +780,9 @@ async function visitor(
     if (installType !== undefined) {
       return installFile(await callMac(stub, requestForTunnelDo(request, null)), installType);
     }
-    const presented = request.headers.get(MACHINE_CREDENTIAL_HEADER);
+    const presented =
+      request.headers.get(MACHINE_CREDENTIAL_HEADER) ??
+      request.headers.get(LEGACY_MACHINE_CREDENTIAL_HEADER);
     if (presented !== null) {
       const machine = await machineByCredential(env.DB, presented);
       const path = decodedPath(url.pathname);
@@ -967,7 +988,10 @@ async function forward(
           },
         )
       ).response;
-  const offline = response.status === 503 && response.headers.get(TUNNEL_OFFLINE_HEADER) === "1";
+  const offline =
+    response.status === 503 &&
+    (response.headers.get(TUNNEL_OFFLINE_HEADER) === "1" ||
+      response.headers.get(LEGACY_TUNNEL_OFFLINE_HEADER) === "1");
   const timedOut = response.status === 504 && response.headers.get(TUNNEL_ERROR_HEADER) === "1";
   const isEdgePluginAsset = EDGE_PLUGIN_ASSET.test(pathname);
   const missingAsset = response.status === 404 && (pathname.startsWith("/assets/") || isEdgePluginAsset);
@@ -1170,6 +1194,7 @@ function guardFromOtherAddresses(request: Request, response: Response): Response
   if (request.headers.get("sec-fetch-mode") === "navigate" && request.headers.get("sec-fetch-site") === "same-site") {
     guarded.headers.delete(OFFLINE_HEADER);
     guarded.headers.delete(TUNNEL_OFFLINE_HEADER);
+    guarded.headers.delete(LEGACY_TUNNEL_OFFLINE_HEADER);
   }
   return guarded;
 }

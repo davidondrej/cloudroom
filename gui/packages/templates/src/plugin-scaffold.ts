@@ -27,7 +27,7 @@ import {
 interface ScaffoldPluginArgs {
   targetDir: string;
   packageName: string;
-  bbVersion: string;
+  roomVersion: string;
 }
 
 interface SyncPluginTypesArgs {
@@ -48,9 +48,9 @@ export async function syncPluginTypes(
   const typesDir = join(rootDir, "types");
   const declarations = await loadPluginSdkDeclarations();
   const candidates: { name: string; content: string; optional: boolean }[] = [
-    { name: "bb-plugin-sdk.d.ts", content: declarations.root, optional: false },
+    { name: "room-plugin-sdk.d.ts", content: declarations.root, optional: false },
     {
-      name: "bb-plugin-sdk-app.d.ts",
+      name: "room-plugin-sdk-app.d.ts",
       content: declarations.app,
       optional: !app,
     },
@@ -91,6 +91,8 @@ export async function resolvePluginSdkLayout(
 ): Promise<PluginSdkLayout> {
   const pin = await readDeclaredSdkPin(rootDir);
   const hasVendoredTypes =
+    (await pathExists(join(rootDir, "types", "room-plugin-sdk.d.ts"))) ||
+    (await pathExists(join(rootDir, "types", "room-plugin-sdk-app.d.ts"))) ||
     (await pathExists(join(rootDir, "types", "bb-plugin-sdk.d.ts"))) ||
     (await pathExists(join(rootDir, "types", "bb-plugin-sdk-app.d.ts")));
   const hasPathMap = await tsconfigMapsSdk(rootDir);
@@ -100,15 +102,21 @@ export async function resolvePluginSdkLayout(
   };
 }
 
-const SDK_PATH_MAP_PREFIXES = ["@get-bb/plugin-sdk", "@bb/plugin-sdk"] as const;
+const SDK_PATH_MAP_PREFIXES = [
+  "@cloudroom/plugin-sdk",
+  "@get-bb/plugin-sdk",
+  "@bb/plugin-sdk",
+] as const;
 
 const VENDORED_DECLARATIONS = [
+  "room-plugin-sdk.d.ts",
+  "room-plugin-sdk-app.d.ts",
   "bb-plugin-sdk.d.ts",
   "bb-plugin-sdk-app.d.ts",
 ] as const;
 
 const LEGACY_SDK_SPECIFIER_PATTERN =
-  /(["'])@bb\/plugin-sdk((?:\/[^"'\n]*)?)\1/g;
+  /(["'])@(?:get-bb|bb)\/plugin-sdk((?:\/[^"'\n]*)?)\1/g;
 
 const PLUGIN_SOURCE_EXTENSIONS = [".ts", ".tsx"] as const;
 const UNSCANNED_DIRECTORIES = new Set([
@@ -234,7 +242,7 @@ function rewriteLegacySdkSpecifiers(content: string): {
     LEGACY_SDK_SPECIFIER_PATTERN,
     (_match, quote: string, subpath: string) => {
       imports += 1;
-      return `${quote}@get-bb/plugin-sdk${subpath}${quote}`;
+      return `${quote}@cloudroom/plugin-sdk${subpath}${quote}`;
     },
   );
   return { text, imports };
@@ -381,14 +389,18 @@ async function planManifest(
 
   const declaredPin = readSdkPinFrom(manifest);
   const pinVersion = options.pin ?? sdkVersion;
+  const hasLegacySdkKey =
+    typeof asRecord(manifest.dependencies)["@get-bb/plugin-sdk"] === "string" ||
+    typeof asRecord(manifest.devDependencies)["@get-bb/plugin-sdk"] === "string";
   const pin =
-    declaredPin.version === pinVersion
+    declaredPin.version === pinVersion && !hasLegacySdkKey
       ? null
       : { from: declaredPin.version, to: pinVersion };
   const movedFromDependencies = declaredPin.inDependencies;
   if (pin !== null || movedFromDependencies) {
-    if (movedFromDependencies) {
-      const deps = asRecord(manifest.dependencies);
+    const deps = asRecord(manifest.dependencies);
+    if ("@cloudroom/plugin-sdk" in deps || "@get-bb/plugin-sdk" in deps) {
+      delete deps["@cloudroom/plugin-sdk"];
       delete deps["@get-bb/plugin-sdk"];
       if (Object.keys(deps).length === 0) {
         delete manifest.dependencies;
@@ -396,9 +408,11 @@ async function planManifest(
         manifest.dependencies = deps;
       }
     }
+    const devDeps = asRecord(manifest.devDependencies);
+    delete devDeps["@get-bb/plugin-sdk"];
     manifest.devDependencies = insertDependency(
-      asRecord(manifest.devDependencies),
-      "@get-bb/plugin-sdk",
+      devDeps,
+      "@cloudroom/plugin-sdk",
       pinVersion,
     );
   }
@@ -411,11 +425,12 @@ async function planManifest(
   let enginesFloor: ManifestPlan["enginesFloor"] = null;
   if (options.raiseFloor) {
     const engines = asRecord(manifest.engines);
-    const current = engines.bbPluginSdk;
+    const current = engines.roomPluginSdk ?? engines.bbPluginSdk;
     const from = typeof current === "string" ? current : null;
     if (isFloorBelow(from, sdkVersion)) {
       enginesFloor = { from, to: `>=${sdkVersion}` };
-      manifest.engines = { ...engines, bbPluginSdk: `>=${sdkVersion}` };
+      const { bbPluginSdk: _legacy, ...restEngines } = engines;
+      manifest.engines = { ...restEngines, roomPluginSdk: `>=${sdkVersion}` };
     }
   }
 
@@ -493,10 +508,14 @@ function readSdkPinFrom(manifest: Record<string, unknown>): {
   inDependencies: boolean;
   version: string | null;
 } {
+  const deps = asRecord(manifest.dependencies);
   const inDependencies =
-    typeof asRecord(manifest.dependencies)["@get-bb/plugin-sdk"] === "string";
+    typeof deps["@cloudroom/plugin-sdk"] === "string" ||
+    typeof deps["@get-bb/plugin-sdk"] === "string";
   for (const field of ["devDependencies", "dependencies"] as const) {
-    const declared = asRecord(manifest[field])["@get-bb/plugin-sdk"];
+    const record = asRecord(manifest[field]);
+    const declared =
+      record["@cloudroom/plugin-sdk"] ?? record["@get-bb/plugin-sdk"];
     if (typeof declared === "string")
       return { inDependencies, version: declared };
   }
@@ -580,7 +599,7 @@ async function planTsconfig(
     tsconfig = parsed as Record<string, unknown>;
   } catch {
     throw new Error(
-      "tsconfig.json is not valid JSON — remove the @get-bb/plugin-sdk paths entry by hand",
+      "tsconfig.json is not valid JSON — remove the @cloudroom/plugin-sdk paths entry by hand",
     );
   }
 
@@ -684,7 +703,9 @@ async function tsconfigMapsSdk(rootDir: string): Promise<boolean> {
       return false;
     }
     return (
-      raw.includes('"@get-bb/plugin-sdk') || raw.includes('"@bb/plugin-sdk')
+      raw.includes('"@cloudroom/plugin-sdk') ||
+      raw.includes('"@get-bb/plugin-sdk') ||
+      raw.includes('"@bb/plugin-sdk')
     );
   }
   const compilerOptions = tsconfig.compilerOptions;
@@ -748,7 +769,7 @@ async function writeFileAtomically(
   label: string,
   content: string,
 ): Promise<void> {
-  const suffix = `${process.pid}-${randomBytes(6).toString("hex")}.bb-tmp`;
+  const suffix = `${process.pid}-${randomBytes(6).toString("hex")}.room-tmp`;
   const tempPath = `${filePath}.${suffix}`;
   if (await pathExists(tempPath)) {
     throw new Error(
@@ -800,7 +821,7 @@ function componentsJsonSource(roomVersion: string): string {
         hooks: "@/hooks",
       },
       registries: {
-        "@bb": `https://raw.githubusercontent.com/get-bb/bb/${registryRef(roomVersion)}/packages/plugin-registry/r/{name}.json`,
+        "@cloudroom": `https://raw.githubusercontent.com/davidondrej/cloudroom/${registryRef(roomVersion)}/gui/packages/plugin-registry/r/{name}.json`,
       },
     },
     null,
@@ -816,13 +837,13 @@ function serverEntrySource(packageName: string): string {
 // The default export is a factory that receives the plugin API. Cloudroom supplies
 // the tiny defineRpcContract runtime helper; the API type remains type-only.
 //
-// The example is a todo list. One store in bb.storage.kv serves three
+// The example is a todo list. One store in room.storage.kv serves three
 // surfaces: the Example todos page (app.tsx, over RPC), the \`room-cli ${id}\` CLI
 // command (below), and the skill in skills/example-todos/SKILL.md that tells
 // agents how to use that command. A write from any surface publishes a realtime signal so
 // every open page refetches.
 import { randomUUID } from "node:crypto";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 
 const todoSchema = z.object({
@@ -857,13 +878,13 @@ export const rpcContract = defineRpcContract({
 /** Realtime channel app.tsx listens on; the payload is the todo count. */
 const TODOS_CHANGED = "todos-changed";
 
-export default async function plugin(bb: BbPluginApi) {
-  bb.log.info("loaded");
+export default async function plugin(room: RoomPluginApi) {
+  room.log.info("loaded");
 
   // Declarative settings — rendered in Cloudroom's settings UI and editable with
   // \`room-cli plugin config ${id}\`. Add \`secret: true\` for values like API keys.
   // Settings are read once per load: reload the plugin after changing one.
-  const settings = bb.settings.define({
+  const settings = room.settings.define({
     showDone: {
       type: "boolean",
       label: "Show completed todos",
@@ -873,14 +894,14 @@ export default async function plugin(bb: BbPluginApi) {
   const { showDone } = await settings.get();
 
   // Namespaced key-value storage in cloudroom.db (JSON values, up to 256KB each).
-  // For bigger or relational data use bb.storage.database().
+  // For bigger or relational data use room.storage.database().
   async function readTodos(): Promise<Todo[]> {
-    return (await bb.storage.kv.get<Todo[]>("todos")) ?? [];
+    return (await room.storage.kv.get<Todo[]>("todos")) ?? [];
   }
   async function writeTodos(todos: Todo[]): Promise<void> {
-    await bb.storage.kv.set("todos", todos);
+    await room.storage.kv.set("todos", todos);
     // Ephemeral broadcast to every connected client; nothing is persisted.
-    bb.realtime.publish(TODOS_CHANGED, { count: todos.length });
+    room.realtime.publish(TODOS_CHANGED, { count: todos.length });
   }
 
   async function listTodos(): Promise<Todo[]> {
@@ -913,7 +934,7 @@ export default async function plugin(bb: BbPluginApi) {
     return true;
   }
 
-  bb.rpc.register(rpcContract, {
+  room.rpc.register(rpcContract, {
     todos_list: async () => ({ todos: await listTodos() }),
     todos_add: ({ title }) => addTodo(title),
     todos_set_done: async ({ id, done }) => {
@@ -938,7 +959,7 @@ export default async function plugin(bb: BbPluginApi) {
   function formatTodo(todo: Todo): string {
     return \`[\${todo.done ? "x" : " "}] \${todo.id}  \${todo.title}\`;
   }
-  bb.cli.register({
+  room.cli.register({
     name: "${id}",
     summary: "Manage the ${name} plugin's example todo list",
     commands: [
@@ -1013,15 +1034,15 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Cleanup on reload/disable/shutdown; hooks run LIFO. The sanctioned place
   // to clear timers and close connections.
-  bb.onDispose(() => {
-    bb.log.info("disposed");
+  room.onDispose(() => {
+    room.log.info("disposed");
   });
 
   // Long-lived background work: starts after load, gets an AbortSignal on
   // reload/disable/shutdown, and restarts with backoff if it crashes. Sleeps
   // must wake on abort — a plain setTimeout sleeps through the stop window
   // and the plugin reports "degraded (service did not stop)" on reload.
-  // bb.background.service("worker", {
+  // room.background.service("worker", {
   //   async start(signal) {
   //     while (!signal.aborted) {
   //       await new Promise((resolve) => {
@@ -1044,17 +1065,17 @@ function appEntrySource(packageName: string): string {
   return `// ${packageName} — a Cloudroom plugin frontend entry.
 //
 // Compiled by \`room-cli plugin build\` into dist/app.js + dist/app.css. React and
-// @get-bb/plugin-sdk/app are provided by the Cloudroom app at load time (never bundled),
+// @cloudroom/plugin-sdk/app are provided by the Cloudroom app at load time (never bundled),
 // so this file must be loaded by Cloudroom, not imported directly.
 //
 // The components under components/ui/ are YOURS: vendored source (shadcn
-// model), edit freely. Add more from the BB registry with
-// \`npx shadcn add @bb/<name>\` (see components.json) — dropdowns, tables,
+// model), edit freely. Add more from the Cloudroom registry with
+// \`npx shadcn add @cloudroom/<name>\` (see components.json) — dropdowns, tables,
 // the full shadcn set, version-matched to this Cloudroom install. Run
 // \`npm install\` once before \`room-cli plugin build\`.
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { definePluginApp, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
 import type { rpcContract, Todo } from "./server";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -1343,7 +1364,7 @@ function readmeSource(packageName: string): string {
 
 A Cloudroom plugin that keeps a todo list. It shows every surface a plugin can own:
 
-- \`server.ts\` — the backend: a todo store in \`bb.storage.kv\`, RPC methods
+- \`server.ts\` — the backend: a todo store in \`room.storage.kv\`, RPC methods
   for the page, a \`room-cli ${id}\` CLI command, a setting, and a realtime signal
   that keeps every open page current.
 - \`app.tsx\` — the frontend: an **Example todos** page in the left sidebar
@@ -1351,7 +1372,7 @@ A Cloudroom plugin that keeps a todo list. It shows every surface a plugin can o
 - \`skills/example-todos/SKILL.md\` — a skill that tells agents how to keep the list
   with \`room-cli ${id}\`. Cloudroom imports it into agent threads automatically.
 - \`PLUGIN_OVERVIEW.md\` — the store listing text: a longer version of
-  \`bb.description\` that the plugin detail page shows under it. See
+  \`room.description\` that the plugin detail page shows under it. See
   [Store listing](#store-listing).
 
 Try it: install the plugin, open **Example todos** in the sidebar, then run
@@ -1360,16 +1381,16 @@ Try it: install the plugin, open **Example todos** in the sidebar, then run
 ## UI components
 
 \`components/ui/\` is vendored source you own (the shadcn model): edit the
-files freely — they never update out from under you. Add more from the BB
+files freely — they never update out from under you. Add more from the
 component registry (the full shadcn set, version-matched to your Cloudroom install
 via the pinned ref in \`components.json\`):
 
 \`\`\`
-npx shadcn add @bb/select @bb/table
+npx shadcn add @cloudroom/select @cloudroom/table
 \`\`\`
 
 Run \`npm install\` once before \`room-cli plugin build\` — the vendored components'
-npm deps bundle into your dist. React, and BB-shimmed packages like the
+npm deps bundle into your dist. React, and Cloudroom-shimmed packages like the
 radix portal primitives and \`sonner\` (\`import { toast } from "sonner"\`
 reaches Cloudroom's own toaster), are provided by the Cloudroom app at runtime and never
 bundled. Every shimmed package is declared in \`devDependencies\` at the
@@ -1382,18 +1403,18 @@ git installs) so people installing your plugin never need npm.
 
 \`package.json\` is the plugin manifest. Notable fields:
 
-- \`bb.server\` — backend entry (required).
-- \`bb.app\` — frontend entry. Delete it, \`app.tsx\`, \`components/\`,
+- \`room.server\` — backend entry (required).
+- \`room.app\` — frontend entry. Delete it, \`app.tsx\`, \`components/\`,
   \`hooks/\`, and \`lib/\` for a headless plugin.
-- \`bb.skills\` — skill roots; omitted here, so Cloudroom reads \`skills/\`. Each
+- \`room.skills\` — skill roots; omitted here, so Cloudroom reads \`skills/\`. Each
   directory with a \`SKILL.md\` is one skill, named after the directory.
-- \`bb.name\` and \`bb.description\` — required human-facing identity.
-- \`bb.branding\` — required; declare \`icon\` as a Cloudroom icon name or a
+- \`room.name\` and \`room.description\` — required human-facing identity.
+- \`room.branding\` — required; declare \`icon\` as a Cloudroom icon name or a
   plugin-relative compact SVG, or declare \`logo.light\` (with optional
   \`logo.dark\`). Logo assets must be relative \`.svg\`, \`.png\`, or
   \`.webp\` files.
-- \`engines.bb\` — BB app version range. Cloudroom ignores it.
-- \`engines.bbPluginSdk\` — the lowest plugin SDK you need (scaffold:
+- \`engines.room\` — Cloudroom app version range.
+- \`engines.roomPluginSdk\` — the lowest plugin SDK you need (scaffold:
   \`>=${PLUGIN_SDK_VERSION}\`). Cloudroom reads this as a floor, not a ceiling: a later
   SDK in the same major still loads your plugin.
 - \`dependencies\` — every package your source imports that Cloudroom does not provide.
@@ -1401,7 +1422,7 @@ git installs) so people installing your plugin never need npm.
   list alone, so a build-required package here rather than in
   \`devDependencies\` is what keeps your plugin installable. \`devDependencies\`
   is for types and tooling only (Cloudroom shims React, the portal primitives, and
-  \`@get-bb/plugin-sdk\` at runtime — never bundle them).
+  \`@cloudroom/plugin-sdk\` at runtime — never bundle them).
 
 Run \`room-cli plugin build\` before publishing git/npm installs. It writes
 \`dist/server.js\` + \`server.meta.json\` and \`app.js\` / \`app.css\` /
@@ -1411,18 +1432,18 @@ Run \`room-cli plugin build\` before publishing git/npm installs. It writes
 
 ## Store listing
 
-Two texts describe the plugin in the store. \`bb.description\` in package.json
+Two texts describe the plugin in the store. \`room.description\` in package.json
 is the one-sentence hook on every browse card and the lead paragraph on the
 detail page; keep it under about 140 characters. \`PLUGIN_OVERVIEW.md\` is the
 same claim at length, shown in an Overview section under that paragraph.
 Rewrite the scaffold's copy for your plugin, and update it whenever
-\`bb.description\` changes, so the two never disagree.
+\`room.description\` changes, so the two never disagree.
 
-The submission to the public BB Marketplace requires the file. Keep
+The submission to the public marketplace requires the file. Keep
 it under 4000 characters (aim for 700 to 1800) and use headings, paragraphs,
 emphasis, code, blockquotes, lists, thematic breaks, and absolute https links
 only — raw HTML, images, tables, footnotes, and task lists are rejected. Do
-not open with a \`#\` title or repeat \`bb.description\` verbatim; the page
+not open with a \`#\` title or repeat \`room.description\` verbatim; the page
 shows both directly above.
 
 ## Install
@@ -1453,22 +1474,22 @@ room-cli plugin reload ${id}
 
 ## Types & API reference
 
-The plugin API ships as the npm package \`@get-bb/plugin-sdk\`, pinned to an
+The plugin API ships as the npm package \`@cloudroom/plugin-sdk\`, pinned to an
 exact version in \`devDependencies\` (\`${PLUGIN_SDK_NPM_VERSION}\` — the npm release
 closest to the SDK of the Cloudroom that scaffolded this plugin). After
 \`npm install\`, the full surface is on disk at:
 
 \`\`\`
-node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts      # backend
-node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk-app.d.ts  # frontend
+node_modules/@cloudroom/plugin-sdk/bundled-types/room-plugin-sdk.d.ts      # backend
+node_modules/@cloudroom/plugin-sdk/bundled-types/room-plugin-sdk-app.d.ts  # frontend
 \`\`\`
 
-Your editor and \`tsc\` resolve \`@get-bb/plugin-sdk\` there through ordinary node
+Your editor and \`tsc\` resolve \`@cloudroom/plugin-sdk\` there through ordinary node
 resolution — no path mapping. These are readable declarations: open them for an
 exact signature.
 
 One exception: AI services. Cloudroom rejects the npm types' \`complete\` and
-\`transcribe\` functions at install. Use \`kinds\` and a \`bb.host\` entry, as the
+\`transcribe\` functions at install. Use \`kinds\` and a \`room.host\` entry, as the
 \`plugin-authoring\` skill shows.
 
 The SDK surface grows with every Cloudroom release, so the pin has to track the Cloudroom you
@@ -1488,7 +1509,7 @@ repo and read the source: <https://github.com/davidondrej/cloudroom>.
 }
 
 export async function scaffoldPlugin(args: ScaffoldPluginArgs): Promise<void> {
-  const { targetDir, packageName, bbVersion } = args;
+  const { targetDir, packageName, roomVersion } = args;
   try {
     await mkdir(targetDir, { recursive: false });
   } catch (error) {
@@ -1505,10 +1526,10 @@ export async function scaffoldPlugin(args: ScaffoldPluginArgs): Promise<void> {
         version: "0.1.0",
         type: "module",
         engines: {
-          bb: enginesRange(bbVersion),
-          bbPluginSdk: `>=${PLUGIN_SDK_VERSION}`,
+          room: enginesRange(roomVersion),
+          roomPluginSdk: `>=${PLUGIN_SDK_VERSION}`,
         },
-        bb: {
+        room: {
           name: pluginNameOf(packageName),
           description: "A Cloudroom plugin with an example todo list.",
           branding: { icon: "ListTodo" },
@@ -1520,7 +1541,7 @@ export async function scaffoldPlugin(args: ScaffoldPluginArgs): Promise<void> {
           zod: "^4.3.6",
         },
         devDependencies: {
-          "@get-bb/plugin-sdk": PLUGIN_SDK_NPM_VERSION,
+          "@cloudroom/plugin-sdk": PLUGIN_SDK_NPM_VERSION,
           "@types/better-sqlite3": "^7.6.12",
           "@types/node": "^22.0.0",
           "@types/react": "^19.0.0",
@@ -1546,7 +1567,7 @@ export async function scaffoldPlugin(args: ScaffoldPluginArgs): Promise<void> {
   }
   await writeFile(
     join(targetDir, "components.json"),
-    componentsJsonSource(bbVersion),
+    componentsJsonSource(roomVersion),
   );
   const skillDir = join(targetDir, "skills", "example-todos");
   await mkdir(skillDir, { recursive: true });

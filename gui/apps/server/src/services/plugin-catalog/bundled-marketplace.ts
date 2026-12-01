@@ -54,7 +54,11 @@ export function loadBundledMarketplace(
     readFileSync(manifestPath, "utf8"),
     `${BUNDLED_MARKETPLACE_NAME} marketplace catalog`,
   );
-  const names = new Set(plugins.map((plugin) => plugin.name));
+  const names = new Set(
+    plugins
+      .filter((plugin) => plugin.official !== false)
+      .map((plugin) => plugin.name),
+  );
   const filtered = {
     ...catalog,
     plugins: catalog.plugins.filter(

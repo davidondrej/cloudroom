@@ -8,7 +8,7 @@ import {
   setAppSettings,
 } from "@cloudroom/db";
 import { defaultAppSettings } from "@cloudroom/domain";
-import type { ServerAccessGrant } from "@get-bb/plugin-sdk";
+import type { ServerAccessGrant } from "@cloudroom/plugin-sdk";
 import { describe, expect, it, vi } from "vitest";
 import { getMachineEnrollmentService } from "../../../src/services/machines/machine-services.js";
 import { serverAccess } from "../../../src/services/machines/server-access.js";

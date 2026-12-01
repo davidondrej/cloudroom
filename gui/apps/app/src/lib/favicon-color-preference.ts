@@ -17,9 +17,9 @@ import { invalidateSystemConfig } from "@/hooks/cache-owners/system-cache-effect
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { sdk } from "@/lib/sdk";
 
-export const FAVICON_COLOR_STORAGE_KEY = "bb.faviconColor";
+export const FAVICON_COLOR_STORAGE_KEY = "room.faviconColor";
 export const FAVICON_COLOR_SERVER_SYNCED_STORAGE_KEY =
-  "bb.faviconColor.serverSynced";
+  "room.faviconColor.serverSynced";
 
 const FAVICON_BADGES = ["none", "unread"] as const;
 type FaviconBadge = (typeof FAVICON_BADGES)[number];

@@ -1,8 +1,8 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { experimental_createHostUsageSource } from "@get-bb/plugin-sdk/provider-usage";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { experimental_createHostUsageSource } from "@cloudroom/plugin-sdk/provider-usage";
 import * as contract from "./usage-contract.js";
 
-export function registerUsageSource(room: BbPluginApi) {
+export function registerUsageSource(room: RoomPluginApi) {
   const source = experimental_createHostUsageSource(
     room,
     { pluginId: "provider-claude-code", providerId: "claude-code" },

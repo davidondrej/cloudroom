@@ -5,7 +5,7 @@ import {
   experimental_compareVersions as compareVersions,
   experimental_readCliVersion as readCliVersion,
   type AvailableModel,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
 import { CLAUDE_CODE_ACTIVE_CATALOG } from "../model-catalog.js";
 import {

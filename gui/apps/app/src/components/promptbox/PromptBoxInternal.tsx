@@ -6,7 +6,7 @@ import {
   blurActiveKeyboardInputWithin,
   OverlayCloseFocusContext,
 } from "@cloudroom/shared-ui/overlay-trigger";
-import type { ComposerView } from "@get-bb/plugin-sdk";
+import type { ComposerView } from "@cloudroom/plugin-sdk";
 import {
   useCallback,
   useEffect,

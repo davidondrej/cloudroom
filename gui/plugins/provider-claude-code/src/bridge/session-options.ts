@@ -5,7 +5,7 @@ import {
   type InstructionMode,
   type ReasoningLevel,
   type RuntimePermissionScope,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { spawnSync } from "node:child_process";
 import {
   accessSync,
@@ -66,7 +66,7 @@ const SUMMARIZED_ADAPTIVE_THINKING = {
   type: "adaptive",
   display: "summarized",
 } satisfies Exclude<Options["thinking"], undefined>;
-const CLAUDE_CODE_EXECUTABLE_ENV = "BB_CLAUDE_CODE_EXECUTABLE";
+const CLAUDE_CODE_EXECUTABLE_ENV = "ROOM_CLAUDE_CODE_EXECUTABLE";
 // Claude's own timers and schedules. Cloudroom can't see them, so a reply they wake can get lost: `room-cli wake` and
 // loops replace them. The `/loop` and `/schedule` skills run on these tools, so they go too.
 const CLAUDE_TIMER_TOOLS = [

@@ -14,7 +14,7 @@ import {
   invalidateCachedUiPreferences,
   setCachedUiPreferences,
 } from "@/hooks/cache-owners/ui-preferences-cache-owner";
-import { BbHttpError, sdk } from "../sdk";
+import { RoomHttpError, sdk } from "../sdk";
 import {
   clearLegacyLocalUiPreference,
   readLegacyLocalUiPreference,
@@ -201,7 +201,7 @@ async function refetchUiPreferences(
 }
 
 function isUiPreferenceConflict(error: unknown): boolean {
-  return error instanceof BbHttpError && error.status === 409;
+  return error instanceof RoomHttpError && error.status === 409;
 }
 
 function recordServerEntry<Key extends UiPreferenceKey>(

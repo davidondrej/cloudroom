@@ -1,5 +1,7 @@
-export const APP_SURFACE_HEADER_NAME = "x-bb-app-surface";
-export const APP_SURFACE_ENV_NAME = "BB_APP_SURFACE";
+export const APP_SURFACE_HEADER_NAME = "x-room-app-surface";
+export const LEGACY_APP_SURFACE_HEADER_NAME = "x-bb-app-surface";
+export const APP_SURFACE_ENV_NAME = "ROOM_APP_SURFACE";
+export const LEGACY_APP_SURFACE_ENV_NAME = "BB_APP_SURFACE";
 
 export const APP_SURFACE_VALUES = ["desktop", "web"] as const;
 export type AppSurface = (typeof APP_SURFACE_VALUES)[number];

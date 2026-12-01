@@ -22,7 +22,7 @@ branch. Under the hood it's `git worktree add` plus some bookkeeping:
   create, no full clone.
 - It gets its own branch so multiple threads can run in parallel.
 - It lives at
-  `<BB_DATA_DIR>/plugins/environment-git-worktree/host-data/worktrees/<thread-id>/<repo-name>`
+  `<ROOM_DATA_DIR>/plugins/environment-git-worktree/host-data/worktrees/<thread-id>/<repo-name>`
   — for example, `~/.gui-cloudroom/plugins/environment-git-worktree/host-data/worktrees/thr_abc.../myrepo`.
   That path sits under a hidden (dot) folder. Tools that skip any path with a
   dot folder in it can pass while checking nothing: `svelte-check` before

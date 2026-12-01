@@ -3,7 +3,7 @@ import {
   type EnvironmentDisplayInfo,
   type EnvironmentDisplayProviderLookup,
 } from "@cloudroom/core-ui";
-import { BbRequestTimeoutError, type BbSdk } from "@cloudroom/sdk";
+import { RoomRequestTimeoutError, type RoomSdk } from "@cloudroom/sdk";
 import { getErrorMessage } from "./helpers.js";
 
 export interface ThreadEnvironmentInfo {
@@ -13,13 +13,13 @@ export interface ThreadEnvironmentInfo {
 
 async function lookupEnvProvider(
   providerId: string | null,
-  sdk: BbSdk,
+  sdk: RoomSdk,
   signal?: AbortSignal,
 ): Promise<EnvironmentDisplayProviderLookup> {
   if (providerId === null) return { status: "loaded", provider: null };
   // Provider names are optional display metadata and need caller proof; fall back to the raw ID on failure.
   const providers = await sdk.environments.listProviders({ signal }).catch((err: unknown) => {
-    if (err instanceof BbRequestTimeoutError) throw err;
+    if (err instanceof RoomRequestTimeoutError) throw err;
     return [];
   });
   const hit = providers.find((p) => p.id === providerId);
@@ -31,7 +31,7 @@ async function lookupEnvProvider(
 
 export async function fetchEnvironmentInfo(args: {
   environmentId: string;
-  sdk: BbSdk;
+  sdk: RoomSdk;
   signal?: AbortSignal;
 }): Promise<ThreadEnvironmentInfo | null> {
   try {
@@ -48,7 +48,7 @@ export async function fetchEnvironmentInfo(args: {
       hostId: env.hostId,
     };
   } catch (err) {
-    if (err instanceof BbRequestTimeoutError) throw err;
+    if (err instanceof RoomRequestTimeoutError) throw err;
     console.error(`Warning: could not load environment ${args.environmentId}: ${getErrorMessage(err)}`);
     return null;
   }

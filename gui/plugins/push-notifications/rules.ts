@@ -1,4 +1,4 @@
-import type { PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
+import type { PluginThreadEventPayloads } from "@cloudroom/plugin-sdk";
 
 export type Thread = PluginThreadEventPayloads["thread.idle"]["thread"];
 export type Interaction =

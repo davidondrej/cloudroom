@@ -1,6 +1,6 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
-export type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
+export type PluginDatabase = ReturnType<RoomPluginApi["storage"]["database"]>;
 
 const SCHEMA_STEPS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS folders (
@@ -150,6 +150,8 @@ const SCHEMA_STEPS: readonly string[] = [
   `UPDATE presets SET permission_mode = 'accept-edits' WHERE permission_mode IN ('workspace-write', 'readonly');`,
 
   `ALTER TABLE presets ADD COLUMN service_tier TEXT CHECK (service_tier IN ('default', 'fast'));`,
+
+  `ALTER TABLE projects RENAME COLUMN linked_bb_project_id TO linked_room_project_id;`,
 ];
 
 export function applyTasksSchema(db: PluginDatabase): void {

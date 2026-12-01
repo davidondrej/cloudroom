@@ -19,10 +19,10 @@ const bundle = () => ({
   expiresAt: Date.now() + 60_000,
 });
 async function harness() {
-  const dir = await mkdtemp(join(tmpdir(), "bb-machine-enrollment-test-"));
+  const dir = await mkdtemp(join(tmpdir(), "room-machine-enrollment-test-"));
   directories.push(dir);
   await mkdir(join(dir, "npm", "bin"), { recursive: true });
-  await writeFile(join(dir, "npm", "bin", "bb-app"), "");
+  await writeFile(join(dir, "npm", "bin", "room-runtime"), "");
   const fetchFn = vi.fn<typeof fetch>(async () =>
     Response.json(
       { hostId: "host_test", hostKey: "private-durable" },
@@ -85,7 +85,7 @@ describe("machine enroll", () => {
     expect(h.fetchFn).toHaveBeenCalledOnce();
   });
 
-  it("on macOS, keeps machine keys in ~/.bb-machines, which Read-only Mac access hides", async () => {
+  it("on macOS, keeps machine keys in ~/.cloudroom-machines (or legacy ~/.bb-machines), which Read-only Mac access hides", async () => {
     const h = await harness();
     await writeFile(h.bootstrapFile, h.bundle);
     const run = (dataDir: string) =>
@@ -99,12 +99,12 @@ describe("machine enroll", () => {
         },
       );
     await expect(run(join(h.dir, "elsewhere"))).rejects.toThrow(
-      "inside ~/.bb-machines",
+      "inside ~/.cloudroom-machines",
     );
     expect(h.fetchFn).not.toHaveBeenCalled();
-    const machine = join(h.dir, ".bb-machines", "server.example");
+    const machine = join(h.dir, ".cloudroom-machines", "server.example");
     await mkdir(join(machine, "npm", "bin"), { recursive: true });
-    await writeFile(join(machine, "npm", "bin", "bb-app"), "");
+    await writeFile(join(machine, "npm", "bin", "room-runtime"), "");
     await expect(run(machine)).resolves.toEqual({ hostId: "host_test" });
   });
 
@@ -197,10 +197,10 @@ describe("machine enroll", () => {
     h.bundle = JSON.stringify({ ...bundle(), serverUrl: "http://192.0.2.10:38886" });
     await expect(h.run()).rejects.toThrow("over plain HTTP");
     expect(h.fetchFn).not.toHaveBeenCalled();
-    h.env.BB_ALLOW_INSECURE_SERVER_URL = "1";
+    h.env.ROOM_ALLOW_INSECURE_SERVER_URL = "1";
     await expect(h.run()).resolves.toEqual({ hostId: "host_test" });
     expect(JSON.parse(await readFile(join(h.dir, "env.json"), "utf8"))).toEqual({
-      env: { BB_ALLOW_INSECURE_SERVER_URL: "1" },
+      env: { ROOM_ALLOW_INSECURE_SERVER_URL: "1" },
     });
   });
 
@@ -226,11 +226,11 @@ it("accepts delivered direct and Connect bundles from a file", async () => {
       const h = await harness();
       const headers =
         kind === "connect"
-          ? { "x-bb-connect-machine": "private-connect" }
+          ? { "x-room-connect-machine": "private-connect" }
           : undefined;
       const value = {
         ...bundle(),
-        serverUrl: "https://test.getbb.app",
+        serverUrl: "https://test.cloudroom.run",
         headers,
       };
       const path = join(h.dir, "bootstrap.json");
@@ -251,7 +251,7 @@ it("accepts delivered direct and Connect bundles from a file", async () => {
         String(url).includes("/internal/hosts/enroll"),
       );
       expect(
-        new Headers(enroll?.[1]?.headers).get("x-bb-connect-machine"),
+        new Headers(enroll?.[1]?.headers).get("x-room-connect-machine"),
       ).toBe(kind === "connect" ? "private-connect" : null);
       expect(h.fetchFn).toHaveBeenCalledOnce();
     }

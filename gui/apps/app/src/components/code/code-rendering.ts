@@ -3,7 +3,7 @@ import type {
   DiffViewMode,
   ExperimentalDiffFullFileContents,
   SourceCodeLineRange,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type { ParsedGitDiffFile } from "@/components/diff/patch-utils";
 
 export const DEFAULT_CODE_OVERFLOW: CodeOverflowMode = "scroll";

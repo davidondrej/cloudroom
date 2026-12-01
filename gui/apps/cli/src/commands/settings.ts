@@ -17,7 +17,7 @@ import {
   type UiPreferenceKey,
   type UiPreferenceValue,
 } from "@cloudroom/domain";
-import { BbHttpError } from "@cloudroom/sdk";
+import { RoomHttpError } from "@cloudroom/sdk";
 import type { SystemProviderInfo } from "@cloudroom/server-contract";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
@@ -216,16 +216,16 @@ export function registerSettingsCommands(
   settings
     .command("ai-services")
     .description(
-      "Show the AI-service settings (BB_INFERENCE, BB_INFERENCE_FALLBACK, BB_TRANSCRIPTION) and the plugin services they may name",
+      "Show the AI-service settings (ROOM_INFERENCE, ROOM_INFERENCE_FALLBACK, ROOM_TRANSCRIPTION) and the plugin services they may name",
     )
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(async (opts: JsonOutputOptions) => {
         const { aiServices } = await createCliRoomSdk(getUrl()).system.config();
         if (outputJson(opts, aiServices)) return;
-        console.log(`BB_INFERENCE          ${aiServices.inference}`);
-        console.log(`BB_INFERENCE_FALLBACK ${aiServices.inferenceFallback}`);
-        console.log(`BB_TRANSCRIPTION      ${aiServices.transcription}`);
+        console.log(`ROOM_INFERENCE          ${aiServices.inference}`);
+        console.log(`ROOM_INFERENCE_FALLBACK ${aiServices.inferenceFallback}`);
+        console.log(`ROOM_TRANSCRIPTION      ${aiServices.transcription}`);
         console.log("");
         if (aiServices.services.length === 0) {
           console.log("No plugin registers an AI service.");
@@ -457,7 +457,7 @@ function registerUiPreferenceSubcommands(
         try {
           res = await attemptSet();
         } catch (err) {
-          if (err instanceof BbHttpError && err.status === 409) {
+          if (err instanceof RoomHttpError && err.status === 409) {
             res = await attemptSet();
           } else {
             throw err;

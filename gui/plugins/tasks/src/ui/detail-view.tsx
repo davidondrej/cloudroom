@@ -67,7 +67,7 @@ async function uploadTaskFile(taskId: string, file: File): Promise<{ attachmentI
     const token = await fetchPluginToken(refresh);
     return fetch(url, {
       method: "POST",
-      headers: { "x-bb-plugin-token": token },
+      headers: { "x-room-plugin-token": token },
       body: file,
     });
   };

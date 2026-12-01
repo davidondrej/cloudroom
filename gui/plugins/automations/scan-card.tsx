@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import { useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -55,7 +55,7 @@ function Bars({ agents }: { agents: Agent[] }) {
 
 export function ScanCard() {
   const rpc = useRpc<typeof automationRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [wanted, setWanted] = useState(false);
   const [agents, setAgents] = useState<Agent[] | null>(null);
   useEffect(() => {

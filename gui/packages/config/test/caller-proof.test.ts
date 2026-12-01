@@ -308,7 +308,7 @@ describe("caller proof", () => {
       () =>
         Promise.reject(
           Object.assign(new Error("Cloudroom request timed out after 6s."), {
-            name: "BbRequestTimeoutError",
+            name: "RoomRequestTimeoutError",
           }),
         ),
       "timed out",

@@ -210,7 +210,7 @@ describe("injected skill source discovery", () => {
     }));
 
     const expected = createHash("sha256");
-    expected.update("bb-skill-tree-v1");
+    expected.update("room-skill-tree-v1");
     for (const entry of [...entries].sort((left, right) =>
       left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
     )) {

@@ -129,7 +129,7 @@ function createTreePayload(
     left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
   );
   const hash = createHash("sha256");
-  hash.update("bb-skill-tree-v1");
+  hash.update("room-skill-tree-v1");
   for (const entry of entries) {
     const bytes = Buffer.from(entry.contentBase64, "base64");
     hash.update("\0file\0");
@@ -290,6 +290,70 @@ describe("injected skill staging", () => {
     }
   });
 
+  it("reads an unchanged path skill once, and again after a file changes", async () => {
+    const dataDir = await makeTempDir();
+    const skillRootPath = await writeSkill({
+      rootPath: path.join(dataDir, "source-skills"),
+      name: "path-once",
+    });
+    const args = {
+      dataDir,
+      injectedSkillSources: [
+        createDataDirSource({ dataDir, skillName: "path-once", skillRootPath }),
+      ],
+    };
+    const readSpy = vi.spyOn(fs, "readFile");
+    const countSkillReads = () => {
+      const count = readSpy.mock.calls.filter(([file]) =>
+        String(file).startsWith(skillRootPath),
+      ).length;
+      readSpy.mockClear();
+      return count;
+    };
+    let later: MockInstance<typeof Date.now> | undefined;
+    let access: MockInstance<typeof fs.access> | undefined;
+    try {
+      // Just written: a same-tick write could keep the stats, so read again.
+      const first = await stageInjectedSkillSources(args);
+      await stageInjectedSkillSources(args);
+      expect(countSkillReads()).toBe(4);
+      later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+      await stageInjectedSkillSources(args);
+      expect(countSkillReads()).toBe(2);
+      await expect(stageInjectedSkillSources(args)).resolves.toEqual(first);
+      expect(countSkillReads()).toBe(0);
+
+      await writeFile(
+        path.join(skillRootPath, "references", "notes.md"),
+        "changed\n",
+      );
+      const changed = await stageInjectedSkillSources(args);
+      expect(countSkillReads()).toBe(2);
+      expect(changed.catalogHash).not.toBe(first.catalogHash);
+
+      await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+      await expect(stageInjectedSkillSources(args)).resolves.toEqual(changed);
+      expect(countSkillReads()).toBe(2);
+
+      // Deleted after its stats matched, before the gone stage's reread.
+      await cleanupInjectedSkillStagingDirs({ dataDir, keepCatalogHashes: [] });
+      const realAccess = fs.access.bind(fs);
+      access = vi
+        .spyOn(fs, "access")
+        .mockImplementationOnce(async (target, mode) => {
+          await rm(skillRootPath, { recursive: true, force: true });
+          return realAccess(target, mode);
+        });
+      await expect(stageInjectedSkillSources(args)).resolves.toMatchObject({
+        skillRoots: [],
+      });
+    } finally {
+      readSpy.mockRestore();
+      later?.mockRestore();
+      access?.mockRestore();
+    }
+  });
+
   it("rebuilds a stage removed mid-call only from store bytes that still match it", async () => {
     const dataDir = await makeTempDir();
     const payload = createTreePayload("raced-stage");
@@ -441,7 +505,7 @@ describe("injected skill staging", () => {
       ).toString("base64"),
     });
     const hash = createHash("sha256");
-    hash.update("bb-skill-tree-v1");
+    hash.update("room-skill-tree-v1");
     for (const entry of [...entries].sort((left, right) =>
       left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
     )) {

@@ -272,19 +272,19 @@ export function usesSecureInternalFetchTransport(serverUrl: string): boolean {
   return isSecureOrLoopbackUrl(serverUrl);
 }
 
-/** Refuses a remote plain-HTTP server URL unless BB_ALLOW_INSECURE_SERVER_URL=1 opts in: the host key and session traffic would cross the network unencrypted (#2194). */
+/** Refuses a remote plain-HTTP server URL unless ROOM_ALLOW_INSECURE_SERVER_URL=1 opts in: the host key and session traffic would cross the network unencrypted (#2194). */
 export function assertSecureServerUrl(
   serverUrl: string,
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   if (
     usesSecureInternalFetchTransport(serverUrl) ||
-    env.BB_ALLOW_INSECURE_SERVER_URL === "1"
+    env.ROOM_ALLOW_INSECURE_SERVER_URL === "1"
   ) {
     return;
   }
   throw new Error(
-    `Refusing to connect to ${serverUrl} over plain HTTP: this machine's key would travel unencrypted. Use an https:// server address (Cloudroom Connect or Tailscale Serve), or, on a network you trust, set BB_ALLOW_INSECURE_SERVER_URL=1 in this machine's env.json.`,
+    `Refusing to connect to ${serverUrl} over plain HTTP: this machine's key would travel unencrypted. Use an https:// server address (Cloudroom Connect or Tailscale Serve), or, on a network you trust, set ROOM_ALLOW_INSECURE_SERVER_URL=1 in this machine's env.json.`,
   );
 }
 
@@ -547,7 +547,10 @@ export function createServerClient(
         instanceId: args.instanceId,
         hostName: args.hostName,
         hasMachineCredential: Boolean(
-          options.serverHeaders?.["x-bb-connect-machine"]?.trim(),
+          (
+            options.serverHeaders?.["x-room-connect-machine"] ??
+            options.serverHeaders?.["x-bb-connect-machine"]
+          )?.trim(),
         ),
         platform: resolveHostPlatform(),
         dataDir: args.dataDir,

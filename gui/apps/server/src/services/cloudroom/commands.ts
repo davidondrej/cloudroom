@@ -153,6 +153,8 @@ class CloudroomService {
   set childNotStarted(fn) { this.host.hooks.childNotStarted = fn; }
   get moveRequest() { return this.host.hooks.moveRequest; }
   set moveRequest(fn) { this.host.hooks.moveRequest = fn; }
+  get teleportLocalRequest() { return this.host.hooks.teleportLocalRequest; }
+  set teleportLocalRequest(fn) { this.host.hooks.teleportLocalRequest = fn; }
   get childTold() { return this.host.hooks.childTold; }
   set childTold(fn) { this.host.hooks.childTold = fn; }
 

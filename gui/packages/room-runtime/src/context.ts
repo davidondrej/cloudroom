@@ -131,14 +131,14 @@ function envWithOptions(env: NodeJS.ProcessEnv, options: LauncherOptions): NodeJ
   const set = (name: string, value: string | undefined): void => {
     if (value !== undefined) next[name] = value;
   };
-  set("BB_DATA_DIR", options.dataDir);
-  set("BB_HOST_DAEMON_AUTO_UPDATE", options.autoUpdate ? "1" : undefined);
-  set("BB_HOST_DAEMON_PORT", options.hostDaemonPort);
-  set("BB_SERVER_BIND_HOST", options.serverBindHost);
-  set("BB_SERVER_PORT", options.serverPort);
-  set("BB_SERVER_URL", options.serverUrl);
-  set("BB_HOST_ID", options.hostId);
-  set("BB_HOST_ENROLL_KEY", options.enrollKey ?? options.joinCode);
+  set("ROOM_DATA_DIR", options.dataDir);
+  set("ROOM_HOST_DAEMON_AUTO_UPDATE", options.autoUpdate ? "1" : undefined);
+  set("ROOM_HOST_DAEMON_PORT", options.hostDaemonPort);
+  set("ROOM_SERVER_BIND_HOST", options.serverBindHost);
+  set("ROOM_SERVER_PORT", options.serverPort);
+  set("ROOM_SERVER_URL", options.serverUrl);
+  set("ROOM_HOST_ID", options.hostId);
+  set("ROOM_HOST_ENROLL_KEY", options.enrollKey ?? options.joinCode);
   return next;
 }
 
@@ -169,8 +169,8 @@ export function resolveContext(entrypointUrl: string, env: NodeJS.ProcessEnv, ho
   const built = (workspacePath: string, packagedPath: string): string =>
     fromSource ? resolve(workspaceRoot, workspacePath) : resolve(packageRoot, packagedPath);
   const dataDir = resolveDataDir(env, homeDir);
-  const serverPort = resolvePortFromEnv({ defaultPort: ROOM_PROD_SERVER_PORT, env, name: "BB_SERVER_PORT" });
-  const daemonPort = resolvePortFromEnv({ defaultPort: ROOM_PROD_HOST_DAEMON_PORT, env, name: "BB_HOST_DAEMON_PORT" });
+  const serverPort = resolvePortFromEnv({ defaultPort: ROOM_PROD_SERVER_PORT, env, legacyName: "BB_SERVER_PORT", name: "ROOM_SERVER_PORT" });
+  const daemonPort = resolvePortFromEnv({ defaultPort: ROOM_PROD_HOST_DAEMON_PORT, env, legacyName: "BB_HOST_DAEMON_PORT", name: "ROOM_HOST_DAEMON_PORT" });
   const unpackedAppDistDir = built("apps/app/dist", "app/dist");
   const daemonBundleDir = built("apps/host-daemon/dist", "host-daemon/dist");
   return {
@@ -190,7 +190,7 @@ export function resolveContext(entrypointUrl: string, env: NodeJS.ProcessEnv, ho
     logDir: join(dataDir, "logs"),
     serverEntry: built("apps/server/dist/index.js", "server/dist/index.js"),
     serverPort,
-    serverUrl: toOptionalString(env.BB_SERVER_URL) ?? `http://${ROOM_LOOPBACK_HOST}:${serverPort}`,
+    serverUrl: toOptionalString(env.ROOM_SERVER_URL) ?? `http://${ROOM_LOOPBACK_HOST}:${serverPort}`,
   };
 }
 
@@ -233,25 +233,25 @@ function requireEnv(env: NodeJS.ProcessEnv, name: string): string {
 /** `pnpm start -- --worktree`: each worktree gets its own ports and data, with telemetry off. */
 export function resolveWorktreeRuntimePolicy(env: NodeJS.ProcessEnv, homeDir: string): WorktreeRuntimePolicy {
   return {
-    dataDir: parseDataDirEnvValue({ homeDir, rawDataDir: requireEnv(env, "BB_DATA_DIR") }),
-    hostDaemonPort: parsePortValue({ name: "BB_HOST_DAEMON_PORT", rawPort: requireEnv(env, "BB_HOST_DAEMON_PORT") }),
-    inheritedSkillsRoots: requireEnv(env, "BB_INHERITED_SKILLS_ROOTS"),
-    serverBindHost: parseServerBindHost(env.BB_SERVER_BIND_HOST ?? ROOM_LOOPBACK_HOST),
-    serverPort: parsePortValue({ name: "BB_SERVER_PORT", rawPort: requireEnv(env, "BB_SERVER_PORT") }),
+    dataDir: parseDataDirEnvValue({ homeDir, rawDataDir: requireEnv(env, "ROOM_DATA_DIR") }),
+    hostDaemonPort: parsePortValue({ name: "ROOM_HOST_DAEMON_PORT", rawPort: requireEnv(env, "ROOM_HOST_DAEMON_PORT") }),
+    inheritedSkillsRoots: requireEnv(env, "ROOM_INHERITED_SKILLS_ROOTS"),
+    serverBindHost: parseServerBindHost(env.ROOM_SERVER_BIND_HOST ?? ROOM_LOOPBACK_HOST),
+    serverPort: parsePortValue({ name: "ROOM_SERVER_PORT", rawPort: requireEnv(env, "ROOM_SERVER_PORT") }),
   };
 }
 
 function applyWorktreePolicy(env: NodeJS.ProcessEnv, policy: WorktreeRuntimePolicy): NodeJS.ProcessEnv {
   const next: NodeJS.ProcessEnv = {
     ...env,
-    BB_DATA_DIR: policy.dataDir,
-    BB_HOST_DAEMON_PORT: String(policy.hostDaemonPort),
-    BB_INHERITED_SKILLS_ROOTS: policy.inheritedSkillsRoots,
-    BB_SERVER_BIND_HOST: policy.serverBindHost,
-    BB_SERVER_PORT: String(policy.serverPort),
-    BB_TELEMETRY: "false",
+    ROOM_DATA_DIR: policy.dataDir,
+    ROOM_HOST_DAEMON_PORT: String(policy.hostDaemonPort),
+    ROOM_INHERITED_SKILLS_ROOTS: policy.inheritedSkillsRoots,
+    ROOM_SERVER_BIND_HOST: policy.serverBindHost,
+    ROOM_SERVER_PORT: String(policy.serverPort),
+    ROOM_TELEMETRY: "false",
   };
-  delete next.BB_DEV_APP_PORT;
+  delete next.ROOM_DEV_APP_PORT;
   return next;
 }
 
@@ -289,14 +289,14 @@ export async function resolveRuntime(args: {
   const serverEnv = stripThreadContextEnv(applyPolicy({
     ...optionsEnv,
     ...saved,
-    ...(args.options.serverBindHost !== undefined ? { BB_SERVER_BIND_HOST: args.options.serverBindHost } : {}),
+    ...(args.options.serverBindHost !== undefined ? { ROOM_SERVER_BIND_HOST: args.options.serverBindHost } : {}),
   }));
   if (args.mode === "local") {
-    delete env.BB_SERVER_URL;
-    delete serverEnv.BB_SERVER_URL;
+    delete env.ROOM_SERVER_URL;
+    delete serverEnv.ROOM_SERVER_URL;
   } else {
-    env.BB_SERVER_URL =
-      args.options.serverUrl ?? config.serverUrl ?? toOptionalString(env.BB_SERVER_URL) ?? defaultServerUrl;
+    env.ROOM_SERVER_URL =
+      args.options.serverUrl ?? config.serverUrl ?? toOptionalString(env.ROOM_SERVER_URL) ?? defaultServerUrl;
   }
   return { context: resolveContext(args.entrypointUrl, env, args.homeDir), env, serverEnv };
 }
@@ -330,7 +330,7 @@ function present(path: string, kind?: string): boolean {
 export function assertArtifacts(context: AppContext, scope: "app" | "host"): void {
   for (const [label, path, kind] of ARTIFACTS[scope](context) as [string, string, string?][]) {
     if (!present(path, kind)) {
-      throw new Error(`Missing ${label} at ${path}. Rebuild bb-app before running it.`);
+      throw new Error(`Missing ${label} at ${path}. Rebuild room-runtime before running it.`);
     }
   }
 }
@@ -338,16 +338,14 @@ export function assertArtifacts(context: AppContext, scope: "app" | "host"): voi
 export function createServerEnv(context: AppContext, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return {
     ...env,
-    BB_APP_VERSION: context.appVersion,
+    ROOM_APP_VERSION: context.appVersion,
     [APP_SURFACE_ENV_NAME]: parseAppSurface(env[APP_SURFACE_ENV_NAME]) ?? APP_SURFACE_WEB,
     ROOM_CLI: join(context.daemonBundleDir, "room-cli"),
+    ROOM_CLI_DIR: context.daemonBundleDir,
     ROOM_SERVER_URL: context.serverUrl,
     ROOM_DATA_DIR: context.dataDir,
     ROOM_HOST_DAEMON_PORT: String(context.daemonPort),
-    BB_CLI_DIR: context.daemonBundleDir,
-    BB_DATA_DIR: context.dataDir,
-    BB_HOST_DAEMON_PORT: String(context.daemonPort),
-    BB_SERVER_PORT: String(context.serverPort),
+    ROOM_SERVER_PORT: String(context.serverPort),
     NODE_ENV: "production",
   };
 }
@@ -355,19 +353,19 @@ export function createServerEnv(context: AppContext, env: NodeJS.ProcessEnv): No
 export function createDaemonEnv(context: AppContext, env: NodeJS.ProcessEnv, serverUrl: string): NodeJS.ProcessEnv {
   const next: NodeJS.ProcessEnv = {
     ...stripThreadContextEnv(env),
-    BB_APP_VERSION: context.appVersion,
-    BB_BRIDGE_DIR: context.daemonBundleDir,
-    BB_CLI_DIR: context.daemonBundleDir,
-    BB_DATA_DIR: context.dataDir,
-    BB_HOST_DAEMON_PORT: String(context.daemonPort),
-    BB_SERVER_URL: serverUrl,
+    ROOM_APP_VERSION: context.appVersion,
+    ROOM_BRIDGE_DIR: context.daemonBundleDir,
+    ROOM_CLI_DIR: context.daemonBundleDir,
+    ROOM_DATA_DIR: context.dataDir,
+    ROOM_HOST_DAEMON_PORT: String(context.daemonPort),
+    ROOM_SERVER_URL: serverUrl,
     NODE_ENV: "production",
   };
   // The server's own credentials never reach the daemon. Neither does the human-click key:
   // a Cloudroom started from an agent's shell would refuse its own app's clicks.
   delete next[HUMAN_CLICK_PUBLIC_KEY_ENV];
-  delete next.BB_SERVER_HEADERS;
-  delete next.BB_CONNECT_MACHINE_CREDENTIAL;
+  delete next.ROOM_SERVER_HEADERS;
+  delete next.ROOM_CONNECT_MACHINE_CREDENTIAL;
   return next;
 }
 
@@ -375,10 +373,10 @@ export function createDaemonEnv(context: AppContext, env: NodeJS.ProcessEnv, ser
 export function createSharedEnv(context: AppContext, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return {
     ...stripThreadContextEnv(env),
-    BB_APP_VERSION: context.appVersion,
-    BB_DATA_DIR: context.dataDir,
-    BB_HOST_DAEMON_PORT: String(context.daemonPort),
-    BB_SERVER_PORT: String(context.serverPort),
+    ROOM_APP_VERSION: context.appVersion,
+    ROOM_DATA_DIR: context.dataDir,
+    ROOM_HOST_DAEMON_PORT: String(context.daemonPort),
+    ROOM_SERVER_PORT: String(context.serverPort),
     NODE_ENV: "production",
   };
 }

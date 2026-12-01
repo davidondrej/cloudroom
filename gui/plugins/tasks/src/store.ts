@@ -105,7 +105,7 @@ interface RawProject {
   next_task_number: number;
   color: string;
   folder_id: string | null;
-  linked_bb_project_id: string | null;
+  linked_room_project_id: string | null;
   created_at: string;
 }
 
@@ -197,7 +197,7 @@ const mapProject = (r: RawProject): Project => ({
   nextTaskNumber: r.next_task_number,
   color: r.color,
   folderId: r.folder_id,
-  linkedBbProjectId: r.linked_bb_project_id,
+  linkedRoomProjectId: r.linked_room_project_id,
   createdAt: r.created_at,
 });
 
@@ -432,7 +432,7 @@ export class TasksDb {
     prefix: string;
     color: string;
     folderId?: string | null;
-    linkedBbProjectId?: string | null;
+    linkedRoomProjectId?: string | null;
   }): Project {
     const id = nextUlid();
     const now = new Date().toISOString();
@@ -442,10 +442,10 @@ export class TasksDb {
     }
     this.db
       .prepare(
-        `INSERT INTO projects (id, name, prefix, next_task_number, color, folder_id, linked_bb_project_id, created_at)
+        `INSERT INTO projects (id, name, prefix, next_task_number, color, folder_id, linked_room_project_id, created_at)
          VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
       )
-      .run(id, input.name.trim(), prefix, input.color.trim(), input.folderId ?? null, input.linkedBbProjectId ?? null, now);
+      .run(id, input.name.trim(), prefix, input.color.trim(), input.folderId ?? null, input.linkedRoomProjectId ?? null, now);
     return this.getProject(id)!;
   }
 
@@ -475,7 +475,7 @@ export class TasksDb {
 
   updateProject(
     id: string,
-    changes: { name?: string; color?: string; folderId?: string | null; linkedBbProjectId?: string | null },
+    changes: { name?: string; color?: string; folderId?: string | null; linkedRoomProjectId?: string | null },
   ): Project {
     const cur = this.getProject(id);
     if (!cur) throw new Error(`Project not found: ${id}`);
@@ -483,12 +483,12 @@ export class TasksDb {
       throw new Error(`Folder not found: ${changes.folderId}`);
     }
     this.db
-      .prepare("UPDATE projects SET name = ?, color = ?, folder_id = ?, linked_bb_project_id = ? WHERE id = ?")
+      .prepare("UPDATE projects SET name = ?, color = ?, folder_id = ?, linked_room_project_id = ? WHERE id = ?")
       .run(
         changes.name !== undefined ? changes.name.trim() : cur.name,
         changes.color !== undefined ? changes.color.trim() : cur.color,
         changes.folderId !== undefined ? changes.folderId : cur.folderId,
-        changes.linkedBbProjectId !== undefined ? changes.linkedBbProjectId : cur.linkedBbProjectId,
+        changes.linkedRoomProjectId !== undefined ? changes.linkedRoomProjectId : cur.linkedRoomProjectId,
         id,
       );
     return this.getProject(id)!;

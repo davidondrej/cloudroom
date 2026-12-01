@@ -38,7 +38,7 @@ import { startedOnBehalfOfSchema } from "@cloudroom/server-contract";
 import type {
   MessageDispatchHookContext,
   PluginDispatchEnvironmentIntent,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
@@ -306,6 +306,7 @@ export function resolveDispatchAttemptKind(
  * one that existed before the queue did.
  */
 import { requireNativeThread } from "../cloudroom/commands.js";
+import { isCodexPlanInput } from "../providers/provider-plan-command.js";
 
 export function attemptDispatch(
   deps: LoggedPendingInteractionWorkSessionDeps,
@@ -313,9 +314,11 @@ export function attemptDispatch(
 ): Promise<DispatchAttemptOutcome> {
   requireNativeThread(args.thread);
   // Compaction is its own turn: joined into a running one, such as a Goal's next turn, it arrives as text (#2640).
+  // So is a Codex /plan: a running Codex turn can't switch to Plan mode (#3077).
   if (
     args.payload.mode !== "start" &&
-    isStandaloneBuiltinCompactCommand(args.payload.input)
+    (isStandaloneBuiltinCompactCommand(args.payload.input) ||
+      isCodexPlanInput(args.thread.providerId, args.payload.input))
   ) {
     args = { ...args, payload: { ...args.payload, mode: "queue-if-active" } };
   }
@@ -758,6 +761,9 @@ async function runDispatchAttempt(
       startedOnBehalfOf: args.startedOnBehalfOf,
       parentThreadId: thread.parentThreadId,
       senderThreadId,
+      fromComposer:
+        args.queuePayload.kind === "inline" &&
+        args.queuePayload.fromComposer === true,
       queuedMessage:
         claimed === null ? null : toThreadQueuedMessage(claimed),
       pluginSubmission: args.pluginSubmission,

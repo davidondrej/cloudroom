@@ -12,7 +12,7 @@ import {
   experimental_ProviderIcon as ProviderIcon,
   experimental_useProviders as useProviders,
   type PluginProvidersState,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import type {
   AutomationAgentSummary,
   AutomationReadProblem,

@@ -630,4 +630,30 @@ describe("public host management", () => {
       expect((await call("status", null, "machine")).status).toBe(200);
     });
   }, 30_000);
+
+  it("refuses gpu push and pull CLI subcommands from remote hosts", async () => {
+    await withTestHarness(async (harness) => {
+      const gpu = await harness.pluginService.install("builtin:gpu", {
+        kind: "root",
+      });
+      expect(gpu.status).toBe("running");
+
+      for (const subcommand of ["push", "pull"]) {
+        const response = await harness.app.request(
+          `${API}/plugins/${gpu.id}/cli`,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-bb-gate-auth": "machine",
+            },
+            body: JSON.stringify({
+              argv: [subcommand, "sess_1", "/tmp/file"],
+            }),
+          },
+        );
+        expect(response.status, subcommand).toBe(403);
+      }
+    });
+  }, 30_000);
 });

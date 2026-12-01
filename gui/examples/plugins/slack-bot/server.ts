@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
 const SIGNATURE_VERSION = "v0";
 const SIGNATURE_MAX_AGE_SECONDS = 5 * 60;
@@ -41,7 +41,7 @@ interface SlackTarget {
   threadTs: string;
 }
 
-export default async function plugin(bb: BbPluginApi) {
+export default async function plugin(bb: RoomPluginApi) {
   const settings = bb.settings.define({
     botToken: {
       type: "string",

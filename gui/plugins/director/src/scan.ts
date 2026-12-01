@@ -1,4 +1,4 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import type { Lesson } from "./learn.js";
 import { titleOf } from "./prompt.js";
@@ -81,7 +81,7 @@ function extractUserMessages(events: readonly { type: string; data: Record<strin
  * Plain local SDK reads only — no model calls, no shell commands. Returns null when the user has too few threads.
  */
 export async function buildScanDigest(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   options: { projectIds: readonly string[] | null; watchLoops: boolean; excludeThreadId: string | null },
 ): Promise<ScanDigest | null> {
   const [projects, openRows, archivedRows] = await Promise.all([

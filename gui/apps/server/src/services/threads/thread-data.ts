@@ -243,6 +243,9 @@ export function getOpenTurnWarning(
     );
     return `The provider is retrying: ${retry}`;
   }
+  // A Cloud thread keeps Codex's retries as Reconnecting rows (#2676).
+  if (event.type === "system/error" && event.data.code === "provider_reconnect")
+    return `The provider is retrying: ${[event.data.message, event.data.detail].filter(Boolean).join(": ")}`;
   return event.type === "system/error" &&
     event.data.code === "provider_turn_silent"
     ? event.data.message

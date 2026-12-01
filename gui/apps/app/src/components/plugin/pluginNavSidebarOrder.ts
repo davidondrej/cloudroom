@@ -5,13 +5,22 @@ interface PluginNavPanelIdentity {
   id: string;
 }
 
+export const BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID = "__room__";
+const LEGACY_BUILT_IN_SIDEBAR_NAVIGATION_PREFIX = "__bb__/";
+
 export const BUILT_IN_SIDEBAR_NAVIGATION_KEYS = {
-  newThread: "__bb__/new-thread",
-  searchThreads: "__bb__/search-threads",
-  extensions: "__bb__/extensions",
-  skills: "__bb__/skills",
-  automations: "__bb__/automations",
+  newThread: "__room__/new-thread",
+  searchThreads: "__room__/search-threads",
+  extensions: "__room__/extensions",
+  skills: "__room__/skills",
+  automations: "__room__/automations",
 } as const;
+
+export function normalizeBuiltInSidebarNavigationKey(key: string): string {
+  return key.startsWith(LEGACY_BUILT_IN_SIDEBAR_NAVIGATION_PREFIX)
+    ? `${BUILT_IN_SIDEBAR_NAVIGATION_PLUGIN_ID}/${key.slice(LEGACY_BUILT_IN_SIDEBAR_NAVIGATION_PREFIX.length)}`
+    : key;
+}
 
 export const DEFAULT_HIDDEN_SIDEBAR_NAVIGATION_KEYS = [
   BUILT_IN_SIDEBAR_NAVIGATION_KEYS.searchThreads,
@@ -85,7 +94,7 @@ export function arrangePluginNavPanels<TPanel extends PluginNavPanelIdentity>({
   return arrangeByStoredOrder({
     items: panels,
     getId: getPluginNavPanelKey,
-    storedOrder,
+    storedOrder: storedOrder.map(normalizeBuiltInSidebarNavigationKey),
   });
 }
 
@@ -104,7 +113,13 @@ export function arrangePluginNavPanelPreferences<
   const normalizedVisibleKeys =
     storedVisibleKeys === null
       ? null
-      : [...new Set(storedVisibleKeys.filter((key) => key.length > 0))];
+      : [
+          ...new Set(
+            storedVisibleKeys
+              .filter((key) => key.length > 0)
+              .map(normalizeBuiltInSidebarNavigationKey),
+          ),
+        ];
   const defaultHiddenKeySet = new Set(defaultHiddenKeys);
   const visibleKeys =
     normalizedVisibleKeys ??

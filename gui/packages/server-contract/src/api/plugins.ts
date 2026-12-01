@@ -82,6 +82,8 @@ export const pluginSourceDetailSchema = z.object({
   integrity: z.string().optional(),
   registry: z.string().optional(),
   engines: z.object({
+    room: z.string().optional(),
+    roomPluginSdk: z.string().optional(),
     bb: z.string().optional(),
     bbPluginSdk: z.string().optional(),
   }),

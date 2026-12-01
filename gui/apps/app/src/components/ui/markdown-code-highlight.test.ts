@@ -97,18 +97,18 @@ describe("highlightMarkdownCode", () => {
     for (const role of ["add", "remove", "hunk", "meta"]) {
       expect(html).toContain(`sh__line--diff-${role}`);
       expect(stylesheet).toContain(
-        `.bb-code-highlight .sh__line--diff-${role}`,
+        `.room-code-highlight .sh__line--diff-${role}`,
       );
     }
 
     expect(stylesheet).toMatch(
-      /\.bb-code-highlight \.sh__line\s*\{[^}]*display: inline-block;[^}]*min-width: 100%;[^}]*\}/u,
+      /\.room-code-highlight \.sh__line\s*\{[^}]*display: inline-block;[^}]*min-width: 100%;[^}]*\}/u,
     );
     expect(stylesheet).toMatch(
-      /\.bb-code-highlight \.sh__line--diff-add\s*\{[^}]*var\(--diff-added\)[^}]*\}/u,
+      /\.room-code-highlight \.sh__line--diff-add\s*\{[^}]*var\(--diff-added\)[^}]*\}/u,
     );
     expect(stylesheet).toMatch(
-      /\.bb-code-highlight \.sh__line--diff-remove\s*\{[^}]*var\(--diff-removed\)[^}]*\}/u,
+      /\.room-code-highlight \.sh__line--diff-remove\s*\{[^}]*var\(--diff-removed\)[^}]*\}/u,
     );
   });
 

@@ -26,6 +26,7 @@ import {
   validatePluginBuildManifest,
 } from "./plugin-manifest.js";
 import {
+  LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER,
   LEGACY_PLUGIN_SDK_APP_SPECIFIER,
   LEGACY_SHIM_SPECIFIERS,
   PLUGIN_SDK_APP_SPECIFIER,
@@ -73,7 +74,7 @@ let freshFacadeImportSequence = 0;
 async function freshModuleExports(moduleUrl: string): Promise<string[]> {
   const freshUrl = new URL(moduleUrl);
   freshUrl.searchParams.set(
-    "bb-plugin-build",
+    "room-plugin-build",
     String(++freshFacadeImportSequence),
   );
   const moduleNamespace = await import(freshUrl.href);
@@ -85,6 +86,7 @@ async function shimExportsOf(
   pluginSdkAppModuleUrl: string | undefined,
 ): Promise<readonly string[]> {
   const specifier =
+    requestedSpecifier === LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER ||
     requestedSpecifier === LEGACY_PLUGIN_SDK_APP_SPECIFIER
       ? PLUGIN_SDK_APP_SPECIFIER
       : requestedSpecifier;
@@ -118,10 +120,10 @@ async function shimModuleSource(
 ): Promise<string> {
   const names = await shimExportsOf(specifier, pluginSdkAppModuleUrl);
   return [
-    `const runtime = globalThis.__bbPluginRuntime;`,
+    `const runtime = globalThis.__roomPluginRuntime ?? globalThis.__bbPluginRuntime;`,
     `if (runtime == null || runtime.${slot} == null) {`,
     `  throw new Error(${JSON.stringify(
-      `Cannot load "${specifier}": this bundle must be loaded by the BB app, which provides the shared plugin runtime (globalThis.__bbPluginRuntime).`,
+      `Cannot load "${specifier}": this bundle must be loaded by Cloudroom, which provides the shared plugin runtime (globalThis.__roomPluginRuntime).`,
     )});`,
     `}`,
     `const mod = runtime.${slot};`,
@@ -133,7 +135,7 @@ async function shimModuleSource(
   ].join("\n");
 }
 
-const SHIM_NAMESPACE = "bb-plugin-runtime-shim";
+const SHIM_NAMESPACE = "room-plugin-runtime-shim";
 const SHIM_FILTER = new RegExp(
   `^(${[...Object.keys(RUNTIME_SLOT_BY_SPECIFIER), ...Object.keys(LEGACY_SHIM_SPECIFIERS)]
     .map((specifier) => specifier.replace(/[/@.-]/g, "\\$&"))
@@ -142,7 +144,7 @@ const SHIM_FILTER = new RegExp(
 
 export function runtimeShimPlugin(pluginSdkAppModuleUrl?: string): Plugin {
   return {
-    name: "bb-plugin-runtime-shims",
+    name: "room-plugin-runtime-shims",
     setup(build) {
       build.onResolve({ filter: SHIM_FILTER }, (args) => ({
         path: LEGACY_SHIM_SPECIFIERS[args.path] ?? args.path,
@@ -213,7 +215,8 @@ function readTailwindContentPatterns(
   pkg: Record<string, unknown>,
   packageJsonPath: string,
 ): string[] {
-  const room = pkg.bb;
+  const manifestKey = isRecord(pkg.room) ? "room" : "bb";
+  const room = pkg[manifestKey];
   if (!isRecord(room) || room.pluginTailwindContent === undefined) {
     return [];
   }
@@ -223,7 +226,7 @@ function readTailwindContentPatterns(
     !patterns.every((pattern) => typeof pattern === "string")
   ) {
     throw new Error(
-      `bb.pluginTailwindContent must be an array of strings in ${packageJsonPath}`,
+      `${manifestKey}.pluginTailwindContent must be an array of strings in ${packageJsonPath}`,
     );
   }
   return patterns;
@@ -283,13 +286,17 @@ async function readPluginAppConfig(rootDir: string): Promise<PluginAppConfig> {
     rootDir,
     packageJsonPath,
   );
-  const app = manifest.bb.app;
+  const app = manifest.room.app;
   if (app === undefined) {
     throw new Error(
-      `no frontend entry: ${packageJsonPath} has no "bb": { "app": "./app.tsx" } field (only plugins with an app entry can be built)`,
+      `no frontend entry: ${packageJsonPath} has no "room": { "app": "./app.tsx" } field (only plugins with an app entry can be built)`,
     );
   }
-  const appEntry = await resolveManifestEntryFile(rootDir, app, "bb.app");
+  const appEntry = await resolveManifestEntryFile(
+    rootDir,
+    app,
+    `${manifest.manifestKey}.app`,
+  );
   return {
     appEntry,
     packageName: manifest.name,
@@ -437,6 +444,7 @@ export async function buildPluginApp(
       jsxDev: false,
       define: {
         "process.env.NODE_ENV": '"production"',
+        __ROOM_PLUGIN_ID__: JSON.stringify(pluginId),
         __BB_PLUGIN_ID__: JSON.stringify(pluginId),
       },
       logLevel: "error",
@@ -477,7 +485,7 @@ export async function buildPluginApp(
     await writeFile(
       stagedMetaPath,
       JSON.stringify(
-        createPluginArtifactMeta({ packageName, pluginVersion, bbVersion: roomVersion }),
+        createPluginArtifactMeta({ packageName, pluginVersion, roomVersion }),
         null,
         2,
       ) + "\n",

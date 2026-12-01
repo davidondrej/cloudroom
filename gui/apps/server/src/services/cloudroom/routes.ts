@@ -45,6 +45,11 @@ import { finishMcpSignIn, isRemoteMcp, startMcpSignIn } from "./mcp-login.js";
 import { archiveFromWebsite, archiveThreadAndChildren, listThreadWithDescendants } from "../threads/thread-archive.js";
 import { unarchiveThreadKeepingOpenParent } from "../threads/thread-ownership.js";
 import { deleteThreadOnMac } from "../threads/thread-lifecycle.js";
+import {
+  cancelPendingThreadTeleport,
+  requestDeferredTeleportToCloud,
+  scheduleDeferredTeleportToLocal,
+} from "../threads/thread-teleport.js";
 import { emitPluginThreadUnarchived } from "../plugins/plugin-thread-events.js";
 import { assertValidParentThread } from "../threads/thread-parent.js";
 import { queueChildThreadStuckNotice, queueChildThreadTurnNotificationBestEffort } from "../threads/child-thread-notifications.js";
@@ -92,7 +97,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     unarchive: (thread) => { const restored = unarchiveThreadKeepingOpenParent(deps, thread.id, true); if (restored) emitPluginThreadUnarchived(restored); },
     remove: (thread) => deleteThreadOnMac(deps, thread),
   };
-  cloudroom(deps).childTurnEnded = (child, turnStatus, failureReason, turnId) => void queueChildThreadTurnNotificationBestEffort(deps, { childThread: child, parentThreadId: child.parentThreadId, turnStatus, failureReason, ...(turnId ? { turnId } : {}) });
+  cloudroom(deps).childTurnEnded = (child, turnStatus, failureReason, turnId) => void queueChildThreadTurnNotificationBestEffort(deps, { childThread: child, parentThreadId: child.parentThreadId, turnStatus, failureReason, cloud: true, ...(turnId ? { turnId } : {}) });
   cloudroom(deps).childNotStarted = (childThreadId, reason) => queueChildThreadStuckNotice(deps, { childThreadId, kind: "not-started", reason });
   cloudroom(deps).childTold = (parent, childId, text, queue) => acceptThreadSendRequest(deps, { thread: parent, payload: { input: [{ type: "text", text, mentions: [] }], mode: queue ? "queue-if-active" : "steer-if-active", senderThreadId: childId } });
   startClaudeVersionSync(deps, () => cloudroom(deps).teleportClient());
@@ -115,14 +120,23 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/threads/:id/teleport", async context => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
     if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
-    const body = z.object({ action: z.enum(["start", "cancel", "local", "copy", "move", "check"]).default("start"), model: z.string().min(1).optional(), reasoning: z.string().min(1).optional() }).strict().parse(await context.req.json());
+    const body = z.object({ action: z.enum(["start", "cancel", "local", "copy", "move", "check"]).default("start"), model: z.string().min(1).optional(), reasoning: z.string().min(1).optional(), defer: z.boolean().optional() }).strict().parse(await context.req.json());
     const id = context.req.param("id");
-    if (body.action === "cancel") { await teleports(deps).cancel(id); return context.json(teleportProgress(deps.db, id), 202); }
-    if (body.action === "local") return context.json(await teleportToLocal(deps, id));
+    if (body.action === "cancel") {
+      const cancelledDeferred = cancelPendingThreadTeleport(deps.db, id);
+      if (cancelledDeferred && !teleportProgress(deps.db, id)) return context.json(null, 202);
+      await teleports(deps).cancel(id);
+      return context.json(teleportProgress(deps.db, id), 202);
+    }
+    if (body.action === "local") {
+      if (body.defer) return context.json(scheduleDeferredTeleportToLocal(deps, id), 202);
+      return context.json(await teleportToLocal(deps, id));
+    }
     if (body.action === "copy") return context.json(await copyToMac(deps, id));
     const choice = body.model && body.reasoning ? { model: body.model, reasoning: body.reasoning } : undefined;
     if (body.action === "move") return context.json(await moveToSandbox(deps, id, choice), 202);
     if (body.action === "check") return context.json(await teleports(deps).check(id, choice));
+    if (body.defer) return context.json(await requestDeferredTeleportToCloud(deps, id, choice), 202);
     return context.json(await teleports(deps).begin(id, choice), 202);
   });
   // `fresh`: the share menu opened, so a Cloud thread's share is read from the website; otherwise the local copy.
@@ -398,7 +412,10 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     throw new ApiError(error instanceof CloudroomError && error.status ? 400 : 503, "cloud_environment", error instanceof Error ? error.message : String(error));
   });
   // Cloud environment settings live on the website, so the app and the dashboard always show the same values.
-  app.get("/api/v1/cloudroom/account/environment", async (context) => context.json(await environment({ action: "get" })));
+  app.get("/api/v1/cloudroom/account/environment", async (context) => {
+    const envId = context.req.query("envId") || undefined;
+    return context.json(await environment({ action: "get", ...(envId ? { envId } : {}) }));
+  });
   app.post("/api/v1/cloudroom/account/environment", async (context) => context.json(await environment(cloudEnvironmentRequestSchema.parse(await context.req.json()))));
   const autoDelete = <T>(work: Promise<T>) => work.catch((error: unknown) => {
     throw new ApiError(error instanceof CloudroomError && error.status ? 400 : 503, "cloud_auto_delete", error instanceof Error ? error.message : String(error));
@@ -540,11 +557,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // Import from this Mac: the list shows names only, and values go straight to the website.
   app.get("/api/v1/cloudroom/account/environment/mac", async (context) => context.json({ names: Object.keys(await macVariables()).sort() }));
   app.post("/api/v1/cloudroom/account/environment/mac", async (context) => {
-    const { names } = z.object({ names: z.array(z.string()).min(1).max(100) }).strict().parse(await context.req.json());
+    const { names, envId } = z.object({ names: z.array(z.string()).min(1).max(100), envId: z.string().nullable().optional() }).strict().parse(await context.req.json());
     const found = await macVariables();
     const variables = Object.fromEntries(names.flatMap(name => found[name] ? [[name, found[name]]] : []));
     if (!Object.keys(variables).length) throw new ApiError(404, "mac_variables_missing", `Those variables are no longer set in your shell on this ${COMPUTER}.`);
-    return context.json(await environment({ action: "set", variables }));
+    return context.json(await environment({ action: "set", ...(envId ? { envId } : {}), variables }));
   });
   // Skills from this Mac that every new cloud thread gets. A change saves at once; the upload runs in the background.
   const skillList = async () => {
@@ -647,8 +664,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }
   });
   app.post("/api/v1/cloudroom/account/mcp", async (context) => {
-    const { names, cloud } = z.object({ names: z.array(z.string().min(1)).min(1).max(50), cloud: z.boolean() }).strict().parse(await context.req.json());
-    return context.json(await cloudroom(deps).sandboxes.setMacMcp(names, cloud).catch((error: unknown) => {
+    const { names, cloud, envId } = z.object({ names: z.array(z.string().min(1)).min(1).max(50), cloud: z.boolean(), envId: z.string().nullable().optional() }).strict().parse(await context.req.json());
+    return context.json(await cloudroom(deps).sandboxes.setMacMcp(names, cloud, envId).catch((error: unknown) => {
       throw new ApiError(error instanceof CloudroomError && error.status ? 400 : 503, "cloud_mcp", error instanceof Error ? error.message : String(error));
     }));
   });
@@ -883,8 +900,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   for (const action of ["login", "cancel"] as const) {
     app.post(`/api/v1/cloudroom/account/github/${action}`, async context => {
       // `repos` stays accepted for older clients, though login always uses the GitHub App now.
-      const input = z.object({ requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), repos: z.boolean().optional() }).strict().parse(await context.req.json());
-      return context.json(await githubAuth(deps, action, input.requestId));
+      const input = z.object({ requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), repos: z.boolean().optional(), mode: z.enum(["default", "add"]).optional(), envId: z.string().nullable().optional() }).strict().parse(await context.req.json());
+      return context.json(await githubAuth(deps, action, input.requestId, input.mode ? { mode: input.mode, envId: input.envId ?? null } : undefined));
     });
   }
   app.post("/api/v1/cloudroom/account/sign-in", async (context) => context.json(await cloudroomAccount(deps).signIn(await context.req.json())));

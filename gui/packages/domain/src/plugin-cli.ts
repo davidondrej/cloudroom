@@ -1,4 +1,4 @@
-export const RESERVED_BB_CLI_COMMANDS: readonly string[] = [
+export const RESERVED_ROOM_CLI_COMMANDS: readonly string[] = [
   "browser",
   "cloud",
   "environment",
@@ -25,7 +25,7 @@ export const RESERVED_BB_CLI_COMMANDS: readonly string[] = [
 ];
 
 export function pluginCliCall(pluginId: string, name: string): string {
-  if (RESERVED_BB_CLI_COMMANDS.includes(name))
+  if (RESERVED_ROOM_CLI_COMMANDS.includes(name))
     return `room-cli plugin run ${pluginId}`;
   return `room-cli ${name}`;
 }

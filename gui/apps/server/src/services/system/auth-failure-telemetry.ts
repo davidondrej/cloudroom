@@ -31,7 +31,7 @@ export interface CloudFailure {
   step?: string;
 }
 
-/** bb-app's note on how the host daemon it ran last died (bb-app/src/processes.ts `noteDaemonExit`). */
+/** room-runtime's note on how the host daemon it ran last died (room-runtime/src/processes.ts `noteDaemonExit`). */
 const daemonExitSchema = z.object({
   hostId: z.string(),
   exitedAt: z.number(),
@@ -53,7 +53,7 @@ const daemonExit = new AsyncLocalStorage<DaemonExit>();
 
 /**
  * Runs `interrupt`, the turns a new daemon instance ends, with how the host's previous daemon died, so their
- * `turn_failed` says why (#2742). Only a note bb-app wrote for this host after `since`, the previous daemon's last
+ * `turn_failed` says why (#2742). Only a note room-runtime wrote for this host after `since`, the previous daemon's last
  * session start: an older note is an older daemon's, and another host's daemon runs on another computer.
  */
 export function withDaemonExit<T>(

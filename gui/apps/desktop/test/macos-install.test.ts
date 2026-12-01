@@ -24,7 +24,7 @@ const lsregister =
   "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 const roots: string[] = [];
 const migrationPath =
-  "Contents/Resources/app.asar.unpacked/node_modules/bb-app/server/dist/drizzle";
+  "Contents/Resources/app.asar.unpacked/node_modules/room-runtime/server/dist/drizzle";
 
 afterEach(async () => {
   for (const root of roots.splice(0)) {

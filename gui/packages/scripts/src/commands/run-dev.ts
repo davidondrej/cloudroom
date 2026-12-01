@@ -86,8 +86,8 @@ export function toDevLaunchProcessEnv(args: {
     return env;
   }
 
-  delete env.BB_DEV_APP_PORT;
-  env.BB_TELEMETRY = "false";
+  delete env.ROOM_DEV_APP_PORT;
+  env.ROOM_TELEMETRY = "false";
   env.NODE_ENV = "production";
   return env;
 }

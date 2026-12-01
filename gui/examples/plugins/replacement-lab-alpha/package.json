@@ -1,12 +1,12 @@
 {
-  "name": "bb-plugin-replacement-lab-alpha",
+  "name": "room-plugin-replacement-lab-alpha",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "engines": {
-    "bbPluginSdk": ">=0.4.3"
+    "roomPluginSdk": ">=0.4.3"
   },
-  "bb": {
+  "room": {
     "name": "Replacement Lab Alpha",
     "description": "Exercises thread-list and file-opener replacement behavior.",
     "branding": {
@@ -19,7 +19,7 @@
     "typecheck": "bun check"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "workspace:*",
+    "@cloudroom/plugin-sdk": "workspace:*",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2"

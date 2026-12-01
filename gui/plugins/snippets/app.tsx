@@ -11,7 +11,7 @@ import {
   useRealtime,
   useRpc,
   type PluginComposerApi,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { visibleLibrary, type Snippet } from "./library.ts";
 import {
   argumentFields,

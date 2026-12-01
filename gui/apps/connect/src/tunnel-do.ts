@@ -54,7 +54,8 @@ function tunnelInfo(ws: WebSocket): TunnelInfo {
   return (ws.deserializeAttachment() as TunnelInfo | null) ?? {};
 }
 
-export const TUNNEL_OFFLINE_HEADER = "x-bb-tunnel-offline";
+export const TUNNEL_OFFLINE_HEADER = "x-room-tunnel-offline";
+export const LEGACY_TUNNEL_OFFLINE_HEADER = "x-bb-tunnel-offline";
 /** Marks errors the relay made itself (tunnel dropped, Mac too slow), so the Worker can tell them from the Mac's own. */
 export const TUNNEL_ERROR_HEADER = "x-cloudroom-tunnel-error";
 
@@ -369,6 +370,7 @@ export class TunnelDO {
         headers: {
           "content-type": "text/plain; charset=utf-8",
           [TUNNEL_OFFLINE_HEADER]: "1",
+          [LEGACY_TUNNEL_OFFLINE_HEADER]: "1",
         },
       },
     );

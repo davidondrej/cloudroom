@@ -70,7 +70,7 @@ export function waitForProcessExitWithTimeout(
   });
 }
 
-/** In `<data dir>/logs`: how the host daemon bb-app ran last died. bb-app writes it and the server reads it (#2742). */
+/** In `<data dir>/logs`: how the host daemon room-runtime ran last died. room-runtime writes it and the server reads it (#2742). */
 export const HOST_DAEMON_EXIT_FILE = "host-daemon-exit.json";
 
 export interface HostDaemonExit {

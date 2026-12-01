@@ -23,7 +23,7 @@ import type {
   CreateThreadEnvironmentArgs,
 } from "@cloudroom/server-contract";
 import type {
-  BbSdkAreas,
+  RoomSdkAreas,
   PluginThreadMetadataListArgs,
   PluginThreadMetadataListResult,
   ThreadPluginMetadataArgs,
@@ -38,10 +38,10 @@ import type {
 } from "./rpc-contract.js";
 
 /**
- * The `@get-bb/plugin-sdk/app` contract (plugin design §5.2) — pure types with no
+ * The `@cloudroom/plugin-sdk/app` contract (plugin design §5.2) — pure types with no
  * side effects. The BB app imports these to keep its real implementation in
  * sync (`satisfies PluginSdkApp`). Plugin authors import the same shapes through
- * `@get-bb/plugin-sdk/app`.
+ * `@cloudroom/plugin-sdk/app`.
  *
  * Per-slot props are versioned contracts: additive-only within an SDK major.
  */
@@ -1338,7 +1338,7 @@ export type ExperimentalSaveFileOutcome = "started" | "failed";
  * narrowing the backend `bb.sdk` applies.
  */
 export type PluginBoundThreadsArea = Omit<
-  BbSdkAreas["threads"],
+  RoomSdkAreas["threads"],
   | "getPluginMetadata"
   | "updatePluginMetadata"
   | "experimental_listPluginMetadata"
@@ -1366,9 +1366,12 @@ export type PluginBoundThreadsArea = Omit<
  * the app origin, so every call runs with the user's own authority; there
  * is no narrower plugin scope.
  */
-export type PluginBrowserBbSdk = Omit<BbSdkAreas, "threads"> & {
+export type PluginBrowserRoomSdk = Omit<RoomSdkAreas, "threads"> & {
   threads: PluginBoundThreadsArea;
 };
+
+/** @deprecated Use {@link PluginBrowserRoomSdk}. Kept for BB-compatible plugins. */
+export type PluginBrowserBbSdk = PluginBrowserRoomSdk;
 
 /** Props for {@link PluginSdkApp.ThreadTitle}. */
 export interface PluginThreadTitleProps {
@@ -2633,7 +2636,9 @@ export type PluginAppSetup = (app: PluginAppBuilder) => void;
  */
 export interface PluginAppDefinition {
   /** Brand the host checks before interpreting a bundle's default export. */
-  readonly __bbPluginApp: true;
+  readonly __roomPluginApp?: true;
+  /** Legacy brand accepted for BB-compatible plugins. */
+  readonly __bbPluginApp?: true;
   readonly setup: PluginAppSetup;
 }
 
@@ -3679,12 +3684,15 @@ export interface ExperimentalAppPanel {
 }
 
 /** Current app selection, derived from the route. */
-export interface BbContext {
+export interface RoomContext {
   projectId: string | null;
   threadId: string | null;
 }
 
-export interface BbNavigate {
+/** @deprecated Use {@link RoomContext}. Kept for BB-compatible plugins. */
+export type BbContext = RoomContext;
+
+export interface RoomNavigate {
   /**
    * Open a thread. `split: true` applies bb's split placement rules (a right
    * split by default, focus when already open, replace at the pane cap) and
@@ -3762,9 +3770,12 @@ export interface BbNavigate {
   experimental_openTerminal(options: { terminalId: string }): Promise<boolean>;
 }
 
+/** @deprecated Use {@link RoomNavigate}. Kept for BB-compatible plugins. */
+export type BbNavigate = RoomNavigate;
+
 // ---------------------------------------------------------------------------
 // The whole runtime surface. Declaration-versus-runtime parity is tested
-// against the actual `@get-bb/plugin-sdk/app` module namespace.
+// against the actual `@cloudroom/plugin-sdk/app` module namespace.
 //
 // Components are deliberately NOT part of this surface (removed 2026-07-03,
 // plugin design §5.5): plugins vendor shadcn-style component source from the
@@ -3778,7 +3789,7 @@ export interface BbNavigate {
 // ---------------------------------------------------------------------------
 
 /**
- * Everything `@get-bb/plugin-sdk/app` resolves to at runtime. The BB app builds
+ * Everything `@cloudroom/plugin-sdk/app` resolves to at runtime. The BB app builds
  * the real implementation and `satisfies` this interface; `bb plugin build`
  * shims the specifier to that object on `globalThis.__bbPluginRuntime`.
  */
@@ -3805,24 +3816,28 @@ export interface PluginSdkApp {
    */
   useRealtimeConnectionState(): PluginRealtimeConnectionState;
   useSettings(): PluginSettingsState;
-  useBbContext(): BbContext;
+  useRoomContext(): RoomContext;
+  /** @deprecated Use {@link useRoomContext}. Kept for BB-compatible plugins. */
+  useBbContext(): RoomContext;
   /**
    * The id of the plugin that owns the calling component: the same id
-   * `bb.pluginId` reports on the server, derived from the package name. Key
-   * state the plugin keeps outside bb's per-plugin storage with it, such as
+   * `room.pluginId` reports on the server, derived from the package name. Key
+   * state the plugin keeps outside Cloudroom's per-plugin storage with it, such as
    * localStorage entries and log prefixes, so a copy of the plugin published
    * under another name does not collide with the original. Experimental: see
    * docs/api_to_audit.md.
    */
   experimental_usePluginId(): string;
   /**
-   * The answer shortcuts bb binds while a pending interaction is open. Inside
+   * The answer shortcuts Cloudroom binds while a pending interaction is open. Inside
    * a `pendingInteraction` component the form shows each option's shortcut and
    * registers a handler that chooses the option; outside one, the map is empty
    * and handlers never run. Experimental: see docs/api_to_audit.md.
    */
   experimental_useQuestionFormHost(): ExperimentalQuestionFormHost;
-  useBbNavigate(): BbNavigate;
+  useRoomNavigate(): RoomNavigate;
+  /** @deprecated Use {@link useRoomNavigate}. Kept for BB-compatible plugins. */
+  useBbNavigate(): RoomNavigate;
   /** Select one of this plugin's eligible fixed tabs on the current surface. */
   experimental_useAppPanel(): ExperimentalAppPanel;
   /** Read or clear the owning tab's validated, session-scoped target. */
@@ -4041,7 +4056,7 @@ export interface PluginSdkApp {
    * The client is stable for the plugin's lifetime, so it is safe in effect
    * and callback dependency lists.
    */
-  useSdk(): PluginBrowserBbSdk;
+  useSdk(): PluginBrowserRoomSdk;
   /**
    * The provider directory (see {@link PluginProvidersState}). Reads the
    * host's own cached provider roster, so a plugin that shows a thread's
@@ -4061,7 +4076,7 @@ export interface PluginSdkApp {
    * The client is stable for the plugin's lifetime, so it is safe in effect
    * and callback dependency lists.
    */
-  useSdk(): PluginBrowserBbSdk;
+  useSdk(): PluginBrowserRoomSdk;
   /**
    * The active code theme as a VS Code theme file (see
    * {@link PluginCodeThemeState}), for a plugin that renders code with an

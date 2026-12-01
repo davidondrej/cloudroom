@@ -1,4 +1,4 @@
-// bb-plugin-scheduled-send frontend — "Send later…" in the composer's + menu.
+// room-plugin-scheduled-send frontend — "Send later…" in the composer's + menu.
 //
 // The plugin owns the *time*, and nothing else. `useComposer()`'s
 // `submit({ sendAt })` runs the composer's own submit pipeline
@@ -47,7 +47,7 @@ import {
   useComposer,
   type PluginComposerApi,
   type PluginComposerScope,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import {
   DEFAULT_SCHEDULE_PRESET_ID,
   MAX_SCHEDULE_AHEAD_MS,

@@ -8,7 +8,7 @@ import {
   setQueuedThreadMessageFailureReason,
   unarchiveThread,
 } from "@cloudroom/db";
-import type { PluginHookName } from "@get-bb/plugin-sdk";
+import type { PluginHookName } from "@cloudroom/plugin-sdk";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../src/errors.js";
 import {

@@ -7,7 +7,7 @@
   subcommands that agents run through bash like any other command.
 - Use `room-cli plugin list` to inspect installed plugins and their current state.
 - **Cloudroom plugin catalog** (store under `/api/v1/plugin-catalog`):
-  - The reserved **Cloudroom Official marketplace** has the name `bb-official`. It
+  - The reserved **Cloudroom Official marketplace** has the name `room-official`. It
     describes all plugins in the app bundle with a generated v2 document.
     Its source is a local path. It never uses the network. It appears first in
     `room-cli marketplace list`. Its plugins appear in the first Browse shelf, Cloudroom
@@ -17,7 +17,7 @@
     the server re-reads at startup and every two hours from
     `https://getbb.app/marketplace/v2/marketplace.json`. A 404 response causes
     one fallback request to `https://getbb.app/marketplace/v1/marketplace.json`
-    (override with `BB_MARKETPLACE_URL`, which the server reads only at
+    (override with `ROOM_MARKETPLACE_URL`, which the server reads only at
     startup). Its entries install from their listed
     git or npm source through the normal install pipeline. A refresh only
     updates discovery metadata and icons; it never installs, updates, or runs
@@ -39,7 +39,7 @@
     directory before it sends the request. Cloudroom validates the
     manifest, caches the catalog, and fetches its icons. **Adding a
     marketplace installs nothing.** The manifest's own `name` is the
-    marketplace's identity, so a name collision is refused. The `bb-official`
+    marketplace's identity, so a name collision is refused. The `room-official`
     and `bb-community` names are reserved. You can add or remove neither one.
     A third-party manifest can use v1 or v2. The server serves its icons.
     The detail page loads screenshots from the declared URLs.
@@ -66,7 +66,7 @@
     entry's author. `--yes` skips the prompt, not the resolution. The install
     fails if the listing or its resolved git commit changes after confirmation.
   - Install a bundled plugin by its bare name or with
-    `<entry-id>@bb-official`. cloudroom copies it from the app bundle.
+    `<entry-id>@room-official`. cloudroom copies it from the app bundle.
 - Commands:
   - `room-cli plugin install <src>` — `<entry-id>@<marketplace>`, an HTTP(S) Git
     repository URL, a local path,

@@ -9,7 +9,7 @@ import type {
   UpdateThreadRequest,
 } from "@cloudroom/server-contract";
 import type { AppCreateThreadRequest } from "@cloudroom/client-core";
-import { BbHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/sdk";
 import { recoverRemoteCloudSend } from "@/cloud/remote-cloud-send";
 import { retryTransient } from "@/lib/retry-transient";
 import { wsManager } from "@/lib/ws";
@@ -85,7 +85,7 @@ interface ReorderThreadQueuedMessageMutationRequest extends QueuedMessageReorder
   id: string;
 }
 
-function getHttpErrorBodyMessage(error: BbHttpError): string | null {
+function getHttpErrorBodyMessage(error: RoomHttpError): string | null {
   const body = error.body;
   if (
     typeof body !== "object" ||
@@ -100,7 +100,7 @@ function getHttpErrorBodyMessage(error: BbHttpError): string | null {
 
 function isQueuedMessageNotFoundError(error: unknown): boolean {
   return (
-    error instanceof BbHttpError &&
+    error instanceof RoomHttpError &&
     error.status === 404 &&
     error.code === "invalid_request" &&
     getHttpErrorBodyMessage(error) === "Queued message not found"
@@ -123,7 +123,7 @@ async function deleteThreadQueuedMessageOrConfirmMissing({
 
 function isHostNotConnectedRefusal(error: unknown): boolean {
   return (
-    error instanceof BbHttpError &&
+    error instanceof RoomHttpError &&
     error.code === "host_unavailable" &&
     (error.body as { retryable?: unknown } | null)?.retryable === true
   );

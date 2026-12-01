@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import {
   canonicalJson,
   DEFAULT_SETTINGS,
@@ -121,7 +121,7 @@ function normalizeReasoning(raw: string): ReasoningEnum | undefined {
 function formatStructuredPrompt(prompt: string, schema: JsonObject): string {
   return (
     `${prompt}\n\n` +
-    `Use \`bb_workflow_result\` to return your final response in the requested structured format. ` +
+    `Use \`room_workflow_result\` to return your final response in the requested structured format. ` +
     `Call it exactly once with \`{"value": ...}\` satisfying this JSON Schema:\n` +
     `${JSON.stringify(schema, null, 2)}\n` +
     `If validation fails, fix the value and retry (at most ${MAX_REPAIR_ATTEMPTS} corrective turns).`
@@ -194,14 +194,14 @@ export function buildRunView(run: RunRow, calls: readonly CallRow[]): WorkflowRu
 }
 
 export class WorkflowEngine {
-  #api: BbPluginApi;
+  #api: RoomPluginApi;
   #store: WorkflowStore;
   #settings: WorkflowSettings;
   #controllers = new Map<string, AbortController>();
   #workersByThread = new Map<string, PendingWorker>();
   #wakeQueue: (() => void) | null = null;
 
-  constructor(api: BbPluginApi, store: WorkflowStore, initialSettings: WorkflowSettings) {
+  constructor(api: RoomPluginApi, store: WorkflowStore, initialSettings: WorkflowSettings) {
     this.#api = api;
     this.#store = store;
     this.#settings = initialSettings;
@@ -239,30 +239,42 @@ export class WorkflowEngine {
       const env = await this.#api.sdk.environments.get({ environmentId: thread.environmentId });
       if (!env.path) throw new Error("Origin environment has no workspace path");
 
-      let rel: string;
+      const candidates: string[] = [];
       if (input.name !== undefined) {
         const trimmed = input.name.trim();
         const slug = trimmed.endsWith(".js") ? trimmed.slice(0, -3) : trimmed;
         if (!WORKFLOW_NAME_RE.test(slug) || slug.includes("..")) {
           throw new Error(`Invalid workflow name "${input.name}"`);
         }
-        rel = path.join(".bb", "workflows", `${slug}.js`);
+        candidates.push(
+          path.join(".cloudroom", "workflows", `${slug}.js`),
+          path.join(".bb", "workflows", `${slug}.js`),
+        );
       } else {
-        rel = input.scriptPath!;
+        candidates.push(input.scriptPath!);
       }
 
       const envPath = env.path;
       const base = input.scriptPathBase && input.scriptPath ? input.scriptPathBase : envPath;
-      const resolved = resolveInside(envPath, path.resolve(base, rel));
-
       // Pass verified rootPath so the host daemon enforces symlink confinement.
       const primaryHostId = (await this.#api.sdk.system?.config?.().catch(() => null))?.primaryHostId ?? null;
       const rootPath = primaryHostId === env.hostId ? await realpath(envPath).catch(() => envPath) : envPath;
-      const read = await this.#api.sdk.files.read({
-        path: resolved,
-        rootPath,
-        ...(env.hostId ? { hostId: env.hostId } : {}),
-      });
+      let read: Awaited<ReturnType<RoomPluginApi["sdk"]["files"]["read"]>> | null = null;
+      let lastReadError: unknown = null;
+      for (const rel of candidates) {
+        const resolved = resolveInside(envPath, path.resolve(base, rel));
+        try {
+          read = await this.#api.sdk.files.read({
+            path: resolved,
+            rootPath,
+            ...(env.hostId ? { hostId: env.hostId } : {}),
+          });
+          break;
+        } catch (err) {
+          lastReadError = err;
+        }
+      }
+      if (!read) throw lastReadError;
       if (read.contentEncoding !== "utf8") throw new Error("Workflow script must be UTF-8 text");
       raw = read.content;
     }
@@ -402,7 +414,7 @@ export class WorkflowEngine {
         terminal: false,
         outputSchema: worker.outputSchema,
         instructions: worker.outputSchema
-          ? `You are a Cloudroom workflow worker. Return your final structured output by calling bb_workflow_result once with {"value": ...} matching this JSON Schema:\n${JSON.stringify(worker.outputSchema, null, 2)}`
+          ? `You are a Cloudroom workflow worker. Return your final structured output by calling room_workflow_result once with {"value": ...} matching this JSON Schema:\n${JSON.stringify(worker.outputSchema, null, 2)}`
           : "You are a Cloudroom workflow worker. Follow the prompt precisely; your final assistant reply is the return value.",
       };
     }
@@ -430,7 +442,7 @@ export class WorkflowEngine {
             input: [
               {
                 type: "text",
-                text: `You must call \`bb_workflow_result\` with \`{"value": ...}\` matching:\n${JSON.stringify(worker.outputSchema, null, 2)}`,
+                text: `You must call \`room_workflow_result\` with \`{"value": ...}\` matching:\n${JSON.stringify(worker.outputSchema, null, 2)}`,
                 mentions: [],
               },
             ],
@@ -444,7 +456,7 @@ export class WorkflowEngine {
         return;
       }
       this.#workersByThread.delete(threadId);
-      const errMsg = "Worker finished without calling bb_workflow_result";
+      const errMsg = "Worker finished without calling room_workflow_result";
       this.#store.settleCall(worker.callId, "failed", null, errMsg);
       worker.reject(new Error(errMsg));
       return;

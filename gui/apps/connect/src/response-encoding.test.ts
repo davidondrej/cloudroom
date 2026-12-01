@@ -168,7 +168,7 @@ describe("edge cache", () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("text/html; charset=utf-8");
-    expect(res.headers.get("x-bb-cache")).toBe("hit");
+    expect(res.headers.get("x-room-cache")).toBe("hit");
     expect(res.headers.get("cache-control")).toBe(IMMUTABLE);
   });
 });

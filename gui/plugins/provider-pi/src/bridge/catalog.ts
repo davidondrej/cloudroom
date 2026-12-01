@@ -1,4 +1,4 @@
-import type { AvailableModel } from "@get-bb/plugin-sdk/provider-bridge";
+import type { AvailableModel } from "@cloudroom/plugin-sdk/provider-bridge";
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -358,7 +358,7 @@ async function spawnCatalog(
 }
 
 function catalogIdleMs(): number {
-  const configured = Number(process.env.BB_PI_CATALOG_IDLE_MS);
+  const configured = Number(process.env.ROOM_PI_CATALOG_IDLE_MS);
   return Number.isFinite(configured) && configured > 0
     ? configured
     : 5 * 60_000;

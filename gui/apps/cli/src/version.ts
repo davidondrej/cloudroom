@@ -8,7 +8,11 @@ const MAX_ASCENT = 8;
 function extractAppVersion(pkgPath: string): string | null {
   try {
     const doc = JSON.parse(readFileSync(pkgPath, "utf8")) as Record<string, unknown>;
-    if (doc?.name === "bb-app" && typeof doc.version === "string" && doc.version.length > 0) {
+    if (
+      (doc?.name === "room-runtime" || doc?.name === "bb-app") &&
+      typeof doc.version === "string" &&
+      doc.version.length > 0
+    ) {
       return doc.version;
     }
   } catch {
@@ -18,12 +22,14 @@ function extractAppVersion(pkgPath: string): string | null {
 }
 
 export function resolveRoomAppVersion(opts: { env: NodeJS.ProcessEnv; fromDir: string }): string {
-  const override = opts.env.BB_APP_VERSION?.trim();
+  const override = opts.env.ROOM_APP_VERSION?.trim() || opts.env.BB_APP_VERSION?.trim();
   if (override) return override;
 
   let dir = resolve(opts.fromDir);
   for (let hop = 0; hop < MAX_ASCENT; hop += 1) {
-    const hit = extractAppVersion(join(dir, "package.json")) ?? extractAppVersion(join(dir, "packages", "bb-app", "package.json"));
+    const hit =
+      extractAppVersion(join(dir, "package.json")) ??
+      extractAppVersion(join(dir, "packages", "room-runtime", "package.json"));
     if (hit) return hit;
     const up = dirname(dir);
     if (up === dir) break;

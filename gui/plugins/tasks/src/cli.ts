@@ -1,6 +1,6 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
-import type { BbPluginApi, PluginCliContext, PluginCliResult } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, PluginCliContext, PluginCliResult } from "@cloudroom/plugin-sdk";
 import { postComment, type createTasksHandlers } from "./api.js";
 import type { AttachmentService } from "./attachments.js";
 import {
@@ -48,6 +48,7 @@ const VALUE_OPTS = new Set([
   "name",
   "prefix",
   "folder",
+  "link-room-project",
   "link-bb-project",
   "color",
   "rename-prefix",
@@ -181,7 +182,7 @@ async function resolveMachineId(domain: ApiHandlers, ref: string): Promise<strin
 }
 
 async function resolveFileScope(
-  api: BbPluginApi,
+  api: RoomPluginApi,
   domain: ApiHandlers,
   parsed: ParsedCli,
   ctx: PluginCliContext,
@@ -207,7 +208,7 @@ async function resolveFileScope(
   return { hostId: env.hostId, rootPath };
 }
 
-async function readWorkspaceFile(api: BbPluginApi, scope: FileScope, filePath: string): Promise<{ bytes: Buffer; text: string | null }> {
+async function readWorkspaceFile(api: RoomPluginApi, scope: FileScope, filePath: string): Promise<{ bytes: Buffer; text: string | null }> {
   const res = await api.sdk.files.read({ ...scope, path: filePath });
   return {
     bytes: Buffer.from(res.content, res.contentEncoding === "base64" ? "base64" : "utf8"),
@@ -238,7 +239,7 @@ const ROOT_HELP = [
 ].join("\n");
 
 export function registerTasksCli(
-  api: BbPluginApi,
+  api: RoomPluginApi,
   store: TasksDb,
   rawDomain: ApiHandlers,
   delegation: DelegateHandlers,
@@ -274,7 +275,7 @@ export function registerTasksCli(
       if (required) throw new CliInputError("Pass --project or run inside a linked Cloudroom project");
       return undefined;
     }
-    const matches = store.listProjects().filter((p) => p.linkedBbProjectId === ctx.projectId);
+    const matches = store.listProjects().filter((p) => p.linkedRoomProjectId === ctx.projectId);
     if (matches.length === 1) return matches[0]!;
     if (matches.length === 0) {
       if (!required) return undefined;
@@ -406,7 +407,10 @@ export function registerTasksCli(
               prefix,
               color: getOpt(parsed, "color") ?? "blue",
               folderId: folderArg ? resolveFolderRef(folderArg).id : null,
-              linkedBbProjectId: getOpt(parsed, "link-bb-project") ?? null,
+              linkedRoomProjectId:
+                getOpt(parsed, "link-room-project") ??
+                getOpt(parsed, "link-bb-project") ??
+                null,
             });
             return asJson ? fmtJson(project) : fmtText(`Created project ${project.prefix} · ${project.name} (${project.id})`);
           }
@@ -417,7 +421,7 @@ export function registerTasksCli(
             return fmtText(
               fmtTable(
                 ["PREFIX", "NAME", "LINKED", "ID"],
-                projects.map((p) => [p.prefix, p.name, p.linkedBbProjectId ?? "-", p.id]),
+                projects.map((p) => [p.prefix, p.name, p.linkedRoomProjectId ?? "-", p.id]),
               ),
             );
           }
@@ -434,7 +438,7 @@ export function registerTasksCli(
                     `${project.prefix} · ${project.name}`,
                     `ID: ${project.id}`,
                     `Color: ${project.color}`,
-                    `Linked Cloudroom project: ${project.linkedBbProjectId ?? "None"}`,
+                    `Linked Cloudroom project: ${project.linkedRoomProjectId ?? "None"}`,
                     `Tasks: ${taskCount}`,
                     `Labels: ${labels.map((l) => l.name).join(", ") || "None"}`,
                   ].join("\n"),
@@ -446,10 +450,14 @@ export function registerTasksCli(
             let project = resolveProjectRef(target);
             const folderArg = getOpt(parsed, "folder");
             const noFolder = parsed.flags.has("no-folder");
-            const linkArg = getOpt(parsed, "link-bb-project");
-            const unlink = parsed.flags.has("unlink-bb-project");
+            const linkArg =
+              getOpt(parsed, "link-room-project") ??
+              getOpt(parsed, "link-bb-project");
+            const unlink =
+              parsed.flags.has("unlink-room-project") ||
+              parsed.flags.has("unlink-bb-project");
             if (folderArg && noFolder) throw new CliInputError("Cannot combine --folder and --no-folder");
-            if (linkArg && unlink) throw new CliInputError("Cannot combine --link-bb-project and --unlink-bb-project");
+            if (linkArg && unlink) throw new CliInputError("Cannot combine --link-room-project and --unlink-room-project");
             const renamePrefix = getOpt(parsed, "rename-prefix");
             if (renamePrefix) {
               const res = await domain.renameProjectPrefix({ projectId: project.id, prefix: renamePrefix.toUpperCase() });
@@ -465,7 +473,7 @@ export function registerTasksCli(
                   ...(name !== undefined ? { name } : {}),
                   ...(color !== undefined ? { color } : {}),
                   ...(noFolder ? { folderId: null } : folderArg ? { folderId: resolveFolderRef(folderArg).id } : {}),
-                  ...(unlink ? { linkedBbProjectId: null } : linkArg ? { linkedBbProjectId: linkArg } : {}),
+                  ...(unlink ? { linkedRoomProjectId: null } : linkArg ? { linkedRoomProjectId: linkArg } : {}),
                 })
               ).project;
             }
@@ -919,7 +927,7 @@ export function registerTasksCli(
           if (!parsed.flags.has("yes")) throw new CliInputError("Pass --yes to seed demo data");
           const existing = store.listProjects();
           const prefix = pickPrefix("DEMO", new Set(existing.map((p) => p.prefix)));
-          const { project } = await domain.createProject({ name: "Demo Workspace", prefix, color: "blue", folderId: null, linkedBbProjectId: null });
+          const { project } = await domain.createProject({ name: "Demo Workspace", prefix, color: "blue", folderId: null, linkedRoomProjectId: null });
           const { label: bug } = await domain.createLabel({ projectId: project.id, name: "bug", color: "red" });
           const { label: feat } = await domain.createLabel({ projectId: project.id, name: "feature", color: "blue" });
           const t1 = unwrapTask(

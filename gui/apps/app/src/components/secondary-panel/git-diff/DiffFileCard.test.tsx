@@ -7,7 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { PluginDiffRendererProps } from "@get-bb/plugin-sdk";
+import type { PluginDiffRendererProps } from "@cloudroom/plugin-sdk";
 import type { DiffFileEntry } from "@cloudroom/server-contract";
 import type { DiffFileContentsResult, RequestDiffFileContents } from "@/components/diff/diff-store";
 import type { DiffPatchState } from "@/hooks/queries/use-environment-diff-patches";

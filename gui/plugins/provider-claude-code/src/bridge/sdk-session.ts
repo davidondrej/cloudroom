@@ -20,7 +20,7 @@ import {
   experimental_readProcessLimitCounters,
   experimental_recordProviderChildIo,
   experimental_spawnPortableProcess,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import type { ClaudePermissionMode } from "../interactive-contract.js";
 import {
   claudeCliGuidance,
@@ -393,7 +393,7 @@ export class SdkSession {
   /**
    * Windows only: Claude's own process is seen to have exited. Only when the
    * file launched was Claude itself: a wrapper, or a configured
-   * BB_CLAUDE_CODE_EXECUTABLE that may be one, can exit while Claude lives on
+   * ROOM_CLAUDE_CODE_EXECUTABLE that may be one, can exit while Claude lives on
    * (#3108).
    */
   claudeExited(): boolean {
@@ -402,6 +402,7 @@ export class SdkSession {
     return (
       !this.isRunning() &&
       ![process.env, this.options.env].some((env) =>
+        env?.ROOM_CLAUDE_CODE_EXECUTABLE?.trim() ||
         env?.BB_CLAUDE_CODE_EXECUTABLE?.trim(),
       ) &&
       /(?:^|[\\/])claude\.exe$/iu.test(child.spawnfile ?? "")

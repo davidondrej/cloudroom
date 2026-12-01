@@ -77,7 +77,7 @@ than `https://cloudroom.run`, for development. Dev copies (`pnpm dev`) connect
 only when it is set, because they serve no app for phones to open.
 
 After editing `config.json` or `env.json`, restart the app. Changing or removing
-`BB_SERVER_BIND_HOST` does not close an existing `0.0.0.0` listener until then.
+`ROOM_SERVER_BIND_HOST` does not close an existing `0.0.0.0` listener until then.
 
 ## The runtime record
 
@@ -92,17 +92,17 @@ signals it, so a stale file left by a crash cannot stop an unrelated process.
 
 | Key                            | Command                                            | When to set             | Used for                                                                                                                                                                                                                                                                                                                                                                                                       |
 | ------------------------------ | -------------------------------------------------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `BB_APP_URL`                   | `config.json`                                      | Optional for remote use | Human-facing app URL used for generated links and allowed browser origins. Leave empty for local-only use.                                                                                                                                                                                                                                                                                                     |
-| `BB_INFERENCE`                 | `config.json`                                      | Optional                | Primary server-side helper model in `<service>/<model>` format, where `<service>` is an AI service a loaded plugin registers (`bb settings ai-services` lists them; `codex` comes with the codex plugin and uses the codex CLI's credentials with no reasoning) or a pi-ai provider the server calls directly with its API key. Defaults to `codex/gpt-5.6-luna`.                                              |
-| `BB_INFERENCE_FALLBACK`        | `config.json`                                      | Optional                | Helper model used after a transient primary timeout, rate limit, or service-unavailable failure. Defaults to `codex/gpt-5.6-luna`.                                                                                                                                                                                                                                                                             |
-| `BB_TRANSCRIPTION`             | `config.json`                                      | Optional                | Voice transcription model in `<service>/<model>` format: a plugin-registered AI service (`codex` with the codex plugin; audio up to 5MB) or `openai/<model>` with `OPENAI_API_KEY`. Defaults to `codex/gpt-transcribe`.                                                                                                                                                                                        |
-| `BB_MARKETPLACE_URL`           | `env.json`, or environment                         | Startup-only testing    | Manifest URL of the reserved `bb-community` plugin marketplace. It defaults to `https://getbb.app/marketplace/v2/marketplace.json`. If the default v2 request returns 404, the server requests v1. Set another URL to test catalog refreshes. The server requests that URL without fallback. It changes only `bb-community`. Add other marketplaces with `bb marketplace add`. Restart the app after a change. |
-| `BB_SERVER_URL`                | `config.json`                                      | Remote CLI/host use     | Server URL for standalone `bb` CLI and `host-daemon` commands on the current machine. The CLI defaults to `http://127.0.0.1:38886` when unset.                                                                                                                                                                                                                                                                 |
-| `BB_ALLOW_INSECURE_SERVER_URL` | `env.json`, or environment                         | Compatibility only      | Set to `1` to allow a non-loopback `http://` server URL: on the server, for machine install commands; on a machine, for enrollment and its host daemon. Keys and session traffic then travel unencrypted, so use it only on a trusted network. Without it they refuse. |
-| `BB_SERVER_BIND_HOST`          | `env.json`, environment, or `--server-bind-host`   | Startup-only            | Server listener host. Defaults to `127.0.0.1`; accepts only `127.0.0.1` or `0.0.0.0`. A full launcher or desktop app restart is required; until then, a previous `0.0.0.0` listener remains exposed.                                                                                                                                                                        |
-| `BB_SERVER_PORT`               | `env.json`, environment, or `--server-port`        | Startup-only            | HTTP listener port. Defaults to `38886`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                                   |
-| `BB_HOST_DAEMON_PORT`          | `env.json`, environment, or `--host-daemon-port`   | Startup-only            | Local host-daemon API port. Defaults to `38887`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                           |
-| `BB_LOG_LEVEL`                 | `config.json`                                      | Startup-only debugging  | Log level: `trace`, `debug`, `info`, `warn`, `error`, or `fatal`. A full launcher or desktop app restart is required.                                                                                                                                                                                                                                                                                          |
+| `ROOM_APP_URL`                   | `config.json`                                      | Optional for remote use | Human-facing app URL used for generated links and allowed browser origins. Leave empty for local-only use.                                                                                                                                                                                                                                                                                                     |
+| `ROOM_INFERENCE`                 | `config.json`                                      | Optional                | Primary server-side helper model in `<service>/<model>` format, where `<service>` is an AI service a loaded plugin registers (`bb settings ai-services` lists them; `codex` comes with the codex plugin and uses the codex CLI's credentials with no reasoning) or a pi-ai provider the server calls directly with its API key. Defaults to `codex/gpt-5.6-luna`.                                              |
+| `ROOM_INFERENCE_FALLBACK`        | `config.json`                                      | Optional                | Helper model used after a transient primary timeout, rate limit, or service-unavailable failure. Defaults to `codex/gpt-5.6-luna`.                                                                                                                                                                                                                                                                             |
+| `ROOM_TRANSCRIPTION`             | `config.json`                                      | Optional                | Voice transcription model in `<service>/<model>` format: a plugin-registered AI service (`codex` with the codex plugin; audio up to 5MB) or `openai/<model>` with `OPENAI_API_KEY`. Defaults to `codex/gpt-transcribe`.                                                                                                                                                                                        |
+| `ROOM_MARKETPLACE_URL`           | `env.json`, or environment                         | Startup-only testing    | Manifest URL of the reserved `bb-community` plugin marketplace. It defaults to `https://getbb.app/marketplace/v2/marketplace.json`. If the default v2 request returns 404, the server requests v1. Set another URL to test catalog refreshes. The server requests that URL without fallback. It changes only `bb-community`. Add other marketplaces with `bb marketplace add`. Restart the app after a change. |
+| `ROOM_SERVER_URL`                | `config.json`                                      | Remote CLI/host use     | Server URL for standalone `bb` CLI and `host-daemon` commands on the current machine. The CLI defaults to `http://127.0.0.1:38886` when unset.                                                                                                                                                                                                                                                                 |
+| `ROOM_ALLOW_INSECURE_SERVER_URL` | `env.json`, or environment                         | Compatibility only      | Set to `1` to allow a non-loopback `http://` server URL: on the server, for machine install commands; on a machine, for enrollment and its host daemon. Keys and session traffic then travel unencrypted, so use it only on a trusted network. Without it they refuse. |
+| `ROOM_SERVER_BIND_HOST`          | `env.json`, environment, or `--server-bind-host`   | Startup-only            | Server listener host. Defaults to `127.0.0.1`; accepts only `127.0.0.1` or `0.0.0.0`. A full launcher or desktop app restart is required; until then, a previous `0.0.0.0` listener remains exposed.                                                                                                                                                                        |
+| `ROOM_SERVER_PORT`               | `env.json`, environment, or `--server-port`        | Startup-only            | HTTP listener port. Defaults to `38886`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                                   |
+| `ROOM_HOST_DAEMON_PORT`          | `env.json`, environment, or `--host-daemon-port`   | Startup-only            | Local host-daemon API port. Defaults to `38887`. A full launcher or desktop app restart is required after a persistent set or unset.                                                                                                                                                                                                                                                                           |
+| `ROOM_LOG_LEVEL`                 | `config.json`                                      | Startup-only debugging  | Log level: `trace`, `debug`, `info`, `warn`, `error`, or `fatal`. A full launcher or desktop app restart is required.                                                                                                                                                                                                                                                                                          |
 | `OPENAI_API_KEY`               | `env.json`                                         | OpenAI opt-in routes    | Required only when selecting explicit OpenAI provider routes such as `openai/gpt-4o-mini` or `openai/gpt-transcribe`.                                                                                                                                                                                                                                                                                          |
 
 By default, helper inference and voice transcription use Codex credentials from
@@ -114,7 +114,7 @@ With a ChatGPT subscription login, `codex/` voice transcription posts to a
 networks Cloudflare challenges that request; bb retries, then reports
 "Voice transcription is temporarily unavailable" and logs the Cloudflare
 challenge on the server. If that happens often, route transcription through an
-API key instead: `codex login --with-api-key`, or set `BB_TRANSCRIPTION` to
+API key instead: `codex login --with-api-key`, or set `ROOM_TRANSCRIPTION` to
 `openai/gpt-transcribe` with `OPENAI_API_KEY`.
 
 The microphone picker in Settings → Voice Input is client-local. It stores the
@@ -293,7 +293,7 @@ above for a connected Magic Keyboard.
 ## Themes
 
 `bb theme` controls CSS-variable overrides for the app palette and typography.
-Custom themes live at `<bb-data-dir>/theme/<name>/theme.css`; use `bb theme dir`
+Custom themes live at `<room-data-dir>/theme/<name>/theme.css`; use `bb theme dir`
 to find the directory and `bb theme show [id] --css` to inspect resolved CSS.
 
 The typography tokens are mode-independent and belong in the `:root, .light`
@@ -396,7 +396,7 @@ The desktop application menu uses the same resolved bindings for New Thread,
 New Window, New Tab, Archive Thread, Close, and Settings. There is no separate
 menu shortcut configuration.
 
-`BB_SERVER_URL` does not change where full `npx bb-app` startup binds locally.
+`ROOM_SERVER_URL` does not change where full `npx bb-app` startup binds locally.
 It is for commands that need to target an already-running server, such as the
 bundled `bb` CLI or a standalone host daemon. The CLI can omit it when targeting
 the default local packaged server at `http://127.0.0.1:38886`; set it for remote
@@ -648,14 +648,14 @@ machine. The current value is readable through the host API and
 
 Machine installation and daemon protocol repair use the owning server as the
 distribution source: `/install/version` reports the server package/protocol and
-`/install/bb-app.tgz` serves its exact host-only package with a SHA-256 digest
+`/install/room-runtime.tgz` serves its exact host-only package with a SHA-256 digest
 and strong ETag. That package contains the daemon, its workers and native
 dependencies, and the bundled `bb` CLI; it omits the server and web app. The
 installer verifies the digest and skips the download and npm install when its
 recorded installed digest receives `304 Not Modified`. If the package route
 fails, installation stops with an error and prints the server's reason (`503
 host_package_unavailable` when the server can't build the package); it never
-falls back to npm or a `bb-app` on PATH. It installs the package under
+falls back to npm or a `room-runtime` on PATH. It installs the package under
 the machine's bb data directory rather than npm's system-wide prefix, so
 enrollment needs neither `sudo` nor a global npm configuration.
 Installed services enable `--auto-update`; remove that flag from the launchd
@@ -934,7 +934,7 @@ machines. Toggle it with `bb settings experiment multiMachinePicker
 ## Thread Timeline Window
 
 Timeline pages select conversation groups using user-message anchors. The
-`BB_FF_TIMELINE_WINDOW_EVENT_BUDGET` setting (default 1500) guides the number
+`ROOM_FF_TIMELINE_WINDOW_EVENT_BUDGET` setting (default 1500) guides the number
 of groups selected and limits the number of content leaves returned. Grouping
 loads complete selected turns, their delegation descendants, and lifecycle
 context. The setting is not a hard limit on query bytes, event count, or CPU:
@@ -964,7 +964,7 @@ operator setting, not an app preference.
 Timeline builds slower than 150ms log `Thread timeline build blocked the event
 loop` with a per-stage breakdown, and event-loop stalls over 500ms log `Event
 loop stalled`. Both log at `info`, so they are visible in `~/.bb/logs/` without
-raising `BB_LOG_LEVEL`.
+raising `ROOM_LOG_LEVEL`.
 
 ## Plugins
 
@@ -999,7 +999,7 @@ path installs remain available directly through `bb plugin install ./path` or
 Marketplace catalogs and their validated icon bytes live in the bb database,
 not on disk. `bb marketplace add|list|refresh|remove` and Settings → Plugin
 marketplaces manage them; the reserved `bb-community` marketplace comes from
-`BB_MARKETPLACE_URL` and cannot be added or removed. Adding a marketplace
+`ROOM_MARKETPLACE_URL` and cannot be added or removed. Adding a marketplace
 installs nothing, and removing one keeps its installed plugins as direct
 installs.
 
@@ -1171,7 +1171,7 @@ npx bb-app --data-dir ~/.bb-test --server-port 48886 --host-daemon-port 48887
 ```
 
 The server listens on `127.0.0.1` by default. Set
-`--server-bind-host 0.0.0.0` (or `BB_SERVER_BIND_HOST=0.0.0.0`) only when a
+`--server-bind-host 0.0.0.0` (or `ROOM_SERVER_BIND_HOST=0.0.0.0`) only when a
 trusted network boundary must reach the listener directly. The public API is
 unauthenticated and permits command execution and file reads, so never expose a
 wildcard-bound server to an untrusted network. The only accepted bind hosts are
@@ -1219,12 +1219,12 @@ described above.
 The standard [dotenv-cli](https://github.com/entropitor/dotenv-cli) cascade
 applies to source development. `pnpm dev` loads `.env`, `.env.local`,
 `.env.development`, and `.env.development.local`, then overrides the instance
-selectors (`BB_DATA_DIR`, server URL/port, host-daemon local API port, and Vite
+selectors (`ROOM_DATA_DIR`, server URL/port, host-daemon local API port, and Vite
 port) with deterministic values derived from the checkout path. The SQLite
-database path is always derived from `BB_DATA_DIR`. Both the main server and
-Vite app bind to loopback by default; an explicit `BB_DEV_APP_HOST` still
-overrides the Vite listener. Remote HTTP dev via `BB_DEV_APP_HOST` also requires
-`BB_SERVER_BIND_HOST=0.0.0.0` for realtime updates; the Tailscale Serve HTTPS
+database path is always derived from `ROOM_DATA_DIR`. Both the main server and
+Vite app bind to loopback by default; an explicit `ROOM_DEV_APP_HOST` still
+overrides the Vite listener. Remote HTTP dev via `ROOM_DEV_APP_HOST` also requires
+`ROOM_SERVER_BIND_HOST=0.0.0.0` for realtime updates; the Tailscale Serve HTTPS
 path avoids this because WebSocket traffic goes through the Vite proxy.
 `pnpm start:worktree` loads the same development dotenv cascade and uses the
 same checkout-specific data directory, server port, and host-daemon port. It
@@ -1250,7 +1250,7 @@ port with a trusted network boundary such as Tailscale and a host firewall.
 Production startup from source uses the same launcher policy as the packaged
 app while reading build outputs directly from `apps/app`, `apps/server`, and
 `apps/host-daemon`. `pnpm start:host-daemon` continues to run the packaged
-`packages/bb-app/dist/bb-app.js host-daemon` entrypoint. Source-only scripts do
+`packages/room-runtime/dist/bb-app.js host-daemon` entrypoint. Source-only scripts do
 not own production ports or data-dir defaults.
 
 Source checkout commands such as `pnpm bb`, `pnpm bb:dev`, and `pnpm reset`
@@ -1260,7 +1260,7 @@ intended mode so ambient shell state does not silently retarget bb.
 Use `pnpm reset` or `pnpm reset:dev` to clear a data directory. These only
 remove bb-managed state, not provider credentials.
 
-`BB_PROVIDER_BRIDGE_RECORD_DIR=<dir>` in the host daemon's environment turns
+`ROOM_PROVIDER_BRIDGE_RECORD_DIR=<dir>` in the host daemon's environment turns
 on bridge record mode: every provider bridge writes the lines that cross its
 runtime and provider wires as NDJSON under `<dir>/<providerId>/<threadId>/`.
 It is a development and diagnostics knob, off by default, and never reaches a
@@ -1304,10 +1304,10 @@ Machines settings expose **Server URL reachable by machines** (`machineServerUrl
 and **Default machine access** (`defaultMachineAccess`). The URL must be HTTP
 or HTTPS without embedded credentials. A non-loopback `http://` URL would send
 machine keys unencrypted, so adding a machine fails unless the server's
-`env.json` sets `BB_ALLOW_INSECURE_SERVER_URL=1` (trusted networks only). Its
+`env.json` sets `ROOM_ALLOW_INSECURE_SERVER_URL=1` (trusted networks only). Its
 install commands then pass the opt-in on, and the machine saves it in its own
 `env.json`. An unset URL falls back to
-`BB_EXTERNAL_URL`. The URL input appears when Manual is selected. An unset access provider selects
+`ROOM_EXTERNAL_URL`. The URL input appears when Manual is selected. An unset access provider selects
 bb connect, even when unpaired; Machines settings links to its setup. Choose
 Manual (`direct`) explicitly to use your own URL. An explicit provider must
 be installed and available. Configure these with `bb settings general
@@ -1323,12 +1323,12 @@ credentials and cover enrollment, HTTP, WebSocket, and runtime proxy requests.
 Direct grants omit headers. Legacy `machineCredential` configuration is translated
 into the corresponding request header when loading an existing machine.
 
-For machine enrollment, `BB_DATA_DIR` selects isolated machine state instead of
-`~/.bb-machines/<server-host>`. `bb machine enroll` refuses the default `~/.bb`
+For machine enrollment, `ROOM_DATA_DIR` selects isolated machine state instead of
+`~/.cloudroom-machines/<server-host>`. `bb machine enroll` refuses the default `~/.bb`
 directory and a conflicting host or server identity. Local `bb machine
-start|stop|uninstall --host-id <id>` treats `BB_DATA_DIR` (or `--data-dir`) as an
+start|stop|uninstall --host-id <id>` treats `ROOM_DATA_DIR` (or `--data-dir`) as an
 ownership assertion, not permission to act on arbitrary files: lifecycle commands
-require a canonical installer-owned directory under `~/.bb-machines` and verify
+require a canonical installer-owned directory under `~/.cloudroom-machines` and verify
 identity and service/process ownership. Optional `--server-url` asserts the server.
 Without an explicit directory, lifecycle commands locate the unique matching host.
 
@@ -1418,5 +1418,5 @@ Usage telemetry can be disabled in Settings → General → Privacy & diagnostic
 or with `room-cli settings general telemetryEnabled false`. The saved server-wide preference
 takes effect immediately and persists across restarts. SDK callers can use
 `system.updateGeneralSettings` with `telemetryEnabled`. `CLOUDROOM_TELEMETRY=false`,
-`BB_TELEMETRY=false`, or `DO_NOT_TRACK=1` always disables telemetry, even when the saved
+`ROOM_TELEMETRY=false`, or `DO_NOT_TRACK=1` always disables telemetry, even when the saved
 preference is enabled. Details: https://cloudroom.dev/privacy.

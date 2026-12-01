@@ -11,7 +11,7 @@ import {
   invalidateCachedThreadTabs,
   setCachedThreadTabs,
 } from "@/hooks/cache-owners/thread-tabs-cache-owner";
-import { BbHttpError, sdk } from "./sdk";
+import { RoomHttpError, sdk } from "./sdk";
 import {
   areFixedPanelTabsEquivalent,
   type FixedPanelTab,
@@ -141,7 +141,7 @@ async function readCurrentThreadTabs({
 
 function isThreadTabsConflict(error: unknown): boolean {
   return (
-    error instanceof BbHttpError &&
+    error instanceof RoomHttpError &&
     error.status === 409 &&
     error.code === "thread_tabs_conflict"
   );

@@ -46,9 +46,9 @@ function createServerRuntimeEnv(
   overrides: NodeJS.ProcessEnv = {},
 ): NodeJS.ProcessEnv {
   return {
-    BB_DATA_DIR: "/tmp/bb-data",
-    BB_HOST_DAEMON_PORT: "5555",
-    BB_SERVER_PORT: "4444",
+    ROOM_DATA_DIR: "/tmp/bb-data",
+    ROOM_HOST_DAEMON_PORT: "5555",
+    ROOM_SERVER_PORT: "4444",
     NODE_ENV: "development",
     OPENAI_API_KEY: "test-openai-key",
     ...overrides,
@@ -59,8 +59,8 @@ function createHostDaemonRuntimeEnv(
   overrides: NodeJS.ProcessEnv = {},
 ): NodeJS.ProcessEnv {
   return {
-    BB_HOST_DAEMON_PORT: "5555",
-    BB_SERVER_URL: "http://localhost:4444",
+    ROOM_HOST_DAEMON_PORT: "5555",
+    ROOM_SERVER_URL: "http://localhost:4444",
     NODE_ENV: "development",
     ...overrides,
   };
@@ -85,26 +85,23 @@ describe("packaged Cloudroom runtime", () => {
       BB_SERVER_HEADERS: '{"authorization":"bb-key"}',
       BB_THREAD_ID: "thr_bb",
       OPENAI_API_KEY: "provider-key",
-      BB_LOG_LEVEL: "debug",
+      ROOM_LOG_LEVEL: "debug",
     };
     applyPackagedDesktopRuntimeEnv({ env, homeDir: "/Users/tester" });
     expect(env).toMatchObject({
-      BB_DATA_DIR: path.normalize("/Users/tester/.gui-cloudroom"),
       ROOM_DATA_DIR: path.normalize("/Users/tester/.gui-cloudroom"),
-      BB_SERVER_PORT: "39886",
-      BB_HOST_DAEMON_PORT: "39887",
+      ROOM_SERVER_PORT: "39886",
       ROOM_HOST_DAEMON_PORT: "39887",
-      BB_SERVER_URL: "http://127.0.0.1:39886",
       ROOM_SERVER_URL: "http://127.0.0.1:39886",
-      BB_SERVER_BIND_HOST: "127.0.0.1",
+      ROOM_SERVER_BIND_HOST: "127.0.0.1",
       OPENAI_API_KEY: "provider-key",
-      BB_LOG_LEVEL: "debug",
+      ROOM_LOG_LEVEL: "debug",
     });
     for (const key of [
-      "BB_HOST_ID",
-      "BB_HOST_ENROLL_KEY",
-      "BB_SERVER_HEADERS",
-      "BB_THREAD_ID",
+      "ROOM_HOST_ID",
+      "ROOM_HOST_ENROLL_KEY",
+      "ROOM_SERVER_HEADERS",
+      "ROOM_THREAD_ID",
     ]) {
       expect(env[key]).toBeUndefined();
     }
@@ -122,10 +119,10 @@ describe("packaged Cloudroom runtime", () => {
     applyPackagedDesktopRuntimeEnv({ env, homeDir: "/Users/tester" });
     expect(env).toEqual(first);
     expect(env).toMatchObject({
-      BB_DATA_DIR: path.resolve("/Users/tester/cloudroom-test"),
-      BB_SERVER_PORT: "49886",
-      BB_HOST_DAEMON_PORT: "49887",
-      BB_SERVER_URL: "http://127.0.0.1:49886",
+      ROOM_DATA_DIR: path.resolve("/Users/tester/cloudroom-test"),
+      ROOM_SERVER_PORT: "49886",
+      ROOM_HOST_DAEMON_PORT: "49887",
+      ROOM_SERVER_URL: "http://127.0.0.1:49886",
     });
   });
 
@@ -151,11 +148,11 @@ describe("common config", () => {
           NODE_ENV: "production",
         },
         homeDir: "/Users/tester",
-      }).BB_DATA_DIR,
+      }).ROOM_DATA_DIR,
     ).toBe(path.normalize("/Users/tester/.gui-cloudroom"));
   });
 
-  it("requires repoRoot or BB_DATA_DIR for development data dir resolution", () => {
+  it("requires repoRoot or ROOM_DATA_DIR for development data dir resolution", () => {
     expect(() =>
       loadCommonConfig({
         env: {
@@ -163,7 +160,7 @@ describe("common config", () => {
         },
         homeDir: "/Users/tester",
       }),
-    ).toThrow("repoRoot is required to resolve development BB_DATA_DIR");
+    ).toThrow("repoRoot is required to resolve development ROOM_DATA_DIR");
   });
 
   it("resolves development defaults from the checkout instance", () => {
@@ -177,18 +174,18 @@ describe("common config", () => {
         },
         homeDir,
         repoRoot,
-      }).BB_DATA_DIR,
+      }).ROOM_DATA_DIR,
     ).toBe(path.normalize("/Users/tester/.gui-cloudroom-dev/src-bb-9039de53a76a"));
   });
 
-  it("expands home-directory overrides for BB_DATA_DIR", () => {
+  it("expands home-directory overrides for ROOM_DATA_DIR", () => {
     expect(
       loadCommonConfig({
         env: {
-          BB_DATA_DIR: "~/custom-bb",
+          ROOM_DATA_DIR: "~/custom-bb",
           NODE_ENV: "production",
         },
-      }).BB_DATA_DIR,
+      }).ROOM_DATA_DIR,
     ).toBe(path.join(os.homedir(), "custom-bb"));
   });
 
@@ -198,34 +195,34 @@ describe("common config", () => {
       expect(
         loadCommonConfig({
           env: {
-            BB_DATA_DIR: "~\\custom-bb",
+            ROOM_DATA_DIR: "~\\custom-bb",
             NODE_ENV: "production",
           },
-        }).BB_DATA_DIR,
+        }).ROOM_DATA_DIR,
       ).toBe(path.join(os.homedir(), "custom-bb"));
     },
   );
 
-  it("rejects whitespace-only BB_DATA_DIR overrides", () => {
+  it("rejects whitespace-only ROOM_DATA_DIR overrides", () => {
     expect(() =>
       loadCommonConfig({
         env: {
-          BB_DATA_DIR: "   ",
+          ROOM_DATA_DIR: "   ",
           NODE_ENV: "production",
         },
       }),
-    ).toThrow("BB_DATA_DIR must not be empty");
+    ).toThrow("ROOM_DATA_DIR must not be empty");
   });
 
-  it("rejects unsupported BB_LOG_LEVEL overrides", () => {
+  it("rejects unsupported ROOM_LOG_LEVEL overrides", () => {
     expect(() =>
       loadCommonConfig({
         env: {
-          BB_LOG_LEVEL: "bogus",
+          ROOM_LOG_LEVEL: "bogus",
           NODE_ENV: "production",
         },
       }),
-    ).toThrow(/BB_LOG_LEVEL/u);
+    ).toThrow(/ROOM_LOG_LEVEL/u);
   });
 });
 
@@ -235,7 +232,7 @@ describe("data-dir helpers", () => {
       resolveConfiguredDataDir({
         defaultDataDir: path.join(os.homedir(), ".bb"),
         env: {
-          BB_DATA_DIR: "~",
+          ROOM_DATA_DIR: "~",
         },
         homeDir: os.homedir(),
       }),
@@ -247,11 +244,11 @@ describe("data-dir helpers", () => {
       resolveConfiguredDataDir({
         defaultDataDir: path.join(os.homedir(), ".bb"),
         env: {
-          BB_DATA_DIR: " ",
+          ROOM_DATA_DIR: " ",
         },
         homeDir: os.homedir(),
       }),
-    ).toThrow("BB_DATA_DIR must not be empty");
+    ).toThrow("ROOM_DATA_DIR must not be empty");
   });
 
   it("resolves development defaults from the current checkout instance", () => {
@@ -284,13 +281,13 @@ describe("port helpers", () => {
   it("accepts the TCP port boundary values", () => {
     expect(
       parsePortValue({
-        name: "BB_SERVER_PORT",
+        name: "ROOM_SERVER_PORT",
         rawPort: "1",
       }),
     ).toBe(1);
     expect(
       parsePortValue({
-        name: "BB_SERVER_PORT",
+        name: "ROOM_SERVER_PORT",
         rawPort: "65535",
       }),
     ).toBe(65_535);
@@ -312,10 +309,10 @@ describe("port helpers", () => {
     ]) {
       expect(() =>
         parsePortValue({
-          name: "BB_SERVER_PORT",
+          name: "ROOM_SERVER_PORT",
           rawPort,
         }),
-      ).toThrow("BB_SERVER_PORT must be a valid TCP port");
+      ).toThrow("ROOM_SERVER_PORT must be a valid TCP port");
     }
   });
 
@@ -324,7 +321,7 @@ describe("port helpers", () => {
       resolvePortFromEnv({
         defaultPort: 4444,
         env: {},
-        name: "BB_SERVER_PORT",
+        name: "ROOM_SERVER_PORT",
       }),
     ).toBe(4444);
 
@@ -332,32 +329,32 @@ describe("port helpers", () => {
       resolvePortFromEnv({
         defaultPort: 4444,
         env: {
-          BB_SERVER_PORT: "",
+          ROOM_SERVER_PORT: "",
         },
-        name: "BB_SERVER_PORT",
+        name: "ROOM_SERVER_PORT",
       }),
-    ).toThrow("BB_SERVER_PORT must be a valid TCP port");
+    ).toThrow("ROOM_SERVER_PORT must be a valid TCP port");
   });
 
   it("rejects whitespace-padded port env values through every port loader path", () => {
     expect(() =>
       loadServerPortConfig({
         env: {
-          BB_SERVER_PORT: " 4444",
+          ROOM_SERVER_PORT: " 4444",
           NODE_ENV: "development",
         },
       }),
-    ).toThrow("BB_SERVER_PORT must be a valid TCP port");
+    ).toThrow("ROOM_SERVER_PORT must be a valid TCP port");
 
     expect(() =>
       resolvePortFromEnv({
         defaultPort: 4444,
         env: {
-          BB_SERVER_PORT: " 4444",
+          ROOM_SERVER_PORT: " 4444",
         },
-        name: "BB_SERVER_PORT",
+        name: "ROOM_SERVER_PORT",
       }),
-    ).toThrow("BB_SERVER_PORT must be a valid TCP port");
+    ).toThrow("ROOM_SERVER_PORT must be a valid TCP port");
 
     expect(() =>
       loadCliConfig({
@@ -371,28 +368,28 @@ describe("consumer-specific config", () => {
   it("builds server config from explicit runtime env", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_APP_URL: undefined,
-        BB_APP_VERSION: undefined,
-        BB_EXTERNAL_URL: undefined,
-        BB_FF_PLACEHOLDER: undefined,
-        BB_INFERENCE: undefined,
-        BB_INFERENCE_FALLBACK: undefined,
-        BB_TRANSCRIPTION: undefined,
+        ROOM_APP_URL: undefined,
+        ROOM_APP_VERSION: undefined,
+        ROOM_EXTERNAL_URL: undefined,
+        ROOM_FF_PLACEHOLDER: undefined,
+        ROOM_INFERENCE: undefined,
+        ROOM_INFERENCE_FALLBACK: undefined,
+        ROOM_TRANSCRIPTION: undefined,
       }),
     });
 
-    expect(serverConfig.BB_SERVER_PORT).toBe(4444);
-    expect(serverConfig.BB_HOST_DAEMON_PORT).toBe(5555);
+    expect(serverConfig.ROOM_SERVER_PORT).toBe(4444);
+    expect(serverConfig.ROOM_HOST_DAEMON_PORT).toBe(5555);
     expect(serverConfig.databasePath).toBe(
       path.resolve("/tmp/bb-data/cloudroom.db"),
     );
-    expect(serverConfig.BB_APP_URL).toBe("");
-    expect(serverConfig.BB_APP_SURFACE).toBe("web");
-    expect(serverConfig.BB_APP_VERSION).toBe("0.0.0-dev");
-    expect(serverConfig.BB_EXTERNAL_URL).toBe("");
-    expect(serverConfig.BB_INFERENCE).toBe("codex/gpt-5.6-luna");
-    expect(serverConfig.BB_INFERENCE_FALLBACK).toBe("codex/gpt-5.6-luna");
-    expect(serverConfig.BB_TRANSCRIPTION).toBe("codex/gpt-transcribe");
+    expect(serverConfig.ROOM_APP_URL).toBe("");
+    expect(serverConfig.ROOM_APP_SURFACE).toBe("web");
+    expect(serverConfig.ROOM_APP_VERSION).toBe("0.0.0-dev");
+    expect(serverConfig.ROOM_EXTERNAL_URL).toBe("");
+    expect(serverConfig.ROOM_INFERENCE).toBe("codex/gpt-5.6-luna");
+    expect(serverConfig.ROOM_INFERENCE_FALLBACK).toBe("codex/gpt-5.6-luna");
+    expect(serverConfig.ROOM_TRANSCRIPTION).toBe("codex/gpt-transcribe");
     expect(serverConfig.OPENAI_API_KEY).toBe("test-openai-key");
     expect(serverConfig.featureFlags).toEqual({
       placeholder: false,
@@ -403,50 +400,50 @@ describe("consumer-specific config", () => {
   it("carries the launcher's server launch id only when it is set", () => {
     expect(
       loadServerConfig({
-        env: createServerRuntimeEnv({ BB_SERVER_LAUNCH_ID: undefined }),
+        env: createServerRuntimeEnv({ ROOM_SERVER_LAUNCH_ID: undefined }),
       }),
-    ).not.toHaveProperty("BB_SERVER_LAUNCH_ID");
+    ).not.toHaveProperty("ROOM_SERVER_LAUNCH_ID");
     expect(
       loadServerConfig({
-        env: createServerRuntimeEnv({ BB_SERVER_LAUNCH_ID: "launch-123" }),
-      }).BB_SERVER_LAUNCH_ID,
+        env: createServerRuntimeEnv({ ROOM_SERVER_LAUNCH_ID: "launch-123" }),
+      }).ROOM_SERVER_LAUNCH_ID,
     ).toBe("launch-123");
   });
 
   it("defaults the server bind host to loopback", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_SERVER_BIND_HOST: undefined,
+        ROOM_SERVER_BIND_HOST: undefined,
       }),
     });
 
-    expect(serverConfig.BB_SERVER_BIND_HOST).toBe("127.0.0.1");
+    expect(serverConfig.ROOM_SERVER_BIND_HOST).toBe("127.0.0.1");
   });
 
   it("honors an explicit wildcard server bind host", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_SERVER_BIND_HOST: "0.0.0.0",
+        ROOM_SERVER_BIND_HOST: "0.0.0.0",
       }),
     });
 
-    expect(serverConfig.BB_SERVER_BIND_HOST).toBe("0.0.0.0");
+    expect(serverConfig.ROOM_SERVER_BIND_HOST).toBe("0.0.0.0");
   });
 
   it("rejects an unsupported server bind host", () => {
     expect(() =>
       loadServerConfig({
         env: createServerRuntimeEnv({
-          BB_SERVER_BIND_HOST: "localhost",
+          ROOM_SERVER_BIND_HOST: "localhost",
         }),
       }),
-    ).toThrow(/BB_SERVER_BIND_HOST/u);
+    ).toThrow(/ROOM_SERVER_BIND_HOST/u);
   });
 
   it("parses the placeholder feature flag from env", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_FF_PLACEHOLDER: "true",
+        ROOM_FF_PLACEHOLDER: "true",
       }),
     });
 
@@ -456,7 +453,7 @@ describe("consumer-specific config", () => {
   it("parses the timeline window event budget from env", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_FF_TIMELINE_WINDOW_EVENT_BUDGET: "4000",
+        ROOM_FF_TIMELINE_WINDOW_EVENT_BUDGET: "4000",
       }),
     });
 
@@ -467,7 +464,7 @@ describe("consumer-specific config", () => {
     expect(() =>
       loadServerConfig({
         env: createServerRuntimeEnv({
-          BB_FF_TIMELINE_WINDOW_EVENT_BUDGET: "0",
+          ROOM_FF_TIMELINE_WINDOW_EVENT_BUDGET: "0",
         }),
       }),
     ).toThrow(/positive integer/);
@@ -477,64 +474,64 @@ describe("consumer-specific config", () => {
     expect(() =>
       loadServerConfig({
         env: createServerRuntimeEnv({
-          BB_FF_PLACEHOLDER: "not-bool",
+          ROOM_FF_PLACEHOLDER: "not-bool",
         }),
       }),
-    ).toThrow(/BB_FF_PLACEHOLDER/u);
+    ).toThrow(/ROOM_FF_PLACEHOLDER/u);
   });
 
-  it("uses 0.0.0-dev as the default BB_APP_VERSION in production", () => {
+  it("uses 0.0.0-dev as the default ROOM_APP_VERSION in production", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_APP_VERSION: undefined,
+        ROOM_APP_VERSION: undefined,
         NODE_ENV: "production",
       }),
     });
 
-    expect(serverConfig.BB_APP_VERSION).toBe("0.0.0-dev");
+    expect(serverConfig.ROOM_APP_VERSION).toBe("0.0.0-dev");
   });
 
-  it("honors an explicit BB_APP_VERSION env override", () => {
+  it("honors an explicit ROOM_APP_VERSION env override", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_APP_VERSION: "0.1.2",
+        ROOM_APP_VERSION: "0.1.2",
         NODE_ENV: "production",
       }),
     });
 
-    expect(serverConfig.BB_APP_VERSION).toBe("0.1.2");
+    expect(serverConfig.ROOM_APP_VERSION).toBe("0.1.2");
   });
 
   it("parses the internal app surface marker for server telemetry", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_APP_SURFACE: "desktop",
+        ROOM_APP_SURFACE: "desktop",
         NODE_ENV: "production",
       }),
     });
 
-    expect(serverConfig.BB_APP_SURFACE).toBe("desktop");
+    expect(serverConfig.ROOM_APP_SURFACE).toBe("desktop");
 
     expect(() =>
       loadServerConfig({
         env: createServerRuntimeEnv({
-          BB_APP_SURFACE: "mobile",
+          ROOM_APP_SURFACE: "mobile",
           NODE_ENV: "production",
         }),
       }),
-    ).toThrow("BB_APP_SURFACE must be one of desktop, web");
+    ).toThrow("ROOM_APP_SURFACE must be one of desktop, web");
   });
 
   it("lets tooling read the server port without validating unrelated server env", () => {
     const serverPortConfig = loadServerPortConfig({
       env: {
-        BB_EXTERNAL_URL: "not-a-url",
-        BB_SERVER_PORT: "4444",
+        ROOM_EXTERNAL_URL: "not-a-url",
+        ROOM_SERVER_PORT: "4444",
         NODE_ENV: "development",
       },
     });
 
-    expect(serverPortConfig.BB_SERVER_PORT).toBe(4444);
+    expect(serverPortConfig.ROOM_SERVER_PORT).toBe(4444);
   });
 
   it("validates server port env at loader call time", () => {
@@ -544,14 +541,14 @@ describe("consumer-specific config", () => {
           NODE_ENV: "development",
         },
       }),
-    ).toThrow(/BB_SERVER_PORT/u);
+    ).toThrow(/ROOM_SERVER_PORT/u);
   });
 
   it("derives the database path from data dir without validating unrelated server env", () => {
     const databaseConfig = loadDatabaseConfig({
       env: {
-        BB_DATA_DIR: "/tmp/bb-data",
-        BB_EXTERNAL_URL: "not-a-url",
+        ROOM_DATA_DIR: "/tmp/bb-data",
+        ROOM_EXTERNAL_URL: "not-a-url",
         NODE_ENV: "development",
       },
     });
@@ -561,57 +558,56 @@ describe("consumer-specific config", () => {
     );
   });
 
-  it("requires provider/model format for BB_INFERENCE", () => {
+  it("requires provider/model format for ROOM_INFERENCE", () => {
     expect(() =>
       loadServerConfig({
         env: createServerRuntimeEnv({
-          BB_INFERENCE: "gpt-4o-mini",
+          ROOM_INFERENCE: "gpt-4o-mini",
         }),
       }),
-    ).toThrow(/BB_INFERENCE/u);
+    ).toThrow(/ROOM_INFERENCE/u);
   });
 
-  it("requires provider/model format for BB_INFERENCE_FALLBACK", () => {
+  it("requires provider/model format for ROOM_INFERENCE_FALLBACK", () => {
     expect(() =>
       loadServerConfig({
         env: createServerRuntimeEnv({
-          BB_INFERENCE_FALLBACK: "gpt-5.4-mini",
+          ROOM_INFERENCE_FALLBACK: "gpt-5.4-mini",
         }),
       }),
-    ).toThrow(/BB_INFERENCE_FALLBACK/u);
+    ).toThrow(/ROOM_INFERENCE_FALLBACK/u);
   });
 
   it("loads an explicit inference fallback model", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_INFERENCE_FALLBACK: "anthropic/claude-haiku-4-5",
+        ROOM_INFERENCE_FALLBACK: "anthropic/claude-haiku-4-5",
       }),
     });
 
-    expect(serverConfig.BB_INFERENCE_FALLBACK).toBe(
+    expect(serverConfig.ROOM_INFERENCE_FALLBACK).toBe(
       "anthropic/claude-haiku-4-5",
     );
   });
 
-  it("requires provider/model format for BB_TRANSCRIPTION", () => {
+  it("requires provider/model format for ROOM_TRANSCRIPTION", () => {
     expect(() =>
       loadServerConfig({
         env: createServerRuntimeEnv({
-          BB_TRANSCRIPTION: "gpt-4o-mini-transcribe",
+          ROOM_TRANSCRIPTION: "gpt-4o-mini-transcribe",
         }),
       }),
-    ).toThrow(/BB_TRANSCRIPTION/u);
+    ).toThrow(/ROOM_TRANSCRIPTION/u);
   });
 
   it("requires a valid server URL for the daemon and CLI", () => {
     const env = createHostDaemonRuntimeEnv({
-      BB_SERVER_URL: "http://localhost:9999",
       ROOM_SERVER_URL: "http://localhost:9999",
     });
     const hostDaemonConfig = loadHostDaemonConnectionConfig({ env });
     const cliConfig = loadCliConfig({ env });
 
-    expect(hostDaemonConfig.BB_SERVER_URL).toBe("http://localhost:9999");
+    expect(hostDaemonConfig.ROOM_SERVER_URL).toBe("http://localhost:9999");
     expect(cliConfig.ROOM_SERVER_URL).toBe("http://localhost:9999");
 
     expect(() =>
@@ -621,13 +617,12 @@ describe("consumer-specific config", () => {
 
   it("normalizes server URL whitespace consistently for the daemon and CLI", () => {
     const env = createHostDaemonRuntimeEnv({
-      BB_SERVER_URL: " http://localhost:9999 ",
       ROOM_SERVER_URL: " http://localhost:9999 ",
     });
     const hostDaemonConfig = loadHostDaemonConnectionConfig({ env });
     const cliConfig = loadCliConfig({ env });
 
-    expect(hostDaemonConfig.BB_SERVER_URL).toBe("http://localhost:9999");
+    expect(hostDaemonConfig.ROOM_SERVER_URL).toBe("http://localhost:9999");
     expect(cliConfig.ROOM_SERVER_URL).toBe("http://localhost:9999");
 
     expect(() => loadCliConfig({ env: { ROOM_SERVER_URL: "   " } })).toThrow(
@@ -638,63 +633,63 @@ describe("consumer-specific config", () => {
   it("validates host-daemon connection config without requiring data dir", () => {
     const hostDaemonConfig = loadHostDaemonConnectionConfig({
       env: {
-        BB_HOST_DAEMON_PORT: "3999",
-        BB_SERVER_URL: "http://localhost:9999",
+        ROOM_HOST_DAEMON_PORT: "3999",
+        ROOM_SERVER_URL: "http://localhost:9999",
         NODE_ENV: "development",
       },
     });
 
-    expect(hostDaemonConfig.BB_SERVER_URL).toBe("http://localhost:9999");
-    expect(hostDaemonConfig.BB_HOST_DAEMON_PORT).toBe(3999);
+    expect(hostDaemonConfig.ROOM_SERVER_URL).toBe("http://localhost:9999");
+    expect(hostDaemonConfig.ROOM_HOST_DAEMON_PORT).toBe(3999);
   });
 
   it("validates explicit host-daemon ports with the shared port validator", () => {
     expect(() =>
       loadHostDaemonConnectionConfig({
         env: {
-          BB_SERVER_URL: "http://localhost:9999",
+          ROOM_SERVER_URL: "http://localhost:9999",
           NODE_ENV: "development",
         },
         hostDaemonPort: 0,
       }),
-    ).toThrow("BB_HOST_DAEMON_PORT must be a valid TCP port");
+    ).toThrow("ROOM_HOST_DAEMON_PORT must be a valid TCP port");
   });
 
   it("builds full host-daemon config when the daemon entrypoint owns data dir", () => {
     const hostDaemonConfig = loadHostDaemonConfig({
       env: {
-        BB_DATA_DIR: "/tmp/bb-data",
-        BB_HOST_DAEMON_PORT: "3999",
-        BB_SERVER_URL: "http://localhost:9999",
+        ROOM_DATA_DIR: "/tmp/bb-data",
+        ROOM_HOST_DAEMON_PORT: "3999",
+        ROOM_SERVER_URL: "http://localhost:9999",
         NODE_ENV: "development",
       },
     });
 
-    expect(hostDaemonConfig.BB_DATA_DIR).toBe(path.resolve("/tmp/bb-data"));
-    expect(hostDaemonConfig.BB_SERVER_URL).toBe("http://localhost:9999");
-    expect(hostDaemonConfig.BB_HOST_DAEMON_PORT).toBe(3999);
+    expect(hostDaemonConfig.ROOM_DATA_DIR).toBe(path.resolve("/tmp/bb-data"));
+    expect(hostDaemonConfig.ROOM_SERVER_URL).toBe("http://localhost:9999");
+    expect(hostDaemonConfig.ROOM_HOST_DAEMON_PORT).toBe(3999);
   });
 
   it("builds host-daemon start config from full config when data dir is not provided", () => {
     const hostDaemonStartConfig = loadHostDaemonStartConfig({
       env: {
-        BB_DATA_DIR: "/tmp/bb-data",
-        BB_HOST_DAEMON_PORT: "3999",
-        BB_SERVER_URL: "http://localhost:9999",
+        ROOM_DATA_DIR: "/tmp/bb-data",
+        ROOM_HOST_DAEMON_PORT: "3999",
+        ROOM_SERVER_URL: "http://localhost:9999",
         NODE_ENV: "development",
       },
     });
 
     expect(hostDaemonStartConfig.dataDir).toBe(path.resolve("/tmp/bb-data"));
-    expect(hostDaemonStartConfig.connectionConfig.BB_SERVER_URL).toBe(
+    expect(hostDaemonStartConfig.connectionConfig.ROOM_SERVER_URL).toBe(
       "http://localhost:9999",
     );
-    expect(hostDaemonStartConfig.connectionConfig.BB_HOST_DAEMON_PORT).toBe(
+    expect(hostDaemonStartConfig.connectionConfig.ROOM_HOST_DAEMON_PORT).toBe(
       3999,
     );
   });
 
-  it("builds logger config from an explicit data dir without resolving BB_DATA_DIR", () => {
+  it("builds logger config from an explicit data dir without resolving ROOM_DATA_DIR", () => {
     const loggerConfig = loadLoggerConfig({
       dataDir: "/tmp/logger-data",
       env: {
@@ -702,8 +697,8 @@ describe("consumer-specific config", () => {
       },
     });
 
-    expect(loggerConfig.BB_DATA_DIR).toBe("/tmp/logger-data");
-    expect(loggerConfig.BB_LOG_LEVEL).toBe("debug");
+    expect(loggerConfig.ROOM_DATA_DIR).toBe("/tmp/logger-data");
+    expect(loggerConfig.ROOM_LOG_LEVEL).toBe("debug");
   });
 
   it("defaults CLI connection to Cloudroom even inside official BB", () => {
@@ -737,65 +732,65 @@ describe("consumer-specific config", () => {
   it("allows app and external URLs to be omitted in production server config", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_APP_URL: undefined,
-        BB_EXTERNAL_URL: undefined,
+        ROOM_APP_URL: undefined,
+        ROOM_EXTERNAL_URL: undefined,
         NODE_ENV: "production",
       }),
     });
 
-    expect(serverConfig.BB_APP_URL).toBe("");
-    expect(serverConfig.BB_EXTERNAL_URL).toBe("");
+    expect(serverConfig.ROOM_APP_URL).toBe("");
+    expect(serverConfig.ROOM_EXTERNAL_URL).toBe("");
   });
 
   it("validates app and external URLs independently", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({
-        BB_APP_URL: "https://app.example.test",
-        BB_EXTERNAL_URL: "https://external.example.test",
+        ROOM_APP_URL: "https://app.example.test",
+        ROOM_EXTERNAL_URL: "https://external.example.test",
         NODE_ENV: "production",
       }),
     });
 
-    expect(serverConfig.BB_APP_URL).toBe("https://app.example.test");
-    expect(serverConfig.BB_EXTERNAL_URL).toBe("https://external.example.test");
+    expect(serverConfig.ROOM_APP_URL).toBe("https://app.example.test");
+    expect(serverConfig.ROOM_EXTERNAL_URL).toBe("https://external.example.test");
 
     expect(() =>
       loadServerConfig({
         env: createServerRuntimeEnv({
-          BB_APP_URL: "not-a-url",
+          ROOM_APP_URL: "not-a-url",
           NODE_ENV: "production",
         }),
       }),
-    ).toThrow(/BB_APP_URL/u);
+    ).toThrow(/ROOM_APP_URL/u);
 
     expect(() =>
       loadServerConfig({
         env: createServerRuntimeEnv({
-          BB_APP_URL: "https://app.example.test",
-          BB_EXTERNAL_URL: "not-a-url",
+          ROOM_APP_URL: "https://app.example.test",
+          ROOM_EXTERNAL_URL: "not-a-url",
           NODE_ENV: "production",
         }),
       }),
-    ).toThrow(/BB_EXTERNAL_URL/u);
+    ).toThrow(/ROOM_EXTERNAL_URL/u);
   });
 
   it("reads dev app host from its dedicated config scope", () => {
     const devAppConfig = loadDevAppConfig({
       env: {
-        BB_DEV_APP_HOST: "0.0.0.0",
+        ROOM_DEV_APP_HOST: "0.0.0.0",
         NODE_ENV: "development",
       },
     });
 
-    expect(devAppConfig.BB_DEV_APP_HOST).toBe("0.0.0.0");
-    expect(devAppConfig.BB_DEV_APP_PORT).toBeUndefined();
+    expect(devAppConfig.ROOM_DEV_APP_HOST).toBe("0.0.0.0");
+    expect(devAppConfig.ROOM_DEV_APP_PORT).toBeUndefined();
   });
 
   it("builds app Vite dev config from the app dev entrypoint scope", () => {
     const defaultViteDevConfig = loadViteDevConfig({
       env: {
-        BB_DEV_APP_PORT: "4173",
-        BB_SERVER_PORT: "4444",
+        ROOM_DEV_APP_PORT: "4173",
+        ROOM_SERVER_PORT: "4444",
         NODE_ENV: "development",
       },
     });
@@ -809,9 +804,9 @@ describe("consumer-specific config", () => {
 
     const explicitViteDevConfig = loadViteDevConfig({
       env: {
-        BB_DEV_APP_HOST: "0.0.0.0",
-        BB_DEV_APP_PORT: "4173",
-        BB_SERVER_PORT: "4444",
+        ROOM_DEV_APP_HOST: "0.0.0.0",
+        ROOM_DEV_APP_PORT: "4173",
+        ROOM_SERVER_PORT: "4444",
         NODE_ENV: "development",
       },
     });
@@ -823,55 +818,55 @@ describe("consumer-specific config", () => {
     expect(() =>
       loadViteDevConfig({
         env: {
-          BB_SERVER_PORT: "4444",
+          ROOM_SERVER_PORT: "4444",
           NODE_ENV: "development",
         },
       }),
-    ).toThrow("BB_DEV_APP_PORT is required to run the app dev server");
+    ).toThrow("ROOM_DEV_APP_PORT is required to run the app dev server");
   });
 
   it("parses optional host-daemon entrypoint env vars in one place", () => {
     const hostDaemonEntrypointConfig = loadHostDaemonEntrypointConfig({
       env: {
-        BB_BRIDGE_DIR: " /tmp/bridges ",
-        BB_CLI_DIR: " /tmp/bb-bin ",
-        BB_HOST_ENROLL_KEY: " enroll-token ",
-        BB_HOST_DAEMON_AUTO_UPDATE: "true",
-        BB_HOST_ID: " host-123 ",
-        BB_HOST_NAME: " host-123 ",
+        ROOM_BRIDGE_DIR: " /tmp/bridges ",
+        ROOM_CLI_DIR: " /tmp/bb-bin ",
+        ROOM_HOST_ENROLL_KEY: " enroll-token ",
+        ROOM_HOST_DAEMON_AUTO_UPDATE: "true",
+        ROOM_HOST_ID: " host-123 ",
+        ROOM_HOST_NAME: " host-123 ",
       },
     });
 
     expect(hostDaemonEntrypointConfig).toEqual({
-      BB_BRIDGE_DIR: "/tmp/bridges",
-      BB_CLI_DIR: "/tmp/bb-bin",
-      BB_HOST_ENROLL_KEY: "enroll-token",
-      BB_HOST_DAEMON_AUTO_UPDATE: true,
-      BB_HOST_ID: "host-123",
-      BB_HOST_NAME: "host-123",
+      ROOM_BRIDGE_DIR: "/tmp/bridges",
+      ROOM_CLI_DIR: "/tmp/bb-bin",
+      ROOM_HOST_ENROLL_KEY: "enroll-token",
+      ROOM_HOST_DAEMON_AUTO_UPDATE: true,
+      ROOM_HOST_ID: "host-123",
+      ROOM_HOST_NAME: "host-123",
     });
   });
 
   it("drops empty optional host-daemon entrypoint env vars", () => {
     const hostDaemonEntrypointConfig = loadHostDaemonEntrypointConfig({
       env: {
-        BB_BRIDGE_DIR: "",
-        BB_CLI_DIR: "   ",
-        BB_HOST_ENROLL_KEY: " ",
-        BB_HOST_NAME: "",
+        ROOM_BRIDGE_DIR: "",
+        ROOM_CLI_DIR: "   ",
+        ROOM_HOST_ENROLL_KEY: " ",
+        ROOM_HOST_NAME: "",
       },
     });
 
     expect(hostDaemonEntrypointConfig).toEqual({});
   });
 
-  it("honors CLOUDROOM_TELEMETRY and DO_NOT_TRACK alongside BB_TELEMETRY", () => {
-    expect(loadServerConfig({ env: createServerRuntimeEnv() }).BB_TELEMETRY).toBe(true);
-    expect(loadServerConfig({ env: createServerRuntimeEnv({ CLOUDROOM_TELEMETRY: "false" }) }).BB_TELEMETRY).toBe(false);
-    expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "1" }) }).BB_TELEMETRY).toBe(false);
-    expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "true" }) }).BB_TELEMETRY).toBe(false);
-    expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "0" }) }).BB_TELEMETRY).toBe(true);
-    expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "" }) }).BB_TELEMETRY).toBe(true);
+  it("honors CLOUDROOM_TELEMETRY and DO_NOT_TRACK alongside ROOM_TELEMETRY", () => {
+    expect(loadServerConfig({ env: createServerRuntimeEnv() }).ROOM_TELEMETRY).toBe(true);
+    expect(loadServerConfig({ env: createServerRuntimeEnv({ CLOUDROOM_TELEMETRY: "false" }) }).ROOM_TELEMETRY).toBe(false);
+    expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "1" }) }).ROOM_TELEMETRY).toBe(false);
+    expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "true" }) }).ROOM_TELEMETRY).toBe(false);
+    expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "0" }) }).ROOM_TELEMETRY).toBe(true);
+    expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "" }) }).ROOM_TELEMETRY).toBe(true);
   });
 });
 
@@ -879,7 +874,7 @@ describe("provider model config", () => {
   it("parses provider/model values", () => {
     expect(
       parseProviderModelConfig({
-        name: "BB_INFERENCE",
+        name: "ROOM_INFERENCE",
         value: "codex/gpt-5.4-mini",
       }),
     ).toEqual({
@@ -892,10 +887,10 @@ describe("provider model config", () => {
     for (const value of ["gpt-4o-mini", "/gpt-4o-mini", "openai/", "a/b/c"]) {
       expect(() =>
         parseProviderModelConfig({
-          name: "BB_INFERENCE",
+          name: "ROOM_INFERENCE",
           value,
         }),
-      ).toThrow(/BB_INFERENCE/u);
+      ).toThrow(/ROOM_INFERENCE/u);
     }
   });
 });

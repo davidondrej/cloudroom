@@ -25,6 +25,13 @@ const splitSchema = z.object({
   top: z.array(z.object({ id: z.string(), name: z.string(), credits: z.number(), points: z.array(z.number()).optional() })),
 });
 type CreditSplit = z.infer<typeof splitSchema>;
+const breakdownSchema = z.object({
+  since: z.string(),
+  total: z.number(),
+  categories: z.array(z.object({ key: z.string(), name: z.string(), credits: z.number() })),
+  idleBurn: z.number().nullable(),
+});
+type CreditBreakdown = z.infer<typeof breakdownSchema>;
 const waveSchema = z.object({
   start: z.string(),
   hours: z.array(z.object({ credits: z.number(), top: z.array(z.object({ name: z.string(), credits: z.number() })) })),
@@ -34,6 +41,7 @@ const waveSchema = z.object({
   standouts24h: z.array(z.object({ at: z.number(), name: z.string(), credits: z.number() })),
   // Missing from older websites, and until the thread-split SQL is applied: then the wave stays one lime layer.
   split: z.object({ "24h": splitSchema, "7d": splitSchema, "30d": splitSchema }).optional(),
+  breakdown: z.object({ "24h": breakdownSchema, "7d": breakdownSchema, "30d": breakdownSchema }).optional(),
 });
 export type CreditsWave = z.infer<typeof waveSchema>;
 /** Per account, so a sign-out or account switch never shows the last account's threads. */
@@ -180,6 +188,57 @@ export function CreditBlocks({ split, from }: { split: CreditSplit; from: number
   );
 }
 
+const BREAKDOWN_ROW = "grid grid-cols-[9.5rem_1fr_4.75rem_3rem] items-center gap-3.5";
+
+/** Credits split by category (Threads, Subagents, Loops, DeepAPI, GPU, etc.) plus idle burn as a subset note. */
+export function CreditBreakdownList({ breakdown, from }: { breakdown: CreditBreakdown; from: number }) {
+  const top = breakdown.categories[0]?.credits ?? 0;
+  if (!top || breakdown.total <= 0) return null;
+  const idle = breakdown.idleBurn !== null && Math.round(breakdown.idleBurn) > 0 ? breakdown.idleBurn : null;
+  const scale = Math.max(top, idle ?? 0);
+  return (
+    <div className="pt-1">
+      <div role="list" aria-label="Credits by category">
+        <div className={cn(BREAKDOWN_ROW, "h-7 text-[11px] text-muted-foreground")}>
+          <span>
+            {Date.parse(breakdown.since) > from + 60_000
+              ? `Breakdown since ${new Date(breakdown.since).toLocaleDateString("en-US", { month: "short", day: "numeric" })}`
+              : "Breakdown"}
+          </span>
+          <span>Share</span>
+          <span className="text-right">Credits</span>
+          <span />
+        </div>
+        {breakdown.categories.map((item, index) => (
+          <div key={item.key} role="listitem" className={cn(BREAKDOWN_ROW, "h-8 border-t border-border font-mono text-xs")}>
+            <span className="truncate text-foreground" title={item.name}>{item.name}</span>
+            <span className="h-2.5 bg-surface-recessed">
+              <span className={cn("block h-full", index === 0 ? "bg-primary" : "bg-muted-foreground/60")} style={{ width: `${Math.max(0.4, (item.credits / scale) * 100)}%` }} />
+            </span>
+            <span className="text-right text-foreground tabular-nums">{n(item.credits)}</span>
+            <span className="text-right text-muted-foreground tabular-nums">{percent(item.credits, breakdown.total)}</span>
+          </div>
+        ))}
+        {idle !== null ? (
+          <div role="listitem" title="Part of sandbox credits above: CPU used while no agent was working" className={cn(BREAKDOWN_ROW, "h-8 border-t border-dashed border-border font-mono text-xs")}>
+            <span className="truncate text-muted-foreground">Idle burn</span>
+            <span className="h-2.5 bg-surface-recessed">
+              <span className="block h-full bg-amber-500/70" style={{ width: `${Math.max(0.4, (idle / scale) * 100)}%` }} />
+            </span>
+            <span className="text-right text-muted-foreground tabular-nums">~{n(idle)}</span>
+            <span className="text-right text-muted-foreground tabular-nums">{percent(idle, breakdown.total)}</span>
+          </div>
+        ) : null}
+      </div>
+      {idle !== null ? (
+        <p className="mt-1.5 text-[11px] text-muted-foreground">
+          Idle burn is part of sandbox credits above — CPU used while no agent worked.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 export function CreditsUsageSection() {
   const account = useCloudroomAccount().data, accountId = account?.account?.id ?? "";
   const [range, setRange] = useState<Range>("30d");
@@ -187,7 +246,7 @@ export function CreditsUsageSection() {
   const wave = query.data;
   if (!accountId) return null;
   if (!wave) return <p className="text-sm text-muted-foreground">{query.isPending ? "Loading…" : query.isError ? "Couldn't load Cloud Credits." : "No Cloud Credits data yet."}</p>;
-  const usage = account?.planUsage, points = rangeOf(wave, range).points, split = wave.split?.[range];
+  const usage = account?.planUsage, points = rangeOf(wave, range).points, split = wave.split?.[range], breakdown = wave.breakdown?.[range];
   const left = usage && usage.credits !== null ? Math.max(0, usage.creditsLimit - usage.credits) + Math.max(0, usage.extraCredits ?? 0) : null;
   // Busiest weekday in the range, by local time.
   const byDay = new Map<string, number>(), { start, step } = rangeOf(wave, range);
@@ -199,7 +258,7 @@ export function CreditsUsageSection() {
   return (
     <SettingsSection
       title="Cloud Credits"
-      description="When your credits were used, and which threads used them."
+      description="When your credits were used, and what used them."
       action={
         <RangeToggle value={range} options={RANGES.map((option) => ({ value: option.id, label: option.id }))} onChange={setRange} />
       }
@@ -224,6 +283,7 @@ export function CreditsUsageSection() {
           <Stat label="Busiest day" value={busiest && busiest[1] > 0 ? busiest[0] : "—"} />
         </div>
         <CreditsWavePlot wave={wave} range={range} />
+        {breakdown && breakdown.total > 0 ? <CreditBreakdownList breakdown={breakdown} from={start} /> : null}
         {split && split.credits > 0 ? <CreditBlocks split={split} from={start} /> : null}
       </div>
     </SettingsSection>

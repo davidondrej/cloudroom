@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { PromptInput } from "@get-bb/plugin-sdk/provider-bridge";
+import type { PromptInput } from "@cloudroom/plugin-sdk/provider-bridge";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { expandClaudeSkillInput } from "../skill-input.js";
 import type { SdkSessionOptions } from "../sdk-session.js";

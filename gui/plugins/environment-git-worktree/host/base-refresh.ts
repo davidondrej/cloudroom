@@ -1,10 +1,10 @@
-import { runGit } from "bb-environment-provider-host/git";
+import { runGit } from "room-environment-provider-host/git";
 import {
   emitOutput,
   emitStep,
   throwIfProvisionAborted,
   type ProgressCallback,
-} from "bb-environment-provider-host/transcript";
+} from "room-environment-provider-host/transcript";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fetchRemoteBaseBranch, resolveRemoteBaseBranch } from "./worktree.js";

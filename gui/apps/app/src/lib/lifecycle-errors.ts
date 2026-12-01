@@ -1,5 +1,5 @@
 import { assertNever } from "@cloudroom/core-ui";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import {
   lifecycleApiErrorSchema,
   type LifecycleApiError,
@@ -434,7 +434,7 @@ function describeDispatchHookFailed({
 }
 
 export function parseLifecycleError(error: unknown): LifecycleApiError | null {
-  if (!(error instanceof HttpError) && !(error instanceof BbHttpError)) {
+  if (!(error instanceof HttpError) && !(error instanceof RoomHttpError)) {
     return null;
   }
 

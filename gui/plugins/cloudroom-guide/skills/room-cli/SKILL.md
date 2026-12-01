@@ -96,6 +96,7 @@ A loop runs a prompt or script on a schedule, Local or Cloud: `room-cli loop --h
 ```sh
 room-cli thread update THREAD --title "New title"
 room-cli thread move THREAD --project PROJECT
+room-cli thread teleport --self [--to local|cloud]
 room-cli thread archive THREAD_A THREAD_B
 ```
 

@@ -6,10 +6,10 @@ import {
   humanClickAction,
 } from "@cloudroom/config/human-click";
 import {
-  BbRequestTimeoutError,
+  RoomRequestTimeoutError,
   createNodeRoomSdk,
   createRequestTimeoutFetch,
-  type BbSdk,
+  type RoomSdk,
 } from "@cloudroom/sdk/node";
 import { subscribe } from "node:diagnostics_channel";
 import { writeFileSync } from "node:fs";
@@ -90,7 +90,7 @@ function noteLoopTransportFailure(
     if (
       (typeof code === "string" && NO_ANSWER_CODES.has(code)) ||
       name === "TimeoutError" ||
-      name === "BbRequestTimeoutError"
+      name === "RoomRequestTimeoutError"
     )
       noAnswer = true;
     pending.push(cause, ...(Array.isArray(errors) ? errors : []));
@@ -188,7 +188,11 @@ export async function cliFetch(
   const method =
     init?.method ?? (input instanceof Request ? input.method : "GET");
   const thread = process.env.ROOM_THREAD_ID;
-  if (thread && humanClickAction(method, url.pathname) !== null) {
+  // Archive reads it too: an agent's own archive lets its turn end first (#2880).
+  const asks =
+    humanClickAction(method, url.pathname) !== null ||
+    (method.toUpperCase() === "POST" && url.pathname.endsWith("/archive-all"));
+  if (thread && asks) {
     const headers = new Headers(
       init?.headers ?? (input instanceof Request ? input.headers : undefined),
     );
@@ -198,7 +202,7 @@ export async function cliFetch(
   return waitForHumanClick(url, method, await callerProofFetch(input, init));
 }
 
-export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): BbSdk {
+export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): RoomSdk {
   if (timeoutMs === undefined) {
     return createNodeRoomSdk({ baseUrl, fetch: cliFetch });
   }
@@ -210,7 +214,7 @@ export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): BbSdk {
         return await timeoutFetch(input, init);
       } catch (error) {
         noteLoopTransportFailure(input, error);
-        if (error instanceof BbRequestTimeoutError) {
+        if (error instanceof RoomRequestTimeoutError) {
           const proxy = await import("./plugin-cli-proxy.js");
           error.message = proxy.describeUnreachableServer(
             baseUrl,

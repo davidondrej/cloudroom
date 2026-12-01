@@ -1,10 +1,10 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   PluginCliContext,
   PluginCliResult,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { looksLikePath, permissionModeRank } from "@cloudroom/domain";
 import { z } from "zod";
 import type { AutomationService } from "./service.js";
@@ -240,7 +240,7 @@ function parseLimit(args: ParsedArgs, fallback: number): number {
  *  on paid plans (Local by default on Free so scheduled runs don't burn the 10/month Cloud cap), and the template's
  *  agent when it is set up here, else the project's default agent. */
 async function applyTemplate(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
   ceiling: PermissionMode | undefined,
 ): Promise<void> {
@@ -397,7 +397,7 @@ function parseScriptEnv(
 // A path or new worktree lives on one machine: --host, else the calling thread's, else the only connected one.
 // Never the host list's first entry, which bound a path to the wrong machine (#1757).
 async function resolveEnvironmentHostId(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   ctx: Pick<PluginCliContext, "threadId">,
   override: string | undefined,
 ): Promise<string> {
@@ -423,7 +423,7 @@ async function resolveEnvironmentHostId(
 }
 
 async function buildAgentEnvironment(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
   ctx: Pick<PluginCliContext, "threadId">,
 ): Promise<AgentEnvironment> {
@@ -475,7 +475,7 @@ const threadEnvironmentHostSchema = z
   .passthrough();
 
 async function resolveScriptFileHostId(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   ctx: Pick<PluginCliContext, "threadId">,
   override: string | undefined,
 ): Promise<string | undefined> {
@@ -511,7 +511,7 @@ async function resolveScriptFileHostId(
 }
 
 async function threadHostId(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   threadId: string,
 ): Promise<string | undefined> {
   const thread = threadEnvironmentHostSchema.parse(
@@ -528,7 +528,7 @@ const MODE_LABELS: Record<PermissionMode, string> = {
 
 /** The mode a thread's next turn runs at; null when it can't be read. */
 async function threadPermissionMode(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   threadId: string,
 ): Promise<PermissionMode | null> {
   const own = await room.sdk.threads
@@ -540,7 +540,7 @@ async function threadPermissionMode(
 /** A thread below Full Access can't make, change, run or turn on a Local loop with more power than itself (#2093).
  *  Undefined means no limit: the user, the app, or a Full Access thread. A thread we can't read counts as Manual. */
 async function callerCeiling(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   ctx: Pick<PluginCliContext, "threadId">,
 ): Promise<PermissionMode | undefined> {
   if (ctx.threadId === undefined) return undefined;
@@ -558,7 +558,7 @@ type LoopPower = {
 /** A script runs outside the thread's sandbox; a same-thread loop runs at its target thread's mode, and at its own
  *  once it leaves that thread. */
 async function refuseBroaderLoop(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   ceiling: PermissionMode | undefined,
   ...loops: Array<LoopPower | undefined>
 ): Promise<void> {
@@ -586,7 +586,7 @@ async function refuseBroaderLoop(
 
 /** Refuses a caller below Full Access a saved loop broader than itself, or one we can't read. */
 async function refuseBroaderSavedLoop(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   service: Pick<AutomationService, "get">,
   ceiling: PermissionMode | undefined,
   args: ParsedArgs,
@@ -608,7 +608,7 @@ async function refuseBroaderSavedLoop(
 // Agents copy the short Claude ID from their system prompt (claude-opus-5-5),
 // which silently picks the 200K model. Keep the caller's exact 1M variant.
 async function preferCallerModel(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   ctx: Pick<PluginCliContext, "threadId">,
   model: string,
 ): Promise<string> {
@@ -630,7 +630,7 @@ type ScriptFileSource = {
 };
 
 async function loadScriptFileSource(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
   ctx: Pick<PluginCliContext, "cwd" | "threadId">,
 ): Promise<ScriptFileSource | undefined> {
@@ -646,7 +646,7 @@ async function loadScriptFileSource(
 }
 
 async function readCliTextFile(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   ctx: Pick<PluginCliContext, "cwd" | "threadId">,
   flagName: string,
   file: string,
@@ -701,7 +701,7 @@ async function readCliTextFile(
 
 // Multiline prompts survive Windows' room-cli.cmd only through a file (#974).
 async function applyPromptFile(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
   ctx: Pick<PluginCliContext, "cwd" | "threadId">,
 ): Promise<void> {
@@ -726,7 +726,7 @@ type ScriptExecution = Extract<
 >;
 
 async function buildExecution(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
   ctx: Pick<PluginCliContext, "cwd" | "threadId">,
   current?: ScriptExecution,
@@ -862,7 +862,7 @@ const SCRIPT_EXECUTION_FLAG_NAMES = [
 ] as const;
 
 async function buildAgentExecutionUpdate(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
   ctx: Pick<PluginCliContext, "threadId">,
 ): Promise<AgentExecutionUpdate | undefined> {
@@ -921,7 +921,7 @@ async function buildAgentExecutionUpdate(
 }
 
 async function buildUpdateRequest(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   service: Pick<AutomationService, "list">,
   args: ParsedArgs,
   ctx: Pick<PluginCliContext, "cwd" | "threadId">,
@@ -1255,7 +1255,7 @@ room-cli loop delete <cloudLoopId> --yes
 
 // Cloud automations (ADR 0212) live on the website, so the Mac can be off. Their IDs are UUIDs; local ones start with auto_.
 const CLOUD_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
-type Cloud = Pick<BbPluginApi, "sdk">["sdk"]["cloudroom"];
+type Cloud = Pick<RoomPluginApi, "sdk">["sdk"]["cloudroom"];
 type CloudAutomation = NonNullable<Awaited<ReturnType<Cloud["automations"]>>["automation"]>;
 
 function isCloudCommand(args: ParsedArgs): boolean {
@@ -1301,10 +1301,11 @@ function printCloudAutomation(a: CloudAutomation): string {
   const one = (agent: NonNullable<CloudAutomation["agent"]>) => `${agent.provider} · ${agent.model ?? "default model"}${agent.reasoning ? ` · ${agent.reasoning}` : ""}`;
   const agent = a.agents?.length ? `\n  Agents (take turns, next: run ${a.runs % a.agents.length + 1}): ${a.agents.map(one).join("  ⇄  ")}` : a.jev_action ? "" : a.agent ? `\n  Agent: ${one(a.agent)}` : "";
   const secrets = a.new_thread && a.secrets !== undefined ? `\n  Secrets: ${a.secrets === null ? "all API keys and .env files" : a.secrets.join(", ") || "none"}` : "";
-  return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
+  const env = a.environment_id ? `\n  Environment: ${a.environment_id}` : "";
+  return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${env}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
 }
 
-async function projectCloudAutomations(room: Pick<BbPluginApi, "sdk">, projectId: string): Promise<CloudAutomation[]> {
+async function projectCloudAutomations(room: Pick<RoomPluginApi, "sdk">, projectId: string): Promise<CloudAutomation[]> {
   const { automations = [] } = await room.sdk.cloudroom.automations({ action: "list" });
   const threadIds = [...new Set(automations.map((a) => a.thread_id))];
   const projects = new Map(await Promise.all(threadIds.map(async (threadId) => {
@@ -1330,6 +1331,13 @@ function cloudSecrets(args: ParsedArgs): { secrets?: string[] | null } {
   return { secrets: value === "all" ? null : value === "none" ? [] : value.split(",").map((name) => name.trim()).filter(Boolean) };
 }
 
+/** Optional named Cloud environment override for a Cloud loop (--env <envId|auto>). */
+function cloudEnv(args: ParsedArgs): { environment_id?: string | null } {
+  const value = flag(args, "env");
+  if (value === undefined) return {};
+  return { environment_id: value === "auto" || value === "default" || value === "none" ? null : value };
+}
+
 /** A webhook loop's URL, printed only when it is created or replaced. */
 function webhookNote(url: string): string {
   return `\n  Webhook URL: ${url}\n  POST anything to it to run the loop; the request reaches the agent as data. This URL is shown only now:\n  \`room-cli loop hook ID\` replaces it. Keep it secret: anyone with it can start this loop.\n`;
@@ -1337,7 +1345,7 @@ function webhookNote(url: string): string {
 
 /** A Jev loop's questions and action script (docs/scopes/loops.md, Jev loops): --jev is a JSON file of Jev's questions,
  *  saved as the loop's prompt, and --act or --act-file the script that gets Jev's answers. Both files are read on this Mac. */
-async function cloudJev(room: Pick<BbPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext, created: boolean): Promise<{ prompt?: string; jev_action?: string }> {
+async function cloudJev(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext, created: boolean): Promise<{ prompt?: string; jev_action?: string }> {
   const questions = optionalFlag(args, "jev"), inline = optionalFlag(args, "act"), file = optionalFlag(args, "act-file");
   if (inline !== undefined && file !== undefined) throw new Error("Use --act or --act-file, not both.");
   if (questions !== undefined && flag(args, "prompt") !== undefined) throw new Error("A Jev loop's questions are its prompt. Use --jev or --prompt, not both.");
@@ -1351,7 +1359,7 @@ async function cloudJev(room: Pick<BbPluginApi, "sdk">, args: ParsedArgs, ctx: P
 }
 
 /** The script a cloud automation runs first, from --script or a --script-file read on this Mac; null for --no-script. */
-async function cloudScript(room: Pick<BbPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext): Promise<{ script?: string | null }> {
+async function cloudScript(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext): Promise<{ script?: string | null }> {
   const inline = flag(args, "script");
   if ([inline !== undefined, args.flags.has("script-file"), boolFlag(args, "no-script")].filter(Boolean).length > 1) throw new Error("Use one of --script, --script-file, or --no-script.");
   if (boolFlag(args, "no-script")) return { script: null };
@@ -1360,7 +1368,7 @@ async function cloudScript(room: Pick<BbPluginApi, "sdk">, args: ParsedArgs, ctx
   return file ? { script: file.content } : {};
 }
 
-async function runCloudCommand(room: Pick<BbPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext): Promise<PluginCliResult> {
+async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs, ctx: PluginCliContext): Promise<PluginCliResult> {
   const cloud = room.sdk.cloudroom;
   const id = args.positionals[0];
   const one = async (request: Parameters<Cloud["automations"]>[0], verb: string) => {
@@ -1394,13 +1402,13 @@ async function runCloudCommand(room: Pick<BbPluginApi, "sdk">, args: ParsedArgs,
     if (!schedule) throw new Error("Provide exactly one trigger flag: --cron, --at, --in, or --webhook.");
     const jev = await cloudJev(room, args, ctx, true);
     return one({ action: "create", ...(thread ? { thread } : { project }), name: requireFlag(args, "name"), prompt: jev.prompt ?? requireFlag(args, "prompt"), ...(jev.jev_action === undefined ? {} : { jev_action: jev.jev_action }), ...schedule, enabled: !boolFlag(args, "disabled"),
-      ...(boolFlag(args, "new-thread") ? { new_thread: true } : boolFlag(args, "same-thread") ? { new_thread: false } : {}), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args) }, "created");
+      ...(boolFlag(args, "new-thread") ? { new_thread: true } : boolFlag(args, "same-thread") ? { new_thread: false } : {}), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudEnv(args) }, "created");
   }
   if (args.command === "update") {
     // A Cloud loop can't move to another thread or environment (#2361): refuse before any request, never claim it moved.
     const target = AGENT_TARGET_FLAG_NAMES.find((name) => args.flags.has(name));
     if (target) throw new Error(`--${target} is for Local loops: a Cloud loop can't move. Create a new Cloud loop with --thread <cloudThreadId> --same-thread or --project <id> instead.`);
-    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args) };
+    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudEnv(args) };
     return one({ action: "update", id: requireId(), ...fields }, "updated");
   }
   if (args.command === "pause" || args.command === "resume") return one({ action: "update", id: requireId(), enabled: args.command === "resume" }, args.command === "pause" ? "paused" : "resumed");
@@ -1423,7 +1431,7 @@ async function runCloudCommand(room: Pick<BbPluginApi, "sdk">, args: ParsedArgs,
 }
 
 /** Stop at plan limit (ADR 0292) and Switch provider at a limit (ADR 0345): account settings for loops. */
-async function runSettingsCommand(room: Pick<BbPluginApi, "sdk">, args: ParsedArgs): Promise<PluginCliResult> {
+async function runSettingsCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArgs): Promise<PluginCliResult> {
   const value = optionalFlag(args, "stop-at-limit");
   if (value !== undefined && value !== "on" && value !== "off") throw new Error("Use --stop-at-limit on or off.");
   const fallbackValue = optionalFlag(args, "fallback");
@@ -1500,7 +1508,7 @@ const scanKind = (scan: unknown) =>
 
 /** `room-cli loop scan-progress --data JSON`: the Workflow scan skill saves its progress on its own thread for the progress card. */
 async function runScanProgressCommand(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
   ctx: PluginCliContext,
   trackScan: TrackScan,
@@ -1552,7 +1560,7 @@ const WAKE_USAGE =
 /** `wake 2m "text"` as the `create` it stands for: a one-time re-prompt of the calling thread, on its own agent.
  *  The words after the time are the prompt as typed, so a prompt may hold `--flags`. */
 async function wakeAsCreate(
-  room: Pick<BbPluginApi, "sdk">,
+  room: Pick<RoomPluginApi, "sdk">,
   argv: string[],
   ctx: PluginCliContext,
 ): Promise<string[]> {
@@ -1585,7 +1593,7 @@ async function wakeAsCreate(
 }
 
 export function registerAutomationCli(args: {
-  bb: Pick<BbPluginApi, "cli" | "sdk">;
+  bb: Pick<RoomPluginApi, "cli" | "sdk">;
   service: AutomationService;
   trackScan?: TrackScan;
 }): void {

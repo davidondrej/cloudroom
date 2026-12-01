@@ -41,6 +41,7 @@ import { randomBytes } from "node:crypto";
 import { promises as fs, readFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, basename } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -181,6 +182,8 @@ interface AcpPendingTurnInput {
 interface AcpThreadSession {
   bbThreadId: string;
   turnOutput: boolean;
+  /** The agent replied in this provider session, replayed a reply while it was restored, or it forks an earlier chat (#3107). */
+  replied: boolean;
   // The turn's first reply, held while it may still be the dialect's limit notice (`limitNotices`). `decided` once
   // the turn showed anything else.
   limitReply: { text: string; updates: unknown[] } | "decided" | null;
@@ -193,6 +196,8 @@ interface AcpThreadSession {
   contextEstimate: AcpContextEstimate | undefined;
   lastExactContextWindow: number | undefined;
   model: string | undefined;
+  configOptions: readonly AcpConfigOption[] | undefined;
+  models: AcpSessionModels | undefined;
   connection: AcpAgentConnection;
   supportsImageInput: boolean;
   supportsLoadSession: boolean;
@@ -250,6 +255,9 @@ const OPENCODE_COMPACTION_LIMIT_MESSAGE =
   /^(?:Internal error: )?(?:The compaction request cannot be reduced further without losing the latest exchange or checkpoint|Conversation history too large to compact - exceeds model context limit|Session too large to compact - context exceeds model limit even after stripping media)(?::|$)/;
 const COMPACTION_LIMIT_HINT =
   "This chat is too long for the agent to compact, so resending fails the same way. The chat is kept: start a new thread to continue (a child's parent can start a replacement child). ";
+/** The same error before the agent's first reply: its starting prompt and the user's message overflow the model (#3107). */
+const FIRST_REPLY_CONTEXT_HINT =
+  "The agent's starting prompt and your message don't fit in the model's context window. Start a new thread with a shorter message, raise the model's context size (e.g. your local server's context length, and OpenCode's limit.context to match), or choose a model with a larger window. ";
 
 interface BridgeNotification {
   jsonrpc: "2.0";
@@ -822,6 +830,50 @@ function switchesPermissionModeInPlace(
   );
 }
 
+function switchesModelInPlace(
+  session: AcpThreadSession,
+  next: AcpSessionParams,
+): boolean {
+  const current = session.construction;
+  return (
+    session.dialect.switchesModelInPlace === true &&
+    session.dialect.openSession === undefined &&
+    !session.wake.active &&
+    next.modelSelection !== undefined &&
+    "modelId" in next.modelSelection &&
+    isDeepStrictEqual(
+      {
+        ...current,
+        modelSelection: next.modelSelection,
+        permissionMode: next.permissionMode,
+      },
+      next,
+    ) &&
+    isDeepStrictEqual(
+      permissionCliArgsForMode(current.permissionCli, current.permissionMode),
+      permissionCliArgsForMode(next.permissionCli, next.permissionMode),
+    ) &&
+    isDeepStrictEqual(
+      permissionEnvForMode(current.permissionEnv, current.permissionMode),
+      permissionEnvForMode(next.permissionEnv, next.permissionMode),
+    )
+  );
+}
+
+class AcpModelRejectedError extends AcpAgentResponseError {
+  readonly rejectedModelId: string;
+
+  constructor(
+    modelId: string,
+    message: string,
+    reason: AcpAgentResponseError,
+  ) {
+    super(message, reason.code, reason.data);
+    this.name = "AcpModelRejectedError";
+    this.rejectedModelId = modelId;
+  }
+}
+
 function applyPermissionCliArgs(
   agentArgs: readonly string[],
   permissionCli: AcpBridgePermissionCli | undefined,
@@ -1317,6 +1369,15 @@ async function resolveAgentLaunchArgs(
   };
 }
 
+const MODEL_SELECT_ATTEMPTS = 3;
+const MODEL_SELECT_RETRY_MS = 1_000;
+
+interface SelectAcpNativeModelResult {
+  model: string | undefined;
+  configOptions: readonly AcpConfigOption[] | undefined;
+  models: AcpSessionModels | undefined;
+}
+
 async function selectAcpNativeModel(args: {
   connection: AcpAgentConnection;
   sessionId: string;
@@ -1324,72 +1385,130 @@ async function selectAcpNativeModel(args: {
   models: AcpSessionModels | undefined;
   modelSelection: AcpSessionParams["modelSelection"];
   nativeReasoning: AcpBridgeNativeReasoning | undefined;
-}): Promise<string | undefined> {
+  /** Stop, or the agent's exit, ends the retry wait and the retries (#3036). */
+  signal: AbortSignal;
+  unlistedModelConfigId: string | undefined;
+  allowUnlistedSetModel?: boolean;
+}): Promise<SelectAcpNativeModelResult> {
   const selection = args.modelSelection;
   if (!selection || !("modelId" in selection)) {
-    return (
-      findAcpModelConfigOption(args.configOptions)?.currentValue ??
-      args.models?.currentModelId
-    );
+    return {
+      model:
+        findAcpModelConfigOption(args.configOptions)?.currentValue ??
+        args.models?.currentModelId,
+      configOptions: args.configOptions,
+      models: args.models,
+    };
   }
   let configOptions = args.configOptions;
+  let models = args.models;
   const modelOption = findAcpModelConfigOption(args.configOptions);
   const availableSessionModels = args.models?.availableModels ?? [];
   const sessionModelsIncludeSelection = availableSessionModels.some(
     (model) => model.modelId === selection.modelId,
   );
+  // A session that lists no models still gets the chosen one when its agent may have failed to load its list (#3036).
+  const unlisted =
+    args.unlistedModelConfigId !== undefined &&
+    !modelOption &&
+    availableSessionModels.length === 0;
+  const modelConfigId =
+    modelOption?.id ?? (unlisted ? args.unlistedModelConfigId : undefined);
   const shouldSetModel =
     (modelOption && modelOption.currentValue !== selection.modelId) ||
     (!modelOption &&
-      sessionModelsIncludeSelection &&
+      (sessionModelsIncludeSelection ||
+        unlisted ||
+        args.allowUnlistedSetModel === true) &&
       args.models?.currentModelId !== selection.modelId);
   if (shouldSetModel) {
-    let configState: AcpConfigStateResult | null = null;
-    let setModel = true;
-    let configError: unknown;
-    if (modelOption) {
-      try {
-        configState = await args.connection.request({
-          method: "session/set_config_option",
-          params: {
-            sessionId: args.sessionId,
-            configId: modelOption.id,
-            value: selection.modelId,
-          },
-          resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
-        });
-        setModel = false;
-      } catch (error) {
-        configError = error;
+    const requestModel = async (): Promise<AcpConfigStateResult | null> => {
+      let configError: unknown;
+      if (modelConfigId !== undefined) {
+        try {
+          return await args.connection.request({
+            method: "session/set_config_option",
+            params: {
+              sessionId: args.sessionId,
+              configId: modelConfigId,
+              value: selection.modelId,
+            },
+            resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
+          });
+        } catch (error) {
+          configError = error;
+        }
       }
-    }
-    if (setModel) {
       try {
-        configState = await args.connection.request({
+        return await args.connection.request({
           method: "session/set_model",
           params: { sessionId: args.sessionId, modelId: selection.modelId },
           resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
         });
       } catch (error) {
         // An agent without set_model (OpenCode, omp) already gave the real reason (#711).
-        const reason =
-          configError instanceof AcpAgentResponseError &&
+        throw configError instanceof AcpAgentResponseError &&
           isAcpMethodNotFound(error)
-            ? configError
-            : error;
+          ? configError
+          : error;
+      }
+    };
+    const offered = modelOption
+      ? (modelOption.options ?? []).map((option) => option.value)
+      : availableSessionModels.map((model) => model.modelId);
+    let configState: AcpConfigStateResult | null = null;
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        configState = await requestModel();
+        break;
+      } catch (reason) {
         if (
           !(reason instanceof AcpAgentResponseError) ||
-          isAcpAuthRequiredResponse(reason)
+          isAcpAuthRequiredResponse(reason) ||
+          (args.allowUnlistedSetModel === true && isAcpMethodNotFound(reason))
         ) {
           throw reason;
         }
-        throw new AcpAgentResponseError(
-          `Model "${selection.modelId}" rejected: ${reason.message}`,
-          reason.code,
+        // A session can reject a model it lists: agy says "Unknown model ID" when its own model list failed to load,
+        // and loads it again on the next request (#3036).
+        if (
+          attempt < MODEL_SELECT_ATTEMPTS &&
+          (unlisted || offered.includes(selection.modelId)) &&
+          !isAcpMethodNotFound(reason)
+        ) {
+          await delay(MODEL_SELECT_RETRY_MS, undefined, {
+            signal: args.signal,
+          }).catch(() => {});
+          // Stop ends the retries; a gone agent fails the next try at once with its own reason.
+          if (!args.signal.aborted || args.connection.exited) continue;
+        }
+        throw new AcpModelRejectedError(
+          selection.modelId,
+          `Model "${selection.modelId}" rejected: ${reason.message.replace(/\.?$/, ".")} ${
+            offered.length === 0
+              ? "This session offers no models."
+              : `This session offers: ${offered.join(", ")}.`
+          }`,
+          reason,
         );
       }
     }
-    configOptions = configState?.configOptions ?? configOptions;
+    configOptions =
+      configState?.configOptions ??
+      (modelOption && configOptions
+        ? configOptions.map((option) =>
+            option.id === modelOption.id
+              ? { ...option, currentValue: selection.modelId }
+              : option,
+          )
+        : configOptions);
+    if (configState?.models !== undefined) {
+      models = configState.models;
+    } else if (models !== undefined) {
+      models = { ...models, currentModelId: selection.modelId };
+    } else if (!modelOption) {
+      models = { currentModelId: selection.modelId, availableModels: [] };
+    }
   }
   await selectAcpNativeReasoning({
     connection: args.connection,
@@ -1404,9 +1523,12 @@ async function selectAcpNativeModel(args: {
     configOptions,
     modelSelection: selection,
   });
-  return (
-    findAcpModelConfigOption(configOptions)?.currentValue ?? selection.modelId
-  );
+  return {
+    model:
+      findAcpModelConfigOption(configOptions)?.currentValue ?? selection.modelId,
+    configOptions,
+    models,
+  };
 }
 
 async function selectAcpNativeReasoning(args: {
@@ -1886,8 +2008,12 @@ type AcpSessionStartRequest =
       resumeProviderThreadId: string;
       /** A thread/resume, which comes before any message. */
       beforeTurn?: true;
-      /** Restart after a lost session (#889) or closed stream (#890): aborts on Stop; `reloadOnly` never starts fresh. */
-      recovery?: { signal: AbortSignal; reloadOnly: boolean };
+      /** Restart in a turn/start after a lost session (#889), closed stream (#890) or new settings: aborts on Stop; `reloadOnly` never starts fresh. */
+      recovery?: {
+        signal: AbortSignal;
+        reloadOnly: boolean;
+        killOnAbort?: boolean;
+      };
     }
   | {
       kind: "fork";
@@ -1953,6 +2079,12 @@ async function startAgentSession(
   if (request.kind === "resume" && request.recovery?.signal.aborted) {
     throw new Error("Stopped before the agent restarted");
   }
+  // Ends a model retry when the agent exits (release, Stop, crash) or Stop cancels a restart (#3036).
+  const agentExit = new AbortController();
+  const startSignal =
+    request.kind === "resume" && request.recovery
+      ? AbortSignal.any([agentExit.signal, request.recovery.signal])
+      : agentExit.signal;
   const connection = createAcpAgentConnection({
     command: params.agent.command,
     args: launch.args,
@@ -1964,6 +2096,7 @@ async function startAgentSession(
     onRequest: (method, requestParams, responder) =>
       handleAgentRequest(session, method, requestParams, responder),
     onExit: (info) => {
+      agentExit.abort();
       const wasCurrent = sessionsByRoomThreadId.get(roomThreadId) === session;
       const hadPendingPrompt = session.promptRequestPending;
       cancelPendingPermissions(session);
@@ -2000,6 +2133,8 @@ async function startAgentSession(
   session = {
     bbThreadId: roomThreadId,
     turnOutput: false,
+    // A fork's replayed history arrives before its session ID, so it never marks a reply itself.
+    replied: request.kind === "fork",
     limitReply: null,
     construction: params,
     providerThreadId: "",
@@ -2013,6 +2148,8 @@ async function startAgentSession(
         : createAcpContextEstimate(dialect.contextEstimate),
     lastExactContextWindow: undefined,
     model: undefined,
+    configOptions: undefined,
+    models: undefined,
     connection,
     supportsImageInput: false,
     supportsLoadSession: false,
@@ -2060,6 +2197,21 @@ async function startAgentSession(
     deferStartEmit: emitStartNotification,
   };
   sessionsByRoomThreadId.set(roomThreadId, session);
+  const recoveryAbort =
+    request.kind === "resume" && request.recovery?.killOnAbort
+      ? request.recovery.signal
+      : undefined;
+  const onRecoveryAbort = (): void => {
+    session.stopping = true;
+    connection.kill();
+  };
+  if (recoveryAbort) {
+    if (recoveryAbort.aborted) {
+      onRecoveryAbort();
+    } else {
+      recoveryAbort.addEventListener("abort", onRecoveryAbort, { once: true });
+    }
+  }
 
   try {
     const initializeResult = await requestAcpInitialize(connection, {
@@ -2236,6 +2388,8 @@ async function startAgentSession(
       session.loading = false;
       session.loadingSessionId = undefined;
       session.pendingLoadUsageUpdate = undefined;
+      // A failed restore may have replayed a reply; the fresh session has none.
+      session.replied = false;
       const systemPrompt = sessionSystemPrompt(
         dialect,
         sessionCapabilities?.systemPrompt,
@@ -2255,14 +2409,19 @@ async function startAgentSession(
       }
       sessionId = newSession.sessionId;
       session.contextEstimate?.reset();
-      session.model = await selectAcpNativeModel({
+      const selected = await selectAcpNativeModel({
         connection,
         sessionId,
         configOptions: newSession.configOptions,
         models: newSession.models,
         modelSelection: params.modelSelection,
         nativeReasoning: params.nativeReasoning,
+        signal: startSignal,
+        unlistedModelConfigId: dialect.unlistedModelConfigId,
       });
+      session.model = selected.model;
+      session.configOptions = selected.configOptions;
+      session.models = selected.models;
       if (request.kind === "resume") {
         emitStartNotification(ACP_WARNING_METHOD, {
           threadId: roomThreadId,
@@ -2271,14 +2430,20 @@ async function startAgentSession(
       }
     } else {
       loadedSession = true;
-      session.model = await selectAcpNativeModel({
+      const selected = await selectAcpNativeModel({
         connection,
         sessionId,
         configOptions: loadedConfigOptions,
         models: loadedModels,
         modelSelection: params.modelSelection,
         nativeReasoning: params.nativeReasoning,
+        signal: startSignal,
+        // A loaded session keeps its saved model while its list is down; a blind switch would block the prompt.
+        unlistedModelConfigId: undefined,
       });
+      session.model = selected.model;
+      session.configOptions = selected.configOptions;
+      session.models = selected.models;
       const loadUsageUpdate = session.pendingLoadUsageUpdate;
       session.loading = false;
       session.loadingSessionId = undefined;
@@ -2331,10 +2496,64 @@ async function startAgentSession(
         ? dialect.startError?.(error.message, params.agent.command)
         : undefined;
     throw startError === undefined ? error : new Error(startError);
+  } finally {
+    recoveryAbort?.removeEventListener("abort", onRecoveryAbort);
   }
 }
 
 const sessionRecoveries = new Map<string, AbortController>();
+const pendingSessionRestores = new Map<string, Promise<void>>();
+const REJECTED_SWITCH_RESTORE_TIMEOUT_MS = 15_000;
+
+/**
+ * Restores a working session in the background after a rebuild failed on a rejected model switch (#2822),
+ * so turn/start returns the model rejection immediately without risking the RPC timeout.
+ */
+function scheduleRejectedSwitchRestore(args: {
+  threadId: string;
+  previousProviderThreadId: string;
+  previousConstruction: AcpSessionParams;
+}): void {
+  const { threadId, previousProviderThreadId, previousConstruction } = args;
+  sessionRecoveries.get(threadId)?.abort();
+  const stop = new AbortController();
+  sessionRecoveries.set(threadId, stop);
+  const timeout = setTimeout(
+    () => stop.abort(),
+    REJECTED_SWITCH_RESTORE_TIMEOUT_MS,
+  );
+  timeout.unref?.();
+  let work: Promise<void> | undefined;
+  work = (async () => {
+    try {
+      const restored = await startAgentSession({
+        kind: "resume",
+        params: previousConstruction,
+        resumeProviderThreadId: previousProviderThreadId,
+        recovery: { signal: stop.signal, reloadOnly: true, killOnAbort: true },
+      });
+      if (stop.signal.aborted) {
+        await stopSession(restored);
+      }
+    } catch (error) {
+      if (!stop.signal.aborted) {
+        console.error(
+          `ACP background restore after rejected model switch failed for ${threadId}:`,
+          error,
+        );
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (sessionRecoveries.get(threadId) === stop) {
+        sessionRecoveries.delete(threadId);
+      }
+      if (pendingSessionRestores.get(threadId) === work) {
+        pendingSessionRestores.delete(threadId);
+      }
+    }
+  })();
+  pendingSessionRestores.set(threadId, work);
+}
 
 /**
  * Restarts an agent whose provider stream closed (#890) and reloads its
@@ -2726,6 +2945,8 @@ function runPrompts(
             (LOST_SESSION_MESSAGE.test(message) ||
               /not found: (.*)$/i.exec(message)?.[1] === id ||
               (/not found/i.test(message) && dataNamesSession));
+          const formattedError =
+            session.dialect.formatTurnError?.(message) ?? message;
           emitSessionError(
             session,
             session.providerStreamClosed
@@ -2733,8 +2954,8 @@ function runPrompts(
               : session.sessionLost
                 ? `${message}. The agent lost this session; your next message restarts it.`
                 : session.dialect.id === "opencode" && OPENCODE_COMPACTION_LIMIT_MESSAGE.test(message)
-                  ? `${COMPACTION_LIMIT_HINT}${message}`
-                  : message,
+                  ? `${session.replied ? COMPACTION_LIMIT_HINT : FIRST_REPLY_CONTEXT_HINT}${message}`
+                  : formattedError,
             agentErrorHttpStatus(data),
           );
           session.promptErrorEmitted = true;
@@ -2918,6 +3139,9 @@ function handleAgentNotification(
   if (session.loading) {
     if (parsed.data.sessionId === session.loadingSessionId) {
       session.contextEstimate?.addUpdate(parsed.data.update);
+      if (TURN_OUTPUT_UPDATES.has(parsed.data.update.sessionUpdate)) {
+        session.replied = true;
+      }
     }
     if (
       parsed.data.sessionId === session.loadingSessionId &&
@@ -2945,6 +3169,7 @@ function handleAgentNotification(
   session.wake.note(parsed.data.update);
   if (TURN_OUTPUT_UPDATES.has(parsed.data.update.sessionUpdate)) {
     session.turnOutput = true;
+    session.replied = true;
   }
   // The turn's first reply is held while it may be the limit notice, so the limit shows once, as the turn's error.
   if (
@@ -3328,6 +3553,9 @@ async function handleRequest(
         providerLabel: launchSpec.displayName,
         threadId: params.threadId,
       });
+      sessionRecoveries.get(params.threadId)?.abort();
+      const pendingRestore = pendingSessionRestores.get(params.threadId);
+      if (pendingRestore) await pendingRestore;
       const session = await startAgentSession(
         request.method === "thread/resume"
           ? {
@@ -3353,6 +3581,8 @@ async function handleRequest(
 
     case "turn/start": {
       const params = request.params;
+      const pendingRestore = pendingSessionRestores.get(params.threadId);
+      if (pendingRestore) await pendingRestore;
       let session = liveSessionForThread(params.threadId);
       if (session === undefined) {
         sendError(request.id, -32000, "No active ACP session");
@@ -3374,6 +3604,7 @@ async function handleRequest(
           session.providerStreamClosed ||
           session.sessionLost ||
           (!switchesPermissionModeInPlace(session, construction) &&
+            !switchesModelInPlace(session, construction) &&
             !isDeepStrictEqual(construction, session.construction)))
       ) {
         finishTurn(session, "end_turn");
@@ -3399,19 +3630,110 @@ async function handleRequest(
         session.construction = construction;
         session.policy.permissionMode = construction.permissionMode;
       } else if (!isDeepStrictEqual(construction, session.construction)) {
-        const previousProviderThreadId = session.providerThreadId;
-        session = await startAgentSession({
-          kind: "resume",
-          params: construction,
-          resumeProviderThreadId: previousProviderThreadId,
-        });
-        sendNotification(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
-          threadId: params.threadId,
-          providerThreadId: session.providerThreadId,
-          reason:
-            "Execution settings changed; the ACP session was rebuilt to apply them.",
-          contextLost: session.providerThreadId !== previousProviderThreadId,
-        });
+        let switchedInPlace = false;
+        if (switchesModelInPlace(session, construction)) {
+          const stop = new AbortController();
+          sessionRecoveries.set(params.threadId, stop);
+          try {
+            const selected = await selectAcpNativeModel({
+              connection: session.connection,
+              sessionId: session.providerThreadId,
+              configOptions: session.configOptions,
+              models: session.models,
+              modelSelection: construction.modelSelection,
+              nativeReasoning: construction.nativeReasoning,
+              signal: stop.signal,
+              unlistedModelConfigId: session.dialect.unlistedModelConfigId,
+              allowUnlistedSetModel: true,
+            });
+            session.model = selected.model;
+            session.configOptions = selected.configOptions;
+            session.models = selected.models;
+            session.construction = construction;
+            session.policy.permissionMode = construction.permissionMode;
+            switchedInPlace = true;
+          } catch (error) {
+            if (!stop.signal.aborted && !isAcpMethodNotFound(error)) {
+              throw error;
+            }
+          } finally {
+            if (sessionRecoveries.get(params.threadId) === stop) {
+              sessionRecoveries.delete(params.threadId);
+            }
+          }
+          if (stop.signal.aborted) {
+            sendError(
+              request.id,
+              -32000,
+              "Stopped before the agent restarted; your message was not sent.",
+              { reason: "stopped_before_send" },
+            );
+            return;
+          }
+        }
+        if (!switchedInPlace) {
+          const previousProviderThreadId = session.providerThreadId;
+          const previousConstruction = session.construction;
+          const previousModel = session.model;
+          const canReloadPrevious =
+            session.supportsLoadSession &&
+            session.dialect.openSession === undefined;
+          // As in a restart, Stop during the rebuild means the message is not sent (#3036).
+          const stop = new AbortController();
+          sessionRecoveries.set(params.threadId, stop);
+          let rebuildError: unknown;
+          let hadRebuildError = false;
+          try {
+            session = await startAgentSession({
+              kind: "resume",
+              params: construction,
+              resumeProviderThreadId: previousProviderThreadId,
+              recovery: { signal: stop.signal, reloadOnly: false },
+            });
+            if (stop.signal.aborted) await stopSession(session);
+          } catch (error) {
+            if (!stop.signal.aborted) {
+              rebuildError = error;
+              hadRebuildError = true;
+            }
+          } finally {
+            if (sessionRecoveries.get(params.threadId) === stop) {
+              sessionRecoveries.delete(params.threadId);
+            }
+          }
+          if (hadRebuildError) {
+            // Return rejection immediately and reload the working session in the background (#2822).
+            if (
+              canReloadPrevious &&
+              rebuildError instanceof AcpModelRejectedError &&
+              rebuildError.rejectedModelId !== previousModel
+            ) {
+              scheduleRejectedSwitchRestore({
+                threadId: params.threadId,
+                previousProviderThreadId,
+                previousConstruction,
+              });
+            }
+            throw rebuildError;
+          }
+          if (stop.signal.aborted) {
+            // The host's own Stop-before-send code: the thread settles as stopped, not failed.
+            sendError(
+              request.id,
+              -32000,
+              "Stopped before the agent restarted; your message was not sent.",
+              { reason: "stopped_before_send" },
+            );
+            return;
+          }
+          sendNotification(BRIDGE_NOTIFICATION_METHODS.sessionReplaced, {
+            threadId: params.threadId,
+            providerThreadId: session.providerThreadId,
+            reason:
+              "Execution settings changed; the ACP session was rebuilt to apply them.",
+            contextLost: session.providerThreadId !== previousProviderThreadId,
+          });
+        }
       }
       const pending: AcpPendingTurnInput = {
         clientRequestId: params.clientRequestId,
