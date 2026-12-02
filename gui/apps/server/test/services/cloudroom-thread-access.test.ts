@@ -1,13 +1,13 @@
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { cloudroomThreads, createQueuedThreadMessage, createThread } from "@cloudroom/db";
-import { DIRECTOR_PLUGIN_ID } from "@cloudroom/domain";
+import { cloudroomThreads, createQueuedThreadMessage, createThread, threads } from "@cloudroom/db";
+import { DIRECTOR_PLUGIN_ID, threadScope } from "@cloudroom/domain";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { binding, commands } from "../../src/services/cloudroom/store.js";
 import { onDaemonSocketClose, onDaemonSocketOpen } from "../../src/ws/daemon-protocol.js";
 import { registerTestHostRpcCapture } from "../helpers/commands.js";
 import { withTestHarness } from "../helpers/test-app.js";
-import { seedEnvironment, seedHost, seedHostSession, seedProjectWithSource, seedSession, seedThread, seedThreadRuntimeState } from "../helpers/seed.js";
+import { seedEnvironment, seedEvent, seedHost, seedHostSession, seedProjectWithSource, seedSession, seedThread, seedThreadRuntimeState } from "../helpers/seed.js";
 
 type Internals = {
   rt: { me(): Promise<string>; host: { tellLocal: (...args: unknown[]) => Promise<{ state: string; status?: string }> } };
@@ -27,10 +27,10 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
   await withTestHarness(async (harness) => {
     const service = cloudroom(harness.deps) as unknown as Internals;
     // The website's answers: Thread access, and the caller sandbox's row (`secrets`, ADR 0342).
-    let level = "full", row: object | "offline" = { secrets: null, found: true }, slow = 0;
+    let level = "full", row: object | "offline" = { secrets: null, found: true }, slow = 0, during = () => {};
     const asked: string[] = [];
     service.sandboxes.call = async (body, path) => {
-      if (path === "thread-access") { await new Promise((resolve) => setTimeout(resolve, slow)); return { level }; }
+      if (path === "thread-access") { await new Promise((resolve) => setTimeout(resolve, slow)); during(); return { level }; }
       if (body.action !== "secrets") throw new Error(`Unexpected website call ${path} ${body.action}`);
       asked.push(body.thread!);
       if (row === "offline") throw new Error("offline");
@@ -76,6 +76,30 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(await read()).toEqual({ error: expect.stringMatching(/turned off thread access/) });
       level = "full";
       expect(await read()).toMatchObject({ output: { id: local.id, title: "Deploy the site" } });
+      // A Local thread that failed before its first reply says why (#3195): fixed text for its codes, never an error's
+      // words. Not once it recovers, even during the access check, nor once archived.
+      const status = (value: "error" | "idle", archivedAt: number | null = null) => harness.db.update(threads).set({ status: value, archivedAt }).where(eq(threads.id, local.id)).run();
+      const issue = async (data: object, sequence: number, all = false) => {
+        seedEvent(harness.deps, { threadId: local.id, sequence, type: "system/error", scope: threadScope(), data });
+        const answer = await ask({ action: "read", thread: local.id, all });
+        expect(JSON.stringify(answer)).not.toContain("sk-fake");
+        return (answer as { output: { issue?: string } }).output.issue;
+      };
+      status("error");
+      const secret = "retrying: OPENAI_API_KEY=sk-fake-not-real";
+      expect(await issue({ code: "provider_turn_silent", message: `Agent went quiet (${secret})`, detail: secret }, 1)).toBe("Its agent stopped responding. See the thread on the user's computer for details.");
+      expect(await issue({ code: "thread_command_failed", cause: "auth_required", message: "Command thread.start failed", detail: secret }, 2, true)).toMatch(/^Its agent isn't signed in/);
+      expect(await issue({ code: "toString", message: secret }, 3)).toBe("It failed. See the thread on the user's computer for details.");
+      expect(await issue({ code: "thread_command_failed", cause: "rpc_timeout", message: secret }, 4)).toMatch(/^Its agent didn't start in time\./);
+      seedEvent(harness.deps, { threadId: local.id, sequence: 5, type: "system/thread/interrupted", scope: threadScope(), data: { reason: "host-daemon-restarted", cause: "host-connection-lost" } });
+      expect(await issue({ code: "thread_command_failed", cause: "host_connection_interrupted", message: secret }, 6)).toMatch(/^Its agent lost its connection\./);
+      const stateAndIssue = async () => { const { output } = await read() as { output: { state: string; issue?: string } }; return [output.state, output.issue]; };
+      during = () => status("idle");
+      expect(await stateAndIssue()).toEqual(["idle", undefined]);
+      during = () => {};
+      status("error", Date.now());
+      expect(await stateAndIssue()).toEqual(["archived", undefined]);
+      status("idle");
       expect(await search()).toMatchObject({ output: { threads: [{ id: local.id, machine: "local" }] } });
       expect(await tell()).toMatchObject({ output: { id: local.id, state: "queued" } });
       expect(tellLocal).toHaveBeenCalledTimes(1);

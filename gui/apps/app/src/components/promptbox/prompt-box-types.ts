@@ -171,23 +171,6 @@ export interface PromptModelShortcut {
   onSelect: () => void | Promise<void>;
 }
 
-/** A "/" row Cloudroom answers itself (docs/scopes/skills.md, "Harness commands in the "/" menu"): it runs here and
- *  sends nothing. `opens` opens one of the composer's own controls where it sits; `current` is that control's value. */
-export interface PromptAppCommand {
-  name: string;
-  description: string;
-  onSelect?: () => void;
-  /** Another name for a row above (`/status` for `/usage`): it shows only once typed. */
-  alias?: boolean;
-  /** A + menu action the row runs, like Loop: its pill replaces what was typed. */
-  action?: PromptBoxAction;
-  opens?: ComposerControl;
-  current?: string;
-}
-
-/** The composer's own pickers a "/" row can open. */
-export type ComposerControl = "model" | "effort" | "permissions";
-
 export interface PromptLocationCommand {
   name: LocationCommandSuggestion["name"];
   description: string;
@@ -222,7 +205,6 @@ export interface PromptBoxProps {
   fastMode?: PromptFastMode;
   modelShortcuts?: readonly PromptModelShortcut[];
   locationCommands?: readonly PromptLocationCommand[];
-  appCommands?: readonly PromptAppCommand[];
   mentionMenuPlacement: "top" | "bottom";
   attachments?: AttachmentsConfig;
   promptActions?: readonly PromptBoxAction[];

@@ -5,6 +5,10 @@ import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contr
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import { forgetCloudAccountSwitch, noteCloudAccountSwitch } from "./account-switches.js";
 import type { SandboxAccount } from "./sandboxes.js";
+import { ApiError } from "../../errors.js";
+
+// A typed error keeps this message: a plain Error reached the Accounts panel as "HTTP 500: Internal server error" (#3351).
+const signInRequired = () => new ApiError(503, "cloudroom_not_configured", "Sign in to Cloudroom to add Codex accounts. They work in Local and Cloud threads.");
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const AUTH = "https://auth.openai.com";
@@ -165,7 +169,7 @@ export class CodexAccounts {
 
   private async save(body: Record<string, unknown>, expected?: SandboxAccount): Promise<Cached> {
     const account = expected ?? await this.account();
-    if (!account) throw new Error("Sign in to Cloudroom to add Codex accounts. They work in Local and Cloud threads.");
+    if (!account) throw signInRequired();
     return this.remember(account, body);
   }
 
@@ -197,7 +201,7 @@ export class CodexAccounts {
 
   private async start() {
     const account = await this.account();
-    if (!account) throw new Error("Sign in to Cloudroom to add Codex accounts. They work in Local and Cloud threads.");
+    if (!account) throw signInRequired();
     const response = await postJson(`${AUTH}/api/accounts/deviceauth/usercode`, { client_id: CLIENT_ID });
     if (!response.ok) throw new Error(`OpenAI could not start the Codex sign-in (HTTP ${response.status}).`);
     const started = z.object({ device_auth_id: z.string(), user_code: z.string() }).parse(await response.json());

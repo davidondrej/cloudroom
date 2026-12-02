@@ -161,6 +161,44 @@ describe("room-cli provider command output", () => {
     ]);
   });
 
+  it("room-cli provider models shows the agent's update steps, not its sign-in, when its CLI looks out of date", async () => {
+    const updateHint =
+      "Cursor returned no models. Your Cursor CLI may be out of date. Run `cursor-agent update`, then restart Cloudroom.";
+    const result = vi.fn(async () => ({
+      providers: [
+        {
+          id: "acp-cursor",
+          strings: {
+            signInHint: "Run `cursor-agent login` on the machine to sign in.",
+          },
+        },
+      ],
+      models: [],
+      selectedOnlyModels: [],
+      modelLoadError: {
+        providerId: "acp-cursor",
+        code: "failed",
+        canRestart: true,
+        updateHint,
+      },
+    }));
+    stubServerApi({
+      "v1.system.execution-options.$get": result,
+      "v1.system.execution-options.restart.$post": result,
+    });
+
+    await runCommand(["provider", "models", "acp-cursor"], register);
+    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
+      `No models available. ${updateHint}`,
+    ]);
+    await expect(
+      runCommand(["provider", "models", "acp-cursor", "--restart"], register),
+    ).rejects.toThrow("process.exit:1");
+    expect(console.error).toHaveBeenCalledWith(
+      `Error: Model discovery still failed for acp-cursor: ${updateHint}`,
+    );
+  });
+
   it("room-cli provider models routes through an environment", async () => {
     const get = vi.fn(async () => ({
       providers: [],

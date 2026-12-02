@@ -1297,7 +1297,7 @@ describe("useThreadFileTabs file opener diversion", () => {
 
   it("honors a pinned built-in preference from the file search", () => {
     window.localStorage.setItem(
-      "bb.fileOpenerByExtension",
+      "room.fileOpenerByExtension",
       JSON.stringify({ mdx: "__builtin__" }),
     );
     registerNotesOpener();
@@ -1351,7 +1351,7 @@ describe("useThreadFileTabs file opener diversion", () => {
 
   it("keeps the built-in preview when Settings pins it", () => {
     window.localStorage.setItem(
-      "bb.fileOpenerByExtension",
+      "room.fileOpenerByExtension",
       JSON.stringify({ mdx: "__builtin__" }),
     );
     registerNotesOpener();

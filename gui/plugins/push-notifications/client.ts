@@ -5,134 +5,138 @@ import {
 } from "./contract.js";
 
 const SEEN_LIMIT = 100;
+const ICON_PATH = "/icon-192.png?v=room";
 
 interface DesktopBridge {
   platform?: unknown;
   focusWindow?: unknown;
 }
 
-function getDesktopBridge(): DesktopBridge | undefined {
-  const win = window as {
-    roomDesktop?: DesktopBridge;
-    bbDesktop?: DesktopBridge;
-  };
-  return win.roomDesktop ?? win.bbDesktop;
+function getDesktopBridge(): DesktopBridge | null {
+  if (typeof window === "undefined") return null;
+  const win = window as { roomDesktop?: unknown; bbDesktop?: unknown };
+  const bridge = win.roomDesktop ?? win.bbDesktop;
+  return typeof bridge === "object" && bridge !== null
+    ? (bridge as DesktopBridge)
+    : null;
 }
 
 export function clientChannel(): ClientChannel {
-  return "roomDesktop" in window || "bbDesktop" in window ? "desktop" : "web";
+  return getDesktopBridge() ? "desktop" : "web";
 }
 
 export function notificationPermission():
   | NotificationPermission
   | "unsupported" {
-  return typeof Notification === "undefined" || !window.isSecureContext
+  return typeof window === "undefined" ||
+    typeof Notification === "undefined" ||
+    !window.isSecureContext
     ? "unsupported"
     : Notification.permission;
 }
 
-function isMacDesktop(): boolean {
-  const desktop: unknown = getDesktopBridge();
-  return (
-    typeof desktop === "object" &&
-    desktop !== null &&
-    "platform" in desktop &&
-    desktop.platform === "macos"
-  );
-}
-
-// Windows ignores renderer focus for a background or minimized window; the desktop
-// app's native focus restores and foregrounds it.
-function focusWindowsDesktop(): void {
-  const desktop = getDesktopBridge();
-  if (desktop?.platform === "windows" && typeof desktop.focusWindow === "function") {
-    // Best effort: a failing bridge must not block navigation or cleanup.
-    try {
-      void Promise.resolve(desktop.focusWindow()).catch(() => undefined);
-    } catch {
-      return;
-    }
-  }
-}
-
-function readSeenIds(key: string): string[] {
+function readSeenList(key: string): string[] {
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
-    return Array.isArray(stored)
-      ? stored.filter((id): id is string => typeof id === "string")
+    const raw = localStorage.getItem(key);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === "string")
       : [];
   } catch {
     return [];
   }
 }
 
-function markSeen(key: string, ids: readonly string[], id: string): void {
+async function runExclusive(lockName: string, fn: () => void): Promise<void> {
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
+  if (typeof locks?.request !== "function") return fn();
+  let entered = false;
   try {
-    localStorage.setItem(
-      key,
-      JSON.stringify([...ids.slice(-(SEEN_LIMIT - 1)), id]),
-    );
-  } catch {
+    await locks.request(lockName, () => {
+      entered = true;
+      fn();
+    });
+  } catch (error) {
+    if (entered) throw error;
+    fn();
+  }
+}
+
+function focusWindowsBridge(): void {
+  const bridge = getDesktopBridge();
+  if (
+    bridge?.platform !== "windows" ||
+    typeof bridge.focusWindow !== "function"
+  ) {
     return;
+  }
+  // Windows blocks renderer focus from the background; native focus is best effort (#1488).
+  try {
+    void Promise.resolve(bridge.focusWindow()).catch(() => undefined);
+  } catch {
+    // Keep navigation and cleanup running if the bridge throws.
   }
 }
 
 export function createClientDelivery(navigate: (threadId: string) => void) {
   const active = new Set<Notification>();
+  const memorySeen = new Set<string>();
   let disposed = false;
 
-  function display(message: ClientNotification): void {
-    const notification = new Notification(message.title, {
+  const canNotify = () => !disposed && notificationPermission() === "granted";
+
+  function openNotification(message: ClientNotification): void {
+    const options: NotificationOptions = {
       body: message.body,
-      ...(isMacDesktop()
-        ? {}
-        : {
-            icon: new URL("/icon-192.png?v=room", window.location.origin).href,
-          }),
-      tag: `bb-${message.threadId ?? message.id}`,
-    });
+      tag: `room-${message.threadId ?? message.id}`,
+    };
+    if (getDesktopBridge()?.platform !== "macos") {
+      options.icon = new URL(ICON_PATH, window.location.origin).href;
+    }
+    const notification = new Notification(message.title, options);
     active.add(notification);
     notification.onclose = () => active.delete(notification);
     notification.onclick = () => {
       if (disposed) return;
       window.focus();
-      focusWindowsDesktop();
+      focusWindowsBridge();
       if (message.threadId !== null) navigate(message.threadId);
       notification.close();
       active.delete(notification);
     };
   }
 
-  async function deliver(payload: unknown, enabled: boolean): Promise<void> {
-    const parsed = clientNotificationSchema.safeParse(payload);
-    const channel = clientChannel();
-    if (
-      !enabled ||
-      disposed ||
-      !parsed.success ||
-      !parsed.data.channels.includes(channel) ||
-      notificationPermission() !== "granted"
-    ) {
-      return;
-    }
-    const message = parsed.data;
-    const showOnce = () => {
-      if (disposed || notificationPermission() !== "granted") return;
-      const key = `bb.push-notifications.seen.${channel}`;
-      const seen = readSeenIds(key);
-      if (seen.includes(message.id)) return;
-      display(message);
-      markSeen(key, seen, message.id);
-    };
-    if (navigator.locks) {
-      await navigator.locks.request(`bb-notifications-${channel}`, showOnce);
-    } else {
-      showOnce();
-    }
-  }
-
   return {
-    deliver,
+    async deliver(payload: unknown, enabled: boolean): Promise<void> {
+      if (!enabled || !canNotify()) return;
+      const parsed = clientNotificationSchema.safeParse(payload);
+      const channel = clientChannel();
+      if (!parsed.success || !parsed.data.channels.includes(channel)) return;
+
+      const message = parsed.data;
+      await runExclusive(`room-notifications-${channel}`, () => {
+        if (!canNotify()) return;
+        const storageKey = `room.push-notifications.seen.${channel}`;
+        const memoryKey = `${channel}:${message.id}`;
+        const stored = readSeenList(storageKey);
+        if (memorySeen.has(memoryKey) || stored.includes(message.id)) return;
+
+        openNotification(message);
+        memorySeen.add(memoryKey);
+        if (memorySeen.size > SEEN_LIMIT) {
+          const oldest = memorySeen.values().next().value;
+          if (oldest !== undefined) memorySeen.delete(oldest);
+        }
+        try {
+          localStorage.setItem(
+            storageKey,
+            JSON.stringify([...stored, message.id].slice(-SEEN_LIMIT)),
+          );
+        } catch {
+          // Storage can be blocked or full; delivery still proceeds.
+        }
+      });
+    },
     dispose() {
       disposed = true;
       for (const notification of active) notification.close();

@@ -7,7 +7,7 @@ import { createLastKnownCache } from "@/lib/last-known-cache";
 // The last slash-command list per project and provider. Threads in other
 // environments preview it while their own list loads, so `/` feels instant.
 const commandCatalogCache = createLastKnownCache({
-  prefix: "bb.command-catalog",
+  prefix: "room.command-catalog",
   version: "1",
   schema: commandListResponseSchema,
   maxEntries: 32,

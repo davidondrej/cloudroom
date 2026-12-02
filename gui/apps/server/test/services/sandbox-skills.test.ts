@@ -7,10 +7,6 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { CloudThreadUnstarted } from "../../src/services/cloudroom/git.js";
 import { SandboxAsleep } from "../../src/services/cloudroom/sandboxes.js";
 import { listSandboxSkills } from "../../src/services/skills/workspace-skills.js";
-import {
-  listHarnessCommands,
-  parseCloudMcp,
-} from "../../src/services/providers/harness-commands.js";
 
 const root = (path: string) => ({
   path,
@@ -97,46 +93,4 @@ describe("listSandboxSkills", () => {
       ]);
     },
   );
-});
-
-describe("harness commands in a sandbox", () => {
-  it("reads Claude's own commands with no turn, minus what Cloudroom owns or hides", async () => {
-    const bin = mkdtempSync(join(tmpdir(), "harness-bin-"));
-    // Answers `initialize` like the real CLI, then waits for stdin to close.
-    const answer = JSON.stringify({
-      type: "control_response",
-      response: {
-        request_id: "cr",
-        response: {
-          commands: [
-            { name: "recap", description: "Recap the session (bundled)", argumentHint: "" },
-            { name: "deploy", description: "Ship it (project)", argumentHint: "[env]" },
-            { name: "mcp", description: "MCP", argumentHint: "" },
-            { name: "color", description: "Prompt color", argumentHint: "" },
-            { name: "loop", description: "Run a prompt on a loop", argumentHint: "" },
-          ],
-        },
-      },
-    });
-    writeFileSync(join(bin, "claude"), `#!/bin/sh\nread -r line\necho '${answer}'\ncat >/dev/null\n`, { mode: 0o755 });
-    const run = async (script: string) =>
-      (await promisify(execFile)("sh", ["-c", script], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: "buffer" })).stdout;
-
-    const commands = await listHarnessCommands({ logger: { debug: () => {} } } as never, {
-      registration: { pluginId: "provider-claude-code", info: { id: "claude-code" } } as never,
-      hostId: "",
-      cwd: null,
-      cloud: { threadId: "probe", run },
-    });
-
-    expect(commands.map((c) => [c.name, c.origin, c.description, c.argumentHint])).toEqual([
-      ["recap", "builtin", "Recap the session", null],
-      ["deploy", "project", "Ship it", "[env]"],
-    ]);
-    // MCP status keeps no config: it can hold keys.
-    expect(parseCloudMcp("claude-code", JSON.stringify({ response: { response: { mcpServers: [
-      { name: "linear", status: "needs-auth", config: { headers: { Authorization: "secret" } } },
-    ] } } }))).toEqual([{ name: "linear", status: "needs-auth", toolCount: null, error: null }]);
-    rmSync(bin, { recursive: true, force: true });
-  });
 });

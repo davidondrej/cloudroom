@@ -403,21 +403,70 @@ export function useThreadCreationOptions(
   const executionOptionsProviderId = executionOptionsQueryEnabled
     ? rawSelectedProviderId || undefined
     : undefined;
-  const cloudStatus = useCloudroomConnection(options?.cloud === true && rawSelectedProviderId === "acp-antigravity");
-  const agyProfile = options?.cloud ? cloudHarness(cloudStatus.data, "acp-antigravity") : undefined;
-  const agySelected = !!agyProfile && rawSelectedProviderId === "acp-antigravity";
+  // Cloud lists Antigravity's models; Hermes only on a self-hosted Core, since managed Cloud runs the Mac's synced Hermes.
+  const cloudCatalogProviderId =
+    options?.cloud === true &&
+    (rawSelectedProviderId === "acp-antigravity" ||
+      rawSelectedProviderId === "acp-hermes-agent")
+      ? rawSelectedProviderId
+      : undefined;
+  const cloudStatus = useCloudroomConnection(
+    cloudCatalogProviderId !== undefined,
+  );
+  const cloudProfile = cloudHarness(cloudStatus.data, cloudCatalogProviderId);
+  const hermesSelfHosted =
+    cloudCatalogProviderId === "acp-hermes-agent" &&
+    cloudStatus.data?.selfHosted === true;
+  const agySelected =
+    !!cloudProfile &&
+    (cloudCatalogProviderId === "acp-antigravity" || hermesSelfHosted);
   const executionOptionsQuery = useSystemExecutionOptions({
     enabled: executionOptionsQueryEnabled,
     ...executionOptionsRouting,
-    providerId: agySelected ? undefined : executionOptionsProviderId,
+    // Hermes keeps its id: the Mac lists an uninstalled Hermes only when asked for it by name.
+    providerId:
+      agySelected && cloudCatalogProviderId === "acp-antigravity"
+        ? undefined
+        : executionOptionsProviderId,
   });
   const hostsQuery = useHosts();
   const providers = executionOptionsQuery.data?.providers ?? EMPTY_PROVIDERS;
-  const selfHostedModels = cloudStatus.data?.selfHosted ? agyProfile?.models : undefined;
+  // A self-hosted Core whose Hermes lists no models gets `default`: an older Core runs it; after a failed probe
+  // (`models: null`) the server refuses the start as "Cloud model discovery is unavailable" (protocol.ts).
+  const selfHostedModels = useMemo(
+    () =>
+      !cloudStatus.data?.selfHosted
+        ? undefined
+        : hermesSelfHosted && !cloudProfile?.models?.length
+          ? [
+              {
+                model: "default",
+                reasoning_levels: cloudProfile?.reasoning_levels ?? [],
+              },
+            ]
+          : cloudProfile?.models,
+    [cloudProfile, cloudStatus.data?.selfHosted, hermesSelfHosted],
+  );
   const agyAuth = useAntigravityCloud(agySelected && !selfHostedModels);
-  const agyModels = useMemo(() => antigravityCloudModels(selfHostedModels
-    ? selfHostedModels.map(m => [m.model, m.model, m.reasoning_levels.join(","), m.reasoning_levels[0] ?? "none"].join("\t")).join("\n")
-    : agyAuth.data?.catalog ?? ""), [agyAuth.data?.catalog, selfHostedModels]);
+  const agyModels = useMemo(
+    () =>
+      antigravityCloudModels(
+        selfHostedModels
+          ? selfHostedModels
+              .map((m) =>
+                [
+                  m.model,
+                  m.model,
+                  m.reasoning_levels.join(","),
+                  m.reasoning_levels[0] ?? "none",
+                ].join("\t"),
+              )
+              .join("\n")
+          : (agyAuth.data?.catalog ?? ""),
+        hermesSelfHosted ? "medium" : "high",
+      ),
+    [agyAuth.data?.catalog, hermesSelfHosted, selfHostedModels],
+  );
   const isLoadingModels = agySelected ? agyAuth.isLoading :
     executionOptionsQueryEnabled &&
     (executionOptionsQuery.isLoading ||

@@ -482,14 +482,6 @@ export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
       id: z.string(),
     })
     .passthrough(),
-  // `/review` (review/start) marks where review mode starts and ends.
-  z
-    .object({
-      type: z.enum(["enteredReviewMode", "exitedReviewMode"]),
-      id: z.string(),
-      review: z.string(),
-    })
-    .passthrough(),
 ]);
 export type CodexHandledThreadItem = z.infer<
   typeof codexHandledThreadItemSchema

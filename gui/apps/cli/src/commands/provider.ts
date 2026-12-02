@@ -182,7 +182,7 @@ export function registerProviderCommands(
           }
           if (opts.restart && execOpts.modelLoadError) {
             throw new Error(
-              `Model discovery still failed for ${providerId}: ${execOpts.modelLoadError.code}`,
+              `Model discovery still failed for ${providerId}: ${execOpts.modelLoadError.updateHint ?? execOpts.modelLoadError.code}`,
             );
           }
 
@@ -202,7 +202,7 @@ export function registerProviderCommands(
             const hint =
               err?.code === "missing_executable"
                 ? `${missing?.displayName ?? err.providerId} can't start: its CLI, or a file it needs, is missing. Reinstall it${missing?.strings?.installUrl ? ` (${missing.strings.installUrl})` : ""}.`
-                : current?.strings?.signInHint;
+                : (err?.updateHint ?? current?.strings?.signInHint);
             console.log(
               hint ? `No models available. ${hint}` : "No models available",
             );

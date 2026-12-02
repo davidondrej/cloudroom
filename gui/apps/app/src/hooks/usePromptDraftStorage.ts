@@ -295,7 +295,7 @@ export interface FailedPromptMessage {
   uncertain: boolean;
   request?: { key: string; value: string };
 }
-const FAILED_MESSAGES_PREFIX = "bb.failed-messages:";
+const FAILED_MESSAGES_PREFIX = "room.failed-messages:";
 const NO_FAILED_MESSAGES: FailedPromptMessage[] = [];
 const failedMessagesCache = new Map<string, FailedPromptMessage[]>();
 const unsavedFailedMessages = new Map<string, FailedPromptMessage>(); // Storage full: kept for this session.

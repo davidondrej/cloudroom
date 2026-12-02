@@ -398,8 +398,8 @@ Interactions:
                                            Allow a command, file-change, plan, or tool-use approval
   room-cli thread interactions deny <interaction-id> [id]
                                            Deny an approval
-  room-cli thread interactions grant <interaction-id> [id] --scope turn|session
-                                           Grant a permission interaction
+  room-cli thread interactions grant <interaction-id> [id] [--scope turn|session]
+                                           Grant a permission interaction (default: session if offered, else turn)
   room-cli thread interactions answer <interaction-id> [id] --choice <questionId=value> --text <questionId=text>
                                            Answer a provider's user question
   room-cli thread interactions respond <interaction-id> [id] --value '<json>'

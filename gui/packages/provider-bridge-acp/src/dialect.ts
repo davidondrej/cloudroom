@@ -105,6 +105,8 @@ export interface AcpDialect {
   limitNotices?: readonly string[];
   // When set, a held notice fails only if it is this whole error; `resetsInMs` is when the limit lifts, if it says.
   limitError?(reply: string): { resetsInMs: number | null } | undefined;
+  // False once a held reply can no longer become a limit notice, so it streams as it comes.
+  mayBeLimitNotice?(reply: string): boolean;
   // A clearer error when the agent fails to start; `command` is the launched executable.
   startError?(message: string, command: string): string | undefined;
   // A clearer error when a turn fails with an opaque JSON-RPC error response.
@@ -470,9 +472,23 @@ function isProviderErrorBody(body: string): boolean {
   }
 }
 
+// omp relays a Codex stream error the same way, as `Codex error event: <message> (code=<code>)`, plus the retry hint
+// when Codex sent one (F#7528). Only the usage-limit code counts; `status` is a number or a word like `failed`.
+const OMP_CODEX_LIMIT_ERROR_PATTERN =
+  /^Codex (?:error event|response failed)(?:: [^\n]+)? \(code=usage_limit_reached(?:, status=[\w-]+)?\)(?: retry-after-ms=(\d+))?$/u;
+
+function retryAfterMs(hint: string | undefined): number | null {
+  const ms = Number(hint);
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+}
+
 function ompLimitError(
   reply: string,
 ): { resetsInMs: number | null } | undefined {
+  const codex = OMP_CODEX_LIMIT_ERROR_PATTERN.exec(reply.trim());
+  if (codex !== null) {
+    return { resetsInMs: retryAfterMs(codex[1]) };
+  }
   const match = OMP_LIMIT_ERROR_PATTERN.exec(reply.trim());
   if (match === null) {
     return undefined;
@@ -481,18 +497,24 @@ function ompLimitError(
   if (hint === undefined && !isProviderErrorBody(body)) {
     return undefined;
   }
-  const resetsInMs = Number(hint);
-  return {
-    resetsInMs:
-      Number.isSafeInteger(resetsInMs) && resetsInMs > 0 ? resetsInMs : null,
-  };
+  return { resetsInMs: retryAfterMs(hint) };
+}
+
+// omp's Codex limit error is one short line, so a reply that grows past one stops being held.
+function ompMayBeLimitNotice(reply: string): boolean {
+  const text = reply.trimEnd();
+  return (
+    !/^Codex (?:error event|response failed)/u.test(text) ||
+    (text.length <= 500 && !text.includes("\n"))
+  );
 }
 
 export const OMP_ACP_DIALECT: AcpDialect = {
   id: "omp",
   commandResult: ompCommandResult,
-  limitNotices: ["429 "],
+  limitNotices: ["429 ", "Codex error event", "Codex response failed"],
   limitError: ompLimitError,
+  mayBeLimitNotice: ompMayBeLimitNotice,
 };
 
 const openCodeCommandRawOutputSchema = z

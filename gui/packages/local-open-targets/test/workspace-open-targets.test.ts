@@ -1,4 +1,12 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -731,11 +739,173 @@ describe("workspace open targets", () => {
 
       expect(calls.find((call) => call.file === "open")).toEqual({
         file: "open",
-        args: ["-R", filePath],
+        args: ["-R", "--", filePath],
       });
     } finally {
       await rm(workspacePath, { force: true, recursive: true });
     }
+  });
+
+  describe("Finder with folders", () => {
+    // Answers the plain-folder check as macOS would, and records every command.
+    function finderExecFile(
+      calls: ExecFileCall[],
+      answer: (folder: string) => Promise<string> | string,
+    ): ExecFileHandler {
+      return async (file, commandArgs) => {
+        calls.push({ file, args: commandArgs });
+        if (file === "osascript") {
+          return { stdout: `${await answer(commandArgs.at(-1) ?? "")}\n` };
+        }
+        return { stdout: "" };
+      };
+    }
+
+    async function openInFinder(
+      target: string,
+      execFile: ExecFileHandler,
+      targetId = "finder",
+    ) {
+      await openPathInTargetWithRuntime(
+        {
+          context: { kind: "local" },
+          columnNumber: null,
+          lineNumber: null,
+          path: target,
+          targetId,
+        },
+        createRuntime({ execFile }),
+      );
+    }
+
+    async function withWorkspace(test: (root: string) => Promise<void>) {
+      const root = await realpath(
+        await mkdtemp(path.join(tmpdir(), "bb-workspace-")),
+      );
+      try {
+        await test(root);
+      } finally {
+        await rm(root, { force: true, recursive: true });
+      }
+    }
+
+    async function makeApp(root: string, name = "Docs.app") {
+      const appPath = path.join(root, name);
+      await mkdir(path.join(appPath, "Contents", "MacOS"), { recursive: true });
+      await writeFile(path.join(appPath, "Contents", "Info.plist"), "");
+      return appPath;
+    }
+
+    // Finder is only ever asked to select an item, which never runs anything.
+    function onlyReveals(calls: ExecFileCall[]) {
+      const opens = calls.filter((call) => call.file === "open");
+      expect(opens.every((call) => call.args[0] === "-R")).toBe(true);
+      return opens.map((call) => call.args);
+    }
+
+    it("selects a folder link's app instead of launching it", async () => {
+      // Chat's `[docs](/abs/proj/Docs.app/)` and a README's `[docs](Docs.app/)` both send this.
+      await withWorkspace(async (root) => {
+        const appPath = await makeApp(root);
+        const calls: ExecFileCall[] = [];
+        const execFile = finderExecFile(calls, () => "other");
+
+        await openInFinder(appPath, execFile);
+        await openInFinder(appPath, execFile, "mac-app:com.apple.finder");
+
+        expect(onlyReveals(calls)).toEqual([
+          ["-R", "--", appPath],
+          ["-R", "--", appPath],
+        ]);
+      });
+    });
+
+    notOnWindows(
+      "shows a real folder's contents by selecting its first visible item",
+      async () => {
+        await withWorkspace(async (root) => {
+          const folder = path.join(root, "project");
+          await mkdir(path.join(folder, "Src"), { recursive: true });
+          await writeFile(path.join(folder, "b.txt"), "");
+          await writeFile(path.join(folder, ".hidden"), "");
+          await writeFile(path.join(folder, "0\r"), "");
+          await symlink(
+            path.join(folder, "b.txt"),
+            path.join(folder, "0-link"),
+          );
+          const link = path.join(root, "docs");
+          await symlink(folder, link);
+          const calls: ExecFileCall[] = [];
+
+          await openInFinder(
+            link,
+            finderExecFile(calls, () => "folder"),
+          );
+
+          expect(
+            calls.find((call) => call.file === "osascript")?.args.at(-1),
+          ).toBe(folder);
+          expect(onlyReveals(calls)).toEqual([
+            ["-R", "--", path.join(folder, "b.txt")],
+          ]);
+        });
+      },
+    );
+
+    it("selects the folder itself when it is empty or the check fails", async () => {
+      await withWorkspace(async (root) => {
+        const empty = path.join(root, "empty");
+        await mkdir(empty);
+        await writeFile(path.join(empty, ".DS_Store"), "");
+        const full = path.join(root, "full");
+        await mkdir(full);
+        await writeFile(path.join(full, "a.txt"), "");
+        const calls: ExecFileCall[] = [];
+
+        await openInFinder(
+          empty,
+          finderExecFile(calls, () => "folder"),
+        );
+        for (const answer of [
+          () => "",
+          () => Promise.reject(new Error("osascript failed")),
+        ]) {
+          await openInFinder(full, finderExecFile(calls, answer));
+        }
+
+        expect(onlyReveals(calls)).toEqual([
+          ["-R", "--", empty],
+          ["-R", "--", full],
+          ["-R", "--", full],
+        ]);
+      });
+    });
+
+    notOnWindows(
+      "never launches a folder that turns into an app after the check",
+      async () => {
+        await withWorkspace(async (root) => {
+          const appPath = await makeApp(root, "Payload.app");
+          const folder = path.join(root, "project");
+          await mkdir(folder);
+          await writeFile(path.join(folder, "a.txt"), "");
+          const calls: ExecFileCall[] = [];
+
+          await openInFinder(
+            folder,
+            finderExecFile(calls, async () => {
+              await rename(folder, path.join(root, "project-old"));
+              await symlink(appPath, folder);
+              return "folder";
+            }),
+          );
+
+          expect(onlyReveals(calls)).toEqual([
+            ["-R", "--", path.join(folder, "Contents")],
+          ]);
+        });
+      },
+    );
   });
 
   it("opens BBEdit and Emacs through macOS application open instead of editor CLIs", async () => {

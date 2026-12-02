@@ -25,9 +25,11 @@ import {
   LEGACY_CHAT_FILE_COPIES_FOLDER,
   DEFAULT_COMPLETED_TURN_DISPLAY,
   PROMPT_HISTORY_ENTRY_LIMIT,
+  threadEventItemTypeValues,
   threadEventTypeSchema,
   type AppSettings,
   type CompletedTurnDisplay,
+  type ThreadEventItemType,
   type ThreadEventType,
 } from "@cloudroom/domain";
 import {
@@ -172,6 +174,19 @@ function parseThreadEventTypes(
       throw new ApiError(400, "invalid_request", "Invalid event type");
     }
     return parsed.data;
+  });
+}
+
+function parseThreadEventItemKinds(
+  value: string | undefined,
+): ThreadEventItemType[] | undefined {
+  if (value === undefined) return undefined;
+  return value.split(",").map((kind) => {
+    const known = threadEventItemTypeValues.find((type) => type === kind);
+    if (known === undefined) {
+      throw new ApiError(400, "invalid_request", "Invalid event item kind");
+    }
+    return known;
   });
 }
 
@@ -687,6 +702,8 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
         }),
         order: query.order,
         types: parseThreadEventTypes(query.types),
+        itemKinds: parseThreadEventItemKinds(query.itemKinds),
+        compact: query.compact === "true",
       }),
     );
   });

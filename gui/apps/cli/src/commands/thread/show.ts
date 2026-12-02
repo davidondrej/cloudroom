@@ -295,6 +295,11 @@ function renderThreadHeader(
   }
   console.log(`  Created: ${new Date(thread.createdAt).toLocaleString()}`);
   console.log(`  Updated: ${new Date(thread.updatedAt).toLocaleString()}`);
+  if (thread.lastActivityAt != null) {
+    console.log(
+      `  Last activity: ${new Date(thread.lastActivityAt).toLocaleString()}`,
+    );
+  }
 }
 
 function renderWorkStatus(ws: WorkStatusOutcome): void {

@@ -510,15 +510,28 @@ export async function ensureThreadRuntime(
 async function runSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
-  await entry.runtime.runTurn({
-    threadId: command.threadId,
-    input: command.input,
-    clientRequestId: command.requestId,
-    options: command.options,
-    contributedEnv: command.resumeContext.contributedEnv,
-    instructions: command.resumeContext.instructions,
-  });
+  const runTurn = () =>
+    entry.runtime.runTurn({
+      threadId: command.threadId,
+      input: command.input,
+      clientRequestId: command.requestId,
+      options: command.options,
+      contributedEnv: command.resumeContext.contributedEnv,
+      instructions: command.resumeContext.instructions,
+    });
+  try {
+    await runTurn();
+  } catch (error) {
+    // The runtime still lists a thread its agent already let go of, e.g. after
+    // a Stop whose answer came too late (#3192). Nothing was sent: end it once,
+    // which waits out a stop still closing it, and reopen its saved session.
+    if (getErrorCode(error) !== "no_active_session") throw error;
+    await entry.runtime.stopThread({ threadId: command.threadId });
+    await resumeBeforeTurn({ command, entry, options });
+    await runTurn();
+  }
   return { appliedAs: "new-turn" };
 }
 
@@ -531,9 +544,10 @@ async function runSubmittedTurn(
 async function startOrJoinSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
   try {
-    return await runSubmittedTurn(command, entry);
+    return await runSubmittedTurn(command, entry, options);
   } catch (error) {
     if (
       !(error instanceof AgentRuntimeTurnBusyError) ||
@@ -546,8 +560,10 @@ async function startOrJoinSubmittedTurn(
     const activeTurnId =
       entry.runtime.getActiveTurnId(command.threadId) ??
       (await resolveLiveSubmittedTurnTarget(command, entry));
-    if (activeTurnId === null) return await runSubmittedTurn(command, entry);
-    return await steerSubmittedTurn(command, entry, activeTurnId);
+    if (activeTurnId === null) {
+      return await runSubmittedTurn(command, entry, options);
+    }
+    return await steerSubmittedTurn(command, entry, activeTurnId, options);
   }
 }
 
@@ -555,6 +571,7 @@ async function steerSubmittedTurn(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
   expectedTurnId: string,
+  options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
   let targetTurnId = expectedTurnId;
   let activeTurnId: string | null = null;
@@ -578,7 +595,7 @@ async function steerSubmittedTurn(
     }
     const liveTurnId = await resolveLiveSubmittedTurnTarget(command, entry);
     if (liveTurnId === null) {
-      return runSubmittedTurn(command, entry);
+      return runSubmittedTurn(command, entry, options);
     }
     if (liveTurnId === targetTurnId) {
       break;
@@ -675,16 +692,26 @@ export async function submitTurn(
     );
     switch (command.target.mode) {
       case "start":
-        return await startOrJoinSubmittedTurn(stagedCommand, entry);
+        return await startOrJoinSubmittedTurn(stagedCommand, entry, options);
       case "auto":
         return resolvedTurnId
-          ? await steerSubmittedTurn(stagedCommand, entry, resolvedTurnId)
-          : await runSubmittedTurn(stagedCommand, entry);
+          ? await steerSubmittedTurn(
+              stagedCommand,
+              entry,
+              resolvedTurnId,
+              options,
+            )
+          : await runSubmittedTurn(stagedCommand, entry, options);
       case "steer":
         if (!resolvedTurnId) {
-          return await runSubmittedTurn(stagedCommand, entry);
+          return await runSubmittedTurn(stagedCommand, entry, options);
         }
-        return await steerSubmittedTurn(stagedCommand, entry, resolvedTurnId);
+        return await steerSubmittedTurn(
+          stagedCommand,
+          entry,
+          resolvedTurnId,
+          options,
+        );
     }
   } catch (error) {
     await cleanupAfterPostStagingFailure(staged.cleanup, error);

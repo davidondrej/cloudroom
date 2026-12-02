@@ -41,13 +41,11 @@ import {
   promptModelShortcuts,
   type AttachmentsConfig,
   type HistoryConfig,
-  type PromptAppCommand,
   type PromptBoxAction,
   type PromptBoxHandle,
   type TypeaheadConfig,
 } from "@/components/promptbox/PromptBoxInternal";
 import { usePromptModePermissionDisplay } from "@/components/promptbox/usePromptModePermissionDisplay";
-import { useAppSlashCommands } from "@/components/promptbox/app-slash-commands";
 import {
   usePromptVoice,
   type PromptVoiceTarget,
@@ -177,8 +175,6 @@ export interface FollowUpPromptBoxProps {
   permissionInToolbar?: boolean;
   typeahead: TypeaheadConfig;
   promptActions?: readonly PromptBoxAction[];
-  /** The thread's own "/" rows (rename, fork, /mcp, ...); useAppSlashCommands adds every composer's rows. */
-  appCommands?: readonly PromptAppCommand[];
   suppressPluginComposerCustomizations?: boolean;
   pluginComposerHost?: PluginComposerHost | null;
   pluginComposerScope?: PluginComposerScope | null;
@@ -255,7 +251,6 @@ function FollowUpPromptBoxWithComposer({
   permissionInToolbar = false,
   typeahead,
   promptActions,
-  appCommands,
   suppressPluginComposerCustomizations,
   pluginComposerHost,
   pluginComposerScope,
@@ -714,13 +709,6 @@ function FollowUpPromptBoxWithComposer({
         : undefined,
     [canSwitchModel, cloudShortcutModels, execution, threadProviderId],
   );
-  const allAppCommands = useAppSlashCommands({
-    execution,
-    permission: permissionPickerDisabled ? null : permission,
-    canSwitchModel,
-    executionCommandsEnabled,
-    viewCommands: appCommands,
-  });
   const composerBody = (
     <div
       ref={composerInteractionRef}
@@ -805,7 +793,6 @@ function FollowUpPromptBoxWithComposer({
         reasoning={executionCommandsEnabled ? execution.reasoning : undefined}
         fastMode={fastModeCommand}
         modelShortcuts={modelShortcutCommands}
-        appCommands={allAppCommands}
         attachments={attachments}
         promptActions={promptActions}
         suppressPluginComposerCustomizations={

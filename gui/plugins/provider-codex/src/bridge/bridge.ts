@@ -548,8 +548,6 @@ interface CodexBridgeSession {
   mcpFailures: Map<string, string>;
   /** Codex reported a failed MCP server since the last reload. */
   mcpRetryPending: boolean;
-  /** A `/review` running: the turn ID Codex announced for it, once it has. */
-  review?: { announcedTurnId: string | null } | null;
   /** Infinity when this Codex's reload would reset healthy MCP servers. */
   nextMcpReloadAt: number;
   closing: boolean;
@@ -946,33 +944,6 @@ function endShownExecs(
   sendThreadDeltas(session, ended);
 }
 
-/** Codex 0.172 announces a review's `turn/started` under one turn ID, then sends its items and `turn/completed` under
- *  another (the one `review/start` returns). This puts them all on the announced turn, so the timeline accepts them.
- *  Items before the announcement are only the review-mode marker. */
-function mapReviewTurn(
-  review: { announcedTurnId: string | null },
-  method: string,
-  params: unknown,
-): unknown {
-  if (!isRecord(params)) return params;
-  const turn = isRecord(params.turn) ? params.turn : null;
-  if (method === "turn/started") {
-    if (review.announcedTurnId === null && typeof turn?.id === "string") {
-      review.announcedTurnId = turn.id;
-    }
-    return params;
-  }
-  const announced = review.announcedTurnId;
-  const turnId = typeof params.turnId === "string" ? params.turnId : typeof turn?.id === "string" ? turn.id : null;
-  if (turnId === null || turnId === announced) return params;
-  if (announced === null) return null;
-  return {
-    ...params,
-    ...(typeof params.turnId === "string" ? { turnId: announced } : {}),
-    ...(turn && typeof turn.id === "string" ? { turn: { ...turn, id: announced } } : {}),
-  };
-}
-
 function handleChildNotification(
   roomThreadId: string,
   serial: number,
@@ -982,12 +953,6 @@ function handleChildNotification(
   const session = currentSession(roomThreadId, serial);
   if (!session) {
     return;
-  }
-  if (session.review) {
-    const mapped = mapReviewTurn(session.review, method, params);
-    if (method === "turn/completed") session.review = null;
-    if (mapped === null) return;
-    params = mapped;
   }
   const execDeltas = trackCodexExecs(session, method, params);
   if (method === "thread/started") {
@@ -1259,49 +1224,6 @@ function spawnChildConnection(callbacks: {
 }
 
 const ignoredChildResultSchema = z.unknown();
-
-const CODEX_MCP_STATUS: Record<string, "connected" | "pending" | "needs-auth" | "failed" | "disabled"> = {
-  connected: "connected", starting: "pending", notStarted: "pending", authenticationRequired: "needs-auth",
-  failed: "failed", cancelled: "failed", disabled: "disabled",
-};
-
-/** Live MCP servers for `/mcp` (docs/scopes/skills.md): Codex's `mcpServerStatus/list`, without configs or tool schemas. */
-export async function listCodexMcpServers(cwd: string | null) {
-  const launch = resolveAppServerLaunch();
-  const connection = createCodexAppServerConnection({
-    command: launch.command,
-    args: launch.args,
-    cwd: cwd ?? process.cwd(),
-    env: buildAppServerEnv(),
-    recordThreadId: null,
-    onNotification: () => {},
-    onRequest: (_method, _params, responder) => responder.error(-32601, "Not supported"),
-    onExit: () => {},
-  });
-  try {
-    await initializeChild(connection);
-    const listed = await connection.request({
-      method: "mcpServerStatus/list",
-      params: { detail: "toolsAndAuthOnly" },
-      resultSchema: z.object({ data: z.array(z.record(z.string(), z.unknown())) }),
-      timeoutMs: 20_000,
-    });
-    return {
-      servers: listed.data.map((server) => {
-        const error = typeof server.toolsError === "string" ? server.toolsError.slice(0, 500) : null;
-        const tools = server.tools;
-        return {
-          name: String(server.name),
-          status: CODEX_MCP_STATUS[String(server.runtimeStatus)] ?? (server.authStatus === "notLoggedIn" ? "needs-auth" : error ? "failed" : "connected"),
-          toolCount: typeof tools === "object" && tools !== null ? Object.keys(tools).length : null,
-          error,
-        };
-      }),
-    };
-  } finally {
-    await connection.kill();
-  }
-}
 
 /** Returns the running Codex version from its user agent, e.g. "bb/0.167.1 (...)". */
 async function initializeChild(
@@ -2164,61 +2086,6 @@ function collaborationModeForTurn(
   };
 }
 
-/** Codex's `/init` prompt, as its TUI sends it: Codex has no app-server call for it. */
-const CODEX_INIT_PROMPT = `Generate a file named AGENTS.md that serves as a contributor guide for this repository. Before writing, check whether AGENTS.md already exists in the current working directory. If it does, do not overwrite or modify it.
-Title the document "Repository Guidelines". Use Markdown headings, keep it concise (200-400 words), specific to this repository, with examples (commands, paths, naming patterns) and a professional, instructional tone.
-Cover what applies, and omit the rest: Project Structure & Module Organization; Build, Test, and Development Commands; Coding Style & Naming Conventions; Testing Guidelines; Commit & Pull Request Guidelines; and any other section that helps contributors (security, configuration, agent instructions).`;
-
-/** `/review [instructions]` or `/init` from the "/" menu (docs/scopes/skills.md); Codex's TUI handles them, its app-server doesn't. */
-function codexSlashCommand(
-  input: readonly PromptInput[],
-): { name: "review" | "init"; args: string } | null {
-  for (const item of input) {
-    if (item.type !== "text") continue;
-    const match = /^\s*\/(review|init)(?=\s|$)/u.exec(item.text);
-    if (!match) continue;
-    const tokenStart = item.text.indexOf("/");
-    const tokenEnd = match[0].length;
-    // Don't hijack a user/project skill or non-builtin command that happens to be named /review or /init.
-    const leadingMention = item.mentions.find(
-      (mention) => mention.start <= tokenStart && mention.end >= tokenEnd,
-    );
-    if (
-      leadingMention &&
-      (leadingMention.resource.kind !== "command" ||
-        leadingMention.resource.source !== "command" ||
-        leadingMention.resource.origin !== "builtin")
-    ) {
-      continue;
-    }
-    const name = match[1] as "review" | "init";
-    return { name, args: item.text.slice(tokenEnd).trim() };
-  }
-  return null;
-}
-
-function withInitPrompt(input: PromptInput[]): PromptInput[] {
-  return input.map((item) => {
-    if (item.type !== "text") return item;
-    const match = /^\s*\/init(?=\s|$)/u.exec(item.text);
-    if (!match) return item;
-    const tokenStart = item.text.indexOf("/");
-    const tokenEnd = match[0].length;
-    const delta = CODEX_INIT_PROMPT.length - tokenEnd;
-    return {
-      type: "text",
-      text: `${CODEX_INIT_PROMPT}${item.text.slice(tokenEnd)}`,
-      mentions: item.mentions
-        .filter((mention) => mention.end <= tokenStart || mention.start >= tokenEnd)
-        .map((mention) =>
-          mention.start >= tokenEnd
-            ? { ...mention, start: mention.start + delta, end: mention.end + delta }
-            : mention,
-        ),
-    };
-  });
-}
-
 async function handleTurnStart(
   id: string | number,
   params: TurnStartParamsShape,
@@ -2251,24 +2118,7 @@ async function handleTurnStart(
 
   try {
     let startedCodexTurnId: string | null = null;
-    const slash = codexSlashCommand(input);
-    session.review = null;
-    if (slash?.name === "review") {
-      session.review = { announcedTurnId: null };
-      const result = await connection.request({
-        method: "review/start",
-        params: {
-          threadId: codexThreadId,
-          target: slash.args
-            ? { type: "custom", instructions: slash.args }
-            : { type: "uncommittedChanges" },
-          delivery: "inline",
-        },
-        resultSchema: turnStartResultSchema,
-        timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
-      });
-      startedCodexTurnId = result.turn?.id ?? null;
-    } else if (isStandaloneBuiltinCompactCommand(input)) {
+    if (isStandaloneBuiltinCompactCommand(input)) {
       await connection.request({
         method: "thread/compact/start",
         params: { threadId: codexThreadId },
@@ -2311,11 +2161,9 @@ async function handleTurnStart(
         params: {
           threadId: codexThreadId,
           input: toCodexUserInput(
-            slash?.name === "init"
-              ? withInitPrompt(input)
-              : collaborationMode?.mode === "plan"
-                ? removeCommandMentionsFromPromptInput(input, PLAN_COMMAND)
-                : input,
+            collaborationMode?.mode === "plan"
+              ? removeCommandMentionsFromPromptInput(input, PLAN_COMMAND)
+              : input,
           ),
           approvalPolicy: permissionSettings.approvalPolicy,
           approvalsReviewer: permissionSettings.approvalsReviewer,
@@ -2342,7 +2190,6 @@ async function handleTurnStart(
     }
   } catch (error) {
     prepared?.rollback();
-    session.review = null;
     sendError(
       id,
       BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
@@ -2522,7 +2369,6 @@ async function handleThreadStop(
     INTERRUPT_SETTLEMENT_TIMEOUT_MS,
   );
   if (!settled) {
-    session.review = null;
     sendThreadDeltas(session, [
       {
         kind: "turn.boundary",

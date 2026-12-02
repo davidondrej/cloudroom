@@ -288,6 +288,7 @@ export {
   appendStoredThreadEventsInTransaction,
   deleteThreadEventSuffixInTransaction,
   getHighWaterMarks,
+  listLatestEventTimesByThreadIds,
   findStoredEventRow,
   getActiveStoredTurnId,
   hasRootStoredTurnStarted,

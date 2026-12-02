@@ -143,7 +143,7 @@ describe("useThreadDefaultExecutionOptions", () => {
 
   it("ignores a stored value that no longer matches the schema", async () => {
     window.localStorage.setItem(
-      "bb.thread-execution-options.1.thr_1",
+      "room.thread-execution-options.1.thr_1",
       JSON.stringify({ model: "gpt-5.6-sol", reasoningLevel: "cosmic" }),
     );
     vi.mocked(sdk.threads.defaultExecutionOptions).mockImplementation(

@@ -1,3 +1,4 @@
+import { getAppSettings, setAppSettings } from "@cloudroom/db";
 import { Type } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import {
@@ -219,6 +220,44 @@ describe("inferenceComplete", () => {
           body: { code: "ai_service_auth_required", retryable: false },
           status: 502,
         });
+      },
+    );
+  });
+
+  it("skips a removed agent's service until Add back (#3179)", async () => {
+    await withTestHarness(
+      {
+        inferenceModel: "codex/gpt-5.6-luna",
+      },
+      async (harness) => {
+        seedHostSession(harness.deps);
+        const fake = registerFakeAiService(harness.deps.aiServices, {
+          completeInference: (input) => ({
+            ok: true,
+            model: input.model,
+            value: { title: "Generated title" },
+          }),
+        });
+        const hide = (hiddenProviderIds: string[]) =>
+          setAppSettings(harness.deps.db, {
+            ...getAppSettings(harness.deps.db),
+            hiddenProviderIds,
+          });
+        const complete = () =>
+          inferenceComplete(harness.deps, {
+            prompt: "Generate a title",
+            schema: titleSchema,
+            timeoutMs: 5000,
+          });
+        hide(["codex"]);
+        await expect(complete()).rejects.toMatchObject({
+          body: { code: "agent_removed" },
+          status: 409,
+        });
+        expect(fake.inferenceCalls).toHaveLength(0);
+        hide([]);
+        await expect(complete()).resolves.toEqual({ title: "Generated title" });
+        expect(fake.inferenceCalls).toHaveLength(1);
       },
     );
   });

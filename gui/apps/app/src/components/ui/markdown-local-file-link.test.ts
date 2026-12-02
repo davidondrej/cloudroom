@@ -172,6 +172,13 @@ describe("parseLocalFileHref", () => {
       expect(parseFolder(href)?.folder).toBe(true);
     }
     expect(parseFolder("/workspace/docs.v2/")?.path).toBe("/workspace/docs.v2");
+    // An app bundle is a folder link too. On macOS the Finder target selects it instead of
+    // launching it (local-open-targets' "Finder with folders" tests).
+    expect(parseFolder("/Users/me/proj/Docs.app/")).toEqual({
+      folder: true,
+      lineRange: null,
+      path: "/Users/me/proj/Docs.app",
+    });
     expect(parseFolder("/workspace/app.ts")?.folder).toBeUndefined();
     for (const href of [
       "/",
@@ -302,6 +309,13 @@ describe("resolveRelativeLocalFileHref", () => {
         rootPath: "/workspace",
       }),
     ).toBe("/workspace/docs.v2/");
+    expect(
+      resolveRelativeLocalFileHref({
+        baseDir: "/workspace",
+        href: "Docs.app/",
+        rootPath: "/workspace",
+      }),
+    ).toBe("/workspace/Docs.app/");
   });
 
   it("parses file line suffixes before checking URI schemes", () => {

@@ -866,8 +866,9 @@ describe("interactive request scenarios", () => {
       }
       expect(fileChangeApproval.payload.subject.sessionGrant).toEqual({
         network: null,
+        // addDirectories opens the folder both ways (#3082).
         fileSystem: {
-          read: [],
+          read: expect.arrayContaining([outsideDir]),
           write: expect.arrayContaining([outsideDir]),
         },
       });
@@ -879,7 +880,7 @@ describe("interactive request scenarios", () => {
     }
   }, 75_000);
 
-  it.concurrent("applies Claude allow_for_session approvals to later WebFetch calls in the same session", async () => {
+  it.concurrent("asks again for a later WebFetch, since a domain-scoped rule gets Allow once only (#3082)", async () => {
     const ctx = createTestRuntime("claude-code", {
       onInteractiveRequest: createApprovalResolution,
     });
@@ -940,10 +941,10 @@ describe("interactive request scenarios", () => {
           }
           return (
             request.payload.subject.toolName === "WebFetch" &&
-            request.payload.availableDecisions.includes("allow_for_session")
+            !request.payload.availableDecisions.includes("allow_for_session")
           );
         }),
-        `Expected a session-capable WebFetch permission approval; got ${JSON.stringify(
+        `Expected a once-only WebFetch permission approval; got ${JSON.stringify(
           ctx.interactiveRequests.map((request) => request.payload),
         )}`,
       ).toBe(true);
@@ -970,11 +971,11 @@ describe("interactive request scenarios", () => {
       });
 
       expect(
-        ctx.interactiveRequests,
-        `Expected no new WebFetch approvals; got ${JSON.stringify(
+        ctx.interactiveRequests.length,
+        `Expected a new WebFetch approval; got ${JSON.stringify(
           ctx.interactiveRequests.map((request) => request.payload),
         )}`,
-      ).toHaveLength(firstRequestCount);
+      ).toBeGreaterThan(firstRequestCount);
     } finally {
       await ctx.runtime.shutdown();
       cleanup(ctx);

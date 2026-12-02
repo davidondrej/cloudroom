@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { defaultAppSettings, defaultExperiments } from "@cloudroom/domain";
 import {
@@ -8,6 +11,7 @@ import {
 } from "../helpers/command-output-harness.js";
 import type { CommandRegistrar } from "../helpers/command-output-harness.js";
 import { registerSettingsCommands } from "../../commands/settings.js";
+import { registerVoiceCommands } from "../../commands/voice.js";
 
 describe("room-cli settings commands", () => {
   setupCommandOutputTestEnvironment();
@@ -379,5 +383,49 @@ describe("room-cli settings commands", () => {
     expect(getUsage).toHaveBeenCalledWith({
       query: { hostId: "host-remote" },
     });
+  });
+});
+
+describe("room-cli voice transcribe audio type", () => {
+  setupCommandOutputTestEnvironment();
+
+  const register: CommandRegistrar = (program) =>
+    registerVoiceCommands(program, () => "http://server");
+
+  async function uploadedTypes(args: string[]): Promise<string[]> {
+    const dir = await mkdtemp(join(tmpdir(), "room-voice-cli-"));
+    const fetchMock = vi.mocked(globalThis.fetch).mockClear();
+    fetchMock.mockImplementation(async () => Response.json({ text: "hi" }));
+    try {
+      for (const name of ["sample.mp3", "sample.webm"]) {
+        await writeFile(join(dir, name), "audio");
+      }
+      await runCommand(
+        ["voice", "transcribe", join(dir, args[0]), ...args.slice(1)],
+        register,
+      );
+      return fetchMock.mock.calls
+        .filter(([url]) => String(url).endsWith("/voice-transcription"))
+        .map(([, init]) => ((init?.body as FormData).get("file") as File).type);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("infers the type from the extension and accepts aliases", async () => {
+    expect(await uploadedTypes(["sample.mp3"])).toEqual(["audio/mpeg"]);
+    expect(await uploadedTypes(["sample.mp3", "--type", "audio/mp3"])).toEqual([
+      "audio/mp3",
+    ]);
+  });
+
+  it("rejects a type that conflicts with the extension before uploading", async () => {
+    await expect(
+      uploadedTypes(["sample.webm", "--type", "audio/mpeg"]),
+    ).rejects.toThrow("process.exit:1");
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(vi.mocked(console.error)).toHaveBeenCalledWith(
+      expect.stringContaining("--type audio/mpeg does not match sample.webm"),
+    );
   });
 });

@@ -93,6 +93,7 @@ const MAC_HEADER = "x-cloudroom-mac";
 const EDGE_FALLBACK_HEADER = "x-cloudroom-edge-fallback";
 const PHONE_SESSION_ID_HEADER = "x-cloudroom-phone-session-id";
 const EDGE_STATIC_PATHS = /^\/(?:assets\/.+|edge-plugins\/.+|edge-plugins\.json|sw\.js|app-files\.json|gitlab\.svg)$/;
+const EDGE_ONLY_PATHS = /^\/(?:edge-plugins\/.+|edge-plugins\.json)$/;
 const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|secrets|gpu)\/assets\/(app\.js|app\.css)$/;
 // Non-secret browser marker for the offline snippet library. It grants no server access.
 const OFFLINE_COOKIE = "__Host-cloudroom-offline-session";
@@ -153,17 +154,26 @@ function callMac(stub: DurableObjectStub, request: Request): Promise<Response> {
   });
 }
 
-/** Asks the Mac's tunnel object, so it's right the moment a Mac sleeps or wakes. A slow answer counts as offline. */
-async function isOnline(env: Env, handle: string): Promise<boolean> {
+type MacStatus = "online" | "holding" | "offline" | "unknown";
+
+/** Asks the Mac's tunnel object whether it is online, in its brief reconnect hold, or offline. */
+async function macStatus(env: Env, handle: string): Promise<MacStatus> {
   const stub = env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(handle));
   const status = await withTimeout(
     stub
       .fetch(new Request(`https://${handle}.${env.BASE_DOMAIN}/__control/status`))
-      .then((response) => response.json() as Promise<{ online?: unknown }>),
+      .then((response) => response.json() as Promise<{ online?: unknown; holding?: unknown }>),
     ONLINE_CHECK_TIMEOUT_MS,
     "online check",
   ).catch(() => null);
-  return status?.online === true;
+  if (status === null) return "unknown";
+  if (status.online === true) return "online";
+  return status.holding === true ? "holding" : "offline";
+}
+
+/** Asks the Mac's tunnel object, so it's right the moment a Mac sleeps or wakes. A slow answer counts as offline. */
+async function isOnline(env: Env, handle: string): Promise<boolean> {
+  return (await macStatus(env, handle)) === "online";
 }
 
 /** Your Macs, for switching between them (signed in to the same Cloudroom account). Also saves the caller's name. */
@@ -900,6 +910,7 @@ async function edgeAppFallback(
   pathname: string,
   env: Env,
   server: Server,
+  confirmedOffline = false,
 ): Promise<Response | null> {
   if (!env.ASSETS || (request.method !== "GET" && request.method !== "HEAD")) return null;
   const pluginAsset = EDGE_PLUGIN_ASSET.exec(pathname);
@@ -925,12 +936,21 @@ async function edgeAppFallback(
     // Request "/" rather than "/index.html": Cloudflare Workers Static Assets redirects /index.html -> / (307).
     const asset = await env.ASSETS.fetch(new Request(`${origin}/`, { method: request.method })).catch(() => null);
     if (!asset?.ok || !(asset.headers.get("content-type") ?? "").startsWith("text/html")) return null;
-    const response = new Response(asset.body, asset);
+    const headers = new Headers(asset.headers);
     // Use "edge" (not "1") so phones still on v175's sw.js don't discard this HTML for a stale Mac shell.
-    response.headers.set(EDGE_FALLBACK_HEADER, "edge");
-    response.headers.set(MAC_HEADER, server.handle);
-    response.headers.set("cache-control", "no-store");
-    return response;
+    headers.set(EDGE_FALLBACK_HEADER, "edge");
+    headers.set(MAC_HEADER, server.handle);
+    headers.set("cache-control", "no-store");
+    if (request.method === "HEAD" || !confirmedOffline) {
+      if (request.method === "HEAD") void asset.body?.cancel().catch(() => {});
+      return new Response(request.method === "HEAD" ? null : asset.body, { status: asset.status, headers });
+    }
+    const html = await asset.text();
+    const meta = `<meta name="cloudroom-mac-offline" content="1"><meta name="cloudroom-mac" content="${server.handle}">`;
+    const body = /<head>/i.test(html) ? html.replace(/<head>/i, `$&${meta}`) : `${meta}${html}`;
+    headers.delete("content-length");
+    headers.delete("content-encoding");
+    return new Response(body, { status: asset.status, headers });
   }
   return null;
 }
@@ -961,10 +981,16 @@ async function forward(
   server: Server,
   target: string | null,
   isPhone = false,
+  knownOffline = false,
 ): Promise<Response> {
   const pathname = new URL(request.url).pathname;
   if (isPhone && target === null && isPhoneRefused(request.method, pathname)) {
     return text("Phones cannot run Mac setup jobs\n", 403);
+  }
+  // Edge plugin manifests/bundles exist only on Cloudflare edge, never on a Mac.
+  if (target === null && EDGE_ONLY_PATHS.test(pathname)) {
+    const edge = await edgeAppFallback(request, pathname, env, server);
+    if (edge) return edge;
   }
   const stub = env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(server.handle));
   const doRequest = requestForTunnelDo(request, target);
@@ -983,6 +1009,12 @@ async function forward(
     decoded === "/health" ||
     decoded === "/ws" ||
     decoded.startsWith("/ws/");
+  // pageMac() already confirmed every Mac's DO is offline for this HTML navigation — jump straight to edge fallback.
+  if (knownOffline && target === null && !bypassCache) {
+    const fallback = await edgeAppFallback(request, pathname, env, server, true);
+    if (fallback) return fallback;
+    if (wantsHtml(request)) return offlinePage(server.lastSeenAt);
+  }
   const response = bypassCache
     ? await callMac(stub, doRequest)
     : (
@@ -1006,7 +1038,7 @@ async function forward(
   const isEdgePluginAsset = EDGE_PLUGIN_ASSET.test(pathname);
   const missingAsset = response.status === 404 && (pathname.startsWith("/assets/") || isEdgePluginAsset);
   if ((offline || timedOut || missingAsset) && target === null && (!bypassCache || isEdgePluginAsset)) {
-    const fallback = await edgeAppFallback(request, pathname, env, server);
+    const fallback = await edgeAppFallback(request, pathname, env, server, offline);
     if (fallback) {
       void response.body?.cancel().catch(() => {});
       return fallback;
@@ -1087,10 +1119,11 @@ async function switchMac(request: Request, url: URL, env: Env, token: string, us
 }
 
 async function onlineMac(env: Env, picked: Server): Promise<Server | null> {
-  for (const mac of await accountServers(env.DB, picked.userId)) {
-    if (mac.id !== picked.id && (await isOnline(env, mac.handle))) return mac;
-  }
-  return null;
+  const others = (await accountServers(env.DB, picked.userId)).filter((mac) => mac.id !== picked.id);
+  if (others.length === 0) return null;
+  const states = await Promise.all(others.map((mac) => isOnline(env, mac.handle)));
+  const index = states.indexOf(true);
+  return index === -1 ? null : others[index]!;
 }
 
 /**
@@ -1098,13 +1131,20 @@ async function onlineMac(env: Env, picked: Server): Promise<Server | null> {
  * the pick so the phone goes back when that Mac returns. Without it the move was for good (2026-11-11).
  * `home` is the cookie's new value: null clears it, undefined leaves it.
  */
-async function pageMac(request: Request, env: Env, token: string, picked: Server): Promise<{ server: Server; home?: string | null }> {
+async function pageMac(
+  request: Request,
+  env: Env,
+  token: string,
+  picked: Server,
+): Promise<{ server: Server; home?: string | null; offline?: boolean }> {
   const kept = readCookie(request.headers.get("cookie"), HOME_COOKIE);
   const home = kept === null ? null : ((await accountServers(env.DB, picked.userId)).find((mac) => mac.handle === kept && mac.id !== picked.id) ?? null);
   if (home && (await isOnline(env, home.handle)) && (await pickServer(env.DB, token, home))) return { server: home, home: null };
-  if (!(await isOnline(env, picked.handle))) {
+  const status = await macStatus(env, picked.handle);
+  if (status !== "online") {
     const other = await onlineMac(env, picked);
     if (other && (await pickServer(env.DB, token, other))) return { server: other, ...(home ? {} : { home: picked.handle }) };
+    return { server: picked, offline: status === "offline", ...(kept !== null && !home ? { home: null } : {}) };
   }
   return { server: picked, ...(kept !== null && !home ? { home: null } : {}) };
 }
@@ -1115,6 +1155,19 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
   const lookup = token ? await sessionLookup(env.DB, token) : { status: "missing" as const };
   const session = lookup.status === "active" ? lookup.session : null;
   const sessionRevoked = lookup.status === "revoked";
+  // `/__cloud/*` talks to the cloud backend by `session.userId` and never needs the picked Mac row from D1.
+  const cloudPath = CLOUD_PATH.exec(url.pathname)?.[1];
+  if (cloudPath !== undefined) {
+    if (!token || !session?.userId || session.target !== null) {
+      const denied = text("Sign in required\n", 401);
+      return sessionRevoked ? withRevokedSession(denied) : denied;
+    }
+    ctx.waitUntil(markSessionSeenByHash(env.DB, session.tokenHash).catch(() => {}));
+    if (cloudPath === "events") {
+      return phoneEventsSocket(request, url, env, session.userId, session.id);
+    }
+    return cloud(request, cloudPath, url, env, token);
+  }
   const picked = session?.userId && session.target === null ? await serverById(env.DB, session.serverId) : null;
   if (!token || !session?.userId || !picked || picked.userId !== session.userId) {
     const mac = url.searchParams.get("mac") ?? "";
@@ -1158,18 +1211,14 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
     }
     return shareRedirect(env, mac, url, token);
   }
-  const cloudPath = CLOUD_PATH.exec(url.pathname)?.[1];
-  if (cloudPath !== undefined) {
-    if (cloudPath === "events") {
-      return phoneEventsSocket(request, url, env, session.userId, session.id);
-    }
-    return cloud(request, cloudPath, url, env, token);
-  }
   if (url.pathname.startsWith("/__")) return text("Not found\n", 404);
-  const { server, home } = request.method === "GET" && wantsHtml(request) ? await pageMac(request, env, token, picked) : { server: picked };
+  const { server, home, offline } =
+    request.method === "GET" && wantsHtml(request)
+      ? await pageMac(request, env, token, picked)
+      : { server: picked, offline: false };
   const proxied =
     request.headers.get("origin") === url.origin ? withOrigin(request, serverOrigin(server, null, env)) : request;
-  const response = await forward(proxied, env, ctx, server, null, true);
+  const response = await forward(proxied, env, ctx, server, null, true, offline === true);
   if (response.webSocket) return response;
   const scoped = new Response(response.body, response);
   scoped.headers.set(MAC_HEADER, server.handle);

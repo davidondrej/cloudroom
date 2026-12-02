@@ -29,6 +29,7 @@
     "prepare:bundled": "room-plugin-build prepare-bundled"
   },
   "dependencies": {
+    "@cloudroom/domain": "workspace:*",
     "@cloudroom/shared-ui": "workspace:*",
     "zod": "^4.3.6"
   },

@@ -58,7 +58,7 @@ async function page(request) {
     response.ok &&
     (response.headers.get("content-type") ?? "").startsWith("text/html")
   ) {
-    await shell.put("/", response.clone());
+    if (!noStore(response)) await shell.put("/", response.clone());
     return response;
   }
   return offline(response) ? ((await shell.match("/")) ?? response) : response;

@@ -7,6 +7,7 @@ import {
   getEnvironment,
   getThread,
   getThreadSectionById,
+  listLatestEventTimesByThreadIds,
   listThreadMentionRowsByIds,
   listThreadsWithPendingInteractionState,
   searchThreadsWithPendingInteractionState,
@@ -306,8 +307,18 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...(limit !== undefined ? { limit } : {}),
       ...(offset !== undefined ? { offset } : {}),
     });
+    // Local threads only: a Cloud replay can append a long backlog of older events (#3294).
+    const lastActivityAt = listLatestEventTimesByThreadIds(
+      deps.db,
+      threads.flatMap((thread) =>
+        thread.executionTarget === "cloud" ? [] : [thread.id],
+      ),
+    );
     return context.json(
-      toThreadListEntryResponses(deps, { threads }) satisfies ThreadListEntry[],
+      toThreadListEntryResponses(deps, { threads }).map((entry) => ({
+        ...entry,
+        lastActivityAt: lastActivityAt.get(entry.id) ?? null,
+      })) satisfies ThreadListEntry[],
     );
   });
 
@@ -397,6 +408,12 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
         deps.db,
         thread.id,
       ),
+      lastActivityAt:
+        thread.executionTarget === "cloud"
+          ? null
+          : (listLatestEventTimesByThreadIds(deps.db, [thread.id]).get(
+              thread.id,
+            ) ?? null),
     });
   });
 

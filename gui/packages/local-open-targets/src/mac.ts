@@ -29,7 +29,6 @@ import {
   BASIC,
   fail,
   hasExecutable,
-  hasSystemExecutable,
   launch,
   requireOpenablePath,
   type ExistingPath,
@@ -61,6 +60,26 @@ function run(argv) {
     });
   }
   return JSON.stringify(output);
+}
+`;
+// "folder" only when macOS reads the path as a real folder: no package, no symlink, no error.
+const PLAIN_FOLDER_SCRIPT = `
+function run(argv) {
+  ObjC.import("Foundation");
+  const url = $.NSURL.fileURLWithPath(argv[0]);
+  const flag = (key) => {
+    const value = Ref();
+    if (!url.getResourceValueForKeyError(value, key, null)) return null;
+    const object = value[0];
+    return object === undefined || object === null || object.isNil()
+      ? null
+      : object.boolValue;
+  };
+  return flag($.NSURLIsDirectoryKey) === true &&
+    flag($.NSURLIsPackageKey) === false &&
+    flag($.NSURLIsSymbolicLinkKey) === false
+    ? "folder"
+    : "other";
 }
 `;
 const appsForFileSchema = z.array(
@@ -291,14 +310,58 @@ async function xcodeInvocation(
   };
 }
 
-async function revealInvocation(
-  app: App,
+// Asked to open a package (an app, an installer, a document bundle), Finder opens it like a
+// double-click, so an app runs. An agent can turn a checked folder into a package before Finder
+// acts: it can swap in a symlink or set the folder's package bit. So Finder is only asked to select
+// items (`open -R`), which never runs anything. A real folder shows its contents through its first
+// visible item. Anything else, or a folder with nothing to select, is selected in its parent.
+async function finderInvocation(
   existing: ExistingPath,
   runtime: Runtime,
-): Promise<Invocation | null> {
-  if (!app.reveal || existing.type !== "file") return null;
-  if (!(await hasSystemExecutable(app.reveal.exe, runtime))) return null;
-  return { file: app.reveal.exe, args: app.reveal.args(existing.path) };
+): Promise<Invocation> {
+  const folder =
+    existing.type === "directory"
+      ? await fs.realpath(existing.path).catch(() => null)
+      : null;
+  const item =
+    folder !== null && (await isPlainFolder(folder, runtime))
+      ? await firstVisibleItem(folder)
+      : null;
+  return { file: "open", args: ["-R", "--", item ?? existing.path] };
+}
+
+async function isPlainFolder(folder: string, runtime: Runtime) {
+  try {
+    const result = await runtime.execFile("osascript", [
+      "-l",
+      "JavaScript",
+      "-e",
+      PLAIN_FOLDER_SCRIPT,
+      "--",
+      folder,
+    ]);
+    return result.stdout.trim() === "folder";
+  } catch {
+    return false;
+  }
+}
+
+// The item Finder's name sort puts first, skipping hidden names and symlinks.
+async function firstVisibleItem(folder: string) {
+  const entries = await fs
+    .readdir(folder, { withFileTypes: true })
+    .catch(() => []);
+  const [first] = entries
+    .filter(
+      (entry) =>
+        (entry.isFile() || entry.isDirectory()) &&
+        /^[^.\p{Cc}]\P{Cc}*$/u.test(entry.name),
+    )
+    .map((entry) => entry.name)
+    .sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" }),
+    );
+  return first === undefined ? null : path.join(folder, first);
 }
 
 async function terminalEditor(runtime: Runtime) {
@@ -343,7 +406,6 @@ async function localInvocation(
       ? await xcodeInvocation(app, existing, at, runtime)
       : null) ??
     (await lineInvocation(app, existing, at, runtime)) ??
-    (await revealInvocation(app, existing, runtime)) ??
     (await pathInvocation(app, existing, runtime)) ??
     (await terminalInvocation(app, existing, at, runtime)) ?? {
       file: "open",
@@ -363,7 +425,12 @@ export async function openOnMac(
     bundleId !== null && args.context.kind === "local"
       ? findAppByBundleId(bundleId)
       : undefined;
-  if (bundleId !== null && knownByBundle?.kind !== "terminal") {
+  // Finder and terminals keep their own launch rules below, even when asked for by bundle ID.
+  if (
+    bundleId !== null &&
+    knownByBundle?.kind !== "terminal" &&
+    knownByBundle?.kind !== "file-manager"
+  ) {
     if (args.context.kind === "remote-ssh") {
       fail(
         "remote_target_unsupported",
@@ -406,5 +473,10 @@ export async function openOnMac(
     );
   }
   const existing = await requireOpenablePath(args.path);
-  return launch(await localInvocation(app, existing, args, runtime), runtime);
+  return launch(
+    app.id === "finder"
+      ? await finderInvocation(existing, runtime)
+      : await localInvocation(app, existing, args, runtime),
+    runtime,
+  );
 }

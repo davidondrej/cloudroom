@@ -124,7 +124,7 @@ impl ClaudeLogin {
         if let Some(login) = &state.login {
             let done = *login.done.borrow();
             if let Some(success) = done {
-                state.status = if success && claude::auth_ready(config).await.unwrap_or(false) {
+                state.status = if success && claude::auth_ready(config, 10).await.unwrap_or(false) {
                     state.switched = true;
                     Status::new("connected", None)
                 } else {
@@ -141,7 +141,7 @@ impl ClaudeLogin {
             .checked
             .is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
         {
-            state.status = match claude::auth_ready(config).await {
+            state.status = match claude::auth_ready(config, 10).await {
                 Ok(true) => Status::new("connected", None),
                 Ok(false) => Status::new(
                     "missing",

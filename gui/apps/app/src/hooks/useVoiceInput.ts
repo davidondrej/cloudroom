@@ -78,11 +78,14 @@ const recordingToastId = (id: number) => `voice-recording-backup-${id}`;
 const savedAudio = new Map<number, File>();
 // Recordings kept after backup text, with the text each last put in. Only a main-service result or Discard ends them (#2896).
 const keptText = new Map<number, string>();
+// Recovered recordings whose first chunk (the audio header) was never saved, so they likely can't be decoded (#2444).
+const missingStartIds = new Set<number>();
 
 function forgetRecording(id: number): void {
   retryRecordingIds.delete(id);
   keptText.delete(id);
   savedAudio.delete(id);
+  missingStartIds.delete(id);
   void deleteVoiceRecording(id);
 }
 
@@ -360,8 +363,9 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       retryRecordingIds.delete(id);
       appToast.warning("Voice recording saved on this device", {
         id: recordingToastId(id),
-        description:
-          id > 0
+        description: missingStartIds.has(id)
+          ? `Recorded ${new Date(id).toLocaleString()}, but its start was not saved, so it likely can't be played or transcribed.`
+          : id > 0
             ? `Recorded ${new Date(id).toLocaleString()}.`
             : "Your last recording.",
         duration: Infinity,
@@ -398,11 +402,12 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
 
   useEffect(() => {
     void loadVoiceRecordings().then((saved) => {
-      for (const { id, file, keptText: text } of saved) {
+      for (const { id, file, keptText: text, missingStart } of saved) {
         if (retryRecordingIds.has(id)) continue;
         const toastId = recordingToastId(id);
         if (offeredRecordingIds.has(id) && !appToast.isOpen(toastId)) continue;
         savedAudio.set(id, file);
+        if (missingStart) missingStartIds.add(id);
         if (text !== undefined && !keptText.has(id)) keptText.set(id, text);
         showUnsentRecordingToast(id);
       }

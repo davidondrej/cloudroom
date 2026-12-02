@@ -40,7 +40,6 @@ import { CloudroomError } from "./client.js";
 import { projectLoopSettings } from "./project-loops.js";
 import { recentCloudRuns, tokenUsageSince, weightedRun, type CloudRun } from "./loop-usage.js";
 import { macClis } from "./clis.js";
-import { threadMcpServers } from "../providers/harness-commands.js";
 import { deepSearch } from "./deep-search.js";
 import { finishMcpSignIn, isRemoteMcp, startMcpSignIn } from "./mcp-login.js";
 import { archiveFromWebsite, archiveThreadAndChildren, listThreadWithDescendants } from "../threads/thread-archive.js";
@@ -89,7 +88,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   cloudroom(deps).archiveRequest = (threadId, liveThreadIds, websiteHasIt) => {
     const thread = getThread(deps.db, threadId);
     if (!thread || thread.archivedAt || thread.deletedAt) return;
-    try { archiveThreadAndChildren(deps, { parentThread: thread, liveThreadIds, websiteHasRoot: websiteHasIt }); }
+    // Core's `kept_live` covers only its own sandbox. A child in another sandbox may already work while this computer
+    // still shows it idle (#3158), so an agent's own archive leaves it open; a person or the parent archives it later.
+    const core = binding(deps.db, threadId)?.coreUrl;
+    const family = listThreadWithDescendants(deps, thread);
+    const own = family.filter((item) => item.id !== threadId && isCloudThread(item) && binding(deps.db, item.id)?.coreUrl !== core).map((item) => item.id);
+    try { archiveThreadAndChildren(deps, { parentThread: thread, liveThreadIds, keepThreadIds: own, websiteHasRoot: websiteHasIt }, family); }
     catch (error) { deps.logger.warn({ error, threadId }, "Cloud self-archive failed"); }
   };
   // The website's list applies through the same local parts as a click, without their website calls (#237).
@@ -936,8 +940,6 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     context.header("Cache-Control", "no-store");
     return context.json(await cloudroom(deps).messageDelivery(id, requestId));
   });
-  // `/mcp` in a thread (docs/scopes/skills.md): its harness's MCP servers, live.
-  app.get("/api/v1/cloudroom/threads/:id/mcp", async (context) => context.json(await threadMcpServers(deps, context.req.param("id"))));
   app.get("/api/v1/cloudroom/threads/:id/workspace", async (context) => context.json(await cloudroom(deps).threadWorkspace(context.req.param("id"), context.req.raw.signal)));
   app.post("/api/v1/cloudroom/threads/:id/retry-start", async (context) => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });

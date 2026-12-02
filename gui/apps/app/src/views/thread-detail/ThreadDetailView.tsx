@@ -62,10 +62,6 @@ import type {
 } from "@/components/right-panel/store/tab-model";
 import { useForkThreadFromMessage } from "@/hooks/useForkThreadFromMessage";
 import { isThreadForkable } from "@cloudroom/client-core";
-import { threadCardAtom, type ThreadCardKind } from "@/components/thread/ThreadCards";
-import { useThreadActions } from "@/components/thread/ThreadActionsProvider";
-import type { PromptAppCommand } from "@/components/promptbox/prompt-box-types";
-import { appSlashRow } from "@/components/promptbox/app-slash-commands";
 import { useRequestEnvironmentAction } from "../../hooks/mutations/environment-mutations";
 import {
   useArchiveThreadAndChildren,
@@ -344,7 +340,7 @@ const EMPTY_PROJECT_THREAD_SUBSET_FILTERS =
   {} satisfies ProjectThreadSubsetFilters;
 const EMPTY_TERMINAL_SESSIONS: readonly TerminalSession[] = [];
 const DEFAULT_PULL_REQUEST_MERGE_METHOD: PullRequestMergeMethod = "merge";
-const PULL_REQUEST_MERGE_METHOD_STORAGE_KEY = "bb.pullRequest.mergeMethod";
+const PULL_REQUEST_MERGE_METHOD_STORAGE_KEY = "room.pullRequest.mergeMethod";
 const REPORT_BUG_PROMPT =
   "Using the 'feedback' tool you have, report the following thing to David, the founder of Cloudroom... ";
 
@@ -1730,46 +1726,6 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     },
     [clearActiveFileTabs, openSecondaryPanel],
   );
-  // This thread's own "/" rows (docs/scopes/skills.md); useAppSlashCommands adds every composer's rows.
-  const setThreadCard = useSetAtom(threadCardAtom);
-  const { requestRename, requestDelete, archiveThreadAndChildren } = useThreadActions();
-  const lastTimelineRow = displayedTimelineRows.at(-1);
-  const slashAppCommands = useMemo<readonly PromptAppCommand[]>(() => {
-    if (!thread) return [];
-    // /mcp, /status and /usage open their card in Thread info.
-    const card = (kind: ThreadCardKind) => () => {
-      setThreadCard({ threadId: thread.id, kind });
-      handleSecondaryPanelChange("thread-info");
-    };
-    return [
-      appSlashRow("mcp", card("mcp")),
-      appSlashRow("usage", card("status")),
-      appSlashRow("status", card("status"), { alias: true }),
-      appSlashRow("rename", () => requestRename(thread)),
-      ...(isForkAvailable && lastTimelineRow
-        ? [appSlashRow("fork", () => void forkThreadFromMessage({ sourceSeqEnd: lastTimelineRow.sourceSeqEnd }))]
-        : []),
-      appSlashRow("new", () => {
-        setRootComposeProjectId(thread.projectId);
-        void navigate(getRootComposeRoutePath(), { state: { focusPrompt: true } });
-      }),
-      // The thread menu's own flows, confirmations included: Archive asks when work is running, Delete always asks.
-      ...(thread.archivedAt === null ? [appSlashRow("archive", () => archiveThreadAndChildren(thread))] : []),
-      appSlashRow("delete", () => window.setTimeout(() => requestDelete(thread), 0)),
-    ];
-  }, [
-    archiveThreadAndChildren,
-    forkThreadFromMessage,
-    handleSecondaryPanelChange,
-    isForkAvailable,
-    lastTimelineRow,
-    navigate,
-    requestDelete,
-    requestRename,
-    setThreadCard,
-    setRootComposeProjectId,
-    thread,
-  ]);
   const secondaryPanelFixedTabs = useMemo<readonly SecondaryPanelFixedTab[]>(
     () =>
       threadFixedViewTabs.map((tab) =>
@@ -2944,7 +2900,6 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       environmentHostId={environment?.hostId}
       isEnvironmentActionPending={requestEnvironmentAction.isPending}
       onCreateNewThreadInEnvironment={onCreateNewThreadInEnvironment}
-      appCommands={slashAppCommands}
       onPullRequestMerge={handlePullRequestMerge}
       onPullRequestDraft={handlePullRequestDraft}
       onPullRequestReady={handlePullRequestReady}

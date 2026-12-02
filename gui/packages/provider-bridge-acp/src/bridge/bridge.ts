@@ -402,7 +402,8 @@ function emitContextEstimate(session: AcpThreadSession): void {
  *  notices. Null once it can't be one. */
 function limitNotice(dialect: AcpDialect, text: string): string | null {
   const rest = text.replace(/^\s*⚠?\s*/u, "");
-  return dialect.limitNotices?.some((notice) => notice.startsWith(rest) || rest.startsWith(notice)) ? rest : null;
+  const held = dialect.limitNotices?.some((notice) => notice.startsWith(rest) || rest.startsWith(notice));
+  return held === true && dialect.mayBeLimitNotice?.(rest) !== false ? rest : null;
 }
 
 const isFullNotice = (dialect: AcpDialect, rest: string): boolean =>
@@ -2923,6 +2924,10 @@ function runPrompts(
           stopReason = (await joined) ?? stopReason;
         }
       } catch (error) {
+        // A failed prompt never loses reply text held back as a possible limit notice.
+        const heldReply = session.limitReply;
+        session.limitReply = null;
+        if (heldReply !== null && heldReply !== "decided") releaseHeld(session, heldReply.updates);
         if (session.stopping || session.connection.exited) {
           session.wake.disarm();
         } else {
@@ -3342,8 +3347,12 @@ async function handleModelList(
     return;
   }
   if (dialectId === "cursor") {
-    throw new Error(
-      "Cursor returned no models. Your Cursor CLI may be out of date. Run `cursor-agent update`, then restart Cloudroom.",
+    // The code reaches the model picker, which shows this text and offers the update (#3177).
+    throw Object.assign(
+      new Error(
+        "Cursor returned no models. Your Cursor CLI may be out of date. Run `cursor-agent update`, then restart Cloudroom.",
+      ),
+      { code: "cli_outdated" },
     );
   }
   const defaultModelName =
@@ -3615,7 +3624,10 @@ async function handleRequest(
       if (pendingRestore) await pendingRestore;
       let session = liveSessionForThread(params.threadId);
       if (session === undefined) {
-        sendError(request.id, -32000, "No active ACP session");
+        // A failed rebuild (a rejected model) can drop the session; the host then reopens it once and sends (#3192, #3315).
+        sendError(request.id, -32000, "No active ACP session", {
+          reason: "no_active_session",
+        });
         return;
       }
       if (session.activePromptKind !== null && !session.wake.active) {

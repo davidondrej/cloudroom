@@ -194,6 +194,8 @@ const approvalPendingInteractionPayloadSchema = z.object({
   subject: pendingInteractionApprovalSubjectSchema,
   reason: z.string().nullable(),
   availableDecisions: z.array(pendingInteractionApprovalDecisionSchema).min(1),
+  /** What "Allow for session" really grants, when the generic summary would understate it. */
+  sessionGrantLabel: z.string().min(1).optional(),
 });
 export type ApprovalPendingInteractionPayload = z.infer<
   typeof approvalPendingInteractionPayloadSchema

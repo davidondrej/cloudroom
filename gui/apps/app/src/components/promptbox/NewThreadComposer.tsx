@@ -167,8 +167,6 @@ interface NewThreadComposerLocks {
 
 interface NewThreadComposerPromptOptions {
   id?: string;
-  /** "/" rows the view adds, like /status opening its right panel. */
-  appCommands?: NewThreadPromptBoxProps["viewCommands"];
   placeholder?: string;
   autoFocus?: boolean;
   allowSoftKeyboardAutoFocus?: boolean;
@@ -550,6 +548,23 @@ export function useDraftPreservingOptionChange<T>(
   );
 }
 
+export function resolveNewThreadProjectId({
+  requestedProjectId,
+  projects,
+  isPlaceholderData = false,
+}: {
+  requestedProjectId: string | null | undefined;
+  projects: readonly { id: string }[] | undefined;
+  isPlaceholderData?: boolean;
+}): string {
+  const candidate = requestedProjectId ?? PERSONAL_PROJECT_ID;
+  if (isProjectlessProjectId(candidate)) return PERSONAL_PROJECT_ID;
+  const candidateKnown =
+    projects?.some((project) => project.id === candidate) ?? false;
+  if (!projects || (isPlaceholderData && !candidateKnown)) return candidate;
+  return candidateKnown ? candidate : PERSONAL_PROJECT_ID;
+}
+
 function resolvePanelThreadId(
   environmentId: string | null,
   reuseThreadOptions: ReturnType<typeof buildReuseThreadOptions>,
@@ -653,11 +668,15 @@ export function NewThreadComposer({
   const sidebarNavigationSettled =
     sidebarNavigationQuery.isError ||
     (sidebarNavigationQuery.isSuccess && replayKnowsCandidate);
-  const projectId = useMemo(() => {
-    if (isProjectlessProjectId(requestedCandidate)) return PERSONAL_PROJECT_ID;
-    if (!projects || !replayKnowsCandidate) return requestedCandidate;
-    return candidateKnown ? requestedCandidate : PERSONAL_PROJECT_ID;
-  }, [candidateKnown, projects, replayKnowsCandidate, requestedCandidate]);
+  const projectId = useMemo(
+    () =>
+      resolveNewThreadProjectId({
+        requestedProjectId,
+        projects,
+        isPlaceholderData: sidebarNavigationQuery.isPlaceholderData,
+      }),
+    [projects, requestedProjectId, sidebarNavigationQuery.isPlaceholderData],
+  );
   const isProjectless = isProjectlessProjectId(projectId);
   const currentProject = useMemo(() => {
     if (isProjectless) {
@@ -2100,7 +2119,6 @@ export function NewThreadComposer({
         <PromptDraftContextsContext.Provider value={currentDraft.contexts}>
         <NewThreadPromptBox
           id={options.id}
-          viewCommands={options.appCommands}
           focusRequest={promptBoxFocusRequest}
           value={promptDraft.text}
           mentionRanges={promptDraft.mentions}

@@ -178,7 +178,8 @@ describe("human clicks (ADR 0260)", () => {
           rows: [
             { label: "skill", value: "Review" },
             { label: "registry ID", value: SKILL_ID },
-            { label: "source", value: "github.com/owner/repo" },
+            // The exact installer argument, so what is approved is what runs.
+            { label: "source", value: "owner/repo" },
             { label: "reviewed", value: "no: anyone can publish to skills.sh" },
           ],
         },
@@ -193,16 +194,15 @@ describe("human clicks (ADR 0260)", () => {
       expect.objectContaining({ packageRef: "owner/repo", skillId: "review" }),
     );
 
-    // A source the installer would refuse is never shown.
-    expect(
-      (
-        await post(
-          SKILL_INSTALL,
-          {},
-          { registrySkillId: "github.com/-x/review" },
-        )
-      ).status,
-    ).toBe(422);
+    // A source the installer would refuse, or would read as another repository, is never shown.
+    for (const registrySkillId of [
+      "github.com/-x/review",
+      "evilgithub.com/owner/repo/review",
+    ]) {
+      expect((await post(SKILL_INSTALL, {}, { registrySkillId })).status).toBe(
+        422,
+      );
+    }
   });
 
   it("refuses a request it can't describe instead of showing it", async () => {

@@ -68,10 +68,36 @@ function kindLabel(item: PendingInteraction): string {
   }
 }
 
-function parseScope(raw?: string): "session" | "turn" {
-  if (raw === undefined) return "session";
-  if (raw === "session" || raw === "turn") return raw;
+const GRANT_SCOPE_DECISIONS = {
+  turn: "allow_once",
+  session: "allow_for_session",
+} as const;
+type GrantScope = keyof typeof GRANT_SCOPE_DECISIONS;
+
+function parseScope(raw?: string): GrantScope | undefined {
+  if (raw === undefined || raw === "session" || raw === "turn") return raw;
   throw new Error("Invalid --scope. Expected 'turn' or 'session'.");
+}
+
+function offeredGrantScopes(item: ApprovalPendingInteraction): GrantScope[] {
+  return (["turn", "session"] as const).filter((scope) =>
+    item.payload.availableDecisions.includes(GRANT_SCOPE_DECISIONS[scope]),
+  );
+}
+
+// No --scope means session when offered, else Allow once.
+function selectGrantDecision(
+  item: ApprovalPendingInteraction,
+  requested: GrantScope | undefined,
+): PendingInteractionApprovalDecision {
+  const offered = offeredGrantScopes(item);
+  const scope = requested ?? (offered.includes("session") ? "session" : "turn");
+  if (offered.includes(scope)) return GRANT_SCOPE_DECISIONS[scope];
+  throw new Error(
+    offered.length === 0
+      ? `Interaction ${item.id} does not offer a grant decision.`
+      : `Interaction ${item.id} does not offer --scope ${scope}. Offered scopes: ${offered.join(", ")}.`,
+  );
 }
 
 function parseJsonValueFlag(raw: string): JsonValue {
@@ -136,7 +162,10 @@ function renderQuestionDetails(item: UserQuestionPendingInteraction): void {
     const ans = item.resolution.answers[q.id];
     if (!ans) continue;
     const labels = ans.selected.map((v) =>
-      formatPendingInteractionUserQuestionOptionLabel({ question: q, value: v }),
+      formatPendingInteractionUserQuestionOptionLabel({
+        question: q,
+        value: v,
+      }),
     );
     const parts = ans.freeText ? [...labels, ans.freeText] : labels;
     console.log(`  ${q.shortLabel ?? q.prompt}: ${parts.join(", ")}`);
@@ -155,7 +184,12 @@ function renderApprovalDetails(item: ApprovalPendingInteraction): void {
       break;
     case "permission_grant":
       if (subj.toolName) console.log(`  Tool: ${subj.toolName}`);
-      renderPermissions(subj.permissions);
+      if (item.payload.sessionGrantLabel) {
+        console.log("  Permissions:");
+        console.log(`    - ${item.payload.sessionGrantLabel}`);
+      } else {
+        renderPermissions(subj.permissions);
+      }
       break;
     case "plan":
       if (subj.planFilePath) console.log(`  Plan file: ${subj.planFilePath}`);
@@ -171,10 +205,13 @@ function renderApprovalDetails(item: ApprovalPendingInteraction): void {
 
   if (item.status === "pending") {
     const target = `${item.id} ${item.threadId}`;
+    const scopes = offeredGrantScopes(item);
     const allowCmd =
-      subj.kind === "permission_grant"
-        ? `grant ${target} [--scope turn|session]`
-        : `approve ${target}`;
+      subj.kind !== "permission_grant"
+        ? `approve ${target}`
+        : scopes.length > 0
+          ? `grant ${target} [--scope ${scopes.join("|")}]`
+          : `grant ${target}`;
     console.log(`  Answer: room-cli thread interactions ${allowCmd}`);
     console.log(`      or: room-cli thread interactions deny ${target}`);
   }
@@ -205,7 +242,9 @@ function renderPluginFormDetails(
         return { pluginId: ext.pluginId, rendererId: ext.name, by: "agent" };
       })();
   console.log(`  Title: ${item.payload.title}`);
-  console.log(`  Form: ${meta.pluginId}/${meta.rendererId} (raised by ${meta.by})`);
+  console.log(
+    `  Form: ${meta.pluginId}/${meta.rendererId} (raised by ${meta.by})`,
+  );
   console.log(`  Data: ${JSON.stringify(item.payload.data)}`);
   console.log(
     `  Answer: room-cli thread interactions respond ${item.id} ${item.threadId} --value '<json>'`,
@@ -547,7 +586,10 @@ export function registerInteractionCommands(
     .description("Grant a permission interaction")
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
     .option("--json", "Print machine-readable JSON output")
-    .option("--scope <scope>", "Grant scope: turn or session")
+    .option(
+      "--scope <scope>",
+      "Grant scope: turn or session (default: session if offered, else turn)",
+    )
     .action(
       action(
         async (
@@ -572,7 +614,7 @@ export function registerInteractionCommands(
               }
               return buildPendingInteractionApprovalResolution(
                 approval,
-                scope === "session" ? "allow_for_session" : "allow_once",
+                selectGrantDecision(approval, scope),
               );
             },
             format: (sent, updated) =>

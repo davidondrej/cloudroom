@@ -41,7 +41,7 @@ afterEach(() => {
   resetComputerUseActiveForTest();
   window.localStorage.removeItem(SPLIT_LAYOUT_STORAGE_KEY);
   window.sessionStorage.removeItem(SPLIT_LAYOUT_STORAGE_KEY);
-  window.localStorage.removeItem("bb.sidebar.harnessIcons");
+  window.localStorage.removeItem("room.sidebar.harnessIcons");
 });
 
 function makeThread(

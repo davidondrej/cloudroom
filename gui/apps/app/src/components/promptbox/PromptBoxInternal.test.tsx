@@ -4784,11 +4784,7 @@ describe("PromptBoxInternal command typeahead submit", () => {
     argumentHint: null,
   };
 
-  function renderCommandPromptBox(
-    suggestion: ProviderCommandSuggestion,
-    appCommands?: PromptBoxProps["appCommands"],
-    footerStart?: PromptBoxProps["footerStart"],
-  ) {
+  function renderCommandPromptBox(suggestion: ProviderCommandSuggestion) {
     const onSubmit = vi.fn();
     const changes: PromptChange[] = [];
     const promptBoxRef = createRef<PromptBoxHandle>();
@@ -4825,8 +4821,6 @@ describe("PromptBoxInternal command typeahead submit", () => {
           }}
           mentionMenuPlacement="bottom"
           promptBoxRef={promptBoxRef}
-          appCommands={appCommands}
-          footerStart={footerStart}
         />
       );
     }
@@ -4876,13 +4870,9 @@ describe("PromptBoxInternal command typeahead submit", () => {
     ]);
   });
 
-  it.each([
-    ["a non-built-in command", userSkillSuggestion],
-    // A harness command that takes arguments waits for them (Codex's /review).
-    ["a built-in command that takes arguments", { ...compactSuggestion, name: "review", argumentHint: "[instructions]" }],
-  ])("does not submit when %s is selected with Enter", async (_label, suggestion) => {
+  it("does not submit when a non-built-in command is selected with Enter", async () => {
     const { changes, onSubmit, promptBoxRef } =
-      renderCommandPromptBox(suggestion);
+      renderCommandPromptBox(userSkillSuggestion);
     await openCommandMenu(promptBoxRef, "/review", "review");
 
     await act(async () => {
@@ -4893,59 +4883,8 @@ describe("PromptBoxInternal command typeahead submit", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     expect(latestChange(changes)?.mentions?.[0]?.resource).toMatchObject({
       name: "review",
-      origin: suggestion.origin,
+      origin: "user",
     });
-  });
-
-  it("runs a view's /status row, shown once typed, and sends nothing", async () => {
-    const opened = vi.fn();
-    const { onSubmit, promptBoxRef } = renderCommandPromptBox(userSkillSuggestion, [
-      { name: "status", description: "Usage and limits", alias: true, onSelect: opened },
-    ]);
-    await openCommandMenu(promptBoxRef, "/status", "Usage and limits");
-
-    await act(async () => {
-      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
-    });
-    await act(async () => {});
-
-    expect(opened).toHaveBeenCalledTimes(1);
-    expect(onSubmit).not.toHaveBeenCalled();
-  });
-
-  it("runs the Loop action from /loop: its pill, then what the loop should do", async () => {
-    const { changes, onSubmit, promptBoxRef } = renderCommandPromptBox(
-      userSkillSuggestion,
-      [{ name: "loop", description: "Create a loop", action: AUTOMATION_PROMPT_ACTION }],
-    );
-    await openCommandMenu(promptBoxRef, "/loop", "Create a loop");
-
-    await act(async () => {
-      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
-    });
-    await act(async () => {});
-
-    expect(onSubmit).not.toHaveBeenCalled();
-    expect(latestValue(changes)).toBe("/loop ");
-    expect(latestChange(changes)?.mentions?.[0]?.resource).toMatchObject({ name: "loop", origin: "user" });
-  });
-
-  // /thinking is Pi's name for the same control.
-  it.each(["/effort", "/thinking"])("opens the composer's own effort control from %s, sending nothing", async (token) => {
-    const opened = vi.fn();
-    const { changes, onSubmit, promptBoxRef } = renderCommandPromptBox(
-      userSkillSuggestion,
-      [{ name: "effort", description: "Reasoning", opens: "effort", current: "Medium" }],
-      <button type="button" aria-label="Reasoning effort: Medium" onPointerDown={opened} />,
-    );
-    await openCommandMenu(promptBoxRef, token, "Medium");
-
-    await act(async () => {
-      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
-    });
-    await waitFor(() => expect(opened).toHaveBeenCalledTimes(1));
-    expect(onSubmit).not.toHaveBeenCalled();
-    expect(latestValue(changes)).toBe("");
   });
 
   it("does not submit when a built-in command is selected with Tab", async () => {
@@ -5099,6 +5038,104 @@ describe("PromptBoxInternal reasoning commands", () => {
     rerender(<PromptBoxInternal {...props} />);
     await waitFor(() => expect(screen.queryByText("Reasoning")).toBeNull());
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { draft: "do this /h", expected: "high" as const },
+    { draft: "do this /hi", expected: "high" as const },
+    { draft: "/x", expected: "xhigh" as const },
+  ])(
+    "keeps $draft selecting $expected reasoning on Enter over catalog commands",
+    async ({ draft, expected }) => {
+      const onChange = vi.fn();
+      const onToggleFast = vi.fn();
+      const { promptBoxRef, onSubmit } = renderPromptBox(draft, {
+        reasoning: { value: "medium", options, onChange },
+        fastMode: { enabled: false, label: "Fast", onToggle: onToggleFast },
+        commandOverrides: {
+          catalog: [
+            {
+              kind: "command",
+              name: "rename",
+              source: "skill",
+              origin: "user",
+              description: "Rename the current thread",
+              argumentHint: null,
+            },
+            {
+              kind: "command",
+              name: "release",
+              source: "skill",
+              origin: "user",
+              description: "Release Cloudroom",
+              argumentHint: null,
+            },
+          ],
+        },
+      });
+      await focusPromptEnd(promptBoxRef);
+      await screen.findByText("Reasoning");
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+      await waitFor(() => expect(onChange).toHaveBeenCalledWith(expected));
+      expect(onToggleFast).not.toHaveBeenCalled();
+      expect(onSubmit).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps /f toggling fast mode and mid-sentence /re or /rename inserting the user skill", async () => {
+    const onChange = vi.fn();
+    const onToggleFast = vi.fn();
+    const catalog: ProviderCommandSuggestion[] = [
+      {
+        kind: "command",
+        name: "rename",
+        source: "skill",
+        origin: "user",
+        description: "Rename the current thread",
+        argumentHint: null,
+      },
+      {
+        kind: "command",
+        name: "release",
+        source: "skill",
+        origin: "user",
+        description: "Release Cloudroom",
+        argumentHint: null,
+      },
+    ];
+
+    const fastRun = renderPromptBox("/f", {
+      reasoning: { value: "medium", options, onChange },
+      fastMode: { enabled: false, label: "Fast", onToggle: onToggleFast },
+      commandOverrides: { catalog },
+    });
+    await focusPromptEnd(fastRun.promptBoxRef);
+    await screen.findByText("Fast mode");
+    fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+    await waitFor(() => expect(onToggleFast).toHaveBeenCalledTimes(1));
+    expect(fastRun.onSubmit).not.toHaveBeenCalled();
+    cleanup();
+
+    for (const draft of ["also run /re", "also run /rename"]) {
+      const skillRun = renderPromptBox(draft, {
+        reasoning: { value: "medium", options, onChange },
+        fastMode: { enabled: false, label: "Fast", onToggle: onToggleFast },
+        commandOverrides: { catalog },
+      });
+      await focusPromptEnd(skillRun.promptBoxRef);
+      await screen.findByText("Skills");
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+      await waitFor(() =>
+        expect(latestValue(skillRun.changes)).toBe("also run /rename "),
+      );
+      expect(latestChange(skillRun.changes)?.mentions[0]?.resource).toMatchObject({
+        kind: "command",
+        source: "skill",
+        name: "rename",
+      });
+      expect(skillRun.onSubmit).not.toHaveBeenCalled();
+      cleanup();
+    }
   });
 });
 

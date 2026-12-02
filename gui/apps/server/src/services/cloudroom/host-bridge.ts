@@ -8,6 +8,7 @@ import {
   events,
   findLastCompletedRootStoredTurn,
   getAppSettings,
+  getLatestStoredThreadEventOfTypes,
   getProject,
   getThread,
   getThreadExecutionOverride,
@@ -21,6 +22,7 @@ import {
 import { THREAD_HARNESS_SWITCH_OPERATION, type PromptInput, type ReasoningLevel, type Thread, type ThreadChangeKind, type ThreadEventTurnStatus, type ThreadEventType } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
+import { failureIssue } from "./thread-access.js";
 import type { AppDeps, LoggedPendingInteractionWorkSessionDeps, LoggedWorkSessionDeps } from "../../types.js";
 import { createKeyedLock } from "../lib/async-deduper.js";
 import { cloudTurnsElsewhere, emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
@@ -38,6 +40,7 @@ import {
 import { getLeadingAgentOnlyInput, resolveDeferredFirstTurnContext } from "../threads/deferred-first-turn-context.js";
 import { buildSuggestedBranchName } from "../threads/thread-create-helpers.js";
 import { getLastThreadOutput } from "../threads/thread-data.js";
+import { loadFailedTurn } from "../threads/turn-failed.js";
 import { isRepeatedChildReport, rememberChildReport, type ChildTurnReport } from "../threads/child-thread-notifications.js";
 import { appendClientTurnEvent, getLastExecutionOptions } from "../threads/thread-events.js";
 import { copyForkSourceHistory } from "../threads/thread-fork-history.js";
@@ -142,6 +145,21 @@ export class CloudHostBridge {
   recentMessages(threadId: string, limit: number): { messages: ThreadMessage[]; cut: boolean } {
     const rows = threadMessageRows(this.deps.db, threadId, { newest: limit + 1 });
     return { messages: messagesFromRows(rows.slice(-limit)), cut: rows.length > limit };
+  }
+
+  /** Why a failed thread failed, only while it is in error: from its failed attempt's codes alone, never an error's
+   *  words, which can carry the provider's raw output and secrets (#3195). */
+  failure(thread: Thread): string | null {
+    if (thread.status !== "error") return null;
+    const after = loadFailedTurn(this.deps.db, thread.id)?.requestSequence ?? 0;
+    const latest = (types: ("provider/error" | "system/error" | "system/thread/interrupted")[]) => {
+      const row = getLatestStoredThreadEventOfTypes(this.deps.db, { threadId: thread.id, types, afterSequence: after });
+      try { return row ? JSON.parse(row.data) as { errorInfo?: { category?: unknown }; cause?: unknown; code?: unknown } | null : null; } catch { return null; }
+    };
+    const data = latest(["provider/error", "system/error"]);
+    // A failed host command names no reason of its own; the attempt's stop may (`host-connection-lost`).
+    const stop = data?.code === "thread_command_failed" ? latest(["system/thread/interrupted"])?.cause : undefined;
+    return failureIssue([data?.errorInfo?.category, data?.cause, stop, data?.code]);
   }
 
   /** The visible Local threads whose title holds `search`, newest first. */

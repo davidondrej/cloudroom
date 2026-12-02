@@ -8,7 +8,7 @@ const HOOK_NAME = "cloudroom-timers";
 const DENY = JSON.stringify({
   decision: "deny",
   reason:
-    "Cloudroom cannot see this timer, so your reply would get lost. Run the shell command room-cli wake WHEN PROMPT instead, with a delay like 30s, 5m, 2h, or a time. For recurring work, use room-cli loop.",
+    "Cloudroom cannot see this timer, so your reply would get lost. Run the shell command room-cli wake WHEN PROMPT instead, with a delay like 5m, 2h, or a time. For recurring work, use room-cli loop.",
 });
 // agy has no switch for its own `schedule` tool, only hooks, and its hooks file is shared with the Antigravity app.
 // So the hook denies only where Cloudroom's thread ID is set, and allows everywhere else.

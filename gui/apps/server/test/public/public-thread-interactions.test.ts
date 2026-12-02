@@ -1,4 +1,7 @@
-import { createQueuedThreadMessage, listQueuedThreadMessages } from "@cloudroom/db";
+import {
+  createQueuedThreadMessage,
+  listQueuedThreadMessages,
+} from "@cloudroom/db";
 import {
   turnScope,
   USER_QUESTION_MAX_FREE_TEXT_LENGTH,
@@ -655,7 +658,7 @@ describe("public thread interaction routes", () => {
               network: null,
               fileSystem: {
                 read: ["/tmp/project/README.md"],
-                write: [],
+                write: ["/tmp/project/README.md"],
               },
             },
           }),
@@ -691,6 +694,27 @@ describe("public thread interaction routes", () => {
         code: "invalid_request",
         message:
           "Granted network permissions must be a subset of the requested permissions",
+      });
+
+      // Read-only half of a read/write path is refused, card stays answerable (#3082).
+      const halfGrantResponse = await harness.app.request(
+        `/api/v1/threads/${thread.id}/interactions/${invalidPermissionRequest.interaction.id}/resolve`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            decision: "allow_once",
+            grantedPermissions: {
+              network: null,
+              fileSystem: { read: ["/tmp/project/README.md"], write: [] },
+            },
+          }),
+        },
+      );
+      expect(halfGrantResponse.status).toBe(400);
+      await expect(readJson(halfGrantResponse)).resolves.toMatchObject({
+        message:
+          "A path requested for both read and write must be granted both ways",
       });
     });
   });

@@ -2,6 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { cloudroomCommands, cloudroomThreads } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomError } from "./client.js";
 import { checkPreviewsNow, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews } from "./previews.js";
@@ -14,6 +15,8 @@ import { bindings, recentSandboxProject } from "./store.js";
 import { syncStatus } from "./sync.js";
 import { clearUnsentMinutes, markMinutesSent, unsentMinutes } from "./time-in-app.js";
 
+export const HELPER_NOT_STARTED = `${COMPUTER_TITLE} access couldn't start on this computer. Open Cloudroom Settings → ${COMPUTER_TITLE} access to see why.`;
+
 export interface StatusPreviewHooks {
   syncLogins: () => Promise<void>;
   uploadMacConfig: () => Promise<void>;
@@ -24,6 +27,7 @@ export interface StatusPreviewHooks {
 export class CloudStatusPreviews {
   syncIssue: string | null = null;
   private previewIssue: string | null = null;
+  private previewFailedAt = 0;
   private previewSetupEpoch = -1;
   private previewRetryAt = 0;
   private previewFailures = 0;
@@ -180,13 +184,18 @@ export class CloudStatusPreviews {
     const sandboxes = this.rt.sandboxes.awakeSandboxes().filter(({ thread }) => this.rt.host.getThread(thread) && (!served || served.has(thread)));
     if (!sandboxes.length) return this.macReports.clear();
     const status = await previewStatus(this.rt.host.deps, 60_000);
-    const problem = status.state === "offline" && status.detail ? status.message : null;
-    const report = { access: await macAccess(this.rt.host.deps) ?? "off", problem };
+    const access = await macAccess(this.rt.host.deps) ?? "off";
+    // A helper that failed to start, with no status written since, else Core says "reconnecting" (#3281). A fixed text:
+    // Settings' own reason can name local paths and the user.
+    const failed = access !== "off" && this.previewIssue && !await helperRunning(this.rt.host.deps, this.previewFailedAt);
+    const problem = failed ? HELPER_NOT_STARTED : status.state === "offline" && status.detail ? status.message : null;
+    const report = { access, problem };
     const key = JSON.stringify(report), sent = this.macReports;
     this.macReports = new Map();
     for (const { url, token } of sandboxes) {
       const id = `${url} ${token}`, last = sent.get(id);
-      if (last && (last.at === Infinity || (last.report === key && Date.now() - last.at < 60_000))) { this.macReports.set(id, last); continue; }
+      // A refused report (an older Core's 404, an invalid one's 409) waits for a different report, never forever.
+      if (last && last.report === key && (last.at === Infinity || Date.now() - last.at < 60_000)) { this.macReports.set(id, last); continue; }
       this.macReports.set(id, { report: key, at: Date.now() });
       void new CloudroomClient({ url, token, timeoutMs: 5000 }).reportMac(report).then((check) => {
         // An agent there couldn't reach this Mac: check now, as `room-cli cloud check` does, at most once a minute (#608).
@@ -207,7 +216,7 @@ export class CloudStatusPreviews {
       if (this.rt.stopped || epoch !== this.rt.epoch || !await previewsSetUp(this.rt.host.deps)) return;
       await setupPreviews(this.rt.host.deps);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
-    }).catch((error: unknown) => { if (epoch === this.rt.epoch) this.previewIssue = publicError(error); });
+    }).catch((error: unknown) => { if (epoch === this.rt.epoch) { this.previewIssue = publicError(error); this.previewFailedAt = Date.now(); } });
   }
 
   ensurePreviews(capabilities: Capabilities): Promise<void> | undefined {
@@ -224,9 +233,10 @@ export class CloudStatusPreviews {
       // Retry after 1, 2, 4, then every 5 minutes: a helper that can't start never restarts in a tight loop (#109).
       this.previewRetryAt = Date.now() + Math.min(30_000 * 2 ** ++this.previewFailures, 300_000);
       this.previewIssue = publicError(error);
+      this.previewFailedAt = Date.now();
       // Twice in a row, so a slow start at login never counts.
       const level = await macAccess(this.rt.host.deps).catch(() => null);
-      if (this.previewFailures >= 2 && level && level !== "off" && !await helperRunning(this.rt.host.deps)) reportMacHelperDown(this.previewIssue);
+      if (this.previewFailures >= 2 && level && level !== "off" && !await helperRunning(this.rt.host.deps)) reportMacHelperDown();
     }).finally(() => { if (this.previewSetupEpoch === epoch) this.previewSetupEpoch = -1; });
   }
 

@@ -278,3 +278,30 @@ it("restores shared child loops and keeps the Core restore queued until its sand
     await harness.cleanup();
   }
 });
+
+it("an agent's own archive leaves children in their own sandboxes open, working or idle (#3158)", async () => {
+  const { harness, service, parent, child } = await archiveFixture(false);
+  const add = (sandbox: string, under: object) => {
+    const made = createThread(harness.db, harness.hub, { projectId: parent.projectId, executionTarget: "cloud", providerId: "codex", status: "idle", ...under });
+    harness.db.insert(cloudroomThreads).values({ threadId: made.id, coreUrl: `sandbox:${sandbox || made.id}`, sessionId: "cr_" + made.id, startRequestId: "first_" + made.id, model: "test-model", reasoning: "medium" }).run();
+    return made;
+  };
+  // Own-sandbox children show idle here, as a child that just took its first prompt can: under the parent, under an
+  // idle child in the parent's sandbox, and under the parent's side chat.
+  const idle = add("", { parentThreadId: parent.id }), shared = add(parent.id, { parentThreadId: parent.id });
+  const side = add(parent.id, { sourceThreadId: parent.id, visibility: "hidden" });
+  const open = [child, idle, add("", { parentThreadId: shared.id }), add("", { parentThreadId: side.id })];
+  const archived = vi.spyOn(service.sandboxes, "archive").mockResolvedValue();
+  vi.stubGlobal("fetch", async () => Response.json({}));
+  try {
+    service.archiveRequest?.(parent.id, []);
+    // Threads in the parent's sandbox follow Core's `kept_live`, as before: idle, they go with the parent.
+    for (const gone of [parent, shared, side]) expect(getThread(harness.db, gone.id)?.archivedAt).toEqual(expect.any(Number));
+    for (const thread of open) expect(getThread(harness.db, thread.id)?.archivedAt).toBeNull();
+    await vi.waitFor(() => expect(archived).toHaveBeenCalledWith(parent.id));
+    for (const thread of open) expect(archived).not.toHaveBeenCalledWith(thread.id);
+  } finally {
+    service.stop();
+    await harness.cleanup();
+  }
+});

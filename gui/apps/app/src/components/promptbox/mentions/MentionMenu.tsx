@@ -23,7 +23,7 @@ import {
 import { ThreadStatusGlyph } from "@/components/sidebar/ThreadRow";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
-import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
+import { Icon } from "@cloudroom/shared-ui/icon";
 import { TruncateStart } from "@/components/ui/truncate-start.js";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -132,13 +132,10 @@ type CommandSectionKind =
   | ProviderCommandSection
   | "reasoning"
   | "fast-mode"
-  | "location"
-  | "app";
+  | "location";
 
 function getCommandSectionLabel(kind: CommandSectionKind): string {
   switch (kind) {
-    case "app":
-      return "Cloudroom";
     case "location":
       return "Location";
     case "fast-mode":
@@ -156,35 +153,7 @@ function getCommandSectionLabel(kind: CommandSectionKind): string {
   }
 }
 
-const APP_COMMAND_ICONS: Record<string, IconName> = {
-  mcp: "Plug02",
-  model: "Bot",
-  effort: "Brain",
-  permissions: "Lock",
-  rename: "Edit",
-  fork: "GitBranch",
-  new: "Plus",
-  archive: "Archive",
-  delete: "Trash2",
-  usage: "ChartColumn",
-  status: "ChartColumn",
-  skills: "Zap",
-  loop: "Repeat",
-  schedule: "Repeat",
-  login: "UserRound",
-  logout: "UserRound",
-};
-
 function getCommandIcon(item: ComposerCommandSuggestion): ReactNode {
-  if (item.kind === "app") {
-    return (
-      <Icon
-        name={APP_COMMAND_ICONS[item.name] ?? "Zap"}
-        className={ROW_ICON_CLASS}
-        aria-hidden
-      />
-    );
-  }
   if (item.kind === "location") {
     return (
       <Icon
@@ -581,9 +550,7 @@ function CommandResults({
                   primary={item.name}
                   trailing={
                     <>
-                      {item.kind === "app" && item.current !== undefined ? (
-                        <MutedTrailing>{item.current}</MutedTrailing>
-                      ) : item.description !== null ? (
+                      {item.description !== null ? (
                         <MutedTrailing>{item.description}</MutedTrailing>
                       ) : null}
                       {item.kind === "command" && item.argumentHint !== null ? (

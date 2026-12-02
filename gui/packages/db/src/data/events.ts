@@ -1112,6 +1112,48 @@ export function getHighWaterMarks(
   return result;
 }
 
+// No index covers (thread_id, created_at), so read the newest times within this many sequence numbers of the end.
+const LATEST_EVENT_TIME_WINDOW = 200;
+
+/**
+ * When each thread last recorded an event; a thread with none is left out. Takes the newest time near the end, not
+ * the last row's, in case an older event lands after a fresh one (#3294).
+ */
+export function listLatestEventTimesByThreadIds(
+  db: DbQueryConnection,
+  threadIds: readonly string[],
+): Map<string, number> {
+  const rows = queryInSqliteVariableBatches({
+    dedupeKey: (threadId) => threadId,
+    fixedVariableCount: 0,
+    queryBatch: (ids) =>
+      db.all<{ threadId: string; createdAt: number | null }>(sql`
+        WITH requested(thread_id) AS (
+          VALUES ${sql.join(
+            ids.map((id) => sql`(${id})`),
+            sql`, `,
+          )}
+        )
+        SELECT thread_id AS threadId, (
+          SELECT MAX(created_at) FROM events
+          WHERE events.thread_id = requested.thread_id
+            AND events.sequence > (
+              SELECT MAX(sequence) FROM events
+              WHERE events.thread_id = requested.thread_id
+            ) - ${sql.raw(String(LATEST_EVENT_TIME_WINDOW))}
+        ) AS createdAt
+        FROM requested
+      `),
+    values: threadIds,
+    variableCountPerValue: 1,
+  });
+  return new Map(
+    rows.flatMap((row) =>
+      row.createdAt == null ? [] : [[row.threadId, row.createdAt]],
+    ),
+  );
+}
+
 export interface ListEventsOptions {
   threadId: string;
   afterSequence?: number;
@@ -1175,6 +1217,7 @@ export interface ListStoredEventRowsArgs {
   order?: "asc" | "desc";
   threadId: string;
   types?: readonly ThreadEventType[];
+  itemKinds?: readonly ThreadEventItemType[];
 }
 
 export interface FindStoredEventRowArgs {
@@ -1421,7 +1464,7 @@ export function listStoredEventRows(
   db: DbConnection,
   args: ListStoredEventRowsArgs,
 ): StoredEventRow[] {
-  if (args.types?.length === 0) {
+  if (args.types?.length === 0 || args.itemKinds?.length === 0) {
     return [];
   }
 
@@ -1443,6 +1486,9 @@ export function listStoredEventRows(
             ? undefined
             : lt(events.sequence, args.beforeSequence),
           type === undefined ? undefined : eq(events.type, type),
+          args.itemKinds === undefined
+            ? undefined
+            : inArray(events.itemKind, [...args.itemKinds]),
         ),
       )
       .orderBy(order === "desc" ? desc(events.sequence) : events.sequence)

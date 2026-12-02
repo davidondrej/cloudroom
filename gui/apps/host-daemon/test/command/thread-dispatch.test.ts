@@ -9,6 +9,7 @@ import type {
   HostDaemonBridgeLaunch,
   HostDaemonCommand,
 } from "@cloudroom/host-daemon-contract";
+import { JsonRpcResponseError } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import {
   createStandaloneBuiltinCompactCommandInput,
   encodeClientTurnRequestIdNumber,
@@ -2238,6 +2239,66 @@ describe("thread command dispatch", () => {
     });
     expect(harness.runtimeState.resumedProviderThreadId).toBe("provider-1");
     expect(harness.runtimeState.ranTurnText).toBe("hello");
+  });
+
+  it("reopens the saved session once when the agent no longer holds a thread the runtime lists (#3192)", async () => {
+    const harness = createHarness({ workspacePath: "/tmp/env-lost-session" });
+    harness.threadControls.setProviderSession("thread-1", {
+      providerId: "fake",
+      providerThreadId: "provider-1",
+    });
+    const runTurn = vi.spyOn(harness.runtime, "runTurn");
+    // The Claude bridge closed the thread for a Stop the runtime gave up on.
+    runTurn.mockRejectedValueOnce(
+      new JsonRpcResponseError(
+        -32000,
+        "No active session",
+        null,
+        "no_active_session",
+      ),
+    );
+    const stopThread = vi.spyOn(harness.runtime, "stopThread");
+
+    const result = await dispatchCommand(
+      {
+        bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+        type: "turn.submit",
+        environmentId: "env-lost-session",
+        threadId: "thread-1",
+        requestId: nextClientRequestId(),
+        input: [textPromptInput("after stop")],
+        options: {
+          model: "gpt-5",
+          serviceTier: "default",
+          reasoningLevel: "medium",
+          providerOptions: {},
+          permissionMode: "full",
+          permissionScope: "full",
+          approvalReviewer: null,
+          permissionEscalation: null,
+        },
+        resumeContext: {
+          bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+          workspaceContext: { workspacePath: "/tmp/env-lost-session" },
+          projectId: "project-1",
+          providerId: "fake",
+          providerThreadId: "provider-1",
+          instructions: "Be a helpful coding agent.",
+          dynamicTools: [],
+          contributedEnv: [],
+          injectedSkillSources: [],
+          instructionMode: "append",
+        },
+        target: { mode: "start" },
+      },
+      harness.dispatchOptions(),
+    );
+
+    expect(result).toEqual({ appliedAs: "new-turn" });
+    expect(stopThread).toHaveBeenCalledTimes(1);
+    expect(harness.runtimeState.resumedProviderThreadId).toBe("provider-1");
+    expect(runTurn).toHaveBeenCalledTimes(2);
+    expect(harness.runtimeState.ranTurnText).toBe("after stop");
   });
 
   it("re-resolves thread runtime after provider exit clears known threads", async () => {

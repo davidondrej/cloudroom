@@ -39,6 +39,19 @@ function shortReason(error: SystemExecutionOptionsModelLoadError | null) {
   return "Not available";
 }
 
+/** Shows `code` spans in a provider's hint, e.g. "Run `cursor-agent login`". */
+function withInlineCode(text: string): ReactNode[] {
+  return text.split("`").map((part, index) =>
+    index % 2 === 1 ? (
+      <code key={index} className="font-mono text-foreground">
+        {part}
+      </code>
+    ) : (
+      part
+    ),
+  );
+}
+
 const signInsInProgress = new Set<string>();
 // A filled chip instead of an outline, like the chat input.
 const QUIET_FILL = "border-transparent bg-surface-recessed";
@@ -156,6 +169,13 @@ export function ModelUnavailable({
     providerId,
     routing,
     error?.code === "missing_executable",
+  );
+  // The agent says its CLI may be out of date: offer the update when one is known (#3177).
+  const update = useProviderCliFix(
+    providerId,
+    routing,
+    error?.updateHint !== undefined,
+    true,
   );
   const helpUrl =
     error?.code === "missing_executable" && cliFix === null
@@ -281,9 +301,24 @@ export function ModelUnavailable({
       ) : (
         <span>{label}</span>
       )}
+      {error?.updateHint ? (
+        <span className="max-w-72 text-center">
+          {withInlineCode(error.updateHint)}
+        </span>
+      ) : null}
       <span className="sr-only" role={retry.isError ? "alert" : undefined}>
         {detail}
       </span>
+      {update ? (
+        <Button
+          size="sm"
+          className="h-7 px-3"
+          disabled={update.installing}
+          onClick={update.install}
+        >
+          {update.installing ? "Updating…" : "Update"}
+        </Button>
+      ) : null}
       {/* Models reload by themselves after an install, so the install path has no Reload. */}
       {cliFix ? null : (
         <button
@@ -463,19 +498,7 @@ function SignInSteps({
           {problem}
         </span>
       ) : null}
-      {note ? (
-        <span>
-          {note.split("`").map((part, index) =>
-            index % 2 === 1 ? (
-              <code key={index} className="font-mono text-foreground">
-                {part}
-              </code>
-            ) : (
-              part
-            ),
-          )}
-        </span>
-      ) : null}
+      {note ? <span>{withInlineCode(note)}</span> : null}
     </div>
   );
 }

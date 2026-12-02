@@ -2059,6 +2059,29 @@ it("room-cli wake says it made a loop, shows it in loop list, and how to cancel 
   expect(await list()).toBe("No Local loops found\n");
 });
 
+it("a bare number, PowerShell's unquoted 1d, says to use 24h instead of making a 2001 date (#3207)", async () => {
+  const create = vi.fn();
+  let cli: PluginCliRegistration | undefined;
+  registerAutomationCli({
+    bb: { sdk: {} as never, cli: { register: (r) => void (cli = r) } },
+    service: { create } as never,
+  });
+  expect(
+    await cli!.run(["wake", "1", "remind me"], { threadId: "thr_me" }),
+  ).toMatchObject({
+    exitCode: 1,
+    stderr: expect.stringContaining(
+      'room-cli wake 1 has no unit. PowerShell turns an unquoted 1d into 1 and 30s into 30, so use hours or minutes: room-cli wake 24h "<prompt>".',
+    ),
+  });
+  const argv = ["create", "--project=p", "--name=n", "--script=x", "--in=30"];
+  expect(await cli!.run(argv, {})).toMatchObject({
+    exitCode: 1,
+    stderr: expect.stringContaining("--in 30 has no unit."),
+  });
+  expect(create).not.toHaveBeenCalled();
+});
+
 describe("automation CLI --script-file", () => {
   type FileReadCall = { hostId: string | undefined; path: string; rootPath?: string };
 

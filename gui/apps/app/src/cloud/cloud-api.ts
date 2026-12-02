@@ -58,7 +58,13 @@ export interface CloudAttachChunkParams {
   total?: number;
 }
 
+export interface CloudBootstrap {
+  threads: CloudThreadSummary[];
+  projects?: CloudProjectSummary[];
+}
+
 export interface CloudApi {
+  bootstrap(): Promise<CloudBootstrap>;
   threads(): Promise<CloudThreadSummary[]>;
   projects(): Promise<CloudProjectSummary[]>;
   history(threadId: string, after: number): Promise<CloudHistory>;
@@ -163,6 +169,7 @@ const post = (threadId: string, body: unknown) =>
   });
 
 export const cloudApi: CloudApi = {
+  bootstrap: () => request<CloudBootstrap>("threads?include=projects"),
   threads: async () =>
     (await request<{ threads: CloudThreadSummary[] }>("threads")).threads,
   projects: async () =>

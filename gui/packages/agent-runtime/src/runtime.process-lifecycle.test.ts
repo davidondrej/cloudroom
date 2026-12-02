@@ -1,15 +1,18 @@
+import type { SpawnOptions } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { once } from "node:events";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEvent } from "@cloudroom/domain";
 import { createAgentRuntime } from "./runtime.js";
@@ -39,11 +42,38 @@ import type { AgentRuntimeBridgeLaunch, AgentRuntimeOptions } from "./types.js";
 
 // Set: the next stop acts as a Windows one whose `taskkill /T` ended the tree.
 const windowsStop = vi.hoisted(() => ({ active: false }));
+// On: the first bridge launch throws as when Windows blocks Cloudroom.exe (#2787).
+// The retry's own spawn runs the test's node in place of the node.exe it picked.
+const block = vi.hoisted(() => ({ on: false, commands: [""], shell: [{}] }));
+const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  const spawn = (command: string, args: string[], options: SpawnOptions) => {
+    if (!block.on) return actual.spawn(command, args, options);
+    block.commands.push(command);
+    block.shell.push({ shell: options.shell });
+    Object.defineProperty(process, "platform", realPlatform);
+    return actual.spawn(process.execPath, args, options);
+  };
+  return { ...actual, spawn };
+});
 vi.mock("@cloudroom/process-utils", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@cloudroom/process-utils")>();
   return {
     ...actual,
+    spawnPortablePipedProcess: (
+      request: Parameters<typeof actual.spawnPortablePipedProcess>[0],
+    ) => {
+      if (!block.on) return actual.spawnPortablePipedProcess(request);
+      block.commands.push(request.command);
+      // Windows only between Node's synchronous throw and the retry.
+      Object.defineProperty(process, "platform", {
+        ...realPlatform,
+        value: "win32",
+      });
+      throw Object.assign(new Error("spawn EPERM"), { code: "EPERM" });
+    },
     stopProcessGroupLeaderFirst: async (
       args: Parameters<typeof actual.stopProcessGroupLeaderFirst>[0],
     ) => {
@@ -61,6 +91,7 @@ interface CreateProviderProcessManagerArgs {
   env?: Record<string, string>;
   handleStdoutLine?: (line: string, childPid: number | undefined) => void;
   onStderr?: NonNullable<AgentRuntimeOptions["onStderr"]>;
+  onWarning?: AgentRuntimeOptions["onWarning"];
   onProcessExit: NonNullable<AgentRuntimeOptions["onProcessExit"]>;
   rawScriptPath?: string;
   workspacePath: string;
@@ -152,6 +183,7 @@ describe("createAgentRuntime process lifecycle", () => {
       onProviderThreadDetached: (threadId) =>
         identityRegistry.clearThread(threadId),
       onStderr: args.onStderr,
+      onWarning: args.onWarning,
       skillRoots: [],
       workspacePath: args.workspacePath,
     });
@@ -1446,6 +1478,65 @@ describe("createAgentRuntime process lifecycle", () => {
       await manager.shutdown();
       await ensure;
     } finally {
+      await manager.shutdown();
+    }
+  });
+
+  it("starts the bridge on PATH's node.exe when Windows blocks Cloudroom.exe (#2787)", async () => {
+    const exe = "C:\\Cloudroom\\Cloudroom.exe";
+    // Workspace node.exe files (relative and absolute PATH entries) and a
+    // node.cmd shim must lose.
+    const files = ["ws/bin/node.exe", "shims/node.cmd", "nodejs/node.exe"];
+    for (const file of files) {
+      mkdirSync(join(tmpDir, dirname(file)), { recursive: true });
+      writeFileSync(join(tmpDir, file), "");
+    }
+    const node = realpathSync(join(tmpDir, "nodejs", "node.exe"));
+    // An external node.exe link into the workspace must lose too.
+    mkdirSync(join(tmpDir, "link"));
+    symlinkSync(join(tmpDir, files[0]!), join(tmpDir, "link", "node.exe"));
+    const adapter = createProviderForId("fake", {
+      additionalWorkspaceWriteRoots: [],
+      bridgeLaunch: MANAGER_BRIDGE_LAUNCH,
+      bridgeNodeExecutablePath: exe,
+    });
+    const warnings: string[] = [];
+    const blockedManager = (...path: string[]) => {
+      Object.assign(block, { on: true, commands: [], shell: [] });
+      return createProviderProcessManager({
+        createAdapter: () => adapter,
+        env: {
+          PATH: [
+            "bin",
+            join(tmpDir, "ws", "bin"),
+            join(tmpDir, "shims"),
+            ...path,
+          ].join(";"),
+        },
+        onProcessExit: vi.fn(),
+        onWarning: (line) => warnings.push(line),
+        workspacePath: join(tmpDir, "ws"),
+      });
+    };
+    const blocked = `Windows blocked Cloudroom.exe from starting provider "fake" (spawn EPERM). Smart App Control or an IT policy can do this`;
+    const manager = blockedManager(join(tmpDir, "nodejs"));
+    try {
+      await manager.ensureProvider(MANAGER_PROVIDER);
+      expect(block.commands).toEqual([exe, node]);
+      expect(block.shell).toEqual([{ shell: false }]);
+      expect(warnings).toEqual([`${blocked}. Trying Node.js instead.`]);
+      const none = `${blocked}, and no usable node.exe was found on PATH to try instead.`;
+      await expect(
+        blockedManager().ensureProvider(MANAGER_PROVIDER),
+      ).rejects.toThrow(none);
+      expect(block.commands).toEqual([exe]);
+      expect(warnings.at(-1)).toBe(none);
+      await expect(
+        blockedManager(join(tmpDir, "link")).ensureProvider(MANAGER_PROVIDER),
+      ).rejects.toThrow(none);
+    } finally {
+      Object.defineProperty(process, "platform", realPlatform);
+      block.on = false;
       await manager.shutdown();
     }
   });

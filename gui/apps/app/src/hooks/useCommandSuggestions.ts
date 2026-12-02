@@ -1,5 +1,4 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { appSlashCommandFor } from "@cloudroom/server-contract";
 import { useEffect, useMemo } from "react";
 import type { PromptMentionCommandTrigger } from "@cloudroom/domain";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
@@ -202,19 +201,15 @@ export function useCommandSuggestions(
     if (trigger === null) {
       return [];
     }
-    // A name the table gives Cloudroom (/loop, /mcp) is its own row in every composer, never a command to insert.
     const actionCommands = buildPromptActionCommands(
       args.promptActions,
       trigger,
-    ).filter(({ name }) => appSlashCommandFor(name) === null);
+    );
     const actionNames = new Set(actionCommands.map(({ name }) => name));
     const discovered: ProviderCommandSuggestion[] = [];
     const ownNames = new Set<string>();
     for (const rawCommand of commandsQuery.data?.commands ?? []) {
       let suggestion = toProviderCommandSuggestion(rawCommand);
-      if (suggestion.source === "command" && appSlashCommandFor(suggestion.name) !== null) {
-        continue;
-      }
       if (
         args.commandScope !== "thread" &&
         suggestion.source === "command" &&

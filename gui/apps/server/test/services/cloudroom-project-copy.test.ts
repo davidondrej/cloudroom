@@ -6,7 +6,7 @@ import { expect, it, vi } from "vitest";
 import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroomCommands, cloudroomThreads, createThread, getProject, replaceProjectGitRemoteUrl, setProjectGithubRepo } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { copyProject, envRefusal, githubRepository, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, projectRemote, refreshProjectRemote, repoPlace } from "../../src/services/cloudroom/project-copy.js";
+import { copyProject, envRefusal, githubRepository, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, projectRemote, refreshProjectRemote, repoPlace } from "../../src/services/cloudroom/project-copy.js";
 import { parseGhHostsLogin } from "../../src/services/cloudroom/sandboxes.js";
 import { redactSecrets } from "../../src/services/cloudroom/shares.js";
 import { projectCopyProgress, saveProjectCopyProgress } from "../../src/services/cloudroom/store.js";
@@ -37,6 +37,60 @@ it("Teleport to Cloud copies staged, unstaged, and untracked work plus ignored .
     expect((await localFiles(root, "env")).sort()).toEqual([".env", ".env.ita", ".env.local", ".env.test", "apps/web/.env"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform !== "linux")("names the Git-ignored scripts the project's Claude Code hooks run, without copying them, even when the copy fails (#3273)", async () => {
+  const harness = await createTestAppHarness();
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-")), mac = join(root, "mac");
+  const git = (...args: string[]) => execFileSync("git", ["-C", mac, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args]);
+  try {
+    mkdirSync(mac);
+    git("init", "-q");
+    const hooks = ['python3 "$CLAUDE_PROJECT_DIR"/.claude/hooks/guard.py', `"${mac}/tools/my check.sh" --config logs/private.json`, "python3 -u lint.pyc >> logs/hook.log", "bash scripts/ok.sh 2> logs/err.log", "deno run --allow-read logs/x.ts", "~/hooks/global.sh"];
+    const settings = { hooks: { PreToolUse: [{ matcher: "Bash", hooks: hooks.map((command) => ({ type: "command", command })) }] } };
+    const local = { hooks: { Stop: [{ hooks: [{ type: "command", command: "bash logs/local-only.sh" }] }] } };
+    for (const [path, text] of [[".gitignore", ".claude/hooks/\ntools/\nlogs/\n*.pyc\n.claude/settings.local.json\n"], [".claude/settings.json", JSON.stringify(settings)], [".claude/settings.local.json", JSON.stringify(local)], [".claude/hooks/guard.py", "x"], ["tools/my check.sh", "x"], ["lint.pyc", "x"], ["scripts/ok.sh", "x"]]) {
+      mkdirSync(dirname(join(mac, path)), { recursive: true });
+      writeFileSync(join(mac, path), text);
+    }
+    git("add", ".");
+    git("commit", "-qm", "init");
+    // Only each hook's script counts, never its arguments or output files; the Git-ignored local settings never reach Cloud, so they're skipped.
+    expect((await ignoredHookScripts(mac)).sort()).toEqual([".claude/hooks/guard.py", "lint.pyc", "logs/x.ts", "tools/my check.sh"]);
+    expect(await localFiles(mac, "changed")).toEqual([]);
+
+    // A resumed Teleport whose edits arrive late still names them, with its own error. The sandbox is bash here.
+    writeFileSync(join(mac, "notes.txt"), "new");
+    mkdirSync(join(root, "cloud/.git"), { recursive: true });
+    const client = {
+      workspace: async (folder: string) => ({ path: join(root, folder) }),
+      alive: async () => {},
+      runOnVm: async ({ command, stdin }: { command: string; stdin?: string }, _signal?: AbortSignal, bytes?: Uint8Array) => {
+        const result = spawnSync("bash", ["-c", command], { cwd: root, input: bytes ?? Buffer.from(stdin ?? "", "hex") });
+        return { code: result.status ?? 1, stdout: result.stdout.toString("hex"), stderr: result.stderr.toString("hex") };
+      },
+    } as unknown as CloudroomClient;
+    const error = await new Promise<string | undefined>((resolve) => copyProject(harness.deps, client, { threadId: "thr_hooks", workspace: "cloud", key: "hooks", localPath: mac, repository: "https://github.com/acme/app", clone: true, copyAll: false, teleport: true, resumed: true }, resolve));
+    expect(error).toMatch(/arrived after you may have started working.*These hook scripts are Git-ignored and weren't copied: .*`\.claude\/hooks\/guard\.py`.*blocked in Cloud\.$/);
+    expect(error!.length).toBeLessThanOrEqual(500);
+    // A copy that succeeds shows the warning in the app (ProjectCopyNotice).
+    const { host } = seedHostSession(harness.deps, { id: "host_hooks" });
+    const { id } = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: seedProjectWithSource(harness.deps, { hostId: host.id, path: mac }).project.id, providerId: "claude-code", status: "idle" });
+    copyProject(harness.deps, client, { threadId: id, workspace: "cloud-ok", key: "hooks-ok", localPath: mac, repository: null, clone: false, copyAll: true, teleport: false });
+    await vi.waitFor(() => expect(projectCopyProgress(harness.deps.db, id)).toMatchObject({ phase: "complete", warning: expect.stringContaining("`.claude/hooks/guard.py`") }));
+    // A later `.env`-only copy with no warning replaces it, so no stale warning stays.
+    rmSync(join(mac, ".claude/settings.json"));
+    copyProject(harness.deps, client, { threadId: id, workspace: "cloud-ok", key: "hooks-env", localPath: mac, repository: null, clone: false, copyAll: false, teleport: false });
+    await vi.waitFor(() => expect(projectCopyProgress(harness.deps.db, id)).toEqual({ phase: "complete", completed: 0, total: 0 }));
+    // A warning never replaces another copy's status, such as a paused one.
+    writeFileSync(join(mac, ".claude/settings.json"), JSON.stringify(settings));
+    saveProjectCopyProgress(harness.deps.db, id, { phase: "waiting", completed: 0, total: 0 });
+    await new Promise((resolve) => copyProject(harness.deps, client, { threadId: id, workspace: "cloud-ok", key: "hooks-error", localPath: mac, repository: null, clone: false, copyAll: false, teleport: false }, () => void setTimeout(resolve, 50)));
+    expect(projectCopyProgress(harness.deps.db, id)?.phase).toBe("waiting");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    await harness.cleanup();
   }
 });
 

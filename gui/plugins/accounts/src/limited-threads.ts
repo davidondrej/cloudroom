@@ -27,7 +27,7 @@ const code = (error: unknown) => Reflect.get(Object(error), "code");
 export async function limitedThreads(
   room: RoomPluginApi,
   label: (provider: Provider, account: string) => Promise<string>,
-  localSignedOut: (account: string) => boolean,
+  unusable: (provider: Provider, account: string) => Promise<boolean>,
 ) {
   const stopped = storedSchema.parse(await room.storage.kv.get(KEY));
   const resuming = new Set<string>();
@@ -41,19 +41,15 @@ export async function limitedThreads(
 
   /**
    * Retries the turn the limit stopped, now on `to`; the timeline then shows the switch in one line. Never on an account
-   * whose login a Local turn would fail on at once: the thread keeps waiting for the next switch (#2678).
+   * whose login a Local turn would fail on at once, or not run on at all: the thread keeps waiting for the next switch
+   * (#2678, #3171).
    */
   const resume = async (threadId: string, to: string) => {
     const entry = stopped[threadId];
-    if (
-      !entry ||
-      entry.account === to ||
-      resuming.has(threadId) ||
-      localSignedOut(to)
-    )
-      return;
+    if (!entry || entry.account === to || resuming.has(threadId)) return;
     resuming.add(threadId);
     try {
+      if (await unusable(entry.provider, to)) return;
       const accountSwitch = {
         provider: entry.provider,
         from: await label(entry.provider, entry.account),

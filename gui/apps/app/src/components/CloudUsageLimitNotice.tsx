@@ -80,8 +80,8 @@ const gb = (bytes: number) => Number((bytes / 1e9).toFixed(1));
 
 /** A full cloud disk, as one pill above the composer. No upgrade: every plan has the same disk (ADR 0282). Its button clears
  *  caches and builds while the agent is paused, and the waiting message then sends by itself. The server shows it only
- *  once Core has measured the disk. */
-export function CloudDiskNotice({ threadId, disk }: { threadId: string; disk: CloudDisk }) {
+ *  once Core has measured the disk. On a VPS the host shares the disk, so clearing this thread alone often can't free enough (#3210). */
+export function CloudDiskNotice({ threadId, disk, vps = false }: { threadId: string; disk: CloudDisk; vps?: boolean }) {
   const client = useQueryClient();
   const [dismissed, setDismissed] = useState(false);
   const clear = useMutation({
@@ -97,7 +97,7 @@ export function CloudDiskNotice({ threadId, disk }: { threadId: string; disk: Cl
   const used = measured ? disk.usedBytes : null;
   const total = used !== null && disk.totalBytes ? disk.totalBytes : null;
   const divider = <span aria-hidden className="h-3.5 w-px shrink-0 bg-border" />;
-  return (
+  return (<>
     <div role="alert" aria-label="Cloud disk full" className="flex min-w-0 max-w-full items-center gap-2 justify-self-center rounded-full border border-border bg-background py-1 pl-3 pr-1.5 text-xs text-muted-foreground">
       <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-warning" />
       <span className="truncate text-foreground">{!measured ? "Can't check cloud disk" : disk.paused ? "Cloud disk is full" : "Cloud disk is almost full"}</span>
@@ -113,7 +113,8 @@ export function CloudDiskNotice({ threadId, disk }: { threadId: string; disk: Cl
       )}
       <button type="button" aria-label="Dismiss" className="flex size-5 shrink-0 cursor-pointer items-center justify-center text-muted-foreground hover:text-foreground" onClick={() => setDismissed(true)}><Icon name="X" className="size-3" aria-hidden /></button>
     </div>
-  );
+    {vps && measured && disk.paused && <p className="justify-self-center px-3 text-center text-xs text-muted-foreground">Free space on the VPS too: other projects, Docker images, logs.</p>}
+  </>);
 }
 
 /** During an outage (ADR 20261113-202742): continue from the thread's older copy instead of waiting. It asks once more,

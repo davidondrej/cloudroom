@@ -56,7 +56,11 @@ type ProviderModelCatalogReadResult =
       models: AvailableModel[];
       selectedOnlyModels: AvailableModel[];
     }
-  | { kind: "error"; code: ProviderModelCatalogFailureCode };
+  | {
+      kind: "error";
+      code: ProviderModelCatalogFailureCode;
+      updateHint?: string;
+    };
 
 export interface ProviderModelCatalogStore {
   read(
@@ -109,6 +113,8 @@ interface CatalogGood {
 interface CatalogFailure {
   fingerprint: string;
   code: ProviderModelCatalogFailureCode;
+  /** The agent's own update steps when it says its CLI is out of date (`cli_outdated`, #3177). */
+  updateHint?: string;
   failedAt: number;
 }
 
@@ -155,6 +161,18 @@ export function toProviderModelCatalogFailureCode(
     default:
       return "failed";
   }
+}
+
+function errorResult(
+  failure: CatalogFailure | null,
+): ProviderModelCatalogReadResult {
+  return {
+    kind: "error",
+    code: failure?.code ?? "failed",
+    ...(failure?.updateHint === undefined
+      ? {}
+      : { updateHint: failure.updateHint }),
+  };
 }
 
 function catalogFingerprint(
@@ -217,7 +235,9 @@ function pickerView(entry: CatalogEntry, fingerprint: string): string {
   if (servable !== null) {
     return `catalog:${servable.modelsJson}\0${servable.selectedOnlyModelsJson}`;
   }
-  return failure === null ? "none" : `error:${failure.code}`;
+  return failure === null
+    ? "none"
+    : `error:${failure.code}\0${failure.updateHint ?? ""}`;
 }
 
 function lacksRequiredModel(
@@ -268,7 +288,7 @@ function evaluate(
   if (refreshed) {
     return {
       kind: "serve",
-      result: { kind: "error", code: failure?.code ?? "failed" },
+      result: errorResult(failure),
       backgroundRefresh: false,
     };
   }
@@ -278,7 +298,7 @@ function evaluate(
   if (active || failure.code === "timeout") {
     return {
       kind: "serve",
-      result: { kind: "error", code: failure.code },
+      result: errorResult(failure),
       backgroundRefresh: !active,
     };
   }
@@ -511,6 +531,12 @@ export function createProviderModelCatalogStore(options: {
       entry.failure = {
         fingerprint: refresh.fingerprint,
         code: code ?? "failed",
+        ...(error instanceof ApiError &&
+        error.status === 502 &&
+        error.body.code === "cli_outdated" &&
+        error.body.message !== ""
+          ? { updateHint: error.body.message }
+          : {}),
         failedAt: now,
       };
       level = code === null ? "error" : "warn";
@@ -593,7 +619,7 @@ export function createProviderModelCatalogStore(options: {
           entry.good === previousGood ||
           entry.good.fingerprint !== fingerprint
         ) {
-          return { kind: "error", code: entry.failure?.code ?? "failed" };
+          return errorResult(entry.failure);
         }
         if (
           markProviderEntriesStale(

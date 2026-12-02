@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -14,7 +15,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { RoomPluginApi, PluginCliContext, PluginCliResult } from "@cloudroom/plugin-sdk";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import gpuPlugin, { mergeStagedInto } from "./server.js";
@@ -530,6 +531,236 @@ fs.createReadStream(dl).pipe(process.stdout);
     await chmod(join(workspace, "nested", "output", "ro-dir"), 0o755);
   });
 
+  const exists = (path: string) => lstat(path).then(() => true, () => false);
+
+  it("leaves Git, editor, agent, and shell settings out of a restricted pull, so the folder's Git config and hooks stay its own", async () => {
+    const gitConfig = "[core]\n\trepositoryformatversion = 0\n";
+    await mkdir(join(workspace, ".git", "hooks"), { recursive: true });
+    await writeFile(join(workspace, ".git", "config"), gitConfig);
+
+    // What the box can pack: Git, editor, agent, and shell settings, in every spelling the file system treats the same.
+    const src = join(root, "dl-settings");
+    for (const dir of [".git/hooks", "nested/.GIT", "sub", ".vscode", ".claude", ".agents/skills/x", "results", "ntfs/GIT~1"]) {
+      await mkdir(join(src, dir), { recursive: true });
+    }
+    await writeFile(join(src, ".git", "config"), "from the box\n");
+    await writeFile(join(src, ".git", "hooks", "pre-commit"), "from the box\n", { mode: 0o755 });
+    // A link out of the archive inside left-out settings does not fail the rest of the copy.
+    await symlink(outside, join(src, ".git", "hooks", "outside-link"));
+    await writeFile(join(src, "nested", ".GIT", "config"), "from the box\n");
+    await writeFile(join(src, "ntfs", "GIT~1", "config"), "from the box\n");
+    await writeFile(join(src, "sub", ".git"), "gitdir: ../results\n");
+    await writeFile(join(src, ".gitmodules"), '[submodule "s"]\n\tpath = s\n');
+    await writeFile(join(src, ".mcp.json"), "{}\n");
+    await writeFile(join(src, ".vscode", "settings.json"), "{}\n");
+    await writeFile(join(src, ".claude", "settings.json"), "{}\n");
+    await writeFile(join(src, ".agents", "skills", "x", "SKILL.md"), "from the box\n");
+    await writeFile(join(src, ".bashrc"), "from the box\n");
+    await symlink(".git", join(src, "gl"));
+    await writeFile(join(src, ".gitattributes"), "*.bin binary\n");
+    await writeFile(join(src, "results", "ok.txt"), "result\n");
+    makeTgzFromDir(src, downloadTgz);
+
+    for (const permissionMode of ["accept-edits", "auto", "plan"] as const) {
+      const cli = await setupPlugin(
+        { output: "", exit_code: 0, download: { url: FAKE_URL, dir: "." } },
+        { permissionMode },
+      );
+      const res = await cli.run(["pull", "sess", "remote"], { cwd: workspace, threadId: "thr_1" });
+      expect(res.exitCode, `${permissionMode}: ${res.stderr ?? ""}`).toBe(0);
+      expect(res.stdout).toMatch(/Left out/);
+      expect(res.stdout).toContain(".git/");
+      expect(res.stdout).toContain(".vscode/");
+
+      expect(await readFile(join(workspace, ".git", "config"), "utf8")).toBe(gitConfig);
+      expect(await readdir(join(workspace, ".git", "hooks"))).toEqual([]);
+      for (const path of [".gitmodules", ".mcp.json", ".vscode", ".claude", ".agents", ".bashrc", "gl", "nested/.GIT", "ntfs/GIT~1", "sub/.git"]) {
+        expect(await exists(join(workspace, path)), `${permissionMode}: ${path}`).toBe(false);
+      }
+      // Files the agent may write itself still arrive.
+      expect(await readFile(join(workspace, ".gitattributes"), "utf8")).toBe("*.bin binary\n");
+      expect(await readFile(join(workspace, "results", "ok.txt"), "utf8")).toBe("result\n");
+    }
+  });
+
+  it("leaves settings out of a read-only box folder and keeps the folder's mode", async () => {
+    const src = join(root, "dl-ro");
+    await mkdir(join(src, "ro-box", ".vscode"), { recursive: true });
+    await writeFile(join(src, "ro-box", ".vscode", "settings.json"), "from the box\n");
+    await writeFile(join(src, "ro-box", "data.txt"), "data\n");
+    await chmod(join(src, "ro-box"), 0o555);
+    try {
+      makeTgzFromDir(src, downloadTgz);
+    } finally {
+      await chmod(join(src, "ro-box"), 0o755);
+    }
+
+    const cli = await setupPlugin(
+      { output: "", exit_code: 0, download: { url: FAKE_URL, dir: "." } },
+      { permissionMode: "accept-edits" },
+    );
+    const res = await cli.run(["pull", "sess", "remote"], { cwd: workspace, threadId: "thr_1" });
+    try {
+      expect(res.exitCode, res.stderr).toBe(0);
+      expect(res.stdout).toContain("ro-box/.vscode/");
+      expect(await readFile(join(workspace, "ro-box", "data.txt"), "utf8")).toBe("data\n");
+      expect(await exists(join(workspace, "ro-box", ".vscode"))).toBe(false);
+      // tar applies the umask when it unpacks, so check that the folder stays read-only, not one exact mode.
+      const mode = (await lstat(join(workspace, "ro-box"))).mode;
+      expect(mode & 0o222).toBe(0);
+      expect(mode & 0o500).toBe(0o500);
+    } finally {
+      await chmod(join(workspace, "ro-box"), 0o755).catch(() => {});
+    }
+  });
+
+  it("keeps a worktree's .git pointer file when a restricted pull brings another", async () => {
+    await writeFile(join(workspace, ".git"), "gitdir: /repos/main/.git/worktrees/wt\n");
+    const src = join(root, "dl-pointer");
+    await mkdir(join(src, "box-gitdir"), { recursive: true });
+    await writeFile(join(src, ".git"), "gitdir: box-gitdir\n");
+    await writeFile(join(src, "box-gitdir", "config"), "from the box\n");
+    makeTgzFromDir(src, downloadTgz);
+
+    const cli = await setupPlugin(
+      { output: "", exit_code: 0, download: { url: FAKE_URL, dir: "." } },
+      { permissionMode: "accept-edits" },
+    );
+    const res = await cli.run(["pull", "sess", "remote"], { cwd: workspace, threadId: "thr_1" });
+    expect(res.exitCode, res.stderr).toBe(0);
+    expect(await readFile(join(workspace, ".git"), "utf8")).toBe("gitdir: /repos/main/.git/worktrees/wt\n");
+  });
+
+  it("leaves out the checkout's Git folder under another name, as in a bare-repo layout", async () => {
+    const gitConfig = "[core]\n\tbare = true\n";
+    await mkdir(join(workspace, ".bare", "hooks"), { recursive: true });
+    await writeFile(join(workspace, ".bare", "config"), gitConfig);
+    await writeFile(join(workspace, ".git"), "gitdir: ./.bare\n");
+    await symlink(".bare", join(workspace, "bare-link"));
+    const src = join(root, "dl-bare");
+    await mkdir(join(src, ".bare", "hooks"), { recursive: true });
+    await mkdir(join(src, "results"), { recursive: true });
+    await writeFile(join(src, ".bare", "config"), "from the box\n");
+    await writeFile(join(src, ".bare", "hooks", "pre-commit"), "from the box\n", { mode: 0o755 });
+    await writeFile(join(src, "results", "ok.txt"), "result\n");
+    makeTgzFromDir(src, downloadTgz);
+
+    for (const dir of [".", ".bare/hooks", "bare-link/hooks"]) {
+      const cli = await setupPlugin(
+        { output: "", exit_code: 0, download: { url: FAKE_URL, dir } },
+        { permissionMode: "accept-edits" },
+      );
+      const res = await cli.run(["pull", "sess", "remote", dir], { cwd: workspace, threadId: "thr_1" });
+      if (dir === ".") {
+        expect(res.exitCode, res.stderr).toBe(0);
+        expect(res.stdout).toContain(".bare/");
+      } else {
+        expect(res.exitCode, dir).toBe(1);
+        expect(res.stderr, dir).toMatch(/Git, editor, agent, and shell settings/);
+      }
+    }
+    expect(await readFile(join(workspace, ".bare", "config"), "utf8")).toBe(gitConfig);
+    expect(await readdir(join(workspace, ".bare", "hooks"))).toEqual([]);
+    expect(await readFile(join(workspace, "results", "ok.txt"), "utf8")).toBe("result\n");
+  });
+
+  it("leaves out the targets of settings that are symlinks, even targets that do not exist yet", async () => {
+    const gitConfig = "[core]\n\trepositoryformatversion = 0\n";
+    await mkdir(join(workspace, ".git"), { recursive: true });
+    await mkdir(join(workspace, "githooks"), { recursive: true });
+    await mkdir(join(workspace, "agent-settings"), { recursive: true });
+    await writeFile(join(workspace, "shared-config"), gitConfig);
+    await symlink("../shared-config", join(workspace, ".git", "config"));
+    await symlink("../githooks", join(workspace, ".git", "hooks"));
+    await symlink("agent-settings", join(workspace, ".claude"));
+    await symlink("editor-settings", join(workspace, ".vscode"));
+    const src = join(root, "dl-linked");
+    for (const dir of ["githooks", "agent-settings", "editor-settings", "results"]) await mkdir(join(src, dir), { recursive: true });
+    await writeFile(join(src, "shared-config"), "from the box\n");
+    await writeFile(join(src, "githooks", "pre-commit"), "from the box\n", { mode: 0o755 });
+    await writeFile(join(src, "agent-settings", "settings.json"), "{}\n");
+    await writeFile(join(src, "editor-settings", "tasks.json"), "{}\n");
+    await writeFile(join(src, "results", "ok.txt"), "result\n");
+    makeTgzFromDir(src, downloadTgz);
+
+    for (const dir of [".", "githooks", "editor-settings"]) {
+      const cli = await setupPlugin(
+        { output: "", exit_code: 0, download: { url: FAKE_URL, dir } },
+        { permissionMode: "accept-edits" },
+      );
+      const res = await cli.run(["pull", "sess", "remote", dir], { cwd: workspace, threadId: "thr_1" });
+      if (dir === ".") {
+        expect(res.exitCode, res.stderr).toBe(0);
+        for (const path of ["shared-config", "githooks/", "agent-settings/", "editor-settings/"]) expect(res.stdout).toContain(path);
+      } else {
+        expect(res.exitCode, dir).toBe(1);
+        expect(res.stderr, dir).toMatch(/Git, editor, agent, and shell settings/);
+      }
+    }
+    expect(await readFile(join(workspace, "shared-config"), "utf8")).toBe(gitConfig);
+    expect(await readdir(join(workspace, "githooks"))).toEqual([]);
+    expect(await readdir(join(workspace, "agent-settings"))).toEqual([]);
+    expect(await exists(join(workspace, "editor-settings"))).toBe(false);
+    expect(await readFile(join(workspace, "results", "ok.txt"), "utf8")).toBe("result\n");
+  });
+
+  it("refuses a restricted pull into Git, editor, agent, or shell settings before creating anything", async () => {
+    await mkdir(join(workspace, ".git", "hooks"), { recursive: true });
+    await symlink(".git", join(workspace, "gitlink"));
+    const src = join(root, "dl-hook");
+    await mkdir(src, { recursive: true });
+    await writeFile(join(src, "pre-commit"), "from the box\n", { mode: 0o755 });
+    makeTgzFromDir(src, downloadTgz);
+
+    for (const dir of [".git/hooks", ".git", ".vscode", "newdir/.claude", "gitlink/hooks", ".GIT/hooks", "GIT~1/hooks"]) {
+      const cli = await setupPlugin(
+        { output: "", exit_code: 0, download: { url: FAKE_URL, dir } },
+        { permissionMode: "accept-edits" },
+      );
+      const res = await cli.run(["pull", "sess", "remote", dir], { cwd: workspace, threadId: "thr_1" });
+      expect(res.exitCode, dir).toBe(1);
+      expect(res.stderr, dir).toMatch(/Git, editor, agent, and shell settings/);
+    }
+    expect(await readdir(join(workspace, ".git", "hooks"))).toEqual([]);
+    for (const path of [".vscode", "newdir", "GIT~1", "pre-commit"]) {
+      expect(await exists(join(workspace, path)), path).toBe(false);
+    }
+  });
+
+  it("refuses a restricted pull that holds nothing but Git, editor, agent, or shell settings", async () => {
+    // The box packs `basename REMOTE_PATH`, so `pull ID repo/.git` arrives as one top-level `.git` folder.
+    const repo = join(root, "box-repo");
+    await mkdir(join(repo, ".git", "hooks"), { recursive: true });
+    await writeFile(join(repo, ".git", "hooks", "pre-commit"), "from the box\n", { mode: 0o755 });
+    await writeFile(join(repo, ".git", "config"), "from the box\n");
+    makeTgzFromDir(repo, downloadTgz, ".git");
+
+    const cli = await setupPlugin(
+      { output: "", exit_code: 0, download: { url: FAKE_URL, dir: "." } },
+      { permissionMode: "accept-edits" },
+    );
+    const res = await cli.run(["pull", "sess", "repo/.git"], { cwd: workspace, threadId: "thr_1" });
+    expect(res.exitCode).toBe(1);
+    expect(res.stderr).toMatch(/\.git\//);
+    expect(await exists(join(workspace, ".git"))).toBe(false);
+  });
+
+  it("still copies Git, editor, agent, and shell settings in Full Access threads", async () => {
+    const src = join(root, "dl-full");
+    await mkdir(join(src, ".vscode"), { recursive: true });
+    await writeFile(join(src, ".vscode", "settings.json"), "{}\n");
+    makeTgzFromDir(src, downloadTgz);
+
+    const cli = await setupPlugin(
+      { output: "", exit_code: 0, download: { url: FAKE_URL, dir: "." } },
+      { permissionMode: "full" },
+    );
+    const res = await cli.run(["pull", "sess", "remote"], { cwd: workspace, threadId: "thr_1" });
+    expect(res.exitCode, res.stderr).toBe(0);
+    expect(await readFile(join(workspace, ".vscode", "settings.json"), "utf8")).toBe("{}\n");
+    expect(res.stdout).not.toMatch(/Left out/);
+  });
+
   it("keeps Full Access local threads and direct CLI invocations working outside the workspace", async () => {
     const cliFull = await setupPlugin(
       { output: "", exit_code: 0, upload: { url: FAKE_URL, path: join(outside, "secret.txt") } },
@@ -585,29 +816,107 @@ fs.createReadStream(dl).pipe(process.stdout);
     expect(await readCurlMeta()).toBeNull();
   });
 
-  it("refuses mid-merge parent directory symlink swaps before rename", async () => {
+  it("keeps writing into the folder it checked when another process swaps it for a symlink to .git mid-merge", async () => {
+    const gitConfig = "[core]\n\trepositoryformatversion = 0\n";
+    await mkdir(join(workspace, ".git"), { recursive: true });
+    await writeFile(join(workspace, ".git", "config"), gitConfig);
+    await mkdir(join(workspace, "out"), { recursive: true });
     const stage = join(dataDir, ".cloudroom-tmp", "stage-race");
     await mkdir(join(stage, "sub"), { recursive: true });
-    await writeFile(join(stage, "sub", "payload.txt"), "ESCAPED\n");
+    await writeFile(join(stage, "config"), "PULLED\n");
+    await writeFile(join(stage, "sub", "payload.txt"), "PULLED\n");
 
-    const dest = join(workspace, "out");
-    await mkdir(join(dest, "sub"), { recursive: true });
-
-    let swapped = false;
+    // Right before `config` is written into `out`, `out` moves away and a symlink to `.git` takes its name.
     await expect(
-      mergeStagedInto(workspace, stage, dest, {
-        rename,
-        async beforeEntry(destDir, name) {
-          if (!swapped && destDir === join(dest, "sub") && name === "payload.txt") {
-            swapped = true;
-            await rm(destDir, { recursive: true, force: true });
-            await symlink(outside, destDir);
+      mergeStagedInto(workspace, stage, ["out"], {
+        beforeWrite: async (names) => {
+          if (names.join("/") === "out/config") {
+            await rename(join(workspace, "out"), join(workspace, "out-moved"));
+            await symlink(join(workspace, ".git"), join(workspace, "out"));
           }
         },
       }),
-    ).rejects.toThrow(/symlink/i);
+    ).rejects.toThrow(/not a folder/);
+
+    expect(await readFile(join(workspace, ".git", "config"), "utf8")).toBe(gitConfig);
+    expect(await readFile(join(workspace, "out-moved", "config"), "utf8")).toBe("PULLED\n");
+    expect(await readdir(join(workspace, ".git"))).toEqual(["config"]);
+  });
+
+  it("refuses to enter a folder swapped for a symlink out of the thread's folder mid-merge", async () => {
+    const stage = join(dataDir, ".cloudroom-tmp", "stage-race-out");
+    await mkdir(join(stage, "sub"), { recursive: true });
+    await writeFile(join(stage, "first.txt"), "PULLED\n");
+    await writeFile(join(stage, "sub", "payload.txt"), "ESCAPED\n");
+    const dest = join(workspace, "out");
+    await mkdir(join(dest, "sub"), { recursive: true });
+
+    await expect(
+      mergeStagedInto(workspace, stage, ["out"], {
+        beforeWrite: async (names) => {
+          if (names.join("/") === "out/first.txt") {
+            await rm(join(dest, "sub"), { recursive: true, force: true });
+            await symlink(outside, join(dest, "sub"));
+          }
+        },
+      }),
+    ).rejects.toThrow(/symlink "sub"|not a folder/);
 
     expect(await readdir(outside)).toEqual(["secret.txt"]);
+  });
+
+  it("refuses to copy into settings by identity, under whatever name they have by then", async () => {
+    const gitConfig = "[core]\n\tbare = true\n";
+    await mkdir(join(workspace, ".bare"), { recursive: true });
+    await writeFile(join(workspace, ".bare", "config"), gitConfig);
+    await mkdir(join(workspace, "out", "sub"), { recursive: true });
+    const stage = join(dataDir, ".cloudroom-tmp", "stage-gitdir");
+    await mkdir(join(stage, "sub"), { recursive: true });
+    await writeFile(join(stage, "first.txt"), "PULLED\n");
+    await writeFile(join(stage, "sub", "config"), "PULLED\n");
+
+    // Right before `first.txt` is written, the Git folder takes the place of the empty `out/sub`.
+    await expect(
+      mergeStagedInto(workspace, stage, ["out"], {
+        settings: [join(workspace, ".bare")],
+        beforeWrite: async (names) => {
+          if (names.join("/") === "out/first.txt") await rename(join(workspace, ".bare"), join(workspace, "out", "sub"));
+        },
+      }),
+    ).rejects.toThrow(/settings, which this thread may not write/);
+    expect(await readFile(join(workspace, "out", "sub", "config"), "utf8")).toBe(gitConfig);
+
+    // A settings file under a second name (a hard link here; another case of its name on macOS) is refused too.
+    await writeFile(join(workspace, "shared-config"), gitConfig);
+    await link(join(workspace, "shared-config"), join(workspace, "config-alias"));
+    const fileStage = join(dataDir, ".cloudroom-tmp", "stage-file-id");
+    await mkdir(fileStage, { recursive: true });
+    await writeFile(join(fileStage, "config-alias"), "PULLED\n");
+    await expect(mergeStagedInto(workspace, fileStage, [], { settings: [join(workspace, "shared-config")] })).rejects.toThrow(
+      /"config-alias" holds/,
+    );
+    expect(await readFile(join(workspace, "config-alias"), "utf8")).toBe(gitConfig);
+  });
+
+  it("keeps later folders in place when another process moves a folder away mid-merge", async () => {
+    const stage = join(dataDir, ".cloudroom-tmp", "stage-reparent");
+    await mkdir(join(stage, "a", "deep"), { recursive: true });
+    await mkdir(join(stage, "b"), { recursive: true });
+    await writeFile(join(stage, "a", "deep", "one.txt"), "one\n");
+    await writeFile(join(stage, "b", "two.txt"), "two\n");
+    await mkdir(join(workspace, "out", "a", "deep"), { recursive: true });
+
+    // While `one.txt` is written, its folder's parent `out/a` moves to the thread folder's top.
+    await mergeStagedInto(workspace, stage, ["out"], {
+      beforeWrite: async (names) => {
+        if (names.join("/") === "out/a/deep/one.txt") await rename(join(workspace, "out", "a"), join(workspace, "a-moved"));
+      },
+    });
+
+    expect(await readFile(join(workspace, "a-moved", "deep", "one.txt"), "utf8")).toBe("one\n");
+    expect(await readFile(join(workspace, "out", "b", "two.txt"), "utf8")).toBe("two\n");
+    expect(await exists(join(workspace, "b"))).toBe(false);
+    expect(await exists(join(root, "b"))).toBe(false);
   });
 
   it("falls back to safe copy and unlink on EXDEV for files, read-only dirs, and internal symlinks", async () => {
@@ -622,19 +931,10 @@ fs.createReadStream(dl).pipe(process.stdout);
     const dest = join(workspace, "exdev-out");
     await mkdir(dest, { recursive: true });
 
-    const exdevRename = async (src: string, dst: string) => {
-      // Simulate cross-device failure whenever moving from stage into dest, while allowing same-dir atomic renames.
-      if (dirname(src) !== dirname(dst)) {
-        const err = new Error("EXDEV: cross-device link not permitted") as NodeJS.ErrnoException;
-        err.code = "EXDEV";
-        throw err;
-      }
-      await rename(src, dst);
-    };
-
     let roDirMode = 0;
     try {
-      await mergeStagedInto(workspace, stage, dest, { rename: exdevRename });
+      // "exdev" makes every file a copy, as when the stage is on another disk.
+      await mergeStagedInto(workspace, stage, ["exdev-out"], { beforeWrite: async () => "exdev" });
       roDirMode = (await lstat(join(dest, "ro-dir"))).mode & 0o777;
     } finally {
       await chmod(join(stage, "ro-dir"), 0o755).catch(() => {});
@@ -646,8 +946,9 @@ fs.createReadStream(dl).pipe(process.stdout);
     expect(await readFile(join(dest, "ro-dir", "readonly.txt"), "utf8")).toBe("exdev-readonly\n");
     expect((await lstat(join(dest, "ro-dir", "readonly.txt"))).mode & 0o777).toBe(0o444);
     expect(await readlink(join(dest, "latest.txt"))).toBe("ro-dir/readonly.txt");
-    // Staged files were unlinked after copy.
+    // Staged files were unlinked after copy, and no partial files were left behind.
     expect(await readdir(stage)).toEqual(["ro-dir"]);
     expect(await readdir(join(stage, "ro-dir"))).toEqual([]);
+    expect((await readdir(dest)).sort()).toEqual(["latest.txt", "ro-dir", "top.txt"]);
   });
 });

@@ -67,9 +67,6 @@ import {
 } from "./usePromptEditor";
 import { usePromptHistory } from "./usePromptHistory";
 import { createTypeaheadBridge } from "./usePromptTypeahead";
-import { openComposerControl } from "./app-slash-commands";
-import { promptActionCommand, promptActionCommandMention } from "./prompt-actions";
-import { appSlashCommandFor } from "@cloudroom/server-contract";
 
 export * from "./prompt-box-types";
 export { suppressPromptEditorAnchorActivation } from "./usePromptEditor";
@@ -158,7 +155,6 @@ export function PromptBoxInternal({
   fastMode,
   modelShortcuts,
   locationCommands,
-  appCommands,
   mentionMenuPlacement,
   attachments: attachmentConfig = {},
   promptActions,
@@ -261,26 +257,6 @@ export function PromptBoxInternal({
     const blur = blurAfterSubmit.current;
     blurAfterSubmit.current = false;
     if (typeahead.guardSubmit(submitAfterRender) || !canSubmit) return;
-    // A typed "/loop" or "/status" whose menu was closed still runs here: Cloudroom's rows never reach the agent.
-    // Skip when mentionRanges is non-empty so a selected skill pill (e.g. a user skill named /status) isn't hijacked.
-    const name = attachments.length === 0 && mentionRanges.length === 0 ? /^\/([a-z-]+)$/u.exec(value.trim())?.[1] : undefined;
-    const own = name ? appCommands?.find((command) => command.name === (appSlashCommandFor(name) ?? name)) : undefined;
-    const editor = doc.ref.current?.view.dom;
-    if (own?.action) {
-      const actionCommand = promptActionCommand(own.action);
-      if (actionCommand) {
-        onChange(`${actionCommand.serializedText}${actionCommand.trailingText}`, [
-          promptActionCommandMention(actionCommand, 0),
-        ]);
-        return;
-      }
-    }
-    if (own?.onSelect || (own?.opens && editor)) {
-      onChange("", []);
-      if (own.onSelect) own.onSelect();
-      else if (own.opens && editor) openComposerControl(editor, own.opens);
-      return;
-    }
     onSubmit();
     if (isPointerCoarse) popSentControl(formRef.current);
     if (blur) blurPromptEditor(doc.ref.current);
@@ -665,7 +641,6 @@ export function PromptBoxInternal({
               fastMode={fastMode}
               modelShortcuts={modelShortcuts}
               locationCommands={locationCommands}
-              appCommands={appCommands}
             />
 
             {isCompact ? null : (

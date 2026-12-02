@@ -174,7 +174,6 @@ class CloudroomService {
   runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal) { return this.rt.runOnVm(input, threadId, signal); }
   threadWorkspace(threadId: string, signal?: AbortSignal) { return this.rt.threadWorkspace(threadId, signal); }
   runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal) { return this.rt.runInCheckout(threadId, script, stdin, signal); }
-  runInSandbox(threadId: string, script: string, signal?: AbortSignal) { return this.rt.runInSandbox(threadId, script, signal); }
   wakeAhead(threadId: string, trigger: SandboxWakeTrigger) { return this.rt.wakeAhead(threadId, trigger); }
   preload(threadIds: string[]) { return this.rt.preload(threadIds); }
 

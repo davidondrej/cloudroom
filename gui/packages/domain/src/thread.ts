@@ -415,6 +415,8 @@ export const projectCopyProgressSchema = z.object({
   phase: z.enum(["cloning", "uploading", "waiting", "complete", "error"]),
   gitHost: z.enum(["github", "gitlab"]).optional(),
   completed: z.number(), total: z.number(), secondsLeft: z.number().optional(), error: z.string().optional(),
+  // A finished copy's note for the user, like Git-ignored hook scripts that didn't come along (#3273).
+  warning: z.string().optional(),
 });
 export type ProjectCopyProgress = z.infer<typeof projectCopyProgressSchema>;
 
@@ -454,6 +456,9 @@ export const threadSchema = z.object({
   latestAttentionAt: z.number(),
   createdAt: z.number(),
   updatedAt: z.number(),
+  // When the thread last recorded an agent, tool, or message event. Status changes move updatedAt; this moves during
+  // a turn too. Set only by GET /threads and GET /threads/:id (#3294).
+  lastActivityAt: z.number().nullable().optional(),
 });
 export type Thread = z.infer<typeof threadSchema>;
 

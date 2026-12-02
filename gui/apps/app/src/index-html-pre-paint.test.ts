@@ -138,4 +138,45 @@ describe("index.html pre-paint script", () => {
     expect(styles[0].textContent).toBe(css);
     expect(document.head.lastElementChild).toBe(styles[0]);
   });
+
+  it("migrates legacy bb.* and bb-tasks:* keys once, overwriting stale values and clearing old failed-messages", () => {
+    localStorage.setItem("room.root-compose.project-id", "proj_stale");
+    localStorage.setItem("bb.root-compose.project-id", "proj_fresh");
+    localStorage.setItem("bb-tasks:view", "list");
+    localStorage.setItem("room.theme", "dark");
+    localStorage.setItem("room.failed-messages:zombie:1", '{"text":"old"}');
+    localStorage.setItem("bb.failed-messages:live:2", '{"text":"fresh"}');
+
+    runInlineScripts();
+
+    expect(localStorage.getItem("room.root-compose.project-id")).toBe("proj_fresh");
+    expect(localStorage.getItem("bb.root-compose.project-id")).toBeNull();
+    expect(localStorage.getItem("room-tasks:view")).toBe("list");
+    expect(localStorage.getItem("bb-tasks:view")).toBeNull();
+    expect(localStorage.getItem("room.theme")).toBe("dark");
+    expect(localStorage.getItem("room.failed-messages:zombie:1")).toBeNull();
+    expect(localStorage.getItem("room.failed-messages:live:2")).toBe('{"text":"fresh"}');
+    expect(localStorage.getItem("room.storageMigrated.v1")).toBe("1");
+
+    // Second run is a no-op and preserves third-party bb.* keys.
+    localStorage.setItem("bb.third-party.pref", "keep");
+    runInlineScripts();
+    expect(localStorage.getItem("bb.third-party.pref")).toBe("keep");
+  });
+
+  it("continues migrating remaining keys and sets the flag when one key hits quota", () => {
+    localStorage.setItem("bb.big-cache", "x");
+    localStorage.setItem("bb.root-compose.project-id", "proj_1");
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key === "room.big-cache") throw new DOMException("full", "QuotaExceededError");
+      return setItem.call(this, key, value);
+    });
+
+    runInlineScripts();
+
+    expect(localStorage.getItem("bb.big-cache")).toBeNull();
+    expect(localStorage.getItem("room.root-compose.project-id")).toBe("proj_1");
+    expect(localStorage.getItem("room.storageMigrated.v1")).toBe("1");
+  });
 });

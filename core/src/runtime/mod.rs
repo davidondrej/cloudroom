@@ -216,7 +216,9 @@ pub use hermes::gateway_pid as hermes_gateway_pid;
 pub use openclaw::gateway_pid as openclaw_gateway_pid;
 
 pub async fn claude_auth_ready(config: &Config) -> io::Result<bool> {
-    claude::auth_ready(config).await.map_err(io::Error::other)
+    claude::auth_ready(config, 10)
+        .await
+        .map_err(io::Error::other)
 }
 
 pub async fn codex_models(config: &Config) -> (io::Result<Vec<Model>>, Option<Event>) {

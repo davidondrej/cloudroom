@@ -35,7 +35,7 @@ The website derives the store from the Core's own sign-in; a `store` header alon
 
 ## Claude login monitoring
 
-Runtime runs one monitor when Claude is configured: at startup and every five minutes. It reuses `claude auth status --json` under the agent identity, with bounded output and a ten-second timeout. Concurrent session starts share an in-flight check. Shutdown cancels the probe; monitoring never restarts agents or initiates inference.
+Runtime runs one monitor when Claude is configured: at startup and every five minutes. It reuses `claude auth status --json` under the agent identity, with bounded output and a 30-second timeout. A session start waits ten seconds; concurrent starts share an in-flight check under the same login. Shutdown cancels the probe; monitoring never restarts agents or initiates inference.
 
 - `credentials`: `unknown`, `present`, `missing`, or `check_failed`. **Presence does not prove validity.** Claude 2.1.280 reports synthetic expired credentials as logged in and leaves them unchanged.
 - `last_request`: `unknown`, `accepted`, or `rejected`, with `last_request_at_ms`. Only a completed inference result with output tokens marks acceptance; the native `authentication_failed` code marks rejection. Initialization, replayed errors, rate limits and unrelated failures do not. A presence check cannot erase a rejection.

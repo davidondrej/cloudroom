@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::{self, Read},
+    io::{self, Read, Write},
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -1062,6 +1062,29 @@ fn mark_waited(answer: &mut Value, waited: &[String]) -> usize {
     marked
 }
 
+/// Children the wait stopped counting because the website showed them not at work (#3174). The list it prints holds
+/// open children only, so one archived or moved meanwhile would vanish without a word: the answer names the ones it
+/// leaves out, and says archived only for those whose row said so (`archived`). A list missing the website's part
+/// (`note`) says nothing about the rest, so only those are named then.
+fn note_stopped(answer: &mut Value, gone: &[String], archived: &[String]) {
+    let children = answer["children"].as_array().into_iter().flatten();
+    let listed: Vec<&Value> = children.map(|c| &c["id"]).collect();
+    let missing = gone.iter().map(String::as_str);
+    let missing = missing.filter(|id| !listed.iter().any(|l| l == id));
+    let (shown, vanished): (Vec<&str>, Vec<&str>) =
+        missing.partition(|id| archived.iter().any(|a| a == id));
+    let mut notes = Vec::new();
+    if !shown.is_empty() {
+        notes.push(format!("Archived before reporting back (a report may still come): {}. See what each did with room-cli thread output ID.", shown.join(", ")));
+    }
+    if !vanished.is_empty() && !answer["note"].is_string() {
+        notes.push(format!("No longer listed under this thread (archived, stopped, or moved): {}. Check room-cli thread output ID.", vanished.join(", ")));
+    }
+    if !notes.is_empty() {
+        answer["stopped"] = json!(notes.join(" "));
+    }
+}
+
 #[derive(Deserialize)]
 struct OutputQuery {
     #[serde(default)]
@@ -1647,7 +1670,7 @@ fn flag<'a>(words: &[&'a str], name: &str) -> Option<&'a str> {
 }
 
 /// Flags `room-cli thread spawn` takes with a value. `--project` (this thread's own, from the agent instructions)
-/// and `--base-branch` (a Local habit: children copy this thread's code) are accepted and ignored.
+/// and `--base-branch` (a Local habit: children copy this thread's code, see [`base_note`]) are accepted and ignored.
 const SPAWN_VALUES: [&str; 12] = [
     "--provider",
     "--model",
@@ -1779,6 +1802,10 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
         eprintln!("A top-level thread has no parent. Omit --parent-self.");
         return Ok(2);
     }
+    // A broken stderr never stops the spawn.
+    if let Some(note) = base_note(words) {
+        let _ = writeln!(io::stderr(), "{note}");
+    }
     let mut body = json!({
         "prompt": prompt,
         "shared": words.contains(&"--shared-sandbox"),
@@ -1793,7 +1820,8 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
         } else {
             "a child in a sandbox of its own"
         };
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "Starting {what}. If this command times out or prints no ID, rerun it with --request-id {key}; it never starts twice."
         );
         body["request_id"] = json!(key);
@@ -1826,6 +1854,18 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
         })?;
     println!("{answer}");
     Ok(0)
+}
+
+/// What a spawn says about the `--base-branch` it ignores, so a child isn't silently started from another revision (#3199).
+fn base_note(words: &[&str]) -> Option<&'static str> {
+    if !flag(words, "--base-branch").is_some_and(|b| !b.is_empty()) {
+        return None;
+    }
+    Some(if words.contains(&"--top-level") {
+        "--base-branch is ignored on Cloud threads. A top-level thread starts from the project's GitHub repo."
+    } else {
+        "--base-branch is ignored on Cloud threads. The child copies this thread's code as it is now, so check out the revision you want first."
+    })
 }
 
 /// The request ID a spawn shows before it starts, unless the agent gave one or it shares this sandbox (a quick start).
@@ -2020,6 +2060,8 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             let end = Instant::now() + CHILD_WAIT;
             // Children in sandboxes of their own that stopped without telling Core: it would count them forever.
             let mut gone: Vec<String> = Vec::new();
+            // Those of them whose row the website showed archived.
+            let mut archived: Vec<String> = Vec::new();
             // Every child this wait saw at work, marked in the list it prints (#1752).
             let mut waited: Vec<String> = Vec::new();
             let mut tick = 0;
@@ -2058,14 +2100,17 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                     };
                     // A list without the website's part, or none in time, says nothing about them.
                     if let Some(list) = list.filter(|list| !list["note"].is_string()) {
-                        let active = |id: &str| {
+                        let shows = |id: &str, key: &str, value: &str| {
                             let mut children = list["children"].as_array().into_iter().flatten();
-                            children.any(|c| c["id"] == id && c["status"] == "active")
+                            children.any(|c| c["id"] == id && c[key] == value)
                         };
                         ids.retain(|id| {
-                            let stopped = id.starts_with("thr_") && !active(id);
+                            let stopped = id.starts_with("thr_") && !shows(id, "status", "active");
                             if stopped {
                                 gone.push(id.to_string());
+                                if shows(id, "state", "archived") {
+                                    archived.push(id.to_string());
+                                }
                             }
                             !stopped
                         });
@@ -2087,6 +2132,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                     total - marked
                 ));
             }
+            note_stopped(&mut answer, &gone, &archived);
             if working > 0 {
                 answer["wait"] = json!(format!(
                     "{working} child threads are still working. Run the command again to keep waiting."
@@ -2384,8 +2430,8 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TeleportArgError, first_key, mark_note, mark_waited, mention, missing_value, not_running,
-        parse_teleport, plain, resumed, session_id,
+        TeleportArgError, base_note, first_key, mark_note, mark_waited, mention, missing_value,
+        not_running, note_stopped, parse_teleport, plain, resumed, session_id,
     };
     use serde_json::json;
 
@@ -2481,6 +2527,21 @@ mod tests {
         }
     }
 
+    // #3199: a Cloud spawn dropped --base-branch without a word, so a child started from another revision unnoticed.
+    #[test]
+    fn a_spawn_says_it_ignores_a_base_branch() {
+        assert!(
+            base_note(&["--base-branch", "review-head", "--prompt", "x"])
+                .is_some_and(|n| n.contains("copies this thread's code"))
+        );
+        assert!(
+            base_note(&["--top-level", "--base-branch", "main", "--prompt", "x"])
+                .is_some_and(|n| n.contains("GitHub repo"))
+        );
+        assert_eq!(base_note(&["--base-branch", "", "--prompt", "x"]), None);
+        assert_eq!(base_note(&["--prompt", "x"]), None);
+    }
+
     #[test]
     fn flags_go_in_any_order_and_need_their_values() {
         // Words that are not options stay, in order, wherever the flags sit.
@@ -2537,6 +2598,40 @@ mod tests {
             let shown: Vec<bool> = children.iter().map(|c| c["waited"] == true).collect();
             assert_eq!((children.len(), &shown[..]), (3, marked));
         }
+    }
+
+    // #3174: a child archived or moved mid-wait is missing from the open-children list, so the answer names it, as
+    // archived only when its row said so. One still listed (it replied meanwhile) is never named.
+    #[test]
+    fn thread_wait_names_children_that_stopped() {
+        let own = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let note = |gone: &[&str], archived: &[&str]| {
+            let mut answer = json!({"children":[{"id":"thr_replied","status":"idle"}]});
+            note_stopped(&mut answer, &own(gone), &own(archived));
+            answer
+                .get("stopped")
+                .map(|s| s.as_str().unwrap().to_owned())
+        };
+        assert_eq!(note(&[], &[]), None);
+        assert_eq!(note(&["thr_replied"], &[]), None);
+        let both = note(&["thr_a", "thr_moved", "thr_replied"], &["thr_a"]).unwrap();
+        assert!(
+            both.starts_with("Archived before reporting back (a report may still come): thr_a.")
+        );
+        assert!(both.contains(
+            "No longer listed under this thread (archived, stopped, or moved): thr_moved."
+        ));
+        assert!(!both.contains("thr_replied"));
+        // The final list lacks the website's part: only a child its row showed archived is named.
+        let mut partial =
+            json!({"children":[],"note":"Children in sandboxes of their own are missing"});
+        note_stopped(
+            &mut partial,
+            &own(&["thr_a", "thr_moved"]),
+            &own(&["thr_a"]),
+        );
+        let said = partial["stopped"].as_str().unwrap();
+        assert!(said.contains("thr_a") && !said.contains("thr_moved"));
     }
 
     #[test]

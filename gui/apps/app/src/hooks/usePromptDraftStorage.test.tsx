@@ -11,8 +11,8 @@ import {
 } from "./usePromptDraftStorage";
 import { FailedMessageNotice } from "@/components/promptbox/banner/FailedMessageNotice";
 
-const NEW_THREAD_DRAFT_KEY = "bb.promptbox.contents-draft-3";
-const LEGACY_PROJECT_DRAFT_KEY = "bb.promptbox.contents-proj_prompt-draft-3";
+const NEW_THREAD_DRAFT_KEY = "room.promptbox.contents-draft-3";
+const LEGACY_PROJECT_DRAFT_KEY = "room.promptbox.contents-proj_prompt-draft-3";
 
 function storedDraft(text: string): string {
   return JSON.stringify({ text, attachments: [] });
@@ -281,7 +281,7 @@ describe("usePromptDraftStorage", () => {
     );
 
     expect(result.current.storageKey).toBe(
-      "bb.promptbox.contents-proj_prompt-thr_followup-3",
+      "room.promptbox.contents-proj_prompt-thr_followup-3",
     );
   });
 
@@ -294,7 +294,7 @@ describe("usePromptDraftStorage", () => {
     );
 
     expect(result.current.storageKey).toBe(
-      "bb.promptbox.contents-automation-edit-auto_watchdog-3",
+      "room.promptbox.contents-automation-edit-auto_watchdog-3",
     );
   });
 });
@@ -316,7 +316,7 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
   }
   const original = Storage.prototype.setItem;
   const failedKeys = () =>
-    Object.keys(window.localStorage).filter((key) => key.startsWith("bb.failed-messages:"));
+    Object.keys(window.localStorage).filter((key) => key.startsWith("room.failed-messages:"));
 
   it("keeps a failed send aside while the user typed; restore merges, dismiss drops", () => {
     const result = failWhileTyping("Look at this too", { cleared: true, refused: true });
@@ -350,7 +350,7 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
 
   it("keeps another tab's failed message", () => {
     const result = failWhileTyping("x", { cleared: true, refused: false });
-    const key = `bb.failed-messages:${result.current.draft.storageKey}:zz`;
+    const key = `room.failed-messages:${result.current.draft.storageKey}:zz`;
     window.localStorage.setItem(key, JSON.stringify({ text: "other tab", attachments: [], uncertain: true }));
     act(() => void window.dispatchEvent(new StorageEvent("storage", { key })));
     expect(result.current.failed.count).toBe(2);
@@ -364,7 +364,7 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
     const result = failWhileTyping("", { cleared: true, refused: false, request });
     window.localStorage.setItem(request.key, "fp-b:id-b");
     const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
-      if (key.startsWith("bb.promptbox")) throw new DOMException("full", "QuotaExceededError");
+      if (key.startsWith("room.promptbox")) throw new DOMException("full", "QuotaExceededError");
       return void Reflect.apply(original, this, [key, value]);
     });
     act(() => void result.current.failed.restore());
@@ -378,7 +378,7 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
 
   it("falls back to main's composer restore when the failed record can't be stored", () => {
     const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
-      if (key.startsWith("bb.failed-messages:")) throw new DOMException("full", "QuotaExceededError");
+      if (key.startsWith("room.failed-messages:")) throw new DOMException("full", "QuotaExceededError");
       return void Reflect.apply(original, this, [key, value]);
     });
     const result = failWhileTyping("", { cleared: true, refused: false });

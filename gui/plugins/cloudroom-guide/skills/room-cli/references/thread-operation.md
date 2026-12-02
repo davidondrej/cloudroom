@@ -216,7 +216,9 @@ For review or fix pipelines, get the environment ID from
   at any depth or exact root-relative paths using `/` separators.
 - File remove supports `--recursive` and requires `--yes` without a terminal.
 - Use `room-cli voice transcribe <file> [--type <mime>] [--prompt <text>]` without the
-  app composer. The MIME type defaults to `audio/webm`.
+  app composer. Without `--type`, common audio extensions (mp3, m4a, wav, ogg,
+  flac, ...) set the MIME type; other files send `audio/webm`. A `--type` that
+  names a different format than a known extension is rejected.
 
 ## Long-Running Commands
 

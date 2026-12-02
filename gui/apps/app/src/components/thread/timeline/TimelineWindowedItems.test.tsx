@@ -186,30 +186,38 @@ afterEach(() => {
 });
 
 describe("TimelineWindowedItems", () => {
-  it("seeds exact heights while the lazy windowing implementation loads", () => {
-    const measurements = new Map<string, number>();
+  it("windows a long list on its first commit, with no all-rows loading fallback", async () => {
+    for (const property of ["clientHeight", "offsetHeight"]) {
+      Object.defineProperty(scrollElement, property, {
+        configurable: true,
+        value: 96,
+      });
+    }
 
     render(
       <TimelineWindowedItemsLoader
         enabled
-        estimateItemHeight={() => 100}
+        estimateItemHeight={() => 32}
         gap={0}
         getScrollElement={() => scrollElement}
         itemKeys={ITEM_KEYS}
-        measurements={measurements}
+        measurements={new Map()}
         renderItem={(index, state) => (
           <div
             key={ITEM_KEYS[index]}
             ref={state.itemRef}
             data-index={state.itemIndex}
+            data-testid={`wrapper-${index}`}
+            style={state.itemStyle}
           />
         )}
       />,
       { container: scrollElement },
     );
 
-    expect(measurements.get("row-0")).toBe(32);
-    expect(measurements.get("row-99")).toBe(32);
+    expect(screen.queryAllByTestId(/^wrapper-/).length).toBeLessThan(30);
+    await waitFor(() => expect(screen.getByTestId("wrapper-0")).toBeTruthy());
+    expect(screen.getAllByTestId(/^wrapper-/).length).toBeLessThan(30);
   });
 
   it("keeps the control path fully mounted when the experiment is off", () => {
@@ -398,8 +406,7 @@ describe("TimelineWindowedItems", () => {
     const scrollToSpy = vi.fn(
       (options?: ScrollToOptions | number, y?: number) => {
         if (activeScrollEl === null) return;
-        const nextTop =
-          typeof options === "number" ? (y ?? 0) : (options?.top ?? 0);
+        const nextTop = typeof options === "number" ? (y ?? 0) : (options?.top ?? 0);
         activeScrollEl.scrollTop = nextTop;
       },
     );

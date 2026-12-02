@@ -475,7 +475,12 @@ export default async function plugin(room: RoomPluginApi) {
       (id === LOCAL ? `This ${COMPUTER_TITLE}` : "another account")
     );
   };
-  const limited = await limitedThreads(room, accountName, localSignedOut);
+  const limited = await limitedThreads(
+    room,
+    accountName,
+    async (provider, id) =>
+      localSignedOut(id) || !(await agyPlaced(provider, id)),
+  );
   // Cloud gets the names too: Core's "keep working" after the switch then shows as the same one line.
   const cloudSwitch = async (
     provider: Provider,
@@ -612,6 +617,20 @@ export default async function plugin(room: RoomPluginApi) {
     agyQueue = run.catch(() => {});
     return run;
   };
+  // A Local turn runs on an added Antigravity account only once its login is in place; otherwise on this computer's
+  // own login (another one sits in the file, #3171).
+  const agyPlaced = async (provider: Provider, id: string): Promise<boolean> =>
+    provider !== "acp-antigravity" ||
+    id === LOCAL ||
+    placeAgy().then(
+      () => true,
+      (error: unknown) => {
+        room.log.warn(
+          `Antigravity account not used: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return false;
+      },
+    );
 
   type ReadMode = "free" | "reply" | "failure";
   const readAccountUsage = async (
@@ -1951,17 +1970,11 @@ export default async function plugin(room: RoomPluginApi) {
       const id = current("acp-antigravity");
       // Another machine runs on its own agy login: the account's file is only on this computer.
       if (await onAnotherMachine(context.hostId)) return [];
-      noteThreadAccount(await newTurn(context.threadId), "acp-antigravity", id);
-      if (id === LOCAL) return [];
-      // A login that can't be put in place (another one sits in its file) leaves the turn on this computer's own.
-      const placed = await placeAgy().then(
-        () => true,
-        (error: unknown) => {
-          room.log.warn(`Antigravity account not used: ${error instanceof Error ? error.message : String(error)}`);
-          return false;
-        },
-      );
-      if (!placed) return [];
+      const threadId = await newTurn(context.threadId);
+      // A login that can't be put in place leaves the turn on this computer's own, so its limit is This Mac's.
+      const placed = await agyPlaced("acp-antigravity", id);
+      noteThreadAccount(threadId, "acp-antigravity", placed ? id : LOCAL);
+      if (id === LOCAL || !placed) return [];
       const account = accounts.find((entry) => entry.id === id);
       const reason = `Cloudroom account ${account?.email ?? id}`;
       // The account's id changes the env on every switch, so a running agy restarts on the new login.

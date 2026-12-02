@@ -7,7 +7,7 @@ import { TableCell } from "@tiptap/extension-table";
 import { TableHeader } from "@tiptap/extension-table";
 import { TableRow } from "@tiptap/extension-table";
 import StarterKit from "@tiptap/starter-kit";
-import { Markdown } from "tiptap-markdown";
+import { Markdown } from "./markdown.js";
 
 interface MarkdownStorage {
   markdown?: { getMarkdown(): string };

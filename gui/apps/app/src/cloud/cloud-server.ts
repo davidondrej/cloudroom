@@ -421,9 +421,9 @@ async function createSoon(body: CloudCreate): Promise<CloudThreadSummary> {
 class CloudThread {
   readonly events: CloudThreadEvents;
   private ready: Promise<void> | null = null;
+  private inflight: Promise<void> | null = null;
   private historyLoaded = false;
   private followAfterLoad = false;
-  private loading = false;
   private unlisten: (() => void) | null = null;
   private retry: ReturnType<typeof setTimeout> | undefined;
   private delay = 2000;
@@ -476,7 +476,7 @@ class CloudThread {
       this.listen();
     } else {
       this.followAfterLoad = true;
-      if (!this.loading) {
+      if (!this.inflight) {
         this.autoRetries = 0;
         this.ready = null;
       }
@@ -605,15 +605,22 @@ class CloudThread {
     return ready;
   }
 
-  async load(): Promise<void> {
-    this.loading = true;
+  load(): Promise<void> {
+    if (this.inflight) return this.inflight;
+    const pending = this.runLoad().finally(() => {
+      if (this.inflight === pending) this.inflight = null;
+    });
+    this.inflight = pending;
+    return pending;
+  }
+
+  private async runLoad(): Promise<void> {
     const history = await cloudApi
       .history(this.id, this.events.cursor)
       .catch((failure: unknown) => {
         if (failure instanceof SignedOutError) window.location.reload();
         throw failure;
-      })
-      .finally(() => (this.loading = false));
+      });
     this.add(history.records, false);
     if (!history.awake) this.onAsleep();
     this.historyLoaded = true;
@@ -628,7 +635,7 @@ class CloudThread {
   }
 
   refresh() {
-    if (!this.loading) void this.load().catch(() => undefined);
+    if (!this.inflight) void this.load().catch(() => undefined);
   }
 
   keepFollowing() {
@@ -1457,6 +1464,40 @@ class CloudServer {
     return this.projectsList.value;
   }
 
+  private async loadSidebarCloud(): Promise<
+    [CloudThreadSummary[], CloudProjectSummary[]]
+  > {
+    const now = Date.now();
+    const listFresh = this.list && now - this.list.at <= LIST_TTL_MS;
+    const projectsFresh =
+      this.projectsList && now - this.projectsList.at <= PROJECTS_TTL_MS;
+    if (!listFresh && !projectsFresh) {
+      const boot = cloudApi.bootstrap();
+      const threadsValue = boot.then(({ threads }) => {
+        this.summaryById.clear();
+        for (const item of threads) this.summaryById.set(item.thread_id, item);
+        return threads;
+      });
+      this.list = { at: now, value: threadsValue };
+      threadsValue.catch(() => {
+        if (this.list?.value === threadsValue) this.list = null;
+      });
+      const projectsValue = boot.then(async ({ projects }) => {
+        const items = projects ?? (await cloudApi.projects());
+        for (const item of items) {
+          this.projectNameById.set(item.project_id, item.name);
+        }
+        return items;
+      });
+      this.projectsList = { at: now, value: projectsValue };
+      projectsValue.catch(() => {
+        if (this.projectsList?.value === projectsValue) this.projectsList = null;
+      });
+      return Promise.all([threadsValue, projectsValue]);
+    }
+    return Promise.all([this.cloudThreads(), this.cloudProjects()]);
+  }
+
   private async projectsEndpoint(url: URL): Promise<unknown[]> {
     const sidebar = await this.sidebar();
     const includeThreads = (url.searchParams.get("include") ?? "")
@@ -1472,21 +1513,10 @@ class CloudServer {
 
   private async copy(
     request: Request | string,
-    timeoutMs?: number,
+    _timeoutMs?: number,
   ): Promise<Response | null> {
     const cache = await this.savedCache();
-    const saved = await cache?.match(request).catch(() => undefined);
-    if (saved) return saved;
-    const expectedMac = await startupMac();
-    const network = this.network(request)
-      .then((response) => {
-        const mac = response.headers.get("x-cloudroom-mac");
-        return response.ok && (mac === null || mac === expectedMac)
-          ? response
-          : null;
-      })
-      .catch(() => null);
-    return timeoutMs === undefined ? network : withTimeout(network, timeoutMs);
+    return (await cache?.match(request).catch(() => undefined)) ?? null;
   }
 
   private savedCache(): Promise<Cache | null> {
@@ -1531,10 +1561,9 @@ class CloudServer {
   }
 
   private async sidebar(): Promise<Sidebar> {
-    const [saved, cloud, syncedProjects] = await Promise.all([
+    const [saved, [cloud, syncedProjects]] = await Promise.all([
       this.saved("/api/v1/sidebar-bootstrap"),
-      this.cloudThreads(),
-      this.cloudProjects(),
+      this.loadSidebarCloud(),
     ]);
     const ids = new Set(cloud.map((thread) => thread.thread_id));
     const keep = (project: Project): Project => ({

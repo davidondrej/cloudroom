@@ -55,7 +55,6 @@ export type {
 
 export {
   acpAgentProbeSchema as experimental_acpAgentProbeSchema,
-  listAcpAgentCommands as experimental_listAcpAgentCommands,
   probeAcpAgent as experimental_probeAcpAgent,
 } from "@cloudroom/provider-bridge-acp";
 export type {

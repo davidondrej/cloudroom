@@ -937,7 +937,13 @@ def identity(folder):
     public = folder / 'id_ed25519.pub'
     if not key.exists() and not public.exists():
         # Windows 10 and 11 include OpenSSH's ssh-keygen on PATH.
-        subprocess.run(['ssh-keygen' if WINDOWS else '/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True, capture_output=True)
+        try:
+            subprocess.run(['ssh-keygen' if WINDOWS else '/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True, capture_output=True)
+        except FileNotFoundError:
+            if not WINDOWS:
+                raise
+            # Windows' "[WinError 2]" names no program (#3281). ASCII only: stderr may use a legacy code page.
+            raise OSError("ssh-keygen wasn't found. Add Windows' OpenSSH Client in Settings, System, Optional features, then restart Cloudroom") from None
     info = key.lstat()
     if key.is_symlink() or not WINDOWS and (info.st_uid != os.getuid() or info.st_mode & 0o077) or public.is_symlink():
         raise ValueError('Unsafe preview SSH key')

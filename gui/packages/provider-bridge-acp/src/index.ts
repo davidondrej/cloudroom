@@ -7,8 +7,8 @@ export type {
   AcpToolIdentity,
 } from "./dialect.js";
 
-export { acpAgentProbeSchema, listAcpAgentCommands, probeAcpAgent } from "./probe.js";
-export type { AcpAgentCommand, AcpAgentProbe, AcpAgentProbeRequest } from "./probe.js";
+export { acpAgentProbeSchema, probeAcpAgent } from "./probe.js";
+export type { AcpAgentProbe, AcpAgentProbeRequest } from "./probe.js";
 
 export { acpLaunchSpecSchema, type AcpLaunchSpec } from "./launch-spec.js";
 

@@ -153,11 +153,6 @@ import {
 } from "@/components/right-panel/store/use-panel-tabs";
 import { isSecondaryFileTab } from "@/components/right-panel/store/tab-ops";
 import { buildSecondaryPanelTabs } from "@/components/right-panel/shell/buildSecondaryPanelTabs";
-import { useAtom } from "jotai";
-import { appSlashRow } from "@/components/promptbox/app-slash-commands";
-import { NEW_THREAD_CARD, NewThreadCards, threadCardAtom } from "@/components/thread/ThreadCards";
-import { createThreadInfoFixedPanelTab } from "@/components/right-panel/store/tab-model";
-import type { SecondaryPanelFixedTab } from "@/components/right-panel/shell/panel-chrome";
 import {
   DEFAULT_TERMINAL_COLS,
   DEFAULT_TERMINAL_ROWS,
@@ -1737,49 +1732,15 @@ function RootComposeSurface({
       terminalsById,
     ],
   );
-  // /status and /usage open the Status card in this view's right panel, with what is known before the thread exists.
-  const [threadCard, setThreadCard] = useAtom(threadCardAtom);
-  const newThreadCardOpen = threadCard?.threadId === NEW_THREAD_CARD;
-  const statusRows = useMemo(() => {
-    const open = () => {
-      setThreadCard({ threadId: NEW_THREAD_CARD, kind: "status" });
-      setRootSecondaryPanel("thread-info");
-    };
-    return [appSlashRow("usage", open), appSlashRow("status", open, { alias: true })];
-  }, [setRootSecondaryPanel, setThreadCard]);
-  // The panel has no Info tab of its own; the card brings one while it is open, and closing the card closes the panel.
-  const statusFixedTabs = useMemo<readonly SecondaryPanelFixedTab[]>(
-    () =>
-      newThreadCardOpen
-        ? [{
-            ariaLabel: "Show status",
-            label: "Status",
-            leadingVisual: <Icon name="Info" />,
-            onSelect: () => setRootSecondaryPanel("thread-info"),
-            tab: createThreadInfoFixedPanelTab(),
-            title: "Status",
-          }]
-        : [],
-    [newThreadCardOpen, setRootSecondaryPanel],
-  );
-  const handleCloseSecondaryPanel = useCallback(() => {
-    setThreadCard((current) => (current?.threadId === NEW_THREAD_CARD ? null : current));
-    closeSecondaryPanel();
-  }, [closeSecondaryPanel, setThreadCard]);
   const rootPanelMetadataContent = useMemo(
-    () =>
-      newThreadCardOpen ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-1">
-          <NewThreadCards onClose={() => { setThreadCard(null); setRootSecondaryPanel(null); }} />
-        </div>
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pt-1">
-          <EmptyStatePanel className="rounded-lg">
-            No thread details available.
-          </EmptyStatePanel>
-        </div>
-      ),
-    [newThreadCardOpen, setRootSecondaryPanel, setThreadCard],
+    () => (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pt-1">
+        <EmptyStatePanel className="rounded-lg">
+          No thread details available.
+        </EmptyStatePanel>
+      </div>
+    ),
+    [],
   );
   const handleOpenFilePreview = useCallback(
     (relativePath: string) => {
@@ -1936,7 +1897,6 @@ function RootComposeSurface({
 
   const promptBox = renderPromptBox({
     id: "root-compose-prompt",
-    appCommands: statusRows,
     autoFocus: !isProviderCliVersionBlocked,
     allowSoftKeyboardAutoFocus: isCompactViewport,
     banner: promptBanner ?? <DesktopUpdateCard attached={false} />,
@@ -2010,10 +1970,10 @@ function RootComposeSurface({
                 splitPanelStateId: ROOT_COMPOSE_FIXED_PANEL_STATE_ID,
                 renderBrowserDeck,
                 isOpen: isSecondaryPanelOpen,
-                fixedTabs: statusFixedTabs,
+                fixedTabs: [],
                 showConversationCollapseControl: false,
-                onClose: handleCloseSecondaryPanel,
-                onCollapse: handleCloseSecondaryPanel,
+                onClose: closeSecondaryPanel,
+                onCollapse: closeSecondaryPanel,
                 onTabReorder: reorderTab,
                 onOpenNewTab: handleOpenNewTab,
                 onOpenFilePreview: handleOpenFilePreview,

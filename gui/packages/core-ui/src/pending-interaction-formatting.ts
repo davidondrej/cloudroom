@@ -144,15 +144,18 @@ export function formatPendingInteractionSubjectDetailLines(
   if (!isApprovalPendingInteractionPayload(interaction.payload)) {
     return [];
   }
+  const { sessionGrantLabel } = interaction.payload;
   switch (interaction.payload.subject.kind) {
     case "command": {
       const actionLines = summarizeCommandActions(
         interaction.payload.subject.actions,
       ).map((action) => `Action: ${action}`);
-      const sessionGrant = formatPermissionSummaryLine(
-        "Session grant",
-        interaction.payload.subject.sessionGrant,
-      );
+      const sessionGrant = sessionGrantLabel
+        ? `Session grant: ${sessionGrantLabel}`
+        : formatPermissionSummaryLine(
+            "Session grant",
+            interaction.payload.subject.sessionGrant,
+          );
       return [
         `Command: ${interaction.payload.subject.command}`,
         ...(interaction.payload.subject.cwd
@@ -163,10 +166,12 @@ export function formatPendingInteractionSubjectDetailLines(
       ];
     }
     case "file_change": {
-      const sessionGrant = formatPermissionSummaryLine(
-        "Session grant",
-        interaction.payload.subject.sessionGrant,
-      );
+      const sessionGrant = sessionGrantLabel
+        ? `Session grant: ${sessionGrantLabel}`
+        : formatPermissionSummaryLine(
+            "Session grant",
+            interaction.payload.subject.sessionGrant,
+          );
       return [
         `Item: ${interaction.payload.subject.itemId}`,
         ...(interaction.payload.subject.writeScope
@@ -176,9 +181,11 @@ export function formatPendingInteractionSubjectDetailLines(
       ];
     }
     case "permission_grant": {
-      const permissions = summarizePendingInteractionRequestedPermissions(
-        interaction.payload.subject.permissions,
-      );
+      const permissions = sessionGrantLabel
+        ? [sessionGrantLabel]
+        : summarizePendingInteractionRequestedPermissions(
+            interaction.payload.subject.permissions,
+          );
       return [
         ...(interaction.payload.subject.toolName
           ? [`Tool: ${interaction.payload.subject.toolName}`]

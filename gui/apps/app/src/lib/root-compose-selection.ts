@@ -3,7 +3,7 @@ import { atomWithStorage } from "jotai/utils";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { createTabScopedStorage } from "./browser-storage";
 
-const ROOT_COMPOSE_PROJECT_ID_STORAGE_KEY = "bb.root-compose.project-id";
+const ROOT_COMPOSE_PROJECT_ID_STORAGE_KEY = "room.root-compose.project-id";
 
 function parseStoredProjectId(
   storedValue: string | null,

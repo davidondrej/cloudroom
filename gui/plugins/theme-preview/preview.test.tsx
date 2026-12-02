@@ -33,7 +33,7 @@ describe("theme-preview UI & contrast", () => {
     expect(contrastGrade(null)).toEqual({ label: "Unknown", pass: false, status: "unknown" });
   });
 
-  it("renders mock screen tabs, theme catalog, style sheet, and persists bb.theme on mode toggle", async () => {
+  it("renders mock screen tabs, theme catalog, style sheet, and persists room.theme on mode toggle", async () => {
     localStorage.clear();
     document.documentElement.classList.remove("dark", "light");
     const view = renderSlot(
@@ -58,7 +58,7 @@ describe("theme-preview UI & contrast", () => {
     expect(view.getByText("--canvas")).toBeTruthy();
 
     fireEvent.click(view.getByRole("button", { name: "Toggle light or dark mode" }));
-    expect(localStorage.getItem("bb.theme")).toBe("dark");
+    expect(localStorage.getItem("room.theme")).toBe("dark");
     expect(document.documentElement.classList.contains("dark")).toBe(true);
   });
 });

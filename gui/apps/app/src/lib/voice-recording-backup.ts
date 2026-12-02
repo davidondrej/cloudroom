@@ -7,6 +7,8 @@ export interface SavedVoiceRecording {
   file: File;
   /** Set while the audio is kept after backup text: the text it last put in (#2896). */
   keptText?: string;
+  /** Chunk 0, which holds the audio header, was never saved, so the file likely can't be played or transcribed. */
+  missingStart?: boolean;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -66,7 +68,7 @@ export const deleteVoiceRecording = (id: number) =>
   ).catch(() => {});
 
 export async function loadVoiceRecordings(): Promise<SavedVoiceRecording[]> {
-  const chunksById = new Map<number, Blob[]>();
+  const savedById = new Map<number, { chunks: Blob[]; missingStart: boolean }>();
   const keptById = new Map<number, string>();
   try {
     const db = await openDb();
@@ -79,7 +81,10 @@ export async function loadVoiceRecordings(): Promise<SavedVoiceRecording[]> {
         const { key, value } = cursor;
         const id = key === LEGACY_KEY ? 0 : Array.isArray(key) ? Number(key[0]) : null;
         if (id !== null && !activeIds.has(id) && value instanceof Blob) {
-          chunksById.set(id, [...(chunksById.get(id) ?? []), value]);
+          // The cursor walks keys in order, so a recording's first chunk here is its lowest saved one.
+          const saved = savedById.get(id) ?? { chunks: [], missingStart: Array.isArray(key) && key[1] !== 0 };
+          saved.chunks.push(value);
+          savedById.set(id, saved);
         } else if (id !== null && typeof value === "string") {
           keptById.set(id, value);
         }
@@ -89,11 +94,12 @@ export async function loadVoiceRecordings(): Promise<SavedVoiceRecording[]> {
   } catch {
     return [];
   }
-  return [...chunksById].map(([id, chunks]) => {
+  return [...savedById].map(([id, { chunks, missingStart }]) => {
     const keptText = keptById.get(id);
     return {
       id,
       file: createRecordingFile(chunks, chunks[0]?.type || "audio/webm"),
+      missingStart,
       ...(keptText !== undefined ? { keptText } : {}),
     };
   });

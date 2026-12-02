@@ -918,14 +918,16 @@ describe("room-cli thread interactions command output", () => {
     ]);
   });
 
-  it("room-cli thread interactions grant builds a semantic turn-scoped resolution from server interaction data", async () => {
+  it("room-cli thread interactions grant without --scope builds a turn-scoped resolution when the card offers no session grant", async () => {
     const getInteraction = vi.fn(async () =>
       fixtures.makePendingInteraction({
         id: "int-claude-permission-grant",
         providerId: "claude-code",
         threadId: "thread-claude-permission-grant",
+        // A scoped Claude ask offers no session grant (#3082).
         payload: fixtures.makePermissionGrantApprovalPayload(
           "item-claude-permission-grant",
+          ["allow_once", "deny"],
         ),
       }),
     );
@@ -964,8 +966,6 @@ describe("room-cli thread interactions command output", () => {
         "grant",
         "int-claude-permission-grant",
         "thread-claude-permission-grant",
-        "--scope",
-        "turn",
       ],
       register,
     );
@@ -989,6 +989,74 @@ describe("room-cli thread interactions command output", () => {
     expect(collectLogLines(vi.mocked(console.log))).toEqual([
       "Interaction int-claude-permission-grant submitted (approved); delivering to provider",
     ]);
+  });
+
+  const makeTurnOnlyGrant = () =>
+    fixtures.makePendingInteraction({
+      id: "int-read",
+      providerId: "claude-code",
+      threadId: "thread-read",
+      payload: {
+        kind: "approval",
+        reason: null,
+        availableDecisions: ["allow_once", "deny"],
+        subject: {
+          kind: "permission_grant",
+          itemId: "toolu-read",
+          toolName: "Read",
+          permissions: {
+            network: null,
+            fileSystem: { read: ["/tmp/project/README.md"], write: [] },
+          },
+        },
+      },
+    });
+
+  it("room-cli thread interactions grant rejects a scope the interaction does not offer before posting", async () => {
+    const resolveInteraction = vi.fn();
+    stubServerApi({
+      "v1.threads.:id.interactions.:interactionId.$get": vi.fn(async () =>
+        makeTurnOnlyGrant(),
+      ),
+      "v1.threads.:id.interactions.:interactionId.resolve.$post":
+        resolveInteraction,
+    });
+
+    await expect(
+      runCommand(
+        [
+          "thread",
+          "interactions",
+          "grant",
+          "int-read",
+          "thread-read",
+          "--scope",
+          "session",
+        ],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    expect(resolveInteraction).not.toHaveBeenCalled();
+    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
+      "Interaction int-read does not offer --scope session. Offered scopes: turn.",
+    );
+  });
+
+  it("room-cli thread interactions show suggests only the offered grant scopes", async () => {
+    stubServerApi({
+      "v1.threads.:id.interactions.:interactionId.$get": vi.fn(async () =>
+        makeTurnOnlyGrant(),
+      ),
+    });
+
+    await runCommand(
+      ["thread", "interactions", "show", "int-read", "thread-read"],
+      register,
+    );
+
+    expect(collectLogLines(vi.mocked(console.log))).toContain(
+      "  Answer: room-cli thread interactions grant int-read thread-read [--scope turn]",
+    );
   });
 
   it("room-cli thread interactions deny resolves permission requests as denied", async () => {

@@ -17,12 +17,25 @@ import {
   useVirtualizer,
   type Range,
 } from "@/lib/virtualizer";
-import {
-  DEFAULT_WINDOWING_MIN_ITEM_COUNT,
-  NOOP_ITEM_REF,
-  recordTimelineMeasurement,
-  type TimelineWindowedItemsProps,
-} from "./TimelineWindowedItemsLoader.js";
+import type { TimelineWindowedItemsProps } from "./TimelineWindowedItemsLoader.js";
+
+export const DEFAULT_WINDOWING_MIN_ITEM_COUNT = 20;
+const MAX_MEASUREMENTS = 2_000;
+export const NOOP_ITEM_REF = () => {};
+
+function recordTimelineMeasurement(
+  measurements: Map<string, number>,
+  key: string,
+  height: number,
+): void {
+  measurements.delete(key);
+  measurements.set(key, height);
+  while (measurements.size > MAX_MEASUREMENTS) {
+    const oldestKey = measurements.keys().next().value;
+    if (oldestKey === undefined) break;
+    measurements.delete(oldestKey);
+  }
+}
 
 const TIMELINE_WINDOW_OVERSCAN_ITEMS = 8;
 const TIMELINE_WINDOW_MAX_INTERACTION_PINS = 24;

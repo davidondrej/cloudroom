@@ -32,21 +32,12 @@ export interface LocationCommandSuggestion {
   description: string;
 }
 
-/** A Cloudroom row: `current` is the value of the control it opens. */
-export interface AppCommandSuggestion {
-  kind: "app";
-  name: string;
-  description: string;
-  current?: string;
-}
-
 export type ComposerCommandSuggestion =
   | ProviderCommandSuggestion
   | ReasoningCommandSuggestion
   | FastModeCommandSuggestion
   | ModelShortcutCommandSuggestion
-  | LocationCommandSuggestion
-  | AppCommandSuggestion;
+  | LocationCommandSuggestion;
 
 export type ComposerCommandMenuState =
   | Exclude<CommandMenuState, { kind: "results" }>
@@ -80,7 +71,6 @@ export function getCommandKey(item: ProviderCommandSuggestion): string {
 }
 
 export function typeaheadSuggestionKey(item: TypeaheadSuggestion): string {
-  if (item.kind === "app") return `app\0${item.name}`;
   if (
     item.kind === "reasoning" ||
     item.kind === "fast-mode" ||

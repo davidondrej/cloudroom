@@ -6,7 +6,10 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -16,6 +19,9 @@ use tokio::{
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long a start waits for the login check, and how long the check itself may take.
+const WAIT: Duration = Duration::from_secs(10);
+const CHECK_SECONDS: u64 = 30;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,7 +58,10 @@ struct Probe {
 
 pub(crate) struct ClaudeAuth {
     state: Mutex<State>,
-    check: AsyncMutex<Option<(Instant, Probe)>>,
+    /// When the last check finished, its answer, and the login generation it ran under.
+    check: AsyncMutex<Option<(Instant, Probe, u64)>>,
+    /// Bumped by a login change, so an answer from before it is never shared.
+    logins: AtomicU64,
     stop: watch::Sender<bool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -62,6 +71,7 @@ impl Default for ClaudeAuth {
         Self {
             state: Mutex::new(State::default()),
             check: AsyncMutex::new(None),
+            logins: AtomicU64::new(0),
             stop: watch::channel(false).0,
             worker: Mutex::new(None),
         }
@@ -90,20 +100,39 @@ impl ClaudeAuth {
         }));
     }
 
-    /// Logged in or out, or the reason word the check failed with.
+    /// Logged in or out, or the reason word the check failed with. A check slower than a start waits keeps going in
+    /// its own task, so the start's retry gets its answer: on a busy VPS, Claude's CLI can take longer than the wait,
+    /// and each retry killed the check the next one needed (#3293).
     pub async fn ready(
-        &self,
+        self: &Arc<Self>,
         config: &Config,
         diagnostics: &Observability,
     ) -> Result<bool, &'static str> {
         let started = Instant::now();
+        let (this, config, diagnostics) = (self.clone(), config.clone(), diagnostics.clone());
+        let check = tokio::spawn(async move { this.check(&config, &diagnostics, started).await });
+        match tokio::time::timeout(WAIT, check).await {
+            Ok(result) => result.unwrap_or(Err("check_failed")),
+            Err(_) => Err("check_timeout"),
+        }
+    }
+
+    async fn check(
+        &self,
+        config: &Config,
+        diagnostics: &Observability,
+        started: Instant,
+    ) -> Result<bool, &'static str> {
         let mut check = self.check.lock().await;
-        // Concurrent starts share the check they waited for, not a stale readiness cache.
-        let probe = if let Some((at, probe)) = *check
+        // Concurrent starts share the check they waited for, not a stale readiness cache, and only under the same
+        // login (#3293).
+        let probe = if let Some((at, probe, logins)) = *check
+            && logins == self.logins.load(Ordering::SeqCst)
             && at >= started
         {
             probe
         } else {
+            let logins = self.logins.load(Ordering::SeqCst);
             let mut stop = self.stop.subscribe();
             if *stop.borrow() {
                 return Err("monitor_stopped");
@@ -111,7 +140,7 @@ impl ClaudeAuth {
             let result = tokio::select! {
                 biased;
                 _ = stop.changed() => return Err("monitor_stopped"),
-                result = claude::auth_ready(config) => result,
+                result = claude::auth_ready(config, CHECK_SECONDS) => result,
             };
             let probe = match result {
                 Ok(true) => Probe {
@@ -127,8 +156,8 @@ impl ClaudeAuth {
                     reason,
                 },
             };
-            let changed = check.is_none_or(|(_, previous)| previous != probe);
-            *check = Some((Instant::now(), probe));
+            let changed = check.is_none_or(|(_, previous, _)| previous != probe);
+            *check = Some((Instant::now(), probe, logins));
             let mut state = self.state.lock().unwrap();
             state.credentials = probe.credentials;
             Self::record(&mut state, diagnostics, changed, probe.reason);
@@ -141,7 +170,15 @@ impl ClaudeAuth {
         }
     }
 
+    /// A login was switched or rejected: a check from before it is no longer shared.
+    pub fn forget(&self) {
+        self.logins.fetch_add(1, Ordering::SeqCst);
+    }
+
     pub fn request(&self, accepted: bool, diagnostics: &Observability) {
+        if !accepted {
+            self.forget();
+        }
         let mut state = self.state.lock().unwrap();
         let request = if accepted {
             RequestStatus::Accepted

@@ -186,15 +186,15 @@ async function describe(
     const input = registrySkillInstallRequestSchema.safeParse(body);
     if (!input.success) throw new Error("expected { registrySkillId }");
     const skill = await resolveRegistrySkillById(input.data.registrySkillId);
-    // A source the installer would refuse is never shown.
-    packageRefForSource(skill.source);
+    // The card shows the exact installer argument, and a source the installer would refuse is never shown.
+    const packageRef = packageRefForSource(skill.source);
     return {
       title: "Install this skill?",
       verb: "Install",
       rows: rows([
         ["skill", skill.name],
         ["registry ID", skill.id],
-        ["source", skill.source],
+        ["source", packageRef],
         ["reviewed", "no: anyone can publish to skills.sh"],
       ]),
       path,

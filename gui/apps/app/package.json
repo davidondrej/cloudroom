@@ -89,7 +89,6 @@
     "babel-plugin-react-compiler": "^1.0.0",
     "room-plugin-automations": "workspace:*",
     "oniguruma-to-es": "^4.3.4",
-    "sharp": "^0.34.5",
     "tailwindcss": "^4.3.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vite": "^8.0.12"

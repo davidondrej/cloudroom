@@ -28,6 +28,7 @@ import {
   threadTimelineGoalSchema,
   threadTimelineModelFallbackSchema,
   threadTimelinePendingTodosSchema,
+  threadEventItemTypeValues,
   threadEventTypeValues,
   threadVisibilitySchema,
   threadWithRuntimeSchema,
@@ -1137,6 +1138,15 @@ export const threadEventsQuerySchema = z
         }),
       "Invalid thread event types",
     ),
+    itemKinds: z.string().refine(
+      (value) =>
+        isCommaSeparatedIncludeQueryValue({
+          allowedValues: threadEventItemTypeValues,
+          value,
+        }),
+      "Invalid thread event item kinds",
+    ),
+    compact: z.enum(["true", "false"]),
   })
   .partial();
 export type ThreadEventsQuery = z.infer<typeof threadEventsQuerySchema>;

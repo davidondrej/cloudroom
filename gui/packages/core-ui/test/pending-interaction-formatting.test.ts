@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { PendingInteraction, PendingInteractionPayload } from "@cloudroom/domain";
+import type {
+  PendingInteraction,
+  PendingInteractionPayload,
+} from "@cloudroom/domain";
 import {
   buildPendingInteractionApprovalResolution,
   formatPendingInteractionApprovalResolutionOutcome,
@@ -116,6 +119,15 @@ describe("pending interaction formatting", () => {
       "Action: curl https://example.com",
       "Session grant: Network access",
     ]);
+
+    // A provider's exact label replaces the generic summary (#3082).
+    const label = "Read and write anything in /tmp/project for this session";
+    expect(
+      formatPendingInteractionSubjectDetailLines({
+        ...interaction,
+        payload: { ...interaction.payload, sessionGrantLabel: label },
+      } as PendingInteraction).at(-1),
+    ).toBe(`Session grant: ${label}`);
   });
 
   it("builds approval resolutions with explicit permission-grant permissions", () => {

@@ -8,69 +8,69 @@ export type ActivityRowState =
   | "failed"
   | "muted";
 
-const ACTIVITY_ROW_CLASS: Record<ActivityRowState, string> = {
-  active:
-    "rounded-md bg-background/70 px-2 py-1 shadow-xs ring-1 ring-border/60",
-  running:
-    "rounded-md bg-background/70 px-2 py-1 shadow-xs ring-1 ring-border/60",
-  pending: "rounded-md px-2 py-0.5",
-  completed: "rounded-md px-2 py-0.5",
-  failed: "rounded-md bg-destructive/5 px-2 py-1 ring-1 ring-destructive/20",
-  muted: "rounded-md px-2 py-0.5 opacity-60",
-};
-
-const ACTIVITY_ICON_CLASS: Record<ActivityRowState, string> = {
-  active: "animate-shine-icon text-foreground",
-  running: "text-foreground",
-  pending: "text-muted-foreground/45",
-  completed: "text-subtle-foreground",
-  failed: "text-destructive-text",
-  muted: "text-subtle-foreground",
-};
-
-const ACTIVITY_TEXT_CLASS: Record<ActivityRowState, string> = {
-  active: "animate-shine font-medium text-foreground",
-  running: "font-medium text-foreground",
-  pending: "text-muted-foreground",
-  completed:
-    "text-subtle-foreground line-through decoration-subtle-foreground/70",
-  failed: "text-destructive-text",
-  muted: "text-subtle-foreground",
-};
-
-const ACTIVITY_META_CLASS: Record<ActivityRowState, string> = {
-  active: "text-muted-foreground",
-  running: "text-muted-foreground",
-  pending: "text-subtle-foreground",
-  completed: "text-subtle-foreground",
-  failed: "text-destructive-text",
-  muted: "text-subtle-foreground",
-};
-
-export function activityRowClass(
-  state: ActivityRowState,
-  className?: string,
-): string {
-  return cn(ACTIVITY_ROW_CLASS[state], className);
+interface SlotClasses {
+  row: string;
+  icon: string;
+  text: string;
+  meta: string;
 }
 
-export function activityIconClass(
-  state: ActivityRowState,
-  className?: string,
-): string {
-  return cn(ACTIVITY_ICON_CLASS[state], className);
-}
+const ELEVATED_ROW =
+  "rounded-md bg-background/70 px-2 py-1 shadow-xs ring-1 ring-border/60";
+const FLAT_ROW = "rounded-md px-2 py-0.5";
+const SUBTLE = "text-subtle-foreground";
+const DESTRUCTIVE = "text-destructive-text";
 
-export function activityTextClass(
-  state: ActivityRowState,
-  className?: string,
-): string {
-  return cn(ACTIVITY_TEXT_CLASS[state], className);
-}
+const STATE_STYLES: Record<ActivityRowState, SlotClasses> = {
+  active: {
+    row: ELEVATED_ROW,
+    icon: "animate-shine-icon text-foreground",
+    text: "animate-shine font-medium text-foreground",
+    meta: "text-muted-foreground",
+  },
+  running: {
+    row: ELEVATED_ROW,
+    icon: "text-foreground",
+    text: "font-medium text-foreground",
+    meta: "text-muted-foreground",
+  },
+  pending: {
+    row: FLAT_ROW,
+    icon: "text-muted-foreground/45",
+    text: "text-muted-foreground",
+    meta: SUBTLE,
+  },
+  completed: {
+    row: FLAT_ROW,
+    icon: SUBTLE,
+    text: `${SUBTLE} line-through decoration-subtle-foreground/70`,
+    meta: SUBTLE,
+  },
+  failed: {
+    row: "rounded-md bg-destructive/5 px-2 py-1 ring-1 ring-destructive/20",
+    icon: DESTRUCTIVE,
+    text: DESTRUCTIVE,
+    meta: DESTRUCTIVE,
+  },
+  muted: {
+    row: `${FLAT_ROW} opacity-60`,
+    icon: SUBTLE,
+    text: SUBTLE,
+    meta: SUBTLE,
+  },
+};
 
-export function activityMetaClass(
-  state: ActivityRowState,
-  className?: string,
-): string {
-  return cn(ACTIVITY_META_CLASS[state], className);
-}
+const slotClass =
+  (slot: keyof SlotClasses) =>
+  (state: ActivityRowState, className?: string): string =>
+    cn(
+      Object.hasOwn(STATE_STYLES, state)
+        ? STATE_STYLES[state][slot]
+        : undefined,
+      className,
+    );
+
+export const activityRowClass = slotClass("row");
+export const activityIconClass = slotClass("icon");
+export const activityTextClass = slotClass("text");
+export const activityMetaClass = slotClass("meta");

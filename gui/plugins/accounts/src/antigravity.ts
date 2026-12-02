@@ -13,9 +13,13 @@ import type { UsageWindow } from "./contract.js";
 
 // agy keeps this computer's login in the Keychain. In an SSH session it reads only this file under HOME instead, and a
 // HOME without the login Keychain makes it save there too (agy 1.5.14, docs/scopes/multiple-subscriptions.md, 35).
-// Added accounts run that way, so they never touch the computer's own login.
+// Added accounts run that way, so they never touch the computer's own login. agy 1.5.21 also has its own switch for it,
+// which doesn't depend on how agy detects SSH (#3171).
 export const AGY_TOKEN = path.join(".gemini", "antigravity-cli", "antigravity-oauth-token");
-export const AGY_FILE_LOGIN = { SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0" } as const;
+export const AGY_FILE_LOGIN = {
+  SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
+  AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true",
+} as const;
 const LOGIN_MS = 10 * 60_000;
 
 const loginSchema = z.looseObject({

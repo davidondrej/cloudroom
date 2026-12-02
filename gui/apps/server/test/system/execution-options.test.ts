@@ -15,6 +15,7 @@ import {
   listSystemProviderInfos,
   resolveSystemExecutionOptions,
   resolveSystemProviderModels,
+  restartSystemModelDiscovery,
 } from "../../src/services/system/execution-options.js";
 import { ApiError } from "../../src/errors.js";
 import { availableModelFixture } from "../helpers/available-models.js";
@@ -1410,6 +1411,40 @@ describe("resolveSystemExecutionOptions", () => {
       });
       expect(response.models).toEqual([]);
       expect(response.selectedOnlyModels).toEqual([]);
+    });
+  });
+
+  it("carries Cursor's update steps when it lists no models, on a read, a cached read and a restart (#3177)", async () => {
+    await withTestHarness({}, async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-execution-options-cli-outdated",
+      });
+      const updateHint =
+        "Cursor returned no models. Your Cursor CLI may be out of date. Run `cursor-agent update`, then restart Cloudroom.";
+      registerProviderHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        modelErrorsByProviderId: {
+          "acp-cursor": { errorCode: "cli_outdated", errorMessage: updateHint },
+        },
+      });
+      const query = { hostId: host.id, providerId: "acp-cursor" };
+      const expected = {
+        providerId: "acp-cursor",
+        code: "failed",
+        canRestart: true,
+        updateHint,
+      };
+
+      for (const read of [
+        resolveSystemExecutionOptions,
+        resolveSystemExecutionOptions,
+        restartSystemModelDiscovery,
+      ]) {
+        expect((await read(harness.deps, query)).modelLoadError).toEqual(
+          expected,
+        );
+      }
     });
   });
 

@@ -6,16 +6,11 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import {
-  REPORTING_SLASH_COMMANDS,
-  type ThreadTimelineResponse,
-  type TimelineConversationAttachments,
-  type TimelineRow,
-  type TimelineRowBase,
-  type TimelineUserConversationRow,
+import type {
+  TimelineConversationAttachments,
+  TimelineRowBase,
+  TimelineUserConversationRow,
 } from "@cloudroom/server-contract";
-import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
-import { appQueryClient } from "@/lib/app-query-client";
 import type { PromptTextMention, ThreadOriginKind } from "@cloudroom/domain";
 import { fileNameFromPath } from "@cloudroom/thread-view";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -129,24 +124,6 @@ interface ConversationMessageContentUserProps extends ConversationMessageContent
   systemMessageSubject: TimelineUserConversationRow["systemMessageSubject"];
   threadId?: string;
   turnRequest: TimelineUserConversationRow["turnRequest"];
-}
-
-/** The reporting command (`/recap`, ...) a turn's user message was, alone, or null. */
-function reportingCommandOfTurn(threadId: string, turnId: string | null): string | null {
-  if (turnId === null) return null;
-  const find = (rows: readonly TimelineRow[]): string | null => {
-    for (const row of rows) {
-      if (row.kind === "turn") {
-        const found = find(row.children ?? []);
-        if (found !== null) return found;
-      } else if (row.kind === "conversation" && row.role === "user" && row.turnId === turnId) {
-        const name = /^\/([\w:-]+)$/u.exec(row.text.trim())?.[1];
-        return name && REPORTING_SLASH_COMMANDS.has(name) ? name : null;
-      }
-    }
-    return null;
-  };
-  return find(appQueryClient.getQueryData<ThreadTimelineResponse>(threadTimelineQueryKey(threadId))?.rows ?? []);
 }
 
 type AssistantMessageRowIdentity = Pick<
@@ -725,11 +702,6 @@ function AssistantConversationMessage({
     () => (streaming ? null : parseClaudeContextReport(text)),
     [streaming, text],
   );
-  // A reply to a lone `/recap` (and the like) is a report, not a chat turn: a compact card.
-  const reportCommand = useMemo(
-    () => (contextReport ? null : reportingCommandOfTurn(threadId, turnId)),
-    [contextReport, threadId, turnId],
-  );
   const hasDraft = text.includes("```draft");
   const draftMessage = useMemo(
     () =>
@@ -815,11 +787,6 @@ function AssistantConversationMessage({
     >
       {contextReport ? (
         <ClaudeContextReportCard report={contextReport} />
-      ) : reportCommand ? (
-        <div className="rounded-lg border border-border bg-surface px-3 py-2 text-xs">
-          <p className="mb-1 font-mono text-subtle-foreground">/{reportCommand}</p>
-          <MarkdownPreview content={text} />
-        </div>
       ) : (
         <SelectableMessageProse onSelect={onSelectProse}>
           <DraftMessageProvider value={draftMessage}>

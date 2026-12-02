@@ -26,6 +26,7 @@ import {
   buildClaudePlanRejectionMessage,
   buildClaudeSessionPermissionUpdates,
   CLAUDE_EXIT_PLAN_MODE_TOOL_NAME,
+  CLAUDE_SANDBOX_NETWORK_TOOL_NAME,
   claudeExitPlanModeInputSchema,
   isClaudeConcreteFileChangeToolName,
   type ClaudeInteractiveResponse,
@@ -56,6 +57,11 @@ function buildClaudeApprovalAvailableDecisions(
 ): PendingInteractionApprovalDecision[] {
   if (args.toolName === CLAUDE_EXIT_PLAN_MODE_TOOL_NAME) {
     return ["allow_once", "deny"];
+  }
+  // Claude adds the host to its session allowlist on every allow, so a sandbox
+  // network ask has no real "once" (#3082).
+  if (args.toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME) {
+    return ["allow_for_session", "deny"];
   }
   return hasClaudeSessionPermissionUpdate(args)
     ? ["allow_once", "allow_for_session", "deny"]
@@ -116,14 +122,46 @@ function buildClaudeApprovalSubject(
   };
 }
 
+// Names exactly what Allow for session hands Claude: addDirectories opens the
+// whole folder for reads and writes, a rule allows every call to the tool (#3082).
+function buildClaudeSessionGrantLabel(
+  args: ClaudePermissionRequestApprovalParams,
+): string {
+  if (args.toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME) {
+    const host = typeof args.input.host === "string" ? args.input.host : null;
+    return `Allow ${host ?? "this host"} for this session`;
+  }
+  const directories = [
+    ...new Set([
+      ...(args.permissions.fileSystem?.read ?? []),
+      ...(args.permissions.fileSystem?.write ?? []),
+    ]),
+  ];
+  return [
+    ...(directories.length > 0
+      ? [
+          `Read and write anything in ${directories.join(", ")} for this session`,
+        ]
+      : []),
+    ...(args.permissions.network?.enabled === true
+      ? [`Allow all calls to ${args.toolName} for this session`]
+      : []),
+  ].join("; ");
+}
+
 export function buildClaudeApprovalInteractionPayload(
   args: ClaudePermissionRequestApprovalParams,
 ): ApprovalPendingInteractionPayload {
+  const availableDecisions = buildClaudeApprovalAvailableDecisions(args);
+  const sessionGrantLabel = availableDecisions.includes("allow_for_session")
+    ? buildClaudeSessionGrantLabel(args)
+    : "";
   return {
     kind: "approval",
     subject: buildClaudeApprovalSubject(args),
     reason: args.reason,
-    availableDecisions: buildClaudeApprovalAvailableDecisions(args),
+    availableDecisions,
+    ...(sessionGrantLabel ? { sessionGrantLabel } : {}),
   };
 }
 
@@ -275,6 +313,16 @@ function resolveClaudeGrantedPermissions(
   if (grantedPermissions === null) {
     throw new ProviderResponseEncodeError(
       "Session approval resolution must include granted permissions",
+    );
+  }
+  // Claude's addDirectories can't grant one direction, so each folder must be
+  // approved for both reads and writes (#3082).
+  const fileSystem = grantedPermissions.fileSystem;
+  const read = new Set(fileSystem?.read);
+  const write = new Set(fileSystem?.write);
+  if (read.size !== write.size || [...read].some((path) => !write.has(path))) {
+    throw new ProviderResponseEncodeError(
+      "Claude session directory grants must allow both reads and writes",
     );
   }
 

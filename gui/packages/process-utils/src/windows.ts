@@ -182,7 +182,7 @@ export function resolveWindowsShim(request: {
  * a drive-relative `C:dir` or a rooted `\dir` (both resolve against the working folder's drive). An env without
  * PATH uses the parent's, as Windows does.
  */
-function nodeOnPath(env: NodeJS.ProcessEnv): string | undefined {
+export function nodeOnPath(env: NodeJS.ProcessEnv): string | undefined {
   return (normalizeWindowsEnv(env).PATH ?? process.env.PATH ?? "")
     .split(";")
     .map((directory) => directory.replace(/^"(.*)"$/u, "$1"))

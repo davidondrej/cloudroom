@@ -90,7 +90,6 @@ export type ClaudeSuggestedPermissionUpdate = z.infer<
 >;
 
 interface ClaudePermissionRequestProfileArgs {
-  blockedPath: string | undefined;
   suggestions: ClaudeSuggestedPermissionUpdate[] | undefined;
   toolName: string;
 }
@@ -112,12 +111,6 @@ const CLAUDE_FILE_PERMISSION_KIND_BY_TOOL_NAME = new Map<
 ]);
 
 export const CLAUDE_SANDBOX_NETWORK_TOOL_NAME = "SandboxNetworkAccess";
-
-const CLAUDE_NETWORK_PERMISSION_TOOL_NAMES = new Set([
-  "WebFetch",
-  "WebSearch",
-  CLAUDE_SANDBOX_NETWORK_TOOL_NAME,
-]);
 
 function getClaudeFilePermissionKind(
   toolName: string,
@@ -141,8 +134,9 @@ export function toPendingInteractionPermissionProfile(
   args: ClaudePermissionRequestProfileArgs,
 ): PendingInteractionGrantablePermissionProfile {
   // Allow for session sends back a tool-wide rule, so only a suggestion that is
-  // already tool-wide qualifies; a scoped one (Bash "ls:*") gets Allow once (#3014).
-  const hasRuleSuggestion = (args.suggestions ?? []).some(
+  // already tool-wide qualifies; a scoped one (Bash "ls:*", WebFetch
+  // "domain:x") gets Allow once (#3014, #3082).
+  const hasToolWideRuleSuggestion = (args.suggestions ?? []).some(
     (suggestion) =>
       suggestion.type === "addRules" &&
       suggestion.rules.every(
@@ -150,39 +144,25 @@ export function toPendingInteractionPermissionProfile(
           rule.toolName === args.toolName && rule.ruleContent === undefined,
       ),
   );
-  const directories = [
-    ...getSuggestedDirectories(args.suggestions),
-    ...(args.blockedPath === undefined ? [] : [args.blockedPath]),
+  // Only Claude's own directory suggestions: blockedPath is what Claude
+  // blocked, not a scope it offered to allow (#3082).
+  const uniqueDirectories = [
+    ...new Set(getSuggestedDirectories(args.suggestions)),
   ];
-  const uniqueDirectories = [...new Set(directories)];
   const filePermissionKind = getClaudeFilePermissionKind(args.toolName);
-
+  // addDirectories opens each folder for reads and writes alike, whatever the
+  // tool, so the grant says both (#3082).
   const fileSystem =
     uniqueDirectories.length === 0
       ? null
-      : (() => {
-          switch (filePermissionKind) {
-            case "read":
-              return {
-                read: uniqueDirectories,
-                write: [],
-              };
-            case "write":
-              return {
-                read: [],
-                write: uniqueDirectories,
-              };
-            case "read_write":
-            case null:
-              return {
-                read: uniqueDirectories,
-                write: uniqueDirectories,
-              };
-          }
-        })();
+      : { read: uniqueDirectories, write: uniqueDirectories };
 
+  // The bridge keeps sandbox network grants per host. A tool-wide Bash or file
+  // tool rule would read as "Network access" on a card that shows one command
+  // or file, so those tools only get directory grants (#3082).
   const network =
-    CLAUDE_NETWORK_PERMISSION_TOOL_NAMES.has(args.toolName) || hasRuleSuggestion
+    args.toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME ||
+    (hasToolWideRuleSuggestion && filePermissionKind === null)
       ? { enabled: true }
       : null;
 
@@ -335,7 +315,13 @@ export function buildClaudeSessionPermissionUpdates(
     });
   }
 
-  if (args.toolName && args.permissions.network?.enabled === true) {
+  // Claude keeps sandbox hosts itself; a SandboxNetworkAccess rule would only
+  // read as a whole-tool grant (#3082).
+  if (
+    args.toolName &&
+    args.toolName !== CLAUDE_SANDBOX_NETWORK_TOOL_NAME &&
+    args.permissions.network?.enabled === true
+  ) {
     updates.push({
       type: "addRules",
       rules: [{ toolName: args.toolName }],

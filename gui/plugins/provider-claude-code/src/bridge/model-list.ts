@@ -6,11 +6,7 @@ import {
   experimental_readCliVersion as readCliVersion,
   type AvailableModel,
 } from "@cloudroom/plugin-sdk/provider-bridge";
-import {
-  query,
-  type Options,
-  type SDKUserMessage,
-} from "@anthropic-ai/claude-agent-sdk";
+import { query, type Options } from "@anthropic-ai/claude-agent-sdk";
 import { CLAUDE_CODE_ACTIVE_CATALOG } from "../model-catalog.js";
 import {
   applyClaudeEffortSettings,
@@ -139,77 +135,4 @@ export function createClaudeCodeBridgeModelListMemo({
     pending = probe;
     return probe;
   };
-}
-
-/** A session that never gets a message, so no turn runs: it only answers control requests. */
-async function withClaudeProbe<T>(
-  cwd: string | null,
-  read: (session: ReturnType<typeof query>) => Promise<T>,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<T> {
-  const stop = new AbortController();
-  async function* idle(): AsyncGenerator<SDKUserMessage> {
-    await new Promise((resolve) => stop.signal.addEventListener("abort", resolve));
-  }
-  let session: ReturnType<typeof query>;
-  try {
-    session = query({
-      prompt: idle(),
-      options: {
-        ...buildModelProbeOptions(env),
-        cwd: cwd ?? homedir(),
-        permissionMode: "dontAsk",
-        allowDangerouslySkipPermissions: false,
-        // Never load repo .claude settings, hooks, or .mcp.json in a background probe (session-options.ts).
-        settingSources: ["user"],
-        settings: { disableAllHooks: true },
-      },
-    });
-  } catch (error) {
-    throw translateMissingClaudeCliError(error);
-  }
-  try {
-    return await read(session);
-  } catch (error) {
-    throw translateMissingClaudeCliError(error);
-  } finally {
-    stop.abort();
-    session.close();
-  }
-}
-
-/** Every "/" command with its description and argument hint, before the first turn (docs/scopes/skills.md). */
-export function listClaudeNativeCommands(cwd: string | null) {
-  return withClaudeProbe(cwd, async (session) => ({
-    commands: (await session.initializationResult()).commands.map(
-      ({ name, description, argumentHint }) => ({
-        name,
-        description: description || null,
-        argumentHint: argumentHint || null,
-      }),
-    ),
-  }));
-}
-
-const MCP_SETTLE_MS = 10_000;
-
-/** Live MCP status for `/mcp`. Servers connect after start, so it waits up to 10 s for "pending" ones. Configs stay out: they can hold keys. */
-export function listClaudeMcpServers(cwd: string | null) {
-  return withClaudeProbe(cwd, async (session) => {
-    await session.initializationResult();
-    const until = Date.now() + MCP_SETTLE_MS;
-    let servers = await session.mcpServerStatus();
-    while (servers.some((server) => server.status === "pending") && Date.now() < until) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      servers = await session.mcpServerStatus();
-    }
-    return {
-      servers: servers.map((server) => ({
-        name: server.name,
-        status: server.status,
-        toolCount: server.tools ? server.tools.length : null,
-        error: server.error?.slice(0, 500) ?? null,
-      })),
-    };
-  });
 }

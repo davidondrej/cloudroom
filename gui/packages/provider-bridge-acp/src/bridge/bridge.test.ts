@@ -1293,6 +1293,12 @@ describe("acp bridge", () => {
     });
   });
 
+  it("fails Cursor's empty model/list as cli_outdated, so the picker shows its update steps (#3177)", async () => {
+    const response = await waitForResponse(sendModelList({ dialectId: "cursor" }));
+    expect(response.error?.message).toContain("Run `cursor-agent update`");
+    expect(response.error?.data).toEqual({ reason: "cli_outdated" });
+  });
+
   it("falls back to the synthetic model when the list command prints no models", async () => {
     const emptyId = sendModelList({ modelLines: "no model lines here" });
     expect((await waitForResponse(emptyId)).result).toMatchObject({
@@ -1912,6 +1918,26 @@ describe("acp bridge", () => {
     await waitForTurnCompleted();
 
     expect(agentMessageTexts()).toContain("selected-model:fake/default");
+  });
+
+  it("tags the missing session after a rejected model it can't restore, so the host reopens it (#3315)", async () => {
+    const envVars = { FAKE_ACP_MODEL_CONFIG: "1" };
+    const { providerThreadId } = await startThread({ envVars, model: "fake/default" });
+    const turn = (model: string) =>
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "hi", mentions: [] }],
+        options: executionOptions({
+          model,
+          providerOptions: { acpLaunchSpec: acpLaunchSpec({ envVars }) },
+        }),
+      });
+    expect((await waitForResponse(turn("fake/gone"))).error?.message).toContain(
+      'Model "fake/gone" rejected',
+    );
+    expect((await waitForResponse(turn("fake/default"))).error).toMatchObject({
+      message: "No active ACP session",
+      data: { reason: "no_active_session" },
+    });
   });
 
   it("cancels a hung background restore on thread/stop without blocking (#2822)", async () => {
@@ -3501,6 +3527,36 @@ describe("acp bridge", () => {
     expect(await waitForTurnCompleted()).toMatchObject({ status: "completed" });
     expect(agentMessageTexts().join("")).toBe(reply);
     expect(threadEventsOfType("provider/rateLimits/updated")).toHaveLength(0);
+  });
+
+  it("fails an omp turn whose whole reply is a relayed Codex usage-limit error (#3320)", async () => {
+    const limit = "Codex error event: The usage limit has been reached (code=usage_limit_reached)";
+    const { providerThreadId } = await startThread({ dialectId: "omp", providerId: "acp-omp" });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: `reply:${limit}`, mentions: [] }],
+      }),
+    );
+
+    expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
+    expect(agentMessageTexts().join("")).not.toContain("usage_limit_reached");
+    expect(threadEventsOfType("provider/error").at(-1)).toMatchObject({
+      detail: limit,
+      errorInfo: { category: "rate-limit", httpStatusCode: 429 },
+    });
+  });
+
+  it("completes an omp reply that only quotes a Codex usage-limit error (#3320)", async () => {
+    const reply = "Codex error event: The usage limit has been reached (code=usage_limit_reached)\nis what omp shows.";
+    const { providerThreadId } = await startThread({ dialectId: "omp", providerId: "acp-omp" });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: `reply:${reply}`, mentions: [] }],
+      }),
+    );
+
+    expect(await waitForTurnCompleted()).toMatchObject({ status: "completed" });
+    expect(agentMessageTexts().join("")).toBe(reply);
   });
 
   it("delivers stacked steers on the same turn", async () => {

@@ -45,8 +45,14 @@ it("keeps a fork's embedded images in its transcript instead of splitting them o
   expect(transcript).toContain(image);
   expect(transcript).not.toContain("Teleport attachment pending");
 
+  // An older host staged a different placeholder, then stopped mid-way through saving capture.json.
+  await mkdir(join(root, "storage", "thr_source", "teleport", "teleport_one"), { recursive: true });
+  await writeFile(join(root, "storage", "thr_source", "teleport", "teleport_one", "thr_source.jsonl"), "old placeholder\n");
+  await writeFile(join(root, "storage", "thr_source", "teleport", "teleport_one", "capture.json"), '{"nativeId":"');
   const teleport = await capture("teleport_one");
   expect(teleport.files.map((file) => file.kind)).toEqual(["native", "attachment"]);
+  // The placeholder names the indexed cloud path, so the agent can find the image once it arrives (#3150).
+  expect(await readFile(join(root, "storage", "thr_source", "teleport", "teleport_one", "thr_source.jsonl"), "utf8")).toContain("[Teleport attachment pending: .cloudroom/teleport/teleport_one/attachment/thr_source-image-0.png.");
 });
 
 it("captures a read-only file (Windows copies the read-only flag)", async () => {

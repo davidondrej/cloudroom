@@ -9,6 +9,7 @@ import {
   type QueuedMessageWaitHolder,
   type ResolvedThreadExecutionOptions,
   type SystemThreadInterruptedEventData,
+  type ThreadEventItemType,
   type ThreadEventRow,
   type ThreadEventType,
   type ThreadQueuedMessage,
@@ -386,6 +387,13 @@ export interface ThreadEventsListArgs {
   signal?: AbortSignal;
   threadId: string;
   types?: readonly [ThreadEventType, ...ThreadEventType[]];
+  /** Only item events of these kinds, e.g. commands and file changes. */
+  experimental_itemKinds?: readonly [
+    ThreadEventItemType,
+    ...ThreadEventItemType[],
+  ];
+  /** Drop output, diff and reasoning bodies; file changes get `diffStats`. */
+  experimental_compact?: boolean;
 }
 export interface ThreadEventWaitArgs {
   afterSeq?: string;
@@ -608,13 +616,27 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
     );
 
   const events: ThreadEventsArea = {
-    list: async ({ threadId, afterSeq, beforeSeq, limit, order, types, signal }) => {
+    list: async ({
+      threadId,
+      afterSeq,
+      beforeSeq,
+      limit,
+      order,
+      types,
+      experimental_itemKinds,
+      experimental_compact,
+      signal,
+    }) => {
       const query: ThreadEventsQuery = {
         ...(afterSeq !== undefined ? { afterSeq } : {}),
         ...(beforeSeq !== undefined ? { beforeSeq } : {}),
         ...(limit !== undefined ? { limit } : {}),
         ...(order !== undefined ? { order } : {}),
         ...(types !== undefined ? { types: types.join(",") } : {}),
+        ...(experimental_itemKinds !== undefined
+          ? { itemKinds: experimental_itemKinds.join(",") }
+          : {}),
+        ...(experimental_compact ? { compact: "true" as const } : {}),
       };
       return transport.readJson(th()[":id"].events.$get({ param: { id: threadId }, query }, ...withSignal(signal)));
     },

@@ -906,25 +906,6 @@ third-party agent's layouts; decide whether the contract should accept a
 relative path the daemon resolves (so a plugin need not know the host home)
 and whether the 256-root cap per side is right.
 
-## `experimental_nativeCommandsHostContract` (`@cloudroom/plugin-sdk/host`)
-
-**What it does.** Two host RPCs a provider plugin serves so the "/" menu can
-list the harness's own commands and `/mcp` can show live MCP status
-(docs/scopes/skills.md, "Harness commands in the "/" menu").
-`listNativeCommands({ providerId, cwd })` returns `{ commands: [{ name,
-description, argumentHint }] }` as the harness reports them (Claude's
-`initialize`, Pi's `get_commands`); core drops the names Cloudroom owns or
-hides, keeps one answer a minute per project, provider and host, and never
-fails the listing on an error. `listMcpServers` returns `{ servers: [{ name,
-status, toolCount, error }] | null }`, `null` when the harness reports none.
-Server configs never cross: they can hold keys.
-
-**Audit before stabilizing.** Decide whether a plugin should declare these
-(like `experimental_resolvesNativeRoots`) instead of core calling and caching
-a refusal; whether the command list should carry the harness's own
-terminal-only flag; and whether MCP status belongs to a thread's live session
-rather than a fresh probe.
-
 ## `experimental_filterResolvedNativeRoots` (`@get-bb/plugin-sdk/host`)
 
 **What it does.** Checks a `resolveNativeRoots` answer root by root against
@@ -2812,6 +2793,22 @@ and portable output handling for host-local plugin commands on every supported O
   is released by attachment or completed cancellation cleanup,
   including after failure. Stabilize after restart, cancellation,
   competing checkout, and path-reservation behavior has been audited.
+
+## `bb.sdk.threads.events.list` `experimental_itemKinds` and `experimental_compact`
+
+**What it does.** `experimental_itemKinds` keeps only item events of the listed
+kinds (the `itemKinds` query on `GET /threads/:id/events`). `experimental_compact`
+(`compact=true`) drops item bodies from `item/started` and `item/completed`
+rows: command `aggregatedOutput`, tool and image `result`, web `resultText`
+(set to `null`), reasoning `summary` and `content` (set to `[]`), and file
+change `diff`, which becomes `diffStats: { added, removed }`. Compact reads skip
+retained-output hydration. Paging, `types` and the full default read are
+unchanged. Hosts without it ignore both and return full rows (#3254).
+
+**Audit before stabilizing.**
+
+1. Confirm the body list stays complete when an item kind gains a large field.
+2. Decide whether `diffStats` belongs on stored file changes or only here.
 
 ## `TimelineOutputPreview.experimental_fullOutputAvailability` (`@get-bb/plugin-sdk`)
 

@@ -60,6 +60,8 @@ export const systemExecutionOptionsModelLoadErrorSchema = z.object({
   providerId: z.string().min(1),
   code: systemExecutionOptionsModelLoadErrorCodeSchema,
   canRestart: z.boolean().optional(),
+  /** The agent's own update steps when its CLI looks out of date, e.g. Cursor listing no models (#3177). */
+  updateHint: z.string().min(1).optional(),
 });
 export type SystemExecutionOptionsModelLoadError = z.infer<
   typeof systemExecutionOptionsModelLoadErrorSchema

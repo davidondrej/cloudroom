@@ -660,6 +660,9 @@ async function loadSystemProviderModels(
       deps.providerRegistry.get(args.provider.id)?.modelDiscoveryRestart
         ? { canRestart: true }
         : {}),
+      ...(result.updateHint === undefined
+        ? {}
+        : { updateHint: result.updateHint }),
     },
   };
 }

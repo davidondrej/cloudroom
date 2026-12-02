@@ -10,7 +10,7 @@ import type { CloudChildren } from "./children.js";
 import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectInitialPrompt, type CloudProvider } from "./events.js";
 import { cloudForkPoint, FORK_HARNESSES, localForkPoint } from "./fork.js";
 import { hedge } from "./hedge.js";
-import { copyKey, localProjectNote, planProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
+import { copyKey, localProjectNote, planProjectCopy, reportProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
 import {
   assertThreadOwner,
   cloudPromptLimit,
@@ -32,7 +32,7 @@ import {
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread } from "./sandboxes.js";
-import { binding, command, commands, coreInUse, isDead, saveBinding, saveCommandState, saveStatus, statusOf, teleportBlocked, type Binding, type Command } from "./store.js";
+import { binding, command, commands, coreInUse, isDead, projectCopyProgress, saveBinding, saveCommandState, saveStatus, statusOf, teleportBlocked, type Binding, type Command } from "./store.js";
 import { importCodexLogin } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
 
@@ -558,6 +558,8 @@ export class CloudLifecycle {
     });
     // Core's switch moved the row's session and agent; the project is this computer's change.
     if (continued) this.children.syncLabel(thread.id, "project");
+    // The old project's copy warning (#3273) doesn't apply to the new one.
+    if (projectCopyProgress(this.rt.host.db, thread.id)?.warning) reportProjectCopy(this.rt.host.deps, thread.id, { phase: "complete", completed: 0, total: 0 });
     if (workspace.workspace === ROOT_WORKSPACE) return previousPath;
     const moved = binding(this.rt.host.db, thread.id)!;
     const sandbox = sandboxThread(moved.coreUrl);

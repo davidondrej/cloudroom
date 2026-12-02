@@ -154,8 +154,8 @@ export function windowsPreviewRepair(reason: string, dir: string, user: string):
   return `Windows won't let Cloudroom open its preview files, probably because Cloudroom or its installer ran as administrator. Open PowerShell as administrator, run icacls ${literal(dir)} /grant ${literal(`${user}:(OI)(CI)F`)} /C /L and restart Cloudroom.`;
 }
 
-/** The helper rewrites status.json at least every 30 s while it runs. */
-export const helperRunning = (deps: Deps) => stat(join(folder(deps), "status.json")).then(info => Date.now() - info.mtimeMs < 90_000, () => false);
+/** The helper rewrites status.json at least every 30 s while it runs. `since`: a write before then, say a failed restart's, is a stopped helper's. */
+export const helperRunning = (deps: Deps, since = 0) => stat(join(folder(deps), "status.json")).then(info => Date.now() - info.mtimeMs < 90_000 && info.mtimeMs > since, () => false);
 
 export async function stopPreviews(deps: Deps): Promise<void> {
   if (!await readFile(join(folder(deps), "config.json")).then(() => true, () => false)) return;

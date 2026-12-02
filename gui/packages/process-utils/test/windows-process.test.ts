@@ -1,5 +1,6 @@
 // Windows-only checks, adapted from get-bb/bb#4610 and #4661 (MIT).
 import {
+  existsSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -141,6 +142,16 @@ describe.runIf(process.platform === "win32")("Windows processes", () => {
       { env: shell.env, timeoutMs: 20_000 },
     );
     expect(msysPathToWindows(stdout.trim())).toMatch(/^[a-z]:\/.+\/\.cache\/cloudroom$/i);
+  });
+
+  it("passes hostile arguments through a %*-forwarding .cmd shim intact", async () => {
+    const directory = tempDirectory();
+    writeFileSync(join(directory, "echo.cjs"), "console.log(JSON.stringify(process.argv.slice(2)))");
+    writeFileSync(join(directory, "echo.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0echo.cjs" %*\r\n`);
+    const args = ['x"&echo INJECTED>canary.txt&"y', 'a"|echo INJECTED|"b', "100%PATH%", "a^b!c!", "trail\\", "sp ace"];
+    const { stdout } = await execPortableFile(join(directory, "echo.cmd"), args, { cwd: directory, timeoutMs: 20_000 });
+    expect(JSON.parse(stdout)).toEqual(args);
+    expect(existsSync(join(directory, "canary.txt"))).toBe(false);
   });
 
   it("a spawn timeout ends the process behind a .cmd shim", async () => {

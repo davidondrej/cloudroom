@@ -17,7 +17,7 @@ import { invalidateProjectSkillsMutationQueries } from "@/hooks/cache-owners/ski
 
 // The last installed-skills list per project, so Skills and Analytics open instantly.
 const projectSkillsCache = createLastKnownCache({
-  prefix: "bb.project-skills",
+  prefix: "room.project-skills",
   version: "1",
   schema: skillListResponseSchema,
   maxEntries: 8,

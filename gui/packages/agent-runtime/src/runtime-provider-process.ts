@@ -1,9 +1,13 @@
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join, resolve, win32 } from "node:path";
 import {
   createPluginProcessTempDir,
+  isPathWithinDirectory,
+  nodeOnPath,
+  normalizeWindowsEnv,
   sanitizeInheritedChildProcessEnv,
   killProcessGroup,
   spawnPortablePipedProcess,
@@ -70,6 +74,7 @@ interface RuntimeProviderProcessManagerArgs {
   onProcessExit: AgentRuntimeOptions["onProcessExit"];
   onProviderThreadDetached: (threadId: string) => void;
   onStderr: AgentRuntimeOptions["onStderr"];
+  onWarning: AgentRuntimeOptions["onWarning"];
   skillRoots: readonly AgentRuntimeSkillRoot[];
   workspacePath: string;
 }
@@ -398,6 +403,88 @@ export class RuntimeProviderProcessManager {
     );
   }
 
+  // Smart App Control or an IT policy can stop Windows from starting
+  // Cloudroom.exe; Node throws spawn EPERM or UNKNOWN right away. Run the
+  // bridge on Node.js instead, like room-cli does (#1583, #2787).
+  private spawnBridge(
+    providerId: string,
+    request: Parameters<typeof spawnPortablePipedProcess>[0],
+  ): ReturnType<typeof spawnPortablePipedProcess> {
+    try {
+      return spawnPortablePipedProcess(request);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (
+        process.platform !== "win32" ||
+        (code !== "EPERM" && code !== "UNKNOWN")
+      ) {
+        throw error;
+      }
+      const blocked = `Windows blocked ${win32.basename(request.command)} from starting provider "${providerId}" (spawn ${code}). Smart App Control or an IT policy can do this`;
+      // Only node.exe in a fully qualified PATH folder outside the workspace,
+      // started as is: never a .cmd shim or project file that could run code.
+      const env = normalizeWindowsEnv(request.env ?? process.env);
+      const real = (path: string) => {
+        try {
+          return realpathSync.native(path);
+        } catch {
+          return resolve(path);
+        }
+      };
+      const workspace = real(request.cwd ?? process.cwd());
+      const node = nodeOnPath({
+        ...env,
+        PATH: (env.PATH ?? process.env.PATH ?? "")
+          .split(";")
+          .filter(
+            (dir) =>
+              !isPathWithinDirectory(
+                workspace,
+                real(dir.replace(/^"(.*)"$/u, "$1")),
+              ),
+          )
+          .join(";"),
+      });
+      // The same checks again on the file a link points to.
+      let file: string | undefined;
+      try {
+        file = node === undefined ? undefined : realpathSync.native(node);
+      } catch {}
+      let failure = `${blocked}, and no usable node.exe was found on PATH to try instead.`;
+      const blockedToo = (nodeError: unknown) =>
+        `${blocked}, and Windows blocked node.exe too (spawn ${(nodeError as NodeJS.ErrnoException).code}).`;
+      if (
+        file !== undefined &&
+        isAbsolute(file) &&
+        /(^|[\\/])node\.exe$/iu.test(file) &&
+        !isPathWithinDirectory(workspace, file)
+      ) {
+        this.args.onWarning?.(`${blocked}. Trying Node.js instead.`);
+        try {
+          const child = spawn(file, request.args, {
+            cwd: request.cwd,
+            detached: request.detached,
+            env,
+            shell: false,
+            stdio: "pipe",
+            windowsHide: true,
+          });
+          // EACCES, ENOENT and the like arrive as an event, not a throw.
+          child.once("error", (nodeError: NodeJS.ErrnoException) => {
+            if (nodeError.syscall?.startsWith("spawn")) {
+              this.args.onWarning?.(blockedToo(nodeError));
+            }
+          });
+          return child;
+        } catch (nodeError) {
+          failure = blockedToo(nodeError);
+        }
+      }
+      this.args.onWarning?.(failure);
+      throw new Error(failure, { cause: error });
+    }
+  }
+
   private spawnProvider(args: SpawnProviderArgs): RuntimeProviderProcess {
     const processConfig = args.adapter.process;
     const env: NodeJS.ProcessEnv = {
@@ -410,7 +497,7 @@ export class RuntimeProviderProcessManager {
       env[PROVIDER_BRIDGE_RECORD_DIR_ENV] = join(recordRoot, args.providerId);
     }
 
-    const child = spawnPortablePipedProcess({
+    const child = this.spawnBridge(args.providerId, {
       command: processConfig.command,
       args: processConfig.args,
       cwd: this.args.workspacePath,

@@ -1,28 +1,9 @@
+import { createContext, type CSSProperties, type ReactNode } from "react";
 import {
-  createContext,
-  lazy,
-  Suspense,
-  type CSSProperties,
-  type ReactNode,
-} from "react";
-
-export const DEFAULT_WINDOWING_MIN_ITEM_COUNT = 20;
-const MAX_MEASUREMENTS = 2_000;
-export const NOOP_ITEM_REF = () => {};
-
-export function recordTimelineMeasurement(
-  measurements: Map<string, number>,
-  key: string,
-  height: number,
-): void {
-  measurements.delete(key);
-  measurements.set(key, height);
-  while (measurements.size > MAX_MEASUREMENTS) {
-    const oldestKey = measurements.keys().next().value;
-    if (oldestKey === undefined) break;
-    measurements.delete(oldestKey);
-  }
-}
+  DEFAULT_WINDOWING_MIN_ITEM_COUNT,
+  NOOP_ITEM_REF,
+  TimelineWindowedItems,
+} from "./TimelineWindowedItems.js";
 
 export interface TimelineWindowingScrollRoot {
   getScrollElement: () => HTMLElement | null;
@@ -58,34 +39,22 @@ export interface TimelineWindowedItemsProps {
   ) => ReactNode;
 }
 
-const LazyTimelineWindowedItems = lazy(async () => {
-  const module = await import("./TimelineWindowedItems.js");
-  return { default: module.TimelineWindowedItems };
-});
-
 function TimelineWindowedItemsControl({
   itemKeys,
-  measurements,
   renderItem,
-  captureMeasurements = false,
-}: TimelineWindowedItemsProps & { captureMeasurements?: boolean }) {
-  return itemKeys.map((key, index) =>
+}: TimelineWindowedItemsProps) {
+  return itemKeys.map((_, index) =>
     renderItem(index, {
-      itemIndex: captureMeasurements ? index : undefined,
-      itemRef: captureMeasurements
-        ? (element) => {
-            if (element === null) return;
-            const height = element.getBoundingClientRect().height;
-            if (height <= 0) return;
-            recordTimelineMeasurement(measurements, key, height);
-          }
-        : NOOP_ITEM_REF,
+      itemIndex: undefined,
+      itemRef: NOOP_ITEM_REF,
       itemStyle: undefined,
       windowingEnabled: false,
     }),
   );
 }
 
+// Static, not React.lazy: a Suspense fallback mounted every row of a long
+// thread on the first open per session (#3253).
 export function TimelineWindowedItemsLoader(props: TimelineWindowedItemsProps) {
   const configured =
     props.enabled &&
@@ -93,11 +62,5 @@ export function TimelineWindowedItemsLoader(props: TimelineWindowedItemsProps) {
     props.itemKeys.length >=
       (props.minItemCount ?? DEFAULT_WINDOWING_MIN_ITEM_COUNT);
   if (!configured) return <TimelineWindowedItemsControl {...props} />;
-  return (
-    <Suspense
-      fallback={<TimelineWindowedItemsControl {...props} captureMeasurements />}
-    >
-      <LazyTimelineWindowedItems {...props} />
-    </Suspense>
-  );
+  return <TimelineWindowedItems {...props} />;
 }

@@ -93,6 +93,9 @@ export interface AgentRuntimeOptions {
 
   onStderr?: (line: string, threadId?: string) => void;
 
+  /** One line worth a host log, such as Windows blocking a bridge launch. */
+  onWarning?: (message: string) => void;
+
   onProcessExit?: (info: AgentRuntimeProcessExitInfo) => void;
 
   onProviderRecovery?: (hint: AgentRuntimeProviderRecoveryHint) => void;

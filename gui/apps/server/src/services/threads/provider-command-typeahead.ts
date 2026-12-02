@@ -113,8 +113,6 @@ interface BuildCommandListResponseArgs {
   skillCatalog: readonly ResolvedSkillCatalogEntry[];
   /** A Cloud thread's sandbox skills: they replace every same-named skill, the agent runs those (#2629). */
   sandboxCommands?: readonly HostProviderCommand[];
-  /** The harness's own commands (harness-commands.ts). A name already listed, skill or command, keeps its row. */
-  harnessCommands?: readonly ProviderCommand[];
 }
 
 export function buildCommandListResponse(
@@ -122,33 +120,26 @@ export function buildCommandListResponse(
 ): CommandListResponse {
   const sandbox = args.sandboxCommands ?? [];
   const inSandbox = new Set(sandbox.map((command) => command.name));
-  const listed = dedupeBySourceAndName([
-    ...BUILT_IN_PROVIDER_COMMANDS.filter(
-      (command) =>
-        (command.name !== "compact" || args.includeBuiltinCompact) &&
-        (command.name !== "teleport" ||
-          args.includeBuiltinTeleport === true) &&
-        (command.name !== "context" || args.includeBuiltinContext === true),
-    ),
-    ...sandbox.map(toProviderCommand),
-    ...args.skillCatalog
-      .map(toSkillCommand)
-      .filter((command) => !inSandbox.has(command.name)),
-    ...args.commands
-      .filter(
-        (command) =>
-          command.source !== "skill" || !inSandbox.has(command.name),
-      )
-      .map(toProviderCommand),
-  ]);
-  const names = new Set(listed.map((command) => command.name));
   return {
-    commands: [
-      ...listed,
-      ...(args.harnessCommands ?? []).filter(
-        (command) => !names.has(command.name),
+    commands: dedupeBySourceAndName([
+      ...BUILT_IN_PROVIDER_COMMANDS.filter(
+        (command) =>
+          (command.name !== "compact" || args.includeBuiltinCompact) &&
+          (command.name !== "teleport" ||
+            args.includeBuiltinTeleport === true) &&
+          (command.name !== "context" || args.includeBuiltinContext === true),
       ),
-    ]
+      ...sandbox.map(toProviderCommand),
+      ...args.skillCatalog
+        .map(toSkillCommand)
+        .filter((command) => !inSandbox.has(command.name)),
+      ...args.commands
+        .filter(
+          (command) =>
+            command.source !== "skill" || !inSandbox.has(command.name),
+        )
+        .map(toProviderCommand),
+    ])
       .sort(compareCommands)
       .map((command) => {
         const usage = args.commandUsage?.get(command.name);

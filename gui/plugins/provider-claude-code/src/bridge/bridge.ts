@@ -236,8 +236,8 @@ interface ThreadAttachment {
   liveSettings: ClaudeLiveSessionSettings;
   approvedPlanPermissionMode: ClaudePermissionMode;
   providerThreadId?: string;
-  /** The user picked "Allow for session" on a sandbox network ask. */
-  sandboxNetworkAllowed: boolean;
+  /** Hosts the user picked "Allow for session" for on a sandbox network ask. */
+  sandboxNetworkHosts: Set<string>;
   threadIdRef: ThreadIdRef;
 }
 
@@ -311,7 +311,6 @@ interface BuildInteractiveRequestParamsArgs {
   input: Record<string, unknown>;
   decisionReason: string | undefined;
   promptText: string | undefined;
-  blockedPath: string | undefined;
   suggestions: ClaudeSuggestedPermissionUpdate[] | undefined;
 }
 
@@ -1079,7 +1078,7 @@ function createThreadAttachment(
     ...(args.providerThreadId
       ? { providerThreadId: args.providerThreadId }
       : {}),
-    sandboxNetworkAllowed: false,
+    sandboxNetworkHosts: new Set(),
     threadIdRef: args.threadIdRef,
   };
   attachment.residentSession = createThreadSession(attachment);
@@ -1909,7 +1908,6 @@ function buildInteractiveRequestParams(
     reason: args.decisionReason ?? args.promptText ?? null,
     permissions: toPendingInteractionPermissionProfile({
       toolName: args.toolName,
-      blockedPath: args.blockedPath,
       suggestions: args.suggestions,
     }),
   };
@@ -2298,7 +2296,6 @@ function createCanUseTool(threadIdRef: ThreadIdRef): CanUseTool {
         input,
         decisionReason: undefined,
         promptText: undefined,
-        blockedPath: undefined,
         suggestions: undefined,
         signal: options.signal,
       });
@@ -2330,19 +2327,6 @@ function createCanUseTool(threadIdRef: ThreadIdRef): CanUseTool {
     // bypass mode. Every ask reaches the user except Claude's built-in
     // dangerousRemoval checks in Full access (handled below) and remembered
     // sandbox network grants ("Allow for session"), which Claude doesn't store.
-    if (
-      toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME &&
-      threadSession.attachment.sandboxNetworkAllowed &&
-      !options.matchedAskRule
-    ) {
-      return {
-        behavior: "allow",
-        updatedInput: input,
-        toolUseID: options.toolUseID,
-        decisionClassification: "user_permanent",
-      };
-    }
-
     if (shouldAutoDenyInteractiveRequest(interactiveRequestPolicy)) {
       const policyMessage =
         threadSession.attachment.permissionMode === "acceptEdits" ||
@@ -2353,6 +2337,21 @@ function createCanUseTool(threadIdRef: ThreadIdRef): CanUseTool {
         behavior: "deny",
         message: options.decisionReason ?? policyMessage,
         toolUseID: options.toolUseID,
+      };
+    }
+
+    // After the deny policy, so a remembered host never skips it (#3082).
+    if (
+      toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME &&
+      typeof input.host === "string" &&
+      threadSession.attachment.sandboxNetworkHosts.has(input.host) &&
+      !options.matchedAskRule
+    ) {
+      return {
+        behavior: "allow",
+        updatedInput: input,
+        toolUseID: options.toolUseID,
+        decisionClassification: "user_permanent",
       };
     }
 
@@ -2390,7 +2389,6 @@ function createCanUseTool(threadIdRef: ThreadIdRef): CanUseTool {
         ? describeUnsandboxedAsk(options.decisionReason)
         : options.decisionReason,
       promptText: options.title ?? options.description,
-      blockedPath: options.blockedPath,
       suggestions,
       signal: options.signal,
     });
@@ -2438,7 +2436,6 @@ function createOnElicitation(threadIdRef: ThreadIdRef): OnElicitation {
       input: {},
       decisionReason: [request.message, request.url].filter(Boolean).join(" "),
       promptText: undefined,
-      blockedPath: undefined,
       suggestions: undefined,
       signal: options.signal,
     });
@@ -2735,7 +2732,8 @@ async function runTurnInput(
 
   const threadSession = await getWritableThreadSession(params.threadId, intent);
   if (!threadSession) {
-    sendError(id, -32000, "No active session");
+    // The host daemon then reopens the thread's saved session (#3192).
+    sendError(id, -32000, "No active session", { reason: "no_active_session" });
     return;
   }
 
@@ -3114,9 +3112,13 @@ function handleParsedMessage(parsed: unknown): void {
     if (
       pending.kind === "permission_request" &&
       pending.toolName === CLAUDE_SANDBOX_NETWORK_TOOL_NAME &&
+      typeof pending.originalInput.host === "string" &&
       shouldCacheClaudeSessionPermission(interactiveResponse)
     ) {
-      threadSession.attachment.sandboxNetworkAllowed = true;
+      // One host per grant: approving one host never allows another (#3082).
+      threadSession.attachment.sandboxNetworkHosts.add(
+        pending.originalInput.host,
+      );
     }
 
     if (

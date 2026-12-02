@@ -95,34 +95,58 @@ const invalidClaudeUserQuestionAnswerCases: InvalidClaudeUserQuestionAnswerCase[
   ];
 
 describe("claude-code interactive requests", () => {
-  it("decodes Claude permission approval requests into pending interactions", () => {
-    expect(
-      decodeApproval({
-        threadId: "thr_1",
-        providerThreadId: "claude-session-1",
-        turnId: "turn-provider",
-        itemId: "toolu_1",
-        toolName: "WebFetch",
-        input: { url: "https://example.com" },
-        reason: "Needs approval",
-        permissions: {
-          network: { enabled: true },
-          fileSystem: null,
+  it("decodes a whole-tool Claude suggestion into a labelled session grant for exactly that rule", () => {
+    const rule = { toolName: "mcp__srv__tool" };
+    const permissions = toPendingInteractionPermissionProfile({
+      toolName: rule.toolName,
+      suggestions: [
+        {
+          type: "addRules",
+          rules: [rule],
+          behavior: "allow",
+          destination: "localSettings",
         },
-      }),
-    ).toEqual({
+      ],
+    });
+    const payload = decodeApproval({
+      threadId: "thr_1",
+      providerThreadId: "claude-session-1",
+      turnId: "turn-provider",
+      itemId: "toolu_1",
+      toolName: rule.toolName,
+      input: {},
+      reason: "Needs approval",
+      permissions,
+    });
+    expect(payload).toEqual({
       kind: "approval",
       subject: {
         kind: "permission_grant",
         itemId: "toolu_1",
-        toolName: "WebFetch",
-        permissions: {
-          network: { enabled: true },
-          fileSystem: null,
-        },
+        toolName: rule.toolName,
+        permissions: { network: { enabled: true }, fileSystem: null },
       },
       reason: "Needs approval",
       availableDecisions: ["allow_once", "allow_for_session", "deny"],
+      sessionGrantLabel: "Allow all calls to mcp__srv__tool for this session",
+    });
+    expect(
+      buildClaudeInteractiveResponse({
+        payload,
+        resolution: {
+          decision: "allow_for_session",
+          grantedPermissions: permissions,
+        },
+      }),
+    ).toMatchObject({
+      updatedPermissions: [
+        {
+          type: "addRules",
+          rules: [rule],
+          behavior: "allow",
+          destination: "session",
+        },
+      ],
     });
   });
 
@@ -160,13 +184,15 @@ describe("claude-code interactive requests", () => {
           },
         },
       },
+      // addDirectories opens the whole folder, not one path (#3082).
+      sessionGrantLabel:
+        "Read and write anything in /tmp/project for this session",
     });
   });
 
   it("offers only Allow once for a scoped Bash rule suggestion, never a network or tool-wide grant (#3014)", () => {
     const permissions = toPendingInteractionPermissionProfile({
       toolName: "Bash",
-      blockedPath: undefined,
       suggestions: [
         {
           type: "addRules",
@@ -189,6 +215,25 @@ describe("claude-code interactive requests", () => {
         permissions,
       }).availableDecisions,
     ).toEqual(["allow_once", "deny"]);
+    // A WebFetch domain rule or a tool-wide Bash rule has no session grant either (#3082).
+    for (const [toolName, ruleContent] of [
+      ["WebFetch", "domain:example.com"],
+      ["Bash", undefined],
+    ] as const) {
+      expect(
+        toPendingInteractionPermissionProfile({
+          toolName,
+          suggestions: [
+            {
+              type: "addRules",
+              rules: [{ toolName, ...(ruleContent ? { ruleContent } : {}) }],
+              behavior: "allow",
+              destination: "localSettings",
+            },
+          ],
+        }),
+      ).toEqual({ network: null, fileSystem: null });
+    }
   });
 
   it("decodes ExitPlanMode approvals into a plan review the user can judge", () => {
@@ -775,7 +820,23 @@ describe("claude-code interactive requests", () => {
   });
 
   it("builds Claude session directory updates for file-change approvals", () => {
-    expect(
+    // addDirectories opens the folder both ways, so an Edit grant says so and
+    // a one-direction approval is refused (#3082).
+    const sessionGrant = toPendingInteractionPermissionProfile({
+      toolName: "Edit",
+      suggestions: [
+        {
+          type: "addDirectories",
+          directories: ["/tmp/project"],
+          destination: "session",
+        },
+      ],
+    });
+    expect(sessionGrant.fileSystem).toEqual({
+      read: ["/tmp/project"],
+      write: ["/tmp/project"],
+    });
+    const respond = (read: string[]) =>
       buildClaudeInteractiveResponse({
         payload: {
           kind: "approval",
@@ -783,13 +844,7 @@ describe("claude-code interactive requests", () => {
             kind: "file_change",
             itemId: "toolu_3d",
             writeScope: null,
-            sessionGrant: {
-              network: null,
-              fileSystem: {
-                read: [],
-                write: ["/tmp/project"],
-              },
-            },
+            sessionGrant,
           },
           reason: "Needs file access",
           availableDecisions: ["allow_once", "allow_for_session", "deny"],
@@ -798,14 +853,12 @@ describe("claude-code interactive requests", () => {
           decision: "allow_for_session",
           grantedPermissions: {
             network: null,
-            fileSystem: {
-              read: [],
-              write: ["/tmp/project"],
-            },
+            fileSystem: { read, write: ["/tmp/project"] },
           },
         },
-      }),
-    ).toEqual({
+      });
+    expect(() => respond([])).toThrow("must allow both reads and writes");
+    expect(respond(["/tmp/project"])).toEqual({
       kind: "permission_request",
       behavior: "allow",
       decisionClassification: "user_permanent",

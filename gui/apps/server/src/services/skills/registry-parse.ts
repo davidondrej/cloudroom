@@ -14,12 +14,20 @@ export const REGISTRY_DETAIL_FILE_SIZE_LIMIT = 1_000_000;
 const REGISTRY_DETAIL_TOTAL_SIZE_LIMIT = 5_000_000;
 export const REGISTRY_SKILL_NAME_PATTERN =
   /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u;
-export const REGISTRY_SOURCE_PATTERN = /^(?!-)\S+$/u;
+// No cmd.exe metacharacters: Windows installs pass the source to npx.cmd, which cmd.exe parses again (#3272).
+export const REGISTRY_SOURCE_PATTERN = /^(?!-)[^\s"%^&|<>!]+$/u;
 
 export function hasUnsafePathSegment(value: string): boolean {
   return value
     .split("/")
     .some((segment) => segment === "." || segment === "..");
+}
+
+// GitHub owners have no dots, so "vercel/next.js" is GitHub shorthand, not the host "vercel".
+const GITHUB_SHORTHAND_PATTERN = /^[\w-]+(?:\/[\w.-]+)+$/u;
+
+function isHostedSource(source: string): boolean {
+  return !GITHUB_SHORTHAND_PATTERN.test(source) && source.includes(".");
 }
 
 interface SkillsApiSkill {
@@ -152,7 +160,7 @@ export function parsePublicDirectorySkills(html: string): RegistrySkill[] {
       name,
       installs,
       stars: null,
-      installUrl: source.includes(".")
+      installUrl: isHostedSource(source)
         ? `https://${source}`
         : `https://github.com/${source}`,
       url: registrySkillUrl(id),
@@ -327,14 +335,43 @@ export function packageRefForSource(source: string): string {
   const githubPrefix = "github.com/";
   const ref = source.startsWith(githubPrefix)
     ? source.slice(githubPrefix.length)
-    : source.includes(".")
+    : isHostedSource(source) && !source.startsWith("https://")
       ? `https://${source}`
       : source;
-  if (ref.startsWith("-") || hasUnsafePathSegment(ref)) {
+  // Nothing cmd.exe treats as special: on Windows npx.cmd forwards the ref through a second cmd.exe parse.
+  if (!/^(?!-)[\w./:-]+$/u.test(ref) || hasUnsafePathSegment(ref)) {
     throw new ApiError(
       400,
       "invalid_registry_source",
       "Invalid registry source",
+    );
+  }
+  // The card shows `ref`, so the host the CLI fetches must be the host as written (no user@, backslashes, or "http://").
+  const written = ref.startsWith("https://")
+    ? ref.slice(8).split("/")[0]
+    : null;
+  // URL lower-cases the host and drops a default ":443", so compare it that way.
+  const host = written?.toLowerCase().replace(/:443$/u, "") ?? null;
+  // The skills CLI finds "github.com/" or "gitlab.com/" anywhere in its argument, and "github:" or "gitlab:" up front.
+  const rest =
+    host === "github.com" || host === "gitlab.com"
+      ? ref.slice(8 + (written?.length ?? 0))
+      : ref;
+  // Only two shapes reach the installer: GitHub "owner/repo" shorthand, or an https:// URL
+  // (never one hidden behind "github.com/"). Anything else could be http://, ssh://, file://, or a local path.
+  const allowedShape =
+    GITHUB_SHORTHAND_PATTERN.test(ref) ||
+    (host !== null && !source.startsWith(githubPrefix));
+  if (
+    !allowedShape ||
+    (host !== null && URL.parse(ref)?.host !== host) ||
+    /^(?:github|gitlab):/iu.test(ref) ||
+    /(?:github|gitlab)\.com\//iu.test(rest)
+  ) {
+    throw new ApiError(
+      400,
+      "invalid_registry_source",
+      "The skills installer could read this skill's source as a different host or repository, so Cloudroom won't install it.",
     );
   }
   return ref;

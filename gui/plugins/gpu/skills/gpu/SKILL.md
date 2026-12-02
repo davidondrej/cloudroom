@@ -19,7 +19,7 @@ description: Rent a GPU box with `room-cli gpu` for training, large models, CUDA
 3. `room-cli gpu push ID ./data` copies a file or folder to `work/` in the box's working folder (`/workspace`).
 4. `room-cli gpu run ID --cwd work -- python train.py` runs a command and prints its output. Each command starts fresh in `/workspace`, so use `--cwd` or `cd DIR && …`. Install what you need with `pip` or `apt-get`; the default image has PyTorch with CUDA.
 5. For long jobs, add `--detach`, then check with `room-cli gpu logs ID COMMAND_ID --follow`.
-6. `room-cli gpu pull ID work/out ./results` copies results back.
+6. `room-cli gpu pull ID work/out ./results` copies results back. In Manual, Auto, and Plan threads it copies only into the thread's folder and leaves out Git, editor, agent, and shell settings (`.git`, `.vscode`, `.claude`, `.mcp.json`, `.bashrc`, and the like).
 7. `room-cli gpu stop ID` as soon as the GPU work is done. It's charged by the minute until then.
 
 ## Limits

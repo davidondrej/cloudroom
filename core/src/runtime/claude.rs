@@ -226,8 +226,8 @@ fn hide_app_keys(command: &mut Command) {
 }
 
 /// Logged in or out, or why `auth status` gave no answer: a reason word, never Claude's own output (#1222).
-pub(super) async fn auth_ready(config: &Config) -> Result<bool, &'static str> {
-    let (code, bytes) = run_output(config, &["auth", "status", "--json"], 10)
+pub(super) async fn auth_ready(config: &Config, seconds: u64) -> Result<bool, &'static str> {
+    let (code, bytes) = run_output(config, &["auth", "status", "--json"], seconds)
         .await
         .map_err(|error| match error.kind() {
             io::ErrorKind::TimedOut => "check_timeout",

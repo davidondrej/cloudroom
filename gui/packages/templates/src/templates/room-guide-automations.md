@@ -33,7 +33,7 @@ Schedules:
 
   --cron <expression> --timezone <iana-timezone>
   --at <iso-date-time>
-  --in <duration>                 For example: 30s, 5m, 2h, or 1d
+  --in <duration>                 For example: 5m, 2h, or 24h
 
 Agent execution:
 

@@ -610,26 +610,14 @@ export class CloudRuntime implements SyncHost {
 
   /** Runs a read-only Git script in a cloud thread's checkout. Never wakes the sandbox: a sleeping one throws SandboxAsleep. */
   async runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal): Promise<Buffer> {
-    return this.runReadOnly(threadId, script, true, stdin, signal);
-  }
-
-  /** Like runInCheckout, but it needs no workspace storage: it runs in the checkout when its path is already known, else
-   *  in the home folder, so a harness's MCP status still answers while the checkout is unavailable. */
-  async runInSandbox(threadId: string, script: string, signal?: AbortSignal): Promise<Buffer> {
-    return this.runReadOnly(threadId, script, false, undefined, signal);
-  }
-
-  private async runReadOnly(threadId: string, script: string, inCheckout: boolean, stdin?: Buffer, signal?: AbortSignal): Promise<Buffer> {
     const saved = binding(this.host.db, threadId);
     if (!saved?.sessionId) throw new CloudThreadUnstarted();
     const client = await this.client(saved, false);
-    const known = savedWorkspacePath(saved.lastWorkspace);
-    const path = inCheckout ? known ?? (await client.sessionWorkspace(saved.sessionId, signal)).path : null;
-    const cd = !inCheckout && known ? `cd '${known.replaceAll("'", "'\\''")}' 2>/dev/null || cd ~\n` : "";
+    const path = savedWorkspacePath(saved.lastWorkspace) ?? (await client.sessionWorkspace(saved.sessionId, signal)).path;
     // A start mark skips anything the login shell prints before the script runs.
     const limit = AbortSignal.timeout(CHECKOUT_READ_TIMEOUT_MS);
     const result = await client.runOnVm(
-      { command: `printf '\\035'\n${cd}${script}`, ...(path ? { cwd: path } : {}), stdin: stdin?.toString("hex") ?? "" },
+      { command: `printf '\\035'\n${script}`, cwd: path, stdin: stdin?.toString("hex") ?? "" },
       signal ? AbortSignal.any([signal, limit]) : limit,
     );
     if (result.code !== 0 || result.truncated) {

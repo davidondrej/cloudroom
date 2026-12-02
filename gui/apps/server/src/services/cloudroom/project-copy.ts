@@ -19,7 +19,7 @@ import { resolvePrimaryHostId } from "../hosts/primary-host.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient } from "./client.js";
 import { sandboxThread } from "./sandboxes.js";
 import { redactSecrets } from "./shares.js";
-import { binding, command, saveProjectCopyProgress } from "./store.js";
+import { binding, command, projectCopyProgress, saveProjectCopyProgress } from "./store.js";
 
 type Deps = Pick<AppDeps, "db" | "hub" | "config">;
 // `key` is the copy target: one folder on a shared VM, or one per thread sandbox.
@@ -242,7 +242,14 @@ export function copyProject(deps: Deps, client: CloudroomClient, job: ProjectCop
   const beat = (job.clone || job.copyAll || job.teleport) && !job.forkCode ? heartbeat(client, job.workspace) : undefined;
   const report = (progress: ProjectCopyProgress) => {
     if (progress.phase === "cloning" && gitlabRepository(job.repository)) progress = { ...progress, gitHost: "gitlab" };
-    if (!job.clone && !job.copyAll && !job.teleport && progress.phase !== "error") return;
+    // A warning (Git-ignored hook scripts, #3273) never replaces a copy error: the report then goes on as without it.
+    if (progress.warning && projectCopyProgress(deps.db, job.threadId)?.phase === "error") progress = { ...progress, warning: undefined };
+    // A `.env`-only copy shows only an error, or at its end a warning or the clearing of an older one, and only over no
+    // status or a `complete` one, so it never replaces another copy's `cloning`, `waiting` or error.
+    if (!job.clone && !job.copyAll && !job.teleport && progress.phase !== "error") {
+      const stored = progress.warning || progress.phase === "complete" ? projectCopyProgress(deps.db, job.threadId) : undefined;
+      if (!(progress.warning || stored?.warning) || (stored && stored.phase !== "complete")) return;
+    }
     reportProjectCopy(deps, job.threadId, progress);
   };
   report({ phase: job.clone ? "cloning" : "uploading", completed: 0, total: 0 });
@@ -250,10 +257,10 @@ export function copyProject(deps: Deps, client: CloudroomClient, job: ProjectCop
   // before then still resumes it (#106). A landing that fails is not a copy error.
   const land = (error?: string, partial?: string) => Promise.resolve().then(() => done?.(error, partial)).catch(() => {});
   void after.then(() => run(deps, client, job, report))
-    .then(async (partial) => {
+    .then(async ({ partial, warning }) => {
       if (partial) await writeFailureNote(client, job, partial).catch(() => {});
       await land(undefined, partial);
-      report({ phase: "complete", completed: 0, total: 0 });
+      report({ phase: "complete", completed: 0, total: 0, ...(warning ? { warning } : {}) });
     }, async (error: unknown) => {
       if (paused && error instanceof CloudroomError && error.retryable) {
         report({ phase: "waiting", completed: 0, total: 0 });
@@ -270,7 +277,8 @@ export function copyProject(deps: Deps, client: CloudroomClient, job: ProjectCop
       if (!quiet) report({ phase: "error", completed: 0, total: 0, error: message });
       await writeFailureNote(client, job, message).catch(() => {});
       await (quiet ? land(undefined, message) : land(message));
-      if (quiet) report({ phase: "complete", completed: 0, total: 0 });
+      const warning = (error as { warning?: string } | null)?.warning;
+      if (quiet) report({ phase: "complete", completed: 0, total: 0, ...(warning ? { warning } : {}) });
     })
     .catch(() => {})
     .finally(() => { clearInterval(beat); copying.delete(job.key); });
@@ -286,7 +294,7 @@ function heartbeat(client: CloudroomClient, workspace: string): NodeJS.Timeout {
   return timer;
 }
 
-async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, report: (progress: ProjectCopyProgress) => void): Promise<string | undefined> {
+async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, report: (progress: ProjectCopyProgress) => void): Promise<{ partial?: string; warning?: string }> {
   const target = (await client.workspace(job.workspace))?.path;
   if (!target) throw new Error("The cloud project folder is unavailable.");
   // A retry clears the last failure's note, so the agent doesn't stop waiting for files that are on their way.
@@ -308,7 +316,7 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
   const scope = job.teleport ? (job.localPath && homeFolder(job.localPath) ? "env" : cloned ? "changed" : "all") : job.copyAll || (cloneError && job.localPath && !envRefusal(job.localPath, job.repository) && await smallProject(job.localPath)) ? "all" : "env";
   // A failed clone uploads the Mac folder as the whole project, so only a clone puts it at its path in the repo (#626).
   const prefix = cloneError ? "" : job.prefix ?? "";
-  let partial: string | undefined, late: string | undefined;
+  let partial: string | undefined, late: string | undefined, sent = false;
   if (job.localPath) {
     const folder = await mkdtemp(join(tmpdir(), "cloudroom-copy-"));
     const archive = join(folder, "project.tgz");
@@ -320,15 +328,24 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
         aside: `.cloudroom/local-edits/${new Date().toISOString().slice(0, 19).replaceAll(":", "-")}`,
         apply: !job.resumed,
       } : undefined;
+      sent = packed.files.length > 0;
       if (packed.files.length && !(await send(client, archive, target, report, packed.files.filter(isEnv), edits, prefix)) && edits)
         late = `The uncommitted edits and \`.env\` files from the ${COMPUTER} arrived after you may have started working here${job.resumed ? " (the copy was cut off and resumed)" : ""}, so they replaced no file: they are in \`${edits.aside}\`${prefix ? `, with paths from \`${prefix}\`` : ""}, and only \`.env\` files missing here were added. Compare them with the checkout and apply what still fits.${partial ? ` ${partial}` : ""}`;
     } finally {
       await rm(folder, { recursive: true, force: true });
     }
   }
-  if (cloneError) throw new Error(`The ${gitlabRepository(job.repository) ? "GitLab" : "GitHub"} clone failed${scope === "all" && !partial ? ", so your files were copied without Git history" : ""}. ${cloneError}`);
-  if (late) throw new Error(late);
-  return partial;
+  // Hook scripts Git ignores never arrive, and a missing one can block Claude Code's every Bash call, so say which (#3273).
+  const hooks = job.localPath ? await ignoredHookScripts(job.localPath) : [];
+  const listed = hooks.map((path) => `\`${path}\``).join(", ");
+  const warning = hooks.length ? `These hook scripts are Git-ignored and weren't copied: ${listed.length > 200 ? `${listed.slice(0, 199)}…` : listed}. Commit them or remove the hook, or Claude Code's Bash may be blocked in Cloud.` : "";
+  // An error keeps only 500 characters (copyProject), so it is cut first and the warning always fits.
+  const note = (message?: string) => warning ? [message?.slice(0, 499 - warning.length), warning].filter(Boolean).join(" ") : message;
+  // A quiet failure whose fallback upload sent files still shows the warning in the app.
+  const failed = (message: string) => Object.assign(new Error(note(message)), warning && sent ? { warning } : {});
+  if (cloneError) throw failed(`The ${gitlabRepository(job.repository) ? "GitLab" : "GitHub"} clone failed${scope === "all" && !partial ? ", so your files were copied without Git history" : ""}. ${cloneError}`);
+  if (late) throw failed(late);
+  return { partial: note(partial), ...(warning ? { warning } : {}) };
 }
 
 /** Tells the agent why its project folder is empty or incomplete, since it otherwise waits for files that never come. */
@@ -553,6 +570,60 @@ async function listFiles(root: string, scope: "all" | "changed" | "env", limit: 
     files.push(path);
   }
   return files;
+}
+
+/** The scripts inside `root` that its `.claude/settings*.json` hooks run and Git ignores, like
+ *  `python3 "$CLAUDE_PROJECT_DIR"/.claude/hooks/x.py`. A settings file Git ignores (usually `settings.local.json`) isn't
+ *  copied either, so its hooks never run in Cloud and are skipped. Paths are only compared, never followed or read. Only
+ *  regular settings files up to 256 KB are read, and any error counts as no hooks, so the copy never waits or fails on this. */
+export async function ignoredHookScripts(root: string): Promise<string[]> {
+  try {
+    const commands = new Map<string, string[]>();
+    const collect = (settings: string, value: unknown): void => {
+      if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) {
+        if (key === "command" && typeof item === "string") commands.set(settings, [...commands.get(settings) ?? [], item]);
+        else collect(settings, item);
+      }
+    };
+    const folder = join(root, ".claude");
+    if (!(await lstat(folder)).isDirectory()) return [];
+    for (const name of ["settings.json", "settings.local.json"]) {
+      const info = await lstat(join(folder, name)).catch(() => null);
+      if (info?.isFile() && info.size <= 256 * 1024)
+        collect(`.claude/${name}`, await readFile(join(folder, name), "utf8").then((text) => (JSON.parse(text) as { hooks?: unknown } | null)?.hooks).catch(() => null));
+    }
+    const inside = (word: string) => {
+      const path = relative(root, resolve(root, word));
+      // Other variables and `~` aren't expanded, so their paths are skipped.
+      return !/^[$~]/.test(word) && path && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path) ? path.split(sep).join("/") : undefined;
+    };
+    // The script is the command itself when it's a path, or an interpreter's first operand: `python3 -u x.py`, `deno run x.ts`.
+    const script = (line: string): string | undefined => {
+      const words: string[] = [];
+      for (const token of line.match(/(?:"[^"]*"|'[^']*'|[^\s"';&|()<>])+|[;&|()<>]/g) ?? []) {
+        if (/^[;&|()<>]$/.test(token)) break;
+        words.push(token.replace(/["']/g, "").replace(/\$\{?CLAUDE_PROJECT_DIR\}?/g, () => root));
+      }
+      const [first = "", ...rest] = words, program = basename(first);
+      const own = /[/\\]/.test(first) ? inside(first) : undefined;
+      if (own) return own;
+      if (!/^(python[\d.]*|node|bash|sh|bun|deno|ruby|perl)$/.test(program)) return undefined;
+      for (const word of program === "deno" && rest[0] === "run" ? rest.slice(1) : rest) {
+        if (/^-[cem]$/.test(word)) return undefined;
+        if (!word.startsWith("-")) return inside(word);
+      }
+    };
+    const scripts = new Map([...commands].map(([settings, lines]) => [settings, lines.map(script).filter((path): path is string => Boolean(path))]));
+    const paths = [...new Set([...scripts.values()].flat())].slice(0, 200);
+    if (!paths.length) return [];
+    // One Git call for the settings files and scripts together; it exits 1 when none is ignored.
+    const check = exec("git", [...gitSafetyArgs(), "-C", root, "check-ignore", "-z", "--stdin"], { timeout: 10_000, windowsHide: true });
+    check.child.stdin?.on("error", () => {}).end([...scripts.keys(), ...paths].map((path) => `${path}\0`).join(""));
+    const ignored = new Set((await check.then((result) => result.stdout, () => "")).split("\0").filter(Boolean));
+    return [...new Set([...scripts].filter(([settings]) => !ignored.has(settings)).flatMap(([, list]) => list))].filter((path) => ignored.has(path));
+  } catch {
+    return [];
+  }
 }
 
 // A generator, so a size check can stop early in a huge folder. An unreadable subfolder is skipped, not fatal.

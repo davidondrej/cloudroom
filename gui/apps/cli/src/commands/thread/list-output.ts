@@ -52,17 +52,27 @@ export function printThreadTable(
   threads: Thread[],
   projectNames: ReadonlyMap<string, string>,
 ): void {
-  const rows = threads.map((thread) => [
-    `@thread:${thread.id}`,
-    truncateCell(formatThreadListTitle(thread), MAX_TITLE_WIDTH),
-    formatThreadListProject(thread, projectNames),
-    formatThreadListStatus(thread),
-    formatAge(thread.updatedAt),
-  ]);
+  // Older servers send no event time; their table stays as it was (#3294).
+  const columns = threads.some((thread) => thread.lastActivityAt != null)
+    ? 6
+    : 5;
+  const rows = threads.map((thread) =>
+    [
+      `@thread:${thread.id}`,
+      truncateCell(formatThreadListTitle(thread), MAX_TITLE_WIDTH),
+      formatThreadListProject(thread, projectNames),
+      formatThreadListStatus(thread),
+      formatAge(thread.updatedAt),
+      thread.lastActivityAt == null ? "-" : formatAge(thread.lastActivityAt),
+    ].slice(0, columns),
+  );
   printBorderlessTable(
     {
-      head: ["ID", "Title", "Project", "Status", "Updated"],
-      colWidths: columnWidths(rows, [4, 5, 7, 12, 7]),
+      head: ["ID", "Title", "Project", "Status", "Updated", "Activity"].slice(
+        0,
+        columns,
+      ),
+      colWidths: columnWidths(rows, [4, 5, 7, 12, 7, 8].slice(0, columns)),
     },
     rows,
   );

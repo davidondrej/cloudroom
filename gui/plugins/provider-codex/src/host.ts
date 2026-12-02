@@ -7,7 +7,6 @@ import {
 } from "@cloudroom/plugin-sdk/ai-services";
 import {
   experimental_defineHostEntry,
-  experimental_nativeCommandsHostContract,
   experimental_nativeRootsHostContract,
   type ExperimentalNativeRootsResolveAnswer,
 } from "@cloudroom/plugin-sdk/host";
@@ -19,14 +18,12 @@ import { toAiServiceFailure } from "./ai/failure.js";
 import { resolveCodexNativeRoots } from "./native-roots.js";
 
 export { experimental_providerBridge } from "./bridge/bridge.js";
-import { listCodexMcpServers } from "./bridge/bridge.js";
 
 export const CODEX_AI_SERVICE_ID = "codex";
 
 const codexHostContract = defineRpcContract({
   ...experimental_aiServicesHostContract,
   ...experimental_nativeRootsHostContract,
-  ...experimental_nativeCommandsHostContract,
 });
 
 export default experimental_defineHostEntry({
@@ -34,9 +31,6 @@ export default experimental_defineHostEntry({
   handlers: {
     resolveNativeRoots: (): Promise<ExperimentalNativeRootsResolveAnswer> =>
       resolveCodexNativeRoots({ homeDir: os.homedir(), env: process.env }),
-    // Codex reports no command list; Cloudroom keeps a short hand-made one (harness-commands.ts).
-    listNativeCommands: async () => ({ commands: [] }),
-    listMcpServers: (input) => listCodexMcpServers(input.cwd),
     "ai.inference.complete": async (
       input,
     ): Promise<ExperimentalAiInferenceCompleteOutput> => {

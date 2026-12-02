@@ -183,6 +183,31 @@ describe("useVoiceInput", () => {
     expect(deleteVoiceRecording).toHaveBeenCalledWith(1_763_731_200_000);
   });
 
+  it("says a recovered recording whose start was not saved likely can't be transcribed, also after Transcribe then Cancel", async () => {
+    vi.mocked(loadVoiceRecordings).mockResolvedValue([
+      { id: 2_444, file: new File(["tail"], "recording.webm"), missingStart: true },
+    ]);
+    const onTranscribe = vi.fn(({ signal }: { signal?: AbortSignal }) =>
+      new Promise<{ text: string }>((_resolve, reject) =>
+        signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError"))),
+      ),
+    );
+    const { result } = renderHook(() => useVoiceInput({ onTranscript: vi.fn(), onTranscribe }));
+    await act(() => Promise.resolve());
+
+    await act(async () => {
+      vi.mocked(appToast.warning).mock.calls[0]?.[1]?.action?.onClick(
+        {} as React.MouseEvent<HTMLButtonElement>,
+      );
+      await Promise.resolve();
+    });
+    expect(result.current.state).toBe("transcribing");
+    await act(async () => result.current.cancel());
+
+    const descriptions = vi.mocked(appToast.warning).mock.calls.map((call) => call[1]?.description);
+    expect(descriptions).toEqual([expect.stringMatching(/start was not saved/), expect.stringMatching(/start was not saved/)]);
+  });
+
   it("frees the audio for good when the cancel toast closes during an automatic upload retry", async () => {
     vi.mocked(startVoiceRecording).mockReturnValueOnce(7);
     // A network blip, then the re-upload sees the cancel.

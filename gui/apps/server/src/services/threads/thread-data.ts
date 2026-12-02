@@ -10,16 +10,21 @@ import type { DbConnection, StoredEventRow } from "@cloudroom/db";
 import { toRecord } from "@cloudroom/core-ui";
 import {
   buildThreadEventRow,
+  LEGACY_TOOL_CALL_UPGRADE_ITEM_KINDS,
   maskStoredShellEnvValues,
   parseStoredThreadEvent,
 } from "@cloudroom/domain";
 import { threadScope, turnScope } from "@cloudroom/domain";
 import type {
   ThreadEvent,
+  ThreadEventItem,
+  ThreadEventItemType,
   ThreadEventRow,
   ThreadEventScope,
   ThreadEventType,
 } from "@cloudroom/domain";
+import { getFileChangeDiffStats } from "@cloudroom/thread-view";
+import { THREAD_EVENT_LIST_PAGE_SIZE } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 
 const THREAD_EVENT_RESPONSE_DATA_BYTE_LIMIT = 8 * 1024 * 1024;
@@ -36,6 +41,8 @@ interface ListThreadEventRowsArgs {
   order?: "asc" | "desc";
   threadId: string;
   types?: readonly ThreadEventType[];
+  itemKinds?: readonly ThreadEventItemType[];
+  compact?: boolean;
 }
 
 interface FindThreadEventArgs {
@@ -102,15 +109,53 @@ export function parseStoredEvent(row: StoredEventRow): ThreadEvent {
   });
 }
 
-function parseStoredEventRow(row: StoredEventRow): ThreadEventRow {
+function parseStoredEventRow(
+  row: StoredEventRow,
+  compact = false,
+): ThreadEventRow {
+  const event = parseStoredEvent(row);
   return buildThreadEventRow({
     id: row.id,
     scope: parseStoredEventScope(row),
     threadId: row.threadId,
     seq: row.sequence,
     createdAt: row.createdAt,
-    event: parseStoredEvent(row),
+    event:
+      compact &&
+      (event.type === "item/started" || event.type === "item/completed")
+        ? { ...event, item: compactThreadEventItem(event.item) }
+        : event,
   });
+}
+
+/** Drops output, diff and reasoning bodies; file changes keep line counts (#3254). */
+function compactThreadEventItem(item: ThreadEventItem): ThreadEventItem {
+  switch (item.type) {
+    case "commandExecution": {
+      const { aggregatedOutput, ...rest } = item;
+      return rest;
+    }
+    case "imageGeneration":
+    case "toolCall": {
+      const { result, ...rest } = item;
+      return rest;
+    }
+    case "webFetch":
+    case "webSearch":
+      return { ...item, resultText: null };
+    case "reasoning":
+      return { ...item, summary: [], content: [] };
+    case "fileChange":
+      return {
+        ...item,
+        changes: item.changes.map(({ diff, ...change }) => ({
+          ...change,
+          diffStats: getFileChangeDiffStats({ ...change, diff }),
+        })),
+      };
+    default:
+      return item;
+  }
 }
 
 function hydrateRawThreadEventRows(
@@ -133,18 +178,81 @@ function hydrateRawThreadEventRows(
   return hydrateRetainedEventOutputRows(db, rows);
 }
 
+/**
+ * Matches item kinds on the parsed item: stored `toolCall` rows from Cloud and
+ * legacy records parse as commands, reads or searches. Other stored kinds never
+ * change on parse, so they need one query. Reads that include `toolCall` rows
+ * read on in full pages until the page is full or the history ends (#3254).
+ */
+function listStoredItemKindRows(
+  db: DbConnection,
+  args: ListThreadEventRowsArgs,
+  itemKinds: readonly ThreadEventItemType[],
+): StoredEventRow[] {
+  const storedKinds = itemKinds.some((kind) =>
+    LEGACY_TOOL_CALL_UPGRADE_ITEM_KINDS.includes(kind),
+  )
+    ? [...new Set<ThreadEventItemType>([...itemKinds, "toolCall"])]
+    : itemKinds;
+  const limit = args.limit ?? Number.MAX_SAFE_INTEGER;
+  const listRows = (
+    batchSize: number,
+    afterSequence: number | undefined,
+    beforeSequence: number | undefined,
+  ) =>
+    listStoredEventRowRecords(db, {
+      afterSequence,
+      beforeSequence,
+      limit: batchSize,
+      order: args.order,
+      threadId: args.threadId,
+      types: args.types,
+      itemKinds: storedKinds,
+    });
+  if (!storedKinds.includes("toolCall")) {
+    return listRows(limit, args.afterSeq, args.beforeSeq);
+  }
+
+  const wanted = new Set(itemKinds);
+  const matched: StoredEventRow[] = [];
+  let afterSequence = args.afterSeq;
+  let beforeSequence = args.beforeSeq;
+  let batchSize = limit;
+  while (matched.length < limit) {
+    const rows = listRows(batchSize, afterSequence, beforeSequence);
+    for (const row of rows) {
+      const event = parseStoredEvent(row);
+      if ("item" in event && wanted.has(event.item.type)) matched.push(row);
+      if (matched.length === limit) return matched;
+    }
+    const last = rows.at(-1);
+    if (last === undefined || rows.length < batchSize) break;
+    if (args.order === "desc") beforeSequence = last.sequence;
+    else afterSequence = last.sequence;
+    batchSize = Math.max(limit, THREAD_EVENT_LIST_PAGE_SIZE);
+  }
+  return matched;
+}
+
 export function listThreadEventRows(
   db: DbConnection,
   args: ListThreadEventRowsArgs,
 ): ThreadEventRow[] {
-  const rows = listStoredEventRowRecords(db, {
-    afterSequence: args.afterSeq,
-    beforeSequence: args.beforeSeq,
-    limit: args.limit,
-    order: args.order,
-    threadId: args.threadId,
-    types: args.types,
-  });
+  const rows =
+    args.itemKinds === undefined
+      ? listStoredEventRowRecords(db, {
+          afterSequence: args.afterSeq,
+          beforeSequence: args.beforeSeq,
+          limit: args.limit,
+          order: args.order,
+          threadId: args.threadId,
+          types: args.types,
+        })
+      : listStoredItemKindRows(db, args, args.itemKinds);
+  if (args.compact) {
+    // Compact rows drop every retained output, so they skip hydration.
+    return rows.map((row) => parseStoredEventRow(row, true));
+  }
   return hydrateRawThreadEventRows(db, rows).map((row) =>
     parseStoredEventRow(row),
   );

@@ -9,6 +9,10 @@ export function formatModelLoadErrorText({
   error,
   providerLabel,
 }: FormatModelLoadErrorTextArgs): string {
+  if (error.updateHint !== undefined) {
+    return error.updateHint;
+  }
+
   if (error.code === "provider_unavailable") {
     return `${providerLabel} is unavailable because its provider plugin failed to load.`;
   }

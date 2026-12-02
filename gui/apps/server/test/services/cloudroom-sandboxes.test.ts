@@ -1,13 +1,14 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
+import { HELPER_NOT_STARTED } from "../../src/services/cloudroom/status-previews.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 import {
   reportQueuedCommandSuccess,
@@ -870,11 +871,11 @@ it("sleeping cloud threads share one awake-list check per app, and a thread woke
   const streams: string[] = [];
   const macReports: unknown[] = [];
   const awake: string[] = [];
-  let awakeFails = false;
+  let awakeFails = false, refuseMac = false;
   let coreUrl = "";
   const coreServer = createServer(async (req, res) => {
     if (req.url?.includes("/stream?")) { streams.push(req.url); res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
-    if (req.url === "/v1/mac/helper") { macReports.push(await body(req)); res.writeHead(202, { "Content-Type": "application/json" }); return res.end(JSON.stringify({ accepted: true, check: true })); }
+    if (req.url === "/v1/mac/helper") { macReports.push(await body(req)); res.writeHead(refuseMac ? 409 : 202, { "Content-Type": "application/json" }); return res.end(JSON.stringify({ accepted: true, check: true })); }
     res.writeHead(404, { "Content-Type": "application/json" }); res.end("{}");
   });
   const websiteServer = createServer(async (req, res) => {
@@ -923,6 +924,20 @@ it("sleeping cloud threads share one awake-list check per app, and a thread woke
     await writeFile(join(dataDir, "cloudroom-preview", "own-threads"), `${threads[0]!.id}\n`);
     await macReport();
     expect(macReports).toEqual([{ access: "full", problem: null }]);
+    // A restart that fails after the helper connected says so, never "asked the Mac to reconnect", though the stopped
+    // helper's last status is still fresh; never Settings' own text. A refused report (409) lets the next one through (#3281).
+    const status = join(dataDir, "cloudroom-preview", "status.json"), beat = new Date(Date.now() - 10_000);
+    await writeFile(status, JSON.stringify({ state: "connected", checkedAt: beat.getTime() }));
+    await utimes(status, beat, beat);
+    Object.assign((service as unknown as { statusPreviews: object }).statusPreviews, { previewIssue: `could not start: ${dataDir}`, previewFailedAt: Date.now() });
+    refuseMac = true;
+    await macReport();
+    refuseMac = false;
+    expect(macReports.at(-1)).toEqual({ access: "full", problem: HELPER_NOT_STARTED });
+    await writeFile(join(dataDir, "cloudroom-mac-access.json"), JSON.stringify({ level: "off" }));
+    await macReport();
+    expect(macReports.at(-1)).toEqual({ access: "off", problem: null });
+    await writeFile(join(dataDir, "cloudroom-mac-access.json"), JSON.stringify({ level: "full" }));
 
     // A failed check is a connection problem, not proof of sleep: a running thread keeps its status.
     saveStatus(harness.deps.db, threads[1]!.id, "active");

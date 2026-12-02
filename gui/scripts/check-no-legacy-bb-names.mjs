@@ -47,6 +47,11 @@ const BANNED_PROD = new RegExp(
   "g",
 );
 
+// Enforced on frontend source files so no active `bb.*` storage key can slip past index.html's migration.
+const BANNED_FRONTEND_STORAGE = /(?<=["'`])bb\.[a-zA-Z0-9._:${}-]+/g;
+const IS_FRONTEND_STORAGE_FILE =
+  /^(?:gui\/apps\/app\/|gui\/packages\/client-core\/|gui\/plugins\/)/;
+
 // Per-file allowlist of intentional compatibility tokens (keep this list shrinking, never growing).
 const ALLOWED = new Map([
   // Read-only sandbox credential hiding (core), relay header fallback, and older packaged app binary lookup
@@ -63,6 +68,35 @@ const ALLOWED = new Map([
 
   // One-time localStorage key migration (bb.* -> room.*, bb-tasks:* -> room-tasks:*)
   ["gui/apps/app/index.html", new Set(["bb-tasks:"])],
+  [
+    "gui/apps/app/src/components/right-panel/store/panel-atoms.ts",
+    new Set(["bb.thread.recentItems"]),
+  ],
+  [
+    "gui/apps/app/src/components/right-panel/store/panel-prefs.ts",
+    new Set([
+      "bb.thread.secondaryPanel.widthPercent",
+      "bb.thread.conversation.collapsed-${encoded}",
+      "bb.newTab.actionOrder",
+    ]),
+  ],
+  [
+    "gui/apps/app/src/components/right-panel/store/split-state.ts",
+    new Set(["bb.thread.secondaryPanelSplitLayout"]),
+  ],
+  [
+    "gui/apps/app/src/components/right-panel/store/tab-model.ts",
+    new Set(["bb.thread.fixedPanelTabsState"]),
+  ],
+  [
+    "gui/apps/app/src/lib/ui-preferences/legacy-local-preferences.ts",
+    new Set([
+      "bb.sidebar.folderSectionOrder",
+      "bb.sidebar.collapsedFolders",
+      "bb.sidebar.hiddenPluginPanels",
+      "bb.${key}",
+    ]),
+  ],
 
   // Dual-check legacy relay offline header
   ["gui/apps/app/public/sw.js", new Set(["x-bb-tunnel-offline"])],
@@ -462,7 +496,9 @@ for (const file of files) {
   const allowed = ALLOWED.get(file);
   const patterns = IS_TEST_OR_DOC.test(file)
     ? [BANNED_ALL]
-    : [BANNED_ALL, BANNED_PROD];
+    : IS_FRONTEND_STORAGE_FILE.test(file)
+      ? [BANNED_ALL, BANNED_PROD, BANNED_FRONTEND_STORAGE]
+      : [BANNED_ALL, BANNED_PROD];
   const lines = readFileSync(file, "utf8").split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     for (const pattern of patterns) {

@@ -24,6 +24,7 @@ const MAC_KEY = "/__cloudroom-mac";
 const PROBE_TIMEOUT_MS = 9_500;
 const SAVE_AFTER_MS = 5000;
 const CONFIRM_OFFLINE_MS = 5000;
+const EXPLICIT_OFFLINE_CONFIRM_MS = 1_500;
 const ASSETS = "cloudroom-assets";
 
 let macOff = false;
@@ -95,14 +96,46 @@ const tellWorkerMac = () =>
     mac: bootMac ?? null,
   });
 
-export const macOffline = async () => {
+function readMeta(name: string): string | null {
+  if (typeof document === "undefined") return null;
+  const value = document
+    .querySelector(`meta[name="${name}"]`)
+    ?.getAttribute("content")
+    ?.trim();
+  return value || null;
+}
+
+/** True when the relay served this shell from Cloudflare edge because the Mac was already offline.
+ *  Lets startup enter Mac-off mode in 0 ms without a blocking `/api/v1/system/version` probe. */
+export function edgeFallbackOffline(): boolean {
+  if (typeof navigator !== "undefined" && navigator.onLine === false)
+    return false;
+  if (readMeta("cloudroom-mac-offline") !== "1") return false;
+  if (bootMac === undefined) {
+    bootMac =
+      readMeta("cloudroom-mac") ??
+      (isPhoneApp() ? null : window.location.hostname);
+    tellWorkerMac();
+    navigator.serviceWorker?.addEventListener(
+      "controllerchange",
+      tellWorkerMac,
+    );
+  }
+  return true;
+}
+
+type OfflineState = "online" | "offline" | "timeout";
+
+const probeMacOfflineState = async (): Promise<OfflineState> => {
   const result = await probeMac();
-  if (result.kind === "timeout") return true;
-  return (
-    result.kind === "response" &&
-    (tunnelOffline(result.response) || tunnelTimedOut(result.response))
-  );
+  if (result.kind === "timeout") return "timeout";
+  if (result.kind !== "response") return "online";
+  if (tunnelOffline(result.response)) return "offline";
+  return tunnelTimedOut(result.response) ? "timeout" : "online";
 };
+
+export const macOffline = async () =>
+  (await probeMacOfflineState()) !== "online";
 
 export const macOnline = async () => {
   const result = await probeMac();
@@ -192,18 +225,25 @@ const OFFLINE_RELOAD_KEY = "cloudroom:offline-reload";
 export function reloadWhenMacGoesOffline(): void {
   let checking = false;
   let writes = 0;
-  const reloadWhenIdle = (): unknown =>
-    setTimeout(
-      () => (writes > 0 ? reloadWhenIdle() : window.location.reload()),
-      1000,
-    );
+  const reloadWhenIdle = (): void => {
+    if (writes === 0) {
+      window.location.reload();
+      return;
+    }
+    setTimeout(reloadWhenIdle, 1000);
+  };
   const check = () => {
     if (checking || document.visibilityState !== "visible") return;
     checking = true;
-    void macOffline()
-      .then(async (offline) => {
-        if (!offline) return false;
-        await new Promise((resolve) => setTimeout(resolve, CONFIRM_OFFLINE_MS));
+    void probeMacOfflineState()
+      .then(async (state) => {
+        if (state === "online") return false;
+        // Short re-probe on explicit offline filters transient DO restarts/deploys while staying faster than 5 s.
+        const delay =
+          state === "offline"
+            ? EXPLICIT_OFFLINE_CONFIRM_MS
+            : CONFIRM_OFFLINE_MS;
+        await new Promise((resolve) => setTimeout(resolve, delay));
         return macOffline();
       })
       .then((offline) => {

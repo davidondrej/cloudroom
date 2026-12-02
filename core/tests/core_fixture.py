@@ -383,6 +383,12 @@ class ReplayTests(unittest.TestCase):
             claude.write_text(f'#!/bin/sh\n{script}\n')
             refused = self.service.request('POST', '/v1/sessions', {'request_id': cause.replace(' ', '-'), 'harness': 'claude-code'}, 409)
             self.assertEqual(refused, {'code': 'claude_auth_unavailable', 'error': f'Claude account could not be verified: the Claude CLI {cause}'})
+        # A check slower than a start waits keeps going, so a retry during it gets its answer (#3293).
+        claude.write_text('#!/bin/sh\nsleep 13\necho \'{"loggedIn":false}\'\nexit 1\n')
+        refused = self.service.request('POST', '/v1/sessions', {'request_id': 'slow', 'harness': 'claude-code'}, 409)
+        self.assertEqual(refused['error'], 'Claude account could not be verified: the login check timed out')
+        refused = self.service.request('POST', '/v1/sessions', {'request_id': 'slow', 'harness': 'claude-code'}, 409)
+        self.assertEqual(refused['code'], 'claude_auth_required')
 
     def test_non_loopback_http_requires_permission_before_storage_or_binding(self):
         binary = BINARY
@@ -1727,6 +1733,20 @@ for line in sys.stdin:
         self.wait(lambda: self.status()["state"] == "idle", "resumed fork")
         self.assertEqual(self.status()["native_id"], forked)
         self.assertEqual((self.repo / (forked + ".requests")).read_text().splitlines(), ["corrected"])
+
+    def test_antigravity_lists_models_its_saved_list_lacks(self):
+        # #3350: the sign-in sandbox saved only Hydrogen; this login's CLI also offers Neon.
+        agy_home = self.root / "home" / ".gemini" / "antigravity-cli"
+        agy_home.mkdir(parents=True)
+        (agy_home / "cloudroom-models").write_text("gemini-4-hydrogen\tGemini 4 Hydrogen\tlow,high\tlow\n")
+        agy = self.root / "home" / ".local" / "bin" / "agy"
+        agy.parent.mkdir(parents=True)
+        agy.write_text("#!/bin/sh\nprintf 'gemini-4-neon-low\\tN\\ngemini-4-neon-high\\tN\\ngemini-4-hydrogen-medium\\tH\\n'\n")
+        agy.chmod(0o755)
+        self.start()
+        harness = next(h for h in self.service.request("GET", "/v1/capabilities")["harnesses"] if h["id"] == "antigravity")
+        self.assertEqual([(m["model"], m["reasoning_levels"]) for m in harness["models"]],
+                         [("gemini-4-hydrogen", ["low", "high"]), ("gemini-4-neon", ["low", "high"])])
 
     def test_acp_rewind_restarts_with_prior_transcript(self):
         home = self.root / "home"

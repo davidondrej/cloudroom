@@ -195,7 +195,9 @@ export class TunnelDO {
       return new Response(null, { status: 202 });
     }
     if (url.pathname === "/__control/status") {
-      return Response.json({ online: this.tunnelSocket() !== null });
+      const online = this.tunnelSocket() !== null;
+      const holding = !online && this.droppedAt > 0 && this.droppedAt + GAP_HOLD_MS > Date.now();
+      return Response.json({ online, holding });
     }
     if (
       request.method === "POST" &&

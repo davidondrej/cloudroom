@@ -16,14 +16,11 @@ export {
 } from "./host-contract.js";
 export {
   experimental_filterResolvedNativeRoots,
-  experimental_nativeCommandsHostContract,
   experimental_nativeRootsHostContract,
   experimental_nativeRootsResolveInputSchema,
   experimental_nativeRootsResolveOutputSchema,
   type ExperimentalDroppedNativeRoot,
   type ExperimentalFilteredNativeRoots,
-  type ExperimentalNativeCommandsHostContract,
-  type ExperimentalNativeMcpServer,
   type ExperimentalNativeRootsHostContract,
   type ExperimentalNativeRootsResolveAnswer,
   type ExperimentalNativeRootsResolveInput,

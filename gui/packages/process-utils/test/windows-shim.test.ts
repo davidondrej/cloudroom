@@ -122,13 +122,20 @@ it("leaves an earlier exe, a cwd command, and an unreadable shim alone, as cross
   expect(
     resolveWindowsShim({ ...unchanged, cwd: project, env: { PATH: npm } }),
   ).toEqual(unchanged);
-  vi.stubEnv("PATHEXT", ".exe;.cmd");
+  // cross-spawn searches with the child's PATHEXT, as cmd.exe does (upper-case names match on POSIX hosts too).
+  const upperNpm = dir({ "pi.CMD": PI_CMD });
+  const upperProject = dir({ "pi.EXE": "" });
+  const pathextCwd = { ...unchanged, cwd: upperProject };
   expect(
-    resolveWindowsShim({
-      ...unchanged,
-      cwd: project,
-      env: { PATH: npm, PATHEXT: ".CMD" },
-    }),
+    resolveWindowsShim({ ...pathextCwd, env: { PATH: upperNpm, PATHEXT: ".CMD" } }),
+  ).toEqual({
+    command: join(upperNpm, "node.exe"),
+    args: [join(upperNpm, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js")],
+  });
+  // Windows' default PATHEXT lists .EXE before .CMD.
+  const windowsDefault = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+  expect(
+    resolveWindowsShim({ ...pathextCwd, env: { PATH: upperNpm, PATHEXT: windowsDefault } }),
   ).toEqual(unchanged);
   const broken = dir({ "pi.cmd": "<dir>" });
   expect(resolveWindowsShim({ ...unchanged, env: { PATH: broken } })).toEqual(

@@ -197,8 +197,6 @@ const CLOUD_RECONNECTING_GRACE_MS = 15_000;
 const EMPTY_QUEUED_MESSAGES: readonly ThreadQueuedMessage[] = [];
 
 interface ThreadDetailPromptAreaProps {
-  /** "/" rows Cloudroom answers itself (ThreadDetailView builds them). */
-  appCommands?: FollowUpPromptBoxProps["appCommands"];
   activeBackgroundAgentCount: number;
   canUseGitUi: boolean;
   contextWindowUsage?: ThreadTimelineResponse["contextWindowUsage"];
@@ -406,7 +404,6 @@ import { PromptDraftContextsContext } from "@/components/promptbox/editor/prompt
 
 export function ThreadDetailPromptArea({
   activeBackgroundAgentCount,
-  appCommands,
   canUseGitUi,
   contextWindowUsage,
   environmentCheckout,
@@ -2424,7 +2421,7 @@ export function ThreadDetailPromptArea({
   const cloudWaiting = cloudError ? null : cloudState.data?.waiting ?? null;
   const cloudReconnecting = Boolean(cloudWaiting) || (cloudReconnectingNow && cloudReconnectingLong);
   const vpsNotice = cloudState.data?.vps || cloudState.data?.move ? <VpsThreadNotice threadId={thread.id} move={cloudState.data.move} outOfMemory={cloudState.data.outOfMemory} /> : null;
-  const cloudLimitNotice = isCloud && !shouldHideComposer ? cloudState.data?.usageLimit ? null : cloudState.data?.disk ? <><CloudDiskNotice threadId={thread.id} disk={cloudState.data.disk} />{vpsNotice}</> : vpsNotice : null;
+  const cloudLimitNotice = isCloud && !shouldHideComposer ? cloudState.data?.usageLimit ? null : cloudState.data?.disk ? <><CloudDiskNotice threadId={thread.id} disk={cloudState.data.disk} vps={cloudState.data.vps} />{vpsNotice}</> : vpsNotice : null;
   const cloudFixPrompt = cloudError || cloudState.data?.failedStart ? cloudThreadFixPrompt(thread.id, thread.providerId, cloudError) : null;
   const cloudStatusKey = `${thread.id}|${cloudState.data?.failedStart ? "failed" : ""}|${cloudError ?? ""}`;
   const cloudStatusDismissed = dismissedCloudStatus === cloudStatusKey;
@@ -2513,7 +2510,6 @@ export function ThreadDetailPromptArea({
       permission={isCloud ? { ...bottomPermissionConfig, value: "full", supported: false } : bottomPermissionConfig}
       typeahead={typeaheadConfig}
       promptActions={promptActions}
-      appCommands={appCommands}
     />
   );
 

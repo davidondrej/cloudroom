@@ -269,7 +269,7 @@ describe("@cloudroom/sdk", () => {
   });
 
   it("maps thread event filters and reverse pagination onto the public query", async () => {
-    const queue = createFetchQueue([{ body: [] }]);
+    const queue = createFetchQueue([{ body: [] }, { body: [] }]);
     const sdk = createRoomSdk({
       transport: createHttpTransport({
         baseUrl: "http://bb.test",
@@ -287,11 +287,21 @@ describe("@cloudroom/sdk", () => {
         types: ["system/error", "turn/completed"],
       }),
     ).resolves.toEqual([]);
+    await sdk.threads.events.list({
+      experimental_compact: true,
+      experimental_itemKinds: ["commandExecution", "fileChange"],
+      threadId: "thr_test",
+    });
     expect(queue.requests).toEqual([
       {
         bodyText: undefined,
         method: "GET",
         url: "http://bb.test/api/v1/threads/thr_test/events?beforeSeq=10&limit=2&order=desc&types=system%2Ferror%2Cturn%2Fcompleted",
+      },
+      {
+        bodyText: undefined,
+        method: "GET",
+        url: "http://bb.test/api/v1/threads/thr_test/events?itemKinds=commandExecution%2CfileChange&compact=true",
       },
     ]);
   });

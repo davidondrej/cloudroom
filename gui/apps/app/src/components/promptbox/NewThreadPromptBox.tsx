@@ -38,7 +38,6 @@ import {
   promptModelShortcuts,
   type AttachmentsConfig,
   type HistoryConfig,
-  type PromptAppCommand,
   type PromptBoxAction,
   type PromptBoxHandle,
   type PromptLocationCommand,
@@ -50,9 +49,6 @@ import {
   CLOUDROOM_LOCAL_WORKTREE,
 } from "@/lib/cloudroom-environment-label";
 import { usePromptModePermissionDisplay } from "@/components/promptbox/usePromptModePermissionDisplay";
-import { labelOf, useAppSlashCommands } from "@/components/promptbox/app-slash-commands";
-import { draftSessionAtom } from "@/components/thread/ThreadCards";
-import { useSetAtom } from "jotai";
 import { PROMPT_PLACEHOLDER_HINT } from "@/components/promptbox/follow-up-placeholder";
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
@@ -148,8 +144,6 @@ export interface NewThreadModeConfig {
 
 interface NewThreadPromptBoxUIProps {
   id?: string;
-  /** "/" rows the view adds, like /status opening its right panel. */
-  viewCommands?: readonly PromptAppCommand[];
 
   value: string;
   mentionRanges: readonly PromptTextMention[];
@@ -237,7 +231,6 @@ const NEW_THREAD_PROMPT_PLACEHOLDER = "Build anything...";
 
 export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
   id,
-  viewCommands,
   value,
   mentionRanges,
   onChange,
@@ -304,7 +297,6 @@ export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
       defaultRenderer={
         <DefaultNewThreadComposer
           id={id}
-          viewCommands={viewCommands}
           value={value}
           mentionRanges={mentionRanges}
           onChange={onChange}
@@ -364,7 +356,6 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
   execution,
   voice,
   onComposerLayoutChange,
-  viewCommands,
 }: DefaultNewThreadComposerProps) {
   const isProjectlessPrompt = project?.value === null;
   const focusPrompt = useCallback(
@@ -437,29 +428,6 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
         : undefined,
     [execution, executionCommandsEnabled, loadModels],
   );
-  const appCommands = useAppSlashCommands({
-    execution,
-    permission: permissionPickerDisabledByPlanMode ? null : modeConfig.permission,
-    canSwitchModel: executionCommandsEnabled,
-    executionCommandsEnabled,
-    viewCommands,
-  });
-  // What /status shows before the thread exists (ThreadCards.tsx).
-  const setDraftSession = useSetAtom(draftSessionAtom);
-  const draftModel = execution.model.active?.model ?? execution.model.selected;
-  const draftModelLabel = labelOf([...execution.model.options, ...execution.model.moreOptions], draftModel);
-  const draftEffort = labelOf(execution.reasoning.options, execution.reasoning.value);
-  const draftProvider = execution.provider.selectedId ?? "";
-  const draftCloud = modeConfig.environment.cloud?.selected ?? false;
-  const draftProject = project?.value ?? null;
-  useEffect(() => {
-    setDraftSession({
-      providerId: draftProvider,
-      model: draftModelLabel ? [draftModelLabel, draftEffort].filter(Boolean).join(" · ") : null,
-      cloud: draftCloud,
-      projectId: draftProject,
-    });
-  }, [draftCloud, draftEffort, draftModelLabel, draftProject, draftProvider, setDraftSession]);
   const locationCommandList = useMemo(
     () => promptLocationCommands(modeConfig.environment, isProjectlessPrompt),
     [isProjectlessPrompt, modeConfig.environment],
@@ -502,7 +470,6 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
         fastMode={fastModeCommand}
         modelShortcuts={modelShortcutCommands}
         locationCommands={locationCommandList}
-        appCommands={appCommands}
         mentionMenuPlacement="bottom"
         attachments={attachments}
         promptActions={promptActions}

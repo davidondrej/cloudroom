@@ -72,6 +72,8 @@ interface ArchiveThreadAndChildrenArgs {
   parentThread: Thread;
   includeLive?: boolean;
   liveThreadIds?: readonly string[];
+  /** Left open, however the cascade reached them, without counting as live for their parents (#3158). */
+  keepThreadIds?: readonly string[];
   /** The website already has the parent archived (an agent's own archive, #237): only its children go out. */
   websiteHasRoot?: boolean;
   /** The parent's own agent asked (`room-cli thread archive --self`). */
@@ -348,7 +350,7 @@ export function archiveThreadAndChildren(
   const archivedThreadIds: string[] = [];
 
   // A kept thread keeps its side chats too. Check every target before the first write.
-  const targets = family.filter(thread => thread.archivedAt === null && !kept.has(thread.id) && !kept.has(thread.sourceThreadId ?? ""));
+  const targets = family.filter(thread => thread.archivedAt === null && !kept.has(thread.id) && !kept.has(thread.sourceThreadId ?? "") && !args.keepThreadIds?.includes(thread.id));
   if (args.checkOwner) {
     for (const thread of targets) {
       if (isCloudThread(thread)) args.checkOwner(binding(deps.db, thread.id)?.accountId);

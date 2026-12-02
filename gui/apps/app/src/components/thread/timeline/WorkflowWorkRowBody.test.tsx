@@ -1,6 +1,18 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  activityIconClass,
+  activityMetaClass,
+  activityRowClass,
+  activityTextClass,
+  type ActivityRowState,
+} from "@cloudroom/shared-ui/activity-row-styles";
+import {
+  WorkflowPhaseStrip,
+  WorkflowProgress,
+  WorkflowStatusPill,
+} from "@cloudroom/shared-ui/workflow-progress";
 import { workflowRow } from "@/test/fixtures/thread-timeline-rows";
 import { WorkflowWorkRowBody } from "./WorkflowWorkRowBody";
 
@@ -153,5 +165,121 @@ describe("WorkflowWorkRowBody", () => {
 
     expect(screen.getByText("Adversarial review")).toBeTruthy();
     expect(screen.getByText("opus · stopped")).toBeTruthy();
+  });
+
+  it("renders static progress stats, actionable buttons, errors, status pills, and phase strips", () => {
+    const onActivate = vi.fn();
+    const richSnapshot = {
+      phases: [
+        { index: 1, title: "Scan" },
+        { index: 2, title: "Fix" },
+        { index: 3, title: "Verify" },
+      ],
+      agents: [
+        {
+          id: "a1",
+          actionable: true,
+          index: 1,
+          label: "Static scan",
+          state: "done" as const,
+          model: "claude-haiku-4-5-20251001",
+          attempt: 2,
+          cached: true,
+          lastProgressAt: 1_000,
+          phaseIndex: 1,
+          tokens: 1_500_000,
+          toolCalls: 1,
+          durationMs: 65_000,
+        },
+        {
+          id: "a2",
+          actionable: false,
+          index: 2,
+          label: "Patch code",
+          state: "failed" as const,
+          model: "gpt-5",
+          attempt: 1,
+          cached: false,
+          lastProgressAt: 2_000,
+          phaseIndex: 2,
+          metadata: ["custom-meta"],
+          error: "timeout",
+          tokens: 12_300,
+          toolCalls: 3,
+          durationMs: 0,
+        },
+      ],
+    };
+
+    const { container } = render(
+      <div>
+        <WorkflowProgress
+          progress={richSnapshot}
+          settled={false}
+          error="workflow halted"
+          onAgentActivate={onActivate}
+        />
+        <WorkflowStatusPill state="queued" />
+        <WorkflowStatusPill state="completed" />
+        <WorkflowStatusPill state="failed" />
+        <WorkflowStatusPill state="cancelled" />
+        <WorkflowPhaseStrip progress={richSnapshot} settled={false} />
+      </div>,
+    );
+
+    expect(
+      screen.getByText("haiku · 1.5m tok · 1 tool · attempt 2 · cached"),
+    ).toBeTruthy();
+    expect(screen.getByText("1m05s")).toBeTruthy();
+    expect(screen.getByText("custom-meta · 12.3k tok · 3 tools")).toBeTruthy();
+    expect(screen.getByText("0s")).toBeTruthy();
+    expect(screen.getByText("— timeout")).toBeTruthy();
+    expect(screen.getByText("workflow halted")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Static scan/ }));
+    expect(onActivate).toHaveBeenCalledTimes(1);
+    expect(onActivate.mock.calls[0]?.[0]?.id).toBe("a1");
+    expect(screen.getByText("Patch code").closest("button")).toBeNull();
+
+    for (const label of ["Queued", "Complete", "Failed", "Cancelled"]) {
+      expect(screen.getByText(label)).toBeTruthy();
+    }
+    const strip = container.querySelector('[role="presentation"]');
+    expect(strip?.children).toHaveLength(3);
+    expect(strip?.children[0]?.className).toContain("bg-success/60");
+    expect(strip?.children[1]?.className).toContain("bg-destructive/70");
+    expect(strip?.children[2]?.className).toContain("bg-muted-foreground/20");
+  });
+
+  it("preserves activity row slot classes across all states", () => {
+    const states: ActivityRowState[] = [
+      "active",
+      "running",
+      "pending",
+      "completed",
+      "failed",
+      "muted",
+    ];
+    for (const state of states) {
+      expect(activityRowClass(state)).toContain("rounded-md");
+      expect(activityIconClass(state)).toBeTruthy();
+      expect(activityTextClass(state)).toBeTruthy();
+      expect(activityMetaClass(state)).toBeTruthy();
+    }
+    expect(activityTextClass("active")).toContain("animate-shine");
+    expect(activityTextClass("running")).not.toContain("animate-shine");
+    expect(activityTextClass("completed")).toContain("line-through");
+    expect(activityRowClass("muted")).toContain("opacity-60");
+
+    for (const invalid of [
+      "unknown",
+      "toString",
+    ] as unknown as ActivityRowState[]) {
+      expect(activityRowClass(invalid, "px-3")).toBe("px-3");
+      expect(activityIconClass(invalid, "px-3")).toBe("px-3");
+      expect(activityTextClass(invalid, "px-3")).toBe("px-3");
+      expect(activityMetaClass(invalid, "px-3")).toBe("px-3");
+      expect(activityRowClass(invalid)).toBe("");
+    }
   });
 });

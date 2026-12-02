@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { cn } from "../../lib/utils";
 import {
   activityIconClass,
   activityMetaClass,
@@ -7,7 +8,6 @@ import {
   type ActivityRowState,
 } from "./activity-row-styles";
 import { Icon, type IconName } from "./icon";
-import { cn } from "../../lib/utils";
 
 export type WorkflowProgressAgentState =
   | "queued"
@@ -46,107 +46,120 @@ export interface WorkflowProgressSnapshot {
   agents: readonly WorkflowProgressAgent[];
 }
 
-type WorkflowAgentDisplayState = WorkflowProgressAgentState | "interrupted";
+export type WorkflowStatusPillState =
+  | "queued"
+  | "completed"
+  | "failed"
+  | "cancelled";
 
-interface WorkflowPhaseGroup {
-  agents: WorkflowProgressAgent[];
+type TerminalState = "completed" | "failed" | "cancelled";
+type AgentDisplayState = WorkflowProgressAgentState | "interrupted";
+type StripSegmentState = "done" | "active" | "failed" | "upcoming";
+
+interface PhaseGroup {
   phase: WorkflowProgressPhase | null;
+  agents: WorkflowProgressAgent[];
 }
 
-const ACTIVE_PHASE_SCROLL_OFFSET = 12;
-const PROMPT_STACK_ACTIVE_ROW_CLASS = "shadow-none ring-0";
-const PROMPT_STACK_ACTIVE_ICON_CLASS = "text-foreground";
-const PROMPT_STACK_ACTIVE_TEXT_CLASS = "font-medium text-foreground";
-
-function isSettledAgentState(state: WorkflowProgressAgentState): boolean {
-  return (
-    state === "done" ||
-    state === "failed" ||
-    state === "skipped" ||
-    state === "cancelled"
-  );
+interface WorkflowProgressProps {
+  collapsiblePhases?: boolean;
+  currentPhaseIndex?: number;
+  error?: string | null;
+  onAgentActivate?: (agent: WorkflowProgressAgent) => void;
+  progress: WorkflowProgressSnapshot;
+  settled: boolean;
+  terminalState?: TerminalState;
 }
 
-function deriveAgentDisplayState(
-  agent: WorkflowProgressAgent,
-  workflowSettled: boolean,
-): WorkflowAgentDisplayState {
-  if (workflowSettled && !isSettledAgentState(agent.state)) {
-    return "interrupted";
-  }
-  return agent.state;
-}
+const ACTIVE_PHASE_SCROLL_OFFSET_PX = 12;
 
-const AGENT_STATE_ICON: Record<
-  WorkflowAgentDisplayState,
-  { name: IconName; className: string }
+// [icon, iconClass, activityState, statusTag?]
+const AGENT_VISUALS: Record<
+  AgentDisplayState,
+  readonly [IconName, string, ActivityRowState, string?]
 > = {
-  done: { name: "Check", className: "text-muted-foreground/60" },
-  failed: { name: "X", className: "text-destructive/80" },
-  skipped: { name: "X", className: "text-muted-foreground/45" },
-  cancelled: { name: "Pause", className: "text-muted-foreground/45" },
-  running: { name: "Spinner", className: "animate-spin text-foreground" },
-  queued: { name: "Circle", className: "text-muted-foreground/45" },
-  interrupted: { name: "Circle", className: "text-muted-foreground/45" },
+  done: ["Check", "text-muted-foreground/60", "completed"],
+  failed: ["X", "text-destructive/80", "failed"],
+  skipped: ["X", "text-muted-foreground/45", "completed"],
+  cancelled: ["Pause", "text-muted-foreground/45", "muted", "cancelled"],
+  running: ["Spinner", "animate-spin text-foreground", "active"],
+  queued: ["Circle", "text-muted-foreground/45", "pending", "queued"],
+  interrupted: ["Circle", "text-muted-foreground/45", "muted", "stopped"],
 };
 
-function WorkflowAgentStateIcon({
-  state,
-  className: overrideClassName,
-}: {
-  state: WorkflowAgentDisplayState;
-  className?: string;
-}) {
-  const entry = AGENT_STATE_ICON[state];
-  return (
-    <Icon
-      name={entry.name}
-      className={cn("size-3.5 shrink-0", entry.className, overrideClassName)}
-      aria-hidden="true"
-    />
+const PILL_SPECS: Record<
+  WorkflowStatusPillState,
+  readonly [label: string, className: string, icon: IconName | null]
+> = {
+  queued: ["Queued", "bg-surface-recessed text-muted-foreground", null],
+  completed: ["Complete", "bg-success/10 text-success", "Check"],
+  failed: ["Failed", "bg-destructive/10 text-destructive-text", "X"],
+  cancelled: [
+    "Cancelled",
+    "bg-surface-recessed text-subtle-foreground",
+    "Pause",
+  ],
+};
+
+const STRIP_SEGMENT_CLASS: Record<StripSegmentState, string> = {
+  done: "bg-success/60",
+  active: "animate-pulse bg-foreground",
+  failed: "bg-destructive/70",
+  upcoming: "bg-muted-foreground/20",
+};
+
+const SETTLED_STATES = new Set<WorkflowProgressAgentState>([
+  "done",
+  "failed",
+  "skipped",
+  "cancelled",
+]);
+
+const isSettled = (state: WorkflowProgressAgentState) =>
+  SETTLED_STATES.has(state);
+
+const stackState = (state: ActivityRowState): ActivityRowState =>
+  state === "active" ? "running" : state;
+
+const stackRowClass = (state: ActivityRowState, className?: string) =>
+  activityRowClass(
+    stackState(state),
+    cn(state === "active" && "shadow-none ring-0", className),
   );
+
+const phaseKey = (group: PhaseGroup) =>
+  group.phase ? `phase-${group.phase.index}` : "unphased";
+
+function formatTokens(tokens: number): string {
+  const unit =
+    tokens >= 1_000_000
+      ? ([1_000_000, "m"] as const)
+      : tokens >= 1_000
+        ? ([1_000, "k"] as const)
+        : null;
+  if (!unit) return `${tokens}`;
+  return `${(tokens / unit[0]).toFixed(1).replace(/\.0$/, "")}${unit[1]}`;
 }
 
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, "")}m`;
-  }
-  if (tokens >= 1_000) {
-    return `${(tokens / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
-  }
-  return `${tokens}`;
+function formatDuration(durationMs: number): string {
+  const secs = Math.max(0, Math.round(durationMs / 1_000));
+  if (secs < 60) return `${secs}s`;
+  return `${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, "0")}s`;
 }
 
-function formatCompactDuration(durationMs: number): string {
-  const totalSeconds = Math.max(0, Math.round(durationMs / 1_000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}m${seconds.toString().padStart(2, "0")}s`;
-}
-
-function shortModelName(model: string): string {
-  const match = /^claude-([a-z]+)/.exec(model);
-  return match?.[1] ?? model;
-}
-
-interface WorkflowAgentStats {
-  meta: string;
-  duration: string | null;
-}
-
-function buildAgentStats(
+function formatAgentMeta(
   agent: WorkflowProgressAgent,
-  displayState: WorkflowAgentDisplayState,
-): WorkflowAgentStats {
+  statusTag?: string,
+): string {
+  const shortModel = /^claude-([a-z]+)/.exec(agent.model)?.[1] ?? agent.model;
   const parts =
-    agent.metadata === undefined
-      ? [agent.agentType, shortModelName(agent.model)].filter(
-          (part): part is string => part !== undefined,
-        )
-      : [...agent.metadata];
+    agent.metadata !== undefined
+      ? [...agent.metadata]
+      : [agent.agentType, shortModel].filter(
+          (item): item is string => item !== undefined,
+        );
   if (agent.tokens !== undefined && agent.tokens > 0) {
-    parts.push(`${formatCompactTokens(agent.tokens)} tok`);
+    parts.push(`${formatTokens(agent.tokens)} tok`);
   }
   if (agent.toolCalls !== undefined && agent.toolCalls > 0) {
     parts.push(
@@ -155,249 +168,101 @@ function buildAgentStats(
   }
   if (agent.attempt > 1) parts.push(`attempt ${agent.attempt}`);
   if (agent.cached) parts.push("cached");
-  if (displayState === "queued") parts.push("queued");
-  if (displayState === "interrupted") parts.push("stopped");
-  if (displayState === "cancelled") parts.push("cancelled");
-  return {
-    meta: parts.join(" · "),
-    duration:
-      agent.durationMs === undefined
-        ? null
-        : formatCompactDuration(agent.durationMs),
-  };
+  if (statusTag) parts.push(statusTag);
+  return parts.join(" · ");
 }
 
-function activityStateForAgent(
-  displayState: WorkflowAgentDisplayState,
-): ActivityRowState {
-  switch (displayState) {
-    case "running":
-      return "active";
-    case "done":
-    case "skipped":
-      return "completed";
-    case "cancelled":
-      return "muted";
-    case "failed":
-      return "failed";
-    case "queued":
-      return "pending";
-    case "interrupted":
-      return "muted";
-  }
-}
-
-function promptStackActivityRowClass(
-  state: ActivityRowState,
-  className?: string,
-): string {
-  return activityRowClass(
-    state,
-    cn(state === "active" && PROMPT_STACK_ACTIVE_ROW_CLASS, className),
-  );
-}
-
-function promptStackActivityIconClass(
-  state: ActivityRowState,
-  className?: string,
-): string {
-  if (state === "active") {
-    return cn(PROMPT_STACK_ACTIVE_ICON_CLASS, className);
-  }
-  return activityIconClass(state, className);
-}
-
-function promptStackActivityTextClass(
-  state: ActivityRowState,
-  className?: string,
-): string {
-  if (state === "active") {
-    return cn(PROMPT_STACK_ACTIVE_TEXT_CLASS, className);
-  }
-  return activityTextClass(state, className);
-}
-
-function WorkflowAgentLine({
-  agent,
-  onActivate,
-  promptStack = false,
-  workflowSettled,
-}: {
-  agent: WorkflowProgressAgent;
-  onActivate?: () => void;
-  promptStack?: boolean;
-  workflowSettled: boolean;
-}) {
-  const displayState = deriveAgentDisplayState(agent, workflowSettled);
-  const activityState = activityStateForAgent(displayState);
-  const stats = buildAgentStats(agent, displayState);
-  const content = (
-    <>
-      <WorkflowAgentStateIcon
-        state={displayState}
-        className={
-          promptStack
-            ? displayState === "running"
-              ? undefined
-              : promptStackActivityIconClass(activityState)
-            : undefined
-        }
-      />
-      <span
-        className={
-          promptStack
-            ? promptStackActivityTextClass(
-                activityState,
-                "min-w-0 truncate text-xs no-underline",
-              )
-            : cn(
-                "min-w-0 truncate text-xs",
-                displayState === "running"
-                  ? "text-foreground"
-                  : "text-muted-foreground",
-              )
-        }
-        title={agent.label}
-      >
-        {agent.label}
-      </span>
-      {displayState === "failed" && agent.error ? (
-        <span className="min-w-0 truncate text-xs text-destructive/80">
-          — {agent.error}
-        </span>
-      ) : null}
-      <span className="ml-auto flex shrink-0 items-baseline gap-2">
-        {stats.meta === "" ? null : (
-          <span
-            className="whitespace-nowrap font-mono text-2xs text-subtle-foreground/80"
-            title={stats.meta}
-          >
-            {stats.meta}
-          </span>
-        )}
-        {stats.duration === null ? null : (
-          <span className="min-w-9 whitespace-nowrap text-right text-xs tabular-nums text-subtle-foreground">
-            {stats.duration}
-          </span>
-        )}
-      </span>
-    </>
-  );
-  const className = promptStack
-    ? promptStackActivityRowClass(
-        activityState,
-        cn(
-          "flex min-h-7 w-full min-w-0 items-center gap-2 text-left text-xs",
-          onActivate && "cursor-pointer hover:bg-state-hover",
-        ),
-      )
-    : cn(
-        "flex min-w-0 items-center gap-2 px-2 py-0.5 text-left",
-        onActivate && "w-full cursor-pointer rounded hover:bg-state-hover",
-      );
-  return onActivate ? (
-    <button type="button" className={className} onClick={onActivate}>
-      {content}
-    </button>
-  ) : (
-    <div className={className}>{content}</div>
-  );
-}
-
-function groupAgentsByPhase(
+function partitionAgentsByPhase(
   phases: readonly WorkflowProgressPhase[],
   agents: readonly WorkflowProgressAgent[],
-): WorkflowPhaseGroup[] {
-  const groups: WorkflowPhaseGroup[] = [];
-  const byIndex = new Map<number, WorkflowPhaseGroup>();
-  for (const phase of phases) {
-    const group: WorkflowPhaseGroup = { phase, agents: [] };
-    groups.push(group);
-    byIndex.set(phase.index, group);
-  }
+): PhaseGroup[] {
+  const byPhase = new Map<number, PhaseGroup>();
+  const groups = phases.map((phase) => {
+    const group: PhaseGroup = { phase, agents: [] };
+    byPhase.set(phase.index, group);
+    return group;
+  });
   const unphased: WorkflowProgressAgent[] = [];
   for (const agent of agents) {
-    const group =
-      agent.phaseIndex !== undefined ? byIndex.get(agent.phaseIndex) : null;
-    if (group) group.agents.push(agent);
-    else unphased.push(agent);
+    const target =
+      agent.phaseIndex !== undefined
+        ? byPhase.get(agent.phaseIndex)
+        : undefined;
+    (target ? target.agents : unphased).push(agent);
   }
   if (unphased.length > 0) groups.push({ phase: null, agents: unphased });
   return groups;
 }
 
-function phaseProgressLabel(agents: readonly WorkflowProgressAgent[]): string {
+function formatPhaseCount(agents: readonly WorkflowProgressAgent[]): string {
   if (agents.length === 0) return "not started";
-  const settled = agents.filter((agent) =>
-    isSettledAgentState(agent.state),
-  ).length;
-  return `${settled}/${agents.length}`;
+  return `${agents.filter((a) => isSettled(a.state)).length}/${agents.length}`;
 }
 
-function groupKey(group: WorkflowPhaseGroup): string {
-  return group.phase ? `phase-${group.phase.index}` : "unphased";
-}
-
-function activePhaseKey(
-  groups: readonly WorkflowPhaseGroup[],
+function resolveActivePhaseKey(
+  groups: readonly PhaseGroup[],
   currentPhaseIndex?: number,
 ): string | null {
-  if (currentPhaseIndex !== undefined) {
-    const current = groups.find(
-      (group) => group.phase?.index === currentPhaseIndex,
+  const pick =
+    (currentPhaseIndex !== undefined
+      ? groups.find((g) => g.phase?.index === currentPhaseIndex)
+      : undefined) ??
+    groups.find((g) => g.agents.some((a) => a.state === "running")) ??
+    groups.find(
+      (g) => g.agents.length > 0 && !g.agents.every((a) => isSettled(a.state)),
     );
-    if (current) return groupKey(current);
-  }
-  const running = groups.find((group) =>
-    group.agents.some((agent) => agent.state === "running"),
-  );
-  if (running) return groupKey(running);
-  const inFlight = groups.find(
-    (group) =>
-      group.agents.length > 0 &&
-      !group.agents.every((agent) => isSettledAgentState(agent.state)),
-  );
-  if (inFlight) return groupKey(inFlight);
+  if (pick) return phaseKey(pick);
   for (let i = groups.length - 1; i >= 0; i--) {
     const group = groups[i];
-    if (group && group.agents.length > 0) return groupKey(group);
+    if (group && group.agents.length > 0) return phaseKey(group);
   }
   return null;
 }
 
-function activityStateForPhase({
-  group,
-  isActive,
-  terminalState,
-  workflowSettled,
-}: {
-  group: WorkflowPhaseGroup;
-  isActive: boolean;
-  terminalState?: "completed" | "failed" | "cancelled";
-  workflowSettled: boolean;
-}): ActivityRowState {
-  if (isActive && !workflowSettled) return "active";
-  if (group.agents.some((agent) => agent.state === "failed")) return "failed";
-  if (isActive && workflowSettled && terminalState !== undefined) {
-    if (terminalState === "completed") return "completed";
-    if (terminalState === "failed") return "failed";
-    return "muted";
+function resolvePhaseActivityState(
+  group: PhaseGroup,
+  isActive: boolean,
+  settled: boolean,
+  terminalState?: TerminalState,
+): ActivityRowState {
+  if (isActive && !settled) return "active";
+  if (group.agents.some((a) => a.state === "failed")) return "failed";
+  if (isActive && settled && terminalState !== undefined) {
+    return terminalState === "cancelled" ? "muted" : terminalState;
   }
-  if (group.agents.some((agent) => agent.state === "cancelled")) {
-    return "muted";
-  }
+  if (group.agents.some((a) => a.state === "cancelled")) return "muted";
   if (
     group.agents.length > 0 &&
-    group.agents.every((agent) => isSettledAgentState(agent.state))
+    group.agents.every((a) => isSettled(a.state))
   ) {
     return "completed";
   }
-  if (group.agents.length === 0) return "muted";
-  return "pending";
+  return group.agents.length === 0 ? "muted" : "pending";
 }
 
-function PhaseCompletedBadge({ visible }: { visible: boolean }) {
-  if (!visible) return null;
+function resolveStripSegmentState(
+  group: PhaseGroup,
+  isCurrent: boolean,
+  settled: boolean,
+): StripSegmentState {
+  if (group.agents.some((a) => a.state === "failed")) return "failed";
+  const total = group.agents.length;
+  const settledCount = group.agents.filter((a) => isSettled(a.state)).length;
+  if (total > 0 && settledCount === total && (settled || !isCurrent)) {
+    return "done";
+  }
+  if (
+    (isCurrent && !settled) ||
+    group.agents.some((a) => a.state === "running") ||
+    settledCount > 0
+  ) {
+    return "active";
+  }
+  return settled && total > 0 ? "done" : "upcoming";
+}
+
+function CompletedCheck({ show }: { show: boolean }) {
+  if (!show) return null;
   return (
     <Icon
       name="CircleCheck"
@@ -407,239 +272,279 @@ function PhaseCompletedBadge({ visible }: { visible: boolean }) {
   );
 }
 
-function isPhaseCompleted(group: WorkflowPhaseGroup): boolean {
-  return (
-    group.agents.length > 0 &&
-    group.agents.every((agent) => agent.state === "done")
-  );
-}
-
-function StaticPhaseGroup({
-  group,
+function AgentRows({
+  agents,
   onAgentActivate,
-  workflowSettled,
+  promptStack,
+  settled,
 }: {
-  group: WorkflowPhaseGroup;
+  agents: readonly WorkflowProgressAgent[];
   onAgentActivate?: (agent: WorkflowProgressAgent) => void;
-  workflowSettled: boolean;
+  promptStack: boolean;
+  settled: boolean;
 }) {
-  const agentLines = group.agents.map((agent) => (
-    <WorkflowAgentLine
-      key={agent.id ?? agent.index}
-      agent={agent}
-      onActivate={
-        onAgentActivate === undefined || !agent.actionable
-          ? undefined
-          : () => onAgentActivate(agent)
-      }
-      workflowSettled={workflowSettled}
-    />
-  ));
-  if (!group.phase) return <div>{agentLines}</div>;
-  const completed = isPhaseCompleted(group);
-  return (
-    <div>
-      <div className="flex items-center gap-2 px-2 py-0.5">
-        <span
+  return agents.map((agent) => {
+    const displayState: AgentDisplayState =
+      settled && !isSettled(agent.state) ? "interrupted" : agent.state;
+    const [icon, baseIconClass, activityState, tag] =
+      AGENT_VISUALS[displayState];
+    const rowState = stackState(activityState);
+    const metaText = formatAgentMeta(agent, tag);
+    const duration =
+      agent.durationMs !== undefined ? formatDuration(agent.durationMs) : null;
+    const onActivate =
+      onAgentActivate && agent.actionable
+        ? () => onAgentActivate(agent)
+        : undefined;
+
+    const className = promptStack
+      ? stackRowClass(
+          activityState,
+          cn(
+            "flex min-h-7 w-full min-w-0 items-center gap-2 text-left text-xs",
+            onActivate && "cursor-pointer hover:bg-state-hover",
+          ),
+        )
+      : cn(
+          "flex min-w-0 items-center gap-2 px-2 py-0.5 text-left",
+          onActivate && "w-full cursor-pointer rounded hover:bg-state-hover",
+        );
+
+    const content = (
+      <>
+        <Icon
+          name={icon}
           className={cn(
-            "text-xs font-medium",
-            completed ? "text-subtle-foreground" : "text-foreground",
+            "size-3.5 shrink-0",
+            baseIconClass,
+            promptStack &&
+              displayState !== "running" &&
+              activityIconClass(rowState),
           )}
+          aria-hidden="true"
+        />
+        <span
+          className={
+            promptStack
+              ? activityTextClass(
+                  rowState,
+                  "min-w-0 truncate text-xs no-underline",
+                )
+              : cn(
+                  "min-w-0 truncate text-xs",
+                  displayState === "running"
+                    ? "text-foreground"
+                    : "text-muted-foreground",
+                )
+          }
+          title={agent.label}
         >
-          {group.phase.title}
+          {agent.label}
         </span>
-        <span className="text-xs tabular-nums text-subtle-foreground">
-          {phaseProgressLabel(group.agents)}
+        {displayState === "failed" && agent.error ? (
+          <span className="min-w-0 truncate text-xs text-destructive/80">
+            — {agent.error}
+          </span>
+        ) : null}
+        <span className="ml-auto flex shrink-0 items-baseline gap-2">
+          {metaText ? (
+            <span
+              className="whitespace-nowrap font-mono text-2xs text-subtle-foreground/80"
+              title={metaText}
+            >
+              {metaText}
+            </span>
+          ) : null}
+          {duration !== null ? (
+            <span className="min-w-9 whitespace-nowrap text-right text-xs tabular-nums text-subtle-foreground">
+              {duration}
+            </span>
+          ) : null}
         </span>
-        <PhaseCompletedBadge visible={completed} />
+      </>
+    );
+
+    const key = agent.id ?? agent.index;
+    return onActivate ? (
+      <button
+        key={key}
+        type="button"
+        className={className}
+        onClick={onActivate}
+      >
+        {content}
+      </button>
+    ) : (
+      <div key={key} className={className}>
+        {content}
       </div>
-      {agentLines}
-    </div>
-  );
+    );
+  });
 }
 
-function CollapsiblePhaseSection({
+function CollapsiblePhase({
   group,
   expanded,
   isActive,
   onAgentActivate,
   onToggle,
+  settled,
   terminalState,
-  workflowSettled,
-}: {
-  group: WorkflowPhaseGroup;
+}: Pick<
+  WorkflowProgressProps,
+  "onAgentActivate" | "settled" | "terminalState"
+> & {
+  group: PhaseGroup;
   expanded: boolean;
   isActive: boolean;
-  onAgentActivate?: (agent: WorkflowProgressAgent) => void;
   onToggle: () => void;
-  terminalState?: "completed" | "failed" | "cancelled";
-  workflowSettled: boolean;
 }) {
-  const ref = useRef<HTMLDivElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
     if (!isActive) return;
-    const element = ref.current;
-    const scroller = element?.closest("[data-detail-scroll-area]");
-    if (element && scroller instanceof HTMLElement) {
+    const el = containerRef.current;
+    const scroller = el?.closest("[data-detail-scroll-area]");
+    if (el && scroller instanceof HTMLElement) {
       scroller.scrollTop +=
-        element.getBoundingClientRect().top -
+        el.getBoundingClientRect().top -
         scroller.getBoundingClientRect().top -
-        ACTIVE_PHASE_SCROLL_OFFSET;
+        ACTIVE_PHASE_SCROLL_OFFSET_PX;
     }
   }, [isActive]);
 
-  const agentLines = group.agents.map((agent) => (
-    <WorkflowAgentLine
-      key={agent.id ?? agent.index}
-      agent={agent}
-      onActivate={
-        onAgentActivate === undefined || !agent.actionable
-          ? undefined
-          : () => onAgentActivate(agent)
-      }
-      promptStack
-      workflowSettled={workflowSettled}
-    />
-  ));
   if (!group.phase) {
     return (
-      <div ref={ref} className="flex min-w-0 flex-col">
-        {agentLines}
+      <div ref={containerRef} className="flex min-w-0 flex-col">
+        <AgentRows
+          agents={group.agents}
+          onAgentActivate={onAgentActivate}
+          promptStack
+          settled={settled}
+        />
       </div>
     );
   }
 
-  const progress = phaseProgressLabel(group.agents);
-  const activityState = activityStateForPhase({
+  const activityState = resolvePhaseActivityState(
     group,
     isActive,
+    settled,
     terminalState,
-    workflowSettled,
-  });
-  if (group.agents.length === 0) {
-    return (
-      <div
-        ref={ref}
-        className={cn(
-          "flex items-center gap-1.5",
-          promptStackActivityRowClass(activityState),
+  );
+  const rowState = stackState(activityState);
+  const hasAgents = group.agents.length > 0;
+  const headerContent = (
+    <>
+      {hasAgents ? (
+        <Icon
+          name="ChevronDown"
+          className={cn(
+            "size-3 shrink-0 text-subtle-foreground transition-transform duration-200",
+            !expanded && "-rotate-90",
+            activityIconClass(rowState),
+          )}
+          aria-hidden="true"
+        />
+      ) : (
+        <span className="size-3 shrink-0" aria-hidden="true" />
+      )}
+      <span
+        className={activityTextClass(
+          rowState,
+          "text-xs font-medium no-underline",
         )}
       >
-        <span className="size-3 shrink-0" aria-hidden="true" />
-        <span
-          className={promptStackActivityTextClass(
-            activityState,
-            "text-xs font-medium no-underline",
-          )}
-        >
-          {group.phase.title}
-        </span>
-        <span
-          className={cn(
-            "text-xs tabular-nums",
-            activityMetaClass(activityState),
-          )}
-        >
-          {progress}
-        </span>
-        <PhaseCompletedBadge visible={activityState === "completed"} />
+        {group.phase.title}
+      </span>
+      <span
+        className={cn("text-xs tabular-nums", activityMetaClass(activityState))}
+      >
+        {formatPhaseCount(group.agents)}
+      </span>
+      <CompletedCheck show={activityState === "completed"} />
+    </>
+  );
+
+  if (!hasAgents) {
+    return (
+      <div
+        ref={containerRef}
+        className={cn(
+          "flex items-center gap-1.5",
+          stackRowClass(activityState),
+        )}
+      >
+        {headerContent}
       </div>
     );
   }
 
   return (
-    <div ref={ref}>
+    <div ref={containerRef}>
       <button
         type="button"
         aria-expanded={expanded}
         onClick={onToggle}
         className={cn(
           "flex w-full items-center gap-1.5 text-left transition-colors hover:bg-state-hover",
-          promptStackActivityRowClass(activityState),
+          stackRowClass(activityState),
         )}
       >
-        <Icon
-          name="ChevronDown"
-          className={cn(
-            "size-3 shrink-0 text-subtle-foreground transition-transform duration-200",
-            !expanded && "-rotate-90",
-            promptStackActivityIconClass(activityState),
-          )}
-          aria-hidden="true"
-        />
-        <span
-          className={promptStackActivityTextClass(
-            activityState,
-            "text-xs font-medium no-underline",
-          )}
-        >
-          {group.phase.title}
-        </span>
-        <span
-          className={cn(
-            "text-xs tabular-nums",
-            activityMetaClass(activityState),
-          )}
-        >
-          {progress}
-        </span>
-        <PhaseCompletedBadge visible={activityState === "completed"} />
+        {headerContent}
       </button>
       {expanded ? (
-        <div className="mt-1 flex min-w-0 flex-col">{agentLines}</div>
+        <div className="mt-1 flex min-w-0 flex-col">
+          <AgentRows
+            agents={group.agents}
+            onAgentActivate={onAgentActivate}
+            promptStack
+            settled={settled}
+          />
+        </div>
       ) : null}
     </div>
   );
 }
 
-function CollapsiblePhaseGroups({
+function CollapsiblePhaseList({
   currentPhaseIndex,
   groups,
   onAgentActivate,
+  settled,
   terminalState,
-  workflowSettled,
-}: {
-  currentPhaseIndex?: number;
-  groups: readonly WorkflowPhaseGroup[];
-  onAgentActivate?: (agent: WorkflowProgressAgent) => void;
-  terminalState?: "completed" | "failed" | "cancelled";
-  workflowSettled: boolean;
-}) {
-  const activeKey = activePhaseKey(groups, currentPhaseIndex);
-  const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(
+}: Pick<
+  WorkflowProgressProps,
+  "currentPhaseIndex" | "onAgentActivate" | "settled" | "terminalState"
+> & { groups: readonly PhaseGroup[] }) {
+  const activeKey = resolveActivePhaseKey(groups, currentPhaseIndex);
+  const [manualOpen, setManualOpen] = useState<ReadonlyMap<string, boolean>>(
     () => new Map(),
   );
-  const defaultExpanded = (key: string, group: WorkflowPhaseGroup): boolean =>
-    workflowSettled
-      ? group.agents.some(
-          (agent) => agent.state !== "done" && agent.state !== "skipped",
-        )
-      : group.agents.some(
-          (agent) =>
-            !isSettledAgentState(agent.state) || agent.state === "failed",
-        );
-  const isExpanded = (key: string, group: WorkflowPhaseGroup): boolean =>
-    overrides.get(key) ?? defaultExpanded(key, group);
-  const toggle = (key: string, group: WorkflowPhaseGroup) =>
-    setOverrides((current) => {
-      const wasExpanded = current.get(key) ?? defaultExpanded(key, group);
-      const next = new Map(current);
-      next.set(key, !wasExpanded);
-      return next;
-    });
+
+  const isOpenByDefault = (group: PhaseGroup): boolean =>
+    settled
+      ? group.agents.some((a) => a.state !== "done" && a.state !== "skipped")
+      : group.agents.some((a) => !isSettled(a.state) || a.state === "failed");
 
   return groups.map((group) => {
-    const key = groupKey(group);
+    const key = phaseKey(group);
     return (
-      <CollapsiblePhaseSection
+      <CollapsiblePhase
         key={key}
         group={group}
-        expanded={isExpanded(key, group)}
+        expanded={manualOpen.get(key) ?? isOpenByDefault(group)}
         isActive={key === activeKey}
         onAgentActivate={onAgentActivate}
-        onToggle={() => toggle(key, group)}
+        onToggle={() =>
+          setManualOpen((prev) => {
+            const next = new Map(prev);
+            next.set(key, !(prev.get(key) ?? isOpenByDefault(group)));
+            return next;
+          })
+        }
+        settled={settled}
         terminalState={terminalState}
-        workflowSettled={workflowSettled}
       />
     );
   });
@@ -653,16 +558,9 @@ export function WorkflowProgress({
   progress,
   settled,
   terminalState,
-}: {
-  collapsiblePhases?: boolean;
-  currentPhaseIndex?: number;
-  error?: string | null;
-  onAgentActivate?: (agent: WorkflowProgressAgent) => void;
-  progress: WorkflowProgressSnapshot;
-  settled: boolean;
-  terminalState?: "completed" | "failed" | "cancelled";
-}) {
-  const groups = groupAgentsByPhase(progress.phases, progress.agents);
+}: WorkflowProgressProps) {
+  const groups = partitionAgentsByPhase(progress.phases, progress.agents);
+
   return (
     <div
       className={cn(
@@ -671,22 +569,47 @@ export function WorkflowProgress({
       )}
     >
       {collapsiblePhases ? (
-        <CollapsiblePhaseGroups
+        <CollapsiblePhaseList
           currentPhaseIndex={currentPhaseIndex}
           groups={groups}
           onAgentActivate={onAgentActivate}
+          settled={settled}
           terminalState={terminalState}
-          workflowSettled={settled}
         />
       ) : (
-        groups.map((group) => (
-          <StaticPhaseGroup
-            key={groupKey(group)}
-            group={group}
-            onAgentActivate={onAgentActivate}
-            workflowSettled={settled}
-          />
-        ))
+        groups.map((group) => {
+          const rows = (
+            <AgentRows
+              agents={group.agents}
+              onAgentActivate={onAgentActivate}
+              promptStack={false}
+              settled={settled}
+            />
+          );
+          if (!group.phase) return <div key={phaseKey(group)}>{rows}</div>;
+          const allDone =
+            group.agents.length > 0 &&
+            group.agents.every((a) => a.state === "done");
+          return (
+            <div key={phaseKey(group)}>
+              <div className="flex items-center gap-2 px-2 py-0.5">
+                <span
+                  className={cn(
+                    "text-xs font-medium",
+                    allDone ? "text-subtle-foreground" : "text-foreground",
+                  )}
+                >
+                  {group.phase.title}
+                </span>
+                <span className="text-xs tabular-nums text-subtle-foreground">
+                  {formatPhaseCount(group.agents)}
+                </span>
+                <CompletedCheck show={allDone} />
+              </div>
+              {rows}
+            </div>
+          );
+        })
       )}
       {error ? (
         <div className="px-2 py-0.5 text-xs text-destructive/80">{error}</div>
@@ -695,38 +618,6 @@ export function WorkflowProgress({
   );
 }
 
-export type WorkflowStatusPillState =
-  | "queued"
-  | "completed"
-  | "failed"
-  | "cancelled";
-
-const STATUS_PILL: Record<
-  WorkflowStatusPillState,
-  { label: string; className: string; icon: IconName | null }
-> = {
-  queued: {
-    label: "Queued",
-    className: "bg-surface-recessed text-muted-foreground",
-    icon: null,
-  },
-  completed: {
-    label: "Complete",
-    className: "bg-success/10 text-success",
-    icon: "Check",
-  },
-  failed: {
-    label: "Failed",
-    className: "bg-destructive/10 text-destructive-text",
-    icon: "X",
-  },
-  cancelled: {
-    label: "Cancelled",
-    className: "bg-surface-recessed text-subtle-foreground",
-    icon: "Pause",
-  },
-};
-
 export function WorkflowStatusPill({
   state,
   className,
@@ -734,64 +625,27 @@ export function WorkflowStatusPill({
   state: WorkflowStatusPillState;
   className?: string;
 }) {
-  const entry = STATUS_PILL[state];
+  const [label, toneClass, icon] = PILL_SPECS[state];
   return (
     <span
       className={cn(
         "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-2xs font-medium",
-        entry.className,
+        toneClass,
         className,
       )}
     >
-      {entry.icon === null ? (
+      {icon ? (
+        <Icon name={icon} className="size-3 shrink-0" aria-hidden="true" />
+      ) : (
         <span
           className="size-1.5 shrink-0 rounded-full bg-muted-foreground/50"
           aria-hidden="true"
         />
-      ) : (
-        <Icon
-          name={entry.icon}
-          className="size-3 shrink-0"
-          aria-hidden="true"
-        />
       )}
-      {entry.label}
+      {label}
     </span>
   );
 }
-
-type PhaseStripSegmentState = "done" | "active" | "failed" | "upcoming";
-
-function phaseStripSegmentState(
-  group: WorkflowPhaseGroup,
-  isCurrent: boolean,
-  workflowSettled: boolean,
-): PhaseStripSegmentState {
-  if (group.agents.some((agent) => agent.state === "failed")) return "failed";
-  const total = group.agents.length;
-  const settled = group.agents.filter((agent) =>
-    isSettledAgentState(agent.state),
-  ).length;
-  if (total > 0 && settled === total && (workflowSettled || !isCurrent)) {
-    return "done";
-  }
-  if (
-    (isCurrent && !workflowSettled) ||
-    group.agents.some((agent) => agent.state === "running") ||
-    settled > 0
-  ) {
-    return "active";
-  }
-  if (workflowSettled && total > 0) return "done";
-  return "upcoming";
-}
-
-const PHASE_STRIP_SEGMENT_CLASS: Record<PhaseStripSegmentState, string> = {
-  done: "bg-success/60",
-  active: "animate-pulse bg-foreground",
-  failed: "bg-destructive/70",
-  upcoming: "bg-muted-foreground/20",
-};
 
 export function WorkflowPhaseStrip({
   progress,
@@ -804,12 +658,15 @@ export function WorkflowPhaseStrip({
   settled: boolean;
   className?: string;
 }) {
-  const groups = groupAgentsByPhase(progress.phases, progress.agents).filter(
-    (group): group is WorkflowPhaseGroup & { phase: WorkflowProgressPhase } =>
-      group.phase !== null,
+  const groups = partitionAgentsByPhase(
+    progress.phases,
+    progress.agents,
+  ).filter(
+    (g): g is PhaseGroup & { phase: WorkflowProgressPhase } => g.phase !== null,
   );
   if (groups.length === 0) return null;
-  const runningKey = activePhaseKey(groups, currentPhaseIndex);
+  const activeKey = resolveActivePhaseKey(groups, currentPhaseIndex);
+
   return (
     <div
       className={cn("flex gap-1", className)}
@@ -821,10 +678,10 @@ export function WorkflowPhaseStrip({
           key={group.phase.index}
           className={cn(
             "h-[3px] min-w-1 flex-1 rounded-full",
-            PHASE_STRIP_SEGMENT_CLASS[
-              phaseStripSegmentState(
+            STRIP_SEGMENT_CLASS[
+              resolveStripSegmentState(
                 group,
-                groupKey(group) === runningKey,
+                phaseKey(group) === activeKey,
                 settled,
               )
             ],

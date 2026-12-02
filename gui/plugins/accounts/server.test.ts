@@ -145,6 +145,81 @@ it.each([
   );
 });
 
+// Another login sits in the file agy reads an added account's login from, so turns run on This Mac's own login. Its
+// limit is This Mac's, and no limited thread is said to continue on the account it can't run on (#3171).
+it("an Antigravity login that can't be put in place never takes This Mac's limit or a switch", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  vi.stubEnv("HOME", dataDir);
+  try {
+    const retries: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        threads: {
+          get: async ({ threadId }: { threadId: string }) =>
+            makeThreadResponse({
+              id: threadId,
+              providerId: "acp-antigravity",
+              executionTarget: "local",
+            }),
+          retry: async (args: unknown) => void retries.push(args),
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    const login = (grant: string) =>
+      JSON.stringify({ token: { access_token: "fake", refresh_token: grant } });
+    const file = (home: string) =>
+      path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    const added = file(
+      path.join(dataDir, "plugins", "accounts", "antigravity", "b"),
+    );
+    await fs.mkdir(path.dirname(added), { recursive: true });
+    await fs.writeFile(added, login("b"));
+    await bb.storage.kv.set("accounts:v1", [
+      { ...account("b"), provider: "acp-antigravity" },
+    ]);
+    await bb.storage.kv.set("order:v1", { "acp-antigravity": ["local", "b"] });
+    await plugin(bb);
+    const turn = (threadId: string) =>
+      harness.resolveProviderEnv("acp-antigravity", {
+        threadId,
+        projectId: "p",
+        hostId: "h",
+      });
+    const limit = (threadId: string) =>
+      harness.emitThreadEvent(
+        "turn.failed",
+        makeTurnFailedEvent({
+          threadId,
+          errorInfo: {
+            category: "rate-limit",
+            providerCode: null,
+            httpStatusCode: null,
+          },
+        }),
+      );
+    // "early" began on This Mac before the switch to b; "late" begins after another login took b's place.
+    await turn("early");
+    await harness.callRpc("accounts.use", {
+      provider: "acp-antigravity",
+      id: "b",
+    });
+    await fs.writeFile(file(dataDir), login("other"));
+    expect(await turn("late")).toEqual([]);
+    await limit("late");
+    await limit("early");
+    expect(Object.keys((await bb.storage.kv.get("limits:v1")) ?? {})).toEqual([
+      "acp-antigravity:local",
+    ]);
+    expect(retries).toEqual([]);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 // Each Keychain call takes 2 s: the MCP sign-in copy makes up to 4, past the env's 5 s deadline.
 it(
   "a slow Keychain never holds up the account's CLAUDE_CONFIG_DIR",

@@ -4,7 +4,7 @@ Schedule flags:
 --cron <expr>                  Recurring 5-field cron expression
 --timezone <tz>                IANA timezone for --cron
 --at <datetime>                One-shot run time, preferably ISO 8601
---in <duration>                One-shot delay, e.g. 30s, 5m, 2h, 1d
+--in <duration>                One-shot delay, e.g. 5m, 2h, 24h
 ```
 
 Agent mode flags:

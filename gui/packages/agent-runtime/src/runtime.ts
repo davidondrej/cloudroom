@@ -413,6 +413,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       threadEventGrammar.clearThread(threadId);
     },
     onStderr: options.onStderr,
+    onWarning: options.onWarning,
     skillRoots,
     workspacePath: options.workspacePath,
   });

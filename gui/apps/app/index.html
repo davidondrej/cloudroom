@@ -49,24 +49,38 @@
       (function () {
         // One-time migration of legacy localStorage keys (bb.* -> room.*, bb-tasks:* -> room-tasks:*).
         try {
-          var legacyKeys = [];
-          for (var i = 0; i < localStorage.length; i++) {
-            var k = localStorage.key(i);
-            if (k && (k.indexOf("bb.") === 0 || k.indexOf("bb-tasks:") === 0)) {
-              legacyKeys.push(k);
+          if (!localStorage.getItem("room.storageMigrated.v1")) {
+            var legacyKeys = [];
+            var staleFailedKeys = [];
+            for (var i = 0; i < localStorage.length; i++) {
+              var k = localStorage.key(i);
+              if (!k) continue;
+              if (k.indexOf("bb.") === 0 || k.indexOf("bb-tasks:") === 0) {
+                legacyKeys.push(k);
+              } else if (k.indexOf("room.failed-messages:") === 0) {
+                staleFailedKeys.push(k);
+              }
             }
-          }
-          for (var j = 0; j < legacyKeys.length; j++) {
-            var oldKey = legacyKeys[j];
-            var newKey =
-              oldKey.indexOf("bb.") === 0
-                ? "room." + oldKey.slice(3)
-                : "room-tasks:" + oldKey.slice(9);
-            if (localStorage.getItem(newKey) === null) {
-              var val = localStorage.getItem(oldKey);
-              if (val !== null) localStorage.setItem(newKey, val);
+            for (var s = 0; s < staleFailedKeys.length; s++) {
+              try {
+                localStorage.removeItem(staleFailedKeys[s]);
+              } catch {}
             }
-            localStorage.removeItem(oldKey);
+            for (var j = 0; j < legacyKeys.length; j++) {
+              var oldKey = legacyKeys[j];
+              var newKey =
+                oldKey.indexOf("bb.") === 0
+                  ? "room." + oldKey.slice(3)
+                  : "room-tasks:" + oldKey.slice(9);
+              try {
+                var val = localStorage.getItem(oldKey);
+                localStorage.removeItem(oldKey);
+                if (val !== null) localStorage.setItem(newKey, val);
+              } catch {}
+            }
+            try {
+              localStorage.setItem("room.storageMigrated.v1", "1");
+            } catch {}
           }
         } catch {}
         var dev = "%MODE%" === "development";

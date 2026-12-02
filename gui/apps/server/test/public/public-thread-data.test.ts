@@ -304,6 +304,68 @@ describe("public thread data routes", () => {
     });
   });
 
+  it("lists and shows a thread's last event time apart from its status time (#3294)", async () => {
+    await withTestHarness(async (harness) => {
+      const { project, thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      const quiet = seedThread(harness.deps, { projectId: project.id });
+      const cloud = seedThread(harness.deps, { projectId: project.id });
+      harness.db
+        .update(threads)
+        .set({ executionTarget: "cloud" })
+        .where(eq(threads.id, cloud.id))
+        .run();
+      harness.db
+        .update(threads)
+        .set({ updatedAt: 1_000 })
+        .where(eq(threads.id, thread.id))
+        .run();
+      seedEvent(harness.deps, {
+        createdAt: 5_000,
+        data: { providerThreadId: "provider-1" },
+        scope: turnScope("turn-1"),
+        sequence: 1,
+        threadId: thread.id,
+        type: "turn/started",
+      });
+      // An older event appended after it does not hide the newer time.
+      seedEvent(harness.deps, {
+        createdAt: 3_000,
+        data: { providerThreadId: "provider-1" },
+        scope: turnScope("turn-0"),
+        sequence: 2,
+        threadId: thread.id,
+        type: "turn/started",
+      });
+      seedEvent(harness.deps, {
+        createdAt: 9_000,
+        data: { providerThreadId: "provider-2" },
+        scope: turnScope("turn-2"),
+        sequence: 1,
+        threadId: cloud.id,
+        type: "turn/started",
+      });
+
+      const listed = z
+        .array(threadSchema)
+        .parse(await readJson(await harness.app.request("/api/v1/threads")));
+      const shown = threadSchema.parse(
+        await readJson(
+          await harness.app.request(`/api/v1/threads/${thread.id}`),
+        ),
+      );
+      expect(listed.find((row) => row.id === thread.id)).toMatchObject({
+        updatedAt: 1_000,
+        lastActivityAt: 5_000,
+      });
+      expect(listed.find((row) => row.id === quiet.id)?.lastActivityAt).toBeNull();
+      // Cloud threads get none, as before: a Cloud replay can bury the newest time.
+      expect(listed.find((row) => row.id === cloud.id)?.lastActivityAt).toBeNull();
+      expect(shown).toMatchObject({ updatedAt: 1_000, lastActivityAt: 5_000 });
+    });
+  });
+
   it("allows creating or assigning a hidden thread in a section", async () => {
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps);
@@ -4777,6 +4839,140 @@ describe("public thread data routes", () => {
     });
   });
 
+  it("returns compact item rows without output, diff or reasoning bodies", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness);
+      const items = [
+        {
+          type: "commandExecution",
+          id: "cmd",
+          command: "npm test",
+          cwd: "/w",
+          status: "failed",
+          approvalStatus: null,
+          aggregatedOutput: "x".repeat(40_000),
+          exitCode: 1,
+        },
+        {
+          type: "fileChange",
+          id: "fc",
+          status: "completed",
+          approvalStatus: null,
+          changes: [
+            {
+              path: "a.ts",
+              kind: "update",
+              diff: "@@ -1 +1,2 @@\n-old\n+new\n+more",
+            },
+          ],
+        },
+        { type: "reasoning", id: "r", summary: ["think"], content: ["deep"] },
+        { type: "agentMessage", id: "msg", text: "excluded" },
+      ];
+      items.forEach((item, index) =>
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId: "provider-thread-1",
+          scope: turnScope("turn-1"),
+          sequence: index + 1,
+          type: "item/completed",
+          data: { item },
+        }),
+      );
+
+      const response = await harness.app.request(
+        `/api/v1/threads/${thread.id}/events?types=item%2Fcompleted&itemKinds=commandExecution%2CfileChange%2Creasoning&compact=true`,
+      );
+      expect(response.status).toBe(200);
+      const rows = (await readJson(response)) as {
+        data: { item: Record<string, unknown> };
+      }[];
+      expect(rows.map((row) => row.data.item)).toEqual([
+        {
+          type: "commandExecution",
+          id: "cmd",
+          command: "npm test",
+          cwd: "/w",
+          status: "failed",
+          approvalStatus: null,
+          exitCode: 1,
+          truncation: expect.any(Object),
+        },
+        {
+          type: "fileChange",
+          id: "fc",
+          status: "completed",
+          approvalStatus: null,
+          changes: [
+            {
+              path: "a.ts",
+              kind: "update",
+              diffStats: { added: 2, removed: 1 },
+            },
+          ],
+        },
+        { type: "reasoning", id: "r", summary: [], content: [] },
+      ]);
+    });
+  });
+
+  it("matches item kinds on parsed Cloud tool calls across filtered pages", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedThreadFixture(harness);
+      // 150 non-matching tool calls push the read-ahead past full pages.
+      const mcp = Array<string>(150).fill("mcp__docs__search");
+      ["Bash", ...mcp, "Bash"].forEach((tool, index) =>
+        seedStoredEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId: "provider-thread-1",
+          scope: turnScope("turn-1"),
+          itemId: `tool-${index}`,
+          itemKind: "toolCall",
+          sequence: index + 1,
+          type: "item/completed",
+          data: {
+            item: {
+              type: "toolCall",
+              id: `tool-${index}`,
+              tool,
+              arguments: { command: "ls" },
+              status: "completed",
+            },
+          },
+        }),
+      );
+      const read = async (query: string) => {
+        const response = await harness.app.request(
+          `/api/v1/threads/${thread.id}/events?${query}`,
+        );
+        expect(response.status).toBe(200);
+        const rows = (await readJson(response)) as {
+          seq: number;
+          data: { item: { type: string } };
+        }[];
+        return rows.map((row) => [row.seq, row.data.item.type]);
+      };
+
+      const commands = "itemKinds=commandExecution&limit=1";
+      await expect(read(commands)).resolves.toEqual([[1, "commandExecution"]]);
+      await expect(read(`${commands}&afterSeq=1`)).resolves.toEqual([
+        [152, "commandExecution"],
+      ]);
+      await expect(read(`${commands}&order=desc`)).resolves.toEqual([
+        [152, "commandExecution"],
+      ]);
+      await expect(
+        read(`${commands}&order=desc&beforeSeq=152`),
+      ).resolves.toEqual([[1, "commandExecution"]]);
+      await expect(read("itemKinds=toolCall&limit=2")).resolves.toEqual([
+        [2, "toolCall"],
+        [3, "toolCall"],
+      ]);
+    });
+  });
+
   it("rejects thread event list pages above the public limit", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness);
@@ -4809,6 +5005,10 @@ describe("public thread data routes", () => {
         code: "invalid_request",
         message: "Invalid thread event types",
       });
+      const kindResponse = await harness.app.request(
+        `/api/v1/threads/${thread.id}/events?itemKinds=commandExecution%2Cnot-a-kind`,
+      );
+      expect(kindResponse.status).toBe(400);
     });
   });
 

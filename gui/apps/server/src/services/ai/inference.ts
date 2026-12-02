@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { SERVER_DIRECT_AI_SERVICE_IDS } from "@cloudroom/plugin-sdk/internal/host-policy";
 import type { ExperimentalAiInferenceCompleteInput } from "@cloudroom/plugin-sdk/ai-services";
+import { getAppSettings } from "@cloudroom/db";
 import { jsonObjectSchema, type JsonObject, type JsonValue } from "@cloudroom/domain";
 import {
   parseProviderModelConfig,
@@ -290,6 +291,14 @@ async function completeWithAiService<T extends TSchema>(
       501,
       "not_configured",
       `No loaded plugin registers AI service "${modelInfo.provider}" for inference`,
+    );
+  }
+  // Remove signed the agent out (ADR 0327), so helpers skip it until Add back instead of retrying its missing login (#3179).
+  if (getAppSettings(deps.db).hiddenProviderIds.includes(service.id)) {
+    throw new ApiError(
+      409,
+      "agent_removed",
+      `Agent "${service.id}" is removed from Cloudroom. Add it back in Settings → Agents to use it again.`,
     );
   }
   const hostId = requireConnectedPrimaryHostId(deps);

@@ -2,6 +2,21 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 182
+
+Long chats open without freezing (2026-12-02)
+
+### Changes
+
+- The first long chat you open after launch no longer freezes the window.
+- Loops explain themselves: a queued run says since when it waits, and a run that ended without a report says why.
+- A Loop check on an offline or disconnected VPS tells you to turn it back on or reconnect it.
+- Cloud Antigravity lists newer models like Gemini 4 Neon, and a message after a rejected model no longer errors.
+- On Windows, new Local threads still start when Windows blocks Cloudroom.exe.
+- A Claude subagent picks its session back up after a slow Stop, and Teleport warns when Claude Code hook scripts are Git-ignored.
+- room-cli thread list and show now show when each thread was last active.
+- Security fixes.
+
 ## 181
 
 Slash commands open real controls (2026-12-02)

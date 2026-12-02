@@ -45,6 +45,10 @@ import { interpreterForPath } from "./script-files.js";
 
 const DURATION_PATTERN =
   /^(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/iu;
+// PowerShell reads an unquoted 1d or 30s as a number, so the CLI gets 1 or 30 (#3207).
+const BARE_NUMBER = /^\d+(\.\d+)?$/u;
+const noUnit = (value: string, fix: string) =>
+  `${value} has no unit. PowerShell turns an unquoted 1d into 1 and 30s into 30, so use hours or minutes: ${fix}.`;
 const hostListSchema = z.array(
   z
     .object({
@@ -130,8 +134,13 @@ function parseRunAt(value: string): number {
 
 function parseRunIn(value: string): number {
   const match = DURATION_PATTERN.exec(value.trim());
-  if (!match)
-    throw new Error("--in must be a duration like 30s, 5m, 2h, or 1d.");
+  if (!match) {
+    throw new Error(
+      BARE_NUMBER.test(value.trim())
+        ? `--in ${noUnit(value.trim(), "--in 24h")}`
+        : "--in must be a duration like 5m, 2h, or 24h.",
+    );
+  }
   const amount = Number.parseInt(match[1] ?? "", 10);
   if (amount <= 0) throw new Error("--in must be greater than zero.");
   const unit = (match[2] ?? "").toLowerCase();
@@ -1199,7 +1208,7 @@ function helpText(): string {
 
 room-cli loop list --project <id>          Also lists the Cloud loops whose thread is in that project
 room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
-room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/1d or at a time (same as loop wake)
+room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time (same as loop wake)
 room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Cloud on paid plans, Local by default on Free; the template fills in the rest
 room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
 room-cli loop show <loopId> --project <id>
@@ -1557,7 +1566,7 @@ async function runReportCommand(
 }
 
 const WAKE_USAGE =
-  'room-cli wake <when> "<prompt>"   Wake this thread once with a prompt: a timer or a reminder.\n  <when> is a delay like 5m, 2h, 1d, or a time like 2026-12-01T09:00. It fires within about a minute of then.\n  A wake is a one-time loop: see it with room-cli loop list --project <id>, cancel it with room-cli loop delete <loopId> --project <id> --yes.\n';
+  'room-cli wake <when> "<prompt>"   Wake this thread once with a prompt: a timer or a reminder.\n  <when> is a delay like 5m, 2h, 24h, or a time like 2026-12-01T09:00. It fires within about a minute of then.\n  A wake is a one-time loop: see it with room-cli loop list --project <id>, cancel it with room-cli loop delete <loopId> --project <id> --yes.\n';
 
 /** `wake 2m "text"` as the `create` it stands for: a one-time re-prompt of the calling thread, on its own agent.
  *  The words after the time are the prompt as typed, so a prompt may hold `--flags`. */
@@ -1569,6 +1578,10 @@ async function wakeAsCreate(
   const [when, ...words] = argv.filter((word) => word !== "--json");
   const prompt = words.join(" ").trim();
   if (!when || when.startsWith("-") || !prompt) throw new Error(`Usage: ${WAKE_USAGE}`);
+  if (BARE_NUMBER.test(when))
+    throw new Error(
+      `room-cli wake ${noUnit(when, 'room-cli wake 24h "<prompt>"')}`,
+    );
   // One line, so a multiline prompt keeps one row in `loop list`.
   const name = prompt.replace(/\s+/g, " ");
   if (!ctx.threadId) {

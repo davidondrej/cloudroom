@@ -651,7 +651,7 @@ describe("EmbeddedThreadChat", () => {
     first.unmount();
     reject(new Error("offline"));
     await vi.waitFor(() =>
-      expect(Object.keys(window.localStorage).some((key) => key.startsWith("bb.failed-messages:"))).toBe(true),
+      expect(Object.keys(window.localStorage).some((key) => key.startsWith("room.failed-messages:"))).toBe(true),
     );
     renderEmbeddedChat();
     expect(screen.getByLabelText("Failed message").textContent).toContain("may not have been sent · Keep me");

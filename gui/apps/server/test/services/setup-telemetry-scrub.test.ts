@@ -1,6 +1,10 @@
-import { homedir } from "node:os";
-import { expect, it } from "vitest";
-import { scrub, scrubFeedback } from "../../src/services/cloudroom/setup-telemetry.js";
+import { mkdtemp } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, vi } from "vitest";
+import { ApiError } from "../../src/errors.js";
+import { startSetupTelemetry, scrub, scrubFeedback } from "../../src/services/cloudroom/setup-telemetry.js";
+import { CloudStatusPreviews } from "../../src/services/cloudroom/status-previews.js";
 
 // Telemetry never sends paths or secrets (ADR 0198). Every setup message, Windows error, and crash log goes through scrub().
 it("drops private paths and credentials, but keeps tool paths, sign-in URLs, and plain errors", () => {
@@ -53,4 +57,44 @@ it("scrubFeedback removes secrets and private paths while keeping multiline feed
   expect(clean).toContain("<private-key>");
   expect(clean).toContain("postgres://***@db.internal:5432/prod");
   expect(clean).not.toMatch(/secret-client|ghp_|alice@example\.com|MIIEpAIBAAKCAQEA|p'ass-hunter2/);
+});
+
+// The helper-down report names no account (#3308): Settings keeps the Windows repair command, the report only its code.
+vi.mock("../../src/services/cloudroom/previews.js", async (original) => {
+  const real = await original<typeof import("../../src/services/cloudroom/previews.js")>();
+  const repair = real.windowsPreviewRepair("[WinError 5] cloudroom-preview", "C:\\Users\\jdoe\\cloudroom-preview", "ACME\\jdoe");
+  // The helper's offline detail (client.py describe()) with a data folder naming the user.
+  const detail = "pair (sandbox): URLError > PermissionError [Errno 13] Permission denied: 'D:\\Cloud Data\\lee\\key'; direct; Python 3.12.1, OpenSSL 3.0.13, 147 CAs";
+  return {
+    ...real, macAccess: async () => "read", helperRunning: async () => false, previewStatus: async () => ({ state: "offline", count: 0, message: "m", detail }),
+    setupPreviews: async () => { throw new ApiError(503, "cloudroom_preview_setup", repair!); },
+  };
+});
+let telemetryEnabled = false;
+vi.mock("@cloudroom/db", async (original) => ({ ...await original<object>(), getAppSettings: () => ({ telemetryEnabled }) }));
+
+it("reports helper failures with only fixed fields, and nothing when opted out", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "helper-down-"));
+  let calls = 0, bothSent = () => {};
+  const sent = new Promise<void>(resolve => { bothSent = resolve; });
+  const setupEvent = vi.fn(async () => { if (++calls === 2) bothSent(); });
+  startSetupTelemetry({ telemetry: { capture() {} }, config: { dataDir }, logger: { debug() {} }, db: {}, sandboxes: { setupEvent }, telemetryAllowed: true } as never);
+  const previews = () => new CloudStatusPreviews({ epoch: 1, stopped: false, host: { deps: {} }, changeConnection: (run: () => Promise<void>) => run() } as never, {} as never);
+  const failTwice = async () => {
+    const helper = previews();
+    for (let i = 0; i < 2; i++) { helper.retryPreviews(); await helper.ensurePreviews({ previews: true } as never); }
+    await (helper as unknown as { previews: () => Promise<unknown> }).previews();
+    return (helper as unknown as { previewIssue: string }).previewIssue;
+  };
+  expect(await failTwice()).toContain("/grant 'ACME\\jdoe:(OI)(CI)F'");
+  // Opted out, both reporters return before any async work, so nothing can arrive later.
+  expect(setupEvent).not.toHaveBeenCalled();
+  telemetryEnabled = true;
+  await failTwice();
+  await sent;
+  const fixed = { outcome: "failed", seconds_since_first_launch: expect.any(Number), install_id: expect.stringMatching(/^[a-f0-9]{32}$/) };
+  expect(setupEvent.mock.calls).toEqual(expect.arrayContaining([
+    ["mac_helper", { ...fixed, code: "helper_not_running" }],
+    ["mac_helper", { ...fixed, step: "pair", code: "permissions" }],
+  ]));
 });

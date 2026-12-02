@@ -65,7 +65,6 @@
     "@tiptap/pm": "^3.35.0",
     "@tiptap/starter-kit": "^3.35.0",
     "@tiptap/suggestion": "^3.35.0",
-    "tiptap-markdown": "^0.9.0",
     "vaul": "^1.1.2",
     "zod": "^4.3.6"
   }

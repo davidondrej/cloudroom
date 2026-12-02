@@ -291,11 +291,12 @@ afterEach(() => {
   cleanup();
   window.localStorage.clear();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("useThreadCreationOptions", () => {
   it("keeps the selected remembered provider branded while models load", () => {
-    window.localStorage.setItem("bb.promptbox.provider", "codex");
+    window.localStorage.setItem("room.promptbox.provider", "codex");
     writeCachedProviderList(
       providerListCacheKey({ environmentId: null, hostId: null }),
       rememberedProviders(),
@@ -318,7 +319,7 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("does not switch away from a provider when its failed plugin response arrives", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", "codex");
+    window.localStorage.setItem("room.promptbox.provider", "codex");
     writeCachedProviderList(
       providerListCacheKey({ environmentId: null, hostId: null }),
       rememberedProviders(),
@@ -499,7 +500,7 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("applies a fork provider, model, and reasoning seed atomically", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", GLOBAL_PROVIDER_ID);
+    window.localStorage.setItem("room.promptbox.provider", GLOBAL_PROVIDER_ID);
     vi.mocked(sdk.system.executionOptions).mockImplementation(async (args) =>
       providerExecutionOptionsResponse(args?.providerId),
     );
@@ -547,9 +548,9 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("migrates legacy model preferences without leaking them to another provider", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", GLOBAL_PROVIDER_ID);
-    window.localStorage.setItem("bb.promptbox.model", "global-remembered");
-    window.localStorage.setItem("bb.promptbox.reasoning", "medium");
+    window.localStorage.setItem("room.promptbox.provider", GLOBAL_PROVIDER_ID);
+    window.localStorage.setItem("room.promptbox.model", "global-remembered");
+    window.localStorage.setItem("room.promptbox.reasoning", "medium");
     vi.mocked(sdk.system.executionOptions).mockImplementation(async (args) =>
       providerExecutionOptionsResponse(args?.providerId),
     );
@@ -568,7 +569,7 @@ describe("useThreadCreationOptions", () => {
       expect(result.current.selectedModel).toBe("project-default");
       expect(result.current.reasoningLevel).toBe("high");
     });
-    expect(window.localStorage.getItem("bb.promptbox.model")).toBeNull();
+    expect(window.localStorage.getItem("room.promptbox.model")).toBeNull();
 
     act(() => {
       result.current.setSelectedProviderId(GLOBAL_PROVIDER_ID);
@@ -580,7 +581,7 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("restores each provider's model and reasoning selection", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", GLOBAL_PROVIDER_ID);
+    window.localStorage.setItem("room.promptbox.provider", GLOBAL_PROVIDER_ID);
     vi.mocked(sdk.system.executionOptions).mockImplementation(async (args) =>
       providerExecutionOptionsResponse(args?.providerId),
     );
@@ -716,7 +717,7 @@ describe("useThreadCreationOptions", () => {
       expect(result.current.selectedModel).toBe("global-remembered");
       expect(result.current.reasoningLevel).toBe("medium");
     });
-    expect(window.localStorage.getItem("bb.promptbox.model")).toBeNull();
+    expect(window.localStorage.getItem("room.promptbox.model")).toBeNull();
   });
 
   it("preserves a model's nested provider route for the picker", async () => {
@@ -752,26 +753,26 @@ describe("useThreadCreationOptions", () => {
   });
 
   it("routes root-composer provider discovery through the selected project host", async () => {
-    window.localStorage.setItem("bb.promptbox.provider", GLOBAL_PROVIDER_ID);
-    window.localStorage.setItem("bb.promptbox.model", "global-model");
-    window.localStorage.setItem("bb.promptbox.service-tier", "default");
-    window.localStorage.setItem("bb.promptbox.reasoning", "high");
+    window.localStorage.setItem("room.promptbox.provider", GLOBAL_PROVIDER_ID);
+    window.localStorage.setItem("room.promptbox.model", "global-model");
+    window.localStorage.setItem("room.promptbox.service-tier", "default");
+    window.localStorage.setItem("room.promptbox.reasoning", "high");
     window.localStorage.setItem(
-      "bb.promptbox.permission-mode",
+      "room.promptbox.permission-mode",
       "workspace-write",
     );
     window.localStorage.setItem(
-      "bb.promptbox.environment",
+      "room.promptbox.environment",
       "host:global-host:worktree",
     );
 
-    setProjectScopedValue("bb.promptbox.provider", PROJECT_PROVIDER_ID);
-    setProjectScopedValue("bb.promptbox.model", "project-model");
-    setProjectScopedValue("bb.promptbox.service-tier", "fast");
-    setProjectScopedValue("bb.promptbox.reasoning", "low");
-    setProjectScopedValue("bb.promptbox.permission-mode", "readonly");
+    setProjectScopedValue("room.promptbox.provider", PROJECT_PROVIDER_ID);
+    setProjectScopedValue("room.promptbox.model", "project-model");
+    setProjectScopedValue("room.promptbox.service-tier", "fast");
+    setProjectScopedValue("room.promptbox.reasoning", "low");
+    setProjectScopedValue("room.promptbox.permission-mode", "readonly");
     setProjectScopedValue(
-      "bb.promptbox.environment",
+      "room.promptbox.environment",
       "host:project-host:local",
     );
 
@@ -934,10 +935,10 @@ describe("useThreadCreationOptions", () => {
       result.current.setEnvironmentSelectionValue("host:project-host:worktree");
     });
 
-    expect(window.localStorage.getItem("bb.promptbox.environment")).toBeNull();
+    expect(window.localStorage.getItem("room.promptbox.environment")).toBeNull();
     expect(
       window.localStorage.getItem(
-        getProjectScopedStorageKey("bb.promptbox.environment", PROJECT_ID),
+        getProjectScopedStorageKey("room.promptbox.environment", PROJECT_ID),
       ),
     ).toBe("host:project-host:worktree");
   });
@@ -945,7 +946,7 @@ describe("useThreadCreationOptions", () => {
   it("migrates a stored legacy worktree selection to the worktree provider", () => {
     const { wrapper } = createQueryClientTestHarness();
     window.localStorage.setItem(
-      getProjectScopedStorageKey("bb.promptbox.environment", PROJECT_ID),
+      getProjectScopedStorageKey("room.promptbox.environment", PROJECT_ID),
       "host:project-host:worktree",
     );
 
@@ -1278,7 +1279,7 @@ describe("useThreadCreationOptions", () => {
 
   it("latches the initial ready provider instead of resolving it again after a machine switch", async () => {
     window.localStorage.setItem(
-      "bb.promptbox.environment",
+      "room.promptbox.environment",
       "provider:project-checkout",
     );
     vi.mocked(sdk.system.providerStates).mockImplementation(async (args) =>
@@ -1336,6 +1337,112 @@ describe("useThreadCreationOptions", () => {
     expect(sdk.system.providerStates).not.toHaveBeenCalledWith(
       expect.objectContaining({ hostId: "second-host" }),
     );
+  });
+
+  it("offers a self-hosted Core's Hermes models for Cloud, or its default when it lists none", async () => {
+    const levels = ["none", "low", "medium", "high", "xhigh", "max"];
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [makeProviderInfo({ id: "acp-hermes-agent" })],
+      models: [
+        {
+          ...claudeExecutionOptionsResponse().models[0]!,
+          id: "mac/only",
+          model: "mac/only",
+        },
+      ],
+    });
+    const status = (models?: unknown) =>
+      new Response(
+        JSON.stringify({
+          ready: true,
+          selfHosted: true,
+          projectId: null,
+          repository: null,
+          model: null,
+          error: null,
+          harnesses: [{ id: "hermes", reasoning_levels: levels, models }],
+        }),
+      );
+    const fetchMock = vi.fn(async () =>
+      status([{ model: "vps/a", reasoning_levels: levels }]),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const args = {
+      cloud: true,
+      scope: "component-local" as const,
+      resetKey: "hermes",
+      initialProviderId: "acp-hermes-agent",
+    };
+    const first = renderHook(() => useThreadCreationOptions(args), {
+      wrapper: createQueryClientTestHarness().wrapper,
+    });
+    await waitFor(() => {
+      expect(
+        first.result.current.modelOptions.map((option) => option.value),
+      ).toEqual(["vps/a"]);
+    });
+    expect(first.result.current.selectedModel).toBe("vps/a");
+    expect(first.result.current.reasoningLevel).toBe("medium");
+    first.unmount();
+    // A Core that predates the Hermes catalog still runs its configured default.
+    fetchMock.mockImplementation(async () => status());
+    const second = renderHook(() => useThreadCreationOptions(args), {
+      wrapper: createQueryClientTestHarness().wrapper,
+    });
+    await waitFor(() => {
+      expect(
+        second.result.current.modelOptions.map((option) => option.value),
+      ).toEqual(["default"]);
+    });
+    expect(second.result.current.selectedModel).toBe("default");
+  });
+
+  it("keeps self-hosted Cloud Hermes selected when the Mac lists Hermes only on request", async () => {
+    vi.mocked(sdk.system.executionOptions).mockImplementation(
+      async (query) => ({
+        ...claudeExecutionOptionsResponse(),
+        providers: [
+          ...claudeExecutionOptionsResponse().providers,
+          ...(query?.providerId === "acp-hermes-agent"
+            ? [makeProviderInfo({ id: "acp-hermes-agent" })]
+            : []),
+        ],
+      }),
+    );
+    const hermes = { model: "vps/a", reasoning_levels: ["medium"] };
+    const status = {
+      ready: true,
+      selfHosted: true,
+      projectId: null,
+      repository: null,
+      model: null,
+      error: null,
+      harnesses: [
+        { id: "hermes", reasoning_levels: ["medium"], models: [hermes] },
+      ],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(status))),
+    );
+    const { result } = renderHook(
+      () =>
+        useThreadCreationOptions({
+          cloud: true,
+          scope: "component-local",
+          resetKey: "hermes-missing",
+          initialProviderId: "acp-hermes-agent",
+        }),
+      { wrapper: createQueryClientTestHarness().wrapper },
+    );
+    await waitFor(() => {
+      expect(sdk.system.executionOptions).toHaveBeenCalled();
+      expect(result.current.modelOptions.map((option) => option.value)).toEqual(
+        ["vps/a"],
+      );
+    });
+    expect(result.current.selectedProviderId).toBe("acp-hermes-agent");
   });
 
   it("routes reusable root-composer worktrees through their environment", async () => {

@@ -353,8 +353,10 @@ describe("omp command results", () => {
   );
 });
 
-describe("omp limit errors (#3217)", () => {
+describe("omp limit errors (#3217, F#7528)", () => {
   const anthropic = `429 {"type":"error","error":{"type":"rate_limit_error","message":"Please try again later."}}`;
+  const codexLimit =
+    "Codex error event: The usage limit has been reached (code=usage_limit_reached)";
   it.each([
     [`${anthropic} retry-after-ms=1087000\n`, { resetsInMs: 1_087_000 }],
     [anthropic, { resetsInMs: null }],
@@ -366,8 +368,22 @@ describe("omp limit errors (#3217)", () => {
     ["429 Too Many Requests", undefined],
     [`${anthropic} is what Anthropic sends at its limit.`, undefined],
     [`Anthropic sent ${anthropic}`, undefined],
+    [codexLimit, { resetsInMs: null }],
+    [`${codexLimit} retry-after-ms=60000`, { resetsInMs: 60_000 }],
+    [
+      "Codex response failed: The usage limit has been reached (code=usage_limit_reached, status=failed) retry-after-ms=1500",
+      { resetsInMs: 1_500 },
+    ],
+    [`${codexLimit} is what omp shows at the limit.`, undefined],
+    ["Codex error event: Bad request (code=invalid_request)", undefined],
   ])("reads %j as %o", (reply, expected) => {
     expect(OMP_ACP_DIALECT.limitError?.(reply)).toEqual(expected);
+  });
+
+  it("stops holding a Codex-prefixed reply once it spans lines", () => {
+    expect(
+      OMP_ACP_DIALECT.mayBeLimitNotice?.(`${codexLimit}\nmeans you are out`),
+    ).toBe(false);
   });
 });
 

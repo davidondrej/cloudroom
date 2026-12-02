@@ -5,7 +5,7 @@ import { createLocalStorageEnumStorage } from "@/lib/browser-storage";
 export type Corners = "sharp" | "rounded";
 
 const cornersAtom = atomWithStorage<Corners>(
-  "bb.corners",
+  "room.corners",
   "rounded",
   createLocalStorageEnumStorage<Corners>(
     (value): value is Corners => value === "sharp" || value === "rounded",

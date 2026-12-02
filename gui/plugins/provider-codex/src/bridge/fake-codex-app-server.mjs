@@ -547,20 +547,6 @@ async function handleRequest(message) {
       respond(id, {});
       return;
     }
-    case "review/start": {
-      // Like Codex 0.172: the response and every item use one turn ID, but
-      // turn/started announces another.
-      const reviewTurn = "turn-review-items";
-      respond(id, { turn: { id: reviewTurn, status: "inProgress", items: [] } });
-      const threadId = params.threadId;
-      const review = params.target?.instructions ?? "current changes";
-      notify("item/completed", { threadId, turnId: reviewTurn, item: { type: "enteredReviewMode", id: "rv-in", review } });
-      notify("turn/started", { threadId, turn: { id: "turn-review-announced", status: "inProgress" } });
-      notify("item/completed", { threadId, turnId: reviewTurn, item: { type: "exitedReviewMode", id: "rv-out", review: "Looks fine." } });
-      notify("item/completed", { threadId, turnId: reviewTurn, item: { type: "agentMessage", id: "rv-msg", text: "Looks fine." } });
-      notify("turn/completed", { threadId, turn: { id: reviewTurn, status: "completed", items: [] } });
-      return;
-    }
     case "turn/steer": {
       if (!steerFindsEndedTurn && steerRefusalMessage === null) {
         respond(id, {});

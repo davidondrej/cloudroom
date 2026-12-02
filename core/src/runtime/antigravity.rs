@@ -292,7 +292,9 @@ pub(crate) fn signed_out(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::PermissionDenied && error.to_string() == SIGN_IN
 }
 
-pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<Model>> {
+/// The list the hosted sign-in saved; empty without one. It probes ACP itself, so its rows keep their exact efforts
+/// and order.
+pub(crate) fn saved_models(config: &Config) -> io::Result<Vec<Model>> {
     let profile = config
         .harnesses
         .get(&Kind::Antigravity)
@@ -300,9 +302,9 @@ pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<M
     if missing_hosted_login(config, profile) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, SIGN_IN));
     }
-    // The hosted sign-in probes ACP itself. This also avoids starting a CLI on each dashboard read.
     let identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
     let cache = profile.home.join("cloudroom-models");
+    let mut saved = Vec::new();
     if cache.is_file() {
         let mut text = String::new();
         files::open(&config.account_home, &cache, identity)?
@@ -311,7 +313,7 @@ pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<M
         if text.len() > 65536 {
             return Err(io::Error::other("Invalid Antigravity model list"));
         }
-        let models: Vec<_> = text
+        saved = text
             .lines()
             .filter_map(|row| {
                 let mut columns = row.split('\t');
@@ -330,15 +332,28 @@ pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<M
                 })
             })
             .collect();
-        if !models.is_empty() {
-            return Ok(models);
-        }
     }
+    Ok(saved)
+}
+
+pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<Model>> {
+    let mut saved = saved_models(config)?;
+    let profile = &config.harnesses[&Kind::Antigravity];
     // Merely listing the sandbox's agents must never download an unused CLI on an older image.
     if awaits_install(profile) {
-        return Err(io::Error::other("Antigravity installs on first use"));
+        if saved.is_empty() {
+            return Err(io::Error::other("Antigravity installs on first use"));
+        }
+        return Ok(saved);
     }
-    let text = cli_models(config, profile, storage).await?;
+    // The sign-in sandbox can save fewer models than this login offers here (#3350), so the installed CLI adds the
+    // ones the saved list lacks. A CLI that can't answer within 4s keeps the saved list, inside the website's 10s.
+    let wait = Duration::from_secs(if saved.is_empty() { 30 } else { 4 });
+    let text = match cli_models(config, profile, storage, wait).await {
+        Ok(text) => text,
+        Err(_) if !saved.is_empty() => return Ok(saved),
+        Err(e) => return Err(e),
+    };
     let ids: Vec<_> = text
         .lines()
         .filter_map(|line| line.split_once('\t').map(|(id, _)| id.trim()))
@@ -371,16 +386,29 @@ pub(crate) async fn models(config: &Config, storage: &Guard) -> io::Result<Vec<M
             });
         }
     }
-    if result.is_empty() {
+    // Not a family the saved list has, nor a lone variant of one.
+    result.retain(|entry| {
+        let base = entry
+            .model
+            .rsplit_once('-')
+            .filter(|(_, level)| LEVELS.contains(level))
+            .map(|(base, _)| base);
+        !saved
+            .iter()
+            .any(|row| row.model == entry.model || Some(row.model.as_str()) == base)
+    });
+    saved.extend(result);
+    if saved.is_empty() {
         return Err(io::Error::other("Antigravity returned no models"));
     }
-    Ok(result)
+    Ok(saved)
 }
 
 async fn cli_models(
     config: &Config,
     profile: &HarnessConfig,
     storage: &Guard,
+    wait: Duration,
 ) -> io::Result<String> {
     let mut command = cli(config, profile)?;
     command
@@ -388,7 +416,7 @@ async fn cli_models(
         .current_dir(&config.account_home)
         .stdin(Stdio::null());
     let (child, _workload) = storage.spawn_writer(&mut command)?;
-    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+    let output = tokio::time::timeout(wait, child.wait_with_output())
         .await
         .map_err(|_| io::Error::other("Antigravity model lookup timed out"))??;
     if !output.status.success() {

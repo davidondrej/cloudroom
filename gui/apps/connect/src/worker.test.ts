@@ -180,6 +180,12 @@ beforeAll(async () => {
             headers: { "content-type": "application/javascript" },
           });
         }
+        if (pathname === "/edge-plugins.json") {
+          return new MiniflareResponse('{"plugins":[]}', {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
         if (pathname === "/assets/missing.js") {
           return new MiniflareResponse("Not found", { status: 404 });
         }
@@ -1405,7 +1411,64 @@ describe("Cloudroom Connect relay", () => {
     }
   });
 
-  it("falls back to edge HTML after 5s when a zombie Mac socket hangs on a static HTML route", async () => {
+  it("serves /edge-plugins.json straight from edge ASSETS without hitting an online Mac", async () => {
+    const cookie = await signInPhone();
+    seen.length = 0;
+    const response = await fetchRelay(`https://${handle}.${BASE}/edge-plugins.json`, {
+      headers: { cookie },
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
+    expect(await response.text()).toBe('{"plugins":[]}');
+    expect(seen.some((entry) => entry.path === "/edge-plugins.json")).toBe(false);
+  });
+
+  it("preserves the reconnect gap hold on app.cloudroom.run when a Mac tunnel drops briefly", async () => {
+    const prevWebsite = website;
+    website = () => MiniflareResponse.json({ userId: "user-hold" });
+    edgeHtml = true;
+    let heldWs: ClientWebSocket | undefined;
+    try {
+      const mac = await register("99999999999999999999999999999999");
+      const dialMac = () =>
+        fetchRelay(`${mac.serverUrl}/__tunnel?v=2`, {
+          headers: { upgrade: "websocket", authorization: `Bearer ${mac.credential}` },
+        });
+      const dropped = (await dialMac()).webSocket!;
+      dropped.accept();
+
+      const signIn = await fetchRelay(`https://app.${BASE}/__signin`, {
+        method: "POST",
+        headers: { origin: "https://website.test", "content-type": "application/x-www-form-urlencoded" },
+        body: "token=a.b.c",
+      });
+      expect(signIn.status).toBe(302);
+      const cookie = cookieFrom(signIn);
+
+      // Non-1000 close enters the 8 s reconnect hold (`holding: true`).
+      dropped.close(1001, "brief drop");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      const pagePromise = fetchRelay(`https://app.${BASE}/`, { headers: { ...HTML, cookie } });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      const redialed = await dialMac();
+      expect(redialed.webSocket).toBeTruthy();
+      heldWs = redialed.webSocket!;
+      serveMac(heldWs);
+
+      const page = await pagePromise;
+      expect(page.status).toBe(200);
+      expect(page.headers.get("x-cloudroom-edge-fallback")).toBeNull();
+      expect(await page.text()).toBe("mac:app:/");
+    } finally {
+      heldWs?.close(1000, "done");
+      edgeHtml = false;
+      website = prevWebsite;
+    }
+  });
+
+  it("falls back to edge HTML after 5s when a zombie Mac socket hangs on a static HTML route without injecting offline meta", async () => {
     const cookie = await signInPhone();
     edgeHtml = true;
     try {
@@ -1414,16 +1477,18 @@ describe("Cloudroom Connect relay", () => {
         headers: { ...HTML, cookie },
       });
       const elapsedMs = Date.now() - startedAt;
+      const html = await response.text();
       expect(response.status).toBe(200);
       expect(response.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
-      expect(await response.text()).toContain("Edge PWA");
+      expect(html).toContain("Edge PWA");
+      expect(html).not.toContain('name="cloudroom-mac-offline"');
       expect(elapsedMs).toBeLessThan(12_000);
     } finally {
       edgeHtml = false;
     }
   }, 15_000);
 
-  it("serves edge PWA via / (not /index.html 307) only while the Mac is offline, and keeps /api/* at 503", async () => {
+  it("serves edge PWA via / (not /index.html 307) only while the Mac is offline, injects offline meta, and keeps /api/* at 503", async () => {
     const cookie = await signInPhone();
     edgeHtml = true;
     try {
@@ -1440,9 +1505,12 @@ describe("Cloudroom Connect relay", () => {
       const fallbackHtml = await fetchRelay(`https://${handle}.${BASE}/threads/thr_abc`, {
         headers: { ...HTML, cookie },
       });
+      const html = await fallbackHtml.text();
       expect(fallbackHtml.status).toBe(200);
       expect(fallbackHtml.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
-      expect(await fallbackHtml.text()).toContain("Edge PWA");
+      expect(html).toContain("Edge PWA");
+      expect(html).toContain('<meta name="cloudroom-mac-offline" content="1">');
+      expect(html).toContain(`<meta name="cloudroom-mac" content="${handle}">`);
 
       const fallbackJs = await fetchRelay(`https://${handle}.${BASE}/assets/edge-only-bundle.js`, {
         headers: { cookie },

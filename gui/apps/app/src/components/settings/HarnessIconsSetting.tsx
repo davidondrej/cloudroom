@@ -28,7 +28,7 @@ export type HarnessIconMode = (typeof HARNESS_ICON_MODES)[number]["value"];
 export const HARNESS_ICONS_SETTING_LABEL = "Harness icons";
 
 export const harnessIconModeAtom = atomWithStorage<HarnessIconMode>(
-  "bb.sidebar.harnessIcons",
+  "room.sidebar.harnessIcons",
   "off",
   createLocalStorageEnumStorage<HarnessIconMode>(
     (value): value is HarnessIconMode =>

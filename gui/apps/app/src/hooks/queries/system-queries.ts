@@ -502,7 +502,7 @@ export function useCliSkillsStatus(options?: QueryOptions) {
 
 // The last result per range, so Analytics opens instantly, even after a restart.
 const skillUsageCache = createLastKnownCache<SystemSkillUsageResponse>({
-  prefix: "bb.skill-usage",
+  prefix: "room.skill-usage",
   version: "1",
   schema: z.object({
     startDate: z.string(),
@@ -546,7 +546,7 @@ export function useSkillUsage(days: "30" | "90" | "365") {
 
 // One saved result per metric and range: 4 metrics, 3 ranges each.
 const usageAnalyticsCache = createLastKnownCache<SystemUsageAnalyticsResponse>({
-  prefix: "bb.usage-analytics",
+  prefix: "room.usage-analytics",
   version: "1",
   schema: systemUsageAnalyticsResponseSchema,
   maxEntries: 12,

@@ -27,87 +27,73 @@ export interface QuestionAnswerState {
 
 export type QuestionFormState = Record<string, QuestionAnswerState>;
 
-function questionHasOptions(question: Question): boolean {
-  return question.options.length > 0;
+export type QuestionShortcutChoice =
+  | { kind: "option"; value: string }
+  | { kind: "other" }
+  | null;
+
+function emptyAnswerState(question: Question): QuestionAnswerState {
+  return {
+    selected: [],
+    otherSelected: question.options.length === 0,
+    otherText: "",
+  };
+}
+
+function knownOptionValues(
+  question: Question,
+  values: readonly string[],
+): string[] {
+  const valid = new Set(question.options.map((opt) => opt.value));
+  return values.filter((v) => valid.has(v));
 }
 
 export function createInitialFormState(
   questions: readonly Question[],
 ): QuestionFormState {
-  const state: QuestionFormState = {};
-  for (const question of questions) {
-    state[question.id] = {
-      selected: [],
-      otherSelected: !questionHasOptions(question),
-      otherText: "",
-    };
-  }
-  return state;
+  return Object.fromEntries(questions.map((q) => [q.id, emptyAnswerState(q)]));
 }
 
 export function answerStateFor(
   formState: QuestionFormState,
   question: Question,
 ): QuestionAnswerState {
-  return (
-    formState[question.id] ?? {
-      selected: [],
-      otherSelected: !questionHasOptions(question),
-      otherText: "",
-    }
-  );
-}
-
-function validSelectedValues(
-  question: Question,
-  selectedValues: readonly string[],
-): string[] {
-  const optionValues = new Set(question.options.map((option) => option.value));
-  return selectedValues.filter((value) => optionValues.has(value));
+  const existing = Object.hasOwn(formState, question.id)
+    ? formState[question.id]
+    : undefined;
+  return existing ?? emptyAnswerState(question);
 }
 
 export function isQuestionAnswered(
   question: Question,
   state: QuestionAnswerState,
 ): boolean {
-  if (validSelectedValues(question, state.selected).length > 0) return true;
-  return state.otherSelected && state.otherText.trim().length > 0;
-}
-
-function buildQuestionAnswer(
-  question: Question,
-  state: QuestionAnswerState,
-): QuestionAnswer {
-  const freeText = state.otherText.trim();
-  const includeFreeText = state.otherSelected && freeText.length > 0;
-  if (question.multiSelect) {
-    const selected = validSelectedValues(question, state.selected);
-    return includeFreeText ? { selected, freeText } : { selected };
-  }
-  if (state.otherSelected) {
-    return includeFreeText ? { selected: [], freeText } : { selected: [] };
-  }
-  return { selected: validSelectedValues(question, state.selected) };
+  return (
+    knownOptionValues(question, state.selected).length > 0 ||
+    (state.otherSelected && state.otherText.trim().length > 0)
+  );
 }
 
 export function buildQuestionAnswers(
   questions: readonly Question[],
   formState: QuestionFormState,
 ): Record<string, QuestionAnswer> {
-  const answers: Record<string, QuestionAnswer> = {};
-  for (const question of questions) {
-    answers[question.id] = buildQuestionAnswer(
-      question,
-      answerStateFor(formState, question),
-    );
-  }
-  return answers;
+  return Object.fromEntries(
+    questions.map((question) => {
+      const state = answerStateFor(formState, question);
+      const trimmed = state.otherText.trim();
+      const withFreeText = state.otherSelected && trimmed.length > 0;
+      const selected =
+        !question.multiSelect && state.otherSelected
+          ? []
+          : knownOptionValues(question, state.selected);
+      const answer: QuestionAnswer = withFreeText
+        ? { selected, freeText: trimmed }
+        : { selected };
+      return [question.id, answer] as const;
+    }),
+  );
 }
-
-export type QuestionShortcutChoice =
-  | { kind: "option"; value: string }
-  | { kind: "other" }
-  | null;
 
 export function resolveQuestionShortcutChoice(
   question: Question,
@@ -116,9 +102,9 @@ export function resolveQuestionShortcutChoice(
   const option = question.options[index];
   if (option) return { kind: "option", value: option.value };
   if (
-    index === question.options.length &&
+    question.allowFreeText &&
     question.options.length > 0 &&
-    question.allowFreeText
+    index === question.options.length
   ) {
     return { kind: "other" };
   }

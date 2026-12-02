@@ -1043,9 +1043,6 @@ function translateCodexItemShape(
         approvalDenied: false,
       };
     case "userMessage":
-    // `/review`'s markers: Codex sends the review itself as an agentMessage too.
-    case "enteredReviewMode":
-    case "exitedReviewMode":
       return { kind: "ignored" };
     case "commandExecution":
       return {

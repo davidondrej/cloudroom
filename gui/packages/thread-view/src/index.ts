@@ -9,6 +9,7 @@ export {
   formatDiffCount,
   formatDiffStatsText,
   getFileChangeAction,
+  getFileChangeDiffStats,
   isPatchMetadataLine,
   parseAgentMessageEnvelope,
   type FileChangeAction,

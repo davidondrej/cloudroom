@@ -5,6 +5,7 @@ import {
   parsePublicDetail,
   parsePublicDirectorySkills,
   parsePublicSkillMarkdown,
+  packageRefForSource,
   parseRegistrySkillId,
   registrySkillUrl,
 } from "../../src/services/skills/registry-parse.js";
@@ -19,14 +20,69 @@ describe("registry skill IDs and URLs", () => {
     });
   });
 
-  it.each(["", "find-skills", "--help/find-skills", "owner/repo/BadName"])(
-    "rejects invalid registry ID %j",
-    (id) => {
-      expect(() => parseRegistrySkillId(id)).toThrowError(
-        "Expected a valid registry skill ID",
+  it.each([
+    "",
+    "find-skills",
+    "--help/find-skills",
+    "owner/repo/BadName",
+    // Windows installs pass the source to npx.cmd, which cmd.exe parses again: x"&calc&"y runs calc (#3272).
+    ...[...'"%^&|<>!'].map((char) => `owner/x${char}y/find-skills`),
+  ])("rejects invalid registry ID %j", (id) => {
+    expect(() => parseRegistrySkillId(id)).toThrowError(
+      "Expected a valid registry skill ID",
+    );
+  });
+
+  it.each(['x"&calc&"y/repo', "owner/%PATH%", "-owner/repo"])(
+    "refuses to install source %j",
+    (source) => {
+      expect(() => packageRefForSource(source)).toThrowError(
+        "Invalid registry source",
       );
     },
   );
+
+  it.each([
+    ["vercel/next.js", "vercel/next.js"],
+    ["github.com/vercel/next.js", "vercel/next.js"],
+    ["docs.example.com/pkg", "https://docs.example.com/pkg"],
+    ["owner/repo:x.y", "https://owner/repo:x.y"],
+    ["github/government.github.com", "github/government.github.com"],
+    ["https://github.com/owner/repo", "https://github.com/owner/repo"],
+    ["https://gitlab.com/group/repo", "https://gitlab.com/group/repo"],
+    ["https://docs.example.com/pkg", "https://docs.example.com/pkg"],
+    ["Docs.Example.com:443/pkg", "https://Docs.Example.com:443/pkg"],
+  ])("installs source %j from %j", (source, ref) => {
+    expect(packageRefForSource(source)).toBe(ref);
+  });
+
+  it.each([
+    "evilgithub.com/a/b",
+    "evil/github.com/a/b",
+    "https://gitlab.com/a/b/github.com/c/d",
+    "https://github.com@evil.com/a",
+    "http://example.com/pkg",
+    "github:owner/repo",
+    "github.com/",
+    "github.com/http://github.com@evil.com/pkg",
+    "github.com/https://evil.com/pkg",
+    "github.com//tmp/evil",
+    "github.com/C:/Users/evil",
+    "github.com/file:///tmp/evil",
+    "github.com/git@evil.com:owner/repo",
+    "http://github@evil/pkg",
+    "file:///tmp/evil",
+    "/tmp/evil",
+    "C:/Users/evil",
+    "ssh://evil/repo",
+    "git@evil:owner/repo",
+    "evil:repo",
+  ])("refuses source %j the installer could read as another", (source) => {
+    // Sources with cmd.exe-special characters such as "@" stop at the earlier allowlist check.
+    expect(() => packageRefForSource(source)).toThrowError(
+      /could read this skill's source as a different host or repository|Invalid registry source/u,
+    );
+  });
 
   it("encodes each registry URL path segment independently", () => {
     expect(registrySkillUrl("owner name/repo/@skill")).toBe(

@@ -47,7 +47,7 @@ export type CreditsWave = z.infer<typeof waveSchema>;
 /** Per account, so a sign-out or account switch never shows the last account's threads. */
 export const creditsWaveKey = (accountId: string) => ["cloudroom-credits-wave", accountId];
 // The last wave per account, so the tab opens instantly, even after a restart.
-const waveCache = createLastKnownCache<CreditsWave>({ prefix: "bb.credits-wave", version: "1", schema: waveSchema, maxEntries: 2 });
+const waveCache = createLastKnownCache<CreditsWave>({ prefix: "room.credits-wave", version: "1", schema: waveSchema, maxEntries: 2 });
 
 /** Null before hourly data exists. Throws when the request fails, so the last saved wave stays on screen. */
 async function loadWave(signal?: AbortSignal): Promise<CreditsWave | null> {

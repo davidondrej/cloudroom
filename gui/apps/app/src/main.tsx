@@ -5,6 +5,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { AppBrowserRouter } from "./components/ui/app-route-anchor";
 import { App } from "./App";
 import {
+  edgeFallbackOffline,
   isPhoneRelay,
   keepOfflineCopy,
   macIsOff,
@@ -199,16 +200,22 @@ if (viewingOtherMac()) {
   render();
 } else if (isPhoneRelay()) {
   document.documentElement.dataset.cloudroomPhone = "true";
-  void macOffline().then((offline) => {
-    if (offline) {
-      installCloudServer();
-      registerPhoneWorker();
-    } else {
-      keepOfflineCopy();
-      reloadWhenMacGoesOffline();
-    }
+  if (edgeFallbackOffline()) {
+    installCloudServer();
+    registerPhoneWorker();
     render();
-  });
+  } else {
+    void macOffline().then((offline) => {
+      if (offline) {
+        installCloudServer();
+        registerPhoneWorker();
+      } else {
+        keepOfflineCopy();
+        reloadWhenMacGoesOffline();
+      }
+      render();
+    });
+  }
 } else {
   render();
 }

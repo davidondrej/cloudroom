@@ -1,5 +1,9 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { reasoningLevelSchema, type AvailableModel } from "@cloudroom/domain";
+import {
+  reasoningLevelSchema,
+  type AvailableModel,
+  type ReasoningLevel,
+} from "@cloudroom/domain";
 import { z } from "zod";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { fetchWithAppSurface } from "@/lib/app-surface";
@@ -65,8 +69,12 @@ export function antigravityCloudState(
   return status.data ? "signed_out" : "checking";
 }
 
-/** The login sandbox reads these choices from agy's ACP session, including the default after each model switch. */
-export function antigravityCloudModels(catalog: string): AvailableModel[] {
+/** The login sandbox reads these choices from agy's ACP session, including the default after each model switch.
+ *  A new pick starts at `preferred` effort when the model takes it. */
+export function antigravityCloudModels(
+  catalog: string,
+  preferred: ReasoningLevel = "high",
+): AvailableModel[] {
   return catalog.split("\n").flatMap((line, index) => {
     const [model, displayName, levels, selected] = line.split("\t");
     const parsed = reasoningLevelSchema.safeParse(selected);
@@ -78,7 +86,9 @@ export function antigravityCloudModels(catalog: string): AvailableModel[] {
         displayName,
         description: "",
         isDefault: index === 0,
-        defaultReasoningEffort: levels.split(",").includes("high") ? "high" : parsed.data,
+        defaultReasoningEffort: levels.split(",").includes(preferred)
+          ? preferred
+          : parsed.data,
         supportedReasoningEfforts: levels.split(",").flatMap((level) => {
           const effort = reasoningLevelSchema.safeParse(level);
           return effort.success

@@ -407,10 +407,15 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   // Know the account and its meter before the first Director turn.
   void learned();
 
-  /** The Director's thread, or null when none exists or it was archived or deleted. */
+  /** The Director's thread, or null when none exists or it was archived or deleted. Any other failed lookup throws, so
+   *  a passing error never replaces the live conversation: the next send retries (#3182). */
   async function director() {
     if (state.threadId === null) return null;
-    const thread = await room.sdk.threads.get({ threadId: state.threadId }).catch(() => null);
+    const thread = await room.sdk.threads.get({ threadId: state.threadId }).catch((error: unknown) => {
+      const { status, code } = (error ?? {}) as { status?: unknown; code?: unknown };
+      if (status === 404 && code === "thread_not_found") return null;
+      throw error;
+    });
     return thread !== null && thread.archivedAt === null && thread.deletedAt === null ? thread : null;
   }
   /** Names the Director's current turn: when its previous turn ended. */
@@ -534,7 +539,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     if (live === null || (!state.pendingAgentSync && live.providerId === config.agent.providerId)) return { live, deferred: false };
     const { deferred, statePatch } = await syncThreadAgent(live, config.agent, config.role);
     if (Object.keys(statePatch).length > 0) await setState(statePatch);
-    return { live: (deferred ? live : ((await director()) ?? live)) as T, deferred };
+    return { live: (deferred ? live : ((await director().catch(() => null)) ?? live)) as T, deferred };
   }
 
   /** After a Cloud spawn/send failure, stay on Local fallback for 10 minutes so we don't thrash on every message. */
@@ -1001,11 +1006,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         if (intro !== null) await markWelcomed(sent);
         const first = targets[0]!;
         const subject = targets.length === 1 ? { threadId: first.row.id, title: titleOf(first.row), project: first.project, at: now, open: teaching } : null;
-        // The turn this ping starts can't count an answer: the user has not answered yet.
-        const spentTurn = live?.latestAttentionAt ?? (await currentTurn());
+        // The turn this ping starts can't count an answer: the user has not answered yet. It is sent, so a failed read still records it.
+        const spentTurn = live?.latestAttentionAt ?? (await currentTurn().catch(() => null));
         const nextSeen = { ...seen, ...Object.fromEntries(picks.map((row) => [row.id, row.latestAttentionAt])) };
         const summary = targets.length === 1 ? `${teaching ? "Asked you about" : "Checked"} "${titleOf(first.row)}"` : `Checked ${targets.length} threads`;
-        const afterSend = await director();
+        // Already sent: a failed read only skips the Cloud check, never fails the ping.
+        const afterSend = await director().catch(() => null);
         const sentToCloud = afterSend !== null && afterSend.id === sent && afterSend.executionTarget === "cloud";
         return done(summary, { subject, spentTurn, seen: nextSeen, scanPending: null }, cloudMode || sentToCloud, sentToCloud);
       });
@@ -1019,7 +1025,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
 
   async function view(): Promise<z.infer<typeof viewSchema>> {
     if (needsAgent) void ensureAgent();
-    const [primary, status, all, known] = await Promise.all([director(), cloudStatus(), projects().catch(() => []), learned()]);
+    // Display only: a failed read hides the unread dot once and replaces nothing.
+    const [primary, status, all, known] = await Promise.all([director().catch(() => null), cloudStatus(), projects().catch(() => []), learned()]);
     let live = primary;
     if (primary !== null && primary.executionTarget === "cloud" && !cloudAvailable(status) && state.fallbackThreadId) {
       const fb = await room.sdk.threads.get({ threadId: state.fallbackThreadId }).catch(() => null);
@@ -1054,11 +1061,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const pickedAgent = !ignoreFallback && patchAgent !== undefined;
         const effectivePatch = ignoreFallback ? restPatch : patch;
         const next = configSchema.parse({ ...config, ...effectivePatch });
-        const agentCoreChanged = pickedAgent && (!sameAgentCore(config.agent, next.agent) || fromCli);
+        const agentCoreChanged = pickedAgent && !sameAgentCore(config.agent, next.agent);
         let agentStatePatch: Partial<State> = {};
-        if (agentCoreChanged) {
-          const synced = await syncThreadAgent(await director(), next.agent, next.role);
-          agentStatePatch = synced.statePatch;
+        if (agentCoreChanged || (pickedAgent && fromCli)) {
+          // A CLI set that keeps harness, model and effort only re-checks the thread, so a failed lookup still saves it.
+          const live = agentCoreChanged ? await director() : await director().catch(() => undefined);
+          if (live !== undefined) agentStatePatch = (await syncThreadAgent(live, next.agent, next.role)).statePatch;
         }
         if (pickedAgent) needsAgent = false;
         const sooner = Date.now() + next.minutes * 60_000;
@@ -1252,7 +1260,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       step === "correct" && named === undefined && flag(args, "scope") === "general";
     const thread = unrelated ? null : await about(named);
     const before = await learned(), full = before !== null && before.reviewed >= before.goal;
-    const turn = fromDirector ? await currentTurn() : null;
+    const turn = fromDirector && !unrelated && !full ? await currentTurn() : null;
     const counts =
       !unrelated && !full && (!fromDirector || (turn !== null && turn !== state.spentTurn));
     // Answering a waiting ping's proposal closes it; an answer about another thread leaves it waiting.

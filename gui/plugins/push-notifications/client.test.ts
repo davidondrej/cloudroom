@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createClientDelivery } from "./client.js";
+import { clientChannel, createClientDelivery } from "./client.js";
 
 class TestNotification {
   static permission: NotificationPermission = "granted";
@@ -65,6 +65,10 @@ describe("client system notifications", () => {
     expect(TestNotification.instances).toHaveLength(1);
     const notification = TestNotification.instances[0]!;
     expect(notification.options.body).toBe("Ready");
+    expect(notification.options.tag).toBe("room-thread-1");
+    expect(localStorage.getItem("room.push-notifications.seen.web")).toBe(
+      JSON.stringify(["event-1"]),
+    );
     notification.onclick?.();
     expect(window.focus).toHaveBeenCalled();
     expect(navigate).toHaveBeenCalledWith("thread-1");
@@ -97,29 +101,91 @@ describe("client system notifications", () => {
     { platform: "windows", native: 1, fails: true },
     { platform: "macos", native: 0, fails: false },
     { platform: "linux", native: 0, fails: false },
-  ])("foregrounds natively on click only on $platform (fails: $fails)", async ({ platform, native, fails }) => {
-    const focusWindow = vi.fn(() => {
-      if (fails) throw new Error("bridge gone");
-    });
-    vi.stubGlobal("roomDesktop", { platform, focusWindow });
-    const navigate = vi.fn();
-    const delivery = createClientDelivery(navigate);
-    await delivery.deliver({ ...message, channels: ["desktop"] }, true);
-    TestNotification.instances[0]?.onclick?.();
-    expect(focusWindow).toHaveBeenCalledTimes(native);
-    expect(window.focus).toHaveBeenCalled();
-    expect(navigate).toHaveBeenCalledWith("thread-1");
-    expect(TestNotification.instances[0]?.close).toHaveBeenCalled();
-    delivery.dispose();
-  });
+  ])(
+    "foregrounds natively on click only on $platform (fails: $fails)",
+    async ({ platform, native, fails }) => {
+      const focusWindow = vi.fn(() => {
+        if (fails) throw new Error("bridge gone");
+      });
+      vi.stubGlobal("roomDesktop", { platform, focusWindow });
+      const navigate = vi.fn();
+      const delivery = createClientDelivery(navigate);
+      await delivery.deliver({ ...message, channels: ["desktop"] }, true);
+      TestNotification.instances[0]?.onclick?.();
+      expect(focusWindow).toHaveBeenCalledTimes(native);
+      expect(window.focus).toHaveBeenCalled();
+      expect(navigate).toHaveBeenCalledWith("thread-1");
+      expect(TestNotification.instances[0]?.close).toHaveBeenCalled();
+      delivery.dispose();
+    },
+  );
 
-  it("still delivers when browser storage is unavailable", async () => {
+  it("still delivers and deduplicates locally when browser storage is unavailable", async () => {
     const delivery = createClientDelivery(vi.fn());
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new Error("Unavailable");
     });
     await delivery.deliver(message, true);
+    await delivery.deliver(message, true);
     expect(TestNotification.instances).toHaveLength(1);
     delivery.dispose();
+  });
+
+  it("handles undefined desktop bridge, async focus rejection, and Web Locks edge cases", async () => {
+    vi.stubGlobal("roomDesktop", undefined);
+    expect(clientChannel()).toBe("web");
+
+    const focusWindow = vi.fn(() => Promise.reject(new Error("ipc failed")));
+    vi.stubGlobal("roomDesktop", { platform: "windows", focusWindow });
+    const navigate = vi.fn();
+    const delivery = createClientDelivery(navigate);
+
+    const request = vi.fn(async (_name: string, cb: () => void) => {
+      await Promise.resolve();
+      cb();
+    });
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: { request },
+    });
+    try {
+      await delivery.deliver({ ...message, channels: ["desktop"] }, true);
+      expect(request).toHaveBeenCalledWith(
+        "room-notifications-desktop",
+        expect.any(Function),
+      );
+      expect(TestNotification.instances).toHaveLength(1);
+      TestNotification.instances[0]?.onclick?.();
+      await Promise.resolve();
+      expect(focusWindow).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith("thread-1");
+
+      // Falls back to delivering if Web Locks itself rejects before invoking the callback.
+      request.mockRejectedValueOnce(new Error("SecurityError"));
+      await delivery.deliver(
+        { ...message, id: "event-2", channels: ["desktop"] },
+        true,
+      );
+      expect(TestNotification.instances).toHaveLength(2);
+
+      // Skips delivery if disposed while waiting on the lock.
+      let releaseLock!: () => void;
+      request.mockImplementationOnce(async (_name: string, cb: () => void) => {
+        await new Promise<void>((resolve) => {
+          releaseLock = resolve;
+        });
+        cb();
+      });
+      const pending = delivery.deliver(
+        { ...message, id: "event-3", channels: ["desktop"] },
+        true,
+      );
+      delivery.dispose();
+      releaseLock();
+      await pending;
+      expect(TestNotification.instances).toHaveLength(2);
+    } finally {
+      Reflect.deleteProperty(navigator, "locks");
+    }
   });
 });

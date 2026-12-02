@@ -219,27 +219,41 @@ function updateFailureCode(lines: string[]): string {
 /** Links this install to its Cloudroom account, so its usage events map to an account. At startup and after sign-in. */
 export const linkInstall = () => { void save("install_linked", {}); };
 
+/** The helper's offline detail (client.py `describe()`) as fixed categories. Its text can hold a path naming the user (#3308). */
+export function helperProblem(detail: string): { step: string | null; code: string } {
+  const head = detail.split(";")[0] ?? "";
+  const code = /PermissionError/.test(head) ? "permissions"
+    : / HTTP \d{3}\b/.test(head) ? "http"
+    : /\bSSL\w*Error/.test(head) ? "tls"
+    : /gaierror/.test(head) ? "dns"
+    : /ConnectionRefused|ConnectionReset|ConnectionAborted|Timeout|timed out|Tunnel connection failed|RemoteDisconnected|IncompleteRead|URLError|OSError|HTTPException/.test(head) ? "network"
+    : "other";
+  return { step: /^(list|pair) /.exec(head)?.[1] ?? null, code };
+}
+
 const helperProblems = new Map<string, number>();
 export function reportMacHelperProblem(detail: string): void {
   if (!sharingEnabled(deps)) return;
-  const now = Date.now(), next = helperProblems.get(detail);
+  const problem = helperProblem(detail), key = `${problem.step} ${problem.code}`;
+  const now = Date.now(), next = helperProblems.get(key);
   if (next === undefined ? helperProblems.size >= 20 : next > now) return;
-  helperProblems.set(detail, Infinity);
-  void save("mac_helper", { outcome: "failed", message: scrub(detail), seconds_since_first_launch: secondsSinceFirstLaunch() }).then((saved) => {
-    if (!saved) helperProblems.set(detail, now + 5 * 60_000);
+  helperProblems.set(key, Infinity);
+  void save("mac_helper", { outcome: "failed", ...problem, seconds_since_first_launch: secondsSinceFirstLaunch() }).then((saved) => {
+    if (!saved) helperProblems.set(key, now + 5 * 60_000);
   });
 }
 
-/** Mac access is on, but its helper didn't start (#109). One try per UTC day; the marker keeps it to one a day per install. */
+/** Mac access is on, but its helper didn't start (#109). One try per UTC day; the marker keeps it to one a day per install.
+ *  Only the code: the reason, such as the Windows repair command, can name the user's account (#3308). Settings shows it. */
 let helperDownDay = "";
-export function reportMacHelperDown(message: string): void {
+export function reportMacHelperDown(): void {
   const day = new Date().toISOString().slice(0, 10);
   if (!sharingEnabled(deps) || helperDownDay === day) return;
   helperDownDay = day;
   const marker = join(deps.config.dataDir, "cloudroom-mac-helper-down.txt");
   void readFile(marker, "utf8").catch(() => "").then(async (last) => {
     if (last === day) return;
-    if (await save("mac_helper", { outcome: "failed", code: "helper_not_running", message: scrub(message), seconds_since_first_launch: secondsSinceFirstLaunch() })) await writeFile(marker, day, { mode: 0o600 });
+    if (await save("mac_helper", { outcome: "failed", code: "helper_not_running", seconds_since_first_launch: secondsSinceFirstLaunch() })) await writeFile(marker, day, { mode: 0o600 });
   }).catch(() => {});
 }
 

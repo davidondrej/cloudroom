@@ -2,7 +2,7 @@ import { resolvedThreadExecutionOptionsSchema } from "@cloudroom/domain";
 import { createLastKnownCache } from "@/lib/last-known-cache";
 
 const threadExecutionOptionsCache = createLastKnownCache({
-  prefix: "bb.thread-execution-options",
+  prefix: "room.thread-execution-options",
   version: "1",
   schema: resolvedThreadExecutionOptionsSchema,
 });

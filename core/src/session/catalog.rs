@@ -481,6 +481,15 @@ impl Manager {
                 ) {
                     let manager = Arc::clone(self);
                     probes.spawn(async move {
+                        // A saved Antigravity list needs no permit: its CLI check has its own 4s limit, so
+                        // capabilities never waits on the permit for it (#3350).
+                        if kind == runtime::Kind::Antigravity
+                            && runtime::antigravity::saved_models(&manager.config)
+                                .is_ok_and(|saved| !saved.is_empty())
+                        {
+                            let models = manager.catalog(kind, CachePolicy::Capabilities).await;
+                            return (kind, models.map_or(Value::Null, |models| json!(models)));
+                        }
                         let models = match manager.startups.acquire().await {
                             Ok(_startup) => {
                                 match manager.catalog(kind, CachePolicy::Capabilities).await {

@@ -152,6 +152,7 @@ impl Manager {
     pub async fn claude_auth_status(&self) -> runtime::auth::Status {
         let status = self.claude_login.status(&self.config).await;
         if self.claude_login.take_switched().await {
+            self.claude_auth.forget();
             self.invalidate_catalog(runtime::Kind::Claude);
         }
         status
@@ -172,6 +173,7 @@ impl Manager {
             .action(&self.config, action, id, code, state)
             .await;
         if self.claude_login.take_switched().await {
+            self.claude_auth.forget();
             self.invalidate_catalog(runtime::Kind::Claude);
         }
         Ok(status)
@@ -305,6 +307,7 @@ impl Manager {
 
     /// The website wrote a new Claude login (ADR 0197): continue Claude work its plan limit stopped.
     pub fn claude_switched(self: &Arc<Self>) -> Vec<String> {
+        self.claude_auth.forget();
         self.invalidate_catalog(runtime::Kind::Claude);
         self.clear_plan("claude-code", true);
         self.continue_limited(&[runtime::Kind::Claude])

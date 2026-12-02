@@ -1953,56 +1953,70 @@ describe("bridge", () => {
       input: Record<string, unknown>,
       toolUseID: string,
       suggestions?: ReturnType<typeof allowRule>,
+      blockedPath?: string,
     ) =>
       getLastCanUseTool()(toolName, input, {
         requestId: "control-request",
         signal: new AbortController().signal,
         toolUseID,
         ...(suggestions ? { suggestions } : {}),
+        ...(blockedPath ? { blockedPath } : {}),
       });
     const approvals = () => bridge.messages.filter(isApprovalInteraction);
-    const answer = (id: unknown, decision: "allow_for_session" | "deny") =>
+    const answer = (
+      id: unknown,
+      decision: "allow_once" | "allow_for_session" | "deny",
+    ) =>
       handleLine(
         JSON.stringify({
           jsonrpc: "2.0",
           id,
           result:
-            decision === "deny"
-              ? { decision, grantedPermissions: null }
-              : {
+            decision === "allow_for_session"
+              ? {
                   decision,
                   grantedPermissions: {
                     network: { enabled: true },
                     fileSystem: null,
                   },
-                },
+                }
+              : { decision, grantedPermissions: null },
         }),
       );
-    const allowForSession = async (
+    // Answers with the first allow the card offers (#3082: no session grant
+    // for scoped rules or blocked paths, no "once" for sandbox hosts).
+    const allow = async (
+      offered: string[],
       ...args: Parameters<typeof ask>
     ): Promise<void> => {
       const result = ask(...args);
       await bridge.flushWork();
-      answer(approvals().at(-1)?.id, "allow_for_session");
+      const message = approvals().at(-1)!;
+      expect(interactionPayload(message)?.availableDecisions).toEqual(offered);
+      answer(message.id, offered[0] as "allow_once" | "allow_for_session");
       await expect(result).resolves.toMatchObject({ behavior: "allow" });
     };
 
     try {
       const threadId = "thread-allow-for-session";
       await startBridgeThread({ bridge, threadId });
-      await allowForSession(
+      await allow(
+        ["allow_for_session", "deny"],
         "SandboxNetworkAccess",
         { host: "registry.npmjs.org" },
         "tool-network",
         allowRule("WebFetch", "domain:registry.npmjs.org"),
       );
-      await allowForSession(
+      await allow(
+        ["allow_once", "deny"],
         "Bash",
-        { command: "curl -s https://example.com" },
+        { command: "curl -s https://example.com > /etc/x" },
         "tool-bash",
         allowRule("Bash", "curl -s https://example.com"),
+        "/etc",
       );
-      await allowForSession(
+      await allow(
+        ["allow_once", "deny"],
         "WebFetch",
         { url: "https://example.com" },
         "tool-fetch",
@@ -2010,19 +2024,33 @@ describe("bridge", () => {
       );
       expect(approvals()).toHaveLength(3);
 
-      // Claude keeps no session rule for sandbox hosts, so the bridge does.
+      // Claude keeps no session rule for sandbox hosts, so the bridge does,
+      // one host at a time: another host still asks (#3082).
       await expect(
-        ask("SandboxNetworkAccess", { host: "github.com" }, "tool-network-2"),
+        ask(
+          "SandboxNetworkAccess",
+          { host: "registry.npmjs.org" },
+          "tool-network-2",
+        ),
       ).resolves.toMatchObject({
         behavior: "allow",
         decisionClassification: "user_permanent",
       });
       expect(approvals()).toHaveLength(3);
+      const otherHost = ask(
+        "SandboxNetworkAccess",
+        { host: "github.com" },
+        "tool-network-3",
+      );
+      await bridge.flushWork();
+      expect(approvals()).toHaveLength(4);
+      answer(approvals().at(-1)?.id, "deny");
+      await expect(otherHost).resolves.toMatchObject({ behavior: "deny" });
 
-      // An explicit matchedAskRule still prompts even after a session network grant.
+      // An explicit matchedAskRule still prompts, even for an approved host.
       const askedNetwork = getLastCanUseTool()(
         "SandboxNetworkAccess",
-        { host: "restricted.internal" },
+        { host: "registry.npmjs.org" },
         {
           matchedAskRule: { source: "userSettings", toolName: "SandboxNetworkAccess" },
           requestId: "control-request",
@@ -2031,7 +2059,7 @@ describe("bridge", () => {
         },
       );
       await bridge.flushWork();
-      expect(approvals()).toHaveLength(4);
+      expect(approvals()).toHaveLength(5);
       answer(approvals().at(-1)?.id, "deny");
       await expect(askedNetwork).resolves.toMatchObject({ behavior: "deny" });
 
@@ -2053,7 +2081,7 @@ describe("bridge", () => {
         "tool-fetch-2",
       );
       await bridge.flushWork();
-      const pending = approvals().slice(4);
+      const pending = approvals().slice(5);
       expect(pending.map((message) => interactionPayload(message))).toEqual([
         expect.objectContaining({
           reason: "Run this command outside the sandbox?",
@@ -2066,6 +2094,27 @@ describe("bridge", () => {
       for (const message of pending) answer(message.id, "deny");
       await expect(command).resolves.toMatchObject({ behavior: "deny" });
       await expect(fetch).resolves.toMatchObject({ behavior: "deny" });
+
+      // A turn that denies escalation also denies an approved host (#3082).
+      bridge.sendRequest(
+        3,
+        "turn/start",
+        canonicalTurnParams({
+          threadId,
+          input: [{ type: "text", text: "offline" }],
+          permissionEscalation: "deny",
+        }),
+      );
+      await readNextPrompt(getLatestQueryCall());
+      await bridge.waitForResponse(3);
+      await expect(
+        ask(
+          "SandboxNetworkAccess",
+          { host: "registry.npmjs.org" },
+          "tool-network-deny",
+        ),
+      ).resolves.toMatchObject({ behavior: "deny" });
+      expect(approvals()).toHaveLength(7);
 
       await stopBridgeThread({ bridge, queries, threadId });
     } finally {
@@ -2127,6 +2176,9 @@ describe("bridge", () => {
             itemId: toolUseID,
             permissions: { network: { enabled: true } },
           },
+          // Claude keeps the host for the session on any allow (#3082).
+          availableDecisions: ["allow_for_session", "deny"],
+          sessionGrantLabel: "Allow registry.npmjs.org for this session",
         },
       });
 
@@ -2135,13 +2187,19 @@ describe("bridge", () => {
           jsonrpc: "2.0",
           id: permissionRequest.id,
           result: {
-            decision: "allow_once",
-            grantedPermissions: null,
+            decision: "allow_for_session",
+            grantedPermissions: {
+              network: { enabled: true },
+              fileSystem: null,
+            },
           },
         }),
       );
-      await expect(resultPromise).resolves.toMatchObject({
+      // No synthetic whole-tool SandboxNetworkAccess rule goes to Claude.
+      await expect(resultPromise).resolves.toEqual({
         behavior: "allow",
+        updatedInput: { host: "registry.npmjs.org" },
+        decisionClassification: "user_permanent",
         toolUseID,
       });
 
@@ -5112,6 +5170,20 @@ describe("bridge", () => {
       expect(bridge.hasResponse(2)).toBe(false);
       expect(queries).toHaveLength(1);
       expect(queries[0]?.close).not.toHaveBeenCalled();
+      // A turn sent before the Stop answers tells the host daemon to reopen
+      // the saved session (#3192).
+      bridge.sendRequest(
+        3,
+        "turn/start",
+        canonicalTurnParams({
+          threadId: "thread-stop-waits",
+          input: [{ type: "text", text: "next" }],
+        }),
+      );
+      expect((await bridge.waitForResponse(3)).error).toMatchObject({
+        message: "No active session",
+        data: { reason: "no_active_session" },
+      });
 
       queries[0]?.finish();
       await expect(bridge.waitForResponse(2)).resolves.toMatchObject({

@@ -37,9 +37,37 @@ export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action
     : "Cloudroom couldn't confirm this sandbox's API keys, so it didn't reach the other thread. Try again.";
 }
 
-export function chatAnswer(target: Thread, messages: { role: string; text: string }[], cut: boolean, all: boolean) {
+const SIGN_IN = "Its agent isn't signed in, or its login expired";
+const LIMIT = "Its agent hit a usage, rate or billing limit";
+const CLI = "Its agent's CLI is missing, outdated or couldn't start";
+const LOST = "Its agent lost its connection";
+const LATE = "Its agent didn't start in time";
+/** Fixed text for a failure's codes: a provider's category, or the code Cloudroom or the host saved (#3195). */
+const ISSUES = new Map(Object.entries({
+  unauthorized: SIGN_IN, "auth-required": SIGN_IN,
+  "rate-limit": LIMIT, "rate-limited": LIMIT, billing: LIMIT, "budget-exceeded": LIMIT,
+  overloaded: "Its agent's provider was overloaded",
+  "connection-failed": LOST, "stream-disconnected": LOST, "host-connection-lost": LOST,
+  "context-window-exceeded": "Its chat outgrew the model's context window",
+  "missing-executable": CLI, "cli-missing": CLI, "provider-cli-unsupported-version": CLI, "provider-cli-check-failed": CLI, "provider-bridge-unavailable": CLI,
+  "provider-process-exited": "Its agent's process exited",
+  "provider-turn-start-failed": "Its agent couldn't start its turn",
+  "provider-turn-start-timeout": LATE, "rpc-timeout": LATE,
+  "provider-turn-silent": "Its agent stopped responding",
+}));
+
+/** Why a thread failed, for another thread's agent: fixed text for the first code it knows, never the error's own words. */
+export function failureIssue(codes: unknown[]): string {
+  const known = codes.map((code) => (typeof code === "string" ? ISSUES.get(code.replaceAll("_", "-")) : undefined)).find(Boolean);
+  return `${known ?? "It failed"}. See the thread on the user's computer for details.`;
+}
+
+/** A thread's chat for another thread's agent. `issue` says why it failed, only while its state is `error`; Core uses the
+ *  same name for a child's failed start (#3195). */
+export function chatAnswer(target: Thread, messages: { role: string; text: string }[], cut: boolean, all: boolean, issue: string | null = null) {
   const latest = [...messages].reverse().find((message) => message.role === "agent")?.text;
-  const head = { id: target.id, title: threadTitle(target), state: target.archivedAt ? "archived" : target.status, reply: latest === undefined ? null : clip(latest, all ? 4_000 : REPLY_BYTES), truncated: cut };
+  const state = target.archivedAt ? "archived" : target.status;
+  const head = { id: target.id, title: threadTitle(target), state, reply: latest === undefined ? null : clip(latest, all ? 4_000 : REPLY_BYTES), truncated: cut, ...(issue && state === "error" ? { issue } : {}) };
   if (!all) return head;
   const clipped = messages.map((message) => ({ role: message.role, text: clip(message.text, MESSAGE_BYTES) }));
   let room = ANSWER_BYTES - bytes(head), start = clipped.length;

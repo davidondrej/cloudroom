@@ -1,5 +1,5 @@
 import type { ThreadEventItemPresentation } from "./item-presentation.js";
-import type { ThreadEventType } from "./provider-event.js";
+import type { ThreadEventItemType, ThreadEventType } from "./provider-event.js";
 
 export const LEGACY_CODEX_GOAL_EXTENSION_KIND = "provider-codex/goal";
 
@@ -266,6 +266,10 @@ export function isLegacyDelegationToolCall(call: {
     LEGACY_DELEGATION_TOOL_NAMES.has(legacyBaseToolName(call.tool))
   );
 }
+
+/** Item kinds a stored `toolCall` row can parse as after {@link upgradeLegacyToolItem}. */
+export const LEGACY_TOOL_CALL_UPGRADE_ITEM_KINDS: readonly ThreadEventItemType[] =
+  ["commandExecution", "fileRead", "search"];
 
 export function upgradeLegacyToolItem(item: unknown): unknown {
   if (!isLegacyToolItem(item)) return item;

@@ -125,6 +125,13 @@ const threadEventFileChangeSchema = z.object({
   kind: threadEventFileChangeKindSchema,
   movePath: z.string().optional(),
   diff: z.string().optional(),
+  /** Line counts in place of `diff`; only compact event reads set it (#3254). */
+  diffStats: z
+    .object({
+      added: z.number().int().nonnegative(),
+      removed: z.number().int().nonnegative(),
+    })
+    .optional(),
 });
 export type ThreadEventFileChange = z.infer<typeof threadEventFileChangeSchema>;
 
@@ -463,6 +470,8 @@ export const threadEventItemSchema = z.discriminatedUnion("type", [
 ]);
 export type ThreadEventItem = z.infer<typeof threadEventItemSchema>;
 export type ThreadEventItemType = ThreadEventItem["type"];
+export const threadEventItemTypeValues: readonly ThreadEventItemType[] =
+  threadEventItemSchema.options.map((option) => option.shape.type.value);
 
 function itemTextDeltaEventSchema<TType extends string>(type: TType) {
   return z.object({

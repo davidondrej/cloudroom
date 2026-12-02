@@ -101,6 +101,21 @@ describe("buildQuestionAnswers", () => {
       freeText: "ship it",
     });
   });
+
+  it("preserves answers when a question ID is __proto__", () => {
+    const protoQuestion: Question = {
+      ...singleSelect,
+      id: "__proto__",
+    };
+    const state = createInitialFormState([protoQuestion]);
+    state["__proto__"]!.selected = ["main"];
+
+    const answers = buildQuestionAnswers([protoQuestion], state);
+    expect(Object.hasOwn(answers, "__proto__")).toBe(true);
+    expect(JSON.parse(JSON.stringify(answers))).toEqual(
+      Object.fromEntries([["__proto__", { selected: ["main"] }]]),
+    );
+  });
 });
 
 describe("isQuestionAnswered", () => {

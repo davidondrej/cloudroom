@@ -644,7 +644,12 @@ export class CloudChildren {
       if (!await live()) return;
       if (request.action === "search") answer = { output: searchAnswer(this.rt.host.localThreads(request.search, request.archived, SEARCH_LIMIT + 1)) };
       else if (!held || held.id === parent.threadId) throw new ApiError(404, "thread_not_found", held ? "That is this thread: its chat is already in your context." : "No Local or Cloud thread of this user has this ID on the computers that answered. A Local thread on another computer that is off can't be reached until it is back on.");
-      else if (request.action === "read") { const { messages, cut } = this.rt.host.recentMessages(held.id, THREAD_MESSAGES); answer = { output: chatAnswer(held, messages, cut, request.all) }; }
+      else if (request.action === "read") {
+        // Read again after the access check, which can take seconds: its state and failure are now's, not the request's.
+        const target = this.rt.host.getThread(held.id) ?? held;
+        const { messages, cut } = this.rt.host.recentMessages(held.id, THREAD_MESSAGES);
+        answer = { output: chatAnswer(target, messages, cut, request.all, this.rt.host.failure(target)) };
+      }
       else {
         // A tell sent again under its request ID (`--request-id`) gets the first answer and is delivered once.
         const sent = `${parent.threadId}:${request.key ?? request.id}`;

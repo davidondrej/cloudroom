@@ -331,6 +331,25 @@ describe("RuntimeManager", () => {
     expect(entry.path).toBe("/tmp/env-1");
   });
 
+  it("logs runtime warnings such as a Windows-blocked bridge launch (#2787)", async () => {
+    const createRuntime = vi.fn((_: AgentRuntimeOptions) =>
+      createFakeRuntime(),
+    );
+    const logger = { debug: vi.fn(), warn: vi.fn() };
+    await new RuntimeManager({
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-1"),
+      createRuntime,
+      logger,
+    }).ensureEnvironment({
+      environmentId: "env-1",
+      workspacePath: "/tmp/env-1",
+    });
+    createRuntime.mock.calls[0]![0].onWarning?.(
+      "Windows blocked Cloudroom.exe",
+    );
+    expect(logger.warn).toHaveBeenCalledWith("Windows blocked Cloudroom.exe");
+  });
+
   it("refreshes the workspace on the resident runtime entry", async () => {
     const plainWorkspace = createFakeWorkspace("/tmp/env-refresh", false);
     const gitWorkspace = createFakeWorkspace("/tmp/env-refresh");

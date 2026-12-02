@@ -204,3 +204,14 @@ it("keeps browser sign-in open while a VM is provisioned and does not call the w
     await harness.cleanup();
   }
 });
+
+it("tells a signed-out user to sign in to Cloudroom when they add a Codex account (#3351)", async () => {
+  const harness = await createTestAppHarness();
+  try {
+    const response = await harness.app.request("/api/v1/cloudroom/account/codex-accounts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start" }) });
+    expect(response.status).not.toBe(500);
+    expect((await response.json()).message).toContain("Sign in to Cloudroom");
+  } finally {
+    await harness.cleanup();
+  }
+});
