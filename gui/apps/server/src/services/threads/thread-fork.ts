@@ -156,7 +156,7 @@ export async function createThreadForkFromRequest(
       throw new ApiError(400, "invalid_request", "A Cloud fork needs a first message");
     }
     const thread = await cloudroom(deps).sideChat(sourceThread, request);
-    deps.telemetry.capture({ name: "thread_created", properties: { execution: cloudExecution(deps, thread.id), is_child_thread: false, provider: thread.providerId } });
+    if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution: cloudExecution(deps, thread.id), is_child_thread: false, provider: thread.providerId } });
     return thread;
   }
   if (target === "cloud") {

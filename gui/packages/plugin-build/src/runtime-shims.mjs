@@ -7,6 +7,7 @@
 // portals, Sonner toaster, shared-ui icons/browser-dimming, plugin SDK) or tiny style helpers
 // already on the host. Everything else bundles into the plugin so plugins stay self-contained.
 
+export const CLOUDROOM_PLUGIN_SDK_APP_SPECIFIER = "@cloudroom-dev/plugin-sdk/app";
 export const PLUGIN_SDK_APP_SPECIFIER = "@cloudroom/plugin-sdk/app";
 export const LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER = "@get-bb/plugin-sdk/app";
 export const LEGACY_PLUGIN_SDK_APP_SPECIFIER = "@bb/plugin-sdk/app";
@@ -25,6 +26,7 @@ export const RUNTIME_SLOT_BY_SPECIFIER = Object.freeze({
   "react-dom/client": "reactDomClient",
   "react/jsx-runtime": "jsxRuntime",
   "react/jsx-dev-runtime": "jsxDevRuntime",
+  [CLOUDROOM_PLUGIN_SDK_APP_SPECIFIER]: "pluginSdkApp",
   [PLUGIN_SDK_APP_SPECIFIER]: "pluginSdkApp",
   [LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER]: "pluginSdkApp",
   [LEGACY_PLUGIN_SDK_APP_SPECIFIER]: "pluginSdkApp",
@@ -56,6 +58,7 @@ const rootPkg = (spec) => {
 };
 
 const WORKSPACE_SCOPES = new Set([
+  rootPkg(CLOUDROOM_PLUGIN_SDK_APP_SPECIFIER),
   rootPkg(PLUGIN_SDK_APP_SPECIFIER),
   rootPkg(LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER),
   rootPkg(LEGACY_PLUGIN_SDK_APP_SPECIFIER),

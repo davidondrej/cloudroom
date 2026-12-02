@@ -63,6 +63,7 @@ import {
   catalogEntryMetadata,
   entryIconName,
   entryIconTinted,
+  entryMinPluginSdk,
   entryRepositoryUrl,
   entryOverview,
   entrySourceDisplay,
@@ -467,12 +468,9 @@ export function createPluginCatalogService(deps: {
               ),
               iconTinted: true,
             };
+    const sdkRange = manifest?.pluginSdkRange ?? entryMinPluginSdk(entry);
     const compatibility =
-      manifest === null
-        ? null
-        : compatibilityProblem({
-            sdkRange: manifest.pluginSdkRange,
-          });
+      sdkRange === undefined ? null : compatibilityProblem({ sdkRange });
     const metadata = catalogEntryMetadata({
       manifest: catalog,
       entry,
@@ -1186,6 +1184,9 @@ export function createPluginCatalogService(deps: {
       }
       const { row, entry } = resolved;
       const official = isReservedMarketplace(row.name);
+      const sdkRange = entryMinPluginSdk(entry);
+      const compatibility =
+        sdkRange === undefined ? null : compatibilityProblem({ sdkRange });
       return {
         kind: "marketplace",
         entryId: entry.id,
@@ -1197,8 +1198,8 @@ export function createPluginCatalogService(deps: {
         author: entryAuthor(entry),
         source: resolvedEntrySource(entry).source,
         resolvedSource: await resolvedEntrySourceView(entry, official),
-        compatible: true,
-        incompatibleReason: null,
+        compatible: compatibility === null,
+        incompatibleReason: compatibility,
       };
     },
 

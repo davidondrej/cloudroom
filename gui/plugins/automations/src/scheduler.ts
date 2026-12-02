@@ -4,24 +4,25 @@ import {
   claimAutomationScheduledRun,
   closeAutomationRun,
   deleteFinishedOnceAutomation,
+  getNextWakeAt,
+  listAutomationRuns,
   listDueAutomations,
   listFinishedOnceAutomations,
-  retryPausedAutomations,
   parseAutomationExecution,
   parseAutomationTrigger,
-  setAutomationEnabled,
-  lastRunFinishedAt,
-  listAutomationRuns,
+  PROJECT_DELETED_ERROR,
+  pruneAutomationRuns,
   recoverableRun,
   recoverFailedRun,
+  retryPausedAutomations,
+  setAutomationEnabled,
   type AutomationRow,
   type AutomationRunRow,
   type Db,
 } from "./data.js";
 import { publishAutomationChange } from "./realtime.js";
-import { deleteAutomationScriptDir } from "./script-files.js";
 import { savedReports } from "./review.js";
-import { computeNextScheduledTime } from "./schedule-helpers.js";
+import type { AutomationFailureKind } from "./rpc-types.js";
 import {
   errorMessage,
   executeAgentRun,
@@ -29,36 +30,53 @@ import {
   isProjectGoneError,
   type AgentRunApi,
 } from "./run.js";
+import { computeNextScheduledTime } from "./schedule-helpers.js";
+import type { ScriptRunScope } from "./script-runner.js";
 
 const DUE_AUTOMATION_BATCH_SIZE = 100;
 // As long as Review shows a run.
 const FINISHED_ONCE_KEEP_MS = 7 * 86_400_000;
-export const SWEEP_INTERVAL_MS = 10_000;
+export const SCHEDULER_MAX_SLEEP_MS = 60_000;
+export const HELD_RECHECK_MS = 15_000;
+export const HOUSEKEEPING_INTERVAL_MS = 24 * 60 * 60_000;
 export const OVERDUE_MS = 2 * 60_000;
 export const OVERDUE_SPACING_MS = 60_000;
 // Wall and monotonic time of the last overdue start: a minute on either clock frees the next one, so a wall clock that
 // steps back can't hold missed loops (#1588), and a monotonic clock paused by a Linux suspend can't either.
 const lastOverdueStart = new WeakMap<Db, { wall: number; mono: number }>();
 export const RECOVERY_WAIT_MS = 6 * 60 * 60_000;
+
 const busyThreadSchema = z
-  .object({ status: z.enum(["starting", "active"]), archivedAt: z.null(), deletedAt: z.null() })
+  .object({
+    status: z.enum(["starting", "active"]),
+    archivedAt: z.null(),
+    deletedAt: z.null(),
+  })
   .passthrough();
 // A steer to an ACP agent cancels its turn, which killed the command a wake was set to check (#2877), except fx's
 // (native steering) and Agent Zero's (waits for the turn: steerWaits). A loop aimed at one waits for the thread to
 // go idle, then starts its own turn.
-const steerCancelsThreadSchema = busyThreadSchema.extend({ providerId: z.string().regex(/^acp-(?!(fx|agent-zero)$)/) });
+const steerCancelsThreadSchema = busyThreadSchema.extend({
+  providerId: z.string().regex(/^acp-(?!(fx|agent-zero)$)/),
+});
 const idleThreadSchema = z
   .object({ status: z.literal("idle"), deletedAt: z.null() })
   .passthrough();
 const liveThreadSchema = z
-  .object({ archivedAt: z.null(), deletedAt: z.null(), dispatchingMessageCount: z.number().optional() })
+  .object({
+    archivedAt: z.null(),
+    deletedAt: z.null(),
+    dispatchingMessageCount: z.number().optional(),
+  })
   .passthrough();
 const queuedRowsSchema = z.array(
   z
     .object({
       threadId: z.string(),
       failureReason: z.string().nullish(),
-      payload: z.object({ kind: z.string(), reason: z.string().nullish() }).passthrough(),
+      payload: z
+        .object({ kind: z.string(), reason: z.string().nullish() })
+        .passthrough(),
     })
     .passthrough(),
 );
@@ -75,6 +93,7 @@ const projectListSchema = z.array(
     })
     .passthrough(),
 );
+
 type ProjectListApi = {
   sdk: {
     projects: {
@@ -85,18 +104,28 @@ type ProjectListApi = {
     };
   };
 };
-type SweepApi = AgentRunApi &
+
+export type SchedulerApi = AgentRunApi &
   ProjectListApi & {
     sdk: {
       hosts: { list(): Promise<unknown> };
       projects: { get(input: { projectId: string }): Promise<unknown> };
       threads: {
         queue?: {
-          list(args: Parameters<RoomPluginApi["sdk"]["threads"]["queue"]["list"]>[0]): Promise<unknown>;
+          list(
+            args: Parameters<RoomPluginApi["sdk"]["threads"]["queue"]["list"]>[0],
+          ): Promise<unknown>;
         };
       };
     };
   };
+
+export interface SweepOutcome {
+  started: number;
+  hasHeldWork: boolean;
+  overdueWaitMs: number | null;
+  hasMoreBatch: boolean;
+}
 
 export async function listLiveProjects(room: ProjectListApi) {
   const [visible, hidden] = await Promise.all([
@@ -111,15 +140,14 @@ export async function listLiveProjects(room: ProjectListApi) {
 
 function buildScheduleFailureHandler(
   db: Db,
-  args: {
-    run: AutomationRunRow;
-  },
-): (error: unknown) => void {
-  return (error) => {
+  args: { run: AutomationRunRow },
+): (error: unknown, failureKind?: AutomationFailureKind | null) => void {
+  return (error, failureKind) => {
     closeAutomationRun(db, {
       runId: args.run.id,
       status: "failed",
       error: errorMessage(error),
+      failureKind: failureKind ?? null,
       now: Date.now(),
     });
   };
@@ -127,12 +155,10 @@ function buildScheduleFailureHandler(
 
 /** A run closes on its thread's first idle or failure, but the thread can work on: provider-retry (#887), a child
  *  reporting back, or a person continuing it. Until it settles, for 6 hours at most, the loop's next run waits instead
- *  of starting a second thread beside it (#1279). A failed thread that is idle again ran and finished since, maybe
- *  archiving itself: its run is recovered, not retried, unless its saved report says it failed; an unreadable report
- *  counts as none, as in Review (#1443). The website is read only for a run the local checks would recover. Any other
- *  doubt runs, as before. */
+ *  of starting a second thread beside it (#1279). A failed thread that is idle again ran and finished since: its run
+ *  is recovered, not retried, unless its saved report says it failed (#1443). */
 async function lastThreadHolds(
-  room: SweepApi,
+  room: SchedulerApi,
   db: Db,
   automation: AutomationRow,
   now: number,
@@ -144,7 +170,9 @@ async function lastThreadHolds(
   });
   if (!last?.threadId || now - (last.finishedAt ?? 0) > RECOVERY_WAIT_MS)
     return oneAgent && (await failedStreakWorksOn(room, db, automation, now));
-  const thread = await room.sdk.threads.get({ threadId: last.threadId }).catch(() => null);
+  const thread = await room.sdk.threads
+    .get({ threadId: last.threadId })
+    .catch(() => null);
   if (
     last.status === "failed" &&
     idleThreadSchema.safeParse(thread).success &&
@@ -165,14 +193,9 @@ async function lastThreadHolds(
   );
 }
 
-/** A failed run's thread can run the slot's work again on its own: a retry internet-watch or provider-retry queued, or
- *  one a drain is sending right now. Then the loop's retry waits instead of starting a second thread (#2454). Every
- *  failed run of the current failure streak counts, not only the last. A queued row whose send failed, or an archived
- *  or deleted thread, never sends, so it holds nothing; an unreadable thread or queue holds nothing, as before. Loops
- *  that take turns between agents, and provider-retry's limit retries, are left out: the loop's next run cancels those
- *  retries and hands off to another agent (fallback.ts), as before. */
+/** A failed run's thread can still be retrying via internet-watch or provider-retry (#2454). */
 async function failedStreakWorksOn(
-  room: SweepApi,
+  room: SchedulerApi,
   db: Db,
   automation: AutomationRow,
   now: number,
@@ -181,17 +204,28 @@ async function failedStreakWorksOn(
     automationId: automation.id,
     limit: Math.max(automation.consecutiveFailures, 1),
   }).filter(
-    (run) => run.status === "failed" && run.threadId && now - (run.finishedAt ?? 0) <= RECOVERY_WAIT_MS,
+    (run) =>
+      run.status === "failed" &&
+      run.threadId &&
+      now - (run.finishedAt ?? 0) <= RECOVERY_WAIT_MS,
   );
   if (runs.length === 0) return false;
-  const rows = queuedRowsSchema.safeParse(await room.sdk.threads.queue?.list({}).catch(() => null));
+  const rows = queuedRowsSchema.safeParse(
+    await room.sdk.threads.queue?.list({}).catch(() => null),
+  );
   const retrying = new Set(
     (rows.data ?? []).flatMap((row) =>
-      row.payload.kind === "retry" && !row.failureReason && row.payload.reason !== "Rate limited" ? [row.threadId] : [],
+      row.payload.kind === "retry" &&
+      !row.failureReason &&
+      row.payload.reason !== "Rate limited"
+        ? [row.threadId]
+        : [],
     ),
   );
   for (const run of runs) {
-    const thread = await room.sdk.threads.get({ threadId: run.threadId! }).catch(() => null);
+    const thread = await room.sdk.threads
+      .get({ threadId: run.threadId! })
+      .catch(() => null);
     const live = liveThreadSchema.safeParse(thread);
     if (
       live.success &&
@@ -204,8 +238,10 @@ async function failedStreakWorksOn(
   return false;
 }
 
+type DispatchResult = "started" | "held" | "skipped";
+
 async function processDueAutomation(
-  room: SweepApi,
+  room: SchedulerApi,
   db: Db,
   args: {
     pluginDataDir: string;
@@ -213,9 +249,11 @@ async function processDueAutomation(
     now: number;
     agentHostsAvailable: boolean;
     serverUrl: string;
+    scriptRuns?: ScriptRunScope;
+    onScriptFinished?: () => void;
   },
-): Promise<boolean> {
-  if (args.automation.nextRunAt === null) return false;
+): Promise<DispatchResult> {
+  if (args.automation.nextRunAt === null) return "skipped";
   const expectedNextRunAt = args.automation.nextRunAt;
   let newNextRunAt: number | null;
   let execution;
@@ -234,27 +272,37 @@ async function processDueAutomation(
     room.log.error(
       `Skipping due automation ${args.automation.id} with invalid stored configuration: ${errorMessage(error)}`,
     );
-    return false;
+    return "skipped";
   }
 
   if (execution.mode === "agent" && !args.agentHostsAvailable) {
-    return false;
+    return "held";
   }
   if (
     execution.mode === "agent" &&
     args.automation.targetThreadId === null &&
-    (await lastThreadHolds(room, db, args.automation, args.now, (execution.agents?.length ?? 0) <= 1))
-  )
-    return false;
+    (await lastThreadHolds(
+      room,
+      db,
+      args.automation,
+      args.now,
+      (execution.agents?.length ?? 0) <= 1,
+    ))
+  ) {
+    return "held";
+  }
 
   if (
     execution.mode === "agent" &&
     args.automation.targetThreadId !== null &&
     steerCancelsThreadSchema.safeParse(
-      await room.sdk.threads.get({ threadId: args.automation.targetThreadId }).catch(() => null),
+      await room.sdk.threads
+        .get({ threadId: args.automation.targetThreadId })
+        .catch(() => null),
     ).success
-  )
-    return false;
+  ) {
+    return "held";
+  }
 
   const claim = claimAutomationScheduledRun(db, {
     automationId: args.automation.id,
@@ -262,14 +310,12 @@ async function processDueAutomation(
     newNextRunAt,
     now: args.now,
   });
-  if (!claim.advanced) return false;
+  if (!claim.advanced) return "skipped";
   publishAutomationChange(room, args.automation.projectId, [
     "automations-changed",
     "automation-runs-changed",
   ]);
-  const onFailure = buildScheduleFailureHandler(db, {
-    run: claim.run,
-  });
+  const onFailure = buildScheduleFailureHandler(db, { run: claim.run });
   if (execution.mode === "agent") {
     await executeAgentRun(room, db, {
       automation: args.automation,
@@ -285,13 +331,15 @@ async function processDueAutomation(
       execution,
       onFailure,
       serverUrl: args.serverUrl,
+      scriptRuns: args.scriptRuns,
+      ...(args.onScriptFinished ? { onFinished: args.onScriptFinished } : {}),
     }).catch((error: unknown) => {
       room.log.error(
         `Detached script automation ${args.automation.id} failed unexpectedly: ${errorMessage(error)}`,
       );
     });
   }
-  return true;
+  return "started";
 }
 
 async function hasConnectedHost(
@@ -312,7 +360,7 @@ async function hasConnectedHost(
 }
 
 // Empty when the list fails, so a failed lookup never pauses anything.
-async function liveProjectIds(room: SweepApi): Promise<Set<string>> {
+async function liveProjectIds(room: SchedulerApi): Promise<Set<string>> {
   try {
     return new Set((await listLiveProjects(room)).map((project) => project.id));
   } catch (error) {
@@ -323,35 +371,60 @@ async function liveProjectIds(room: SweepApi): Promise<Set<string>> {
   }
 }
 
+/** Daily cleanup: removes finished one-time loops past 7 days and prunes excess historical runs. */
+export function runHousekeeping(
+  room: Pick<RoomPluginApi, "realtime">,
+  db: Db,
+  now: number,
+): void {
+  const before = now - FINISHED_ONCE_KEEP_MS;
+  for (const finished of listFinishedOnceAutomations(db, before)) {
+    if (!deleteFinishedOnceAutomation(db, { ...finished, before })) continue;
+    publishAutomationChange(room, finished.projectId, "automations-changed");
+  }
+  pruneAutomationRuns(db, now);
+}
+
 export async function sweepDueAutomations(
-  room: SweepApi,
+  room: SchedulerApi,
   db: Db,
   args: {
     pluginDataDir: string;
     serverUrl: string;
+    scriptRuns?: ScriptRunScope;
+    onScriptFinished?: () => void;
     now?: number;
+    housekeeping?: boolean;
   },
-): Promise<void> {
+): Promise<SweepOutcome> {
   const now = args.now ?? Date.now();
   const startedAt = Date.now();
   for (const projectId of retryPausedAutomations(db, now))
     publishAutomationChange(room, projectId, "automations-changed");
-  // A timer or reminder that did its job leaves the list a week later.
-  const before = now - FINISHED_ONCE_KEEP_MS;
-  for (const finished of listFinishedOnceAutomations(db, before)) {
-    if (!deleteFinishedOnceAutomation(db, { ...finished, before })) continue;
-    await deleteAutomationScriptDir({
-      dataDir: args.pluginDataDir,
-      automationId: finished.automationId,
-    }).catch(() => undefined);
-    publishAutomationChange(room, finished.projectId, "automations-changed");
+
+  if (args.housekeeping !== false) {
+    try {
+      runHousekeeping(room, db, now);
+    } catch (error) {
+      room.log.warn(
+        `Automation housekeeping failed: ${errorMessage(error)}`,
+      );
+    }
   }
+
   const due = listDueAutomations(db, {
     now,
     limit: DUE_AUTOMATION_BATCH_SIZE,
     overdueBefore: now - OVERDUE_MS,
   });
-  if (due.length === 0) return;
+  if (due.length === 0) {
+    return {
+      started: 0,
+      hasHeldWork: false,
+      overdueWaitMs: null,
+      hasMoreBatch: false,
+    };
+  }
   const projectIds = await liveProjectIds(room);
   const agentHostsAvailable = await hasConnectedHost(room);
   const last = lastOverdueStart.get(db);
@@ -371,13 +444,20 @@ export async function sweepDueAutomations(
     }
     return gone;
   };
+
+  let started = 0;
+  let hasHeldWork = false;
+  let overdueDeferred = false;
+
   for (const automation of due) {
     const nextRunAt = automation.nextRunAt ?? now;
     const overdue =
       now - nextRunAt > OVERDUE_MS &&
-      now - Math.max(nextRunAt, lastRunFinishedAt(db, automation.id)) >
-        OVERDUE_MS;
-    if (overdue && overdueStarted) continue;
+      now - Math.max(nextRunAt, automation.lastFinishedAt ?? 0) > OVERDUE_MS;
+    if (overdue && overdueStarted) {
+      overdueDeferred = true;
+      continue;
+    }
     // A deleted project's automations would run unseen, so pause them. A list can miss a live project, so only a
     // direct lookup that says it's gone pauses; any other answer runs it, as a failed list does (#3279).
     if (
@@ -390,27 +470,38 @@ export async function sweepDueAutomations(
         automationId: automation.id,
         enabled: false,
         nextRunAt: null,
-        lastError: "Paused because its project was deleted",
+        pauseReason: "project_deleted",
+        lastError: PROJECT_DELETED_ERROR,
       });
+      publishAutomationChange(room, automation.projectId, "automations-changed");
       room.log.warn(
         `Paused automation ${automation.id}: project ${automation.projectId} was deleted`,
       );
       continue;
     }
     try {
-      const started = await processDueAutomation(room, db, {
+      const result = await processDueAutomation(room, db, {
         pluginDataDir: args.pluginDataDir,
         automation,
         now,
         agentHostsAvailable,
         serverUrl: args.serverUrl,
+        scriptRuns: args.scriptRuns,
+        ...(args.onScriptFinished
+          ? { onScriptFinished: args.onScriptFinished }
+          : {}),
       });
-      if (overdue && started) {
-        overdueStarted = true;
-        lastOverdueStart.set(db, {
-          wall: now + Date.now() - startedAt,
-          mono: performance.now(),
-        });
+      if (result === "started") {
+        started += 1;
+        if (overdue) {
+          overdueStarted = true;
+          lastOverdueStart.set(db, {
+            wall: now + Date.now() - startedAt,
+            mono: performance.now(),
+          });
+        }
+      } else if (result === "held") {
+        hasHeldWork = true;
       }
     } catch (error) {
       room.log.error(
@@ -418,6 +509,27 @@ export async function sweepDueAutomations(
       );
     }
   }
+
+  let overdueWaitMs: number | null = null;
+  if (overdueDeferred) {
+    const latest = lastOverdueStart.get(db);
+    overdueWaitMs =
+      latest === undefined
+        ? OVERDUE_SPACING_MS
+        : Math.max(
+            250,
+            Math.min(
+              OVERDUE_SPACING_MS - (Date.now() - latest.wall),
+              OVERDUE_SPACING_MS - (performance.now() - latest.mono),
+            ),
+          );
+  }
+  return {
+    started,
+    hasHeldWork,
+    overdueWaitMs,
+    hasMoreBatch: due.length >= DUE_AUTOMATION_BATCH_SIZE && started > 0,
+  };
 }
 
 export function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -434,4 +546,111 @@ export function sleep(ms: number, signal: AbortSignal): Promise<void> {
     const timeout = setTimeout(settle, ms);
     signal.addEventListener("abort", settle, { once: true });
   });
+}
+
+export interface AutomationScheduler {
+  start(signal: AbortSignal): Promise<void>;
+  nudge(): void;
+}
+
+/** Event-driven single-timer scheduler: sleeps until the next due/retry timestamp (capped at 60s for laptop
+ *  sleep/wake recovery) and wakes immediately when `nudge()` is called on loop writes or thread events. */
+export function createAutomationScheduler(args: {
+  room: SchedulerApi;
+  db: Db;
+  pluginDataDir: string;
+  serverUrl: string;
+  scriptRuns?: ScriptRunScope;
+  onStartup?: () => Promise<void>;
+}): AutomationScheduler {
+  let wakeWaiter: (() => void) | null = null;
+  let nudgedDuringTick = false;
+
+  const nudge = () => {
+    if (wakeWaiter) {
+      const wake = wakeWaiter;
+      wakeWaiter = null;
+      wake();
+    } else {
+      nudgedDuringTick = true;
+    }
+  };
+
+  const wait = (ms: number, signal: AbortSignal): Promise<void> => {
+    if (signal.aborted || ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (wakeWaiter === finish) wakeWaiter = null;
+        clearTimeout(timeout);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      wakeWaiter = finish;
+      const timeout = setTimeout(finish, ms);
+      signal.addEventListener("abort", finish, { once: true });
+    });
+  };
+
+  return {
+    nudge,
+    async start(signal) {
+      if (args.onStartup) {
+        try {
+          await args.onStartup();
+        } catch (error) {
+          args.room.log.error(
+            `Automation startup reconciliation failed: ${errorMessage(error)}`,
+          );
+        }
+      }
+      let lastHousekeepingAt = 0;
+      while (!signal.aborted) {
+        nudgedDuringTick = false;
+        const tickNow = Date.now();
+        const shouldHousekeep =
+          lastHousekeepingAt === 0 ||
+          tickNow - lastHousekeepingAt >= HOUSEKEEPING_INTERVAL_MS;
+        let outcome: SweepOutcome = {
+          started: 0,
+          hasHeldWork: false,
+          overdueWaitMs: null,
+          hasMoreBatch: false,
+        };
+        try {
+          outcome = await sweepDueAutomations(args.room, args.db, {
+            pluginDataDir: args.pluginDataDir,
+            serverUrl: args.serverUrl,
+            scriptRuns: args.scriptRuns,
+            onScriptFinished: nudge,
+            now: tickNow,
+            housekeeping: shouldHousekeep,
+          });
+          if (shouldHousekeep) lastHousekeepingAt = tickNow;
+        } catch (error) {
+          args.room.log.error(
+            `Automation sweep failed: ${errorMessage(error)}`,
+          );
+        }
+        if (signal.aborted) break;
+        if (nudgedDuringTick || outcome.hasMoreBatch) continue;
+
+        const now = Date.now();
+        let delay = SCHEDULER_MAX_SLEEP_MS;
+        const nextWakeAt = getNextWakeAt(args.db, tickNow);
+        if (nextWakeAt !== null) {
+          delay = Math.min(delay, Math.max(0, nextWakeAt - now));
+        }
+        if (outcome.overdueWaitMs !== null) {
+          delay = Math.min(delay, outcome.overdueWaitMs);
+        }
+        if (outcome.hasHeldWork) {
+          delay = Math.min(delay, HELD_RECHECK_MS);
+        }
+        await wait(delay, signal);
+      }
+    },
+  };
 }

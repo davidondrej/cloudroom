@@ -665,4 +665,83 @@ describe("room-cli thread action command output", () => {
       "retry of turn creq_3333333333 (attempt 3) queued",
     );
   });
+
+  it("room-cli thread teleport auto-targets Cloud threads to Local and defers Local --self", async () => {
+    const cloudThread = fixtures.makeThread({
+      id: "thr_cloud_1",
+      projectId: "proj-1",
+      providerId: "codex",
+      executionTarget: "cloud",
+    });
+    const localThread = fixtures.makeThread({
+      id: "thr_local_1",
+      projectId: "proj-1",
+      providerId: "codex",
+      executionTarget: "local",
+    });
+    stubServerApi({
+      "v1.threads.:id.$get": vi.fn(async ({ param }: { param: { id: string } }) =>
+        param.id === "thr_cloud_1" ? cloudThread : localThread,
+      ),
+    });
+    const fetchMock = vi.mocked(globalThis.fetch);
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(JSON.stringify({ conflicts: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+
+    await runCommand(["thread", "teleport", "thr_cloud_1"], register);
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      action: "local",
+    });
+
+    vi.stubEnv("ROOM_THREAD_ID", "thr_local_1");
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(
+          JSON.stringify({
+            id: "",
+            owner: "thr_local_1",
+            phase: "checking",
+            completed: 0,
+            total: 0,
+            deferred: true,
+          }),
+          { status: 202, headers: { "Content-Type": "application/json" } },
+        ),
+    );
+    await runCommand(["thread", "teleport", "--self"], register);
+    expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))).toEqual({
+      action: "start",
+      defer: true,
+    });
+    expect(collectLogLines(vi.mocked(console.log)).join("\n")).toContain(
+      "queued for when this turn ends",
+    );
+  });
+
+  it("room-cli thread teleport rejects conflicting flags and --model with --to local", async () => {
+    await expect(
+      runCommand(
+        ["thread", "teleport", "thr_1", "--to", "cloud", "--to-local"],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
+      "not both",
+    );
+
+    await expect(
+      runCommand(
+        ["thread", "teleport", "thr_1", "--to", "local", "--model", "gpt-5"],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
+      "--model and --reasoning only apply to Teleport to Cloud",
+    );
+  });
 });

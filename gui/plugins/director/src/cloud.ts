@@ -48,6 +48,7 @@ const remoteStateSchema = z.object({
   scanPending: z.object({ scannedThreads: z.number(), at: z.number(), projects: z.array(z.string()).optional() }).nullable().optional(),
   scans: scansMapSchema.optional(),
   welcomed: z.string().nullable().optional(),
+  offeredMilestones: z.array(z.number().int().positive()).optional(),
 }).passthrough();
 
 /** Extended `/api/desktop/director` answer (backwards-compatible with pre-migration responses). */

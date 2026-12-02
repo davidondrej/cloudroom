@@ -15,7 +15,7 @@ import {
 import type { AppDeps } from "../../types.js";
 import { cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { macAccess } from "../cloudroom/previews.js";
-import { binding } from "../cloudroom/store.js";
+import { binding, teleportProgress } from "../cloudroom/store.js";
 import { teleports } from "../cloudroom/teleport.js";
 import {
   teleportingToLocal,
@@ -132,7 +132,10 @@ export async function requestDeferredTeleportToCloud(
   threadId: string,
   choice?: TeleportModelChoice,
 ): Promise<TeleportProgress & { deferred?: boolean }> {
-  await teleports(deps).check(threadId, choice);
+  // Retrying an errored transfer goes straight to begin()'s own preflight; check() only validates fresh starts.
+  if (teleportProgress(deps.db, threadId)?.phase !== "error") {
+    await teleports(deps).check(threadId, choice);
+  }
   const thread = getThread(deps.db, threadId);
   if (!thread || thread.deletedAt !== null) {
     throw new ApiError(404, "thread_not_found", "Thread not found");
@@ -235,6 +238,14 @@ export function cancelPendingThreadTeleport(
   return removedCloud || removedLocal || dismissedDialog;
 }
 
+// Why a Cloud agent's own Teleport to Local needs the user's click (approvalReason): a Local thread gets everything on
+// this computer, so only a sandbox with every key in Default moves without one.
+const TELEPORT_LIMITED = {
+  keys: "This sandbox has only the API keys picked for its Cloud loop",
+  environment: "This thread runs in a named Cloud environment",
+  unchecked: "Cloudroom couldn't confirm this sandbox's API keys",
+};
+
 async function approvalReason(
   deps: AppDeps,
   threadId: string,
@@ -243,15 +254,10 @@ async function approvalReason(
   if (level !== "full") {
     return `${COMPUTER_TITLE} access is ${level ?? "off"} (only Full allows automatic Teleport to Local)`;
   }
-  const keys = await cloudroom(deps)
-    .keyList(threadId)
-    .catch(() => undefined);
-  if (keys === undefined) {
-    return "Cloudroom couldn't confirm this sandbox's API keys";
-  }
-  return keys
-    ? "This sandbox has only the API keys picked for its Cloud loop"
-    : null;
+  const limit = await cloudroom(deps)
+    .macLimit(threadId)
+    .catch(() => "unchecked" as const);
+  return limit ? TELEPORT_LIMITED[limit] : null;
 }
 
 /** Handles a Cloud agent's `room-cli thread teleport --self` request from the session stream. */

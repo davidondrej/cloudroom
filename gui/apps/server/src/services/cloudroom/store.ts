@@ -91,6 +91,18 @@ export function listThreadTransferProgress(db: DbQueryConnection, threadIds: rea
   return result;
 }
 
+/** The Cloud children here that run in another thread's sandbox (`--shared-sandbox`), not their own (#2089). */
+export function sharedSandboxChildren(db: DbQueryConnection, threadIds: readonly string[]): Set<string> {
+  const shared = new Set<string>();
+  for (let offset = 0; offset < threadIds.length; offset += TRANSFER_PROGRESS_BATCH_SIZE) {
+    for (const row of db.select({ threadId: cloudroomThreads.threadId, coreUrl: cloudroomThreads.coreUrl }).from(cloudroomThreads)
+      .where(and(inArray(cloudroomThreads.threadId, threadIds.slice(offset, offset + TRANSFER_PROGRESS_BATCH_SIZE)), like(cloudroomThreads.coreUrl, `${SANDBOX_PREFIX}%`))).all()) {
+      if (row.coreUrl !== SANDBOX_PREFIX + row.threadId) shared.add(row.threadId);
+    }
+  }
+  return shared;
+}
+
 // The saved Git status can be large, and bindings are read every 1.5 s, so only lastGitStatus() reads it.
 const { lastGitStatus: _lastGitStatus, ...bindingColumns } = getTableColumns(cloudroomThreads);
 export type Binding = Omit<typeof cloudroomThreads.$inferSelect, "lastGitStatus">;
@@ -222,10 +234,14 @@ export function unstartedTurn(db: DbQueryConnection, threadId: string): Command 
 }
 
 /** `refusal`: why Cloud refused a failed prompt, and at which step, for its `turn_failed` event. */
-export function saveCommandState(db: DbQueryConnection, threadId: string, id: string, state: string, refusal?: Omit<CloudFailure, "category">): void {
+export function saveCommandState(db: DbQueryConnection, threadId: string, id: string, state: string, refusal?: Omit<CloudFailure, "category">): boolean {
   const unstarted = unstartedTurn(db, threadId)?.id === id;
   db.update(cloudroomCommands).set({ state }).where(and(eq(cloudroomCommands.id, id), eq(cloudroomCommands.threadId, threadId))).run();
-  if (unstarted && !["sending", "accepted", "running", "delivered"].includes(state)) saveStatus(db, threadId, ["failed", "unknown", "unknown_after_restart"].includes(state) ? "error" : "idle", { category: `prompt-${state.replaceAll("_", "-")}`, ...refusal });
+  if (unstarted && !["sending", "accepted", "running", "delivered"].includes(state)) {
+    const next = ["failed", "unknown", "unknown_after_restart"].includes(state) ? "error" : "idle";
+    return saveStatus(db, threadId, next, { category: `prompt-${state.replaceAll("_", "-")}`, ...refusal }) && next === "error";
+  }
+  return false;
 }
 
 export function effectivePrompt(db: DbQueryConnection, threadId: string, id: string, pending = false, preloaded?: Command[]): Record<string, unknown> {
@@ -250,13 +266,20 @@ export function effectivePrompt(db: DbQueryConnection, threadId: string, id: str
 /** Threads whose earlier sessions' history is being shown (#237, `projectEarlier`): their old turns tell no plugin. */
 export const showingEarlier = new Set<string>();
 
+/** Core's reason when a restart can't reopen a session's saved conversation (core/src/session/mod.rs, `Manager::open`). */
+const CORE_HISTORY_LOST = "saved conversation could not be reopened";
+
 /** A status change is new activity only as on Local: a turn ended, or anything failed (a start that never ran needs the user too).
  *  A wake (starting, then idle) or a stop moves nothing in the sidebar and shows no unread dot. `at`: Core's time for the
  *  change, which may be long before the app saw it (the Mac slept). */
 export function saveStatus(db: DbQueryConnection, threadId: string, status: typeof threads.$inferSelect["status"], cloud?: CloudFailure, at?: number): boolean {
   const before = db.select({ status: threads.status }).from(threads).where(eq(threads.id, threadId)).get();
   if (!before || before.status === status) return false;
-  const now = Date.now(), attention = status === "error" || statusTransitionNeedsAttention({ currentStatus: before.status, newStatus: status });
+  // A Core restart that finds an idle thread's saved conversation gone (#3399): the error shows once it's opened, but it's no news.
+  // Only when every prompt completed or was cancelled (a restart never cancels): one that waits, failed or was cut off fails with it, so that is news.
+  const lostIdle = before.status === "idle" && cloud?.message?.includes(CORE_HISTORY_LOST) === true
+    && commands(db, threadId).every((item) => item.command !== "prompt" || item.state === "completed" || item.state === "cancelled");
+  const now = Date.now(), attention = (status === "error" && !lostIdle) || statusTransitionNeedsAttention({ currentStatus: before.status, newStatus: status });
   const thread = db.update(threads).set({ status, updatedAt: now, ...(attention ? { latestAttentionAt: now } : {}) })
     .where(and(eq(threads.id, threadId), eq(threads.status, before.status))).returning().get();
   if (!thread || showingEarlier.has(thread.id)) return false;

@@ -845,7 +845,7 @@ export async function createThreadFromRequest(
     if (toCloud) {
       const { sourceSeqEnd: _sourceSeqEnd, ...cloudRequest } = rawRequestInput;
       const thread = await cloudroom(deps).create({ ...cloudRequest, providerId, ...(model ? { model } : {}), origin: rawRequestInput.origin ?? "sdk", originKind: "fork", environment: { type: "project-default" }, input: [...seed, ...rawRequestInput.input] }, false, { sourceThreadId: source.id, endSequence });
-      deps.telemetry.capture({ name: "thread_created", properties: { execution: cloudExecution(deps, thread.id), is_child_thread: false, provider: thread.providerId } });
+      if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution: cloudExecution(deps, thread.id), is_child_thread: false, provider: thread.providerId } });
       return thread;
     }
     const code = isCloudThread(source) ? await prepareLocalForkCode(deps as AppDeps, source, null, rawRequestInput.environment) : null;
@@ -878,7 +878,7 @@ export async function createThreadFromRequest(
     // Cloud threads count in the same usage events as local ones, tagged with where they run.
     const execution = cloudExecution(deps, thread.id);
     const isChildThread = thread.parentThreadId !== null;
-    deps.telemetry.capture({ name: "thread_created", properties: { execution, is_child_thread: isChildThread, provider: thread.providerId } });
+    if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution, is_child_thread: isChildThread, provider: thread.providerId } });
     if (rawRequestInput.input.length > 0) captureUserMessageSentTelemetry(deps, { execution, isChildThread, messageSource: "thread_create", providerId: thread.providerId, threadId: thread.id });
     return { ...thread, cloudDestination: execution === "cloud_sandbox" ? "sandbox" : "vm" };
   }
@@ -1202,16 +1202,18 @@ export async function createThreadFromRequest(
     ...createArgs,
     sendAt: request.sendAt,
   });
-  // Imported chats are old work, not new agents: they would inflate the site's agent counter.
+  // Imported chats are old work, and hidden threads are background workers, not visible agents.
   if (createArgs.deferFork) return thread;
-  deps.telemetry.capture({
-    name: "thread_created",
-    properties: {
-      execution: "local",
-      is_child_thread: parentThread !== null,
-      provider: request.providerId,
-    },
-  });
+  if (thread.visibility === "visible") {
+    deps.telemetry.capture({
+      name: "thread_created",
+      properties: {
+        execution: "local",
+        is_child_thread: parentThread !== null,
+        provider: request.providerId,
+      },
+    });
+  }
   if (
     (request.startedOnBehalfOf?.initiator ?? "user") === "user" &&
     request.input.length > 0

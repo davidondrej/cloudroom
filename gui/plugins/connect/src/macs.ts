@@ -12,12 +12,18 @@ const JOB_TIMEOUT_MS = 15 * 60_000;
 const JOB_KEEP_MS = 10 * 60_000;
 const POLL_MS = 1_000;
 
-const PREFLIGHT_SCRIPT = `for tool in node npm curl; do
-  command -v "$tool" >/dev/null 2>&1 || {
-    echo "$tool was not found on this Mac. Install it (for example with Homebrew), then try again." >&2
-    exit 1
-  }
-done`;
+// $1 is the computer's name: the error shows on another computer, so it names this one (#2086).
+export const PREFLIGHT_SCRIPT = `fix="Install Node.js 22.19 or newer on $1 (nodejs.org/en/download), then try again. If you install it with a version manager like nvm, quit and reopen Cloudroom on $1 first."
+command -v curl >/dev/null 2>&1 || { printf '%s needs curl. Install curl on %s, then try again.\\n' "$1" "$1" >&2; exit 1; }
+node_path=$(command -v node) || { printf '%s needs Node.js. %s\\n' "$1" "$fix" >&2; exit 1; }
+node_version=$(node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 22 || (major === 22 && minor < 19)) { process.stdout.write(process.versions.node); process.exit(3); }' 2>&1)
+node_status=$?
+if [ "$node_status" = 3 ] && [ -n "$node_version" ]; then
+  printf '%s has Node %s at %s, and Cloudroom needs 22.19 or newer (it uses the first node on PATH). %s\\n' "$1" "$node_version" "$node_path" "$fix" >&2
+  exit 1
+fi
+[ "$node_status" = 0 ] || { printf '%s\\n' "\${node_version:-node at $node_path exited $node_status}" >&2; exit "$node_status"; }
+command -v npm >/dev/null 2>&1 || { printf '%s has Node.js but not npm. %s\\n' "$1" "$fix" >&2; exit 1; }`;
 
 const computersSchema = z.object({
   selfHandle: z.string(),
@@ -218,7 +224,7 @@ export function registerMacs(room: RoomPluginApi, phone: PhoneRelay) {
         context.report.step(`Connecting to ${mac.name}`);
         let output = "";
         const { exitCode } = await executor.exec({
-          command: ["sh", "-c", PREFLIGHT_SCRIPT],
+          command: ["sh", "-c", PREFLIGHT_SCRIPT, "sh", mac.name],
           stdin: "",
           timeoutMs: 60_000,
           signal: context.signal,
@@ -226,7 +232,8 @@ export function registerMacs(room: RoomPluginApi, phone: PhoneRelay) {
             output += chunk;
           },
         });
-        if (exitCode !== 0) throw new Error(`${mac.name}: ${output.trim().slice(-2_000)}`);
+        const failure = output.trim().slice(-2_000);
+        if (exitCode !== 0) throw new Error(failure.startsWith(mac.name) ? failure : `${mac.name}: ${failure}`);
         await context.checkpoint({ handle });
         const { hostId } = await room.experimental_machines.bootstrap({
           key: context.key,

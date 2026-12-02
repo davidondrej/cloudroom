@@ -25,6 +25,7 @@ import {
 } from "./plugin-manifest.js";
 import { renameIntoPlace } from "./rename-into-place.js";
 import {
+  CLOUDROOM_PLUGIN_SDK_APP_SPECIFIER,
   LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER,
   LEGACY_PLUGIN_SDK_APP_SPECIFIER,
   LEGACY_SHIM_SPECIFIERS,
@@ -88,6 +89,7 @@ async function resolveShimExports(
   sdkAppUrl: string | undefined,
 ): Promise<readonly string[]> {
   const spec =
+    rawSpec === CLOUDROOM_PLUGIN_SDK_APP_SPECIFIER ||
     rawSpec === LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER ||
     rawSpec === LEGACY_PLUGIN_SDK_APP_SPECIFIER
       ? PLUGIN_SDK_APP_SPECIFIER

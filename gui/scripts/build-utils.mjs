@@ -17,7 +17,6 @@ const NATIVE_EXTERNAL_PACKAGES = [
   "bufferutil",
   "fsevents",
   "node-pty",
-  "pino-roll",
   "utf-8-validate",
   // jiti loads plugin server entries as TypeScript at runtime and lazily
   // require()s its own transform files (babel.cjs); bundling it breaks that

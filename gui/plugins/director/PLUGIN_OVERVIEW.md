@@ -3,14 +3,15 @@ The Director keeps your other agents moving. It is a normal thread that wakes on
 ## What you get
 
 - A **Director** row at the top of the sidebar, above Pinned. It opens the Director's thread. Hover it for three dots that open its settings.
-- An automatic ping you turn on yourself, once an hour by default. Each ping checks up to 5 stopped threads (configurable, 1–20; 1 at a time while learning).
-- No model turn when nothing has stopped.
-- A learning mode. For its first 50 turns the Director asks before it acts, and it remembers each correction you give it. A meter shows how far along it is. Lessons are saved with your Cloudroom account, so they follow you to every computer.
-- Settings for the interval, max threads per ping, auto-compact threshold (default 50%, 30%–95%), both prompts, the harness, model and effort, which projects it watches, and its icon and color.
+- An **Agent | Logs** switch in the Director's header to view a persistent structured log of every thread the Director checked, unblocked, retried, or left for you—and why (`room-cli director logs`).
+- An automatic ping you turn on yourself, once an hour by default. Each ping wakes the Director with stopped threads in your focus so it picks up to 5 to act on (configurable, 1–20; 1 at a time while learning).
+- No model turn when nothing in focus has changed.
+- A learning mode. For its first 30 turns the Director asks before it acts, and it remembers each correction you give it. At 10 and 20 learnings (or whenever you ask in chat) it offers a one-click card to start acting on its own early while keeping your lessons. Lessons are saved with your Cloudroom account, so they follow you to every computer.
+- Settings for the interval, max threads per ping, auto-compact threshold (default 50%, 30%–95%), both prompts, the harness, model and effort, its focus (pinned threads only, chosen projects, loop threads), and its icon and color.
 - The same settings from the terminal: `room-cli director`, `room-cli director set <setting> <value>`.
 
 ## How it works
 
-At each ping, plain code lists your stopped threads and picks up to your configured limit: failed threads first, then the most recent. The Director reads each thread with `room-cli` and either sends it a short message, retries its failed turn, or leaves it and says why in its own thread. It never answers permission prompts or forms, and it leaves real decisions to you.
+At each ping, plain code checks whether any stopped threads in your focus need attention (skipping with zero tokens when nothing changed), then hands the focus list to the Director. The Director itself picks which thread(s) matter most, reads them with `room-cli`, and either sends a short message, retries a failed turn, or leaves them and says why in its own thread. It never answers permission prompts or forms, and it leaves real decisions to you.
 
 The Director runs as a Cloud thread by default—watching both Local and Cloud threads while your computer is open, continuing on Cloud threads while your computer is off, and silently falling back to a Local thread whenever Cloud is unavailable.

@@ -43,6 +43,14 @@ async function installDeclaredDependencies(targetDir: string): Promise<void> {
   for (const name of names) {
     const target = join(targetDir, "node_modules", name);
     await mkdir(dirname(target), { recursive: true });
+    if (name === "@cloudroom-dev/plugin-sdk") {
+      await execFileAsync(
+        process.execPath,
+        [join(pluginSdkRoot, "scripts", "pack-cloudroom-sdk.mjs"), "--stage", target],
+        { cwd: pluginSdkRoot },
+      );
+      continue;
+    }
     const source =
       name === "@cloudroom/plugin-sdk"
         ? pluginSdkRoot

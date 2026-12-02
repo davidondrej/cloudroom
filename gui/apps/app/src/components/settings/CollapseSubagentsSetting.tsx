@@ -2,6 +2,7 @@ import { Switch } from "@cloudroom/shared-ui/switch";
 import { useAtom } from "jotai";
 import {
   collapseChildThreadsAtom,
+  showLoopMarkAtom,
   showSubagentBarAtom,
 } from "@/components/sidebar/sidebarCollapsedAtoms";
 import { SettingsWithControl } from "@/components/ui/settings-section";
@@ -22,6 +23,19 @@ export function CollapseSubagentsSetting() {
         onCheckedChange={setCollapsed}
         aria-label={COLLAPSE_SUBAGENTS_SETTING_LABEL}
       />
+    </SettingsWithControl>
+  );
+}
+
+export function LoopMarkSetting() {
+  const [show, setShow] = useAtom(showLoopMarkAtom);
+
+  return (
+    <SettingsWithControl
+      label="Loop mark"
+      description="Shows a small ∞ next to threads a loop started, in the sidebar."
+    >
+      <Switch checked={show} onCheckedChange={setShow} aria-label="Loop mark" />
     </SettingsWithControl>
   );
 }

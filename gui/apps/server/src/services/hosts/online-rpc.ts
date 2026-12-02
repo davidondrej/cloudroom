@@ -279,29 +279,30 @@ async function callHostOnlineRpcWithRetry(
         }
         throw threadStartHostOfflineError();
       }
-      throwOnlineRpcError(error);
+      throwOnlineRpcError(error, args.command.type);
     }
     throwIfAborted(args.signal);
     if (error instanceof HostOnlineRpcUnavailableError) {
-      if (!options.waitForTransportFailure) throwOnlineRpcError(error);
+      if (!options.waitForTransportFailure)
+        throwOnlineRpcError(error, args.command.type);
       await waitForRetryableHostRpcTransport(deps, args);
       return requestHostOnlineRpcResponse(deps, args).catch((retryError) => {
-        throwOnlineRpcError(retryError);
+        throwOnlineRpcError(retryError, args.command.type);
       });
     }
     if (!(error instanceof HostOnlineRpcTimeoutError)) {
-      throwOnlineRpcError(error);
+      throwOnlineRpcError(error, args.command.type);
     }
     const retryTimeoutMs =
       timeoutRetryDeadline === null ? 0 : timeoutRetryDeadline - Date.now();
     if (retryTimeoutMs <= 0) {
-      throwOnlineRpcError(error);
+      throwOnlineRpcError(error, args.command.type);
     }
     const retry = requestHostOnlineRpcResponse(deps, {
       ...args,
       timeoutMs: retryTimeoutMs,
     }).catch((retryError) => {
-      throwOnlineRpcError(retryError);
+      throwOnlineRpcError(retryError, args.command.type);
     });
     if (firstSessionId === null) return retry;
     // A busy host may still answer the first send successfully before the
@@ -521,17 +522,18 @@ async function waitForAnsweringDaemon(
   }
 }
 
-export function hostCommandTimeoutError(): ApiError {
+export function hostCommandTimeoutError(step?: string): ApiError {
   return new ApiError(
     504,
     "command_timeout",
-    "Timed out waiting for command result",
+    // The step says which command the host never answered (#3283).
+    `Timed out waiting for command result${step ? ` (step: ${step})` : ""}`,
   );
 }
 
-function throwOnlineRpcError(error: unknown): never {
+function throwOnlineRpcError(error: unknown, step: string): never {
   if (error instanceof HostOnlineRpcTimeoutError) {
-    throw hostCommandTimeoutError();
+    throw hostCommandTimeoutError(step);
   }
 
   if (error instanceof HostOnlineRpcUnavailableError) {

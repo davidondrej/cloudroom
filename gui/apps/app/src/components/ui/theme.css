@@ -1346,6 +1346,7 @@
   [inert] .harness-spinner,
   [inert] .harness-tiles,
   [inert] .harness-fusion .working-grid,
+  [inert] .cloud-retry-cap[data-retrying="true"] .cloud-retry-icon,
   [aria-hidden="true"] .animate-shine,
   [aria-hidden="true"] .animate-shine-icon,
   [aria-hidden="true"] .working-grid i::after,
@@ -1409,6 +1410,94 @@
     }
   }
 
+  /* Cloud Reconnecting pill segmented Retry cap: hover sheen + icon tilt, click spin + pulse wave to the status dot. */
+  .cloud-retry-cap {
+    background-color: color-mix(in oklab, var(--foreground) 6.5%, var(--background));
+    color: color-mix(in oklab, var(--foreground) 90%, transparent);
+    transition:
+      background-color 200ms ease-out,
+      color 200ms ease-out;
+  }
+
+  .cloud-retry-cap:hover {
+    background-color: color-mix(in oklab, var(--foreground) 15%, var(--background));
+    color: var(--foreground);
+  }
+
+  .cloud-retry-cap:active {
+    background-color: color-mix(in oklab, var(--foreground) 23%, var(--background));
+    color: var(--foreground);
+    transition-duration: 60ms;
+  }
+
+  .cloud-retry-cap[data-retrying="true"] {
+    background-color: color-mix(in oklab, var(--foreground) 17%, var(--background));
+    color: var(--foreground);
+  }
+
+  .dark .cloud-retry-cap:hover,
+  .dark .cloud-retry-cap:active,
+  .dark .cloud-retry-cap[data-retrying="true"] {
+    color: color-mix(in oklab, var(--foreground) 30%, white);
+  }
+
+  .cloud-retry-cap-inner {
+    transition: transform 140ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  .cloud-retry-cap:active .cloud-retry-cap-inner {
+    transform: scale(0.91);
+    transition-duration: 60ms;
+  }
+
+  .cloud-retry-sheen {
+    background: linear-gradient(
+      90deg,
+      transparent,
+      color-mix(in oklab, var(--foreground) 14%, transparent),
+      transparent
+    );
+  }
+
+  .dark .cloud-retry-sheen {
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.2), transparent);
+  }
+
+  .cloud-retry-cap:hover .cloud-retry-sheen {
+    animation: cloud-retry-sheen 620ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .cloud-retry-icon {
+    transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+  }
+
+  .cloud-retry-cap:hover .cloud-retry-icon {
+    transform: rotate(48deg) scale(1.08);
+  }
+
+  .cloud-retry-cap[data-retrying="true"] .cloud-retry-icon {
+    animation: cloud-retry-spin 580ms cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+  }
+
+  .cloud-retry-wave {
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in oklab, var(--primary) 42%, transparent) 44%,
+      color-mix(in oklab, var(--warning) 36%, transparent) 64%,
+      transparent 100%
+    );
+    animation: cloud-retry-wave 540ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  .cloud-retry-dot-ping {
+    animation: cloud-retry-dot-ping 560ms cubic-bezier(0.22, 1, 0.36, 1) 190ms forwards;
+  }
+
+  .cloud-retry-dot-flash {
+    animation: cloud-retry-dot-flash 500ms cubic-bezier(0.22, 1, 0.36, 1) 190ms forwards;
+  }
+
   /* Reduced motion: drop the shimmer sweep and render the active cue as plain
      full-strength foreground text/glyph instead of a frozen gradient/mask. */
   @media (prefers-reduced-motion: reduce) {
@@ -1446,6 +1535,19 @@
     /* The icon stays whole and the grid stays hidden. */
     .harness-tiles,
     .harness-fusion .working-grid {
+      animation: none;
+    }
+
+    .cloud-retry-cap:hover .cloud-retry-icon,
+    .cloud-retry-cap:active .cloud-retry-cap-inner {
+      transform: none;
+    }
+
+    .cloud-retry-cap:hover .cloud-retry-sheen,
+    .cloud-retry-cap[data-retrying="true"] .cloud-retry-icon,
+    .cloud-retry-wave,
+    .cloud-retry-dot-ping,
+    .cloud-retry-dot-flash {
       animation: none;
     }
   }
@@ -1589,6 +1691,75 @@
   100% {
     -webkit-mask-position: -200% 0%;
     mask-position: -200% 0%;
+  }
+}
+
+@keyframes cloud-retry-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes cloud-retry-sheen {
+  0% {
+    transform: translateX(-140%) skewX(-20deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(210%) skewX(-20deg);
+    opacity: 0;
+  }
+}
+
+@keyframes cloud-retry-wave {
+  0% {
+    transform: translateX(72%);
+    opacity: 0;
+  }
+  16% {
+    opacity: 1;
+  }
+  74% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(-118%);
+    opacity: 0;
+  }
+}
+
+@keyframes cloud-retry-dot-ping {
+  0% {
+    transform: scale(1);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(4.2);
+    opacity: 0;
+  }
+}
+
+@keyframes cloud-retry-dot-flash {
+  0% {
+    filter: brightness(1);
+    transform: scale(1);
+    box-shadow: 0 0 0 0 transparent;
+  }
+  32% {
+    filter: brightness(1.55);
+    transform: scale(1.42);
+    box-shadow: 0 0 9px 2px color-mix(in oklab, var(--warning) 75%, transparent);
+  }
+  100% {
+    filter: brightness(1);
+    transform: scale(1);
+    box-shadow: 0 0 0 0 transparent;
   }
 }
 

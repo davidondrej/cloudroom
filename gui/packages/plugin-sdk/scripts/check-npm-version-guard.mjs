@@ -37,12 +37,18 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  CLOUDROOM_SDK_PACKAGE_NAME,
+  CLOUDROOM_SDK_REGISTRY_URL,
+  packCloudroomSdk,
+} from "./pack-cloudroom-sdk.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(here, "..");
 const repoRoot = path.resolve(pkgRoot, "..", "..");
-const PACKAGE_NAME = "@cloudroom/plugin-sdk";
-const REGISTRY_URL = "https://registry.npmjs.org/@get-bb%2Fplugin-sdk";
+const WORKSPACE_PACKAGE_NAME = "@cloudroom/plugin-sdk";
+const PACKAGE_NAME = CLOUDROOM_SDK_PACKAGE_NAME;
+const REGISTRY_URL = CLOUDROOM_SDK_REGISTRY_URL;
 
 /**
  * Manifest fields whose value is part of what consumers resolve against. A
@@ -247,7 +253,7 @@ function loadLocalPackage() {
         "run",
         "build",
         "build:types",
-        `--filter=${PACKAGE_NAME}`,
+        `--filter=${WORKSPACE_PACKAGE_NAME}`,
         "--output-logs=errors-only",
       ],
       { cwd: repoRoot, stdio: "pipe" },
@@ -268,14 +274,8 @@ function loadLocalPackage() {
 
   const workDir = mkdtempSync(path.join(tmpdir(), "plugin-sdk-guard-local-"));
   try {
-    const output = execFileSync(
-      "npm",
-      ["pack", "--ignore-scripts", "--json", "--pack-destination", workDir],
-      { cwd: pkgRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    );
-    const [packed] = JSON.parse(output);
-    const tarballPath = path.join(workDir, packed.filename);
-    return { kind: "packed", ...extractTarball(tarballPath, workDir) };
+    const packed = packCloudroomSdk(workDir, pkgRoot);
+    return { kind: "packed", ...extractTarball(packed.tarballPath, workDir) };
   } catch (error) {
     return { kind: "pack-failed", message: `npm pack failed: ${error}` };
   } finally {

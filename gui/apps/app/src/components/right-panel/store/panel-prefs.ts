@@ -1,6 +1,6 @@
 import { atom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { atomFamily } from "jotai-family";
+import { atomFamily } from "@/lib/atom-family";
 import {
   getLocalStorage,
   withLocalStorage,

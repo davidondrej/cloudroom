@@ -24,6 +24,7 @@ import {
   codexLineage,
   conversationParser,
   download,
+  localCommits,
   packChangesCommand,
   saveCloudImages,
 } from "../../src/services/cloudroom/teleport-local.js";
@@ -475,6 +476,43 @@ it.skipIf(process.platform !== "linux")("Teleport to Local lands a monorepo pack
     expect([read("gems/pkg/lib/x.rb"), read(".github/ci.yml"), read("gems/other/y.rb")]).toEqual(["cloud", "cloud", "mac"]);
     expect(read("gems/pkg/.cloudroom/teleport/run/gems/other/y.rb")).toBe("cloud");
     expect([existsSync(join(pkg, "gems")), existsSync(join(pkg, ".cloudroom/planted"))]).toEqual([false, false]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform !== "linux")("Teleport to Local lands a Cloud-only edit after an unrelated Local commit (#3323)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "teleport-local-commit-"));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { env: { ...process.env, HOME: home } }).toString().trim();
+  const mac = join(home, "mac"), cloud = join(home, "cloud");
+  try {
+    git(home, "init", "-q", "--bare", "origin.git");
+    git(join(home, "origin.git"), "config", "uploadpack.allowFilter", "true");
+    git(home, "clone", "-q", join(home, "origin.git"), "mac");
+    ["a.txt", "b.txt", "both.txt", "hidden.txt"].forEach((name) => writeFileSync(join(mac, name), "base\n"));
+    git(home, "init", "-q", "lib");
+    git(join(home, "lib"), "commit", "-q", "--allow-empty", "-m", "lib");
+    git(mac, "-c", "protocol.file.allow=always", "submodule", "add", "-q", join(home, "lib"), "sub");
+    git(mac, "add", ".");
+    git(mac, "commit", "-qm", "base");
+    git(mac, "push", "-q", "origin", "HEAD");
+    git(home, "clone", "-q", "--filter=blob:none", `file://${join(home, "origin.git")}`, "cloud");
+    rmSync(join(cloud, "sub"), { recursive: true });
+    writeFileSync(join(cloud, "sub"), "cloud\n");
+    ["a.txt", "both.txt", "hidden.txt"].forEach((name) => writeFileSync(join(cloud, name), "cloud\n"));
+    ["b.txt", "both.txt"].forEach((name) => writeFileSync(join(mac, name), "mac\n"));
+    git(mac, "commit", "-qam", "unpushed mac commit");
+    // A file Git ignores only on the Mac, or whose edits skip-worktree hides, has nothing to prove it unchanged: set aside.
+    writeFileSync(join(mac, ".git/info/exclude"), "notes.local\n");
+    writeFileSync(join(mac, "hidden.txt"), "mac\n");
+    git(mac, "update-index", "--skip-worktree", "hidden.txt");
+    writeFileSync(join(mac, "notes.local"), "mac\n");
+    writeFileSync(join(cloud, "notes.local"), "cloud\n");
+
+    const changes = await cloudChanges(localCloud(home), cloud, await localCommits(mac), Date.now());
+    expect(changes.base).toBe(git(mac, "rev-parse", "HEAD~1"));
+    expect(await applyChanges(mac, changes.archive, "run", changes.base, mac, changes.older)).toEqual(["both.txt", "hidden.txt", "sub", "notes.local"]);
+    expect(["a.txt", "b.txt", "both.txt", "hidden.txt", "notes.local"].map((name) => readFileSync(join(mac, name), "utf8"))).toEqual(["cloud\n", "mac\n", "mac\n", "mac\n", "mac\n"]);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

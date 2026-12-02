@@ -39,8 +39,7 @@ import {
   updateAutomation,
   retryPausedAutomations,
   AUTOMATION_RETRY_DELAYS_MS,
-  REFUSED,
-  UNAVAILABLE,
+  getAutomationScriptSource,
   type Db,
 } from "./data.js";
 import { ingestLegacyImport } from "./legacy-import.js";
@@ -63,7 +62,7 @@ import {
   executeAgentRun,
   reconcileRunningAutomationRuns,
 } from "./run.js";
-import { RECOVERY_WAIT_MS, sweepDueAutomations } from "./sweep.js";
+import { RECOVERY_WAIT_MS, sweepDueAutomations } from "./scheduler.js";
 import type { FallbackSdk } from "./fallback.js";
 import { createAutomationService } from "./service.js";
 import { buildReview } from "./review.js";
@@ -71,7 +70,6 @@ import { buildFixLoopPrompt } from "../lib/paused.js";
 import { forgetCloud, loopThreads, pausedCloud } from "./paused.js";
 import { registerAutomationCli } from "./cli.js";
 import { createRpcHandlers } from "./rpc.js";
-import { automationScriptDir } from "./script-files.js";
 
 function createTestDb(): Db {
   const db = new Database(":memory:");
@@ -760,10 +758,10 @@ describe("automation data access", () => {
         expect(current?.nextRunAt).toBe(expectedNextRunAt);
       } else {
         expect(current?.enabled).toBe(false);
-        expect(current?.nextRunAt).toBe(failedAt + 60 * 60_000);
-        expect(current?.lastError).toContain(
-          "paused after 3 consecutive failures",
-        );
+        expect(current?.nextRunAt).toBeNull();
+        expect(current?.pauseReason).toBe("failures");
+        expect(current?.retryAt).toBe(failedAt + 60 * 60_000);
+        expect(current?.lastError).toBe("dispatch failed 3");
       }
     }
   });
@@ -772,7 +770,11 @@ describe("automation data access", () => {
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
     let expectedNextRunAt = 1000;
-    for (const error of ["dispatch failed 1", "dispatch failed 2", `${REFUSED}flagged`]) {
+    for (const [error, failureKind] of [
+      ["dispatch failed 1", null],
+      ["dispatch failed 2", null],
+      ["flagged", "refused"],
+    ] as const) {
       const claim = claimAutomationScheduledRun(db, {
         automationId: automation.id,
         expectedNextRunAt,
@@ -780,7 +782,13 @@ describe("automation data access", () => {
         now: expectedNextRunAt,
       });
       if (!claim.advanced) throw new Error(`claim for ${error} failed`);
-      closeAutomationRun(db, { runId: claim.run.id, status: "failed", error, now: expectedNextRunAt + 1 });
+      closeAutomationRun(db, {
+        runId: claim.run.id,
+        status: "failed",
+        error,
+        failureKind,
+        now: expectedNextRunAt + 1,
+      });
       expectedNextRunAt = getAutomation(db, automation.id)!.nextRunAt!;
     }
     const current = getAutomation(db, automation.id);
@@ -817,16 +825,15 @@ describe("automation data access", () => {
         expect(current?.nextRunAt).toBe(expectedNextRunAt);
       } else {
         expect(current?.enabled).toBe(false);
-        expect(current?.nextRunAt).toBe(failedAt + 60 * 60_000);
+        expect(current?.nextRunAt).toBeNull();
+        expect(current?.pauseReason).toBe("failures");
+        expect(current?.retryAt).toBe(failedAt + 60 * 60_000);
       }
     }
   });
 
   it("stays on when the script's room-cli got no answer from Cloudroom, retrying as a pause would (#2656)", async () => {
     const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-unavailable-"));
-    const scriptDir = automationScriptDir(pluginDataDir, "auto_down");
-    await mkdir(scriptDir, { recursive: true });
-    await writeFile(join(scriptDir, "script.sh"), ': > "$ROOM_LOOP_UNAVAILABLE_FILE"\nexit 1\n');
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
     let expectedNextRunAt = 1000;
@@ -844,41 +851,79 @@ describe("automation data access", () => {
           automationId: "auto_down",
           runId: claim.run.id,
           projectId: "proj_test",
-          scriptFile: "script.sh",
+          scriptSource: ': > "$ROOM_LOOP_UNAVAILABLE_FILE"\nexit 1\n',
           interpreter: "bash",
           timeoutMs: 5_000,
           serverUrl: "http://127.0.0.1:38886",
         });
-        const { error } = mapScriptResultToRun(result);
-        expect(error).toBe(`${UNAVAILABLE}Script exited with code 1`);
-        closeAutomationRun(db, { runId: claim.run.id, status: "failed", error, now: expectedNextRunAt + 1 });
+        const { error, failureKind } = mapScriptResultToRun(result);
+        expect(error).toBe("Script exited with code 1");
+        expect(failureKind).toBe("unavailable");
+        closeAutomationRun(db, {
+          runId: claim.run.id,
+          status: "failed",
+          error,
+          failureKind,
+          now: expectedNextRunAt + 1,
+        });
         const current = getAutomation(db, automation.id)!;
         expect(current.enabled).toBe(true);
         expect(current.consecutiveFailures).toBe(failure);
-        expect(current.nextRunAt).toBe(
-          expectedNextRunAt + 1 + (failure < 3 ? AUTOMATION_RETRY_DELAYS_MS[failure - 1]! : 60 * 60_000),
-        );
-        expectedNextRunAt = current.nextRunAt!;
+        if (failure < 3) {
+          expect(current.nextRunAt).toBe(
+            expectedNextRunAt + 1 + AUTOMATION_RETRY_DELAYS_MS[failure - 1]!,
+          );
+          expectedNextRunAt = current.nextRunAt!;
+        } else {
+          expect(current.pauseReason).toBe("outage");
+          expect(current.nextRunAt).toBeNull();
+          expect(current.retryAt).toBe(expectedNextRunAt + 1 + 60 * 60_000);
+          expectedNextRunAt = current.retryAt!;
+        }
       }
       // A second held loop, then a sweep long past both retries: like main's paused retries, both are due now, so
       // the overdue spacing holds neither back.
       const other = createScheduledAutomation(db, 1000, "auto_down2");
       for (let now = 1; now <= 3; now += 1) {
         const { run } = createManualRun(db, { automationId: other.id, runMode: "script", now });
-        closeAutomationRun(db, { runId: run.id, status: "failed", error: `${UNAVAILABLE}Script exited with code 1`, now });
+        closeAutomationRun(db, {
+          runId: run.id,
+          status: "failed",
+          error: "Script exited with code 1",
+          failureKind: "unavailable",
+          now,
+        });
       }
       const late = expectedNextRunAt + 10 * 60_000;
       retryPausedAutomations(db, late);
       for (const id of [automation.id, other.id])
-        expect(getAutomation(db, id)).toMatchObject({ enabled: true, nextRunAt: late, lastError: null });
+        expect(getAutomation(db, id)).toMatchObject({
+          enabled: true,
+          pauseReason: null,
+          retryAt: null,
+          nextRunAt: late,
+          lastError: null,
+        });
       // A webhook loop pauses as on main: its retries would replay the same batch.
       const hook = createScheduledAutomation(db, 1000, "auto_hook");
       db.prepare("UPDATE automations SET trigger_type = 'webhook' WHERE id = ?").run(hook.id);
       for (let now = 1; now <= 3; now += 1) {
         const { run } = createManualRun(db, { automationId: hook.id, runMode: "script", trigger: "webhook", now });
-        closeAutomationRun(db, { runId: run.id, status: "failed", error: `${UNAVAILABLE}Script exited with code 1`, now });
+        closeAutomationRun(db, {
+          runId: run.id,
+          status: "failed",
+          error: "Script exited with code 1",
+          failureKind: "unavailable",
+          now,
+        });
       }
-      expect(getAutomation(db, hook.id)).toMatchObject({ enabled: false, consecutiveFailures: 3, nextRunAt: 3 + 60 * 60_000 });
+      expect(getAutomation(db, hook.id)).toMatchObject({
+        enabled: false,
+        pauseReason: "failures",
+        consecutiveFailures: 3,
+        nextRunAt: null,
+        retryAt: 3 + 60 * 60_000,
+      });
     } finally {
       await rm(pluginDataDir, { recursive: true, force: true });
     }
@@ -898,18 +943,27 @@ describe("automation data access", () => {
     const room = { ...base, sdk: { ...base.sdk, threads: { ...base.sdk.threads, spawn } } } as never;
     for (let now = 1; now <= 11; now += 1) {
       const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now });
-      const onFailure = (error: unknown) => closeAutomationRun(db, { runId: run.id, status: "failed", error: errorMessage(error), now });
+      const onFailure = (error: unknown, failureKind?: "refused" | "unavailable" | null) =>
+        closeAutomationRun(db, {
+          runId: run.id,
+          status: "failed",
+          error: errorMessage(error),
+          failureKind: failureKind ?? null,
+          now,
+        });
       await executeAgentRun(room, db, { automation, run, execution: automation.execution as never, onFailure });
       await vi.waitFor(() => expect(getAutomationRun(db, run.id)?.status).toBe("failed"));
       // The same request ID: a create the host did take answers with its thread, not a second one.
       expect(asked.splice(0)).toEqual([run.id, run.id]);
     }
-    // Past 10 outage failures it still stays on, daily, with the outage marker the late second ask didn't replace.
+    // Past 10 outage failures it still stays on, daily, with the outage reason preserved.
     expect(getAutomation(db, automation.id)).toMatchObject({
       enabled: true,
+      pauseReason: "outage",
       consecutiveFailures: 11,
-      nextRunAt: 11 + 24 * 60 * 60_000,
-      lastError: `${UNAVAILABLE}HTTP 504: command_timeout`,
+      nextRunAt: null,
+      retryAt: 11 + 24 * 60 * 60_000,
+      lastError: "HTTP 504: command_timeout",
     });
   });
 
@@ -1693,7 +1747,7 @@ describe("automation service", () => {
     expect(listAutomationsForProject(db, "proj_personal")).toHaveLength(1);
   });
 
-  it("removes a stored script directory after switching to agent execution", async () => {
+  it("clears stored script source after switching to agent execution", async () => {
     const db = createTestDb();
     const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-service-"));
     const automation = createAutomation(db, {
@@ -1705,16 +1759,13 @@ describe("automation service", () => {
       runMode: "script",
       execution: {
         mode: "script",
-        scriptFile: "old.sh",
+        script: "echo old\n",
         timeoutMs: 120_000,
       },
       origin: "human",
       createdByThreadId: null,
       nextRunAt: Date.now() + 60_000,
     });
-    const scriptDir = automationScriptDir(pluginDataDir, automation.id);
-    await mkdir(scriptDir, { recursive: true });
-    await writeFile(join(scriptDir, "old.sh"), "echo old\n");
     const service = createAutomationService({
       bb: createAutomationServiceRoom(),
       db,
@@ -1723,6 +1774,7 @@ describe("automation service", () => {
     });
 
     try {
+      expect(getAutomationScriptSource(db, automation.id)).toBe("echo old\n");
       await service.update({
         projectId: "proj_test",
         automationId: automation.id,
@@ -1737,35 +1789,31 @@ describe("automation service", () => {
         },
       });
 
-      await expect(access(scriptDir)).rejects.toThrow();
+      expect(getAutomationScriptSource(db, automation.id)).toBeNull();
     } finally {
       await rm(pluginDataDir, { recursive: true, force: true });
     }
   });
 
-  it("removes only a superseded stored script file after a filename change", async () => {
+  it("replaces stored script source in SQLite and rolls back cleanly if the DB update fails", async () => {
     const db = createTestDb();
     const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-service-"));
     const automation = createAutomation(db, {
-      id: "auto_script_rename",
+      id: "auto_script_update",
       projectId: "proj_test",
-      name: "Script rename",
+      name: "Script update",
       enabled: true,
       trigger: oneShotTrigger(),
       runMode: "script",
       execution: {
         mode: "script",
-        scriptFile: "old.sh",
+        script: "echo old\n",
         timeoutMs: 120_000,
       },
       origin: "human",
       createdByThreadId: null,
       nextRunAt: Date.now() + 60_000,
     });
-    const scriptDir = automationScriptDir(pluginDataDir, automation.id);
-    await mkdir(scriptDir, { recursive: true });
-    await writeFile(join(scriptDir, "old.sh"), "echo old\n");
-    await writeFile(join(scriptDir, "keep.txt"), "keep\n");
     const service = createAutomationService({
       bb: createAutomationServiceRoom(),
       db,
@@ -1780,130 +1828,28 @@ describe("automation service", () => {
         execution: {
           mode: "script",
           script: "echo new\n",
-          scriptFile: "new.sh",
           timeoutMs: 120_000,
         },
       });
+      expect(getAutomationScriptSource(db, automation.id)).toBe("echo new\n");
 
-      await expect(access(join(scriptDir, "old.sh"))).rejects.toThrow();
-      await expect(readFile(join(scriptDir, "new.sh"), "utf8")).resolves.toBe(
-        "echo new\n",
-      );
-      await expect(readFile(join(scriptDir, "keep.txt"), "utf8")).resolves.toBe(
-        "keep\n",
-      );
-    } finally {
-      await rm(pluginDataDir, { recursive: true, force: true });
-    }
-  });
-
-  it("removes a newly staged filename when the database update fails", async () => {
-    const db = createTestDb();
-    const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-service-"));
-    const automation = createAutomation(db, {
-      id: "auto_script_rollback",
-      projectId: "proj_test",
-      name: "Script rollback",
-      enabled: true,
-      trigger: oneShotTrigger(),
-      runMode: "script",
-      execution: {
-        mode: "script",
-        scriptFile: "old.sh",
-        timeoutMs: 120_000,
-      },
-      origin: "human",
-      createdByThreadId: null,
-      nextRunAt: Date.now() + 60_000,
-    });
-    const scriptDir = automationScriptDir(pluginDataDir, automation.id);
-    await mkdir(scriptDir, { recursive: true });
-    await writeFile(join(scriptDir, "old.sh"), "echo old\n");
-    db.exec(`CREATE TRIGGER reject_automation_update
-      BEFORE UPDATE ON automations
-      BEGIN
-        SELECT RAISE(ABORT, 'update rejected');
-      END`);
-    const service = createAutomationService({
-      bb: createAutomationServiceRoom(),
-      db,
-      pluginDataDir,
-      serverUrl: "http://127.0.0.1:38886",
-    });
-
-    try {
+      db.exec(`CREATE TRIGGER reject_automation_update
+        BEFORE UPDATE ON automations
+        BEGIN
+          SELECT RAISE(ABORT, 'update rejected');
+        END`);
       await expect(
         service.update({
           projectId: "proj_test",
           automationId: automation.id,
           execution: {
             mode: "script",
-            script: "echo new\n",
-            scriptFile: "new.sh",
+            script: "echo rejected\n",
             timeoutMs: 120_000,
           },
         }),
       ).rejects.toThrow("update rejected");
-      await expect(readFile(join(scriptDir, "old.sh"), "utf8")).resolves.toBe(
-        "echo old\n",
-      );
-      await expect(access(join(scriptDir, "new.sh"))).rejects.toThrow();
-    } finally {
-      await rm(pluginDataDir, { recursive: true, force: true });
-    }
-  });
-
-  it("does not overwrite the active filename when the database update fails", async () => {
-    const db = createTestDb();
-    const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-service-"));
-    const automation = createAutomation(db, {
-      id: "auto_script_same_name_rollback",
-      projectId: "proj_test",
-      name: "Script same-name rollback",
-      enabled: true,
-      trigger: oneShotTrigger(),
-      runMode: "script",
-      execution: {
-        mode: "script",
-        scriptFile: "old.sh",
-        timeoutMs: 120_000,
-      },
-      origin: "human",
-      createdByThreadId: null,
-      nextRunAt: Date.now() + 60_000,
-    });
-    const scriptDir = automationScriptDir(pluginDataDir, automation.id);
-    await mkdir(scriptDir, { recursive: true });
-    await writeFile(join(scriptDir, "old.sh"), "echo old\n");
-    db.exec(`CREATE TRIGGER reject_automation_update
-      BEFORE UPDATE ON automations
-      BEGIN
-        SELECT RAISE(ABORT, 'update rejected');
-      END`);
-    const service = createAutomationService({
-      bb: createAutomationServiceRoom(),
-      db,
-      pluginDataDir,
-      serverUrl: "http://127.0.0.1:38886",
-    });
-
-    try {
-      await expect(
-        service.update({
-          projectId: "proj_test",
-          automationId: automation.id,
-          execution: {
-            mode: "script",
-            script: "echo replacement\n",
-            scriptFile: "old.sh",
-            timeoutMs: 120_000,
-          },
-        }),
-      ).rejects.toThrow("update rejected");
-      await expect(readFile(join(scriptDir, "old.sh"), "utf8")).resolves.toBe(
-        "echo old\n",
-      );
-      await expect(readdir(scriptDir)).resolves.toEqual(["old.sh"]);
+      expect(getAutomationScriptSource(db, automation.id)).toBe("echo new\n");
     } finally {
       await rm(pluginDataDir, { recursive: true, force: true });
     }
@@ -2040,6 +1986,8 @@ it("a Cloud loop update refuses --target-thread instead of claiming it moved (#2
   let cli: PluginCliRegistration | undefined;
   registerAutomationCli({ bb: { sdk: { cloudroom: { automations } } as never, cli: { register: (r) => void (cli = r) } }, service: {} as never });
   expect(await cli!.run(["update", "00000000-0000-4000-8000-000000000000", "--target-thread", "thr_x"], {})).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("Cloud loop can't move") });
+  // #3392: nor switch its thread mode.
+  expect(await cli!.run(["update", "00000000-0000-4000-8000-000000000000", "--same-thread"], {})).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("works only with create") });
   expect(automations).not.toHaveBeenCalled();
 });
 
@@ -2195,13 +2143,8 @@ describe("automation CLI --script-file", () => {
       expect(created.exitCode).toBe(0);
       const automationId = idFrom(created.stdout);
       expect(t.reads).toEqual([{ hostId: undefined, path: sourcePath }]);
-      const storedPath = join(
-        automationScriptDir(t.pluginDataDir, automationId),
-        "hello.sh",
-      );
-      expect(created.stdout).toContain(`Script:    ${storedPath}`);
-      expect(created.stdout).toContain(`Copied ${sourcePath}`);
-      expect(created.stdout).toContain(`to ${storedPath}`);
+      expect(created.stdout).toContain("Script:    stored");
+      expect(created.stdout).toContain(`Copied ${sourcePath} into this loop.`);
       expect(created.stdout).toContain(
         `room-cli loop update ${automationId} --project proj_test --script-file ${sourcePath} --interpreter bash`,
       );
@@ -2210,7 +2153,7 @@ describe("automation CLI --script-file", () => {
         ["show", automationId, "--project", "proj_test"],
         {},
       );
-      expect(shown.stdout).toContain(`Script:    ${storedPath}`);
+      expect(shown.stdout).toContain("Script:    stored");
       const shownJson = await t.cli.run(
         ["show", automationId, "--project", "proj_test", "--json"],
         {},
@@ -2220,25 +2163,14 @@ describe("automation CLI --script-file", () => {
         script: '#!/bin/sh\necho "VERSION 1"\n',
         interpreter: "bash",
         timeoutMs: 120_000,
-        storedScriptPath: storedPath,
       });
-      const listed = await t.cli.run(
-        ["list", "--project", "proj_test", "--json"],
-        {},
-      );
-      expect(
-        JSON.parse(listed.stdout ?? "")[0].execution.storedScriptPath,
-      ).toBe(storedPath);
-      const paused = await t.cli.run(
-        ["pause", automationId, "--project", "proj_test", "--json"],
-        {},
-      );
-      expect(JSON.parse(paused.stdout ?? "").execution.storedScriptPath).toBe(
-        storedPath,
-      );
 
       await writeFile(sourcePath, '#!/bin/sh\necho "VERSION 2"\n');
-      await expect(readFile(storedPath, "utf8")).resolves.toContain(
+      const stillOldJson = await t.cli.run(
+        ["show", automationId, "--project", "proj_test", "--json"],
+        {},
+      );
+      expect(JSON.parse(stillOldJson.stdout ?? "").execution.script).toContain(
         "VERSION 1",
       );
       const updated = await t.cli.run(
@@ -2253,23 +2185,12 @@ describe("automation CLI --script-file", () => {
         { cwd: t.srcDir },
       );
       expect(updated.exitCode).toBe(0);
-      expect(updated.stdout).toContain(`Copied ${sourcePath}`);
+      expect(updated.stdout).toContain(`Copied ${sourcePath} into this loop.`);
       const updatedJson = await t.cli.run(
         ["show", automationId, "--project", "proj_test", "--json"],
         {},
       );
-      const refreshedPath: unknown = JSON.parse(updatedJson.stdout ?? "")
-        .execution.storedScriptPath;
-      if (typeof refreshedPath !== "string") {
-        throw new Error("missing storedScriptPath after update");
-      }
-      expect(
-        refreshedPath.startsWith(
-          automationScriptDir(t.pluginDataDir, automationId),
-        ),
-      ).toBe(true);
-      expect(updated.stdout).toContain(`to ${refreshedPath}`);
-      await expect(readFile(refreshedPath, "utf8")).resolves.toContain(
+      expect(JSON.parse(updatedJson.stdout ?? "").execution.script).toContain(
         "VERSION 2",
       );
     } finally {
@@ -2649,12 +2570,6 @@ describe("script process containment", () => {
     const pluginDataDir = await mkdtemp(
       join(tmpdir(), "bb-auto-process-group-"),
     );
-    const scriptDir = automationScriptDir(pluginDataDir, "auto_timeout");
-    await mkdir(scriptDir, { recursive: true });
-    await writeFile(
-      join(scriptDir, "script.sh"),
-      "sleep 30 &\nchild_pid=$!\nprintf 'child_pid=%s\\n' \"$child_pid\"\nwait $child_pid\n",
-    );
 
     try {
       const result = await executeStoredScript({
@@ -2662,7 +2577,8 @@ describe("script process containment", () => {
         automationId: "auto_timeout",
         runId: "run_timeout",
         projectId: "proj_test",
-        scriptFile: "script.sh",
+        scriptSource:
+          "sleep 30 &\nchild_pid=$!\nprintf 'child_pid=%s\\n' \"$child_pid\"\nwait $child_pid\n",
         interpreter: "bash",
         timeoutMs: 1_000,
         serverUrl: "http://127.0.0.1:38886",
@@ -2694,14 +2610,12 @@ describe("script process containment", () => {
       await writeFile(join(bin, "python3"), "#!/bin/sh\necho loop-python\n", {
         mode: 0o755,
       });
-      const scriptDir = automationScriptDir(pluginDataDir, "auto_path");
-      await mkdir(scriptDir, { recursive: true });
-      await writeFile(join(scriptDir, "script.py"), "print('app-python')\n");
       const result = await executeStoredScript({
         pluginDataDir,
         automationId: "auto_path",
         runId: "run_path",
         projectId: "proj_test",
+        scriptSource: "print('app-python')\n",
         scriptFile: "script.py",
         interpreter: "python3",
         timeoutMs: 5_000,
@@ -2762,9 +2676,6 @@ describe("script process containment", () => {
 describe("script environment", () => {
   it("drops the app's NODE_ENV, so npm audit sees dev dependencies, but keeps a loop's own (#2945)", async () => {
     const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-node-env-"));
-    const scriptDir = automationScriptDir(pluginDataDir, "auto_env");
-    await mkdir(scriptDir, { recursive: true });
-    await writeFile(join(scriptDir, "script.sh"), 'printf "NODE_ENV=%s" "${NODE_ENV-unset}"\n');
     const previous = process.env.NODE_ENV;
     process.env.NODE_ENV = "production";
     try {
@@ -2774,7 +2685,7 @@ describe("script environment", () => {
           automationId: "auto_env",
           runId: "run_env",
           projectId: "proj_test",
-          scriptFile: "script.sh",
+          scriptSource: 'printf "NODE_ENV=%s" "${NODE_ENV-unset}"\n',
           interpreter: "bash",
           timeoutMs: 5_000,
           env,
@@ -3422,6 +3333,24 @@ describe("scan readers on Windows (#2810)", () => {
       ).stdout.trim();
     expect(cli(cmd)).toBe(cmd);
     expect(cli(join(dir, "gone.cmd"))).toBe("C:/bin/room-cli.CMD");
+  });
+
+  it("wait names a reader Cloud refused and why (#3354, #3321)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-3354-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const login = "Connect your Claude subscription to use Claude Code in Cloud. Your prompt is saved.";
+    const quota = "You started 10 new cloud threads this month, the Free plan's limit. It resets on Dec 9, or upgrade.";
+    const run = (status: string, cloud: object) =>
+      spawnSync("python3", ["-B", "-c", `
+import json, subprocess, sys, time; sys.path.insert(0, sys.argv[1]); import readers
+status, cloud, d = sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
+json.dump({"provider": "p", "model": "m", "all": [], "readers": {"01": {"id": "t1", "tries": 2, "at": time.time() - 400}}}, open(d + "/readers.json", "w"))
+answers = {"thread list": [{"id": "t1", "status": status}], "thread show": {"thread": {"status": status}, "cloud": cloud}}
+readers.cli = lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(answers.get(" ".join(a[:2]), {})), "")
+readers.wait(d)`, join(import.meta.dirname, "../skills/workflow-scan"), status, JSON.stringify(cloud), dir], { encoding: "utf8" });
+    for (const [status, cloud, why] of [["error", { error: login }, login], ["pending", { waiting: quota }, quota]] as const) {
+      expect(run(status, cloud).stdout).toContain(`Readers 01 could not run: ${why}`);
+    }
   });
 });
 

@@ -111,6 +111,24 @@ pub(crate) enum Signal {
         #[serde(flatten)]
         tokens: crate::session::Tokens,
     },
+    /// Unfinished receipt swept when Core started (`Manager::open`). Fixed fields only.
+    RestartRecovery {
+        session_id: String,
+        command: String,
+        prior_state: String,
+        new_state: String,
+        session_state: String,
+        was_queued: bool,
+        was_cancelled: bool,
+        previous_exit: Option<u32>,
+    },
+    /// Non-terminal receipt still open when `POST /v1/drain` accepted a clean sleep.
+    DrainOpenReceipts {
+        session_id: String,
+        command: String,
+        state: String,
+        was_cancelled: bool,
+    },
     Diagnostics {
         dropped: u64,
         local_write_failures: u64,

@@ -2,8 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { LOOP_TEMPLATES } from "../templates.js";
 import { agentFor, enablePlanLoops, planLoops, planLoopsEvent, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
 
-// Who sees the pop-up after buying a plan, and what one click turns on (docs/scopes/loops.md#after-buying-a-plan).
-const T0 = Date.UTC(2026, 10, 21, 12), DAY = 86_400_000;
+// The 1-click Loops pop-up plugin payload and creation (ADR 20261201-134030, docs/scopes/loops.md#after-buying-a-plan).
+const T0 = Date.UTC(2026, 11, 2, 12);
 const ALL = ["security-sweep", "dependency-sweep", "side-effects-review"];
 const NAMES = ["Security sweep", "Supply-chain security sweep", "Side effects review"];
 const CLAUDE = { id: "claude-code", displayName: "Claude Code", available: true, reasoningLevels: [{ id: "max", label: "Max" }, { id: "xhigh", label: "XHigh" }] };
@@ -19,13 +19,23 @@ const PROJECTS = [
 function world() {
   const state = {
     plan: "free" as string | null, user: "u1", projects: PROJECTS, providers: [CLAUDE, CODEX] as unknown[], harnesses: [{ id: "claude-code" }, { id: "codex" }, { id: "pi" }] as { id: string }[] | undefined,
-    defaults: null as { providerId: string; model: string; reasoningLevel: string } | null, cloud: [] as { name: string; thread_id: string; project_id?: string | null }[],
-    local: {} as Record<string, string[]>, failCreate: null as string | null, failList: false,
-    kv: new Map<string, unknown>(), created: [] as Record<string, unknown>[], tracked: [] as Record<string, unknown>[], lists: 0,
+    defaults: null as { providerId: string; model: string; reasoningLevel: string; permissionMode?: string } | null,
+    cloud: [] as { name: string; thread_id: string; project_id?: string | null; enabled?: boolean; cron?: string | null; run_at?: string | null }[],
+    local: {} as Record<string, { name: string; enabled?: boolean; trigger?: { triggerType?: string } }[]>,
+    failCreate: null as string | null, failList: false,
+    createdCloud: [] as Record<string, unknown>[], createdLocal: [] as Record<string, unknown>[], tracked: [] as Record<string, unknown>[], lists: 0,
   };
   const deps = {
-    kv: { get: async (key: string) => state.kv.get(key), set: async (key: string, value: unknown) => void state.kv.set(key, value) },
-    service: { list: ({ projectId }: { projectId: string }) => (state.local[projectId] ?? []).map((name) => ({ name })) },
+    service: {
+      list: ({ projectId }: { projectId: string }) => state.local[projectId] ?? [],
+      create: async (input: Record<string, unknown>) => {
+        if (input.name === state.failCreate) throw new Error("boom");
+        state.createdLocal.push(input);
+        const pid = input.projectId as string;
+        state.local[pid] = [...(state.local[pid] ?? []), { name: input.name as string, enabled: true, trigger: { triggerType: "schedule" } }];
+        return {};
+      },
+    },
     track: (action: string, properties: object = {}) => state.tracked.push({ action, ...properties }),
     sdk: {
       cloudroom: {
@@ -37,8 +47,8 @@ function world() {
             return { automations: state.cloud };
           }
           if (input.name === state.failCreate) throw new Error("boom");
-          state.created.push(input);
-          state.cloud.push({ name: input.name as string, thread_id: input.project as string });
+          state.createdCloud.push(input);
+          state.cloud.push({ name: input.name as string, thread_id: input.project as string, enabled: true, cron: input.cron as string });
           return {};
         },
       },
@@ -49,147 +59,64 @@ function world() {
   return { state, deps };
 }
 
-describe("the pop-up after buying a plan", () => {
+describe("planLoops and enablePlanLoops", () => {
   let state: ReturnType<typeof world>["state"], deps: PlanLoopsDeps;
   beforeEach(() => ({ state, deps } = world()));
-  const upgrade = async (to = "pro") => {
-    await planLoops(deps, T0);
-    state.plan = to;
-  };
 
-  it("shows only after the plan went up on this computer", async () => {
-    expect(await planLoops(deps, T0)).toBeNull();
-    expect(await planLoops(deps, T0 + 1)).toBeNull();
+  it("shows new-paid and existing-paid with <= 2 active recurring loops, ignoring Wakes and disabled loops", async () => {
     state.plan = "pro";
-    const shown = planLoopsSchema.parse(await planLoops(deps, T0 + 2));
-    expect(shown).toMatchObject({ account: "u1", plan: "pro", day: 1 });
-    expect(shown.loops.map((loop) => [loop.id, loop.runsPerDay])).toEqual([["security-sweep", 12], ["dependency-sweep", 24], ["side-effects-review", 6]]);
-    expect(state.lists).toBe(1);
+    state.cloud = [
+      { name: "Loop A", thread_id: "p_new", enabled: true, cron: "0 * * * *" },
+      { name: "Loop B", thread_id: "p_new", enabled: true, cron: "0 * * * *" },
+      { name: "Wake: check deploy", thread_id: "p_new", enabled: true, run_at: "2026-12-01T00:00:00Z", cron: null },
+      { name: "Disabled loop", thread_id: "p_new", enabled: false, cron: "0 * * * *" },
+    ];
+    state.local = { p_local: [{ name: "Wake: local", enabled: true, trigger: { triggerType: "once" } }] };
+    expect(planLoopsSchema.parse(await planLoops(deps, { mode: "new-paid", day: 3 }, T0))).toMatchObject({ mode: "new-paid", day: 3, activeLoops: 2 });
+    expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toMatchObject({ mode: "existing-paid", activeLoops: 2 });
+    state.local.p_local.push({ name: "Local 3", enabled: true, trigger: { triggerType: "schedule" } });
+    expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toBeNull();
   });
 
-  it("never shows to an account that already paid, on Business, or signed out", async () => {
-    for (const plan of ["super", "business", null]) {
-      state.plan = plan;
-      expect(await planLoops(deps, T0)).toBeNull();
-      expect(await planLoops(deps, T0 + DAY)).toBeNull();
-    }
-    expect(state.lists).toBe(0);
-  });
-
-  it("offers only GitHub repos, the one worked on last first", async () => {
-    await upgrade();
-    expect((await planLoops(deps, T0))?.projects.map((project) => project.id)).toEqual(["p_new", "p_old"]);
-  });
-
-  it("waits for a GitHub repo without asking the website, then shows", async () => {
-    state.projects = PROJECTS.slice(0, 3);
-    await upgrade();
-    expect(await planLoops(deps, T0)).toBeNull();
-    expect(state.lists).toBe(0);
-    state.projects = PROJECTS;
-    expect(await planLoops(deps, T0 + DAY)).toMatchObject({ day: 2 });
-  });
-
-  it("stops after 7 days", async () => {
-    await upgrade();
-    expect(await planLoops(deps, T0)).toMatchObject({ day: 1 });
-    expect(await planLoops(deps, T0 + 6 * DAY)).toMatchObject({ day: 7 });
-    expect(await planLoops(deps, T0 + 7 * DAY + 1)).toBeNull();
-  });
-
-  it("throws when the loops can't be read, and shows on the next try", async () => {
-    await upgrade();
-    state.failList = true;
-    await expect(planLoops(deps, T0)).rejects.toThrow("offline");
-    state.failList = false;
-    expect(await planLoops(deps, T0 + 1)).not.toBeNull();
-  });
-
-  it("marks the loops a repo already runs: Local, its own Cloud loops, and Cloud loops a thread hosts", async () => {
-    state.local = { p_new: [NAMES[0]!] };
-    state.cloud = [{ name: NAMES[1]!, thread_id: "thr_1", project_id: "p_new" }, { name: NAMES[2]!, thread_id: "p_old" }];
-    await upgrade();
-    expect((await planLoops(deps, T0))?.projects.map((project) => [project.id, project.on])).toEqual([["p_new", ALL.slice(0, 2)], ["p_old", ALL.slice(2)]]);
-  });
-
-  it("is over once every repo runs every loop", async () => {
-    state.local = { p_new: NAMES, p_old: NAMES };
-    await upgrade();
-    expect(await planLoops(deps, T0)).toBeNull();
-    state.local = {};
-    expect(await planLoops(deps, T0 + 1)).toBeNull();
-  });
-
-  it("turns on the picked loops once, with the template's agent, and is answered", async () => {
-    await upgrade();
-    state.cloud = [{ name: NAMES[1]!, thread_id: "thr_1", project_id: "p_new" }];
-    expect(await enablePlanLoops(deps, { projectId: "p_new", templates: ALL, timezone: "Europe/Warsaw" })).toEqual({ added: 2, failed: 0, error: null });
-    expect(state.created.map((loop) => [loop.project, loop.name, loop.cron, loop.timezone, loop.harness, loop.model, loop.reasoning, loop.priority])).toEqual([
-      ["p_new", NAMES[0], "0 */2 * * *", "Europe/Warsaw", "claude-code", "claude-opus-5-5", "max", 1],
-      ["p_new", NAMES[2], "0 */4 * * *", "Europe/Warsaw", "codex", "gpt-6.1-sol", "max", 1],
-    ]);
-    expect(await planLoops(deps, T0 + 1)).toBeNull();
-    expect(state.tracked).toEqual([{ action: "enabled", plan: "pro", added: 2, failed: 0 }]);
-  });
-
-  it("stays open when every loop failed, and refuses a Free plan", async () => {
-    await expect(enablePlanLoops(deps, { projectId: "p_new", templates: ALL, timezone: "UTC" })).rejects.toThrow("paid plan");
-    await upgrade();
-    state.failCreate = NAMES[0]!;
-    expect(await enablePlanLoops(deps, { projectId: "p_new", templates: ALL.slice(0, 1), timezone: "UTC" })).toEqual({ added: 0, failed: 1, error: "boom" });
-    expect(await planLoops(deps, T0 + 1)).not.toBeNull();
-  });
-
-  it("ends for this plan when closed, and shows again after the next upgrade", async () => {
-    await upgrade();
-    await planLoopsEvent(deps, "viewed");
-    expect(await planLoops(deps, T0 + 1)).not.toBeNull();
-    await planLoopsEvent(deps, "later");
-    expect(await planLoops(deps, T0 + 2)).toBeNull();
+  it("ranks non-Personal projects by recency, includes local folders, and skips Personal-only accounts", async () => {
     state.plan = "free";
-    expect(await planLoops(deps, T0 + 3)).toBeNull();
-    state.plan = "ultra";
-    expect(await planLoops(deps, T0 + 4)).toMatchObject({ plan: "ultra", day: 1 });
+    const shown = await planLoops(deps, { mode: "free", day: 1 }, T0);
+    expect(shown?.projects.map((project) => [project.id, project.isGitHub])).toEqual([
+      ["p_local", false], ["p_gitlab", false], ["p_new", true], ["p_old", true],
+    ]);
+    state.projects = [PROJECTS[0]!];
+    expect(await planLoops(deps, { mode: "free", day: 1 }, T0)).toBeNull();
   });
 
-  it("keeps each account's record apart", async () => {
-    await upgrade();
-    state.user = "u2";
-    expect(await planLoops(deps, T0)).toBeNull();
-    state.user = "u1";
-    expect(await planLoops(deps, T0)).toMatchObject({ account: "u1" });
+  it("enables Cloud loops on GitHub repos and Local loops on Free / local-only projects", async () => {
+    state.plan = "free";
+    expect(await enablePlanLoops(deps, { projectId: "p_local", templates: ["security-sweep"], timezone: "Europe/Warsaw", execution: "local", mode: "free" }))
+      .toEqual({ added: 1, failed: 0, error: null });
+    expect(state.createdLocal[0]).toMatchObject({ projectId: "p_local", name: NAMES[0], enabled: true, origin: "human", priority: 1 });
+    expect(state.createdCloud).toHaveLength(0);
+
+    state.plan = "pro";
+    expect(await enablePlanLoops(deps, { projectId: "p_new", templates: ALL, timezone: "UTC", execution: "cloud", mode: "existing-paid" }))
+      .toEqual({ added: 3, failed: 0, error: null });
+    expect(state.createdCloud).toHaveLength(3);
+    expect(state.tracked.at(-1)).toEqual({ action: "enabled", plan: "pro", execution: "cloud", mode: "existing-paid", added: 3, failed: 0 });
+  });
+
+  it("tracks viewed / later / closed events with mode", async () => {
+    state.plan = "free";
+    await planLoopsEvent(deps, { event: "later", mode: "free" });
+    expect(state.tracked).toEqual([{ action: "later", plan: "free", mode: "free" }]);
   });
 });
 
 describe("the agent a ticket's loop gets", () => {
   const [security] = LOOP_TEMPLATES, status = { harnesses: [{ id: "claude-code" }, { id: "hermes" }, { id: "pi" }] } as never;
-  const pick = (providers: unknown[], defaults: unknown, cloud = status) => agentFor(security!, providers as never, defaults as never, cloud)?.providerId ?? null;
   const off = [{ ...CLAUDE, available: false }];
 
-  it("is the template's own when it is set up here", () => {
-    expect(pick([CLAUDE], { providerId: "acp-hermes-agent", model: "m", reasoningLevel: "high" })).toBe("claude-code");
-  });
-  it("is else the repo's default, only when Cloud runs it", () => {
-    expect(pick(off, { providerId: "acp-hermes-agent", model: "m", reasoningLevel: "high" })).toBe("acp-hermes-agent");
-    expect(pick(off, { providerId: "acp-antigravity", model: "m", reasoningLevel: "high" })).toBeNull();
-    expect(pick(off, { providerId: "acp-antigravity", model: "m", reasoningLevel: "high" }, {} as never)).toBe("acp-antigravity");
-    expect(pick(off, { providerId: "pi", model: "haiku", reasoningLevel: "high" })).toBeNull();
-    expect(pick(off, { providerId: "pi", model: "anthropic/claude-haiku-5-5", reasoningLevel: "high" })).toBe("pi");
-  });
-  it("is none without either", () => expect(pick(off, null)).toBeNull());
-
-  it("shows on the ticket and is sent on create, the same one", async () => {
-    const { state, deps } = world();
-    await planLoops(deps, T0);
-    state.plan = "pro";
-    state.providers = [off[0], CODEX];
-    state.defaults = { providerId: "pi", model: "anthropic/claude-haiku-5-5", reasoningLevel: "high" };
-    const shown = await planLoops(deps, T0);
-    expect(shown?.projects[0]?.agents).toMatchObject({ "security-sweep": { providerId: "pi", model: "Haiku 5.5", level: "high" }, "side-effects-review": { providerId: "codex" } });
-    expect(shown?.loops[0]?.needs).toBe("Claude Code");
-    await enablePlanLoops(deps, { projectId: "p_new", templates: ["security-sweep"], timezone: "UTC" });
-    expect(state.created[0]).toMatchObject({ harness: "pi", model: "anthropic/claude-haiku-5-5", reasoning: "high" });
-    state.defaults = null;
-    expect(await enablePlanLoops(deps, { projectId: "p_old", templates: ["security-sweep"], timezone: "UTC" })).toMatchObject({ added: 0, failed: 1, error: "Security sweep needs an agent that runs in the Cloud." });
+  it("picks template's own when available, else default (Cloud-checked for Cloud, local-available for Local)", () => {
+    expect(agentFor(security!, [CLAUDE] as never, { providerId: "acp-hermes-agent", model: "m", reasoningLevel: "high" } as never, status, true)?.providerId).toBe("claude-code");
+    expect(agentFor(security!, off as never, { providerId: "acp-antigravity", model: "m", reasoningLevel: "high" } as never, status, true)).toBeNull();
+    expect(agentFor(security!, [...off, { id: "acp-antigravity", available: true }] as never, { providerId: "acp-antigravity", model: "m", reasoningLevel: "high" } as never, status, false)?.providerId).toBe("acp-antigravity");
+    expect(agentFor(security!, off as never, { providerId: "pi", model: "anthropic/claude-haiku-5-5", reasoningLevel: "high" } as never, status, true)?.providerId).toBe("pi");
   });
 });

@@ -13,7 +13,9 @@ import {
 import {
   derivePluginId,
   jsonValueSchema,
+  LEGACY_BB_PLUGIN_SDK_NPM_VERSION,
   PLUGIN_SDK_NPM_VERSION,
+  PLUGIN_SDK_PACKAGE_NAME,
   PLUGIN_SDK_VERSION,
 } from "@cloudroom/domain";
 import {
@@ -195,12 +197,32 @@ async function assertValidPluginDir(
   return manifest;
 }
 
-function checkStaleSdkPin(pin: string | null): void {
-  if (!pin || !EXACT_SEMVER_RE.test(pin) || pin === PLUGIN_SDK_NPM_VERSION) {
+function sdkTargetFor(packageName: string | null): {
+  packageName: string;
+  npmVersion: string;
+} {
+  if (packageName === "@get-bb/plugin-sdk") {
+    return {
+      packageName: "@get-bb/plugin-sdk",
+      npmVersion: LEGACY_BB_PLUGIN_SDK_NPM_VERSION,
+    };
+  }
+  return {
+    packageName: PLUGIN_SDK_PACKAGE_NAME,
+    npmVersion: PLUGIN_SDK_NPM_VERSION,
+  };
+}
+
+function checkStaleSdkPin(
+  pin: string | null,
+  packageName: string | null,
+): void {
+  const target = sdkTargetFor(packageName);
+  if (!pin || !EXACT_SEMVER_RE.test(pin) || pin === target.npmVersion) {
     return;
   }
   console.warn(
-    `This plugin pins @cloudroom/plugin-sdk ${pin}; this Cloudroom pins ${PLUGIN_SDK_NPM_VERSION} — \`room-cli plugin types\` updates the pin.`,
+    `This plugin pins ${target.packageName} ${pin}; this Cloudroom pins ${target.npmVersion} — \`room-cli plugin types\` updates the pin.`,
   );
 }
 
@@ -210,7 +232,7 @@ async function syncTypesIfVendored(
 ): Promise<void> {
   const layout = await resolvePluginSdkLayout(rootDir);
   if (layout.kind === "package") {
-    checkStaleSdkPin(layout.pin);
+    checkStaleSdkPin(layout.pin, layout.packageName);
     return;
   }
   let synced: Awaited<ReturnType<typeof syncPluginTypes>>;
@@ -227,7 +249,7 @@ async function syncTypesIfVendored(
     );
   }
   console.log(
-    "This plugin vendors types/ — `room-cli plugin migrate` switches it to the @cloudroom/plugin-sdk npm package.",
+    `This plugin vendors types/ — \`room-cli plugin migrate\` switches it to the ${PLUGIN_SDK_PACKAGE_NAME} npm package.`,
   );
 }
 
@@ -247,7 +269,7 @@ async function checkNpmSdkPublished(): Promise<void> {
   let state: "published" | "missing" | "unknown";
   try {
     const { stdout } = await runNpm(
-      ["view", `@cloudroom/plugin-sdk@${PLUGIN_SDK_NPM_VERSION}`, "version", "--json"],
+      ["view", `${PLUGIN_SDK_PACKAGE_NAME}@${PLUGIN_SDK_NPM_VERSION}`, "version", "--json"],
       { timeout: 5_000, killSignal: "SIGKILL" },
     );
     state = stdout.trim() ? "published" : "missing";
@@ -268,7 +290,7 @@ async function checkNpmSdkPublished(): Promise<void> {
   if (state === "published") return;
   if (state === "unknown") {
     console.warn(
-      `Warning: could not reach the npm registry to verify that @cloudroom/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — is published.`,
+      `Warning: could not reach the npm registry to verify that ${PLUGIN_SDK_PACKAGE_NAME} ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — is published.`,
     );
     console.warn(
       "  If `npm install` fails to resolve it, the version may not be on your registry yet.",
@@ -276,7 +298,7 @@ async function checkNpmSdkPublished(): Promise<void> {
     return;
   }
   console.warn(
-    `Warning: @cloudroom/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — was not found on npm.`,
+    `Warning: ${PLUGIN_SDK_PACKAGE_NAME} ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — was not found on npm.`,
   );
   console.warn(
     "  `npm install` in the new plugin will fail until that version publishes.",
@@ -285,9 +307,11 @@ async function checkNpmSdkPublished(): Promise<void> {
     "  To work around it, pack the SDK from a cloudroom checkout and point the",
   );
   console.warn("  devDependency at the tarball:");
-  console.warn("    (cd <cloudroom-repo>/gui/packages/plugin-sdk && npm pack)");
   console.warn(
-    `    npm pkg set devDependencies.@cloudroom/plugin-sdk="file:/abs/path/to/cloudroom-plugin-sdk-${PLUGIN_SDK_VERSION}.tgz"`,
+    "    (cd <cloudroom-repo>/gui && node packages/plugin-sdk/scripts/pack-cloudroom-sdk.mjs --pack /tmp)",
+  );
+  console.warn(
+    `    npm pkg set devDependencies.${PLUGIN_SDK_PACKAGE_NAME}="file:/tmp/cloudroom-dev-plugin-sdk-${PLUGIN_SDK_VERSION}.tgz"`,
   );
 }
 
@@ -667,12 +691,12 @@ function describeInstallPlan(plan: PluginCatalogInstallPlan): string {
 function renderMigrationSteps(plan: PluginPackageLayoutMigration): void {
   if (plan.pin) {
     console.log(
-      `  package.json   devDependencies "@cloudroom/plugin-sdk": ${plan.pin.from ?? "(none)"} → ${plan.pin.to}`,
+      `  package.json   devDependencies "${PLUGIN_SDK_PACKAGE_NAME}": ${plan.pin.from ?? "(none)"} → ${plan.pin.to}`,
     );
   }
   if (plan.movedFromDependencies) {
     console.log(
-      '  package.json   move "@cloudroom/plugin-sdk" from dependencies to devDependencies',
+      `  package.json   move "${PLUGIN_SDK_PACKAGE_NAME}" from dependencies to devDependencies`,
     );
   }
   if (plan.enginesFloor) {
@@ -692,7 +716,7 @@ function renderMigrationSteps(plan: PluginPackageLayoutMigration): void {
   }
   for (const f of plan.rewrittenImports) {
     console.log(
-      `  rewrite        ${f.path} (${f.imports} legacy SDK import${f.imports === 1 ? "" : "s"} → "@cloudroom/plugin-sdk")`,
+      `  rewrite        ${f.path} (${f.imports} legacy SDK import${f.imports === 1 ? "" : "s"} → "${PLUGIN_SDK_PACKAGE_NAME}")`,
     );
   }
 }
@@ -1225,7 +1249,7 @@ function registerPluginAuthoringSubcommands(
   plugin
     .command("types [path]")
     .description(
-      "Sync a plugin's @cloudroom/plugin-sdk surface to the running Cloudroom (default: cwd): repin the npm devDependency and the type-only devDependencies of the packages cloudroom shims at runtime (sonner, vaul, the portal radix families, ...) for plugins that depend on the package, or rewrite the vendored types/ declarations for plugins that still carry them",
+      `Sync a plugin's ${PLUGIN_SDK_PACKAGE_NAME} surface to the running Cloudroom (default: cwd): repin the npm devDependency and the type-only devDependencies of the packages cloudroom shims at runtime (sonner, vaul, the portal radix families, ...) for plugins that depend on the package, or rewrite the vendored types/ declarations for plugins that still carry them`,
     )
     .option(
       "--check",
@@ -1239,27 +1263,29 @@ function registerPluginAuthoringSubcommands(
         const layout = await resolvePluginSdkLayout(rootDir);
 
         if (layout.kind === "package") {
+          const target = sdkTargetFor(layout.packageName);
           if (opts.check) {
             console.log(
-              `This plugin uses the npm package @cloudroom/plugin-sdk; pin is ${layout.pin ?? "not declared"}, host is ${PLUGIN_SDK_VERSION}.`,
+              `This plugin uses the npm package ${target.packageName}; pin is ${layout.pin ?? "not declared"}, host is ${PLUGIN_SDK_VERSION}.`,
             );
             const diff = await setPluginSdkPin({
               rootDir,
               sdkVersion: PLUGIN_SDK_NPM_VERSION,
+              legacySdkVersion: LEGACY_BB_PLUGIN_SDK_NPM_VERSION,
               app: hasApp,
               dryRun: true,
             });
             if (!diff) {
               console.log(
-                "The declarations are in node_modules/@cloudroom/plugin-sdk/bundled-types/ — read them for exact signatures.",
+                `The declarations are in node_modules/${target.packageName}/bundled-types/ — read them for exact signatures.`,
               );
               return;
             }
             if (diff.pin !== null || diff.movedFromDependencies) {
               console.error(
                 diff.pin === null
-                  ? 'Move "@cloudroom/plugin-sdk" from dependencies to devDependencies — cloudroom provides its runtime (`room-cli plugin types` does it for you).'
-                  : `Set "@cloudroom/plugin-sdk" to ${PLUGIN_SDK_NPM_VERSION} in devDependencies and re-run npm install (\`room-cli plugin types\` does it for you).`,
+                  ? `Move "${target.packageName}" from dependencies to devDependencies — cloudroom provides its runtime (\`room-cli plugin types\` does it for you).`
+                  : `Set "${target.packageName}" to ${target.npmVersion} in devDependencies and re-run npm install (\`room-cli plugin types\` does it for you).`,
               );
             }
             for (const shim of diff.shimmedTypePins) {
@@ -1275,25 +1301,26 @@ function registerPluginAuthoringSubcommands(
           const updated = await setPluginSdkPin({
             rootDir,
             sdkVersion: PLUGIN_SDK_NPM_VERSION,
+            legacySdkVersion: LEGACY_BB_PLUGIN_SDK_NPM_VERSION,
             app: hasApp,
           });
           if (!updated) {
             console.log(
-              `@cloudroom/plugin-sdk is already pinned to ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins${hasApp ? ", and the runtime-shimmed packages are at this Cloudroom's versions" : ""}.`,
+              `${target.packageName} is already pinned to ${target.npmVersion} — the version this Cloudroom pins${hasApp ? ", and the runtime-shimmed packages are at this Cloudroom's versions" : ""}.`,
             );
             console.log(
-              "The declarations are in node_modules/@cloudroom/plugin-sdk/bundled-types/ — read them for exact signatures.",
+              `The declarations are in node_modules/${target.packageName}/bundled-types/ — read them for exact signatures.`,
             );
             return;
           }
           if (updated.pin) {
             console.log(
-              `@cloudroom/plugin-sdk: ${updated.pin.from ?? "(not declared)"} → ${updated.pin.to} in devDependencies.`,
+              `${target.packageName}: ${updated.pin.from ?? "(not declared)"} → ${updated.pin.to} in devDependencies.`,
             );
           }
           if (updated.movedFromDependencies) {
             console.log(
-              "Moved @cloudroom/plugin-sdk from dependencies to devDependencies.",
+              `Moved ${target.packageName} from dependencies to devDependencies.`,
             );
           }
           for (const shim of updated.shimmedTypePins) {
@@ -1301,7 +1328,9 @@ function registerPluginAuthoringSubcommands(
               `${shim.name}: ${shim.from ?? "(not declared)"} → ${shim.to} in devDependencies${shim.movedFromDependencies ? " (moved from dependencies)" : ""}.`,
             );
           }
-          await checkNpmSdkPublished();
+          if (target.packageName === PLUGIN_SDK_PACKAGE_NAME) {
+            await checkNpmSdkPublished();
+          }
           console.log(
             "Run `npm install` in the plugin directory to install the pinned declarations.",
           );
@@ -1332,7 +1361,7 @@ function registerPluginAuthoringSubcommands(
   plugin
     .command("migrate [path]")
     .description(
-      "Switch a plugin that vendors types/ to the @cloudroom/plugin-sdk npm package (default: cwd): pin the devDependency, drop the tsconfig path map, delete the vendored declarations, and rewrite legacy SDK imports in the plugin's sources; prints the plan and asks first",
+      "Switch a plugin that vendors types/ to the ${PLUGIN_SDK_PACKAGE_NAME} npm package (default: cwd): pin the devDependency, drop the tsconfig path map, delete the vendored declarations, and rewrite legacy SDK imports in the plugin's sources; prints the plan and asks first",
     )
     .option("--yes", "Skip the confirmation prompt")
     .action(
@@ -1344,6 +1373,7 @@ function registerPluginAuthoringSubcommands(
           rootDir,
           sdkVersion: PLUGIN_SDK_VERSION,
           npmVersion: PLUGIN_SDK_NPM_VERSION,
+          legacyNpmVersion: LEGACY_BB_PLUGIN_SDK_NPM_VERSION,
         };
         const preview = await migratePluginToPackageLayout({
           ...common,
@@ -1351,14 +1381,14 @@ function registerPluginAuthoringSubcommands(
         });
         if (!preview.changed) {
           console.log(
-            `Already migrated: this plugin uses the @cloudroom/plugin-sdk npm package (pin ${layout.pin ?? "not declared"}).`,
+            `Already migrated: this plugin uses the ${PLUGIN_SDK_PACKAGE_NAME} npm package (pin ${layout.pin ?? "not declared"}).`,
           );
           return;
         }
         console.log(
           layout.kind === "vendored"
-            ? `${rootDir} vendors its SDK declarations. Migrating to the @cloudroom/plugin-sdk npm package will:`
-            : `${rootDir} is missing part of the @cloudroom/plugin-sdk npm package layout. Completing the migration will:`,
+            ? `${rootDir} vendors its SDK declarations. Migrating to the ${PLUGIN_SDK_PACKAGE_NAME} npm package will:`
+            : `${rootDir} is missing part of the ${PLUGIN_SDK_PACKAGE_NAME} npm package layout. Completing the migration will:`,
         );
         renderMigrationSteps(preview);
         await requireConfirmation(
@@ -1377,7 +1407,7 @@ function registerPluginAuthoringSubcommands(
           process.exit(1);
         }
         const applied = await migratePluginToPackageLayout(common);
-        console.log("Migrated to the @cloudroom/plugin-sdk npm package.");
+        console.log(`Migrated to the ${PLUGIN_SDK_PACKAGE_NAME} npm package.`);
         if (preview.removedTypesDir && !applied.removedTypesDir) {
           console.warn(
             `Warning: ${join(rootDir, "types")} still exists — a file appeared in it during the migration, so it was left in place along with the tsconfig "types" include.`,

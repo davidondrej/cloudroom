@@ -146,12 +146,38 @@ const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with t
 
 const OFF: &str = "Mac access is off.";
 const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, the user can give it all secrets in its Secrets row. That applies from its next run.";
+const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
 const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
 const BAD_COPY: &str = "This copy has a name or place the Mac cannot use, so nothing was copied.";
 const UNCONTAINED: &str =
     "This Mac can't make sure a read-only command leaves nothing running, so it did not run.";
 
 type Key = (String, String);
+
+/// Why the website's row keeps a sandbox off the Mac, or None (`Jobs::limited`). The Mac holds every key, Default's
+/// GitHub login and every project's `.env` files, so only a row it found with every key (no list, ADR 0342) in the
+/// Default environment (a null `environment`, ADR 20261201-163000) allows. The website also gives a named environment an
+/// empty list, which older helpers refuse; the environment's own reason comes first here. An answer without both
+/// fields, as from an older website, is unconfirmed.
+pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
+    let (Some(secrets), Some(environment)) = (answer.get("secrets"), answer.get("environment"))
+    else {
+        return Err(Error::value("Unconfirmed sandbox scope"));
+    };
+    if answer["found"] != json!(true)
+        || !(secrets.is_null() || secrets.is_array())
+        || !(environment.is_null() || environment.as_str().is_some_and(|id| !id.is_empty()))
+    {
+        return Err(Error::value("Unconfirmed sandbox scope"));
+    }
+    Ok(if !environment.is_null() {
+        Some(ENVIRONMENT)
+    } else if !secrets.is_null() {
+        Some(LIMITED)
+    } else {
+        None
+    })
+}
 
 /// Older setups stored on/off; on meant full access.
 pub(super) fn level(config: &Value) -> &'static str {
@@ -1011,8 +1037,8 @@ pub(super) struct Jobs {
     /// "Allow for this sandbox" trusts every agent on that sandbox's core (jobs carry no thread), until the helper
     /// restarts or the access level changes; with the level it was given at.
     trust: Mutex<(HashSet<Key>, Option<&'static str>)>,
-    /// Whether each sandbox core has a key list, asked once per wake, one question at a time.
-    lists: Mutex<HashMap<Key, bool>>,
+    /// Why each sandbox core may not use the Mac (`scope`), or None, asked once per wake, one question at a time.
+    lists: Mutex<HashMap<Key, Option<&'static str>>>,
     checking: tokio::sync::Mutex<()>,
     pub(super) wanted: Mutex<HashSet<Key>>,
     /// Each Mac command also goes to the website's Jev check (ADR 0224). It never delays the job: at most four reports
@@ -1408,10 +1434,9 @@ impl Jobs {
         None
     }
 
-    /// Why this sandbox may not use the Mac at all, or None. A sandbox with a key list (a Cloud loop's run, its children
-    /// and forks, ADR 0342) gets only the keys picked for it, and the Mac holds every file. The website's row decides,
-    /// never the sandbox, whose agent has root: only a row it found without a list allows. Each wake brings a new token,
-    /// so the answer is kept per core. A failed check refuses and asks again at the next job.
+    /// Why this sandbox may not use the Mac at all, or None (`scope`). The website's row decides, never the sandbox,
+    /// whose agent has root. Each wake brings a new token, and a sandbox's keys or Cloud environment change only when it
+    /// starts over, so the answer is kept per core. A failed check refuses and asks again at the next job.
     async fn limited(&self, core: &Core) -> Option<String> {
         if !core.sandbox {
             return None;
@@ -1420,13 +1445,13 @@ impl Jobs {
         loop {
             // A known answer needs no lock, so one sandbox's check never holds up another's.
             if let Some(limited) = self.lists.lock().unwrap().get(&core.key).copied() {
-                return limited.then(|| LIMITED.into());
+                return limited.map(Into::into);
             }
             let one = self.checking.lock().await;
             if self.lists.lock().unwrap().contains_key(&core.key) {
                 continue;
             }
-            let answer: Result<Value> = async {
+            let answer: Result<Option<&'static str>> = async {
                 let token = text(&core.connection, "sandboxToken")
                     .ok_or_else(|| Error::value("No sign-in to check"))?;
                 let thread = core
@@ -1446,19 +1471,12 @@ impl Jobs {
                         Duration::from_secs(5),
                     )
                     .await?;
-                let secrets = answer
-                    .get("secrets")
-                    .ok_or_else(|| Error::value("Unconfirmed key list"))?;
-                if answer["found"] != json!(true) || !(secrets.is_null() || secrets.is_array()) {
-                    return Err(Error::value("Unconfirmed key list"));
-                }
-                Ok(answer)
+                scope(&answer)
             }
             .await;
             tries += 1;
             match answer {
-                Ok(answer) => {
-                    let limited = !answer["secrets"].is_null();
+                Ok(limited) => {
                     self.lists.lock().unwrap().insert(core.key.clone(), limited);
                 }
                 // A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
@@ -1472,7 +1490,8 @@ impl Jobs {
         }
     }
 
-    /// The access level, and why this sandbox may not use the Mac at all now (Off or a key list), or None.
+    /// The access level, and why this sandbox may not use the Mac at all now (Off, a key list or a named Cloud
+    /// environment), or None.
     async fn closed(&self, core: &Core) -> (&'static str, Option<String>) {
         let current = level(&self.enabled().unwrap_or(Value::Null));
         self.track(current);
@@ -1499,7 +1518,7 @@ impl Jobs {
         if closed.is_some() {
             return closed;
         }
-        // After Off and the key list, so a sandbox without Mac access can't learn which Mac folders exist from a push.
+        // After Off and the sandbox's scope, so a sandbox without Mac access can't learn which Mac folders exist from a push.
         if let Some(unusable) = as_copy(job, &home(), Path::new(PRIVATE_TMP)) {
             return Some(unusable);
         }
@@ -1665,7 +1684,8 @@ impl Jobs {
             }
         }
         // Core may have taken a confirmation whose reply was lost, so it still gets this result instead of waiting forever.
-        // Off and the key list come before the input, so a sandbox that may not use the Mac never makes it download any.
+        // Off and the sandbox's scope come before the input, so a sandbox that may not use the Mac never makes it download
+        // any.
         let mut refused = if confirmed {
             self.closed(&core).await.1
         } else {

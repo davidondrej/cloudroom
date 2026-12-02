@@ -37,6 +37,11 @@ export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action
     : "Cloudroom couldn't confirm this sandbox's API keys, so it didn't reach the other thread. Try again.";
 }
 
+/** Why a Cloud agent may not reach a thread outside its own Cloud environment past its parent (ADR 20261201-163000).
+ *  Like the website's (web/lib/mobile.ts). */
+export const OTHER_ENVIRONMENT = "That thread is in another Cloud environment, or on the user's computer, so this thread can't read or message it: each Cloud environment keeps its own GitHub login and API keys. Do not retry. Its own subagents, its parent (`room-cli thread tell --parent`) and the other threads of its own Cloud environment still work.";
+export const UNCONFIRMED_ENVIRONMENT = "Cloudroom couldn't confirm which Cloud environment that thread is in, so it didn't reach it. Try again.";
+
 const SIGN_IN = "Its agent isn't signed in, or its login expired";
 const LIMIT = "Its agent hit a usage, rate or billing limit";
 const CLI = "Its agent's CLI is missing, outdated or couldn't start";

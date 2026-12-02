@@ -65,10 +65,14 @@ export type MoveRequester = "local" | "cloud-agent";
 
 const AGENT_MOVE_REFUSED =
   `The agent asked to move this thread to another project. Cloudroom didn't move it because ${COMPUTER_TITLE} access isn't Full. Move it from the thread menu.`;
-const AGENT_MOVE_LIMITED =
-  "The agent asked to move this thread to another project. Cloudroom didn't move it because this sandbox has only the API keys picked for its Cloud loop. Move it from the thread menu.";
-const AGENT_MOVE_UNCHECKED =
-  "The agent asked to move this thread to another project. Cloudroom couldn't confirm this sandbox's API keys, so it didn't move it. Move it from the thread menu.";
+// A move copies the new project's `.env` files from this computer, so only a sandbox with every key in Default may ask.
+const AGENT_MOVE_LIMITED = {
+  keys: "The agent asked to move this thread to another project. Cloudroom didn't move it because this sandbox has only the API keys picked for its Cloud loop. Move it from the thread menu.",
+  environment:
+    "The agent asked to move this thread to another project. Cloudroom didn't move it because this thread runs in a named Cloud environment, which keeps its API keys apart from this computer's `.env` files. Move it from the thread menu.",
+  unchecked:
+    "The agent asked to move this thread to another project. Cloudroom couldn't confirm this sandbox's API keys, so it didn't move it. Move it from the thread menu.",
+};
 
 const pendingMoves = new Map<
   string,
@@ -169,11 +173,10 @@ async function agentMoveRefusal(
   threadId: string,
 ): Promise<string | null> {
   if ((await macAccess(deps)) !== "full") return AGENT_MOVE_REFUSED;
-  const keys = await cloudroom(deps)
-    .keyList(threadId)
-    .catch(() => undefined);
-  if (keys === undefined) return AGENT_MOVE_UNCHECKED;
-  return keys ? AGENT_MOVE_LIMITED : null;
+  const limit = await cloudroom(deps)
+    .macLimit(threadId)
+    .catch(() => "unchecked" as const);
+  return limit ? AGENT_MOVE_LIMITED[limit] : null;
 }
 
 function appendMoveFailure(

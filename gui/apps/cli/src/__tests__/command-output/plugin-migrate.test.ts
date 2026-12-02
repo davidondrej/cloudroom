@@ -9,7 +9,11 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { PLUGIN_SDK_NPM_VERSION, PLUGIN_SDK_VERSION } from "@cloudroom/domain";
+import {
+  LEGACY_BB_PLUGIN_SDK_NPM_VERSION,
+  PLUGIN_SDK_NPM_VERSION,
+  PLUGIN_SDK_VERSION,
+} from "@cloudroom/domain";
 import {
   collectLogPayloads,
   readlineMocks,
@@ -98,7 +102,7 @@ describe("room-cli plugin migrate", () => {
 
     const logged = collectLogPayloads(logSpy).join("\n");
     expect(logged).toContain(
-      `"@cloudroom/plugin-sdk": (none) → ${PLUGIN_SDK_NPM_VERSION}`,
+      `"@cloudroom-dev/plugin-sdk": (none) → ${PLUGIN_SDK_NPM_VERSION}`,
     );
     expect(logged).toContain("delete         types/bb-plugin-sdk.d.ts");
     expect(vi.mocked(console.error).mock.calls.flat().join("\n")).toContain(
@@ -119,14 +123,16 @@ describe("room-cli plugin migrate", () => {
     const manifest = await readManifest();
     expect(
       (manifest.devDependencies as Record<string, string>)[
-        "@cloudroom/plugin-sdk"
+        "@cloudroom-dev/plugin-sdk"
       ],
     ).toBe(PLUGIN_SDK_NPM_VERSION);
     await expect(
       stat(join(rootDir, "types", "bb-plugin-sdk.d.ts")),
     ).rejects.toThrow();
     const logged = collectLogPayloads(vi.mocked(console.log)).join("\n");
-    expect(logged).toContain("Migrated to the @cloudroom/plugin-sdk npm package.");
+    expect(logged).toContain(
+      "Migrated to the @cloudroom-dev/plugin-sdk npm package.",
+    );
     expect(logged).toContain("Run `npm install`");
   });
 
@@ -142,10 +148,10 @@ describe("room-cli plugin migrate", () => {
 
     const logged = collectLogPayloads(vi.mocked(console.log)).join("\n");
     expect(logged).toContain(
-      'rewrite        server.ts (2 legacy SDK imports → "@cloudroom/plugin-sdk")',
+      'rewrite        server.ts (2 legacy SDK imports → "@cloudroom-dev/plugin-sdk")',
     );
     expect(await readFile(join(rootDir, "server.ts"), "utf8")).toBe(
-      'import type { RoomPluginApi } from "@cloudroom/plugin-sdk";\nimport "@cloudroom/plugin-sdk/testing";\n',
+      'import type { RoomPluginApi } from "@cloudroom-dev/plugin-sdk";\nimport "@cloudroom-dev/plugin-sdk/testing";\n',
     );
   });
 
@@ -154,7 +160,7 @@ describe("room-cli plugin migrate", () => {
       name: "bb-plugin-modern",
       engines: { roomPluginSdk: `>=${PLUGIN_SDK_VERSION}` },
       bb: { server: "./server.ts" },
-      devDependencies: { "@cloudroom/plugin-sdk": PLUGIN_SDK_NPM_VERSION },
+      devDependencies: { "@cloudroom-dev/plugin-sdk": PLUGIN_SDK_NPM_VERSION },
     });
     const before = await readFile(join(rootDir, "package.json"), "utf8");
 
@@ -179,7 +185,7 @@ describe("room-cli plugin migrate", () => {
     const manifest = await readManifest();
     expect(
       (manifest.devDependencies as Record<string, string>)[
-        "@cloudroom/plugin-sdk"
+        "@cloudroom-dev/plugin-sdk"
       ],
     ).toBe(PLUGIN_SDK_NPM_VERSION);
     expect((manifest.engines as Record<string, string>).roomPluginSdk).toBe(
@@ -238,7 +244,7 @@ describe("room-cli plugin dev stale-pin warning", () => {
     ).rejects.toThrow("process.exit:1");
 
     expect(vi.mocked(console.warn).mock.calls.flat().join("\n")).toContain(
-      `This plugin pins @cloudroom/plugin-sdk 0.2.0; this Cloudroom pins ${PLUGIN_SDK_NPM_VERSION}`,
+      `This plugin pins @cloudroom-dev/plugin-sdk 0.2.0; this Cloudroom pins ${PLUGIN_SDK_NPM_VERSION}`,
     );
   });
 
@@ -246,7 +252,7 @@ describe("room-cli plugin dev stale-pin warning", () => {
     await writeManifest({
       name: "bb-plugin-modern",
       bb: { server: "./server.ts" },
-      devDependencies: { "@cloudroom/plugin-sdk": PLUGIN_SDK_NPM_VERSION },
+      devDependencies: { "@cloudroom-dev/plugin-sdk": PLUGIN_SDK_NPM_VERSION },
     });
     stubEmptyPluginList();
     await expect(
@@ -256,7 +262,7 @@ describe("room-cli plugin dev stale-pin warning", () => {
     await writeManifest({
       name: "bb-plugin-modern",
       bb: { server: "./server.ts" },
-      devDependencies: { "@cloudroom/plugin-sdk": "^0.2.0" },
+      devDependencies: { "@cloudroom-dev/plugin-sdk": "^0.2.0" },
     });
     stubEmptyPluginList();
     await expect(
@@ -264,7 +270,7 @@ describe("room-cli plugin dev stale-pin warning", () => {
     ).rejects.toThrow("process.exit:1");
 
     expect(vi.mocked(console.warn).mock.calls.flat().join("\n")).not.toContain(
-      "This plugin pins @cloudroom/plugin-sdk",
+      "This plugin pins @cloudroom-dev/plugin-sdk",
     );
   });
 });
@@ -283,7 +289,7 @@ describe("room-cli plugin types on a package-layout plugin", () => {
     const manifest = await readManifest();
     expect(
       (manifest.devDependencies as Record<string, string>)[
-        "@cloudroom/plugin-sdk"
+        "@cloudroom-dev/plugin-sdk"
       ],
     ).toBe(PLUGIN_SDK_NPM_VERSION);
     expect((manifest.engines as Record<string, string>).roomPluginSdk).toBe(
@@ -313,7 +319,9 @@ describe("room-cli plugin types on a package-layout plugin", () => {
     await writeManifest({
       name: "bb-plugin-modern",
       bb: { server: "./server.ts" },
-      devDependencies: { "@cloudroom/plugin-sdk": PLUGIN_SDK_NPM_VERSION },
+      devDependencies: {
+        "@get-bb/plugin-sdk": LEGACY_BB_PLUGIN_SDK_NPM_VERSION,
+      },
     });
     const before = await readFile(join(rootDir, "package.json"), "utf8");
 
@@ -321,7 +329,7 @@ describe("room-cli plugin types on a package-layout plugin", () => {
 
     expect(await readFile(join(rootDir, "package.json"), "utf8")).toBe(before);
     expect(collectLogPayloads(vi.mocked(console.log)).join("\n")).toContain(
-      `already pinned to ${PLUGIN_SDK_NPM_VERSION}`,
+      `already pinned to ${LEGACY_BB_PLUGIN_SDK_NPM_VERSION}`,
     );
   });
 });

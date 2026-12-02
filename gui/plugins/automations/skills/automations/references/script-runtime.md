@@ -11,13 +11,12 @@ Inside a thread, the command reads from the thread environment host. Outside a
 thread, it reads from the server host. Use `--host <name-or-id>` for another
 machine.
 
-The plugin stores a private copy under
-`<data dir>/plugins/automations/scripts/<automationId>/`. Runs use this copy.
-Source edits do not apply until an update copies the file again.
+The plugin stores a snapshot of the script directly in its SQLite database and
+materializes a temporary file only while a run executes. Source edits do not
+apply until an update copies the file again.
 
-The create and update commands print the exact refresh command. The create,
-update, and show commands print the stored path on the `Script:` line. JSON
-output returns it as `execution.storedScriptPath`.
+The create and update commands print the exact refresh command. `room-cli loop
+show --json` returns the stored script content as `execution.script`.
 
 ## Variables and CLI lookup
 

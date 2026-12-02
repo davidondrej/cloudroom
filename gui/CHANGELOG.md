@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 183
+
+Cloud threads wake up quicker (2026-12-02)
+
+### Changes
+
+- Sleeping Cloud threads start waking when you hover them, and big restores load in parallel with a live progress card.
+- A Cloud thread going to sleep no longer shows a false Reconnecting pill.
+- The Skills page adds one-click Add for Local and Cloud, category pills, a Top stars sort, and a Starter pack.
+- The Director gets an Agent / Logs view with a lasting history of what it did and why.
+- Threads a Loop started show an ∞ mark in the sidebar. Turn it off in Appearance.
+- Security fixes.
+
 ## 182
 
 Long chats open without freezing (2026-12-02)

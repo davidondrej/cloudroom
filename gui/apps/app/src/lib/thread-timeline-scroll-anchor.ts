@@ -1,5 +1,5 @@
 import { atom } from "jotai";
-import { atomFamily } from "jotai-family";
+import { atomFamily } from "./atom-family";
 
 export interface ScrollAnchor {
   rowId: string;

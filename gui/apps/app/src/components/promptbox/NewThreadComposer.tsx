@@ -243,6 +243,8 @@ export interface NewThreadComposerSubmission extends NewThreadRequest {
   sendAt?: number;
   cloudTarget?: "vps" | "cloud";
   cloudEnvironmentId?: string | null;
+  /** Start without `reasoningLevel`, so Pi uses the model's own effort (a self-hosted Core's own Pi model). */
+  modelDefaultReasoning?: true;
 }
 
 export interface NewThreadComposerProps {
@@ -1077,6 +1079,7 @@ export function NewThreadComposer({
     permissionMode,
     providerOptions,
     reasoningLevel,
+    reasoningLevelIsModelDefault,
     reasoningOptions,
     selectedModel,
     selectedProviderComposerActions,
@@ -1955,7 +1958,7 @@ export function NewThreadComposer({
         reasoningLevel,
         permissionMode: executionTarget === "cloud" ? "full" : permissionMode,
         ...(executionTarget === "cloud"
-          ? { executionTarget, serviceTier: cloudFastSupported && threadTier ? threadTier : "default", ...(cloudBaseBranch ? { baseBranch: cloudBaseBranch } : {}), ...(vpsConnected ? { cloudTarget: wantedCloudTarget } : {}), ...(cloudEnvironmentId ? { cloudEnvironmentId } : {}) }
+          ? { executionTarget, serviceTier: cloudFastSupported && threadTier ? threadTier : "default", ...(reasoningLevelIsModelDefault ? { modelDefaultReasoning: true as const } : {}), ...(cloudBaseBranch ? { baseBranch: cloudBaseBranch } : {}), ...(vpsConnected ? { cloudTarget: wantedCloudTarget } : {}), ...(cloudEnvironmentId ? { cloudEnvironmentId } : {}) }
           : supportsServiceTier && serviceTier
             ? { serviceTier }
             : {}),
@@ -2025,6 +2028,7 @@ export function NewThreadComposer({
       projectId,
       promptDraft,
       reasoningLevel,
+      reasoningLevelIsModelDefault,
       seededExecutionInputSources,
       selectionScope,
       submitDisabledReason,

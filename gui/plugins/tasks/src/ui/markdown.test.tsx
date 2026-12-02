@@ -241,7 +241,8 @@ describe("markdown-parser security and CommonMark/GFM parsing", () => {
     );
   });
 
-  it("preserves continuation indentation inside multiline code spans", () => {
+  it("preserves code span matching and continuation indentation", () => {
+    expect(renderMarkdownToHtml("\\``&`")).toBe("<p>`<code>&amp;</code></p>");
     const md =
       "  Before selecting, run `room-cli environment providers --project <id>\n  --machine <id-or-name>` to inspect.";
     expect(renderMarkdownToHtml(md)).toBe(
@@ -272,6 +273,7 @@ describe("markdown-parser security and CommonMark/GFM parsing", () => {
       `a${"_".repeat(50_000)}`,
       `a${"~".repeat(50_000)}`,
       `a${"`".repeat(50_000)}`,
+      Array.from({ length: 2_000 }, (_, i) => "`".repeat(i + 1)).join("x"),
       "[a](".repeat(10_000),
       "<".repeat(50_000),
       "&".repeat(50_000),

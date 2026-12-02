@@ -2,6 +2,8 @@ import {
   Component,
   createContext,
   useContext,
+  useEffect,
+  useSyncExternalStore,
   type CSSProperties,
   type ReactNode,
 } from "react";
@@ -49,15 +51,14 @@ import {
   WorkflowCircle03Icon,
   ZapIcon,
 } from "@hugeicons/core-free-icons";
-import { useSyncExternalStore } from "react";
 import { cn } from "../../lib/utils";
 import {
   EXTENDED_ICON_NAMES,
   getAppIcon,
-  subscribeAppIcons,
-  type ExtendedIconName,
   getExtendedIcons,
+  subscribeAppIcons,
   subscribeExtendedIcons,
+  type ExtendedIconName,
 } from "./icon-registry";
 import {
   SoftEditIcon,
@@ -198,6 +199,9 @@ export function preloadExtendedIcons(): Promise<void> {
 }
 
 const EMPTY_ICON: IconSvgElement = [];
+const DEFAULT_FALLBACK: BuiltinIconName = "Zap";
+const ICON_NAME_SET: ReadonlySet<string> = new Set(ICON_NAMES);
+const IconAncestors = createContext<readonly string[]>([]);
 
 export interface IconProps {
   name: IconName;
@@ -208,11 +212,12 @@ export interface IconProps {
   "aria-label"?: string;
 }
 
-const ICON_NAME_SET: ReadonlySet<string> = new Set(ICON_NAMES);
-const IconAncestors = createContext<readonly string[]>([]);
-
 export function isBuiltinIconName(name: string): name is BuiltinIconName {
   return ICON_NAME_SET.has(name);
+}
+
+function toBuiltinName(name: string): BuiltinIconName {
+  return isBuiltinIconName(name) ? name : DEFAULT_FALLBACK;
 }
 
 class IconErrorBoundary extends Component<
@@ -230,99 +235,81 @@ class IconErrorBoundary extends Component<
   }
 }
 
-export function Icon({ name, fallback = "Zap", ...props }: IconProps) {
+const noopSubscribe = () => () => {};
+const getUndefined = () => undefined;
+
+export function Icon({
+  name,
+  fallback = DEFAULT_FALLBACK,
+  ...props
+}: IconProps) {
   const ancestors = useContext(IconAncestors);
-  const custom = useSyncExternalStore(
+  const primaryIsBuiltin = isBuiltinIconName(name);
+  const primaryCustom = useSyncExternalStore(
     subscribeAppIcons,
     () => getAppIcon(name),
     () => getAppIcon(name),
   );
   const fallbackCustom = useSyncExternalStore(
-    subscribeAppIcons,
-    () => getAppIcon(fallback),
-    () => getAppIcon(fallback),
+    primaryIsBuiltin ? noopSubscribe : subscribeAppIcons,
+    primaryIsBuiltin ? getUndefined : () => getAppIcon(fallback),
+    primaryIsBuiltin ? getUndefined : () => getAppIcon(fallback),
   );
-  const requestedExists = custom !== undefined || isBuiltinIconName(name);
-  const resolved = requestedExists ? name : fallback;
-  const definition = requestedExists ? custom : fallbackCustom;
+
+  const primaryExists = primaryCustom !== undefined || primaryIsBuiltin;
+  const resolved = primaryExists ? name : fallback;
+  const definition = primaryExists ? primaryCustom : fallbackCustom;
   const CustomIcon = definition?.component;
-  if (ancestors.includes(resolved)) {
-    return (
-      <BuiltinIcon
-        name={isBuiltinIconName(resolved) ? resolved : "Zap"}
-        {...props}
-      />
-    );
+
+  if (
+    definition === undefined ||
+    CustomIcon === undefined ||
+    ancestors.includes(resolved)
+  ) {
+    return <BuiltinIcon name={toBuiltinName(resolved)} {...props} />;
   }
-  if (CustomIcon !== undefined && definition !== undefined) {
-    return (
-      <IconAncestors.Provider value={[...ancestors, resolved]}>
-        <IconErrorBoundary
-          key={definition.key}
-          fallback={<BuiltinIcon name="Zap" {...props} />}
-        >
-          <span
-            className={cn("inline-flex size-6 shrink-0", props.className)}
-            style={props.style}
-            aria-hidden={props["aria-hidden"]}
-            aria-label={props["aria-label"]}
-            role={props["aria-label"] ? "img" : undefined}
-            data-icon={resolved}
-            data-icon-root=""
-          >
-            <CustomIcon className="size-full" />
-          </span>
-        </IconErrorBoundary>
-      </IconAncestors.Provider>
-    );
-  }
+
   return (
-    <BuiltinIcon
-      name={isBuiltinIconName(resolved) ? resolved : "Zap"}
-      {...props}
-    />
+    <IconAncestors value={[...ancestors, resolved]}>
+      <IconErrorBoundary
+        key={definition.key}
+        fallback={<BuiltinIcon name={DEFAULT_FALLBACK} {...props} />}
+      >
+        <span
+          className={cn("inline-flex size-6 shrink-0", props.className)}
+          style={props.style}
+          aria-hidden={props["aria-hidden"]}
+          aria-label={props["aria-label"]}
+          role={props["aria-label"] ? "img" : undefined}
+          data-icon={resolved}
+          data-icon-root=""
+        >
+          <CustomIcon className="size-full" />
+        </span>
+      </IconErrorBoundary>
+    </IconAncestors>
   );
 }
 
-function BuiltinIcon({
-  name,
-  className,
-  style,
-  "aria-hidden": ariaHidden,
-  "aria-label": ariaLabel,
-}: IconProps) {
-  const coreIcon = CORE_ICON_LOOKUP[name];
+function BuiltinIcon(props: IconProps) {
+  const coreIcon = CORE_ICON_LOOKUP[props.name];
   if (coreIcon !== undefined) {
     return (
       <HugeiconsIcon
         icon={coreIcon}
-        className={cn(className)}
-        style={style}
-        aria-hidden={ariaHidden}
-        aria-label={ariaLabel}
-        data-icon={name}
+        className={cn(props.className)}
+        style={props.style}
+        aria-hidden={props["aria-hidden"]}
+        aria-label={props["aria-label"]}
+        data-icon={props.name}
         data-icon-root=""
       />
     );
   }
-  return (
-    <ExtendedIcon
-      name={name}
-      className={className}
-      style={style}
-      aria-hidden={ariaHidden}
-      aria-label={ariaLabel}
-    />
-  );
+  return <ExtendedIcon {...props} />;
 }
 
-function ExtendedIcon({
-  name,
-  className,
-  style,
-  "aria-hidden": ariaHidden,
-  "aria-label": ariaLabel,
-}: IconProps) {
+function ExtendedIcon({ name, className, style, ...aria }: IconProps) {
   const extendedIcons: Readonly<
     Record<string, IconSvgElement | undefined>
   > | null = useSyncExternalStore(
@@ -330,20 +317,24 @@ function ExtendedIcon({
     getExtendedIcons,
     getExtendedIcons,
   );
-  const icon = extendedIcons?.[name];
-  if (icon === undefined) {
-    void preloadExtendedIcons().catch(() => undefined);
-  }
+  const glyph = extendedIcons?.[name];
+
+  useEffect(() => {
+    if (glyph === undefined) {
+      void preloadExtendedIcons().catch(() => undefined);
+    }
+  });
+
   return (
     <HugeiconsIcon
-      icon={icon ?? EMPTY_ICON}
+      icon={glyph ?? EMPTY_ICON}
       className={cn(className)}
       style={style}
-      aria-hidden={ariaHidden}
-      aria-label={ariaLabel}
+      aria-hidden={aria["aria-hidden"]}
+      aria-label={aria["aria-label"]}
       data-icon={name}
       data-icon-root=""
-      data-icon-pending={icon === undefined ? "" : undefined}
+      data-icon-pending={glyph === undefined ? "" : undefined}
     />
   );
 }

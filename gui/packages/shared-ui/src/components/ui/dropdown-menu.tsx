@@ -1,18 +1,16 @@
 import * as React from "react";
 import * as DropdownMenuPrimitive from "@radix-ui/react-dropdown-menu";
 
-import { cn } from "../../lib/utils";
 import { usePortalScopeProps } from "../../lib/portal-scope";
+import { cn } from "../../lib/utils";
 import { COARSE_POINTER_CHECK_SLOT_CLASS } from "./coarse-pointer-sizing.js";
+import { Icon } from "./icon.js";
 import {
-  type ResponsiveOverlayContextValue,
-  COMPACT_SHEET_CONTENT_STYLE,
-  useCloseWhileTriggerHidden,
-  useResponsiveRoot,
-  MobileTrigger,
-  ResponsiveDrawerShell,
-  stripRadixContentProps,
-} from "./responsive-overlay.js";
+  MENU_ITEM_LAST_HOVERED_CLASS,
+  MenuHoverProvider,
+  useMenuItemHover,
+} from "./menu-item-hover.js";
+import { LIST_HOVER_TRANSITION } from "./motion.js";
 import {
   blurActiveKeyboardInputBeforeOverlayOpen,
   getOverlayTriggerClassName,
@@ -23,68 +21,127 @@ import {
   usePopperHiddenWithActivity,
 } from "./overlay-trigger.js";
 import {
-  MENU_ITEM_LAST_HOVERED_CLASS,
-  MenuHoverProvider,
-  useMenuItemHover,
-} from "./menu-item-hover.js";
-import { LIST_HOVER_TRANSITION } from "./motion.js";
-import { Icon } from "../../components/ui/icon.js";
+  COMPACT_SHEET_CONTENT_STYLE,
+  MobileTrigger,
+  ResponsiveDrawerShell,
+  stripRadixContentProps,
+  useCloseWhileTriggerHidden,
+  useResponsiveRoot,
+  type ResponsiveOverlayContextValue,
+} from "./responsive-overlay.js";
 
-const MENU_ITEM_NEUTRAL_STATE_CLASS =
-  "focus:bg-state-hover focus:text-foreground data-[last-hovered]:bg-state-hover data-[last-hovered]:text-foreground";
-const MENU_ITEM_DESTRUCTIVE_STATE_CLASS =
+const SURFACE_CLASS =
+  "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-28 origin-(--radix-dropdown-menu-content-transform-origin) overflow-y-auto overflow-x-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2";
+const ROW_BASE_CLASS =
+  "relative flex cursor-default select-none items-center rounded-sm text-xs outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50";
+const DESKTOP_ROW_CLASS = `${ROW_BASE_CLASS} py-[0.3125rem] ${LIST_HOVER_TRANSITION}`;
+const COMPACT_ROW_CLASS = `${ROW_BASE_CLASS} w-full py-2 text-left transition-colors focus:bg-state-hover focus:text-foreground active:bg-state-active active:text-foreground`;
+const NEUTRAL_FOCUS_CLASS = `focus:bg-state-hover focus:text-foreground ${MENU_ITEM_LAST_HOVERED_CLASS}`;
+const DESTRUCTIVE_DESKTOP_CLASS =
   "text-destructive focus:bg-destructive/15 focus:text-destructive data-[last-hovered]:bg-destructive/15";
-const MENU_ITEM_DESTRUCTIVE_TOUCH_CLASS =
+const DESTRUCTIVE_COMPACT_CLASS =
   "text-destructive focus:bg-destructive/15 focus:text-destructive active:bg-destructive/20 active:text-destructive";
+const ITEM_ICON_CLASS =
+  "gap-2 px-2 [&>[data-icon-root]]:size-4 [&>[data-icon-root]]:shrink-0";
+const SUBTRIGGER_CLASS = `flex cursor-default gap-2 select-none items-center rounded-sm px-2 py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0 ${LIST_HOVER_TRANSITION} ${MENU_ITEM_LAST_HOVERED_CLASS}`;
+const CHECK_SLOT_CLASS = cn(
+  "absolute right-2 flex items-center justify-center",
+  COARSE_POINTER_CHECK_SLOT_CLASS,
+);
 
-const ResponsiveMenuContext =
-  React.createContext<ResponsiveOverlayContextValue>({
-    isCompactViewport: false,
-    open: false,
-    onOpenChange: () => {},
-  });
+const MenuContext = React.createContext<ResponsiveOverlayContextValue>({
+  isCompactViewport: false,
+  open: false,
+  onOpenChange: () => {},
+});
 
-function useResponsiveMenu() {
-  return React.useContext(ResponsiveMenuContext);
+interface CompactMenuButtonProps {
+  buttonRef?: React.Ref<HTMLButtonElement>;
+  role: React.AriaRole;
+  disabled?: boolean;
+  ariaChecked?: React.AriaAttributes["aria-checked"];
+  className?: string;
+  onFocus?: React.FocusEventHandler<HTMLElement>;
+  onBlur?: React.FocusEventHandler<HTMLElement>;
+  onSelect?: (event: Event) => void;
+  afterSelect?: () => void;
+  children?: React.ReactNode;
+}
+
+function CompactMenuButton({
+  buttonRef,
+  role,
+  disabled,
+  ariaChecked,
+  className,
+  onFocus,
+  onBlur,
+  onSelect,
+  afterSelect,
+  children,
+}: CompactMenuButtonProps) {
+  const { onOpenChange } = React.useContext(MenuContext);
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      role={role}
+      disabled={disabled}
+      aria-disabled={disabled || undefined}
+      aria-checked={ariaChecked}
+      data-disabled={disabled ? "" : undefined}
+      className={className}
+      onFocus={onFocus}
+      onBlur={onBlur}
+      onClick={() => {
+        if (disabled) return;
+        const event = new Event("select", { cancelable: true });
+        onSelect?.(event);
+        afterSelect?.();
+        if (!event.defaultPrevented) onOpenChange(false);
+      }}
+    >
+      {children}
+    </button>
+  );
 }
 
 function DropdownMenu({
   children,
-  open: controlledOpen,
-  onOpenChange: controlledOnChange,
+  open,
+  onOpenChange,
   defaultOpen,
   ...props
 }: React.ComponentProps<typeof DropdownMenuPrimitive.Root>) {
-  const ctx = useCloseWhileTriggerHidden(
-    useResponsiveRoot(controlledOpen, controlledOnChange, defaultOpen),
+  const overlay = useCloseWhileTriggerHidden(
+    useResponsiveRoot(open, onOpenChange, defaultOpen),
   );
-
-  if (ctx.isCompactViewport) {
-    return (
-      <ResponsiveMenuContext.Provider value={ctx}>
-        {children}
-      </ResponsiveMenuContext.Provider>
-    );
-  }
-
   return (
-    <DropdownMenuPrimitive.Root
-      open={ctx.open}
-      onOpenChange={ctx.onOpenChange}
-      {...props}
-    >
-      <ResponsiveMenuContext.Provider value={ctx}>
-        {children}
-      </ResponsiveMenuContext.Provider>
-    </DropdownMenuPrimitive.Root>
+    <MenuContext value={overlay}>
+      {overlay.isCompactViewport ? (
+        children
+      ) : (
+        <DropdownMenuPrimitive.Root
+          open={overlay.open}
+          onOpenChange={overlay.onOpenChange}
+          {...props}
+        >
+          {children}
+        </DropdownMenuPrimitive.Root>
+      )}
+    </MenuContext>
   );
 }
 
 const DropdownMenuTrigger = React.forwardRef<
   HTMLButtonElement,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Trigger>
->(({ asChild, children, className, ...props }, ref) => {
-  const { isCompactViewport, open, onOpenChange } = useResponsiveMenu();
+>(function DropdownMenuTrigger(
+  { asChild, children, className, ...props },
+  ref,
+) {
+  const { isCompactViewport, open, onOpenChange } =
+    React.useContext(MenuContext);
 
   if (isCompactViewport) {
     return (
@@ -108,9 +165,7 @@ const DropdownMenuTrigger = React.forwardRef<
       asChild={asChild}
       className={getOverlayTriggerClassName(className)}
       onMouseDown={(event) => {
-        if (!open) {
-          blurActiveKeyboardInputBeforeOverlayOpen();
-        }
+        if (!open) blurActiveKeyboardInputBeforeOverlayOpen();
         preventOverlayTriggerSelection(event);
       }}
       {...props}
@@ -121,90 +176,82 @@ const DropdownMenuTrigger = React.forwardRef<
 });
 DropdownMenuTrigger.displayName = "DropdownMenuTrigger";
 
+type DropdownMenuContentProps = React.ComponentPropsWithoutRef<
+  typeof DropdownMenuPrimitive.Content
+> & {
+  mobileTitle?: string;
+  mobileClassName?: string;
+};
+
 const DropdownMenuContent = React.forwardRef<
   HTMLDivElement,
-  React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content> & {
-    mobileTitle?: string;
-    mobileClassName?: string;
-  }
->(
-  (
-    {
-      className,
-      sideOffset = 4,
-      children,
-      mobileTitle,
-      mobileClassName,
-      onCloseAutoFocus,
-      ...props
-    },
-    ref,
-  ) => {
-    const { isCompactViewport, open, onOpenChange } = useResponsiveMenu();
-    const scopeProps = usePortalScopeProps();
-    const setRefs = usePopperHiddenWithActivity(ref);
-    const triggerHidden = React.useContext(OverlayTriggerHiddenContext);
-    const returnFocusOnClose = useOverlayCloseFocus();
+  DropdownMenuContentProps
+>(function DropdownMenuContent(
+  {
+    className,
+    sideOffset = 4,
+    children,
+    mobileTitle,
+    mobileClassName,
+    onCloseAutoFocus,
+    ...props
+  },
+  ref,
+) {
+  const { isCompactViewport, open, onOpenChange } =
+    React.useContext(MenuContext);
+  const scopeProps = usePortalScopeProps();
+  const setRefs = usePopperHiddenWithActivity(ref);
+  const triggerHidden = React.useContext(OverlayTriggerHiddenContext);
+  const returnFocusOnClose = useOverlayCloseFocus();
 
-    if (isCompactViewport) {
-      const { style, ...domProps } = stripRadixContentProps(props);
-      return (
-        <ResponsiveDrawerShell
-          open={open}
-          onOpenChange={onOpenChange}
-          srLabel={mobileTitle ?? "Menu"}
-          contentClassName={mobileClassName}
-        >
-          <div
-            ref={ref}
-            className={cn(
-              "flex flex-col gap-0.5 overflow-y-auto p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]",
-              className,
-            )}
-            {...domProps}
-            style={{ ...style, ...COMPACT_SHEET_CONTENT_STYLE }}
-          >
-            {children}
-          </div>
-        </ResponsiveDrawerShell>
-      );
-    }
-
-    // Skip the exit animation: it would play at (0, 0) next to a hidden trigger.
-    if (triggerHidden) return null;
-
+  if (isCompactViewport) {
+    const { style, ...domProps } = stripRadixContentProps(props);
     return (
-      <DropdownMenuPrimitive.Portal>
-        <DropdownMenuPrimitive.Content
-          ref={setRefs}
-          {...scopeProps}
-          sideOffset={sideOffset}
-          onCloseAutoFocus={(event) => {
-            // Run before the pointer rule below, which only cancels the
-            // default return to the trigger.
-            onCloseAutoFocus?.(event);
-            returnFocusOnClose(event);
-            if (!isLastInputKeyboard()) {
-              event.preventDefault();
-            }
-          }}
+      <ResponsiveDrawerShell
+        open={open}
+        onOpenChange={onOpenChange}
+        srLabel={mobileTitle ?? "Menu"}
+        contentClassName={mobileClassName}
+      >
+        <div
+          ref={ref}
           className={cn(
-            "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-28 origin-(--radix-dropdown-menu-content-transform-origin) overflow-y-auto overflow-x-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
+            "flex flex-col gap-0.5 overflow-y-auto p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]",
             className,
           )}
-          {...props}
+          {...domProps}
+          style={{ ...style, ...COMPACT_SHEET_CONTENT_STYLE }}
         >
-          <MenuHoverProvider>{children}</MenuHoverProvider>
-        </DropdownMenuPrimitive.Content>
-      </DropdownMenuPrimitive.Portal>
+          {children}
+        </div>
+      </ResponsiveDrawerShell>
     );
-  },
-);
-DropdownMenuContent.displayName = "DropdownMenuContent";
+  }
 
-function createSelectEvent(): Event {
-  return new Event("select", { cancelable: true });
-}
+  // Skip the exit animation when the trigger is hidden so it cannot flash at (0, 0).
+  if (triggerHidden) return null;
+
+  return (
+    <DropdownMenuPrimitive.Portal>
+      <DropdownMenuPrimitive.Content
+        ref={setRefs}
+        {...scopeProps}
+        sideOffset={sideOffset}
+        onCloseAutoFocus={(event) => {
+          onCloseAutoFocus?.(event);
+          returnFocusOnClose(event);
+          if (!isLastInputKeyboard()) event.preventDefault();
+        }}
+        className={cn(SURFACE_CLASS, className)}
+        {...props}
+      >
+        <MenuHoverProvider>{children}</MenuHoverProvider>
+      </DropdownMenuPrimitive.Content>
+    </DropdownMenuPrimitive.Portal>
+  );
+});
+DropdownMenuContent.displayName = "DropdownMenuContent";
 
 type DropdownMenuItemProps = Omit<
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Item>,
@@ -219,256 +266,192 @@ type DropdownMenuItemProps = Omit<
 const DropdownMenuItem = React.forwardRef<
   React.ComponentRef<typeof DropdownMenuPrimitive.Item>,
   DropdownMenuItemProps
->(
-  (
-    {
-      className,
-      inset,
-      variant = "default",
-      onSelect,
-      disabled,
-      role = "menuitem",
-      "aria-checked": ariaChecked,
-      textValue: _textValue,
-      children,
-      onPointerEnter: callerPointerEnter,
-      onKeyDown: callerKeyDown,
-      onFocus: callerFocus,
-      onBlur: callerBlur,
-      ...domProps
-    },
-    ref,
-  ) => {
-    const { isCompactViewport, onOpenChange } = useResponsiveMenu();
-    const { hoverProps } = useMenuItemHover({
-      onPointerEnter: callerPointerEnter,
-      onKeyDown: callerKeyDown,
-    });
+>(function DropdownMenuItem(
+  {
+    className,
+    inset,
+    variant = "default",
+    onSelect,
+    disabled,
+    role = "menuitem",
+    "aria-checked": ariaChecked,
+    textValue,
+    children,
+    onPointerEnter,
+    onKeyDown,
+    onFocus,
+    onBlur,
+    ...domProps
+  },
+  ref,
+) {
+  const { isCompactViewport } = React.useContext(MenuContext);
+  const { hoverProps } = useMenuItemHover({ onPointerEnter, onKeyDown });
 
-    if (isCompactViewport) {
-      return (
-        <button
-          ref={ref as React.RefCallback<HTMLButtonElement> | null}
-          type="button"
-          role={role}
-          disabled={disabled}
-          aria-disabled={disabled || undefined}
-          aria-checked={ariaChecked}
-          className={cn(
-            "relative flex w-full cursor-default select-none items-center gap-2 rounded-sm px-2 py-2 text-left text-xs outline-none transition-colors focus:bg-state-hover focus:text-foreground active:bg-state-active active:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&>[data-icon-root]]:size-4 [&>[data-icon-root]]:shrink-0",
-            inset && "pl-8",
-            variant === "destructive" && MENU_ITEM_DESTRUCTIVE_TOUCH_CLASS,
-            className,
-          )}
-          data-disabled={disabled ? "" : undefined}
-          onFocus={callerFocus}
-          onBlur={callerBlur}
-          onClick={() => {
-            if (disabled) return;
-            const event = createSelectEvent();
-            onSelect?.(event);
-            if (!event.defaultPrevented) {
-              onOpenChange(false);
-            }
-          }}
-        >
-          {children}
-        </button>
-      );
-    }
-
+  if (isCompactViewport) {
     return (
-      <DropdownMenuPrimitive.Item
-        ref={ref}
+      <CompactMenuButton
+        buttonRef={ref as React.Ref<HTMLButtonElement>}
+        role={role}
+        disabled={disabled}
+        ariaChecked={ariaChecked}
         className={cn(
-          "relative flex cursor-default select-none items-center gap-2 rounded-sm px-2 py-[0.3125rem] text-xs outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&>[data-icon-root]]:size-4 [&>[data-icon-root]]:shrink-0",
-          LIST_HOVER_TRANSITION,
-          variant === "destructive"
-            ? MENU_ITEM_DESTRUCTIVE_STATE_CLASS
-            : MENU_ITEM_NEUTRAL_STATE_CLASS,
+          COMPACT_ROW_CLASS,
+          ITEM_ICON_CLASS,
           inset && "pl-8",
+          variant === "destructive" && DESTRUCTIVE_COMPACT_CLASS,
           className,
         )}
-        disabled={disabled}
-        role={role}
-        aria-checked={ariaChecked}
+        onFocus={onFocus}
+        onBlur={onBlur}
         onSelect={onSelect}
-        textValue={_textValue}
-        onFocus={callerFocus}
-        onBlur={callerBlur}
-        {...domProps}
-        {...hoverProps}
       >
         {children}
-      </DropdownMenuPrimitive.Item>
+      </CompactMenuButton>
     );
-  },
-);
+  }
+
+  return (
+    <DropdownMenuPrimitive.Item
+      ref={ref}
+      className={cn(
+        DESKTOP_ROW_CLASS,
+        ITEM_ICON_CLASS,
+        variant === "destructive"
+          ? DESTRUCTIVE_DESKTOP_CLASS
+          : NEUTRAL_FOCUS_CLASS,
+        inset && "pl-8",
+        className,
+      )}
+      disabled={disabled}
+      role={role}
+      aria-checked={ariaChecked}
+      onSelect={onSelect}
+      textValue={textValue}
+      onFocus={onFocus}
+      onBlur={onBlur}
+      {...domProps}
+      {...hoverProps}
+    >
+      {children}
+    </DropdownMenuPrimitive.Item>
+  );
+});
 DropdownMenuItem.displayName = "DropdownMenuItem";
 
 const DropdownMenuCheckboxItem = React.forwardRef<
   React.ComponentRef<typeof DropdownMenuPrimitive.CheckboxItem>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.CheckboxItem>
->(
-  (
-    {
-      className,
-      children,
-      checked,
-      onSelect,
-      onCheckedChange,
-      disabled,
-      textValue: _textValue,
-      onPointerEnter: callerPointerEnter,
-      onKeyDown: callerKeyDown,
-      ...domProps
-    },
-    ref,
-  ) => {
-    const { isCompactViewport, onOpenChange } = useResponsiveMenu();
-    const { hoverProps } = useMenuItemHover({
-      onPointerEnter: callerPointerEnter,
-      onKeyDown: callerKeyDown,
-    });
-
-    if (isCompactViewport) {
-      return (
-        <button
-          ref={ref as React.RefCallback<HTMLButtonElement> | null}
-          type="button"
-          role="menuitemcheckbox"
-          aria-checked={
-            checked === "indeterminate" ? "mixed" : checked === true
-          }
-          disabled={disabled}
-          aria-disabled={disabled || undefined}
-          className={cn(
-            "relative flex w-full cursor-default select-none items-center rounded-sm py-2 pl-2 pr-8 text-left text-xs outline-none transition-colors focus:bg-state-hover focus:text-foreground active:bg-state-active active:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
-            className,
-          )}
-          data-disabled={disabled ? "" : undefined}
-          onClick={() => {
-            if (disabled) return;
-            const event = createSelectEvent();
-            onSelect?.(event);
-            onCheckedChange?.(checked === "indeterminate" ? true : !checked);
-            if (!event.defaultPrevented) {
-              onOpenChange(false);
-            }
-          }}
-        >
-          <span
-            className={cn(
-              "absolute right-2 flex items-center justify-center",
-              COARSE_POINTER_CHECK_SLOT_CLASS,
-            )}
-          >
-            {(checked === true || checked === "indeterminate") && (
-              <Icon name="Check" className={COARSE_POINTER_CHECK_SLOT_CLASS} />
-            )}
-          </span>
-          {children}
-        </button>
-      );
-    }
-
-    return (
-      <DropdownMenuPrimitive.CheckboxItem
-        ref={ref}
-        className={cn(
-          "relative flex cursor-default select-none items-center rounded-sm py-[0.3125rem] pl-2 pr-8 text-xs outline-none focus:bg-state-hover focus:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
-          LIST_HOVER_TRANSITION,
-          MENU_ITEM_LAST_HOVERED_CLASS,
-          className,
-        )}
-        checked={checked}
-        onSelect={onSelect}
-        onCheckedChange={onCheckedChange}
-        disabled={disabled}
-        textValue={_textValue}
-        {...domProps}
-        {...hoverProps}
-      >
-        <span
-          className={cn(
-            "absolute right-2 flex items-center justify-center",
-            COARSE_POINTER_CHECK_SLOT_CLASS,
-          )}
-        >
-          <DropdownMenuPrimitive.ItemIndicator>
-            <Icon name="Check" className={COARSE_POINTER_CHECK_SLOT_CLASS} />
-          </DropdownMenuPrimitive.ItemIndicator>
-        </span>
-        {children}
-      </DropdownMenuPrimitive.CheckboxItem>
-    );
+>(function DropdownMenuCheckboxItem(
+  {
+    className,
+    children,
+    checked,
+    onSelect,
+    onCheckedChange,
+    disabled,
+    textValue,
+    onPointerEnter,
+    onKeyDown,
+    ...domProps
   },
-);
-DropdownMenuCheckboxItem.displayName = "DropdownMenuCheckboxItem";
-
-function DropdownMenuRadioGroup({
-  children,
-  ...props
-}: React.ComponentProps<typeof DropdownMenuPrimitive.RadioGroup>) {
-  const { isCompactViewport } = useResponsiveMenu();
+  ref,
+) {
+  const { isCompactViewport } = React.useContext(MenuContext);
+  const { hoverProps } = useMenuItemHover({ onPointerEnter, onKeyDown });
+  const checkIcon = (
+    <Icon name="Check" className={COARSE_POINTER_CHECK_SLOT_CLASS} />
+  );
 
   if (isCompactViewport) {
-    return null;
+    return (
+      <CompactMenuButton
+        buttonRef={ref as React.Ref<HTMLButtonElement>}
+        role="menuitemcheckbox"
+        disabled={disabled}
+        ariaChecked={checked === "indeterminate" ? "mixed" : checked === true}
+        className={cn(COMPACT_ROW_CLASS, "pl-2 pr-8", className)}
+        onSelect={onSelect}
+        afterSelect={() =>
+          onCheckedChange?.(checked === "indeterminate" ? true : !checked)
+        }
+      >
+        <span className={CHECK_SLOT_CLASS}>
+          {(checked === true || checked === "indeterminate") && checkIcon}
+        </span>
+        {children}
+      </CompactMenuButton>
+    );
   }
 
   return (
-    <DropdownMenuPrimitive.RadioGroup {...props}>
+    <DropdownMenuPrimitive.CheckboxItem
+      ref={ref}
+      className={cn(
+        DESKTOP_ROW_CLASS,
+        NEUTRAL_FOCUS_CLASS,
+        "pl-2 pr-8",
+        className,
+      )}
+      checked={checked}
+      onSelect={onSelect}
+      onCheckedChange={onCheckedChange}
+      disabled={disabled}
+      textValue={textValue}
+      {...domProps}
+      {...hoverProps}
+    >
+      <span className={CHECK_SLOT_CLASS}>
+        <DropdownMenuPrimitive.ItemIndicator>
+          {checkIcon}
+        </DropdownMenuPrimitive.ItemIndicator>
+      </span>
       {children}
-    </DropdownMenuPrimitive.RadioGroup>
+    </DropdownMenuPrimitive.CheckboxItem>
   );
+});
+DropdownMenuCheckboxItem.displayName = "DropdownMenuCheckboxItem";
+
+function DropdownMenuRadioGroup(
+  props: React.ComponentProps<typeof DropdownMenuPrimitive.RadioGroup>,
+) {
+  const { isCompactViewport } = React.useContext(MenuContext);
+  if (isCompactViewport) return null;
+  return <DropdownMenuPrimitive.RadioGroup {...props} />;
 }
 
 const DropdownMenuRadioItem = React.forwardRef<
   React.ComponentRef<typeof DropdownMenuPrimitive.RadioItem>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.RadioItem>
->(
-  (
-    {
-      className,
-      children,
-      onPointerEnter: callerPointerEnter,
-      onKeyDown: callerKeyDown,
-      ...props
-    },
-    ref,
-  ) => {
-    const { isCompactViewport } = useResponsiveMenu();
-    const { hoverProps } = useMenuItemHover({
-      onPointerEnter: callerPointerEnter,
-      onKeyDown: callerKeyDown,
-    });
+>(function DropdownMenuRadioItem(
+  { className, children, onPointerEnter, onKeyDown, ...props },
+  ref,
+) {
+  const { isCompactViewport } = React.useContext(MenuContext);
+  const { hoverProps } = useMenuItemHover({ onPointerEnter, onKeyDown });
+  if (isCompactViewport) return null;
 
-    if (isCompactViewport) {
-      return null;
-    }
-
-    return (
-      <DropdownMenuPrimitive.RadioItem
-        ref={ref}
-        className={cn(
-          "relative flex cursor-default select-none items-center rounded-sm py-[0.3125rem] pl-8 pr-2 text-xs outline-none focus:bg-state-hover focus:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
-          LIST_HOVER_TRANSITION,
-          MENU_ITEM_LAST_HOVERED_CLASS,
-          className,
-        )}
-        {...props}
-        {...hoverProps}
-      >
-        <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
-          <DropdownMenuPrimitive.ItemIndicator>
-            <Icon name="Circle" className="h-2 w-2 fill-current" />
-          </DropdownMenuPrimitive.ItemIndicator>
-        </span>
-        {children}
-      </DropdownMenuPrimitive.RadioItem>
-    );
-  },
-);
+  return (
+    <DropdownMenuPrimitive.RadioItem
+      ref={ref}
+      className={cn(
+        DESKTOP_ROW_CLASS,
+        NEUTRAL_FOCUS_CLASS,
+        "pl-8 pr-2",
+        className,
+      )}
+      {...props}
+      {...hoverProps}
+    >
+      <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
+        <DropdownMenuPrimitive.ItemIndicator>
+          <Icon name="Circle" className="h-2 w-2 fill-current" />
+        </DropdownMenuPrimitive.ItemIndicator>
+      </span>
+      {children}
+    </DropdownMenuPrimitive.RadioItem>
+  );
+});
 DropdownMenuRadioItem.displayName = DropdownMenuPrimitive.RadioItem.displayName;
 
 const DropdownMenuLabel = React.forwardRef<
@@ -476,34 +459,23 @@ const DropdownMenuLabel = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Label> & {
     inset?: boolean;
   }
->(({ className, inset, children, ...props }, ref) => {
-  const { isCompactViewport } = useResponsiveMenu();
-
+>(function DropdownMenuLabel({ className, inset, children, ...props }, ref) {
+  const { isCompactViewport } = React.useContext(MenuContext);
+  const labelClass = cn(
+    "px-2 text-xs font-medium text-muted-foreground",
+    isCompactViewport ? "py-1.5" : "py-[0.3125rem]",
+    inset && "pl-8",
+    className,
+  );
   if (isCompactViewport) {
     return (
-      <div
-        ref={ref}
-        className={cn(
-          "px-2 py-1.5 text-xs font-medium text-muted-foreground",
-          inset && "pl-8",
-          className,
-        )}
-      >
+      <div ref={ref} className={labelClass}>
         {children}
       </div>
     );
   }
-
   return (
-    <DropdownMenuPrimitive.Label
-      ref={ref}
-      className={cn(
-        "px-2 py-[0.3125rem] text-xs font-medium text-muted-foreground",
-        inset && "pl-8",
-        className,
-      )}
-      {...props}
-    >
+    <DropdownMenuPrimitive.Label ref={ref} className={labelClass} {...props}>
       {children}
     </DropdownMenuPrimitive.Label>
   );
@@ -513,21 +485,19 @@ DropdownMenuLabel.displayName = "DropdownMenuLabel";
 const DropdownMenuSeparator = React.forwardRef<
   HTMLHRElement,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Separator>
->(({ className, ...props }, ref) => {
-  const { isCompactViewport } = useResponsiveMenu();
-
+>(function DropdownMenuSeparator({ className, ...props }, ref) {
+  const { isCompactViewport } = React.useContext(MenuContext);
   if (isCompactViewport) {
     return (
       <hr
-        ref={ref as React.RefCallback<HTMLHRElement> | null}
+        ref={ref}
         className={cn("-mx-1 my-1 h-px border-0 bg-muted", className)}
       />
     );
   }
-
   return (
     <DropdownMenuPrimitive.Separator
-      ref={ref}
+      ref={ref as React.Ref<HTMLDivElement>}
       className={cn("-mx-1 my-1 h-px bg-muted", className)}
       {...props}
     />
@@ -538,27 +508,14 @@ DropdownMenuSeparator.displayName = "DropdownMenuSeparator";
 const DropdownMenuGroup = React.forwardRef<
   HTMLDivElement,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Group>
->(({ children, ...props }, ref) => {
-  const { isCompactViewport } = useResponsiveMenu();
-
-  if (isCompactViewport) {
-    return (
-      <div ref={ref} role="group" {...props}>
-        {children}
-      </div>
-    );
-  }
-
-  return (
-    <DropdownMenuPrimitive.Group ref={ref} {...props}>
-      {children}
-    </DropdownMenuPrimitive.Group>
-  );
+>(function DropdownMenuGroup({ asChild, ...props }, ref) {
+  const { isCompactViewport } = React.useContext(MenuContext);
+  if (isCompactViewport) return <div ref={ref} role="group" {...props} />;
+  return <DropdownMenuPrimitive.Group ref={ref} asChild={asChild} {...props} />;
 });
 DropdownMenuGroup.displayName = "DropdownMenuGroup";
 
 const DropdownMenuPortal = DropdownMenuPrimitive.Portal;
-
 const DropdownMenuSub = DropdownMenuPrimitive.Sub;
 
 const DropdownMenuSubTrigger = React.forwardRef<
@@ -566,73 +523,54 @@ const DropdownMenuSubTrigger = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.SubTrigger> & {
     inset?: boolean;
   }
->(
-  (
-    {
-      className,
-      inset,
-      children,
-      onPointerEnter: callerPointerEnter,
-      onKeyDown: callerKeyDown,
-      ...props
-    },
-    ref,
-  ) => {
-    const { hoverProps } = useMenuItemHover({
-      onPointerEnter: callerPointerEnter,
-      onKeyDown: callerKeyDown,
-    });
-
-    return (
-      <DropdownMenuPrimitive.SubTrigger
-        ref={ref}
-        className={cn(
-          "flex cursor-default gap-2 select-none items-center rounded-sm px-2 py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0",
-          LIST_HOVER_TRANSITION,
-          MENU_ITEM_LAST_HOVERED_CLASS,
-          inset && "pl-8",
-          className,
-        )}
-        {...props}
-        {...hoverProps}
-      >
-        {children}
-        <Icon name="ChevronRight" className="ml-auto" />
-      </DropdownMenuPrimitive.SubTrigger>
-    );
-  },
-);
+>(function DropdownMenuSubTrigger(
+  { className, inset, children, onPointerEnter, onKeyDown, ...props },
+  ref,
+) {
+  const { hoverProps } = useMenuItemHover({ onPointerEnter, onKeyDown });
+  return (
+    <DropdownMenuPrimitive.SubTrigger
+      ref={ref}
+      className={cn(SUBTRIGGER_CLASS, inset && "pl-8", className)}
+      {...props}
+      {...hoverProps}
+    >
+      {children}
+      <Icon name="ChevronRight" className="ml-auto" />
+    </DropdownMenuPrimitive.SubTrigger>
+  );
+});
 DropdownMenuSubTrigger.displayName =
   DropdownMenuPrimitive.SubTrigger.displayName;
 
 const DropdownMenuSubContent = React.forwardRef<
   React.ComponentRef<typeof DropdownMenuPrimitive.SubContent>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.SubContent>
->(({ className, ...props }, ref) => (
-  <DropdownMenuPrimitive.SubContent
-    ref={ref}
-    {...usePortalScopeProps()}
-    className={cn(
-      "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-28 origin-(--radix-dropdown-menu-content-transform-origin) overflow-y-auto overflow-x-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
-      className,
-    )}
-    {...props}
-  />
-));
+>(function DropdownMenuSubContent({ className, ...props }, ref) {
+  const scopeProps = usePortalScopeProps();
+  return (
+    <DropdownMenuPrimitive.SubContent
+      ref={ref}
+      {...scopeProps}
+      className={cn(SURFACE_CLASS, className)}
+      {...props}
+    />
+  );
+});
 DropdownMenuSubContent.displayName =
   DropdownMenuPrimitive.SubContent.displayName;
 
-const DropdownMenuShortcut = ({
+function DropdownMenuShortcut({
   className,
   ...props
-}: React.HTMLAttributes<HTMLSpanElement>) => {
+}: React.HTMLAttributes<HTMLSpanElement>) {
   return (
     <span
       className={cn("ml-auto text-xs tracking-widest opacity-60", className)}
       {...props}
     />
   );
-};
+}
 DropdownMenuShortcut.displayName = "DropdownMenuShortcut";
 
 export {

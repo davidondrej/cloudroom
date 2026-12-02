@@ -285,7 +285,7 @@ ordinary plugin package with its own package.json and cloudroom manifest. An opt
 collection manifest at .bb/plugins.json indexes them:
 
   {
-    "$schema": "https://getbb.app/schemas/plugins.schema.json",
+    "$schema": "https://www.cloudroom.dev/marketplace/schemas/plugins.schema.json",
     "schemaVersion": 1,
     "name": "acme-plugins",
     "plugins": [
@@ -326,12 +326,18 @@ For example, use
 `room-cli plugin install tasks` or `room-cli plugin install tasks@room-official`. cloudroom copies the
 plugin from the app bundle. An app update also updates the bundled copy.
 
-The BB Marketplace has the reserved name `bb-community`. It lists
-reviewed plugins that live outside the app bundle. cloudroom requests the v2 manifest
-from https://getbb.app/marketplace/v2/marketplace.json. A 404 response makes
-cloudroom request the v1 manifest. Other errors do not cause this fallback. Set
-ROOM_MARKETPLACE_URL to override the URL. cloudroom reads the manifest at startup and
-every two hours.
+The community catalog has the reserved name `bb-community` (labeled "BB Community").
+It lists compatible plugins from Cloudroom creators and BB Community that live outside
+the app bundle. cloudroom requests the v2 manifest from
+https://www.cloudroom.dev/marketplace/v2/marketplace.json. Set ROOM_MARKETPLACE_URL to
+override the URL. cloudroom reads the manifest at startup and every two hours.
+
+Publishing a plugin to the Cloudroom catalog is automatic:
+1. Add the `cloudroom-plugin` GitHub topic to your public repository.
+2. Set `bbMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md`.
+3. Push a semver tag (`vX.Y.Z`, or `<plugin>/vX.Y.Z` for multi-plugin repos).
+Cloudroom crawls tagged repositories every 6 hours, checks declared SDK compatibility, and
+lists compatible plugins automatically.
 
 cloudroom stores the last catalog that it validated. An invalid manifest keeps that
 catalog. The app also includes a seed snapshot for the first offline start. A
@@ -343,12 +349,11 @@ the short description, and `room-cli plugin search --json` returns it as `overvi
 An install uses the normal git or npm source pipeline. cloudroom records the source
 marketplace.
 
-The BB Marketplace also publishes install counts beside its
-manifest, at https://getbb.app/marketplace/v1/stats.json. cloudroom re-reads that
+Cloudroom also publishes install counts beside the manifest, at
+https://www.cloudroom.dev/marketplace/v2/stats.json. cloudroom re-reads that
 file on every refresh — the counts move while the manifest sits unchanged —
 and shows them in the store and in the Installs column of `room-cli plugin search`.
-BB computes these counts; Cloudroom only displays them. No third-party
-marketplace has counts.
+No third-party marketplace has counts.
 
 Cloudroom Official entries use the same counts. cloudroom finds each count in the Cloudroom
 Community `stats.json` file by the plugin id.

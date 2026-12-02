@@ -116,6 +116,9 @@ pub struct ChildStart {
     /// Its parent heard that it hasn't started after 10 minutes (ADR 20261128-121637).
     #[serde(default)]
     pub slow: bool,
+    /// Optional Burn Coach note from the website when the parent family is running hot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_warning: Option<String>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -291,8 +294,8 @@ pub struct Session {
     // after the thread's effort changes (#2028). Memory only: after a restart it says the prompt's or the thread's.
     #[serde(skip)]
     turn_reasoning: Option<(String, Option<String>)>,
-    // A copied-in history (teleport, move, rewind): Codex and Pi bring back its old totals, so the next reading only
-    // sets the base.
+    // A copied-in history (teleport, move, rewind): resumed sessions can bring back old cumulative totals, so the
+    // next reading only sets the base.
     #[serde(skip)]
     tokens_restored: bool,
     // Teleport to Local holds the session (its request ID, until when in ms), so no other client changes it (#237).
@@ -596,8 +599,8 @@ pub struct Manager {
 }
 
 /// Why a turn the last Core run left open ended: its exit status from the supervisor, else nothing guessed.
-fn restart_reason(status: Option<&str>) -> String {
-    let how = match status.and_then(|s| s.parse::<u32>().ok()) {
+fn restart_reason(status: Option<u32>) -> String {
+    let how = match status {
         Some(n @ 129..=192) => format!(" after signal {}", n - 128),
         Some(n @ 1..=128) => format!(" after exit status {n}"),
         _ => String::new(),
@@ -610,7 +613,11 @@ impl Manager {
         let mut local = Local::open(&config.state_dir)?;
         local.browser_owner = config.storage.as_ref().map(|p| p.agent_uid);
         // A turn still open here was cut off by an exit without cleanup. The supervisor passes that exit (#1763).
-        let restarted = restart_reason(std::env::var("CLOUDROOM_PREVIOUS_EXIT").ok().as_deref());
+        let previous_exit = std::env::var("CLOUDROOM_PREVIOUS_EXIT")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok());
+        let restarted = restart_reason(previous_exit);
+        let mut recovered = Vec::new();
         // Resume conversations, not uncertain actions. An interrupted resume attempt
         // is left failed instead of creating a service-restart recovery loop.
         for session in local.sessions.values().cloned().collect::<Vec<_>>() {
@@ -649,7 +656,12 @@ impl Manager {
             for mut receipt in session.receipts.values().cloned() {
                 let terminal = matches!(
                     receipt.state.as_str(),
-                    "completed" | "interrupted" | "failed" | "unknown" | "unknown_after_restart"
+                    "completed"
+                        | "interrupted"
+                        | "failed"
+                        | "unknown"
+                        | "unknown_after_restart"
+                        | "cancelled"
                 );
                 if terminal {
                     continue;
@@ -660,7 +672,14 @@ impl Manager {
                 // the agent. Never an error on an idle thread (#1985).
                 let slept = receipt.command == "sleep";
                 if !eligible || !queued {
-                    receipt.state = if queued {
+                    let prior_state = receipt.state.clone();
+                    let was_cancelled = session
+                        .prompts
+                        .get(&receipt.request_id)
+                        .is_some_and(|p| p.cancelled);
+                    receipt.state = if was_cancelled {
+                        "cancelled"
+                    } else if queued {
                         "failed"
                     } else if slept {
                         "completed"
@@ -668,7 +687,17 @@ impl Manager {
                         "unknown_after_restart"
                     }
                     .into();
-                    if matches!(receipt.command.as_str(), "prompt" | "auto") {
+                    recovered.push(Signal::RestartRecovery {
+                        session_id: session.session_id.clone(),
+                        command: receipt.command.clone(),
+                        prior_state,
+                        new_state: receipt.state.clone(),
+                        session_state: session.state.name().to_owned(),
+                        was_queued: queued,
+                        was_cancelled,
+                        previous_exit,
+                    });
+                    if !was_cancelled && matches!(receipt.command.as_str(), "prompt" | "auto") {
                         let at = now_ms().max(ended.map_or(0, |at| at + 1));
                         receipt.input["ended"] = json!(at);
                         ended = Some(at);
@@ -676,6 +705,7 @@ impl Manager {
                     // Top-level threads only, never a self-started turn: a child's errors reach its parent's notices.
                     if !queued
                         && !slept
+                        && !was_cancelled
                         && receipt.command != "auto"
                         && session.parent_session.is_none()
                     {
@@ -763,6 +793,24 @@ impl Manager {
             counts.preview_at = served.last_activity();
             counts
         });
+        for signal in recovered {
+            if let Signal::RestartRecovery {
+                session_id,
+                command,
+                prior_state,
+                new_state,
+                session_state,
+                was_queued,
+                was_cancelled,
+                previous_exit,
+            } = &signal
+            {
+                eprintln!(
+                    "restart_recovery session={session_id} command={command} prior={prior_state} new={new_state} session_state={session_state} queued={was_queued} cancelled={was_cancelled} previous_exit={previous_exit:?}"
+                );
+            }
+            observability.record(signal);
+        }
         Ok(Arc::new(Self {
             config,
             local,
@@ -2671,7 +2719,14 @@ impl Manager {
                     self.wake(&mut local, id)?;
                     Next::None
                 }
-                "edit" | "cancel" | "reorder" | "attach" | "model" => {
+                "cancel" => {
+                    if let Some(target) = input["target_request_id"].as_str() {
+                        let _ = local.finish_receipt(id, target, "cancelled");
+                    }
+                    local.finish_receipt(id, &request, "completed")?;
+                    Next::None
+                }
+                "edit" | "reorder" | "attach" | "model" => {
                     local.finish_receipt(id, &request, "completed")?;
                     Next::None
                 }

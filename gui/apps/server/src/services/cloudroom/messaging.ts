@@ -123,6 +123,7 @@ export class CloudMessaging {
       vps: this.rt.sandboxes.onVps(sandbox ?? ""),
       move: this.rt.sandboxes.moveState(sandbox ?? ""),
       waiting: this.rt.sandboxes.waitNotice(sandbox ?? ""),
+      restore: this.rt.sandboxes.restoreState(sandbox ?? ""),
       fromCopy: this.rt.sandboxes.copyChoice(sandbox ?? ""),
       outOfMemory: Boolean(entry?.outOfMemory),
       pendingDelivery,

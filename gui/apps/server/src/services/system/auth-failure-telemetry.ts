@@ -130,6 +130,8 @@ export function noteTurnFailed(threadId: string, cloud?: CloudFailure): void {
               total_mem_mb: exit.totalMb,
             }
           : {}),
+        ...(cloud?.code && !refused ? { cloud_code: cloud.code } : {}),
+        ...(cloud?.step && !refused ? { cloud_step: cloud.step } : {}),
         ...refusal,
         ...firstAgentTag(current.db, threadId),
       },
@@ -160,6 +162,27 @@ export function noteTurnFailed(threadId: string, cloud?: CloudFailure): void {
       },
     });
   });
+}
+
+export function noteCloudReceiptError(
+  threadId: string,
+  receipt: { requestId: string; command: string; state: string; message: string },
+  captureTurnFailed: boolean,
+): void {
+  const current = deps;
+  if (!current) return;
+  current.logger.warn(
+    { threadId, requestId: receipt.requestId, command: receipt.command, receiptState: receipt.state, error: scrub(receipt.message) },
+    "Cloud receipt error",
+  );
+  if (captureTurnFailed) {
+    noteTurnFailed(threadId, {
+      category: `receipt-${receipt.state.replaceAll("_", "-")}`,
+      step: "core",
+      code: receipt.command,
+      message: receipt.message,
+    });
+  }
 }
 
 function known(value: string | null | undefined): string | null {

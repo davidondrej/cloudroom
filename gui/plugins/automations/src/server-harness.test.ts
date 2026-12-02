@@ -1,4 +1,3 @@
-import { unlink } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
@@ -401,10 +400,6 @@ describe("automations server plugin harness", () => {
     );
     expect(scriptUpdated.execution).toEqual({
       mode: "script",
-      scriptFile: "script.sh",
-      storedScriptPath: expect.stringMatching(
-        new RegExp(`/scripts/${created.id}/script\\.sh$`),
-      ),
       interpreter: "bash",
       timeoutMs: 12_000,
       env: { CHANNEL: "qa" },
@@ -418,9 +413,6 @@ describe("automations server plugin harness", () => {
     expect(updatedEditable.execution).toEqual({
       mode: "script",
       script: "echo updated",
-      storedScriptPath: expect.stringMatching(
-        new RegExp(`/scripts/${created.id}/script\\.sh$`),
-      ),
       interpreter: "bash",
       timeoutMs: 12_000,
       env: { CHANNEL: "qa" },
@@ -480,8 +472,9 @@ describe("automations server plugin harness", () => {
     await harness.dispose();
   });
 
-  it("keeps a valid script row canonical when its stored file is missing", async () => {
-    const { harness } = await bootAutomationsPlugin();
+  it("keeps a valid script row canonical when its stored script is missing", async () => {
+    const host = await bootAutomationsPlugin();
+    const { harness } = host;
     const createdResult = await harness.runCli([
       "create",
       "--project",
@@ -497,13 +490,13 @@ describe("automations server plugin harness", () => {
     const created = automationResponseSchema.parse(
       JSON.parse(createdResult.stdout ?? ""),
     );
-    if (
-      created.execution.mode !== "script" ||
-      created.execution.storedScriptPath === undefined
-    ) {
+    if (created.execution.mode !== "script") {
       throw new Error("Expected a stored script fixture");
     }
-    await unlink(created.execution.storedScriptPath);
+    host.bb.storage
+      .database()
+      .prepare(`UPDATE automations SET script_source = NULL WHERE id = ?`)
+      .run(created.id);
 
     const listed = automationListResponseSchema.parse(
       await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
@@ -517,7 +510,7 @@ describe("automations server plugin harness", () => {
         projectId: PROJECT_ID,
         automationId: created.id,
       }),
-    ).rejects.toThrow("Script file was not found");
+    ).rejects.toThrow("Script source was not found");
 
     const repaired = await harness.runCli([
       "update",

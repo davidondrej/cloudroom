@@ -152,8 +152,8 @@ export type TelemetryEvent =
         http_status?: number; provider_code?: string;
         /** `person` (typed in the app), `script` (API or CLI), `agent`, or `system`; absent when the request didn't record it. */
         started_by?: string;
-        /** A Cloud prompt Cloud refused (auth-failure-telemetry.ts): Core's code, this computer's logins, and the default agent. */
-        cloud_code?: string | null; local_logins?: string; default_agent?: string;
+        /** A Cloud prompt Cloud refused (auth-failure-telemetry.ts): Core's code, step, this computer's logins, and the default agent. */
+        cloud_code?: string | null; cloud_step?: string | null; local_logins?: string; default_agent?: string;
         /** `host-disconnected` after the host daemon died (#2742): its exit code or signal, the reason it left
          *  (`uncaughtException`, `memory`, or its logged shutdown reason like `SIGTERM`), uptime, and free and total memory. */
         daemon_exit_code?: number | null;

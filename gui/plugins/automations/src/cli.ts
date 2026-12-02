@@ -831,15 +831,10 @@ async function buildExecution(
   const env = parseScriptEnv(optionalFlag(args, "env-json")) ?? current?.env;
   const scriptSource = await loadScriptFileSource(room, args, ctx);
   const content = scriptSource ? scriptSource.content : script;
-  const keptScript =
-    content !== undefined || current === undefined
-      ? undefined
-      : current.scriptFile !== undefined
-        ? { scriptFile: current.scriptFile }
-        : current.script !== undefined
-          ? { script: current.script }
-          : undefined;
-  if (!content && keptScript === undefined) {
+  if (
+    (content === undefined && current === undefined) ||
+    (content !== undefined && content.length === 0)
+  ) {
     throw new Error("Missing script content.");
   }
   const interpreter =
@@ -849,10 +844,14 @@ async function buildExecution(
   return {
     execution: {
       mode: "script",
-      ...(keptScript ?? {
-        script: content,
-        ...(scriptSource ? { scriptFile: scriptSource.path } : {}),
-      }),
+      ...(content !== undefined
+        ? {
+            script: content,
+            ...(scriptSource ? { scriptFile: scriptSource.path } : {}),
+          }
+        : current?.scriptFile !== undefined
+          ? { scriptFile: current.scriptFile }
+          : {}),
       ...(interpreter ? { interpreter } : {}),
       timeoutMs:
         timeoutMs ?? current?.timeoutMs ?? AUTOMATION_SCRIPT_TIMEOUT_DEFAULT_MS,
@@ -1038,14 +1037,13 @@ function printAutomation(
     `  Runs:      ${automation.runCount}`,
     `  Origin:    ${automation.origin}`,
   ];
-  if (
-    automation.execution.mode === "script" &&
-    automation.execution.storedScriptPath !== undefined
-  ) {
-    lines.push(`  Script:    ${automation.execution.storedScriptPath}`);
-  }
   if (automation.execution.mode === "script") {
+    const scriptSummary =
+      automation.execution.script !== undefined
+        ? `stored (${automation.execution.script.split(/\r?\n/u).length} lines)`
+        : "stored";
     lines.push(
+      `  Script:    ${scriptSummary}`,
       `  Interpreter: ${automation.execution.interpreter ?? "default"}`,
       `  Timeout:   ${automation.execution.timeoutMs} ms`,
       `  Env:       ${Object.keys(automation.execution.env ?? {}).join(", ") || "-"}`,
@@ -1103,17 +1101,12 @@ function printScriptFileSnapshotNote(
   automation: AutomationResponse,
   source: ScriptFileSource | undefined,
 ): string {
-  if (
-    source === undefined ||
-    automation.execution.mode !== "script" ||
-    automation.execution.storedScriptPath === undefined
-  ) {
+  if (source === undefined || automation.execution.mode !== "script") {
     return "";
   }
   return [
-    `Copied ${source.path}${source.hostId !== undefined ? ` (host ${source.hostId})` : ""}`,
-    `    to ${automation.execution.storedScriptPath}`,
-    "The loop runs this stored copy, a snapshot of the source file.",
+    `Copied ${source.path}${source.hostId !== undefined ? ` (host ${source.hostId})` : ""} into this loop.`,
+    "The loop runs this stored snapshot.",
     "Edits to the source file do not apply until you run:",
     `  ${refreshScriptFileCommand(automation, source)}`,
     "",
@@ -1417,6 +1410,9 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     // A Cloud loop can't move to another thread or environment (#2361): refuse before any request, never claim it moved.
     const target = AGENT_TARGET_FLAG_NAMES.find((name) => args.flags.has(name));
     if (target) throw new Error(`--${target} is for Local loops: a Cloud loop can't move. Create a new Cloud loop with --thread <cloudThreadId> --same-thread or --project <id> instead.`);
+    // Nor can it switch between re-prompting a thread and fresh threads (#3392): refuse, never report success.
+    const mode = ["same-thread", "new-thread"].find((name) => args.flags.has(name));
+    if (mode) throw new Error(`--${mode} works only with create: a Cloud loop's thread mode can't change after it's made. "room-cli loop create --cloud ... --${mode}" makes a new loop with that mode.`);
     const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudEnv(args) };
     return one({ action: "update", id: requireId(), ...fields }, "updated");
   }

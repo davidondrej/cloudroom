@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostDaemonLogger } from "./logger.js";
 import {
   createProtocolSelfUpdater,
+  runningHostPackage,
   SELF_UPDATE_INITIAL_RETRY_DELAY_MS,
   SELF_UPDATE_MAX_RETRY_DELAY_MS,
 } from "./protocol-self-update.js";
@@ -25,6 +27,7 @@ function logger() {
 async function createFixture(
   args: {
     enabled?: boolean;
+    hostPackage?: "bb-app" | "room-runtime";
     protocolVersion?: number;
     installFailure?: Error;
     now?: () => number;
@@ -47,7 +50,7 @@ async function createFixture(
           args.protocolVersion ?? HOST_DAEMON_PROTOCOL_VERSION + 1,
       });
     }
-    if (url.endsWith("/install/room-runtime.tgz")) {
+    if (url.endsWith(`/install/${args.hostPackage ?? "room-runtime"}.tgz`)) {
       return new Response("tarball");
     }
     throw new Error(`Unexpected URL: ${url}`);
@@ -57,6 +60,7 @@ async function createFixture(
     dataDir,
     enabled: args.enabled ?? true,
     fetchFn,
+    hostPackage: args.hostPackage,
     ...(args.useDefaultInstaller ? { runProcess } : { installTarball }),
     logger: testLogger,
     now: args.now,
@@ -86,6 +90,22 @@ describe("protocol self-update", () => {
       "updated",
     );
     expect(test.fetchFn).toHaveBeenCalledTimes(2);
+    expect(test.installTarball).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a machine joined before the rename on its bb-app package (#3421)", async () => {
+    const installedAt = (name: string) =>
+      pathToFileURL(
+        join(tmpdir(), "npm/lib/node_modules", name, "host-daemon/dist/x.mjs"),
+      ).href;
+    expect(runningHostPackage(installedAt("bb-app"))).toBe("bb-app");
+    expect(runningHostPackage(installedAt("room-runtime"))).toBe(
+      "room-runtime",
+    );
+    const test = await createFixture({ hostPackage: "bb-app" });
+    await expect(test.updater.handleProtocolMismatch()).resolves.toBe(
+      "updated",
+    );
     expect(test.installTarball).toHaveBeenCalledOnce();
   });
 

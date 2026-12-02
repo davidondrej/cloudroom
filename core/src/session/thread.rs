@@ -716,10 +716,14 @@ async fn own_child(
             ))),
             // Named but not started yet: the website still starts it (#2562).
             None => start.and_then(|s| {
-                let note = match s.done {
+                let mut note = match s.done {
                     true => OWN_NOTE.to_owned(),
                     false => format!("{STARTING_NOTE} {OWN_NOTE}"),
                 };
+                if let Some(warning) = s.burn_warning.as_deref().filter(|w| !w.is_empty()) {
+                    note.push('\n');
+                    note.push_str(warning);
+                }
                 Some(Ok(Json(json!({"id":s.child?,"note":note}))))
             }),
         };
@@ -1955,14 +1959,20 @@ enum TeleportArgError {
 
 /// Validates `room-cli thread teleport` arguments inside a Cloud thread.
 fn parse_teleport(rest: &[&str], own_thread_id: Option<&str>) -> Result<(), TeleportArgError> {
-    let ids = plain(rest, &["--to"], &["--self"]).map_err(|word| {
+    let ids = plain(rest, &["--to"], &["--self", "--to-local"]).map_err(|word| {
         TeleportArgError::Message(format!(
             "Unknown option {word}. Cloud threads take only the options in `room-cli thread --help`."
         ))
     })?;
+    let to_local = rest.contains(&"--to-local");
     if let Some(target) = flag(rest, "--to") {
         match target.trim().to_ascii_lowercase().as_str() {
             "local" => {}
+            "cloud" if to_local => {
+                return Err(TeleportArgError::Message(
+                    "Use either --to cloud or --to local, not both.".into(),
+                ));
+            }
             "cloud" => {
                 return Err(TeleportArgError::Message(
                     "This thread is already in Cloud. Omit --to or use --to local to move it to your computer.".into(),
@@ -2638,7 +2648,12 @@ mod tests {
     fn thread_teleport_validates_target_and_direction() {
         assert_eq!(parse_teleport(&["--self"], None), Ok(()));
         assert_eq!(parse_teleport(&["--self", "--to", "local"], None), Ok(()));
+        assert_eq!(parse_teleport(&["--self", "--to-local"], None), Ok(()));
         assert_eq!(parse_teleport(&["--to", "LOCAL", "--self"], None), Ok(()));
+        assert!(matches!(
+            parse_teleport(&["--self", "--to", "cloud", "--to-local"], None),
+            Err(TeleportArgError::Message(m)) if m.contains("not both")
+        ));
         assert_eq!(parse_teleport(&["thr_me"], Some("thr_me")), Ok(()));
         assert_eq!(
             parse_teleport(&["thr_me", "--to", "local"], Some("thr_me")),

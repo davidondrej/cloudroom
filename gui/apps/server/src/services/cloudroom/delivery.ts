@@ -51,6 +51,7 @@ import { forgetSentMessage } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { baseBranch, binding, bindings, command, commands, openBinding, projectCopyProgress, saveBinding, saveCommandState, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
+import { promptContext } from "./delivery-notes.js";
 import type { CloudStream } from "./stream.js";
 import { importCodexLogin, setupSync } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
@@ -163,37 +164,6 @@ export class CloudDelivery {
     });
     entry.delivery = work;
     return work;
-  }
-
-  /** A note for a sandbox agent's next prompt once the account has used 80 %, then 95 %, of its Cloud Credits, plan
-   *  and packs together (#610). Reads only the usage the app already caches, never asking the website. It sits in the
-   *  agent-only custom instructions envelope, which every app and the phone already hide from the user. */
-  private creditsNote(threadId: string, coreUrl: string, capabilities: Capabilities): { note: string; level: number } | null {
-    const sandbox = sandboxThread(coreUrl), usage = sandbox ? this.rt.sandboxes.planUsage(false) : null;
-    if (!sandbox || !usage || usage.credits === null) return null;
-    const total = usage.creditsLimit + usage.extraCreditsTotal;
-    const left = Math.max(0, usage.creditsLimit - usage.credits) + usage.extraCredits;
-    const used = total > 0 ? 1 - left / total : 1, level = used >= 0.95 ? 95 : used >= 0.8 ? 80 : 0;
-    const entry = this.rt.state(threadId);
-    // Usage that falls back (old usage ages out, a pack) lowers the level, so a later climb tells again.
-    if (level < entry.creditsTold) entry.creditsTold = level;
-    // A VPS thread uses no credits; placement the app hasn't heard from the website gets no note, and no lookup.
-    if (level <= entry.creditsTold || !this.rt.sandboxes.knownInCloud(sandbox)) return null;
-    const check = feature(capabilities, "credits_usage") ? " Run `room-cli usage` before a big fan-out." : "";
-    return { level, note: `<cloudroom_custom_instructions>\n[Cloud Credits] This account has used ${Math.floor(used * 100)}% of its Cloud Credits (${Math.floor(left).toLocaleString("en-US")} left). When none are left, its Cloud sandboxes stop, even mid-turn. Don't start sandboxes it doesn't need.${check}\n</cloudroom_custom_instructions>` };
-  }
-
-  /** The agent-only text after a prompt: its workspace hint if it fits, then the Cloud Credits note if that fits too.
-   *  A level counts as told only once its note goes out. A built-in command typed alone (`/clear`) gets no note: the
-   *  four that skip custom instructions. Cloud refuses them as picked commands, so only their text can tell. */
-  private promptContext(threadId: string, coreUrl: string, capabilities: Capabilities, typed: string, text: string, hint: string | null): string | null {
-    const fits = (context: string) => Buffer.byteLength(`${text}\n\n${context}`, "utf8") <= cloudPromptLimit(capabilities);
-    const context = hint && fits(hint) ? hint : null;
-    const credits = /^\/(?:compact|clear|teleport|context)$/.test(typed.trim()) ? null : this.creditsNote(threadId, coreUrl, capabilities);
-    const noted = credits && [context, credits.note].filter(Boolean).join("\n\n");
-    if (!credits || !noted || !fits(noted)) return context;
-    this.rt.state(threadId).creditsTold = credits.level;
-    return noted;
   }
 
   private async deliverPending(threadId: string): Promise<void> {
@@ -568,7 +538,7 @@ export class CloudDelivery {
       if (context === undefined || (recovered && !context)) {
         const copying = (pending.id === `first_${threadId}` || recovered) && ["cloning", "uploading", "waiting"].includes(projectCopyProgress(this.rt.host.db, threadId)?.phase ?? "");
         const hint = fork || (child && this.rt.host.getThread(threadId)?.originKind === "fork") ? FORK_HINT : child ? CHILD_HINT : copying ? `[Cloud workspace context]\nThis project is new on the VM. Cloudroom is copying its files into this folder right now: a GitHub clone or an upload from the user's ${COMPUTER}, plus uncommitted edits and .env files. Run \`room-cli files wait\` before you rely on them; it returns once they land, or says why they won't. Never recreate missing files or instructions such as AGENTS.md.` : null;
-        context = this.promptContext(threadId, saved.coreUrl, capabilities, parsed.text, enriched.text, hint);
+        context = promptContext(this.rt, threadId, saved.coreUrl, capabilities, parsed.text, enriched.text, hint);
         this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(pending.input), workspaceContext: context }) }).where(eq(cloudroomCommands.id, pending.id)).run();
       }
       const text = context ? `${enriched.text}\n\n${context}` : enriched.text;

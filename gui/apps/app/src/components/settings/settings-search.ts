@@ -156,6 +156,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
       "spinner loader throttle lag blur background cpu performance",
     ],
     ["Sidebar footer", "buttons reorder"],
+    ["Loop mark", "loops infinity icon sidebar threads started by automation tile"],
     ["Question cards", "agent questions ask"],
     ["Wallpaper", "background image photo picture gif"],
     ["Always show one-click scans", "workflow cyber scan new thread loops"],

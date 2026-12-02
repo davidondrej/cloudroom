@@ -25,7 +25,7 @@ import type { AutomationService } from "./service.js";
 import type { Db } from "./data.js";
 import type { TrackScan } from "./rpc-types.js";
 import { cloudLoopUsage, localLoopUsage, templateUsage } from "./usage.js";
-import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
+import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsInputSchema, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
 import { agentSessions, agentSessionsSchema } from "./agent-sessions.js";
 import {
   forgetCloud,
@@ -204,7 +204,7 @@ export const automationRpcContract = defineRpcContract({
     output: z.object({ show: z.boolean() }).strict(),
   },
   // The pop-up after buying a plan (plan-loops.ts): what it shows or null, turning its loops on, and its stats.
-  plan_loops: { input: z.null(), output: planLoopsSchema.nullable() },
+  plan_loops: { input: planLoopsInputSchema, output: planLoopsSchema.nullable() },
   plan_loops_enable: { input: planLoopsEnableInputSchema, output: planLoopsEnableOutputSchema },
   plan_loops_event: { input: planLoopsEventInputSchema, output: z.null() },
 });
@@ -325,15 +325,15 @@ export function createRpcHandlers(
   plan?: PlanLoopsDeps,
 ) {
   return {
-    async plan_loops() {
-      return plan ? planLoops(plan) : null;
+    async plan_loops(input: z.output<typeof planLoopsInputSchema>) {
+      return plan ? planLoops(plan, input) : null;
     },
     async plan_loops_enable(input: z.output<typeof planLoopsEnableInputSchema>) {
       if (!plan) throw new Error("Cloud loops are unavailable.");
       return enablePlanLoops(plan, input);
     },
     async plan_loops_event(input: z.output<typeof planLoopsEventInputSchema>) {
-      return plan ? planLoopsEvent(plan, input.event) : null;
+      return plan ? planLoopsEvent(plan, input) : null;
     },
     async automations_usage(input: z.output<typeof loopUsageInputSchema>) {
       if (!sdk) return null;

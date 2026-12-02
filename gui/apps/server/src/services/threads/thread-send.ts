@@ -633,7 +633,7 @@ async function sendThreadMessageWithoutContextClear(
     const isChildThread = thread.parentThreadId !== null;
     if (startsImport && !countedImports.has(thread.id)) {
       countedImports.add(thread.id);
-      deps.telemetry.capture({ name: "thread_created", properties: { execution: "local", is_child_thread: isChildThread, provider: thread.providerId, imported: true } });
+      if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution: "local", is_child_thread: isChildThread, provider: thread.providerId, imported: true } });
     }
     if (!shouldCaptureUserMessageSent) return;
     captureUserMessageSentTelemetry(deps, {

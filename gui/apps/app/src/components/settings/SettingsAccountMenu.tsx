@@ -256,11 +256,14 @@ export function SettingsAccountMenu() {
               icon="Calendar"
               label="Book a 1:1 call"
               detail={
-                <Icon
-                  name="ExternalLink"
-                  className="size-3.5 shrink-0 text-muted-foreground"
-                  aria-hidden
-                />
+                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+                  <span>+20k</span>
+                  <Icon
+                    name="ExternalLink"
+                    className="size-3.5 shrink-0"
+                    aria-hidden
+                  />
+                </span>
               }
               onSelect={() => openUrlInExternalBrowser(CALL_URL)}
             />

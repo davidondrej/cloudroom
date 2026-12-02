@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import {
   access,
   chmod,
@@ -13,6 +13,7 @@ import {
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
+import { promisify } from "node:util";
 import { z } from "zod";
 import { describe, expect, it } from "vitest";
 import { createDesktopReleaseInfo } from "../src/desktop-update-provider.js";
@@ -603,7 +604,7 @@ describe("electron-builder signing config", () => {
     expect(script).toContain("${If} $0 == 1");
   });
 
-  it("keeps every date-fns file pino-roll loads in the slimmer Windows build", async () => {
+  it("ships a working logger in the Windows server and host daemon bundles", async () => {
     const config = JSON.parse(
       await readFile(resolve(desktopPackageRoot, "electron-builder.config.json"), "utf8"),
     );
@@ -616,31 +617,33 @@ describe("electron-builder signing config", () => {
       config.win,
       { config, debugLogger: { isEnabled: false } },
     ).createFilter();
-    const pinoRoll = createRequire(resolve(desktopPackageRoot, "node_modules/room-runtime/package.json")).resolve("pino-roll");
-    const dateFnsRoot = dirname(createRequire(pinoRoll).resolve("date-fns/package.json"));
-    const loaded = await new Promise<string>((done, fail) => {
-      const child = spawn(process.execPath, [
-        "-e",
-        `require(${JSON.stringify(resolve(dirname(pinoRoll), "lib/utils.js"))}); console.log(JSON.stringify(Object.keys(require.cache)))`,
-      ]);
-      let out = "";
-      child.stdout.on("data", (chunk) => (out += chunk));
-      child.on("error", fail);
-      child.on("close", () => done(out));
-    });
-    const files = (JSON.parse(loaded) as string[])
-      .filter((file) => file.startsWith(dateFnsRoot))
-      .map((file) => file.slice(dateFnsRoot.length + 1).replaceAll("\\", "/"));
-    const kept = (file: string) =>
-      keep(resolve(dateFnsRoot, file), {
+    for (const file of ["server/dist/index.js", "host-daemon/dist/daemon-bundle.mjs"]) {
+      const moduleFullFilePath = `node_modules/room-runtime/${file}`;
+      expect(keep(resolve(desktopPackageRoot, moduleFullFilePath), {
         isDirectory: () => false,
-        moduleFullFilePath: `node_modules/date-fns/${file}`,
-      });
+        moduleFullFilePath,
+      })).toBe(true);
+    }
 
-    expect(files.length).toBeGreaterThan(100);
-    expect(files.filter((file) => !kept(file))).toEqual([]);
-    expect(kept("package.json")).toBe(true);
-    expect(kept("fp/format.cjs") || kept("locale/de.cjs") || kept("format.js") || kept("format.d.ts")).toBe(false);
+    // Run the packaged logger outside the workspace, using the production
+    // bundler and only Node's built-ins at runtime.
+    const dir = await mkdtemp(resolve(tmpdir(), "desktop-logger-"));
+    const run = promisify(execFile);
+    try {
+      await run(process.execPath, [
+        "../../scripts/build-node-entry.mjs",
+        "../../packages/logger/src/index.ts",
+        resolve(dir, "logger.mjs"),
+      ], { cwd: desktopPackageRoot });
+      await run(process.execPath, ["--input-type=module", "-e", `
+        import { createLogger } from "./logger.mjs";
+        createLogger({ component: "server", dataDir: "." }).info("packaged");
+      `], { cwd: dir });
+      const line = await readFile(resolve(dir, "logs/server.1.log"), "utf8");
+      expect(JSON.parse(line)).toMatchObject({ component: "server", msg: "packaged" });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("signs Windows-only builds with CSC_LINK without asking for Apple credentials", async () => {

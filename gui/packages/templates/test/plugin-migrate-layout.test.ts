@@ -112,7 +112,7 @@ describe("migratePluginToPackageLayout", () => {
 
     const manifest = await readJson(join(rootDir, "package.json"));
     const devDependencies = manifest.devDependencies as Record<string, string>;
-    expect(devDependencies["@cloudroom/plugin-sdk"]).toBe(SDK_VERSION);
+    expect(devDependencies["@cloudroom-dev/plugin-sdk"]).toBe(SDK_VERSION);
     expect(devDependencies.typescript).toBe("^5.7.0");
     expect(manifest.dependencies).toEqual({ zod: "^4.3.6" });
 
@@ -245,7 +245,7 @@ describe("migratePluginToPackageLayout", () => {
         name: "bb-plugin-half",
         engines: { roomPluginSdk: `>=${SDK_VERSION}` },
         room: { server: "./server.ts" },
-        devDependencies: { "@cloudroom/plugin-sdk": SDK_VERSION },
+        devDependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION },
       },
     });
 
@@ -321,8 +321,8 @@ describe("migratePluginToPackageLayout", () => {
         name: "bb-plugin-runtime-pin",
         engines: { roomPluginSdk: `>=${SDK_VERSION}` },
         bb: { server: "./server.ts" },
-        dependencies: { "@cloudroom/plugin-sdk": SDK_VERSION, zod: "^4.3.6" },
-        devDependencies: { "@cloudroom/plugin-sdk": "0.2.0" },
+        dependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION, zod: "^4.3.6" },
+        devDependencies: { "@cloudroom-dev/plugin-sdk": "0.2.0" },
       },
       tsconfig: { compilerOptions: { strict: true }, include: ["server.ts"] },
     });
@@ -337,7 +337,7 @@ describe("migratePluginToPackageLayout", () => {
     const manifest = await readJson(join(rootDir, "package.json"));
     expect(manifest.dependencies).toEqual({ zod: "^4.3.6" });
     expect(manifest.devDependencies).toEqual({
-      "@cloudroom/plugin-sdk": SDK_VERSION,
+      "@cloudroom-dev/plugin-sdk": SDK_VERSION,
     });
   });
 
@@ -363,7 +363,7 @@ describe("migratePluginToPackageLayout", () => {
     const manifest = await readJson(join(rootDir, "package.json"));
     expect(
       (manifest.devDependencies as Record<string, string>)[
-        "@cloudroom/plugin-sdk"
+        "@cloudroom-dev/plugin-sdk"
       ],
     ).toBe(SDK_VERSION);
   });
@@ -412,16 +412,16 @@ describe("migratePluginToPackageLayout", () => {
     ]);
     const server = await readFile(join(rootDir, "server.ts"), "utf8");
     expect(server).toContain(
-      'import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";',
+      'import { defineRpcContract, type RoomPluginApi } from "@cloudroom-dev/plugin-sdk";',
     );
-    expect(server).toContain("from '@cloudroom/plugin-sdk/testing';");
+    expect(server).toContain("from '@cloudroom-dev/plugin-sdk/testing';");
     expect(server).toContain('from "@bb/plugin-sdk-extras";');
     expect(server).toContain("// The @bb/plugin-sdk types are unquoted prose");
     expect(await readFile(join(rootDir, "app.tsx"), "utf8")).toBe(
-      'import { definePluginApp } from "@cloudroom/plugin-sdk/app";\n',
+      'import { definePluginApp } from "@cloudroom-dev/plugin-sdk/app";\n',
     );
     expect(await readFile(join(rootDir, "lib", "rpc.ts"), "utf8")).toBe(
-      'export type { RpcContract } from "@cloudroom/plugin-sdk";\n',
+      'export type { RpcContract } from "@cloudroom-dev/plugin-sdk";\n',
     );
     expect(await readFile(join(rootDir, "dist", "server.ts"), "utf8")).toBe(
       'import "@bb/plugin-sdk";\n',
@@ -460,7 +460,7 @@ describe("migratePluginToPackageLayout", () => {
         name: "bb-plugin-imports-only",
         engines: { roomPluginSdk: `>=${SDK_VERSION}` },
         room: { server: "./server.ts" },
-        devDependencies: { "@cloudroom/plugin-sdk": SDK_VERSION },
+        devDependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION },
       },
       tsconfig: { compilerOptions: { strict: true }, include: ["server.ts"] },
     });
@@ -476,7 +476,7 @@ describe("migratePluginToPackageLayout", () => {
       { path: "server.ts", imports: 1 },
     ]);
     expect(await readFile(join(rootDir, "server.ts"), "utf8")).toBe(
-      'import "@cloudroom/plugin-sdk";\n',
+      'import "@cloudroom-dev/plugin-sdk";\n',
     );
   });
 
@@ -568,7 +568,7 @@ describe("setPluginSdkPin", () => {
           engines: { roomPluginSdk: ">=0.2.0" },
           bb: { server: "./server.ts" },
           devDependencies: {
-            "@cloudroom/plugin-sdk": "0.2.0",
+            "@cloudroom-dev/plugin-sdk": "0.2.0",
             typescript: "^5.7.0",
           },
         },
@@ -591,7 +591,7 @@ describe("setPluginSdkPin", () => {
     const manifest = await readJson(join(rootDir, "package.json"));
     expect(
       (manifest.devDependencies as Record<string, string>)[
-        "@cloudroom/plugin-sdk"
+        "@cloudroom-dev/plugin-sdk"
       ],
     ).toBe(SDK_VERSION);
     expect((manifest.engines as Record<string, string>).roomPluginSdk).toBe(
@@ -609,7 +609,7 @@ describe("setPluginSdkPin", () => {
         {
           name: "bb-plugin-runtime-dep",
           bb: { server: "./server.ts" },
-          dependencies: { "@cloudroom/plugin-sdk": "0.2.0", zod: "^4.3.6" },
+          dependencies: { "@cloudroom-dev/plugin-sdk": "0.2.0", zod: "^4.3.6" },
         },
         null,
         2,
@@ -627,7 +627,7 @@ describe("setPluginSdkPin", () => {
     expect(manifest.dependencies).toEqual({ zod: "^4.3.6" });
     expect(
       (manifest.devDependencies as Record<string, string>)[
-        "@cloudroom/plugin-sdk"
+        "@cloudroom-dev/plugin-sdk"
       ],
     ).toBe(SDK_VERSION);
   });
@@ -639,7 +639,7 @@ describe("setPluginSdkPin", () => {
         {
           name: "bb-plugin-exact-runtime-dep",
           bb: { server: "./server.ts" },
-          dependencies: { "@cloudroom/plugin-sdk": SDK_VERSION },
+          dependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION },
         },
         null,
         2,
@@ -660,7 +660,7 @@ describe("setPluginSdkPin", () => {
     const manifest = await readJson(join(rootDir, "package.json"));
     expect(manifest.dependencies).toBeUndefined();
     expect(manifest.devDependencies).toEqual({
-      "@cloudroom/plugin-sdk": SDK_VERSION,
+      "@cloudroom-dev/plugin-sdk": SDK_VERSION,
     });
     expect(
       await setPluginSdkPin({ rootDir, sdkVersion: SDK_VERSION, app: false }),
@@ -678,7 +678,7 @@ describe("setPluginSdkPin", () => {
           bb: { server: "./server.ts", app: "./app.tsx" },
           dependencies: { vaul: "^0.9.0", zod: "^4.3.6" },
           devDependencies: {
-            "@cloudroom/plugin-sdk": SDK_VERSION,
+            "@cloudroom-dev/plugin-sdk": SDK_VERSION,
             sonner: "^0.3.0",
             typescript: "^5.7.0",
           },
@@ -721,7 +721,7 @@ describe("setPluginSdkPin", () => {
     )) {
       expect(devDependencies[name], name).toBe(version);
     }
-    expect(devDependencies["@cloudroom/plugin-sdk"]).toBe(SDK_VERSION);
+    expect(devDependencies["@cloudroom-dev/plugin-sdk"]).toBe(SDK_VERSION);
     expect(devDependencies.typescript).toBe("^5.7.0");
     expect(
       await setPluginSdkPin({ rootDir, sdkVersion: SDK_VERSION, app: true }),
@@ -736,7 +736,7 @@ describe("setPluginSdkPin", () => {
           name: "bb-plugin-headless",
           bb: { server: "./server.ts" },
           devDependencies: {
-            "@cloudroom/plugin-sdk": SDK_VERSION,
+            "@cloudroom-dev/plugin-sdk": SDK_VERSION,
             clsx: "^1.0.0",
           },
         },
@@ -761,7 +761,7 @@ describe("setPluginSdkPin", () => {
     ]);
     const manifest = await readJson(join(rootDir, "package.json"));
     expect(manifest.devDependencies).toEqual({
-      "@cloudroom/plugin-sdk": SDK_VERSION,
+      "@cloudroom-dev/plugin-sdk": SDK_VERSION,
       clsx: PLUGIN_SHIMMED_TYPE_DEPENDENCIES.clsx,
     });
   });

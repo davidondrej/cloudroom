@@ -284,7 +284,7 @@ export function assertSecureServerUrl(
     return;
   }
   throw new Error(
-    `Refusing to connect to ${serverUrl} over plain HTTP: this machine's key would travel unencrypted. Use an https:// server address (Cloudroom Connect or Tailscale Serve), or, on a network you trust, set ROOM_ALLOW_INSECURE_SERVER_URL=1 in this machine's env.json.`,
+    `Refusing to connect to ${serverUrl} over plain HTTP: this machine's key would travel unencrypted. Use an https:// server address (Cloudroom Connect or your own HTTPS domain), or, on a network you trust, set ROOM_ALLOW_INSECURE_SERVER_URL=1 in this machine's env.json.`,
   );
 }
 

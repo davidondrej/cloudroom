@@ -1,17 +1,9 @@
 import * as React from "react";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 
-import { cn } from "../../lib/utils";
 import { usePortalScopeProps } from "../../lib/portal-scope";
-import {
-  type ResponsiveOverlayContextValue,
-  COMPACT_SHEET_CONTENT_STYLE,
-  useCloseWhileTriggerHidden,
-  useResponsiveRoot,
-  MobileTrigger,
-  ResponsiveDrawerShell,
-  stripRadixContentProps,
-} from "./responsive-overlay.js";
+import { cn } from "../../lib/utils";
+import { usePointerCoarse } from "./hooks/use-pointer-coarse.js";
 import {
   blurActiveKeyboardInputBeforeOverlayOpen,
   getOverlayTriggerClassName,
@@ -21,56 +13,75 @@ import {
   useOverlayCloseFocus,
   usePopperHiddenWithActivity,
 } from "./overlay-trigger.js";
-import { usePointerCoarse } from "./hooks/use-pointer-coarse.js";
+import {
+  COMPACT_SHEET_CONTENT_STYLE,
+  MobileTrigger,
+  ResponsiveDrawerShell,
+  stripRadixContentProps,
+  useCloseWhileTriggerHidden,
+  useResponsiveRoot,
+  type ResponsiveOverlayContextValue,
+} from "./responsive-overlay.js";
 
-const ResponsivePopoverContext =
-  React.createContext<ResponsiveOverlayContextValue>({
-    isCompactViewport: false,
-    open: false,
-    onOpenChange: () => {},
-  });
+const POPOVER_DESKTOP_CLASS =
+  "z-50 w-96 origin-(--radix-popover-content-transform-origin) rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95";
+const POPOVER_COMPACT_CLASS =
+  "overflow-y-auto px-4 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))]";
 
-function useResponsivePopover() {
-  return React.useContext(ResponsivePopoverContext);
+const PopoverContext = React.createContext<ResponsiveOverlayContextValue>({
+  isCompactViewport: false,
+  open: false,
+  onOpenChange: () => {},
+});
+
+function useDesktopAutoFocus(
+  active: boolean,
+  targetRef: React.RefObject<HTMLElement | null> | undefined,
+) {
+  React.useEffect(() => {
+    if (!active || !targetRef) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = targetRef.current;
+      target?.focus();
+      if (target instanceof HTMLInputElement) target.select();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [active, targetRef]);
 }
 
 function Popover({
   children,
-  open: controlledOpen,
-  onOpenChange: controlledOnChange,
+  open,
+  onOpenChange,
   defaultOpen,
   ...props
 }: React.ComponentProps<typeof PopoverPrimitive.Root>) {
-  const ctx = useCloseWhileTriggerHidden(
-    useResponsiveRoot(controlledOpen, controlledOnChange, defaultOpen),
+  const overlay = useCloseWhileTriggerHidden(
+    useResponsiveRoot(open, onOpenChange, defaultOpen),
   );
-
-  if (ctx.isCompactViewport) {
-    return (
-      <ResponsivePopoverContext.Provider value={ctx}>
-        {children}
-      </ResponsivePopoverContext.Provider>
-    );
-  }
-
   return (
-    <PopoverPrimitive.Root
-      open={ctx.open}
-      onOpenChange={ctx.onOpenChange}
-      {...props}
-    >
-      <ResponsivePopoverContext.Provider value={ctx}>
-        {children}
-      </ResponsivePopoverContext.Provider>
-    </PopoverPrimitive.Root>
+    <PopoverContext value={overlay}>
+      {overlay.isCompactViewport ? (
+        children
+      ) : (
+        <PopoverPrimitive.Root
+          open={overlay.open}
+          onOpenChange={overlay.onOpenChange}
+          {...props}
+        >
+          {children}
+        </PopoverPrimitive.Root>
+      )}
+    </PopoverContext>
   );
 }
 
 const PopoverTrigger = React.forwardRef<
   HTMLButtonElement,
   React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Trigger>
->(({ asChild, children, className, ...props }, ref) => {
-  const { isCompactViewport, open, onOpenChange } = useResponsivePopover();
+>(function PopoverTrigger({ asChild, children, className, ...props }, ref) {
+  const { isCompactViewport, open, onOpenChange } =
+    React.useContext(PopoverContext);
 
   if (isCompactViewport) {
     return (
@@ -94,9 +105,7 @@ const PopoverTrigger = React.forwardRef<
       asChild={asChild}
       className={getOverlayTriggerClassName(className)}
       onMouseDown={(event) => {
-        if (!open) {
-          blurActiveKeyboardInputBeforeOverlayOpen();
-        }
+        if (!open) blurActiveKeyboardInputBeforeOverlayOpen();
         preventOverlayTriggerSelection(event);
       }}
       {...props}
@@ -107,17 +116,18 @@ const PopoverTrigger = React.forwardRef<
 });
 PopoverTrigger.displayName = "PopoverTrigger";
 
-const PopoverContent = React.forwardRef<
-  HTMLDivElement,
-  React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Content> & {
-    dismissOnOutsideInteraction?: boolean;
-    mobileTitle?: string;
-    mobileClassName?: string;
-    onMobileContentAnimationEnd?: (open: boolean) => void;
-    autoFocusRef?: React.RefObject<HTMLElement | null>;
-  }
->(
-  (
+type PopoverContentProps = React.ComponentPropsWithoutRef<
+  typeof PopoverPrimitive.Content
+> & {
+  dismissOnOutsideInteraction?: boolean;
+  mobileTitle?: string;
+  mobileClassName?: string;
+  onMobileContentAnimationEnd?: (open: boolean) => void;
+  autoFocusRef?: React.RefObject<HTMLElement | null>;
+};
+
+const PopoverContent = React.forwardRef<HTMLDivElement, PopoverContentProps>(
+  function PopoverContent(
     {
       className,
       align = "center",
@@ -134,28 +144,22 @@ const PopoverContent = React.forwardRef<
       ...props
     },
     ref,
-  ) => {
-    const { isCompactViewport, open, onOpenChange } = useResponsivePopover();
+  ) {
+    const { isCompactViewport, open, onOpenChange } =
+      React.useContext(PopoverContext);
     const returnFocusOnClose = useOverlayCloseFocus();
     const isPointerCoarse = usePointerCoarse();
     const scopeProps = usePortalScopeProps();
     const setRefs = usePopperHiddenWithActivity(ref);
     const triggerHidden = React.useContext(OverlayTriggerHiddenContext);
 
-    React.useEffect(() => {
-      if (!open || isCompactViewport || isPointerCoarse || !autoFocusRef)
-        return;
-      const frame = window.requestAnimationFrame(() => {
-        const target = autoFocusRef.current;
-        target?.focus();
-        if (target instanceof HTMLInputElement) target.select();
-      });
-      return () => window.cancelAnimationFrame(frame);
-    }, [autoFocusRef, isCompactViewport, isPointerCoarse, open]);
+    useDesktopAutoFocus(
+      open && !isCompactViewport && !isPointerCoarse,
+      autoFocusRef,
+    );
 
     if (isCompactViewport) {
       const { style, ...domProps } = stripRadixContentProps(props);
-
       return (
         <ResponsiveDrawerShell
           open={open}
@@ -167,10 +171,7 @@ const PopoverContent = React.forwardRef<
         >
           <div
             ref={ref}
-            className={cn(
-              "overflow-y-auto px-4 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))]",
-              className,
-            )}
+            className={cn(POPOVER_COMPACT_CLASS, className)}
             {...domProps}
             style={{ ...style, ...COMPACT_SHEET_CONTENT_STYLE }}
           >
@@ -180,7 +181,7 @@ const PopoverContent = React.forwardRef<
       );
     }
 
-    // Skip the exit animation: it would play at (0, 0) next to a hidden trigger.
+    // Skip the exit animation when the trigger is hidden so it cannot flash at (0, 0).
     if (triggerHidden) return null;
 
     return (
@@ -198,20 +199,17 @@ const PopoverContent = React.forwardRef<
             onCloseAutoFocus?.(event);
             returnFocusOnClose(event);
           }}
-          className={cn(
-            "z-50 w-96 origin-(--radix-popover-content-transform-origin) rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
-            className,
-          )}
+          className={cn(POPOVER_DESKTOP_CLASS, className)}
           {...props}
           onInteractOutside={(event) => {
             if (!dismissOnOutsideInteraction) event.preventDefault();
             onInteractOutside?.(event);
           }}
         >
-          {/* Popovers nested in this one return focus to their own trigger. */}
-          <OverlayCloseFocusContext.Provider value={null}>
+          {/* Nested popovers return focus to their own trigger rather than an outer editor. */}
+          <OverlayCloseFocusContext value={null}>
             {children}
-          </OverlayCloseFocusContext.Provider>
+          </OverlayCloseFocusContext>
         </PopoverPrimitive.Content>
       </PopoverPrimitive.Portal>
     );
@@ -222,13 +220,9 @@ PopoverContent.displayName = "PopoverContent";
 const PopoverAnchor = React.forwardRef<
   React.ComponentRef<typeof PopoverPrimitive.Anchor>,
   React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Anchor>
->(({ children, ...props }, ref) => {
-  const { isCompactViewport } = useResponsivePopover();
-
-  if (isCompactViewport) {
-    return <>{children}</>;
-  }
-
+>(function PopoverAnchor({ children, ...props }, ref) {
+  const { isCompactViewport } = React.useContext(PopoverContext);
+  if (isCompactViewport) return <>{children}</>;
   return (
     <PopoverPrimitive.Anchor ref={ref} {...props}>
       {children}

@@ -578,6 +578,17 @@ async fn receive(
     let sender = headers
         .get("x-cloudroom-sender")
         .and_then(|v| v.to_str().ok());
+    // Optional Burn Coach note attached by the website on child reports (header so older Cores never 400 on body).
+    let burn_note = (input.action == "report")
+        .then(|| headers.get("x-cloudroom-burn-note")?.to_str().ok())
+        .flatten()
+        .filter(|v| !v.is_empty() && v.len() <= 2048)
+        .and_then(|v| String::from_utf8(crate::fs::unbase64(v)).ok())
+        .filter(|s| !s.trim().is_empty());
+    let text = match burn_note {
+        Some(note) => format!("{text}\n\n{note}"),
+        None => text,
+    };
     let mut prompt = json!({"text":text});
     if let Some(sender) = sender.filter(|s| input.action == "tell" && thread_id(s)) {
         prompt["sender_thread_id"] = json!(sender);
@@ -1039,13 +1050,11 @@ async fn drive_start(
                     // The app shows it under this thread, Mac on or off (ADR 20261104-015709).
                     let _ = m.note(&session, "own_child", answer.clone());
                 }
-                if m.note(
-                    &session,
-                    "child_start_state",
-                    json!({"request_id":request,"child":child,"done":started}),
-                )
-                .is_ok()
-                {
+                let mut state_data = json!({"request_id":request,"child":child,"done":started});
+                if let Some(warning) = answer["burn_warning"].as_str().filter(|s| !s.is_empty()) {
+                    state_data["burn_warning"] = json!(warning);
+                }
+                if m.note(&session, "child_start_state", state_data).is_ok() {
                     named = Some(child.to_owned());
                 }
                 if started {

@@ -8,7 +8,8 @@ does not cover:
 1. **`room-cli plugin types`**, run in the plugin directory (or given its path),
    syncs that plugin's SDK surface to the running Cloudroom — no server needed. For a
    plugin that depends on the npm package it repins the exact
-   `@get-bb/plugin-sdk` devDependency to this Cloudroom's SDK version and brings the
+   `@cloudroom-dev/plugin-sdk` (or legacy `@get-bb/plugin-sdk`) devDependency to this
+   Cloudroom's SDK version and brings the
    runtime-shimmed packages' type-only devDependencies (sonner, vaul, the
    portal radix families, ...) to the versions this cloudroom ships — adding any an
    app plugin is missing and moving one out of `dependencies` (run
@@ -19,11 +20,12 @@ does not cover:
    about stale package pins; they do not repin installed packages or lockfiles.
 2. **Read the bundled declarations** — the authoritative surface, ~13,000
    lines of readable declarations with doc comments:
-   - plugins scaffolded by a current cloudroom depend on the npm package, so after
+   - plugins scaffolded by a current cloudroom depend on `@cloudroom-dev/plugin-sdk`, so after
      `npm install` read
-     `node_modules/@get-bb/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts`
+     `node_modules/@cloudroom-dev/plugin-sdk/bundled-types/bb-plugin-sdk.d.ts`
      (`bb-plugin-sdk-app.d.ts` for frontend symbols and
-     `bb-plugin-sdk-host.d.ts` for the host entry);
+     `bb-plugin-sdk-host.d.ts` for the host entry; BB plugins using `@get-bb/plugin-sdk`
+     continue to build and run unchanged);
    - plugins scaffolded before that still carry the root declaration in
      `types/bb-plugin-sdk.d.ts` (plus `types/bb-plugin-sdk-app.d.ts` for an
      app), which the plugin's `tsconfig.json` maps
@@ -81,7 +83,7 @@ root:
 
 ```json
 {
-  "$schema": "https://getbb.app/schemas/plugins.schema.json",
+  "$schema": "https://www.cloudroom.dev/marketplace/schemas/plugins.schema.json",
   "schemaVersion": 1,
   "name": "acme-plugins",
   "plugins": [
@@ -170,10 +172,16 @@ installing from a marketplace that is not `bb-community`, cloudroom resolves and
 the true source — including the exact release tag and commit a range lands
 on — so keep your listed URL, subdirectory, and range honest.
 
-BB's own official plugins are separate: inclusion in the `bb-community`
-marketplace is a BB release decision, not part of the plugin authoring
-workflow, and the bundled official plugins ship inside the app itself and
-install from that local copy with no network fetch.
+### Publishing to the Cloudroom Plugins page
+
+Publishing a public GitHub plugin to Cloudroom's catalog is automatic — no PR needed:
+
+1. Add the `cloudroom-plugin` GitHub topic to your public repository.
+2. Set `bbMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md` beside `package.json`.
+3. Tag a release `vX.Y.Z` (or `<plugin>/vX.Y.Z` for multi-plugin repos with `.bb/plugins.json`) whose `engines.bbPluginSdk` is compatible with Cloudroom.
+
+Cloudroom crawls tagged repositories every 6 hours, checks SDK compatibility, mirrors
+icons/screenshots to `www.cloudroom.dev`, and lists compatible plugins automatically.
 
 ### Store listing text
 
@@ -183,9 +191,8 @@ the lead paragraph on the detail page. Keep it under about 140 characters.
 State the outcome the user gets.
 
 `PLUGIN_OVERVIEW.md` beside package.json holds the long-form description. The
-detail page shows it in an Overview section under the lead paragraph, in the
-app and on the public getbb.app marketplace. `room-cli plugin new` scaffolds one, the
-BB Marketplace requires one, and a plugin that is only installed from
+detail page shows it in an Overview section under the lead paragraph in the
+app. `room-cli plugin new` scaffolds one, and a plugin that is only installed from
 a local path or a private source still reads better with one.
 
 The file is the same claim as `bb.description` at length: the same outcome, the

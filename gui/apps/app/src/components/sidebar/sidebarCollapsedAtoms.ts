@@ -4,6 +4,7 @@ import {
   type SidebarOrganizationMode,
 } from "@cloudroom/domain";
 import { atom } from "jotai";
+import { createBooleanPreferenceAtom } from "@/lib/browser-storage";
 import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
 
 export type {
@@ -27,6 +28,12 @@ export const collapseChildThreadsAtom = createSyncedPreferenceAtom(
 
 export const showSubagentBarAtom = createSyncedPreferenceAtom(
   "appearance.showSubagentBar",
+);
+
+/** The sidebar's ∞ mark on threads a loop started. This device only, on by default. */
+export const showLoopMarkAtom = createBooleanPreferenceAtom(
+  "room.sidebar.loopMark",
+  true,
 );
 
 export const expandedThreadIdsAtom = createSyncedPreferenceAtom(

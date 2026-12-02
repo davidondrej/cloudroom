@@ -1,5 +1,4 @@
 import { useId, useState } from "react";
-import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import type { ThreadContextWindowUsage } from "@cloudroom/server-contract";
@@ -63,35 +62,63 @@ function turnsLeftLabel(usage: ThreadContextWindowUsage): string {
 function ContextWindowAction({
   icon,
   label,
+  description,
   pendingLabel,
   pending,
   disabled,
   onClick,
+  onPreviewChange,
 }: {
   icon: "CircleArrowShrink" | "MessageSquarePlus";
   label: string;
+  description: string;
   pendingLabel: string;
   pending: boolean;
   disabled: boolean;
   onClick: () => void;
+  onPreviewChange: (active: boolean) => void;
 }) {
+  const interactive = !disabled && !pending;
   return (
-    <Button
+    <button
       type="button"
-      size="sm"
-      variant="outline"
-      className="h-9 gap-1.5"
-      disabled={disabled || pending}
+      disabled={!interactive}
       aria-busy={pending}
-      onClick={onClick}
+      onClick={() => {
+        onPreviewChange(false);
+        onClick();
+      }}
+      onMouseEnter={() => {
+        if (interactive) onPreviewChange(true);
+      }}
+      onMouseLeave={() => onPreviewChange(false)}
+      onFocus={() => {
+        if (interactive) onPreviewChange(true);
+      }}
+      onBlur={() => onPreviewChange(false)}
+      className="group flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors duration-200 ease-out hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent motion-reduce:transition-none"
     >
+      <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-background/60 text-foreground transition-colors duration-200 ease-out group-hover:border-foreground/25 group-hover:bg-background/80 group-focus-visible:border-foreground/25 group-disabled:border-border group-disabled:bg-background/60 motion-reduce:transition-none">
+        <Icon
+          name={pending ? "Spinner" : icon}
+          className={cn("size-3.5", pending && "animate-spin")}
+          aria-hidden
+        />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-xs font-medium text-foreground">
+          {pending ? pendingLabel : label}
+        </span>
+        <span className="block text-[11px] leading-snug text-muted-foreground">
+          {description}
+        </span>
+      </span>
       <Icon
-        name={pending ? "Spinner" : icon}
-        className={cn("size-3.5", pending && "animate-spin")}
+        name="ChevronRight"
+        className="size-3.5 shrink-0 text-muted-foreground/70 transition-[transform,color] duration-200 ease-out group-hover:translate-x-0.5 group-hover:text-foreground group-focus-visible:translate-x-0.5 group-focus-visible:text-foreground group-disabled:translate-x-0 group-disabled:text-muted-foreground/50 motion-reduce:transition-none"
         aria-hidden
       />
-      {pending ? pendingLabel : label}
-    </Button>
+    </button>
   );
 }
 
@@ -105,6 +132,9 @@ export function ThreadContextWindowCard({
     ? usage.snapshot
     : undefined;
   const [detailsExpanded, setDetailsExpanded] = useState(false);
+  const [hoveredAction, setHoveredAction] = useState<
+    "compact" | "fresh" | null
+  >(null);
   const detailsId = useId();
   const usedPercent = calculateContextWindowUsagePercent(usage);
   const usedDots = Math.min(Math.max(usedPercent, 0), DOT_COUNT);
@@ -115,6 +145,21 @@ export function ThreadContextWindowCard({
       (lastTurnContextTokens(usage) / usage.modelContextWindow) * DOT_COUNT,
     ),
   );
+  const autoCompactAtTokens = usage.snapshot?.autoCompactAtTokens ?? null;
+  const autoCompactPercent =
+    autoCompactAtTokens !== null && usage.modelContextWindow > 0
+      ? Math.min(
+          Math.max(
+            Math.round((autoCompactAtTokens / usage.modelContextWindow) * 100),
+            1,
+          ),
+          DOT_COUNT,
+        )
+      : null;
+  const autoCompactDot =
+    autoCompactPercent !== null
+      ? Math.min(Math.max(autoCompactPercent - 1, 0), DOT_COUNT - 1)
+      : null;
   const detailsOpen = details !== undefined && detailsExpanded;
   const usedCategories = detailsOpen
     ? details.categories.filter((category) => category.kind === "used")
@@ -136,6 +181,18 @@ export function ThreadContextWindowCard({
   const pending = actions?.pending ?? null;
   const hasActions =
     actions?.onCompact !== undefined || actions?.onFreshThread !== undefined;
+  const compactTargetDots = Math.min(
+    20,
+    Math.max(1, Math.floor(usedDots * 0.35)),
+  );
+  const previewAction =
+    detailsOpen || pending !== null || usedDots === 0
+      ? null
+      : hoveredAction === "compact" && usedDots <= compactTargetDots
+        ? null
+        : hoveredAction === "fresh" && actions?.working === true
+          ? null
+          : hoveredAction;
 
   return (
     <div
@@ -148,15 +205,23 @@ export function ThreadContextWindowCard({
         <div className="flex items-baseline gap-2">
           <span
             className={cn(
-              "text-4xl font-semibold leading-none tracking-tight tabular-nums",
-              toneClass ?? "text-foreground",
+              "text-4xl font-semibold leading-none tracking-tight tabular-nums transition-colors duration-200 motion-reduce:transition-none",
+              previewAction !== null
+                ? "text-muted-foreground/60"
+                : (toneClass ?? "text-foreground"),
             )}
           >
             {usedPercent}%
           </span>
-          <span className="text-xs text-muted-foreground">
-            {usage.estimated ? "context used, estimated" : "context used"}
-          </span>
+          {previewAction !== null ? (
+            <span className="text-sm font-medium tabular-nums text-foreground">
+              {previewAction === "compact" ? `→ ~${compactTargetDots}%` : "→ 0%"}
+            </span>
+          ) : (
+            <span className="text-xs text-muted-foreground">
+              {usage.estimated ? "context used, estimated" : "context used"}
+            </span>
+          )}
         </div>
         {details ? (
           <button
@@ -196,28 +261,58 @@ export function ThreadContextWindowCard({
           toneClass,
         )}
       >
-        {Array.from({ length: DOT_COUNT }, (_, dot) => (
-          <span
-            key={dot}
-            className={cn(
-              "aspect-square rounded-full",
-              dot >= usedDots
-                ? "bg-foreground/10"
-                : detailsOpen
-                  ? null
-                  : dot >= usedDots - lastTurnDots
-                    ? "bg-foreground"
-                    : toneClass
-                      ? "bg-current"
-                      : "bg-foreground/45",
-            )}
-            style={
-              detailsOpen && dot < usedDots
-                ? { backgroundColor: categoryColor(dot) }
-                : undefined
-            }
-          />
-        ))}
+        {Array.from({ length: DOT_COUNT }, (_, dot) => {
+          const isFilled = dot < usedDots;
+          const trimmedByPreview =
+            previewAction !== null &&
+            isFilled &&
+            (previewAction === "fresh" || dot >= compactTargetDots);
+          const keptByCompactPreview =
+            previewAction === "compact" && isFilled && dot < compactTargetDots;
+          const delayMs =
+            previewAction !== null && isFilled
+              ? Math.min(
+                  220,
+                  Math.max(
+                    0,
+                    Math.round(
+                      (usedDots - 1 - dot) *
+                        (previewAction === "fresh" ? 2.5 : 3.5),
+                    ),
+                  ),
+                )
+              : 0;
+          return (
+            <span
+              key={dot}
+              className={cn(
+                "aspect-square rounded-full transition-[opacity,transform,background-color] duration-200 ease-out motion-reduce:transition-none",
+                !isFilled
+                  ? dot === autoCompactDot && !detailsOpen
+                    ? "bg-transparent ring-1 ring-inset ring-foreground/45"
+                    : "bg-foreground/10"
+                  : detailsOpen
+                    ? null
+                    : trimmedByPreview
+                      ? "scale-75 bg-foreground/15 opacity-45"
+                      : keptByCompactPreview
+                        ? "bg-foreground/75"
+                        : dot >= usedDots - lastTurnDots
+                          ? "bg-foreground"
+                          : toneClass
+                            ? "bg-current"
+                            : "bg-foreground/45",
+              )}
+              style={
+                detailsOpen && isFilled
+                  ? { backgroundColor: categoryColor(dot) }
+                  : delayMs > 0
+                    ? { transitionDelay: `${delayMs}ms` }
+                    : undefined
+              }
+            />
+          );
+        })}
       </div>
       {details ? (
         <div className="-mx-2">
@@ -247,8 +342,19 @@ export function ThreadContextWindowCard({
           </span>
         </div>
       )}
-      {usage.compactions ? (
-        <p className="mt-2 text-xs text-muted-foreground">
+      {detailsOpen ? null : autoCompactPercent !== null &&
+        autoCompactAtTokens !== null ? (
+        <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span className="tabular-nums">
+            Auto-compacts at {autoCompactPercent}% (
+            {formatCompactTokenCount(autoCompactAtTokens)})
+          </span>
+          {usage.compactions ? (
+            <span className="tabular-nums">Compacted {usage.compactions}×</span>
+          ) : null}
+        </div>
+      ) : usage.compactions ? (
+        <p className="mt-1.5 text-xs text-muted-foreground">
           Compacted {usage.compactions}{" "}
           {usage.compactions === 1 ? "time" : "times"}
         </p>
@@ -257,33 +363,51 @@ export function ThreadContextWindowCard({
         <p className="mt-2 text-xs text-muted-foreground">{note}</p>
       ) : null}
       {hasActions ? (
-        <div className="mt-4 flex gap-2 *:flex-1">
+        <div
+          onMouseLeave={() => setHoveredAction(null)}
+          className="-mx-4 -mb-2 mt-3.5 space-y-0.5 border-t border-border-hairline px-2 pt-2"
+        >
           {actions.onCompact ? (
             <ContextWindowAction
               icon="CircleArrowShrink"
               label="Compact"
+              description={
+                actions.working
+                  ? "Queues behind this turn and summarizes older turns"
+                  : "Summarizes older turns in this thread"
+              }
               pendingLabel="Compacting…"
               pending={pending === "compact"}
               disabled={pending !== null}
               onClick={actions.onCompact}
+              onPreviewChange={(active) =>
+                setHoveredAction((current) =>
+                  active ? "compact" : current === "compact" ? null : current,
+                )
+              }
             />
           ) : null}
           {actions.onFreshThread ? (
             <ContextWindowAction
               icon="MessageSquarePlus"
               label="Fresh thread"
+              description={
+                actions.working
+                  ? "Waits for this turn to finish"
+                  : "New thread with handoff; archives this one"
+              }
               pendingLabel="Starting…"
               pending={pending === "fresh"}
               disabled={pending !== null || actions.working === true}
               onClick={actions.onFreshThread}
+              onPreviewChange={(active) =>
+                setHoveredAction((current) =>
+                  active ? "fresh" : current === "fresh" ? null : current,
+                )
+              }
             />
           ) : null}
         </div>
-      ) : null}
-      {actions?.onFreshThread && actions.working ? (
-        <p className="mt-2.5 text-center text-xs text-muted-foreground">
-          Fresh thread waits for this turn to finish.
-        </p>
       ) : null}
     </div>
   );

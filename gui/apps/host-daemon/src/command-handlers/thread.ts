@@ -408,24 +408,79 @@ export async function startThread(
       command,
       options,
     );
-    const result = await entry.runtime.startThread({
-      bridgeLaunch,
-      environmentId: command.environmentId,
+    const start = (input: typeof staged.input | undefined) =>
+      entry.runtime.startThread({
+        bridgeLaunch,
+        environmentId: command.environmentId,
+        threadId: command.threadId,
+        projectId: command.projectId,
+        providerId: command.providerId,
+        contributedEnv: command.contributedEnv,
+        clientRequestId: command.requestId,
+        input,
+        options: command.options,
+        instructions: command.instructions,
+        dynamicTools: command.dynamicTools,
+        disallowedTools: command.disallowedTools,
+        instructionMode: command.instructionMode,
+        ...(command.fork ? { fork: command.fork } : {}),
+        ...(command.replacesProviderThreadId
+          ? { replacesProviderThreadId: command.replacesProviderThreadId }
+          : {}),
+      });
+    const agent = OFFLINE_RETRY_AGENTS.get(command.providerId);
+    if (agent === undefined) return await start(staged.input);
+    // Only a refused session, which sent nothing, is retried: the start also runs
+    // the first turn (#3282). A retry opens the session alone, then sends.
+    const retryUntil = Date.now() + RESUME_RETRY_FOR_MS;
+    const notSent = () =>
+      options.isThreadEnded?.(command.threadId) ||
+      options.sessionSignal?.aborted
+        ? new CommandDispatchError(
+            "stopped_before_send",
+            `Stopped before ${agent} started. Your message was not sent.`,
+          )
+        : Date.now() >= retryUntil
+          ? new CommandDispatchError(
+              "agent_unreachable",
+              `${agent} couldn't reach its servers for 3 minutes. Check your internet connection. Your message was not sent; send it again to retry.`,
+            )
+          : null;
+    let retried = false;
+    const result = await (async () => {
+      for (;;) {
+        try {
+          return await start(retried ? undefined : staged.input);
+        } catch (error) {
+          if (getErrorCode(error) !== "agent_unreachable") throw error;
+          options.logger.warn(
+            { err: error, threadId: command.threadId },
+            `${agent} didn't answer; starting the thread again`,
+          );
+          const nextTryAt = Date.now() + RESUME_RETRY_DELAY_MS;
+          while (notSent() === null && Date.now() < nextTryAt)
+            await delay(STOP_CHECK_MS);
+          const reason = notSent();
+          if (reason !== null) throw reason;
+          retried = true;
+        }
+      }
+    })();
+    if (!retried || !staged.input?.length) return result;
+    const reason = notSent();
+    if (reason !== null) {
+      await entry.runtime
+        .stopThread({ threadId: command.threadId })
+        .catch(() => {});
+      throw reason;
+    }
+    await entry.runtime.runTurn({
       threadId: command.threadId,
-      projectId: command.projectId,
-      providerId: command.providerId,
-      contributedEnv: command.contributedEnv,
-      clientRequestId: command.requestId,
       input: staged.input,
+      clientRequestId: command.requestId,
       options: command.options,
+      contributedEnv: command.contributedEnv,
       instructions: command.instructions,
-      dynamicTools: command.dynamicTools,
-      disallowedTools: command.disallowedTools,
-      instructionMode: command.instructionMode,
-      ...(command.fork ? { fork: command.fork } : {}),
-      ...(command.replacesProviderThreadId
-        ? { replacesProviderThreadId: command.replacesProviderThreadId }
-        : {}),
     });
     return result;
   } catch (error) {

@@ -47,6 +47,14 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
+/** True for a thread a loop started (not one a loop only wakes): its sidebar row gets the loop mark. */
+export function useStartedByLoop(threadId: string): boolean {
+  return useSyncExternalStore(
+    subscribe,
+    () => labels.get(threadId)?.startsWith("Started by loop") ?? false,
+  );
+}
+
 export type LoopLine = [verb: string, names: string];
 const NO_LOOPS: LoopLine[] = [];
 

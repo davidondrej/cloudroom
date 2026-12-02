@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { matchPath, useLocation, useNavigate, useParams } from "react-router";
 import {
   keepPreviousData,
@@ -40,16 +40,19 @@ import { useHostFilePreview } from "@/hooks/queries/host-file-preview-query";
 import { getAbsoluteDirname } from "@/lib/absolute-file-path";
 import { buildMarkdownLeaseImageRouting } from "@/components/ui/markdown-file-image-routing";
 import {
-  buildRegistrySkillReferencePrompt,
   fetchRegistrySkillDetail,
   fetchRegistrySkillEntries,
   fetchRegistrySkillEntry,
   fetchRegistryRepositoryStars,
   fetchRegistrySkills,
+  installRegistrySkill,
+  isRegistrySkillAdded,
   REGISTRY_PAGE_SIZE,
   registryRepositoryKey,
   resolveInstalledRegistrySkill,
 } from "@/lib/skills-registry";
+import { invalidateProjectSkillsMutationQueries } from "@/hooks/cache-owners/skills-cache-effects";
+import { appToast } from "@/components/ui/app-toast";
 import type { RegistryRanking, RegistrySkill } from "@/lib/skills-registry";
 import {
   getRegistrySkillDetailRoutePath,
@@ -239,11 +242,11 @@ export function SkillsLibrary() {
   // The shelf header shows the repository's stars once, so cards skip them.
   const featuredSkills = useMemo(
     () =>
-      FEATURED_SKILLS.flatMap(({ id, icon }) => {
+      FEATURED_SKILLS.flatMap(({ id, icon, category }) => {
         const skill = featuredQuery.data?.find((entry) => entry.id === id);
         return skill === undefined
           ? []
-          : [{ skill: { ...skill, stars: null }, icon }];
+          : [{ skill: { ...skill, stars: null }, icon, category }];
       }),
     [featuredQuery.data],
   );
@@ -535,19 +538,117 @@ export function SkillsLibrary() {
     },
     [navigate],
   );
-  const forkRegistrySkill = useCallback(
-    (skill: RegistrySkill) => {
-      navigate(getRootComposeRoutePath(), {
-        state: {
-          focusPrompt: true,
-          initialPrompt: buildRegistrySkillReferencePrompt(skill),
-          replaceInitialPrompt: true,
-          createDraftKind: "skill",
-        },
-      });
-    },
-    [navigate],
+  const addingSkillIdsRef = useRef(new Set<string>());
+  const [addingSkillIds, setAddingSkillIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
   );
+  const addRegistrySkill = useCallback(
+    async (skill: RegistrySkill) => {
+      if (addingSkillIdsRef.current.has(skill.id)) return;
+      addingSkillIdsRef.current.add(skill.id);
+      setAddingSkillIds(new Set(addingSkillIdsRef.current));
+      try {
+        const result = await installRegistrySkill(skill.id);
+        invalidateProjectSkillsMutationQueries({
+          projectId: PERSONAL_PROJECT_ID,
+          queryClient,
+        });
+        await skillsQuery.refetch();
+        appToast.success(
+          `Added ${skill.name}`,
+          result.cloudSkippedOwner
+            ? {
+                description: `Added locally — Cloud skills sync from ${result.cloudSkippedOwner}.`,
+              }
+            : undefined,
+        );
+      } catch (error) {
+        const code =
+          typeof error === "object" && error !== null && "code" in error
+            ? (error as { code?: unknown }).code
+            : undefined;
+        if (code === "skill_already_installed") {
+          invalidateProjectSkillsMutationQueries({
+            projectId: PERSONAL_PROJECT_ID,
+            queryClient,
+          });
+        }
+        appToast.error(`Couldn't add ${skill.name}`, {
+          description:
+            error instanceof Error && error.message
+              ? error.message
+              : "Try again.",
+        });
+      } finally {
+        addingSkillIdsRef.current.delete(skill.id);
+        setAddingSkillIds(new Set(addingSkillIdsRef.current));
+      }
+    },
+    [queryClient, skillsQuery],
+  );
+  const addManyRegistrySkills = useCallback(
+    async (targets: readonly RegistrySkill[]) => {
+      const pending = targets.filter(
+        (skill) => !addingSkillIdsRef.current.has(skill.id),
+      );
+      if (pending.length === 0) return;
+      for (const skill of pending) addingSkillIdsRef.current.add(skill.id);
+      setAddingSkillIds(new Set(addingSkillIdsRef.current));
+      let addedCount = 0;
+      let skippedOwner: string | undefined;
+      const failed: string[] = [];
+      try {
+        await Promise.all(
+          pending.map(async (skill) => {
+            try {
+              const result = await installRegistrySkill(skill.id);
+              addedCount += 1;
+              if (result.cloudSkippedOwner) {
+                skippedOwner = result.cloudSkippedOwner;
+              }
+            } catch {
+              failed.push(skill.name);
+            } finally {
+              addingSkillIdsRef.current.delete(skill.id);
+              setAddingSkillIds(new Set(addingSkillIdsRef.current));
+            }
+          }),
+        );
+        if (addedCount > 0) {
+          invalidateProjectSkillsMutationQueries({
+            projectId: PERSONAL_PROJECT_ID,
+            queryClient,
+          });
+          await skillsQuery.refetch();
+          appToast.success(
+            `Added ${addedCount} ${addedCount === 1 ? "skill" : "skills"}`,
+            skippedOwner
+              ? {
+                  description: `Added locally — Cloud skills sync from ${skippedOwner}.`,
+                }
+              : undefined,
+          );
+        }
+        if (failed.length > 0) {
+          appToast.error(`Couldn't add ${failed.join(", ")}`);
+        }
+      } finally {
+        for (const skill of pending) addingSkillIdsRef.current.delete(skill.id);
+        setAddingSkillIds(new Set(addingSkillIdsRef.current));
+      }
+    },
+    [queryClient, skillsQuery],
+  );
+  const addedSkillIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const skill of registrySkills) {
+      if (isRegistrySkillAdded(skill, skills)) ids.add(skill.id);
+    }
+    for (const { skill } of featuredSkills) {
+      if (isRegistrySkillAdded(skill, skills)) ids.add(skill.id);
+    }
+    return ids;
+  }, [featuredSkills, registrySkills, skills]);
   const modeToggle = (
     <RangeToggle
       label="Skills view"
@@ -647,8 +748,10 @@ export function SkillsLibrary() {
           detail={registryDetail}
           localSkill={selectedLocalRegistrySkill}
           localPath={selectedLocalRegistrySkill?.filePath ?? null}
+          added={isRegistrySkillAdded(selectedRegistrySkill, skills)}
+          adding={addingSkillIds.has(selectedRegistrySkill.id)}
           onRetry={() => void registryDetailQuery.refetch()}
-          onFork={forkRegistrySkill}
+          onAdd={addRegistrySkill}
           onEditLocalSkill={editSkillViaThread}
         />
       ) : (
@@ -675,6 +778,8 @@ export function SkillsLibrary() {
               }
               pendingSkillIds={pendingRegistrySkillIds}
               unknownInstallSkillIds={unknownInstallSkillIds}
+              addedSkillIds={addedSkillIds}
+              addingSkillIds={addingSkillIds}
               isLoading={
                 registryQuery.isFetching && loadedRegistrySkills.length === 0
               }
@@ -694,7 +799,8 @@ export function SkillsLibrary() {
                   setRegistryPage((current) => current + 1);
                 }
               }}
-              onFork={forkRegistrySkill}
+              onAdd={addRegistrySkill}
+              onAddMany={addManyRegistrySkills}
               onSelect={openRegistrySkill}
             />
           }

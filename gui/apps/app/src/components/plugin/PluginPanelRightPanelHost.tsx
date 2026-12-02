@@ -8,7 +8,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { atom, useAtom, useAtomValue, useStore } from "jotai";
-import { atomFamily } from "jotai-family";
+import { atomFamily } from "@/lib/atom-family";
 import type { Host, JsonValue } from "@cloudroom/domain";
 import { jsonValueSchema } from "@cloudroom/domain";
 import type { PluginFixedTabDeclaration } from "@cloudroom/plugin-sdk";

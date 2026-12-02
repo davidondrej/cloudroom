@@ -4,7 +4,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { getHost } from "@cloudroom/db";
-import { PERSONAL_PROJECT_ID, type ThreadEventType } from "@cloudroom/domain";
+import { cloudGitEnvironmentId, PERSONAL_PROJECT_ID, type ThreadEventType } from "@cloudroom/domain";
 import { ApiError } from "../../errors.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { macClaudeSignedIn } from "./claude-token.js";
@@ -13,7 +13,7 @@ import { CloudSync, type SyncHost } from "./cloud-sync.js";
 import { appRequestId, CloudThreadStates, installTag, tagOf, type CloudThreadState } from "./cloud-threads.js";
 import { CodexAccounts } from "./codex-accounts.js";
 import { uploadInParts } from "./fork.js";
-import { CloudGitError, CloudThreadUnstarted, savedWorkspacePath } from "./git.js";
+import { CloudGitError, CloudThreadUnstarted, fetchAndSaveCloudGitStatus, savedWorkspacePath } from "./git.js";
 import { GpuApprovals } from "./gpu.js";
 import { ComputerPicks } from "./computer-picks.js";
 import { CloudHostBridge, createKeyedLock } from "./host-bridge.js";
@@ -68,6 +68,7 @@ import { copyMacLogin, loginMarkers, markLogin, stopSync } from "./sync.js";
 /** Unified per-thread ephemeral runtime state. */
 export interface ThreadState {
   stream?: AbortController;
+  streamClient?: CloudroomClient;
   streamError?: string;
   connectionIssues?: Partial<Record<ConnectionPhase, ConnectionIssue>>;
   sleptAtCheck?: number;
@@ -76,6 +77,8 @@ export interface ThreadState {
   /** Threads whose running turn this app saw cut off when their sandbox stopped, with the lookups made since. */
   cutOffTries?: number;
   delivery?: Promise<void>;
+  gitRefresh?: Promise<void>;
+  gitRefreshAgain?: boolean;
   switching?: boolean;
   activeSends: number;
   /** The last Stop receipt seen per thread, for the queue's "paused by Stop" label only (#967). */
@@ -99,6 +102,9 @@ export interface ThreadState {
   rewoken: number;
   /** The Cloud Credits level (80 or 95 %) each Cloud thread's agent was last told, so each note comes once (#610). */
   creditsTold: number;
+  /** Last Burn Coach warning sent on this thread, for the 60-min / 2x escalation cooldown. */
+  burnToldAt: number;
+  burnToldCredits: number;
   leftParent?: number | string;
   /** Session and cursor each opened thread's history was last read to, "reading" while one read runs, or when a
    *  failed read may be tried again. */
@@ -137,7 +143,7 @@ export interface RuntimeHooks {
   restore?: (threadId: string, retry?: boolean) => Promise<void>;
 }
 
-const emptyThreadState = (): ThreadState => ({ activeSends: 0, prepTries: 0, catchUpTries: 0, rewoken: 0, creditsTold: 0 });
+const emptyThreadState = (): ThreadState => ({ activeSends: 0, prepTries: 0, catchUpTries: 0, rewoken: 0, creditsTold: 0, burnToldAt: 0, burnToldCredits: 0 });
 
 export class CloudRuntime implements SyncHost {
   readonly threads = new Map<string, ThreadState>();
@@ -257,6 +263,7 @@ export class CloudRuntime implements SyncHost {
     if (!s) return;
     s.stream?.abort();
     s.stream = undefined;
+    s.streamClient = undefined;
     s.streamError = undefined;
     s.connectionIssues = undefined;
   }
@@ -265,6 +272,7 @@ export class CloudRuntime implements SyncHost {
     for (const s of this.threads.values()) {
       s.stream?.abort();
       s.stream = undefined;
+      s.streamClient = undefined;
       s.connectionIssues = undefined;
       s.sleptAtCheck = undefined;
     }
@@ -437,13 +445,31 @@ export class CloudRuntime implements SyncHost {
     return Boolean(saved.accountId) && saved.accountId !== (await this.savedConnection())?.account?.id;
   }
 
-  /** The only API keys the sandbox a thread runs in gets (ADR 0342): null for every key and for threads without a
-   *  sandbox, like a VM's, and undefined when the website has no row for it or doesn't confirm one. `saved`: its
-   *  binding, if this app's copy is gone. A sandbox with a list gets nothing from this Mac at its agent's request, and
-   *  reaches no thread outside its tree (ADR 0286). */
+  /** Why the sandbox a thread runs in gets nothing from this computer at its agent's request, or null: `keys` for a
+   *  key list (ADR 0342), `environment` for a named Cloud environment (ADR 20261201-163000), `unchecked` when the website
+   *  doesn't confirm its row. This computer holds every key, Default's logins and every project's `.env` files, so only
+   *  a sandbox with every key in Default may take them, as the Mac helper decides (core/src/helper/jobs.rs `scope`).
+   *  Null for threads without a sandbox, like a VM's. */
+  async macLimit(threadId: string): Promise<"keys" | "environment" | "unchecked" | null> {
+    const reach = await this.sandboxReach(threadId).catch(() => undefined);
+    return !reach ? "unchecked" : reach.environment ? "environment" : reach.keys ? "keys" : null;
+  }
+
+  /** The only keys the sandbox a thread runs in may take from this computer (`loopSecrets`: a Cloud loop's pick, ADR
+   *  0342, and none for a named Cloud environment): null for every key and for threads without a sandbox, like a VM's,
+   *  and undefined when the website has no row for it or doesn't confirm one. `saved`: its binding, if this app's copy
+   *  is gone. A sandbox with a list reaches no thread outside its tree (ADR 0286). Why it gets nothing else: `macLimit`. */
   async keyList(threadId: string, saved?: Binding): Promise<string[] | null | undefined> {
     const sandbox = sandboxThread((binding(this.host.db, threadId) ?? saved)?.coreUrl ?? "");
     return sandbox ? this.sandboxes.loopSecrets(sandbox, true) : null;
+  }
+
+  /** `keyList`, with the Cloud environment of the sandbox a thread runs in (null: Default, ADR 20261201-163000), from
+   *  the same answer: undefined unless the website found its row. A thread without a sandbox, like a VM's, has every
+   *  key and is in Default. */
+  async sandboxReach(threadId: string, saved?: Binding): Promise<{ keys: string[] | null; environment: string | null } | undefined> {
+    const sandbox = sandboxThread((binding(this.host.db, threadId) ?? saved)?.coreUrl ?? "");
+    return sandbox ? this.sandboxes.sandboxReach(sandbox) : { keys: null, environment: null };
   }
 
   /** Capture the signed-in account once; check the entire family before changing any thread. */
@@ -599,7 +625,10 @@ export class CloudRuntime implements SyncHost {
     try {
       const workspace = await (await this.client(saved, false)).sessionWorkspace(saved.sessionId, signal);
       const lastWorkspace = JSON.stringify(workspace);
-      if (lastWorkspace !== saved.lastWorkspace) saveBinding(this.host.db, threadId, { lastWorkspace });
+      if (lastWorkspace !== saved.lastWorkspace) {
+        saveBinding(this.host.db, threadId, { lastWorkspace });
+        this.notifyGitStatusChanged(threadId);
+      }
       return workspace;
     } catch (error) {
       // A sleeping sandbox can't change its checkout, so the last one read is still right.
@@ -625,6 +654,38 @@ export class CloudRuntime implements SyncHost {
     }
     const stdout = Buffer.from(result.stdout, "hex");
     return stdout.subarray(stdout.indexOf(0x1d) + 1);
+  }
+
+  notifyGitStatusChanged(threadId: string): void {
+    if (!this.stopped) this.host.notifyEnvironment(cloudGitEnvironmentId(threadId), ["work-status-changed"]);
+  }
+
+  /** Refreshes a Cloud thread's saved Git status when nobody is watching it, so `last_git_status` stays fresh if the
+   *  sandbox sleeps before the user returns. Watched threads just receive `work-status-changed` and fetch once. */
+  refreshGitStatus(threadId: string): void {
+    const thread = this.host.getThread(threadId);
+    if (this.stopped || !thread || thread.archivedAt || thread.deletedAt) return;
+    this.notifyGitStatusChanged(threadId);
+    if (this.host.watching(threadId) || !savedWorkspacePath(binding(this.host.db, threadId)?.lastWorkspace ?? null)) return;
+    const entry = this.state(threadId);
+    if (entry.gitRefresh) { entry.gitRefreshAgain = true; return; }
+    entry.gitRefresh = (async () => {
+      try {
+        do {
+          entry.gitRefreshAgain = false;
+          if (this.stopped) return;
+          try {
+            await fetchAndSaveCloudGitStatus(this.host.db, threadId, (script, stdin) => this.runInCheckout(threadId, script, stdin));
+            this.notifyGitStatusChanged(threadId);
+          } catch {
+            return;
+          }
+        } while (entry.gitRefreshAgain && !this.stopped);
+      } finally {
+        const current = this.peek(threadId);
+        if (current) { current.gitRefresh = undefined; current.gitRefreshAgain = false; }
+      }
+    })();
   }
 
   /** Wakes a sleeping cloud thread before work is sent, when the user opens it or starts typing (ADR 0176). */

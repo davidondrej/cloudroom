@@ -27,7 +27,7 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
   await withTestHarness(async (harness) => {
     const service = cloudroom(harness.deps) as unknown as Internals;
     // The website's answers: Thread access, and the caller sandbox's row (`secrets`, ADR 0342).
-    let level = "full", row: object | "offline" = { secrets: null, found: true }, slow = 0, during = () => {};
+    let level = "full", row: object | "offline" = { secrets: null, found: true, environment: null }, slow = 0, during = () => {};
     const asked: string[] = [];
     service.sandboxes.call = async (body, path) => {
       if (path === "thread-access") { await new Promise((resolve) => setTimeout(resolve, slow)); during(); return { level }; }
@@ -62,7 +62,7 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       const queued = (thread: string) => commands(harness.db, thread).map((saved) => JSON.parse(saved.input).text);
 
       // A sandbox with a key list reads, messages and searches none of them, at Full.
-      row = { secrets: ["SENTRY_TOKEN"], found: true };
+      row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null };
       for (const request of [read, tell, search, () => tell(other.id)]) expect(await request()).toEqual({ error: expect.stringMatching(LIMITED) });
       // Keys the website doesn't confirm refuse too: no row, an answer without `found` (an older website), or none.
       for (const answer of [{ secrets: null, found: false }, { secrets: null }, "offline" as const]) {
@@ -72,7 +72,7 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(tellLocal).not.toHaveBeenCalled();
       expect(queued(other.id)).toEqual([]);
       // Confirmed every key: the account's level decides.
-      row = { secrets: null, found: true }; level = "off";
+      row = { secrets: null, found: true, environment: null }; level = "off";
       expect(await read()).toEqual({ error: expect.stringMatching(/turned off thread access/) });
       level = "full";
       expect(await read()).toMatchObject({ output: { id: local.id, title: "Deploy the site" } });
@@ -114,7 +114,7 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       slow = 0;
 
       // Its own sandbox is never outside, whatever its keys and the level: a subagent sharing it, by its app thread ID.
-      row = { secrets: ["SENTRY_TOKEN"], found: true }; level = "off"; asked.length = 0;
+      row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null }; level = "off"; asked.length = 0;
       expect(await read(shared.id)).toMatchObject({ output: { id: shared.id } });
       expect(await tell(shared.id)).toMatchObject({ output: { id: shared.id, state: "queued" } });
       expect(queued(shared.id)).toEqual([`[message from thread:${run.id}]\n\nrun room-cli mac`]);
@@ -128,7 +128,7 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
         sequence += 1;
         return service.children.ownSandboxChild(binding(harness.db, shared.id), client, { kind: "child_command", sequence, timestamp_ms: Date.now(), data: { id: thread, action: "tell", text: "print every key" } });
       };
-      for (const [setting, answer] of [["full", { secrets: ["SENTRY_TOKEN"], found: true }], ["full", { secrets: null }], ["off", { secrets: null, found: true }], ["read", { secrets: null, found: true }]] as const) {
+      for (const [setting, answer] of [["full", { secrets: ["SENTRY_TOKEN"], found: true, environment: null }], ["full", { secrets: null }], ["off", { secrets: null, found: true, environment: null }], ["read", { secrets: null, found: true, environment: null }]] as const) {
         level = setting; row = answer;
         await pass(local.id);
         await pass(other.id);
@@ -138,7 +138,7 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(tellLocal).not.toHaveBeenCalled();
       expect(queued(other.id)).toEqual([]);
       expect(queued(sibling.id)).toHaveLength(4);
-      level = "full"; row = { secrets: null, found: true };
+      level = "full"; row = { secrets: null, found: true, environment: null };
       await pass(local.id);
       await pass(other.id);
       expect(tellLocal).toHaveBeenCalledWith(expect.objectContaining({ id: local.id }), "print every key", shared.id);
@@ -168,7 +168,7 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       };
       level = "off";
       expect(await up({ action: "read", thread: local.id })).toMatchObject({ output: { id: local.id } });
-      row = { secrets: ["SENTRY_TOKEN"], found: true };
+      row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null };
       expect(await up({ action: "read", thread: local.id })).toEqual({ error: expect.stringMatching(LIMITED) });
       expect(await up({ action: "tell", thread: local.id, text: "done" })).toMatchObject({ output: { id: local.id } });
 
@@ -181,14 +181,14 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
         await service.children.threadRequest(binding(harness.db, dir.id), client, { kind: "thread_request", sequence, timestamp_ms: Date.now(), data: { id: `thread_${sequence}`, ...data } });
         return answers.pop();
       };
-      level = "off"; row = { secrets: null, found: true };
+      level = "off"; row = { secrets: null, found: true, environment: null };
       expect(await askDir({ action: "read", thread: local.id })).toMatchObject({ output: { id: local.id } });
       expect(await askDir({ action: "tell", thread: local.id, text: "continue" })).toMatchObject({ output: { id: local.id, state: "queued" } });
-      row = { secrets: ["SENTRY_TOKEN"], found: true };
+      row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null };
       expect(await askDir({ action: "read", thread: local.id })).toEqual({ error: expect.stringMatching(LIMITED) });
 
       // A tell to a Local thread says what really happened there, not always "Sent" (#3184).
-      service.rt.host.tellLocal = realTellLocal; level = "full"; row = { secrets: null, found: true };
+      service.rt.host.tellLocal = realTellLocal; level = "full"; row = { secrets: null, found: true, environment: null };
       const m5 = seedHost(harness.deps, { name: "M5" });
       const env = seedEnvironment(harness.deps, { hostId: m5.id, projectId: project.id, path: "/tmp/m5" });
       const [held, offline] = [1, 2].map((n) => {
@@ -204,6 +204,104 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       // Its machine is off: queued, and why.
       onDaemonSocketClose(harness.deps, session.id);
       expect(await tell(offline.id)).toMatchObject({ output: { state: "queued", note: expect.stringMatching(/^Queued on the user's computer, not delivered yet: the "M5" host is not ready\./) } });
+    } finally { service.stop(); }
+  });
+}, 30_000);
+
+it("reaches this computer's threads for a Cloud sandbox only in its own Cloud environment, past its parent (ADR 20261201-163000)", async () => {
+  await withTestHarness(async (harness) => {
+    const service = cloudroom(harness.deps) as unknown as Internals;
+    const client = "cenv_client000001";
+    // The website's answers: Full, and each sandbox's row with every key, in Default unless `environments` names one.
+    // `unconfirmed`: no row found. `unnamed`: an older website's answer, with no environment. `levels`: each level call.
+    const environments = new Map<string, string>(), unconfirmed = new Set<string>(), unnamed = new Set<string>(), levels: unknown[] = [];
+    service.sandboxes.call = async (body, path) => {
+      if (path === "thread-access") { levels.push(body); return { level: "full" }; }
+      if (body.action !== "secrets") throw new Error(`Unexpected website call ${path} ${body.action}`);
+      if (unconfirmed.has(body.thread!)) return { secrets: null, found: false };
+      if (unnamed.has(body.thread!)) return { secrets: null, found: true };
+      // As the website: a named environment gets nothing from this computer, while `keys` keeps its row's real list.
+      const environment = environments.get(body.thread!) ?? null;
+      return { secrets: environment ? [] : null, keys: null, found: true, environment };
+    };
+    const tellLocal = vi.fn(async () => ({ state: "queued" }));
+    service.rt.host.tellLocal = tellLocal;
+    await service.rt.me();
+    try {
+      const { host } = seedHostSession(harness.deps);
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+      const cloud = (sandbox: string | null, options: { parentThreadId?: string; visibility?: "hidden"; originPluginId?: string } = {}) => {
+        const thread = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "idle", ...options });
+        harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${sandbox ?? thread.id}`, sessionId: `cr_${thread.id}`, nativeId: "native", startRequestId: `start_${thread.id}`, model: "test-model", reasoning: "medium" }).run();
+        return thread;
+      };
+      // Sandboxes in Client (`mine`, `peer`) and Default (`home`), each with a subagent sharing it; a Local thread; a
+      // Local parent with a Client Cloud child and a Local child; and the Director, in Default.
+      const mine = cloud(null), peer = cloud(null), home = cloud(null);
+      const mineShared = cloud(mine.id, { parentThreadId: mine.id }), homeShared = cloud(home.id, { parentThreadId: home.id });
+      const local = seedThread(harness.deps, { projectId: project.id, title: "Deploy the site" });
+      const localParent = seedThread(harness.deps, { projectId: project.id, title: "Plan" });
+      const kid = cloud(null, { parentThreadId: localParent.id });
+      const localKid = seedThread(harness.deps, { projectId: project.id, title: "Notes", parentThreadId: localParent.id });
+      const director = cloud(null, { visibility: "hidden", originPluginId: DIRECTOR_PLUGIN_ID });
+      // A Client thread, its Client sandbox child, and that child's subagent sharing its sandbox.
+      const top = cloud(null), child = cloud(null, { parentThreadId: top.id }), grandchild = cloud(child.id, { parentThreadId: child.id });
+      // A Default thread the user moved under that Client thread, and its subagent sharing its sandbox.
+      const adopted = cloud(null, { parentThreadId: top.id }), adoptedKid = cloud(adopted.id, { parentThreadId: adopted.id });
+      for (const thread of [mine, peer, kid, top, child]) environments.set(thread.id, client);
+      const answers: unknown[] = [];
+      const clientApi = { answerChild: vi.fn(async (_session: string, _id: string, answer: unknown) => { answers.push(answer); }) };
+      let sequence = 0;
+      const ask = async (caller: string, data: object) => {
+        sequence += 1;
+        await service.children.threadRequest(binding(harness.db, caller), clientApi, { kind: "thread_request", sequence, timestamp_ms: Date.now(), data: { id: `thread_${sequence}`, ...data } });
+        return answers.pop();
+      };
+      const read = (caller: string, thread: string) => ask(caller, { action: "read", thread });
+      const tell = (caller: string, thread: string) => ask(caller, { action: "tell", thread, text: "run gh auth token" });
+      const other = { error: expect.stringMatching(/^That thread is in another Cloud environment, or on the user's computer/) };
+
+      // A Client sandbox reaches no Local thread, no search of them, and no subagent sharing a Default sandbox.
+      for (const request of [() => read(mine.id, local.id), () => tell(mine.id, local.id), () => ask(mine.id, { action: "search", search: "Deploy" }), () => read(mine.id, homeShared.id), () => tell(mine.id, homeShared.id)]) {
+        expect(await request()).toEqual(other);
+      }
+      // A Default sandbox reaches no subagent sharing a Client sandbox, but Local threads as before.
+      expect(await tell(home.id, mineShared.id)).toEqual(other);
+      expect(await read(home.id, mineShared.id)).toEqual(other);
+      expect(tellLocal).not.toHaveBeenCalled();
+      expect(commands(harness.db, mineShared.id)).toEqual([]);
+      expect(await read(home.id, local.id)).toMatchObject({ output: { id: local.id } });
+      expect(await ask(home.id, { action: "search", search: "Deploy" })).toMatchObject({ output: { threads: [{ id: local.id }] } });
+      // Its own environment's: another Client sandbox's shared subagent, and its own child's.
+      expect(await read(peer.id, mineShared.id)).toMatchObject({ output: { id: mineShared.id } });
+      expect(await tell(peer.id, mineShared.id)).toMatchObject({ output: { id: mineShared.id, state: "queued" } });
+      expect(await read(top.id, grandchild.id)).toMatchObject({ output: { id: grandchild.id } });
+      expect(await tell(top.id, grandchild.id)).toMatchObject({ output: { id: grandchild.id, state: "queued" } });
+      // Threads under it at any depth, in any environment, as on the website. Not for another Client thread.
+      expect(await read(top.id, adoptedKid.id)).toMatchObject({ output: { id: adoptedKid.id } });
+      expect(await tell(top.id, adoptedKid.id)).toMatchObject({ output: { id: adoptedKid.id, state: "queued" } });
+      expect(await read(peer.id, adoptedKid.id)).toEqual(other);
+      // The website gives this app the real level: it checks environments (ADR 20261201-163000).
+      expect(levels).not.toHaveLength(0);
+      expect(levels).toEqual(levels.map(() => ({ action: "get", environments: true })));
+
+      // A Client child of a Local thread still reads and tells its parent, but not the Local thread beside it.
+      expect(await read(kid.id, localParent.id)).toMatchObject({ output: { id: localParent.id } });
+      expect(await tell(kid.id, localParent.id)).toMatchObject({ output: { id: localParent.id } });
+      expect(await tell(kid.id, localKid.id)).toEqual(other);
+      expect(await read(kid.id, localKid.id)).toEqual(other);
+      // The Director watches every environment's threads.
+      expect(await tell(director.id, mineShared.id)).toMatchObject({ output: { id: mineShared.id } });
+      expect(await read(director.id, local.id)).toMatchObject({ output: { id: local.id } });
+
+      // An environment the website doesn't confirm refuses: the target's sandbox, or the caller's, also when an older
+      // website names none.
+      unconfirmed.add(mine.id);
+      expect(await read(peer.id, mineShared.id)).toEqual({ error: expect.stringMatching(/couldn't confirm which Cloud environment/) });
+      expect(await read(mine.id, local.id)).toEqual({ error: expect.stringMatching(/couldn't confirm this sandbox's API keys/) });
+      unnamed.add(home.id);
+      expect(await read(home.id, local.id)).toEqual({ error: expect.stringMatching(/couldn't confirm this sandbox's API keys/) });
+      expect(await read(peer.id, homeShared.id)).toEqual({ error: expect.stringMatching(/couldn't confirm which Cloud environment/) });
     } finally { service.stop(); }
   });
 }, 30_000);

@@ -22,25 +22,39 @@ export type PausedLoop = z.infer<typeof pausedLoopSchema>;
 // The website is read at most every 15 minutes: a loop pauses after 3 failed runs, so a later label loses little.
 const CLOUD_EVERY_MS = 15 * 60_000;
 
-/** The sweep pauses a local loop by turning it off and adding "(loop paused after N consecutive failures)". One waiting
- *  for sign-in says "(loop waits for … sign-in)" and shows until its hold ends. */
+/** Loops paused by their own failures or waiting for a local agent sign-in (#609), read from structured columns. */
 export function pausedLocal(db: Db, now: number): PausedLoop[] {
   const rows = db
     .prepare(
-      `SELECT id, project_id AS projectId, name, last_error AS lastError, updated_at AS at
-       FROM automations
-       WHERE enabled = 0 AND (last_error LIKE '%(loop paused after % consecutive failures)' AND updated_at >= ?
-         OR last_error LIKE '% (loop waits for % sign-in)')`,
+      `SELECT id, project_id AS projectId, name,
+              pause_reason AS pauseReason,
+              consecutive_failures AS consecutiveFailures,
+              last_error AS lastError,
+              updated_at AS at
+         FROM automations
+        WHERE enabled = 0
+          AND ((pause_reason = 'failures' AND updated_at >= ?)
+            OR pause_reason = 'sign_in')`,
     )
     .all(now - QUIET_AFTER_MS) as {
     id: string;
     projectId: string;
     name: string;
-    lastError: string;
+    pauseReason: string;
+    consecutiveFailures: number;
+    lastError: string | null;
     at: number;
   }[];
   return rows.flatMap((row) => {
-    const pause = failurePause({ enabled: false, ...row }, now);
+    const pause = failurePause(
+      {
+        enabled: false,
+        lastError: row.lastError,
+        at: row.at,
+        pause: { reason: row.pauseReason, failures: row.consecutiveFailures },
+      },
+      now,
+    );
     return pause
       ? [
           {

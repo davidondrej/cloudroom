@@ -5,6 +5,7 @@ import { Input } from "@cloudroom/shared-ui/input";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import type { CHANGED as ChangedChannel, directorRpc } from "../server.js";
+import { DEFAULT_GOAL } from "./learn.js";
 
 export type View = StandardSchemaV1InferOutput<(typeof directorRpc)["get"]["output"]>;
 export type Config = View["config"];
@@ -262,16 +263,24 @@ export function useSettings() {
 /** How well taught the Director is, in numbers and one sentence. */
 export function taught(view: View) {
   const known = view.learned;
-  if (!view.config.learning) return { on: false, done: 0, goal: 50, note: "Off. It acts on its own and remembers no corrections." };
-  if (known === null) return { on: false, done: 0, goal: 50, note: "Sign in to Cloudroom to teach the Director. Lessons are saved with your account." };
+  if (!view.config.learning) return { on: false, asking: false, earlyAutonomous: false, done: 0, goal: DEFAULT_GOAL, note: "Off. It acts on its own and remembers no corrections." };
+  if (known === null) return { on: false, asking: false, earlyAutonomous: false, done: 0, goal: DEFAULT_GOAL, note: "Sign in to Cloudroom to teach the Director. Lessons are saved with your account." };
   const done = Math.min(known.reviewed, known.goal);
-  const note = view.waiting ? "It is waiting for your answer in its thread." : done < known.goal ? "It asks before it acts. Approve or correct it in its thread." : "Taught. It acts on its own and still learns from your corrections.";
-  return { on: true, done, goal: known.goal, note: `${note} ${known.approved} right first time, ${known.lessons.length} lesson${known.lessons.length === 1 ? "" : "s"}.` };
+  const earlyAutonomous = view.config.autonomous && done < known.goal;
+  const asking = !view.config.autonomous && done < known.goal;
+  const note = earlyAutonomous
+    ? "Acting on its own (graduated early). Still learns from your corrections."
+    : view.waiting
+      ? "It is waiting for your answer in its thread."
+      : asking
+        ? "It asks before it acts. Approve or correct it in its thread."
+        : "Taught. It acts on its own and still learns from your corrections.";
+  return { on: true, asking, earlyAutonomous, done, goal: known.goal, note: `${note} ${known.approved} right first time, ${known.lessons.length} lesson${known.lessons.length === 1 ? "" : "s"}.` };
 }
 
-/** The meter: "12 / 50 turns taught", a bar, and what it means right now. `onSkip` stops waiting for an answer. */
-export function Meter({ view, onSkip }: { view: View; onSkip(): void }) {
-  const { on, done, goal, note } = taught(view);
+/** The meter: "12 / 30 turns taught", a bar, and what it means right now. `onSkip` stops waiting for an answer. */
+export function Meter({ view, onSkip, onAskFirst }: { view: View; onSkip(): void; onAskFirst?: () => void }) {
+  const { on, earlyAutonomous, done, goal, note } = taught(view);
   return (
     <div>
       <div className="flex items-baseline gap-2">
@@ -288,6 +297,10 @@ export function Meter({ view, onSkip }: { view: View; onSkip(): void }) {
         {view.waiting ? (
           <button type="button" onClick={onSkip} className="ml-1.5 cursor-pointer font-medium text-foreground underline-offset-2 hover:underline">
             Skip it
+          </button>
+        ) : earlyAutonomous && onAskFirst ? (
+          <button type="button" onClick={onAskFirst} className="ml-1.5 cursor-pointer font-medium text-foreground underline-offset-2 hover:underline">
+            Ask first again
           </button>
         ) : null}
       </p>

@@ -1,7 +1,6 @@
 //! Tokens a session spent, from its `usage` readings (docs/observability.md `tokens`). A session's totals only grow,
-//! so its use is the change since the last saved total. A drop means the agent restarted its count; Codex and Pi bring
-//! back their old totals on resume, so a new process can't simply count from zero. The desktop app's Settings →
-//! Analytics uses the same rule.
+//! so its use is the change since the last saved total. A drop (resume drift or a restarted counter) reports zero and
+//! re-anchors the base instead of recounting the whole cumulative total.
 
 use crate::runtime::Kind;
 use serde::{Deserialize, Serialize};
@@ -42,18 +41,17 @@ impl Tokens {
             "input":self.input,"output":self.output,"cacheRead":self.cached,"cacheWrite":self.cache_write}})
     }
 
-    /// Spent between the `last` saved totals and these.
+    /// Spent between the `last` saved totals and these. A drop reports zero so the caller re-anchors on `self`
+    /// instead of recounting a cumulative total from zero.
     pub fn since(self, last: Self) -> Self {
-        let base = if self.output >= last.output {
-            last
-        } else {
-            Self::default()
-        };
+        if self.output < last.output {
+            return Self::default();
+        }
         Self {
-            input: self.input.saturating_sub(base.input),
-            cached: self.cached.saturating_sub(base.cached),
-            cache_write: self.cache_write.saturating_sub(base.cache_write),
-            output: self.output - base.output,
+            input: self.input.saturating_sub(last.input),
+            cached: self.cached.saturating_sub(last.cached),
+            cache_write: self.cache_write.saturating_sub(last.cache_write),
+            output: self.output - last.output,
         }
     }
 }
@@ -66,10 +64,10 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    /// What the turn used, given the totals now. None when unsure: the count restarted (a new harness process).
+    /// What the turn used, given the totals now. None when unsure: the count dropped or restarted.
     pub fn spent(&self, now: Tokens) -> Option<Tokens> {
         let spent = now.since(self.base);
-        (now.output >= self.base.output && spent != Tokens::default()).then_some(spent)
+        (spent != Tokens::default()).then_some(spent)
     }
 }
 

@@ -565,7 +565,10 @@ export function RootComposeView() {
         isForkDraft: forkSeed !== null,
         navigateToThreadAfterCreate,
       });
-      const { sendAt, ...requestFields } = request;
+      const { sendAt, modelDefaultReasoning, ...fields } = request;
+      const requestFields = modelDefaultReasoning
+        ? { ...fields, reasoningLevel: undefined }
+        : fields;
       // The Pinned header's "New thread" pins the thread instead of filing it in a section.
       const pinNewThread = rootComposeSectionId === "pinned";
       const createRequest =

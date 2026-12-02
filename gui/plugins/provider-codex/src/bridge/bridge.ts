@@ -560,7 +560,7 @@ interface CodexBridgeSession {
     string,
     {
       turnId: string | undefined;
-      /** Started with a processId: not waiting for approval. */
+      /** Started with a processId, or polled: not waiting for approval. */
       spawned: boolean;
       shown: boolean;
     }
@@ -775,6 +775,7 @@ const codexExecEventSchema = z
   .object({
     threadId: z.string().optional(),
     turnId: z.string().optional(),
+    itemId: z.string().optional(),
     turn: z
       .object({ id: z.string().min(1), status: z.string().optional() })
       .passthrough()
@@ -823,15 +824,26 @@ function trackCodexExecs(
   method: string,
   params: unknown,
 ): ThreadDelta[] {
-  if (!["turn/completed", "item/started", "item/completed"].includes(method)) {
-    return [];
-  }
+  const methods = [
+    "turn/completed",
+    "item/started",
+    "item/completed",
+    "item/commandExecution/terminalInteraction",
+  ];
+  if (!methods.includes(method)) return [];
   const parsed = codexExecEventSchema.safeParse(params);
   // Subagents share this app-server; only this thread's turns show its commands.
   if (!parsed.success || parsed.data.threadId !== session.codexThreadId) {
     return [];
   }
   const { turnId, turn, item } = parsed.data;
+  if (method === "item/commandExecution/terminalInteraction") {
+    // A poll means Codex started it, and its exit still sends item/completed:
+    // shown at its turn end without the list, which Codex may not answer.
+    const exec = session.runningExecs.get(parsed.data.itemId ?? "");
+    if (exec !== undefined) exec.spawned = true;
+    return [];
+  }
   if (method === "turn/completed" && turn !== undefined) {
     // Stop interrupts first, then cleans up its commands: nothing to show. One
     // still waiting for approval never sends item/completed, so drop it here.
@@ -919,7 +931,8 @@ async function showListedExecs(
     const exec = session.runningExecs.get(itemId);
     if (exec === undefined || exec.shown) continue;
     if (!listed.has(itemId)) {
-      session.runningExecs.delete(itemId);
+      // Polled meanwhile: its own turn end shows it.
+      if (!exec.spawned) session.runningExecs.delete(itemId);
       continue;
     }
     exec.shown = true;

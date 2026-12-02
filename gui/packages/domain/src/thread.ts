@@ -436,6 +436,8 @@ export const threadSchema = z.object({
   teleport: teleportProgressSchema.optional(),
   teleportLocalStep: z.enum(teleportLocalSteps).optional(),
   projectCopy: projectCopyProgressSchema.optional(),
+  /** A Cloud child started with --shared-sandbox: it runs in a shared Cloud sandbox, not its own (#2089). */
+  sharedSandbox: z.literal(true).optional(),
   projectId: z.string(),
   environmentId: z.string().nullable(),
   providerId: z.string(),

@@ -78,6 +78,7 @@ export const registrySkillInstallRequestSchema = z
 export const registrySkillInstallResponseSchema = z.object({
   ok: z.literal(true),
   filePath: z.string().min(1),
+  cloudSkippedOwner: z.string().min(1).optional(),
 });
 export type RegistrySkillInstallResponse = z.infer<
   typeof registrySkillInstallResponseSchema

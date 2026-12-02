@@ -397,7 +397,12 @@ export async function runPluginCliCommand(
         : typeof payload?.message === "string"
           ? `${payload.message} (HTTP ${res.status}${codeTag})`
           : `Unexpected response from the plugin CLI endpoint (HTTP ${res.status})`;
-    await writeFlushed(streams.stderr, msg);
+    // A wake is created before the plugin answers, so a lost answer may hide a live timer (#3414).
+    const lostWake =
+      pluginId === "automations" && finalArgv[0] === "wake" && (!payload || res.status >= 500)
+        ? `\nThe wake may already exist. Check room-cli loop list --project <id> for this thread's project before you send it again.`
+        : "";
+    await writeFlushed(streams.stderr, msg + lostWake);
     return 1;
   }
 

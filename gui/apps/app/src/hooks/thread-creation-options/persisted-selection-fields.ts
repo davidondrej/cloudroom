@@ -1,6 +1,6 @@
 import { atom, useAtom, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { atomFamily } from "jotai-family";
+import { atomFamily } from "@/lib/atom-family";
 import { useCallback } from "react";
 import {
   serviceTierSchema,

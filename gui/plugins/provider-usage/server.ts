@@ -92,6 +92,8 @@ export const providerUsageRpcContract = defineRpcContract({
     }),
     output: usageSnapshotSchema,
   },
+  // The Accounts plugin calls this after a switch or a usage read: the box can't hear its signal (#2261).
+  accountsChanged: { input: z.strictObject({}), output: z.null() },
 });
 
 type UsageRequest = z.infer<typeof providerUsageRpcContract.getUsage.input>;
@@ -958,7 +960,13 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
       );
     return { machines };
   };
-  room.rpc.register(providerUsageRpcContract, { getUsage: readUsage });
+  room.rpc.register(providerUsageRpcContract, {
+    getUsage: readUsage,
+    accountsChanged: () => {
+      room.realtime?.publish(USAGE_UPDATED_EVENT, {});
+      return null;
+    },
+  });
   const markDirty = (
     event?: { thread?: { providerId?: string; host?: { id?: string } | null } },
     scheduleClaude = false,

@@ -32,10 +32,10 @@ const categoryIds: ReadonlySet<string> = new Set(
 const screenshotSchema = z.string().superRefine((value, ctx) => {
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:" || url.hostname !== "getbb.app") {
+    if (url.protocol !== "https:" || url.hostname !== "www.cloudroom.dev") {
       ctx.addIssue({
         code: "custom",
-        message: "must be an https URL on getbb.app",
+        message: "must be an https URL on www.cloudroom.dev",
       });
     }
     if (!/\.(?:jpe?g|png|webp)$/iu.test(url.pathname)) {

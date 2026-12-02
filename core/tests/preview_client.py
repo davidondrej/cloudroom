@@ -470,8 +470,9 @@ class MacJobTests(unittest.TestCase):
                                      ("echo 'No route to host' >&2; exit 1", 'linux')):
                 self.assertNotIn(b'Local Network', stderr(command, os_name))
 
-    def test_sandbox_with_a_key_list_gets_no_mac_jobs(self):
-        # Security fix: a Cloud loop's run with only its picked keys (ADR 0342) could read any file on the Mac.
+    def test_sandbox_with_a_key_list_or_a_named_environment_gets_no_mac_jobs(self):
+        # Security fix: a Cloud loop's run with only its picked keys (ADR 0342) could read any file on the Mac, and so could
+        # a thread in a named Cloud environment (ADR 20261201-163000), whose logins and keys stay apart from Default's.
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             preview.save(folder / 'config.json', {'macAccess': 'full'})
@@ -489,22 +490,24 @@ class MacJobTests(unittest.TestCase):
                                        config={'connectionFile': str(folder / 'cloudroom.json')},
                                        connection={'account': {'id': '11111111-1111-4111-8111-111111111111'}, 'sandboxToken': 'a' * 64})
             jobs, downloads = preview.MacJobs(folder), []
-            jobs.wanted = {'run', 'blip', 'next wake', 'vm'}
+            jobs.wanted = {'run', 'client', 'blip', 'next wake', 'vm'}
             def run(name, on):
                 jobs.execute(on, 'mac', {'id': name, 'command': f'touch {folder}/{name}', 'stdin_bytes': 5})
                 return results[-1]['code'], bytes.fromhex(results[-1]['stderr']).decode()
-            run_sandbox, blip, next_wake, vm = core('run'), core('blip'), core('next wake'), core('vm', sandbox=False)
+            run_sandbox, client, blip, next_wake, vm = core('run'), core('client'), core('blip'), core('next wake'), core('vm', sandbox=False)
             unconfirmed = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
             with mock.patch.object(preview, 'control', control), mock.patch.object(preview, 'review', lambda *_: None), \
                     mock.patch.object(preview, 'mac_stdin', lambda core, device, job: downloads.append(job['id']) or ''):
-                # Failed three times (#2059), from an older website, without a sandbox row, or garbled: each refuses and asks
-                # again next time.
+                # Failed three times (#2059), from an older website (no `found`, or no `environment`), without a sandbox
+                # row, or garbled: each refuses and asks again next time.
                 answers[:] = [TimeoutError(), preview.ControlError(503), TimeoutError(), {'secrets': None},
-                              {'secrets': None, 'found': False}, {'secrets': '.env', 'found': True}]
-                for name in ('failed', 'old', 'missing', 'garbled'):
+                              {'secrets': None, 'found': True}, {'secrets': None, 'environment': None, 'found': False},
+                              {'secrets': '.env', 'environment': None, 'found': True},
+                              {'secrets': None, 'environment': '', 'found': True}]
+                for name in ('failed', 'old', 'unnamed', 'missing', 'garbled', 'blank'):
                     self.assertEqual(run(name, run_sandbox), (126, unconfirmed))
                 # Parallel first jobs ask once. Any list refuses, also one with .env, at every level and before any popup.
-                answers[:] = [{'secrets': ['.env'], 'found': True}]
+                answers[:] = [{'secrets': ['.env'], 'environment': None, 'found': True}]
                 with concurrent.futures.ThreadPoolExecutor(4) as pool:
                     refusals = set(pool.map(lambda _: jobs.limited(run_sandbox), range(4)))
                 self.assertEqual(len(refusals), 1)
@@ -514,17 +517,26 @@ class MacJobTests(unittest.TestCase):
                     preview.save(folder / 'config.json', {'macAccess': level})
                     self.assertEqual(jobs.refusal(run_sandbox, {'id': level, 'command': 'true', 'write': write}), jobs.limited(run_sandbox))
                 preview.save(folder / 'config.json', {'macAccess': 'full'})
-                # A sandbox the website found without a list, and the paired VM, run as before.
-                answers[:] = [{'secrets': None, 'found': True}]
+                # A thread in a named Cloud environment is refused too, at every level, with its own reason. The website
+                # gives it an empty list, which older helpers refuse too.
+                answers[:] = [{'secrets': [], 'environment': 'cenv_0123456789ab', 'found': True}]
+                self.assertEqual(run('client', client), (126, jobs.limited(client)))
+                self.assertIn('runs in a named Cloud environment', jobs.limited(client))
+                for level, write in (('read-only', False), ('ask', True)):
+                    preview.save(folder / 'config.json', {'macAccess': level})
+                    self.assertEqual(jobs.refusal(client, {'id': level, 'command': 'true', 'write': write}), jobs.limited(client))
+                preview.save(folder / 'config.json', {'macAccess': 'full'})
+                # A sandbox the website found with every key in Default, and the paired VM, run as before.
+                answers[:] = [{'secrets': None, 'environment': None, 'found': True}]
                 self.assertEqual(run('allowed', next_wake)[0], 0)
                 # One network blip is asked again before the job (#2059).
-                answers[:] = [TimeoutError(), {'secrets': None, 'found': True}]
+                answers[:] = [TimeoutError(), {'secrets': None, 'environment': None, 'found': True}]
                 self.assertEqual(run('blip', blip)[0], 0)
                 self.assertEqual(run('vm', vm)[0], 0)
-            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 10)
+            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 13)
             self.assertTrue(all(url == 'https://www.cloudroom.dev/api/desktop/sandboxes' for url, _ in asked))
             self.assertEqual(sorted(path.name for path in folder.iterdir() if path.suffix != '.json'), ['allowed', 'blip', 'vm'])
-            # A sandbox refused for its key list never makes the Mac download a job's input.
+            # A sandbox refused for its key list or Cloud environment never makes the Mac download a job's input.
             self.assertEqual(downloads, ['allowed', 'blip', 'vm'])
 
     def test_a_fake_core_gets_no_more_kept_than_core_sends(self):

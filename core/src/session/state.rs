@@ -146,8 +146,7 @@ struct Derived {
     replies: Vec<(String, String)>,
     #[serde(default)]
     tokens: tokens::Tokens,
-    /// Missing in snapshots from before token counting: their base is unknown, so a Codex or Pi session's next
-    /// reading only sets it.
+    /// Missing in snapshots from before token counting: their base is unknown, so the next reading only sets it.
     #[serde(default)]
     tokens_restored: Option<bool>,
 }
@@ -202,9 +201,7 @@ impl Derived {
         s.guarded_turn = self.guarded_turn;
         s.replies = self.replies;
         s.tokens = self.tokens;
-        s.tokens_restored = self
-            .tokens_restored
-            .unwrap_or(s.harness != runtime::Kind::Claude);
+        s.tokens_restored = self.tokens_restored.unwrap_or(true);
     }
 }
 
@@ -329,7 +326,7 @@ impl Local {
             .ok_or(Error::NotFound)?;
         if matches!(
             receipt.state.as_str(),
-            "completed" | "interrupted" | "failed" | "unknown_after_restart"
+            "completed" | "interrupted" | "failed" | "unknown_after_restart" | "cancelled"
         ) || receipt.state == state
         {
             return Ok(());
@@ -340,7 +337,7 @@ impl Local {
         }
         // A turn its parent hears of keeps when it ended, after any other of its turns, also within a millisecond: the
         // parent's reports keep the order the turns ended in, and a self-started one says when the child went quiet (#217).
-        if matches!(receipt.command.as_str(), "prompt" | "auto") {
+        if matches!(receipt.command.as_str(), "prompt" | "auto") && state != "cancelled" {
             let last = (self.sessions[id].receipts.values())
                 .filter_map(|r| r.input["ended"].as_u64())
                 .max();
@@ -405,7 +402,7 @@ impl Local {
                 session.native_offset = cursor["offset"].as_u64().unwrap_or(0);
             }
             session.state = SessionState::Suspended;
-            session.tokens_restored = session.harness != runtime::Kind::Claude;
+            session.tokens_restored = true;
             let sequences = self.sequences.entry(record.session_id.clone()).or_default();
             sequences.truncate(before);
             sequences.push(record.sequence);
@@ -576,8 +573,10 @@ impl Local {
                     }
                     if !matches!(receipt.state.as_str(), "accepted" | "running" | "delivered") {
                         session.queue.retain(|id| id != &receipt.request_id);
-                        session.last_prompt_state = Some(receipt.state.clone());
-                        session.last_prompt_error = receipt.error.clone();
+                        if receipt.state != "cancelled" {
+                            session.last_prompt_state = Some(receipt.state.clone());
+                            session.last_prompt_error = receipt.error.clone();
+                        }
                     }
                     if matches!(receipt.state.as_str(), "completed" | "interrupted") {
                         session.recovery_attempted = false; // Healthy progress permits a later recovery.
@@ -779,8 +778,7 @@ impl Local {
                 session.native_cursor = record.data["cursor"].clone();
                 session.native_offset = session.native_cursor["offset"].as_u64().unwrap_or(0);
                 session.checkpoint = None;
-                session.tokens_restored =
-                    matches!(session.harness, runtime::Kind::Codex | runtime::Kind::Pi);
+                session.tokens_restored = true;
                 session.rewind_request = None;
                 session.state = SessionState::Idle;
                 if let Some(request) = record.data["request_id"].as_str()
@@ -839,7 +837,7 @@ impl Local {
             "continuing" => session.continuing = record.data["session"].as_str().map(str::to_owned),
             "continued" => {
                 session.continued = Some(record.data.clone());
-                session.tokens_restored = session.harness != runtime::Kind::Claude;
+                session.tokens_restored = true;
                 if session.last_app_prompt.is_none() && !record.data["last_app_prompt"].is_null() {
                     session.last_app_prompt = Some(record.data["last_app_prompt"].clone());
                 }
@@ -899,6 +897,9 @@ impl Local {
                     start.slow |= record.data["slow"] == true;
                     if let Some(error) = record.data["error"].as_str() {
                         start.error = Some(error.to_owned());
+                    }
+                    if let Some(warning) = record.data["burn_warning"].as_str() {
+                        start.burn_warning = Some(warning.to_owned());
                     }
                     // Its prompt isn't needed once it settled, and sessions are read whole.
                     if start.done || start.error.is_some() {

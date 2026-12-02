@@ -4,9 +4,9 @@ import { CURATED_PLUGIN_MARKETPLACE_NAME } from "@cloudroom/server-contract";
 export const BUNDLED_CURATED_MARKETPLACE: MarketplaceManifest = {
   schemaVersion: 1,
   name: CURATED_PLUGIN_MARKETPLACE_NAME,
-  displayName: "BB Marketplace",
+  displayName: "BB Community",
   description:
-    "Plugins published to the BB registry and reviewed by the BB team.",
+    "Compatible plugins from Cloudroom creators and BB Community.",
   plugins: [
     {
       id: "thread-hover-cards",

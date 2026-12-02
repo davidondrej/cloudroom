@@ -158,6 +158,78 @@ describe("room-cli updates command output", () => {
     expect(payload.machines[1].providerStatus).toBeNull();
   });
 
+  it("room-cli updates names the side a rejected daemon protocol needs updated", async () => {
+    const offline = hosts[1]!;
+    const rejected: Host[] = [
+      {
+        ...offline,
+        id: "host-old",
+        name: "old-mac",
+        lastRejectedProtocolVersion: 240,
+      },
+      {
+        ...offline,
+        id: "host-new",
+        name: "new-mac",
+        lastRejectedProtocolVersion: 242,
+      },
+      offline,
+    ];
+    vi.mocked(globalThis.fetch).mockImplementation(async (input) =>
+      String(input).endsWith("/install/version")
+        ? Response.json({ version: "0.0.182", protocolVersion: 241 })
+        : Response.json({}, { status: 404 }),
+    );
+    stubServerApi({
+      "v1.system.version.$get": vi.fn(async () => version),
+      "v1.hosts.$get": vi.fn(async () => rejected),
+    });
+
+    await runCommand(["updates"], register);
+    const lines = collectLogPayloads(vi.mocked(console.log))
+      .join("\n")
+      .split("\n");
+    expect(lines.find((l) => l.startsWith("old-mac"))).toMatch(
+      /daemon protocol 240 · server 241 +offline: daemon needs update \(retry on the server's computer: room-cli machine retry-update host-old; log: logs\/host-daemon\*\.log on that machine\)$/,
+    );
+    expect(lines.find((l) => l.startsWith("new-mac"))).toMatch(
+      /daemon protocol 242 · server 241 +offline: server needs update/,
+    );
+    expect(lines.find((l) => l.startsWith("laptop"))).toMatch(
+      /^laptop +- +offline$/,
+    );
+
+    vi.mocked(console.log).mockClear();
+    await runCommand(["updates", "--json"], register);
+    const payload = JSON.parse(
+      String(vi.mocked(console.log).mock.calls[0]?.[0]),
+    );
+    expect(payload.machines[0].protocolUpdate).toEqual({
+      daemonProtocolVersion: 240,
+      serverProtocolVersion: 241,
+      needsUpdate: "daemon",
+    });
+    expect(payload.machines[1].protocolUpdate.needsUpdate).toBe("server");
+    expect(payload.machines[2].protocolUpdate).toBeNull();
+  });
+
+  it("room-cli updates keeps a rejected protocol when the server doesn't report its own", async () => {
+    vi.mocked(globalThis.fetch).mockRejectedValue(
+      new Error("connection reset"),
+    );
+    stubServerApi({
+      "v1.system.version.$get": vi.fn(async () => version),
+      "v1.hosts.$get": vi.fn(async () => [
+        { ...hosts[1]!, lastRejectedProtocolVersion: 240 },
+      ]),
+    });
+
+    await runCommand(["updates"], register);
+    expect(collectLogPayloads(vi.mocked(console.log)).join("\n")).toMatch(
+      /daemon protocol 240 · server unknown +offline: daemon protocol rejected \(server protocol unknown\)/,
+    );
+  });
+
   it("room-cli updates apply runs each available provider update", async () => {
     const install = vi.fn(
       async () =>
@@ -195,6 +267,60 @@ describe("room-cli updates command output", () => {
       "Codex on workstation: running update…",
       "Codex on workstation: done",
     ]);
+  });
+
+  it("room-cli updates apply judges each provider by its last attempt", async () => {
+    const status = providerStatus({ codexNeedsUpdate: true });
+    status["acp-cursor"].installAction = status.codex.installAction;
+    const x = "x".repeat(400);
+    const attempt = (provider: string, text: string, exitCode: number) =>
+      [
+        { type: "started", provider, command: "install" },
+        { type: "output", provider, stream: "stderr", text },
+        {
+          type: "completed",
+          provider,
+          exitCode,
+          signal: null,
+          success: !exitCode,
+        },
+      ].map((event) => JSON.stringify(event));
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => hosts),
+      "v1.hosts.:id.provider-clis.status.$get": vi.fn(async () => status),
+      "v1.hosts.:id.provider-clis.install.$post": vi.fn(
+        async (input: { json: { provider: string } }) =>
+          new Response(
+            (input.json.provider === "codex"
+              ? [...attempt("codex", "EACCES", 1), ...attempt("codex", "ok", 0)]
+              : attempt(
+                  "acp-cursor",
+                  `\x1b[31mNode.js\x1b]52;c;eA==\x07 is\x9b2J\x90q\n${x}\x07${x}\x1b\\ required.\x9d0;\n${x}\x07\x1b[0m\n`,
+                  1,
+                )
+            ).join("\n"),
+          ),
+      ),
+    });
+
+    await runCommand(["updates", "apply", "--json"], register);
+
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])).results,
+    ).toMatchObject([
+      { provider: "codex", success: true, message: null },
+      {
+        provider: "acp-cursor",
+        success: false,
+        message: "Node.js is required.",
+      },
+    ]);
+
+    vi.mocked(console.log).mockClear();
+    await runCommand(["updates", "apply"], register).catch(() => {});
+    expect(collectLogPayloads(vi.mocked(console.log))).toContain(
+      "Cursor on workstation: failed (Node.js is required.)",
+    );
   });
 
   it("room-cli updates apply reports when everything is current", async () => {

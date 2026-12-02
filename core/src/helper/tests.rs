@@ -161,6 +161,39 @@ async fn browser_path_streaming_upload_readiness_and_privacy() {
 }
 
 #[test]
+fn only_a_sandbox_with_every_key_in_default_uses_the_mac() {
+    // Security fix: a thread in a named Cloud environment (ADR 20261201-163000) could use the Mac, which holds Default's
+    // GitHub login and every project's `.env` files. As client.py's test of the same rule.
+    let refusal = |answer: Value| jobs::scope(&answer).unwrap().unwrap_or_default();
+    // The website gives a named environment an empty list, which older helpers refuse too; any list says why here.
+    for keys in [json!([]), json!([".env"]), json!(null)] {
+        let named =
+            refusal(json!({"secrets": keys, "environment": "cenv_0123456789ab", "found": true}));
+        assert!(named.contains("runs in a named Cloud environment"));
+    }
+    for keys in [json!([]), json!([".env"])] {
+        let listed = refusal(json!({"secrets": keys, "environment": null, "found": true}));
+        assert!(listed.contains("only the API keys picked"));
+    }
+    assert_eq!(
+        refusal(json!({"secrets": null, "environment": null, "found": true})),
+        ""
+    );
+    // From an older website (no `found`, or no `environment`), without a row, or garbled: unconfirmed.
+    for answer in [
+        json!({"secrets": null}),
+        json!({"secrets": null, "found": true}),
+        json!({"secrets": null, "environment": null, "found": false}),
+        json!({"secrets": ".env", "environment": null, "found": true}),
+        json!({"secrets": null, "environment": "", "found": true}),
+        json!({"secrets": null, "environment": 7, "found": true}),
+        json!([]),
+    ] {
+        assert!(jobs::scope(&answer).is_err(), "{answer}");
+    }
+}
+
+#[test]
 fn ask_first_popup_shows_agent_text_as_text() {
     // Security sweep: line breaks in a folder name could push the command out of view in the Ask first popup.
     let stdin: String = (0..25).map(|n| format!("echo {n}\r\n")).collect();

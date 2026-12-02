@@ -1445,6 +1445,65 @@ describe("useThreadCreationOptions", () => {
     expect(result.current.selectedProviderId).toBe("acp-hermes-agent");
   });
 
+  it("offers a self-hosted Core's configured Pi provider and model first for Cloud", async () => {
+    const pc = (model: string) => ({
+      ...claudeExecutionOptionsResponse().models[0]!,
+      id: model,
+      model,
+      isDefault: false,
+    });
+    vi.mocked(sdk.system.executionOptions).mockResolvedValue({
+      ...claudeExecutionOptionsResponse(),
+      providers: [makeProviderInfo({ id: "pi" })],
+      models: [pc("pc/a"), pc("pc/b")],
+    });
+    const status = {
+      ready: true,
+      selfHosted: true,
+      projectId: null,
+      repository: null,
+      model: null,
+      error: null,
+      harnesses: [
+        { id: "pi", model: "vps-model", provider: "vps", reasoning_levels: ["none", "medium"] },
+      ],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(status))),
+    );
+    const { wrapper } = createQueryClientTestHarness();
+    const args = { scope: "new-thread" as const, initialProviderId: "pi" };
+    const cloud = renderHook(
+      () => useThreadCreationOptions({ ...args, cloud: true }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(cloud.result.current.modelOptions.map((option) => option.value)).toEqual(
+        ["vps/vps-model", "pc/a", "pc/b"],
+      );
+    });
+    expect(cloud.result.current.selectedModel).toBe("vps/vps-model");
+    // No model-specific levels: the Core's Pi levels show, and an untouched effort starts on the model's own.
+    expect(cloud.result.current.reasoningOptions.map((option) => option.value)).toEqual(["none", "medium"]);
+    expect(cloud.result.current.reasoningLevel).toBe("medium");
+    expect(cloud.result.current.reasoningLevelIsModelDefault).toBe(true);
+    act(() => cloud.result.current.setReasoningLevel("none"));
+    expect(cloud.result.current.reasoningLevel).toBe("none");
+    expect(cloud.result.current.reasoningLevelIsModelDefault).toBe(false);
+    act(() => cloud.result.current.setSelectedModel("pc/b"));
+    expect(cloud.result.current.reasoningLevelIsModelDefault).toBe(false);
+    act(() => cloud.result.current.setSelectedModel("vps/vps-model"));
+    act(() => cloud.result.current.setSelectedProviderId("pi"));
+    expect(cloud.result.current.selectedModel).toBe("vps/vps-model");
+    expect(cloud.result.current.reasoningLevelIsModelDefault).toBe(true);
+    // The Core-only pick doesn't replace the Pi model Local threads remember.
+    const local = renderHook(() => useThreadCreationOptions(args), { wrapper });
+    await waitFor(() => {
+      expect(local.result.current.selectedModel).toBe("pc/b");
+    });
+  });
+
   it("routes reusable root-composer worktrees through their environment", async () => {
     const { wrapper } = createQueryClientTestHarness();
 

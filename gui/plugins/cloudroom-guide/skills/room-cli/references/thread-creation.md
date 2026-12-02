@@ -124,7 +124,10 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   CLI update state across every machine — the CLI counterpart of Settings →
   Updates. `room-cli updates apply [--machine <id-or-name>]` runs every available
   provider CLI install/update sequentially; update Cloudroom itself with the
-  printed upgrade command or the desktop relaunch.
+  printed upgrade command or the desktop relaunch. An offline machine whose
+  daemon protocol the server rejected shows both protocols and the side to
+  update (`protocolUpdate` in `--json`); an older daemon names `retry-update`,
+  run on the server's computer.
 - Use `room-cli project create --name <name> --root <path> --machine <id-or-name>`
   to bind a new project's local path to a connected enrolled machine. Use
   `--host` as an alias. Without a selector, the CLI asks its local host daemon.

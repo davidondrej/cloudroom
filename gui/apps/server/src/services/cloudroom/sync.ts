@@ -76,6 +76,13 @@ export async function setCloudSkills(deps: Deps, choice: CloudSkillChoice): Prom
   await writeFile(cloudSkillsFile(deps), JSON.stringify(choice), { mode: 0o600 });
 }
 export const skillInCloud = (choice: CloudSkillChoice) => (name: string) => choice.chosen[name] ?? choice.auto;
+let cloudSkillWrites: Promise<unknown> = Promise.resolve();
+/** Serializes Cloud skill preference updates so Settings toggles and skill adds never race. */
+export function withCloudSkillChange<T>(fn: () => Promise<T>): Promise<T> {
+  const run = cloudSkillWrites.then(fn);
+  cloudSkillWrites = run.catch(() => {});
+  return run;
+}
 
 export async function setupSync(deps: Deps): Promise<void> {
   const choice = await copyLogins(deps);

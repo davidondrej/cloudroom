@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { fetchWithAppSurface } from "@/lib/app-surface";
@@ -7,9 +7,11 @@ import { getLocalStorage } from "@/lib/browser-storage";
 const ORDER = ["credits", "star", "install"] as const;
 export type Popup = (typeof ORDER)[number];
 type Detail = "starred" | "opened" | "already" | "migrated";
-type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number };
+export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number };
+type State = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; cardsLeft?: number; planLoops?: PlanLoopsOffer | null };
 type Unsaved = { popup: Popup | "star_card"; detail?: Detail };
 const PATH = "/api/v1/cloudroom/popups";
+const PLAN_LOOPS_PATH = "/api/v1/cloudroom/plan-loops";
 const KEY = ["cloudroom-popups"];
 const DAY = 86_400_000;
 const UNSAVED_KEY = "cloudroom.popups.unsaved";
@@ -114,6 +116,27 @@ export function useChecklistHides() {
   const client = useQueryClient();
   const save = (saved: number) => client.setQueryData<State | null>(KEY, (current) => current && { ...current, checklistHides: saved });
   return [hides, save] as const;
+}
+
+/** Server-decided 1-click Loops pop-up offer (ADR 20261201-134030), riding on the shared pop-up query. */
+export function usePlanLoopsPopup() {
+  const offer = usePopupState().data?.planLoops ?? null;
+  const client = useQueryClient();
+  const save = useCallback(async (event: "enabled" | "skipped") => {
+    client.setQueryData<State | null>(KEY, (current) => current && { ...current, planLoops: null });
+    try {
+      const response = await fetchWithAppSurface(PLAN_LOOPS_PATH, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ event }),
+      });
+      if (!response.ok) console.warn(`[plan-loops] failed to save ${event}: ${response.status}`);
+    } catch {
+      // Keep modal dismissed; server re-evaluates on next pop-up sync.
+    }
+  }, [client]);
+  const refresh = useCallback(() => void client.invalidateQueries({ queryKey: KEY }), [client]);
+  return { offer, save, refresh };
 }
 
 export function usePopup(id: Popup, eligible: boolean | null) {

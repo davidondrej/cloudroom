@@ -504,6 +504,14 @@ describe("runPluginCliCommand", () => {
     vi.unstubAllGlobals();
   });
 
+  it("says a wake may already exist when a gateway loses its answer (#3414)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>504</html>", { status: 504 })));
+    let err = "";
+    const sink = new Writable({ write: (chunk, _enc, cb) => ((err += chunk.toString()), cb()) });
+    expect(await runPluginCliCommand("http://x", "automations", ["wake", "5m", "hi"], { stdout: sink, stderr: sink })).toBe(1);
+    expect(err).toContain("may already exist. Check room-cli loop list --project <id> for this thread's project");
+  });
+
   it("waits for output larger than 64 KiB to flush before returning", async () => {
     const stdout = "x".repeat(1024 * 1024);
     vi.stubGlobal(

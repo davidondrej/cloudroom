@@ -107,6 +107,26 @@ export const automationRunStatusSchema = z.enum([
   "skipped",
 ]);
 export type AutomationRunStatus = z.infer<typeof automationRunStatusSchema>;
+export const automationFailureKindSchema = z.enum(["refused", "unavailable"]);
+export type AutomationFailureKind = z.infer<typeof automationFailureKindSchema>;
+export const automationPauseReasonSchema = z.enum([
+  "failures",
+  "sign_in",
+  "archived",
+  "outage",
+  "project_deleted",
+  "thread_deleted",
+]);
+export type AutomationPauseReason = z.infer<typeof automationPauseReasonSchema>;
+export const automationPauseSchema = z
+  .object({
+    reason: automationPauseReasonSchema,
+    failures: z.number().int().min(0).optional(),
+    providerId: z.string().min(1).optional(),
+    retryAt: z.number().int().nullable().optional(),
+  })
+  .strict();
+export type AutomationPause = z.infer<typeof automationPauseSchema>;
 export const automationRunTriggerSchema = z.enum([
   "schedule",
   "manual",
@@ -208,32 +228,23 @@ export const repairableAutomationExecutionSchema = z.union([
   legacyEmptyPromptAgentExecutionSchema,
 ]);
 
-function requireExactlyOneScriptSource(
+function requireCreateScriptSource(
   exec: z.infer<typeof automationExecutionSchema>,
   ctx: z.RefinementCtx,
 ): void {
-  if (
-    exec.mode === "script" &&
-    (exec.script != null) === (exec.scriptFile != null)
-  ) {
+  if (exec.mode === "script" && exec.script === undefined) {
     ctx.addIssue({
       code: "custom",
-      message: "provide exactly one of script | scriptFile",
+      message: "script content is required",
       path: ["script"],
     });
   }
 }
 
-const automationExecutionRequestSchema = automationExecutionSchema.superRefine(
-  requireExactlyOneScriptSource,
-);
+const automationCreateExecutionRequestSchema =
+  automationExecutionSchema.superRefine(requireCreateScriptSource);
 
-const automationResponseExecutionSchema = z.discriminatedUnion("mode", [
-  automationAgentExecutionSchema,
-  automationScriptExecutionSchema
-    .extend({ storedScriptPath: z.string().min(1).optional() })
-    .strict(),
-]);
+const automationResponseExecutionSchema = automationExecutionSchema;
 
 const agentExecutionTargetSchema = z.discriminatedUnion("type", [
   z
@@ -299,6 +310,7 @@ export const automationResponseSchema = z
     lastRunStatus: automationRunStatusSchema.nullable(),
     lastRunThreadId: z.string().min(1).nullable(),
     lastError: z.string().nullable(),
+    pause: automationPauseSchema.nullable().optional(),
     createdAt: z.number(),
     updatedAt: z.number(),
     /** A webhook loop's secret URL, only when it is created or replaced: the website keeps just its hash. */
@@ -374,7 +386,7 @@ export const createAutomationInputSchema = z
     name: z.string().min(1).max(AUTOMATION_NAME_MAX_LENGTH),
     enabled: z.boolean().default(true),
     trigger: automationTriggerSchema,
-    execution: automationExecutionRequestSchema,
+    execution: automationCreateExecutionRequestSchema,
     origin: automationOriginSchema,
     createdByThreadId: z.string().min(1).optional(),
     priority: loopPrioritySchema.optional(),
@@ -391,7 +403,7 @@ export const updateAutomationInputSchema = z
     automationId: z.string().min(1),
     name: z.string().min(1).max(AUTOMATION_NAME_MAX_LENGTH).optional(),
     trigger: automationTriggerSchema.optional(),
-    execution: automationExecutionRequestSchema.optional(),
+    execution: automationExecutionSchema.optional(),
     agent: agentExecutionUpdateSchema.optional(),
     priority: loopPrioritySchema.optional(),
   })

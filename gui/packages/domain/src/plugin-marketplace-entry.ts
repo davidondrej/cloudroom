@@ -153,6 +153,7 @@ export const marketplaceEntryV2Schema = z.object({
   publishedAt: marketplaceDateTimeSchema.optional(),
   updatedAt: marketplaceDateTimeSchema.optional(),
   tags: z.array(z.string().max(32).regex(TAG_PATTERN)).max(10).optional(),
+  minPluginSdk: semverRangeV2Schema.optional(),
   author: marketplaceAuthorSchema(),
   source: marketplaceSourceSchema(),
 });

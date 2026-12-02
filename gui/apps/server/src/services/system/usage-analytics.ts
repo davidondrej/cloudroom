@@ -156,6 +156,11 @@ const allTokens = (use: TokenUse) => use.written + use.read + use.cached;
 
 /** Month-level token totals from each thread's running totals. Returns null when no tokens were reported. */
 export function tokenTotals(db: DbQueryConnection, range: Range): TokenUse | null {
+  return tokenTotalsDetailed(db, range).totals;
+}
+
+/** Total tokens in `range`, plus written (output) tokens per day index of `range`. */
+export function tokenTotalsDetailed(db: DbQueryConnection, range: Range): { totals: TokenUse | null; dailyWritten: number[] } {
   const rows = db.all<Pick<TokenRow, "thread" | "at" | "provider" | "output" | "input" | "cacheRead" | "cacheWrite">>(sql`
     SELECT e.thread_id AS thread, e.created_at AS at, t.provider_id AS provider,
       json_extract(e.data, '$.tokenUsage.total.outputTokens') AS output,
@@ -169,6 +174,7 @@ export function tokenTotals(db: DbQueryConnection, range: Range): TokenUse | nul
     ORDER BY e.thread_id, e.sequence
   `);
   const sum = noTokens();
+  const dailyWritten = zeros(range.days);
   let thread = "", last = noTokens();
   for (const row of rows) {
     if (row.thread !== thread) { thread = row.thread; last = noTokens(); }
@@ -177,12 +183,15 @@ export function tokenTotals(db: DbQueryConnection, range: Range): TokenUse | nul
     const total = { written: row.output ?? 0, read: row.provider === "codex" ? input - cacheRead : input + (row.cacheWrite ?? 0), cached: cacheRead };
     const base = total.written >= last.written ? last : noTokens();
     last = total;
-    if (dayOf(range, row.at) < 0) continue;
-    sum.written += Math.max(0, total.written - base.written);
+    const day = dayOf(range, row.at);
+    if (day < 0) continue;
+    const written = Math.max(0, total.written - base.written);
+    sum.written += written;
     sum.read += Math.max(0, total.read - base.read);
     sum.cached += Math.max(0, total.cached - base.cached);
+    dailyWritten[day]! += written;
   }
-  return allTokens(sum) > 0 ? sum : null;
+  return { totals: allTokens(sum) > 0 ? sum : null, dailyWritten };
 }
 
 /**

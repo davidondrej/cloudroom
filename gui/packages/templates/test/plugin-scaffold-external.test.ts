@@ -23,7 +23,11 @@ import {
   expect,
   it,
 } from "vitest";
-import { PLUGIN_SDK_NPM_VERSION, PLUGIN_SDK_VERSION } from "@cloudroom/domain";
+import {
+  PLUGIN_SDK_NPM_VERSION,
+  PLUGIN_SDK_PACKAGE_NAME,
+  PLUGIN_SDK_VERSION,
+} from "@cloudroom/domain";
 import { scaffoldPlugin } from "../src/plugin-scaffold.js";
 
 const execFileAsync = promisify(execFile);
@@ -54,7 +58,7 @@ const EXTERNAL_DEPENDENCIES = [
 
 const BACKEND_TEST = `
 import { describe, expect, it } from "vitest";
-import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
+import { createFakePluginHost } from "@cloudroom-dev/plugin-sdk/testing";
 import plugin from "./server";
 
 describe("scaffold backend", () => {
@@ -89,7 +93,7 @@ const FRONTEND_TEST = `
 // @vitest-environment jsdom
 import { fireEvent } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { loadPluginApp, renderSlot } from "@cloudroom/plugin-sdk/testing/app";
+import { loadPluginApp, renderSlot } from "@cloudroom-dev/plugin-sdk/testing/app";
 
 describe("scaffold frontend", () => {
   it("loads and renders the Example todos page through the packed harness", async () => {
@@ -144,7 +148,7 @@ export default defineConfig({
 `;
 
 const REPRESENTATIVE_SERVER = `
-import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { z } from "zod";
 
 export const rpcContract = defineRpcContract({
@@ -198,7 +202,7 @@ export default function plugin(bb: RoomPluginApi) {
 `;
 
 const REPRESENTATIVE_APP = `
-import { definePluginApp, useRpc } from "@cloudroom/plugin-sdk/app";
+import { definePluginApp, useRpc } from "@cloudroom-dev/plugin-sdk/app";
 import type { rpcContract } from "./server";
 
 function Panel() {
@@ -247,8 +251,8 @@ async function linkExternalDependencies(targetDir: string): Promise<void> {
 async function packPluginSdk(packDir: string): Promise<string> {
   await mkdir(packDir, { recursive: true });
   await execFileAsync(
-    "npm",
-    ["pack", "--silent", "--ignore-scripts", "--pack-destination", packDir],
+    process.execPath,
+    [join(pluginSdkRoot, "scripts", "pack-cloudroom-sdk.mjs"), "--pack", packDir],
     {
       cwd: pluginSdkRoot,
     },
@@ -285,7 +289,7 @@ async function scaffoldSdkPin(targetDir: string): Promise<string | undefined> {
   const manifest = JSON.parse(
     await readFile(join(targetDir, "package.json"), "utf8"),
   ) as { devDependencies?: Record<string, string> };
-  return manifest.devDependencies?.["@cloudroom/plugin-sdk"];
+  return manifest.devDependencies?.[PLUGIN_SDK_PACKAGE_NAME];
 }
 
 async function includeTestsInTypecheck(targetDir: string): Promise<void> {
@@ -395,7 +399,7 @@ describe("external plugin scaffold types", () => {
         join(
           targetDir,
           "node_modules",
-          "@cloudroom",
+          "@cloudroom-dev",
           "plugin-sdk",
           "bundled-types",
           "room-plugin-sdk.d.ts",
@@ -435,13 +439,13 @@ describe("external plugin scaffold types", () => {
     await writeFile(join(backendDir, "server.test.ts"), BACKEND_TEST);
     await includeTestsInTypecheck(backendDir);
 
-    expect(await readdir(join(backendDir, "node_modules", "@cloudroom"))).toEqual([
-      "plugin-sdk",
-    ]);
+    expect(
+      await readdir(join(backendDir, "node_modules", "@cloudroom-dev")),
+    ).toEqual(["plugin-sdk"]);
     const installedSdk = join(
       backendDir,
       "node_modules",
-      "@cloudroom",
+      "@cloudroom-dev",
       "plugin-sdk",
     );
     const installedManifest = JSON.parse(
@@ -475,9 +479,11 @@ describe("external plugin scaffold types", () => {
         "utf8",
       );
       const roomImports = [
-        ...declarations.matchAll(/from ['"](@cloudroom\/[^'"]+)['"]/gu),
+        ...declarations.matchAll(
+          /from ['"](@(?:cloudroom-dev|cloudroom|get-bb|bb)\/[^'"]+)['"]/gu,
+        ),
       ].map((match) => match[1]);
-      expect(new Set(roomImports)).toEqual(new Set(["@cloudroom/plugin-sdk"]));
+      expect(new Set(roomImports)).toEqual(new Set([PLUGIN_SDK_PACKAGE_NAME]));
       expect(declarations).not.toContain("@cloudroom/sdk");
       expect(declarations).not.toContain("@cloudroom/server-contract");
     }

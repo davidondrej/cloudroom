@@ -11,6 +11,7 @@ import type { ProjectResponse } from "@cloudroom/server-contract";
 import { useRouteState } from "@/hooks/useRouteState";
 import {
   useAddLocalProjectSource,
+  useDeleteProject,
   useSetProjectHidden,
   useUpdateProject,
 } from "@/hooks/mutations/project-mutations";
@@ -21,6 +22,7 @@ import {
 } from "@/hooks/useLocalPathPicker";
 import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
 import {
+  ProjectDeleteDialog,
   ProjectHideDialog,
   type ProjectDeleteDialogTarget,
 } from "@/components/dialogs/ProjectDeleteDialog";
@@ -34,6 +36,7 @@ import { getRootComposeRoutePath } from "@/lib/route-paths";
 interface ProjectActionsContextValue {
   requestRename: (project: ProjectResponse) => void;
   requestHide: (project: ProjectResponse) => void;
+  requestDelete: (project: ProjectResponse) => void;
   requestAddLocalPath: (project: ProjectResponse) => void;
 }
 
@@ -64,15 +67,20 @@ export function ProjectActionsProvider({
   const updateProject = useUpdateProject();
   const setProjectHidden = useSetProjectHidden();
   const addLocalSource = useAddLocalProjectSource();
+  const deleteProject = useDeleteProject();
   const { mutate: updateProjectMutate } = updateProject;
   const { mutate: setProjectHiddenMutate } = setProjectHidden;
   const { mutate: addLocalSourceMutate } = addLocalSource;
+  const { mutate: deleteProjectMutate, reset: resetDeleteProject } =
+    deleteProject;
 
   const renameDialog = useDialogState<ProjectRenameDialogTarget>();
   const hideDialog = useDialogState<ProjectDeleteDialogTarget>();
+  const deleteDialog = useDialogState<ProjectDeleteDialogTarget>();
 
   const { onClose: closeRenameDialog, onOpen: openRenameDialog } = renameDialog;
   const { onClose: closeHideDialog, onOpen: openHideDialog } = hideDialog;
+  const { onClose: closeDeleteDialog, onOpen: openDeleteDialog } = deleteDialog;
 
   const addLocalSourceSubmit = useCallback(
     ({ path, hostId, target, closeDialog }: LocalPathSubmitParams) => {
@@ -113,6 +121,19 @@ export function ProjectActionsProvider({
     [openHideDialog],
   );
 
+  // Hide and delete both drop the project from the sidebar; leave its page if it is open.
+  const forgetProject = useCallback(
+    (projectId: string) => {
+      setCollapsedProjectIdList((current) =>
+        current.filter((id) => id !== projectId),
+      );
+      if (routeProjectId === projectId) {
+        navigate(getRootComposeRoutePath(), { replace: true });
+      }
+    },
+    [navigate, routeProjectId, setCollapsedProjectIdList],
+  );
+
   const confirmHide = useCallback(
     (projectId: string) => {
       setProjectHiddenMutate(
@@ -120,23 +141,32 @@ export function ProjectActionsProvider({
         {
           onSuccess: () => {
             closeHideDialog();
-            setCollapsedProjectIdList((current) =>
-              current.filter((id) => id !== projectId),
-            );
-            if (routeProjectId === projectId) {
-              navigate(getRootComposeRoutePath(), { replace: true });
-            }
+            forgetProject(projectId);
           },
         },
       );
     },
-    [
-      closeHideDialog,
-      setProjectHiddenMutate,
-      navigate,
-      routeProjectId,
-      setCollapsedProjectIdList,
-    ],
+    [closeHideDialog, setProjectHiddenMutate, forgetProject],
+  );
+
+  const requestDelete = useCallback(
+    (project: ProjectResponse) => {
+      resetDeleteProject();
+      openDeleteDialog({ id: project.id, name: project.name });
+    },
+    [openDeleteDialog, resetDeleteProject],
+  );
+
+  const confirmDelete = useCallback(
+    (projectId: string) => {
+      deleteProjectMutate(projectId, {
+        onSuccess: () => {
+          closeDeleteDialog();
+          forgetProject(projectId);
+        },
+      });
+    },
+    [closeDeleteDialog, deleteProjectMutate, forgetProject],
   );
 
   const requestAddLocalPath = useCallback(
@@ -154,9 +184,10 @@ export function ProjectActionsProvider({
     () => ({
       requestRename,
       requestHide,
+      requestDelete,
       requestAddLocalPath,
     }),
-    [requestRename, requestHide, requestAddLocalPath],
+    [requestRename, requestHide, requestDelete, requestAddLocalPath],
   );
 
   return (
@@ -173,6 +204,15 @@ export function ProjectActionsProvider({
         pending={setProjectHidden.isPending}
         onOpenChange={hideDialog.onOpenChange}
         onHide={confirmHide}
+      />
+      <ProjectDeleteDialog
+        target={deleteDialog.target}
+        pending={deleteProject.isPending}
+        onOpenChange={(open) => {
+          if (!open && deleteProject.isPending) return;
+          deleteDialog.onOpenChange(open);
+        }}
+        onDelete={confirmDelete}
       />
       <ProjectPathDialog
         target={addLocalSourcePicker.projectPathDialog.target}

@@ -14,6 +14,9 @@ import { isSecureOrLoopbackUrl } from "@cloudroom/config/loopback";
 import { mutateManagedJsonFile } from "@cloudroom/config/managed-json-file";
 import { z } from "zod";
 
+/** Folders under the home directory that hold one data folder per enrollment; `.bb-machines` is the legacy name. */
+export const MACHINE_DATA_ROOTS = [".cloudroom-machines", ".bb-machines"] as const;
+
 export interface MachineEnrollmentOptions {
   bootstrapFile?: string;
 }
@@ -184,8 +187,7 @@ function resolveEnrollmentDir(
   }
   if (
     platform === "darwin" &&
-    dirname(dataDir) !== resolve(home, ".cloudroom-machines") &&
-    dirname(dataDir) !== resolve(home, ".bb-machines")
+    !MACHINE_DATA_ROOTS.some((root) => dirname(dataDir) === resolve(home, root))
   ) {
     throw new Error(
       "On macOS, machine enrollment needs a data directory inside ~/.cloudroom-machines, where Read-only Mac access hides its keys",

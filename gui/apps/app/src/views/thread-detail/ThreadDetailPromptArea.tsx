@@ -32,7 +32,7 @@ import {
 import { createPortal } from "react-dom";
 import { useIsMutating, useMutationState, useQueryClient } from "@tanstack/react-query";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
-import { CloudDiskNotice, ContinueFromCopyButton } from "@/components/CloudUsageLimitNotice";
+import { CloudDiskNotice, CloudRestoreNotice, ContinueFromCopyButton } from "@/components/CloudUsageLimitNotice";
 import { VpsThreadNotice } from "@/components/VpsThreadNotice";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import type { ThreadContextWindowActions } from "@/components/thread/timeline";
@@ -46,7 +46,8 @@ import {
   usePromptSuggestion,
   type PromptSuggestionAction,
 } from "@/components/promptbox/usePromptSuggestion";
-import { PERSONAL_PROJECT_ID, isBackgroundCommandTaskType } from "@cloudroom/domain";
+import { PERSONAL_PROJECT_ID, cloudGitEnvironmentId, isBackgroundCommandTaskType } from "@cloudroom/domain";
+import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import type {
   ReasoningLevel,
   PendingInteraction,
@@ -1053,13 +1054,14 @@ export function ThreadDetailPromptArea({
     providerId: pendingSwitch?.providerId ?? thread.providerId,
     execution: followUpExecutionSelection,
   });
-  // Cloud asks Core whether the agent can compact. A fresh thread reuses this
+  // Cloud checks Core's per-harness compact capability so unsupported harnesses
+  // don't show a button that fails with 409. A fresh thread reuses this
   // thread's folder, which only Local threads can share. A child stays put:
   // its parent waits for a report from this thread.
-  const canCompact =
-    isCloud ||
-    providers.find((provider) => provider.id === thread.providerId)
-      ?.capabilities.supportsManualCompaction === true;
+  const canCompact = isCloud
+    ? cloudFeatureSupported(cloudConnection.data, thread.providerId, "compact")
+    : providers.find((provider) => provider.id === thread.providerId)
+        ?.capabilities.supportsManualCompaction === true;
   const canStartFreshThread =
     !isCloud &&
     thread.parentThreadId === null &&
@@ -1478,11 +1480,28 @@ export function ThreadDetailPromptArea({
 
   const handleToggleBannerSection = useCallback(
     (section: ThreadPromptContextBannerExpandedSection | null) => {
-      setExpandedBannerSection((previous) =>
-        previous === section ? null : section,
-      );
+      const next = expandedBannerSection === section ? null : section;
+      setExpandedBannerSection(next);
+      if (next === "git") {
+        const environmentId =
+          !thread.environmentId && thread.executionTarget === "cloud"
+            ? cloudGitEnvironmentId(thread.id)
+            : thread.environmentId;
+        if (environmentId) {
+          invalidateEnvironmentWorkspaceStateQueries({
+            environmentId,
+            queryClient,
+          });
+        }
+      }
     },
-    [],
+    [
+      expandedBannerSection,
+      queryClient,
+      thread.environmentId,
+      thread.executionTarget,
+      thread.id,
+    ],
   );
   const isUnarchiveCurrentThreadPending =
     unarchiveThread.isPending && unarchiveThread.variables?.id === thread.id;
@@ -2418,8 +2437,9 @@ export function ThreadDetailPromptArea({
     return () => { window.clearTimeout(timer); setCloudReconnectingLong(false); };
   }, [cloudReconnectingNow]);
   // A server restarting (or full) shows the website's words at once: the thread waits, nothing failed.
-  const cloudWaiting = cloudError ? null : cloudState.data?.waiting ?? null;
-  const cloudReconnecting = Boolean(cloudWaiting) || (cloudReconnectingNow && cloudReconnectingLong);
+  const cloudRestore = cloudError ? null : cloudState.data?.restore ?? null;
+  const cloudWaiting = cloudError || cloudRestore ? null : cloudState.data?.waiting ?? null;
+  const cloudReconnecting = Boolean(cloudWaiting) || (!cloudRestore && cloudReconnectingNow && cloudReconnectingLong);
   const vpsNotice = cloudState.data?.vps || cloudState.data?.move ? <VpsThreadNotice threadId={thread.id} move={cloudState.data.move} outOfMemory={cloudState.data.outOfMemory} /> : null;
   const cloudLimitNotice = isCloud && !shouldHideComposer ? cloudState.data?.usageLimit ? null : cloudState.data?.disk ? <><CloudDiskNotice threadId={thread.id} disk={cloudState.data.disk} vps={cloudState.data.vps} />{vpsNotice}</> : vpsNotice : null;
   const cloudFixPrompt = cloudError || cloudState.data?.failedStart ? cloudThreadFixPrompt(thread.id, thread.providerId, cloudError) : null;
@@ -2427,17 +2447,22 @@ export function ThreadDetailPromptArea({
   const cloudStatusDismissed = dismissedCloudStatus === cloudStatusKey;
   const cloudWaitingLink = cloudWaiting ? splitUpgradeLink(cloudWaiting) : null;
   const cloudErrorLink = cloudError ? splitUpgradeLink(plainError(cloudError)) : null;
+  const cloudRestoreCard = cloudRestore ? <CloudRestoreNotice restore={cloudRestore} /> : null;
   const cloudReconnectingPill = cloudReconnecting ? (
-    <div className="flex min-w-0 max-w-full items-center gap-2 justify-self-center rounded-full border border-border bg-background px-3 py-1 text-xs text-muted-foreground">
-      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-warning" />
-      <span role="status" className="flex min-w-0 items-center gap-2">{cloudOffline && <><span className="text-foreground">Offline</span><span aria-hidden>·</span></>}<span className="truncate" title={cloudWaitingLink?.text ?? undefined}>{cloudWaitingLink?.text ?? "Reconnecting…"}</span></span>
-      {!cloudWaiting && <><span aria-hidden>·</span>
-      <button type="button" className="underline underline-offset-2 hover:text-foreground disabled:opacity-50" disabled={cloudState.isFetching} onClick={() => void cloudState.refetch()}>Retry</button></>}
-      {cloudWaitingLink?.hasLink && <><span aria-hidden>·</span><button type="button" className="shrink-0 font-medium text-foreground underline underline-offset-2 hover:text-primary" onClick={() => openUpgrade("limit_link")}>Upgrade</button></>}
-      {cloudWaiting && cloudState.data?.fromCopy && <><span aria-hidden>·</span><ContinueFromCopyButton threadId={thread.id} /></>}
-    </div>
+    <CloudReconnectingPill
+      cloudOffline={cloudOffline}
+      waitingText={cloudWaitingLink?.text ?? null}
+      showRetry={!cloudWaiting}
+      hasUpgradeLink={Boolean(cloudWaitingLink?.hasLink)}
+      showContinueFromCopy={Boolean(cloudWaiting && cloudState.data?.fromCopy)}
+      threadId={thread.id}
+      isFetching={cloudState.isFetching}
+      onRetry={() => void cloudState.refetch()}
+      onUpgrade={() => openUpgrade("limit_link")}
+    />
   ) : null;
-  const cloudNotice = cloudLimitNotice ?? (isCloud && !remoteDisconnected && !shouldHideComposer && !loginRow && !cloudState.data?.usageLimit && (cloudError || cloudReconnecting || cloudState.data?.failedStart) ? (<>
+  const cloudNotice = cloudLimitNotice ?? (isCloud && !remoteDisconnected && !shouldHideComposer && !loginRow && !cloudState.data?.usageLimit && (cloudError || cloudRestore || cloudReconnecting || cloudState.data?.failedStart) ? (<>
+    {cloudRestoreCard}
     {cloudReconnectingPill}
     {cloudFixPrompt && !cloudStatusDismissed && <div role="alert" aria-label="Cloud thread status" className="flex min-w-0 max-w-full items-center gap-2 justify-self-center rounded-full border border-border bg-background py-1 pl-3 pr-1.5 text-xs text-muted-foreground">
       <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-destructive" />
@@ -2518,5 +2543,152 @@ export function ThreadDetailPromptArea({
       {sentMessageEditorPortal}
       {bottomContent}
     </PromptDraftContextsContext.Provider>
+  );
+}
+
+const CLOUD_RETRY_SPIN_MIN_MS = 600;
+const CLOUD_RETRY_PULSE_MS = 760;
+
+function CloudReconnectingPill({
+  cloudOffline,
+  waitingText,
+  showRetry,
+  hasUpgradeLink,
+  showContinueFromCopy,
+  threadId,
+  isFetching,
+  onRetry,
+  onUpgrade,
+}: {
+  cloudOffline: boolean;
+  waitingText: string | null;
+  showRetry: boolean;
+  hasUpgradeLink: boolean;
+  showContinueFromCopy: boolean;
+  threadId: string;
+  isFetching: boolean;
+  onRetry: () => void;
+  onUpgrade: () => void;
+}) {
+  const [pulseKey, setPulseKey] = useState(0);
+  const [pulseActive, setPulseActive] = useState(false);
+  const [spinHold, setSpinHold] = useState(false);
+  const timersRef = useRef<{ pulse: number | null; spin: number | null }>({
+    pulse: null,
+    spin: null,
+  });
+
+  useEffect(
+    () => () => {
+      if (timersRef.current.pulse !== null)
+        window.clearTimeout(timersRef.current.pulse);
+      if (timersRef.current.spin !== null)
+        window.clearTimeout(timersRef.current.spin);
+    },
+    [],
+  );
+
+  const retrying = isFetching || spinHold;
+
+  const handleRetry = () => {
+    if (isFetching) return;
+    if (timersRef.current.pulse !== null)
+      window.clearTimeout(timersRef.current.pulse);
+    if (timersRef.current.spin !== null)
+      window.clearTimeout(timersRef.current.spin);
+    setPulseKey((key) => key + 1);
+    setPulseActive(true);
+    setSpinHold(true);
+    timersRef.current.spin = window.setTimeout(() => {
+      timersRef.current.spin = null;
+      setSpinHold(false);
+    }, CLOUD_RETRY_SPIN_MIN_MS);
+    timersRef.current.pulse = window.setTimeout(() => {
+      timersRef.current.pulse = null;
+      setPulseActive(false);
+    }, CLOUD_RETRY_PULSE_MS);
+    onRetry();
+  };
+
+  return (
+    <div className="relative isolate flex min-w-0 max-w-full items-center justify-self-center overflow-hidden rounded-full border border-border bg-background text-xs text-muted-foreground">
+      {pulseActive && (
+        <span
+          key={`wave-${pulseKey}`}
+          aria-hidden
+          className="cloud-retry-wave pointer-events-none absolute inset-0 z-0"
+        />
+      )}
+      <div
+        className={`relative z-10 flex min-w-0 items-center gap-2 py-1 pl-3 ${showRetry ? "pr-2.5" : "pr-3"}`}
+      >
+        <span className="relative flex size-1.5 shrink-0 items-center justify-center">
+          {pulseActive && (
+            <span
+              key={`ping-${pulseKey}`}
+              aria-hidden
+              className="cloud-retry-dot-ping pointer-events-none absolute inset-0 rounded-full bg-warning"
+            />
+          )}
+          <span
+            key={pulseActive ? `dot-${pulseKey}` : "dot-rest"}
+            aria-hidden
+            className={`size-1.5 rounded-full bg-warning${pulseActive ? " cloud-retry-dot-flash" : ""}`}
+          />
+        </span>
+        <span role="status" className="flex min-w-0 items-center gap-2">
+          {cloudOffline && (
+            <>
+              <span className="text-foreground">Offline</span>
+              <span aria-hidden>·</span>
+            </>
+          )}
+          <span className="truncate" title={waitingText ?? undefined}>
+            {waitingText ?? "Reconnecting…"}
+          </span>
+        </span>
+        {hasUpgradeLink && (
+          <>
+            <span aria-hidden>·</span>
+            <button
+              type="button"
+              className="shrink-0 cursor-pointer font-medium text-foreground underline underline-offset-2 hover:text-primary"
+              onClick={onUpgrade}
+            >
+              Upgrade
+            </button>
+          </>
+        )}
+        {showContinueFromCopy && (
+          <>
+            <span aria-hidden>·</span>
+            <ContinueFromCopyButton threadId={threadId} />
+          </>
+        )}
+      </div>
+      {showRetry && (
+        <button
+          type="button"
+          data-retrying={retrying ? "true" : "false"}
+          aria-busy={retrying}
+          aria-disabled={isFetching}
+          onClick={handleRetry}
+          className="cloud-retry-cap relative z-10 inline-flex shrink-0 cursor-pointer items-center gap-1.5 self-stretch overflow-hidden rounded-r-full border-l border-border py-1 pl-2.5 pr-3 text-xs font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span
+            aria-hidden
+            className="cloud-retry-sheen pointer-events-none absolute inset-y-0 left-0 w-10 opacity-0"
+          />
+          <span className="cloud-retry-cap-inner relative z-10 inline-flex items-center gap-1.5">
+            <Icon
+              name="RotateCcw"
+              aria-hidden
+              className="cloud-retry-icon size-3 shrink-0"
+            />
+            <span>Retry</span>
+          </span>
+        </button>
+      )}
+    </div>
   );
 }

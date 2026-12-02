@@ -16,6 +16,7 @@ import {
   validatePluginBuildManifest,
 } from "./plugin-manifest.js";
 import {
+  CLOUDROOM_PLUGIN_SDK_PACKAGE_NAME,
   describeUnresolvedSdkImport,
   LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
   LEGACY_PLUGIN_SDK_PACKAGE_NAME,
@@ -32,11 +33,13 @@ const NS_HOST_FALLBACK = "room-host-sdk-fallback";
 const STAGE_PREFIX = ".host-stage-";
 const STALE_STAGE_MS = 3_600_000;
 const SDK_ROOT_SPECS = [
+  CLOUDROOM_PLUGIN_SDK_PACKAGE_NAME,
   PLUGIN_SDK_PACKAGE_NAME,
   LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
   LEGACY_PLUGIN_SDK_PACKAGE_NAME,
 ] as const;
 const HOST_FALLBACK_SPECS = [
+  `${CLOUDROOM_PLUGIN_SDK_PACKAGE_NAME}/host`,
   `${PLUGIN_SDK_PACKAGE_NAME}/host`,
   `${LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME}/host`,
   `${LEGACY_PLUGIN_SDK_PACKAGE_NAME}/host`,

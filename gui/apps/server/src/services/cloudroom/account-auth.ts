@@ -34,7 +34,7 @@ import {
 } from "./sandboxes.js";
 import { cliPlace, reportAgentConnect } from "./setup-telemetry.js";
 import { binding, bindings, stampBindings } from "./store.js";
-import { cloudSkills, copyLogins, importCodexLogin, importPiLogin, macPiSetup, markLogin, setCopyMacLogin, skillInCloud, stopSync } from "./sync.js";
+import { cloudSkills, copyLogins, importCodexLogin, importPiLogin, macPiSetup, markLogin, setCloudSkills, setCopyMacLogin, skillInCloud, stopSync, withCloudSkillChange } from "./sync.js";
 
 export interface AuthHooks {
   start: () => void;
@@ -53,13 +53,20 @@ export class CloudAccountAuth {
   /** The Mac Codex login last resent after a Cloud refusal: each one is tried once, then only a new sign-in helps. */
   private codexTried: string | null = null;
   private healingCodex = false;
+  private skillSyncTimer: ReturnType<typeof setTimeout> | null = null;
   /** A Codex sign-in started here on the cloud VM (not a sandbox), so the status that sees it connected resumes. */
   private codexSigningIn = false;
   private loopLogins: { at: number; counts: Partial<Record<CloudLoginProvider, number>> } | null = null;
 
   constructor(private readonly rt: CloudRuntime, private readonly hooks: AuthHooks) {}
 
-  resetOnStop(): void { this.claudeConnected = null; }
+  resetOnStop(): void {
+    this.claudeConnected = null;
+    if (this.skillSyncTimer) {
+      clearTimeout(this.skillSyncTimer);
+      this.skillSyncTimer = null;
+    }
+  }
 
   async beforeWake(): Promise<void> {
     void this.uploadMacConfig();
@@ -189,6 +196,35 @@ export class CloudAccountAuth {
       this.rt.sandboxes.copyMacConfig(skillInCloud(await cloudSkills(this.rt.host.deps))).catch((error) => this.rt.host.warn("Skills could not be copied to cloud sandboxes", error)),
       this.rt.sandboxes.refreshMacMcp().catch((error) => this.rt.host.warn("MCP servers could not be copied to cloud sandboxes", error)),
     ]);
+  }
+
+  /** Enables a newly added skill for Cloud and schedules a debounced push to awake sandboxes.
+   *  Returns the owning computer name when another computer owns Cloud skills for this account. */
+  async syncSkillNow(name: string): Promise<{ skippedOwner: string | null }> {
+    if (!await this.rt.sandboxMode() || await this.devProdSyncBlocked()) {
+      return { skippedOwner: null };
+    }
+    const owner = this.rt.sandboxes.configOwner;
+    const me = await this.rt.sandboxes.computerIdentity();
+    if (owner && me && owner.id !== me.id) {
+      return { skippedOwner: owner.name };
+    }
+    await withCloudSkillChange(async () => {
+      const current = await cloudSkills(this.rt.host.deps);
+      if (!skillInCloud(current)(name)) {
+        current.chosen[name] = true;
+        await setCloudSkills(this.rt.host.deps, current);
+      }
+    });
+    if (this.skillSyncTimer) clearTimeout(this.skillSyncTimer);
+    this.skillSyncTimer = setTimeout(() => {
+      this.skillSyncTimer = null;
+      void cloudSkills(this.rt.host.deps)
+        .then((choice) => this.rt.sandboxes.copyMacConfig(skillInCloud(choice), true))
+        .catch((error: unknown) => this.rt.host.warn("Added skill could not be copied to cloud sandboxes", error));
+    }, 2_000);
+    this.skillSyncTimer.unref?.();
+    return { skippedOwner: null };
   }
 
   /** Copies logins both ways when the user allowed it (ADRs 0130, 0175), and the DeepAPI key to this Mac
@@ -461,7 +497,7 @@ export class CloudAccountAuth {
         if (account) throw new ApiError(409, "codex_account_rejected", `Cloud uses your Codex account ${account}. Sign in to it again with Add in Settings → Agents → Codex, or pick This ${COMPUTER_TITLE} there.`);
         if (await copyLogins(this.rt.host.deps) !== true) {
           reportAgentConnect("codex", "failed", { code: "copy_logins_off" });
-          throw new ApiError(409, "codex_auth_unsupported", `Cloud sandboxes use this ${COMPUTER}'s Codex login. Turn on "Auth my agents in the cloud automatically" in Settings → Cloud, then try again.`);
+          throw new ApiError(409, "codex_auth_unsupported", `Cloud sandboxes use this ${COMPUTER}'s Codex login. Turn on "Auth my agents in the cloud automatically" in Settings → Cloud environment, then try again.`);
         }
         // Cloud lacks the login or refused it: resend this Mac's working one (once per login). Otherwise sign in on this
         // Mac first, then the next status check copies the new login.

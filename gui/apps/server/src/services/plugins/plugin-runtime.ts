@@ -113,6 +113,7 @@ const pluginSdkRuntimePath = join(
   dirname(fileURLToPath(import.meta.url)),
   "plugin-sdk-runtime.js",
 );
+const CLOUDROOM_PLUGIN_SDK_SPECIFIER = "@cloudroom-dev/plugin-sdk";
 const PLUGIN_SDK_SPECIFIER = "@cloudroom/plugin-sdk";
 
 const LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER = "@get-bb/plugin-sdk";
@@ -120,6 +121,7 @@ const LEGACY_PLUGIN_SDK_SPECIFIER = "@bb/plugin-sdk";
 
 function isPluginSdkSpecifier(specifier: string): boolean {
   return (
+    specifier === CLOUDROOM_PLUGIN_SDK_SPECIFIER ||
     specifier === PLUGIN_SDK_SPECIFIER ||
     specifier === LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER ||
     specifier === LEGACY_PLUGIN_SDK_SPECIFIER
@@ -150,6 +152,7 @@ async function hashFile(
 
 export function pluginSdkAliasFor(runtimePath: string): Record<string, string> {
   return {
+    [CLOUDROOM_PLUGIN_SDK_SPECIFIER]: runtimePath,
     [PLUGIN_SDK_SPECIFIER]: runtimePath,
     [LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER]: runtimePath,
     [LEGACY_PLUGIN_SDK_SPECIFIER]: runtimePath,
@@ -206,11 +209,15 @@ function registerMutableRootHooks(): void {
           : nextResolve("zod", { ...context, parentURL: import.meta.url });
       }
       if (
-        pluginSdkRuntimeUrl !== null &&
         isPluginSdkSpecifier(specifier) &&
         mutableRootFor(context.parentURL ?? "") !== undefined
       ) {
-        return { url: pluginSdkRuntimeUrl, shortCircuit: true };
+        return pluginSdkRuntimeUrl !== null
+          ? { url: pluginSdkRuntimeUrl, shortCircuit: true }
+          : nextResolve(PLUGIN_SDK_SPECIFIER, {
+              ...context,
+              parentURL: import.meta.url,
+            });
       }
       const resolved = nextResolve(specifier, context);
       if (mutableRoots.size === 0) return resolved;

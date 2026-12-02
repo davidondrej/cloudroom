@@ -11,11 +11,13 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative } from "node:path";
+import { PLUGIN_SDK_PACKAGE_NAME } from "@cloudroom/domain";
 import { compare as semverCompare, minVersion } from "@cloudroom/domain/semver";
 import { PLUGIN_SHIMMED_TYPE_DEPENDENCIES } from "./generated/plugin-starter-files.generated.js";
 import { loadPluginSdkDeclarations } from "./plugin-sdk-dts.js";
 
 const SDK_MAP_PREFIXES = [
+  PLUGIN_SDK_PACKAGE_NAME,
   "@cloudroom/plugin-sdk",
   "@get-bb/plugin-sdk",
   "@bb/plugin-sdk",
@@ -26,7 +28,8 @@ const VENDORED_DTS_NAMES = [
   "bb-plugin-sdk.d.ts",
   "bb-plugin-sdk-app.d.ts",
 ] as const;
-const LEGACY_IMPORT_RE = /(["'])@(?:get-bb|bb)\/plugin-sdk((?:\/[^"'\n]*)?)\1/g;
+const LEGACY_IMPORT_RE =
+  /(["'])@(?:cloudroom|get-bb|bb)\/plugin-sdk((?:\/[^"'\n]*)?)\1/g;
 const IGNORED_DIRS = new Set(["dist", "node_modules", ".git", "types"]);
 const SOURCE_EXTS = [".ts", ".tsx"] as const;
 const MAX_WALK_DEPTH = 12;
@@ -39,6 +42,7 @@ export interface SyncedPluginTypeFile {
 export interface PluginSdkLayout {
   kind: "vendored" | "package";
   pin: string | null;
+  packageName: string | null;
 }
 
 export interface ShimmedTypePinChange {
@@ -184,17 +188,25 @@ function setDepSorted(deps: JsonObj, name: string, version: string): JsonObj {
   return out;
 }
 
-function readSdkPin(pkg: JsonObj): { inDeps: boolean; version: string | null } {
+function readSdkPin(pkg: JsonObj): {
+  packageName: string | null;
+  inDeps: boolean;
+  version: string | null;
+} {
   const deps = asObj(pkg.dependencies);
-  const inDeps =
-    typeof deps["@cloudroom/plugin-sdk"] === "string" ||
-    typeof deps["@get-bb/plugin-sdk"] === "string";
-  for (const field of ["devDependencies", "dependencies"] as const) {
-    const rec = asObj(pkg[field]);
-    const v = rec["@cloudroom/plugin-sdk"] ?? rec["@get-bb/plugin-sdk"];
-    if (typeof v === "string") return { inDeps, version: v };
+  const pkgNames = [
+    PLUGIN_SDK_PACKAGE_NAME,
+    "@cloudroom/plugin-sdk",
+    "@get-bb/plugin-sdk",
+  ] as const;
+  const inDeps = pkgNames.some((name) => typeof deps[name] === "string");
+  for (const name of pkgNames) {
+    for (const field of ["devDependencies", "dependencies"] as const) {
+      const v = asObj(pkg[field])[name];
+      if (typeof v === "string") return { packageName: name, inDeps, version: v };
+    }
   }
-  return { inDeps, version: null };
+  return { packageName: null, inDeps, version: null };
 }
 
 function rangeBelow(range: string | null, target: string): boolean {
@@ -253,7 +265,13 @@ function rewriteShimmedPins(
 async function computeManifestEdit(
   rootDir: string,
   sdkVersion: string,
-  opts: { pin?: string; raiseFloor: boolean; shimmedPolicy: ShimmedPolicy },
+  opts: {
+    pin?: string;
+    legacyPin?: string;
+    preserveLegacyPackage?: boolean;
+    raiseFloor: boolean;
+    shimmedPolicy: ShimmedPolicy;
+  },
 ) {
   const pkgPath = join(rootDir, "package.json");
   await lstatNoSymlink(pkgPath, "package.json");
@@ -280,31 +298,50 @@ async function computeManifestEdit(
   }
 
   const cur = readSdkPin(pkg);
-  const nextVer = opts.pin ?? sdkVersion;
-  const hasLegacySdkKey =
-    typeof asObj(pkg.dependencies)["@get-bb/plugin-sdk"] === "string" ||
-    typeof asObj(pkg.devDependencies)["@get-bb/plugin-sdk"] === "string";
+  const keepLegacyBb =
+    opts.preserveLegacyPackage === true &&
+    cur.packageName === "@get-bb/plugin-sdk";
+  const targetPkg = keepLegacyBb
+    ? "@get-bb/plugin-sdk"
+    : PLUGIN_SDK_PACKAGE_NAME;
+  const nextVer =
+    keepLegacyBb && opts.legacyPin !== undefined
+      ? opts.legacyPin
+      : (opts.pin ?? sdkVersion);
+  const hasWrongSdkKey =
+    cur.packageName !== null && cur.packageName !== targetPkg;
   const pin =
-    cur.version === nextVer && !hasLegacySdkKey
+    cur.version === nextVer && !hasWrongSdkKey
       ? null
       : { from: cur.version, to: nextVer };
   const movedFromDependencies = cur.inDeps;
 
   if (pin !== null || movedFromDependencies) {
     const deps = { ...asObj(pkg.dependencies) };
-    if ("@cloudroom/plugin-sdk" in deps || "@get-bb/plugin-sdk" in deps) {
-      delete deps["@cloudroom/plugin-sdk"];
-      delete deps["@get-bb/plugin-sdk"];
+    let depsTouched = false;
+    for (const k of [
+      PLUGIN_SDK_PACKAGE_NAME,
+      "@cloudroom/plugin-sdk",
+      "@get-bb/plugin-sdk",
+    ]) {
+      if (k in deps) {
+        delete deps[k];
+        depsTouched = true;
+      }
+    }
+    if (depsTouched) {
       if (Object.keys(deps).length === 0) delete pkg.dependencies;
       else pkg.dependencies = deps;
     }
     const devDeps = { ...asObj(pkg.devDependencies) };
-    delete devDeps["@get-bb/plugin-sdk"];
-    pkg.devDependencies = setDepSorted(
-      devDeps,
+    for (const k of [
+      PLUGIN_SDK_PACKAGE_NAME,
       "@cloudroom/plugin-sdk",
-      nextVer,
-    );
+      "@get-bb/plugin-sdk",
+    ]) {
+      if (k !== targetPkg) delete devDeps[k];
+    }
+    pkg.devDependencies = setDepSorted(devDeps, targetPkg, nextVer);
   }
 
   const shimmedTypePins = rewriteShimmedPins(pkg, opts.shimmedPolicy);
@@ -394,7 +431,7 @@ function replaceLegacySpecifiers(src: string): { text: string; count: number } {
   let count = 0;
   const text = src.replace(LEGACY_IMPORT_RE, (_m, q: string, sub: string) => {
     count += 1;
-    return `${q}@cloudroom/plugin-sdk${sub}${q}`;
+    return `${q}${PLUGIN_SDK_PACKAGE_NAME}${sub}${q}`;
   });
   return { text, count };
 }
@@ -475,7 +512,9 @@ export async function resolvePluginSdkLayout(
   rootDir: string,
 ): Promise<PluginSdkLayout> {
   const pkg = await readJsonObj(join(rootDir, "package.json"));
-  const pin = pkg ? readSdkPin(pkg).version : null;
+  const declared = pkg
+    ? readSdkPin(pkg)
+    : { packageName: null, inDeps: false, version: null };
 
   const hasDts =
     (await exists(join(rootDir, "types", "room-plugin-sdk.d.ts"))) ||
@@ -492,21 +531,29 @@ export async function resolvePluginSdkLayout(
   } else {
     const raw = await readFile(tsconfigPath, "utf8").catch(() => "");
     hasPathMap =
+      raw.includes(`"${PLUGIN_SDK_PACKAGE_NAME}`) ||
       raw.includes('"@cloudroom/plugin-sdk') ||
       raw.includes('"@get-bb/plugin-sdk') ||
       raw.includes('"@bb/plugin-sdk');
   }
 
-  return { kind: hasDts || hasPathMap ? "vendored" : "package", pin };
+  return {
+    kind: hasDts || hasPathMap ? "vendored" : "package",
+    pin: declared.version,
+    packageName: declared.packageName,
+  };
 }
 
 export async function setPluginSdkPin(args: {
   rootDir: string;
   sdkVersion: string;
+  legacySdkVersion?: string;
   app: boolean;
   dryRun?: boolean;
 }): Promise<PluginSdkPinChange | null> {
   const plan = await computeManifestEdit(args.rootDir, args.sdkVersion, {
+    legacyPin: args.legacySdkVersion,
+    preserveLegacyPackage: args.legacySdkVersion !== undefined,
     raiseFloor: false,
     shimmedPolicy: args.app ? "all" : "declared",
   });
@@ -528,6 +575,7 @@ export async function migratePluginToPackageLayout(args: {
   rootDir: string;
   sdkVersion: string;
   npmVersion?: string;
+  legacyNpmVersion?: string;
   dryRun?: boolean;
 }): Promise<PluginPackageLayoutMigration> {
   const { rootDir, sdkVersion, npmVersion, dryRun = false } = args;

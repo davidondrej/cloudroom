@@ -1,8 +1,12 @@
 import {
   derivePluginId,
   PLUGIN_SDK_NPM_VERSION,
+  PLUGIN_SDK_PACKAGE_NAME,
   PLUGIN_SDK_VERSION,
 } from "@cloudroom/domain";
+
+const CLOUDROOM_UI_REGISTRY_URL =
+  "https://www.cloudroom.dev/marketplace/registry/{name}.json";
 
 export function displayNameOf(packageName: string): string {
   return derivePluginId(packageName)
@@ -16,8 +20,7 @@ export function bbEnginesFloor(version: string): string {
   return m ? `>=${m[1]}.${m[2]}` : ">=0.0";
 }
 
-export function renderComponentsJson(version: string): string {
-  const ref = version === "0.0.0" ? "main" : `desktop-v${version}`;
+export function renderComponentsJson(_version: string): string {
   return `${JSON.stringify(
     {
       $schema: "https://ui.shadcn.com/schema.json",
@@ -37,7 +40,8 @@ export function renderComponentsJson(version: string): string {
         hooks: "@/hooks",
       },
       registries: {
-        "@cloudroom": `https://raw.githubusercontent.com/davidondrej/cloudroom/${ref}/gui/packages/plugin-registry/r/{name}.json`,
+        "@cloudroom": CLOUDROOM_UI_REGISTRY_URL,
+        "@bb": CLOUDROOM_UI_REGISTRY_URL,
       },
     },
     null,
@@ -72,7 +76,7 @@ export function renderStarterServer(packageName: string): string {
   const title = displayNameOf(packageName);
   return `// ${packageName} backend entry — KV-backed todo store exposed over RPC, CLI, and realtime.
 import { randomUUID } from "node:crypto";
-import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { defineRpcContract, type RoomPluginApi } from "${PLUGIN_SDK_PACKAGE_NAME}";
 import { z } from "zod";
 
 const todoSchema = z.object({
@@ -211,7 +215,7 @@ export function renderStarterApp(packageName: string): string {
   const id = derivePluginId(packageName);
   return `// ${packageName} frontend entry — compiled by \`room-cli plugin build\` into dist/app.js + dist/app.css.
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { definePluginApp, useRealtime, useRpc } from "@cloudroom/plugin-sdk/app";
+import { definePluginApp, useRealtime, useRpc } from "${PLUGIN_SDK_PACKAGE_NAME}/app";
 import type { rpcContract, Todo } from "./server";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -434,13 +438,13 @@ Run \`room-cli plugin dev\` to rebuild and reload automatically on save.
 
 ## UI components
 
-Components in \`components/ui/\` are vendored source you own — edit them freely. Add more from the registry (version-matched via \`components.json\`):
+Components in \`components/ui/\` are vendored source you own — edit them freely. Add more from Cloudroom's component registry (configured in \`components.json\`):
 
 \`\`\`
 npx shadcn add @cloudroom/select @cloudroom/table
 \`\`\`
 
-Run \`npm install\` before \`room-cli plugin build\`. React and host-shimmed packages (Radix portal primitives, \`sonner\`, \`@cloudroom/plugin-sdk\`) are provided by Cloudroom at runtime so plugins share one host instance. Keep shimmed packages in \`devDependencies\` for typechecking (never in \`dependencies\`, or you will bundle duplicates); \`room-cli plugin types\` keeps them pinned to your host version. Ship \`dist/\` in your npm tarball or Git repo so users never need npm at install time.
+Run \`npm install\` before \`room-cli plugin build\`. React and host-shimmed packages (Radix portal primitives, \`sonner\`, \`${PLUGIN_SDK_PACKAGE_NAME}\`) are provided by Cloudroom at runtime so plugins share one host instance. Keep shimmed packages in \`devDependencies\` for typechecking (never in \`dependencies\`, or you will bundle duplicates); \`room-cli plugin types\` keeps them pinned to your host version. Ship \`dist/\` in your npm tarball or Git repo so users never need npm at install time.
 
 ## Manifest
 
@@ -454,7 +458,7 @@ Run \`npm install\` before \`room-cli plugin build\`. React and host-shimmed pac
 - \`engines.room\` — Cloudroom app version range (optional).
 - \`engines.roomPluginSdk\` — minimum plugin SDK floor (scaffold: \`>=${PLUGIN_SDK_VERSION}\`). Newer compatible SDK versions in the same major continue to load the plugin.
 - \`dependencies\` — third-party runtime packages your code imports that Cloudroom does not shim. \`room-cli plugin build\` bundles them into \`dist/\`, and Git installs resolve \`dependencies\` alone — placing runtime imports in \`devDependencies\` will break Git installs.
-- \`devDependencies\` — typechecking and build-only packages, including \`@cloudroom/plugin-sdk\` (${PLUGIN_SDK_NPM_VERSION}) and host-shimmed packages.
+- \`devDependencies\` — typechecking and build-only packages, including \`${PLUGIN_SDK_PACKAGE_NAME}\` (${PLUGIN_SDK_NPM_VERSION}) and host-shimmed packages.
 
 Run \`room-cli plugin build\` before publishing. It generates \`dist/server.js\` + \`server.meta.json\` and \`dist/app.js\` / \`app.css\` / \`app.meta.json\`, stamping SDK version, artifact format version, plugin identity, and build metadata for managed installs.
 
@@ -467,8 +471,8 @@ Keep \`room.description\` to one crisp sentence (under ~140 chars) and expand on
 After \`npm install\`, full SDK declarations live at:
 
 \`\`\`
-node_modules/@cloudroom/plugin-sdk/bundled-types/room-plugin-sdk.d.ts      # backend
-node_modules/@cloudroom/plugin-sdk/bundled-types/room-plugin-sdk-app.d.ts  # frontend
+node_modules/${PLUGIN_SDK_PACKAGE_NAME}/bundled-types/room-plugin-sdk.d.ts      # backend
+node_modules/${PLUGIN_SDK_PACKAGE_NAME}/bundled-types/room-plugin-sdk-app.d.ts  # frontend
 \`\`\`
 
 AI services caveat: Cloudroom rejects the npm types' \`complete\` and \`transcribe\` functions at install time. Declare \`kinds\` with a \`room.host\` entry instead, as covered in the \`plugin-authoring\` skill.

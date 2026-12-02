@@ -2045,12 +2045,14 @@ describe("@cloudroom/sdk", () => {
   });
 
   // Fake server steps: a reset code, a late reset (after the deadline), a
-  // thread status, or an event long-poll that holds for its waitMs, then 204.
+  // thread status, a relay 502, or an event long-poll that holds for its waitMs, then 204.
   it.each([
     ["one reset", ["ECONNRESET", "idle"], 2, true],
     ["socket closed", ["UND_ERR_SOCKET", "idle"], 2, true],
     ["lasting resets", Array(4).fill("ECONNRESET"), 4, false],
     ["refused", ["ECONNREFUSED"], 1, false],
+    ["one relay 502", ["502", "idle"], 2, true],
+    ["lasting relay 502s", Array(4).fill("502"), 4, false],
     [
       "count restarts after a success",
       [
@@ -2098,6 +2100,9 @@ describe("@cloudroom/sdk", () => {
             }
             if (step === "idle" || step === "active") {
               return jsonResponse({ body: { id: "thr_wait", status: step } });
+            }
+            if (step === "502") {
+              return new Response("Bad Gateway", { status: 502 });
             }
             if (step === "late") {
               await new Promise((r) => setTimeout(r, 60));

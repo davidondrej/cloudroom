@@ -343,14 +343,49 @@ impl Manager {
         local.save_snapshot();
         // Saved with the website's sleep event, to tell busy sandboxes from idle ones: counts only, never content.
         let (mut prompts, mut failed) = (0u64, 0u64);
-        for receipt in local.sessions.values().flat_map(|s| s.receipts.values()) {
-            if receipt.command != "prompt" {
-                continue;
-            }
-            match receipt.state.as_str() {
-                "completed" | "interrupted" => prompts += 1,
-                "failed" | "unknown_after_restart" => (prompts, failed) = (prompts + 1, failed + 1),
-                _ => {}
+        for session in local.sessions.values() {
+            for receipt in session.receipts.values() {
+                if !session.storage_paused
+                    && session.state != SessionState::Closed
+                    && !matches!(
+                        receipt.state.as_str(),
+                        "completed"
+                            | "interrupted"
+                            | "failed"
+                            | "unknown"
+                            | "unknown_after_restart"
+                            | "cancelled"
+                    )
+                {
+                    let was_queued =
+                        receipt.command == "prompt" && session.queue.contains(&receipt.request_id);
+                    if !was_queued {
+                        let was_cancelled = session
+                            .prompts
+                            .get(&receipt.request_id)
+                            .is_some_and(|p| p.cancelled);
+                        eprintln!(
+                            "drain_open_receipts session={} command={} state={} cancelled={}",
+                            session.session_id, receipt.command, receipt.state, was_cancelled
+                        );
+                        self.observability.record(Signal::DrainOpenReceipts {
+                            session_id: session.session_id.clone(),
+                            command: receipt.command.clone(),
+                            state: receipt.state.clone(),
+                            was_cancelled,
+                        });
+                    }
+                }
+                if receipt.command != "prompt" {
+                    continue;
+                }
+                match receipt.state.as_str() {
+                    "completed" | "interrupted" => prompts += 1,
+                    "failed" | "unknown_after_restart" => {
+                        (prompts, failed) = (prompts + 1, failed + 1)
+                    }
+                    _ => {}
+                }
             }
         }
         json!({

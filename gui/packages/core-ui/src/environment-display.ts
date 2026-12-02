@@ -1,15 +1,10 @@
 import { isEnvironmentParked, type Environment } from "@cloudroom/domain";
 
-type EnvironmentDisplayHostLocality = "local" | "remote";
-
-interface EnvironmentDisplayHostIdentity {
-  name: string;
-  connected: boolean;
-}
+type EnvironmentDisplayLifecycle = "provisioning" | "destroyed" | "parked";
 
 export interface EnvironmentDisplayHostContext {
-  locality: EnvironmentDisplayHostLocality;
-  identity: EnvironmentDisplayHostIdentity | null;
+  locality: "local" | "remote";
+  identity: { name: string; connected: boolean } | null;
 }
 
 export interface EnvironmentDisplayProvider {
@@ -22,27 +17,20 @@ export type EnvironmentDisplayProviderLookup =
   | { status: "loading" }
   | { status: "loaded"; provider: EnvironmentDisplayProvider | null };
 
-export interface EnvironmentDisplayNameSource {
-  name: string | null;
-  branchName: string | null;
-  path: string | null;
-  environmentProviderId: string | null;
-}
-
 export interface EnvironmentDisplayInfo {
   modeLabel: string;
   compactModeLabel: string;
   providerLabel: string | null;
   // "parked": the worktree's folder was removed to free disk space and comes back on the next message.
-  lifecycle: "provisioning" | "destroyed" | "parked" | null;
+  lifecycle: EnvironmentDisplayLifecycle | null;
   id: string;
 }
 
-interface FormatEnvironmentDisplayArgs {
-  environment: Environment;
-  host: EnvironmentDisplayHostContext;
-  providerLookup: EnvironmentDisplayProviderLookup;
-}
+const LIFECYCLE_LABELS: Record<EnvironmentDisplayLifecycle, string> = {
+  destroyed: "Destroyed",
+  provisioning: "Provisioning",
+  parked: "Parked",
+};
 
 export function resolveEnvironmentDisplayProvider(
   lookup: EnvironmentDisplayProviderLookup,
@@ -50,36 +38,38 @@ export function resolveEnvironmentDisplayProvider(
   return lookup.status === "loaded" ? lookup.provider : null;
 }
 
-export function resolveEnvironmentProviderLabel(
-  environmentProviderId: string | null,
+function getProviderLabel(
+  providerId: string | null,
   lookup: EnvironmentDisplayProviderLookup,
 ): string | null {
-  if (environmentProviderId === null || lookup.status === "loading") {
-    return null;
-  }
-  return lookup.provider === null
-    ? environmentProviderId
-    : lookup.provider.displayName;
+  if (providerId === null || lookup.status !== "loaded") return null;
+  return lookup.provider?.displayName ?? providerId;
 }
 
-function resolveWorkspaceFolderName(
-  workspacePath: string | null,
-): string | null {
-  if (workspacePath === null) return null;
-  const segments = workspacePath.split(/[\\/]+/u).filter(Boolean);
-  return segments[segments.length - 1] ?? null;
+function workspaceFolderName(path: string | null): string | null {
+  return (
+    path
+      ?.split(/[\\/]+/u)
+      .filter(Boolean)
+      .at(-1) ?? null
+  );
 }
 
 export function resolveEnvironmentDisplayName(
-  source: EnvironmentDisplayNameSource,
+  source: {
+    name: string | null;
+    branchName: string | null;
+    path: string | null;
+    environmentProviderId: string | null;
+  },
   lookup: EnvironmentDisplayProviderLookup,
 ): string | null {
   return (
     source.name ??
     source.branchName ??
     (source.environmentProviderId === null
-      ? resolveWorkspaceFolderName(source.path)
-      : resolveEnvironmentProviderLabel(source.environmentProviderId, lookup))
+      ? workspaceFolderName(source.path)
+      : getProviderLabel(source.environmentProviderId, lookup))
   );
 }
 
@@ -87,36 +77,30 @@ export function formatEnvironmentDisplay({
   environment,
   host,
   providerLookup,
-}: FormatEnvironmentDisplayArgs): EnvironmentDisplayInfo {
-  const lifecycle: EnvironmentDisplayInfo["lifecycle"] =
-    environment.status === "destroyed"
-      ? "destroyed"
-      : environment.status === "provisioning"
-        ? "provisioning"
-        : isEnvironmentParked(environment)
-          ? "parked"
-          : null;
-  const lifecycleLabel =
-    lifecycle === "destroyed"
-      ? "Destroyed"
-      : lifecycle === "provisioning"
-        ? "Provisioning"
-        : lifecycle === "parked"
-          ? "Parked"
-          : null;
-  const providerLabel = resolveEnvironmentProviderLabel(
+}: {
+  environment: Environment;
+  host: EnvironmentDisplayHostContext;
+  providerLookup: EnvironmentDisplayProviderLookup;
+}): EnvironmentDisplayInfo {
+  const lifecycle: EnvironmentDisplayLifecycle | null =
+    environment.status === "destroyed" || environment.status === "provisioning"
+      ? environment.status
+      : isEnvironmentParked(environment)
+        ? "parked"
+        : null;
+  const providerLabel = getProviderLabel(
     environment.environmentProviderId,
     providerLookup,
   );
-  const localityLabel = host.locality === "remote" ? "Remote" : "Local";
-  const namedLabel =
-    providerLabel ??
-    (host.locality === "remote" ? "Working remotely" : "Working locally");
-  const namedCompactLabel = providerLabel ?? localityLabel;
+  const primary =
+    environment.name ??
+    (lifecycle ? LIFECYCLE_LABELS[lifecycle] : null) ??
+    providerLabel;
+  const remote = host.locality === "remote";
 
   return {
-    modeLabel: environment.name ?? lifecycleLabel ?? namedLabel,
-    compactModeLabel: environment.name ?? lifecycleLabel ?? namedCompactLabel,
+    modeLabel: primary ?? (remote ? "Working remotely" : "Working locally"),
+    compactModeLabel: primary ?? (remote ? "Remote" : "Local"),
     providerLabel,
     lifecycle,
     id: environment.id,

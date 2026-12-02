@@ -34,7 +34,7 @@ import {
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
-import { accessRefusal, chatAnswer, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, type ThreadRequest } from "./thread-access.js";
+import { accessRefusal, chatAnswer, OTHER_ENVIRONMENT, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, type ThreadRequest } from "./thread-access.js";
 import { binding, command, commands, localTeleports, teleportBlocked, type Binding, type Command } from "./store.js";
 
 export interface ChildrenHooks {
@@ -663,22 +663,42 @@ export class CloudChildren {
   }
 
   /** Why `caller` may not reach `target` (or search) through this computer, or null (`accessRefusal`): the account's
-   *  level and the key list of the sandbox it runs in, read together; a failed check is unconfirmed. A thread in the
-   *  caller's own sandbox, such as its shared child or sibling, is never outside: it has the same Core and keys. */
+   *  level, and the key list and Cloud environment of the sandbox it runs in, read together; a failed check is
+   *  unconfirmed. A thread in the caller's own sandbox, such as its shared child or sibling, is never outside: it has
+   *  the same Core and keys. */
   private async outsideRefusal(caller: Binding, action: ThreadRequest["action"], target: Thread | null): Promise<string | null> {
     const sandbox = sandboxThread((binding(this.rt.host.db, caller.threadId) ?? caller).coreUrl);
     if (sandbox && target && sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "") === sandbox) return null;
-    // Up its own tree (its parent and the threads under it) needs no Thread access, as on the website. A tell there
-    // always works; a read still needs every key, since that parent may hold them (ADR 0342).
+    // Up its own tree (its parent and the threads under it) needs no Thread access, as on the website. A tell to its
+    // parent always works; a read still needs every key, since that parent may hold them (ADR 0342).
     // The user's own Cloud Director thread is also allowed to read and unblock Local threads (ADR 20261201-155723),
     // while still requiring full sandbox keys (`keys === null`).
     const callerThread = this.rt.host.getThread(caller.threadId);
     const isDirector = Boolean(callerThread && callerThread.originPluginId === DIRECTOR_PLUGIN_ID && callerThread.visibility === "hidden" && callerThread.parentThreadId === null);
     const up = callerThread?.parentThreadId;
+    const parent = Boolean(up && target?.id === up);
     const tree = Boolean(up && target && (target.id === up || target.parentThreadId === up));
+    if (parent && action === "tell") return null;
+    // Past its parent and the threads under it at any depth (mobile.ts `under`), only threads of its own Cloud
+    // environment (ADR 20261201-163000), as on the website: a Local thread (all a search here finds) counts as Default,
+    // and a Cloud thread sharing another sandbox as that sandbox's. The Director watches them all.
+    let above = target?.parentThreadId ?? null;
+    for (let depth = 0; above && above !== caller.threadId && depth < 64; depth++) above = this.rt.host.getThread(above)?.parentThreadId ?? null;
+    const own = parent || isDirector || above === caller.threadId;
+    const theirs = own || target?.executionTarget !== "cloud" ? null : sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "");
+    const [setting, reach, home] = await Promise.all([
+      tree || isDirector ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }),
+      this.rt.sandboxReach(caller.threadId, caller).catch(() => undefined),
+      theirs ? this.rt.sandboxes.sandboxReach(theirs).then((found) => found?.environment, () => undefined) : null,
+    ]);
+    const level = threadAccessSettingSchema.parse(setting).level;
+    if (!own) {
+      if (!reach) return accessRefusal(level, action, undefined);
+      if (home === undefined) return UNCONFIRMED_ENVIRONMENT;
+      if (reach.environment !== home) return OTHER_ENVIRONMENT;
+    }
     if (tree && action === "tell") return null;
-    const [setting, keys] = await Promise.all([tree || isDirector ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }), this.rt.keyList(caller.threadId, caller).catch(() => undefined)]);
-    return accessRefusal(threadAccessSettingSchema.parse(setting).level, action, keys);
+    return accessRefusal(level, action, reach?.keys);
   }
 
   /** A thread only this computer serves (ADR 0286): a Local one, or a subagent sharing its parent's sandbox under the

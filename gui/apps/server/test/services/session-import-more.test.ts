@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { applyThreadLifecycleEvent, createRemoteProject, getEnvironment, getProject, getThread, listProjectSourcesByProjectIds } from "@cloudroom/db";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions } from "../../src/services/cloudroom/session-import.js";
+import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, type LeftOut } from "../../src/services/cloudroom/session-import.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
 import { pendingImportFork } from "../../src/services/threads/thread-fork-history.js";
@@ -15,7 +15,7 @@ import { sendThreadMessage } from "../../src/services/threads/thread-send.js";
 import { threadMessages } from "../../src/services/threads/thread-transcript.js";
 import { reportQueuedCommandSuccess, waitForQueuedCommand } from "../helpers/commands.js";
 import { textInput } from "../helpers/prompt-input.js";
-import { seedHostSession } from "../helpers/seed.js";
+import { seedHostSession, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 
 afterEach(() => vi.unstubAllEnvs());
@@ -446,6 +446,59 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     });
   });
 
+  it("lists a Claude Desktop chat whose first message is over 4 MB, such as a pasted image (#2314)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-claude-big-"));
+    const claudeDir = join(root, "claude", "projects", "C--Users-me-proj");
+    await mkdir(claudeDir, { recursive: true });
+    for (const name of ["PI_CODING_AGENT_DIR", "HERMES_HOME", "CODEX_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(root, "claude"));
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(5 * 1024 * 1024) } };
+    await writeFile(join(claudeDir, "claude-big.jsonl"), [
+      { type: "queue-operation", operation: "enqueue", timestamp: "2026-12-01T10:00:00.000Z" },
+      { type: "user", origin: { kind: "human" }, entrypoint: "claude-desktop", cwd: "C:\\Users\\me\\proj", timestamp: "2026-12-01T10:00:00.000Z", message: { role: "user", content: [image, { type: "text", text: "Fix this header" }] } },
+    ].map((line) => JSON.stringify(line)).join("\r\n"));
+    await withTestHarness(async (harness) => {
+      expect((await listNativeSessions(harness.deps)).map(({ id, title, cwd }) => [id, title, cwd])).toEqual([["claude-big", "Fix this header", "C:\\Users\\me\\proj"]]);
+    });
+  });
+
+  it("names the chats it leaves out: one by one when a person may expect them, else a count per reason (#2314)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-left-out-"));
+    const claudeDir = join(root, "claude", "projects", "p"), codexDir = join(root, "codex", "sessions");
+    for (const dir of [claudeDir, codexDir]) await mkdir(dir, { recursive: true });
+    for (const name of ["PI_CODING_AGENT_DIR", "HERMES_HOME", "T3CODE_HOME"]) vi.stubEnv(name, join(root, name));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(root, "claude"));
+    vi.stubEnv("CODEX_HOME", join(root, "codex"));
+    const reply = { type: "assistant", timestamp: "2026-12-01T10:00:01.000Z", message: { model: "claude-test", content: [{ type: "text", text: "Done." }] } };
+    const chats: Record<string, object[]> = {
+      "slash-only": [{ type: "user", cwd: root, message: { content: "<command-name>/review</command-name>" } }, reply, { type: "custom-title", customTitle: "2. COO" }],
+      "model-only": [{ type: "user", cwd: root, message: { content: "<command-name>/model</command-name>" } }],
+      "sdk": [{ type: "user", entrypoint: "sdk-ts", cwd: root, message: { content: "From a script" } }, reply],
+      "side": [{ type: "user", isSidechain: true, cwd: root, message: { content: "Subtask" } }, reply],
+      "agent-old": [{ type: "user", cwd: root, message: { content: "Old subagent" } }, reply],
+      // A Cloudroom thread that only ran /review is already in Cloudroom, not skipped, even kept under two folders.
+      "own-review": [{ type: "user", cwd: root, message: { content: "<command-name>/review</command-name>" } }, reply],
+      "alias": [{ type: "user", cwd: root, message: { content: "Typed once" } }, reply],
+    };
+    for (const [id, lines] of Object.entries(chats)) await writeFile(join(claudeDir, `${id}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n"));
+    // Claude's alias copies: a newer one without the typed message still lists the chat once, never also as skipped.
+    await mkdir(join(root, "claude", "projects", "p-alias"));
+    await writeFile(join(root, "claude", "projects", "p-alias", "own-review.jsonl"), await readFile(join(claudeDir, "own-review.jsonl")));
+    await writeFile(join(root, "claude", "projects", "p-alias", "alias.jsonl"), [{ type: "user", cwd: root, message: { content: "<command-name>/compact</command-name>" } }, { ...reply, timestamp: "2026-12-02T10:00:00.000Z" }].map((line) => JSON.stringify(line)).join("\n"));
+    await writeFile(join(codexDir, "rollout-2026-12-01T10-00-00-0199a000-0000-7000-8000-0000000000aa.jsonl"), JSON.stringify({ type: "session_meta", payload: { id: "0199a000-0000-7000-8000-0000000000aa", cwd: root, source: "exec" } }));
+    await writeFile(join(codexDir, "rollout-2026-12-01T10-00-00-0199a000-0000-7000-8000-0000000000bb.jsonl"), JSON.stringify({ type: "session_meta", payload: { id: "0199a000-0000-7000-8000-0000000000bb", cwd: root, source: "cli" } }));
+    await withTestHarness(async (harness) => {
+      seedTurnStarted(harness.deps, { threadId: seedThreadFixture(harness).thread.id, turnId: "t1", providerThreadId: "own-review" });
+      const left: LeftOut = { skipped: [], leftOut: [] };
+      expect((await listNativeSessions(harness.deps, undefined, left)).map(({ id, title }) => [id, title])).toEqual([["alias", "Typed once"]]);
+      expect(left.skipped).toEqual([{ harness: "claude-code", id: "slash-only", title: "2. COO", reason: "No message typed by a person, only slash commands, images, or messages from other agents or apps.", updatedAt: Date.parse(reply.timestamp) }]);
+      expect(left.leftOut.map(({ harness: app, reason, count }) => [app, reason, count]).sort()).toEqual([
+        ["claude-code", "already in Cloudroom", 1], ["claude-code", "from subagents", 2], ["claude-code", "run by a script or another app, Cloudroom included", 1], ["claude-code", "with no messages", 1],
+        ["codex", "run by a script or another app, Cloudroom included", 1], ["codex", "with no messages", 1],
+      ]);
+    });
+  });
+
   it("handles unmatched Claude system reminders in linear time", async () => {
     const root = await mkdtemp(join(tmpdir(), "import-claude-reminders-"));
     const claudeDir = join(root, "claude", "projects", "project");
@@ -501,7 +554,12 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       expect(cursor.sent).toContain("Renamed it.");
       expect(cursor.sent).not.toContain("SYSTEM_TEXT");
 
-      expect(await listNativeSessions(harness.deps)).toEqual([]);
+      const left: LeftOut = { skipped: [], leftOut: [] };
+      expect(await listNativeSessions(harness.deps, undefined, left)).toEqual([]);
+      expect(left.leftOut.map(({ harness: app, reason, count }) => [app, reason, count]).sort()).toEqual([
+        // Codex chats the T3 import brought over count as already in Cloudroom, not as T3 Code's.
+        ["claude-code", "run by a script or another app, Cloudroom included", 2], ["codex", "already in Cloudroom", 3], ["codex", "listed under T3 Code or Conductor", 2], ["t3code", "already in Cloudroom", 7],
+      ]);
     });
   }, 60_000);
 

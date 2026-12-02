@@ -173,6 +173,13 @@ export function ThreadDetailHeader({
           {actionsMenu}
         </span>
       )}
+      <span
+        data-thread-header-left-slot={threadId}
+        className={cn(
+          "flex shrink-0 items-center empty:hidden",
+          usesDesktopChrome && MACOS_WINDOW_NO_DRAG_CLASS,
+        )}
+      />
     </>
   );
 

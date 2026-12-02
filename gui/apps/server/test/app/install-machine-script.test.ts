@@ -896,6 +896,35 @@ fs.writeFileSync(path.join(process.env.ROOM_DATA_DIR, "config.json"), JSON.strin
     process.kill(daemonPid, "SIGTERM");
   });
 
+  it("reinstalls a machine joined before the rename through its bb-app package (#3421)", () => {
+    const fixture = createFixture();
+    writeServerInstallTools(fixture, 200);
+    const legacy = join(fixture.dataDir, "npm/lib/node_modules/bb-app");
+    for (const module of ["node-pty", "@parcel/watcher"]) {
+      mkdirSync(join(legacy, "node_modules", module), { recursive: true });
+      writeFileSync(join(legacy, "node_modules", module, "index.js"), "");
+    }
+    mkdirSync(join(legacy, "dist"));
+    mkdirSync(join(fixture.dataDir, "npm/bin"));
+    symlinkSync(
+      "../lib/node_modules/bb-app/dist/room-cli.js",
+      join(fixture.dataDir, "npm/bin/room-cli"),
+    );
+
+    const result = runScript(JOIN_ARGS, fixture, {
+      ROOM_INSTALL_SKIP_SERVICE: "1",
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(fixture.dataDir, "curl.log"), "utf8")).toContain(
+      "/install/bb-app.tgz",
+    );
+    process.kill(
+      Number(readFileSync(join(fixture.dataDir, "install-daemon.pid"), "utf8")),
+      "SIGTERM",
+    );
+  });
+
   it("rejects a server host artifact whose digest does not match", () => {
     const fixture = createFixture();
     writeServerInstallTools(fixture, 200, "a".repeat(64));

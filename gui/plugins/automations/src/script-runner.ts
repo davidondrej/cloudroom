@@ -2,19 +2,19 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { constants, statSync } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, win32 } from "node:path";
 import { promisify } from "node:util";
-import { access, mkdir, rm, stat } from "node:fs/promises";
+import { access, mkdir, rm, stat, writeFile } from "node:fs/promises";
 import {
   gitShell,
   normalizeWindowsEnv,
   terminateWindowsProcessTrees,
 } from "@cloudroom/process-utils";
-import { UNAVAILABLE } from "./data.js";
 import {
   AUTOMATION_SCRIPT_TIMEOUT_MAX_MS,
+  type AutomationFailureKind,
   type AutomationScriptInterpreter,
 } from "./rpc-types.js";
 import {
-  resolveAutomationScriptPath,
+  extensionForScript,
   resolveDefaultInterpreter,
   scriptsRoot,
 } from "./script-files.js";
@@ -237,32 +237,37 @@ interface ScriptRunOutcome {
   output: string | null;
   exitCode: number | null;
   error: string | null;
+  failureKind: AutomationFailureKind | null;
   skipReason: string | null;
 }
 
 export function mapScriptResultToRun(
   result: ScriptRunResult,
 ): ScriptRunOutcome {
-  const unavailable = result.unavailable ? UNAVAILABLE : "";
+  const failureKind: AutomationFailureKind | null = result.unavailable
+    ? "unavailable"
+    : null;
   if (result.timedOut) {
     return {
       status: "failed",
       output: result.output.length > 0 ? result.output : null,
       exitCode: null,
-      error: `${unavailable}Script timed out`,
+      error: "Script timed out",
+      failureKind,
       skipReason: null,
     };
   }
   if (result.exitCode !== 0) {
     const detail = scriptErrorLine(result.stderr, result.output);
     const error = detail
-      ? `${unavailable}${detail}${result.exitCode !== null ? ` (exit ${result.exitCode})` : ""}`
-      : `${unavailable}Script exited with code ${result.exitCode}`;
+      ? `${detail}${result.exitCode !== null ? ` (exit ${result.exitCode})` : ""}`
+      : `Script exited with code ${result.exitCode}`;
     return {
       status: "failed",
       output: result.output.length > 0 ? result.output : null,
       exitCode: result.exitCode,
       error,
+      failureKind,
       skipReason: null,
     };
   }
@@ -272,6 +277,7 @@ export function mapScriptResultToRun(
       output: null,
       exitCode: 0,
       error: null,
+      failureKind: null,
       skipReason: "empty output",
     };
   }
@@ -281,6 +287,7 @@ export function mapScriptResultToRun(
       output: null,
       exitCode: 0,
       error: null,
+      failureKind: null,
       skipReason: "wakeAgent false",
     };
   }
@@ -289,6 +296,7 @@ export function mapScriptResultToRun(
     output: result.output,
     exitCode: 0,
     error: null,
+    failureKind: null,
     skipReason: null,
   };
 }
@@ -362,13 +370,68 @@ function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
+export interface ScriptRunScope {
+  readonly stopped: boolean;
+  track(child: ChildProcess): () => void;
+  stop(): void;
+}
+
+/** Tracks active script child processes so plugin reload/dispose terminates their process groups cleanly. */
+export function createScriptRunScope(): ScriptRunScope {
+  const active = new Set<ChildProcess>();
+  let stopped = false;
+  return {
+    get stopped() {
+      return stopped;
+    },
+    track(child) {
+      if (stopped) {
+        signalProcessGroup(child, "SIGTERM");
+        return () => undefined;
+      }
+      active.add(child);
+      return () => {
+        active.delete(child);
+      };
+    },
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      const children = [...active];
+      active.clear();
+      for (const child of children) {
+        signalProcessGroup(child, "SIGTERM");
+      }
+      if (children.length > 0) {
+        const force = setTimeout(() => {
+          for (const child of children) {
+            if (child.exitCode === null && child.signalCode === null) {
+              signalProcessGroup(child, "SIGKILL");
+            }
+          }
+        }, 1_000);
+        force.unref();
+      }
+    },
+  };
+}
+
 function executeWithProcessGroup(args: {
   command: string;
   scriptPath: string;
   cwd: string;
   timeoutMs: number;
   env: NodeJS.ProcessEnv;
+  scriptRuns?: ScriptRunScope;
 }): Promise<ScriptRunResult> {
+  if (args.scriptRuns?.stopped) {
+    return Promise.resolve({
+      exitCode: null,
+      output: "",
+      stderr: "Plugin stopped before script started",
+      timedOut: false,
+    });
+  }
   return new Promise((resolve) => {
     let timedOut = false;
     let outputLimitExceeded = false;
@@ -383,6 +446,7 @@ function executeWithProcessGroup(args: {
       env: args.env,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const untrack = args.scriptRuns?.track(child);
 
     const terminateGroup = (): void => {
       signalProcessGroup(child, "SIGTERM");
@@ -412,6 +476,7 @@ function executeWithProcessGroup(args: {
       terminateGroup();
     });
     child.once("close", (code) => {
+      untrack?.();
       clearInterval(timeout);
       if (forceKill) clearTimeout(forceKill);
       if (timedOut || outputLimitExceeded) {
@@ -448,24 +513,41 @@ function executeWithProcessGroup(args: {
   });
 }
 
+function runTempDir(pluginDataDir: string): string {
+  return join(pluginDataDir, "run-tmp");
+}
+
+/** Removes leftover temporary script files from a previous crash or kill. */
+export async function cleanupStaleRunScripts(
+  pluginDataDir: string,
+): Promise<void> {
+  await rm(runTempDir(pluginDataDir), { recursive: true, force: true }).catch(
+    () => undefined,
+  );
+}
+
 export async function executeStoredScript(args: {
   pluginDataDir: string;
   automationId: string;
   runId: string;
   projectId: string;
-  scriptFile: string;
+  scriptSource: string;
+  scriptFile?: string;
   interpreter?: AutomationScriptInterpreter;
   timeoutMs: number;
   env?: Record<string, string>;
   serverUrl: string;
+  scriptRuns?: ScriptRunScope;
 }): Promise<ScriptRunResult> {
-  const scriptPath = await resolveAutomationScriptPath({
-    dataDir: args.pluginDataDir,
-    automationId: args.automationId,
-    scriptFile: args.scriptFile,
-  });
   const interpreter =
     args.interpreter ?? resolveDefaultInterpreter(args.scriptFile);
+  const tempDir = runTempDir(args.pluginDataDir);
+  await mkdir(tempDir, { recursive: true });
+  const scriptPath = join(
+    tempDir,
+    `${args.runId}${extensionForScript(interpreter, args.scriptFile)}`,
+  );
+  await writeFile(scriptPath, args.scriptSource, { mode: 0o700 });
   const roomPath = await resolveRoomBinary();
   // The app's own NODE_ENV is not the loop's: npm would skip dev dependencies under production (#2945).
   const { NODE_ENV: _appNodeEnv, ...appEnv } = process.env;
@@ -534,20 +616,25 @@ export async function executeStoredScript(args: {
               },
             )
           : { command: interpreter, env: normalizeWindowsEnv(scriptEnv) };
-  const result = await executeWithProcessGroup({
-    command: windowsShell?.command ?? interpreter,
-    scriptPath,
-    cwd,
-    timeoutMs: Math.min(args.timeoutMs, AUTOMATION_SCRIPT_TIMEOUT_MAX_MS),
-    env: windowsShell?.env ?? scriptEnv,
-  });
-  const unavailable = await rm(unavailableFile).then(
-    () => true,
-    () => false,
-  );
-  return {
-    ...result,
-    output: `${warning}${result.exitCode === 0 ? "" : shellWarning}${result.output}`,
-    unavailable,
-  };
+  try {
+    const result = await executeWithProcessGroup({
+      command: windowsShell?.command ?? interpreter,
+      scriptPath,
+      cwd,
+      timeoutMs: Math.min(args.timeoutMs, AUTOMATION_SCRIPT_TIMEOUT_MAX_MS),
+      env: windowsShell?.env ?? scriptEnv,
+      scriptRuns: args.scriptRuns,
+    });
+    const unavailable = await rm(unavailableFile).then(
+      () => true,
+      () => false,
+    );
+    return {
+      ...result,
+      output: `${warning}${result.exitCode === 0 ? "" : shellWarning}${result.output}`,
+      unavailable,
+    };
+  } finally {
+    await rm(scriptPath, { force: true }).catch(() => undefined);
+  }
 }

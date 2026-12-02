@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { readFile, rename, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
@@ -12,7 +12,7 @@ import {
   agentEnvironmentSchema,
   automationScriptInterpreterSchema,
 } from "./rpc-types.js";
-import { automationScriptDir } from "./script-files.js";
+import { scriptAgents } from "./script-files.js";
 
 const LEGACY_IMPORT_DONE_KEY = "legacy-import-done";
 
@@ -196,26 +196,29 @@ export async function ingestLegacyImport(args: {
   args.db.transaction(() => {
     for (const row of payload.automations) {
       validateTriggerConfig(row);
+      const script = payload.scripts[row.id];
       args.db
         .prepare(
           `INSERT OR IGNORE INTO automations (
              id, project_id, target_thread_id, name, enabled, trigger_type,
              trigger_config, run_mode, execution, origin,
              created_by_thread_id, next_run_at, last_run_at, run_count,
-             last_run_status, last_run_thread_id, last_error, created_at,
-             updated_at
+             last_run_status, last_run_thread_id, last_error,
+             script_source, script_agents, created_at, updated_at
            ) VALUES (
              @id, @projectId, @targetThreadId, @name, @enabled, @triggerType,
              @triggerConfig, @runMode, @execution, @origin,
              @createdByThreadId, @nextRunAt, @lastRunAt, @runCount,
-             @lastRunStatus, @lastRunThreadId, @lastError, @createdAt,
-             @updatedAt
+             @lastRunStatus, @lastRunThreadId, @lastError,
+             @scriptSource, @scriptAgents, @createdAt, @updatedAt
            )`,
         )
         .run({
           ...row,
           enabled: row.enabled ? 1 : 0,
           execution: normalizeExecution(row),
+          scriptSource: script?.content ?? null,
+          scriptAgents: script ? JSON.stringify(scriptAgents(script.content)) : null,
         });
     }
     for (const run of payload.runs) {
@@ -243,14 +246,6 @@ export async function ingestLegacyImport(args: {
       }
     }
   })();
-
-  for (const [automationId, script] of Object.entries(payload.scripts)) {
-    const dir = automationScriptDir(args.pluginDataDir, automationId);
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, script.fileName), script.content, {
-      mode: 0o700,
-    });
-  }
 
   await args.bb.storage.kv.set(LEGACY_IMPORT_DONE_KEY, true);
   await rename(importPath, `${importPath}.imported`);

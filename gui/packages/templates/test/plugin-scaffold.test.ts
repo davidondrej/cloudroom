@@ -20,7 +20,7 @@ describe("scaffoldPlugin SDK dependency", () => {
     await rm(workDir, { recursive: true, force: true });
   });
 
-  it("pins @cloudroom/plugin-sdk exactly and vendors no declarations", async () => {
+  it("pins @cloudroom-dev/plugin-sdk exactly and vendors no declarations", async () => {
     const targetDir = join(workDir, "bb-plugin-todo");
     await scaffoldPlugin({
       targetDir,
@@ -46,10 +46,10 @@ describe("scaffoldPlugin SDK dependency", () => {
     const pkg = JSON.parse(
       await readFile(join(targetDir, "package.json"), "utf8"),
     );
-    expect(pkg.devDependencies["@cloudroom/plugin-sdk"]).toBe(
+    expect(pkg.devDependencies["@cloudroom-dev/plugin-sdk"]).toBe(
       PLUGIN_SDK_NPM_VERSION,
     );
-    expect(pkg.dependencies["@cloudroom/plugin-sdk"]).toBeUndefined();
+    expect(pkg.dependencies["@cloudroom-dev/plugin-sdk"]).toBeUndefined();
     expect(pkg.engines).toEqual({
       room: ">=0.9",
       roomPluginSdk: `>=${PLUGIN_SDK_VERSION}`,
@@ -66,7 +66,7 @@ describe("scaffoldPlugin SDK dependency", () => {
 
     const readme = await readFile(join(targetDir, "README.md"), "utf8");
     expect(readme).toContain(
-      "node_modules/@cloudroom/plugin-sdk/bundled-types/room-plugin-sdk.d.ts",
+      "node_modules/@cloudroom-dev/plugin-sdk/bundled-types/room-plugin-sdk.d.ts",
     );
     expect(readme).toContain(
       "sync this plugin's SDK surface to the running Cloudroom",
@@ -78,7 +78,10 @@ describe("scaffoldPlugin SDK dependency", () => {
       await readFile(join(targetDir, "components.json"), "utf8"),
     );
     expect(components.registries["@cloudroom"]).toBe(
-      "https://raw.githubusercontent.com/davidondrej/cloudroom/desktop-v0.9.0/gui/packages/plugin-registry/r/{name}.json",
+      "https://www.cloudroom.dev/marketplace/registry/{name}.json",
+    );
+    expect(components.registries["@bb"]).toBe(
+      "https://www.cloudroom.dev/marketplace/registry/{name}.json",
     );
     expect(pkg.dependencies["@radix-ui/react-slot"]).toBeUndefined();
     expect(pkg.dependencies["@radix-ui/react-checkbox"]).toBeUndefined();
@@ -167,6 +170,7 @@ describe("resolvePluginSdkLayout", () => {
 
     await expect(resolvePluginSdkLayout(targetDir)).resolves.toEqual({
       kind: "package",
+      packageName: "@cloudroom-dev/plugin-sdk",
       pin: PLUGIN_SDK_NPM_VERSION,
     });
   });
@@ -180,7 +184,9 @@ describe("resolvePluginSdkLayout", () => {
     });
     const pkgPath = join(targetDir, "package.json");
     const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
+    delete pkg.devDependencies["@cloudroom-dev/plugin-sdk"];
     delete pkg.devDependencies["@cloudroom/plugin-sdk"];
+    delete pkg.devDependencies["@get-bb/plugin-sdk"];
     await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
     const tsconfigPath = join(targetDir, "tsconfig.json");
     const tsconfig = JSON.parse(await readFile(tsconfigPath, "utf8"));
@@ -191,6 +197,7 @@ describe("resolvePluginSdkLayout", () => {
 
     await expect(resolvePluginSdkLayout(targetDir)).resolves.toEqual({
       kind: "vendored",
+      packageName: null,
       pin: null,
     });
 

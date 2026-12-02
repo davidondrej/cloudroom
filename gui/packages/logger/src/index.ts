@@ -1,5 +1,13 @@
-import { appendFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
+import {
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { isatty } from "node:tty";
 import { styleText } from "node:util";
@@ -445,91 +453,129 @@ function createConsoleStream(): Sink {
   };
 }
 
-interface RollStream {
-  fd: number;
-  write(line: string): boolean;
-  destroy(): void;
-  on(event: "error", listener: (error: unknown) => void): void;
-  once(event: "ready", listener: () => void): void;
-}
+const MAX_LOG_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_PREVIOUS_LOG_FILES = 5;
 
-// The file pino-roll opens: <component>.<n>.log, where n is the highest number
-// of any log here created today (at least 1).
-function todaysLogFile(logDir: string, component: string): string {
+// Existing installations number all components from the highest log number
+// created today in this directory.
+function todaysLogNumber(logDir: string): bigint {
   const today = new Date().setHours(0, 0, 0, 0);
-  let number = 1;
+  let number = 1n;
   try {
     for (const name of readdirSync(logDir)) {
       const match = /(\d+)\.log$/u.exec(name);
-      if (match && statSync(join(logDir, name)).birthtimeMs >= today) {
-        number = Math.max(number, Number(match[1]));
+      if (!match) continue;
+      const stat = statSync(join(logDir, name), { throwIfNoEntry: false });
+      const createdMs = stat ? stat.birthtimeMs || stat.mtimeMs : 0;
+      if (createdMs >= today) {
+        const suffix = BigInt(match[1]!);
+        if (suffix > number) number = suffix;
       }
     }
   } catch {
-    number = 1;
+    // An unlistable log directory can still allow appending to the first log.
+    return 1n;
   }
-  return join(logDir, `${component}.${number}.log`);
+  return number;
 }
 
-// pino-roll rolls the file daily and at 10 MB, keeping 5 old files. Writes are
-// synchronous, like pino.destination's default, so exit keeps every line in
-// order. Lines wait in memory until pino-roll opens the file, and exit writes
-// them if the process ends first. After a failed write (a full disk) the file
-// stays closed, so lines can't pile up in memory or stall exit.
-function createFileSink(logDir: string, component: string): Sink {
-  let queue: string[] | null = [];
-  let stream: RollStream | null = null;
-  let failed = false;
-  const fail = (error: unknown) => {
-    if (failed) return;
-    failed = true;
-    queue = null;
-    const broken = stream;
-    stream = null;
-    // After the failing write returns; this also stops pino-roll's timer.
-    if (broken) {
-      setImmediate(() => {
-        try {
-          broken.destroy();
-        } catch {
-          // Closing is best-effort too.
-        }
-      });
-    }
-    console.error(`Could not write the ${component} log file:`, error);
-  };
-  const roll = createRequire(import.meta.url)("pino-roll") as (
-    options: object,
-  ) => Promise<RollStream>;
-  roll({
-    file: join(logDir, `${component}.log`),
-    frequency: "daily",
-    limit: { count: 5 },
-    size: "10m",
-    sync: true,
-  }).then((opened) => {
-    opened.on("error", fail);
-    const start = () => {
-      if (!queue) return;
-      stream = opened;
-      for (const line of queue) stream?.write(line);
-      queue = null;
-    };
-    if (opened.fd >= 0) start();
-    else opened.once("ready", start);
-  }, fail);
-  process.once("exit", () => {
-    if (!queue?.length) return;
-    try {
-      appendFileSync(todaysLogFile(logDir, component), queue.join(""));
-    } catch {
-      // The process is exiting; nothing more to do.
+// Windows may briefly keep a closed log in use. Retention is best-effort.
+function removeOldLog(path: string, attempts = 50): void {
+  void unlink(path).catch((error: NodeJS.ErrnoException) => {
+    if (attempts > 1 && (error.code === "EBUSY" || error.code === "EPERM")) {
+      setTimeout(() => removeOldLog(path, attempts - 1), 100).unref();
     }
   });
+}
+
+function createFileSink(logDir: string, component: string): Sink {
+  let number = 1n;
+  let fd: number | undefined;
+  let bytesInCurrentFile = 0;
+  let midnight: NodeJS.Timeout | undefined;
+  const opened: string[] = [];
+
+  function closeFile() {
+    if (fd === undefined) return;
+    const current = fd;
+    fd = undefined;
+    closeSync(current);
+  }
+
+  function stop(error: unknown) {
+    clearTimeout(midnight);
+    try {
+      closeFile();
+    } catch {
+      // A failed close must not stop the other sinks.
+    }
+    console.error(`Could not write the ${component} log file:`, error);
+  }
+
+  function openFile() {
+    const path = join(logDir, `${component}.${number}.log`);
+    fd = openSync(path, "a");
+    opened.push(path);
+    // Keep five previous files. Logs from earlier runs are left alone.
+    if (opened.length > MAX_PREVIOUS_LOG_FILES + 1) {
+      removeOldLog(opened.shift()!);
+    }
+    return fd;
+  }
+
+  function rotate() {
+    if (fd === undefined) return;
+    try {
+      closeFile();
+      number++;
+      openFile();
+      bytesInCurrentFile = 0;
+    } catch (error) {
+      stop(error);
+    }
+  }
+
+  function scheduleMidnight() {
+    const now = new Date();
+    const next = new Date(now).setHours(24, 0, 0, 0);
+    const onTick = () => {
+      const remaining = next - new Date().getTime();
+      if (remaining > 25 * 60 * 60 * 1000) {
+        scheduleMidnight();
+        return;
+      }
+      if (remaining > 0) {
+        midnight = setTimeout(onTick, remaining).unref();
+        return;
+      }
+      rotate();
+      if (fd !== undefined) scheduleMidnight();
+    };
+    midnight = setTimeout(onTick, Math.max(1, next - now.getTime())).unref();
+  }
+
+  try {
+    number = todaysLogNumber(logDir);
+    bytesInCurrentFile = fstatSync(openFile()).size;
+    scheduleMidnight();
+  } catch (error) {
+    stop(error);
+  }
+
   return {
     write(line) {
-      if (stream) stream.write(line);
-      else queue?.push(line);
+      if (fd === undefined) return;
+      try {
+        if (bytesInCurrentFile >= MAX_LOG_FILE_BYTES) {
+          rotate();
+          if (fd === undefined) return;
+        }
+        // Complete the entire line before returning, including on process.exit.
+        writeFileSync(fd, line);
+        bytesInCurrentFile += Buffer.byteLength(line);
+      } catch (error) {
+        stop(error);
+      }
     },
   };
 }

@@ -1078,6 +1078,15 @@ export async function createWorktree(
     if (found !== "removed") throw checkoutUnfinished(args, found);
   }
 
+  // Files at the path without a checkout may have been written after a park
+  // (#3333): they are moved aside, never deleted.
+  const names = await fs.readdir(args.targetPath).catch(() => null);
+  if (names?.length === 0) await fs.rmdir(args.targetPath);
+  else if (names !== null && !names.includes(".git")) {
+    const aside = `${args.targetPath}.orphaned-${Date.now()}`;
+    await fs.rename(args.targetPath, aside);
+    console.warn(`Moved files left at ${args.targetPath} to ${aside}`);
+  }
   await removeCreateTarget(args);
 
   throwIfProvisionAborted(args.signal);

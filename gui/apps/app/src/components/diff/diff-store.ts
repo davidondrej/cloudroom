@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { atom, useAtomValue } from "jotai";
 import { useAtomCallback } from "jotai/utils";
-import { atomFamily } from "jotai-family";
+import { atomFamily } from "@/lib/atom-family";
 import { useQueryClient } from "@tanstack/react-query";
 import type { FileContents } from "@pierre/diffs";
 import type {

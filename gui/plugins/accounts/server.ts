@@ -124,6 +124,22 @@ type Usage = {
 export default async function plugin(room: RoomPluginApi) {
   const kv = room.storage.kv;
   const telemetry = accountTelemetry(room);
+  // The usage box hears only its own plugin's signals: tell it too, or it shows the old account until its next poll
+  // (#2261).
+  const publishChanged = () => {
+    room.realtime.publish(ACCOUNTS_CHANGED, {});
+    void Promise.resolve()
+      .then(() =>
+        room.sdk.plugins.callRpc({
+          pluginId: "provider-usage",
+          method: "accountsChanged",
+          input: {},
+          outputSchema: z.null(),
+          signal: AbortSignal.timeout(10_000),
+        }),
+      )
+      .catch(() => {});
+  };
   const secretsDir = path.join(
     room.server.experimental_dataDir,
     "plugins",
@@ -209,7 +225,7 @@ export default async function plugin(room: RoomPluginApi) {
     if (at === undefined) delete loginFailed[id];
     else loginFailed[id] = at;
     await kv.set("login-failed:v1", loginFailed);
-    room.realtime.publish(ACCOUNTS_CHANGED, {});
+    publishChanged();
   };
   // Names given to "This Mac", one per login it has had, keyed "<agent> <login>". A login is its email, plus its
   // organization for Claude: another login never wears the old one's name. Added accounts keep theirs on their record.
@@ -389,7 +405,7 @@ export default async function plugin(room: RoomPluginApi) {
       kv.set("order:v1", order),
       kv.set("limits:v1", limits),
     ]);
-    room.realtime.publish(ACCOUNTS_CHANGED, {});
+    publishChanged();
     return {
       cloud: followInCloud(connect),
       cursor: followCursorInCloud(),
@@ -739,7 +755,7 @@ export default async function plugin(room: RoomPluginApi) {
       const moved = JSON.stringify(windows) !== JSON.stringify(previous?.windows);
       if (!local && moved) await saveUsage();
       if (next !== mark || previous?.error || !read.credits !== !previous?.credits || moved)
-        room.realtime.publish(ACCOUNTS_CHANGED, {});
+        publishChanged();
     };
     const done: Promise<void> = load().finally(() => {
       if (pendingReads.get(key)?.done === done) pendingReads.delete(key);
@@ -1077,7 +1093,7 @@ export default async function plugin(room: RoomPluginApi) {
       if (signedOut !== agyMacSignedOut) {
         agyMacSignedOut = signedOut;
         await changed();
-      } else if (moved) room.realtime.publish(ACCOUNTS_CHANGED, {});
+      } else if (moved) publishChanged();
     })().finally(() => {
       if (antigravityLocalReading === run) antigravityLocalReading = null;
     });
@@ -1154,7 +1170,7 @@ export default async function plugin(room: RoomPluginApi) {
         JSON.stringify(windows) !== JSON.stringify(codexLocal.windows);
       codexLocal = { at: Date.now(), windows };
       // Open lists read again; the fresh bars then come from the cache.
-      if (changed) room.realtime.publish(ACCOUNTS_CHANGED, {});
+      if (changed) publishChanged();
     } finally {
       codexLocalReading = false;
     }
@@ -1205,7 +1221,7 @@ export default async function plugin(room: RoomPluginApi) {
     input: Parameters<typeof room.sdk.cloudroom.codexAccounts>[0],
   ) => {
     const views = await codexView(await room.sdk.cloudroom.codexAccounts(input));
-    room.realtime.publish(ACCOUNTS_CHANGED, {});
+    publishChanged();
     return views;
   };
   const move = (id: string, to: number, provider: Ordered = "claude-code") => {
@@ -1696,7 +1712,7 @@ export default async function plugin(room: RoomPluginApi) {
           if (name.trim()) localNames[key] = name.trim();
           else delete localNames[key];
           await saveLocalNames();
-          room.realtime.publish(ACCOUNTS_CHANGED, {});
+          publishChanged();
           return null;
         }
         if (provider === "codex") {
@@ -1820,7 +1836,7 @@ export default async function plugin(room: RoomPluginApi) {
           if (failed) throw failed;
           // agy's answer decides: its status read is cached for up to a minute, so it may still say signed out.
           background(refreshAntigravityLocal(true));
-          room.realtime.publish(ACCOUNTS_CHANGED, {});
+          publishChanged();
           return null;
         }
         const add = {
@@ -1886,7 +1902,7 @@ export default async function plugin(room: RoomPluginApi) {
           );
         }
         if (polled.status === "complete") {
-          room.realtime.publish(ACCOUNTS_CHANGED, {});
+          publishChanged();
         }
         return polled;
       },
@@ -2099,7 +2115,7 @@ export default async function plugin(room: RoomPluginApi) {
     delete limits[key];
     limitedAt.delete(key);
     await kv.set("limits:v1", limits);
-    room.realtime.publish(ACCOUNTS_CHANGED, {});
+    publishChanged();
     // Read the bars recorded at failure again for the login that actually recovered.
     const account = accounts.find((entry) => entry.id === used);
     if (account?.profile) background(refreshUsage(account, true));

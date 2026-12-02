@@ -385,7 +385,7 @@ export const DEFAULT_OPENAI_API_KEY = "";
 export const DEFAULT_ROOM_TELEMETRY = true;
 export const DEFAULT_ROOM_DEV_APP_HOST = "";
 export const DEFAULT_ROOM_MARKETPLACE_URL =
-  "https://getbb.app/marketplace/v2/marketplace.json";
+  "https://www.cloudroom.dev/marketplace/v2/marketplace.json";
 export const DEFAULT_ROOM_INFERENCE = DEFAULTS.inferenceModel;
 export const DEFAULT_ROOM_INFERENCE_FALLBACK = DEFAULTS.inferenceFallbackModel;
 export const DEFAULT_ROOM_TRANSCRIPTION = DEFAULTS.transcriptionModel;

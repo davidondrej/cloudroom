@@ -391,6 +391,14 @@ fn target_flag(words: &[&str]) -> Option<&'static str> {
         .find(|name| flag(words, name).is_some())
 }
 
+/// Create's thread-mode flags, read as create reads them: update can't switch a loop's mode, so it refuses them
+/// before any request instead of reporting success (#3392).
+fn mode_flag(words: &[&str]) -> Option<&'static str> {
+    ["--same-thread", "--new-thread"]
+        .into_iter()
+        .find(|name| words.contains(name))
+}
+
 /// A `--project` create can't honor, read as `flag` reads the rest: empty, repeated, or not `own`, this thread's
 /// `ROOM_PROJECT_ID` (as `thread spawn` refuses it).
 fn bad_project(words: &[&str], own: &str) -> bool {
@@ -536,6 +544,12 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                 if let Some(name) = target_flag(&words) {
                     eprintln!(
                         "{name} is for Local loops: a Cloud loop can't move. Create a new loop with --same-thread in the thread it should re-prompt instead."
+                    );
+                    return Ok(2);
+                }
+                if let Some(name) = mode_flag(&words) {
+                    eprintln!(
+                        "{name} works only with create: a loop's thread mode can't change after it's made. `room-cli loop create ... {name}` makes a new loop with that mode (a --same-thread loop re-prompts the thread that creates it)."
                     );
                     return Ok(2);
                 }
@@ -686,6 +700,17 @@ mod tests {
             ]),
             None
         );
+        // #3392: update used to drop these and report success.
+        use super::mode_flag;
+        assert_eq!(
+            mode_flag(&["update", "id", "--same-thread", "--parent", "t"]),
+            Some("--same-thread")
+        );
+        assert_eq!(
+            mode_flag(&["update", "id", "--new-thread"]),
+            Some("--new-thread")
+        );
+        assert_eq!(mode_flag(&["update", "id", "--parent", "t"]), None);
     }
 
     #[test]

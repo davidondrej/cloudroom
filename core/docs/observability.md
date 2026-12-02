@@ -18,6 +18,8 @@ One internal module; no alerts, external collector, or new dependency. Diagnosti
 - `mac_pairing`: a Mac helper's try at this sandbox's one-Mac pairing: shortened `device`, `outcome` (`paired`, `refused`, `failed`, or `revoked`), and the shortened `holder` that has the pairing. Recorded only when the outcome or holder changes.
 - `mac_unavailable`: an agent's `mac run` got no Mac: fixed `reason`, `waited_ms`, and the shortened pairing `holder`. At most once a minute per reason.
 - `storage_stale`: the disk guard loop measured more than five seconds late; `gap_ms` is how long. Recorded only during stalls.
+- `restart_recovery`: an unfinished receipt swept when Core started (`Manager::open`): `session_id`, `command`, `prior_state`, `new_state`, `session_state`, `was_queued`, `was_cancelled`, and `previous_exit` (`null` on a clean wake). Recorded only when a receipt is swept.
+- `drain_open_receipts`: a non-terminal, non-queued receipt still open when `POST /v1/drain` accepted a clean sleep: `session_id`, `command`, `state`, and `was_cancelled`. Recorded only on leaked receipts.
 - `diagnostics`: cumulative dropped-record, local-write-failure and upload-failure counts for this process.
 
 Ordinary local/uploaded diagnostics contain only fixed diagnostic fields and correlation IDs. No credentials, prompts, native history, filesystem paths, request bodies or raw URLs. The separate, protected stderr capture below is the only raw-output exception. History and recovery remain with their existing owners.

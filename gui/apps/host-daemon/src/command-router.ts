@@ -94,6 +94,8 @@ export class CommandRouter {
   private readonly threadTurnLaneTails = new Map<string, Promise<void>>();
   /** Interrupting stops received and not finished yet, per thread. */
   private readonly pendingThreadStops = new Map<string, number>();
+  /** Stops, archives and deletes received so far, per thread (#3282). */
+  private readonly threadEnds = new Map<string, number>();
   /** Attaches received and not finished, per environment. A cancel skips the
    *  lane an attach may still wait in, so it aborts them on arrival (#2171). */
   private readonly receivedAttaches = new Map<string, Set<AbortController>>();
@@ -205,6 +207,15 @@ export class CommandRouter {
     const interruptingStop =
       command.type === "thread.stop" &&
       (command.intent === "interrupt" || command.immediate === true);
+    const ends = "threadId" in command ? command.threadId : "";
+    if (
+      ["thread.stop", "thread.archive", "thread.storage.delete"].includes(
+        command.type,
+      )
+    ) {
+      this.threadEnds.set(ends, (this.threadEnds.get(ends) ?? 0) + 1);
+    }
+    const endsAtReceipt = this.threadEnds.get(ends) ?? 0;
     if (command.type === "thread.archive" || interruptingStop) {
       // Stop and Archive queue behind the thread's running command. Tell its
       // bridge now, so a resume still retrying gives up instead (#104).
@@ -239,6 +250,8 @@ export class CommandRouter {
             this.executeLiveDaemonCommandBody(command, {
               ...(attach ? { attachCancelSignal: attach.signal } : {}),
               ...(sessionSignal ? { sessionSignal } : {}),
+              isThreadEnded: () =>
+                (this.threadEnds.get(ends) ?? 0) !== endsAtReceipt,
             }),
         ),
       ),
@@ -280,7 +293,7 @@ export class CommandRouter {
     command: HostDaemonCommand,
     signals: Pick<
       CommandDispatchOptions,
-      "attachCancelSignal" | "sessionSignal"
+      "attachCancelSignal" | "isThreadEnded" | "sessionSignal"
     >,
   ): Promise<HostDaemonCommandResultForCommand> {
     const result = await dispatchCommand(command, {

@@ -133,48 +133,50 @@ export type ExtendedIconMap = Readonly<
   Record<ExtendedIconName, IconSvgElement>
 >;
 
-let extendedIcons: ExtendedIconMap | null = null;
-const listeners = new Set<() => void>();
-
-export function registerExtendedIcons(map: ExtendedIconMap): void {
-  if (extendedIcons === map) return;
-  extendedIcons = map;
-  for (const listener of listeners) listener();
-}
-
-export function getExtendedIcons(): ExtendedIconMap | null {
-  return extendedIcons;
-}
-
-export function subscribeExtendedIcons(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
 interface AppIconDefinition {
   component: ComponentType<{ className?: string }>;
   key: string;
 }
 
-let appIcons: ReadonlyMap<string, AppIconDefinition> = new Map();
-const appIconListeners = new Set<() => void>();
+function createRegistryStore<T>(initial: T, skipEqual = false) {
+  let value = initial;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => value,
+    set(next: T) {
+      if (skipEqual && value === next) return;
+      value = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
+const extendedStore = createRegistryStore<ExtendedIconMap | null>(null, true);
+const appIconStore = createRegistryStore<
+  ReadonlyMap<string, AppIconDefinition>
+>(new Map());
+
+export function registerExtendedIcons(map: ExtendedIconMap): void {
+  extendedStore.set(map);
+}
+
+export const getExtendedIcons = extendedStore.get;
+export const subscribeExtendedIcons = extendedStore.subscribe;
 
 export function setAppIcons(
   next: ReadonlyMap<string, AppIconDefinition>,
 ): void {
-  appIcons = next;
-  for (const listener of appIconListeners) listener();
+  appIconStore.set(next);
 }
 
 export function getAppIcon(name: string): AppIconDefinition | undefined {
-  return appIcons.get(name);
+  return appIconStore.get().get(name);
 }
 
-export function subscribeAppIcons(listener: () => void): () => void {
-  appIconListeners.add(listener);
-  return () => {
-    appIconListeners.delete(listener);
-  };
-}
+export const subscribeAppIcons = appIconStore.subscribe;

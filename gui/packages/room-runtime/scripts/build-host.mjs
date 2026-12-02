@@ -24,7 +24,6 @@ const dependencyNames = [
   "@parcel/watcher",
   "fs-native-extensions",
   "node-pty",
-  "pino-roll",
 ];
 const hostDaemonFiles = [
   "room-parcel-watcher-child.mjs",

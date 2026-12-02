@@ -29,7 +29,13 @@ export interface SessionImportResult {
   skipped: { harness: SessionHarness; id: string; title: string; reason: string }[];
 }
 
-export interface Found extends NativeSession { path: string; project?: string; projectName?: string; repo?: string; native?: { harness: string; id?: string; path?: string; moved?: boolean } }
+// Chats discovery leaves out (#2314): one by one when a person may expect them, else a count per reason, so none vanish silently.
+export interface LeftOut {
+  skipped: (SessionImportResult["skipped"][number] & { updatedAt: number })[];
+  leftOut: { harness: SessionHarness; reason: string; count: number }[];
+}
+// `skip`: why the import would bring nothing over. findSessions reports such a chat in `skipped` and never lists it.
+export interface Found extends NativeSession { path: string; skip?: string; project?: string; projectName?: string; repo?: string; native?: { harness: string; id?: string; path?: string; moved?: boolean } }
 export interface Turn { at: number; text: string; model: string; replies: { at: number; text: string }[] }
 export type Line = Record<string, any>;
 
@@ -39,12 +45,23 @@ const OWN_CODEX_ORIGINATORS = /^(bb|cloudroom|cloud_agents|codex_exec|teleport)/
 const execFileAsync = promisify(execFile);
 // Codex's model history adds these to user messages: setup context, AGENTS.md, shell commands, interrupts, image tags.
 const CODEX_CONTEXT = /^(<(environment_context|user_instructions|user_shell_command|user_action|turn_aborted|subagent_notification|skill)>[\s\S]*<\/\2>|# AGENTS\.md instructions for [\s\S]*<\/INSTRUCTIONS>|<\/?image\b[^>]*>)$/i;
+const SCRIPT = "run by a script or another app, Cloudroom included", EMPTY = "with no messages";
 type CodexFormat = "event" | "response";
 interface CodexLine { at: number; model?: string; user: string | null; reply: string | null }
 let queue: Promise<unknown> = Promise.resolve();
 
-export async function listNativeSessions(deps: AppDeps, claudeDir?: string): Promise<NativeSession[]> {
-  return (await findSessions(deps, await claudeSource(claudeDir))).map(({ path: _path, native: _native, project: _project, projectName: _projectName, ...session }) => session);
+export async function listNativeSessions(deps: AppDeps, claudeDir?: string, left?: LeftOut): Promise<NativeSession[]> {
+  const found = await findSessions(deps, await claudeSource(claudeDir), left);
+  left?.skipped.sort((a, b) => b.updatedAt - a.updatedAt);
+  left?.leftOut.sort((a, b) => b.count - a.count);
+  return found.map(({ path: _path, native: _native, project: _project, projectName: _projectName, ...session }) => session);
+}
+
+function leaveOut(left: LeftOut | undefined, harness: SessionHarness, reason: string): null {
+  const entry = left?.leftOut.find((item) => item.harness === harness && item.reason === reason);
+  if (entry) entry.count++;
+  else left?.leftOut.push({ harness, reason, count: 1 });
+  return null;
 }
 
 function oneAtATime(task: () => Promise<SessionImportResult>): Promise<SessionImportResult> {
@@ -138,24 +155,32 @@ async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarn
   return result;
 }
 
-async function findSessions(deps: AppDeps, claudeDir: string): Promise<Found[]> {
+async function findSessions(deps: AppDeps, claudeDir: string, left?: LeftOut): Promise<Found[]> {
   const [claude, codex] = await Promise.all([claudeFiles(claudeDir), codexFiles()]);
   const files = new Map<string, string>([
     ...claude.map((path) => [`claude-code:${basename(path, ".jsonl")}`, path] as const),
     ...codex.map((path) => [`codex:${basename(path.replace(/\.zst$/, ""), ".jsonl").slice(-36)}`, path] as const),
   ]);
-  const sessions = [...await claudeSessions(claude), ...await codexSessions(codex), ...await moreSessions(deps)];
-  const claimed = new Set([...t3Claims(deps), ...conductorClaims(deps)]);
+  const sessions = [...await claudeSessions(claude, left), ...await codexSessions(codex, left), ...await moreSessions(deps)];
   for (const { native } of sessions) if (native?.id) native.path = files.get(`${native.harness}:${native.id}`);
-  const fresh = (await unimported(deps, sessions.filter((session) => !claimed.has(`${session.harness}:${session.id}`)))).sort((a, b) => b.updatedAt - a.updatedAt);
-  // Claude can keep one session under a folder alias and its real path. List it once: the newest copy whose folder still exists.
+  // Claude can keep one session under a folder alias and its real path. Keep one copy: one with a typed message, then the
+  // newest whose folder still exists. Each chat then gets exactly one outcome, counted once.
+  const better = (a: Found, b: Found) => (!a.skip !== !b.skip ? !a.skip : !existsSync(b.cwd) && existsSync(a.cwd));
   const once = new Map<string, Found>();
-  for (const session of fresh) {
+  for (const session of sessions.sort((a, b) => b.updatedAt - a.updatedAt)) {
     const key = `${session.harness}:${session.id}`;
     const kept = once.get(key);
-    if (!kept || (!existsSync(kept.cwd) && existsSync(session.cwd))) once.set(key, session);
+    if (!kept || better(session, kept)) once.set(key, session);
   }
-  return [...once.values()];
+  const unique = [...once.values()];
+  const claimed = new Set([...t3Claims(deps), ...conductorClaims(deps)]);
+  const fresh = new Set(await unimported(deps, unique));
+  return unique.filter((session) => {
+    if (!fresh.has(session)) return leaveOut(left, session.harness, "already in Cloudroom");
+    if (claimed.has(`${session.harness}:${session.id}`)) return leaveOut(left, session.harness, "listed under T3 Code or Conductor");
+    if (session.skip) left?.skipped.push({ harness: session.harness, id: session.id, title: session.title, reason: session.skip, updatedAt: session.updatedAt });
+    return !session.skip;
+  });
 }
 
 async function unimported(deps: AppDeps, sessions: Found[]): Promise<Found[]> {
@@ -173,7 +198,7 @@ async function claudeFiles(home: string): Promise<string[]> {
   const root = join(home, "projects");
   const folders = await readdir(root).catch(() => [] as string[]);
   return (await Promise.all(folders.map(async (folder) =>
-    (await readdir(join(root, folder)).catch(() => [] as string[])).filter((file) => file.endsWith(".jsonl") && !file.startsWith("agent-")).map((file) => join(root, folder, file)))))
+    (await readdir(join(root, folder)).catch(() => [] as string[])).filter((file) => file.endsWith(".jsonl")).map((file) => join(root, folder, file)))))
     .flat();
 }
 
@@ -184,27 +209,33 @@ async function codexFiles(): Promise<string[]> {
   return files.filter((file) => !file.endsWith(".zst") || !plain.has(file.slice(0, -4))).map((file) => join(root, file));
 }
 
-async function claudeSessions(files: string[]): Promise<Found[]> {
+async function claudeSessions(files: string[], left?: LeftOut): Promise<Found[]> {
   return compact(await mapLimit(files, async (path): Promise<Found | null> => {
-    // Stream until the first human message: newer Claude Code can write hundreds of KB of api-request lines before it.
-    let cwd: string | undefined, first: string | undefined;
-    for await (const line of readLines(path, 4 * 1024 * 1024)) {
-      if (line.isSidechain === true || /^sdk/.test(line.entrypoint ?? "")) return null;
+    if (basename(path).startsWith("agent-")) return leaveOut(left, "claude-code", "from subagents");
+    // Stream until the first human message: newer Claude Code can write hundreds of KB of api-request lines before it, a
+    // pasted image can make it many MB, and in a chat another session started it can come after MBs of agent work.
+    let cwd: string | undefined, first: string | undefined, replied = false;
+    for await (const line of readLines(path)) {
+      if (line.isSidechain === true) return leaveOut(left, "claude-code", "from subagents");
+      if (/^sdk/.test(line.entrypoint ?? "")) return leaveOut(left, "claude-code", SCRIPT);
       cwd ??= typeof line.cwd === "string" ? line.cwd : undefined;
       first ??= claudeUserText(line) ?? undefined;
+      replied ||= line.type === "assistant" && !String(line.message?.model ?? "").startsWith("<");
       if (cwd && first) break;
     }
-    if (!cwd || !first) return null;
-    const tail = await tailLines(path, 64 * 1024);
+    if (!cwd || (!first && !replied)) return leaveOut(left, "claude-code", EMPTY);
+    const id = basename(path, ".jsonl"), tail = await tailLines(path, 64 * 1024);
     const named = (type: string, field: string) => [...tail].reverse().find((line) => line.type === type && typeof line[field] === "string" && line[field] !== "New session")?.[field] as string | undefined;
-    const title = named("custom-title", "customTitle") ?? named("ai-title", "aiTitle") ?? named("summary", "summary") ?? first;
+    const title = named("custom-title", "customTitle") ?? named("ai-title", "aiTitle") ?? named("summary", "summary");
     // Claude rewrites the file with bookkeeping lines on exit and reopen, so its mtime can be days after the chat.
     const updatedAt = await lastMessageAt(path, (line) => line.isSidechain !== true && (line.type === "assistant" || claudeUserText(line) !== null));
-    return { harness: "claude-code", id: basename(path, ".jsonl"), title: shorten(title), cwd, updatedAt, path };
+    // Claude replied, but to slash commands, images, or other agents only: the import would bring over nothing, so say why.
+    const skip = first ? undefined : "No message typed by a person, only slash commands, images, or messages from other agents or apps.";
+    return { harness: "claude-code", id, title: shorten(title ?? first ?? id), cwd, updatedAt, path, ...skip ? { skip } : {} };
   }));
 }
 
-async function codexSessions(files: string[]): Promise<Found[]> {
+async function codexSessions(files: string[], left?: LeftOut): Promise<Found[]> {
   const names = new Map<string, string>();
   for (const line of (await readFile(join(codexHome(), "session_index.jsonl"), "utf8").catch(() => "")).split("\n")) {
     const entry = parseLine(line);
@@ -213,12 +244,13 @@ async function codexSessions(files: string[]): Promise<Found[]> {
   return compact(await mapLimit(files, async (path): Promise<Found | null> => {
     let lines = await headLines(path, 512 * 1024);
     const meta = lines[0]?.type === "session_meta" ? lines[0].payload : null;
-    if (!meta?.id || !meta.cwd || !["cli", "vscode"].includes(meta.source) || OWN_CODEX_ORIGINATORS.test(meta.originator ?? "")) return null;
+    if (!meta?.id || !meta.cwd) return leaveOut(left, "codex", EMPTY);
+    if (!["cli", "vscode"].includes(meta.source) || OWN_CODEX_ORIGINATORS.test(meta.originator ?? "")) return leaveOut(left, "codex", SCRIPT);
     let first = await firstCodexUser(lines);
     // A big pasted image or log can push the first message past the short head, so retry with up to 4 MB.
     if (!first && (path.endsWith(".zst") || (await stat(path)).size > 512 * 1024)) { lines = await headLines(path, 4 * 1024 * 1024); first = await firstCodexUser(lines); }
     // A turn ran but no message is readable: still list it, so the import says why instead of hiding it.
-    if (!first && !lines.some((line) => line.type === "turn_context")) return null;
+    if (!first && !lines.some((line) => line.type === "turn_context")) return leaveOut(left, "codex", EMPTY);
     // On Windows the mtime often stays at the session start while Codex appends. Compressed files fall back to it.
     const updatedAt = await lastMessageAt(path, (line) => (["event", "response"] as const).some((format) => codexMessage(line, "UserMessage", format) || codexMessage(line, "AgentMessage", format)));
     return { harness: "codex", id: meta.id, title: shorten(names.get(meta.id) ?? first ?? "Untitled Codex chat"), cwd: meta.cwd, updatedAt, path };
@@ -417,8 +449,8 @@ export function historyRows(session: Found, turns: Turn[]): StoredEventRow[] {
   return rows;
 }
 
-export async function* readLines(path: string, bytes?: number): AsyncGenerator<Line> {
-  const file = createReadStream(path, { end: bytes === undefined ? undefined : bytes - 1 });
+export async function* readLines(path: string): AsyncGenerator<Line> {
+  const file = createReadStream(path);
   const input = path.endsWith(".zst") ? pipeline(file, createZstdDecompress(), () => {}) : file;
   try {
     for await (const text of createInterface({ input, crlfDelay: Infinity })) {

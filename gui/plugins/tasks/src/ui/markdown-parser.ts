@@ -1684,8 +1684,27 @@ function parseInlineTokens(
   const delims: DelimEntry[] = [];
   const brackets: BracketEntry[] = [];
   const activeLinks: BracketEntry[] = [];
-  // Map of backtick run length -> earliest position known to have no closing match (O(n) guarantee)
-  const backtickNoMatch = new Map<number, number>();
+  // Index the next run of each length so unmatched runs never rescan the suffix.
+  const nextBacktickRun = new Map<number, number>();
+  const latestBacktickRun = new Map<number, number>();
+  let backtickScan = src.length;
+  while (backtickScan > 0) {
+    if (src[backtickScan - 1] !== "`") {
+      backtickScan -= 1;
+      continue;
+    }
+    const runEnd = backtickScan;
+    while (backtickScan > 0 && src[backtickScan - 1] === "`") {
+      backtickScan -= 1;
+    }
+    for (let runStart = backtickScan; runStart < runEnd; runStart += 1) {
+      // An escaped backtick can leave a suffix that acts as a shorter run.
+      const suffixLength = runEnd - runStart;
+      const nextRun = latestBacktickRun.get(suffixLength);
+      if (nextRun !== undefined) nextBacktickRun.set(runStart, nextRun);
+    }
+    latestBacktickRun.set(runEnd - backtickScan, backtickScan);
+  }
 
   const processEmphasis = (stackBottom: number) => {
     if (stackBottom >= delims.length) return;
@@ -1845,25 +1864,7 @@ function parseInlineTokens(
       while (tickEnd < src.length && src[tickEnd] === "`") tickEnd += 1;
       const tickLen = tickEnd - pos;
 
-      const failedAfter = backtickNoMatch.get(tickLen);
-      let matchStart = -1;
-      if (failedAfter === undefined || tickEnd < failedAfter) {
-        let scan = tickEnd;
-        while (scan < src.length) {
-          const nextTick = src.indexOf("`", scan);
-          if (nextTick < 0) break;
-          let runEnd = nextTick;
-          while (runEnd < src.length && src[runEnd] === "`") runEnd += 1;
-          if (runEnd - nextTick === tickLen) {
-            matchStart = nextTick;
-            break;
-          }
-          scan = runEnd;
-        }
-        if (matchStart < 0) {
-          backtickNoMatch.set(tickLen, tickEnd);
-        }
-      }
+      const matchStart = nextBacktickRun.get(pos) ?? -1;
 
       if (matchStart >= 0) {
         let content = src.slice(tickEnd, matchStart).replaceAll("\n", " ");

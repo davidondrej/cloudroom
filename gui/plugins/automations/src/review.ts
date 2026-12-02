@@ -15,7 +15,7 @@ import {
   type ReviewResponse,
 } from "./rpc-types.js";
 import { errorMessage } from "./run.js";
-import { listLiveProjects } from "./sweep.js";
+import { listLiveProjects } from "./scheduler.js";
 
 export const REVIEW_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const REVIEW_LIMIT = 300;

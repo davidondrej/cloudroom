@@ -8,7 +8,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { atom, useAtomValue, useSetAtom, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { atomFamily } from "jotai-family";
+import { atomFamily } from "@/lib/atom-family";
 import type { TerminalCreateTarget } from "@cloudroom/server-contract";
 import type { SyncStorage } from "@/lib/browser-storage";
 import { hasThreadId } from "@/lib/thread-id";

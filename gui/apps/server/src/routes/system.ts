@@ -613,15 +613,28 @@ export function registerSystemRoutes(
 
   get(routes.providerLogo, async (context) => {
     const providerId = context.req.param("id");
-    const registration = providerId.startsWith("environment:")
-      ? (getEnvironmentProvider(providerId.slice("environment:".length)) ??
-        listEnvironmentCompositions().find(
-          (record) =>
-            record.composition.id === providerId.slice("environment:".length),
-        ))
-      : providerId.startsWith("machine:")
-        ? getMachineProvider(providerId.slice("machine:".length))
-        : deps.providerRegistry.get(providerId);
+    const lookup = () =>
+      providerId.startsWith("environment:")
+        ? (getEnvironmentProvider(providerId.slice("environment:".length)) ??
+          listEnvironmentCompositions().find(
+            (record) =>
+              record.composition.id === providerId.slice("environment:".length),
+          ))
+        : providerId.startsWith("machine:")
+          ? getMachineProvider(providerId.slice("machine:".length))
+          : deps.providerRegistry.get(providerId);
+    let registration = lookup();
+    if (registration == null) {
+      if (
+        providerId.startsWith("environment:") ||
+        providerId.startsWith("machine:")
+      ) {
+        await deps.providerRegistry.whenRegistrationsSettled();
+      } else {
+        await deps.providerRegistry.whenProviderRegistered(providerId);
+      }
+      registration = lookup();
+    }
     if (registration?.icon !== undefined) {
       return pluginImageResponse(
         context,

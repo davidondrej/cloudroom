@@ -2,7 +2,7 @@ import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { listEnabledWebhookAutomations, type Db } from "./data.js";
 import { errorMessage } from "./run.js";
 import type { AutomationService } from "./service.js";
-import { sleep } from "./sweep.js";
+import { sleep } from "./scheduler.js";
 
 // Local webhook loops (ADR 0262). The website holds each loop's secret URL and the events sent to it, so nothing on
 // this Mac is reachable from outside, and events wait while it is off (up to 7 days). While a webhook loop is on, the

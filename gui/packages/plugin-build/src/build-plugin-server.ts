@@ -8,6 +8,7 @@ import {
   validatePluginBuildManifest,
 } from "./plugin-manifest.js";
 import {
+  CLOUDROOM_PLUGIN_SDK_PACKAGE_NAME,
   describeUnresolvedSdkImport,
   LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
   LEGACY_PLUGIN_SDK_PACKAGE_NAME,
@@ -20,12 +21,14 @@ import {
 } from "./toolchain.js";
 
 const SDK_ROOT_RE =
-  /^@cloudroom\/plugin-sdk$|^@get-bb\/plugin-sdk$|^@bb\/plugin-sdk$/;
-const SDK_SUBPATH_RE = /^@cloudroom\/plugin-sdk\/|^@get-bb\/plugin-sdk\//;
+  /^@cloudroom-dev\/plugin-sdk$|^@cloudroom\/plugin-sdk$|^@get-bb\/plugin-sdk$|^@bb\/plugin-sdk$/;
+const SDK_SUBPATH_RE =
+  /^@cloudroom-dev\/plugin-sdk\/|^@cloudroom\/plugin-sdk\/|^@get-bb\/plugin-sdk\//;
 const MARK_SUBPATH = "room-server-sdk-subpath";
 const MARK_HOST_ZOD = "room-server-host-zod";
 
 export const PLUGIN_SERVER_EXTERNALS: readonly string[] = [
+  CLOUDROOM_PLUGIN_SDK_PACKAGE_NAME,
   PLUGIN_SDK_PACKAGE_NAME,
   LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
   LEGACY_PLUGIN_SDK_PACKAGE_NAME,

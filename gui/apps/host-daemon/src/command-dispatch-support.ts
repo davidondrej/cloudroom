@@ -48,6 +48,8 @@ export interface CommandDispatchOptions {
   sessionSignal?: AbortSignal;
   /** An interrupting Stop for this thread is waiting behind the command now running. */
   isThreadStopPending?: (threadId: string) => boolean;
+  /** A Stop, archive or delete for this thread arrived after this command. */
+  isThreadEnded?: (threadId: string) => boolean;
   emitEnvironmentHookProgress?: (
     message: EnvironmentHookProgressMessage,
   ) => void;

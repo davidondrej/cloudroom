@@ -1417,7 +1417,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const cloudDefaultStatusQuery = useEnvironmentWorkStatus(
     gitEnvironmentId,
     undefined,
-    { enabled: canUseGitUi && isCloudGit },
+    { enabled: canUseGitUi && isCloudGit && isPaneVisible },
   );
   const environmentMergeBaseBranch = isCloudGit
     ? cloudDefaultStatusQuery.data?.outcome === "available"
@@ -1961,11 +1961,21 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     },
     [isCloudGit, openSecondaryPanelDiffFile, openWorkspaceFile],
   );
+  const cloudTurnRunning =
+    isCloudGit &&
+    thread !== undefined &&
+    isRunningThreadRuntimeDisplayStatus(thread.runtime.displayStatus);
+  const cloudAwake = isCloudGit && cloudThreadState.data?.awake === true;
   const workStatusQuery = useEnvironmentWorkStatus(
     gitEnvironmentId,
     isCloudGit ? selectedMergeBaseBranch : requestedMergeBaseBranch,
     {
-      enabled: canUseGitUi && (environment !== undefined || isCloudGit),
+      enabled:
+        canUseGitUi && (environment !== undefined || isCloudGit) && isPaneVisible,
+      refetchInterval:
+        isPaneVisible && isCloudGit && cloudAwake && cloudTurnRunning
+          ? 10_000
+          : false,
     },
   );
   const workspaceStatusError = workStatusQuery.error;
@@ -1984,32 +1994,43 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     enabled: canUseGitUi && environment !== undefined && isPaneVisible,
   });
   const queryClient = useQueryClient();
-  const cloudTurnRunning =
-    isCloudGit &&
-    thread !== undefined &&
-    isRunningThreadRuntimeDisplayStatus(thread.runtime.displayStatus);
-  const cloudAwake = isCloudGit && cloudThreadState.data?.awake === true;
+  const activeGitEnvironmentId =
+    canUseGitUi && isPaneVisible ? gitEnvironmentId : null;
+  const prevActiveGitEnvironmentId = useRef(activeGitEnvironmentId);
+  const wasFocused = useRef(isFocused);
   const wasCloudTurnRunning = useRef(cloudTurnRunning);
   const wasSecondaryPanelOpen = useRef(isSecondaryPanelOpen);
   const wasCloudAwake = useRef(cloudAwake);
   useEffect(() => {
+    const enteredThread =
+      activeGitEnvironmentId !== null &&
+      prevActiveGitEnvironmentId.current !== activeGitEnvironmentId;
+    const paneFocused = !wasFocused.current && isFocused;
     const turnEnded = wasCloudTurnRunning.current && !cloudTurnRunning;
     const panelOpened = !wasSecondaryPanelOpen.current && isSecondaryPanelOpen;
     const woke = !wasCloudAwake.current && cloudAwake;
+    prevActiveGitEnvironmentId.current = activeGitEnvironmentId;
+    wasFocused.current = isFocused;
     wasCloudTurnRunning.current = cloudTurnRunning;
     wasSecondaryPanelOpen.current = isSecondaryPanelOpen;
     wasCloudAwake.current = cloudAwake;
-    if (isCloudGit && gitEnvironmentId && (turnEnded || panelOpened || woke)) {
+    if (
+      activeGitEnvironmentId &&
+      (enteredThread ||
+        paneFocused ||
+        (isCloudGit && (turnEnded || panelOpened || woke)))
+    ) {
       invalidateEnvironmentWorkspaceStateQueries({
-        environmentId: gitEnvironmentId,
+        environmentId: activeGitEnvironmentId,
         queryClient,
       });
     }
   }, [
+    activeGitEnvironmentId,
     cloudAwake,
     cloudTurnRunning,
-    gitEnvironmentId,
     isCloudGit,
+    isFocused,
     isSecondaryPanelOpen,
     queryClient,
   ]);

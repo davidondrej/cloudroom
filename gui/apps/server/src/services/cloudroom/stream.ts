@@ -186,9 +186,16 @@ export class CloudStream {
 
   follow(saved: Binding, client: CloudroomClient): void {
     const entry = this.rt.state(saved.threadId);
-    if (entry.stream || !saved.sessionId || this.rt.stopped) return;
+    if (!saved.sessionId || this.rt.stopped) return;
+    if (entry.stream) {
+      if (entry.streamClient === client || Boolean(entry.streamClient?.sameConnection?.(client))) return;
+      entry.stream.abort();
+      entry.stream = undefined;
+      entry.streamClient = undefined;
+    }
     const controller = new AbortController();
     entry.stream = controller;
+    entry.streamClient = client;
     void (async () => {
       let projecting = false, connected = false;
       await Promise.all([this.rt.me(), this.rt.threadStates.ready]);
@@ -269,12 +276,12 @@ export class CloudStream {
           this.rt.setConnectionIssue(saved.threadId, "stream", ended);
         }
       } catch (error) {
-        const sandbox = sandboxThread(saved.coreUrl);
-        // Only a stream that could not connect may mean the sandbox slept. A drop after connecting keeps its address,
-        // so a sandbox's many agents keep using it instead of checking it again. Core's own "session not found" means
-        // the sandbox is awake and its old session was pruned; delivery recovers it on the next send.
-        if (sandbox && !connected && !sessionNotFound(error)) this.rt.sandboxes.forget(sandbox);
         if (!controller.signal.aborted) {
+          const sandbox = sandboxThread(saved.coreUrl);
+          // Only a stream that could not connect may mean the sandbox slept. A drop after connecting keeps its address,
+          // so a sandbox's many agents keep using it instead of checking it again. Core's own "session not found" means
+          // the sandbox is awake and its old session was pruned; delivery recovers it on the next send.
+          if (sandbox && !connected && !sessionNotFound(error)) this.rt.sandboxes.forget(sandbox);
           this.streamBroke(saved.threadId, error);
           const phase = !projecting && (connectionFailure(error) || (error instanceof CloudroomError && error.status !== null)) ? "stream" : "replay";
           this.rt.setConnectionIssue(saved.threadId, phase, error);
@@ -282,7 +289,7 @@ export class CloudStream {
       } finally {
         clearTimeout(saveTimer);
         const current = this.rt.peek(saved.threadId);
-        if (current?.stream === controller) current.stream = undefined;
+        if (current?.stream === controller) { current.stream = undefined; current.streamClient = undefined; }
       }
     })();
   }
@@ -303,6 +310,7 @@ export class CloudStream {
     }
     this.transfers.resumeCopy(saved.threadId, client);
     this.rt.setConnectionIssue(saved.threadId, "stream");
+    this.rt.notifyGitStatusChanged(saved.threadId);
     const entry = this.rt.peek(saved.threadId);
     const needsErrorCheck = Boolean(saved.error?.startsWith(connectionOrReplayFailed) && !commands(this.rt.host.db, saved.threadId).some((item) => item.state === "sending"));
     // Only check Core's live session when local status was forced `idle` past records (asleep/readHistory), not on normal idle wakes.
@@ -432,7 +440,10 @@ export class CloudStream {
     this.rt.state(saved.threadId).catchUpTries = 0;
     // Like a Local turn's end (turn-completed-events.ts): the finished messages hold their full text, so their
     // streamed pieces go. Cloud never did this, and its threads kept every piece.
-    if (ended) try { this.rt.host.pruneEvents("idle", saved.threadId); } catch (error) { this.rt.host.warn("A finished Cloud turn's streamed pieces could not be cleared", error, { threadId: saved.threadId }); }
+    if (ended) {
+      try { this.rt.host.pruneEvents("idle", saved.threadId); } catch (error) { this.rt.host.warn("A finished Cloud turn's streamed pieces could not be cleared", error, { threadId: saved.threadId }); }
+      this.rt.refreshGitStatus(saved.threadId);
+    }
     if (held) void this.children.deliverChildReports();
     else if (owned) this.children.tellLocalParent(saved.threadId, owned, turn, cause);
     if (record.kind === "parent_tell" && fresh && acts(record)) this.children.tellParent(saved.threadId, record.data);

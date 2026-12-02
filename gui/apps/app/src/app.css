@@ -1,4 +1,4 @@
-@import "@fontsource-variable/inter";
+@import "./assets/inter/inter.css";
 @import "@/components/ui/theme.css";
 
 /* Set per element by watchMacosDesktopZoom; non-inherited so zoom steps restyle only `.room-zoom` elements. */

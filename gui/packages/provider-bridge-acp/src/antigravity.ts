@@ -81,10 +81,10 @@ export async function blockAntigravitySchedule(
 }
 
 // agy reads personal skills only from ~/.gemini/config/skills, so the usual folders go in its global skills.json.
-const SKILL_FOLDERS = [".agents/skills", ".claude/skills"];
+const SKILL_FOLDERS = [".agents/skills", ".claude/skills", ".cloudroom/skills"];
 
 /**
- * Lists ~/.agents/skills and ~/.claude/skills in agy's global skills.json, so it loads and runs them like its own,
+ * Lists ~/.agents/skills, ~/.claude/skills, and ~/.cloudroom/skills in agy's global skills.json, so it loads and runs them like its own,
  * `/name` included. Paths are absolute: agy ignores `~` there. A missing folder, or a second path to a listed one, is
  * skipped; a listed folder stays as the user set it (an `exclude` on it turns its skills off).
  */

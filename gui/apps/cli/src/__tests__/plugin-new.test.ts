@@ -132,12 +132,12 @@ describe.sequential("room-cli plugin new dependency install", () => {
     const manifest: { devDependencies: Record<string, string> } = JSON.parse(
       await readFile(join(workDir, "room-plugin-pinned", "package.json"), "utf8"),
     );
-    expect(manifest.devDependencies["@cloudroom/plugin-sdk"]).toBe(
+    expect(manifest.devDependencies["@cloudroom-dev/plugin-sdk"]).toBe(
       PLUGIN_SDK_NPM_VERSION,
     );
-    expect(await isInstalled("room-plugin-pinned", "@cloudroom/plugin-sdk")).toBe(
-      true,
-    );
+    expect(
+      await isInstalled("room-plugin-pinned", "@cloudroom-dev/plugin-sdk"),
+    ).toBe(true);
     expect(warned).toEqual([]);
   });
 
@@ -151,9 +151,9 @@ describe.sequential("room-cli plugin new dependency install", () => {
     );
     const warnings = warned.join("\n");
     expect(warnings).toContain(
-      `@cloudroom/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — was not found on npm`,
+      `@cloudroom-dev/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — was not found on npm`,
     );
-    expect(warnings).toContain("npm pack");
+    expect(warnings).toContain("pack-cloudroom-sdk.mjs");
   });
 
   it("treats a 404 for the package itself as a positive miss", async () => {
@@ -162,7 +162,7 @@ describe.sequential("room-cli plugin new dependency install", () => {
     await runPluginNew(["missing-package"]);
 
     expect(warned.join("\n")).toContain(
-      `@cloudroom/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — was not found on npm`,
+      `@cloudroom-dev/plugin-sdk ${PLUGIN_SDK_NPM_VERSION} — the version this Cloudroom pins — was not found on npm`,
     );
   });
 

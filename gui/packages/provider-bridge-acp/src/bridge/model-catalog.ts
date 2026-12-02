@@ -8,6 +8,7 @@ import type { AcpConfigOption, AcpSessionModels } from "../wire.js";
 interface RawAgentModel {
   id: string;
   displayName: string;
+  isDefault?: true;
 }
 
 export const ACP_NATIVE_REASONING_EFFORTS: AvailableModel["supportedReasoningEfforts"] =
@@ -27,7 +28,7 @@ interface AgentModelVariant extends RawAgentModel {
 
 const MODEL_LINE_PATTERN = /^(\S+) - (.+)$/;
 const BARE_PROVIDER_MODEL_LINE_PATTERN = /^\S+\/\S+$/;
-const BULLETED_MODEL_LINE_PATTERN = /^[*-]\s+(\S+)(?:\s+\([^)]*\))?$/u;
+const BULLETED_MODEL_LINE_PATTERN = /^[*-]\s+(\S+)(?:\s+\(([^)]*)\))?$/u;
 
 const EFFORT_TOKENS: ReadonlyArray<readonly [string, ReasoningLevel]> = [
   ["extra-high", "xhigh"],
@@ -44,6 +45,8 @@ const THINKING_TOKEN = "thinking";
 
 export interface AgentModelCatalog {
   models: AvailableModel[];
+  /** Set only when the CLI marked a model "(default)", like Grok's `* grok-4.7 (default)`. */
+  cliDefaultModelId?: string;
   resolveVariant(args: {
     model: string;
     reasoningLevel?: ReasoningLevel;
@@ -59,8 +62,12 @@ export function parseAgentModelLines(stdout: string): RawAgentModel[] {
     if (!match) {
       const bulletMatch = BULLETED_MODEL_LINE_PATTERN.exec(trimmed);
       if (bulletMatch) {
-        const [, id] = bulletMatch;
-        models.push({ id, displayName: id });
+        const [, id, note] = bulletMatch;
+        models.push({
+          id,
+          displayName: id,
+          ...(note === "default" ? { isDefault: true as const } : {}),
+        });
         continue;
       }
       if (BARE_PROVIDER_MODEL_LINE_PATTERN.test(trimmed)) {
@@ -413,6 +420,7 @@ export function buildAgentModelCatalog(
     Map<ReasoningLevel, VariantTier>
   >();
   const defaultEffortByFamilyId = new Map<string, ReasoningLevel>();
+  let cliDefaultModelId: string | undefined;
   for (const members of families.values()) {
     const hasThinking = members.some((m) => m.thinking);
     const leveled = members.map((member) => ({
@@ -475,12 +483,17 @@ export function buildAgentModelCatalog(
       defaultReasoningEffort: defaultEntry.level,
       isDefault: models.length === 0,
     });
+    // Only an exact match: a marked -fast variant would launch its family's normal variant.
+    if (defaultVariant.isDefault) {
+      cliDefaultModelId = defaultVariant.id;
+    }
     variantsByFamilyId.set(defaultVariant.id, byLevel);
     defaultEffortByFamilyId.set(defaultVariant.id, defaultEntry.level);
   }
 
   return {
     models,
+    ...(cliDefaultModelId === undefined ? {} : { cliDefaultModelId }),
     resolveVariant({ model, reasoningLevel, serviceTier }) {
       const byLevel = variantsByFamilyId.get(model);
       if (!byLevel) {

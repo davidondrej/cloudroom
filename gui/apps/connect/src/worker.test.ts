@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { decodeFrame, encodeFrame, type Frame } from "@cloudroom/tunnel-contract";
 import { OFFLINE_HEADER } from "./pages";
 import { GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, MACHINE_CREDENTIAL_HEADER, PHONE_SESSION_HEADER, RELAY_SIGNAL_HEADER, SESSION_COOKIE, TUNNEL_SESSION_HEADER, TUNNEL_TARGET_HEADER } from "./protocol-headers";
-import { accountSignedOut, parseVisitorHost, requestForTunnelDo, returnUrl } from "./worker";
+import { accountSignedOut, parseVisitorHost, requestForTunnelDo, returnUrl, vpsRevoke } from "./worker";
 import { DESKTOP_SESSION_TTL_MS, KEEP, MACS_PER_ACCOUNT, SESSION_TTL_MS, createMacSession, createMachine, createShareCode, serverByHandle, sha256Hex } from "./store";
 
 type ClientWebSocket = NonNullable<
@@ -1117,6 +1117,172 @@ describe("Cloudroom Connect relay", () => {
     }), env);
     expect(response.status).toBe(503);
     expect(closed.sort()).toEqual(macs.map((mac) => mac.handle).sort());
+  });
+
+  it("revokes an account's VPS relay credential and closes its tunnel on disconnect without touching Macs or other accounts (#2754)", async () => {
+    const registerVpsClient = async (userId: string, token: string, name: string) => {
+      website = () => MiniflareResponse.json({ userId });
+      const response = await fetchRelay(`https://${BASE}/api/vps/register`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()) as { handle: string; credential: string; baseDomain: string };
+    };
+    const revokeVps = (secret: string, userId = "user-vps-1") =>
+      fetchRelay(`https://${BASE}/api/vps/revoke`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+        body: JSON.stringify({ user_id: userId }),
+      });
+
+    try {
+      website = () => MiniflareResponse.json({ userId: "user-vps-1" });
+      const userMac = await register("dddddddddddddddddddddddddddddddd");
+      const vps1 = await registerVpsClient("user-vps-1", "1".repeat(64), "vps-one");
+      const vps2 = await registerVpsClient("user-vps-2", "2".repeat(64), "vps-two");
+
+      const dialVps1 = await fetchRelay(`https://${vps1.handle}.${BASE}/__tunnel?v=2`, {
+        headers: { upgrade: "websocket", authorization: `Bearer ${vps1.credential}` },
+      });
+      expect(dialVps1.status).toBe(101);
+      serveMac(dialVps1.webSocket!);
+
+      const dialVps2 = await fetchRelay(`https://${vps2.handle}.${BASE}/__tunnel?v=2`, {
+        headers: { upgrade: "websocket", authorization: `Bearer ${vps2.credential}` },
+      });
+      expect(dialVps2.status).toBe(101);
+      serveMac(dialVps2.webSocket!);
+
+      const namespace = await mf.getDurableObjectNamespace("TUNNEL_DO");
+      const online = async (targetHandle: string) =>
+        ((await (await namespace.get(namespace.idFromName(targetHandle)).fetch(`https://${targetHandle}.${BASE}/__control/status`)).json()) as { online: boolean }).online;
+
+      // Before disconnect: VPS API port and Core WebSocket port are reachable through the relay.
+      expect(await online(vps1.handle)).toBe(true);
+      const beforeHttp = await fetchRelay(`https://${vps1.handle}--9850.${BASE}/health`);
+      expect(beforeHttp.status).toBe(200);
+      const coreWsResp = await fetchRelay(`https://${vps1.handle}--20001.${BASE}/ws`, {
+        headers: { upgrade: "websocket" },
+      });
+      expect(coreWsResp.status).toBe(101);
+      const coreWs = coreWsResp.webSocket!;
+      coreWs.accept();
+      const echoed = new Promise<unknown>((resolve) => {
+        coreWs.addEventListener("message", (event) => resolve(event.data), { once: true });
+      });
+      coreWs.send("ping-vps");
+      expect(await echoed).toBe("ping-vps");
+      const coreWsClosed = new Promise<void>((resolve) => {
+        coreWs.addEventListener("close", () => { coreWs.close(); resolve(); }, { once: true });
+      });
+
+      // Auth & validation checks on the website-only revoke endpoint.
+      expect((await revokeVps("wrong")).status).toBe(401);
+      expect((await revokeVps("signal-secret", "not valid")).status).toBe(400);
+
+      // Disconnect revokes only user-vps-1's VPS credential and closes its tunnel + active visitor WebSocket.
+      const revoked = await revokeVps("signal-secret", "user-vps-1");
+      expect(revoked.status).toBe(200);
+      expect(await revoked.json()).toEqual({ revoked: true });
+
+      await Promise.race([
+        coreWsClosed,
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("VPS visitor WebSocket stayed open after disconnect")), 1000)),
+      ]);
+      expect(await online(vps1.handle)).toBe(false);
+      expect((await fetchRelay(`https://${vps1.handle}--9850.${BASE}/health`)).status).toBe(404);
+      const reconnect = await fetchRelay(`https://${vps1.handle}.${BASE}/__tunnel?v=2`, {
+        headers: { upgrade: "websocket", authorization: `Bearer ${vps1.credential}` },
+      });
+      expect(reconnect.status).toBe(404);
+
+      // Idempotent repeat.
+      const again = await revokeVps("signal-secret", "user-vps-1");
+      expect(again.status).toBe(200);
+      expect(await again.json()).toEqual({ revoked: false });
+
+      // Same account's Mac and another account's VPS are untouched.
+      const macStillWorks = await fetchRelay(`https://${BASE}/api/computers`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${userMac.credential}` },
+      });
+      expect(macStillWorks.status).toBe(200);
+      expect((await fetchRelay(`https://${vps2.handle}--9850.${BASE}/health`)).status).toBe(200);
+
+      // A VPS disconnected while /api/vps/register is in flight must not leave a live relay row.
+      let checks = 0;
+      website = () => (++checks === 1 ? MiniflareResponse.json({ userId: "user-vps-1" }) : new MiniflareResponse("Unknown VPS", { status: 401 }));
+      const raced = await fetchRelay(`https://${BASE}/api/vps/register`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${"1".repeat(64)}`, "content-type": "application/json" },
+        body: JSON.stringify({ name: "vps-raced" }),
+      });
+      expect(raced.status).toBe(401);
+      expect(checks).toBe(2);
+      const db = await mf.getD1Database("DB");
+      const leaked = await db.prepare("SELECT handle FROM server WHERE user_id = 'user-vps-1' AND kind = 'vps'").all();
+      expect(leaked.results).toHaveLength(0);
+
+      dialVps2.webSocket!.close(1000, "done");
+    } finally {
+      website = () => MiniflareResponse.json({ userId: "user-1" });
+    }
+  });
+
+  it("keeps a retired VPS row when closing its tunnel fails so retrying disconnect still closes it (#2754)", async () => {
+    website = () => MiniflareResponse.json({ userId: "user-vps-retry" });
+    try {
+      const registered = await fetchRelay(`https://${BASE}/api/vps/register`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${"3".repeat(64)}`, "content-type": "application/json" },
+        body: JSON.stringify({ name: "vps-retry" }),
+      });
+      expect(registered.status).toBe(200);
+      const vps = (await registered.json()) as { handle: string; credential: string };
+
+      const db = await mf.getD1Database("DB");
+      let failClose = true;
+      const closed: string[] = [];
+      const TUNNEL_DO = {
+        idFromName: (name: string) => name,
+        get: (targetHandle: string) => ({
+          fetch: async () => {
+            if (failClose) throw new Error("relay object did not answer");
+            closed.push(targetHandle);
+            return new Response(null, { status: 204 });
+          },
+        }),
+      };
+      const env = { DB: db, BASE_DOMAIN: BASE, CONNECT_SIGNAL_SECRET: "signal-secret", TUNNEL_DO } as unknown as Parameters<typeof vpsRevoke>[1];
+      const ask = () =>
+        vpsRevoke(
+          new Request(`https://${BASE}/api/vps/revoke`, {
+            method: "POST",
+            headers: { authorization: "Bearer signal-secret", "content-type": "application/json" },
+            body: JSON.stringify({ user_id: "user-vps-retry" }),
+          }),
+          env,
+        );
+
+      // First try: DO fails to close -> 503, old credential is already retired (401), row stays for retry.
+      expect((await ask()).status).toBe(503);
+      const staleDial = await fetchRelay(`https://${vps.handle}.${BASE}/__tunnel?v=2`, {
+        headers: { upgrade: "websocket", authorization: `Bearer ${vps.credential}` },
+      });
+      expect(staleDial.status).toBe(401);
+
+      // Retry once DO answers -> closes tunnel and deletes the row.
+      failClose = false;
+      const retried = await ask();
+      expect(retried.status).toBe(200);
+      expect(await retried.json()).toEqual({ revoked: true });
+      expect(closed).toEqual([vps.handle]);
+      expect(await serverByHandle(db, vps.handle, true)).toBeNull();
+    } finally {
+      website = () => MiniflareResponse.json({ userId: "user-1" });
+    }
   });
 
   it("tells the account's Macs their Cloud threads changed, only for the website, and sends a burst's last one", async () => {

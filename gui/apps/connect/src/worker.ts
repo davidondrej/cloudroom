@@ -35,6 +35,8 @@ import {
   createShareCode,
   deleteAccountServers,
   deleteMachine,
+  deleteRetiredVps,
+  deleteServerByCredential,
   deviceLabelFromUserAgent,
   endSession,
   formatCode,
@@ -51,6 +53,7 @@ import {
   registerVps,
   retireAccountMacs,
   retireAccountServers,
+  retireAccountVps,
   retireKey,
   retireServer,
   serverByCredential,
@@ -457,21 +460,50 @@ async function vpsRegister(request: Request, env: Env): Promise<Response> {
   if (!/^[a-f0-9]{64}$/.test(token)) return json({ error: "Unknown VPS." }, 401);
   const name = computerName((await readJson(request)).name);
   const handle = newHandle();
-  const verified = await fetch(`${env.WEBSITE_URL}/api/connect/vps`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ handle }),
-    redirect: "manual",
-  }).catch(() => null);
-  if (verified?.status === 401) return json({ error: "Unknown VPS." }, 401);
-  const userId = verified?.ok
-    ? ((await verified.json().catch(() => null)) as { userId?: unknown } | null)?.userId
-    : undefined;
-  if (typeof userId !== "string" || !userId) {
+  const verify = async (confirm = false): Promise<string | 401 | null> => {
+    const verified = await fetch(`${new URL(env.WEBSITE_URL).origin}/api/connect/vps`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(confirm ? { handle, verify: true } : { handle }),
+      redirect: "manual",
+    }).catch(() => null);
+    if (verified?.status === 401) return 401;
+    const userId = verified?.ok
+      ? ((await verified.json().catch(() => null)) as { userId?: unknown } | null)?.userId
+      : undefined;
+    return typeof userId === "string" && userId ? userId : null;
+  };
+  const userId = await verify();
+  if (userId === 401) return json({ error: "Unknown VPS." }, 401);
+  if (userId === null) {
     return json({ error: "Cloudroom could not verify this VPS. Try again soon." }, 503);
   }
-  const credential = await registerVps(env.DB, userId, handle, name);
+  const { credential, replacedHandle } = await registerVps(env.DB, userId, handle, name);
+  if (replacedHandle) await controlAll(env, [replacedHandle], "close");
+  // A disconnect or re-pair while this ran (#2754) must not leave a live relay row, so it is checked again.
+  const again = await verify(true);
+  if (again !== userId) {
+    await deleteServerByCredential(env.DB, credential);
+    return again === 401
+      ? json({ error: "Unknown VPS." }, 401)
+      : json({ error: "Cloudroom could not verify this VPS. Try again soon." }, 503);
+  }
   return json({ handle, credential, baseDomain: env.BASE_DOMAIN });
+}
+
+/** The website disconnected an account's VPS (#2754): retire its relay credential, close its tunnel, and delete its row.
+ *  Safe to repeat; leaves the account's Macs, remote hosts, and phone sessions untouched. */
+export async function vpsRevoke(request: Request, env: Env): Promise<Response> {
+  const verified = await websiteCall(request, env);
+  if (verified instanceof Response) return verified;
+  const { userId } = verified;
+  const retired = await retireAccountVps(env.DB, userId);
+  if (retired.length > 0) {
+    const closed = await controlAll(env, retired.map((row) => row.handle), "close");
+    if (!closed) return json({ error: "Could not close VPS tunnel. Try again." }, 503);
+    await deleteRetiredVps(env.DB, userId, retired);
+  }
+  return json({ revoked: retired.length > 0 });
 }
 
 /** A VPS's ports are its sandboxes' Cores and its service's API, which check their own tokens (ADR 0319). The relay
@@ -619,6 +651,9 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
   }
   if (request.method === "POST" && url.pathname === "/api/vps/register") {
     return vpsRegister(request, env);
+  }
+  if (request.method === "POST" && url.pathname === "/api/vps/revoke") {
+    return vpsRevoke(request, env);
   }
   if (request.method === "GET" && url.pathname === "/api/phone-session") {
     const token = bearer(request);

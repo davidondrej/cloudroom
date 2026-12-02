@@ -34,15 +34,11 @@ async function runLoggerInSubprocess(args: {
 }): Promise<SubprocessLoggerResult> {
   const script = `
     (async () => {
-      const realNow = Date.now;
-      Date.now = () => ${JSON.stringify(args.timestampMs)};
       const { createLogger } = await import(${JSON.stringify(LOGGER_IMPORT_SPECIFIER)});
       const logger = createLogger({ component: ${JSON.stringify(args.component)} });
+      Date.now = () => ${JSON.stringify(args.timestampMs)};
       logger.info({ marker: ${JSON.stringify(args.message)} }, ${JSON.stringify(args.message)});
-      // pino-roll runs in this process and times its daily roll with
-      // Date.now, so only the line above sees the fake clock.
-      Date.now = realNow;
-      setTimeout(() => process.exit(0), 250);
+      process.exit(0);
     })().catch((error) => {
       console.error(error);
       process.exit(1);

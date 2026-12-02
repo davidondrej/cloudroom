@@ -791,3 +791,30 @@ it.each([
     }
   },
 );
+
+// The usage box hears only its own plugin's signals, so a switch from Settings or a thread's limit card left it on the
+// old account until its next poll (#2261).
+it("a switch tells the usage box to read again", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  const callRpc = vi.fn(async () => null);
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: { plugins: { callRpc } },
+  });
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 401 }));
+  await bb.storage.kv.set("accounts:v1", [account("a"), account("b")]);
+  await bb.storage.kv.set("order:v1", { "claude-code": ["a", "b"] });
+  try {
+    await plugin(bb);
+    callRpc.mockClear();
+    await harness.callRpc("accounts.use", { provider: "claude-code", id: "b" });
+    expect(callRpc).toHaveBeenCalledWith(
+      expect.objectContaining({ pluginId: "provider-usage", method: "accountsChanged" }),
+    );
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+  }
+});

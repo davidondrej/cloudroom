@@ -149,9 +149,10 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   const allowed = allowance();
   const local = { branch: await git(environment.path, ["branch", "--show-current"]), head: await git(environment.path, ["rev-parse", "HEAD"]) };
   const place = await clonePlace(environment.path, await projectRepository(deps, thread.projectId, environment.path));
+  const history = await localCommits(environment.path);
   const [session, changes, parents] = await Promise.all([
     download(client, vmPath, allowed),
-    cloudChanges(client, cloud.path, local.head, thread.createdAt, allowed, place?.repository),
+    cloudChanges(client, cloud.path, history, thread.createdAt, allowed, place?.repository),
     downloadEach(client, lineage, allowed),
   ]);
   step("copying");
@@ -169,7 +170,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   else if (harness === "acp-opencode") await importOpenCode(deps, threadId, environment, nativeId, session);
   else await installNative(harness, nativeId, vmPath, session, environment.path);
   const aside = randomUUID();
-  const kept = await applyChanges(environment.path, changes.archive, aside, changes.base, changes.top ? place?.top : undefined);
+  const kept = await applyChanges(environment.path, changes.archive, aside, changes.base, changes.top ? place?.top : undefined, changes.older);
   // The freeze still holds and nothing new was queued, so nothing sent meanwhile is lost.
   await frozen?.check();
   step("switching");
@@ -324,8 +325,8 @@ async function landLocalForkCode(deps: AppDeps, client: CloudroomClient, source:
     : checkout;
   if (path) {
     const place = await clonePlace(path, await projectRepository(deps, source.projectId, path));
-    const changes = await cloudChanges(client, cloudPath, await git(path, ["rev-parse", "HEAD"]), source.createdAt, undefined, place?.repository);
-    const conflicts = (await applyChanges(path, changes.archive, id, changes.base, changes.top ? place?.top : undefined)).length;
+    const changes = await cloudChanges(client, cloudPath, await localCommits(path), source.createdAt, undefined, place?.repository);
+    const conflicts = (await applyChanges(path, changes.archive, id, changes.base, changes.top ? place?.top : undefined, changes.older)).length;
     return { environment: requested, note: `Cloudroom copied the files the Cloud thread changed into ${changes.top ? "this repo, at their paths from its top folder" : "this folder"}.${conflicts ? ` ${conflicts} of them also changed here, so the Cloud copies are in .cloudroom/teleport/${id}/.` : ""}` };
   }
   const personal = source.projectId === PERSONAL_PROJECT_ID || (requested.type === "host" && requested.workspace.type === "personal")
@@ -647,8 +648,9 @@ const mb = (bytes: number) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixe
 
 /** `repository`: the cloud repo whose top a Mac subfolder project's paths start at (#626). `top` says the cloud folder is
  *  that repo's top, by Git: its origin is that repo, or it shares history with the Mac's commit. */
-export async function cloudChanges(client: CloudroomClient, workspace: string, localHead: string | null, since: number, allowed: number | Allowance = MAX_DOWNLOAD_MB, repository?: string | null): Promise<{ archive: Buffer; base: string | null; top: boolean }> {
-  const head = localHead?.trim();
+export async function cloudChanges(client: CloudroomClient, workspace: string, localCommits: string | null, since: number, allowed: number | Allowance = MAX_DOWNLOAD_MB, repository?: string | null): Promise<{ archive: Buffer; base: string | null; top: boolean; older: boolean }> {
+  // `localCommits`: the Mac's HEAD, then its older commits (`localCommits()`), one per line. `older`: the base is one of those.
+  const [head, ...older] = (localCommits ?? "").split(/\s+/).filter((sha) => /^[0-9a-f]{40,64}$/.test(sha));
   const id = randomUUID();
   const archive = `.cache/cloudroom/teleport-local-${id}.tgz`;
   const list = `~/.cache/cloudroom/teleport-local-${id}.list`;
@@ -662,7 +664,9 @@ export async function cloudChanges(client: CloudroomClient, workspace: string, l
     // A repo's top folder prints its origin, or `-` without one.
     repository ? `  [ -n "$(git rev-parse --show-prefix 2>/dev/null)" ] || origin=$(git remote get-url origin 2>/dev/null || echo -)` : "",
     "  proven=0; base=$(git reflog --format=%H HEAD 2>/dev/null | tail -n 1); [ -n \"$base\" ] || base=HEAD",
-    head && /^[0-9a-f]{40,64}$/.test(head) ? `  git cat-file -e '${head}^{commit}' 2>/dev/null && shared=$(git merge-base HEAD ${head} 2>/dev/null) && { base=$shared; proven=1; }` : "",
+    head ? `  git cat-file -e '${head}^{commit}' 2>/dev/null && shared=$(git merge-base HEAD ${head} 2>/dev/null) && { base=$shared; proven=1; }` : "",
+    // A Mac HEAD the cloud lacks: the newest older one in the cloud's history is the shared base (#3323). No fetches.
+    older.length ? `  [ $proven = 1 ] || for c in ${older.join(" ")}; do GIT_NO_LAZY_FETCH=1 git merge-base --is-ancestor $c HEAD 2>/dev/null && { base=$c; proven=2; break; }; done` : "",
     `  { git diff -z --name-only --no-renames --diff-filter=d "$base"; git ls-files -z --others --exclude-standard; } > ${list}`,
     "else",
     `  proven=0; find . \\( ${skipped} \\) -prune -o \\( -type f -o -type l \\) -newermt @${Math.floor(since / 1000) - 600} -print0 > ${list}`,
@@ -685,8 +689,9 @@ export async function cloudChanges(client: CloudroomClient, workspace: string, l
     }
     const [proven, base, path, origin] = last.split(" ");
     if (!path) throw new Error("The cloud file changes could not be packed. The thread stays in Cloud.");
-    const top = Boolean(repository && origin && (proven === "1" || remoteKey(origin) === remoteKey(repository)));
-    return { archive: await download(client, path, allowed), base: proven === "1" && base && /^[0-9a-f]{40,64}$/.test(base) ? base : null, top };
+    const shared = proven === "1" || proven === "2";
+    const top = Boolean(repository && origin && (shared || remoteKey(origin) === remoteKey(repository)));
+    return { archive: await download(client, path, allowed), base: shared && base && /^[0-9a-f]{40,64}$/.test(base) ? base : null, top, older: proven === "2" };
   } finally {
     await vm(client, `rm -f ~/${archive} ${list}`).catch(() => {});
   }
@@ -698,10 +703,10 @@ const copying = new Map<string, Promise<unknown>>();
  *  Returns the files that kept the Mac's version, whose cloud copies went to `.cloudroom/teleport/<id>/` in `folder`.
  *  `top`: the repo's top when the cloud's paths start there and `folder` is a subfolder of it (#626). Files then land on
  *  their real paths, in other folders of the repo too, behind the same dirty-file check. */
-export async function applyChanges(folder: string, archive: Buffer, id: string, base: string | null, top = folder): Promise<string[]> {
+export async function applyChanges(folder: string, archive: Buffer, id: string, base: string | null, top = folder, older = false): Promise<string[]> {
   const real = await realpath(top), own = top === folder ? real : await realpath(folder);
   const key = getHostPathComparisonKey(real) ?? real;
-  const run = (copying.get(key) ?? Promise.resolve()).catch(() => {}).then(() => copyChanges(top, real, archive, join(folder, ".cloudroom", "teleport", id), own, base));
+  const run = (copying.get(key) ?? Promise.resolve()).catch(() => {}).then(() => copyChanges(top, real, archive, join(folder, ".cloudroom", "teleport", id), own, base, older));
   const done = run.catch(() => {});
   copying.set(key, done);
   try {
@@ -711,8 +716,9 @@ export async function applyChanges(folder: string, archive: Buffer, id: string, 
   }
 }
 
-/** `own`: the project folder's real path, which holds the set-aside copies (`aside`); `real`: the folder files land in. */
-async function copyChanges(root: string, real: string, archive: Buffer, aside: string, own: string, base: string | null): Promise<string[]> {
+/** `own`: the project folder's real path, which holds the set-aside copies (`aside`); `real`: the folder files land in.
+ *  `older`: `base` is an older Mac commit, so only plainly tracked regular files replace in place; others (a submodule too) are set aside. */
+async function copyChanges(root: string, real: string, archive: Buffer, aside: string, own: string, base: string | null, older = false): Promise<string[]> {
   if (!(await inside(own, join(aside, "file"))))
     throw new ApiError(409, "teleport_unavailable", "This project's .cloudroom folder points outside the project. The thread stays in Cloud.");
   const folder = await mkdtemp(join(tmpdir(), "cloudroom-teleport-local-"));
@@ -727,6 +733,8 @@ async function copyChanges(root: string, real: string, archive: Buffer, aside: s
         && !path.toLowerCase().split(/[\\/]/).includes(".cloudroom"));
     const top = (await git(root, ["rev-parse", "--show-toplevel"]))?.trim();
     const dirty = base && top && (await realpath(top).catch(() => null)) === real ? await dirtyPaths(root, base) : null;
+    // `H`: tracked with no assume-unchanged or skip-worktree flag, which would hide edits from `git status`.
+    const tracked = older && dirty ? new Set((await git(root, ["ls-files", "-v", "-z"]))?.split("\0").filter((entry) => entry.startsWith("H ")).map((entry) => entry.slice(2))) : null;
     const keys = await Promise.all(paths.map((path) => landsAt(root, path)));
     const dirtyKeys = dirty && new Set(await Promise.all([...dirty].map((path) => landsAt(root, path))));
     const first = new Map<string, string>();
@@ -742,7 +750,7 @@ async function copyChanges(root: string, real: string, archive: Buffer, aside: s
       let target = join(root, path);
       const existing = await lstat(target).catch(() => null);
       if (existing && (await same(incoming, target))) continue;
-      const replace = !existing || (dirtyKeys !== null && !dirtyKeys.has(keys[index]!) && !existing.isSymbolicLink());
+      const replace = !existing || (dirtyKeys !== null && !dirtyKeys.has(keys[index]!) && !existing.isSymbolicLink() && (!tracked || (tracked.has(path) && existing.isFile())));
       if (!replace || !(await inside(real, target))) {
         target = join(aside, path);
         kept.push(path);
@@ -800,6 +808,17 @@ async function same(a: string, b: string): Promise<boolean> {
 
 /** Env for fetching a local bundle file: no other transport, so repo config can't redirect it. */
 const BUNDLE_ONLY = { ...process.env, GIT_ALLOW_PROTOCOL: "file" };
+
+/** HEAD and up to 30 parents, for `cloudChanges` to find shared history. Stops at a merge, which it includes: past it,
+ *  a newer shared commit could hide on the merge's other side. */
+export async function localCommits(cwd: string): Promise<string | null> {
+  const chain: string[] = [];
+  for (const [sha, ...parents] of ((await git(cwd, ["rev-list", "--first-parent", "--parents", "--max-count=31", "HEAD"])) ?? "").split("\n").map((line) => line.split(" "))) {
+    if (sha) chain.push(sha);
+    if (parents.length !== 1) break;
+  }
+  return chain.join("\n") || null;
+}
 
 async function git(cwd: string, args: string[]): Promise<string | null> {
   return exec("git", [...gitSafetyArgs(), "-C", cwd, ...args], { maxBuffer: 64 * 1024 * 1024, windowsHide: true }).then((result) => result.stdout, () => null);

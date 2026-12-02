@@ -558,7 +558,7 @@ export interface ThreadsArea {
   wait(args: ThreadWaitArgs): Promise<ThreadWaitResult>;
 }
 
-// Retry transient socket resets and relay 504s on idempotent wait reads before deadline (#1046, #2446).
+// Retry transient socket resets and relay 502/504s on idempotent wait reads before deadline (#1046, #2446, #3401).
 // `thread wait --children` reuses this for its list reads (#2283).
 export async function retryConnectionReset<T>(deadline: number, fn: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt += 1) {
@@ -567,7 +567,8 @@ export async function retryConnectionReset<T>(deadline: number, fn: () => Promis
     } catch (err) {
       const code = err instanceof TypeError ? (err.cause as { code?: unknown } | null | undefined)?.code : undefined;
       const transient =
-        (err instanceof RoomHttpError && err.status === 504) || (typeof code === "string" && RESET_CODES.has(code));
+        (err instanceof RoomHttpError && (err.status === 502 || err.status === 504)) ||
+        (typeof code === "string" && RESET_CODES.has(code));
       if (!transient || attempt >= RESET_MAX_RETRIES || Date.now() >= deadline) throw err;
     }
   }

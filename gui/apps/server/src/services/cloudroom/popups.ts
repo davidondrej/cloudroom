@@ -11,9 +11,11 @@ export type StarSurface = "popup" | "card";
 export type StarAsk = { surface: StarSurface; at: number; answer: StarAnswer | null };
 /** One showing of a card at the top right: when it started, and what the user did with it. */
 export type CornerEntry = { card: string; key: string; at: number; answer: string | null; answeredAt: number | null };
+/** Server-decided 1-click Loops pop-up offer (ADR 20261201-134030), or null when ineligible / in skip cooldown. */
+export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number };
 /** `cards`: when each budgeted card above the chat input showed (the star card and the Cloud cards).
  *  `corner`: the account's last 12 showings of the cards at the top right, oldest first. */
-export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[] };
+export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null };
 const DAY = 86_400_000;
 // One weekly budget for the cards above the chat input, per account (ADR 20261111-222457). The database enforces it too.
 const CARD_BUDGET = 3;
@@ -36,7 +38,8 @@ const FINAL: ReadonlySet<StarAnswer | null> = new Set(["starred", "opened", "alr
 const asksSchema = z.array(z.object({ surface: z.enum(["popup", "card"]), at: z.string(), answer: z.enum(STAR_ANSWERS).nullable() })).catch([]);
 const cardsSchema = z.array(z.string()).catch([]);
 const cornerSchema = z.array(z.object({ card: z.string(), key: z.string(), at: z.string(), answer: z.string().nullable().catch(null), answered_at: z.string().nullable().catch(null) })).catch([]);
-const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema });
+const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1) }).nullable().catch(null);
+const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema });
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })
   .catch({ closed: {}, shown_at: null, star_asks: [], cards: [], corner: [] });
 const localFile = (deps: AppDeps) => join(deps.config.dataDir, "cloudroom-popups.json");
@@ -50,10 +53,11 @@ const toState = (value: z.infer<typeof stateSchema>): PopupState => ({
   starAsks: value.star_asks.map((ask) => ({ ...ask, at: Date.parse(ask.at) })),
   cards: value.cards.map((at) => Date.parse(at)),
   corner: value.corner.map((entry) => ({ card: entry.card, key: entry.key, at: Date.parse(entry.at), answer: entry.answer, answeredAt: entry.answered_at ? Date.parse(entry.answered_at) : null })),
+  planLoops: value.plan_loops ?? null,
 });
 const readLocal = async (deps: AppDeps) => savedSchema.parse(await readFile(localFile(deps), "utf8").then(JSON.parse, () => ({})));
 const localState = (saved: z.infer<typeof savedSchema>) =>
-  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner });
+  toState({ closed: Object.keys(saved.closed), shown_at: saved.shown_at, credits: false, checklist_hides: 0, star_asks: saved.star_asks, cards: saved.cards, corner: saved.corner, plan_loops: null });
 const starSurface = (popup: Popup): StarSurface | null => popup === "star" ? "popup" : popup === "star_card" ? "card" : null;
 
 export const starDone = (state: PopupState) => state.starAsks.some((ask) => FINAL.has(ask.answer));
@@ -127,9 +131,11 @@ async function load(deps: AppDeps, signedIn: boolean): Promise<PopupState | null
   return localState(await readLocal(deps));
 }
 
+const cacheKey = (deps: AppDeps, userId: string | null) => userId ? `${userId}:${cloudroom(deps).sandboxes.currentPlan() ?? ""}` : "local";
+
 export async function popupState(deps: AppDeps): Promise<PopupState | null> {
   const account = await cloudroom(deps).sandboxes.account();
-  const key = account?.userId ?? "local";
+  const key = cacheKey(deps, account?.userId ?? null);
   if (cache?.key !== key || Date.now() - cache.at > RECHECK_MS) {
     const value = await load(deps, account !== null);
     if (!value) return cache?.key === key ? cache.value : null;
@@ -165,7 +171,7 @@ export async function recordPopup(deps: AppDeps, popup: Popup, event: "shown" | 
     ? z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ popup, event, ...answer })).ok
     : await saveLocal(deps, popup, event, detail);
   // A refused show means another device got there first: read the account again instead of guessing.
-  if (cache?.key === (account?.userId ?? "local")) cache = ok ? { ...cache, value: applyPopupEvent(cache.value, popup, event, detail, Date.now()) } : null;
+  if (cache?.key === cacheKey(deps, account?.userId ?? null)) cache = ok ? { ...cache, value: applyPopupEvent(cache.value, popup, event, detail, Date.now()) } : null;
   if (ok) deps.telemetry.capture({ name: "popup", properties: { popup, action: detail ?? (event === "shown" ? "viewed" : "closed") } });
   return ok;
 }
@@ -174,8 +180,17 @@ export async function recordChecklistHide(deps: AppDeps): Promise<number | null>
   const account = await cloudroom(deps).sandboxes.account();
   if (!account) return null;
   const { hides } = z.object({ hides: z.number().int() }).parse(await cloudroom(deps).sandboxes.popups({ checklist: "hidden" }));
-  if (cache?.key === account.userId) cache.value = { ...cache.value, checklistHides: hides };
+  if (cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, checklistHides: hides };
   return hides;
+}
+
+/** Saves an answer to the 1-click Loops pop-up on the website (ADR 20261201-134030) and clears the cached offer. */
+export async function recordPlanLoops(deps: AppDeps, event: "enabled" | "skipped"): Promise<boolean> {
+  const account = await cloudroom(deps).sandboxes.account();
+  if (!account) return false;
+  const { ok } = z.object({ ok: z.boolean() }).parse(await cloudroom(deps).sandboxes.popups({ plan_loops: event }));
+  if (ok && cache?.key === cacheKey(deps, account.userId)) cache.value = { ...cache.value, planLoops: null };
+  return ok;
 }
 
 /** The account's call ticket: its booking link, its plan, and whether it had a call before. */
@@ -218,7 +233,7 @@ export async function recordCorner(deps: AppDeps, card: CornerCard, key: string,
       return true;
     });
   // A refused show means another device answered first: read the account again instead of guessing.
-  if (cache?.key === (account?.userId ?? "local")) cache = ok ? { ...cache, value: { ...cache.value, corner: applyCornerEvent(cache.value.corner, card, key, event, now) } } : null;
+  if (cache?.key === cacheKey(deps, account?.userId ?? null)) cache = ok ? { ...cache, value: { ...cache.value, corner: applyCornerEvent(cache.value.corner, card, key, event, now) } } : null;
   if (ok) deps.telemetry.capture({ name: "corner", properties: { card, key, action: event === "shown" ? "viewed" : event, ...(variant ? { variant } : {}) } });
   return ok;
 }

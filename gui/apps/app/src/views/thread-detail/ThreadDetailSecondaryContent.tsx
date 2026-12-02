@@ -125,7 +125,12 @@ function ThreadDetailSecondaryContentBody({
         drawerFallback={<ThreadMetadataLoadingSkeleton />}
         mainPanelId="thread-detail-timeline-panel"
         mainHeader={header}
-        main={<ThreadTimelinePane {...timeline} footer={footer} />}
+        main={
+          <div className="relative flex h-full min-h-0 min-w-0 flex-1 flex-col">
+            <ThreadTimelinePane {...timeline} footer={footer} />
+            <div data-thread-body-overlay={timeline.threadId} className="contents" />
+          </div>
+        }
         collapse={{
           active: isConversationCollapsed,
           onToggle: onToggleConversationCollapse,

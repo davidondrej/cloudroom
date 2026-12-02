@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import type { Host } from "@cloudroom/domain";
@@ -245,6 +251,20 @@ describe("SidebarUpdatesBadge", () => {
 
     expect(screen.getByTestId("sidebar-updates-badge-bb")).toBeTruthy();
     expect(screen.queryByTestId("sidebar-updates-badge-providers")).toBeNull();
+  });
+
+  it("offers Reinstall for a CLI found on disk that can't run (#3403)", async () => {
+    const issue = missingInstallIssue("codex", "Codex");
+    issue.status.executablePath = "/usr/local/bin/codex";
+    issue.action = { kind: "install", label: "Install", command: "npm i -g x" };
+    renderBadge({ machines: [machine({ issues: [issue] })] });
+
+    const chip = screen.getByTestId("sidebar-updates-badge-providers");
+    expect(chip.getAttribute("aria-label")).toBe("Codex needs a reinstall");
+    fireEvent.click(chip);
+    const row = await screen.findByTestId("sidebar-provider-update-row");
+    expect(row.textContent).toContain("Install is broken");
+    expect(screen.getByRole("button", { name: "Reinstall" })).toBeTruthy();
   });
 
   it("renders one mark per provider in a stable order when the same CLI is stale on several machines", async () => {

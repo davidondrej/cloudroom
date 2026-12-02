@@ -6,21 +6,19 @@ import { z } from "zod";
 import {
   closeAutomationRun,
   closeRunForSignIn,
-  disableAutomationsForDeletedThread,
   getAutomation,
+  getAutomationScriptSource,
   listAutomationRuns,
   listRunningAutomationRuns,
   listRunningAutomationRunsByThread,
   listArchivePausedThreadIds,
-  listThreadAutomationsPausedFor,
+  listThreadAutomationsPausedForReason,
   parseAutomationTrigger,
+  pauseAutomationsForThread,
   markAutomationThread,
   setAutomationEnabled,
   setAutomationRunSentId,
   setAutomationRunThread,
-  REFUSED,
-  THREAD_ARCHIVED_ERROR,
-  UNAVAILABLE,
   type AutomationRow,
   type AutomationRunRow,
   type Db,
@@ -28,11 +26,21 @@ import {
 import { fallbackNote, loopAgent, type FallbackSdk } from "./fallback.js";
 import { publishAutomationChange } from "./realtime.js";
 import { savedReports } from "./review.js";
-import { executeStoredScript, mapScriptResultToRun } from "./script-runner.js";
+import {
+  executeStoredScript,
+  mapScriptResultToRun,
+  type ScriptRunScope,
+} from "./script-runner.js";
 import { computeNextScheduledTime } from "./schedule-helpers.js";
-import type { AutomationExecution } from "./rpc-types.js";
+import type {
+  AutomationExecution,
+  AutomationFailureKind,
+} from "./rpc-types.js";
 
-type RunFailureHandler = (error: unknown) => void;
+type RunFailureHandler = (
+  error: unknown,
+  failureKind?: AutomationFailureKind | null,
+) => void;
 type AgentThreadsSdk = {
   get(
     args: Parameters<RoomPluginApi["sdk"]["threads"]["get"]>[0],
@@ -341,6 +349,7 @@ function settleDispatchFailure(
       automationId: args.automation.id,
       enabled: false,
       nextRunAt: null,
+      pauseReason: "project_deleted",
       lastError: message,
     });
     closeAutomationRun(db, {
@@ -351,7 +360,7 @@ function settleDispatchFailure(
     });
   } else {
     // Marked as an outage, so a cron loop stays on through it instead of pausing (data.ts).
-    args.onFailure(hostTimedOut(error) ? new Error(`${UNAVAILABLE}${message}`) : error);
+    args.onFailure(error, hostTimedOut(error) ? "unavailable" : null);
   }
   room.log.error(
     `Failed to dispatch automation ${args.automation.id}: ${message}`,
@@ -389,7 +398,7 @@ async function reuseTargetThreadForRun(
     const markSelf =
       current !== null &&
       (current.enabled ||
-        current.lastError === THREAD_ARCHIVED_ERROR ||
+        current.pauseReason === "archived" ||
         (args.automation.enabled && current.updatedAt <= args.run.startedAt));
     closeAutomationRun(db, {
       runId: args.run.id,
@@ -397,10 +406,10 @@ async function reuseTargetThreadForRun(
       skipReason: `target thread ${thread.id} is archived`,
       now,
     });
-    disableAutomationsForDeletedThread(db, {
+    pauseAutomationsForThread(db, {
       threadId: thread.id,
+      reason: "archived",
       now,
-      lastError: THREAD_ARCHIVED_ERROR,
       ...(markSelf ? { alsoId: args.automation.id } : {}),
     });
     room.log.warn(
@@ -447,8 +456,9 @@ function closeRunForUnusableTargetThread(
   args: AgentRunArgs & { targetThreadId: string; detail: string },
 ): void {
   const now = Date.now();
-  disableAutomationsForDeletedThread(db, {
+  pauseAutomationsForThread(db, {
     threadId: args.targetThreadId,
+    reason: "thread_deleted",
     now,
   });
   closeAutomationRun(db, {
@@ -472,6 +482,8 @@ export async function executeScriptRun(
     execution: Extract<AutomationExecution, { mode: "script" }>;
     onFailure: RunFailureHandler;
     serverUrl: string;
+    scriptRuns?: ScriptRunScope;
+    onFinished?: () => void;
     /** A webhook run's events: the script reads them from the file in ROOM_LOOP_EVENTS. */
     events?: string;
   },
@@ -487,12 +499,14 @@ export async function executeScriptRun(
       });
       await writeFile(eventsFile, args.events!, { mode: 0o600 });
     }
-    const scriptFile = args.execution.scriptFile;
-    if (scriptFile === undefined) {
+    const scriptSource =
+      getAutomationScriptSource(db, args.automation.id) ??
+      args.execution.script;
+    if (scriptSource === undefined) {
       closeAutomationRun(db, {
         runId: args.run.id,
         status: "failed",
-        error: "Script automation is missing a stored script file",
+        error: "Script automation is missing a stored script",
         now: Date.now(),
       });
       return;
@@ -502,14 +516,18 @@ export async function executeScriptRun(
       automationId: args.automation.id,
       runId: args.run.id,
       projectId: args.automation.projectId,
-      scriptFile,
+      scriptSource,
+      scriptFile: args.execution.scriptFile,
       interpreter: args.execution.interpreter,
       timeoutMs: args.execution.timeoutMs,
       env: eventsFile
         ? { ...args.execution.env, ROOM_LOOP_EVENTS: eventsFile }
         : args.execution.env,
       serverUrl: args.serverUrl,
+      scriptRuns: args.scriptRuns,
     });
+    // Plugin dispose killed this script; leave the run `running` so startup reconciliation marks it interrupted.
+    if (args.scriptRuns?.stopped || !db.open) return;
     const mapped = mapScriptResultToRun(result);
     closeAutomationRun(db, {
       runId: args.run.id,
@@ -518,9 +536,11 @@ export async function executeScriptRun(
       output: mapped.output,
       exitCode: mapped.exitCode,
       error: mapped.error,
+      failureKind: mapped.failureKind,
       now: Date.now(),
     });
   } catch (error) {
+    if (args.scriptRuns?.stopped || !db.open) return;
     args.onFailure(error);
     room.log.error(
       `Failed to run script for automation ${args.automation.id}: ${errorMessage(error)}`,
@@ -528,10 +548,13 @@ export async function executeScriptRun(
   } finally {
     if (eventsFile)
       await rm(eventsFile, { force: true }).catch(() => undefined);
-    publishAutomationChange(room, args.automation.projectId, [
-      "automations-changed",
-      "automation-runs-changed",
-    ]);
+    if (!args.scriptRuns?.stopped && db.open) {
+      publishAutomationChange(room, args.automation.projectId, [
+        "automations-changed",
+        "automation-runs-changed",
+      ]);
+      args.onFinished?.();
+    }
   }
 }
 
@@ -549,11 +572,14 @@ export async function closeAutomationRunForSettledThread(
     /** The provider refused the work: the run fails, and its retry goes to the other provider (fallback.ts). */
     refused?: boolean;
   },
-): Promise<void> {
+): Promise<boolean> {
   const runs = listRunningAutomationRunsByThread(db, args.threadId);
   const now = Date.now();
   const changedProjects = new Set<string>();
-  const error = `${args.refused ? REFUSED : ""}${args.error ?? "Turn failed"}`;
+  const error = args.error ?? "Turn failed";
+  const failureKind: AutomationFailureKind | null = args.refused
+    ? "refused"
+    : null;
   for (const run of runs) {
     const stopped =
       args.status === "idle" &&
@@ -587,6 +613,7 @@ export async function closeAutomationRunForSettledThread(
               runId: run.id,
               status: args.status === "idle" ? "succeeded" : "failed",
               error: args.status === "idle" ? null : error,
+              failureKind: args.status === "idle" ? null : failureKind,
               threadId: args.threadId,
               now,
             });
@@ -600,6 +627,7 @@ export async function closeAutomationRunForSettledThread(
       "automation-runs-changed",
     ]);
   }
+  return changedProjects.size > 0;
 }
 
 type TurnEvent = {
@@ -834,11 +862,12 @@ export function resumeAutomationsForUnarchivedThread(
   room: Pick<RoomPluginApi, "realtime" | "log">,
   db: Db,
   threadId: string,
-): void {
+): boolean {
   const now = Date.now();
-  for (const automation of listThreadAutomationsPausedFor(db, {
+  let resumed = false;
+  for (const automation of listThreadAutomationsPausedForReason(db, {
     threadId,
-    lastError: THREAD_ARCHIVED_ERROR,
+    reason: "archived",
   })) {
     try {
       const trigger = parseAutomationTrigger(automation.triggerConfig);
@@ -856,12 +885,14 @@ export function resumeAutomationsForUnarchivedThread(
         resetConsecutiveFailures: true,
       });
       publishAutomationChange(room, automation.projectId, "automations-changed");
+      resumed = true;
     } catch (error) {
       room.log.warn(
         `Loop ${automation.id} not resumed after its thread was unarchived: ${errorMessage(error)}`,
       );
     }
   }
+  return resumed;
 }
 
 export async function reconcileArchivePausedAutomations(
@@ -889,8 +920,9 @@ export function disableAutomationsForDeletedThreadEvent(
   db: Db,
   threadId: string,
 ): void {
-  const disabled = disableAutomationsForDeletedThread(db, {
+  const disabled = pauseAutomationsForThread(db, {
     threadId,
+    reason: "thread_deleted",
     now: Date.now(),
   });
   for (const automation of disabled) {

@@ -1293,6 +1293,47 @@ describe("acp bridge", () => {
     });
   });
 
+  const grokList = (lines: string) => `Default model: x\n\nAvailable models:\n${lines}`;
+  it.each<{ name: string; dialectId?: string; primary: string[]; lines: string; expected: [string, boolean][] }>([
+    {
+      name: "Grok's CLI default leads the picker when the curated list predates it (#3335)",
+      dialectId: "grok",
+      primary: ["grok-4.5", "grok-composer-2.5-fast"],
+      lines: "  - grok-4.5\n  * grok-4.7 (default)\n  - grok-composer-2.5-fast",
+      expected: [["grok-4.7", true], ["grok-4.5", false], ["grok-composer-2.5-fast", false]],
+    },
+    {
+      name: "Grok with no curated match keeps the full list, CLI default first",
+      dialectId: "grok",
+      primary: ["renamed-away"],
+      lines: "  - grok-4.5\n  * grok-4.7 (default)\n  - grok-composer-2.5-fast",
+      expected: [["grok-4.7", true], ["grok-4.5", false], ["grok-composer-2.5-fast", false]],
+    },
+    {
+      name: "Grok marking a -fast variant of a grouped family behaves as before",
+      dialectId: "grok",
+      primary: ["grok-4.5"],
+      lines: "  - grok-4.5\n  - grok-composer-2.5\n  * grok-composer-2.5-fast (default)",
+      expected: [["grok-4.5", true]],
+    },
+    {
+      name: "a non-Grok CLI ignores the (default) marker",
+      primary: ["grok-4.5", "grok-composer-2.5-fast"],
+      lines: "  - grok-4.5\n  * grok-4.7 (default)\n  - grok-composer-2.5-fast",
+      expected: [["grok-4.5", true], ["grok-composer-2.5-fast", false]],
+    },
+  ])("model/list: $name", async ({ dialectId, primary, lines, expected }) => {
+    const response = await waitForResponse(
+      sendModelList({
+        ...(dialectId === undefined ? {} : { dialectId }),
+        modelPickerPrimaryModels: primary,
+        modelLines: grokList(lines),
+      }),
+    );
+    const { models } = response.result as { models: { id: string; isDefault: boolean }[] };
+    expect(models.map((m) => [m.id, m.isDefault])).toEqual(expected);
+  });
+
   it("fails Cursor's empty model/list as cli_outdated, so the picker shows its update steps (#3177)", async () => {
     const response = await waitForResponse(sendModelList({ dialectId: "cursor" }));
     expect(response.error?.message).toContain("Run `cursor-agent update`");

@@ -10,6 +10,8 @@ import { readPluginManifest } from "./manifest.js";
 
 const COLLECTION_MANIFEST_PATH = ".cloudroom/plugins.json";
 const LEGACY_COLLECTION_MANIFEST_PATH = ".bb/plugins.json";
+export const CLOUDROOM_COLLECTION_SCHEMA_URL =
+  "https://www.cloudroom.dev/marketplace/schemas/plugins.schema.json";
 export const COLLECTION_SCHEMA_URL =
   "https://cloudroom.dev/schemas/plugins.schema.json";
 const LEGACY_COLLECTION_SCHEMA_URL =
@@ -45,7 +47,11 @@ const collectionEntrySchema = z
 const pluginCollectionManifestSchema = z
   .object({
     $schema: z
-      .enum([COLLECTION_SCHEMA_URL, LEGACY_COLLECTION_SCHEMA_URL])
+      .enum([
+        CLOUDROOM_COLLECTION_SCHEMA_URL,
+        COLLECTION_SCHEMA_URL,
+        LEGACY_COLLECTION_SCHEMA_URL,
+      ])
       .optional(),
     schemaVersion: z.literal(1),
     name: z.string().regex(COLLECTION_NAME_PATTERN),

@@ -3,9 +3,9 @@ import {
   cloudLoginName,
   type CloudLoginProvider,
 } from "@cloudroom/domain/cloud-login";
-import { signInMark, waitsForSignIn } from "../lib/paused.js";
 import { createAutomationId, createAutomationRunId } from "./ids.js";
 import { computeNextScheduledTime } from "./schedule-helpers.js";
+import { scriptAgents } from "./script-files.js";
 import {
   automationExecutionSchema,
   automationResponseSchema,
@@ -13,8 +13,12 @@ import {
   automationTriggerSchema,
   legacyEmptyPromptAutomationResponseSchema,
   repairableAutomationExecutionSchema,
+  type AutomationAgentSummary,
   type AutomationExecution,
+  type AutomationFailureKind,
   type AutomationOrigin,
+  type AutomationPause,
+  type AutomationPauseReason,
   type AutomationReadProblem,
   type AutomationResponse,
   type AutomationRunMode,
@@ -31,36 +35,57 @@ const AUTOMATION_COLUMNS = `id, project_id AS projectId, target_thread_id AS tar
   trigger_config AS triggerConfig, run_mode AS runMode, execution, origin,
   created_by_thread_id AS createdByThreadId,
   next_run_at AS nextRunAt, last_run_at AS lastRunAt,
+  last_finished_at AS lastFinishedAt,
   run_count AS runCount, consecutive_failures AS consecutiveFailures,
   last_run_status AS lastRunStatus,
   last_run_thread_id AS lastRunThreadId, last_error AS lastError,
+  pause_reason AS pauseReason, pause_meta AS pauseMeta, retry_at AS retryAt,
+  script_agents AS scriptAgentsJson,
   created_at AS createdAt, updated_at AS updatedAt`;
 
 const AUTOMATION_RUN_COLUMNS = `id, automation_id AS automationId, run_mode AS runMode,
   thread_id AS threadId, status, trigger, skip_reason AS skipReason,
-  error, output, exit_code AS exitCode,
+  error, failure_kind AS failureKind, output, exit_code AS exitCode,
   idempotency_key AS idempotencyKey, scheduled_for AS scheduledFor,
   started_at AS startedAt, finished_at AS finishedAt`;
 
 export type Db = Database.Database;
 
-const AUTOMATION_MAX_CONSECUTIVE_FAILURES = 3;
+const statements = new WeakMap<Db, Map<string, Database.Statement>>();
+
+function stmt(db: Db, sql: string): Database.Statement {
+  let cache = statements.get(db);
+  if (cache === undefined) {
+    cache = new Map();
+    statements.set(db, cache);
+  }
+  let prepared = cache.get(sql);
+  if (prepared === undefined) {
+    prepared = db.prepare(sql);
+    cache.set(sql, prepared);
+  }
+  return prepared;
+}
+
+export const AUTOMATION_MAX_CONSECUTIVE_FAILURES = 3;
 /** Before a pause, a scheduled loop tries again 1 minute, then 15 minutes, after a failure. */
 export const AUTOMATION_RETRY_DELAYS_MS = [60_000, 15 * 60_000] as const;
-/** A run's error starts with this when its provider refused the work, say OpenAI's cybersecurity filter (run.ts). It
- *  fails the run, but never counts toward a pause: its retry runs on the other provider (ADR 20261119-091500). */
-export const REFUSED = "Refused: ";
-/** A script run's error starts with this when its room-cli got no answer from Cloudroom (script-runner.ts), and an
- *  agent run's when its machine didn't answer in time (run.ts, #2965). It counts and retries as any failure, but a cron
- *  loop stays on while a paused loop would still try again (#2656). */
-export const UNAVAILABLE = "Cloudroom unavailable: ";
 // A paused loop tries again on its own (ADR 20261103-235500), like Cloud loops: 1 hour, 6 hours, then daily, until 10
 // failures in a row. Each try that fails adds one, so the count says how far along it is.
 const PAUSE_RETRY_MS = [60 * 60_000, 6 * 60 * 60_000, 24 * 60 * 60_000];
-const STOP_RETRYING = 10;
-const PAUSE_MARK = "%(loop paused after % consecutive failures)";
-// A loop waiting for sign-in keeps its mark through other runs' ends, like an archive-paused one.
-const SIGN_IN_LIKE = `%${signInMark("%")}`;
+export const STOP_RETRYING = 10;
+export const REVIEW_RETENTION_MS = 30 * 24 * 60 * 60_000;
+export const REVIEW_PROTECT_MS = 7 * 24 * 60 * 60_000;
+export const RUNS_KEEP_MIN_PER_LOOP = 100;
+export const RUNS_KEEP_MAX_PER_LOOP = 200;
+export const RUNS_KEEP_SKIPPED_PER_LOOP = 50;
+export const RUNS_RETENTION_MS = 30 * 24 * 60 * 60_000;
+
+export const THREAD_ARCHIVED_ERROR =
+  "Paused because its thread is archived. Unarchive the thread to resume this loop.";
+export const PROJECT_DELETED_ERROR =
+  "Paused because its project was deleted";
+export const THREAD_DELETED_ERROR = "target thread deleted";
 
 export interface AutomationRow {
   id: string;
@@ -77,11 +102,16 @@ export interface AutomationRow {
   createdByThreadId: string | null;
   nextRunAt: number | null;
   lastRunAt: number | null;
+  lastFinishedAt: number | null;
   runCount: number;
   consecutiveFailures: number;
   lastRunStatus: AutomationRunStatus | null;
   lastRunThreadId: string | null;
   lastError: string | null;
+  pauseReason: AutomationPauseReason | null;
+  pauseMeta: string | null;
+  retryAt: number | null;
+  scriptAgentsJson: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -95,6 +125,7 @@ export interface AutomationRunRow {
   trigger: AutomationRunTrigger;
   skipReason: string | null;
   error: string | null;
+  failureKind: AutomationFailureKind | null;
   output: string | null;
   exitCode: number | null;
   idempotencyKey: string | null;
@@ -259,9 +290,96 @@ export const migrations = [
      ADD COLUMN priority INTEGER NOT NULL DEFAULT 3;`,
   // Core's ID for a same-thread run's message: its turn request, or queued row and content (#1100). Null keeps today's reports.
   `ALTER TABLE automation_runs ADD COLUMN sent_id TEXT;`,
-];
+  // Structured pause/retry state, cached last_finished_at, SQLite script storage, and typed failure_kind.
+  `ALTER TABLE automations ADD COLUMN pause_reason TEXT;
+   ALTER TABLE automations ADD COLUMN pause_meta TEXT;
+   ALTER TABLE automations ADD COLUMN retry_at INTEGER;
+   ALTER TABLE automations ADD COLUMN last_finished_at INTEGER;
+   ALTER TABLE automations ADD COLUMN script_source TEXT;
+   ALTER TABLE automations ADD COLUMN script_agents TEXT;
+   ALTER TABLE automation_runs ADD COLUMN failure_kind TEXT;
 
-export const REVIEW_RETENTION_MS = 30 * 24 * 60 * 60_000;
+   UPDATE automations
+      SET last_finished_at = (
+        SELECT MAX(r.finished_at)
+          FROM automation_runs r
+         WHERE r.automation_id = automations.id
+      )
+    WHERE last_finished_at IS NULL;
+
+   UPDATE automations
+      SET pause_reason = 'archived'
+    WHERE enabled = 0
+      AND last_error = 'Paused because its thread is archived. Unarchive the thread to resume this loop.';
+
+   UPDATE automations
+      SET pause_reason = 'sign_in',
+          pause_meta = substr(
+            last_error,
+            instr(last_error, ' (loop waits for ') + 17,
+            length(last_error) - instr(last_error, ' (loop waits for ') - 25
+          ),
+          last_error = substr(last_error, 1, instr(last_error, ' (loop waits for ') - 1)
+    WHERE enabled = 0
+      AND instr(last_error, ' (loop waits for ') > 0
+      AND last_error LIKE '% (loop waits for % sign-in)';
+
+   UPDATE automations
+      SET pause_reason = 'failures',
+          retry_at = next_run_at,
+          next_run_at = NULL,
+          last_error = CASE
+            WHEN instr(last_error, ' (loop paused after ') > 0
+            THEN substr(last_error, 1, instr(last_error, ' (loop paused after ') - 1)
+            ELSE last_error
+          END
+    WHERE enabled = 0
+      AND last_error LIKE '%(loop paused after % consecutive failures)';
+
+   UPDATE automations
+      SET pause_reason = 'outage',
+          retry_at = next_run_at,
+          next_run_at = NULL,
+          last_error = substr(last_error, 24)
+    WHERE enabled = 1
+      AND last_error LIKE 'Cloudroom unavailable: %'
+      AND consecutive_failures >= 3;
+
+   UPDATE automations
+      SET last_error = substr(last_error, 24)
+    WHERE last_error LIKE 'Cloudroom unavailable: %';
+
+   UPDATE automations
+      SET last_error = substr(last_error, 10)
+    WHERE last_error LIKE 'Refused: %';
+
+   UPDATE automations
+      SET pause_reason = 'project_deleted'
+    WHERE enabled = 0
+      AND last_error = 'Paused because its project was deleted';
+
+   UPDATE automations
+      SET pause_reason = 'thread_deleted'
+    WHERE enabled = 0
+      AND last_error = 'target thread deleted';
+
+   UPDATE automation_runs
+      SET failure_kind = 'refused',
+          error = substr(error, 10)
+    WHERE error LIKE 'Refused: %';
+
+   UPDATE automation_runs
+      SET failure_kind = 'unavailable',
+          error = substr(error, 24)
+    WHERE error LIKE 'Cloudroom unavailable: %';
+
+   CREATE INDEX IF NOT EXISTS automations_retry_idx
+     ON automations(retry_at)
+     WHERE retry_at IS NOT NULL;
+   CREATE INDEX IF NOT EXISTS automations_pause_reason_idx
+     ON automations(pause_reason)
+     WHERE pause_reason IS NOT NULL;`,
+];
 
 function automationRetryDelayMs(consecutiveFailures: number): number {
   const delays = AUTOMATION_RETRY_DELAYS_MS;
@@ -271,35 +389,62 @@ function automationRetryDelayMs(consecutiveFailures: number): number {
 function pausedRetryAt(consecutiveFailures: number, now: number): number | null {
   if (consecutiveFailures >= STOP_RETRYING) return null;
   const step = consecutiveFailures - AUTOMATION_MAX_CONSECUTIVE_FAILURES;
-  return now + PAUSE_RETRY_MS[Math.min(Math.max(step, 0), PAUSE_RETRY_MS.length - 1)]!;
+  return (
+    now + PAUSE_RETRY_MS[Math.min(Math.max(step, 0), PAUSE_RETRY_MS.length - 1)]!
+  );
 }
 
-/** Paused loops whose time to try again came run again, keeping their failure count, so one more failure pauses them
- *  again and one success clears it. Pauses from before retries (no time saved) from the last 30 days try once too.
- *  A cron loop that stayed on through our outage instead (#2656) tries again the same way. Returns the projects whose
- *  loops changed. */
+/** Paused loops whose auto-retry time arrived run again, keeping their failure count so one more failure pauses them
+ *  again and one success clears it. Outage-held cron loops (#2656) promote the same way. Returns changed project IDs. */
 export function retryPausedAutomations(db: Db, now: number): string[] {
-  const rows = db
-    .prepare(
-      `UPDATE automations SET
-         enabled = 1,
-         next_run_at = CASE WHEN trigger_type = 'webhook' THEN NULL ELSE @now END,
-         last_error = NULL,
-         updated_at = @now
-       WHERE (enabled = 0 AND last_error LIKE @mark AND consecutive_failures < @stop
-           AND (next_run_at <= @now OR (next_run_at IS NULL AND updated_at >= @since)))
-         OR (enabled = 1 AND last_error LIKE @unavailable AND consecutive_failures >= @max AND next_run_at <= @now)
-       RETURNING project_id AS projectId`,
-    )
-    .all({
-      now,
-      mark: PAUSE_MARK,
-      unavailable: `${UNAVAILABLE}%`,
-      max: AUTOMATION_MAX_CONSECUTIVE_FAILURES,
-      stop: STOP_RETRYING,
-      since: now - 30 * 86_400_000,
-    }) as { projectId: string }[];
+  const rows = stmt(
+    db,
+    `UPDATE automations SET
+       enabled = 1,
+       pause_reason = NULL,
+       pause_meta = NULL,
+       retry_at = NULL,
+       next_run_at = CASE WHEN trigger_type = 'webhook' THEN NULL ELSE @now END,
+       last_error = NULL,
+       updated_at = @now
+     WHERE (pause_reason = 'failures' AND enabled = 0 AND consecutive_failures < @stop
+         AND (retry_at <= @now OR (retry_at IS NULL AND updated_at >= @since)))
+        OR (pause_reason = 'outage' AND enabled = 1 AND retry_at <= @now)
+     RETURNING project_id AS projectId`,
+  ).all({
+    now,
+    stop: STOP_RETRYING,
+    since: now - 30 * 86_400_000,
+  }) as { projectId: string }[];
   return [...new Set(rows.map((row) => row.projectId))];
+}
+
+/** Earliest future timestamp when the scheduler has work to do (due loop or auto-retry), or null when idle. */
+export function getNextWakeAt(db: Db, after = 0): number | null {
+  const row = stmt(
+    db,
+    `SELECT MIN(at) AS nextAt FROM (
+       SELECT MIN(next_run_at) AS at
+         FROM automations
+        WHERE enabled = 1
+          AND pause_reason IS NULL
+          AND trigger_type IN ('schedule', 'once')
+          AND next_run_at IS NOT NULL
+          AND next_run_at > @after
+          AND NOT EXISTS (
+            SELECT 1 FROM automation_runs r
+             WHERE r.automation_id = automations.id AND r.status = 'running'
+          )
+       UNION ALL
+       SELECT MIN(retry_at) AS at
+         FROM automations
+        WHERE retry_at IS NOT NULL
+          AND retry_at > @after
+          AND ((pause_reason = 'failures' AND enabled = 0 AND consecutive_failures < @stop)
+            OR (pause_reason = 'outage' AND enabled = 1))
+     )`,
+  ).get({ after, stop: STOP_RETRYING }) as { nextAt: number | null } | undefined;
+  return row?.nextAt ?? null;
 }
 
 export interface CreateAutomationInput {
@@ -329,31 +474,25 @@ function serializeTrigger(trigger: AutomationTrigger): string {
   return JSON.stringify(trigger);
 }
 
-function serializeExecution(execution: AutomationExecution): string {
-  return JSON.stringify(automationExecutionSchema.parse(execution));
-}
-
-function resolveAutomationUpdate(
-  existing: AutomationRow,
-  patch: UpdateAutomationInput,
-) {
-  const trigger =
-    patch.trigger ?? parseAutomationTrigger(existing.triggerConfig);
-  const execution =
-    patch.execution ?? parseAutomationExecution(existing.execution);
+/** Strips inline `script` from the stored execution JSON; script content lives in `script_source`. */
+function splitExecutionForStorage(execution: AutomationExecution): {
+  executionJson: string;
+  scriptSource?: string;
+  scriptAgentsJson?: string;
+} {
+  const parsed = automationExecutionSchema.parse(execution);
+  if (parsed.mode !== "script") {
+    return { executionJson: JSON.stringify(parsed) };
+  }
+  const { script, ...meta } = parsed;
   return {
-    name: patch.name ?? existing.name,
-    priority: patch.priority ?? existing.priority,
-    trigger,
-    execution,
-    targetThreadId:
-      patch.targetThreadId !== undefined
-        ? patch.targetThreadId
-        : execution.mode === "agent"
-          ? (execution.targetThreadId ?? null)
-          : null,
-    nextRunAt:
-      patch.nextRunAt !== undefined ? patch.nextRunAt : existing.nextRunAt,
+    executionJson: JSON.stringify(meta),
+    ...(script !== undefined
+      ? {
+          scriptSource: script,
+          scriptAgentsJson: JSON.stringify(scriptAgents(script)),
+        }
+      : {}),
   };
 }
 
@@ -375,6 +514,30 @@ function parseRepairableAutomationExecution(
   return repairableAutomationExecutionSchema.parse(JSON.parse(execution));
 }
 
+export function parseCachedScriptAgents(
+  row: Pick<AutomationRow, "runMode" | "scriptAgentsJson">,
+): AutomationAgentSummary[] | undefined {
+  if (row.runMode !== "script") return undefined;
+  if (!row.scriptAgentsJson) return [];
+  try {
+    return JSON.parse(row.scriptAgentsJson) as AutomationAgentSummary[];
+  } catch {
+    return [];
+  }
+}
+
+function pauseFromRow(row: AutomationRow): AutomationPause | null {
+  if (row.pauseReason === null) return null;
+  return {
+    reason: row.pauseReason,
+    ...(row.pauseReason === "failures"
+      ? { failures: row.consecutiveFailures }
+      : {}),
+    ...(row.pauseMeta ? { providerId: row.pauseMeta } : {}),
+    ...(row.retryAt !== null ? { retryAt: row.retryAt } : {}),
+  };
+}
+
 function automationResponseValue(
   row: AutomationRow,
   trigger: AutomationTrigger,
@@ -390,12 +553,13 @@ function automationResponseValue(
     execution,
     origin: row.origin,
     createdByThreadId: row.createdByThreadId,
-    nextRunAt: row.nextRunAt,
+    nextRunAt: row.enabled ? (row.nextRunAt ?? row.retryAt) : null,
     lastRunAt: row.lastRunAt,
     runCount: row.runCount,
     lastRunStatus: row.lastRunStatus,
     lastRunThreadId: row.lastRunThreadId,
     lastError: row.lastError,
+    pause: pauseFromRow(row),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -497,16 +661,23 @@ export function createAutomation(
 ): AutomationRow {
   const now = Date.now();
   const id = input.id ?? createAutomationId();
-  db.prepare(
+  const stored = splitExecutionForStorage(input.execution);
+  stmt(
+    db,
     `INSERT INTO automations (
        id, project_id, target_thread_id, name, enabled, priority, trigger_type,
        trigger_config, run_mode, execution, origin,
-       created_by_thread_id, next_run_at, last_run_at, run_count,
-       last_run_status, last_run_thread_id, last_error, created_at, updated_at
+       created_by_thread_id, next_run_at, last_run_at, last_finished_at,
+       run_count, last_run_status, last_run_thread_id, last_error,
+       pause_reason, pause_meta, retry_at, script_source, script_agents,
+       created_at, updated_at
      ) VALUES (
        @id, @projectId, @targetThreadId, @name, @enabled, @priority, @triggerType,
        @triggerConfig, @runMode, @execution, @origin,
-       @createdByThreadId, @nextRunAt, NULL, 0, NULL, NULL, NULL, @now, @now
+       @createdByThreadId, @nextRunAt, NULL, NULL,
+       0, NULL, NULL, NULL,
+       NULL, NULL, NULL, @scriptSource, @scriptAgents,
+       @now, @now
      )`,
   ).run({
     id,
@@ -521,10 +692,12 @@ export function createAutomation(
     triggerType: input.trigger.triggerType,
     triggerConfig: serializeTrigger(input.trigger),
     runMode: input.runMode,
-    execution: serializeExecution(input.execution),
+    execution: stored.executionJson,
     origin: input.origin,
     createdByThreadId: input.createdByThreadId,
     nextRunAt: input.nextRunAt,
+    scriptSource: stored.scriptSource ?? null,
+    scriptAgents: stored.scriptAgentsJson ?? null,
     now,
   });
   const created = getAutomation(db, id);
@@ -534,14 +707,46 @@ export function createAutomation(
 
 export function getAutomation(db: Db, id: string): AutomationRow | null {
   return optionalAutomationRow(
-    db
-      .prepare(
-        `SELECT
-           ${AUTOMATION_COLUMNS}
-         FROM automations WHERE id = ?`,
-      )
-      .get(id),
+    stmt(db, `SELECT ${AUTOMATION_COLUMNS} FROM automations WHERE id = ?`).get(
+      id,
+    ),
   );
+}
+
+export function getAutomationScriptSource(
+  db: Db,
+  automationId: string,
+): string | null {
+  const row = stmt(
+    db,
+    `SELECT script_source AS scriptSource FROM automations WHERE id = ?`,
+  ).get(automationId) as { scriptSource: string | null } | undefined;
+  return row?.scriptSource ?? null;
+}
+
+export function setAutomationScriptSource(
+  db: Db,
+  args: { automationId: string; source: string; agentsJson: string },
+): void {
+  stmt(
+    db,
+    `UPDATE automations
+        SET script_source = @source,
+            script_agents = @agentsJson
+      WHERE id = @automationId`,
+  ).run(args);
+}
+
+export function listUnmigratedScriptAutomations(
+  db: Db,
+): { id: string; execution: string; scriptSource: string | null }[] {
+  return stmt(
+    db,
+    `SELECT id, execution, script_source AS scriptSource
+       FROM automations
+      WHERE run_mode = 'script'
+        AND (script_source IS NULL OR script_agents IS NULL)`,
+  ).all() as { id: string; execution: string; scriptSource: string | null }[];
 }
 
 export function getAutomationForProject(
@@ -556,41 +761,38 @@ export function listAutomationsForProject(
   db: Db,
   projectId: string,
 ): AutomationRow[] {
-  return db
-    .prepare(
-      `SELECT
-         ${AUTOMATION_COLUMNS}
+  return stmt(
+    db,
+    `SELECT ${AUTOMATION_COLUMNS}
        FROM automations
-       WHERE project_id = ?
-       ORDER BY created_at DESC, id DESC`,
-    )
+      WHERE project_id = ?
+      ORDER BY created_at DESC, id DESC`,
+  )
     .all(projectId)
     .map(requiredAutomationRow);
 }
 
 /** Enabled webhook loops: the ones whose events this Mac asks the website for (src/hooks.ts). */
 export function listEnabledWebhookAutomations(db: Db): AutomationRow[] {
-  return db
-    .prepare(
-      `SELECT
-         ${AUTOMATION_COLUMNS}
+  return stmt(
+    db,
+    `SELECT ${AUTOMATION_COLUMNS}
        FROM automations
-       WHERE enabled = 1 AND trigger_type = 'webhook'
-       ORDER BY created_at, id
-       LIMIT 100`,
-    )
+      WHERE enabled = 1 AND pause_reason IS NULL AND trigger_type = 'webhook'
+      ORDER BY created_at, id
+      LIMIT 100`,
+  )
     .all()
     .map(requiredAutomationRow);
 }
 
 export function listAllAutomations(db: Db): AutomationRow[] {
-  return db
-    .prepare(
-      `SELECT
-         ${AUTOMATION_COLUMNS}
+  return stmt(
+    db,
+    `SELECT ${AUTOMATION_COLUMNS}
        FROM automations
-       ORDER BY created_at DESC, id DESC`,
-    )
+      ORDER BY created_at DESC, id DESC`,
+  )
     .all()
     .map(requiredAutomationRow);
 }
@@ -605,22 +807,42 @@ export function updateAutomation(
 ): AutomationRow | null {
   const existing = getAutomationForProject(db, args);
   if (!existing) return null;
-  const next = resolveAutomationUpdate(existing, args.patch);
+  const trigger =
+    args.patch.trigger ?? parseAutomationTrigger(existing.triggerConfig);
+  const execution =
+    args.patch.execution ?? parseAutomationExecution(existing.execution);
+  const stored = splitExecutionForStorage(execution);
   const now = Date.now();
+  const clearScript = execution.mode !== "script";
+  const updateScript = stored.scriptSource !== undefined;
   const updated: AutomationRow = {
     ...existing,
-    name: next.name,
-    priority: next.priority,
-    triggerType: next.trigger.triggerType,
-    triggerConfig: serializeTrigger(next.trigger),
-    runMode: next.execution.mode,
-    execution: serializeExecution(next.execution),
-    targetThreadId: next.targetThreadId,
-    nextRunAt: next.nextRunAt,
+    name: args.patch.name ?? existing.name,
+    priority: args.patch.priority ?? existing.priority,
+    triggerType: trigger.triggerType,
+    triggerConfig: serializeTrigger(trigger),
+    runMode: execution.mode,
+    execution: stored.executionJson,
+    targetThreadId:
+      args.patch.targetThreadId !== undefined
+        ? args.patch.targetThreadId
+        : execution.mode === "agent"
+          ? (execution.targetThreadId ?? null)
+          : null,
+    nextRunAt:
+      args.patch.nextRunAt !== undefined
+        ? args.patch.nextRunAt
+        : existing.nextRunAt,
+    scriptAgentsJson: clearScript
+      ? null
+      : updateScript
+        ? (stored.scriptAgentsJson ?? null)
+        : existing.scriptAgentsJson,
     updatedAt: now,
   };
   toAutomationResponse(updated);
-  db.prepare(
+  stmt(
+    db,
     `UPDATE automations SET
        name = @name,
        priority = @priority,
@@ -630,6 +852,16 @@ export function updateAutomation(
        execution = @execution,
        target_thread_id = @targetThreadId,
        next_run_at = @nextRunAt,
+       script_source = CASE
+         WHEN @clearScript = 1 THEN NULL
+         WHEN @updateScript = 1 THEN @scriptSource
+         ELSE script_source
+       END,
+       script_agents = CASE
+         WHEN @clearScript = 1 THEN NULL
+         WHEN @updateScript = 1 THEN @scriptAgents
+         ELSE script_agents
+       END,
        updated_at = @now
      WHERE id = @automationId AND project_id = @projectId`,
   ).run({
@@ -643,6 +875,10 @@ export function updateAutomation(
     execution: updated.execution,
     targetThreadId: updated.targetThreadId,
     nextRunAt: updated.nextRunAt,
+    clearScript: boolToInt(clearScript),
+    updateScript: boolToInt(updateScript),
+    scriptSource: stored.scriptSource ?? null,
+    scriptAgents: stored.scriptAgentsJson ?? null,
     now: updated.updatedAt,
   });
   return updated;
@@ -656,13 +892,20 @@ export function setAutomationEnabled(
     enabled: boolean;
     nextRunAt: number | null;
     lastError?: string | null;
+    pauseReason?: AutomationPauseReason | null;
+    pauseMeta?: string | null;
+    retryAt?: number | null;
     resetConsecutiveFailures?: boolean;
   },
 ): AutomationRow | null {
-  db.prepare(
+  stmt(
+    db,
     `UPDATE automations SET
        enabled = @enabled,
        next_run_at = @nextRunAt,
+       pause_reason = @pauseReason,
+       pause_meta = @pauseMeta,
+       retry_at = @retryAt,
        last_error = CASE WHEN @hasLastError THEN @lastError ELSE last_error END,
        consecutive_failures = CASE
          WHEN @resetConsecutiveFailures = 1 THEN 0
@@ -675,6 +918,9 @@ export function setAutomationEnabled(
     projectId: args.projectId,
     enabled: boolToInt(args.enabled),
     nextRunAt: args.nextRunAt,
+    pauseReason: args.pauseReason ?? null,
+    pauseMeta: args.pauseMeta ?? null,
+    retryAt: args.retryAt ?? null,
     hasLastError: args.lastError === undefined ? 0 : 1,
     lastError: args.lastError ?? null,
     resetConsecutiveFailures: boolToInt(args.resetConsecutiveFailures ?? false),
@@ -689,19 +935,22 @@ export function deleteAutomation(
 ): boolean {
   const existing = getAutomationForProject(db, args);
   if (!existing) return false;
-  db.prepare(`DELETE FROM automation_runs WHERE automation_id = ?`).run(
-    args.automationId,
-  );
-  db.prepare(`DELETE FROM automation_thread_marks WHERE automation_id = ?`).run(
-    args.automationId,
-  );
-  db.prepare(
-    `DELETE FROM automation_review_threads WHERE automation_id = ?`,
-  ).run(args.automationId);
-  db.prepare(`DELETE FROM automations WHERE id = ? AND project_id = ?`).run(
-    args.automationId,
-    args.projectId,
-  );
+  db.transaction(() => {
+    stmt(db, `DELETE FROM automation_runs WHERE automation_id = ?`).run(
+      args.automationId,
+    );
+    stmt(db, `DELETE FROM automation_thread_marks WHERE automation_id = ?`).run(
+      args.automationId,
+    );
+    stmt(
+      db,
+      `DELETE FROM automation_review_threads WHERE automation_id = ?`,
+    ).run(args.automationId);
+    stmt(db, `DELETE FROM automations WHERE id = ? AND project_id = ?`).run(
+      args.automationId,
+      args.projectId,
+    );
+  })();
   return true;
 }
 
@@ -712,23 +961,22 @@ export function listDueAutomations(
   if (args.limit <= 0) return [];
   const overdueBefore = args.overdueBefore ?? Number.MIN_SAFE_INTEGER;
   const pageSize = Math.max(args.limit, 100);
-  const query = db.prepare(
-    `SELECT
-       ${AUTOMATION_COLUMNS}
-     FROM automations
-     WHERE enabled = 1
-       AND trigger_type IN ('schedule', 'once')
-       AND next_run_at IS NOT NULL
-       AND next_run_at <= ?
-       AND NOT EXISTS (
-         SELECT 1 FROM automation_runs r
-         WHERE r.automation_id = automations.id AND r.status = 'running'
-       )
-     ORDER BY MAX(next_run_at, COALESCE((
-         SELECT MAX(r.finished_at) FROM automation_runs r
-         WHERE r.automation_id = automations.id
-       ), 0)) < ? ASC, priority ASC, next_run_at ASC, created_at ASC, id ASC
-     LIMIT ? OFFSET ?`,
+  const query = stmt(
+    db,
+    `SELECT ${AUTOMATION_COLUMNS}
+       FROM automations
+      WHERE enabled = 1
+        AND pause_reason IS NULL
+        AND trigger_type IN ('schedule', 'once')
+        AND next_run_at IS NOT NULL
+        AND next_run_at <= ?
+        AND NOT EXISTS (
+          SELECT 1 FROM automation_runs r
+           WHERE r.automation_id = automations.id AND r.status = 'running'
+        )
+      ORDER BY MAX(next_run_at, COALESCE(last_finished_at, 0)) < ? ASC,
+               priority ASC, next_run_at ASC, created_at ASC, id ASC
+      LIMIT ? OFFSET ?`,
   );
   const due: AutomationRow[] = [];
   let offset = 0;
@@ -756,16 +1004,14 @@ export function getRunningAutomationRun(
   automationId: string,
 ): AutomationRunRow | null {
   return optionalRunRow(
-    db
-      .prepare(
-        `SELECT
-           ${AUTOMATION_RUN_COLUMNS}
+    stmt(
+      db,
+      `SELECT ${AUTOMATION_RUN_COLUMNS}
          FROM automation_runs
-         WHERE automation_id = ? AND status = 'running'
-         ORDER BY started_at DESC, id DESC
-         LIMIT 1`,
-      )
-      .get(automationId),
+        WHERE automation_id = ? AND status = 'running'
+        ORDER BY started_at DESC, id DESC
+        LIMIT 1`,
+    ).get(automationId),
   );
 }
 
@@ -784,6 +1030,7 @@ export function claimAutomationScheduledRun(
     if (
       !row ||
       !row.enabled ||
+      row.pauseReason !== null ||
       (row.triggerType !== "schedule" && row.triggerType !== "once") ||
       row.nextRunAt !== args.expectedNextRunAt
     ) {
@@ -793,43 +1040,44 @@ export function claimAutomationScheduledRun(
       return { advanced: false };
     }
     const skip = args.skipReason != null;
-    const updated = db
-      .prepare(
-        `UPDATE automations SET
-           enabled = @enabled,
-           next_run_at = @newNextRunAt,
-           last_run_at = @now,
-           run_count = run_count + 1,
-           consecutive_failures = CASE
-             WHEN @skip = 1 THEN 0
-             ELSE consecutive_failures
-           END,
-           last_run_status = @lastRunStatus,
-           last_error = CASE WHEN @skip = 1 THEN NULL ELSE last_error END,
-           updated_at = @now
-         WHERE id = @automationId AND next_run_at = @expectedNextRunAt
-         RETURNING
-           ${AUTOMATION_COLUMNS}`,
-      )
-      .get({
-        automationId: args.automationId,
-        expectedNextRunAt: args.expectedNextRunAt,
-        enabled: boolToInt(row.triggerType === "once" ? false : row.enabled),
-        newNextRunAt: args.newNextRunAt,
-        skip: boolToInt(skip),
-        lastRunStatus: skip ? "skipped" : "running",
-        now: args.now,
-      });
+    const updated = stmt(
+      db,
+      `UPDATE automations SET
+         enabled = @enabled,
+         next_run_at = @newNextRunAt,
+         last_run_at = @now,
+         last_finished_at = CASE WHEN @skip = 1 THEN @now ELSE last_finished_at END,
+         run_count = run_count + 1,
+         consecutive_failures = CASE
+           WHEN @skip = 1 THEN 0
+           ELSE consecutive_failures
+         END,
+         last_run_status = @lastRunStatus,
+         last_error = CASE WHEN @skip = 1 THEN NULL ELSE last_error END,
+         updated_at = @now
+       WHERE id = @automationId AND next_run_at = @expectedNextRunAt
+       RETURNING ${AUTOMATION_COLUMNS}`,
+    ).get({
+      automationId: args.automationId,
+      expectedNextRunAt: args.expectedNextRunAt,
+      enabled: boolToInt(row.triggerType === "once" ? false : row.enabled),
+      newNextRunAt: args.newNextRunAt,
+      skip: boolToInt(skip),
+      lastRunStatus: skip ? "skipped" : "running",
+      now: args.now,
+    });
     if (updated === undefined) return { advanced: false };
     const runId = createAutomationRunId();
-    db.prepare(
+    stmt(
+      db,
       `INSERT INTO automation_runs (
          id, automation_id, run_mode, thread_id, status, trigger, skip_reason,
-         error, output, exit_code, idempotency_key, scheduled_for, started_at,
-         finished_at
+         error, failure_kind, output, exit_code, idempotency_key,
+         scheduled_for, started_at, finished_at
        ) VALUES (
          @id, @automationId, @runMode, NULL, @status, 'schedule', @skipReason,
-         NULL, NULL, NULL, NULL, @scheduledFor, @startedAt, @finishedAt
+         NULL, NULL, NULL, NULL, NULL,
+         @scheduledFor, @startedAt, @finishedAt
        )`,
     ).run({
       id: runId,
@@ -853,6 +1101,7 @@ function recordAutomationFailure(
     automationId: string;
     retrySchedule: boolean;
     error: string;
+    failureKind: AutomationFailureKind | null;
     now: number;
   },
 ): { consecutiveFailures: number; paused: boolean; retryAt: number | null } {
@@ -861,52 +1110,77 @@ function recordAutomationFailure(
     return { consecutiveFailures: 0, paused: false, retryAt: null };
   }
   const consecutiveFailures =
-    automation.consecutiveFailures + (args.error.startsWith(REFUSED) ? 0 : 1);
-  const pauseRetryAt = pausedRetryAt(consecutiveFailures, args.now);
-  // Our outage on a cron loop: where a pause would come, it stays on and waits as long as the pause would (ADR 0337),
-  // past 10 failures too, daily (#2965). Webhook and once loops pause as before: their retries could replay a batch.
+    automation.consecutiveFailures + (args.failureKind === "refused" ? 0 : 1);
+  const pauseRetry = pausedRetryAt(consecutiveFailures, args.now);
+  // Our outage on a cron loop: stays on and waits as long as a pause would (ADR 0337), past 10 failures too, daily (#2965).
+  // Webhook and once loops pause as before: their retries could replay a batch.
   const held =
-    args.error.startsWith(UNAVAILABLE) &&
+    automation.enabled &&
+    args.failureKind === "unavailable" &&
     automation.triggerType === "schedule" &&
     consecutiveFailures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES;
-  // Turned off by hand while this run went on, it stays off: no pause mark, so it never tries again on its own.
+  // Turned off by hand while this run went on, it stays off: no pause_reason, so it never tries again on its own.
   const paused =
     automation.enabled &&
     !held &&
     consecutiveFailures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES;
-  const retryAt =
-    !automation.enabled || paused
-      ? null
-      : held
-        ? (pauseRetryAt ?? args.now + PAUSE_RETRY_MS.at(-1)!)
-        : args.retrySchedule
-          ? args.now + automationRetryDelayMs(consecutiveFailures)
-          : null;
-  const lastError = paused
-    ? `${args.error} (loop paused after ${consecutiveFailures} consecutive failures)`
-    : args.error;
-  db.prepare(
+
+  let nextEnabled = automation.enabled;
+  let nextPauseReason: AutomationPauseReason | null = automation.pauseReason;
+  let nextPauseMeta: string | null = automation.pauseMeta;
+  let nextRunAt: number | null = automation.nextRunAt;
+  let retryAt: number | null = automation.retryAt;
+
+  if (held) {
+    nextEnabled = true;
+    nextPauseReason = "outage";
+    nextPauseMeta = null;
+    nextRunAt = null;
+    retryAt = pauseRetry ?? args.now + PAUSE_RETRY_MS.at(-1)!;
+  } else if (paused) {
+    nextEnabled = false;
+    nextPauseReason = "failures";
+    nextPauseMeta = null;
+    nextRunAt = null;
+    retryAt = pauseRetry;
+  } else if (automation.enabled) {
+    nextPauseReason = null;
+    nextPauseMeta = null;
+    retryAt = null;
+    if (args.retrySchedule) {
+      nextRunAt = args.now + automationRetryDelayMs(consecutiveFailures);
+    }
+  }
+
+  const keepHoldError =
+    !automation.enabled &&
+    (automation.pauseReason === "archived" ||
+      automation.pauseReason === "sign_in");
+
+  stmt(
+    db,
     `UPDATE automations SET
-       enabled = CASE WHEN @paused = 1 THEN 0 ELSE enabled END,
-       next_run_at = CASE
-         WHEN @paused = 1 THEN @pausedRetryAt
-         WHEN @retryAt IS NOT NULL THEN @retryAt
-         ELSE next_run_at
-       END,
+       enabled = @enabled,
+       pause_reason = @pauseReason,
+       pause_meta = @pauseMeta,
+       retry_at = @retryAt,
+       next_run_at = @nextRunAt,
        consecutive_failures = @consecutiveFailures,
        last_run_status = 'failed',
-       last_error = CASE WHEN enabled = 0 AND (last_error = @archivedError OR last_error LIKE @signIn) THEN last_error ELSE @lastError END,
+       last_finished_at = @now,
+       last_error = CASE WHEN @keepHoldError = 1 THEN last_error ELSE @lastError END,
        updated_at = @now
      WHERE id = @automationId`,
   ).run({
     automationId: args.automationId,
-    archivedError: THREAD_ARCHIVED_ERROR,
-    signIn: SIGN_IN_LIKE,
-    paused: boolToInt(paused),
-    pausedRetryAt: paused ? pauseRetryAt : null,
+    enabled: boolToInt(nextEnabled),
+    pauseReason: nextPauseReason,
+    pauseMeta: nextPauseMeta,
     retryAt,
+    nextRunAt,
     consecutiveFailures,
-    lastError,
+    keepHoldError: boolToInt(keepHoldError),
+    lastError: args.error,
     now: args.now,
   });
   return { consecutiveFailures, paused, retryAt };
@@ -919,6 +1193,7 @@ export function closeAutomationRun(
     status: "succeeded" | "failed" | "skipped";
     skipReason?: string | null;
     error?: string | null;
+    failureKind?: AutomationFailureKind | null;
     output?: string | null;
     exitCode?: number | null;
     threadId?: string | null;
@@ -930,66 +1205,115 @@ export function closeAutomationRun(
   return db.transaction(() => {
     const existing = getAutomationRun(db, args.runId);
     if (!existing || existing.status !== "running") return null;
-    const settled = db
-      .prepare(
-        `UPDATE automation_runs SET
+    const settled = stmt(
+      db,
+      `UPDATE automation_runs SET
          status = @status,
          skip_reason = @skipReason,
          error = @error,
+         failure_kind = @failureKind,
          output = @output,
          exit_code = @exitCode,
          thread_id = CASE WHEN @hasThreadId THEN @threadId ELSE thread_id END,
          finished_at = @now
        WHERE id = @runId AND status = 'running'`,
-      )
-      .run({
-        runId: args.runId,
-        status: args.status,
-        skipReason: args.skipReason ?? null,
-        error: args.error ?? null,
-        output: args.output ?? null,
-        exitCode: args.exitCode ?? null,
-        hasThreadId: args.threadId === undefined ? 0 : 1,
-        threadId: args.threadId ?? null,
-        now: args.now,
-      });
+    ).run({
+      runId: args.runId,
+      status: args.status,
+      skipReason: args.skipReason ?? null,
+      error: args.error ?? null,
+      failureKind: args.failureKind ?? null,
+      output: args.output ?? null,
+      exitCode: args.exitCode ?? null,
+      hasThreadId: args.threadId === undefined ? 0 : 1,
+      threadId: args.threadId ?? null,
+      now: args.now,
+    });
     if (settled.changes !== 1) return null;
     if (args.status === "failed") {
       recordAutomationFailure(db, {
         automationId: existing.automationId,
         retrySchedule: existing.trigger === "schedule",
         error: args.error ?? "Automation run failed",
+        failureKind: args.failureKind ?? null,
         now: args.now,
       });
-      db.prepare(
-        `UPDATE automations SET
-           last_run_thread_id = CASE
-             WHEN @threadId IS NOT NULL THEN @threadId
-             ELSE last_run_thread_id
-           END
-         WHERE id = @automationId`,
-      ).run({
-        automationId: existing.automationId,
-        threadId: args.threadId ?? null,
-      });
+      if (args.threadId !== undefined && args.threadId !== null) {
+        stmt(
+          db,
+          `UPDATE automations SET last_run_thread_id = ? WHERE id = ?`,
+        ).run(args.threadId, existing.automationId);
+      }
     } else {
-      db.prepare(
+      const automation = getAutomation(db, existing.automationId);
+      const preserveOutage =
+        Boolean(args.keepFailureStreak) &&
+        automation?.enabled === true &&
+        automation.pauseReason === "outage";
+      let restoredNextRunAt: number | null = null;
+      if (
+        !preserveOutage &&
+        automation?.enabled === true &&
+        automation.pauseReason === "outage" &&
+        automation.nextRunAt === null
+      ) {
+        try {
+          const trigger = parseAutomationTrigger(automation.triggerConfig);
+          restoredNextRunAt =
+            trigger.triggerType === "schedule"
+              ? computeNextScheduledTime({
+                  cron: trigger.cron,
+                  timezone: trigger.timezone,
+                  now: args.now,
+                })
+              : automation.retryAt;
+        } catch {
+          restoredNextRunAt = automation.retryAt;
+        }
+      }
+      stmt(
+        db,
         `UPDATE automations SET
            consecutive_failures = CASE WHEN @keep THEN consecutive_failures ELSE 0 END,
            last_run_status = @status,
+           last_finished_at = @now,
            last_run_thread_id = CASE
              WHEN @threadId IS NOT NULL THEN @threadId
              ELSE last_run_thread_id
            END,
-           last_error = CASE WHEN enabled = 0 AND (last_error = @archivedError OR last_error LIKE @signIn) THEN last_error ELSE NULL END,
+           next_run_at = COALESCE(next_run_at, @restoredNextRunAt),
+           pause_reason = CASE
+             WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
+               OR @preserveOutage = 1
+             THEN pause_reason
+             ELSE NULL
+           END,
+           pause_meta = CASE
+             WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
+               OR @preserveOutage = 1
+             THEN pause_meta
+             ELSE NULL
+           END,
+           retry_at = CASE
+             WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
+               OR @preserveOutage = 1
+             THEN retry_at
+             ELSE NULL
+           END,
+           last_error = CASE
+             WHEN (enabled = 0 AND pause_reason IN ('archived', 'sign_in'))
+               OR @preserveOutage = 1
+             THEN last_error
+             ELSE NULL
+           END,
            updated_at = @now
          WHERE id = @automationId`,
       ).run({
         automationId: existing.automationId,
-        archivedError: THREAD_ARCHIVED_ERROR,
-        signIn: SIGN_IN_LIKE,
         status: args.status,
         threadId: args.threadId ?? null,
+        restoredNextRunAt,
+        preserveOutage: boolToInt(preserveOutage),
         keep: args.keepFailureStreak ? 1 : 0,
         now: args.now,
       });
@@ -1001,9 +1325,7 @@ export function closeAutomationRun(
 }
 
 /** A repeating loop's run whose own agent couldn't sign in is skipped, never counted: a login can't fix itself in
- *  minutes (#609). The loop turns off with a mark until a turn of that agent works here (releaseSignInHolds). Turned off
- *  by hand meanwhile, it stays off. A one-time loop's run fails as any other, as does one on agents that take turns or
- *  on a fallback agent, so its next run or retry goes to another agent (fallback.ts). */
+ *  minutes (#609). The loop turns off with pause_reason = 'sign_in' until a turn of that agent works here. */
 export function closeRunForSignIn(
   db: Db,
   args: {
@@ -1042,15 +1364,25 @@ export function closeRunForSignIn(
       keepFailureStreak: true,
       now,
     });
-    if (!closed || !(before.enabled || waitsForSignIn(before.lastError)))
+    if (!closed || !(before.enabled || before.pauseReason === "sign_in"))
       return closed;
     const name =
       cloudLoginName(args.providerId as CloudLoginProvider) ?? args.providerId;
-    db.prepare(
-      `UPDATE automations SET enabled = 0, last_error = @error, updated_at = @now WHERE id = @id`,
+    stmt(
+      db,
+      `UPDATE automations SET
+         enabled = 0,
+         next_run_at = NULL,
+         pause_reason = 'sign_in',
+         pause_meta = @providerId,
+         retry_at = NULL,
+         last_error = @error,
+         updated_at = @now
+       WHERE id = @id`,
     ).run({
       id: before.id,
-      error: `Sign in to ${name} again. ${error}${signInMark(args.providerId)}`,
+      providerId: args.providerId,
+      error: `Sign in to ${name} again. ${error}`,
       now,
     });
     noSignInHolds.delete(db);
@@ -1061,30 +1393,38 @@ export function closeRunForSignIn(
 // Databases known to hold no loop for sign-in, so a turn's end reads nothing (#609). A new hold drops its database.
 const noSignInHolds = new WeakSet<Db>();
 
-/** A Local turn of this agent worked, so its login does: loops waiting for it go on from their next slot, the missed
- *  one skipped as a paused loop's are. One read, none while nothing waits. Returns the projects whose loops changed. */
+/** A Local turn of this agent worked, so its login does: loops waiting for it go on from their next slot. */
 export function releaseSignInHolds(
   db: Db,
   providerId: string,
   now: number,
 ): string[] {
   if (noSignInHolds.has(db)) return [];
-  const holds = db
-    .prepare(
-      `SELECT ${AUTOMATION_COLUMNS} FROM automations WHERE enabled = 0 AND last_error LIKE @signIn`,
-    )
-    .all({ signIn: SIGN_IN_LIKE })
+  const holds = stmt(
+    db,
+    `SELECT ${AUTOMATION_COLUMNS}
+       FROM automations
+      WHERE enabled = 0 AND pause_reason = 'sign_in'`,
+  )
+    .all()
     .map(requiredAutomationRow);
-  const mark = signInMark(providerId);
-  const rows = holds.filter((row) => row.lastError?.endsWith(mark));
+  const rows = holds.filter((row) => row.pauseMeta === providerId);
   if (rows.length === holds.length) noSignInHolds.add(db);
   for (const row of rows) {
     const trigger = parseAutomationTrigger(row.triggerConfig);
-    db.prepare(
-      `UPDATE automations SET enabled = @enabled, next_run_at = @next, last_error = NULL, updated_at = @now WHERE id = @id`,
+    stmt(
+      db,
+      `UPDATE automations SET
+         enabled = @enabled,
+         next_run_at = @next,
+         pause_reason = NULL,
+         pause_meta = NULL,
+         retry_at = NULL,
+         last_error = NULL,
+         updated_at = @now
+       WHERE id = @id`,
     ).run({
       id: row.id,
-      // One edited into a one-time loop while it waited just turns off.
       enabled: boolToInt(trigger.triggerType !== "once"),
       next:
         trigger.triggerType === "schedule"
@@ -1097,18 +1437,22 @@ export function releaseSignInHolds(
 }
 
 /** A failed scheduled run whose thread came back and did its work (#1443) counts as succeeded, and its waiting retry
- *  moves to the loop's next slot, so the slot never runs twice. A retry at or after that slot is that slot's own run,
- *  so it stays. The loop and that slot when the run can be recovered, from local checks alone. */
+ *  moves to the loop's next slot, so the slot never runs twice. */
 export function recoverableRun(
   db: Db,
   runId: string,
 ): { automationId: string; slot: number } | null {
   const run = getAutomationRun(db, runId);
   const automation = run && getAutomation(db, run.automationId);
+  const pendingAt =
+    automation && automation.enabled
+      ? (automation.nextRunAt ??
+        (automation.pauseReason === "outage" ? automation.retryAt : null))
+      : null;
   if (
     !run ||
     !automation?.enabled ||
-    automation.nextRunAt === null ||
+    pendingAt === null ||
     run.status !== "failed" ||
     run.runMode !== "agent" ||
     run.trigger !== "schedule" ||
@@ -1123,9 +1467,7 @@ export function recoverableRun(
     timezone: trigger.timezone,
     now: run.startedAt,
   });
-  return automation.nextRunAt < slot
-    ? { automationId: automation.id, slot }
-    : null;
+  return pendingAt < slot ? { automationId: automation.id, slot } : null;
 }
 
 /** Recovers a failed run (see recoverableRun). True when the run was recovered. */
@@ -1133,21 +1475,28 @@ export function recoverFailedRun(db: Db, runId: string, now: number): boolean {
   return db.transaction(() => {
     const recoverable = recoverableRun(db, runId);
     if (!recoverable) return false;
-    db.prepare(
-      `UPDATE automation_runs SET status = 'succeeded', error = NULL WHERE id = ?`,
+    stmt(
+      db,
+      `UPDATE automation_runs SET status = 'succeeded', error = NULL, failure_kind = NULL WHERE id = ?`,
     ).run(runId);
-    db.prepare(
-      `UPDATE automations SET next_run_at = @slot, consecutive_failures = 0, last_run_status = 'succeeded',
-         last_error = NULL, updated_at = @now
+    stmt(
+      db,
+      `UPDATE automations SET
+         next_run_at = @slot,
+         consecutive_failures = 0,
+         last_run_status = 'succeeded',
+         pause_reason = NULL,
+         pause_meta = NULL,
+         retry_at = NULL,
+         last_error = NULL,
+         updated_at = @now
        WHERE id = @id`,
     ).run({ id: recoverable.automationId, slot: recoverable.slot, now });
     return true;
   })();
 }
 
-/** A skipped agent run whose thread came back and reported, such as a plan limit's that its retry resumed (#2763),
- *  takes the report's outcome, and so does its loop's last status while it is the newest run. A script run keeps its
- *  own result: a thread it started reports as that thread's Review item. True when the run changed. */
+/** A skipped agent run whose thread came back and reported takes the report's outcome (#2763). */
 export function settleSkippedRun(
   db: Db,
   run: AutomationRunRow,
@@ -1155,17 +1504,16 @@ export function settleSkippedRun(
 ): boolean {
   if (run.runMode !== "agent") return false;
   return db.transaction(() => {
-    const settled = db
-      .prepare(
-        `UPDATE automation_runs SET status = ?, skip_reason = NULL WHERE id = ? AND status = 'skipped'`,
-      )
-      .run(status, run.id);
+    const settled = stmt(
+      db,
+      `UPDATE automation_runs SET status = ?, skip_reason = NULL WHERE id = ? AND status = 'skipped'`,
+    ).run(status, run.id);
     if (settled.changes !== 1) return false;
     if (
       listAutomationRuns(db, { automationId: run.automationId, limit: 1 })[0]
         ?.id === run.id
     )
-      db.prepare(`UPDATE automations SET last_run_status = ? WHERE id = ?`).run(
+      stmt(db, `UPDATE automations SET last_run_status = ? WHERE id = ?`).run(
         status,
         run.automationId,
       );
@@ -1186,28 +1534,28 @@ export function createManualRun(
   return db.transaction(() => {
     if (args.idempotencyKey) {
       const existing = optionalRunRow(
-        db
-          .prepare(
-            `SELECT
-               ${AUTOMATION_RUN_COLUMNS}
+        stmt(
+          db,
+          `SELECT ${AUTOMATION_RUN_COLUMNS}
              FROM automation_runs
-             WHERE automation_id = ? AND idempotency_key = ?`,
-          )
-          .get(args.automationId, args.idempotencyKey),
+            WHERE automation_id = ? AND idempotency_key = ?`,
+        ).get(args.automationId, args.idempotencyKey),
       );
       if (existing) return { run: existing, deduped: true };
     }
     const running = getRunningAutomationRun(db, args.automationId);
     if (running) return { run: running, deduped: true };
     const runId = createAutomationRunId();
-    db.prepare(
+    stmt(
+      db,
       `INSERT INTO automation_runs (
          id, automation_id, run_mode, thread_id, status, trigger, skip_reason,
-         error, output, exit_code, idempotency_key, scheduled_for, started_at,
-         finished_at
+         error, failure_kind, output, exit_code, idempotency_key,
+         scheduled_for, started_at, finished_at
        ) VALUES (
          @id, @automationId, @runMode, NULL, 'running', @trigger, NULL,
-         NULL, NULL, NULL, @idempotencyKey, @now, @now, NULL
+         NULL, NULL, NULL, NULL, @idempotencyKey,
+         @now, @now, NULL
        )`,
     ).run({
       id: runId,
@@ -1217,9 +1565,9 @@ export function createManualRun(
       idempotencyKey: args.idempotencyKey ?? null,
       now: args.now,
     });
-    // A webhook loop has no schedule, so its webhook runs are the runs it counts.
     if (args.trigger === "webhook") {
-      db.prepare(
+      stmt(
+        db,
         `UPDATE automations SET last_run_at = @now, run_count = run_count + 1 WHERE id = @automationId`,
       ).run({ automationId: args.automationId, now: args.now });
     }
@@ -1235,28 +1583,24 @@ export function listWebhookAttempts(
   automationId: string,
   key: string,
 ): AutomationRunRow[] {
-  return db
-    .prepare(
-      `SELECT
-         ${AUTOMATION_RUN_COLUMNS}
+  return stmt(
+    db,
+    `SELECT ${AUTOMATION_RUN_COLUMNS}
        FROM automation_runs
-       WHERE automation_id = ?
-         AND (idempotency_key = ? OR idempotency_key GLOB ? || ':*')
-       ORDER BY started_at`,
-    )
+      WHERE automation_id = ?
+        AND (idempotency_key = ? OR idempotency_key GLOB ? || ':*')
+      ORDER BY started_at`,
+  )
     .all(automationId, key, key)
     .map(requiredRunRow);
 }
 
 export function getAutomationRun(db: Db, id: string): AutomationRunRow | null {
   return optionalRunRow(
-    db
-      .prepare(
-        `SELECT
-           ${AUTOMATION_RUN_COLUMNS}
-         FROM automation_runs WHERE id = ?`,
-      )
-      .get(id),
+    stmt(
+      db,
+      `SELECT ${AUTOMATION_RUN_COLUMNS} FROM automation_runs WHERE id = ?`,
+    ).get(id),
   );
 }
 
@@ -1264,25 +1608,35 @@ export function setAutomationRunThread(
   db: Db,
   args: { runId: string; threadId: string },
 ): AutomationRunRow | null {
-  db.prepare(`UPDATE automation_runs SET thread_id = ? WHERE id = ?`).run(
+  stmt(db, `UPDATE automation_runs SET thread_id = ? WHERE id = ?`).run(
     args.threadId,
     args.runId,
   );
   return getAutomationRun(db, args.runId);
 }
 
-export function setAutomationRunSentId(db: Db, runId: string, sentId: string): void {
-  db.prepare(`UPDATE automation_runs SET sent_id = ? WHERE id = ?`).run(sentId, runId);
+export function setAutomationRunSentId(
+  db: Db,
+  runId: string,
+  sentId: string,
+): void {
+  stmt(db, `UPDATE automation_runs SET sent_id = ? WHERE id = ?`).run(
+    sentId,
+    runId,
+  );
 }
 
 /** The thread's one run whose message Core took under one of these IDs; none or several stay unreported (#1100). */
-export function getSentRun(db: Db, threadId: string, ids: string[]): AutomationRunRow | null {
-  const rows = db
-    .prepare(
-      `SELECT ${AUTOMATION_RUN_COLUMNS} FROM automation_runs
-       WHERE thread_id = ? AND sent_id IN (SELECT value FROM json_each(?))`,
-    )
-    .all(threadId, JSON.stringify(ids));
+export function getSentRun(
+  db: Db,
+  threadId: string,
+  ids: string[],
+): AutomationRunRow | null {
+  const rows = stmt(
+    db,
+    `SELECT ${AUTOMATION_RUN_COLUMNS} FROM automation_runs
+      WHERE thread_id = ? AND sent_id IN (SELECT value FROM json_each(?))`,
+  ).all(threadId, JSON.stringify(ids));
   return rows.length === 1 ? requiredRunRow(rows[0]) : null;
 }
 
@@ -1290,7 +1644,8 @@ export function markAutomationThread(
   db: Db,
   args: { threadId: string; automationId: string; runId: string; now: number },
 ): void {
-  db.prepare(
+  stmt(
+    db,
     `INSERT OR REPLACE INTO automation_thread_marks (
        thread_id, automation_id, run_id, created_at
      ) VALUES (?, ?, ?, ?)`,
@@ -1299,33 +1654,29 @@ export function markAutomationThread(
 
 export function isAutomationSpawnedThread(db: Db, threadId: string): boolean {
   return (
-    db
-      .prepare(
-        `SELECT m.thread_id FROM automation_thread_marks m
-         WHERE m.thread_id = ? AND NOT EXISTS (
-           SELECT 1 FROM automations a
+    stmt(
+      db,
+      `SELECT m.thread_id FROM automation_thread_marks m
+        WHERE m.thread_id = ? AND NOT EXISTS (
+          SELECT 1 FROM automations a
            WHERE a.id = m.automation_id AND a.target_thread_id = m.thread_id
-         ) LIMIT 1`,
-      )
-      .get(threadId) !== undefined
+        ) LIMIT 1`,
+    ).get(threadId) !== undefined
   );
 }
 
 /** A thread's wakes that have not fired yet: one-time loops it made to re-prompt itself. */
 export function countWaitingWakes(db: Db, threadId: string): number {
-  const row = db
-    .prepare(
-      `SELECT COUNT(*) AS waiting FROM automations
-       WHERE enabled = 1 AND trigger_type = 'once'
-         AND target_thread_id = ? AND created_by_thread_id = ?`,
-    )
-    .get(threadId, threadId) as { waiting: number };
+  const row = stmt(
+    db,
+    `SELECT COUNT(*) AS waiting FROM automations
+      WHERE enabled = 1 AND trigger_type = 'once'
+        AND target_thread_id = ? AND created_by_thread_id = ?`,
+  ).get(threadId, threadId) as { waiting: number };
   return row.waiting;
 }
 
-/** One-time loops whose run succeeded before `before`: timers and reminders that did their job. A failed or
- *  paused one stays, so its reason stays readable, and so does one set to a time after that run (#3004): it hasn't.
- *  An unreadable trigger stays too, so it can't stop the sweep. */
+/** One-time loops whose run succeeded before `before`: timers and reminders that did their job (#3004). */
 const FINISHED_ONCE = `trigger_type = 'once' AND enabled = 0
   AND last_run_status = 'succeeded' AND last_run_at < @before
   AND CASE WHEN json_valid(trigger_config) THEN json_extract(trigger_config, '$.runAt') <= last_run_at END`;
@@ -1334,84 +1685,132 @@ export function listFinishedOnceAutomations(
   db: Db,
   before: number,
 ): { projectId: string; automationId: string }[] {
-  return db
-    .prepare(
-      `SELECT project_id AS projectId, id AS automationId FROM automations WHERE ${FINISHED_ONCE}`,
-    )
-    .all({ before }) as { projectId: string; automationId: string }[];
+  return stmt(
+    db,
+    `SELECT project_id AS projectId, id AS automationId FROM automations WHERE ${FINISHED_ONCE}`,
+  ).all({ before }) as { projectId: string; automationId: string }[];
 }
 
-/** Deletes one and its rows in one transaction, each statement checking it again: rescheduled since it was listed, it
- *  stays. True when deleted. */
+/** Deletes one and its rows in one transaction, each statement checking it again. True when deleted. */
 export function deleteFinishedOnceAutomation(
   db: Db,
   args: { automationId: string; before: number },
 ): boolean {
   const params = { automationId: args.automationId, before: args.before };
   return db.transaction(() => {
-    for (const table of ["automation_runs", "automation_thread_marks", "automation_review_threads"])
-      db.prepare(
+    for (const table of [
+      "automation_runs",
+      "automation_thread_marks",
+      "automation_review_threads",
+    ])
+      stmt(
+        db,
         `DELETE FROM ${table} WHERE automation_id IN (SELECT id FROM automations WHERE id = @automationId AND ${FINISHED_ONCE})`,
       ).run(params);
     return (
-      db.prepare(`DELETE FROM automations WHERE id = @automationId AND ${FINISHED_ONCE}`).run(params).changes === 1
+      stmt(
+        db,
+        `DELETE FROM automations WHERE id = @automationId AND ${FINISHED_ONCE}`,
+      ).run(params).changes === 1
     );
   })();
 }
 
+/** Bounds `automation_runs` growth without losing 7-day Review, usage, or webhook history:
+ *  keeps running rows, all meaningful runs from the last 7 days, the newest 100 meaningful runs per loop
+ *  (up to 200 within 30 days), and caps silent threadless skipped ticks at 50 per loop. */
+export function pruneAutomationRuns(
+  db: Db,
+  now: number,
+  options?: {
+    keepMin?: number;
+    keepMax?: number;
+    keepSkipped?: number;
+    retentionMs?: number;
+    protectMs?: number;
+  },
+): number {
+  const keepMin = options?.keepMin ?? RUNS_KEEP_MIN_PER_LOOP;
+  const keepMax = options?.keepMax ?? RUNS_KEEP_MAX_PER_LOOP;
+  const keepSkipped = options?.keepSkipped ?? RUNS_KEEP_SKIPPED_PER_LOOP;
+  const olderThan = now - (options?.retentionMs ?? RUNS_RETENTION_MS);
+  const protectSince = now - (options?.protectMs ?? REVIEW_PROTECT_MS);
+  return stmt(
+    db,
+    `DELETE FROM automation_runs
+      WHERE status != 'running'
+        AND id IN (
+          SELECT id FROM (
+            SELECT id, started_at,
+                   CASE
+                     WHEN status = 'skipped' AND thread_id IS NULL AND trigger != 'webhook' THEN 1
+                     ELSE 0
+                   END AS silent_skip,
+                   ROW_NUMBER() OVER (
+                     PARTITION BY automation_id,
+                                  CASE
+                                    WHEN status = 'skipped' AND thread_id IS NULL AND trigger != 'webhook' THEN 1
+                                    ELSE 0
+                                  END
+                     ORDER BY started_at DESC, id DESC
+                   ) AS rn
+              FROM automation_runs
+             WHERE status != 'running'
+          )
+          WHERE (silent_skip = 1 AND rn > @keepSkipped)
+             OR (
+               silent_skip = 0
+               AND started_at < @protectSince
+               AND (rn > @keepMax OR (rn > @keepMin AND started_at < @olderThan))
+             )
+        )`,
+  ).run({ keepMin, keepMax, keepSkipped, olderThan, protectSince }).changes;
+}
+
 export function listRunningAutomationRuns(db: Db): AutomationRunRow[] {
-  return db
-    .prepare(
-      `SELECT
-           ${AUTOMATION_RUN_COLUMNS}
-         FROM automation_runs
-         WHERE status = 'running'
-         ORDER BY started_at ASC, id ASC`,
-    )
-    .all() as AutomationRunRow[];
+  return stmt(
+    db,
+    `SELECT ${AUTOMATION_RUN_COLUMNS}
+       FROM automation_runs
+      WHERE status = 'running'
+      ORDER BY started_at ASC, id ASC`,
+  ).all() as AutomationRunRow[];
 }
 
 export function listRunningAutomationRunsByThread(
   db: Db,
   threadId: string,
 ): AutomationRunRow[] {
-  return db
-    .prepare(
-      `SELECT
-           ${AUTOMATION_RUN_COLUMNS}
-         FROM automation_runs
-         WHERE thread_id = ? AND status = 'running'
-         ORDER BY started_at DESC, id DESC`,
-    )
-    .all(threadId) as AutomationRunRow[];
+  return stmt(
+    db,
+    `SELECT ${AUTOMATION_RUN_COLUMNS}
+       FROM automation_runs
+      WHERE thread_id = ? AND status = 'running'
+      ORDER BY started_at DESC, id DESC`,
+  ).all(threadId) as AutomationRunRow[];
 }
 
-/** The run a thread's `loop report` is for (ADR 0298): its running run, else the run that started the thread (its
- *  spawn or its check script), even settled, while no other run was sent to it: a retried, recovered or continued
- *  turn there is still that run's work (#1293). A loop's own target thread, or one several runs share, can't tell
- *  them apart once they end, so it reports only while a run is running there. */
+/** The run a thread's `loop report` is for (ADR 0298). */
 export function getThreadReportRun(
   db: Db,
   threadId: string,
 ): AutomationRunRow | null {
   return optionalRunRow(
-    db
-      .prepare(
-        `SELECT
-           ${AUTOMATION_RUN_COLUMNS}
+    stmt(
+      db,
+      `SELECT ${AUTOMATION_RUN_COLUMNS}
          FROM automation_runs r
-         WHERE (r.thread_id = @threadId AND r.status = 'running')
-            OR (r.id IN (
-                  SELECT run_id FROM automation_thread_marks WHERE thread_id = @threadId
-                  UNION ALL
-                  SELECT run_id FROM automation_review_threads WHERE thread_id = @threadId)
-                AND NOT EXISTS (
-                  SELECT 1 FROM automation_runs o WHERE o.thread_id = @threadId AND o.id <> r.id)
-                AND NOT EXISTS (SELECT 1 FROM automations a WHERE a.target_thread_id = @threadId))
-         ORDER BY r.status = 'running' DESC, r.started_at DESC, r.id DESC
-         LIMIT 1`,
-      )
-      .get({ threadId }),
+        WHERE (r.thread_id = @threadId AND r.status = 'running')
+           OR (r.id IN (
+                 SELECT run_id FROM automation_thread_marks WHERE thread_id = @threadId
+                 UNION ALL
+                 SELECT run_id FROM automation_review_threads WHERE thread_id = @threadId)
+               AND NOT EXISTS (
+                 SELECT 1 FROM automation_runs o WHERE o.thread_id = @threadId AND o.id <> r.id)
+               AND NOT EXISTS (SELECT 1 FROM automations a WHERE a.target_thread_id = @threadId))
+        ORDER BY r.status = 'running' DESC, r.started_at DESC, r.id DESC
+        LIMIT 1`,
+    ).get({ threadId }),
   );
 }
 
@@ -1424,100 +1823,98 @@ export function listAutomationRuns(
   },
 ): AutomationRunRow[] {
   const rows = args.cursor
-    ? db
-        .prepare(
-          `SELECT
-             ${AUTOMATION_RUN_COLUMNS}
+    ? stmt(
+        db,
+        `SELECT ${AUTOMATION_RUN_COLUMNS}
            FROM automation_runs
-           WHERE automation_id = ?
-             AND (started_at < ? OR (started_at = ? AND id < ?))
-           ORDER BY started_at DESC, id DESC
-           LIMIT ?`,
-        )
-        .all(
-          args.automationId,
-          args.cursor.startedAt,
-          args.cursor.startedAt,
-          args.cursor.id,
-          args.limit,
-        )
-    : db
-        .prepare(
-          `SELECT
-             ${AUTOMATION_RUN_COLUMNS}
+          WHERE automation_id = ?
+            AND (started_at < ? OR (started_at = ? AND id < ?))
+          ORDER BY started_at DESC, id DESC
+          LIMIT ?`,
+      ).all(
+        args.automationId,
+        args.cursor.startedAt,
+        args.cursor.startedAt,
+        args.cursor.id,
+        args.limit,
+      )
+    : stmt(
+        db,
+        `SELECT ${AUTOMATION_RUN_COLUMNS}
            FROM automation_runs
-           WHERE automation_id = ?
-           ORDER BY started_at DESC, id DESC
-           LIMIT ?`,
-        )
-        .all(args.automationId, args.limit);
+          WHERE automation_id = ?
+          ORDER BY started_at DESC, id DESC
+          LIMIT ?`,
+      ).all(args.automationId, args.limit);
   return rows.map(requiredRunRow);
 }
 
-export const THREAD_ARCHIVED_ERROR =
-  "Paused because its thread is archived. Unarchive the thread to resume this loop.";
-
-export function disableAutomationsForDeletedThread(
+export function pauseAutomationsForThread(
   db: Db,
-  args: { threadId: string; now: number; lastError?: string; alsoId?: string },
+  args: {
+    threadId: string;
+    reason: "archived" | "thread_deleted";
+    now: number;
+    lastError?: string;
+    alsoId?: string;
+  },
 ): AutomationRow[] {
+  const lastError =
+    args.lastError ??
+    (args.reason === "archived" ? THREAD_ARCHIVED_ERROR : THREAD_DELETED_ERROR);
   const params = {
     threadId: args.threadId,
+    reason: args.reason,
     now: args.now,
-    lastError: args.lastError ?? "target thread deleted",
+    lastError,
     alsoId: args.alsoId ?? null,
-    archivedError: THREAD_ARCHIVED_ERROR,
   };
-  db.prepare(
+  stmt(
+    db,
     `UPDATE automations SET
        enabled = 0,
        next_run_at = NULL,
+       pause_reason = @reason,
+       pause_meta = NULL,
+       retry_at = NULL,
        last_error = @lastError,
        updated_at = @now
      WHERE target_thread_id = @threadId
-       AND (enabled = 1 OR id = @alsoId OR last_error = @archivedError)
-       AND (@lastError != @archivedError OR id = @alsoId OR NOT EXISTS (
+       AND (enabled = 1 OR id = @alsoId OR pause_reason = 'archived')
+       AND (@reason != 'archived' OR id = @alsoId OR NOT EXISTS (
          SELECT 1 FROM automation_runs r
-         WHERE r.automation_id = automations.id AND r.status = 'running'
+          WHERE r.automation_id = automations.id AND r.status = 'running'
        ))`,
   ).run(params);
-  return listThreadAutomationsPausedFor(db, params);
+  return listThreadAutomationsPausedForReason(db, {
+    threadId: args.threadId,
+    reason: args.reason,
+  });
 }
 
-export function listThreadAutomationsPausedFor(
+export function listThreadAutomationsPausedForReason(
   db: Db,
-  args: { threadId: string; lastError: string },
+  args: { threadId: string; reason: AutomationPauseReason },
 ): AutomationRow[] {
-  return db
-    .prepare(
-      `SELECT
-         ${AUTOMATION_COLUMNS}
+  return stmt(
+    db,
+    `SELECT ${AUTOMATION_COLUMNS}
        FROM automations
-       WHERE target_thread_id = @threadId AND enabled = 0 AND last_error = @lastError
-       ORDER BY updated_at DESC`,
-    )
-    .all({ threadId: args.threadId, lastError: args.lastError })
+      WHERE target_thread_id = @threadId AND enabled = 0 AND pause_reason = @reason
+      ORDER BY updated_at DESC`,
+  )
+    .all(args)
     .map(requiredAutomationRow);
 }
 
 export function listArchivePausedThreadIds(db: Db): string[] {
   return (
-    db
-      .prepare(
-        `SELECT DISTINCT target_thread_id AS threadId FROM automations
-         WHERE enabled = 0 AND last_error = ? AND target_thread_id IS NOT NULL`,
-      )
-      .all(THREAD_ARCHIVED_ERROR) as { threadId: string }[]
+    stmt(
+      db,
+      `SELECT DISTINCT target_thread_id AS threadId FROM automations
+        WHERE enabled = 0 AND pause_reason = 'archived' AND target_thread_id IS NOT NULL`,
+    ).all() as { threadId: string }[]
   ).map((row) => row.threadId);
-}
-
-export function lastRunFinishedAt(db: Db, automationId: string): number {
-  const row = db
-    .prepare(
-      `SELECT MAX(finished_at) AS at FROM automation_runs WHERE automation_id = ?`,
-    )
-    .get(automationId) as { at: number | null } | undefined;
-  return row?.at ?? 0;
 }
 
 export interface ReviewRunRow extends AutomationRunRow {
@@ -1530,20 +1927,19 @@ export function listReviewRuns(
   db: Db,
   args: { since: number; limit: number },
 ): ReviewRunRow[] {
-  return db
-    .prepare(
-      `SELECT r.id, r.automation_id AS automationId, r.run_mode AS runMode,
-         r.thread_id AS threadId, r.status, r.trigger, r.skip_reason AS skipReason,
-         r.error, r.output, r.exit_code AS exitCode,
-         r.idempotency_key AS idempotencyKey, r.scheduled_for AS scheduledFor,
-         r.started_at AS startedAt, r.finished_at AS finishedAt,
-         a.name, a.project_id AS projectId, a.target_thread_id AS targetThreadId
-       FROM automation_runs r JOIN automations a ON a.id = r.automation_id
-       WHERE r.started_at >= ? AND r.status != 'skipped'
-       ORDER BY r.started_at DESC, r.id DESC
-       LIMIT ?`,
-    )
-    .all(args.since, args.limit) as ReviewRunRow[];
+  return stmt(
+    db,
+    `SELECT r.id, r.automation_id AS automationId, r.run_mode AS runMode,
+       r.thread_id AS threadId, r.status, r.trigger, r.skip_reason AS skipReason,
+       r.error, r.failure_kind AS failureKind, r.output, r.exit_code AS exitCode,
+       r.idempotency_key AS idempotencyKey, r.scheduled_for AS scheduledFor,
+       r.started_at AS startedAt, r.finished_at AS finishedAt,
+       a.name, a.project_id AS projectId, a.target_thread_id AS targetThreadId
+     FROM automation_runs r JOIN automations a ON a.id = r.automation_id
+     WHERE r.started_at >= ? AND r.status != 'skipped'
+     ORDER BY r.started_at DESC, r.id DESC
+     LIMIT ?`,
+  ).all(args.since, args.limit) as ReviewRunRow[];
 }
 
 export interface ReviewThreadRow {
@@ -1558,48 +1954,45 @@ export function listReviewThreads(
   db: Db,
   args: { since: number; limit: number },
 ): ReviewThreadRow[] {
-  return db
-    .prepare(
-      `SELECT thread_id AS threadId, automation_id AS automationId,
-         run_id AS runId, loop_name AS loopName, created_at AS createdAt
-       FROM automation_review_threads
-       WHERE created_at >= ?
-       ORDER BY created_at DESC
-       LIMIT ?`,
-    )
-    .all(args.since, args.limit) as ReviewThreadRow[];
+  return stmt(
+    db,
+    `SELECT thread_id AS threadId, automation_id AS automationId,
+       run_id AS runId, loop_name AS loopName, created_at AS createdAt
+     FROM automation_review_threads
+     WHERE created_at >= ?
+     ORDER BY created_at DESC
+     LIMIT ?`,
+  ).all(args.since, args.limit) as ReviewThreadRow[];
 }
 
 export function isReviewThread(db: Db, threadId: string): boolean {
   return (
-    db
-      .prepare(
-        `SELECT 1 FROM automation_review_threads WHERE thread_id = ?
-         UNION ALL SELECT 1 FROM automation_runs WHERE thread_id = ?
-         LIMIT 1`,
-      )
-      .get(threadId, threadId) !== undefined
+    stmt(
+      db,
+      `SELECT 1 FROM automation_review_threads WHERE thread_id = ?
+       UNION ALL SELECT 1 FROM automation_runs WHERE thread_id = ?
+       LIMIT 1`,
+    ).get(threadId, threadId) !== undefined
   );
 }
 
 export function addReviewThread(db: Db, row: ReviewThreadRow): boolean {
-  db.prepare(`DELETE FROM automation_review_threads WHERE created_at < ?`).run(
+  stmt(db, `DELETE FROM automation_review_threads WHERE created_at < ?`).run(
     row.createdAt - REVIEW_RETENTION_MS,
   );
   return (
-    db
-      .prepare(
-        `INSERT OR IGNORE INTO automation_review_threads (
-           thread_id, automation_id, run_id, loop_name, created_at
-         ) VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(
-        row.threadId,
-        row.automationId,
-        row.runId,
-        row.loopName,
-        row.createdAt,
-      ).changes === 1
+    stmt(
+      db,
+      `INSERT OR IGNORE INTO automation_review_threads (
+         thread_id, automation_id, run_id, loop_name, created_at
+       ) VALUES (?, ?, ?, ?, ?)`,
+    ).run(
+      row.threadId,
+      row.automationId,
+      row.runId,
+      row.loopName,
+      row.createdAt,
+    ).changes === 1
   );
 }
 
@@ -1624,11 +2017,10 @@ export function linkRunThread(
 }
 
 export function listReviewedAt(db: Db): Map<string, number> {
-  const rows = db
-    .prepare(
-      `SELECT item_id AS itemId, reviewed_at AS reviewedAt FROM automation_reviews`,
-    )
-    .all() as { itemId: string; reviewedAt: number }[];
+  const rows = stmt(
+    db,
+    `SELECT item_id AS itemId, reviewed_at AS reviewedAt FROM automation_reviews`,
+  ).all() as { itemId: string; reviewedAt: number }[];
   return new Map(rows.map((row) => [row.itemId, row.reviewedAt]));
 }
 
@@ -1637,14 +2029,15 @@ export function setReviewed(
   args: { itemIds: readonly string[]; reviewed: boolean; now: number },
 ): void {
   db.transaction(() => {
-    db.prepare(`DELETE FROM automation_reviews WHERE reviewed_at < ?`).run(
+    stmt(db, `DELETE FROM automation_reviews WHERE reviewed_at < ?`).run(
       args.now - REVIEW_RETENTION_MS,
     );
     const statement = args.reviewed
-      ? db.prepare(
+      ? stmt(
+          db,
           `INSERT OR REPLACE INTO automation_reviews (item_id, reviewed_at) VALUES (?, ?)`,
         )
-      : db.prepare(`DELETE FROM automation_reviews WHERE item_id = ?`);
+      : stmt(db, `DELETE FROM automation_reviews WHERE item_id = ?`);
     for (const itemId of args.itemIds) {
       if (args.reviewed) statement.run(itemId, args.now);
       else statement.run(itemId);

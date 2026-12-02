@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { readdir, rm, rmdir } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { listProcessesWithCwdUnder } from "@cloudroom/process-utils";
@@ -867,8 +867,16 @@ async function runRemove(
         automatic &&
         (await savedBeforeRemoval(row.path!, removing, notesDir));
       let saved = false;
+      // A removal that a handle on the folder cut off (Windows) leaves it
+      // empty: nothing is left to save, so it is removed below (#3333).
+      const empty =
+        automatic &&
+        (await readdir(row.path!).then(
+          (names) => names.length === 0,
+          () => false,
+        ));
       if (resumed) writeEnvironment(deps, environmentId, { branchName: resumed });
-      else if (automatic && existsSync(row.path!)) {
+      else if (automatic && existsSync(row.path!) && !empty) {
         const branchName = await saveWorktreeWork(
           row.path!,
           notesDir,
@@ -899,22 +907,29 @@ async function runRemove(
         return;
       if (automatic && existsSync(row.path!))
         await markRemovalStarted(row.path!, removing).catch(() => {});
-      const invocation = await invokeEnvironmentProvider(
-        record,
-        "environment remove",
-        () =>
-          record.provider.remove({
-            environment:
-              row.ownerThreadId !== null ? null : toEnvironmentResponse(row),
-            hostId: row.hostId,
-            path: row.path,
-            pathKey: row.environmentProviderInstanceKey ?? row.id,
-            resource: row.resource,
-            attempt,
-            report: emptyReporter(),
-            signal,
-          }),
-      );
+      // Never recursive: a file written since is kept (ENOTEMPTY), and the
+      // next retry saves it. A busy folder (EBUSY) is retried too. Once it is
+      // gone, the provider's recursive removal is skipped, so a folder
+      // recreated since is never deleted.
+      if (empty)
+        await rmdir(row.path!).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      const invocation = empty
+        ? ({ ok: true, value: { status: "removed" } } as const)
+        : await invokeEnvironmentProvider(record, "environment remove", () =>
+            record.provider.remove({
+              environment:
+                row.ownerThreadId !== null ? null : toEnvironmentResponse(row),
+              hostId: row.hostId,
+              path: row.path,
+              pathKey: row.environmentProviderInstanceKey ?? row.id,
+              resource: row.resource,
+              attempt,
+              report: emptyReporter(),
+              signal,
+            }),
+          );
       if (!invocation.ok) throw new Error(invocation.error);
       if (invocation.value === null)
         throw new Error("The environment provider became unavailable.");

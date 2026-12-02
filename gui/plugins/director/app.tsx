@@ -7,7 +7,9 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, MaxThreads, Meter, Minutes, Prompt, SLOT, Tile, WeakModel, message, taught, timeLeft, useDirector, useSettings } from "./src/parts.js";
+import { DirectorLogsHost, type DirectorMode } from "./src/logs-view.js";
 import { DirectorModal } from "./src/modal.js";
+import { DirectorModeCard } from "./src/mode-card.js";
 import { DirectorScanCard } from "./src/scan-card.js";
 
 /** The sidebar row above Pinned. It opens the Director's thread. */
@@ -19,6 +21,7 @@ function Row() {
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [settings, setSettings] = useState(false);
+  const [mode, setMode] = useState<DirectorMode>("agent");
 
   // The sidebar remounts its slot on its own (Settings swaps it out), so follow it the moment it changes,
   // not on the next tick, or the row vanishes for up to 2 seconds. The tick only keeps the countdown fresh.
@@ -49,11 +52,17 @@ function Row() {
   }, [active, refresh]);
 
   const byline = view?.threadId ? <Byline threadId={view.threadId} icon={view.config.icon} color={view.config.color} /> : null;
-  if (slot === null || view === null) return byline;
+  const logsHost = view?.threadId ? <DirectorLogsHost threadId={view.threadId} color={view.config.color} mode={mode} onModeChange={setMode} /> : null;
+  if (slot === null || view === null) return <>{byline}{logsHost}</>;
   const { config } = view;
   // While it is being taught, the row shows how far along it is instead of the countdown.
   const learning = taught(view);
   const open = () => {
+    if (active && mode === "logs") {
+      setMode("agent");
+      return;
+    }
+    if (view.unread) setMode("agent");
     setOpening(true);
     setError(null);
     rpc
@@ -84,13 +93,15 @@ function Row() {
               </span>
               <span className="min-w-0 flex-1 truncate text-left font-medium text-foreground">Director</span>
               <span className={`flex shrink-0 items-center group-hover/director:opacity-0 max-md:pointer-coarse:mr-9 ${settings ? "opacity-0" : ""}`}>
-                {view.unread && !active ? (
+                {view.running ? (
+                  <Icon name="Loading" className="size-3.5 animate-spin max-md:pointer-coarse:size-4" style={{ color: ink }} aria-label="Director is working" />
+                ) : view.unread && !active ? (
                   <span className="size-1.5 rounded-full" style={{ background: ink }} aria-label="New from the Director" />
                 ) : !config.ping && !opening ? (
                   // Off: say so, so nobody waits on a Director that is not running (David, 2026-11-27).
                   <span className="rounded-full bg-state-active px-2 py-0.5 text-[11px] font-medium text-muted-foreground">Paused</span>
                 ) : (
-                  <span className="font-mono text-[11px] tabular-nums" style={{ color: ink }}>{opening ? "…" : learning.on && learning.done < learning.goal ? `${learning.done}/${learning.goal}` : timeLeft(view.nextAt)}</span>
+                  <span className="font-mono text-[11px] tabular-nums" style={{ color: ink }}>{opening ? "…" : learning.asking ? `${learning.done}/${learning.goal}` : timeLeft(view.nextAt)}</span>
                 )}
               </span>
             </button>
@@ -116,6 +127,7 @@ function Row() {
       )}
       {settings ? <DirectorModal onClose={() => setSettings(false)} /> : null}
       {byline}
+      {logsHost}
     </>
   );
 }
@@ -168,7 +180,7 @@ function Settings() {
 
   return (
     <div className="w-full space-y-6">
-      <Field title="Ping" hint="Each ping checks stopped threads since the Director last looked. When nothing stopped, no model runs.">
+      <Field title="Ping" hint="Each ping wakes the Director with stopped threads in your focus so it chooses what to unblock. When nothing changed, no model runs.">
         <label className="flex items-center gap-3 text-sm">
           <Switch checked={config.ping} onCheckedChange={(ping) => save({ ping })} aria-label="Wake the Director on a timer" />
           Wake the Director on a timer
@@ -235,7 +247,11 @@ function Settings() {
         </div>
       </Field>
 
-      <Field title="What it watches" hint="Sub-agents and threads waiting on a prompt or a form are always skipped.">
+      <Field title="Focus" hint="Choose which threads are in the Director's focus. Sub-agents and threads waiting on a prompt or a form are always skipped.">
+        <label className="flex items-center gap-3 py-1 text-sm">
+          <Checkbox checked={config.pinnedOnly} onCheckedChange={(on) => save({ pinnedOnly: on === true })} />
+          Pinned threads only
+        </label>
         <label className="flex items-center gap-3 py-1 text-sm">
           <Checkbox checked={watched === null} onCheckedChange={(all) => save({ projectIds: all === true ? null : view.projects.map((project) => project.id) })} />
           All projects
@@ -264,7 +280,7 @@ function Settings() {
             Scan threads
           </Button>
         </div>
-        <Meter view={view} onSkip={() => run("skip")} />
+        <Meter view={view} onSkip={() => run("skip")} onAskFirst={() => save({ autonomous: false })} />
         {view.learned?.lessons.length ? (
           <ul className="mt-3 space-y-2">
             {[...view.learned.lessons].reverse().map((lesson) => (
@@ -289,7 +305,7 @@ function Settings() {
         <Prompt key={config.role} value={config.role} fallback={view.defaults.role} rows={12} max={4096} onSave={(role) => save({ role })} />
       </Field>
 
-      <Field title="Ping message" hint="What each ping asks. The threads to check are added below it.">
+      <Field title="Ping message" hint="What each ping asks. The stopped threads in your focus are added below it.">
         <Prompt key={config.prompt} value={config.prompt} fallback={view.defaults.prompt} rows={2} max={2000} onSave={(prompt) => save({ prompt })} />
       </Field>
 
@@ -345,4 +361,5 @@ export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({ id: "sidebar-row", component: Row });
   app.slots.settingsSection({ id: "director", component: Settings });
   app.slots.messageDirective({ id: "director-scan", component: DirectorScanCard });
+  app.slots.messageDirective({ id: "director-mode", component: DirectorModeCard });
 });

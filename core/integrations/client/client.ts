@@ -403,6 +403,11 @@ export class CloudroomClient {
     }
   }
 
+  /** True when both clients target the same Core origin and credentials. */
+  sameConnection(other: CloudroomClient): boolean {
+    return this.#base === other.#base && this.#token === other.#token && this.#gateToken === other.#gateToken;
+  }
+
   async prepareTeleport(manifest: TeleportManifest): Promise<TeleportStatus> {
     return await withoutIds(manifest, body => this.#json("/v1/teleports", body)) as unknown as TeleportStatus;
   }

@@ -454,6 +454,7 @@ it("keeps an exec that outlives its turn open as background work until it exits 
       ...(exitCode === undefined ? [] : [exited(id, exitCode)]),
     ];
   };
+  const [devStarted, ...devRest] = run("dev", "completed", null);
   stubFakeAppServer({
     turns: [
       [
@@ -462,7 +463,16 @@ it("keeps an exec that outlives its turn open as background work until it exits 
         ...run("bg", "completed", "41", 0),
         // Approved, then failed to start (no such cwd): no item/completed.
         ...run("noCwd", "completed", null),
-        ...run("dev", "completed", null),
+        // Approved, unlisted, then polled by the next turn before that lookup
+        // settles: Codex runs it, so that turn shows it (#3366).
+        ...run("poll", "completed", null),
+        devStarted,
+        {
+          method: "item/commandExecution/terminalInteraction",
+          params: { threadId: "x", turnId: "dev", itemId: "poll" },
+        },
+        { kind: "pause" },
+        ...devRest,
       ],
     ],
     // What Codex still runs: the approved dev server.
@@ -511,6 +521,8 @@ it("keeps an exec that outlives its turn open as background work until it exits 
     "item.close:completed",
     "turn.boundary",
     "turn.boundary",
+    "item.open:running",
+    "turn.boundary",
     // The approved dev server, once Codex lists it.
     "item.open:running",
   ];
@@ -534,7 +546,12 @@ it("keeps an exec that outlives its turn open as background work until it exits 
     ok: true,
     sessionKept: true,
   });
-  expect(steps()).toEqual([...ran, "turn.boundary", "item.close:stopped"]);
+  expect(steps()).toEqual([
+    ...ran,
+    "turn.boundary",
+    "item.close:stopped",
+    "item.close:stopped",
+  ]);
 });
 
 it("names each startup step's time when thread/start never answers (#2881)", async () => {

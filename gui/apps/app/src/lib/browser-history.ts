@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { atom, useAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
-import { atomFamily } from "jotai-family";
+import { atomFamily } from "./atom-family";
 import { z } from "zod";
 import { createLocalStorageSyncStorage } from "./browser-storage";
 

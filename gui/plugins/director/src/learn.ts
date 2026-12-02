@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+/** Fallback goal before the website responds (ADR 20261202-131532). */
+export const DEFAULT_GOAL = 30;
+/** Counts at which the Director offers early graduation in chat (highest first). */
+export const GRADUATE_MILESTONES = [20, 10] as const;
+
 /** One thing the user taught the Director: their exact words, kept apart from the Director's reading of them. */
 export const lessonSchema = z.object({
   id: z.string(),
@@ -54,20 +59,32 @@ const CORRECT =
 const ANSWERS = `When I answer:
 - I approve: do it, then run \`room-cli director learn approve --thread <id>\` with the thread your proposal was about.
 - I correct you: do what I said instead, then run ${CORRECT}.
-- I say skip: run \`room-cli director learn skip\`.`;
+- I say skip: run \`room-cli director learn skip --thread <id>\`.`;
 
-/** Learning mode: the Director proposes and waits, then records the user's answer. */
+/** Learning mode: the Director picks one focus thread, proposes, and waits for the user's answer. */
 export const askFirst = (turn: number, goal: number) =>
-  `\n\nLearning mode, turn ${turn} of ${goal}. Do not message, retry or change that thread yet. Reply here with what you saw and the exact message you would send, or why you would leave it. Then stop and wait for my answer.
+  `\n\nLearning mode, turn ${turn} of ${goal}. Pick ONE thread from your focus list above (prefer a situation your lessons do not cover yet; avoid repeating threads you recently covered). Do not message, retry or change it yet. Reply here with @thread:<id>, what you saw, and the exact message you would send, or why you would leave it. Then stop and wait for my answer. If none need a proposal, run \`room-cli director learn skip\` and say so briefly.
 ${ANSWERS}`;
 
 /** Added to the Director's instructions while it learns, so plain chat is the same dry run as a ping. */
-export const LEARNING_MODE = `\n\nLearning mode is on until the meter is full ("taught" in \`room-cli director status\`). It is a dry run, in plain chat too: before you message, retry or change another thread, say what you would do and why, then stop and wait for my answer. Every answer teaches you something, so record it.
+export const LEARNING_MODE = `\n\nLearning mode is on until you graduate (at 30 turns, or earlier if the user switches you to autonomous mode — check \`room-cli director status\` if unsure). It is a dry run, in plain chat too: before you message, retry or change another thread, say what you would do and why, then stop and wait for my answer. Every answer teaches you something, so record it.
 Aim for variety over easy approvals.
 Pick threads your lessons do not cover yet.
 Seek unfamiliar or borderline cases.
 Make a real best guess on gray areas instead of defaulting to "leave it".
+If the user asks you to stop dry runs or start acting on your own early, do not change settings yourself — reply briefly and include \`::director-mode{}\` on its own line (not in backticks) so they can confirm with one click.
 ${ANSWERS}`;
 
-/** After learning mode the Director acts alone, and still remembers corrections. */
-export const KEEP_LEARNING = `\n\nIf I correct you here later, run ${CORRECT}.`;
+/** After learning mode (or early graduation) the Director acts alone, and still remembers corrections. */
+export const KEEP_LEARNING = `\n\nAutonomous mode is on: act on your own without asking first (ignore any earlier learning-mode dry-run instructions). If I correct you here later, run ${CORRECT}.`;
+
+/** Highest milestone (10 or 20) reached by `reviewed` if not yet offered, or null. */
+export function nextMilestone(reviewed: number, goal: number, offered: readonly number[]): number | null {
+  if (reviewed >= goal) return null;
+  const highest = GRADUATE_MILESTONES.find((m) => reviewed >= m);
+  return highest !== undefined && !offered.includes(highest) ? highest : null;
+}
+
+/** Appended to `room-cli director learn` stdout when crossing 10 or 20 learnings. */
+export const milestoneHint = (reviewed: number, goal: number) =>
+  `\nMilestone reached (${reviewed} of ${goal}). Ask the user if they want you to start acting on your own now, and include this exact line on its own line (not in backticks):\n::director-mode{at="${reviewed}"}`;

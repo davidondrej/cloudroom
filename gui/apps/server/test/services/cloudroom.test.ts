@@ -1087,11 +1087,12 @@ it("keeps a Cloud child restored with --keep-parent under its archived parent ac
   } finally { service.stop(); website.close(); await harness.cleanup(); }
 });
 
-it("gives a Cloud child or fork only the keys of the sandbox its source runs in, and no .env files without them (ADR 0342)", async () => {
+// A named Cloud environment's answer is always an empty list, even when its row's list has `.env` (ADR 20261201-163000).
+it.each<[string, string[]]>([["a Cloud loop's pick", ["SENTRY_TOKEN"]], ["a named Cloud environment", []]])("gives a Cloud child or fork only the keys of the sandbox its source runs in, and no .env files without them (ADR 0342): %s", async (_, keys) => {
   const harness = await createTestAppHarness();
   const service = cloudroom(harness.deps);
   const asked: string[] = [];
-  service.sandboxes.loopSecrets = async (thread) => { asked.push(thread); return ["SENTRY_TOKEN"]; };
+  service.sandboxes.loopSecrets = async (thread) => { asked.push(thread); return keys; };
   try {
     await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "parent@example.com" }, undefined, "http://127.0.0.1:9", "a".repeat(64));
     const { host } = seedHostSession(harness.deps);

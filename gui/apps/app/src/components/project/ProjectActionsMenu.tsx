@@ -30,6 +30,7 @@ import {
   getSettingsProjectRoutePath,
 } from "@/lib/route-paths";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { macIsOff } from "@/cloud/cloud-mode";
 import { useProjectActions } from "./ProjectActionsProvider";
 
 interface ProjectActionsMenuBaseProps {
@@ -61,7 +62,7 @@ export function ProjectActionsMenuItems({
 }: ProjectActionsMenuItemsProps) {
   const navigate = useNavigate();
   const { hostId: pickerHostId } = usePathPickerHost();
-  const { requestRename, requestHide, requestAddLocalPath } =
+  const { requestRename, requestHide, requestDelete, requestAddLocalPath } =
     useProjectActions();
   const { projectActions } = usePluginSlots();
   const showAddLocalPath =
@@ -139,6 +140,19 @@ export function ProjectActionsMenuItems({
       >
         Hide from sidebar
       </ActionMenuItem>
+      {/* Direct Cloud mode (computer off) can't delete projects: it answers 422 needs_mac. */}
+      {macIsOff() ? null : (
+        <ActionMenuItem
+          surface={surface}
+          icon="Trash2"
+          variant="destructive"
+          onSelect={() => {
+            requestDelete(project);
+          }}
+        >
+          Delete project…
+        </ActionMenuItem>
+      )}
     </>
   );
 }

@@ -52,6 +52,10 @@ interface EnvironmentQueryOptions extends QueryOptions {
   staleTime?: number;
 }
 
+interface WorkStatusQueryOptions extends QueryOptions {
+  refetchInterval?: number | false;
+}
+
 interface BranchQueryOptions extends QueryOptions {
   limit?: number;
   query?: string;
@@ -102,7 +106,7 @@ export function useEnvironment(
 export function useEnvironmentWorkStatus(
   environmentId: string | null | undefined,
   mergeBaseBranch?: string,
-  options?: QueryOptions,
+  options?: WorkStatusQueryOptions,
 ) {
   const normalizedMergeBaseBranch = mergeBaseBranch ?? null;
   const enabled = (options?.enabled ?? true) && Boolean(environmentId);
@@ -123,8 +127,9 @@ export function useEnvironmentWorkStatus(
         signal,
       }),
     enabled,
-    refetchOnMount: true,
+    refetchOnMount: "always",
     refetchOnWindowFocus: false,
+    refetchInterval: options?.refetchInterval,
     staleTime: 5_000,
     placeholderData: (previousData, previousQuery) =>
       environmentId

@@ -2,6 +2,7 @@ import { isUtf8 } from "node:buffer";
 import type { Context } from "hono";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
 import { z } from "zod";
+import type { DbQueryConnection } from "@cloudroom/db";
 import { rawDiffFileStatSchema, workspaceStatusSchema, type RawDiffFileStat, type WorkspaceDiffTarget, type WorkspaceStatus } from "@cloudroom/domain";
 import { diffPatchEntrySchema, environmentDiffBranchesQuerySchema, environmentDiffBranchesResponseSchema, environmentDiffFileQuerySchema, environmentDiffPatchRequestSchema, environmentDiffQuerySchema, environmentStatusQuerySchema, type DiffFileEntry, type DiffPatchEntry, type EnvironmentDiffBranchesResponse, type EnvironmentDiffFileQuery, type EnvironmentDiffFileResponse, type EnvironmentDiffFilesResponse } from "@cloudroom/server-contract";
 import { coreGitTarget } from "@cloudroom/host-workspace";
@@ -129,6 +130,30 @@ function savedSnapshots(lastGitStatus: string | null | undefined): Record<string
   return parsed.success ? parsed.data : {};
 }
 
+async function withOldCore<T>(threadId: string, run: CloudGitRun, fn: () => Promise<T>): Promise<T> {
+  const assumeOldCore = (oldCoreThreads.get(threadId) ?? 0) > Date.now();
+  if (assumeOldCore) oldCore.add(run);
+  try { return await fn(); }
+  finally {
+    // What this read learned about the sandbox's Core, unless it went on what an earlier read learned.
+    if (!assumeOldCore && oldCore.has(run)) oldCoreThreads.set(threadId, Date.now() + OLD_CORE_RECHECK_MS);
+    if (!assumeOldCore && !oldCore.has(run)) oldCoreThreads.delete(threadId);
+  }
+}
+
+/** Reads live Git status from an awake Cloud sandbox and persists the snapshot when changed. */
+export function fetchAndSaveCloudGitStatus(db: DbQueryConnection, threadId: string, run: CloudGitRun, snapshotKey = ""): Promise<WorkspaceStatus> {
+  return withOldCore(threadId, run, async () => {
+    const workspace = await cloudGitStatus(run, snapshotKey || baseBranch(command(db, `first_${threadId}`)?.input));
+    const latest = lastGitStatus(db, threadId);
+    const others = Object.entries(savedSnapshots(latest)).filter(([branch]) => branch !== snapshotKey).slice(1 - SNAPSHOTS);
+    // A huge status (thousands of changed files) is not saved, like remember() skips big answers.
+    const next = JSON.stringify(Object.fromEntries([...others, [snapshotKey, workspace]]));
+    if (next !== latest && Buffer.byteLength(JSON.stringify(workspace)) <= SNAPSHOT_BYTES) saveBinding(db, threadId, { lastGitStatus: next });
+    return workspace;
+  });
+}
+
 /** Serves `/environments/cloudgit_<thread>/...`, the Git reads the diff and info panels make, from the Cloud thread's sandbox.
  *  Reads never wake it. While it sleeps, status comes from the snapshot saved for the same comparison branch, and diffs
  *  from this run's recent answers. */
@@ -141,58 +166,48 @@ export async function cloudGitResponse(deps: AppDeps, threadId: string, context:
   const key = `${threadId} ${action} ${body === null ? new URL(context.req.url).search : JSON.stringify(body)}`;
   const snapshotKey = action === "status" ? environmentStatusQuerySchema.parse(context.req.query()).mergeBaseBranch ?? "" : "";
   const unavailable = (message: string) => ({ outcome: "unavailable", failure: { code: "unknown", workspacePath, message } });
-  const assumeOldCore = (oldCoreThreads.get(threadId) ?? 0) > Date.now();
-  if (assumeOldCore) oldCore.add(run);
-  try {
-    if (action === "status") {
-      const workspace = await cloudGitStatus(run, snapshotKey || baseBranch(command(deps.db, `first_${threadId}`)?.input));
-      const latest = lastGitStatus(deps.db, threadId);
-      const others = Object.entries(savedSnapshots(latest)).filter(([branch]) => branch !== snapshotKey).slice(1 - SNAPSHOTS);
-      // A huge status (thousands of changed files) is not saved, like remember() skips big answers.
-      const next = JSON.stringify(Object.fromEntries([...others, [snapshotKey, workspace]]));
-      if (next !== latest && Buffer.byteLength(JSON.stringify(workspace)) <= SNAPSHOT_BYTES) saveBinding(deps.db, threadId, { lastGitStatus: next });
-      return { outcome: "available", workspace };
+  return withOldCore(threadId, run, async () => {
+    try {
+      if (action === "status") {
+        return { outcome: "available", workspace: await fetchAndSaveCloudGitStatus(deps.db, threadId, run, snapshotKey) };
+      }
+      if (action === "pull-request") return { outcome: "absent" };
+      if (action === "diff/branches") {
+        const query = environmentDiffBranchesQuerySchema.parse(context.req.query());
+        return await cloudGitBranches(run, normalizeBranchQuery(query.query), parseBranchListLimit(query.limit), normalizeBranchQuery(query.selectedBranch));
+      }
+      let value: unknown;
+      if (action === "diff/files") {
+        const target = toWorkspaceDiffTarget(environmentDiffQuerySchema.parse(context.req.query()));
+        const files = await cloudGitDiffFiles(run, target);
+        remember(`files ${threadId} ${JSON.stringify(target)}`, files.files);
+        value = files;
+      } else if (action === "diff/patch") {
+        const request = environmentDiffPatchRequestSchema.parse(body);
+        const known = recent.get(`files ${threadId} ${JSON.stringify(request.target)}`)?.value as DiffFileEntry[] | undefined;
+        value = { outcome: "available", patches: await cloudGitDiffPatch(run, request.target, request.paths, known) };
+      } else if (action === "diff/file") {
+        value = await cloudGitFile(run, environmentDiffFileQuerySchema.parse(context.req.query()));
+      } else {
+        throw new ApiError(404, "not_found", "This is not available for Cloud threads yet.");
+      }
+      remember(key, value);
+      return value;
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (error instanceof CloudGitError && error.exitCode === NOT_A_REPO) return { outcome: "not_applicable", reason: "non_git_environment", message: error.message };
+      const message = error instanceof SandboxAsleep ? ASLEEP : error instanceof Error ? error.message : String(error);
+      if (action === "status") {
+        const cached = savedSnapshots(lastGitStatus(deps.db, threadId))[snapshotKey];
+        return cached ? { outcome: "available", workspace: cached } : unavailable(message);
+      }
+      const cached = recent.get(key);
+      if (cached) return cached.value;
+      if (action === "diff/file") throw new ApiError(409, "cloud_git_unavailable", message);
+      if (action === "diff/branches") return { branches: [], branchesTruncated: false, remoteBranches: [], remoteBranchesTruncated: false, selectedBranch: null };
+      return unavailable(message);
     }
-    if (action === "pull-request") return { outcome: "absent" };
-    if (action === "diff/branches") {
-      const query = environmentDiffBranchesQuerySchema.parse(context.req.query());
-      return await cloudGitBranches(run, normalizeBranchQuery(query.query), parseBranchListLimit(query.limit), normalizeBranchQuery(query.selectedBranch));
-    }
-    let value: unknown;
-    if (action === "diff/files") {
-      const target = toWorkspaceDiffTarget(environmentDiffQuerySchema.parse(context.req.query()));
-      const files = await cloudGitDiffFiles(run, target);
-      remember(`files ${threadId} ${JSON.stringify(target)}`, files.files);
-      value = files;
-    } else if (action === "diff/patch") {
-      const request = environmentDiffPatchRequestSchema.parse(body);
-      const known = recent.get(`files ${threadId} ${JSON.stringify(request.target)}`)?.value as DiffFileEntry[] | undefined;
-      value = { outcome: "available", patches: await cloudGitDiffPatch(run, request.target, request.paths, known) };
-    } else if (action === "diff/file") {
-      value = await cloudGitFile(run, environmentDiffFileQuerySchema.parse(context.req.query()));
-    } else {
-      throw new ApiError(404, "not_found", "This is not available for Cloud threads yet.");
-    }
-    remember(key, value);
-    return value;
-  } catch (error) {
-    if (error instanceof ApiError) throw error;
-    if (error instanceof CloudGitError && error.exitCode === NOT_A_REPO) return { outcome: "not_applicable", reason: "non_git_environment", message: error.message };
-    const message = error instanceof SandboxAsleep ? ASLEEP : error instanceof Error ? error.message : String(error);
-    if (action === "status") {
-      const cached = savedSnapshots(lastGitStatus(deps.db, threadId))[snapshotKey];
-      return cached ? { outcome: "available", workspace: cached } : unavailable(message);
-    }
-    const cached = recent.get(key);
-    if (cached) return cached.value;
-    if (action === "diff/file") throw new ApiError(409, "cloud_git_unavailable", message);
-    if (action === "diff/branches") return { branches: [], branchesTruncated: false, remoteBranches: [], remoteBranchesTruncated: false, selectedBranch: null };
-    return unavailable(message);
-  } finally {
-    // What this read learned about the sandbox's Core, unless it went on what an earlier read learned.
-    if (!assumeOldCore && oldCore.has(run)) oldCoreThreads.set(threadId, Date.now() + OLD_CORE_RECHECK_MS);
-    if (!assumeOldCore && !oldCore.has(run)) oldCoreThreads.delete(threadId);
-  }
+  });
 }
 
 export function savedWorkspacePath(lastWorkspace: string | null): string | null {

@@ -661,7 +661,15 @@ complete_step "Using local host-daemon port $host_daemon_port"
 
 # Always install the server's own build. Never fall back to a room-runtime on PATH
 # or on npm: that could be other people's software (ADR 0147).
-package_url="${server_url%/}/install/room-runtime.tgz"
+# A machine joined before the rename keeps npm's bb-app package while it owns
+# the launchers: room-runtime can't replace them (EEXIST, #3421).
+package_name=room-runtime
+for launcher in room-cli room-runtime; do
+  case $(readlink "$machine_npm_prefix/bin/$launcher" 2>/dev/null) in
+    */node_modules/bb-app/*) package_name=bb-app ;;
+  esac
+done
+package_url="${server_url%/}/install/$package_name.tgz"
 # npm runs this package's install scripts outside any sandbox, so it stays in
 # the data folder, never the OS temp folder, which Read-only Mac commands and
 # sandboxed agents can change. A stopped install removes it too.
@@ -679,7 +687,7 @@ host_artifact_digest_file="$data_dir/host-artifact.sha256"
 installed_artifact_digest=
 if [ -x "$machine_npm_prefix/bin/room-runtime" ] && \
    [ -x "$machine_npm_prefix/bin/room-cli" ] && \
-   [ -f "$machine_npm_prefix/lib/node_modules/room-runtime/host-daemon/dist/daemon-bundle.mjs" ]; then
+   [ -f "$machine_npm_prefix/lib/node_modules/$package_name/host-daemon/dist/daemon-bundle.mjs" ]; then
   installed_artifact_digest=$(node -e '
     const fs = require("node:fs");
     try {
@@ -780,7 +788,7 @@ if [ -n "$room_runtime_npm_prefix" ]; then
   # Fail loudly if npm skipped the native add-on install scripts (npm >= 12
   # allowScripts policy, or ignore-scripts=true in an npmrc). Without this
   # check the join only fails later, in the daemon, with a raw stack trace.
-  room_runtime_root="$room_runtime_npm_prefix/lib/node_modules/room-runtime"
+  room_runtime_root="$room_runtime_npm_prefix/lib/node_modules/$package_name"
   if ! node -e '
     const root = process.argv[1];
     require(root + "/node_modules/node-pty");

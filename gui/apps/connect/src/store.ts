@@ -358,6 +358,53 @@ export function retireAccountMacs(db: D1Database, userId: string): Promise<strin
   return retire(db, "user_id = ? AND owner_server_id IS NULL AND kind IS NULL", userId);
 }
 
+/** Retires an account's VPS relay credential before closing its tunnel (#2754).
+ *  Returns each retired handle and hash so deletion after close only removes the retired row. */
+export async function retireAccountVps(
+  db: D1Database,
+  userId: string,
+): Promise<{ handle: string; credentialHash: string }[]> {
+  const { results } = await db
+    .prepare(`UPDATE server SET credential_hash = ${RETIRED_HASH} WHERE user_id = ? AND kind = 'vps' RETURNING handle, credential_hash`)
+    .bind(userId)
+    .all<{ handle: string; credential_hash: string }>();
+  for (const row of results) drop(servers, row.handle);
+  return results.map((row) => ({ handle: row.handle, credentialHash: row.credential_hash }));
+}
+
+/** Deletes VPS rows previously retired by `retireAccountVps`, matching handle and retired hash so a concurrent re-pair is untouched. */
+export async function deleteRetiredVps(
+  db: D1Database,
+  userId: string,
+  retired: { handle: string; credentialHash: string }[],
+): Promise<void> {
+  if (retired.length === 0) return;
+  await db.batch(
+    retired.map(({ handle, credentialHash }) =>
+      db
+        .prepare("DELETE FROM server WHERE user_id = ? AND kind = 'vps' AND handle = ? AND credential_hash = ?")
+        .bind(userId, handle, credentialHash),
+    ),
+  );
+  for (const { handle } of retired) drop(servers, handle);
+}
+
+/** Removes a server row matching `credential` (e.g. a VPS registration that raced with disconnect). */
+export async function deleteServerByCredential(
+  db: D1Database,
+  credential: string,
+): Promise<string | null> {
+  const hash = await sha256Hex(credential);
+  const row = await db
+    .prepare("DELETE FROM server WHERE credential_hash = ? RETURNING handle")
+    .bind(hash)
+    .first<{ handle: string }>();
+  if (!row) return null;
+  drop(servers, row.handle);
+  drop(credentials, hash);
+  return row.handle;
+}
+
 /** Retires every server key on the account (Macs, remote hosts, and VPS) during account deletion. */
 export async function retireAccountServers(db: D1Database, userId: string): Promise<string[]> {
   const { results: before } = await db
@@ -423,7 +470,7 @@ export const newHandle = () => randomString(HANDLE_ALPHABET, 10);
 
 /** Gives an account's VPS its address (ADR 0319). Registering again replaces the old row, so the website's saved
  *  handle, which it got before this ran, is always the live one. */
-export async function registerVps(db: D1Database, userId: string, handle: string, name: string | null): Promise<string> {
+export async function registerVps(db: D1Database, userId: string, handle: string, name: string | null): Promise<{ credential: string; replacedHandle: string | null }> {
   const installId = `vps-${userId}`;
   const credential = randomToken();
   const old = await db.prepare("DELETE FROM server WHERE user_id = ? AND install_id = ? RETURNING handle").bind(userId, installId).first<{ handle: string }>();
@@ -432,7 +479,7 @@ export async function registerVps(db: D1Database, userId: string, handle: string
     .prepare("INSERT INTO server (id, user_id, install_id, handle, credential_hash, name, kind, created_at) VALUES (?, ?, ?, ?, ?, ?, 'vps', ?)")
     .bind(crypto.randomUUID(), userId, installId, handle, await sha256Hex(credential), name, Date.now())
     .run();
-  return credential;
+  return { credential, replacedHandle: old?.handle ?? null };
 }
 
 export async function markServerSeen(

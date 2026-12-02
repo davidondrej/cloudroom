@@ -15,6 +15,10 @@ const UPLOAD_AFTER: Duration = Duration::from_secs(30);
 const UPLOAD_RECORDS: u64 = 1024;
 /// How often the parent of shared-sandbox children may hear that the kernel kills processes for memory (#1619).
 const MEMORY_NOTE_EVERY: Duration = Duration::from_secs(10 * 60);
+/// OOM retry-loop Burn Guard: 3+ OOM kills in 10 min on one sandbox warns at most every 15 min.
+const OOM_LOOP_KILLS: u64 = 3;
+const OOM_LOOP_WINDOW: Duration = Duration::from_secs(10 * 60);
+const OOM_LOOP_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 /// Folds saved history into gzip segments (#280). Off for one release: Core before it can't open a compacted journal,
 /// so a rollback must find none. Follow-up: turn it on once every Core reads segments.
 const COMPACT_HISTORY: bool = false;
@@ -318,14 +322,18 @@ impl Manager {
     /// Shared-sandbox children share their parent's memory, and the kernel kills their tools first (exit 137), so they
     /// can retry for an hour while nobody tells the agent that started them (#1619). While any works and the kill
     /// count grows, its parent gets one note as context, at most every 10 minutes (Marko, 2026-11-17).
+    /// Also detects single-sandbox OOM retry loops (3+ kills in 10 min) and warns the active agent at most every 15 min.
     pub fn start_memory_guard(self: &Arc<Self>) {
         let manager = self.clone();
         tokio::spawn(async move {
             // The kill count when shared children started working or the last note went out, and when.
             let (mut since, mut noted) = (None, None::<Instant>);
+            // Single-sandbox OOM retry loop tracker: sliding 10-min kill counts and last note time.
+            let (mut last_kills, mut solo_kills, mut solo_noted) =
+                (None::<u64>, Vec::<(Instant, u64)>::new(), None::<Instant>);
             while !manager.is_stopping() {
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                let parents: Vec<_> = {
+                let (parents, active): (Vec<_>, Vec<_>) = {
                     let local = manager.local.lock().unwrap();
                     let mut working = BTreeMap::<&str, usize>::new();
                     for child in local.sessions.values().filter(|s| s.busy()) {
@@ -333,31 +341,72 @@ impl Manager {
                             *working.entry(parent).or_default() += 1;
                         }
                     }
-                    (working.into_iter())
+                    let parents = working
+                        .into_iter()
                         .filter_map(|(id, n)| Some((local.sessions.get(id)?.handle.clone()?, n)))
-                        .collect()
+                        .collect();
+                    let active = local
+                        .sessions
+                        .values()
+                        .filter(|s| s.busy() && s.parent_session.is_none())
+                        .filter_map(|s| s.handle.clone())
+                        .collect();
+                    (parents, active)
                 };
+                let Some(kills) = oom_kills() else { continue };
+                let delta = kills.saturating_sub(last_kills.replace(kills).unwrap_or(kills));
+                let mut warned_shared = false;
                 if parents.is_empty() {
                     since = None;
-                    continue;
-                }
-                let Some(kills) = oom_kills() else { continue };
-                let (before, at) = *since.get_or_insert((kills, Instant::now()));
-                if kills <= before || noted.is_some_and(|at| at.elapsed() < MEMORY_NOTE_EVERY) {
-                    continue;
-                }
-                let (killed, minutes) =
-                    (kills - before, at.elapsed().as_secs().div_ceil(60).max(1));
-                let plural = if killed == 1 { "" } else { "es" };
-                for (handle, children) in parents {
-                    let text = format!(
-                        "<cloudroom_custom_instructions>\n[Cloudroom] This sandbox ran out of memory: in the last {minutes} min the kernel killed {killed} process{plural} (exit 137) while {children} of your shared-sandbox children worked, so their dev servers, browsers and checks keep dying and retries won't help. Stop some of them (`room-cli thread stop`), or start heavy work in its own sandbox: spawn without --shared-sandbox.\n</cloudroom_custom_instructions>"
-                    );
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(2), handle.system_message(&text))
+                } else {
+                    let (before, at) = *since.get_or_insert((kills, Instant::now()));
+                    if kills > before && noted.is_none_or(|at| at.elapsed() >= MEMORY_NOTE_EVERY) {
+                        let (killed, minutes) =
+                            (kills - before, at.elapsed().as_secs().div_ceil(60).max(1));
+                        let plural = if killed == 1 { "" } else { "es" };
+                        for (handle, children) in parents {
+                            let text = format!(
+                                "<cloudroom_custom_instructions>\n[Cloudroom] This sandbox ran out of memory: in the last {minutes} min the kernel killed {killed} process{plural} (exit 137) while {children} of your shared-sandbox children worked, so their dev servers, browsers and checks keep dying and retries won't help. Stop some of them (`room-cli thread stop`), or start heavy work in its own sandbox: spawn without --shared-sandbox.\n</cloudroom_custom_instructions>"
+                            );
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                handle.system_message(&text),
+                            )
                             .await;
+                        }
+                        (since, noted) = (Some((kills, Instant::now())), Some(Instant::now()));
+                        warned_shared = true;
+                    }
                 }
-                (since, noted) = (Some((kills, Instant::now())), Some(Instant::now()));
+                if active.is_empty() || warned_shared {
+                    solo_kills.clear();
+                    continue;
+                }
+                let now = Instant::now();
+                solo_kills.retain(|(at, _)| now.duration_since(*at) <= OOM_LOOP_WINDOW);
+                if delta > 0 {
+                    solo_kills.push((now, delta));
+                }
+                let killed: u64 = solo_kills.iter().map(|(_, n)| *n).sum();
+                if killed >= OOM_LOOP_KILLS
+                    && solo_noted.is_none_or(|at| at.elapsed() >= OOM_LOOP_COOLDOWN)
+                {
+                    let minutes = solo_kills
+                        .first()
+                        .map_or(1, |(at, _)| at.elapsed().as_secs().div_ceil(60).max(1));
+                    let text = format!(
+                        "<cloudroom_custom_instructions>\n[Cloud Credits — Burn Guard] This sandbox hit {killed} out-of-memory kills (exit 137) in the last {minutes} min. Stop retrying the same command as-is — cap worker counts (e.g., CIRCLE_NODE_TOTAL=2, --maxWorkers=1) or split the build.\n</cloudroom_custom_instructions>"
+                    );
+                    for handle in active {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            handle.system_message(&text),
+                        )
+                        .await;
+                    }
+                    solo_kills.clear();
+                    solo_noted = Some(now);
+                }
             }
         });
     }

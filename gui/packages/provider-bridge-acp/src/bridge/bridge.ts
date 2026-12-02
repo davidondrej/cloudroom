@@ -2381,17 +2381,7 @@ async function startAgentSession(
         loadedModels = configState?.models;
         sessionId = request.resumeProviderThreadId;
       } catch (error) {
-        if (
-          session.beforeTurnResume &&
-          dialect.unreachableError !== undefined &&
-          error instanceof AcpAgentResponseError &&
-          error.message.includes(dialect.unreachableError)
-        ) {
-          throw Object.assign(
-            new Error(`The agent couldn't reach its servers: ${error.message}`, { cause: error }),
-            { code: "agent_unreachable" },
-          );
-        }
+        if (session.beforeTurnResume) throwIfAgentUnreachable(dialect, error);
         // Resume failed, so a fresh session starts below; log why so the lost context is traceable.
         console.error(`ACP session restore failed for ${request.resumeProviderThreadId}; starting a new session:`, error);
         sessionId = undefined;
@@ -2421,15 +2411,21 @@ async function startAgentSession(
         sessionCapabilities?.systemPrompt,
         session.pendingInstructions,
       );
-      const newSession = await connection.request({
-        method: "session/new",
-        params: {
-          cwd: params.cwd,
-          mcpServers,
-          ...(systemPrompt === undefined ? {} : { systemPrompt }),
-        },
-        resultSchema: acpSessionNewResultSchema,
-      });
+      const newSession = await connection
+        .request({
+          method: "session/new",
+          params: {
+            cwd: params.cwd,
+            mcpServers,
+            ...(systemPrompt === undefined ? {} : { systemPrompt }),
+          },
+          resultSchema: acpSessionNewResultSchema,
+        })
+        .catch((error: unknown) => {
+          // A fresh thread's start sent no message yet, so the daemon retries it (#3282).
+          if (request.kind === "start") throwIfAgentUnreachable(dialect, error);
+          throw error;
+        });
       if (systemPrompt !== undefined) {
         session.pendingInstructions = undefined;
       }
@@ -2736,6 +2732,20 @@ function joinSteer(
 
 const SESSION_BUSY_ATTEMPTS = 4;
 const SESSION_BUSY_RETRY_MS = 500;
+
+/** Cursor's outage error is not a lost session: the daemon retries it before sending a message. */
+function throwIfAgentUnreachable(dialect: AcpDialect, error: unknown): void {
+  if (
+    dialect.unreachableError !== undefined &&
+    error instanceof AcpAgentResponseError &&
+    error.message.includes(dialect.unreachableError)
+  ) {
+    throw Object.assign(
+      new Error(`The agent couldn't reach its servers: ${error.message}`, { cause: error }),
+      { code: "agent_unreachable" },
+    );
+  }
+}
 
 async function retryWhileSessionBusy<T>(
   dialect: AcpDialect,
@@ -3288,7 +3298,10 @@ async function handleModelList(
     ...(dialectId === undefined ? {} : { dialectId }),
     command: params.listCommand?.command ?? params.agent?.command ?? "",
   }).defaultReasoningLevel;
-  function sendModels(models: readonly AvailableModel[]): void {
+  function sendModels(
+    models: readonly AvailableModel[],
+    primaryModels: readonly string[] = params.primaryModels,
+  ): void {
     const configured = applyConfiguredReasoningToModels(models, {
       reasoningCli: params.reasoningCli,
       nativeReasoning: params.nativeReasoning,
@@ -3305,7 +3318,7 @@ async function handleModelList(
                 ? { ...model, defaultReasoningEffort: defaultLevel }
                 : model,
             ),
-        params.primaryModels,
+        primaryModels,
       ),
     );
   }
@@ -3314,15 +3327,34 @@ async function handleModelList(
     ? await loadAgentModelCatalog(params.listCommand)
     : null;
   if (catalog) {
-    const hidesModel = resolveAcpDialect({
+    const listDialect = resolveAcpDialect({
       ...(dialectId === undefined ? {} : { dialectId }),
       command: params.listCommand?.command ?? "",
-    }).hidesModel;
-    const models = catalog.models.filter((model) => !hidesModel?.(model.id));
+    });
+    let models = catalog.models.filter(
+      (model) => !listDialect.hidesModel?.(model.id),
+    );
+    let primaryModels = params.primaryModels;
+    // Grok's own "(default)" model leads the picker, even when the curated list predates it (#3335).
+    const cliDefault =
+      listDialect.id === "grok" ? catalog.cliDefaultModelId : undefined;
+    if (cliDefault !== undefined && models.some((m) => m.id === cliDefault)) {
+      models = [
+        ...models.filter((m) => m.id === cliDefault),
+        ...models.filter((m) => m.id !== cliDefault),
+      ].map((m) => ({ ...m, isDefault: m.id === cliDefault }));
+      if (models.some((m) => primaryModels.includes(m.id))) {
+        primaryModels = [
+          cliDefault,
+          ...primaryModels.filter((id) => id !== cliDefault),
+        ];
+      }
+    }
     sendModels(
       params.parameterizedModelPicker && dialectId === "cursor"
         ? buildCursorParameterizedModelCatalog(models)
         : models,
+      primaryModels,
     );
     return;
   }

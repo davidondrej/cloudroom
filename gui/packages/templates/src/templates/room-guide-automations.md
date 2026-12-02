@@ -53,11 +53,10 @@ Script execution:
 `--script-file` reads the file relative to your current directory from the
 thread's environment host, or from the server host outside a thread. Pass
 `--host <name-or-id>` to read from another machine. The plugin stores a private
-copy that runs execute. The copy is a snapshot: edits to the source file do not
+snapshot in its database that runs execute: edits to the source file do not
 apply until you run `update <loopId> --script-file <path>` again;
-`create` and `update` print that exact command. `create`, `update`, and `show`
-print the stored copy path on the `Script:` line (`execution.storedScriptPath`
-with `--json`).
+`create` and `update` print that exact command. `show --json` includes the
+stored source in `execution.script`.
 
 `update` can combine name, schedule, and execution changes, and keeps every
 setting you don't pass. An agent loop accepts any of `--prompt`, `--provider`,

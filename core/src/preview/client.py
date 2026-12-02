@@ -1485,6 +1485,26 @@ def as_copy(job):
     return None
 
 
+def sandbox_scope(answer):
+    """Why the website's row keeps a sandbox off the Mac, or '' (MacJobs.limited). The Mac holds every key, Default's
+    GitHub login and every project's `.env` files, so only a row it found with every key (no list, ADR 0342) in the
+    Default environment (a null `environment`, ADR 20261201-163000) allows. The website also gives a named environment an
+    empty list, which older helpers refuse; the environment's own reason comes first here. An answer without both
+    fields, as from an older website, is unconfirmed (ValueError, KeyError or TypeError)."""
+    secrets, environment = answer['secrets'], answer['environment']
+    if answer.get('found') is not True or secrets is not None and not isinstance(secrets, list) \
+            or environment is not None and not (isinstance(environment, str) and environment):
+        raise ValueError('Unconfirmed sandbox scope')
+    if environment is not None:
+        return ("This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so "
+                "it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a "
+                'Cloud thread in the Default environment.')
+    if secrets is not None:
+        return ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
+                'If the loop needs the Mac, the user can give it all secrets in its Secrets row. That applies from its next run.')
+    return ''
+
+
 class MacJobs:
     """Mac access (ADR 0113, levels in ADR 0186): run commands from the user's cloud agents as this user, only while enabled."""
     def __init__(self, folder):
@@ -1496,8 +1516,8 @@ class MacJobs:
         # Ask first: one dialog at a time. "Allow for this sandbox" trusts every agent on that sandbox's core (jobs carry no
         # thread), until the helper restarts or the access level changes.
         self.asking, self.trusted, self.level = threading.Lock(), set(), None
-        # Whether each sandbox core has a key list, asked once per wake (limited), one question at a time. The helper
-        # restarts with every app launch, so this stays small.
+        # Why each sandbox core may not use the Mac (sandbox_scope), or '', asked once per wake (limited), one question at
+        # a time. The helper restarts with every app launch, so this stays small.
         self.lists, self.checking = {}, threading.Lock()
         # Read-only commands carry this helper's mark, this run's (`boot`), and their own (read_only). `sandboxes` maps
         # each mark to end to the core whose stream keeps it (None: none), the name its processes must allow (marked), and
@@ -1581,10 +1601,9 @@ class MacJobs:
             self.trusted, self.level = set(), level
 
     def limited(self, core):
-        """Why this sandbox may not use the Mac at all, or None. A sandbox with a key list (a Cloud loop's run, its
-        children and forks, ADR 0342) gets only the keys picked for it, and the Mac holds every file. The website's row
-        decides, never the sandbox, whose agent has root: only a row it found without a list allows. Each wake brings a
-        new token, so the answer is kept per core. A failed check refuses and asks again at the next job."""
+        """Why this sandbox may not use the Mac at all, or None (sandbox_scope). The website's row decides, never the
+        sandbox, whose agent has root. Each wake brings a new token, and a sandbox's keys or Cloud environment change only
+        when it starts over, so the answer is kept per core. A failed check refuses and asks again at the next job."""
         if not core.sandbox:
             return None
         for attempt in range(3):
@@ -1601,9 +1620,7 @@ class MacJobs:
                             credential = base64.b64encode((account + ':' + token).encode()).decode()
                             answer = control(website(core.config, core.connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
                                              'POST', {'Authorization': 'Basic ' + credential})
-                            if answer.get('found') is not True or answer['secrets'] is not None and not isinstance(answer['secrets'], list):
-                                raise ValueError('Unconfirmed key list')
-                            limited = self.lists[core.key] = answer['secrets'] is not None
+                            limited = self.lists[core.key] = sandbox_scope(answer)
                     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                         # A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
                         # decides at once.
@@ -1612,13 +1629,11 @@ class MacJobs:
             if limited is not None:
                 break
             time.sleep(1)
-        if limited:
-            return ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
-                    'If the loop needs the Mac, the user can give it all secrets in its Secrets row. That applies from its next run.')
-        return None
+        return limited or None
 
     def closed(self, core):
-        """The access level, and why this sandbox may not use the Mac at all now (Off or a key list), or None."""
+        """The access level, and why this sandbox may not use the Mac at all now (Off, a key list or a named Cloud
+        environment), or None."""
         def current():
             level = mac_level(self.enabled() or {})
             self.track(level)
@@ -1635,7 +1650,7 @@ class MacJobs:
         level, closed = self.closed(core)
         if closed:
             return closed
-        # After Off and the key list, so a sandbox without Mac access can't learn which Mac folders exist from a push.
+        # After Off and the sandbox's scope, so a sandbox without Mac access can't learn which Mac folders exist from a push.
         unusable = as_copy(job)
         if unusable:
             return unusable
@@ -1791,12 +1806,13 @@ class MacJobs:
         result = {'state': 'done', 'code': 127, 'stdout': '', 'stderr': '', 'truncated': False}
         job.pop('leftovers', None)  # Only as_copy sets it, from the helper's own names: never trust the stream's.
         # Core may have taken a confirmation whose reply was lost, so it still gets this result instead of waiting forever.
-        # Off and the key list come before the input, so a sandbox that may not use the Mac never makes it download any.
+        # Off and the sandbox's scope come before the input, so a sandbox that may not use the Mac never makes it download
+        # any.
         refused = ('The Mac could not confirm this command with the cloud, so it did not run. Try again.' if not confirmed else
                    self.closed(core)[1])
         authorized = not refused
-        # Windows: a push's staged pieces, tracked only once authorized (confirmed, access on, no key list), so a refused
-        # or stopped authorized push cleans them while an unauthorized sandbox never touches disk.
+        # Windows: a push's staged pieces, tracked only once authorized (confirmed, access on, every key in Default), so a
+        # refused or stopped authorized push cleans them while an unauthorized sandbox never touches disk.
         staged = (job.get('copy') or {}).get('staged') if authorized and isinstance(job.get('copy'), dict) else None
         staging = [staged] if WINDOWS and isinstance(staged, str) and staged.startswith('/tmp/cloudroom.') and staged[15:].isascii() and staged[15:].isalnum() else []
         if not refused:

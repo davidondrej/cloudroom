@@ -34,7 +34,6 @@ const packageJson = {
     "@parcel/watcher": "2.5.6",
     "fs-native-extensions": "1.5.0",
     "node-pty": "1.2.0-beta.15",
-    "pino-roll": "4.0.0",
   },
   bin: {
     "room-cli": "dist/room-cli.js",
@@ -366,7 +365,6 @@ describe.each(MODES)("room-runtime artifact service (%s)", (mode) => {
         "@parcel/watcher",
         "fs-native-extensions",
         "node-pty",
-        "pino-roll",
       ]);
       expect(artifact.digest).toMatch(/^[a-f0-9]{64}$/u);
       expect(artifact.path).toContain(artifact.digest);

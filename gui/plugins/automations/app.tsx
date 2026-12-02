@@ -849,6 +849,7 @@ function localLoop(automation: AutomationResponse): LoopDialogLoop {
         enabled: automation.enabled,
         lastError: automation.lastError,
         at: automation.updatedAt,
+        pause: automation.pause ?? null,
       },
       Date.now(),
     ),

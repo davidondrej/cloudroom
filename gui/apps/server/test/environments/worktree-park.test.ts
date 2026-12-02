@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -80,6 +81,7 @@ async function installWorktreeProvider(h: TestAppHarness, repo: string) {
   expect((await h.pluginService.installPath(root)).status).toBe("running");
   const provider = {
     loseNextRemoveAck: false,
+    busyNextRemove: false,
     createGate: Promise.resolve(),
     failNextCreate: false,
     removed: [] as (string | null)[],
@@ -110,6 +112,12 @@ async function installWorktreeProvider(h: TestAppHarness, repo: string) {
       if (provider.loseNextRemoveAck) {
         provider.loseNextRemoveAck = false;
         throw new Error("Lost the removal acknowledgement");
+      }
+      if (provider.busyNextRemove) {
+        // Windows: another process still holds the emptied folder.
+        provider.busyNextRemove = false;
+        mkdirSync(context.path!);
+        throw new Error("EBUSY: resource busy or locked, rmdir");
       }
       return { status: "removed" };
     },
@@ -317,6 +325,35 @@ it("restores a detached worktree's work after a removal retry", () =>
     },
     { detached: true },
   ));
+
+it("finishes parking a worktree whose removal left its folder empty (#3333)", () =>
+  withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
+    provider.busyNextRemove = true;
+    archive();
+    await sweepProviderLifecycles(h.deps);
+    expect(readdirSync(tree)).toEqual([]);
+    expect(getEnvironment(h.db, environment.id)?.teardownStatus).toBe("failed");
+
+    const retry = () =>
+      h.db.update(environments).set({ retireAt: Date.now() }).where(eq(environments.id, environment.id)).run();
+    // A file the holder wrote before letting go is never deleted.
+    writeFileSync(join(tree, "late.txt"), "late");
+    retry();
+    await sweepProviderLifecycles(h.deps);
+    expect(readFileSync(join(tree, "late.txt"), "utf8")).toBe("late");
+    expect(getEnvironment(h.db, environment.id)?.parkedAt).toBeNull();
+
+    rmSync(join(tree, "late.txt"));
+    retry();
+    await sweepProviderLifecycles(h.deps);
+    expect(existsSync(tree)).toBe(false);
+    expect(getEnvironment(h.db, environment.id)?.parkedAt).toEqual(expect.any(Number));
+    // Nothing recursive ran after the rmdir: the provider was called only once.
+    expect(provider.removed).toHaveLength(1);
+
+    await restoreParkedWorktree(h.deps, thread.id, environment.id);
+    expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
+  }));
 
 it("finishes deleting a parked worktree, and its thread can come back", () =>
   withWorktree(async ({ h, environment, thread, archive }) => {

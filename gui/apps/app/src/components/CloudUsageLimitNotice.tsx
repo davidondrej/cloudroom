@@ -4,7 +4,8 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
-import { useCloudroomAccount, type CloudDisk } from "@/hooks/queries/cloudroom-queries";
+import { PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
+import { useCloudroomAccount, type CloudDisk, type CloudRestore } from "@/hooks/queries/cloudroom-queries";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { sdk } from "@/lib/sdk";
 import { openUpgrade, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
@@ -131,5 +132,29 @@ export function ContinueFromCopyButton({ threadId }: { threadId: string }) {
     <button type="button" disabled={pick.isPending} onClick={() => sure ? pick.mutate() : setSure(true)} className="shrink-0 cursor-pointer text-foreground underline underline-offset-2 disabled:opacity-50">
       {pick.isPending ? "Moving…" : sure ? "Newer changes are lost. Continue?" : "Continue from copy"}
     </button>
+  );
+}
+
+/** Right-aligned minimal progress card while a sleeping sandbox restores from R2 (matches ProjectCopyNotice). */
+export function CloudRestoreNotice({ restore }: { restore: CloudRestore }) {
+  const detail = restore.state === "queued"
+    ? (restore.queuePos && restore.queuePos > 1 ? `#${restore.queuePos} in queue` : "Queued")
+    : restore.pct > 0 ? `${restore.pct}%` : null;
+  return (
+    <PromptStackCard ariaLabel="Workspace restore progress" className="ml-auto mr-3 w-fit max-w-[calc(100%-1.5rem)] overflow-hidden sm:mr-4">
+      <div role="status" className="flex min-w-0 items-center gap-2 px-3 py-1.5 text-xs">
+        <svg viewBox="0 0 16 16" aria-hidden className="size-3.5 shrink-0 animate-spin">
+          <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" className="stroke-border" />
+          <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" strokeLinecap="round" strokeDasharray="10 40" className="stroke-primary" />
+        </svg>
+        <span className="shrink-0 font-medium text-foreground">Syncing workspace</span>
+        {detail && <><span aria-hidden className="text-subtle-foreground">·</span><span className="tabular-nums text-muted-foreground">{detail}</span></>}
+      </div>
+      <div className="h-px overflow-hidden bg-border">
+        {restore.pct > 0
+          ? <div className="h-full bg-primary transition-[width] duration-500" style={{ width: `${Math.max(4, restore.pct)}%` }} />
+          : <div className="h-full w-1/3 animate-indeterminate-progress bg-gradient-to-r from-transparent via-primary to-transparent" />}
+      </div>
+    </PromptStackCard>
   );
 }

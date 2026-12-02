@@ -134,6 +134,7 @@ export function YourMacRow({ mac }: { mac: YourMac }) {
     onError: (error) =>
       appToast.error(
         getMutationErrorMessage({ error, fallbackMessage: `Couldn't set up ${mac.name}.` }),
+        { duration: Infinity },
       ),
     onSettled: () => queryClient.invalidateQueries({ queryKey: YOUR_MACS_KEY }),
   });

@@ -1828,6 +1828,7 @@ export function AutomationOverviewView({
             enabled: automation.enabled,
             lastError: automation.lastError,
             at: automation.updatedAt,
+            pause: automation.pause ?? null,
           },
           now,
         );

@@ -57,7 +57,7 @@ async function dispatchPluginCli(name: string, getUrl: () => string): Promise<nu
       return undefined;
     }
     if (res.outcome === "invalid") {
-      console.error(`Cannot run room-cli ${name}: Cloudroom at ${getUrl()} ${res.detail}`);
+      console.error(`Cannot run room-cli ${name}: Cloudroom at ${getUrl()} ${res.detail}\nYour command was not sent.`);
       return undefined;
     }
     return res.contributions;

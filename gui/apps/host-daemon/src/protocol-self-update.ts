@@ -1,6 +1,14 @@
 import { execFile } from "node:child_process";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import {
+  basename,
+  delimiter,
+  dirname,
+  isAbsolute,
+  join,
+  resolve,
+} from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { calculateExponentialBackoffDelay } from "@cloudroom/domain";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
@@ -49,12 +57,15 @@ interface SelfUpdateProcessRunner {
   ): Promise<void>;
 }
 
+type HostPackage = "bb-app" | "room-runtime";
+
 interface CreateProtocolSelfUpdaterOptions {
   dataDir: string;
   enabled: boolean;
   logger: HostDaemonLogger;
   serverUrl: string;
   fetchFn?: FetchFn;
+  hostPackage?: HostPackage;
   installTarball?: ProtocolSelfUpdateInstaller;
   runProcess?: SelfUpdateProcessRunner;
   now?: () => number;
@@ -153,6 +164,17 @@ const defaultRunProcess: SelfUpdateProcessRunner = async (
   await execFileAsync(command, args, { ...options, windowsHide: true });
 };
 
+// The npm package this daemon runs from. A machine joined before the rename runs
+// bb-app, whose launchers a room-runtime install can't replace (EEXIST, #3421),
+// so it keeps updating bb-app in place and its service entry point stays valid.
+export function runningHostPackage(moduleUrl = import.meta.url): HostPackage {
+  const packageRoot = resolve(dirname(fileURLToPath(moduleUrl)), "../..");
+  return basename(packageRoot) === "bb-app" &&
+    basename(dirname(packageRoot)) === "node_modules"
+    ? "bb-app"
+    : "room-runtime";
+}
+
 const ROOM_APP_ALLOW_SCRIPTS_ARG =
   "--allow-scripts=better-sqlite3,node-pty,@parcel/watcher";
 
@@ -196,6 +218,7 @@ export function createProtocolSelfUpdater(
         options.runProcess ?? defaultRunProcess,
       ));
   const now = options.now ?? Date.now;
+  const hostPackage = options.hostPackage ?? runningHostPackage();
   const attemptPath = join(options.dataDir, ATTEMPT_FILE_NAME);
   const installedArtifactDigestPath = join(
     options.dataDir,
@@ -290,7 +313,7 @@ export function createProtocolSelfUpdater(
         );
         try {
           const tarballUrl = new URL(
-            "/install/room-runtime.tgz",
+            `/install/${hostPackage}.tgz`,
             options.serverUrl,
           );
           const installedDigest = await readInstalledArtifactDigest(

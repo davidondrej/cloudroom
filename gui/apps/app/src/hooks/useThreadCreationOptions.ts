@@ -17,6 +17,7 @@ import type {
   ReasoningLevel,
   ServiceTier,
 } from "@cloudroom/domain";
+import { reasoningLevelSchema } from "@cloudroom/domain";
 import type {
   CreateExecutionInputSources,
   ExecutionInputFieldSource,
@@ -126,6 +127,8 @@ interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   serviceTier: ServiceTier | undefined;
   setServiceTier: ServiceTierSelectionSetter;
   reasoningLevel: ReasoningLevel;
+  /** The pick is the self-hosted Core's own Pi model with an untouched effort: start without one. */
+  reasoningLevelIsModelDefault: boolean;
   setReasoningLevel: ReasoningLevelSelectionSetter;
   permissionMode: PermissionMode;
   setPermissionMode: PermissionModeSelectionSetter;
@@ -407,7 +410,8 @@ export function useThreadCreationOptions(
   const cloudCatalogProviderId =
     options?.cloud === true &&
     (rawSelectedProviderId === "acp-antigravity" ||
-      rawSelectedProviderId === "acp-hermes-agent")
+      rawSelectedProviderId === "acp-hermes-agent" ||
+      rawSelectedProviderId === "pi")
       ? rawSelectedProviderId
       : undefined;
   const cloudStatus = useCloudroomConnection(
@@ -468,10 +472,11 @@ export function useThreadCreationOptions(
     [agyAuth.data?.catalog, hermesSelfHosted, selfHostedModels],
   );
   const isLoadingModels = agySelected ? agyAuth.isLoading :
-    executionOptionsQueryEnabled &&
+    (cloudCatalogProviderId === "pi" && cloudStatus.isPending) ||
+    (executionOptionsQueryEnabled &&
     (executionOptionsQuery.isLoading ||
       (executionOptionsQuery.isPlaceholderData &&
-        (executionOptionsQuery.data?.models.length ?? 0) === 0));
+        (executionOptionsQuery.data?.models.length ?? 0) === 0)));
   const modelLoadError = agySelected ? null :
     executionOptionsQuery.data?.modelLoadError ?? NO_MODEL_LOAD_ERROR;
   const modelLoadFailed = agySelected ? agyAuth.isError :
@@ -497,6 +502,40 @@ export function useThreadCreationOptions(
     return providers[0]?.id ?? "";
   }, [providers, rawSelectedProviderId]);
 
+  // A self-hosted Core runs its configured Pi provider and model, so it comes first. The PC's Pi models stay listed:
+  // copying logins (ADR 0130) can make them work there too. Without the PC's levels for it, the Core's Pi levels are
+  // offered, and an untouched effort starts on the model's own default: no one level works for every Pi model.
+  const piCoreModel =
+    cloudCatalogProviderId === "pi" &&
+    effectiveProviderId === "pi" &&
+    cloudStatus.data?.selfHosted === true &&
+    cloudProfile?.provider &&
+    cloudProfile.model
+      ? `${cloudProfile.provider}/${cloudProfile.model}`
+      : undefined;
+  const pcModels = executionOptionsQuery.data?.models;
+  const piCoreLevels =
+    cloudProfile?.reasoning_levels.filter(
+      (level) => reasoningLevelSchema.safeParse(level).success,
+    ).join(",") || "none";
+  const piCoreOnly =
+    !!piCoreModel && !pcModels?.some((model) => model.model === piCoreModel);
+  const hostModels = useMemo(() => {
+    if (!piCoreModel || !pcModels) return pcModels;
+    const own =
+      pcModels.find((model) => model.model === piCoreModel) ??
+      antigravityCloudModels(
+        `${piCoreModel}\t${piCoreModel}\t${piCoreLevels}\tnone`,
+        "medium",
+      )[0];
+    const rest = pcModels
+      .filter((model) => model.model !== piCoreModel)
+      .map((model) => ({ ...model, isDefault: false }));
+    return own ? [{ ...own, isDefault: true }, ...rest] : pcModels;
+  }, [pcModels, piCoreLevels, piCoreModel]);
+  // A pick of the Core-only model and its effort live here, not in the Pi preferences Local threads share.
+  const [corePicked, setCorePicked] = useState(false);
+  const [coreReasoning, setCoreReasoning] = useState<ReasoningLevel>();
   const { setValue: setStoredSelectedModel, value: storedSelectedModel } =
     usePromptBoxModelPreference(effectiveProviderId);
   const { setValue: setStoredReasoningLevel, value: storedReasoningLevel } =
@@ -507,7 +546,8 @@ export function useThreadCreationOptions(
     effectiveProviderId.length > 0 &&
     effectiveProviderId === renderedThreadSelections.selectedProviderId;
   const rawSelectedModel = usesStoredCreateSelections
-    ? storedSelectedModel ||
+    ? (corePicked && piCoreOnly && piCoreModel) ||
+      storedSelectedModel ||
       (effectiveProviderMatchesInitialProvider
         ? renderedThreadSelections.selectedModel
         : "")
@@ -520,7 +560,9 @@ export function useThreadCreationOptions(
     : renderedThreadSelections.serviceTier;
   const preferredReasoningLevel: ReasoningLevel | undefined =
     usesStoredCreateSelections
-      ? storedReasoningLevel ||
+      ? piCoreOnly && (!rawSelectedModel || rawSelectedModel === piCoreModel)
+        ? coreReasoning
+        : storedReasoningLevel ||
         (effectiveProviderMatchesInitialProvider
           ? initialReasoningLevel
           : undefined)
@@ -634,7 +676,7 @@ export function useThreadCreationOptions(
   } = useMemo(
     () =>
       resolveModelCatalogSelection({
-        models: agySelected ? agyModels : executionOptionsQuery.data?.models ?? [],
+        models: agySelected ? agyModels : hostModels ?? [],
         selectedOnlyModels:
           agySelected ? [] : executionOptionsQuery.data?.selectedOnlyModels ?? [],
         selectedModel: agySelected && agyModels.length === 0 ? "" : rawSelectedModel,
@@ -645,7 +687,7 @@ export function useThreadCreationOptions(
       }),
     [
       agySelected, agyModels,
-      executionOptionsQuery.data?.models,
+      hostModels,
       executionOptionsQuery.data?.selectedOnlyModels,
       modelCatalogIsVerified,
       preferredReasoningLevel,
@@ -653,6 +695,11 @@ export function useThreadCreationOptions(
       selectedProviderInfo,
     ],
   );
+  // The Core-only Pi model is never saved as the Pi model or effort Local threads remember.
+  const coreOnlySelected = piCoreOnly && selectedModel === piCoreModel;
+  // Pi picks its own effort when none is sent: `none` (Pi's `off`) fails on reasoning-only models.
+  const reasoningLevelIsModelDefault =
+    usesStoredCreateSelections && coreOnlySelected && coreReasoning === undefined;
   const supportsUltraFast =
     supportsServiceTier &&
     activeModel?.serviceTiers?.includes("ultrafast") === true;
@@ -795,7 +842,7 @@ export function useThreadCreationOptions(
     (value: string) => {
       touchedThreadFieldsRef.current.add("selectedProviderId");
       if (usesStoredCreateSelections) {
-        if (effectiveProviderId.length > 0) {
+        if (effectiveProviderId.length > 0 && !coreOnlySelected) {
           setStoredSelectedModel(selectedModel);
           if (preferredReasoningLevel !== undefined)
             setStoredReasoningLevel(reasoningLevel);
@@ -841,6 +888,7 @@ export function useThreadCreationOptions(
     [
       preferredReasoningLevel,
       effectiveProviderId,
+      coreOnlySelected,
       reasoningLevel,
       selectedModel,
       setStoredReasoningLevel,
@@ -874,18 +922,24 @@ export function useThreadCreationOptions(
       if (usesStoredCreateSelections) {
         if (
           effectiveProviderId.length > 0 &&
-          effectiveProviderId !== providerId
+          effectiveProviderId !== providerId &&
+          !coreOnlySelected
         ) {
           setStoredSelectedModel(selectedModel);
           if (preferredReasoningLevel !== undefined)
             setStoredReasoningLevel(reasoningLevel);
         }
-        setStoredProviderModelReasoning({
-          providerId,
-          model,
-          reasoningLevel: nextReasoningLevel,
-          serviceTier: nextServiceTier,
-        });
+        const toCore =
+          providerId === effectiveProviderId && piCoreOnly && model === piCoreModel;
+        setCorePicked(toCore);
+        setCoreReasoning(toCore ? nextReasoningLevel : undefined);
+        if (!toCore)
+          setStoredProviderModelReasoning({
+            providerId,
+            model,
+            reasoningLevel: nextReasoningLevel,
+            serviceTier: nextServiceTier,
+          });
         setStoredProviderId(providerId);
         return;
       }
@@ -936,6 +990,9 @@ export function useThreadCreationOptions(
     [
       preferredReasoningLevel,
       effectiveProviderId,
+      coreOnlySelected,
+      piCoreModel,
+      piCoreOnly,
       reasoningLevel,
       selectedModel,
       setStoredProviderId,
@@ -951,7 +1008,7 @@ export function useThreadCreationOptions(
     (value: string) => {
       touchedThreadFieldsRef.current.add("selectedModel");
       const nextModel =
-        (agySelected ? agyModels : executionOptionsQuery.data?.models)?.find(
+        (agySelected ? agyModels : hostModels)?.find(
           (model) => model.model === value,
         ) ??
         executionOptionsQuery.data?.selectedOnlyModels.find(
@@ -963,6 +1020,9 @@ export function useThreadCreationOptions(
           ? undefined
           : resolveModelReasoningLevel(nextModel, reasoningLevel);
       if (usesStoredCreateSelections) {
+        setCorePicked(piCoreOnly && value === piCoreModel);
+        setCoreReasoning(undefined);
+        if (piCoreOnly && value === piCoreModel) return;
         setStoredProviderModelReasoning({
           providerId: effectiveProviderId,
           model: value,
@@ -991,8 +1051,10 @@ export function useThreadCreationOptions(
     [
       effectiveProviderId,
       agySelected, agyModels,
-      executionOptionsQuery.data?.models,
+      hostModels,
       executionOptionsQuery.data?.selectedOnlyModels,
+      piCoreModel,
+      piCoreOnly,
       preferredReasoningLevel,
       reasoningLevel,
       rawServiceTier,
@@ -1021,7 +1083,8 @@ export function useThreadCreationOptions(
     (value: ReasoningLevel) => {
       touchedThreadFieldsRef.current.add("reasoningLevel");
       if (usesStoredCreateSelections) {
-        setStoredReasoningLevel(value);
+        if (coreOnlySelected) setCoreReasoning(value);
+        else setStoredReasoningLevel(value);
         return;
       }
       setLocalProvidersUsingDefaults((current) => {
@@ -1044,6 +1107,7 @@ export function useThreadCreationOptions(
       );
     },
     [
+      coreOnlySelected,
       effectiveProviderId,
       selectedModel,
       setStoredReasoningLevel,
@@ -1113,6 +1177,7 @@ export function useThreadCreationOptions(
     serviceTier,
     setServiceTier,
     reasoningLevel,
+    reasoningLevelIsModelDefault,
     setReasoningLevel,
     permissionMode,
     setPermissionMode,

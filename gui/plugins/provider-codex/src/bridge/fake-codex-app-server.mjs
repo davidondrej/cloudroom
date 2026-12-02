@@ -329,6 +329,11 @@ async function runScriptFileTurn(threadId) {
       await requestFromClient(entry.method, params);
       continue;
     }
+    if (entry.kind === "pause") {
+      // Lets pending requests, like a terminal lookup, answer mid-turn.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      continue;
+    }
     if (entry.method === "turn/started") {
       openTurnIdsByThreadId.set(threadId, params.turn.id);
     }

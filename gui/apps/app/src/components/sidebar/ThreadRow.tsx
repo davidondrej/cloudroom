@@ -12,6 +12,7 @@ import {
 } from "react";
 import { useAtomValue, useSetAtom } from "jotai";
 import {
+  cloudGitEnvironmentId,
   isPluginPendingInteraction,
   type PendingInteraction,
   type ThreadListEntry,
@@ -30,8 +31,10 @@ import {
 } from "@/components/thread/ThreadActionsMenu";
 import { useThreadActions } from "@/components/thread/ThreadActionsProvider";
 import { useTeleportDirection, useThreadCreditBurn } from "@/hooks/queries/cloudroom-queries";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import { usePrefetchThreadOnHover } from "@/hooks/queries/thread-queries";
+import { useCloudThreadRowWake } from "@/hooks/useCloudThreadWake";
 import { threadPendingInteractionsQueryKey } from "@/hooks/queries/query-keys";
 import { REALTIME_OWNED_NO_FOCUS_QUERY_POLICY } from "@/hooks/queries/query-policies";
 import { sdk } from "@/lib/sdk";
@@ -115,16 +118,20 @@ import { harnessIconModeAtom } from "@/components/settings/HarnessIconsSetting";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { getProviderIconInfo } from "@/lib/provider-icon";
+import { useStartedByLoop } from "@/lib/loop-threads";
+import { showLoopMarkAtom } from "./sidebarCollapsedAtoms";
 
 const SIDEBAR_TITLE_DOUBLE_CLICK_MS = 400;
 
-/** A small glyph after the title (other project); a click opens the row, hovering names it. */
+/** A small glyph or word after the title (other project, shared sandbox); a click opens the row, hovering names it. */
 function ThreadTitleMark({
   icon,
+  text,
   label,
   onClick,
 }: {
-  icon: IconName;
+  icon?: IconName;
+  text?: string;
   label: string;
   onClick: () => void;
 }) {
@@ -141,7 +148,7 @@ function ThreadTitleMark({
             onClick();
           }}
         >
-          <Icon name={icon} className="size-3.5" aria-hidden />
+          {icon ? <Icon name={icon} className="size-3.5" aria-hidden /> : <span className="text-[11px] leading-none" aria-hidden>{text}</span>}
         </span>
       </TooltipTrigger>
       <TooltipContent side="top">{label}</TooltipContent>
@@ -636,6 +643,8 @@ function ThreadRowComponent({
   const harnessIconMode = useAtomValue(harnessIconModeAtom);
   const sidebarCard = useSidebarPurposeCard(thread.id, thread.purpose ?? null);
   const showActive = isActive;
+  const startedByLoop = useStartedByLoop(thread.id);
+  const showLoopMark = useAtomValue(showLoopMarkAtom) && startedByLoop;
   const hasPendingInteraction = thread.hasPendingInteraction;
   const threadRuntimeBusy = isRuntimeBusyThread(thread);
   const threadWorkflowActive = hasActiveWorkflowActivity(thread);
@@ -647,6 +656,7 @@ function ThreadRowComponent({
   const threadUnreadDone = isUnreadDoneThread(thread);
   const threadUnreadError = threadUnreadDone && thread.status === "error";
   const threadUnreadSuccess = threadUnreadDone && !threadUnreadError;
+  const queryClient = useQueryClient();
   const threadTitle = getThreadDisplayTitle(thread);
   const labelTitle = useThreadTitleDisplayText(threadTitle);
   const crossProjectName = useSidebarProjectName(crossProjectId);
@@ -830,6 +840,7 @@ function ThreadRowComponent({
 
   const rowLinkRef = useRef<HTMLAnchorElement>(null);
   const showCloudIcon = thread.executionTarget === "cloud" && (!thread.teleport || ["complete", "cancelled"].includes(thread.teleport.phase));
+  const wakeOnHover = useCloudThreadRowWake(thread.id, showCloudIcon && !isEditing, isActive);
   const teleportDirection = useTeleportDirection(thread);
   const locationIcon = teleportDirection ? (
     <span
@@ -912,8 +923,15 @@ function ThreadRowComponent({
         data-sidebar-thread-id={thread.id}
         data-sidebar-project-id={projectId}
         data-sidebar-thread-child={thread.parentThreadId ? "" : undefined}
-        onPointerEnter={prefetchOnHover.onPointerEnter}
-        onPointerLeave={prefetchOnHover.onPointerLeave}
+        onPointerEnter={(event) => {
+          prefetchOnHover.onPointerEnter();
+          wakeOnHover.onPointerEnter(event);
+        }}
+        onPointerLeave={() => {
+          prefetchOnHover.onPointerLeave();
+          wakeOnHover.onPointerLeave();
+        }}
+        onMouseDown={wakeOnHover.onMouseDown}
         onClick={(event) => {
           if (isEditing) {
             event.preventDefault();
@@ -932,6 +950,18 @@ function ThreadRowComponent({
             event.stopPropagation();
             startEditing();
             return;
+          }
+          if (isActive) {
+            const environmentId =
+              !thread.environmentId && thread.executionTarget === "cloud"
+                ? cloudGitEnvironmentId(thread.id)
+                : thread.environmentId;
+            if (environmentId) {
+              invalidateEnvironmentWorkspaceStateQueries({
+                environmentId,
+                queryClient,
+              });
+            }
           }
           onProjectSelect?.();
         }}
@@ -956,6 +986,17 @@ function ThreadRowComponent({
             aria-hidden
             className="pointer-events-none size-3.5 shrink-0 text-destructive"
           />
+        ) : showLoopMark ? (
+          // A thread a loop started: its icon and a small ∞ share one soft tile (David, 2026-12-02, "tile pair").
+          <span className="relative isolate mr-[3px] flex shrink-0 items-center gap-1">
+            {leadingIcon}
+            <Icon
+              name="Repeat"
+              aria-label="Started by a loop"
+              className="pointer-events-none size-3 shrink-0 text-muted-foreground"
+            />
+            <span className="pointer-events-none absolute -inset-[3px] -z-10 rounded-[5px] bg-foreground/[0.12]" />
+          </span>
         ) : (
           leadingIcon
         )}
@@ -990,6 +1031,13 @@ function ThreadRowComponent({
           <ThreadTitleMark
             icon="FolderExport"
             label={crossProjectLabel}
+            onClick={() => rowLinkRef.current?.click()}
+          />
+        ) : null}
+        {thread.sharedSandbox ? (
+          <ThreadTitleMark
+            text="Shared"
+            label="Runs in a shared Cloud sandbox"
             onClick={() => rowLinkRef.current?.click()}
           />
         ) : null}

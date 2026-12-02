@@ -16,8 +16,7 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
-    "@cloudroom/config": "workspace:*",
-    "pino-roll": "^4.0.0"
+    "@cloudroom/config": "workspace:*"
   },
   "devDependencies": {
     "@cloudroom/tsconfig": "workspace:*",

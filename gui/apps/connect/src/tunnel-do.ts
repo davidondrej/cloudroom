@@ -178,8 +178,13 @@ export class TunnelDO {
       );
     }
     if (url.pathname === "/__control/close") {
-      for (const ws of this.state.getWebSockets(TUNNEL_TAG))
-        ws.close(1000, "revoked by owner");
+      this.droppedAt = 0;
+      for (const ws of this.state.getWebSockets(TUNNEL_TAG)) {
+        try {
+          ws.close(1000, "revoked by owner");
+        } catch {}
+      }
+      this.abandonStreams("tunnel revoked", "tunnel revoked");
       this.releaseWaiters(null);
       return new Response(null, { status: 204 });
     }

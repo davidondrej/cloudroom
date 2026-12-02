@@ -243,16 +243,29 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
         }
         const since = Date.now() - Number(options.days) * 86_400_000;
         const configDir = options.configDir === undefined ? undefined : resolve(options.configDir);
-        const sessions = (await sdk.nativeSessions(undefined, configDir)).sessions.filter((session) => session.harness === harness && session.updatedAt >= since);
+        const found = await sdk.nativeSessions(undefined, configDir);
+        // Chats the listing left out show with a reason, so none vanish silently (#2314).
+        const mine = <T extends { harness: string }>(items: T[] = []) => items.filter((item) => item.harness === harness);
+        const recent = (item: { updatedAt: number }) => item.updatedAt >= since;
+        const sessions = mine(found.sessions).filter(recent);
+        const skipped = mine(found.skipped).filter(recent).map(({ updatedAt: _updatedAt, ...chat }) => chat);
+        const older = mine(found.sessions).length + mine(found.skipped).length - sessions.length - skipped.length;
+        const leftOut = [...mine(found.leftOut), ...older ? [{ harness, reason: `older than ${options.days} days (use --days)`, count: older }] : []];
+        const printLeftOut = () => {
+          for (const chat of skipped) console.log(`Skipped   ${chat.title}: ${chat.reason}`);
+          for (const { count, reason } of leftOut) console.log(`Left out  ${count} chat${count === 1 ? "" : "s"} ${reason}`);
+        };
         if (options.dryRun || !sessions.length) {
-          if (outputJson(options, { sessions })) return;
+          if (outputJson(options, { sessions, skipped, leftOut })) return;
           for (const session of sessions) console.log(`${session.title}  (${session.cwd})`);
           if (!sessions.length) console.log(`No new ${app} chats from the last ${options.days} days.`);
+          printLeftOut();
           return;
         }
+        if (!options.json) printLeftOut();
         // Batches of 20 like the app, so each request stays short and progress prints as it goes.
         const hostId = await resolveLocalHostId();
-        const result: Awaited<ReturnType<typeof sdk.importSessions>> = { imported: [], skipped: [] };
+        const result: Awaited<ReturnType<typeof sdk.importSessions>> = { imported: [], skipped: [...skipped] };
         for (let index = 0; index < sessions.length; index += 20) {
           const batch = await sdk.importSessions(hostId, sessions.slice(index, index + 20).map(({ harness, id }) => ({ harness, id })), configDir);
           result.imported.push(...batch.imported);
@@ -261,7 +274,7 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
           for (const thread of batch.imported) console.log(`Imported  ${thread.title} → ${thread.threadId}`);
           for (const thread of batch.skipped) console.log(`Skipped   ${thread.title}: ${thread.reason}`);
         }
-        outputJson(options, result);
+        outputJson(options, { ...result, leftOut });
       }));
   }
   group.command("share <link>").description("Copy a thread someone shared with you (a cloudroom.dev/s/... link) into a new Local thread. Its agent starts by reading it and summing up.")
@@ -512,7 +525,7 @@ export function registerTeleportSubcommand(
     .description(
       autoTarget
         ? `Move a thread between ${THIS_COMPUTER} and Cloud without losing its conversation or work. With no --to, moves to the opposite side. Self-teleport waits until the current turn ends`
-        : `Move a local Codex, Pi, Claude Code, opencode, or Antigravity thread to Cloud without changing its conversation. Use --to local (or --to-local) to bring a Cloud thread back to ${THIS_COMPUTER}`,
+        : `Move a local Codex, Pi, Claude Code, opencode, or Antigravity thread to Cloud without changing its conversation. Checks first that Cloud can run the same model and effort. Use --to local (or --to-local) to bring a Cloud Codex, Pi, Claude Code, opencode, Antigravity, or Cursor thread back to ${THIS_COMPUTER}`,
     )
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
     .option("--to <target>", "Direction: local or cloud")
@@ -564,6 +577,9 @@ export function registerTeleportSubcommand(
       }
 
       if (toLocal) {
+        if (options.model || options.reasoning) {
+          throw new Error("--model and --reasoning only apply to Teleport to Cloud.");
+        }
         const moved = await sdk.cloudroom.teleportLocal(threadId);
         if (!outputJson(options, moved)) {
           console.log(
@@ -583,14 +599,16 @@ export function registerTeleportSubcommand(
       const timeoutSeconds = Number(options.timeout);
       if (!(timeoutSeconds > 0)) throw new Error("--timeout must be a positive number of seconds.");
       const isSelf = resolveContextThreadId() === threadId;
-      const startOptions = !options.cancel && isSelf ? { ...choice, defer: true } : choice;
+      const startOptions = !options.cancel && isSelf ? (choice ? { ...choice, defer: true } : { defer: true }) : choice;
       let result = options.status
         ? await sdk.cloudroom.teleportStatus(threadId)
         : await sdk.cloudroom.teleport(threadId, options.cancel ? "cancel" : "start", startOptions);
       if (result && "deferred" in result && result.deferred) {
         if (!outputJson(options, result)) {
           console.log(
-            "Teleport to Cloud queued for when this turn ends. End your turn now; Cloudroom will move this thread to Cloud once your turn finishes.",
+            options.cancel
+              ? "Deferred Teleport cancelled."
+              : "Teleport to Cloud queued for when this turn ends. End your turn now; Cloudroom will move this thread to Cloud once your turn finishes.",
           );
         }
         return;

@@ -31,10 +31,17 @@ import { BUNDLED_MARKETPLACE_NAME } from "./bundled-marketplace-paths.js";
 
 export { BUNDLED_MARKETPLACE_NAME } from "./bundled-marketplace-paths.js";
 
+export const CLOUDROOM_MARKETPLACE_V1_SCHEMA_URL =
+  "https://www.cloudroom.dev/marketplace/schemas/marketplace.schema.json";
+export const CLOUDROOM_MARKETPLACE_V2_SCHEMA_URL =
+  "https://www.cloudroom.dev/marketplace/schemas/marketplace-v2.schema.json";
 export const MARKETPLACE_V1_SCHEMA_URL =
   "https://getbb.app/schemas/marketplace.schema.json";
 export const MARKETPLACE_V2_SCHEMA_URL =
   "https://getbb.app/schemas/marketplace-v2.schema.json";
+
+export const CLOUDROOM_MARKETPLACE_V2_URL =
+  "https://www.cloudroom.dev/marketplace/v2/marketplace.json";
 export const CURATED_MARKETPLACE_V1_URL =
   "https://getbb.app/marketplace/v1/marketplace.json";
 export const CURATED_MARKETPLACE_V2_URL =
@@ -175,7 +182,12 @@ const v1EntrySchema = z
 
 const manifestV1Schema = z
   .object({
-    $schema: z.literal(MARKETPLACE_V1_SCHEMA_URL).optional(),
+    $schema: z
+      .union([
+        z.literal(CLOUDROOM_MARKETPLACE_V1_SCHEMA_URL),
+        z.literal(MARKETPLACE_V1_SCHEMA_URL),
+      ])
+      .optional(),
     schemaVersion: z.literal(1),
     name: pluginMarketplaceNameSchema,
     displayName: z.string().min(1),
@@ -197,7 +209,12 @@ const manifestV1Schema = z
   .strict();
 
 const manifestV2Schema = z.object({
-  $schema: z.literal(MARKETPLACE_V2_SCHEMA_URL).optional(),
+  $schema: z
+    .union([
+      z.literal(CLOUDROOM_MARKETPLACE_V2_SCHEMA_URL),
+      z.literal(MARKETPLACE_V2_SCHEMA_URL),
+    ])
+    .optional(),
   schemaVersion: z.literal(2),
   name: z.string().regex(KEBAB_RE),
   displayName: z.string().min(1),
@@ -482,6 +499,10 @@ export function resolveEntryIcon(
     path: join(base.root, ...relativePath.split("/")),
     relativePath,
   };
+}
+
+export function entryMinPluginSdk(entry: MarketplaceEntry): string | undefined {
+  return "minPluginSdk" in entry ? entry.minPluginSdk : undefined;
 }
 
 export function entryScreenshotUrls(

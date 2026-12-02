@@ -54,8 +54,8 @@ or from the composer machine picker.
 
 The server listens on loopback by default. Remote execution machines need
 a server access provider: paired Cloudroom Connect, or a configured direct URL reachable
-from the target, such as a private Tailscale Serve URL. A configured URL alone
-does not prove reachability.
+from the target. A proxy to the loopback listener, such as Tailscale Serve, is
+refused at enrollment. A configured URL alone does not prove reachability.
 
 The Settings installer first uses the exact `room-runtime` tarball served by that Cloudroom
 server at `/install/room-runtime.tgz`. If that download fails, installation stops with
@@ -172,6 +172,11 @@ install/update, one at a time
 relaunching the desktop app or downloading it from https://www.cloudroom.dev;
 connected daemons then follow the server version automatically.
 
+An offline machine whose daemon protocol the server rejected shows both
+protocols and the side to update (`protocolUpdate` in `--json`). An older daemon
+names `room-cli machine retry-update`, run on the server's computer (machine
+credentials can't manage machines); a newer one needs a newer server.
+
 Machine selectors accept either an exact machine ID or an unambiguous machine
 name. `--host` is an alias for `--machine`.
 
@@ -222,11 +227,10 @@ checks report unavailable without acquiring a grant. Settings and creation
 banners refresh this status when the access provider signals a change. Machines use this
 access for ongoing runtime requests.
 
-The Tailscale plugin can supply private machine access without a Direct URL.
-Use `room-cli tailscale devices`, `room-cli tailscale status`, and `room-cli tailscale configure
-<port>` to discover devices and validate a dedicated existing HTTPS Serve
-mapping. Choose Tailscale explicitly; it is not selected by default.
-The plugin skill documents SSH prerequisites and safe endpoint cleanup.
+Connect sets itself up once you sign in to Cloudroom; `room-cli connect status`
+shows it. There is no Tailscale access provider. `machineServerUrl` and
+`defaultMachineAccess` apply to machines enrolled afterwards; existing machines
+keep their saved provider and URL.
 
 ## Local daemon lifecycle
 

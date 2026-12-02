@@ -2,7 +2,6 @@ import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { MODEL_LEVELS } from "@cloudroom/domain";
 import {
   listAutomationRuns,
-  REFUSED,
   type AutomationRow,
   type Db,
 } from "./data.js";
@@ -249,7 +248,7 @@ export async function loopAgent(
   const held = `${automation.id}:${execution.providerId}`;
   if (
     failed &&
-    lastEnded(db, automation.id)?.error?.startsWith(REFUSED) &&
+    lastEnded(db, automation.id)?.failureKind === "refused" &&
     (await ranOn(sdk, automation.lastRunThreadId)) === execution.providerId
   )
     refusedUntil.set(held, Date.now() + REFUSAL_HOLD_MS);

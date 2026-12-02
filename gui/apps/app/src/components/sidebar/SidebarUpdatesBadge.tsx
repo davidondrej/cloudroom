@@ -36,6 +36,11 @@ function joinNames(names: string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
+// A CLI found on disk that can't run (e.g. Codex without its native binary) is broken, not missing (#3403).
+function isBroken(issue: ProviderCliIssue): boolean {
+  return !issue.status.installed && issue.status.executablePath !== null;
+}
+
 interface ProviderUpdateEntry {
   hostId: string;
   hostName: string;
@@ -95,7 +100,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
 
   const entries: ProviderUpdateEntry[] = inventory.machines.flatMap((machine) =>
     machine.issues
-      .filter((issue) => issue.status.installed)
+      .filter((issue) => issue.status.installed || isBroken(issue))
       .map((issue) => ({
         hostId: machine.host.id,
         hostName: machine.host.name,
@@ -107,6 +112,13 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
       entries.map(({ issue }) => [issue.provider, issue.status.displayName]),
     ),
   ].map(([provider, displayName]) => ({ provider, displayName }));
+  const namesOf = (broken: boolean) => [
+    ...new Set(
+      entries
+        .filter(({ issue }) => isBroken(issue) === broken)
+        .map(({ issue }) => issue.status.displayName),
+    ),
+  ];
   const isBusy = (entry: ProviderUpdateEntry) => {
     const jobKey = providerCliJobKey(entry.hostId, entry.issue.provider);
     return runningJobKey === jobKey || queuedJobKeys.has(jobKey);
@@ -136,9 +148,16 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
     : undefined;
   const roomLabel =
     roomUpdateCount === 1 ? "Cloudroom update available" : "Cloudroom updates available";
-  const providerLabel = `${joinNames(
-    staleProviders.map((stale) => stale.displayName),
-  )} ${staleProviders.length === 1 ? "update" : "updates"} available`;
+  const outdatedNames = namesOf(false);
+  const brokenNames = namesOf(true);
+  const providerLabel = [
+    outdatedNames.length > 0 &&
+      `${joinNames(outdatedNames)} ${outdatedNames.length === 1 ? "update" : "updates"} available`,
+    brokenNames.length > 0 &&
+      `${joinNames(brokenNames)} ${brokenNames.length === 1 ? "needs" : "need"} a reinstall`,
+  ]
+    .filter(Boolean)
+    .join("; ");
 
   function updateEntry(entry: ProviderUpdateEntry): void {
     if (hasProviderCliAction(entry.issue)) {
@@ -245,8 +264,8 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
                         ) : null}
                       </span>
                       <span className="truncate text-2xs text-muted-foreground">
-                        {issue.status.currentVersion ?? "unknown"}
-                        {issue.status.latestVersion === null ? null : (
+                        {isBroken(issue) ? "Install is broken" : issue.status.currentVersion ?? "unknown"}
+                        {isBroken(issue) || issue.status.latestVersion === null ? null : (
                           <>
                             <span className="px-1">→</span>
                             <span className="font-semibold text-version-upgrade">
@@ -269,7 +288,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
                         className="h-6 px-2 text-xs"
                         onClick={() => updateEntry(entry)}
                       >
-                        {failed ? "Retry" : issue.action.label}
+                        {failed ? "Retry" : isBroken(issue) ? "Reinstall" : issue.action.label}
                       </Button>
                     ) : (
                       <span className="text-2xs text-muted-foreground">

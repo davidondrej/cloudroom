@@ -2,12 +2,14 @@ import { readFile, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { isRecord } from "./plugin-manifest.js";
 
+export const CLOUDROOM_PLUGIN_SDK_PACKAGE_NAME = "@cloudroom-dev/plugin-sdk";
 export const PLUGIN_SDK_PACKAGE_NAME = "@cloudroom/plugin-sdk";
 export const LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME = "@get-bb/plugin-sdk";
 export const LEGACY_PLUGIN_SDK_PACKAGE_NAME = "@bb/plugin-sdk";
 
-function sdkPackageForSpecifier(specifier: string): string {
+export function sdkPackageNameForSpecifier(specifier: string): string {
   for (const pkg of [
+    CLOUDROOM_PLUGIN_SDK_PACKAGE_NAME,
     PLUGIN_SDK_PACKAGE_NAME,
     LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
     LEGACY_PLUGIN_SDK_PACKAGE_NAME,
@@ -64,7 +66,7 @@ export async function describeUnresolvedSdkImport(opts: {
   need: string;
   esbuildErrors: readonly { text: string }[];
 }): Promise<string> {
-  const sdkPkg = sdkPackageForSpecifier(opts.specifier);
+  const sdkPkg = sdkPackageNameForSpecifier(opts.specifier);
   const pkgDir = await installedPluginSdkDirectory(opts.resolveDir, sdkPkg);
   if (!pkgDir) {
     return `"${opts.specifier}" is not installed for this plugin (no node_modules/${sdkPkg}); ${opts.need} the SDK as a dependency`;

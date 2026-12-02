@@ -55,6 +55,9 @@ function Watching({ view, config, save }: Ready) {
   return (
     // Many projects scroll inside their own box, so the modal stays on screen.
     <div className="flex max-h-[7.5rem] flex-wrap gap-1.5 overflow-y-auto">
+      <Chip on={config.pinnedOnly} onClick={() => save({ pinnedOnly: !config.pinnedOnly })}>
+        Pinned only
+      </Chip>
       <Chip on={watched === null} onClick={() => save({ projectIds: watched === null ? all : null })}>
         All projects
       </Chip>
@@ -273,7 +276,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
         <div className={`transition-opacity ${EASE} ${config.ping ? "" : "opacity-25"} md:min-h-0 md:flex-1 md:overflow-y-auto md:pt-1 md:[mask-image:linear-gradient(to_bottom,transparent,black_16px,black_calc(100%-28px),transparent)]`}>
           <div className="mx-8 mb-6 flex items-start gap-6 rounded-xl bg-state-hover px-5 py-4 max-md:mx-4">
             <div className="min-w-0 flex-1">
-              <Meter view={props.view} onSkip={() => props.run("skip")} />
+              <Meter view={props.view} onSkip={() => props.run("skip")} onAskFirst={() => props.save({ autonomous: false })} />
             </div>
             <label className="flex shrink-0 items-center gap-2.5 text-[13px] font-medium text-muted-foreground">
               Learning
@@ -294,7 +297,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                 </>,
               )}
               {section("Agent", <Agent {...props} />)}
-              {section("Watches", <Watching {...props} />)}
+              {section("Focus", <Watching {...props} />)}
               {section("Look", <Look {...props} />)}
             </div>
             <div className="space-y-5">

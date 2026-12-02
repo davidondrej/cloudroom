@@ -10,7 +10,8 @@ and each spawn and wait saves progress for the scan's progress card (room-cli lo
   readers.py wait DIR [--max 540]      -> blocks until every reader is done or --max seconds pass; restarts a failed,
                                           archived or never-started (pending 5 minutes) reader once; prints "done" (and
                                           writes DIR/lines.txt, without chat IDs that are not in a reader's slice) or
-                                          "running: N/M read, F failed, P not started yet"; a failed room-cli read is retried until --max, then it exits with the error
+                                          "running: N/M read, F failed, P not started yet"; a failed room-cli read is retried until --max, then it exits with the error.
+                                          At "done", it names readers Cloud refused (a missing agent login, the monthly thread cap)
   readers.py archive DIR               -> archives every reader thread
 
 Other scans reuse it (the Cyber scan): SCAN_READER_PROMPT, SCAN_TITLE and SCAN_READER_REASONING, set on spawn, replace
@@ -29,6 +30,7 @@ NOT_READ = re.compile(r"^[\s`*>-]*(error \| .*?)[\s`*]*$", re.I | re.M)  # the C
 CYBER_ROW = re.compile(r"^[\s`*>-]*(critical|high|medium|none) \| ", re.I | re.M)  # a Cyber reader's report row (cyber-scan/reader.md)
 PENDING = 300  # seconds a reader may wait to start; past it, it is restarted once, then failed (#2515)
 WAVE = 3  # readers started at once on the user's own VPS: 31 at once took one offline before its busy check saw them
+REFUSED = re.compile(r"^Connect your .+ in Cloud\b|new cloud threads this month")  # Cloud's texts for these (#3354, #3321)
 
 
 def cli(*args, check=False, timeout=None):
@@ -202,6 +204,25 @@ def heading(d, state, n):
         return f"### reader {n}\n"
 
 
+def refusals(state, end):
+    """At "done": Cloud's refusal of each reader that read nothing, while `thread show` still says error or pending (a
+    missing agent login, Free's monthly thread cap). At most 5 s a reader and 15 s in all, never past --max."""
+    found, stop = {}, min(end, time.time() + 15)
+    for n, r in state["readers"].items():
+        budget = min(5, stop - time.time())
+        if r["output"] or budget <= 0:
+            continue
+        try:
+            got = json.loads(cli("thread", "show", r["id"], "--no-pr", "--json", check=True, timeout=budget).stdout)
+            cloud = got.get("cloud") or {}
+            why = (cloud.get("error") or cloud.get("waiting") or got.get("lastError") or "").strip()
+            if (got.get("thread") or {}).get("status") in ("error", "pending") and REFUSED.search(why):
+                found[n] = why.splitlines()[0]
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, AttributeError):
+            pass
+    return found
+
+
 def wait(d, limit=540):
     state, end = load(d), time.time() + limit
     while True:
@@ -243,8 +264,9 @@ def wait(d, limit=540):
         if not errors:  # its own retries would add ~50 s to a stalled pass
             report(d, state, "patterns" if finished else "reading")
         if finished:
+            refused = refusals(state, end)
             with open(os.path.join(d, "lines.txt"), "w", encoding="utf-8") as f:  # other scans list a failed reader's repo, never as clean
-                f.write("\n\n".join(heading(d, state, n) + (r["output"] or "not checked: " + (r.get("last") or ("never started" if r.get("stuck") else "no output")))
+                f.write("\n\n".join(heading(d, state, n) + (r["output"] or "not checked: " + (r.get("last") or refused.get(n) or ("never started" if r.get("stuck") else "no output")))
                                     for n, r in state["readers"].items() if r["output"] or state.get("title")))
             failed = [n for n, r in state["readers"].items() if not r["output"]]
             stuck = [n for n, r in state["readers"].items() if r.get("stuck")]
@@ -255,6 +277,8 @@ def wait(d, limit=540):
             last = collections.Counter(r["last"] for r in state["readers"].values() if r.get("last")).most_common(1)
             if last and last[0][1] * 2 > len(state["readers"]):  # most readers failed the same way, such as a usage limit
                 print(f"{last[0][1]} of {len(state['readers'])} readers answered only: {last[0][0]}")
+            for why in dict.fromkeys(refused.values()):
+                print(f"Readers {', '.join(n for n in refused if refused[n] == why)} could not run: {why}")
             return
         if time.time() + 20 > end:  # the next pass would start past --max
             readers = state["readers"].values()  # a reader that failed before starting counts as failed, never as read (#2675)

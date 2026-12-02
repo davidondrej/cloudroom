@@ -24,6 +24,7 @@ import {
 import { installServerRegistrySkill } from "../services/skills/registry-skill-install.js";
 import { invalidateCommandCatalog } from "../services/skills/skill-catalog.js";
 import { noteSkillDone } from "../services/cloudroom/activation.js";
+import { cloudroom } from "../services/cloudroom/commands.js";
 import type { AppDeps } from "../types.js";
 
 export function registerSkillsRegistryRoutes(app: Hono, deps: AppDeps): void {
@@ -167,6 +168,21 @@ export function registerSkillsRegistryRoutes(app: Hono, deps: AppDeps): void {
     });
     invalidateCommandCatalog();
     void noteSkillDone(deps).catch(() => {});
-    return context.json({ ok: true, ...result });
+    const cloudSync = await cloudroom(deps)
+      .syncSkillNow(registrySkill.skillId)
+      .catch((error: unknown) => {
+        deps.logger.warn(
+          { error },
+          "Added skill could not be synced to cloud sandboxes",
+        );
+        return { skippedOwner: null };
+      });
+    return context.json({
+      ok: true,
+      ...result,
+      ...(cloudSync.skippedOwner
+        ? { cloudSkippedOwner: cloudSync.skippedOwner }
+        : {}),
+    });
   });
 }

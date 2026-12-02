@@ -8,7 +8,7 @@ import {
   type Thread,
 } from "@cloudroom/domain";
 import { groupHostDaemonEvents } from "@cloudroom/host-daemon-contract";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   hasLiveThreadStartInFlight,
   requestThreadStart,
@@ -23,6 +23,7 @@ import {
   waitForQueuedCommand,
   type QueuedCommand,
 } from "../helpers/commands.js";
+import { HostOnlineRpcTimeoutError } from "../../src/ws/hub.js";
 import { textInput } from "../helpers/prompt-input.js";
 import {
   seedEnvironment,
@@ -414,6 +415,24 @@ describe("live thread start handoff", () => {
         archivedAt: expect.any(Number),
         status: "idle",
       });
+    });
+  });
+
+  // The timeout names the command the host never answered (#3283).
+  it("names the host read that timed out before thread start (#3283)", async () => {
+    await withTestHarness(async (harness) => {
+      const request = harness.hub.requestHostOnlineRpc.bind(harness.hub);
+      vi.spyOn(harness.hub, "requestHostOnlineRpc").mockImplementation(
+        (args) =>
+          args.message.command.type === "host.read_file"
+            ? Promise.reject(new HostOnlineRpcTimeoutError())
+            : request(args),
+      );
+      await expect(
+        startLiveThreadStartRpc({ harness, requestIdValue: 3283 }),
+      ).rejects.toThrow(
+        "Timed out waiting for command result (step: host.read_file)",
+      );
     });
   });
 });

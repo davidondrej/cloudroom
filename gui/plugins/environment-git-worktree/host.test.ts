@@ -440,6 +440,22 @@ describe("worktree host entry", () => {
     });
     expect(resumed).toEqual(first);
     expect(existsSync(join(first.path, "survives.txt"))).toBe(true);
+
+    // Files back at a parked path are moved aside, never deleted (#3333).
+    await git(sourcePath, "worktree", "remove", "--force", first.path);
+    await mkdir(first.path);
+    await writeFile(join(first.path, "late.txt"), "late\n");
+    const rebuilt = await restartedHarness.experimental_call("create", {
+      ...input,
+      operationId: "rebuilt",
+    });
+    expect(rebuilt).toEqual(first);
+    const aside = (await readdir(dirname(first.path))).find((name) =>
+      name.includes(".orphaned-"),
+    );
+    expect(
+      await readFile(join(dirname(first.path), aside!, "late.txt"), "utf8"),
+    ).toBe("late\n");
     await restartedHarness.experimental_dispose();
   });
 

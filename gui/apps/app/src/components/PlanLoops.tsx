@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogTitle } from "@cloudroom/shared-ui/dialog";
@@ -10,21 +10,24 @@ import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { getAppSurface } from "@/lib/app-surface";
 import { callPluginRpc, useProviders, useRoomContext } from "@/lib/plugin-sdk-hooks";
-import { usePopupSlot } from "@/lib/popups";
+import { usePlanLoopsPopup, usePopupSlot } from "@/lib/popups";
 import { getPluginPanelRoutePath } from "@/lib/route-paths";
 import { openUpgrade, splitUpgradeLink } from "@/lib/upgrade-prompt";
 
-// The pop-up after buying a plan (docs/scopes/loops.md#after-buying-a-plan): "You're on Pro!", then three loop
-// templates as paper tickets, turned on in the Cloud for one GitHub repo with one click. The Loops plugin decides
-// who sees it and turns the loops on (gui/plugins/automations/src/plan-loops.ts). Desktop only.
+// The 1-click Loops pop-up (ADR 20261201-134030, docs/scopes/loops.md#after-buying-a-plan):
+// - New paid buyers: "You're on Pro!"
+// - Existing paid users (<= 2 loops): "Put your Pro plan to work."
+// - Activated Free users (3+ unique active days, <= 2 loops): "Turn on your first Loop." (Local only)
+// Memory lives per account in the database (`cloudroom_members.popups.plan_loops`). Desktop only.
 type Agent = { providerId: string; model: string; level: string };
 type Loop = { id: string; name: string; description: string; runsPerDay: number; needs: string };
-type Project = { id: string; name: string; on: string[]; agents: Record<string, Agent | null> };
-type PlanLoops = { account: string; plan: string; day: number; loops: Loop[]; projects: Project[] };
+type Project = { id: string; name: string; isGitHub: boolean; on: string[]; agents: Record<string, Agent | null> };
+type Mode = "new-paid" | "existing-paid" | "free";
+type PlanLoops = { account: string; plan: string; mode: Mode; day: number; activeLoops: number; loops: Loop[]; projects: Project[] };
 type Enabled = { added: number; failed: number; error: string | null };
 const PLUGIN = "automations";
-const NAMES: Record<string, string> = { pro: "Pro", super: "Super", ultra: "Ultra" };
-// What each plan includes, in the words of planPerks() in web/lib/model.ts. Keep the two in step.
+const NAMES: Record<string, string> = { free: "Free", pro: "Pro", super: "Super", ultra: "Ultra" };
+// What each paid plan includes, in the words of planPerks() in web/lib/model.ts. Keep the two in step.
 const SHARED = ["1:1 setup call", "H100 and B200 GPUs on demand"];
 const PERKS: Record<string, string[]> = {
   pro: ["55,000 Cloud Credits every month", "Up to 50 concurrent Cloud agents", "Up to 20 active Loops", ...SHARED, "1 year storage"],
@@ -45,41 +48,55 @@ const row = (label: string, value: string, bold?: boolean) => (
   </p>
 );
 
-/** Decides when the pop-up shows: the plugin has one for this account, setup is closed, and no other pop-up is open. */
+/** Decides when the pop-up shows: the website sent an offer, setup is closed, and no other blocking pop-up is open. */
 export function PlanLoops() {
   const account = useCloudroomAccount().data;
   const user = account?.account?.id ?? null, plan = account?.plan ?? null;
-  // Asked when the plan changes (the app's own account check sees a new plan within seconds) and when the window
-  // comes back. A failed ask is tried again. The ask reaches the website only while a purchase waits for an answer.
+  const { offer, save, refresh } = usePlanLoopsPopup();
+  const prevPlan = useRef<string | null>(null);
+  useEffect(() => {
+    const next = user && plan ? `${user}:${plan}` : null;
+    if (prevPlan.current && next && prevPlan.current !== next) refresh();
+    prevPlan.current = next;
+  }, [user, plan, refresh]);
+  const offerMatchesPlan = offer !== null && (offer.mode === "free") === (plan === "free");
   const { data } = useQuery<PlanLoops | null>({
-    queryKey: ["cloudroom-plan-loops", user, plan], enabled: getAppSurface() === "desktop" && user !== null && plan !== null, retry: 3, staleTime: 30_000,
-    queryFn: async () => (await rpc("plan_loops", null)) as PlanLoops | null,
+    queryKey: ["cloudroom-plan-loops", user, plan, offer?.mode, offer?.day],
+    enabled: getAppSurface() === "desktop" && user !== null && plan !== null && Boolean(NAMES[plan]) && offerMatchesPlan,
+    retry: 3,
+    staleTime: 10 * 60_000,
+    queryFn: async () => (await rpc("plan_loops", offer)) as PlanLoops | null,
   });
   const [answered, setAnswered] = useState<string | null>(null);
   const onboarding = useOnboardingOpen();
-  const id = data ? `${data.account}:${data.plan}` : null;
+  const id = data ? `${data.account}:${data.plan}:${data.mode}` : null;
   const wants = Boolean(data && data.account === user && NAMES[data.plan] && data.loops.length > 0 && data.projects.length > 0 && id !== answered && !onboarding);
   const open = usePopupSlot("plan", wants);
   if (!open || !data) return null;
-  // Keyed by account and plan: a second purchase starts from a clean pop-up.
-  return <Tickets key={id} data={data} done={() => setAnswered(id)} />;
+  return <Tickets key={id} data={data} save={save} done={() => setAnswered(id)} />;
 }
 
-function Tickets({ data, done }: { data: PlanLoops; done: () => void }) {
+function Tickets({ data, save, done }: { data: PlanLoops; save: (event: "enabled" | "skipped") => Promise<void>; done: () => void }) {
   const navigate = useNavigate();
   const { providers } = useProviders();
   const here = useRoomContext().projectId;
+  const isFree = data.mode === "free";
   const [picked, setPicked] = useState<string | null>(null);
-  const [off, setOff] = useState<ReadonlySet<string>>(new Set());
+  // Free users start with 1 available loop ticked so their computer isn't hit with 42 runs/day at once.
+  const [off, setOff] = useState<ReadonlySet<string>>(() => {
+    if (!isFree) return new Set();
+    const initial = data.projects.find((candidate) => candidate.id === here && candidate.on.length < data.loops.length) ?? data.projects[0];
+    const first = data.loops.find((loop) => !initial?.on.includes(loop.id) && initial?.agents[loop.id])?.id ?? data.loops[0]?.id;
+    return new Set(data.loops.filter((loop) => loop.id !== first).map((loop) => loop.id));
+  });
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    void rpc("plan_loops_event", { event: "viewed" }).catch(() => {});
-    // A plan bought from the Loops page: its paywall goes away behind the pop-up.
+    void rpc("plan_loops_event", { event: "viewed", mode: data.mode }).catch(() => {});
     tellLoopsPage();
-  }, []);
+  }, [data.mode]);
   const enable = useMutation({
-    mutationFn: async (input: { projectId: string; templates: string[] }) =>
-      (await rpc("plan_loops_enable", { ...input, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })) as Enabled,
+    mutationFn: async (input: { projectId: string; templates: string[]; execution: "cloud" | "local" }) =>
+      (await rpc("plan_loops_enable", { ...input, mode: data.mode, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })) as Enabled,
     onMutate: () => setError(null),
     onError: (failure) => setError(failure instanceof Error ? failure.message : "The loops could not be turned on."),
     onSuccess: (result, input) => {
@@ -87,8 +104,10 @@ function Tickets({ data, done }: { data: PlanLoops; done: () => void }) {
       if (result.failed > 0) setError(`${lost} could not be turned on: ${result.error ?? "try again"}`);
       if (result.added === 0 && result.failed > 0) return;
       const name = data.projects.find((project) => project.id === input.projectId)?.name;
+      const place = input.execution === "cloud" ? "in the Cloud" : "on this computer";
       if (result.failed > 0) appToast.error(`${lost} could not be turned on. Add ${result.failed === 1 ? "it" : "them"} from Loops → Templates.`);
-      if (result.added > 0) appToast.success(`${result.added} loop${result.added === 1 ? " is" : "s are"} on${name ? ` for ${name}` : ""}, in the Cloud.`);
+      if (result.added > 0) appToast.success(`${result.added} loop${result.added === 1 ? " is" : "s are"} on${name ? ` for ${name}` : ""}, ${place}.`);
+      void save("enabled");
       done();
       tellLoopsPage();
       void navigate(getPluginPanelRoutePath({ pluginId: PLUGIN, path: "automations" }));
@@ -98,18 +117,31 @@ function Tickets({ data, done }: { data: PlanLoops; done: () => void }) {
   const project = projects.find((candidate) => candidate.id === picked)
     ?? projects.find((candidate) => candidate.id === here && candidate.on.length < loops.length)
     ?? projects[0]!;
+  // Paid GitHub repos run Cloud; Free and local-only projects run Local.
+  const runsInCloud = !isFree && project.isGitHub;
   const todo = loops.filter((loop) => !project.on.includes(loop.id) && project.agents[loop.id] && !off.has(loop.id));
   const close = (event: "later" | "closed") => {
     if (busy) return;
+    void save("skipped");
     done();
-    void rpc("plan_loops_event", { event }).catch(() => {});
+    void rpc("plan_loops_event", { event, mode: data.mode }).catch(() => {});
   };
   const toggle = (id: string) => setOff((current) => {
     const next = new Set(current);
     if (!next.delete(id)) next.add(id);
     return next;
   });
-  const name = NAMES[data.plan]!;
+  const name = NAMES[data.plan] ?? "Free";
+  const eyebrow = isFree
+    ? "Free plan · 3+ days active"
+    : data.mode === "existing-paid"
+      ? `${name} plan · ${data.activeLoops} loop${data.activeLoops === 1 ? "" : "s"} running`
+      : `Day ${data.day} on ${name}`;
+  const title = isFree
+    ? "Turn on your first Loop."
+    : data.mode === "existing-paid"
+      ? `Put your ${name} plan to work.`
+      : `You're on ${name}!`;
   return (
     // The shared dialog traps the focus and gives Escape to the top dialog only. A click outside does not close it.
     <Dialog open onOpenChange={(next) => { if (!next) close("closed"); }}>
@@ -121,8 +153,8 @@ function Tickets({ data, done }: { data: PlanLoops; done: () => void }) {
           className="absolute top-5 right-5 flex size-8 cursor-pointer items-center justify-center rounded-md text-[#7d735f] hover:bg-[#29251e]/8 hover:text-[#29251e]">
           <Icon name="X" className="size-4" aria-hidden="true" />
         </button>
-        <p className="font-serif text-[17px] text-[#6f6655] italic">Day {data.day} on {name}</p>
-        <DialogTitle className="mt-2 font-serif text-[52px] leading-[1.04] font-normal tracking-[-0.02em] [@media(max-height:780px)]:text-[42px]">You're on {name}!</DialogTitle>
+        <p className="font-serif text-[17px] text-[#6f6655] italic">{eyebrow}</p>
+        <DialogTitle className="mt-2 font-serif text-[52px] leading-[1.04] font-normal tracking-[-0.02em] [@media(max-height:780px)]:text-[42px]">{title}</DialogTitle>
         <p className="mt-3 font-serif text-[32px] leading-[1.18] tracking-[-0.015em] [@media(max-height:780px)]:mt-2 [@media(max-height:780px)]:text-[26px]">
           Enable these Loops that <em className="bg-[linear-gradient(transparent_58%,#bfff00_58%,#bfff00_92%,transparent_92%)]">top 1% of users</em> run:
         </p>
@@ -153,7 +185,7 @@ function Tickets({ data, done }: { data: PlanLoops; done: () => void }) {
                   <p className="mt-auto mb-2 border-t border-dashed border-[#29251e]/30" />
                   {row("Runs", every(loop.runsPerDay))}
                   {row("A day", String(loop.runsPerDay), true)}
-                  {/* The agent the loop will really get on this repo, or what it needs when none here can run it. */}
+                  {/* The agent the loop will really get on this project, or what it needs when none here can run it. */}
                   <p className={cn("flex items-center gap-1.5 pt-1", !agent && "font-bold text-[#a23b1c]")}>
                     {agent
                       ? <><ProviderIcon providerKind="agent" provider={providers.find((candidate) => candidate.id === agent.providerId) ?? { id: agent.providerId }} className="size-3 !text-[#5f584a]" aria-hidden />{agent.model} · {agent.level}</>
@@ -166,7 +198,7 @@ function Tickets({ data, done }: { data: PlanLoops; done: () => void }) {
         </div>
         <div className="mt-7 flex items-center justify-between gap-6">
           <div className="flex items-center gap-[22px]">
-            <button type="button" disabled={todo.length === 0 || busy} onClick={() => enable.mutate({ projectId: project.id, templates: todo.map((loop) => loop.id) })}
+            <button type="button" disabled={todo.length === 0 || busy} onClick={() => enable.mutate({ projectId: project.id, templates: todo.map((loop) => loop.id), execution: runsInCloud ? "cloud" : "local" })}
               className="inline-flex h-[52px] cursor-pointer items-center gap-2.5 bg-[#29251e] px-7 text-[16px] font-semibold text-[#f7f3e8] transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-40">
               {busy ? "Turning on…" : todo.length === 0 ? "Pick a loop" : `Enable ${todo.length} loop${todo.length === 1 ? "" : "s"}`}
               <Icon name="ArrowRight" className="size-4" aria-hidden="true" />
@@ -174,12 +206,12 @@ function Tickets({ data, done }: { data: PlanLoops; done: () => void }) {
             <button type="button" disabled={busy} onClick={() => close("later")} className="cursor-pointer text-[14px] text-[#7d735f] underline underline-offset-4 hover:text-[#29251e]">Maybe later</button>
           </div>
           <label className="relative flex items-center gap-1.5 text-[12.5px] text-[#8d8676]">
-            Runs on <Icon name="GithubLogo" className="size-3.5" aria-hidden="true" />
+            Runs on <Icon name={runsInCloud ? "GithubLogo" : "Laptop"} className="size-3.5" aria-hidden="true" />
             <span className="font-semibold text-[#29251e]">{project.name}</span>
             {projects.length > 1 && (
               <>
                 <Icon name="ChevronDown" className="size-3.5" aria-hidden="true" />
-                <select aria-label="Repo to run on" value={project.id} disabled={busy} onChange={(event) => setPicked(event.target.value)} className="absolute inset-0 cursor-pointer opacity-0">
+                <select aria-label="Project to run on" value={project.id} disabled={busy} onChange={(event) => setPicked(event.target.value)} className="absolute inset-0 cursor-pointer opacity-0">
                   {projects.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name}{candidate.on.length >= loops.length ? " (already on)" : ""}</option>)}
                 </select>
               </>
@@ -203,8 +235,19 @@ function Tickets({ data, done }: { data: PlanLoops; done: () => void }) {
           );
         })()}
         <p className="mt-5 flex flex-wrap items-center gap-x-3.5 gap-y-1 border-t border-dotted border-[#29251e]/30 pt-3.5 font-mono text-[10.5px] text-[#6f6655] [@media(max-height:720px)]:hidden">
-          <span className="-rotate-[4deg] border-2 border-[#3d7a00] px-1.5 font-black tracking-[0.15em] text-[#3d7a00]">PAID</span>
-          {(PERKS[data.plan] ?? []).map((perk) => <span key={perk} className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />{perk}</span>)}
+          {isFree ? (
+            <>
+              <span className="-rotate-[4deg] border-2 border-[#29251e]/70 px-1.5 font-black tracking-[0.15em] text-[#29251e]">FREE</span>
+              <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />Unlimited Local loops</span>
+              <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />10 Cloud threads every month</span>
+              <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />Upgrade to Pro for 24/7 Cloud loops</span>
+            </>
+          ) : (
+            <>
+              <span className="-rotate-[4deg] border-2 border-[#3d7a00] px-1.5 font-black tracking-[0.15em] text-[#3d7a00]">PAID</span>
+              {(PERKS[data.plan] ?? []).map((perk) => <span key={perk} className="flex items-center gap-1 whitespace-nowrap"><Icon name="Check" className="size-3 text-[#3d7a00]" aria-hidden="true" />{perk}</span>)}
+            </>
+          )}
         </p>
       </DialogContent>
     </Dialog>

@@ -1,6 +1,10 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { PLUGIN_SDK_NPM_VERSION, PLUGIN_SDK_VERSION } from "@cloudroom/domain";
+import {
+  PLUGIN_SDK_NPM_VERSION,
+  PLUGIN_SDK_PACKAGE_NAME,
+  PLUGIN_SDK_VERSION,
+} from "@cloudroom/domain";
 import {
   PLUGIN_SHIMMED_TYPE_DEPENDENCIES,
   PLUGIN_STARTER_DEPENDENCIES,
@@ -62,7 +66,7 @@ export async function scaffoldPlugin(args: {
       zod: "^4.3.6",
     },
     devDependencies: {
-      "@cloudroom/plugin-sdk": PLUGIN_SDK_NPM_VERSION,
+      [PLUGIN_SDK_PACKAGE_NAME]: PLUGIN_SDK_NPM_VERSION,
       "@types/better-sqlite3": "^7.6.12",
       "@types/node": "^22.0.0",
       "@types/react": "^19.0.0",

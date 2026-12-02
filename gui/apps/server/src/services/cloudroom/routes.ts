@@ -13,7 +13,7 @@ import { cloudGitResponse } from "./git.js";
 import { cloudroom, isCloudThread } from "./commands.js";
 import { cloudroomAccount } from "./account.js";
 import { checkPreviewsNow, macAccess, macAccessLevels, setMacAccess } from "./previews.js";
-import { cloudSkills, copyLogins, markLogin, setCloudSkills, setCopyLogins, skillInCloud } from "./sync.js";
+import { cloudSkills, copyLogins, markLogin, setCloudSkills, setCopyLogins, skillInCloud, withCloudSkillChange } from "./sync.js";
 import { secondsSinceFirstLaunch } from "./setup-telemetry.js";
 import { teleports } from "./teleport.js";
 import {
@@ -31,7 +31,7 @@ import { disconnectAgent, restoreAgent, signOutMac } from "./agent-logins.js";
 import { autoDeleteDaysSchema, readAutoDelete, saveAutoDelete, startAutoDeleteSync } from "./auto-delete.js";
 import { threadAccessSchema, threadAccessSettingSchema } from "./thread-access.js";
 import { importRoomThreads } from "./bb-import.js";
-import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions } from "./session-import.js";
+import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, type LeftOut } from "./session-import.js";
 import { conductorAppFound } from "./session-import-more.js";
 import { exportableChats, exportChats } from "./chat-export.js";
 import { copyToMac, openOnMac, teleportingToLocal, teleportToLocal } from "./teleport-local.js";
@@ -61,7 +61,7 @@ import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, popupState, recordChecklistHide, recordCorner, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
 import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repoSuggestions } from "./repo-suggestions.js";
@@ -129,7 +129,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const id = context.req.param("id");
     if (body.action === "cancel") {
       const cancelledDeferred = cancelPendingThreadTeleport(deps.db, id);
-      if (cancelledDeferred && !teleportProgress(deps.db, id)) return context.json(null, 202);
+      if (cancelledDeferred && !teleportProgress(deps.db, id)) {
+        return context.json({ id: "", owner: id, phase: "cancelled", completed: 0, total: 0, deferred: true }, 202);
+      }
       await teleports(deps).cancel(id);
       return context.json(teleportProgress(deps.db, id), 202);
     }
@@ -138,6 +140,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       return context.json(await teleportToLocal(deps, id));
     }
     if (body.action === "copy") return context.json(await copyToMac(deps, id));
+    if (Boolean(body.model) !== Boolean(body.reasoning)) {
+      throw new ApiError(400, "invalid_request", "Use model and reasoning together.");
+    }
     const choice = body.model && body.reasoning ? { model: body.model, reasoning: body.reasoning } : undefined;
     if (body.action === "move") return context.json(await moveToSandbox(deps, id, choice), 202);
     if (body.action === "check") return context.json(await teleports(deps).check(id, choice));
@@ -205,7 +210,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const input = z.object({ hostId: z.string().min(1) }).strict().parse(await context.req.json());
     return context.json(await importRoomThreads(deps, input.hostId));
   });
-  app.get("/api/v1/cloudroom/import/sessions", async context => context.json({ sessions: await listNativeSessions(deps, context.req.query("claudeConfigDir") || undefined), conductorApp: conductorAppFound() }));
+  app.get("/api/v1/cloudroom/import/sessions", async context => {
+    const left: LeftOut = { skipped: [], leftOut: [] };
+    const sessions = await listNativeSessions(deps, context.req.query("claudeConfigDir") || undefined, left);
+    return context.json({ sessions, ...left, conductorApp: conductorAppFound() });
+  });
   app.post("/api/v1/cloudroom/import/sessions", async context => {
     const input = z.object({
       hostId: z.string().min(1),
@@ -268,8 +277,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     await noteActiveMinute(deps);
     return context.json({ ok: true });
   });
-  // Monthly Wrapped (docs/scopes/wrapped.md): GET works out one month's numbers, POST counts a click.
-  const wrappedMonth = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
+  // Monthly & Yearly Wrapped (docs/scopes/wrapped.md): GET works out one month (`YYYY-MM`) or year (`YYYY`), POST counts a click.
+  const wrappedMonth = z.string().regex(/^\d{4}(?:-(0[1-9]|1[0-2]))?$/);
   app.get("/api/v1/cloudroom/wrapped", async (context) => {
     const query = z.object({ month: wrappedMonth, utcOffsetMinutes: z.coerce.number().int().min(-840).max(840) }).parse(context.req.query());
     return context.json(await readWrapped(deps, query));
@@ -290,6 +299,10 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/popups", async (context) => {
     const input = z.object({ popup: z.enum(POPUPS), event: z.enum(["shown", "closed"]), detail: z.enum(POPUP_DETAILS).optional() }).strict().parse(await context.req.json());
     return context.json({ ok: await recordPopup(deps, input.popup, input.event, input.detail) });
+  });
+  app.post("/api/v1/cloudroom/plan-loops", async (context) => {
+    const input = z.object({ event: z.enum(["enabled", "skipped"]) }).strict().parse(await context.req.json());
+    return context.json({ ok: await recordPlanLoops(deps, input.event) });
   });
   // The cards at the top right (docs/scopes/corner-cards.md): claims a showing, or saves the user's answer.
   app.post("/api/v1/cloudroom/corner", async (context) => {
@@ -595,7 +608,6 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       devBlocked,
     };
   };
-  let skillChange = Promise.resolve();
   app.get("/api/v1/cloudroom/account/skills", async (context) => context.json(await skillList()));
   app.post("/api/v1/cloudroom/account/skills", async (context) => {
     if (await cloudroom(deps).devProdSyncBlocked()) {
@@ -607,7 +619,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       z.object({ claim: z.literal(true) }).strict(),
     ]).parse(await context.req.json());
     // One change at a time, so quick clicks never overwrite each other.
-    const change = skillChange.then(async () => {
+    await withCloudSkillChange(async () => {
       const choice = await cloudSkills(deps);
       if ("claim" in input) {
         const sandboxes = cloudroom(deps).sandboxes;
@@ -634,8 +646,6 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       if ("cloud" in input && input.cloud) void noteSkillDone(deps).catch(() => {});
       void cloudroom(deps).sandboxes.copyMacConfig(skillInCloud(choice), true).catch((error: unknown) => deps.logger.warn({ error }, "Skills could not be copied to cloud sandboxes"));
     });
-    skillChange = change.catch(() => {});
-    await change;
     return context.json(await skillList());
   });
   // CLIs on this Mac that Cloudroom knows how to install in a sandbox. The app adds them to the setup script.

@@ -2733,6 +2733,80 @@ describe("reopening a thread before a message", () => {
     expect(harness.runtimeState.ranTurnText).toBe("hi");
   }, 20_000);
 
+  it("retries a fresh Cursor start its servers refused and sends the message once (#3282)", async () => {
+    const harness = createHarness();
+    const start = harness.runtime.startThread.bind(harness.runtime);
+    const runTurn = harness.runtime.runTurn.bind(harness.runtime);
+    let starts: unknown[] = [];
+    let turns = 0;
+    let onRetry = () => {};
+    let onRefusal = () => {};
+    harness.runtime.startThread = async (args) => {
+      starts.push(args.input);
+      if (starts.length === 1) {
+        onRefusal();
+        throw Object.assign(new Error("Failed to initialize session services"), {
+          reason: "agent_unreachable",
+        });
+      }
+      onRetry();
+      return start(args);
+    };
+    harness.runtime.runTurn = async (args) => {
+      turns += 1;
+      return runTurn(args);
+    };
+    const startCommand = (threadId: string) => {
+      const { resumeContext, target, type, ...submit } = submitTo("acp-cursor", threadId);
+      return { ...submit, ...resumeContext, type: "thread.start" as const };
+    };
+
+    const ok = startCommand("thread-cursor-fresh");
+    await dispatchCommand(ok, harness.dispatchOptions());
+    // The retry opens the session alone, then sends the message once.
+    expect(starts).toEqual([ok.input, undefined]);
+    expect(turns).toBe(1);
+    expect(harness.runtimeState.ranTurnText).toBe("hi");
+
+    // A Stop, archive or delete, a dropped server session or the deadline
+    // while the retry opens, or before it: never sent.
+    let ended = false;
+    const session = new AbortController();
+    const gates = [
+      { cause: "stop-or-archive", arrive: () => (ended = true) },
+      { cause: "deleted-before-retry", before: () => (ended = true) },
+      { cause: "dropped", arrive: () => session.abort() },
+      {
+        cause: "deadline",
+        arrive: () => {
+          const late = Date.now() + 4 * 60_000;
+          vi.spyOn(Date, "now").mockImplementation(() => late);
+        },
+      },
+    ];
+    for (const { cause, arrive, before } of gates) {
+      starts = [];
+      onRetry = arrive ?? (() => {});
+      onRefusal = before ?? (() => {});
+      const threadId = `thread-cursor-${cause}`;
+      await expect(
+        dispatchCommand(startCommand(threadId), {
+          ...harness.dispatchOptions(),
+          isThreadEnded: () => ended,
+          ...(cause === "dropped" ? { sessionSignal: session.signal } : {}),
+        }),
+      ).rejects.toMatchObject({ message: expect.stringContaining("not sent") });
+      expect(turns).toBe(1);
+      if (before) {
+        expect(starts).toHaveLength(1);
+      } else {
+        expect(harness.runtimeState.stoppedThreadId).toBe(threadId);
+      }
+      ended = false;
+      vi.restoreAllMocks();
+    }
+  }, 60_000);
+
   it("names the agent and the internet after 3 minutes of retries", async () => {
     const { harness } = harnessWithFailingResumes(Infinity);
     let now = Date.now();

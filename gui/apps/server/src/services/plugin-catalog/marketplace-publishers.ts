@@ -16,7 +16,7 @@ export function marketplacePublisherLabel(args: {
   displayName: string;
 }): string {
   if (args.marketplaceName === CURATED_PLUGIN_MARKETPLACE_NAME)
-    return "BB Marketplace";
+    return "BB Community";
   if (args.marketplaceName === BUNDLED_MARKETPLACE_NAME)
     return BUILTIN_PUBLISHER_LABEL;
   return RESERVED_PUBLISHER_LABELS.has(args.displayName)

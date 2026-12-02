@@ -3,6 +3,7 @@ import type { Environment } from "@cloudroom/domain";
 import {
   formatEnvironmentDisplay,
   resolveEnvironmentDisplayName,
+  resolveEnvironmentDisplayProvider,
   type EnvironmentDisplayHostContext,
   type EnvironmentDisplayProvider,
   type EnvironmentDisplayProviderLookup,
@@ -206,6 +207,66 @@ describe("formatEnvironmentDisplay", () => {
       expect(result.modeLabel).toBe("Review workspace");
       expect(result.lifecycle).toBe("provisioning");
     });
+
+    it("reports 'Parked' for parked and restoring environments unless destroyed, provisioning, or named", () => {
+      for (const phase of ["parked", "restoring"] as const) {
+        const result = formatEnvironmentDisplay({
+          environment: makeEnvironment({
+            environmentProviderId: "git-worktree",
+            lifecycle: { phase, retireAt: null, teardown: null },
+          }),
+          host: localHostContext,
+          providerLookup: worktreeProviderLookup,
+        });
+        expect(result.modeLabel).toBe("Parked");
+        expect(result.compactModeLabel).toBe("Parked");
+        expect(result.lifecycle).toBe("parked");
+      }
+
+      const destroyedParked = formatEnvironmentDisplay({
+        environment: makeEnvironment({
+          status: "destroyed",
+          lifecycle: { phase: "parked", retireAt: null, teardown: null },
+        }),
+        host: localHostContext,
+        providerLookup: noProviderLookup,
+      });
+      expect(destroyedParked.lifecycle).toBe("destroyed");
+      expect(destroyedParked.modeLabel).toBe("Destroyed");
+
+      const provisioningParked = formatEnvironmentDisplay({
+        environment: makeEnvironment({
+          status: "provisioning",
+          lifecycle: { phase: "parked", retireAt: null, teardown: null },
+        }),
+        host: localHostContext,
+        providerLookup: noProviderLookup,
+      });
+      expect(provisioningParked.lifecycle).toBe("provisioning");
+      expect(provisioningParked.modeLabel).toBe("Provisioning");
+
+      const namedParked = formatEnvironmentDisplay({
+        environment: makeEnvironment({
+          name: "Review workspace",
+          lifecycle: { phase: "parked", retireAt: null, teardown: null },
+        }),
+        host: localHostContext,
+        providerLookup: noProviderLookup,
+      });
+      expect(namedParked.lifecycle).toBe("parked");
+      expect(namedParked.modeLabel).toBe("Review workspace");
+      expect(namedParked.compactModeLabel).toBe("Review workspace");
+    });
+  });
+});
+
+describe("resolveEnvironmentDisplayProvider", () => {
+  it("returns the provider only once the lookup has loaded", () => {
+    expect(resolveEnvironmentDisplayProvider(loadingProviderLookup)).toBeNull();
+    expect(resolveEnvironmentDisplayProvider(noProviderLookup)).toBeNull();
+    expect(resolveEnvironmentDisplayProvider(worktreeProviderLookup)).toBe(
+      worktreeProvider,
+    );
   });
 });
 
@@ -324,5 +385,29 @@ describe("resolveEnvironmentDisplayName", () => {
         noProviderLookup,
       ),
     ).toBe("notes");
+    for (const emptyPath of ["", "/", "\\", "//\\//"]) {
+      expect(
+        resolveEnvironmentDisplayName(
+          {
+            name: null,
+            branchName: null,
+            path: emptyPath,
+            environmentProviderId: null,
+          },
+          noProviderLookup,
+        ),
+      ).toBeNull();
+    }
+    expect(
+      resolveEnvironmentDisplayName(
+        {
+          name: null,
+          branchName: null,
+          path: "C:\\",
+          environmentProviderId: null,
+        },
+        noProviderLookup,
+      ),
+    ).toBe("C:");
   });
 });

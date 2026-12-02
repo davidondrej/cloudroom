@@ -19,7 +19,7 @@ import {
   type DbQueryConnection,
   type DbTransaction,
 } from "@cloudroom/db";
-import { THREAD_HARNESS_SWITCH_OPERATION, type PromptInput, type ReasoningLevel, type Thread, type ThreadChangeKind, type ThreadEventTurnStatus, type ThreadEventType } from "@cloudroom/domain";
+import { THREAD_HARNESS_SWITCH_OPERATION, type EnvironmentChangeKind, type PromptInput, type ReasoningLevel, type Thread, type ThreadChangeKind, type ThreadEventTurnStatus, type ThreadEventType } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { failureIssue } from "./thread-access.js";
@@ -274,6 +274,10 @@ export class CloudHostBridge {
 
   notifyThread(threadId: string, changes: ThreadChangeKind[], meta?: Record<string, unknown>): void {
     this.deps.hub.notifyThread(threadId, changes, meta);
+  }
+
+  notifyEnvironment(environmentId: string, changes: EnvironmentChangeKind[]): void {
+    this.deps.hub.notifyEnvironment(environmentId, changes);
   }
 
   notifyStatus(threadId: string, eventTypes: ThreadEventType[], stateChanged: boolean, queueChanged: boolean): void {

@@ -501,7 +501,11 @@ export interface CloudroomArea {
   /** During an outage, continues a Cloud thread from its older copy instead of waiting; newer work is lost. */
   continueFromCopy(threadId: string): Promise<void>;
   /** `choice` runs the cloud thread on another model when the cloud cannot offer the local one. */
-  teleport(threadId: string, action?: "start" | "cancel", choice?: { model?: string; reasoning?: string; defer?: boolean }): Promise<TeleportProgress & { deferred?: boolean }>;
+  teleport(
+    threadId: string,
+    action?: "start" | "cancel",
+    choice?: ({ model: string; reasoning: string } | { model?: never; reasoning?: never }) & { defer?: boolean },
+  ): Promise<TeleportProgress & { deferred?: boolean }>;
   teleportStatus(threadId: string, signal?: AbortSignal): Promise<TeleportProgress | null>;
   teleportCheck(threadId: string, choice?: { model: string; reasoning: string }): Promise<{ model: string; reasoning: string; warnings: string[] }>;
   /** Moves a Cloud thread back to this Mac. `conflicts` counts cloud files saved under `.cloudroom/teleport/` because the local copy also changed. */
@@ -515,7 +519,7 @@ export interface CloudroomArea {
   /** Copies open BB threads into idle Local threads by forking their native sessions. Sends no prompts. */
   importBb(hostId: string): Promise<RoomImportResult>;
   /** Claude Code and Codex chats on this Mac that are not in Cloudroom yet, newest first. `claudeConfigDir` reads Claude Code chats from another config folder. */
-  nativeSessions(signal?: AbortSignal, claudeConfigDir?: string): Promise<{ sessions: NativeSession[]; conductorApp?: boolean }>;
+  nativeSessions(signal?: AbortSignal, claudeConfigDir?: string): Promise<NativeSessionList>;
   /** Copies chosen chats into idle Local threads by forking their native sessions. Sends no prompts. */
   importSessions(hostId: string, sessions: { harness: NativeSession["harness"]; id: string }[], claudeConfigDir?: string): Promise<SessionImportResult>;
   /** Lists the chats in a Conductor Cloud export (its unzipped folder, or the .zip). */
@@ -567,6 +571,14 @@ export interface NativeSession {
 export interface SessionImportResult {
   imported: { harness: NativeSession["harness"]; id: string; threadId: string; title: string }[];
   skipped: { harness: NativeSession["harness"]; id: string; title: string; reason: string }[];
+}
+
+/** `skipped` and `leftOut`: chats the listing left out, one by one when a person may expect them, else a count per reason. */
+export interface NativeSessionList {
+  sessions: NativeSession[];
+  skipped?: (SessionImportResult["skipped"][number] & { updatedAt: number })[];
+  leftOut?: { harness: NativeSession["harness"]; reason: string; count: number }[];
+  conductorApp?: boolean;
 }
 
 export interface CloudroomThreadWorkspace {
@@ -662,7 +674,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     copyToMac: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "copy" }) })) as Promise<{ branch: string }>,
     openCloudFile: (threadId, path) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/open-file`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) })) as Promise<{ path: string }>,
     importBb: (hostId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/bb`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId }) })) as Promise<RoomImportResult>,
-    nativeSessions: (signal, claudeConfigDir) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/sessions${claudeConfigDir ? `?claudeConfigDir=${encodeURIComponent(claudeConfigDir)}` : ""}`, { signal })) as Promise<{ sessions: NativeSession[]; conductorApp?: boolean }>,
+    nativeSessions: (signal, claudeConfigDir) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/sessions${claudeConfigDir ? `?claudeConfigDir=${encodeURIComponent(claudeConfigDir)}` : ""}`, { signal })) as Promise<NativeSessionList>,
     importSessions: (hostId, sessions, claudeConfigDir) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/sessions`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId, sessions, claudeConfigDir }) })) as Promise<SessionImportResult>,
     conductorExport: (path) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/conductor-export`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) })) as Promise<{ sessions: NativeSession[] }>,
     importConductorExport: (hostId, path) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/import/conductor-export`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hostId, path }) })) as Promise<SessionImportResult>,
