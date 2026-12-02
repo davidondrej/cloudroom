@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
-import { highlight } from "sugar-high";
 import { describe, expect, it, vi } from "vitest";
 import { highlightMarkdownCode } from "./markdown-code-highlight.js";
+import { highlight } from "./markdown-code-highlighter.js";
 
-vi.mock("sugar-high", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("sugar-high")>();
+vi.mock("./markdown-code-highlighter.js", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./markdown-code-highlighter.js")>();
   return { ...actual, highlight: vi.fn(actual.highlight) };
 });
 

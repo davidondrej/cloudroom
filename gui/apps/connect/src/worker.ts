@@ -215,10 +215,12 @@ async function openComputer(request: Request, env: Env, ctx: ExecutionContext, s
   const origin = `https://${target.handle}.${env.BASE_DOMAIN}`;
   const expiresAt = Date.now() + DESKTOP_SESSION_TTL_MS;
   const label = self.name ?? "Mac";
-  const value = await createMacSession(env.DB, target.id, self, label);
-  if (value === null) return json({ error: "Unknown Mac." }, 401);
-  notifySessionConnected(env, ctx, target.handle, { label, kind: "mac", at: Date.now() });
-  return json({ url: origin, cookie: { name: SESSION_COOKIE, value, expiresAt } });
+  const created = await createMacSession(env.DB, target.id, self, label);
+  if (created === null) return json({ error: "Unknown Mac." }, 401);
+  if (!created.replaced) {
+    notifySessionConnected(env, ctx, target.handle, { label, kind: "mac", at: Date.now() });
+  }
+  return json({ url: origin, cookie: { name: SESSION_COOKIE, value: created.token, expiresAt } });
 }
 
 function redirect(location: string, ...setCookies: string[]): Response {
@@ -334,7 +336,7 @@ function isPhoneRefused(method: string, pathname: string): boolean {
 function withRevokedSession(response: Response): Response {
   const marked = new Response(response.body, response);
   marked.headers.set(SESSION_REVOKED_HEADER, "1");
-  marked.headers.append("set-cookie", `${SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`);
+  marked.headers.append("set-cookie", clearSessionCookie());
   return marked;
 }
 
@@ -347,6 +349,7 @@ export function returnUrl(origin: string, value: string | null): string {
 }
 
 const clearOfflineCookie = () => `${OFFLINE_COOKIE}=; Path=/; Secure; SameSite=Strict; Max-Age=0`;
+const clearSessionCookie = () => `${SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
 
 function sessionCookie(token: string): string {
   return `${SESSION_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`;
@@ -794,7 +797,14 @@ async function visitor(
       if (isHostManagement(request.method, path)) {
         return text("Remote hosts cannot manage machines\n", 403);
       }
-      return callMac(stub, requestForTunnelDo(request, null, machine.id));
+      const response = await callMac(stub, requestForTunnelDo(request, null, machine.id));
+      if (response.status !== 503 || response.headers.get(TUNNEL_OFFLINE_HEADER) !== "1") return response;
+      // The host may be a Linux box, so "this Mac" reads as itself. Name the computer it reaches Cloudroom through (#3274).
+      const who = server.name ? `"${server.name}"` : "The computer running your Cloudroom server";
+      return new Response(
+        `cloudroom: ${who} is offline. This host reaches Cloudroom through it: wake it or open Cloudroom on it, then try again.\n`,
+        { status: 503, headers: response.headers },
+      );
     }
     if (url.pathname.startsWith("/internal")) return text("Not found\n", 404);
   }
@@ -1032,13 +1042,7 @@ async function signIn(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (userId === 403) return messagePage("No access yet", "This Cloudroom account can't use the app yet.", 403);
   if (userId === null) return messagePage("Try again", "Cloudroom could not check your sign-in. Try again soon.", 503);
   const [mac] = (await accountServers(env.DB, userId)).sort((a, b) => (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0));
-  if (!mac) {
-    return messagePage(
-      "Open Cloudroom on your computer",
-      "Sign in to the Cloudroom desktop app once, then open cloudroom.dev/m again.",
-      409,
-    );
-  }
+  if (!mac) return redirect(`${setup}?setup=computer`, clearSessionCookie(), homeCookie(null));
   const label = deviceLabelFromUserAgent(request.headers.get("user-agent"), "Phone");
   const token = await createPhoneSession(env.DB, mac.id, userId, label);
   // A login signed out while this ran (password reset, #1920) must not leave a session, so it is checked again.
@@ -1185,7 +1189,7 @@ function guardFromOtherAddresses(request: Request, response: Response): Response
   const previous = readCookie(request.headers.get("cookie"), OFFLINE_COOKIE);
   const snippets = new URL(request.url).pathname === "/__cloud/snippets";
   const signingIn = previous && response.headers.getAll("Set-Cookie").some(cookie => cookie.startsWith(SESSION_COOKIE + "="));
-  const loginPage = wantsHtml(request) && (/\/m(\?share=1)?$/.test(response.headers.get("location") ?? "") || !sessionToken(request));
+  const loginPage = wantsHtml(request) && (/\/m(\?(?:share=1|setup=computer))?$/.test(response.headers.get("location") ?? "") || !sessionToken(request));
   if (previous && (signingIn || loginPage || (response.status === 401 && (snippets || wantsHtml(request))))) {
     guarded.headers.append("set-cookie", clearOfflineCookie());
   } else if (!previous && response.ok && snippets) {

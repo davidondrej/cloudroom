@@ -177,7 +177,7 @@ it("explains the stale Accessibility entry after a denied Grant and rechecks", a
 // #2968: only a second instance on a fallback port answers while the default profile is locked.
 it("names the fallback port instead of claiming the logged-in tabs", async () => {
   const slot = renderSlot(
-    app.settingsSections[0]!,
+    app.settingsSections[1]!,
     {},
     {
       rpc: {

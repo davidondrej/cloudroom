@@ -10,6 +10,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { highlightMarkdownCode } from "./markdown-code-highlight";
 import { MarkdownPreview } from "./markdown-preview";
+import { buildMarkdownPreviewLinkRouting } from "./markdown-message-link-routing";
 import {
   MarkdownLocalFileContextMenuContext,
   type MarkdownLinkRouting,
@@ -201,6 +202,94 @@ describe("MarkdownPreview", () => {
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /app/ }));
     expect(screen.queryByText(/Open with/)).toBeNull();
+  });
+
+  it("routes folder links to the local file handler, not the app origin", () => {
+    const getContextMenuItems = vi.fn(() => null);
+    render(
+      <MarkdownLocalFileContextMenuContext.Provider value={getContextMenuItems}>
+        <MarkdownPreview
+          content="[abs](/workspace/src/) [rel](docs/) [web](https://example.com/a/)"
+          linkRouting={workspaceLinkRouting}
+        />
+      </MarkdownLocalFileContextMenuContext.Provider>,
+    );
+
+    const onOpenLink = workspaceLinkRouting.localFile.onOpenLink;
+    for (const [name, path] of [
+      ["abs", "/workspace/src"],
+      ["rel", "/workspace/docs"],
+    ] as const) {
+      expect(fireEvent.click(screen.getByRole("link", { name }))).toBe(false);
+      expect(onOpenLink).toHaveBeenLastCalledWith({
+        folder: true,
+        lineRange: null,
+        path,
+      });
+    }
+    fireEvent.click(screen.getByRole("link", { name: "web" }));
+    expect(onOpenLink).toHaveBeenCalledTimes(2);
+    expect(getContextMenuItems).not.toHaveBeenCalled();
+  });
+
+  it("keeps unopened source links off the app's own origin (#3196)", () => {
+    const onOpenLocalFileLink = vi.fn(() => false);
+    render(
+      <MarkdownPreview
+        content="[abs](/project/app/address.rb:446) [rel](app/address.rb:446) [web](https://example.com/a) [note](#note)"
+        linkRouting={{ onOpenLink: () => false }}
+      />,
+    );
+    // A file preview opens links inside its root only, and none while it has no root.
+    for (const [content, rootPath] of [
+      [
+        "[routed](/workspace/app/address.rb:446) [secret](/Users/x/.env)",
+        "/workspace",
+      ],
+      ["[rootless](/workspace/app/address.rb:12) `docs/plan.md`", null],
+    ] as const) {
+      render(
+        <MarkdownPreview
+          content={content}
+          linkRouting={buildMarkdownPreviewLinkRouting({
+            baseDir: rootPath ?? undefined,
+            onOpenLink: () => false,
+            onOpenLocalFileLink,
+            rootPath,
+          })}
+        />,
+      );
+    }
+    expect(
+      screen.getByRole("link", { name: "rootless" }).getAttribute("href"),
+    ).toBe("/workspace/app/address.rb:12");
+    expect(screen.getByText("docs/plan.md").tagName).toBe("CODE");
+
+    for (const name of ["abs", "rel", "routed", "secret", "rootless"]) {
+      const link = screen.getByRole("link", { name });
+      expect(fireEvent.click(link)).toBe(false);
+      expect(
+        fireEvent(
+          link,
+          new MouseEvent("auxclick", {
+            button: 1,
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      ).toBe(false);
+    }
+    expect(onOpenLocalFileLink).toHaveBeenCalledOnce();
+    expect(onOpenLocalFileLink).toHaveBeenCalledWith({
+      lineRange: { endLineNumber: 446, startLineNumber: 446 },
+      path: "/workspace/app/address.rb",
+    });
+    expect(fireEvent.click(screen.getByRole("link", { name: "web" }))).toBe(
+      true,
+    );
+    expect(fireEvent.click(screen.getByRole("link", { name: "note" }))).toBe(
+      true,
+    );
   });
 
   it("leaves inline-code Markdown paths as code without local file routing", () => {

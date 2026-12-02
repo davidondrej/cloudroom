@@ -167,6 +167,8 @@ interface NewThreadComposerLocks {
 
 interface NewThreadComposerPromptOptions {
   id?: string;
+  /** "/" rows the view adds, like /status opening its right panel. */
+  appCommands?: NewThreadPromptBoxProps["viewCommands"];
   placeholder?: string;
   autoFocus?: boolean;
   allowSoftKeyboardAutoFocus?: boolean;
@@ -2098,6 +2100,7 @@ export function NewThreadComposer({
         <PromptDraftContextsContext.Provider value={currentDraft.contexts}>
         <NewThreadPromptBox
           id={options.id}
+          viewCommands={options.appCommands}
           focusRequest={promptBoxFocusRequest}
           value={promptDraft.text}
           mentionRanges={promptDraft.mentions}

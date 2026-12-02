@@ -82,6 +82,11 @@ describe("turn-start watchdog", () => {
       ),
     );
     expect(watchdogEvent.threadId).toBe("t1");
+    expect(watchdogEvent).toMatchObject({
+      message: expect.stringContaining(
+        "It accepted the turn, then sent nothing and gave no reason.",
+      ),
+    });
     expect(events.some((event) => event.type === "turn/started")).toBe(false);
 
     await wait(120);
@@ -209,7 +214,34 @@ describe("turn-start watchdog", () => {
           },
         },
       ],
-      failed: true,
+      failed: { detail: "You've hit your weekly limit" },
+    },
+    {
+      name: "names the provider's last retry when a pending turn start times out (#3202)",
+      afterStart: [
+        threadDelta({
+          kind: "provider.error",
+          message: "Provider error",
+          detail: "API retry 3/10: HTTP 529\noverloaded",
+          willRetry: true,
+          threadScoped: true,
+        }),
+      ],
+      failed: {
+        message: expect.stringContaining(
+          "Its last error: API retry 3/10: HTTP 529: overloaded.",
+        ),
+      },
+    },
+    {
+      name: "says when the provider never acknowledged a turn that timed out (#3202)",
+      noAck: true,
+      afterStart: [],
+      failed: {
+        message: expect.stringContaining(
+          "It never acknowledged the turn request and gave no reason.",
+        ),
+      },
     },
     {
       name: "keeps a pending turn start through a thread error that does not end it",
@@ -222,9 +254,14 @@ describe("turn-start watchdog", () => {
         }),
         threadDelta({ kind: "turn.open" }),
       ],
-      failed: false,
+      failed: null,
     },
-  ])("$name", async (row) => {
+  ] as {
+    name: string;
+    noAck?: true;
+    afterStart: Record<string, unknown>[];
+    failed: Record<string, unknown> | null;
+  }[])("$name", async (row) => {
     const bridgePath = join(tmpDir, "pending-turn-error-bridge.mjs");
     writeFileSync(
       bridgePath,
@@ -240,7 +277,9 @@ describe("turn-start watchdog", () => {
         '      send({ jsonrpc: "2.0", method: "thread/identity", params: { threadId: req.params.threadId, providerThreadId: "prov-1" } });',
         '      send({ jsonrpc: "2.0", id: req.id, result: { providerThreadId: "prov-1", sessionRestorable: false } });',
         '    } else if (req.method === "turn/start") {',
-        '      send({ jsonrpc: "2.0", id: req.id, result: {} });',
+        row.noAck
+          ? ""
+          : '      send({ jsonrpc: "2.0", id: req.id, result: {} });',
         ...row.afterStart.map(
           (message) =>
             `      send(${JSON.stringify({ jsonrpc: "2.0", ...message })});`,
@@ -259,6 +298,7 @@ describe("turn-start watchdog", () => {
         workspacePath: tmpDir,
         onEvent: (event) => events.push(event),
         onToolCall: async () => ({ contentItems: [], success: true }),
+        turnStartWatchdog: { intervalMs: 25, stopAfterMs: 300 },
       }),
       createScriptedEchoLaunch({
         pluginId: "provider-pending-error",
@@ -274,12 +314,14 @@ describe("turn-start watchdog", () => {
       providerId: "fake",
       options: fullRuntimeOptions,
     });
-    await runtime.runTurn({
+    const turn = runtime.runTurn({
       clientRequestId: "creq_222222222z",
       threadId: "t1",
       input: [promptTextInput({ text: "hello" })],
       options: fullRuntimeOptions,
     });
+    if (row.noAck) turn.catch(() => {});
+    else await turn;
 
     const isStartFailure = (event: ThreadEvent) =>
       event.type === "system/error" &&
@@ -289,10 +331,12 @@ describe("turn-start watchdog", () => {
         row.failed ? isStartFailure : (event) => event.type === "turn/started",
       ),
     );
-    expect(events.some((event) => event.type === "provider/error")).toBe(true);
+    expect(events.some((event) => event.type === "provider/error")).toBe(
+      row.afterStart.length > 0,
+    );
     if (row.failed) {
       expect(events.filter(isStartFailure)).toEqual([
-        expect.objectContaining({ detail: "You've hit your weekly limit" }),
+        expect.objectContaining(row.failed),
       ]);
     } else {
       expect(events.some(isStartFailure)).toBe(false);

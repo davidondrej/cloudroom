@@ -17,7 +17,10 @@ import {
   LazyThreadTerminalPanel,
   LazyWorkspaceFilePreviewTabContent,
 } from "@/components/right-panel/shell/lazy-chunks";
-import type { FileSearchSelection } from "@/components/right-panel/store/use-panel-tabs";
+import type {
+  FileSearchSelection,
+  OpenSecondaryPanelTabRequest,
+} from "@/components/right-panel/store/use-panel-tabs";
 import {
   PluginPanelTabContent,
   type PluginPanelActionEntry,
@@ -36,9 +39,15 @@ import {
   resolveEnvironmentOpenContext,
 } from "./thread-detail/threadWorkspaceOpenPath";
 import { getFilePreviewLineRangeStart } from "@cloudroom/client-core";
-import { resolveAbsoluteFilePath } from "@/lib/absolute-file-path";
+import {
+  getAbsoluteDirname,
+  resolveAbsoluteFilePath,
+} from "@/lib/absolute-file-path";
+import { resolveThreadLocalFileLink } from "@/lib/thread-local-file-links";
 import { useAppCommandHandler } from "@/components/commands/AppCommandProvider";
 import type { MarkdownPreviewLinkHandler } from "@/components/ui/markdown-link";
+import type { MarkdownPreviewLocalFileLink } from "@/components/ui/markdown-local-file-link";
+import { buildMarkdownPreviewLinkRouting } from "@/components/ui/markdown-message-link-routing";
 
 export const ROOT_COMPOSE_FIXED_PANEL_STATE_ID = "root-compose";
 
@@ -57,6 +66,7 @@ interface RootComposePanelTabContentProps {
   onAutoFocusNewTabHandled: () => void;
   onAutoFocusTerminalHandled: () => void;
   onOpenBrowser: () => void;
+  onOpenFileTab: (request: OpenSecondaryPanelTabRequest) => void;
   onOpenPanelLink: MarkdownPreviewLinkHandler;
   onSelectFileSearchResult: (selection: FileSearchSelection) => void;
   onSelectionAddToChat: (text: string) => void;
@@ -81,6 +91,8 @@ interface RootComposeFilePreviewTabContentProps {
   isPanelOpen: boolean;
   isProjectless: boolean;
   fileOpenerSource: PluginFileOpenerSource | null;
+  onOpenFileTab: (request: OpenSecondaryPanelTabRequest) => void;
+  onOpenPanelLink: MarkdownPreviewLinkHandler;
   onSelectionAddToChat: (text: string) => void;
   pluginPanelTab?: PluginPanelFixedPanelTab;
   primaryHostId: string | null;
@@ -142,6 +154,7 @@ export function RootComposePanelTabContent({
   onAutoFocusNewTabHandled,
   onAutoFocusTerminalHandled,
   onOpenBrowser,
+  onOpenFileTab,
   onOpenPanelLink,
   onSelectFileSearchResult,
   onSelectionAddToChat,
@@ -226,6 +239,8 @@ export function RootComposePanelTabContent({
           isFocused={pane.isFocused}
           isPanelOpen={isPanelOpen}
           isProjectless={isProjectless}
+          onOpenFileTab={onOpenFileTab}
+          onOpenPanelLink={onOpenPanelLink}
           onSelectionAddToChat={onSelectionAddToChat}
           primaryHostId={primaryHostId}
           projectSources={projectSources}
@@ -257,6 +272,8 @@ export function RootComposePanelTabContent({
           isFocused={pane.isFocused}
           isPanelOpen={isPanelOpen}
           isProjectless={isProjectless}
+          onOpenFileTab={onOpenFileTab}
+          onOpenPanelLink={onOpenPanelLink}
           onSelectionAddToChat={onSelectionAddToChat}
           pluginPanelTab={tab}
           primaryHostId={primaryHostId}
@@ -278,6 +295,8 @@ function RootComposeFilePreviewTabContent({
   isFocused,
   isPanelOpen,
   isProjectless,
+  onOpenFileTab,
+  onOpenPanelLink,
   onSelectionAddToChat,
   pluginPanelTab,
   primaryHostId,
@@ -368,6 +387,8 @@ function RootComposeFilePreviewTabContent({
   const {
     canOpenPreferredFileTarget,
     canRevealInFinder,
+    directoryOpenTargets,
+    openPathInDirectoryTarget,
     openPathInPreferredFileTarget,
     revealPathInFinder,
   } = useLocalOpenTargets({
@@ -397,6 +418,98 @@ function RootComposeFilePreviewTabContent({
       canOpenPreferredFileTarget,
       openPathInPreferredFileTarget,
       relativeFileRootPath,
+    ],
+  );
+  // Linked files open as tabs in this preview's environment or thread. Without an environment a
+  // new tab opens in the selected project and host, so only a preview of that project routes links.
+  const linkEnvironmentId =
+    tab.kind !== "workspace-file-preview"
+      ? null
+      : tab.environmentId !== null
+        ? environmentId
+        : projectFilePreviewRouting.environmentId;
+  const linkRootPath =
+    tab.kind === "workspace-file-preview" &&
+    linkEnvironmentId === null &&
+    (rootPanelEnvironmentId !== null ||
+      projectPreviewId !== currentProjectId ||
+      projectFilePreviewRouting.hostId !== rootProjectHostId)
+      ? null
+      : relativeFileRootPath;
+  const linkAbsolutePath = resolveAbsoluteFilePath({
+    path: tab.path,
+    rootPath: linkRootPath,
+  });
+  const markdownLinkRouting = useMemo(
+    () =>
+      buildMarkdownPreviewLinkRouting({
+        baseDir:
+          linkAbsolutePath === null
+            ? undefined
+            : getAbsoluteDirname({ path: linkAbsolutePath }),
+        onOpenLink: onOpenPanelLink,
+        onOpenLocalFileLink: (link: MarkdownPreviewLocalFileLink) => {
+          const isStorage = tab.kind === "thread-storage-file-preview";
+          const resolution = resolveThreadLocalFileLink({
+            hostFileLinksAvailable: false,
+            link,
+            threadStorageRootPath: isStorage ? linkRootPath : null,
+            workspaceRootPath: isStorage ? null : linkRootPath,
+          });
+          if (resolution.kind === "reveal-folder") {
+            void openPathInDirectoryTarget({
+              lineNumber: null,
+              path: resolution.path,
+              rememberTarget: false,
+              targetId:
+                directoryOpenTargets.find(
+                  (target) => target.kind === "file-manager",
+                )?.id ?? "file-manager",
+            });
+            return true;
+          }
+          if (resolution.kind === "open-workspace-path") {
+            const { lineRange, relativePath: path } = resolution.request;
+            onOpenFileTab({
+              kind: "workspace-file-preview",
+              ...(linkEnvironmentId === null
+                ? {}
+                : { environmentId: linkEnvironmentId }),
+              tab: {
+                lineRange,
+                path,
+                source: { kind: "working-tree" },
+                statusLabel: null,
+              },
+            });
+            return true;
+          }
+          if (
+            resolution.kind !== "open-thread-storage-path" ||
+            storageThreadId === null
+          ) {
+            return false;
+          }
+          const { lineRange, relativePath: path } = resolution.request;
+          onOpenFileTab({
+            kind: "thread-storage-file-preview",
+            tab: { lineRange, path },
+            threadId: storageThreadId,
+          });
+          return true;
+        },
+        rootPath: linkRootPath,
+      }),
+    [
+      directoryOpenTargets,
+      linkAbsolutePath,
+      linkEnvironmentId,
+      linkRootPath,
+      onOpenFileTab,
+      onOpenPanelLink,
+      openPathInDirectoryTarget,
+      storageThreadId,
+      tab.kind,
     ],
   );
   const hostFileLineNumber = getFilePreviewLineRangeStart({
@@ -440,6 +553,7 @@ function RootComposeFilePreviewTabContent({
             environmentId={tab.environmentId}
             isPanelOpen={isPanelOpen}
             lineRange={tab.lineRange}
+            markdownLinkRouting={markdownLinkRouting}
             onOpenInEditor={onOpenInEditor}
             onRevealInFinder={onRevealInFinder}
             onSelectionAddToChat={onSelectionAddToChat}
@@ -455,6 +569,7 @@ function RootComposeFilePreviewTabContent({
             hostId={projectFilePreviewRouting.hostId}
             isPanelOpen={isPanelOpen}
             lineRange={tab.lineRange}
+            markdownLinkRouting={markdownLinkRouting}
             onOpenInEditor={onOpenInEditor}
             onRevealInFinder={onRevealInFinder}
             onSelectionAddToChat={onSelectionAddToChat}
@@ -513,6 +628,7 @@ function RootComposeFilePreviewTabContent({
           copyPath={copyPath}
           isPanelOpen={isPanelOpen}
           lineRange={tab.lineRange}
+          markdownLinkRouting={markdownLinkRouting}
           onOpenInEditor={onOpenInEditor}
           onRevealInFinder={onRevealInFinder}
           onSelectionAddToChat={onSelectionAddToChat}

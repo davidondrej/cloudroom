@@ -13,64 +13,67 @@ import {
 } from "./marketplace-http.js";
 import {
   entryScreenshotUrls,
-  parseMarketplaceManifest,
   parseMarketplaceManifestJson,
   type MarketplaceIconBase,
   type MarketplaceManifest,
 } from "./marketplace-manifest.js";
 
-const MARKETPLACE_MANIFEST_FILENAME = "marketplace.json";
+const GIT_NO_HOOKS = ["-c", "core.hooksPath=/dev/null"] as const;
+const SOURCE_SYNTAX =
+  'expected "https://<manifest-url>", "git:<url>[@<ref>]", or "path:<directory>"';
+const noop = async (): Promise<void> => {};
 
 type MarketplaceSource =
   | { kind: "https"; manifestUrl: string }
   | { kind: "git"; url: string; ref: string }
   | { kind: "path"; directory: string };
 
-const GIT_CLONE_ARGS = ["-c", "core.hooksPath=/dev/null"] as const;
-
-const SOURCE_FORMS =
-  'expected "https://<manifest-url>", "git:<url>[@<ref>]", or "path:<directory>"';
+interface MaterializedMarketplace {
+  catalog: MarketplaceManifest;
+  manifestJson: string;
+  unchanged: boolean;
+  etag: string | null;
+  lastModified: string | null;
+  commit: string | null;
+  iconBase: MarketplaceIconBase;
+  dispose(): Promise<void>;
+}
 
 export function parseMarketplaceSource(raw: string): MarketplaceSource {
-  const source = raw.trim();
-  if (source.length === 0) {
-    throw new Error(`invalid marketplace source: ${SOURCE_FORMS}`);
+  const s = raw.trim();
+  if (!s) throw new Error(`invalid marketplace source: ${SOURCE_SYNTAX}`);
+  if (s.startsWith("path:")) {
+    const dir = s.slice(5);
+    if (!dir) throw new Error("marketplace source has an empty path");
+    return { kind: "path", directory: resolve(dir) };
   }
-  if (source.startsWith("path:")) {
-    const directory = source.slice("path:".length);
-    if (directory.length === 0) {
-      throw new Error("marketplace source has an empty path");
-    }
-    return { kind: "path", directory: resolve(directory) };
-  }
-  if (source.startsWith("git:")) {
-    const parsed = parsePluginSource(source);
+  if (s.startsWith("git:")) {
+    const parsed = parsePluginSource(s);
     if (parsed.kind !== "git") {
-      throw new Error(`invalid marketplace git source "${source}"`);
+      throw new Error(`invalid marketplace git source "${s}"`);
     }
     if (parsed.selector.kind !== "ref") {
       throw new Error(
-        `invalid marketplace git source "${source}": a marketplace ref names one branch, tag, or commit`,
+        `invalid marketplace git source "${s}": a marketplace ref names one branch, tag, or commit`,
       );
     }
     return { kind: "git", url: parsed.url, ref: parsed.selector.ref };
   }
-  if (/^https:\/\//iu.test(source)) {
-    return { kind: "https", manifestUrl: source };
-  }
-  if (/^http:\/\//iu.test(source)) {
+  if (/^https:\/\//iu.test(s)) return { kind: "https", manifestUrl: s };
+  if (/^http:\/\//iu.test(s)) {
     throw new Error(
       "invalid marketplace source: plain http is refused, use https",
     );
   }
-  throw new Error(`invalid marketplace source: ${SOURCE_FORMS}`);
+  throw new Error(`invalid marketplace source: ${SOURCE_SYNTAX}`);
 }
 
-export function marketplaceSourceDisplay(source: MarketplaceSource): string {
-  if (source.kind === "https") return source.manifestUrl;
-  if (source.kind === "path") return `path:${source.directory}`;
-  return `git:${source.url}@${source.ref}`;
-}
+export const marketplaceSourceDisplay = (src: MarketplaceSource): string =>
+  src.kind === "https"
+    ? src.manifestUrl
+    : src.kind === "path"
+      ? `path:${src.directory}`
+      : `git:${src.url}@${src.ref}`;
 
 export function marketplaceSourceFromRow(row: {
   sourceKind: PluginMarketplaceSourceKind;
@@ -89,41 +92,72 @@ export function marketplaceSourceFromRow(row: {
   return { kind: "git", url: row.manifestUrl, ref: row.sourceGitRef };
 }
 
-export function marketplaceSourceColumns(source: MarketplaceSource): {
+export const marketplaceSourceColumns = (
+  src: MarketplaceSource,
+): {
   sourceKind: PluginMarketplaceSourceKind;
   manifestUrl: string;
   sourceGitRef: string | null;
-} {
-  if (source.kind === "https") {
-    return {
-      sourceKind: "https",
-      manifestUrl: source.manifestUrl,
-      sourceGitRef: null,
-    };
+} =>
+  src.kind === "git"
+    ? { sourceKind: "git", manifestUrl: src.url, sourceGitRef: src.ref }
+    : {
+        sourceKind: src.kind,
+        manifestUrl: src.kind === "https" ? src.manifestUrl : src.directory,
+        sourceGitRef: null,
+      };
+
+function finishCatalog(
+  catalog: MarketplaceManifest,
+  iconBase: MarketplaceIconBase,
+  extra: Omit<MaterializedMarketplace, "catalog" | "iconBase">,
+  warn?: (message: string) => void,
+): MaterializedMarketplace {
+  for (const entry of catalog.plugins) {
+    entryScreenshotUrls(entry, iconBase, warn);
   }
-  if (source.kind === "path") {
-    return {
-      sourceKind: "path",
-      manifestUrl: source.directory,
-      sourceGitRef: null,
-    };
-  }
-  return {
-    sourceKind: "git",
-    manifestUrl: source.url,
-    sourceGitRef: source.ref,
-  };
+  return { catalog, iconBase, ...extra };
 }
 
-interface MaterializedMarketplace {
-  catalog: MarketplaceManifest;
-  manifestJson: string;
-  unchanged: boolean;
-  etag: string | null;
-  lastModified: string | null;
-  commit: string | null;
-  iconBase: MarketplaceIconBase;
-  dispose(): Promise<void>;
+async function readLocalCatalog(
+  root: string,
+  commit: string | null,
+  dispose: () => Promise<void>,
+  warn?: (message: string) => void,
+): Promise<MaterializedMarketplace> {
+  try {
+    const isDir = await stat(root)
+      .then((s) => s.isDirectory())
+      .catch(() => false);
+    if (!isDir)
+      throw new Error(`marketplace directory does not exist: ${root}`);
+    const manifestPath = await realPathInside(
+      root,
+      join(root, "marketplace.json"),
+      "marketplace manifest",
+    );
+    const catalog = parseMarketplaceManifestJson(
+      await readFile(manifestPath, "utf8"),
+      "marketplace manifest",
+      warn,
+    );
+    return finishCatalog(
+      catalog,
+      { kind: "dir", root },
+      {
+        manifestJson: JSON.stringify(catalog),
+        unchanged: false,
+        etag: null,
+        lastModified: null,
+        commit,
+        dispose,
+      },
+      warn,
+    );
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
 }
 
 export async function materializeMarketplace(args: {
@@ -138,226 +172,133 @@ export async function materializeMarketplace(args: {
   fallbackManifestUrl?: string;
   warn?: (message: string) => void;
 }): Promise<MaterializedMarketplace> {
-  if (args.source.kind === "https") {
-    return materializeHttps(
-      args.source,
-      args.cached,
-      args.fetch,
-      args.fallbackManifestUrl,
-      args.warn,
-    );
-  }
-  if (args.source.kind === "path") {
-    return materializeLocal(
-      args.source.directory,
-      null,
-      async () => {},
-      args.warn,
-    );
-  }
-  return materializeGit(args.source, args.stagingDir, args.warn);
-}
+  const { source, cached, stagingDir, fetch, fallbackManifestUrl, warn } = args;
 
-async function materializeHttps(
-  source: Extract<MarketplaceSource, { kind: "https" }>,
-  cached: {
-    manifestJson: string;
-    etag: string | null;
-    lastModified: string | null;
-  } | null,
-  fetchMarketplace: MarketplaceFetch,
-  fallbackManifestUrl: string | undefined,
-  warn: ((message: string) => void) | undefined,
-): Promise<MaterializedMarketplace> {
-  const cachedCatalog =
-    cached === null
-      ? null
-      : parseMarketplaceManifestJson(
-          cached.manifestJson,
-          "stored marketplace catalog",
-          warn,
-        );
+  if (source.kind === "path") {
+    return readLocalCatalog(source.directory, null, noop, warn);
+  }
 
-  async function requestManifest(
-    manifestUrl: string,
-    useCache: boolean,
-    preferJson: boolean,
-  ): Promise<Response> {
+  if (source.kind === "git") {
+    await mkdir(stagingDir, { recursive: true });
+    const checkout = join(stagingDir, randomUUID());
+    const dispose = () => rm(checkout, { recursive: true, force: true });
+    try {
+      await runInstallCommand("git", [
+        ...GIT_NO_HOOKS,
+        "clone",
+        "--quiet",
+        "--no-checkout",
+        source.url,
+        checkout,
+      ]);
+      await runInstallCommand("git", [
+        ...GIT_NO_HOOKS,
+        "-C",
+        checkout,
+        "checkout",
+        "--quiet",
+        "--detach",
+        source.ref,
+      ]);
+      const commit = await runInstallCommand("git", [
+        "-C",
+        checkout,
+        "rev-parse",
+        "HEAD",
+      ]);
+      await rm(join(checkout, ".git"), { recursive: true, force: true });
+      return await readLocalCatalog(checkout, commit, dispose, warn);
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
+  }
+
+  const stored = cached
+    ? parseMarketplaceManifestJson(
+        cached.manifestJson,
+        "stored marketplace catalog",
+        warn,
+      )
+    : null;
+
+  const request = (url: string, conditional: boolean, acceptJson: boolean) => {
     const headers = new Headers(
-      preferJson ? { accept: "application/json" } : undefined,
+      acceptJson ? { accept: "application/json" } : undefined,
     );
-    if (useCache && cached?.etag != null) {
-      headers.set("if-none-match", cached.etag);
+    if (conditional && cached) {
+      if (cached.etag !== null) headers.set("if-none-match", cached.etag);
+      if (cached.lastModified !== null) {
+        headers.set("if-modified-since", cached.lastModified);
+      }
     }
-    if (useCache && cached?.lastModified != null) {
-      headers.set("if-modified-since", cached.lastModified);
-    }
-    return fetchMarketplace(manifestUrl, {
+    return fetch(url, {
       method: "GET",
       headers,
       redirect: "error",
       signal: AbortSignal.timeout(MARKETPLACE_FETCH_TIMEOUT_MS),
     });
-  }
+  };
 
-  let manifestUrl = source.manifestUrl;
-  let response = await requestManifest(
-    manifestUrl,
-    fallbackManifestUrl === undefined || cachedCatalog?.schemaVersion === 2,
+  let url = source.manifestUrl;
+  let res = await request(
+    url,
+    fallbackManifestUrl === undefined || stored?.schemaVersion === 2,
     fallbackManifestUrl === undefined,
   );
-  if (response.status === 404 && fallbackManifestUrl !== undefined) {
-    if (cachedCatalog?.schemaVersion === 2 && cached !== null) {
-      await response.body?.cancel();
+
+  if (res.status === 404 && fallbackManifestUrl !== undefined) {
+    await res.body?.cancel();
+    if (stored?.schemaVersion === 2 && cached) {
       warn?.(
         "the marketplace v2 manifest returned HTTP 404; Cloudroom kept the stored v2 catalog and did not request v1",
       );
-      const iconBase = {
-        kind: "url",
-        manifestUrl: source.manifestUrl,
-      } as const;
-      for (const entry of cachedCatalog.plugins) {
-        entryScreenshotUrls(entry, iconBase, warn);
-      }
-      return {
-        catalog: cachedCatalog,
-        manifestJson: cached.manifestJson,
-        unchanged: true,
-        etag: cached.etag,
-        lastModified: cached.lastModified,
-        commit: null,
-        iconBase,
-        dispose: async () => {},
-      };
-    }
-    await response.body?.cancel();
-    manifestUrl = fallbackManifestUrl;
-    response = await requestManifest(
-      manifestUrl,
-      cachedCatalog?.schemaVersion === 1,
-      true,
-    );
-  }
-  const unchanged = response.status === 304 && cached !== null;
-  if (!unchanged && !response.ok) {
-    await response.body?.cancel();
-    throw new Error(`request failed with HTTP ${response.status}`);
-  }
-  let manifestJson: string;
-  let catalog: MarketplaceManifest;
-  if (unchanged) {
-    await response.body?.cancel();
-    manifestJson = cached.manifestJson;
-    catalog =
-      cachedCatalog ??
-      parseMarketplaceManifestJson(
-        manifestJson,
-        "stored marketplace catalog",
+      return finishCatalog(
+        stored,
+        { kind: "url", manifestUrl: source.manifestUrl },
+        {
+          manifestJson: JSON.stringify(stored),
+          unchanged: true,
+          etag: cached.etag,
+          lastModified: cached.lastModified,
+          commit: null,
+          dispose: noop,
+        },
         warn,
       );
-  } else {
-    const raw = await response.text();
-    catalog = parseMarketplaceManifestJson(raw, "marketplace manifest", warn);
-    manifestJson = JSON.stringify(catalog);
+    }
+    url = fallbackManifestUrl;
+    res = await request(url, stored?.schemaVersion === 1, true);
   }
-  const iconBase = { kind: "url", manifestUrl } as const;
-  for (const entry of catalog.plugins) {
-    entryScreenshotUrls(entry, iconBase, warn);
+
+  const unchanged = res.status === 304 && cached !== null && stored !== null;
+  if (!unchanged && !res.ok) {
+    await res.body?.cancel();
+    throw new Error(`request failed with HTTP ${res.status}`);
   }
-  return {
+
+  if (unchanged) await res.body?.cancel();
+  const catalog = unchanged
+    ? stored
+    : parseMarketplaceManifestJson(
+        await res.text(),
+        "marketplace manifest",
+        warn,
+      );
+
+  return finishCatalog(
     catalog,
-    manifestJson,
-    unchanged,
-    etag: response.headers.get("etag") ?? (unchanged ? cached.etag : null),
-    lastModified:
-      response.headers.get("last-modified") ??
-      (unchanged ? cached.lastModified : null),
-    commit: null,
-    iconBase,
-    dispose: async () => {},
-  };
-}
-
-async function materializeLocal(
-  root: string,
-  commit: string | null,
-  dispose: () => Promise<void>,
-  warn: ((message: string) => void) | undefined,
-): Promise<MaterializedMarketplace> {
-  try {
-    const isDirectory = await stat(root)
-      .then((entry) => entry.isDirectory())
-      .catch(() => false);
-    if (!isDirectory) {
-      throw new Error(`marketplace directory does not exist: ${root}`);
-    }
-    const manifestPath = await realPathInside(
-      root,
-      join(root, MARKETPLACE_MANIFEST_FILENAME),
-      "marketplace manifest",
-    );
-    const raw = await readFile(manifestPath, "utf8");
-    const catalog = parseMarketplaceManifest(
-      JSON.parse(raw) as unknown,
-      "marketplace manifest",
-      warn,
-    );
-    const iconBase = { kind: "dir", root } as const;
-    for (const entry of catalog.plugins) {
-      entryScreenshotUrls(entry, iconBase, warn);
-    }
-    return {
-      catalog,
+    { kind: "url", manifestUrl: url },
+    {
       manifestJson: JSON.stringify(catalog),
-      unchanged: false,
-      etag: null,
-      lastModified: null,
-      commit,
-      iconBase,
-      dispose,
-    };
-  } catch (error) {
-    await dispose();
-    throw error;
-  }
-}
-
-async function materializeGit(
-  source: Extract<MarketplaceSource, { kind: "git" }>,
-  stagingDir: string,
-  warn: ((message: string) => void) | undefined,
-): Promise<MaterializedMarketplace> {
-  await mkdir(stagingDir, { recursive: true });
-  const checkout = join(stagingDir, randomUUID());
-  const dispose = () => rm(checkout, { recursive: true, force: true });
-  try {
-    await runInstallCommand("git", [
-      ...GIT_CLONE_ARGS,
-      "clone",
-      "--quiet",
-      "--no-checkout",
-      source.url,
-      checkout,
-    ]);
-    await runInstallCommand("git", [
-      ...GIT_CLONE_ARGS,
-      "-C",
-      checkout,
-      "checkout",
-      "--quiet",
-      "--detach",
-      source.ref,
-    ]);
-    const commit = await runInstallCommand("git", [
-      "-C",
-      checkout,
-      "rev-parse",
-      "HEAD",
-    ]);
-    await rm(join(checkout, ".git"), { recursive: true, force: true });
-    return await materializeLocal(checkout, commit, dispose, warn);
-  } catch (error) {
-    await dispose();
-    throw error;
-  }
+      unchanged,
+      etag: res.headers.get("etag") ?? (unchanged ? cached.etag : null),
+      lastModified:
+        res.headers.get("last-modified") ??
+        (unchanged ? cached.lastModified : null),
+      commit: null,
+      dispose: noop,
+    },
+    warn,
+  );
 }

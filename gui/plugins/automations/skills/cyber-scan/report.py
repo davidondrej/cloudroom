@@ -58,7 +58,10 @@ def render(data):
         key=lambda f: (RANK.get(str(f.get("severity") or "LOW").upper(), 4), -score_of(f, str(f.get("severity") or "LOW").upper())),
     )
     counts = {s: sum(str(f.get("severity")).upper() == s for f in findings) for s in RANK}
-    head = " · ".join(f'<span style="color:{COLOR[s]}">{n} {s.lower()}</span>' for s, n in counts.items() if n) or "No serious problems found"
+    checked = data.get("checked") or {"computer": True, "repos": 1}  # from findings.json; unknown: as before (#3144)
+    head = " · ".join(f'<span style="color:{COLOR[s]}">{n} {s.lower()}</span>' for s, n in counts.items() if n) or (
+        "No serious problems found" if checked.get("computer") else
+        "No serious problems found in what was checked" if checked.get("repos") else "Incomplete: nothing checked")
     rows = []
     for f in findings:
         sev = str(f.get("severity") or "LOW").upper()
@@ -78,6 +81,13 @@ def render(data):
 
 def main(d):
     data = json.load(open(os.path.join(d, "report.json"), encoding="utf-8"))
+    try:  # what collect.py actually checked, so an empty scan never reads as clean (#3144)
+        data["checked"] = json.load(open(os.path.join(d, "findings.json"), encoding="utf-8"))["checked"]
+        readers = json.load(open(os.path.join(d, "readers.json"), encoding="utf-8"))["readers"]  # none: no GitHub-only repo read
+        data["checked"]["repos"] += sum(1 for n, r in readers.items() if r.get("ok") is True and "Local copy: no"
+                                        in open(os.path.join(d, "slices", f"slice-{n}.txt"), encoding="utf-8").read())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
     name = f"cyber-scan/report-{time.strftime('%Y%m%d-%H%M%S')}.html"
     storage = os.environ.get("ROOM_THREAD_STORAGE") or os.environ.get("ROOM_THREAD_STORAGE")
     path = os.path.join(storage or d, name)

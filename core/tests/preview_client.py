@@ -879,11 +879,12 @@ class MacJobTests(unittest.TestCase):
                 return results[-1]['code'], out.splitlines()[-1] if out else '', bytes.fromhex(results[-1]['stderr']).decode()
             with mock.patch.dict(os.environ, {'HOME': str(home)}), mock.patch.object(preview, 'review', lambda *_: None):
                 # Other files, a hard link that carries data, and a file through a link: none of it lands.
-                self.assertIn('held other files', push(archive(('notes.txt', b'mine'), ('.zshrc', b'x'), ('Library/LaunchAgents/x.plist', b'x')), 'notes.txt', '~')[2])
+                self.assertEqual(sorted(push(archive(('notes.txt', b'mine'), ('.zshrc', b'x'), ('Library/LaunchAgents/x.plist', b'x')), 'notes.txt', '~')[2]
+                                        .split('held other files, so nothing was copied: ')[1].split()), ['.zshrc', 'Library', 'notes.txt'])
                 self.assertNotEqual(push(archive(('notes', None), ('notes/h', b'x', (tarfile.LNKTYPE, '.zshrc'))), 'notes', '~')[0], 0)
                 self.assertNotEqual(push(archive(('link', None, (tarfile.SYMTYPE, str(outside))), ('link/x', b'x')), 'link', '~')[0], 0)
-                # Two items, one of them named like a line of the other's name, are two items.
-                self.assertIn('held other files', push(archive(('a', b'x'), ('b', b'x')), 'a\nb', '~')[2])
+                # Two items, one of them named like a line of the other's name, hold no item by that name.
+                self.assertIn('did not hold a\nb', push(archive(('a', b'x'), ('b', b'x')), 'a\nb', '~')[2])
                 self.assertEqual(((home / '.zshrc').read_text(), sorted(path.name for path in outside.iterdir())), ('mine', ['victim']))
                 self.assertFalse((folder / 'ran').exists() or (home / 'Library/LaunchAgents/x.plist').exists() or (home / 'notes.txt').exists())
                 # Into the home folder, again (a file replaces), under a new name, and that name again.

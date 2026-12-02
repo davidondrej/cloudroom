@@ -173,6 +173,7 @@ from pathlib import Path
 VERSION = "0.1.15"  # Replace GUIDE and HELP with its own when this changes (#3120).
 UV_URL = "https://github.com/astral-sh/uv/releases/download/0.13.4/uv-x86_64-pc-windows-msvc.zip"
 UV_SHA256 = "ccec7508a07d9933d7cb1261880633efcf1f30d6e6eddab21823f1dae6f23225"
+UV_SIZE = 15237259
 UV_EXE, SCRIPTS, EXE, SITE = "uv.exe", "Scripts", ".exe", ("Lib", "site-packages")
 HOME = Path(__file__).resolve().parent.parent / "browser-harness"
 VENV = HOME / VERSION
@@ -252,8 +253,17 @@ def install():
     try:
         archive = tmp / "uv.zip"
         download(UV_URL, archive)
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != UV_SHA256:
-            raise RuntimeError("uv checksum mismatch")
+        data = archive.read_bytes()
+        got = hashlib.sha256(data).hexdigest()
+        if got != UV_SHA256:
+            # Says what came instead (#3227): a cut-short download needs a retry, another file a look at the network.
+            whole = zipfile.is_zipfile(archive)
+            short = not whole and data.startswith(b"PK") and len(data) < UV_SIZE
+            kind = "a ZIP" if whole else "a cut-short ZIP" if short else "not a ZIP"
+            fix = ("The download stopped early; retry." if short else "A proxy, firewall or antivirus likely served "
+                   "another file; open the URL in a browser to see it, or ask for GitHub downloads to be allowed.")
+            raise RuntimeError(f"uv checksum mismatch: {UV_URL} sent {len(data)} bytes, {kind}, SHA-256 {got}; "
+                               f"expected {UV_SIZE} bytes, SHA-256 {UV_SHA256}. {fix}")
         with zipfile.ZipFile(archive) as z:
             z.extractall(tmp)
         # UV_SYSTEM_CERTS: uv's Python and PyPI downloads trust what Windows trusts, a company's own root too, instead
@@ -382,6 +392,12 @@ def patch(pkg):
         (early, early_new),
         (final, final[:-2] + ' + _cloudroom_hint(name, locals().get("cloudroom_log")))\n'),
     ], "_CLOUDROOM_HINTS")
+    swap(admin, [
+        ('''    ((b"chrome://inspect/#remote-debugging",), "Chrome is running without remote debugging. Ask the user to open chrome://inspect/#remote-debugging in Chrome and tick 'Allow remote debugging for this browser instance', then retry."),''', '''    ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),'''),
+        ('''                return ". " + hint''', '''                if os.environ.get("ROOM_CLOUD_MAC_RUN") == "1":
+                    hint = hint.replace("room-cli computer-use setup --browser", "room-cli mac computer-use setup --browser")
+                return ". " + hint'''),
+    ], "ROOM_CLOUD_MAC_RUN")
     # #1702: Chrome rejects a connection at once, with no popup, while it has no open window. Name the fix.
     swap(admin, [('\n                    "browser-harness did not retry or create another connection."\n', '\n                    "browser-harness did not retry or create another connection. Chrome rejects the connection at once, with no popup, when it has no open browser window. Ask the user to open a Chrome window and confirm, then retry once; they click Allow on the popup that appears. Do not retry before they confirm."\n')])
     # #2521: a wait on Chrome's Allow popup had no time limit. Give up after 90 s; the popup stays up for a later click.
@@ -397,8 +413,8 @@ def patch(pkg):
 
 HINTS = '''# Cloudroom (#1115): fixed hints for known daemon failures. Log text is never shown.
 _CLOUDROOM_HINTS = (
-    ((b"chrome://inspect/#remote-debugging",), "Chrome is running without remote debugging. Ask the user to open chrome://inspect/#remote-debugging in Chrome and tick 'Allow remote debugging for this browser instance', then retry."),
-    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open Chrome, then retry."),
+    ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),
+    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open Chrome, Edge, or Brave, then retry."),
 )
 
 
@@ -425,6 +441,8 @@ def _cloudroom_hint(name, before):
             data = f.read(65536)
         for markers, hint in _CLOUDROOM_HINTS:
             if all(m in data for m in markers):
+                if os.environ.get("ROOM_CLOUD_MAC_RUN") == "1":
+                    hint = hint.replace("room-cli computer-use setup --browser", "room-cli mac computer-use setup --browser")
                 return ". " + hint
     except Exception:
         pass
@@ -598,6 +616,16 @@ def main(args):
         if not env.get("BU_NAME") and endpoint:
             env["BU_NAME"] = f"{thread_key[:53]}-{zlib.crc32(endpoint.encode())}"
             env.setdefault("BH_IDLE_EXIT", "7200")
+        elif (not args or args[0] == "-c") and not (endpoint or env.get("BU_NAME")):
+            pref = env.get("BH_CLOUDROOM_PREFER_PROFILE", "")
+            app = "Brave" if "Brave" in pref else "Edge" if "Edge" in pref else "Chromium" if "Chromium" in pref else "Chrome" if "Chrome" in pref else ""
+            cli = env.get("ROOM_CLI") or shutil.which("room-cli")
+            if cli:
+                cmd = [cli, "computer-use", "browser-active", *(["--app", app] if app else [])]
+                try:
+                    subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+                except OSError:
+                    pass
     try:
         return subprocess.call([exe, *args], env=env)
     except KeyboardInterrupt:

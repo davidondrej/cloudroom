@@ -55,3 +55,28 @@ export function macInstalledAgents(): string[] {
   const extra = AGENTS.filter(([, cli]) => Boolean(findCliOnPath(cli))).map(([id]) => id);
   return [...primary, ...extra];
 }
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const nonEmpty = (value: unknown): boolean => typeof value === "string" && value.trim() !== "";
+
+/** True when ~/.hermes/auth.json holds a Nous Portal OAuth token (single-use refresh tokens revoke if shared). */
+export function hermesAuthUsesNousOAuth(auth: unknown): boolean {
+  if (!isRecord(auth)) return false;
+  const providers = isRecord(auth.providers) ? auth.providers : null;
+  const nous = providers && isRecord(providers.nous) ? providers.nous : null;
+  if (nous && nonEmpty(nous.refresh_token)) return true;
+  const pool = isRecord(auth.credential_pool) && Array.isArray(auth.credential_pool.nous) ? auth.credential_pool.nous : [];
+  return pool.some((entry) => isRecord(entry) && entry.auth_type === "oauth" && (nonEmpty(entry.refresh_token) || nonEmpty(entry.access_token)));
+}
+
+/** Non-blocking warnings for synced Cloud logins on this computer (keyed by provider ID). */
+export async function macAgentWarnings(): Promise<Record<string, string>> {
+  const warnings: Record<string, string> = {};
+  const auth = parse(await read(join(hermesHome(), "auth.json")));
+  if (hermesAuthUsesNousOAuth(auth)) {
+    warnings["acp-hermes-agent"] =
+      "Hermes uses Nous Portal OAuth, whose single-use refresh tokens can revoke when shared between this computer and Cloud. Add a provider API key (e.g. OpenRouter or Anthropic) in Settings → Cloud environment for reliable Cloud runs.";
+  }
+  return warnings;
+}

@@ -1,5 +1,5 @@
 /*
- * Syntax-highlight palette for fenced code blocks (sugar-high output).
+ * Syntax-highlight palette for fenced code blocks.
  *
  * Scoped to `.room-code-highlight` so the `--sh-*` token colors never leak past a
  * code block. Intentionally NOT in theme.css/app.css: this is a self-contained,

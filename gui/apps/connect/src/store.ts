@@ -556,14 +556,12 @@ export async function redeemCode(
   return created?.meta.changes === 1 ? token : null;
 }
 
-async function createSession(
+/** A phone signed in with the account (ADR 0268), starting on `serverId`. It can switch to the account's other Macs. */
+export async function createPhoneSession(
   db: D1Database,
   serverId: string,
-  userId: string | null,
-  ttlMs: number,
-  label: string | null,
-  keep: (added: string) => D1PreparedStatement,
-  issuer: Server | null,
+  userId: string,
+  label: string | null = null,
 ): Promise<string | null> {
   const now = Date.now();
   const id = crypto.randomUUID();
@@ -573,23 +571,64 @@ async function createSession(
     db.prepare("DELETE FROM session WHERE expires_at < ?").bind(now),
     db
       .prepare(
-        `INSERT INTO session (token_hash, server_id, target, expires_at, created_at, user_id, id, label, last_seen_at) SELECT ?, ?, NULL, ?, ?, ?, ?, ?, ? WHERE ${issuer ? KEY_CURRENT : "1"}`,
+        "INSERT INTO session (token_hash, server_id, target, expires_at, created_at, user_id, id, label, last_seen_at) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)",
       )
-      .bind(tokenHash, serverId, now + ttlMs, now, userId, id, label, now, ...(issuer ? [issuer.id, issuer.credentialHash] : [])),
-    keep(tokenHash),
+      .bind(tokenHash, serverId, now + SESSION_TTL_MS, now, userId, id, label, now),
+    keepNewest(db, "phones", userId, tokenHash),
   ]);
   return created?.meta.changes === 1 ? token : null;
 }
 
-/** A phone signed in with the account (ADR 0268), starting on `serverId`. It can switch to the account's other Macs. */
-export function createPhoneSession(db: D1Database, serverId: string, userId: string, label: string | null = null): Promise<string | null> {
-  return createSession(db, serverId, userId, SESSION_TTL_MS, label, (added) => keepNewest(db, "phones", userId, added), null);
-}
-
-/** The desktop app's sign-in from `issuer` to another Mac on its account. It renews it before the 30 days are up. Null
- *  if the issuer's key was retired. */
-export function createMacSession(db: D1Database, serverId: string, issuer: Server, label: string | null = null): Promise<string | null> {
-  return createSession(db, serverId, null, DESKTOP_SESSION_TTL_MS, label, (added) => keepNewest(db, "macToMac", serverId, added), issuer);
+/** The desktop app's sign-in from `issuer` to another Mac on its account. Replaces any active session from the same
+ *  issuer so reconnects don't pile up or re-alert, while preserving its session id for revocation and port shares.
+ *  Null if the issuer's key was retired. */
+export async function createMacSession(
+  db: D1Database,
+  serverId: string,
+  issuer: Server,
+  label: string | null = null,
+): Promise<{ token: string; replaced: boolean } | null> {
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  const token = randomToken();
+  const tokenHash = await sha256Hex(token);
+  const [, created, removed] = await db.batch([
+    db.prepare("DELETE FROM session WHERE expires_at < ?").bind(now),
+    db
+      .prepare(
+        `INSERT INTO session (token_hash, server_id, target, expires_at, created_at, user_id, id, label, last_seen_at, issuer_server_id)
+         SELECT ?, ?, NULL, ?, ?, NULL,
+           COALESCE(
+             (SELECT id FROM session WHERE server_id = ? AND issuer_server_id = ? AND target IS NULL AND user_id IS NULL AND revoked_at IS NULL AND expires_at > ? AND id IS NOT NULL ORDER BY created_at DESC LIMIT 1),
+             ?
+           ),
+           ?, ?, ?
+         WHERE ${KEY_CURRENT}`,
+      )
+      .bind(
+        tokenHash,
+        serverId,
+        now + DESKTOP_SESSION_TTL_MS,
+        now,
+        serverId,
+        issuer.id,
+        now,
+        id,
+        label,
+        now,
+        issuer.id,
+        issuer.id,
+        issuer.credentialHash,
+      ),
+    db
+      .prepare(
+        "DELETE FROM session WHERE server_id = ? AND issuer_server_id = ? AND target IS NULL AND user_id IS NULL AND revoked_at IS NULL AND expires_at > ? AND token_hash <> ? AND EXISTS (SELECT 1 FROM session WHERE token_hash = ?)",
+      )
+      .bind(serverId, issuer.id, now, tokenHash, tokenHash),
+    keepNewest(db, "macToMac", serverId, tokenHash),
+  ]);
+  if (created?.meta.changes !== 1) return null;
+  return { token, replaced: (removed?.meta.changes ?? 0) > 0 };
 }
 
 export async function endSession(db: D1Database, token: string): Promise<void> {

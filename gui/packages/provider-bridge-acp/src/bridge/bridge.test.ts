@@ -242,6 +242,7 @@ function acpLaunchSpec(args: AgentLaunchArgs): Record<string, unknown> {
 }
 
 interface StartThreadArgs extends AgentLaunchArgs {
+  providerId?: string;
   permissionMode?: "accept-edits" | "full";
   permissionEscalation?: "ask" | "deny" | null;
   instructions?: string;
@@ -266,6 +267,7 @@ async function startThread(args?: StartThreadArgs): Promise<{
       ...args,
       providerOptions: {
         ...(args?.dialectId ? { acpDialect: args.dialectId } : {}),
+        ...(args?.providerId ? { acpProviderId: args.providerId } : {}),
         ...(args?.parameterizedModelPicker === true
           ? { parameterizedModelPicker: true }
           : {}),
@@ -3443,6 +3445,62 @@ describe("acp bridge", () => {
       detail: "Individual quota reached. Resets in 24m24s.",
       errorInfo: { category: "rate-limit", httpStatusCode: 429 },
     });
+  });
+
+  it.each([{ providerId: "acp-omp" }, { providerId: undefined }])(
+    "fails an omp turn whose whole reply is its relayed 429, blocked until its retry-after if the provider is known (#3217): %o",
+    async ({ providerId }) => {
+      const limit = `429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."},"request_id":"req_1"} retry-after-ms=1087000`;
+      const { providerThreadId } = await startThread({
+        dialectId: "omp",
+        ...(providerId ? { providerId } : {}),
+      });
+      const sentAt = Date.now();
+      await waitForResponse(
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [{ type: "text", text: `reply:${limit}`, mentions: [] }],
+        }),
+      );
+
+      expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
+      expect(agentMessageTexts().join("")).not.toContain("rate_limit_error");
+      expect(threadEventsOfType("provider/error").at(-1)).toMatchObject({
+        detail: limit,
+        errorInfo: { category: "rate-limit", httpStatusCode: 429 },
+      });
+      const updates = threadEventsOfType("provider/rateLimits/updated") as {
+        rateLimits: { windows: { resetsAtMs: number }[] };
+      }[];
+      if (providerId === undefined) {
+        expect(updates).toHaveLength(0);
+        return;
+      }
+      expect(updates[0]?.rateLimits).toMatchObject({
+        providerId,
+        status: "blocked",
+        kind: "subscription-window",
+      });
+      expect(
+        updates[0]?.rateLimits.windows[0]?.resetsAtMs,
+      ).toBeGreaterThanOrEqual(sentAt + 1_087_000);
+    },
+  );
+
+  it("completes an omp reply that only quotes a 429 (#3217)", async () => {
+    const reply = `429 {"type":"error","error":{"type":"rate_limit_error"}} is Anthropic's rate-limit error.`;
+    const { providerThreadId } = await startThread({
+      dialectId: "omp",
+      providerId: "acp-omp",
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: `reply:${reply}`, mentions: [] }],
+      }),
+    );
+
+    expect(await waitForTurnCompleted()).toMatchObject({ status: "completed" });
+    expect(agentMessageTexts().join("")).toBe(reply);
+    expect(threadEventsOfType("provider/rateLimits/updated")).toHaveLength(0);
   });
 
   it("delivers stacked steers on the same turn", async () => {

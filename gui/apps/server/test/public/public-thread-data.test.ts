@@ -2172,6 +2172,29 @@ describe("public thread data routes", () => {
     });
   });
 
+  it("shows an active thread's turn-start warning (#3202)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      const message =
+        "The provider did not start this turn within 120s. It accepted the turn, then sent nothing and gave no reason.";
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        scope: threadScope(),
+        sequence: 1,
+        type: "system/error",
+        data: { code: "provider_turn_start_timeout", message },
+      });
+      const response = await harness.app.request(
+        `/api/v1/threads/${thread.id}/output`,
+      );
+      await expect(readJson(response)).resolves.toMatchObject({
+        error: message,
+      });
+    });
+  });
+
   it("names a newer reply the open turn is still writing, until it completes (#2451)", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness, {

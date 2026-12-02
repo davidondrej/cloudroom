@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+import { lazy, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AppErrorBoundary } from "./AppErrorBoundary";
+import { AppErrorBoundary, reloadForMissingCode } from "./AppErrorBoundary";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -74,5 +75,63 @@ describe("AppErrorBoundary", () => {
 
     expect(container.textContent).toContain("Cloudroom hit an error and stopped");
     dispose();
+  });
+
+  it("reloads a desktop screen whose chunk is missing, within the preload handler's limit", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const reload = vi.fn();
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign, reload });
+    sessionStorage.clear();
+    const container = document.createElement("div");
+    const Screen = lazy(() =>
+      Promise.reject(
+        new TypeError(
+          "Failed to fetch dynamically imported module: http://localhost:4100/assets/SettingsView-old.js",
+        ),
+      ),
+    );
+    const show = async () => {
+      const root = createRoot(container);
+      await act(async () =>
+        root.render(
+          <AppErrorBoundary>
+            <Suspense fallback={null}>
+              <Screen />
+            </Suspense>
+          </AppErrorBoundary>,
+        ),
+      );
+      return root;
+    };
+
+    // The preload handler just reloaded, so the boundary must not reload again.
+    reloadForMissingCode();
+    expect(reload).toHaveBeenCalledTimes(1);
+    let root = await show();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Couldn't load this screen");
+    expect(container.textContent).not.toContain("Error details");
+
+    // Back to threads reloads at "/" so the desktop navigation guard allows it.
+    window.history.pushState(null, "", "/settings");
+    const back = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent === "Back to threads",
+    );
+    act(() => back?.click());
+    expect(document.location.pathname).toBe("/");
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(assign).not.toHaveBeenCalled();
+    act(() => root.unmount());
+
+    // A minute later, an import error that reaches React reloads by itself.
+    sessionStorage.setItem(
+      "cloudroom:chunk-reload",
+      String(Date.now() - 60_000),
+    );
+    root = await show();
+    expect(reload).toHaveBeenCalledTimes(3);
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
   });
 });

@@ -25,7 +25,7 @@ import { beginProjectDeletion } from "../../src/services/projects/project-deleti
 import { availableModelFixture } from "../helpers/available-models.js";
 import { registerProviderHostRpcResponder } from "../helpers/host-rpc.js";
 import { seedEnvironment, seedEvent, seedHostSession, seedPrimaryHost, seedProjectWithSource, seedThread, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
-import { turnScope } from "@cloudroom/domain";
+import { THREAD_HARNESS_SWITCH_OPERATION, threadScope, turnScope } from "@cloudroom/domain";
 import { archiveThread, unarchiveThread, createThread, listQueuedThreadMessages, getThread, setProjectGitRemoteUrlIfMissing, upsertProjectExecutionDefaults, events, cloudroomThreads, cloudroomCommands } from "@cloudroom/db";
 
 /** The app tags each prompt, steer, edit and rewind with its install (#237): `tagged` names one, `untagged` reads one. */
@@ -216,12 +216,12 @@ it.each(["pi", "codex"])("recovers an idle %s stream without sending messages or
     const beforeReconnect = streams.length;
     streams.at(-1)!.destroy();
     await expect.poll(() => streams.length, { timeout: 5000 }).toBeGreaterThan(beforeReconnect);
-    expect(await status()).toMatchObject({ error: expect.stringContaining(rejectionMessage), reconnecting: false });
+    await poll().toMatchObject({ error: expect.stringContaining(rejectionMessage), reconnecting: false });
     expect(cursors.at(-1)).toBe(1);
     expect(posts).toBe(1);
     service.stop(); service.start();
     await expect.poll(() => streams.length, { timeout: 5000 }).toBeGreaterThan(beforeReconnect + 1);
-    expect(await status()).toMatchObject({ error: expect.stringContaining(rejectionMessage), reconnecting: false });
+    await poll().toMatchObject({ error: expect.stringContaining(rejectionMessage), reconnecting: false });
     expect(posts).toBe(1);
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ threadId: thread.id, phase: "stream", networkCode: "UND_ERR_SOCKET" }), "Cloudroom connection state changed");
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ phase: "replay", errorType: "ZodError" }), "Cloudroom connection state changed");
@@ -601,7 +601,12 @@ it.each([true, false, null])("starts without copying local files or waiting for 
   let starts = 0;
   const paths: string[] = [];
   let requestText = "";
-  const setup = vi.spyOn(sync, "setupSync").mockRejectedValue(new Error("Sync is broken"));
+  let markSetupCalled!: () => void;
+  const setupCalled = new Promise<void>((resolve) => { markSetupCalled = resolve; });
+  const setup = vi.spyOn(sync, "setupSync").mockImplementation(async () => {
+    markSetupCalled();
+    throw new Error("Sync is broken");
+  });
   const core = createServer(async (req, res) => {
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (!available) return json({}, 503);
@@ -664,13 +669,14 @@ it.each([true, false, null])("starts without copying local files or waiting for 
     expect(requestText).not.toContain("SECRET-URL-CANARY");
     expect(requestText).not.toContain("github.com/example/project");
     expect(JSON.parse(originalMessage!.data).input[0].text).toBe("Keep my message");
+    await setupCalled;
     expect(setup).toHaveBeenCalled();
     expect(listQueuedCommands(harness, "workspace.status")).toHaveLength(0);
   } finally {
     setup.mockRestore();
     service.stop(); core.closeAllConnections(); await new Promise<void>((resolve) => core.close(() => resolve())); await harness.cleanup();
   }
-});
+}, 20000);
 
 // #337: the plan's first request drops. #1040: the sandbox answers only after both of the plan's first tries timed out,
 // so it is planned again once the thread's stream connects.
@@ -2544,6 +2550,96 @@ it("emits a classified turn.failed event for live Cloud plan limits after storin
     expect(emitted).toHaveLength(1);
   } finally {
     setPluginThreadEventEmitter(undefined);
+    await harness.cleanup();
+  }
+});
+
+it("rewinds a Cloud ACP turn without a saved checkpoint by falling back to turn/input/accepted", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  const records: object[] = [];
+  const streams = new Set<ServerResponse>();
+  const commands: { url?: string; request_id?: string; before?: string; replacement?: { request_id: string; text: string } }[] = [];
+  const sid = "cr_acp_edit";
+  const record = (kind: string, data: object) => {
+    const value = { sequence: records.length + 1, timestamp_ms: 1700000000000 + records.length, session_id: sid, kind, data };
+    records.push(value);
+    for (const stream of streams) stream.write(`id: ${value.sequence}\nevent: record\ndata: ${JSON.stringify(value)}\n\n`);
+  };
+  const core = createServer(async (req, res) => {
+    const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url === "/v1/health") return json({});
+    if (req.url?.startsWith("/v1/capabilities")) return json({
+      version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true,
+      structured_prompt: true, attachments: true, steer: true, rewind: true, compact: true,
+      harnesses: [{ id: "antigravity", model: "gemini-4-neon", reasoning_levels: ["high"], models: [{ model: "gemini-4-neon", reasoning_levels: ["high"] }], steer: true, compact: true, rewind: true }],
+    });
+    if (req.url === "/v1/ready") return json({ ready: true });
+    if (req.method === "GET" && req.url === `/v1/sessions/${sid}`) {
+      return json({ session: { session_id: sid, harness: "antigravity", state: "idle", native_id: "agy-native-1", current_request: null, last_sequence: records.length, queue: [], receipts: {} } });
+    }
+    if (req.url?.includes("/stream?")) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const after = Number(new URL(req.url, "http://fixture").searchParams.get("after"));
+      for (const [index, value] of records.entries()) if (index + 1 > after) res.write(`id: ${index + 1}\nevent: record\ndata: ${JSON.stringify(value)}\n\n`);
+      res.flushHeaders(); streams.add(res); res.on("close", () => streams.delete(res)); return;
+    }
+    let text = ""; for await (const chunk of req) text += chunk;
+    const body = text ? JSON.parse(text) : {};
+    commands.push({ url: req.url, ...body });
+    if (req.url === "/v1/sessions") {
+      record("native_identity", { id: "agy-native-1" });
+      record("state", { state: "idle" });
+      return json({ session_id: sid, receipt: { request_id: body.request_id, command: "start", state: "completed", input: {} }, saving: {} }, 202);
+    }
+    const commandName = String(req.url).endsWith("/prompts") ? "prompt" : String(req.url).split("/").pop() ?? "unknown";
+    const receipt = { request_id: body.request_id, command: commandName, state: "accepted", input: body };
+    record("receipt", receipt);
+    if (commandName === "prompt") {
+      // Intentionally omit `checkpoint` to cover older ACP turns created before turn checkpoints.
+      record("state", { state: "starting_turn", request_id: body.request_id });
+      record("state", { state: "running", request_id: body.request_id });
+      record("receipt", { ...receipt, state: "completed" });
+      record("state", { state: "idle" });
+    }
+    return json({ session_id: sid, receipt, saving: {} }, 202);
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address(); if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  const url = `http://127.0.0.1:${address.port}`;
+  const reqApi = (path: string, body: unknown) => harness.app.request(`/api/v1${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  try {
+    await service.configure({ url, token: "x".repeat(40), projectId: project.id });
+    const created = await reqApi("/threads", { requestId: "acp-start", origin: "app", projectId: project.id, providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "high", executionTarget: "cloud", environment: { type: "project-default" }, input: [{ type: "text", text: "original acp", mentions: [] }] });
+    expect(created.status, await created.clone().text()).toBe(201);
+    const thread = await created.json() as { id: string };
+    await expect.poll(() => harness.db.select().from(events).all().filter((e) => e.threadId === thread.id).map((e) => e.type)).toContain("turn/completed");
+    const requested = harness.db.select().from(events).all().find((e) => e.threadId === thread.id && e.type === "client/turn/requested");
+    const editPromise = reqApi(`/threads/${thread.id}/edit-message`, { operationId: "acp-edit-1", expectedRequestSequence: requested?.sequence, input: [{ type: "text", text: "edited acp", mentions: [] }] });
+    await expect.poll(() => commands.some((item) => item.url?.endsWith("/rewind"))).toBe(true);
+    const rewind = commands.find((item) => item.url?.endsWith("/rewind"))!;
+    expect(rewind.before).toBe(`first_${thread.id}`);
+    expect(rewind.replacement?.text).toBe("edited acp");
+    record("rewind", { id: "agy-native-2", request_id: rewind.request_id, before: rewind.before, replacement: { request_id: rewind.replacement!.request_id, input: rewind.replacement } });
+    record("state", { state: "starting_turn", request_id: rewind.replacement!.request_id });
+    record("state", { state: "idle" });
+    expect((await editPromise).status).toBe(200);
+    await expect.poll(() => getThread(harness.db, thread.id)?.status).toBe("idle");
+    await expect.poll(() => harness.db.select().from(events).all().filter((e) => e.threadId === thread.id && e.type === "client/turn/requested").map((e) => JSON.parse(e.data).input[0].text)).toEqual(["edited acp"]);
+    // A message before a completed harness switch cannot be rewound in the new Cloud session.
+    const threadEvents = harness.db.select().from(events).all().filter((e) => e.threadId === thread.id);
+    const editedRequested = threadEvents.find((e) => e.type === "client/turn/requested");
+    const nextSequence = Math.max(...threadEvents.map((e) => e.sequence)) + 1;
+    seedEvent(harness.deps, { threadId: thread.id, sequence: nextSequence, type: "system/operation", scope: threadScope(), data: { operation: THREAD_HARNESS_SWITCH_OPERATION, status: "completed", message: "Switched harness", operationId: "switch-1" } });
+    const rejected = await reqApi(`/threads/${thread.id}/edit-message`, { operationId: "acp-edit-before-switch", expectedRequestSequence: editedRequested?.sequence, input: [{ type: "text", text: "nope", mentions: [] }] });
+    expect(rejected.status).toBe(409);
+    expect(await rejected.text()).toContain("harness switch");
+  } finally {
+    service.stop();
+    for (const stream of streams) stream.destroy();
+    core.close();
     await harness.cleanup();
   }
 });

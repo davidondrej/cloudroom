@@ -130,6 +130,63 @@ describe("thread event appends", () => {
     }
   });
 
+  it("classifies a standalone /compact auto-target turn as manual compaction", async () => {
+    const { environment, harness, thread } =
+      await createThreadEventTestContext();
+    try {
+      harness.db
+        .update(threads)
+        .set({ status: "active" })
+        .where(eq(threads.id, thread.id))
+        .run();
+      const turnId = "turn-compact";
+      const providerThreadId = "provider-thread-compact";
+      const compactRequest = appendClientTurnEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        type: "client/turn/requested",
+        input: createStandaloneBuiltinCompactCommandInput(),
+        target: { kind: "auto", expectedTurnId: null },
+        execution: {
+          model: "gpt-5",
+          reasoningLevel: "medium",
+          permissionMode: "full",
+          serviceTier: "default",
+          source: "client/turn/requested",
+        },
+        initiator: "user",
+        senderThreadId: null,
+        requestMethod: "turn/start",
+        source: "tell",
+      });
+      appendThreadEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        type: "turn/started",
+        scope: turnScope(turnId),
+        data: { providerThreadId },
+      });
+      appendThreadEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        type: "turn/input/accepted",
+        scope: turnScope(turnId),
+        data: {
+          providerThreadId,
+          clientRequestId: compactRequest.requestId,
+        },
+      });
+
+      const activeThread = getThread(harness.db, thread.id);
+      if (!activeThread) {
+        throw new Error("Expected active thread");
+      }
+      expect(isManualCompactionActive(harness.deps, activeThread)).toBe(true);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
   it("rejects direct turn-scoped appends before turn/started is stored", async () => {
     const { environment, harness, thread } =
       await createThreadEventTestContext();

@@ -779,7 +779,8 @@ impl Local {
                 session.native_cursor = record.data["cursor"].clone();
                 session.native_offset = session.native_cursor["offset"].as_u64().unwrap_or(0);
                 session.checkpoint = None;
-                session.tokens_restored = session.harness != runtime::Kind::Claude;
+                session.tokens_restored =
+                    matches!(session.harness, runtime::Kind::Codex | runtime::Kind::Pi);
                 session.rewind_request = None;
                 session.state = SessionState::Idle;
                 if let Some(request) = record.data["request_id"].as_str()

@@ -35,7 +35,6 @@
   },
   "devDependencies": {
     "@cloudroom/tsconfig": "workspace:*",
-    "@types/cross-spawn": "^6.0.6",
     "@types/node": "^22.0.0",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
     "vitest": "^4.1.1"

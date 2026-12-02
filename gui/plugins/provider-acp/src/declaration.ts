@@ -79,6 +79,7 @@ export function acpProviderDeclaration(
       : { experimental_resolvesNativeRoots: true }),
     experimental_bridgeOptions: {
       ...(agent.dialect === undefined ? {} : { acpDialect: agent.dialect }),
+      acpProviderId: agent.id,
       ...(agent.parameterizedModelPicker === true
         ? { parameterizedModelPicker: true }
         : {}),

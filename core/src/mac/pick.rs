@@ -158,10 +158,14 @@ fn online(mac: &Mac) -> Vec<(String, Option<String>, Option<String>)> {
 
 /// What the card says the agent wants to do.
 fn summary(run: &super::Run) -> (&'static str, String) {
-    let (kind, text) = match (&run.copy, run.computer_use) {
-        (Some(copy), _) => ("push", format!("{} → {}", copy.name, copy.to)),
-        (None, true) => ("computer_use", "control apps on the computer".to_owned()),
-        (None, false) => ("run", run.command.clone()),
+    let (kind, text) = match (&run.copy, run.computer_use, run.browser_setup) {
+        (Some(copy), _, _) => ("push", format!("{} → {}", copy.name, copy.to)),
+        (None, true, true) => (
+            "computer_use",
+            "set up background browser control on the computer".to_owned(),
+        ),
+        (None, true, false) => ("computer_use", "control apps on the computer".to_owned()),
+        (None, false, _) => ("run", run.command.clone()),
     };
     (
         kind,

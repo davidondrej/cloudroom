@@ -22,30 +22,14 @@
     // room:bundle-stats Vite plugin writes beside dist for the boot-payload
     // budget check. Without it a cache hit would leave CI checking a stale
     // file, or none at all.
-    // The docs' UI-anatomy manifest is the contract this test checks the real
-    // app components against, so a manifest edit must re-run it.
     "@cloudroom/app#generate:pwa-icons": { "cache": false },
     "@cloudroom/app#test": {
       "dependsOn": ["//#ensure-native-modules", "topo"],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/assets/room-logo.png",
-        "$TURBO_ROOT$/packages/plugin-api-map/src/anatomy-manifest.json",
         "$TURBO_ROOT$/vitest.shared.ts"
       ]
-    },
-    // The Plugin Guide's API inventory is checked against the SDK's committed
-    // declarations, so those files are inputs to this test.
-    "@cloudroom/plugin-api-map#test": {
-      "dependsOn": ["//#ensure-native-modules", "topo"],
-      "inputs": [
-        "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/apps/app/src/views/thread-detail/ThreadDetailView.tsx",
-        "$TURBO_ROOT$/vitest.shared.ts"
-      ]
-    },
-    "@cloudroom/plugin-api-map#scaffold:surface-entry": {
-      "cache": false
     },
     "@cloudroom/app#build": {
       "env": [
@@ -415,7 +399,11 @@
     },
     "@cloudroom/server#topo": {
       "dependsOn": ["^topo", "@cloudroom/server#generate:official-marketplace"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/../core/integrations/client/client.ts", "$TURBO_ROOT$/vitest.shared.ts"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/../core/integrations/client/client.ts",
+        "$TURBO_ROOT$/vitest.shared.ts"
+      ]
     },
     // The SDK imports Core's Command Guard, so every task that resolves the SDK's
     // sources hashes it.
@@ -499,11 +487,18 @@
     },
     "@cloudroom/server#typecheck": {
       "dependsOn": ["topo"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/host-daemon/src/**", "$TURBO_ROOT$/plugins/drafts/server.ts"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/apps/host-daemon/src/**",
+        "$TURBO_ROOT$/plugins/drafts/server.ts"
+      ]
     },
     "@cloudroom/plugin-build#typecheck": {
       "dependsOn": ["topo"],
-      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/packages/room-runtime/package.json"]
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/room-runtime/package.json"
+      ]
     },
     "@cloudroom/scripts#typecheck": {
       "dependsOn": ["topo"],
@@ -575,26 +570,6 @@
         "$TURBO_ROOT$/apps/server/src/services/plugins/builtin-registry.ts",
         "$TURBO_ROOT$/vitest.shared.ts"
       ]
-    },
-    "@cloudroom/provider-parity#test": {
-      "dependsOn": ["//#ensure-native-modules", "topo"],
-      "inputs": [
-        "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/plugins/provider-acp/package.json",
-        "$TURBO_ROOT$/plugins/provider-acp/src/**",
-        "$TURBO_ROOT$/plugins/provider-acp/tsconfig.json",
-        "$TURBO_ROOT$/plugins/provider-claude-code/package.json",
-        "$TURBO_ROOT$/plugins/provider-claude-code/src/**",
-        "$TURBO_ROOT$/plugins/provider-claude-code/tsconfig.json",
-        "$TURBO_ROOT$/plugins/provider-codex/package.json",
-        "$TURBO_ROOT$/plugins/provider-codex/src/**",
-        "$TURBO_ROOT$/plugins/provider-codex/tsconfig.json",
-        "$TURBO_ROOT$/plugins/provider-pi/package.json",
-        "$TURBO_ROOT$/plugins/provider-pi/src/**",
-        "$TURBO_ROOT$/plugins/provider-pi/tsconfig.json",
-        "$TURBO_ROOT$/vitest.shared.ts"
-      ],
-      "passThroughEnv": ["UPDATE_PARITY_ROW_COUNTS"]
     },
     "test": {
       "dependsOn": ["//#ensure-native-modules", "topo"],
@@ -839,9 +814,6 @@
     "room-plugin-composer-customization#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
-    "room-plugin-plugin-api-docs#typecheck": {
-      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
-    },
     "room-plugin-echo-provider#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
@@ -864,6 +836,9 @@
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     "room-plugin-accounts#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
+    "room-plugin-auto-compact#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     "room-plugin-automations#typecheck": {
@@ -921,9 +896,6 @@
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     "room-plugin-pdf-preview#typecheck": {
-      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
-    },
-    "room-plugin-plugin-api-tester#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
     "room-plugin-provider-acp#typecheck": {

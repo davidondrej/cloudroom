@@ -4,9 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createConnection,
+  eventIdTime,
+  events,
   migrate,
   getAppSettings,
+  projects,
   setAppSettings,
+  threads,
 } from "@cloudroom/db";
 import { defaultAppSettings } from "@cloudroom/domain";
 import { HOST_DAEMON_EXIT_FILE } from "@cloudroom/config/child-process-exit";
@@ -17,7 +21,7 @@ import {
   seedThreadFixture,
   seedThreadRuntimeState,
 } from "../helpers/seed.js";
-import { withTestHarness } from "../helpers/test-app.js";
+import { createTestDb, withTestHarness } from "../helpers/test-app.js";
 import { DEFAULTS } from "@cloudroom/config/defaults";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -30,6 +34,8 @@ import {
   runWithTelemetryAppSurface,
 } from "../../src/services/system/telemetry.js";
 import { createProviderRegistryService } from "../../src/services/providers/provider-registry.js";
+import { localTokenUse } from "../../src/services/system/token-telemetry.js";
+import { eq } from "drizzle-orm";
 
 function createTestLogger() {
   return {
@@ -607,4 +613,28 @@ describe("telemetry service", () => {
       db.$client.close();
     }
   });
+});
+
+// Hourly token counts (#3252): only threads with token events written since the last send are read; the rest keep
+// their saved state, and their use counts once they write again.
+it("reads only Local threads with token events written since the last send", () => {
+  const db = createTestDb(), hour = 3_600_000, now = Date.UTC(2026, 11, 1, 12);
+  db.insert(projects).values({ id: "proj_1", name: "p", createdAt: 1, updatedAt: 1 } as never).run();
+  for (const id of ["thr_idle", "thr_busy", "thr_gone"])
+    db.insert(threads).values({ id, projectId: "proj_1", providerId: "claude-code", status: "idle", latestAttentionAt: 1, createdAt: 1, updatedAt: 1 } as never).run();
+  // The event ID carries when the row was written; `at` is the event's own time.
+  const reading = (threadId: string, sequence: number, at: number, outputTokens: number, written = at) => db.insert(events).values({ id: `${eventIdTime(written)}${threadId}${sequence}`,
+    threadId, scopeKind: "thread", sequence, type: "thread/tokenUsage/updated", data: JSON.stringify({ tokenUsage: { total: { inputTokens: 0, outputTokens } } }), createdAt: at } as never).run();
+  const output = (use: { output: number }[]) => use.reduce((sum, row) => sum + row.output, 0);
+  for (const id of ["thr_idle", "thr_busy", "thr_gone"]) reading(id, 1, now - 3 * hour, 100);
+  const first = localTokenUse(db, null, now);
+  expect(output(first.use)).toBe(300);
+  reading("thr_busy", 2, now + 10_000, 150, now - 30 * 60_000); // written after the send by a clock 30 minutes behind
+  reading("thr_idle", 2, now + 10_000, 130, now - 2 * hour); // too early for the hourly read to find
+  db.update(threads).set({ deletedAt: now }).where(eq(threads.id, "thr_gone")).run();
+  const second = localTokenUse(db, first.state, now + hour);
+  expect(output(second.use)).toBe(50);
+  expect(second.state.threads).toEqual({ thr_idle: first.state.threads.thr_idle, thr_busy: expect.objectContaining({ seq: 2 }) });
+  reading("thr_idle", 3, now + hour + 10_000, 160);
+  expect(output(localTokenUse(db, second.state, now + 2 * hour).use)).toBe(60);
 });

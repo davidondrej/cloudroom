@@ -198,7 +198,7 @@ function BrowserControlSection({
         <div className="flex min-w-0 items-center gap-2">
           <BrowserBadgeIcon />
           <span className="truncate text-sm font-medium text-foreground">
-            Browser control · {browserControl.browserName}
+            <span>Browser control</span> · {browserControl.browserName}
           </span>
           {browserControl.isDefault ? (
             <span
@@ -298,7 +298,7 @@ function BrowserControlSection({
               <StatusDot state={debugOk ? "ok" : debugUnknown ? "unknown" : "warn"} />
               <span className="min-w-0">
                 <span className="font-medium text-foreground">
-                  {browserControl.shortName} remote debugging
+                  Remote debugging
                 </span>{" "}
                 <span
                   className="text-xs"
@@ -307,10 +307,10 @@ function BrowserControlSection({
                   }}
                 >
                   {debugOk
-                    ? "On · ready for background tabs"
+                    ? `On in ${browserControl.shortName} · ready for background tabs`
                     : debugUnknown
-                      ? `Unknown until Full Disk Access is on · tick Allow at ${browserControl.inspectUrl}`
-                      : `Off · tick Allow at ${browserControl.inspectUrl}`}
+                      ? `Unknown in ${browserControl.shortName} until Full Disk Access is on · tick Allow at ${browserControl.inspectUrl}`
+                      : `Off in ${browserControl.shortName} · tick Allow at ${browserControl.inspectUrl}`}
                 </span>
               </span>
             </div>
@@ -543,6 +543,13 @@ function ComputerUseSettings() {
   }, [rpc]);
   if (!settings) return <p className="text-sm text-muted-foreground">{error ?? "Loading…"}</p>;
   const status = settings.status;
+  if (status?.platform === "win32") {
+    return (
+      <p className="text-sm text-muted-foreground">
+        Desktop app control is available on macOS and Linux. Background browser control works on Windows below.
+      </p>
+    );
+  }
   return (
     <div className="space-y-5">
       <p className="text-sm text-muted-foreground">
@@ -561,16 +568,6 @@ function ComputerUseSettings() {
             <Button size="sm" variant="ghost" onClick={() => void load(rpc.call("restart", null))}>
               Restart driver
             </Button>
-          ) : null}
-          {status.browserControl ? (
-            <div style={{ borderTop: "1px solid var(--border)", paddingTop: 16, marginTop: 8 }}>
-              <BrowserControlSection
-                browserControl={status.browserControl}
-                platform={status.platform}
-                showCliHint
-                onSettings={setSettings}
-              />
-            </div>
           ) : null}
         </div>
       ) : (
@@ -597,8 +594,50 @@ function ComputerUseSettings() {
   );
 }
 
+function BrowserControlSettings() {
+  const rpc = useRpc<typeof rpcContract>();
+  const [settings, setSettings] = useState<Settings | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = () => {
+      void rpc.call("getSettings", null).then(
+        (next) => {
+          if (!cancelled) setSettings(next);
+        },
+        () => {},
+      );
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [rpc]);
+  const bc = settings?.status?.browserControl;
+  if (!bc) return null;
+  return (
+    <div
+      style={{
+        borderRadius: 10,
+        background: "var(--surface-recessed, var(--card))",
+        border: "1px solid var(--border)",
+        padding: "14px 16px",
+      }}
+    >
+      <BrowserControlSection
+        browserControl={bc}
+        platform={settings.status!.platform}
+        showCliHint
+        onSettings={setSettings}
+      />
+    </div>
+  );
+}
+
 export default definePluginApp((app) => {
   app.slots.pendingInteraction({ id: APPROVAL_RENDERER_ID, component: ApprovalCard });
   app.slots.pendingInteraction({ id: BROWSER_SETUP_RENDERER_ID, component: BrowserSetupCard });
   app.slots.settingsSection({ id: "configuration", component: ComputerUseSettings });
+  app.slots.settingsSection({ id: "browser-control", component: BrowserControlSettings });
 });

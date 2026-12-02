@@ -4,6 +4,7 @@ import { z } from "zod";
 import { cloudroomCommands, cloudroomThreads } from "@cloudroom/db";
 import {
   COMPUTER,
+  DIRECTOR_PLUGIN_ID,
   rawThreadIdSchema,
   reasoningLevelSchema,
   serviceTierSchema,
@@ -128,20 +129,24 @@ export class CloudChildren {
 
   private async saveLabel(threadId: string, change: LabelChange, parent?: string | null): Promise<boolean | null> {
     const saved = binding(this.rt.host.db, threadId), thread = this.rt.host.getThread(threadId);
-    if (!saved?.sessionId || !thread || sandboxThread(saved.coreUrl) !== threadId) return null;
+    if (!saved || (!saved.sessionId && change !== "pin") || !thread || sandboxThread(saved.coreUrl) !== threadId) return null;
+    const pinnedAt = thread.pinnedAt ? new Date(thread.pinnedAt).toISOString() : null;
     const full = {
       title: thread.title ?? thread.titleFallback ?? null,
       project_name: this.rt.host.getProject(thread.projectId)?.name ?? null,
       project: thread.projectId,
-      session: saved.sessionId,
+      ...(saved.sessionId ? { session: saved.sessionId } : {}),
       harness: thread.providerId,
       model: thread.modelOverride ?? saved.model,
+      pinned_at: pinnedAt,
+      ...(thread.visibility === "hidden" && thread.originPluginId === DIRECTOR_PLUGIN_ID ? { hidden: true } : {}),
       // The website's link is the truth for a child it started: only a move changes it (ADR 20261104-015709).
       ...(parent === undefined && saved.startRequestId?.startsWith(WEBSITE_CHILD) ? {} : { parent: this.linkParent(saved, parent === undefined ? thread.parentThreadId ?? null : parent) }),
     };
     // Unknown (a website blip) never means an older website: a whole label would undo newer changes made elsewhere.
     const lists = change === "switch" ? false : await this.rt.sandboxes.followsThreads();
     if (lists === null) throw new CloudroomError("Cloudroom didn't answer. The change is sent again later.");
+    if (change === "pin" && !lists) return null;
     const label = lists ? { v: 2 as const, ...Object.fromEntries(Object.entries(full).filter(([field]) => LABEL_FIELDS[change].includes(field))) } : full;
     if (Object.keys(label).length === 1) return null;
     const key = JSON.stringify(label);
@@ -151,6 +156,7 @@ export class CloudChildren {
     // A move is the only label that may take a child the website started out from under its parent (ADR 20261104-015709).
     const stored = await this.rt.sandboxes.label(threadId, parent === undefined ? label : { ...label, moved: true });
     entry.labelKey = key;
+    if (change === "pin" && stored) void this.rt.sync.notePin(threadId, pinnedAt);
     return stored;
   }
 
@@ -637,7 +643,7 @@ export class CloudChildren {
       // A slow check can outlast Core's wait: nothing is read or sent for a request it gave up on.
       if (!await live()) return;
       if (request.action === "search") answer = { output: searchAnswer(this.rt.host.localThreads(request.search, request.archived, SEARCH_LIMIT + 1)) };
-      else if (!held || held.id === parent.threadId) throw new ApiError(404, "thread_not_found", held ? "That is this thread: its chat is already in your context." : "No Local or Cloud thread of this user has this ID.");
+      else if (!held || held.id === parent.threadId) throw new ApiError(404, "thread_not_found", held ? "That is this thread: its chat is already in your context." : "No Local or Cloud thread of this user has this ID on the computers that answered. A Local thread on another computer that is off can't be reached until it is back on.");
       else if (request.action === "read") { const { messages, cut } = this.rt.host.recentMessages(held.id, THREAD_MESSAGES); answer = { output: chatAnswer(held, messages, cut, request.all) }; }
       else {
         // A tell sent again under its request ID (`--request-id`) gets the first answer and is delivered once.
@@ -659,10 +665,14 @@ export class CloudChildren {
     if (sandbox && target && sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "") === sandbox) return null;
     // Up its own tree (its parent and the threads under it) needs no Thread access, as on the website. A tell there
     // always works; a read still needs every key, since that parent may hold them (ADR 0342).
-    const up = this.rt.host.getThread(caller.threadId)?.parentThreadId;
+    // The user's own Cloud Director thread is also allowed to read and unblock Local threads (ADR 20261201-155723),
+    // while still requiring full sandbox keys (`keys === null`).
+    const callerThread = this.rt.host.getThread(caller.threadId);
+    const isDirector = Boolean(callerThread && callerThread.originPluginId === DIRECTOR_PLUGIN_ID && callerThread.visibility === "hidden" && callerThread.parentThreadId === null);
+    const up = callerThread?.parentThreadId;
     const tree = Boolean(up && target && (target.id === up || target.parentThreadId === up));
     if (tree && action === "tell") return null;
-    const [setting, keys] = await Promise.all([tree ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }), this.rt.keyList(caller.threadId, caller).catch(() => undefined)]);
+    const [setting, keys] = await Promise.all([tree || isDirector ? { level: "full" } : this.rt.sandboxes.threadAccess({ action: "get" }), this.rt.keyList(caller.threadId, caller).catch(() => undefined)]);
     return accessRefusal(threadAccessSettingSchema.parse(setting).level, action, keys);
   }
 
@@ -679,10 +689,10 @@ export class CloudChildren {
 
   private async tellOther(sender: string, target: Thread, text: string, id: string) {
     if (target.archivedAt) throw new ApiError(409, "thread_archived", "That thread is archived: agents can read it, not message it.");
-    let state = "queued";
-    if (target.executionTarget === "local") state = await this.rt.host.tellLocal(target, text, sender);
+    let sent: { state: string; status?: string } = { state: "queued" };
+    if (target.executionTarget === "local") sent = await this.rt.host.tellLocal(target, text, sender);
     else this.queuePrompt(target.id, id, `[message from thread:${sender}]\n\n${text}`, sender);
-    return { id: target.id, state, note: `Sent. It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
+    return { id: target.id, state: sent.state, note: `${sent.status ?? "Sent."} It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
   }
 
   /** True when Core confirmed the child. A refusal is final; a network error is retried briefly. */

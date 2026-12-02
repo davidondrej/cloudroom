@@ -85,7 +85,10 @@ function countInotifyWatches(): number {
   return count;
 }
 
-async function measureWorkspaceRootWatch(root: string): Promise<{
+async function measureWorkspaceRootWatch(
+  root: string,
+  dataDir?: string,
+): Promise<{
   ignore: string[] | undefined;
   watches: number;
 }> {
@@ -102,6 +105,7 @@ async function measureWorkspaceRootWatch(root: string): Promise<{
     ready = resolve;
   });
   const stop = watchWorkspaceStatus(root, {
+    dataDir,
     onChange: () => undefined,
     onReady: () => ready(),
     onWatchError: () => undefined,
@@ -158,6 +162,33 @@ describe.skipIf(process.platform !== "linux")(
         expect(ignore).not.toContain(".git");
         expect(ignore).toContain("**/node_modules/**");
         expect(watches).toBeLessThan(MAX_EXPECTED_WATCHES);
+      },
+      TEST_TIMEOUT_MS,
+    );
+
+    it(
+      "does not watch the Cloudroom data directory nested under a root (#3167)",
+      async () => {
+        const { root } = await buildUmbrellaRoot({
+          gitRoot: false,
+          nestedRepos: 0,
+        });
+        const dataDir = path.join(root, ".gui-cloudroom");
+        for (let i = 0; i < MAX_EXPECTED_WATCHES; i += 1) {
+          await fs.mkdir(path.join(dataDir, "threads", `thread-${i}`), {
+            recursive: true,
+          });
+        }
+        const nested = await measureWorkspaceRootWatch(root, dataDir);
+        expect(nested.ignore).toContain(".gui-cloudroom");
+        expect(nested.watches).toBeLessThan(MAX_EXPECTED_WATCHES);
+        const globNamed = await measureWorkspaceRootWatch(
+          root,
+          path.join(root, "data [dev]"),
+        );
+        expect(globNamed.ignore).not.toContain("data [dev]");
+        const outside = await measureWorkspaceRootWatch(root, os.tmpdir());
+        expect(outside.ignore).toEqual(nested.ignore?.slice(0, -1));
       },
       TEST_TIMEOUT_MS,
     );

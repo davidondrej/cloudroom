@@ -68,7 +68,10 @@ import {
   ensureRoomCliShim,
   resolveBundledRoomCliPath,
 } from "./room-cli-shim.js";
-import { ensureLinuxDesktopEntry } from "./linux-desktop-entry.js";
+import {
+  ensureLinuxDesktopEntry,
+  setLinuxAutostartEntry,
+} from "./linux-desktop-entry.js";
 import {
   resolveRoomAppProcessRuntime,
   type RoomAppProcess,
@@ -216,6 +219,7 @@ import {
   ROOM_DESKTOP_INSTALL_UPDATE_CHANNEL,
   ROOM_DESKTOP_MOVE_TO_APPLICATIONS_CHANNEL,
   ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+  ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL,
   ROOM_DESKTOP_SET_THEME_CHANNEL,
   ROOM_DESKTOP_FOCUS_WINDOW_CHANNEL,
   ROOM_DESKTOP_SET_BADGE_COUNT_CHANNEL,
@@ -410,6 +414,7 @@ let currentAppKeybindings: AppKeybindings = [];
 let currentApplicationMenuAccelerators = DEFAULT_APPLICATION_MENU_ACCELERATORS;
 let desktopUpdateService: DesktopUpdateService | null = null;
 let desktopAutoUpdateService: DesktopAutoUpdateService | null = null;
+let openAtLoginState: boolean | undefined;
 let idleInstall: ReturnType<typeof startIdleInstall> | null = null;
 let macVitals: RoomDesktopVitals | undefined;
 let currentRuntime: DesktopRuntime | null = null;
@@ -598,6 +603,7 @@ function getCurrentDesktopInfo(): RoomDesktopInfo | null {
     ...info,
     computers: describeComputers(),
     ...(updateNeedsMove ? { installNeedsMove: true } : {}),
+    ...(openAtLoginState !== undefined ? { openAtLogin: openAtLoginState } : {}),
     serverDaemonLogsAvailable: shouldEnableServerDaemonLogsMenu(),
     ...(macVitals ? { vitals: macVitals } : {}),
   };
@@ -1492,7 +1498,13 @@ async function retryStartup(): Promise<void> {
 }
 
 /** `useThisMac`: the chosen Mac can't be reached and the user picked "Use this Mac", so show this Mac without trying it. */
-async function applyServerTarget({ useThisMac = false }: { useThisMac?: boolean } = {}): Promise<void> {
+async function applyServerTarget({
+  useThisMac = false,
+  preopened,
+}: {
+  useThisMac?: boolean;
+  preopened?: { handle: string; opened: OpenedComputer };
+} = {}): Promise<void> {
   startupRetryUrl = null;
   desktopBrowserBrokerClient?.reconnect();
   if (serverTargetStore === null) {
@@ -1520,7 +1532,12 @@ async function applyServerTarget({ useThisMac = false }: { useThisMac?: boolean 
         `[desktop] ${target.server.name} was a getbb.app address, which no longer works — opening ${BUILTIN_SERVER_NAME}`,
       );
       await serverTargetStore.setTarget("builtin");
-    } else if (!useThisMac && (await openOtherMac(target.server.handle, isCurrent))) {
+    } else if (
+      !useThisMac &&
+      (preopened?.handle === target.server.handle
+        ? await loadOtherMac(target.server.handle, preopened.opened, isCurrent)
+        : await openOtherMac(target.server.handle, isCurrent))
+    ) {
       refreshApplicationMenu();
       return;
     } else {
@@ -1654,7 +1671,7 @@ async function returnToPickedMac(handle: string): Promise<void> {
     const opened = await openOnRelay(handle);
     if (!opened.ok || computerFallback?.handle !== handle || computerFallback.chosen) return;
     desktopLogger.info(`[desktop] ${computerFallback.name} is back — showing it again`);
-    await applyServerTarget();
+    await applyServerTarget({ preopened: { handle, opened: opened.value } });
     // Back on this Mac: the page didn't load. The Switch toast takes over, so this Mac reloads at most once.
     if (computerFallback !== null) computerFallback = { ...computerFallback, chosen: true };
   } finally {
@@ -2385,6 +2402,60 @@ async function moveToApplications(): Promise<boolean> {
   return moved;
 }
 
+const isMacOrWin = process.platform === "darwin" || process.platform === "win32";
+const openAtLoginFile = (userDataPath: string) => join(userDataPath, "open-at-login");
+
+async function applyOpenAtLoginToOs(enabled: boolean, appImagePath: string): Promise<void> {
+  if (isMacOrWin) {
+    if (!updateNeedsMove) app.setLoginItemSettings({ openAtLogin: enabled });
+    return;
+  }
+  await setLinuxAutostartEntry({
+    appImagePath,
+    applicationName: DESKTOP_RELEASE_INFO.applicationName,
+    configHome: process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"),
+    dataHome: process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share"),
+    desktopName: process.env.CHROME_DESKTOP,
+    enabled,
+  });
+}
+
+async function initOpenAtLogin(userDataPath: string, appImagePath: string): Promise<void> {
+  if (!app.isPackaged || DESKTOP_RELEASE_INFO.channel !== "latest" || (!isMacOrWin && appImagePath.length === 0)) return;
+  const saved = await readFile(openAtLoginFile(userDataPath), "utf8").then((t) => t.trim(), () => null);
+  try {
+    if (saved === null) {
+      await applyOpenAtLoginToOs(true, appImagePath);
+      if (!updateNeedsMove) await writeFile(openAtLoginFile(userDataPath), "1", "utf8");
+      openAtLoginState = true;
+    } else if (isMacOrWin) {
+      openAtLoginState = updateNeedsMove ? saved === "1" : app.getLoginItemSettings().openAtLogin;
+    } else {
+      if (saved === "1") await applyOpenAtLoginToOs(true, appImagePath);
+      openAtLoginState = saved === "1";
+    }
+  } catch (error) {
+    desktopLogger.warn(`[desktop] Open at login init failed: ${error instanceof Error ? error.message : String(error)}`);
+    openAtLoginState = saved === "1";
+  }
+}
+
+async function setOpenAtLogin(enabled: boolean): Promise<boolean> {
+  if (openAtLoginState === undefined || desktopUserDataPath === null) return false;
+  const file = openAtLoginFile(desktopUserDataPath);
+  try {
+    await applyOpenAtLoginToOs(enabled, process.env.APPIMAGE?.trim() ?? "");
+    // On macOS before Move to Applications, clearing the file on re-enable lets the first run from /Applications register it.
+    if (updateNeedsMove && enabled) await rm(file, { force: true });
+    else await writeFile(file, enabled ? "1" : "0", "utf8");
+    openAtLoginState = enabled;
+  } catch (error) {
+    desktopLogger.warn(`[desktop] Open at login update failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  sendDesktopInfoChanged();
+  return openAtLoginState;
+}
+
 // Shares a check that is still running, so the Updates page's own check joins it if it starts before this one ends.
 async function checkForDesktopUpdates(): Promise<void> {
   await Promise.all([
@@ -2434,6 +2505,15 @@ function registerDesktopUpdateIpc(): void {
     if (!isPrivilegedAppSender(event)) return false;
     return moveToApplications();
   });
+  ipcMain.handle(
+    ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL,
+    async (event, payload: unknown) => {
+      if (!isPrivilegedAppSender(event) || typeof payload !== "boolean") {
+        return openAtLoginState ?? false;
+      }
+      return setOpenAtLogin(payload);
+    },
+  );
   ipcMain.on(ROOM_DESKTOP_SET_THEME_CHANNEL, (event, payload: unknown) => {
     if (!isPrivilegedAppSender(event)) return;
     const parsed = roomDesktopThemeSchema.safeParse(payload);
@@ -3006,6 +3086,17 @@ async function runDesktopApp(): Promise<void> {
     void desktopUpdateService?.checkAfterActive();
     void desktopAutoUpdateService?.checkAfterActive();
     refreshRemoteSystemConfig?.();
+    if (
+      openAtLoginState !== undefined &&
+      !updateNeedsMove &&
+      (process.platform === "darwin" || process.platform === "win32")
+    ) {
+      const current = app.getLoginItemSettings().openAtLogin;
+      if (current !== openAtLoginState) {
+        openAtLoginState = current;
+        sendDesktopInfoChanged();
+      }
+    }
   });
   app.on("browser-window-created", (_event, browserWindow) => {
     // Tests run on developers' Macs. Hide any window that shows anyway; preload-build.test.ts fails on this log line.
@@ -3160,6 +3251,8 @@ async function runDesktopApp(): Promise<void> {
         );
       });
   }
+
+  await initOpenAtLogin(userDataPath, appImagePath);
 
   if (hideWindowsForTests) {
     app.dock?.hide();

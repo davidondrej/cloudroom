@@ -10,35 +10,11 @@ import { runScriptProcess } from "../lib/process-helpers.js";
 import { runMainIfEntrypoint } from "../lib/script-entry.js";
 
 type RestartTarget = "both" | "host-daemon" | "server";
-type HostDaemonProtocolCompatibility = "compatible" | "mismatch" | "unknown";
 
-interface RestartTargetConfig {
-  filters: string[];
-  label: string;
-  services: string[];
-}
-
-interface RestartOutput {
-  write(text: string): void;
-}
-
-interface ResolveEffectiveRestartTargetOptions {
-  fetchFn?: typeof fetch;
-  hostDaemonLocalPort?: number;
-  output?: RestartOutput;
-}
-
-interface ResolveHostDaemonProtocolCompatibilityArgs {
-  fetchFn: typeof fetch;
-  hostDaemonLocalPort: number;
-}
-
-interface ReadRunningSupervisorPidArgs {
-  pidPath?: string;
-  serviceName: string;
-}
-
-const restartTargets: Record<RestartTarget, RestartTargetConfig> = {
+const TARGETS: Record<
+  RestartTarget,
+  { filters: string[]; label: string; services: string[] }
+> = {
   both: {
     filters: ["@cloudroom/server", "@cloudroom/host-daemon"],
     label: "server and host-daemon",
@@ -56,108 +32,83 @@ const restartTargets: Record<RestartTarget, RestartTargetConfig> = {
   },
 };
 
-export function parseTarget(value: string): RestartTarget {
-  if (value === "both" || value === "host-daemon" || value === "server") {
-    return value;
-  }
-
+export function parseTarget(raw: string): RestartTarget {
+  if (raw === "both" || raw === "host-daemon" || raw === "server") return raw;
   throw new Error('Expected one of: "both", "server", "host-daemon"');
 }
 
-async function resolveHostDaemonProtocolCompatibility({
-  fetchFn,
-  hostDaemonLocalPort,
-}: ResolveHostDaemonProtocolCompatibilityArgs): Promise<HostDaemonProtocolCompatibility> {
+async function daemonProtocolMatches(
+  fetchFn: typeof fetch,
+  port: number,
+): Promise<boolean | null> {
   try {
-    const response = await fetchFn(
-      `http://127.0.0.1:${hostDaemonLocalPort}/status`,
-    );
-    if (!response.ok) {
-      return "unknown";
-    }
-
-    const status = statusResponseSchema.safeParse(await response.json());
-    if (!status.success) {
-      return "mismatch";
-    }
-
-    return status.data.protocolVersion === HOST_DAEMON_PROTOCOL_VERSION
-      ? "compatible"
-      : "mismatch";
+    const res = await fetchFn(`http://127.0.0.1:${port}/status`);
+    if (!res.ok) return null;
+    const parsed = statusResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return false;
+    return parsed.data.protocolVersion === HOST_DAEMON_PROTOCOL_VERSION;
   } catch {
-    return "unknown";
+    return null;
   }
 }
 
 export async function resolveEffectiveRestartTarget(
   target: RestartTarget,
-  options: ResolveEffectiveRestartTargetOptions = {},
+  opts: {
+    fetchFn?: typeof fetch;
+    hostDaemonLocalPort?: number;
+    output?: { write(text: string): void };
+  } = {},
 ): Promise<RestartTarget> {
-  if (target !== "server") {
-    return target;
-  }
+  if (target !== "server") return target;
+  const matches = await daemonProtocolMatches(
+    opts.fetchFn ?? fetch,
+    opts.hostDaemonLocalPort ?? resolveDevHostDaemonPort(),
+  );
+  if (matches !== false) return target;
 
-  const compatibility = await resolveHostDaemonProtocolCompatibility({
-    fetchFn: options.fetchFn ?? fetch,
-    hostDaemonLocalPort:
-      options.hostDaemonLocalPort ?? resolveDevHostDaemonPort(),
-  });
-  if (compatibility !== "mismatch") {
-    return target;
-  }
-
-  (options.output ?? process.stdout).write(
-    `[dev] Host-daemon protocol differs from the rebuilt server; restarting host-daemon too.\n`,
+  (opts.output ?? process.stdout).write(
+    "[dev] Host-daemon protocol differs from the rebuilt server; restarting host-daemon too.\n",
   );
   return "both";
 }
 
-export async function readRunningSupervisorPid(
-  args: ReadRunningSupervisorPidArgs,
-): Promise<number> {
-  const pidPath = args.pidPath ?? resolveSupervisorPidPath(args.serviceName);
+export function readRunningSupervisorPid(opts: {
+  pidPath?: string;
+  serviceName: string;
+}): Promise<number> {
   return readRunningPid({
-    pidPath,
-    serviceName: args.serviceName,
+    pidPath: opts.pidPath ?? resolveSupervisorPidPath(opts.serviceName),
+    serviceName: opts.serviceName,
   });
 }
 
-async function runBuild(filters: string[]): Promise<boolean> {
-  const buildCommand = createTurboBuildCommand(filters);
-  const exitCode = await runScriptProcess({
-    args: buildCommand.args,
-    command: buildCommand.command,
+async function main(argv = process.argv.slice(2)): Promise<void> {
+  const target = await resolveEffectiveRestartTarget(
+    parseTarget(argv[0] ?? "both"),
+  );
+  const cfg = TARGETS[target];
+
+  const pids = new Map<string, number>();
+  for (const serviceName of cfg.services) {
+    pids.set(serviceName, await readRunningSupervisorPid({ serviceName }));
+  }
+
+  process.stdout.write(`[dev] Building ${cfg.label} before restart.\n`);
+  const build = createTurboBuildCommand(cfg.filters);
+  const code = await runScriptProcess({
+    command: build.command,
+    args: build.args,
     cwd: process.cwd(),
     env: process.env,
     stdio: "inherit",
   });
-  return exitCode === 0;
-}
-
-async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
-  const target = await resolveEffectiveRestartTarget(
-    parseTarget(argv[0] ?? "both"),
-  );
-  const targetConfig = restartTargets[target];
-  const supervisorPids = new Map<string, number>();
-
-  for (const serviceName of targetConfig.services) {
-    supervisorPids.set(
-      serviceName,
-      await readRunningSupervisorPid({ serviceName }),
-    );
-  }
-
-  process.stdout.write(
-    `[dev] Building ${targetConfig.label} before restart.\n`,
-  );
-  const buildSucceeded = await runBuild(targetConfig.filters);
-  if (!buildSucceeded) {
+  if (code !== 0) {
     process.exitCode = 1;
     return;
   }
 
-  for (const [serviceName, pid] of supervisorPids) {
+  for (const [serviceName, pid] of pids) {
     process.kill(pid, "SIGUSR1");
     process.stdout.write(`[dev] Requested ${serviceName} restart.\n`);
   }

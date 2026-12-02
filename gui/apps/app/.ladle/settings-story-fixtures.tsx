@@ -1,11 +1,15 @@
 import { useState, type ReactNode } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { PERSONAL_PROJECT_ID, type ProviderInfo } from "@cloudroom/domain";
+import type { ProviderCliStatusResponse } from "@cloudroom/host-daemon-contract";
 import type {
   SidebarBootstrapResponse,
   SystemVersionResponse,
 } from "@cloudroom/server-contract";
-import type { ProviderCliStatusResponse } from "@cloudroom/host-daemon-contract";
+import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
+import claudeCodeLogoUrl from "../../../plugins/provider-claude-code/icons/claude-code.svg";
+import codexLogoUrl from "../../../plugins/provider-codex/icons/codex.svg";
+import cursorLogoUrl from "../../../plugins/provider-acp/icons/cursor.svg";
 import {
   hostProviderCliStatusQueryKey,
   hostsQueryKey,
@@ -13,17 +17,16 @@ import {
   pluginMarketplacesQueryKey,
   sidebarNavigationQueryKey,
   systemConfigQueryKey,
+  systemMachineProvidersQueryKey,
   systemProvidersQueryKey,
   systemVersionQueryKey,
 } from "../src/hooks/queries/query-keys";
 import { createAppQueryClient } from "../src/lib/query-client";
 import { makeSystemConfig } from "../src/test/fixtures/system-config";
-import { systemMachineProvidersQueryKey } from "../src/hooks/queries/query-keys";
 import {
   MANUAL_MACHINE_PROVIDER,
   MODAL_MACHINE_PROVIDER,
 } from "./machine-story-fixtures";
-import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import {
   HOST_IDS,
   HOST_NAMES,
@@ -32,67 +35,47 @@ import {
   STORY_PROJECT_SOURCES,
   makeHost,
   makeProject,
-  makeThreadListEntry,
   makeProviderCliStatus,
+  makeThreadListEntry,
 } from "./story-fixtures";
-import codexLogoUrl from "../../../plugins/provider-codex/icons/codex.svg";
-import claudeCodeLogoUrl from "../../../plugins/provider-claude-code/icons/claude-code.svg";
-import cursorLogoUrl from "../../../plugins/provider-acp/icons/cursor.svg";
 
-const SETTINGS_STORY_NOW = Date.parse("2026-08-19T08:00:00.000Z");
+const NOW = Date.parse("2026-08-19T08:00:00.000Z");
+const DAY_MS = 86_400_000;
 
-const SETTINGS_STORY_PRIMARY_HOST = makeHost({
-  createdAt: SETTINGS_STORY_NOW - 45 * 24 * 60 * 60_000,
-  lastSeenAt: SETTINGS_STORY_NOW,
-});
-
-const SETTINGS_STORY_HOSTS = [
-  SETTINGS_STORY_PRIMARY_HOST,
+const HOSTS = [
+  makeHost({ createdAt: NOW - 45 * DAY_MS, lastSeenAt: NOW }),
   makeHost({
     id: HOST_IDS.remote,
     name: HOST_NAMES.remote,
     maxPermissionMode: "auto",
-    createdAt: SETTINGS_STORY_NOW - 18 * 24 * 60 * 60_000,
-    lastSeenAt: SETTINGS_STORY_NOW - 3 * 60_000,
+    createdAt: NOW - 18 * DAY_MS,
+    lastSeenAt: NOW - 180_000,
   }),
 ];
 
-const localProviderStatus = {
-  codex: makeProviderCliStatus("codex", {
-    currentVersion: "0.145.0",
-    latestVersion: "0.146.0",
-    needsUpdate: true,
-    installAction: {
-      kind: "update",
-      label: "Update",
-      command: "codex update",
-    },
-  }),
-  "claude-code": makeProviderCliStatus("claude-code", {
-    currentVersion: "2.1.0",
-    latestVersion: "2.1.0",
-  }),
+const CODEX_UPDATE = makeProviderCliStatus("codex", {
+  currentVersion: "0.145.0",
+  latestVersion: "0.146.0",
+  needsUpdate: true,
+  installAction: { kind: "update", label: "Update", command: "codex update" },
+});
+const CLAUDE_OK = makeProviderCliStatus("claude-code", {
+  currentVersion: "2.1.0",
+  latestVersion: "2.1.0",
+});
+
+const LOCAL_CLI_STATUS: ProviderCliStatusResponse = {
+  codex: CODEX_UPDATE,
+  "claude-code": CLAUDE_OK,
   "acp-cursor": makeProviderCliStatus("acp-cursor", {
     currentVersion: "0.49.0",
     latestVersion: "0.49.0",
   }),
-} satisfies ProviderCliStatusResponse;
+};
 
-const remoteProviderStatus = {
-  codex: makeProviderCliStatus("codex", {
-    currentVersion: "0.145.0",
-    latestVersion: "0.146.0",
-    needsUpdate: true,
-    installAction: {
-      kind: "update",
-      label: "Update",
-      command: "codex update",
-    },
-  }),
-  "claude-code": makeProviderCliStatus("claude-code", {
-    currentVersion: "2.1.0",
-    latestVersion: "2.1.0",
-  }),
+const REMOTE_CLI_STATUS: ProviderCliStatusResponse = {
+  codex: CODEX_UPDATE,
+  "claude-code": CLAUDE_OK,
   "acp-cursor": makeProviderCliStatus("acp-cursor", {
     installed: false,
     executablePath: null,
@@ -100,48 +83,44 @@ const remoteProviderStatus = {
     latestVersion: "0.49.0",
     installSource: undefined,
   }),
-} satisfies ProviderCliStatusResponse;
+};
 
-const project = makeProject({
+const PRIMARY_PROJECT = makeProject({
   id: PROJECT_IDS.bb,
-  gitRemoteUrl: "git@github.com:get-bb/bb.git",
+  gitRemoteUrl: "git@github.com:cloudroom-dev/cloudroom.git",
   sources: [...STORY_PROJECT_SOURCES],
 });
-const pierreProject = makeProject({
+
+const SECONDARY_PROJECT = makeProject({
   id: PROJECT_IDS.pierre,
   name: PROJECT_NAMES.pierre,
-  gitRemoteUrl: "https://github.com/get-bb/pierre.git",
+  gitRemoteUrl: "https://github.com/cloudroom-dev/pierre.git",
   sources: [
     {
       id: "src_pierre_remote",
       projectId: PROJECT_IDS.pierre,
       type: "local_path",
       hostId: HOST_IDS.remote,
-      path: "/home/michael/pierre",
+      path: "/home/dev/pierre",
       isDefault: true,
       createdAt: 0,
       updatedAt: 0,
     },
   ],
 });
-const ingestProject = makeProject({
+
+const INGEST_PROJECT = makeProject({
   id: PROJECT_IDS.ingest,
   name: PROJECT_NAMES.ingest,
   gitRemoteUrl: null,
   sources: [],
 });
-const personalProject = makeProject({
-  id: PERSONAL_PROJECT_ID,
-  kind: "personal",
-  name: "Personal",
-  sources: [],
-});
 
-const sidebarNavigation = {
+const SIDEBAR_SEED: SidebarBootstrapResponse = {
   sections: [],
   projects: [
     {
-      ...project,
+      ...PRIMARY_PROJECT,
       defaultExecutionOptions: null,
       threads: [
         makeThreadListEntry({ id: "thr_bb_1", projectId: PROJECT_IDS.bb }),
@@ -150,7 +129,7 @@ const sidebarNavigation = {
       ],
     },
     {
-      ...pierreProject,
+      ...SECONDARY_PROJECT,
       defaultExecutionOptions: null,
       threads: [
         makeThreadListEntry({
@@ -159,32 +138,30 @@ const sidebarNavigation = {
         }),
       ],
     },
-    { ...ingestProject, defaultExecutionOptions: null, threads: [] },
+    { ...INGEST_PROJECT, defaultExecutionOptions: null, threads: [] },
   ],
   personalProject: {
-    ...personalProject,
+    ...makeProject({
+      id: PERSONAL_PROJECT_ID,
+      kind: "personal",
+      name: "Personal",
+      sources: [],
+    }),
     defaultExecutionOptions: null,
     threads: [],
   },
-} satisfies SidebarBootstrapResponse;
+};
 
-const systemConfig = makeSystemConfig({
-  primaryHostId: HOST_IDS.local,
-  primaryHostPlatform: "darwin",
-  voiceTranscriptionEnabled: true,
-  dataDir: "/Users/michael/.bb",
-});
-
-const systemVersion = {
-  currentVersion: "0.39.0",
-  latestVersion: "0.39.0",
+const SYSTEM_VERSION: SystemVersionResponse = {
+  currentVersion: "1.0.0",
+  latestVersion: "1.0.0",
   source: "npm",
   updateAvailable: false,
   isDevelopment: false,
   upgradeCommand: "npx room-runtime@latest",
-} satisfies SystemVersionResponse;
+};
 
-const systemProviders = [
+const SYSTEM_PROVIDERS: ProviderInfo[] = [
   makeProviderInfo({
     id: "codex",
     displayName: "Codex",
@@ -200,41 +177,46 @@ const systemProviders = [
     displayName: "Cursor",
     logoUrl: cursorLogoUrl,
   }),
-] satisfies ProviderInfo[];
+];
 
-function createSettingsStoryQueryClient() {
-  const queryClient = createAppQueryClient({
+function buildSettingsClient() {
+  const client = createAppQueryClient({
     showMutationErrorToasts: false,
     defaultOptions: {
       mutations: { retry: false },
-      queries: {
-        gcTime: Infinity,
-        retry: false,
-        staleTime: Infinity,
-      },
+      queries: { gcTime: Infinity, retry: false, staleTime: Infinity },
     },
   });
-  queryClient.setQueryData(hostsQueryKey(), SETTINGS_STORY_HOSTS);
-  queryClient.setQueryData(hostsQueryKey(true), SETTINGS_STORY_HOSTS);
-  queryClient.setQueryData(systemConfigQueryKey(), systemConfig);
-  queryClient.setQueryData(systemProvidersQueryKey(), systemProviders);
-  queryClient.setQueryData(systemVersionQueryKey(), systemVersion);
-  queryClient.setQueryData(sidebarNavigationQueryKey(), sidebarNavigation);
-  queryClient.setQueryData(pluginMarketplacesQueryKey(), []);
-  queryClient.setQueryData(
+
+  client.setQueryData(hostsQueryKey(), HOSTS);
+  client.setQueryData(hostsQueryKey(true), HOSTS);
+  client.setQueryData(
+    systemConfigQueryKey(),
+    makeSystemConfig({
+      primaryHostId: HOST_IDS.local,
+      primaryHostPlatform: "darwin",
+      voiceTranscriptionEnabled: true,
+      dataDir: "/Users/dev/.gui-cloudroom",
+    }),
+  );
+  client.setQueryData(systemProvidersQueryKey(), SYSTEM_PROVIDERS);
+  client.setQueryData(systemVersionQueryKey(), SYSTEM_VERSION);
+  client.setQueryData(sidebarNavigationQueryKey(), SIDEBAR_SEED);
+  client.setQueryData(pluginMarketplacesQueryKey(), []);
+  client.setQueryData(
     hostProviderCliStatusQueryKey(HOST_IDS.local),
-    localProviderStatus,
+    LOCAL_CLI_STATUS,
   );
-  queryClient.setQueryData(
+  client.setQueryData(
     hostProviderCliStatusQueryKey(HOST_IDS.remote),
-    remoteProviderStatus,
+    REMOTE_CLI_STATUS,
   );
-  queryClient.setQueryData(pluginListQueryKey(true), []);
-  queryClient.setQueryData(systemMachineProvidersQueryKey(), [
+  client.setQueryData(pluginListQueryKey(true), []);
+  client.setQueryData(systemMachineProvidersQueryKey(), [
     MANUAL_MACHINE_PROVIDER,
     MODAL_MACHINE_PROVIDER,
   ]);
-  queryClient.setQueryData(["cloudroom-account"], {
+  client.setQueryData(["cloudroom-account"], {
     ready: true,
     account: { id: "account", email: "you@example.com" },
     plan: "pro",
@@ -249,12 +231,10 @@ function createSettingsStoryQueryClient() {
     signingIn: false,
     signInError: null,
   });
-  return queryClient;
+  return client;
 }
 
 export function SettingsStoryFixtures({ children }: { children: ReactNode }) {
-  const [queryClient] = useState(createSettingsStoryQueryClient);
-  return (
-    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
-  );
+  const [client] = useState(buildSettingsClient);
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }

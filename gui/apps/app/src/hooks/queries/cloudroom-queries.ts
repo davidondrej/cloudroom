@@ -209,6 +209,7 @@ export function useCloudroomConnection(enabled = true) {
 const macAgentsResponseSchema = z.object({
   agents: z.array(z.string()),
   installed: z.array(z.string()).default([]),
+  warnings: z.record(z.string(), z.string()).default({}),
 });
 
 function useMacAgentsQuery(enabled = true) {
@@ -230,6 +231,11 @@ export function useMacAgents(enabled = true) {
 export function useInstalledMacAgents(enabled = true) {
   const query = useMacAgentsQuery(enabled);
   return { ...query, data: query.data?.installed };
+}
+
+export function useMacAgentWarnings(enabled = true) {
+  const query = useMacAgentsQuery(enabled);
+  return { ...query, data: query.data?.warnings };
 }
 
 const desktopUpdateSchema = z.object({ version: z.string(), installAt: z.number().nullable(), installing: z.boolean() }).nullable();

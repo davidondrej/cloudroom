@@ -14,6 +14,7 @@ Commands:
   secret        Ask the user for API keys
   snippets      Manage synced personal and Organization snippets
   team          Read and fork your teammates' threads
+  director      Director commands (from the Director's own Cloud thread)
   files         Wait for the project's files
   preview       Show a web app through the user's browser
   computer-use  Control this sandbox's screen
@@ -206,6 +207,15 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.first().map(String::as_str) == Some("team") {
         match cloudroom::session::team::cli(&args[1..]).await {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.first().map(String::as_str) == Some("director") {
+        match cloudroom::session::director::cli(&args[1..]).await {
             Ok(code) => std::process::exit(code),
             Err(error) => {
                 eprintln!("{error}");

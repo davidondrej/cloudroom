@@ -1,14 +1,21 @@
 // @vitest-environment jsdom
 
 import type { ComponentProps, ReactNode } from "react";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createTerminalFixedPanelTab,
   createWorkspaceFilePreviewFixedPanelTab,
 } from "@/components/right-panel/store/tab-model";
 import { buildFileOpenerPanelTab } from "@/components/plugin/file-opener-tabs";
+import { MarkdownPreview } from "@/components/ui/markdown-preview";
+import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing";
 import { RootComposePanelTabContent } from "./RootComposePanelTabContent";
+
+const previewLinkRouting = vi.hoisted(
+  () => new Map<string, MarkdownLinkRouting | undefined>(),
+);
+const openPathInDirectoryTarget = vi.hoisted(() => vi.fn(async () => true));
 
 vi.mock("@/components/right-panel/shell/lazy-chunks", () => ({
   LazyFilePreview: () => null,
@@ -18,20 +25,25 @@ vi.mock("@/components/right-panel/shell/lazy-chunks", () => ({
     activePath,
     environmentId,
     hostId,
+    markdownLinkRouting,
     projectId,
   }: {
     activePath: string;
     environmentId: string | null;
     hostId: string | null;
+    markdownLinkRouting?: MarkdownLinkRouting;
     projectId: string;
-  }) => (
-    <div
-      data-testid={`project-${activePath}`}
-      data-environment-id={environmentId}
-      data-host-id={hostId}
-      data-project-id={projectId}
-    />
-  ),
+  }) => {
+    previewLinkRouting.set(activePath, markdownLinkRouting);
+    return (
+      <div
+        data-testid={`project-${activePath}`}
+        data-environment-id={environmentId}
+        data-host-id={hostId}
+        data-project-id={projectId}
+      />
+    );
+  },
   LazyThreadStorageFilePreviewTabContent: () => null,
   LazyThreadTerminalPanel: ({ terminalId }: { terminalId?: string }) => (
     <div data-testid={`terminal-${terminalId ?? "missing"}`} />
@@ -81,6 +93,8 @@ vi.mock("@/hooks/useHostDaemon", () => ({
 vi.mock("@/hooks/useLocalOpenTargets", () => ({
   useLocalOpenTargets: () => ({
     canOpenPreferredFileTarget: false,
+    directoryOpenTargets: [{ id: "file-manager", kind: "file-manager" }],
+    openPathInDirectoryTarget,
     openPathInPreferredFileTarget: vi.fn(),
   }),
 }));
@@ -103,6 +117,7 @@ const baseProps = {
   onAutoFocusNewTabHandled: noop,
   onAutoFocusTerminalHandled: noop,
   onOpenBrowser: noop,
+  onOpenFileTab: noop,
   onOpenPanelLink: () => false,
   onSelectFileSearchResult: noop,
   onSelectionAddToChat: noop,
@@ -122,7 +137,10 @@ const baseProps = {
   },
 } satisfies Omit<PanelContentProps, "pane" | "tab">;
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  previewLinkRouting.clear();
+});
 
 describe("RootComposePanelTabContent", () => {
   it("renders each visible split pane from its own file tab model", () => {
@@ -240,5 +258,96 @@ describe("RootComposePanelTabContent", () => {
     expect(preview.getAttribute("data-environment-id")).toBeNull();
     expect(preview.getAttribute("data-host-id")).toBe("host-opened");
     expect(preview.getAttribute("data-project-id")).toBe("project-opened");
+  });
+  it("opens in-project source links from a project preview at their line (#3196)", () => {
+    const onOpenFileTab = vi.fn();
+    const projectTab = (projectId: string) =>
+      createWorkspaceFilePreviewFixedPanelTab({
+        environmentId: null,
+        projectId,
+        tab: {
+          lineRange: null,
+          path: `docs/${projectId}.md`,
+          source: { kind: "working-tree" },
+          statusLabel: null,
+        },
+      });
+    const pane = { isFocused: true, onFocusPane: noop };
+    render(
+      <RootComposePanelTabContent
+        {...baseProps}
+        onOpenFileTab={onOpenFileTab}
+        pane={pane}
+        tab={projectTab("project-current")}
+      />,
+    );
+    // New tabs open in the selected project, so another project's preview routes nothing.
+    render(
+      <RootComposePanelTabContent
+        {...baseProps}
+        onOpenFileTab={onOpenFileTab}
+        pane={pane}
+        projects={[
+          {
+            id: "project-other",
+            sources: [
+              {
+                hostId: "host-current",
+                path: "/repos/other",
+                type: "local_path",
+              },
+            ],
+          } as unknown as (typeof baseProps.projects)[number],
+        ]}
+        rootPanelEnvironmentId={null}
+        tab={projectTab("project-other")}
+      />,
+    );
+    render(
+      <>
+        <MarkdownPreview
+          content="[abs](/workspace/env-current/app/address.rb:446) [rel](../app/address.rb:12) [out](/etc/app.rb:1) [folder](/workspace/env-current/app/)"
+          linkRouting={previewLinkRouting.get("docs/project-current.md")}
+        />
+        <MarkdownPreview
+          content="[other](/repos/other/app/address.rb:446)"
+          linkRouting={previewLinkRouting.get("docs/project-other.md")}
+        />
+      </>,
+    );
+
+    for (const [name, line] of [
+      ["abs", 446],
+      ["rel", 12],
+    ] as const) {
+      expect(fireEvent.click(screen.getByRole("link", { name }))).toBe(false);
+      expect(onOpenFileTab).toHaveBeenLastCalledWith({
+        environmentId: "env-current",
+        kind: "workspace-file-preview",
+        tab: {
+          lineRange: { endLineNumber: line, startLineNumber: line },
+          path: "app/address.rb",
+          source: { kind: "working-tree" },
+          statusLabel: null,
+        },
+      });
+    }
+    for (const name of ["out", "other", "folder"]) {
+      expect(fireEvent.click(screen.getByRole("link", { name }))).toBe(false);
+    }
+    expect(onOpenFileTab).toHaveBeenCalledTimes(2);
+    // Folders open in the file manager, whose target id differs by platform.
+    expect(openPathInDirectoryTarget).toHaveBeenCalledWith({
+      lineNumber: null,
+      path: "/workspace/env-current/app",
+      rememberTarget: false,
+      targetId: "file-manager",
+    });
+    expect(
+      previewLinkRouting.get("docs/project-other.md")?.localFile,
+    ).toBeUndefined();
+    expect(
+      screen.getByRole("link", { name: "other" }).getAttribute("href"),
+    ).toBe("/repos/other/app/address.rb:446");
   });
 });

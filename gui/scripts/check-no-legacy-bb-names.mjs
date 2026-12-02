@@ -67,7 +67,10 @@ const ALLOWED = new Map([
   // Dual-check legacy relay offline header
   ["gui/apps/app/public/sw.js", new Set(["x-bb-tunnel-offline"])],
   ["gui/apps/app/src/cloud/cloud-mode.ts", new Set(["x-bb-tunnel-offline"])],
-  ["gui/apps/app/src/cloud/mac-connection.ts", new Set(["x-bb-tunnel-offline"])],
+  [
+    "gui/apps/app/src/cloud/mac-connection.ts",
+    new Set(["x-bb-tunnel-offline"]),
+  ],
 
   // Third-party BB plugin CSS/DOM, runtime global, and desktop preload bridge compat
   [
@@ -104,10 +107,7 @@ const ALLOWED = new Map([
   ["gui/plugins/push-notifications/client.ts", new Set(["bbDesktop"])],
 
   // Legacy desktop browser temp dir cleanup, Windows upgrade shim, and joined-machine lookup
-  [
-    "gui/apps/desktop/build/installer.nsh",
-    new Set(["bb-app"]),
-  ],
+  ["gui/apps/desktop/build/installer.nsh", new Set(["bb-app"])],
   [
     "gui/apps/desktop/scripts/cloudroom-version.mjs",
     new Set(["BB_CLOUDROOM_STAMP"]),
@@ -152,10 +152,7 @@ const ALLOWED = new Map([
       "x-bb-tunnel-target",
     ]),
   ],
-  [
-    "gui/apps/connect/src/tunnel-do.ts",
-    new Set(["x-bb-tunnel-offline"]),
-  ],
+  ["gui/apps/connect/src/tunnel-do.ts", new Set(["x-bb-tunnel-offline"])],
   [
     "gui/apps/connect/src/worker.ts",
     new Set(["bb-app", "x-bb-artifact-sha256"]),
@@ -193,7 +190,10 @@ const ALLOWED = new Map([
     new Set(["x-bb-gate-auth", "x-bb-gate-machine-id"]),
   ],
   ["gui/apps/server/src/routes/plugins.ts", new Set(["x-bb-plugin-token"])],
-  ["gui/apps/server/src/routes/projects.ts", new Set(["x-bb-content-encoding"])],
+  [
+    "gui/apps/server/src/routes/projects.ts",
+    new Set(["x-bb-content-encoding"]),
+  ],
   [
     "gui/apps/server/src/server.ts",
     new Set(["bb-app", "x-bb-artifact-sha256"]),
@@ -307,10 +307,6 @@ const ALLOWED = new Map([
 
   // Plugin SDK, plugin-build, plugin-registry, shared-ui, templates compat shims
   [
-    "gui/packages/plugin-api-map/src/product-map.tsx",
-    new Set(["data-bb-plugin"]),
-  ],
-  [
     "gui/packages/plugin-build/scripts/generate-runtime-export-manifest.mjs",
     new Set(["__bbPluginRuntime"]),
   ],
@@ -358,10 +354,7 @@ const ALLOWED = new Map([
     "gui/packages/plugin-sdk/src/app.ts",
     new Set(["__bbPluginRuntime", "useBbNavigate"]),
   ],
-  [
-    "gui/packages/plugin-sdk/src/backend-contract.ts",
-    new Set(["BbPluginApi"]),
-  ],
+  ["gui/packages/plugin-sdk/src/backend-contract.ts", new Set(["BbPluginApi"])],
   [
     "gui/packages/plugin-sdk/src/testing/app.tsx",
     new Set(["__bbPluginRuntime", "useBbNavigate"]),
@@ -383,16 +376,13 @@ const ALLOWED = new Map([
     "gui/packages/shared-ui/src/lib/portal-scope.ts",
     new Set(["data-bb-plugin-root", "data-bb-plugin"]),
   ],
-  [
-    "gui/packages/domain/src/plugin-id.ts",
-    new Set(["bb-plugin-linear"]),
-  ],
+  ["gui/packages/domain/src/plugin-id.ts", new Set(["bb-plugin-linear"])],
   [
     "gui/packages/host-daemon-contract/src/commands.ts",
     new Set(["bb-builtin", "bb-data-dir", "bb-project", "bb-user"]),
   ],
   [
-    "gui/packages/templates/src/plugin-scaffold.ts",
+    "gui/packages/templates/src/plugin-layout.ts",
     new Set(["@get-bb/plugin-sdk", "bb-plugin-sdk", "bb-plugin-sdk-app"]),
   ],
   ["gui/packages/tunnel-client/src/headers.ts", new Set(["x-bb-gate-auth"])],

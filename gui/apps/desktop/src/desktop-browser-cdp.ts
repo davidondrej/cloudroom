@@ -763,14 +763,18 @@ export async function createDesktopBrowserCdpBridge(args: {
   server.on("upgrade", (request, socket, head) => {
     const token = request.url?.match(/^\/cdp\/([a-f0-9]{64})$/)?.[1];
     const grant = token === undefined ? undefined : grants.get(token);
-    if (
+    // A lease busy with another client says so, unlike a refused one (#1830).
+    const refusal =
       closed ||
       request.headers.origin !== undefined ||
       !grant ||
-      grant.expiresAt <= Date.now() ||
-      grant.disconnect !== null
-    ) {
-      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      grant.expiresAt <= Date.now()
+        ? "403 Forbidden"
+        : grant.disconnect !== null
+          ? "409 Conflict"
+          : null;
+    if (refusal !== null || !grant) {
+      socket.end(`HTTP/1.1 ${refusal}\r\nConnection: close\r\n\r\n`);
       return;
     }
     websocketServer.handleUpgrade(request, socket, head, (websocket) => {

@@ -307,6 +307,63 @@ it("ends turns Codex ended, so a steer becomes a stale turn", async () => {
   ]);
 }, 30_000);
 
+it("waits for a non-steerable compact turn to finish before returning staleTurn", async () => {
+  stubFakeAppServer({
+    steerRefusalMessage: "cannot steer a compact turn",
+    turns: [
+      [
+        {
+          method: "turn/started",
+          params: {
+            threadId: "x",
+            turn: { id: "turn-compact", status: "inProgress" },
+          },
+        },
+      ],
+    ],
+  });
+  harness = createBridgeJsonRpcTestHarness(handleLine);
+  harness.sendRequest(1, "thread/resume", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    cwd: workspaceDir,
+    instructionMode: "append",
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(1)).error).toBeUndefined();
+  harness.sendRequest(2, "turn/start", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    clientRequestId: "creq_cdxcmpct22",
+    input: [{ type: "text", text: "/compact", mentions: [] }],
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(2)).error).toBeUndefined();
+
+  harness.sendRequest(3, "turn/steer", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    expectedTurnId: "turn-compact",
+    clientRequestId: "creq_cdxcmpct23",
+    input: [{ type: "text", text: "follow-up", mentions: [] }],
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(3)).error).toMatchObject({
+    code: -32001,
+    data: { recovery: { kind: "staleTurn", retryable: false } },
+  });
+  expect(
+    threadDeltas().filter(
+      (delta) => (delta as { kind?: string }).kind === "turn.boundary",
+    ),
+  ).toEqual([
+    expect.objectContaining({
+      providerTurnId: "turn-compact",
+      status: "completed",
+    }),
+  ]);
+}, 30_000);
+
 it("retries a rename inside the bridge while the rollout is not ready", async () => {
   stubFakeAppServer({ renameEmptyRolloutFailures: 2 });
   harness = createBridgeJsonRpcTestHarness(handleLine);

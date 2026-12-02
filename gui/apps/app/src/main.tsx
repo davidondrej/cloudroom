@@ -15,7 +15,10 @@ import {
 import { installCloudServer } from "./cloud/cloud-server";
 import { viewingOtherMac } from "./cloud/mac-connection";
 import { keepOtherMacOnScreen } from "./cloud/other-mac";
-import { AppErrorBoundary } from "./components/AppErrorBoundary";
+import {
+  AppErrorBoundary,
+  reloadForMissingCode,
+} from "./components/AppErrorBoundary";
 import { AppToaster } from "./components/AppToaster";
 import { HumanClickRequests } from "./components/plugin/HumanClickRequests";
 import { isFirefoxAndroid } from "./components/layout/useMobileVisualViewportHeight";
@@ -49,15 +52,7 @@ installTimeInApp();
 
 Error.stackTraceLimit = 50;
 
-// A page left open across an app update asks for old chunk names that no
-// longer exist. Reload to pick up the new build, at most once per minute so a
-// truly missing file can't cause a reload loop.
-window.addEventListener("vite:preloadError", () => {
-  const lastReload = Number(sessionStorage.getItem("cloudroom:preload-reload"));
-  if (Date.now() - lastReload < 60_000) return;
-  sessionStorage.setItem("cloudroom:preload-reload", String(Date.now()));
-  window.location.reload();
-});
+window.addEventListener("vite:preloadError", reloadForMissingCode);
 
 document.documentElement.toggleAttribute(
   "data-firefox-android",

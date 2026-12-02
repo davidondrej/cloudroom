@@ -50,6 +50,7 @@
   "devDependencies": {
     "@cloudroom/agent-runtime": "workspace:*",
     "@cloudroom/client-core": "workspace:*",
+    "@cloudroom/provider-bridge-protocol": "workspace:*",
     "@cloudroom/scripts": "workspace:*",
     "@cloudroom/test-helpers": "workspace:*",
     "@cloudroom/tsconfig": "workspace:*",

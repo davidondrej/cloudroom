@@ -189,7 +189,7 @@ export const automationRpcContract = defineRpcContract({
   },
   scans_start: {
     input: scanStartInputSchema,
-    output: z.object({ threadId: z.string() }).strict(),
+    output: z.object({ threadId: z.string(), readersReason: z.enum(["region", "quota"]).optional() }).strict(),
   },
   scans_upgrade_clicked: {
     input: z.null(),
@@ -431,12 +431,17 @@ export function createRpcHandlers(
       }
       // Workflow scan readers are Cloud threads: in a blocked region they never start, so don't use up the free scan
       // (#2515). Not when they land on the user's own VPS (ADR 0319). A Cyber scan without GitHub repos has no readers.
-      const vps = () =>
-        sdk.cloudroom.vps().then(
-          (v) => v.connected && v.useForCloud,
-          () => false,
-        );
-      if (!cyber && status?.cloudQueue?.regionBlocked && !(await vps())) {
+      // One VPS read per start, so the cap and its reason agree. `ready`: online now; an older website without
+      // `state` counts only with a health report and no busy reason (#3208).
+      let read: Promise<{ on: boolean; ready: boolean }> | undefined;
+      const vps = () => (read ??= sdk.cloudroom.vps().then(
+        (v) => {
+          const on = v.connected && v.useForCloud;
+          return { on, ready: on && (v.state !== undefined ? v.state === "online" : v.health != null && !v.busy) };
+        },
+        () => ({ on: false, ready: false }),
+      ));
+      if (!cyber && status?.cloudQueue?.regionBlocked && !(await vps()).on) {
         trackScan("start_failed", { reason: "region", kind, ...source });
         throw new Error(
           "Scans need Cloud threads, which aren't available in your region yet. Nothing was used up, so try again once Cloud reaches your region.",
@@ -445,8 +450,13 @@ export function createRpcHandlers(
       // Free: each reader is one of the month's 10 new Cloud threads (ADR 20261124-160120), so a scan reads what fits in
       // at most 3, and its loops are Local, since a Cloud loop run is a new thread too (#2645). Uncapped on the user's VPS.
       // Free's month and rolling hour both cap new threads (threadCap); credits lift only the month.
+      // A Free Cyber scan in a blocked region gets no readers, unless the user's VPS takes them right now (#3208).
+      // Only on a region answer under 10 minutes old; an older one keeps the usual Free cap.
+      const recent = Date.now() - (status?.cloudQueueAt ?? 0) < 10 * 60_000;
+      const region = cyber && plan === "free" && recent && status?.cloudQueue?.regionBlocked && !(await vps()).ready;
       const usage = status?.planUsage, month = status?.cloudLimit ? 0 : usage?.threadsLeft ?? FREE_SCAN_READERS;
-      const readers = plan === "free" && !(await vps()) ? Math.min(FREE_SCAN_READERS, month, usage?.threadsHourLeft ?? FREE_SCAN_READERS) : null;
+      const readers = region ? 0 : plan === "free" && !(await vps()).on ? Math.min(FREE_SCAN_READERS, month, usage?.threadsHourLeft ?? FREE_SCAN_READERS) : null;
+      const readersReason = readers === 0 ? (region ? "region" as const : "quota" as const) : undefined;
       if (!cyber && readers === 0) {
         trackScan("start_failed", { reason: month === 0 ? "threads" : "threads_hour", kind, ...source });
         const reset = Date.parse(usage?.resetsAt ?? "");
@@ -475,7 +485,7 @@ export function createRpcHandlers(
             : "Scan my workflow. Follow the workflow-scan skill.") + free,
           // Both scans share the progress card's metadata; `kind` picks the Cyber scan's labels.
           // `maxReaders`: readers.py starts no more than this (#2645), whatever the lead passes to the slicers.
-          pluginMetadata: { workflowScan: { stage: "finding", ...(cyber ? { kind } : {}), ...(readers === null ? {} : { maxReaders: readers }) } },
+          pluginMetadata: { workflowScan: { stage: "finding", ...(cyber ? { kind } : {}), ...(readers === null ? {} : { maxReaders: readers }), ...(readersReason ? { readersReason } : {}) } },
         }).catch((error: unknown) => {
           trackScan("start_failed", { reason: "spawn", kind, ...source });
           throw error;
@@ -485,7 +495,7 @@ export function createRpcHandlers(
       await scans?.kv.set(scanThreadKey(kind), thread.id).catch(() => {});
       await sdk.threads.pin({ threadId: thread.id }).catch(() => null);
       if (!cyber) await scans?.kv.set(LAST_SCAN_KEY, Date.now()).catch(() => {});
-      return { threadId: thread.id };
+      return { threadId: thread.id, ...(readersReason ? { readersReason } : {}) };
     },
     /** Whether the top-right Scan card wants to show: signed in, on any plan, no scan started here in the last
      *  45 days, and no new loop (Local or Cloud) in the last 10 days. Free plans see it too: the Scans tab then

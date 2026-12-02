@@ -189,7 +189,7 @@ beforeAll(async () => {
     outboundService: (request: unknown) => website(request as Request),
   });
   const db = await mf.getD1Database("DB");
-  const migration = ["0001_init.sql", "0002_server_name.sql", "0003_machines.sql", "0004_account_sessions.sql", "0005_vps.sql", "0006_session_device_info.sql"]
+  const migration = ["0001_init.sql", "0002_server_name.sql", "0003_machines.sql", "0004_account_sessions.sql", "0005_vps.sql", "0006_session_device_info.sql", "0007_session_issuer.sql"]
     .map((file) => readFileSync(fileURLToPath(new URL(`../migrations/${file}`, import.meta.url)), "utf8"))
     .join(";\n");
   for (const statement of migration.replace(/--.*$/gm, "").split(";")) {
@@ -748,6 +748,14 @@ describe("Cloudroom Connect relay", () => {
       headers: { "content-type": "application/x-www-form-urlencoded", ...(origin ? { origin } : {}) },
       body: new URLSearchParams({ token: "a.b.c" }).toString(),
     });
+    website = () => MiniflareResponse.json({ userId: "user-no-mac" });
+    const noMac = await signIn("https://website.test");
+    expect(noMac.status).toBe(302);
+    expect(noMac.headers.get("location")).toBe("https://website.test/m?setup=computer");
+    expect(noMac.headers.get("set-cookie")).toContain("__Host-cloudroom=; ");
+    expect(noMac.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect(noMac.headers.get("set-cookie")).toContain("__Host-cloudroom-home=; ");
+
     website = () => MiniflareResponse.json({ userId: "user-1" });
     expect((await signIn()).headers.get("set-cookie")).toBeNull();
     expect((await signIn("https://evil.test")).headers.get("set-cookie")).toBeNull();
@@ -1183,6 +1191,24 @@ describe("Cloudroom Connect relay", () => {
     expect(fromOtherAddress.status).toBe(503);
     expect(fromOtherAddress.headers.get(OFFLINE_HEADER)).toBeNull();
     expect(fromOtherAddress.headers.get("content-security-policy")).toBe("frame-ancestors 'self'");
+  });
+
+  it("tells a remote host which computer is offline (#3274)", async () => {
+    const mac = await register("32743274327432743274327432743274");
+    const asMac = { authorization: `Bearer ${mac.credential}`, "content-type": "application/json" };
+    await fetchRelay(`https://${BASE}/api/computers`, { method: "POST", headers: asMac, body: JSON.stringify({ name: "Studio Mac" }) });
+    const added = await fetchRelay(`https://${BASE}/api/machines`, { method: "POST", headers: asMac, body: "{}" });
+    const machine = (await added.json()) as { credential: string };
+    const spawn = await fetchRelay(`${mac.serverUrl}/api/v1/threads`, {
+      method: "POST",
+      headers: { [MACHINE_CREDENTIAL_HEADER]: machine.credential },
+      body: "{}",
+    });
+    expect(spawn.status).toBe(503);
+    expect(spawn.headers.get("x-bb-tunnel-offline")).toBe("1");
+    expect(await spawn.text()).toBe(
+      'cloudroom: "Studio Mac" is offline. This host reaches Cloudroom through it: wake it or open Cloudroom on it, then try again.\n',
+    );
   });
 
   it("lists remote sessions, notifies the Mac on new sign-in, and revokes one device without dropping others", async () => {

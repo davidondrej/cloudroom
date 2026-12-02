@@ -306,6 +306,8 @@ def _cloudroom_hint(name, before):
             data = f.read(65536)
         for markers, hint in _CLOUDROOM_HINTS:
             if all(m in data for m in markers):
+                if os.environ.get("ROOM_CLOUD_MAC_RUN") == "1":
+                    hint = hint.replace("room-cli computer-use setup --browser", "room-cli mac computer-use setup --browser")
                 return ". " + hint
     except Exception:
         pass
@@ -332,6 +334,10 @@ if all(lines.count(a) == 1 for a in anchors):
     open(tmp, "w", encoding="utf-8").write(nl.join(out) + nl)
     os.replace(tmp, path)
 PY
+fi
+if [ -f "$admin" ] && grep -qsF '_CLOUDROOM_HINTS' "$admin" && ! grep -qsF 'ROOM_CLOUD_MAC_RUN' "$admin"; then
+  "$venv/bin/python" -c 'import os,sys;p=sys.argv[1];s=open(p,encoding="utf-8").read();o="                return \". \" + hint";n="                if os.environ.get(\"ROOM_CLOUD_MAC_RUN\") == \"1\":\n                    hint = hint.replace(\"room-cli computer-use setup --browser\", \"room-cli mac computer-use setup --browser\")\n"+o
+if s.count(o)==1:t=f"{p}.tmp{os.getpid()}";open(t,"w",encoding="utf-8").write(s.replace(o,n,1));os.replace(t,p)' "$admin" 2>/dev/null || true
 fi
 # 0.1.15 mac-approve sees only English sheets on the current Space, yet its not-found answer said to
 # run it again, so agents looped while the sheet waited elsewhere (#1295). Say to ask the user instead. Swapped in by
@@ -364,6 +370,13 @@ fi
 # 0.1.15 reads BU_CDP_URL as an HTTP address and polls its /json/version, so a WebSocket address there, such as a
 # built-in browser lease's endpoint, failed after 30 s (#1335). Pass a ws:// or wss:// one on as BU_CDP_WS.
 case "$BU_CDP_URL" in ws://* | wss://*) [ -n "$BU_CDP_WS" ] || BU_CDP_WS=$BU_CDP_URL; export BU_CDP_WS; unset BU_CDP_URL ;; esac
+# A lease's endpoint takes one client at a time, yet 0.1.15 blamed a refusal on the network or a wrong URL, so a busy
+# lease looked dead (#1830). Name a busy and an ended lease. Swapped in by rename like run.py; skips itself once a release changes the line.
+old='^                    "This can happen when network policy blocks the connection, the WS URL is wrong or expired, or the remote endpoint is down. "$'
+new='                    "On a Cloudroom browser lease (ws://127.0.0.1:PORT/cdp/...), HTTP 409 means another client, such as a browser-harness daemon with another BU_NAME, holds it: keep using that client (in a Cloudroom agent shell leave BU_NAME unset) or stop it, then retry. A refused connection there (Connect call failed) means the browser endpoint is unreachable: the lease may have ended (then acquire a new lease and connection), or the browser host is not reachable from here (check that host, and that loopback is not sent through a proxy). Otherwise this can happen when network policy blocks the connection, the WS URL is wrong or expired, or the remote endpoint is down. "'
+if grep -qs "$old" "$py"; then
+  sed "s|$old|$new|" "$py" > "$py.$$" 2>/dev/null && mv -f "$py.$$" "$py" 2>/dev/null || rm -f "$py.$$"
+fi
 # Use the user's default browser: tell the daemon its profile folder, so it wins over other open
 # browsers, and when it is Chromium-based and closed, open it in the background. Prints
 # "profile|bundle id to open". Safari and Firefox have no DevTools protocol.

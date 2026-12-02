@@ -4,7 +4,7 @@ import type { AppDeps } from "../../types.js";
 import { cloudroom } from "../cloudroom/commands.js";
 import { timeInApp } from "../cloudroom/time-in-app.js";
 import { readSkillUseRows, skillNameFromUse } from "./skill-usage.js";
-import { models, prompts, readPrompts, type Range } from "./usage-analytics.js";
+import { models, prompts, readPrompts, tokenTotals, type Range } from "./usage-analytics.js";
 
 // Monthly Wrapped (docs/scopes/wrapped.md): one month of this computer's thread history as a few numbers, worked out
 // on demand like Settings → Analytics. Only the "Top N%" rank comes from the website, which gets the month and nothing else.
@@ -30,6 +30,8 @@ export interface Wrapped {
   topSkill: string | null;
   /** The hour you sent the most prompts, 0–23. */
   peakHour: number | null;
+  /** Tokens used in the month, from thread running totals. Null when none were reported. */
+  tokens: { written: number; read: number; cached: number } | null;
   /** "Top N%" of all accounts by agents started. Null when unknown or outside the top half. */
   top: number | null;
 }
@@ -107,6 +109,7 @@ export async function readWrapped(deps: AppDeps, query: { month: string; utcOffs
     topHarness: harnesses[0] ? deps.providerRegistry.get(harnesses[0].provider)?.info.displayName ?? harnesses[0].provider : null,
     topSkill: [...runs].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0]?.[0] ?? null,
     peakHour: busiest > 0 ? byHour.indexOf(busiest) : null,
+    tokens: tokenTotals(deps.db, range),
     // The website ranks finished months only.
     top: agents > 0 && end <= now ? await rank(deps, query.month) : null,
   };

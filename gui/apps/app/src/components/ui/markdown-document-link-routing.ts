@@ -58,6 +58,7 @@ export function buildMarkdownDocumentLinkRouting({
       relativeLinks: routing?.localImage?.relativePaths,
       onOpenLink: (link) => {
         if (
+          link.folder === true ||
           !isAbsoluteFilePathWithinRoot({ candidatePath: link.path, rootPath })
         ) {
           return messageRouting.localFile?.onOpenLink(link) ?? false;

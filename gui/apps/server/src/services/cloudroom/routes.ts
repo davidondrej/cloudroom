@@ -26,7 +26,7 @@ import {
 import { browserRequestProblem } from "../../browser-request-guard.js";
 import { cancelClaudeToken, claudePlan, connectClaude, isClaudeApiKey, withClaudeTokenRun } from "./claude-token.js";
 import { startClaudeVersionSync } from "./harness-versions.js";
-import { macInstalledAgents, macSignedInAgents } from "./mac-agents.js";
+import { macAgentWarnings, macInstalledAgents, macSignedInAgents } from "./mac-agents.js";
 import { disconnectAgent, restoreAgent, signOutMac } from "./agent-logins.js";
 import { autoDeleteDaysSchema, readAutoDelete, saveAutoDelete, startAutoDeleteSync } from "./auto-delete.js";
 import { threadAccessSchema, threadAccessSettingSchema } from "./thread-access.js";
@@ -40,6 +40,7 @@ import { CloudroomError } from "./client.js";
 import { projectLoopSettings } from "./project-loops.js";
 import { recentCloudRuns, tokenUsageSince, weightedRun, type CloudRun } from "./loop-usage.js";
 import { macClis } from "./clis.js";
+import { threadMcpServers } from "../providers/harness-commands.js";
 import { deepSearch } from "./deep-search.js";
 import { finishMcpSignIn, isRemoteMcp, startMcpSignIn } from "./mcp-login.js";
 import { archiveFromWebsite, archiveThreadAndChildren, listThreadWithDescendants } from "../threads/thread-archive.js";
@@ -273,6 +274,10 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const input = z.object({ month: wrappedMonth, action: z.enum(WRAPPED_ACTIONS) }).strict().parse(await context.req.json());
     deps.telemetry.capture({ name: "wrapped", properties: input });
     return context.json({ ok: true });
+  });
+  app.post("/api/v1/cloudroom/wrapped/share", async (context) => {
+    const input = z.object({ month: wrappedMonth, image: z.string().min(100).max(2_100_000), ref: z.string().max(256).nullable().optional() }).strict().parse(await context.req.json());
+    return context.json({ url: await cloudroom(deps).sandboxes.wrappedShare(input) });
   });
   app.get("/api/v1/cloudroom/popups", async (context) => {
     const state = await popupState(deps);
@@ -523,10 +528,10 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_project_shares", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
-  // The Director's lessons (docs/scopes/director.md#learning): the Director plugin's requests, passed to the website as this account.
+  // The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passed to the website as this account.
   app.post("/api/v1/cloudroom/account/director", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Director plugin on this device." }, 403);
-    const body = z.object({ action: z.enum(["read", "teach"]) }).passthrough().parse(await context.req.json());
+    const body = z.object({ action: z.enum(["read", "teach", "sync", "claim_ping", "save_scan"]) }).passthrough().parse(await context.req.json());
     return context.json(await cloudroom(deps).sandboxes.director(body).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 403 ? status : status ? 400 : 503, "cloud_director", error instanceof Error ? error.message : String(error));
@@ -806,7 +811,10 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json(macCodexStatus(startMacCodexLogin(deps)));
   });
   app.get("/api/v1/cloudroom/mac/codex-login", context => context.json(macCodexStatus(macCodexLogin())));
-  app.get("/api/v1/cloudroom/mac/agents", async context => context.json({ agents: await macSignedInAgents(), installed: macInstalledAgents() }));
+  app.get("/api/v1/cloudroom/mac/agents", async context => {
+    const [agents, warnings] = await Promise.all([macSignedInAgents(), macAgentWarnings()]);
+    return context.json({ agents, installed: macInstalledAgents(), warnings });
+  });
   app.post("/api/v1/cloudroom/mac/logins", async context => { await cloudroom(deps).copyLoginsNow(); return context.json({ ok: true }); });
   app.get("/api/v1/cloudroom/account/github", async context => context.json(await githubAuth(deps)));
   app.post("/api/v1/cloudroom/account/github/mac", async context => {
@@ -928,6 +936,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     context.header("Cache-Control", "no-store");
     return context.json(await cloudroom(deps).messageDelivery(id, requestId));
   });
+  // `/mcp` in a thread (docs/scopes/skills.md): its harness's MCP servers, live.
+  app.get("/api/v1/cloudroom/threads/:id/mcp", async (context) => context.json(await threadMcpServers(deps, context.req.param("id"))));
   app.get("/api/v1/cloudroom/threads/:id/workspace", async (context) => context.json(await cloudroom(deps).threadWorkspace(context.req.param("id"), context.req.raw.signal)));
   app.post("/api/v1/cloudroom/threads/:id/retry-start", async (context) => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });

@@ -69,6 +69,7 @@ import {
   LoopSideMenu,
   type LoopMenuItem,
 } from "./templates-view.js";
+import { EmptyLoopsOverview } from "./empty-overview.js";
 import {
   LoopLimitSwitch,
   type CloudAutomation,
@@ -673,6 +674,92 @@ function OrbitRing({
   );
 }
 
+function OrbitDial({
+  rings,
+  runsPerDay,
+  ready,
+}: {
+  rings: OrbitRingData[];
+  runsPerDay: number;
+  ready: boolean;
+}) {
+  const center = ORBIT_SIZE / 2;
+  const svg = useRef<SVGSVGElement>(null);
+  // Off screen, the CSS pauses the sweep. Set on the element, so scrolling never re-renders.
+  useEffect(() => {
+    const element = svg.current;
+    if (!element || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) =>
+      element.toggleAttribute("data-offscreen", !entry?.isIntersecting),
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div className="relative mx-auto size-[168px] shrink-0">
+      <svg
+        ref={svg}
+        viewBox={`0 0 ${ORBIT_SIZE} ${ORBIT_SIZE}`}
+        className="loop-orbit size-full overflow-visible"
+        aria-hidden
+      >
+        {[
+          ...rings,
+          // Always five tracks, so one loop doesn't sit alone in the circle.
+          ...Array.from(
+            { length: Math.max(0, 5 - rings.length) },
+            (_, index) => ({
+              key: `empty-${index}`,
+              last: 0,
+              ticks: Array<OrbitTick>(ORBIT_TICKS).fill(null),
+            }),
+          ),
+        ].map((ring, index) => (
+          <OrbitRing
+            key={ring.key}
+            ring={ring}
+            radius={center - 12 - index * 13}
+            ready={ready}
+          />
+        ))}
+        <g
+          className="loop-orbit-comet"
+          style={{ transformOrigin: `${center}px ${center}px` }}
+        >
+          {Array.from({ length: 14 }, (_, index) => (
+            <path
+              key={index}
+              className="loop-orbit-tail"
+              d={orbitArc(center - 2, -(index + 1) * 5, -index * 5 + 0.4)}
+              fill="none"
+              strokeWidth={2.5}
+              stroke="var(--primary)"
+              strokeOpacity={0.75 * (1 - index / 14) ** 1.6}
+            />
+          ))}
+          <circle
+            cx={center}
+            cy={2}
+            r={4}
+            fill="var(--primary)"
+            style={{ filter: "drop-shadow(0 0 6px var(--primary))" }}
+          />
+        </g>
+      </svg>
+      <div className="absolute inset-0 grid place-items-center text-center">
+        <div>
+          <div className="font-mono text-[18px] font-semibold tabular-nums">
+            {Math.round(runsPerDay).toLocaleString("en-US")}
+          </div>
+          <div className="mt-0.5 text-[9px] uppercase tracking-[0.06em] text-muted-foreground">
+            Runs a day
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function LoopOrbit({
   rings,
   running,
@@ -700,81 +787,12 @@ function LoopOrbit({
   ready: boolean;
   onReview?: () => void;
 }) {
-  const center = ORBIT_SIZE / 2;
-  const svg = useRef<SVGSVGElement>(null);
-  // Off screen, the CSS pauses the sweep. Set on the element, so scrolling never re-renders.
-  useEffect(() => {
-    const element = svg.current;
-    if (!element || typeof IntersectionObserver === "undefined") return;
-    const observer = new IntersectionObserver(([entry]) =>
-      element.toggleAttribute("data-offscreen", !entry?.isIntersecting),
-    );
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
   return (
     <section
       aria-label="Loops at a glance"
       className="relative flex items-center gap-7 overflow-hidden rounded-[14px] border border-foreground/10 bg-linear-to-b from-foreground/[0.035] to-foreground/[0.012] px-6 pt-[18px] pb-9 @max-lg:flex-col @max-lg:items-stretch"
     >
-      <div className="relative mx-auto size-[168px] shrink-0">
-        <svg
-          ref={svg}
-          viewBox={`0 0 ${ORBIT_SIZE} ${ORBIT_SIZE}`}
-          className="loop-orbit size-full overflow-visible"
-          aria-hidden
-        >
-          {[
-            ...rings,
-            // Always five tracks, so one loop doesn't sit alone in the circle.
-            ...Array.from({ length: Math.max(0, 5 - rings.length) }, (_, index) => ({
-              key: `empty-${index}`,
-              last: 0,
-              ticks: Array<OrbitTick>(ORBIT_TICKS).fill(null),
-            })),
-          ].map((ring, index) => (
-            <OrbitRing
-              key={ring.key}
-              ring={ring}
-              radius={center - 12 - index * 13}
-              ready={ready}
-            />
-          ))}
-          <g
-            className="loop-orbit-comet"
-            style={{ transformOrigin: `${center}px ${center}px` }}
-          >
-            {Array.from({ length: 14 }, (_, index) => (
-              <path
-                key={index}
-                className="loop-orbit-tail"
-                d={orbitArc(center - 2, -(index + 1) * 5, -index * 5 + 0.4)}
-                fill="none"
-                strokeWidth={2.5}
-                stroke="var(--primary)"
-                strokeOpacity={0.75 * (1 - index / 14) ** 1.6}
-              />
-            ))}
-            <circle
-              cx={center}
-              cy={2}
-              r={4}
-              fill="var(--primary)"
-              style={{ filter: "drop-shadow(0 0 6px var(--primary))" }}
-            />
-          </g>
-        </svg>
-        <div className="absolute inset-0 grid place-items-center text-center">
-          <div>
-            <div className="font-mono text-[18px] font-semibold tabular-nums">
-              {Math.round(runsPerDay).toLocaleString("en-US")}
-            </div>
-            <div className="mt-0.5 text-[9px] uppercase tracking-[0.06em] text-muted-foreground">
-              Runs a day
-            </div>
-          </div>
-        </div>
-      </div>
+      <OrbitDial rings={rings} runsPerDay={runsPerDay} ready={ready} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 text-[11px] font-semibold tracking-[0.08em] text-primary-text">
           <span className="size-1.5 rounded-full bg-primary shadow-[0_0_10px_var(--primary)]" />
@@ -2279,8 +2297,8 @@ export function AutomationOverviewView({
       </div>
     );
   }
-  // With no loops at all, Overview shows the templates. Only after both lists loaded without an error.
-  const templatesInOverview =
+  // With no loops at all, Overview shows the Orbit starter view. Only after both lists loaded without an error.
+  const emptyOverview =
     activeMode === "installed" &&
     error === null &&
     entries !== null &&
@@ -2310,7 +2328,7 @@ export function AutomationOverviewView({
       onModeChange={onModeChange}
       actions={
         <>
-          {activeMode === "installed" && !templatesInOverview ? (
+          {activeMode === "installed" && !emptyOverview ? (
             <>
               <div className="relative w-44 sm:w-56">
                 <Icon
@@ -2382,7 +2400,7 @@ export function AutomationOverviewView({
             onMark={review.onMark}
           />
         </ResourceCollectionViewport>
-      ) : (activeMode === "templates" || templatesInOverview) && templates ? (
+      ) : activeMode === "templates" && templates ? (
         <ResourceCollectionViewport scrollId="automations-templates">
           <LoopTemplatesView
             entries={entries}
@@ -2395,6 +2413,22 @@ export function AutomationOverviewView({
                 compact
               />
             )}
+          />
+        </ResourceCollectionViewport>
+      ) : emptyOverview && templates ? (
+        <ResourceCollectionViewport scrollId="automations-empty-overview">
+          <EmptyLoopsOverview
+            orbit={<OrbitDial rings={[]} runsPerDay={0} ready={false} />}
+            templates={templates}
+            renderAgent={(agent) => (
+              <AutomationAgentLine
+                agents={[agent]}
+                providers={providers}
+                compact
+              />
+            )}
+            onOpenTemplates={() => onModeChange("templates")}
+            onOpenScans={() => onModeChange("scans")}
           />
         </ResourceCollectionViewport>
       ) : (

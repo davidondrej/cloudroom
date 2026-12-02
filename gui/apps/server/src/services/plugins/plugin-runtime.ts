@@ -128,14 +128,24 @@ function isPluginSdkSpecifier(specifier: string): boolean {
 
 async function hashFile(
   path: string,
-): Promise<{ digest: string; byteLength: number }> {
+  keepBytes = false,
+): Promise<{
+  digest: string;
+  byteLength: number;
+  bytes?: Buffer<ArrayBuffer>;
+}> {
   const hash = createHash("sha256");
+  const chunks: Buffer[] = [];
   let byteLength = 0;
   for await (const chunk of createReadStream(path)) {
     byteLength += chunk.byteLength;
     hash.update(chunk);
+    if (keepBytes) chunks.push(chunk);
   }
-  return { digest: hash.digest("hex"), byteLength };
+  const digest = hash.digest("hex");
+  return keepBytes
+    ? { digest, byteLength, bytes: Buffer.concat(chunks) }
+    : { digest, byteLength };
 }
 
 export function pluginSdkAliasFor(runtimePath: string): Record<string, string> {
@@ -1217,15 +1227,13 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   ): Promise<PluginHostArtifactSnapshot | null> {
     if (manifest.hostEntry === undefined) return null;
     const kind = row.sourceKind;
-    if (
-      (kind === "path" || kind === "builtin") &&
-      !isPackagedBuiltinEntry({
-        kind,
-        manifest,
-        rootDir: row.rootDir,
-        artifact: "host",
-      })
-    ) {
+    const packaged = isPackagedBuiltinEntry({
+      kind,
+      manifest,
+      rootDir: row.rootDir,
+      artifact: "host",
+    });
+    if ((kind === "path" || kind === "builtin") && !packaged) {
       await buildPluginHost(
         row.rootDir,
         deps.appVersion,
@@ -1246,7 +1254,9 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
       );
     }
     const [artifact, rawMeta] = await Promise.all([
-      hashFile(jsPath),
+      // A packaged builtin lives in the app's install folder, which an update can
+      // swap under a running server; keep the bytes it loaded (#3275).
+      hashFile(jsPath, packaged),
       readFile(metaPath, "utf8"),
     ]).catch((error) => {
       throw new Error(
@@ -1286,6 +1296,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
       byteLength: artifact.byteLength,
       digest,
       generation: randomUUID(),
+      ...(artifact.bytes === undefined ? {} : { bytes: artifact.bytes }),
     };
   }
 

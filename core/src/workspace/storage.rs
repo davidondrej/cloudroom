@@ -217,6 +217,8 @@ impl Snapshot {
 pub(crate) const RESERVE: &str = "reserve";
 const RESERVE_BYTES: u64 = 32 << 20;
 
+/// Written into sandboxes on the user's own VPS (`web/lib/sandbox/runtime.ts`).
+const VPS_MARKER: &str = "/etc/cloudroom/vps";
 /// How long a guard-loop measurement stays valid.
 pub(crate) const FRESH: Duration = Duration::from_secs(5);
 
@@ -282,6 +284,11 @@ impl Guard {
     /// The reading behind a warning or pause, for its notice and record (#1188): free space on the workspace (history
     /// shares its disk), the line that ends or extends the state, and when. In GiB, as `df -h` shows it.
     pub fn measured(&self, s: &Snapshot, workspace: &Path) -> String {
+        self.reading(s, workspace, Path::new(VPS_MARKER))
+    }
+    /// On a VPS (`marker` exists) the disk is the host's, so the agent may see only a small part of what fills it
+    /// (#3210).
+    fn reading(&self, s: &Snapshot, workspace: &Path, marker: &Path) -> String {
         let (Some(p), Some(w), Some(h), Some(at)) = (
             &self.policy,
             s.workspace_available_bytes,
@@ -310,13 +317,18 @@ impl Guard {
         };
         let (gib, secs) = (|n: u64| n as f64 / (1u64 << 30) as f64, at / 1000 % 86_400);
         format!(
-            " Measured {:02}:{:02}:{:02} UTC: {:.2} GiB free on {}, {name} {:.2} GiB{owed}.",
+            " Measured {:02}:{:02}:{:02} UTC: {:.2} GiB free on {}, {name} {:.2} GiB{owed}.{}",
             secs / 3600,
             secs / 60 % 60,
             secs % 60,
             gib(free),
             workspace.display(),
-            gib(line)
+            gib(line),
+            if marker.exists() {
+                " This thread runs on the user's VPS, and the VPS's other files share this disk. If deleting files here doesn't free enough, ask the user to free space on the VPS, like other projects, Docker images, or logs."
+            } else {
+                ""
+            }
         )
     }
     /// Frozen work never frees space. Once Cloudroom has stopped the command filling the disk, work continues
@@ -842,9 +854,9 @@ mod tests {
             sampled_at: Some(37_083_000),
             ..guard.value.lock().unwrap().0.clone()
         };
-        let code = Path::new("/code");
+        let (code, no_vps) = (Path::new("/code"), Path::new("/code/no-vps-marker"));
         assert_eq!(
-            guard.measured(&reading, code),
+            guard.reading(&reading, code, no_vps),
             " Measured 10:18:03 UTC: 1.68 GiB free on /code, pause line 0.84 GiB."
         );
         // Still paused above the pause line: it names the line that ends the pause.
@@ -854,8 +866,16 @@ mod tests {
             history_available_bytes: Some(2_300_000_000),
             ..reading
         };
-        let line = guard.measured(&paused, code);
+        let line = guard.reading(&paused, code, no_vps);
         assert!(line.ends_with("2.14 GiB free on /code, resumes above 2.33 GiB."));
+        // On a VPS the host shares the disk, so the notice names the user's way out (#3210).
+        assert_eq!(
+            guard.reading(&paused, code, Path::new(env!("CARGO_MANIFEST_DIR"))),
+            format!(
+                "{} This thread runs on the user's VPS, and the VPS's other files share this disk. If deleting files here doesn't free enough, ask the user to free space on the VPS, like other projects, Docker images, or logs.",
+                line
+            )
+        );
         for (available, rescued, floor) in [
             (400_000_000, true, Some(250_000_000)),
             (250_000_000, false, Some(250_000_000)),

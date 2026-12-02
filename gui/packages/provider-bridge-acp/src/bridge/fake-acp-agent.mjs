@@ -708,6 +708,9 @@ async function handlePrompt(message) {
     // Antigravity's quota notice: a plain reply, split mid-heading, then end_turn.
     notifyUpdate(messageChunk("\n⚠ Individual quota"));
     notifyUpdate(messageChunk(" reached. Resets in 24m24s."));
+  } else if (text.includes("reply:")) {
+    // Replies with the prompt's rest, verbatim, then end_turn.
+    notifyUpdate(messageChunk(text.slice(text.indexOf("reply:") + 6)));
   } else if (text.includes("no-reply")) {
     // Ends the turn without output, as Kimi does when its model request fails.
   } else if (text.includes("die")) {

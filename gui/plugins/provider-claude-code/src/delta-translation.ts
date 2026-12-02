@@ -390,6 +390,7 @@ interface ClaudeThreadDialectState {
     | undefined;
   armedHardRateLimitRejection: { detail: string; segment: number } | undefined;
   assistantError: ClaudeAssistantMessageError | undefined;
+  selectedModel: string | null;
   selectedModelContextWindow: number | null;
   suppressUnacceptedTurnStart: boolean;
   /** This turn showed reply text, so a hook stop after it is not a silent turn (#1036). */
@@ -410,6 +411,7 @@ function createThreadState(): ClaudeThreadDialectState {
     lastModelFallback: undefined,
     armedHardRateLimitRejection: undefined,
     assistantError: undefined,
+    selectedModel: null,
     selectedModelContextWindow: null,
     suppressUnacceptedTurnStart: false,
     turnReplied: false,
@@ -1110,6 +1112,7 @@ export function createClaudeDeltaTranslator(
       fallbackModelContextWindow: state.selectedModelContextWindow,
       latestRequestContextTokens: state.latestRequestContextTokens,
       message,
+      selectedModel: state.selectedModel,
     });
     if (
       contextWindowUsage !== undefined &&
@@ -1433,7 +1436,9 @@ export function createClaudeDeltaTranslator(
     threadId: string,
     model: string,
   ): void {
-    stateFor({ threadId }).selectedModelContextWindow =
+    const state = stateFor({ threadId });
+    state.selectedModel = model;
+    state.selectedModelContextWindow =
       resolveClaudeModelContextWindowHint(model);
   }
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -10,8 +10,18 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import cloudUrl from "../../../../assets/room-cloud.png";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { getLocalStorage } from "@/lib/browser-storage";
+import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
-import { drawWrappedCard, wrappedMidMonth, wrappedMonthName, WRAPPED_CARD, type Wrapped as Month } from "@/lib/wrapped-card";
+import {
+  drawWrappedCard,
+  renderWrappedOgCanvas,
+  wrappedMidMonth,
+  wrappedMonthName,
+  wrappedTokenModes,
+  wrappedTokensHitRect,
+  WRAPPED_CARD,
+  type Wrapped as Month,
+} from "@/lib/wrapped-card";
 import { autoCreditWrappedAtom, useReferrals } from "@/components/settings/ReferralsSettingsSection";
 
 // Monthly Wrapped (docs/scopes/wrapped.md): from the 1st, a small card at the top right says last month is wrapped.
@@ -47,7 +57,7 @@ function lastMonth(): string {
 function saved(month: string): Month | null {
   try {
     const value = JSON.parse(getLocalStorage()?.getItem(SAVED_KEY) ?? "null") as Month | null;
-    return value?.month === month && typeof value.agents === "number" && Array.isArray(value.days) ? value : null;
+    return value?.month === month && typeof value.agents === "number" && Array.isArray(value.days) && "tokens" in value ? value : null;
   } catch { return null; }
 }
 
@@ -67,40 +77,147 @@ function loadCloud(): Promise<HTMLImageElement> {
 
 const pngOf = (canvas: HTMLCanvasElement) =>
   new Promise<Blob>((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("The image could not be made.")), "image/png"));
-const copyPng = (canvas: HTMLCanvasElement) => navigator.clipboard.write([new ClipboardItem({ "image/png": pngOf(canvas) })]);
+
+/** Renders a clean, non-hovered copy of the card for saving or sharing, keeping the user's chosen token view. */
+async function exportCanvas(wrapped: Month, tokensMode: number): Promise<HTMLCanvasElement> {
+  const [image] = await Promise.all([loadCloud(), document.fonts.load('800 118px "Inter Variable"')]);
+  const offscreen = document.createElement("canvas");
+  drawWrappedCard(offscreen, wrapped, image, { tokensMode });
+  return offscreen;
+}
+const exportPng = async (wrapped: Month, tokensMode: number): Promise<Blob> => pngOf(await exportCanvas(wrapped, tokensMode));
+const copyPng = (wrapped: Month, tokensMode: number) =>
+  navigator.clipboard.write([new ClipboardItem({ "image/png": exportPng(wrapped, tokensMode) })]);
+const pasteShortcut = () => (typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.userAgent) ? "⌘V" : "Ctrl+V");
+
+function hitTokensRow(canvas: HTMLCanvasElement, clientX: number, clientY: number, wrapped: Month): boolean {
+  const hit = wrappedTokensHitRect(wrapped);
+  if (!hit) return false;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  const x = ((clientX - rect.left) / rect.width) * WRAPPED_CARD.width;
+  const y = ((clientY - rect.top) / rect.height) * WRAPPED_CARD.height;
+  return x >= hit.x && x <= hit.x + hit.width && y >= hit.y && y <= hit.y + hit.height;
+}
 
 function Story({ wrapped, onClose }: { wrapped: Month; onClose: () => void }) {
   const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
+  const [sharing, setSharing] = useState(false);
+  const [shareStage, setShareStage] = useState<"idle" | "preparing" | "copied">("idle");
+  const uploadedRef = useRef<{ key: string; url: string } | null>(null);
   const autoCreditWrapped = useAtomValue(autoCreditWrappedAtom);
   const referralLink = useReferrals().data?.link ?? null;
   const name = wrappedMonthName(wrapped.month);
+  const pasteKey = pasteShortcut();
+  const tokenModeCount = useMemo(() => wrappedTokenModes(wrapped.tokens).length, [wrapped.tokens]);
+  const [tokensMode, setTokensMode] = useState(0);
+  const [tokensHover, setTokensHover] = useState(false);
+  const animRef = useRef({ hover: 0, flash: 0, targetHover: 0, mode: 0, cloud: null as HTMLImageElement | null, raf: 0 });
   useEffect(() => {
+    const anim = animRef.current;
+    anim.targetHover = tokensHover ? 1 : 0;
+    anim.mode = tokensMode;
     if (!canvas) return;
     let live = true;
-    // Every weight the card uses comes from the one variable font file.
-    void Promise.all([loadCloud(), document.fonts.load('800 118px "Inter Variable"')]).then(([image]) => { if (live) drawWrappedCard(canvas, wrapped, image); }, () => {});
-    return () => { live = false; };
-  }, [canvas, wrapped]);
+    const render = (lastTime: number) => (now: number) => {
+      if (!live) return;
+      const dt = Math.min(64, Math.max(0, now - lastTime));
+      const step = dt / 140;
+      if (anim.hover < anim.targetHover) anim.hover = Math.min(anim.targetHover, anim.hover + step);
+      else if (anim.hover > anim.targetHover) anim.hover = Math.max(anim.targetHover, anim.hover - step);
+      if (anim.flash > 0) anim.flash = Math.max(0, anim.flash - dt / 220);
+      if (anim.cloud) {
+        drawWrappedCard(canvas, wrapped, anim.cloud, {
+          tokensMode: anim.mode,
+          tokensHoverProgress: anim.hover,
+          tokensFlash: anim.flash,
+        });
+      }
+      if (anim.hover !== anim.targetHover || anim.flash > 0) {
+        anim.raf = requestAnimationFrame(render(now));
+      } else {
+        anim.raf = 0;
+      }
+    };
+    const start = () => {
+      if (!live) return;
+      if (anim.raf) cancelAnimationFrame(anim.raf);
+      anim.raf = requestAnimationFrame(render(performance.now()));
+    };
+    if (anim.cloud) {
+      start();
+    } else {
+      // Every weight the card uses comes from the one variable font file.
+      void Promise.all([loadCloud(), document.fonts.load('800 118px "Inter Variable"')]).then(([image]) => {
+        if (!live) return;
+        anim.cloud = image;
+        start();
+      }, () => {});
+    }
+    return () => {
+      live = false;
+      if (anim.raf) { cancelAnimationFrame(anim.raf); anim.raf = 0; }
+    };
+  }, [canvas, wrapped, tokensHover, tokensMode]);
+
   // What the last button did, shown in the Story itself: a toast would cover these buttons.
   const [status, setStatus] = useState<string | null>(null);
-  const act = (action: "saved" | "copied" | "shared", work: (canvas: HTMLCanvasElement) => Promise<void>, done?: string) => {
+  const act = (action: "saved" | "copied" | "shared", work: () => Promise<void>, done?: string) => {
     if (!canvas) return;
     report(wrapped.month, action);
-    void work(canvas).then(() => setStatus(done ?? null), () => setStatus("That didn't work. Try again."));
+    void work().then(() => { if (done !== undefined) setStatus(done); }, () => setStatus("That didn't work. Try again."));
   };
-  const save = async (target: HTMLCanvasElement) => {
-    const link = document.createElement("a"), url = URL.createObjectURL(await pngOf(target));
+  const save = async () => {
+    const link = document.createElement("a"), url = URL.createObjectURL(await exportPng(wrapped, tokensMode));
     link.href = url;
     link.download = `cloudroom-wrapped-${wrapped.month}.png`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
-  // X can't attach an image from a link, so the image goes to the clipboard and the post opens ready to paste.
-  const share = async (target: HTMLCanvasElement) => {
-    await copyPng(target);
-    const shareUrl = autoCreditWrapped && referralLink ? referralLink.replace(/^https?:\/\//, "") : "cloudroom.dev/wrapped";
-    const text = `My ${name} in Cloudroom: ${wrapped.agents.toLocaleString("en-US")} agents started${wrapped.hours > 0 ? `, ${wrapped.hours} hours` : ""}.\n\n${shareUrl}`;
-    openUrlInExternalBrowser(`https://x.com/intent/post?text=${encodeURIComponent(text)}`);
+  // X can't pre-attach a native photo via URL: upload a 2:1 card so the link renders the image automatically,
+  // and copy the full 16:9 PNG to the clipboard so pressing Cmd+V/Ctrl+V replaces the card with a native photo.
+  const share = async () => {
+    if (sharing) return;
+    const copiedPromise = copyPng(wrapped, tokensMode).then(() => true, () => false);
+    const ref = autoCreditWrapped && referralLink ? referralLink : null;
+    const cacheKey = `${wrapped.month}\n${wrapped.top ?? ""}\n${tokensMode}\n${ref ?? ""}`;
+    const uploadPromise = uploadedRef.current?.key === cacheKey
+      ? Promise.resolve(uploadedRef.current.url)
+      : exportCanvas(wrapped, tokensMode).then((clean) => fetchWithAppSurface(`${PATH}/share`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ month: wrapped.month, image: renderWrappedOgCanvas(clean).toDataURL("image/png"), ref }),
+          signal: AbortSignal.timeout(4_000),
+        })).then(async (response) => {
+          if (!response.ok) return null;
+          const payload = await response.json() as { url?: unknown };
+          if (typeof payload.url !== "string" || !payload.url) return null;
+          uploadedRef.current = { key: cacheKey, url: payload.url };
+          return payload.url;
+        }).catch(() => null);
+    setSharing(true);
+    setShareStage("preparing");
+    try {
+      const [copied, uploadedUrl] = await Promise.all([copiedPromise, uploadPromise]);
+      setStatus(
+        copied && uploadedUrl ? `Image copied — press ${pasteKey} in X for a full photo, or just post the link.`
+          : copied ? `Image copied — press ${pasteKey} in X to attach it.`
+          : uploadedUrl ? "Card link ready — X will show your image automatically."
+          : "Copy the image and paste it into your post on X.",
+      );
+      // In the desktop app, pause briefly so the user sees the paste hint before the browser takes focus.
+      if (copied && getRoomDesktopInfo() !== null) {
+        setShareStage("copied");
+        await new Promise((resolve) => setTimeout(resolve, 650));
+      }
+      const fallbackUrl = ref ? ref.replace(/^https?:\/\//, "") : "cloudroom.dev/wrapped";
+      const shareUrl = uploadedUrl ?? fallbackUrl;
+      const text = `My ${name} in Cloudroom: ${wrapped.agents.toLocaleString("en-US")} agents started${wrapped.hours > 0 ? `, ${wrapped.hours} hours` : ""}.\n\n${shareUrl}`;
+      openUrlInExternalBrowser(`https://x.com/intent/post?text=${encodeURIComponent(text)}`);
+    } finally {
+      setSharing(false);
+      setShareStage("idle");
+    }
   };
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
@@ -110,20 +227,38 @@ function Story({ wrapped, onClose }: { wrapped: Month; onClose: () => void }) {
         <div className="flex h-[54px] items-center px-6">
           <DialogTitle className="text-[15px] font-semibold">Your {name} in Cloudroom</DialogTitle>
         </div>
-        <canvas ref={setCanvas} role="img" aria-label={`Your ${name} in Cloudroom: ${wrapped.agents} agents started`}
-          className="block w-full bg-[#111111]" style={{ aspectRatio: `${WRAPPED_CARD.width} / ${WRAPPED_CARD.height}` }} />
+        <canvas
+          ref={setCanvas}
+          role="img"
+          aria-label={`Your ${name} in Cloudroom: ${wrapped.agents} agents started`}
+          className={cn("block w-full bg-[#111111]", tokensHover && tokenModeCount > 1 && "cursor-pointer")}
+          style={{ aspectRatio: `${WRAPPED_CARD.width} / ${WRAPPED_CARD.height}` }}
+          onPointerMove={(event) => {
+            if (!canvas || tokenModeCount === 0) return;
+            setTokensHover(hitTokensRow(canvas, event.clientX, event.clientY, wrapped));
+          }}
+          onPointerLeave={() => setTokensHover(false)}
+          onClick={(event) => {
+            if (!canvas || tokenModeCount <= 1) return;
+            if (!hitTokensRow(canvas, event.clientX, event.clientY, wrapped)) return;
+            animRef.current.flash = 1;
+            setTokensMode((mode) => (mode + 1) % tokenModeCount);
+          }}
+        />
         <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
           <p role="status" className={cn("text-xs", status ? "font-medium text-primary-text" : "text-muted-foreground")}>
             {status ?? "Made on this computer. Nothing is uploaded until you share."}
           </p>
           <div className="flex items-center gap-6">
             {/* Saving and copying stay quiet text links: sharing is the point of the Story, so it gets the only button. */}
-            {([["Save image", () => act("saved", save)], ["Copy image", () => act("copied", copyPng, "Image copied.")]] as const).map(([label, run]) => (
+            {([["Save image", () => act("saved", save)], ["Copy image", () => act("copied", () => copyPng(wrapped, tokensMode), "Image copied.")]] as const).map(([label, run]) => (
               <button key={label} type="button" onClick={run} className="cursor-pointer text-[13px] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{label}</button>
             ))}
             {/* The X logo is the name, so the label never spells it out. */}
-            <Button aria-label="Share on X" className="h-12 gap-1.5 px-7 text-base font-semibold" onClick={() => act("shared", share, "Image copied. Paste it into your post on X.")}>
-              Share on<svg viewBox="0 0 24 24" fill="currentColor" className="size-4" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" /></svg>
+            <Button aria-label="Share on X" disabled={sharing} className="h-12 gap-1.5 px-7 text-base font-semibold" onClick={() => act("shared", share)}>
+              {shareStage === "preparing" ? "Preparing..."
+                : shareStage === "copied" ? `Copied · Paste (${pasteKey})`
+                : <>Share on<svg viewBox="0 0 24 24" fill="currentColor" className="size-4" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" /></svg></>}
             </Button>
           </div>
         </div>

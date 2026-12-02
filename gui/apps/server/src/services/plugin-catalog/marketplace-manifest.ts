@@ -9,12 +9,12 @@ import {
   type PluginMarketplaceCategory,
   type PluginMarketplaceCollection,
 } from "@cloudroom/domain";
+import * as semver from "@cloudroom/domain/semver";
 import {
   pluginMarketplaceNameSchema,
   ROOT_PLUGIN_SOURCE_SELECTION,
   type PluginSourceSelection,
 } from "@cloudroom/server-contract";
-import * as semver from "@cloudroom/domain/semver";
 import { z } from "zod";
 import {
   formatIssues,
@@ -28,185 +28,113 @@ import {
   parsePluginSource,
 } from "../plugins/install-sources.js";
 import { BUNDLED_MARKETPLACE_NAME } from "./bundled-marketplace-paths.js";
+
 export { BUNDLED_MARKETPLACE_NAME } from "./bundled-marketplace-paths.js";
 
 export const MARKETPLACE_V1_SCHEMA_URL =
   "https://getbb.app/schemas/marketplace.schema.json";
 export const MARKETPLACE_V2_SCHEMA_URL =
   "https://getbb.app/schemas/marketplace-v2.schema.json";
-
 export const CURATED_MARKETPLACE_V1_URL =
   "https://getbb.app/marketplace/v1/marketplace.json";
 export const CURATED_MARKETPLACE_V2_URL =
   "https://getbb.app/marketplace/v2/marketplace.json";
-
 export const BUILTIN_PUBLISHER_LABEL = "Cloudroom Official";
 
-const NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/u;
-const TAG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
-const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}$/u;
-const ICON_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9]*$/u;
-const ICON_EXTENSIONS = [".svg", ".png", ".webp"] as const;
+const KEBAB_RE = /^[a-z0-9][a-z0-9-]*$/u;
+const TAG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
+const GITHUB_RE = /^[A-Za-z0-9](?:-?[A-Za-z0-9]){0,38}$/u;
+const HOST_ICON_RE = /^[A-Za-z][A-Za-z0-9]*$/u;
+const DIST_TAG_RE = /^[A-Za-z][A-Za-z0-9._-]*$/u;
+const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/u;
+const ICON_EXTS = [".svg", ".png", ".webp"] as const;
+const DUMMY_BASE = "https://marketplace.invalid/";
 
-const semverRange = z
-  .string()
-  .min(1)
-  .refine((value) => semver.validRange(value) !== null, {
-    message: "must be a valid semver range",
-  });
+const checked = (validate: (v: string) => void) =>
+  z
+    .string()
+    .min(1)
+    .superRefine((v, ctx) => {
+      try {
+        validate(v);
+      } catch (e) {
+        ctx.addIssue({
+          code: "custom",
+          message: e instanceof Error ? e.message : String(e),
+        });
+      }
+    });
 
 const httpsUrl = z
   .string()
   .min(1)
-  .refine(
-    (value) => {
-      try {
-        return new URL(value).protocol === "https:";
-      } catch {
-        return false;
-      }
-    },
-    { message: "must be an https URL" },
-  );
-
-function iconExtensionProblem(pathname: string): string | null {
-  const lower = pathname.toLowerCase();
-  return ICON_EXTENSIONS.some((extension) => lower.endsWith(extension))
-    ? null
-    : `must point at a ${ICON_EXTENSIONS.join(", ")} file`;
-}
-
-const iconUrlSchema = z
-  .string()
-  .min(1)
-  .superRefine((value, ctx) => {
-    const absolute = /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(value);
-    if (absolute && !value.toLowerCase().startsWith("https:")) {
-      ctx.addIssue({ code: "custom", message: "must be an https URL" });
-      return;
-    }
-    let pathname: string;
-    try {
-      pathname = new URL(value, "https://marketplace.invalid/base/").pathname;
-    } catch {
-      ctx.addIssue({ code: "custom", message: "is not a valid URL" });
-      return;
-    }
-    const problem = iconExtensionProblem(pathname);
-    if (problem !== null) ctx.addIssue({ code: "custom", message: problem });
+  .refine((v) => URL.canParse(v) && new URL(v).protocol === "https:", {
+    message: "must be an https URL",
   });
 
-const iconSchema = z.union([
-  z.string().regex(ICON_NAME_PATTERN, "must be a host icon name"),
-  z.object({ url: iconUrlSchema }).strict(),
-]);
+const semverRange = z
+  .string()
+  .min(1)
+  .refine((v) => semver.validRange(v) !== null, {
+    message: "must be a valid semver range",
+  });
 
-const authorSchema = z
-  .object({
-    name: z.string().min(1),
-    github: z.string().regex(GITHUB_LOGIN_PATTERN).optional(),
-    url: httpsUrl.optional(),
-  })
-  .strict();
+const v1IconUrl = checked((v) => {
+  if (SCHEME_RE.test(v) && !v.toLowerCase().startsWith("https:")) {
+    throw new Error("must be an https URL");
+  }
+  let path: string;
+  try {
+    path = new URL(v, `${DUMMY_BASE}base/`).pathname.toLowerCase();
+  } catch {
+    throw new Error("is not a valid URL");
+  }
+  if (!ICON_EXTS.some((ext) => path.endsWith(ext))) {
+    throw new Error(`must point at a ${ICON_EXTS.join(", ")} file`);
+  }
+});
 
-const npmSourceSchema = z
-  .object({
-    npm: z
-      .object({
-        package: z
-          .string()
-          .min(1)
-          .superRefine((value, ctx) => {
-            try {
-              const parsed = parsePluginSource(`npm:${value}`);
-              if (
-                parsed.kind !== "npm" ||
-                parsed.name !== value ||
-                parsed.spec.length !== 0
-              ) {
-                throw new Error("package name is ambiguous");
-              }
-            } catch (error) {
-              ctx.addIssue({
-                code: "custom",
-                message: error instanceof Error ? error.message : String(error),
-              });
+const v1GitCommon = {
+  url: httpsUrl,
+  subdir: checked((v) => void normalizePluginSubdirectory(v)).optional(),
+};
+
+const v1SourceSchema = z.union([
+  z
+    .object({
+      npm: z
+        .object({
+          package: checked((v) => {
+            const p = parsePluginSource(`npm:${v}`);
+            if (p.kind !== "npm" || p.name !== v || p.spec.length !== 0) {
+              throw new Error("package name is ambiguous");
             }
           }),
-        range: semverRange.optional(),
-        tag: z
-          .string()
-          .min(1)
-          .regex(/^[A-Za-z][A-Za-z0-9._-]*$/u)
-          .optional(),
-        registry: httpsUrl.optional(),
-      })
-      .strict()
-      .refine((npm) => npm.range === undefined || npm.tag === undefined, {
-        message: "range and tag are mutually exclusive",
-      }),
-  })
-  .strict();
-
-const gitSubdirSchema = z
-  .string()
-  .min(1)
-  .superRefine((value, ctx) => {
-    try {
-      normalizePluginSubdirectory(value);
-    } catch (error) {
-      ctx.addIssue({
-        code: "custom",
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  });
-
-const gitRefSchema = z
-  .string()
-  .min(1)
-  .superRefine((value, ctx) => {
-    try {
-      const parsed = parsePluginSource(
-        `git:https://marketplace.invalid/plugin.git@${value}`,
-      );
-      if (
-        parsed.kind !== "git" ||
-        parsed.selector.kind !== "ref" ||
-        parsed.selector.ref !== value
-      ) {
-        throw new Error("git ref is ambiguous");
-      }
-    } catch (error) {
-      ctx.addIssue({
-        code: "custom",
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  });
-
-const gitTagPrefixSchema = z
-  .string()
-  .min(1)
-  .superRefine((value, ctx) => {
-    try {
-      normalizeGitTagPrefix(value);
-    } catch (error) {
-      ctx.addIssue({
-        code: "custom",
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  });
-
-const gitSourceSchema = z.union([
+          range: semverRange.optional(),
+          tag: z.string().min(1).regex(DIST_TAG_RE).optional(),
+          registry: httpsUrl.optional(),
+        })
+        .strict()
+        .refine((n) => n.range === undefined || n.tag === undefined, {
+          message: "range and tag are mutually exclusive",
+        }),
+    })
+    .strict(),
   z
     .object({
       git: z
         .object({
-          url: httpsUrl,
-          subdir: gitSubdirSchema.optional(),
-          ref: gitRefSchema,
+          ...v1GitCommon,
+          ref: checked((v) => {
+            const p = parsePluginSource(`git:${DUMMY_BASE}plugin.git@${v}`);
+            if (
+              p.kind !== "git" ||
+              p.selector.kind !== "ref" ||
+              p.selector.ref !== v
+            ) {
+              throw new Error("git ref is ambiguous");
+            }
+          }),
         })
         .strict(),
     })
@@ -215,55 +143,63 @@ const gitSourceSchema = z.union([
     .object({
       git: z
         .object({
-          url: httpsUrl,
-          subdir: gitSubdirSchema.optional(),
+          ...v1GitCommon,
           range: semverRange,
-          tagPrefix: gitTagPrefixSchema.optional(),
+          tagPrefix: checked((v) => void normalizeGitTagPrefix(v)).optional(),
         })
         .strict(),
     })
     .strict(),
 ]);
 
-const marketplaceEntryV1Schema = z
+const v1EntrySchema = z
   .object({
-    id: z.string().regex(NAME_PATTERN),
+    id: z.string().regex(KEBAB_RE),
     displayName: z.string().min(1),
     description: z.string().min(1),
-    icon: iconSchema,
-    tags: z.array(z.string().max(32).regex(TAG_PATTERN)).max(10).optional(),
-    author: authorSchema,
-    source: z.union([npmSourceSchema, gitSourceSchema]),
+    icon: z.union([
+      z.string().regex(HOST_ICON_RE, "must be a host icon name"),
+      z.object({ url: v1IconUrl }).strict(),
+    ]),
+    tags: z.array(z.string().max(32).regex(TAG_RE)).max(10).optional(),
+    author: z
+      .object({
+        name: z.string().min(1),
+        github: z.string().regex(GITHUB_RE).optional(),
+        url: httpsUrl.optional(),
+      })
+      .strict(),
+    source: v1SourceSchema,
   })
   .strict();
 
-const marketplaceManifestV1Schema = z
+const manifestV1Schema = z
   .object({
     $schema: z.literal(MARKETPLACE_V1_SCHEMA_URL).optional(),
     schemaVersion: z.literal(1),
     name: pluginMarketplaceNameSchema,
     displayName: z.string().min(1),
     description: z.string().min(1).optional(),
-    plugins: z.array(marketplaceEntryV1Schema).superRefine((entries, ctx) => {
+    plugins: z.array(v1EntrySchema).superRefine((entries, ctx) => {
       const seen = new Set<string>();
-      entries.forEach((entry, index) => {
-        if (seen.has(entry.id)) {
+      for (const [i, e] of entries.entries()) {
+        if (seen.has(e.id)) {
           ctx.addIssue({
             code: "custom",
-            path: [index, "id"],
-            message: `duplicate plugin id "${entry.id}"`,
+            path: [i, "id"],
+            message: `duplicate plugin id "${e.id}"`,
           });
         }
-        seen.add(entry.id);
-      });
+        seen.add(e.id);
+      }
     }),
   })
   .strict();
 
-const marketplaceManifestV2Schema = z.object({
+const manifestV2Schema = z.object({
   $schema: z.literal(MARKETPLACE_V2_SCHEMA_URL).optional(),
   schemaVersion: z.literal(2),
-  name: z.string().regex(NAME_PATTERN),
+  name: z.string().regex(KEBAB_RE),
   displayName: z.string().min(1),
   description: z.string().min(1).optional(),
   categories: z.array(pluginMarketplaceCategorySchema).optional(),
@@ -271,8 +207,8 @@ const marketplaceManifestV2Schema = z.object({
   plugins: z.array(marketplaceEntryV2Schema),
 });
 
-export type MarketplaceManifestV1 = z.infer<typeof marketplaceManifestV1Schema>;
-export type MarketplaceManifestV2 = z.infer<typeof marketplaceManifestV2Schema>;
+export type MarketplaceManifestV1 = z.infer<typeof manifestV1Schema>;
+export type MarketplaceManifestV2 = z.infer<typeof manifestV2Schema>;
 export type MarketplaceManifest = MarketplaceManifestV1 | MarketplaceManifestV2;
 export type MarketplaceEntryV1 = MarketplaceManifestV1["plugins"][number];
 export type MarketplaceEntryV2 = MarketplaceManifestV2["plugins"][number];
@@ -281,174 +217,121 @@ export type BundledMarketplaceEntry = MarketplaceEntryV2 & {
   source: Extract<MarketplaceEntryV2["source"], { bundled: object }>;
 };
 
+export interface MarketplaceCollectionMembership {
+  id: string;
+  rank: number;
+}
+
+export type MarketplaceIconBase =
+  | { kind: "url"; manifestUrl: string }
+  | { kind: "dir"; root: string };
+
+export type MarketplaceIconLocation =
+  | { kind: "remote"; url: string }
+  | { kind: "local"; path: string; relativePath: string };
+
 export function isBundledMarketplaceEntry(
   entry: MarketplaceEntry,
 ): entry is BundledMarketplaceEntry {
   return "bundled" in entry.source;
 }
 
-export interface MarketplaceCollectionMembership {
-  id: string;
-  rank: number;
-}
-
-interface MarketplaceManifestIndex {
+interface ManifestIndex {
   categories: ReadonlyMap<string, PluginMarketplaceCategory>;
-  collections: ReadonlyMap<string, readonly MarketplaceCollectionMembership[]>;
-  resolvedCollections: readonly PluginMarketplaceCollection[];
+  memberships: ReadonlyMap<string, readonly MarketplaceCollectionMembership[]>;
+  collections: readonly PluginMarketplaceCollection[];
 }
 
-const marketplaceManifestIndexes = new WeakMap<
-  MarketplaceManifest,
-  MarketplaceManifestIndex
->();
+const indexCache = new WeakMap<MarketplaceManifest, ManifestIndex>();
 
-function marketplaceManifestIndex(
-  manifest: MarketplaceManifest,
-): MarketplaceManifestIndex {
-  const existing = marketplaceManifestIndexes.get(manifest);
-  if (existing !== undefined) return existing;
+function getIndex(manifest: MarketplaceManifest): ManifestIndex {
+  const hit = indexCache.get(manifest);
+  if (hit) return hit;
   const categories = new Map<string, PluginMarketplaceCategory>();
-  const collections = new Map<string, MarketplaceCollectionMembership[]>();
-  const resolvedCollections: PluginMarketplaceCollection[] = [];
+  const memberships = new Map<string, MarketplaceCollectionMembership[]>();
+  const collections: PluginMarketplaceCollection[] = [];
   if (manifest.schemaVersion === 2) {
-    for (const category of manifest.categories ?? []) {
-      categories.set(category.id, category);
-    }
-    const entryIds = new Set(manifest.plugins.map((entry) => entry.id));
-    for (const collection of manifest.collections ?? []) {
-      let rank = 0;
-      const pluginIds: string[] = [];
-      for (const entryId of collection.pluginIds) {
-        if (!entryIds.has(entryId)) continue;
-        pluginIds.push(entryId);
-        const memberships = collections.get(entryId) ?? [];
-        memberships.push({ id: collection.id, rank });
-        collections.set(entryId, memberships);
-        rank += 1;
-      }
-      resolvedCollections.push({
-        id: collection.id,
-        displayName: collection.displayName,
-        pluginIds,
+    for (const c of manifest.categories ?? []) categories.set(c.id, c);
+    const ids = new Set(manifest.plugins.map((p) => p.id));
+    for (const col of manifest.collections ?? []) {
+      const pluginIds = col.pluginIds.filter((id) => ids.has(id));
+      pluginIds.forEach((id, rank) => {
+        const list = memberships.get(id) ?? [];
+        list.push({ id: col.id, rank });
+        memberships.set(id, list);
       });
+      collections.push({ id: col.id, displayName: col.displayName, pluginIds });
     }
   }
-  const index = { categories, collections, resolvedCollections };
-  marketplaceManifestIndexes.set(manifest, index);
-  return index;
+  const built = { categories, memberships, collections };
+  indexCache.set(manifest, built);
+  return built;
 }
 
 export function curatedMarketplaceManifestUrls(configuredUrl: string): {
   primary: string;
   fallback: string | null;
 } {
-  const url = new URL(configuredUrl);
-  if (url.toString() === CURATED_MARKETPLACE_V1_URL) {
-    return {
-      primary: CURATED_MARKETPLACE_V2_URL,
-      fallback: CURATED_MARKETPLACE_V1_URL,
-    };
-  }
-  if (url.toString() === CURATED_MARKETPLACE_V2_URL) {
-    return {
-      primary: CURATED_MARKETPLACE_V2_URL,
-      fallback: CURATED_MARKETPLACE_V1_URL,
-    };
-  }
-  return { primary: url.toString(), fallback: null };
+  const href = new URL(configuredUrl).toString();
+  return href === CURATED_MARKETPLACE_V1_URL ||
+    href === CURATED_MARKETPLACE_V2_URL
+    ? {
+        primary: CURATED_MARKETPLACE_V2_URL,
+        fallback: CURATED_MARKETPLACE_V1_URL,
+      }
+    : { primary: href, fallback: null };
 }
 
-export function parseMarketplaceManifest(
-  input: unknown,
-  location: string,
-  warn?: (message: string) => void,
-): MarketplaceManifest {
-  return parseMarketplaceManifestWithBundledPolicy(
-    input,
-    location,
-    false,
-    warn,
-  );
+function cleanGitUrl(raw: string): string {
+  const stripped = stripGitUrlCredentials(raw);
+  if (!URL.canParse(stripped)) return stripped;
+  const u = new URL(stripped);
+  if (!u.username && !u.password) return stripped;
+  u.username = "";
+  u.password = "";
+  return u.href;
 }
 
-export function parseBundledMarketplaceManifest(
-  input: unknown,
-  location: string,
-): MarketplaceManifestV2 {
-  const manifest = parseMarketplaceManifestWithBundledPolicy(
-    input,
-    location,
-    true,
-  );
-  if (
-    manifest.schemaVersion !== 2 ||
-    manifest.name !== BUNDLED_MARKETPLACE_NAME
-  ) {
-    throw new Error(
-      `invalid ${location}: the bundled marketplace must be a v2 document named "${BUNDLED_MARKETPLACE_NAME}"`,
-    );
-  }
-  const nonBundled = manifest.plugins.find(
-    (entry) => !isBundledMarketplaceEntry(entry),
-  );
-  if (nonBundled !== undefined) {
-    throw new Error(
-      `invalid ${location}: entry "${nonBundled.id}" in "${BUNDLED_MARKETPLACE_NAME}" must use a bundled source`,
-    );
-  }
-  return manifest;
-}
-
-function parseMarketplaceManifestWithBundledPolicy(
+function parseManifest(
   input: unknown,
   location: string,
   allowBundled: boolean,
   warn?: (message: string) => void,
 ): MarketplaceManifest {
-  if (
-    typeof input === "object" &&
-    input !== null &&
-    "schemaVersion" in input &&
-    input.schemaVersion !== 1 &&
-    input.schemaVersion !== 2
-  ) {
+  const version =
+    typeof input === "object" && input !== null && "schemaVersion" in input
+      ? input.schemaVersion
+      : undefined;
+  if (version !== undefined && version !== 1 && version !== 2) {
     throw new Error(
-      `invalid ${location}: unknown schemaVersion ${JSON.stringify(input.schemaVersion)}; supported values are 1 and 2`,
+      `invalid ${location}: unknown schemaVersion ${JSON.stringify(version)}; supported values are 1 and 2`,
     );
   }
-  const schema =
-    typeof input === "object" &&
-    input !== null &&
-    "schemaVersion" in input &&
-    input.schemaVersion === 2
-      ? marketplaceManifestV2Schema
-      : marketplaceManifestV1Schema;
-  const parsed = schema.safeParse(input);
+
+  const parsed = (
+    version === 2 ? manifestV2Schema : manifestV1Schema
+  ).safeParse(input);
   if (!parsed.success) {
     throw new Error(`invalid ${location}: ${formatIssues(parsed.error)}`);
   }
-  const bundled = parsed.data.plugins.find(isBundledMarketplaceEntry);
-  if (bundled !== undefined && !allowBundled) {
-    throw new Error(
-      `invalid ${location}: bundled source on entry "${bundled.id}" is reserved for the built-in "${BUNDLED_MARKETPLACE_NAME}" marketplace and is not allowed in fetched or third-party documents`,
-    );
+
+  if (!allowBundled) {
+    const forbidden = parsed.data.plugins.find(isBundledMarketplaceEntry);
+    if (forbidden) {
+      throw new Error(
+        `invalid ${location}: bundled source on entry "${forbidden.id}" is reserved for the built-in "${BUNDLED_MARKETPLACE_NAME}" marketplace and is not allowed in fetched or third-party documents`,
+      );
+    }
   }
-  // #1935: a listed Git URL can carry a token. Drop it so it never reaches
-  // search, install plans, or git argv; private repos use Git's credential helper.
-  // The shared regex reads userinfo the way git does (backslashes, bad ports);
-  // the URL parser then catches V1 forms without `//` like `https:u:tok@host`.
+
   for (const entry of parsed.data.plugins) {
-    if (!("git" in entry.source)) continue;
-    entry.source.git.url = stripGitUrlCredentials(entry.source.git.url);
-    if (!URL.canParse(entry.source.git.url)) continue;
-    const url = new URL(entry.source.git.url);
-    if (url.username === "" && url.password === "") continue;
-    url.username = "";
-    url.password = "";
-    entry.source.git.url = url.href;
+    if ("git" in entry.source) {
+      entry.source.git.url = cleanGitUrl(entry.source.git.url);
+    }
   }
+
   if (parsed.data.schemaVersion === 1) return parsed.data;
+
   const plugins = parsed.data.plugins.filter((entry) => {
     if ("bundled" in entry.source) return true;
     const range =
@@ -463,73 +346,142 @@ function parseMarketplaceManifestWithBundledPolicy(
     );
     return false;
   });
+
   return plugins.length === parsed.data.plugins.length
     ? parsed.data
     : { ...parsed.data, plugins };
 }
 
+export const parseMarketplaceManifest = (
+  input: unknown,
+  location: string,
+  warn?: (message: string) => void,
+): MarketplaceManifest => parseManifest(input, location, false, warn);
+
+export function parseBundledMarketplaceManifest(
+  input: unknown,
+  location: string,
+): MarketplaceManifestV2 {
+  const manifest = parseManifest(input, location, true);
+  if (
+    manifest.schemaVersion !== 2 ||
+    manifest.name !== BUNDLED_MARKETPLACE_NAME
+  ) {
+    throw new Error(
+      `invalid ${location}: the bundled marketplace must be a v2 document named "${BUNDLED_MARKETPLACE_NAME}"`,
+    );
+  }
+  const bad = manifest.plugins.find((e) => !isBundledMarketplaceEntry(e));
+  if (bad) {
+    throw new Error(
+      `invalid ${location}: entry "${bad.id}" in "${BUNDLED_MARKETPLACE_NAME}" must use a bundled source`,
+    );
+  }
+  return manifest;
+}
+
+export const parseMarketplaceManifestJson = (
+  raw: string,
+  location: string,
+  warn?: (message: string) => void,
+): MarketplaceManifest =>
+  parseMarketplaceManifest(parseJsonDocument(raw, location), location, warn);
+
+export const parseBundledMarketplaceManifestJson = (
+  raw: string,
+  location: string,
+): MarketplaceManifestV2 =>
+  parseBundledMarketplaceManifest(parseJsonDocument(raw, location), location);
+
+export const parseStoredMarketplaceManifest = (
+  row: { name: string; manifestJson: string },
+  warn?: (message: string) => void,
+): MarketplaceManifest => {
+  const loc = `stored "${row.name}" marketplace catalog`;
+  return row.name === BUNDLED_MARKETPLACE_NAME
+    ? parseBundledMarketplaceManifestJson(row.manifestJson, loc)
+    : parseMarketplaceManifestJson(row.manifestJson, loc, warn);
+};
+
 export function marketplaceEntryCategory(
   manifest: MarketplaceManifest,
   entry: MarketplaceEntry,
 ): PluginMarketplaceCategory | undefined {
-  if (manifest.schemaVersion !== 2 || !("category" in entry)) return undefined;
-  const categoryId = entry.category;
-  if (categoryId === undefined) return undefined;
-  const declared =
-    marketplaceManifestIndex(manifest).categories.get(categoryId);
-  if (declared !== undefined) return declared;
-  return pluginCatalogCategory(categoryId);
+  if (
+    manifest.schemaVersion !== 2 ||
+    !("category" in entry) ||
+    !entry.category
+  ) {
+    return undefined;
+  }
+  return (
+    getIndex(manifest).categories.get(entry.category) ??
+    pluginCatalogCategory(entry.category)
+  );
 }
 
-export function marketplaceEntryCollections(
+export const marketplaceEntryCollections = (
   manifest: MarketplaceManifest,
   entryId: string,
-): MarketplaceCollectionMembership[] {
-  return [
-    ...(marketplaceManifestIndex(manifest).collections.get(entryId) ?? []),
-  ];
-}
+): MarketplaceCollectionMembership[] => [
+  ...(getIndex(manifest).memberships.get(entryId) ?? []),
+];
 
-export function marketplaceCollections(
+export const marketplaceCollections = (
   manifest: MarketplaceManifest,
-): PluginMarketplaceCollection[] {
-  return [...marketplaceManifestIndex(manifest).resolvedCollections];
-}
+): PluginMarketplaceCollection[] => [...getIndex(manifest).collections];
 
-export function parseMarketplaceManifestJson(
-  raw: string,
-  location: string,
-  warn?: (message: string) => void,
-): MarketplaceManifest {
-  return parseMarketplaceManifest(
-    parseJsonDocument(raw, location),
-    location,
-    warn,
+export const entryIconName = (entry: MarketplaceEntry): string | null =>
+  typeof entry.icon === "string" ? entry.icon : null;
+
+export const entryIconTinted = (contentType: string): boolean =>
+  contentType === "image/svg+xml";
+
+export const marketplaceRowIconBase = (row: {
+  sourceKind: string;
+  manifestUrl: string;
+}): MarketplaceIconBase =>
+  row.sourceKind === "https"
+    ? { kind: "url", manifestUrl: row.manifestUrl }
+    : { kind: "dir", root: row.manifestUrl };
+
+function resolveHttpsUrl(
+  declared: string,
+  base: MarketplaceIconBase,
+  label: string,
+): string {
+  const url = new URL(
+    declared,
+    base.kind === "url" ? base.manifestUrl : DUMMY_BASE,
   );
+  if (url.protocol !== "https:") {
+    throw new Error(
+      `${label} URL ${JSON.stringify(declared)} resolves to a non-https URL`,
+    );
+  }
+  return url.toString();
 }
 
-export function parseBundledMarketplaceManifestJson(
-  raw: string,
-  location: string,
-): MarketplaceManifestV2 {
-  return parseBundledMarketplaceManifest(
-    parseJsonDocument(raw, location),
-    location,
+export function resolveEntryIcon(
+  entry: MarketplaceEntry,
+  base: MarketplaceIconBase,
+): MarketplaceIconLocation | null {
+  if (typeof entry.icon === "string") return null;
+  const declared = entry.icon.url;
+  if (base.kind === "url" || SCHEME_RE.test(declared)) {
+    return { kind: "remote", url: resolveHttpsUrl(declared, base, "icon") };
+  }
+  const relativePath = normalizePluginSubdirectory(
+    decodeURIComponent(new URL(declared, DUMMY_BASE).pathname).replace(
+      /^\/+/u,
+      "",
+    ),
   );
-}
-
-export function parseStoredMarketplaceManifest(
-  row: { name: string; manifestJson: string },
-  warn?: (message: string) => void,
-): MarketplaceManifest {
-  const location = `stored "${row.name}" marketplace catalog`;
-  return row.name === BUNDLED_MARKETPLACE_NAME
-    ? parseBundledMarketplaceManifestJson(row.manifestJson, location)
-    : parseMarketplaceManifestJson(row.manifestJson, location, warn);
-}
-
-export function entryIconName(entry: MarketplaceEntry): string | null {
-  return typeof entry.icon === "string" ? entry.icon : null;
+  return {
+    kind: "local",
+    path: join(base.root, ...relativePath.split("/")),
+    relativePath,
+  };
 }
 
 export function entryScreenshotUrls(
@@ -537,26 +489,18 @@ export function entryScreenshotUrls(
   base: MarketplaceIconBase,
   warn?: (message: string) => void,
 ): string[] {
-  if (!("screenshots" in entry) || entry.screenshots === undefined) return [];
-  return entry.screenshots.flatMap((declared) => {
-    const absolute = /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(declared);
-    if (!absolute && base.kind !== "url") {
+  if (!("screenshots" in entry) || !entry.screenshots) return [];
+  const out: string[] = [];
+  for (const declared of entry.screenshots) {
+    if (!SCHEME_RE.test(declared) && base.kind !== "url") {
       warn?.(
         `marketplace entry "${entry.id}" screenshot ${JSON.stringify(declared)} was skipped because relative screenshots require an https marketplace manifest`,
       );
-      return [];
+      continue;
     }
-    const resolved = new URL(
-      declared,
-      base.kind === "url" ? base.manifestUrl : "https://marketplace.invalid/",
-    );
-    if (resolved.protocol !== "https:") {
-      throw new Error(
-        `screenshot URL ${JSON.stringify(declared)} resolves to a non-https URL`,
-      );
-    }
-    return [resolved.toString()];
-  });
+    out.push(resolveHttpsUrl(declared, base, "screenshot"));
+  }
+  return out;
 }
 
 export function entryOverview(
@@ -564,26 +508,24 @@ export function entryOverview(
   warn?: (message: string) => void,
 ): string | undefined {
   if (!("overview" in entry) || entry.overview === undefined) return undefined;
-  const length = [...entry.overview.replace(/\n$/u, "")].length;
-  if (length > MARKETPLACE_OVERVIEW_MAX_CHARS) {
+  const chars = [...entry.overview.replace(/\n$/u, "")].length;
+  if (chars > MARKETPLACE_OVERVIEW_MAX_CHARS) {
     warn?.(
-      `marketplace entry "${entry.id}" overview text was skipped because it has ${length} characters; the maximum is ${MARKETPLACE_OVERVIEW_MAX_CHARS}`,
+      `marketplace entry "${entry.id}" overview text was skipped because it has ${chars} characters; the maximum is ${MARKETPLACE_OVERVIEW_MAX_CHARS}`,
     );
     return undefined;
   }
   return entry.overview;
 }
 
-function legacyMarketplaceCategory(tags: readonly string[]): string {
-  const first = tags[0];
-  return first === undefined
-    ? "Other"
-    : first
+const titleCaseTag = (tag: string | undefined): string =>
+  tag
+    ? tag
         .split("-")
-        .filter((word) => word.length > 0)
-        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-        .join(" ");
-}
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(" ")
+    : "Other";
 
 export function catalogEntryMetadata(args: {
   manifest: MarketplaceManifest;
@@ -598,13 +540,13 @@ export function catalogEntryMetadata(args: {
   updatedAt?: string;
 } {
   const { manifest, entry } = args;
-  const category = marketplaceEntryCategory(manifest, entry);
+  const cat = marketplaceEntryCategory(manifest, entry);
   return {
     ...(manifest.schemaVersion === 1
-      ? { category: legacyMarketplaceCategory(entry.tags ?? []) }
-      : category === undefined
-        ? {}
-        : { categoryId: category.id, category: category.displayName }),
+      ? { category: titleCaseTag(entry.tags?.[0]) }
+      : cat
+        ? { categoryId: cat.id, category: cat.displayName }
+        : {}),
     screenshots: entryScreenshotUrls(entry, args.base, args.warn),
     ...("publishedAt" in entry && typeof entry.publishedAt === "string"
       ? { publishedAt: entry.publishedAt }
@@ -615,57 +557,6 @@ export function catalogEntryMetadata(args: {
   };
 }
 
-export function entryIconTinted(contentType: string): boolean {
-  return contentType === "image/svg+xml";
-}
-
-export type MarketplaceIconBase =
-  | { kind: "url"; manifestUrl: string }
-  | { kind: "dir"; root: string };
-
-export function marketplaceRowIconBase(row: {
-  sourceKind: string;
-  manifestUrl: string;
-}): MarketplaceIconBase {
-  return row.sourceKind === "https"
-    ? { kind: "url", manifestUrl: row.manifestUrl }
-    : { kind: "dir", root: row.manifestUrl };
-}
-
-export type MarketplaceIconLocation =
-  | { kind: "remote"; url: string }
-  | { kind: "local"; path: string; relativePath: string };
-
-export function resolveEntryIcon(
-  entry: MarketplaceEntry,
-  base: MarketplaceIconBase,
-): MarketplaceIconLocation | null {
-  if (typeof entry.icon === "string") return null;
-  const declared = entry.icon.url;
-  const absolute = /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(declared);
-  if (base.kind === "url" || absolute) {
-    const resolved = new URL(
-      declared,
-      base.kind === "url" ? base.manifestUrl : "https://marketplace.invalid/",
-    );
-    if (resolved.protocol !== "https:") {
-      throw new Error(
-        `icon URL ${JSON.stringify(declared)} resolves to a non-https URL`,
-      );
-    }
-    return { kind: "remote", url: resolved.toString() };
-  }
-  const resolved = new URL(declared, "https://marketplace.invalid/");
-  const relativePath = normalizePluginSubdirectory(
-    decodeURIComponent(resolved.pathname).replace(/^\/+/u, ""),
-  );
-  return {
-    kind: "local",
-    path: join(base.root, ...relativePath.split("/")),
-    relativePath,
-  };
-}
-
 export function entryRepositoryUrl(entry: MarketplaceEntry): string | null {
   if ("bundled" in entry.source) return null;
   if ("npm" in entry.source) {
@@ -673,13 +564,16 @@ export function entryRepositoryUrl(entry: MarketplaceEntry): string | null {
       ? `https://www.npmjs.com/package/${entry.source.npm.package}`
       : null;
   }
-  const git = entry.source.git;
-  const repository = git.url.replace(/\.git$/u, "");
-  if (git.subdir === undefined) return repository;
-  const path = git.subdir.split("/").map(encodeURIComponent).join("/");
-  return new URL(repository).host === "github.com"
-    ? `${repository}/tree/HEAD/${path}`
-    : repository;
+  const { url, subdir } = entry.source.git;
+  const repo = url.replace(/\.git$/u, "");
+  if (
+    subdir === undefined ||
+    !URL.canParse(repo) ||
+    new URL(repo).host !== "github.com"
+  ) {
+    return repo;
+  }
+  return `${repo}/tree/HEAD/${subdir.split("/").map(encodeURIComponent).join("/")}`;
 }
 
 export function entrySourceDisplay(entry: MarketplaceEntry): string {
@@ -687,29 +581,21 @@ export function entrySourceDisplay(entry: MarketplaceEntry): string {
     return `builtin:${entry.source.bundled.plugin}`;
   }
   if ("npm" in entry.source) {
-    const spec = entry.source.npm.range ?? entry.source.npm.tag ?? "";
-    const registry =
-      entry.source.npm.registry === undefined
-        ? ""
-        : ` (registry ${entry.source.npm.registry})`;
-    return `npm:${entry.source.npm.package}${spec.length === 0 ? "" : `@${spec}`}${registry}`;
+    const { package: pkg, range, tag, registry } = entry.source.npm;
+    const spec = range ?? tag;
+    return `npm:${pkg}${spec ? `@${spec}` : ""}${registry ? ` (registry ${registry})` : ""}`;
   }
   const git = entry.source.git;
-  const subdir = git.subdir === undefined ? "" : `#${git.subdir}`;
+  const subdir = git.subdir ? `#${git.subdir}` : "";
   if ("ref" in git) return `git:${git.url}@${git.ref}${subdir}`;
-  const prefix = git.tagPrefix ?? "";
-  return `git:${git.url}@${git.range}${subdir} (tags ${gitSemverTagName(prefix, "X.Y.Z")})`;
+  return `git:${git.url}@${git.range}${subdir} (tags ${gitSemverTagName(git.tagPrefix ?? "", "X.Y.Z")})`;
 }
 
-interface ResolvedEntrySource {
+export function resolvedEntrySource(entry: MarketplaceEntry): {
   source: string;
   selection: PluginSourceSelection;
   npmRegistry?: string;
-}
-
-export function resolvedEntrySource(
-  entry: MarketplaceEntry,
-): ResolvedEntrySource {
+} {
   if ("bundled" in entry.source) {
     return {
       source: `builtin:${entry.source.bundled.plugin}`,
@@ -717,13 +603,12 @@ export function resolvedEntrySource(
     };
   }
   if ("npm" in entry.source) {
-    const spec = entry.source.npm.range ?? entry.source.npm.tag ?? "";
+    const { package: pkg, range, tag, registry } = entry.source.npm;
+    const spec = range ?? tag;
     return {
-      source: `npm:${entry.source.npm.package}${spec.length === 0 ? "" : `@${spec}`}`,
+      source: `npm:${pkg}${spec ? `@${spec}` : ""}`,
       selection: ROOT_PLUGIN_SOURCE_SELECTION,
-      ...(entry.source.npm.registry === undefined
-        ? {}
-        : { npmRegistry: entry.source.npm.registry }),
+      ...(registry === undefined ? {} : { npmRegistry: registry }),
     };
   }
   const git = entry.source.git;

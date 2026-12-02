@@ -17,72 +17,45 @@ export interface ScriptProcessRequest {
 }
 
 export function killProcessIfRunning(
-  child: ChildProcess,
-  signal: NodeJS.Signals,
+  proc: ChildProcess,
+  sig: NodeJS.Signals,
 ): void {
-  if (child.exitCode === null && child.signalCode === null) {
-    child.kill(signal);
-  }
+  if (proc.exitCode === null && proc.signalCode === null) proc.kill(sig);
 }
 
 export function installTerminationSignalForwarding(
-  handler: (signal: ForwardedSignal) => void,
+  onSignal: (sig: ForwardedSignal) => void,
 ): () => void {
-  const handleSigint = () => {
-    handler("SIGINT");
-  };
-  const handleSigterm = () => {
-    handler("SIGTERM");
-  };
-
-  process.on("SIGINT", handleSigint);
-  process.on("SIGTERM", handleSigterm);
-
+  const onInt = () => onSignal("SIGINT");
+  const onTerm = () => onSignal("SIGTERM");
+  process.on("SIGINT", onInt);
+  process.on("SIGTERM", onTerm);
   return () => {
-    process.off("SIGINT", handleSigint);
-    process.off("SIGTERM", handleSigterm);
+    process.off("SIGINT", onInt);
+    process.off("SIGTERM", onTerm);
   };
 }
 
 export function waitForProcessExit(
-  child: ChildProcess,
+  proc: ChildProcess,
 ): Promise<ProcessExitResult> {
-  return new Promise((resolvePromise) => {
-    child.once("error", () => {
-      resolvePromise({ code: 1, signal: null });
-    });
-
-    child.once("exit", (code, signal) => {
-      resolvePromise({
-        code: code ?? 1,
-        signal,
-      });
-    });
+  return new Promise((done) => {
+    proc.once("error", () => done({ code: 1, signal: null }));
+    proc.once("exit", (code, signal) => done({ code: code ?? 1, signal }));
   });
 }
 
-function toExitCode(result: ProcessExitResult): number {
-  if (result.signal) {
-    return 1;
-  }
-
-  return result.code;
-}
-
 export async function runScriptProcess(
-  request: ScriptProcessRequest,
+  req: ScriptProcessRequest,
 ): Promise<number> {
-  const child = spawnPortableProcess(request);
-  const removeSignalForwarding = installTerminationSignalForwarding(
-    (signal) => {
-      killProcessIfRunning(child, signal);
-    },
+  const proc = spawnPortableProcess(req);
+  const detach = installTerminationSignalForwarding((sig) =>
+    killProcessIfRunning(proc, sig),
   );
-
   try {
-    const result = await waitForProcessExit(child);
-    return toExitCode(result);
+    const res = await waitForProcessExit(proc);
+    return res.signal ? 1 : res.code;
   } finally {
-    removeSignalForwarding();
+    detach();
   }
 }

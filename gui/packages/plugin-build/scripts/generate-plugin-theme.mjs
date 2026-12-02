@@ -1,130 +1,77 @@
-// Regenerates src/generated/plugin-theme.generated.ts from the host app's
-// Tailwind theme entry (apps/app/src/components/ui/theme.css) and its
-// animation utilities (tw-animate.css next to it).
-//
-// The plugin CSS pass (`bb plugin build`) compiles utilities against the same
-// semantic tokens the host uses (`bg-background`, `text-sm`, `animate-in`, …).
-// Both inputs are embedded as strings so the packaged CLI needs no runtime
-// resolution of app source.
-//
-// The output is not committed: turbo runs this as `@cloudroom/plugin-build#generate`
-// (see turbo.json) before every task that resolves this package's sources.
-//
-//   node packages/plugin-build/scripts/generate-plugin-theme.mjs
+// Extracts @theme blocks from apps/app/src/components/ui/theme.css and
+// tw-animate.css into src/generated/plugin-theme.generated.ts.
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-const packageRoot = path.join(scriptDir, "..");
-const repoRoot = path.join(packageRoot, "..", "..");
+const pkgRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
+);
+const repoRoot = path.resolve(pkgRoot, "..", "..");
 const uiDir = path.join(repoRoot, "apps", "app", "src", "components", "ui");
-const themeCssPath = path.join(uiDir, "theme.css");
-const twAnimateCssPath = path.join(uiDir, "tw-animate.css");
-const outPath = path.join(
-  packageRoot,
+const themeFile = path.join(uiDir, "theme.css");
+const animateFile = path.join(uiDir, "tw-animate.css");
+const outFile = path.join(
+  pkgRoot,
   "src",
   "generated",
   "plugin-theme.generated.ts",
 );
 
-/**
- * Extract every top-level `@theme … { … }` block (brace-counted so a nested
- * `@keyframes` inside a theme block cannot truncate the extraction). The
- * `:root` palettes, `@layer` rules, and media overrides around them stay
- * host-only: the host defines those custom properties at runtime and plugin
- * sheets read them live.
- *
- * `@theme inline` blocks become `@theme inline reference`. Inline tokens are
- * substituted into utilities at compile time (`.bg-background {
- * background-color: var(--background) }`), so the `:root { --color-background:
- * var(--background); --font-sans: var(--font-sans); … }` block Tailwind would
- * also emit is never read by the plugin's own rules — it only duplicates the
- * host's theme layer in every plugin sheet. Non-inline blocks keep emitting
- * their variables: their utilities reference `var(--text-2xs)` and the host
- * only defines the tokens it uses itself.
- */
-function extractThemeBlocks(css) {
-  const blocks = [];
-  const re = /@theme\b([^{]*)\{/g;
-  let match;
-  while ((match = re.exec(css)) !== null) {
+function parseThemeBlocks(css) {
+  const result = [];
+  const opener = /@theme\b([^{]*)\{/g;
+  for (let m = opener.exec(css); m !== null; m = opener.exec(css)) {
     let depth = 1;
-    let i = re.lastIndex;
-    while (i < css.length && depth > 0) {
-      const ch = css[i];
-      if (ch === "{") depth += 1;
-      else if (ch === "}") depth -= 1;
-      i += 1;
+    let pos = opener.lastIndex;
+    while (pos < css.length && depth > 0) {
+      if (css[pos] === "{") depth += 1;
+      else if (css[pos] === "}") depth -= 1;
+      pos += 1;
     }
-    if (depth !== 0) {
-      throw new Error(`unbalanced braces in @theme block at ${match.index}`);
-    }
-    const options = match[1].trim().split(/\s+/).filter(Boolean);
-    if (options.includes("inline") && !options.includes("reference")) {
-      options.push("reference");
-    }
-    const prelude =
-      options.length === 0 ? "@theme {" : `@theme ${options.join(" ")} {`;
-    blocks.push(prelude + css.slice(re.lastIndex, i));
-    re.lastIndex = i;
+    if (depth !== 0)
+      throw new Error(`unbalanced braces in @theme block at ${m.index}`);
+
+    const flags = m[1].trim().split(/\s+/).filter(Boolean);
+    if (flags.includes("inline") && !flags.includes("reference"))
+      flags.push("reference");
+    const head = flags.length ? `@theme ${flags.join(" ")} {` : "@theme {";
+    result.push(head + css.slice(opener.lastIndex, pos));
+    opener.lastIndex = pos;
   }
-  if (blocks.length === 0) {
-    throw new Error(`no @theme blocks found in ${themeCssPath}`);
-  }
-  return blocks;
+  if (result.length === 0)
+    throw new Error(`no @theme blocks found in ${themeFile}`);
+  return result;
 }
 
-function escapeTemplateLiteral(value) {
-  return value
-    .replace(/\\/g, "\\\\")
-    .replace(/`/g, "\\`")
-    .replace(/\$\{/g, "\\${");
-}
+const quoteTpl = (s) =>
+  s.replace(/\\/g, "\\\\").replace(/`/g, "\\`").replace(/\$\{/g, "\\${");
 
-const [themeCss, twAnimateCss] = await Promise.all([
-  readFile(themeCssPath, "utf8"),
-  readFile(twAnimateCssPath, "utf8"),
+const [rawTheme, rawAnimate] = await Promise.all([
+  readFile(themeFile, "utf8"),
+  readFile(animateFile, "utf8"),
 ]);
-const themeBlocks = extractThemeBlocks(themeCss).join("\n\n");
 
-const generated = `// Generated by scripts/generate-plugin-theme.mjs — do not edit.
-// Source of truth: apps/app/src/components/ui/theme.css and
-// tw-animate.css next to it. Regenerate after either changes:
-//
-//   node packages/plugin-build/scripts/generate-plugin-theme.mjs
+const code = [
+  "// Generated by scripts/generate-plugin-theme.mjs — do not edit.",
+  `export const PLUGIN_THEME_CSS = \`${quoteTpl(parseThemeBlocks(rawTheme).join("\n\n"))}\`;`,
+  "",
+  `export const TW_ANIMATE_CSS = \`${quoteTpl(rawAnimate.trimEnd())}\`;`,
+  "",
+].join("\n");
 
-/**
- * The host app's \`@theme\` blocks: the semantic-token bridge
- * (\`--color-background: var(--background)\`, radius, fonts, shadows — as
- * \`inline reference\`, so no plugin sheet re-declares them on \`:root\`) plus the
- * typography-scale overrides. Values resolve against the host's live CSS
- * variables at runtime, so plugin-compiled utilities track the active theme.
- */
-export const PLUGIN_THEME_CSS = \`${escapeTemplateLiteral(themeBlocks)}\`;
-
-/** The app's animation utilities (apps/app/src/components/ui/tw-animate.css). */
-export const TW_ANIMATE_CSS = \`${escapeTemplateLiteral(twAnimateCss.trimEnd())}\`;
-`;
-
-let existing = null;
-try {
-  existing = await readFile(outPath, "utf8");
-} catch {
-  // missing → write
-}
-
-if (existing !== generated) {
-  await mkdir(path.dirname(outPath), { recursive: true });
-  // Temp sibling + rename so a concurrent reader never sees a partial module.
-  const tempPath = `${outPath}.${process.pid}.tmp`;
-  try {
-    await writeFile(tempPath, generated);
-    await rename(tempPath, outPath);
-  } finally {
-    await rm(tempPath, { force: true });
-  }
-  console.log(`wrote ${path.relative(repoRoot, outPath)}`);
-} else {
+const prev = await readFile(outFile, "utf8").catch(() => null);
+if (prev === code) {
   console.log("plugin-theme.generated.ts up to date");
+} else {
+  await mkdir(path.dirname(outFile), { recursive: true });
+  const stage = `${outFile}.${process.pid}.tmp`;
+  try {
+    await writeFile(stage, code);
+    await rename(stage, outFile);
+  } finally {
+    await rm(stage, { force: true });
+  }
+  console.log(`wrote ${path.relative(repoRoot, outFile)}`);
 }

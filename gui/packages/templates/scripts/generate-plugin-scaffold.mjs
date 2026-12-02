@@ -1,144 +1,103 @@
-// Generates src/generated/plugin-starter-files.generated.ts: the
-// `bb plugin new` starter component set from the plugin component registry,
-// plus the npm deps a scaffold needs to build and typecheck them.
-//
-// The output is not committed. turbo runs this as
-// `@cloudroom/templates#generate:plugin-scaffold` before any task that resolves
-// @cloudroom/templates sources (see the `@cloudroom/templates#topo` task in turbo.json).
-//
-//   node packages/templates/scripts/generate-plugin-scaffold.mjs
+// Embeds starter component files + pinned deps from packages/plugin-registry/r
+// into src/generated/plugin-starter-files.generated.ts.
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { writeGeneratedFile } from "./write-generated.mjs";
 import {
   RUNTIME_SLOT_BY_SPECIFIER,
   SHIMMED_TYPE_PACKAGES,
 } from "../../plugin-build/src/runtime-shims.mjs";
+import { writeGeneratedFile } from "./write-generated.mjs";
 
-const packageRoot = path.resolve(
+const pkgRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
-
-// Embed the `bb plugin new` starter component set from the plugin
-// component registry (plugin design §5.5): the transitive closure of the
-// starter items, as {target, content} pairs, plus the npm deps a scaffold
-// needs to build (dependencies) and typecheck (devDependencies) them, and
-// the full shimmed-package set for types — versions mirrored from apps/app
-// so vendored source and declarations match what the app ships. Read by
-// file path — NOT a package import — same as the plugin-sdk dts embed above.
-// Regenerate the registry FIRST
-// (node packages/plugin-registry/scripts/build-registry.mjs), then this.
-// The scaffold's todo page uses button, card, input, and checkbox; dialog is
-// vendored so the next feature has a confirm step ready.
-const STARTER_ITEMS = ["button", "card", "input", "checkbox", "dialog"];
-// Shimmed packages are runtime-provided (devDependencies for types only);
-// everything else a starter component imports must be a real dependency for
-// esbuild to bundle. Both lists come from the build's own shim table,
-// read by file path like the registry (@cloudroom/templates cannot depend on
-// @cloudroom/plugin-build without a workspace cycle).
-const SHIMMED_SPECIFIERS = new Set(Object.keys(RUNTIME_SLOT_BY_SPECIFIER));
-const registryDir = path.join(packageRoot, "..", "plugin-registry", "r");
-const appPackageJson = JSON.parse(
+const registryDir = path.resolve(pkgRoot, "..", "plugin-registry", "r");
+const appPkg = JSON.parse(
   await readFile(
-    path.join(packageRoot, "..", "..", "apps", "app", "package.json"),
+    path.resolve(pkgRoot, "..", "..", "apps", "app", "package.json"),
     "utf8",
   ),
 );
-const starterFiles = [];
-const starterBundledDeps = new Set();
-// Every shimmed package, not only those the starter components import: the
-// plugin guide tells authors to import any of them freely, and `bb plugin
-// build` shims them all — but tsc resolves through node_modules, so each one
-// needs its declarations installed for the import to typecheck (#2072).
-const shimmedTypeDeps = new Set(SHIMMED_TYPE_PACKAGES);
-{
-  const seenItems = new Set();
-  const itemQueue = [...STARTER_ITEMS];
-  while (itemQueue.length > 0) {
-    const itemName = itemQueue.pop();
-    if (seenItems.has(itemName)) continue;
-    seenItems.add(itemName);
-    const item = JSON.parse(
-      await readFile(path.join(registryDir, `${itemName}.json`), "utf8"),
-    );
-    for (const file of item.files ?? []) {
-      starterFiles.push({ target: file.target, content: file.content });
-    }
-    for (const dep of item.dependencies ?? []) {
-      if (SHIMMED_SPECIFIERS.has(dep)) {
-        if (!shimmedTypeDeps.has(dep)) {
-          throw new Error(
-            `starter dep "${dep}" is shimmed but missing from SHIMMED_TYPE_PACKAGES`,
-          );
-        }
-        continue;
+
+const STARTER_ITEMS = ["button", "card", "input", "checkbox", "dialog"];
+const shimmed = new Set(Object.keys(RUNTIME_SLOT_BY_SPECIFIER));
+const typeOnlyDeps = new Set(SHIMMED_TYPE_PACKAGES);
+const bundledDeps = new Set();
+const files = [];
+
+const visited = new Set();
+const stack = [...STARTER_ITEMS];
+while (stack.length > 0) {
+  const name = stack.pop();
+  if (visited.has(name)) continue;
+  visited.add(name);
+
+  const item = JSON.parse(
+    await readFile(path.join(registryDir, `${name}.json`), "utf8"),
+  );
+  for (const f of item.files ?? [])
+    files.push({ target: f.target, content: f.content });
+  for (const dep of item.dependencies ?? []) {
+    if (shimmed.has(dep)) {
+      if (!typeOnlyDeps.has(dep)) {
+        throw new Error(
+          `starter dep "${dep}" is shimmed but missing from SHIMMED_TYPE_PACKAGES`,
+        );
       }
-      starterBundledDeps.add(dep);
+    } else {
+      bundledDeps.add(dep);
     }
-    itemQueue.push(
-      ...(item.registryDependencies ?? []).map((name) =>
-        name.replace(/^@bb\//, ""),
-      ),
-    );
+  }
+  for (const regDep of item.registryDependencies ?? []) {
+    stack.push(regDep.replace(/^@bb\//, ""));
   }
 }
-starterFiles.sort((a, b) => {
-  if (a.target < b.target) return -1;
-  if (a.target > b.target) return 1;
-  return 0;
-});
-function versionedDeps(names, { exact = false } = {}) {
+
+files.sort((a, b) => (a.target < b.target ? -1 : a.target > b.target ? 1 : 0));
+
+function resolveVersions(names, pinExact) {
   return Object.fromEntries(
-    [...names].sort().map((name) => {
-      const range = appPackageJson.dependencies?.[name];
-      if (!range) {
+    [...names].sort().map((pkg) => {
+      const range = appPkg.dependencies?.[pkg];
+      if (!range)
         throw new Error(
-          `starter dep "${name}" missing from apps/app dependencies`,
+          `starter dep "${pkg}" missing from apps/app dependencies`,
+        );
+      if (!pinExact) return [pkg, range];
+      const exact = range.replace(/^[\^~]/, "");
+      if (!/^\d+\.\d+\.\d+$/.test(exact)) {
+        throw new Error(
+          `shimmed dep "${pkg}" needs a plain ^x.y.z, ~x.y.z, or x.y.z range in apps/app, got "${range}"`,
         );
       }
-      if (!exact) return [name, range];
-      // A scaffold has no lockfile, so a range lets npm pick a newer release
-      // than the host runs, including a broken one (#906: @pierre/diffs 1.6.3
-      // shipped `catalog:` deps). Pin the host's own version instead.
-      const version = range.replace(/^[\^~]/, "");
-      if (!/^\d+\.\d+\.\d+$/.test(version)) {
-        throw new Error(
-          `shimmed dep "${name}" needs a plain ^x.y.z, ~x.y.z, or x.y.z range in apps/app, got "${range}"`,
-        );
-      }
-      return [name, version];
+      return [pkg, exact];
     }),
   );
 }
-const starterOutputPath = path.join(
-  packageRoot,
+
+const outPath = path.join(
+  pkgRoot,
   "src",
   "generated",
   "plugin-starter-files.generated.ts",
 );
-const starterOutput = `/* oxlint-disable */
+const out = `/* oxlint-disable */
 // Generated by packages/templates/scripts/generate-plugin-scaffold.mjs from
 // packages/plugin-registry/r (starter items: ${STARTER_ITEMS.join(", ")}).
 // Do not edit directly.
 
 export interface PluginStarterFile {
-  /** Path relative to the plugin root, e.g. "components/ui/button.tsx". */
   target: string;
   content: string;
 }
 
-export const PLUGIN_STARTER_FILES: readonly PluginStarterFile[] = ${JSON.stringify(starterFiles, null, 2)};
+export const PLUGIN_STARTER_FILES: readonly PluginStarterFile[] = ${JSON.stringify(files, null, 2)};
 
-/** npm deps \`bb plugin build\` bundles — must be installed to build. */
-export const PLUGIN_STARTER_DEPENDENCIES: Readonly<Record<string, string>> = ${JSON.stringify(versionedDeps(starterBundledDeps), null, 2)};
+export const PLUGIN_STARTER_DEPENDENCIES: Readonly<Record<string, string>> = ${JSON.stringify(resolveVersions(bundledDeps, false), null, 2)};
 
-/**
- * Every package \`bb plugin build\` shims to the host runtime, at the host's
- * version — installed for editor/tsc types only, never bundled.
- */
-export const PLUGIN_SHIMMED_TYPE_DEPENDENCIES: Readonly<Record<string, string>> = ${JSON.stringify(versionedDeps(shimmedTypeDeps, { exact: true }), null, 2)};
+export const PLUGIN_SHIMMED_TYPE_DEPENDENCIES: Readonly<Record<string, string>> = ${JSON.stringify(resolveVersions(typeOnlyDeps, true), null, 2)};
 `;
 
-await writeGeneratedFile(starterOutputPath, starterOutput);
+await writeGeneratedFile(outPath, out);

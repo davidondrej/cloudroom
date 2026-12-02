@@ -488,9 +488,15 @@ def requirements(text):
     return [("PyPI", m.group(1), m.group(2)) for m in re.finditer(r"^([A-Za-z0-9_.\-]+)(?:\[[^\]]*\])?==([^\s;#]+)", text, re.M)]
 
 
-def repo_packages(path):
+def repo_packages(path):  # None: git couldn't list the repo's files, so it wasn't checked (#3144)
+    try:
+        p = subprocess.run(["git", "-C", path, "ls-files"], capture_output=True, text=True, timeout=30, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode:
+        return None
     found = set()
-    for rel in git(path, "ls-files").splitlines():
+    for rel in p.stdout.splitlines():
         base = os.path.basename(rel)
         if re.search(r"(^|/)(node_modules|vendor|fixtures?|testdata|__fixtures__)/", rel):
             continue
@@ -713,12 +719,12 @@ def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
         computer_f, threats_f = pool.submit(mac), pool.submit(threats)
         repos, skipped, discovery_errors, private_repos = active_repos(days, max_repos, max_github)
         for r in repos:
-            r["packages"] = repo_packages(r["path"]) if r["path"] else []
+            r["packages"] = repo_packages(r["path"]) if r["path"] else None  # None: not checked
             r["secrets"] = repo_secrets(r["path"]) if r["path"] else []
             r["days"] = commit_days(r)
             r["commits"] = sum(r["days"][-days:])
         repos.sort(key=lambda r: (-r["commits"], -r["last"]))  # busiest first: they get the cloud readers
-        packages = sorted({p for r in repos for p in r["packages"]})
+        packages = sorted({p for r in repos for p in r["packages"] or []})
         private = go_private(private_repos)
         checkable = [p for p in packages if registry_package(p) and not (p[0] == "Go" and private(p[1]))]
         hits, osv_failed = osv(checkable)
@@ -754,7 +760,7 @@ def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
         r["secrets"] = [s for s in r["secrets"] if s not in done]
         done.update(r["secrets"])
         vulns = []
-        for pkg in r["packages"]:
+        for pkg in r["packages"] or []:
             for vid in hits.get(pkg, []):
                 d = details.get(vid)
                 if d:
@@ -766,13 +772,16 @@ def main(out, days=30, max_repos=60, max_github=10, max_readers=8):
             if key not in done:
                 done.add(key)
                 r["vulns"].append(v)
-        r["package_count"] = len(r.pop("packages")) if r["path"] else None  # None: not checked, unlike 0 packages
+        pkgs = r.pop("packages")
+        r["package_count"] = None if pkgs is None else len(pkgs)  # None: not checked, unlike 0 packages
     computer["kev_matches"] = kev_matches(recent["kev"], computer.get("apps") or [])
     critical = sum(v["severity"] == "CRITICAL" for r in repos for v in r["vulns"])
     unreviewed = [r["github"] for r in repos if r["github"]][max_readers:]  # past the readers' cap (Free: 0-3, #2645)
     if unreviewed:
         unchecked.append(f"{len(unreviewed)} GitHub repos got no code review (readers review the {max_readers} busiest): {', '.join(unreviewed)}")
-    json.dump({"computer": computer, "repos": repos, "skipped_repos": skipped, "not_checked": unchecked, "threats": recent}, open(os.path.join(out, "findings.json"), "w"), indent=1)
+    checked = {"computer": sys.platform == "darwin", "repos": sum(r["package_count"] is not None for r in repos)}  # report.py adds read GitHub-only repos (#3144)
+    json.dump({"computer": computer, "repos": repos, "skipped_repos": skipped, "not_checked": unchecked, "threats": recent,
+               "checked": checked}, open(os.path.join(out, "findings.json"), "w"), indent=1)
 
     # Readers: one per GitHub repo, most active first.
     per_slice, heat = {}, [0] * 91

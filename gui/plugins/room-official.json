@@ -7,6 +7,10 @@
     "category": "thread-content",
     "screenshots": []
   },
+  "auto-compact": {
+    "category": "memory-and-context",
+    "screenshots": []
+  },
   "automations": {
     "category": "tasks-and-workflows",
     "screenshots": [
@@ -24,10 +28,6 @@
   },
   "custom-instructions": {
     "category": "memory-and-context",
-    "screenshots": []
-  },
-  "plugin-api-tester": {
-    "category": "plugin-development",
     "screenshots": []
   },
   "inline-vis": {
@@ -81,14 +81,6 @@
   "machine-ssh": {
     "category": "cloud-and-remote",
     "screenshots": []
-  },
-  "plugin-api-docs": {
-    "category": "plugin-development",
-    "screenshots": [
-      "https://getbb.app/marketplace/v2/screenshots/plugin-api-docs/plugin-guide-map.png",
-      "https://getbb.app/marketplace/v2/screenshots/plugin-api-docs/plugin-guide-surfaces.png",
-      "https://getbb.app/marketplace/v2/screenshots/plugin-api-docs/plugin-guide-reference.png"
-    ]
   },
   "provider-retry": {
     "category": "agents-and-providers",

@@ -6,6 +6,12 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { BrowserControlStatus } from "./contract.js";
+import {
+  detectWindowsDefaultBrowser,
+  matchWindowsBundleId,
+  openWindowsBrowserInspectPage,
+  windowsProfilePath,
+} from "./browser-control-windows.js";
 
 const run = promisify(execFile);
 
@@ -183,6 +189,10 @@ export function profilePathsFor(
       out.push(join(home, browser.linuxSnapProfile));
     return out;
   }
+  if (platform === "win32") {
+    const profile = windowsProfilePath(browser.bundleId, home);
+    return profile ? [profile] : [];
+  }
   return [];
 }
 
@@ -308,14 +318,16 @@ export async function inspectBrowserControl(
   deps: BrowserControlDeps = {},
 ): Promise<BrowserControlStatus> {
   const platform = deps.platform ?? process.platform;
-  const home = deps.home ?? homedir();
+  const home =
+    deps.home ??
+    (platform === "win32" ? (process.env.LOCALAPPDATA ?? "") : homedir());
   const readText = deps.readFile ?? ((path: string) => readFile(path, "utf8"));
   const readDir = deps.readdir ?? ((path: string) => readdir(path));
   const checkReadable = deps.accessReadable ?? ((path: string) => access(path, constants.R_OK));
   const tcpProbe = deps.probeTcp ?? probeTcpPort;
   const httpProbe = deps.probeCdpHttp ?? probeCdpHttpPort;
 
-  if (platform !== "darwin" && platform !== "linux") {
+  if (platform !== "darwin" && platform !== "linux" && platform !== "win32") {
     return {
       supported: false,
       browserName: "Browser",
@@ -326,7 +338,7 @@ export async function inspectBrowserControl(
       fullDiskAccess: null,
       remoteDebugging: null,
       ready: false,
-      reason: "Browser control is only available on macOS and Linux.",
+      reason: "Browser control is only available on macOS, Linux, and Windows.",
     };
   }
 
@@ -334,12 +346,16 @@ export async function inspectBrowserControl(
     ? await deps.detectDefault()
     : platform === "darwin"
       ? await detectMacDefaultBrowser()
-      : await detectLinuxDefaultBrowser();
+      : platform === "win32"
+        ? await detectWindowsDefaultBrowser()
+        : await detectLinuxDefaultBrowser();
 
   let browser =
     platform === "darwin"
       ? matchMacBrowser(detected?.bundleId ?? null)
-      : matchLinuxBrowser(detected?.bundleId ?? null);
+      : platform === "win32"
+        ? matchMacBrowser(matchWindowsBundleId(detected?.bundleId ?? null))
+        : matchLinuxBrowser(detected?.bundleId ?? null);
   let isDefault = browser !== null;
 
   if (!browser) {
@@ -516,6 +532,10 @@ async function resolveMacBrowserApp(
 
 export async function openBrowserInspectPage(status: BrowserControlStatus): Promise<void> {
   if (!status.supported) return;
+  if (process.platform === "win32") {
+    await openWindowsBrowserInspectPage(status);
+    return;
+  }
   const env = cleanBrowserEnv();
   if (process.platform === "darwin") {
     const bundleId = status.bundleId;

@@ -4784,7 +4784,11 @@ describe("PromptBoxInternal command typeahead submit", () => {
     argumentHint: null,
   };
 
-  function renderCommandPromptBox(suggestion: ProviderCommandSuggestion) {
+  function renderCommandPromptBox(
+    suggestion: ProviderCommandSuggestion,
+    appCommands?: PromptBoxProps["appCommands"],
+    footerStart?: PromptBoxProps["footerStart"],
+  ) {
     const onSubmit = vi.fn();
     const changes: PromptChange[] = [];
     const promptBoxRef = createRef<PromptBoxHandle>();
@@ -4821,6 +4825,8 @@ describe("PromptBoxInternal command typeahead submit", () => {
           }}
           mentionMenuPlacement="bottom"
           promptBoxRef={promptBoxRef}
+          appCommands={appCommands}
+          footerStart={footerStart}
         />
       );
     }
@@ -4870,9 +4876,13 @@ describe("PromptBoxInternal command typeahead submit", () => {
     ]);
   });
 
-  it("does not submit when a non-built-in command is selected with Enter", async () => {
+  it.each([
+    ["a non-built-in command", userSkillSuggestion],
+    // A harness command that takes arguments waits for them (Codex's /review).
+    ["a built-in command that takes arguments", { ...compactSuggestion, name: "review", argumentHint: "[instructions]" }],
+  ])("does not submit when %s is selected with Enter", async (_label, suggestion) => {
     const { changes, onSubmit, promptBoxRef } =
-      renderCommandPromptBox(userSkillSuggestion);
+      renderCommandPromptBox(suggestion);
     await openCommandMenu(promptBoxRef, "/review", "review");
 
     await act(async () => {
@@ -4883,8 +4893,59 @@ describe("PromptBoxInternal command typeahead submit", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     expect(latestChange(changes)?.mentions?.[0]?.resource).toMatchObject({
       name: "review",
-      origin: "user",
+      origin: suggestion.origin,
     });
+  });
+
+  it("runs a view's /status row, shown once typed, and sends nothing", async () => {
+    const opened = vi.fn();
+    const { onSubmit, promptBoxRef } = renderCommandPromptBox(userSkillSuggestion, [
+      { name: "status", description: "Usage and limits", alias: true, onSelect: opened },
+    ]);
+    await openCommandMenu(promptBoxRef, "/status", "Usage and limits");
+
+    await act(async () => {
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+    });
+    await act(async () => {});
+
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("runs the Loop action from /loop: its pill, then what the loop should do", async () => {
+    const { changes, onSubmit, promptBoxRef } = renderCommandPromptBox(
+      userSkillSuggestion,
+      [{ name: "loop", description: "Create a loop", action: AUTOMATION_PROMPT_ACTION }],
+    );
+    await openCommandMenu(promptBoxRef, "/loop", "Create a loop");
+
+    await act(async () => {
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+    });
+    await act(async () => {});
+
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(latestValue(changes)).toBe("/loop ");
+    expect(latestChange(changes)?.mentions?.[0]?.resource).toMatchObject({ name: "loop", origin: "user" });
+  });
+
+  // /thinking is Pi's name for the same control.
+  it.each(["/effort", "/thinking"])("opens the composer's own effort control from %s, sending nothing", async (token) => {
+    const opened = vi.fn();
+    const { changes, onSubmit, promptBoxRef } = renderCommandPromptBox(
+      userSkillSuggestion,
+      [{ name: "effort", description: "Reasoning", opens: "effort", current: "Medium" }],
+      <button type="button" aria-label="Reasoning effort: Medium" onPointerDown={opened} />,
+    );
+    await openCommandMenu(promptBoxRef, token, "Medium");
+
+    await act(async () => {
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+    });
+    await waitFor(() => expect(opened).toHaveBeenCalledTimes(1));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(latestValue(changes)).toBe("");
   });
 
   it("does not submit when a built-in command is selected with Tab", async () => {

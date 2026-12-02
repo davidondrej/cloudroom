@@ -19,6 +19,7 @@ import { binding, command, commands } from "./store.js";
 const TEXT_LIMIT = 1_000_000;
 const MESSAGE_LIMIT = 100_000;
 const AUTO_UPDATE_DEBOUNCE_MS = 2_500;
+const AUTO_UPDATE_COOLDOWN_MS = 30_000;
 const AUTO_UPDATE_RETRY_MS = 15_000;
 const MAC_VARS_CACHE_MS = 5 * 60_000;
 const REMOVED = "[secret removed]";
@@ -49,6 +50,7 @@ const pendingAutoUpdates = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightAutoUpdates = new Set<string>();
 const rerunAutoUpdates = new Set<string>();
 const retriedAutoUpdates = new Set<string>();
+const lastAutoUpdateAt = new Map<string, number>();
 const shareOpGeneration = new Map<string, number>();
 
 const opKey = (dataDir: string, threadId: string) => `${dataDir}\0${threadId}`;
@@ -72,6 +74,7 @@ function cancelAutoUpdate(dataDir: string, threadId: string): void {
   if (timer) { clearTimeout(timer); pendingAutoUpdates.delete(key); }
   rerunAutoUpdates.delete(key);
   retriedAutoUpdates.delete(key);
+  lastAutoUpdateAt.delete(key);
   autoUpdateByDir.get(dataDir)?.delete(threadId);
 }
 
@@ -267,6 +270,7 @@ export async function shareThread(deps: AppDeps, threadId: string): Promise<Thre
   const key = opKey(deps.config.dataDir, threadId);
   bumpGeneration(key);
   retriedAutoUpdates.delete(key);
+  lastAutoUpdateAt.delete(key);
   const saved: StoredShare = {
     ...link,
     autoUpdate,
@@ -318,10 +322,14 @@ export function scheduleAutoUpdateShare(deps: AppDeps, threadId: string, delayMs
     if (inFlightAutoUpdates.has(key)) { rerunAutoUpdates.add(key); return; }
     const existingTimer = pendingAutoUpdates.get(key);
     if (existingTimer) clearTimeout(existingTimer);
+    // Keep fast 2.5s debounce on the first reply, then wait at least 30s between auto-updates per thread.
+    const lastAt = lastAutoUpdateAt.get(key) ?? 0;
+    const cooldownRemaining = lastAt > 0 ? Math.max(0, lastAt + AUTO_UPDATE_COOLDOWN_MS - Date.now()) : 0;
+    const effectiveDelay = delayMs === 0 ? 0 : Math.max(delayMs, cooldownRemaining);
     const timer = setTimeout(() => {
       pendingAutoUpdates.delete(key);
       void runAutoUpdateShare(deps, threadId);
-    }, delayMs);
+    }, effectiveDelay);
     timer.unref?.();
     pendingAutoUpdates.set(key, timer);
   };
@@ -375,6 +383,7 @@ async function runAutoUpdateShare(deps: AppDeps, threadId: string): Promise<void
     }
     const value = await website(deps, { action: "update", ...built.payload });
     if ((shareOpGeneration.get(key) ?? 0) !== gen) return;
+    lastAutoUpdateAt.set(key, Date.now());
     retriedAutoUpdates.delete(key);
     const remote = shareLinkSchema.nullable().catch(null).parse((value as { share?: unknown }).share ?? null);
     if (!remote) {

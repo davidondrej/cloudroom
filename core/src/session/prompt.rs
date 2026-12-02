@@ -183,6 +183,10 @@ pub fn add_session_note(state_dir: &Path, session: &str, note: &str) {
     let _ = fs::create_dir_all(path.parent().unwrap()).and_then(|_| fs::write(&path, note));
 }
 
+pub fn clear_session_note(state_dir: &Path, session: &str) {
+    let _ = fs::remove_file(session_note(state_dir, session));
+}
+
 fn ended_tasks_path(state_dir: &Path, session: &str) -> std::path::PathBuf {
     state_dir.join("ended-tasks").join(session)
 }

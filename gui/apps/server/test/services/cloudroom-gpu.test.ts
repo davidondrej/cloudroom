@@ -81,7 +81,7 @@ it("closes a card whose request stopped waiting, never as a Deny, and keeps it t
     if (pending instanceof Error) throw pending;
     return { pending };
   });
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
   try {
     approvals.show("thr_local", card(9_000));
     await vi.advanceTimersByTimeAsync(0);

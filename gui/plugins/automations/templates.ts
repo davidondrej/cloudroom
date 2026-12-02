@@ -166,6 +166,22 @@ When you are done:
 Either way, your Loop note names the parser, how many inputs ran, and the result.`,
   },
   {
+    id: "bug-hunt",
+    name: "Bug hunt",
+    description:
+      "Finds real bugs, crashes, and edge cases in your code. Checks one area per run.",
+    category: "code-health",
+    priority: 1,
+    icon: "Bug",
+    cron: "0 */4 * * *",
+    providerId: "claude-code",
+    model: "claude-opus-5-5",
+    reasoningLevel: "high",
+    prompt: `Bug hunt. ${READ_ONLY}
+${rotate("Bug hunt")}
+In that area, hunt real bugs: broken logic, race conditions, null or off-by-one crashes, swallowed errors, stale state, and edge cases users can actually hit. Confirm each bug by reading the code and tracing the real callers; drop style nitpicks and guesses.${REPORT}`,
+  },
+  {
     id: "simplify-sweep",
     name: "Simplify sweep",
     description: "Finds dead and duplicate code. Checks one area per run.",
@@ -196,6 +212,22 @@ In that area, find dead code, duplication, needless abstractions, and code that 
     prompt: `Test gap hunt. ${READ_ONLY}
 ${rotate("Test gap hunt")}
 Find the single most important missing test in that area: code where a silent break would hurt users or money, and nothing would catch it. Then argue against it: is it already covered, or too costly to keep? Report it only if it survives, with what the test should check.${REPORT}`,
+  },
+  {
+    id: "performance-sweep",
+    name: "Performance sweep",
+    description:
+      "Finds slow queries, memory leaks, and wasted work. Checks one area per run.",
+    category: "code-health",
+    priority: 2,
+    icon: "Zap",
+    cron: "0 */6 * * *",
+    providerId: "codex",
+    model: "gpt-6.1-sol",
+    reasoningLevel: "high",
+    prompt: `Performance sweep. ${READ_ONLY}
+${rotate("Performance sweep")}
+In that area, look for real performance problems: N+1 queries, missing indexes, unbounded loops or memory growth, leaks, blocking work on hot paths, and needless re-renders or network calls. Report only bottlenecks that clearly matter in practice, confirmed by reading the code.${REPORT}`,
   },
   {
     id: "dependency-diet",

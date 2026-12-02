@@ -28,7 +28,7 @@ mod devin;
 mod droid;
 mod files;
 mod fx;
-mod hermes;
+pub(crate) mod hermes;
 mod kimi;
 pub(crate) mod linux;
 mod openclaw;
@@ -397,6 +397,7 @@ impl ExitDetails {
 #[derive(Clone, Default)]
 struct Progress {
     native: Option<String>,
+    native_path: Option<PathBuf>,
     request: Option<String>,
     native_turn: Option<String>,
     started: bool,
@@ -993,9 +994,11 @@ impl Handle {
             Kind::Codex => codex::send(self, request, input).await.map(|()| Vec::new()),
             Kind::Pi => pi::send(self, request, input).await.map(|()| Vec::new()),
             Kind::Claude => claude::send(self, request, input).await,
+            Kind::Hermes => hermes::send(self, request, input)
+                .await
+                .map(|()| Vec::new()),
             Kind::Cursor
             | Kind::OpenCode
-            | Kind::Hermes
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
@@ -1088,26 +1091,56 @@ impl Handle {
         config: &Config,
         input: &Value,
     ) -> io::Result<Option<(Self, mpsc::Receiver<Event>)>> {
-        if self.kind != Kind::Claude {
+        if self.kind == Kind::Claude {
+            let (saved, parent) = match input["before"].as_str() {
+                Some(before) => claude::fork_source(self, before)?,
+                None if input["fork"] == true => claude::fork_tip(self)?,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Claude requires a user-message checkpoint",
+                    ));
+                }
+            };
+            return Self::spawn_inner(
+                config,
+                self.kind,
+                Some(saved),
+                (self.command_guard_enabled, self.strip_ai_co_authors),
+                (self.system_prompt.clone(), self.room_env.clone()),
+                Some(&parent),
+                false,
+            )
+            .map(|(handle, events)| Some((handle.with_reasoning(self.reasoning.clone()), events)));
+        }
+        if !self.kind.is_acp() {
             return Ok(None);
         }
-        let (saved, parent) = match input["before"].as_str() {
-            Some(before) => claude::fork_source(self, before)?,
-            None if input["fork"] == true => claude::fork_tip(self)?,
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Claude requires a user-message checkpoint",
-                ));
-            }
-        };
+        if input["fork"] == true {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ACP native fork is not supported",
+            ));
+        }
+        if input["before"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ACP rewind requires a message checkpoint",
+            ));
+        }
+        let mut next = config.clone();
+        next.harnesses.insert(self.kind, self.profile.clone());
         Self::spawn_inner(
-            config,
+            &next,
             self.kind,
-            Some(saved),
+            None,
             (self.command_guard_enabled, self.strip_ai_co_authors),
             (self.system_prompt.clone(), self.room_env.clone()),
-            Some(&parent),
+            None,
             false,
         )
         .map(|(handle, events)| Some((handle.with_reasoning(self.reasoning.clone()), events)))
@@ -1115,6 +1148,13 @@ impl Handle {
     pub fn native_location(&self) -> io::Result<PathBuf> {
         match self.kind {
             Kind::Claude => claude::transcript(&self.profile, &self.native()?),
+            kind if kind.is_acp() => self
+                .process
+                .progress
+                .borrow()
+                .native_path
+                .clone()
+                .ok_or_else(|| io::Error::other("ACP session path not yet recorded")),
             _ => Err(io::Error::other(
                 "native location is delivered by the adapter",
             )),

@@ -58,6 +58,12 @@ const DEEPAPI_SEARCH_ENTRIES = entries("general", "DeepAPI", [
 ]);
 
 const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
+  ...entries("general", "Startup", [
+    [
+      "Open Cloudroom on login",
+      "startup boot launch auto start autostart login item restart",
+    ],
+  ]),
   ...entries("general", "Threads & editing", [
     ["Navigate to threads on creation", "open jump new thread"],
     ["Markdown formatting in prompt box", "rich text composer editor"],
@@ -110,6 +116,18 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ]),
   ...entries("connect", undefined, [["Cloudroom Connect", "phone mobile remote"]]),
   ...entries("browser", undefined, [
+    [
+      "Browser control",
+      "browser-harness cdp background tabs chrome brave edge arc remote debugging",
+    ],
+    [
+      "Remote debugging",
+      "browser control inspect chrome brave edge cdp allow browser-harness",
+    ],
+    [
+      "Full Disk Access",
+      "browser control macos permission chrome brave debug port",
+    ],
     ["Browsers", "import chrome safari arc bookmarks cookies"],
   ]),
   ...entries("files", "File Preferences", [
@@ -222,6 +240,9 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ...entries("plugins", undefined, [["Installed plugins", "extensions"]]),
   ...entries("command-guard", undefined, [
     ["Command Guard", "safety dangerous commands rm block protect"],
+  ]),
+  ...entries("auto-compact", undefined, [
+    ["Auto-compact", "compact context window tokens threshold limit percentage"],
   ]),
   ...entries("system-prompt", undefined, [
     ["Cloudroom system prompt", "instructions agents"],

@@ -37,7 +37,7 @@ import type {
 } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
-import remarkGfm from "remark-gfm";
+import remarkGfm from "./markdown-gfm.js";
 import remarkMath from "./markdown-math.js";
 import { ImageLightbox, getWrappedImageIndex } from "./image-lightbox.js";
 import { InlineImageGalleryContext } from "./inline-image-gallery-context.js";
@@ -508,13 +508,33 @@ function isMarkdownAppRouteHref({ href }: IsMarkdownAppRouteHrefArgs): boolean {
   );
 }
 
+// Paths and relative links resolve against the app's own address, the desktop's loopback server.
+function isMarkdownAppOriginHref(href: string | undefined): boolean {
+  if (
+    href === undefined ||
+    href.startsWith("#") ||
+    typeof window === "undefined"
+  ) {
+    return false;
+  }
+  try {
+    return (
+      new URL(href, window.location.href).origin === window.location.origin
+    );
+  } catch {
+    return false;
+  }
+}
+
 function resolveMarkdownLocalFileTarget(
   value: string,
   absolute: MarkdownAbsoluteLocalFileLinkRouting,
   relative: MarkdownRelativeLocalFileLinkRouting | undefined,
+  folders = false,
 ): ResolvedMarkdownLocalFileTarget | null {
   const absoluteLink = parseLocalFileHref({
     absoluteLinks: absolute,
+    folders,
     href: value,
   });
   if (absoluteLink !== null) {
@@ -537,6 +557,7 @@ function resolveMarkdownLocalFileTarget(
   }
   const relativeLink = parseLocalFileHref({
     absoluteLinks: absolute,
+    folders,
     href: resolvedHref,
   });
   return relativeLink === null
@@ -559,6 +580,7 @@ function buildLocalAwareUrlTransform({
         value,
         localFileRouting.absoluteLinks,
         localFileRouting.relativeLinks,
+        true,
       );
       if (localFile !== null) {
         return localFile.href;
@@ -635,20 +657,31 @@ function MarkdownAnchor({
     !isAppRouteHref && localFileRouting
       ? parseLocalFileHref({
           absoluteLinks: localFileRouting.absoluteLinks,
+          folders: true,
           href: rewrittenHref,
         })
       : null;
   const anchorHref = buildLocalFileAnchorHref(localFileLink, rewrittenHref);
   const getContextMenuItems = useContext(MarkdownLocalFileContextMenuContext);
   const contextMenuItems =
-    localFileLink !== null && getContextMenuItems !== null
+    localFileLink !== null &&
+    localFileLink.folder !== true &&
+    getContextMenuItems !== null
       ? getContextMenuItems(localFileLink)
       : null;
+  // A local path must never navigate, even when no handler opens it: the browser would get the app's address.
+  const blocksNavigation =
+    localFileLink !== null ||
+    (!isAppRouteHref && isMarkdownAppOriginHref(anchorHref));
+  const preventBlockedNavigation = (event: MarkdownAnchorEvent) => {
+    if (blocksNavigation) {
+      event.preventDefault();
+    }
+  };
   const handleAnchorClick = (event: MarkdownAnchorEvent) => {
     if (localFileLink && onOpenLocalFileLink) {
-      if (onOpenLocalFileLink(localFileLink)) {
-        event.preventDefault();
-      }
+      onOpenLocalFileLink(localFileLink);
+      event.preventDefault();
       return;
     }
 
@@ -664,6 +697,7 @@ function MarkdownAnchor({
       event.preventDefault();
       return;
     }
+    preventBlockedNavigation(event);
   };
 
   const anchor = (
@@ -675,6 +709,7 @@ function MarkdownAnchor({
       )}
       target="_blank"
       rel="noopener noreferrer"
+      onAuxClick={preventBlockedNavigation}
       onClick={handleAnchorClick}
     >
       {children}

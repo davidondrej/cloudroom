@@ -232,7 +232,7 @@ describe("plugin SDK Markdown", () => {
           workspaceRootPath="/workspace"
         >
           <Markdown
-            content="[Escape](../../../outside.md) ![Escape](../../../outside.svg) [Absolute](/outside.md) ![Absolute](/outside.svg)"
+            content="[Escape](../../../outside.md) ![Escape](../../../outside.svg) [Absolute](/outside.md) ![Absolute](/outside.svg) [Folder](charts/)"
             experimental_document={{
               rootPath: "/storage",
               threadId: "thr_document",
@@ -263,6 +263,13 @@ describe("plugin SDK Markdown", () => {
     ).toBe(
       "/api/v1/threads/thr_document/host-files/content?path=%2Foutside.svg",
     );
+    fireEvent.click(screen.getByRole("link", { name: "Folder" }));
+    expect(openFilePreview).not.toHaveBeenCalled();
+    expect(onOpenLocalFileLink).toHaveBeenLastCalledWith({
+      folder: true,
+      lineRange: null,
+      path: "/storage/reports/charts",
+    });
   });
 
   it("routes web links without requiring a thread navigation context", () => {

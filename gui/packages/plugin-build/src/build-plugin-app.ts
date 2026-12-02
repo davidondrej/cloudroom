@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -7,7 +8,6 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { existsSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { derivePluginId } from "@cloudroom/domain";
 import type { Metafile, Plugin } from "esbuild";
@@ -15,9 +15,7 @@ import {
   PLUGIN_THEME_CSS,
   TW_ANIMATE_CSS,
 } from "./generated/plugin-theme.generated.js";
-import { renameIntoPlace } from "./rename-into-place.js";
 import { RUNTIME_EXPORT_MANIFEST } from "./generated/runtime-export-manifest.generated.js";
-import { type PluginBuildToolchain } from "./toolchain.js";
 import { createPluginArtifactMeta } from "./plugin-artifact-meta.js";
 import {
   isRecord,
@@ -25,6 +23,7 @@ import {
   resolveManifestEntryFile,
   validatePluginBuildManifest,
 } from "./plugin-manifest.js";
+import { renameIntoPlace } from "./rename-into-place.js";
 import {
   LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER,
   LEGACY_PLUGIN_SDK_APP_SPECIFIER,
@@ -38,278 +37,193 @@ import {
   pluginScopeRoots,
   scopePluginUtilities,
 } from "./scope-plugin-utilities.js";
+import type { PluginBuildToolchain } from "./toolchain.js";
 
 export {
   RUNTIME_SLOT_BY_SPECIFIER,
   SHIMMED_TYPE_PACKAGES,
 } from "./runtime-shims.mjs";
 
-// shared-ui modules its own components import relatively, routed to host
-// slots: the icon map (size) and the browser-dimming hook (a no-op outside
-// the app, so plugin dialogs would sit under the native browser view).
-const SHARED_UI_RELATIVE_SHIMS: Readonly<Record<string, string>> = {
+const SHIM_NS = "room-plugin-runtime-shim";
+const SHARED_UI_IMPORTER_RE = /[\\/]shared-ui[\\/]src[\\/]/;
+const RELATIVE_SHIMS: Readonly<Record<string, string>> = {
   "/shared-ui/src/components/ui/icon": SHARED_UI_ICON_SPECIFIER,
   "/shared-ui/src/hooks/useBrowserDimmingModal":
     SHARED_UI_BROWSER_DIMMING_SPECIFIER,
 };
-const SHARED_UI_SOURCE_IMPORTER = /[\\/]shared-ui[\\/]src[\\/]/;
 
-/** The host shim specifier for a shared-ui relative import, if it has one. */
+const SHIM_SPEC_RE = new RegExp(
+  `^(${[
+    ...Object.keys(RUNTIME_SLOT_BY_SPECIFIER),
+    ...Object.keys(LEGACY_SHIM_SPECIFIERS),
+  ]
+    .map((s) => s.replace(/[/@.-]/g, "\\$&"))
+    .join("|")})$`,
+);
+
+let importCounter = 0;
+
 export function sharedUiRelativeShim(
   importPath: string,
   importer: string,
 ): string | undefined {
-  if (!SHARED_UI_SOURCE_IMPORTER.test(importer)) return undefined;
-  const resolved = resolve(dirname(importer), importPath)
+  if (!SHARED_UI_IMPORTER_RE.test(importer)) return undefined;
+  const normalized = resolve(dirname(importer), importPath)
     .replace(/\\/g, "/")
     .replace(/\.(?:tsx?|jsx?)$/, "");
-  for (const [suffix, specifier] of Object.entries(SHARED_UI_RELATIVE_SHIMS)) {
-    if (resolved.endsWith(suffix)) return specifier;
+  for (const [suffix, target] of Object.entries(RELATIVE_SHIMS)) {
+    if (normalized.endsWith(suffix)) return target;
   }
   return undefined;
 }
 
-let freshFacadeImportSequence = 0;
-
-async function freshModuleExports(moduleUrl: string): Promise<string[]> {
-  const freshUrl = new URL(moduleUrl);
-  freshUrl.searchParams.set(
-    "room-plugin-build",
-    String(++freshFacadeImportSequence),
-  );
-  const moduleNamespace = await import(freshUrl.href);
-  return Object.keys(moduleNamespace).sort();
+async function readFreshExports(moduleUrl: string): Promise<string[]> {
+  const url = new URL(moduleUrl);
+  url.searchParams.set("room-plugin-build", String(++importCounter));
+  return Object.keys(await import(url.href)).sort();
 }
 
-async function shimExportsOf(
-  requestedSpecifier: string,
-  pluginSdkAppModuleUrl: string | undefined,
+async function resolveShimExports(
+  rawSpec: string,
+  sdkAppUrl: string | undefined,
 ): Promise<readonly string[]> {
-  const specifier =
-    requestedSpecifier === LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER ||
-    requestedSpecifier === LEGACY_PLUGIN_SDK_APP_SPECIFIER
+  const spec =
+    rawSpec === LEGACY_GET_BB_PLUGIN_SDK_APP_SPECIFIER ||
+    rawSpec === LEGACY_PLUGIN_SDK_APP_SPECIFIER
       ? PLUGIN_SDK_APP_SPECIFIER
-      : requestedSpecifier;
-  if (specifier === PLUGIN_SDK_APP_SPECIFIER) {
-    if (pluginSdkAppModuleUrl !== undefined) {
-      return freshModuleExports(pluginSdkAppModuleUrl);
-    }
-    let resolvedModuleUrl: string;
+      : rawSpec;
+  if (spec === PLUGIN_SDK_APP_SPECIFIER) {
+    if (sdkAppUrl !== undefined) return readFreshExports(sdkAppUrl);
+    let resolvedUrl: string | null = null;
     try {
-      resolvedModuleUrl = import.meta.resolve(PLUGIN_SDK_APP_SPECIFIER);
+      resolvedUrl = import.meta.resolve(PLUGIN_SDK_APP_SPECIFIER);
     } catch {
-      const names = RUNTIME_EXPORT_MANIFEST[specifier];
-      if (!names) {
-        throw new Error(`no runtime export manifest entry for "${specifier}"`);
-      }
-      return names;
+      // Outside the workspace, @cloudroom/plugin-sdk/app cannot be resolved; use static manifest.
     }
-    return freshModuleExports(resolvedModuleUrl);
+    if (resolvedUrl !== null) return readFreshExports(resolvedUrl);
   }
-  const names = RUNTIME_EXPORT_MANIFEST[specifier];
-  if (!names) {
-    throw new Error(`no runtime export manifest entry for "${specifier}"`);
-  }
+  const names = RUNTIME_EXPORT_MANIFEST[spec];
+  if (!names) throw new Error(`no runtime export manifest entry for "${spec}"`);
   return names;
 }
 
-async function shimModuleSource(
+async function renderShimModule(
   specifier: string,
   slot: string,
-  pluginSdkAppModuleUrl: string | undefined,
+  sdkAppUrl: string | undefined,
 ): Promise<string> {
-  const names = await shimExportsOf(specifier, pluginSdkAppModuleUrl);
+  const names = await resolveShimExports(specifier, sdkAppUrl);
+  const errMsg = JSON.stringify(
+    `Cannot load "${specifier}": this bundle must be loaded by Cloudroom, which provides the shared plugin runtime (globalThis.__roomPluginRuntime).`,
+  );
   return [
-    `const runtime = globalThis.__roomPluginRuntime ?? globalThis.__bbPluginRuntime;`,
-    `if (runtime == null || runtime.${slot} == null) {`,
-    `  throw new Error(${JSON.stringify(
-      `Cannot load "${specifier}": this bundle must be loaded by Cloudroom, which provides the shared plugin runtime (globalThis.__roomPluginRuntime).`,
-    )});`,
-    `}`,
+    "const runtime = globalThis.__roomPluginRuntime ?? globalThis.__bbPluginRuntime;",
+    `if (runtime == null || runtime.${slot} == null) throw new Error(${errMsg});`,
     `const mod = runtime.${slot};`,
-    `export default ("default" in mod ? mod.default : mod);`,
-    `export const {`,
-    ...names.map((name) => `  ${name},`),
-    `} = mod;`,
-    ``,
+    'export default ("default" in mod ? mod.default : mod);',
+    "export const {",
+    ...names.map((n) => `  ${n},`),
+    "} = mod;",
+    "",
   ].join("\n");
 }
-
-const SHIM_NAMESPACE = "room-plugin-runtime-shim";
-const SHIM_FILTER = new RegExp(
-  `^(${[...Object.keys(RUNTIME_SLOT_BY_SPECIFIER), ...Object.keys(LEGACY_SHIM_SPECIFIERS)]
-    .map((specifier) => specifier.replace(/[/@.-]/g, "\\$&"))
-    .join("|")})$`,
-);
 
 export function runtimeShimPlugin(pluginSdkAppModuleUrl?: string): Plugin {
   return {
     name: "room-plugin-runtime-shims",
     setup(build) {
-      build.onResolve({ filter: SHIM_FILTER }, (args) => ({
+      build.onResolve({ filter: SHIM_SPEC_RE }, (args) => ({
         path: LEGACY_SHIM_SPECIFIERS[args.path] ?? args.path,
-        namespace: SHIM_NAMESPACE,
+        namespace: SHIM_NS,
       }));
       build.onResolve(
         { filter: /(^|\/)(icon|useBrowserDimmingModal)(\.[jt]sx?)?$/ },
         (args) => {
-          if (args.namespace !== "file" || !args.path.startsWith(".")) {
+          if (args.namespace !== "file" || !args.path.startsWith("."))
             return undefined;
-          }
-          const specifier = sharedUiRelativeShim(args.path, args.importer);
-          return specifier === undefined
-            ? undefined
-            : { path: specifier, namespace: SHIM_NAMESPACE };
+          const hit = sharedUiRelativeShim(args.path, args.importer);
+          return hit ? { path: hit, namespace: SHIM_NS } : undefined;
         },
       );
-      build.onLoad(
-        { filter: /.*/, namespace: SHIM_NAMESPACE },
-        async (args) => ({
-          contents: await shimModuleSource(
-            args.path,
-            RUNTIME_SLOT_BY_SPECIFIER[args.path] ?? args.path,
-            pluginSdkAppModuleUrl,
-          ),
-          loader: "js",
-        }),
-      );
+      build.onLoad({ filter: /.*/, namespace: SHIM_NS }, async (args) => ({
+        contents: await renderShimModule(
+          args.path,
+          RUNTIME_SLOT_BY_SPECIFIER[args.path] ?? args.path,
+          pluginSdkAppModuleUrl,
+        ),
+        loader: "js",
+      }));
     },
   };
 }
 
-interface PluginAppConfig {
-  appEntry: string;
-  packageName: string;
-  pluginVersion: string;
-}
-
-type ScannerSource = {
+interface ScanSource {
   base: string;
   pattern: string;
   negated: boolean;
-};
-
-function readDependencyNames(pkg: Record<string, unknown>): string[] {
-  const names = new Set<string>();
-  for (const field of ["dependencies", "devDependencies"] as const) {
-    const dependencies = pkg[field];
-    if (!isRecord(dependencies)) continue;
-    for (const name of Object.keys(dependencies)) {
-      names.add(name);
-    }
-  }
-  return [...names].sort();
 }
 
-async function readPackageJson(
+async function readPkgObject(
   filePath: string,
 ): Promise<Record<string, unknown>> {
-  const json = await readPluginPackageJsonFile(filePath);
-  if (!isRecord(json)) {
+  const data = await readPluginPackageJsonFile(filePath);
+  if (!isRecord(data))
     throw new Error(`package.json must contain an object at ${filePath}`);
-  }
-  return json;
+  return data;
 }
 
-function readTailwindContentPatterns(
-  pkg: Record<string, unknown>,
-  packageJsonPath: string,
-): string[] {
-  const manifestKey = isRecord(pkg.room) ? "room" : "bb";
-  const room = pkg[manifestKey];
-  if (!isRecord(room) || room.pluginTailwindContent === undefined) {
-    return [];
-  }
-  const patterns = room.pluginTailwindContent;
-  if (
-    !Array.isArray(patterns) ||
-    !patterns.every((pattern) => typeof pattern === "string")
-  ) {
-    throw new Error(
-      `${manifestKey}.pluginTailwindContent must be an array of strings in ${packageJsonPath}`,
-    );
-  }
-  return patterns;
-}
-
-async function packageJsonPathForDirectDependency(
+async function collectDepTailwindSources(
   rootDir: string,
-  packageName: string,
-): Promise<string | null> {
-  const packageJsonPath = join(
-    rootDir,
-    "node_modules",
-    packageName,
-    "package.json",
-  );
-  try {
-    await stat(packageJsonPath);
-    return packageJsonPath;
-  } catch {
-    return null;
+): Promise<ScanSource[]> {
+  const pkg = await readPkgObject(join(rootDir, "package.json"));
+  const depNames = new Set<string>();
+  for (const field of ["dependencies", "devDependencies"] as const) {
+    const map = pkg[field];
+    if (isRecord(map)) for (const k of Object.keys(map)) depNames.add(k);
   }
-}
 
-async function readDependencyTailwindSources(
-  rootDir: string,
-): Promise<ScannerSource[]> {
-  const rootPackageJsonPath = join(rootDir, "package.json");
-  const rootPackageJson = await readPackageJson(rootPackageJsonPath);
-  const sources: ScannerSource[] = [];
+  const sources: ScanSource[] = [];
+  for (const name of [...depNames].sort()) {
+    const depPkgPath = join(rootDir, "node_modules", name, "package.json");
+    if (
+      !(await stat(depPkgPath).then(
+        () => true,
+        () => false,
+      ))
+    )
+      continue;
 
-  for (const packageName of readDependencyNames(rootPackageJson)) {
-    const packageJsonPath = await packageJsonPathForDirectDependency(
-      rootDir,
-      packageName,
-    );
-    if (packageJsonPath === null) continue;
-
-    const packageJson = await readPackageJson(packageJsonPath);
-    const patterns = readTailwindContentPatterns(packageJson, packageJsonPath);
+    const depPkg = await readPkgObject(depPkgPath);
+    const manifestKey = isRecord(depPkg.room) ? "room" : "bb";
+    const section = depPkg[manifestKey];
+    if (!isRecord(section) || section.pluginTailwindContent === undefined)
+      continue;
+    const patterns = section.pluginTailwindContent;
+    if (
+      !Array.isArray(patterns) ||
+      !patterns.every((p) => typeof p === "string")
+    ) {
+      throw new Error(
+        `${manifestKey}.pluginTailwindContent must be an array of strings in ${depPkgPath}`,
+      );
+    }
     if (patterns.length === 0) continue;
-    const base = await realpath(dirname(packageJsonPath));
-    for (const rawPattern of patterns) {
-      const negated = rawPattern.startsWith("!");
-      const pattern = negated ? rawPattern.slice(1) : rawPattern;
-      sources.push({ base, pattern, negated });
+
+    const base = await realpath(dirname(depPkgPath));
+    for (const raw of patterns) {
+      const negated = raw.startsWith("!");
+      sources.push({ base, pattern: negated ? raw.slice(1) : raw, negated });
     }
   }
-
   return sources;
 }
 
-async function readPluginAppConfig(rootDir: string): Promise<PluginAppConfig> {
-  const packageJsonPath = join(rootDir, "package.json");
-  const pkg = await readPackageJson(packageJsonPath);
-  const manifest = await validatePluginBuildManifest(
-    pkg,
-    rootDir,
-    packageJsonPath,
-  );
-  const app = manifest.room.app;
-  if (app === undefined) {
-    throw new Error(
-      `no frontend entry: ${packageJsonPath} has no "room": { "app": "./app.tsx" } field (only plugins with an app entry can be built)`,
-    );
-  }
-  const appEntry = await resolveManifestEntryFile(
-    rootDir,
-    app,
-    `${manifest.manifestKey}.app`,
-  );
-  return {
-    appEntry,
-    packageName: manifest.name,
-    pluginVersion: manifest.version,
-  };
-}
-
-async function buildTailwindCss(
+async function compilePluginCss(
   rootDir: string,
   pluginId: string,
   toolchain: PluginBuildToolchain,
-  dependencySources: ScannerSource[],
-  bundledInputs: ReadonlySet<string>,
+  depSources: ScanSource[],
+  bundledFiles: ReadonlySet<string>,
 ): Promise<string> {
   const [{ compile }, { Scanner }] = await Promise.all([
     import(toolchain.tailwindNode) as Promise<
@@ -319,29 +233,31 @@ async function buildTailwindCss(
       typeof import("@tailwindcss/oxide")
     >,
   ]);
-  const input = [
-    `@layer theme, utilities;`,
-    `@import "tailwindcss/theme.css" layer(theme);`,
+
+  const sheet = [
+    "@layer theme, utilities;",
+    '@import "tailwindcss/theme.css" layer(theme);',
     TW_ANIMATE_CSS,
     PLUGIN_THEME_CSS,
-    `@layer utilities {`,
-    `  @tailwind utilities;`,
-    `}`,
-    ``,
+    "@layer utilities {",
+    "  @tailwind utilities;",
+    "}",
+    "",
   ].join("\n");
-  const compiler = await compile(input, {
+
+  const compiler = await compile(sheet, {
     base: rootDir,
     onDependency: () => {},
     customCssResolver: async (id) => {
-      if (id !== "tailwindcss" && !id.startsWith("tailwindcss/")) {
+      if (id !== "tailwindcss" && !id.startsWith("tailwindcss/"))
         return undefined;
-      }
-      const subpath =
+      const sub =
         id === "tailwindcss" ? "index.css" : id.slice("tailwindcss/".length);
-      const candidate = join(toolchain.tailwindCssDir, subpath);
-      return existsSync(candidate) ? candidate : undefined;
+      const hit = join(toolchain.tailwindCssDir, sub);
+      return existsSync(hit) ? hit : undefined;
     },
   });
+
   const ownScanner = new Scanner({
     sources: [
       { base: rootDir, pattern: "**/*", negated: false },
@@ -349,92 +265,89 @@ async function buildTailwindCss(
       { base: join(rootDir, "node_modules"), pattern: "**/*", negated: true },
     ],
   });
-  const candidates = new Set(ownScanner.scan());
+  const tokens = new Set(ownScanner.scan());
 
-  if (dependencySources.length > 0) {
-    const dependencyFileIdentities = await Promise.all(
-      new Scanner({ sources: dependencySources }).files.map((file) =>
-        realpath(file),
-      ),
+  if (depSources.length > 0) {
+    const depFiles = await Promise.all(
+      new Scanner({ sources: depSources }).files.map((f) => realpath(f)),
     );
-    const bundledDependencyFiles = [
-      ...new Set(
-        dependencyFileIdentities.filter((file) => bundledInputs.has(file)),
-      ),
-    ];
-    const contents = await Promise.all(
-      bundledDependencyFiles.map(async (file) => ({
-        content: await readFile(file, "utf8"),
-        extension: extname(file).slice(1),
+    const usedFiles = [...new Set(depFiles.filter((f) => bundledFiles.has(f)))];
+    const payloads = await Promise.all(
+      usedFiles.map(async (f) => ({
+        content: await readFile(f, "utf8"),
+        extension: extname(f).slice(1),
       })),
     );
-    for (const candidate of new Scanner({ sources: [] }).scanFiles(contents)) {
-      candidates.add(candidate);
-    }
+    for (const tok of new Scanner({ sources: [] }).scanFiles(payloads))
+      tokens.add(tok);
   }
+
   return scopePluginUtilities(
-    compiler.build([...candidates]),
+    compiler.build([...tokens]),
     pluginScopeRoots(pluginId),
   );
 }
 
-async function bundledInputPaths(
-  metafile: Metafile,
-  absWorkingDir: string,
+async function collectBundledInputs(
+  meta: Metafile,
+  cwd: string,
 ): Promise<Set<string>> {
-  const paths = new Set<string>();
+  const out = new Set<string>();
   await Promise.all(
-    Object.keys(metafile.inputs).map(async (input) => {
-      if (input.startsWith(`${SHIM_NAMESPACE}:`) || input.startsWith("(")) {
-        return;
-      }
-      paths.add(await realpath(resolve(absWorkingDir, input)));
+    Object.keys(meta.inputs).map(async (key) => {
+      if (key.startsWith(`${SHIM_NS}:`) || key.startsWith("(")) return;
+      out.add(await realpath(resolve(cwd, key)));
     }),
   );
-  return paths;
-}
-
-interface PluginAppBuildResult {
-  jsPath: string;
-  cssPath: string;
-  metaPath: string;
-}
-
-interface PluginAppBuildOptions {
-  minify: boolean;
+  return out;
 }
 
 export async function buildPluginApp(
   rootDir: string,
   roomVersion: string,
   toolchain: PluginBuildToolchain,
-  options: PluginAppBuildOptions = { minify: true },
-): Promise<PluginAppBuildResult> {
-  const { appEntry, packageName, pluginVersion } =
-    await readPluginAppConfig(rootDir);
-  const pluginId = derivePluginId(packageName);
-  const dependencySources = await readDependencyTailwindSources(rootDir);
+  options: { minify: boolean } = { minify: true },
+): Promise<{ jsPath: string; cssPath: string; metaPath: string }> {
+  const pkgPath = join(rootDir, "package.json");
+  const manifest = await validatePluginBuildManifest(
+    await readPkgObject(pkgPath),
+    rootDir,
+    pkgPath,
+  );
+  if (!manifest.room.app) {
+    throw new Error(
+      `no frontend entry: ${pkgPath} has no "room": { "app": "./app.tsx" } field (only plugins with an app entry can be built)`,
+    );
+  }
+  const appEntry = await resolveManifestEntryFile(
+    rootDir,
+    manifest.room.app,
+    `${manifest.manifestKey}.app`,
+  );
+  const pluginId = derivePluginId(manifest.name);
+  const depSources = await collectDepTailwindSources(rootDir);
+
   const distDir = join(rootDir, "dist");
   await mkdir(distDir, { recursive: true });
   const jsPath = join(distDir, "app.js");
   const cssPath = join(distDir, "app.css");
   const metaPath = join(distDir, "app.meta.json");
+  const stage = await mkdtemp(join(distDir, ".stage-"));
 
-  const stageDir = await mkdtemp(join(distDir, ".stage-"));
   try {
-    const stagedJsPath = join(stageDir, "app.js");
-    const stagedCssPath = join(stageDir, "app.css");
-    const stagedMetaPath = join(stageDir, "app.meta.json");
+    const stagedJs = join(stage, "app.js");
+    const stagedCss = join(stage, "app.css");
+    const stagedMeta = join(stage, "app.meta.json");
 
     const esbuild = (await import(
       toolchain.esbuild
     )) as typeof import("esbuild");
-    const bundle = await esbuild.build({
+    const built = await esbuild.build({
       entryPoints: [appEntry],
-      outfile: stagedJsPath,
+      outfile: stagedJs,
       absWorkingDir: rootDir,
       bundle: true,
-      metafile: dependencySources.length > 0,
+      metafile: depSources.length > 0,
       format: "esm",
       platform: "browser",
       target: "es2022",
@@ -451,51 +364,53 @@ export async function buildPluginApp(
       plugins: [runtimeShimPlugin()],
     });
 
-    let authoredCss = "";
-    try {
-      authoredCss = await readFile(stagedCssPath, "utf8");
-    } catch (error) {
-      if (!isRecord(error) || error.code !== "ENOENT") throw error;
-    }
-    let bundledInputs: ReadonlySet<string> = new Set();
-    if (dependencySources.length > 0) {
-      if (bundle.metafile === undefined) {
+    const extraCss = await readFile(stagedCss, "utf8").catch((err) => {
+      if (isRecord(err) && err.code === "ENOENT") return "";
+      throw err;
+    });
+
+    let bundledFiles: ReadonlySet<string> = new Set();
+    if (depSources.length > 0) {
+      if (!built.metafile) {
         throw new Error(
           "esbuild did not return the metafile required for dependency Tailwind scanning",
         );
       }
-      bundledInputs = await bundledInputPaths(bundle.metafile, rootDir);
+      bundledFiles = await collectBundledInputs(built.metafile, rootDir);
     }
-    const tailwindCss = (
-      await buildTailwindCss(
+
+    const twCss = (
+      await compilePluginCss(
         rootDir,
         pluginId,
         toolchain,
-        dependencySources,
-        bundledInputs,
+        depSources,
+        bundledFiles,
       )
     ).trimEnd();
     const { optimize } = (await import(
       toolchain.tailwindNode
     )) as typeof import("@tailwindcss/node");
-    const css = optimize(`${tailwindCss}\n${authoredCss}`, {
+    const finalCss = optimize(`${twCss}\n${extraCss}`, {
       minify: options.minify,
     }).code;
-    await writeFile(stagedCssPath, css);
-    await writeFile(
-      stagedMetaPath,
-      JSON.stringify(
-        createPluginArtifactMeta({ packageName, pluginVersion, roomVersion }),
-        null,
-        2,
-      ) + "\n",
-    );
 
-    await renameIntoPlace(stagedJsPath, jsPath);
-    await renameIntoPlace(stagedCssPath, cssPath);
-    await renameIntoPlace(stagedMetaPath, metaPath);
+    const meta = createPluginArtifactMeta({
+      packageName: manifest.name,
+      pluginVersion: manifest.version,
+      roomVersion,
+    });
+    await Promise.all([
+      writeFile(stagedCss, finalCss),
+      writeFile(stagedMeta, `${JSON.stringify(meta, null, 2)}\n`),
+    ]);
+
+    await renameIntoPlace(stagedJs, jsPath);
+    await renameIntoPlace(stagedCss, cssPath);
+    await renameIntoPlace(stagedMeta, metaPath);
   } finally {
-    await rm(stageDir, { recursive: true, force: true });
+    await rm(stage, { recursive: true, force: true });
   }
+
   return { jsPath, cssPath, metaPath };
 }

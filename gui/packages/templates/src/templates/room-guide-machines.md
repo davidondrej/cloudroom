@@ -16,6 +16,13 @@ access and previews can't connect. `room-cli cloud check` makes them retry now.
 `room-cli cloud cancel` cancels pending login. `room-cli cloud logout` removes local
 VM credentials without stopping remote agents or erasing local history.
 The SDK equivalents are `sdk.cloudroom.signIn`, `.status`, `.cancel`, and `.logout`.
+Exposed Cloud token: `sandboxToken` in `cloudroom.json` in the app data folder is one
+computer's sign-in. Never share its value. Sign out on that computer, then sign in again.
+Other computers keep their own sign-ins. Logout asks the website to revoke the token.
+It does not wait for or report the answer. If that request fails, say offline, the copy
+keeps working. If unsure, set a new password at https://www.cloudroom.dev/password, or
+use Forgot password? when signing in. That revokes every desktop sign-in. Each signed-in
+app then asks to sign in again, which confirms it. Revoked tokens stop working within a minute.
 `room-cli cloud env list|set|unset`, `cloud repo add|remove`, and `cloud setup set`
 manage the API keys, repos, and setup script every new cloud sandbox gets; values
 come from stdin. `room-cli cloud commit-email [email|private]` shows or sets the email

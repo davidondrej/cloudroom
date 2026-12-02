@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   normalizeProviderThreadNameEvent,
   toProviderExternalThreadName,
+  withoutHtmlPages,
 } from "@cloudroom/domain";
 import type { DynamicTool, InstructionMode, ThreadEvent } from "@cloudroom/domain";
 import type { AdapterCommand } from "./provider-adapter.js";
@@ -252,6 +253,29 @@ export function slowProviderRpcTimeoutMs(
     : undefined;
 }
 
+/** A provider error's reason on one line, without HTML pages (#1853, #2601). */
+function providerErrorReason(
+  event: Extract<ThreadEvent, { type: "provider/error" }>,
+): string {
+  return withoutHtmlPages(event.detail ?? event.message).replace(
+    /\s*\n\s*/gu,
+    ": ",
+  );
+}
+
+/** Why a turn has not started: the provider's last error, or how far it got (#3202). */
+function describePendingTurnStart(entry: {
+  accepted: boolean;
+  lastReason: string;
+}): string {
+  const reason = entry.lastReason.trim();
+  if (reason !== "")
+    return `Its last error: ${reason}${/[.!?]$/u.test(reason) ? "" : "."}`;
+  return entry.accepted
+    ? "It accepted the turn, then sent nothing and gave no reason."
+    : "It never acknowledged the turn request and gave no reason.";
+}
+
 async function delay(ms: number): Promise<void> {
   await new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
@@ -298,9 +322,16 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
   >();
   const threadsRetryingBridgeRestartOnIdle = new Set<string>();
   const idleProviderSessionSinceMsByThreadId = new Map<string, number>();
+  /** Turns sent but not started: whether the provider acknowledged the request, and its last error since (#3202). */
   const pendingTurnStarts = new Map<
     string,
-    { sinceMs: number; watchdogFired: boolean; stopping: boolean }
+    {
+      sinceMs: number;
+      watchdogFired: boolean;
+      stopping: boolean;
+      accepted: boolean;
+      lastReason: string;
+    }
   >();
   const turnStartWatchdogThresholdMs =
     options.turnStartWatchdog?.thresholdMs ?? 120_000;
@@ -326,7 +357,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       const waitedMs = nowMs - entry.sinceMs;
       if (waitedMs >= turnStartStopAfterMs && !entry.stopping) {
         entry.stopping = true;
-        void stopStalledTurnStart(threadId);
+        void stopStalledTurnStart(threadId, entry);
         continue;
       }
       if (entry.watchdogFired || waitedMs < turnStartWatchdogThresholdMs) {
@@ -338,7 +369,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         threadId,
         scope: { kind: "thread" },
         code: "provider_turn_start_timeout",
-        message: `The provider accepted a turn but did not start it within ${Math.round(turnStartWatchdogThresholdMs / 1000)}s. The request may be stalled; stopping the thread interrupts it.`,
+        message: `The provider did not start this turn within ${Math.round(turnStartWatchdogThresholdMs / 1000)}s. ${describePendingTurnStart(entry)} The request may be stalled; stopping the thread interrupts it.`,
       });
     }
   }, options.turnStartWatchdog?.intervalMs ?? 15_000);
@@ -901,6 +932,12 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       return;
     }
 
+    if (event.type === "provider/error") {
+      const pending = pendingTurnStarts.get(event.threadId);
+      if (pending !== undefined) {
+        pending.lastReason = providerErrorReason(event);
+      }
+    }
     if (event.type === "provider/error" && event.willRetry !== true) {
       // A thread error, such as Pi's failed compaction, does not end a turn start: the bridge's own `error` does (#2690).
       if (event.scope.kind === "turn") {
@@ -939,10 +976,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     // A transport retry ("Reconnecting... 2/5") is not progress (#1853).
     if (event.type === "provider/error" && event.willRetry === true) {
       entry.retries += 1;
-      entry.lastRetry = (event.detail ?? event.message).replace(
-        /\s*\n\s*/gu,
-        ": ",
-      );
+      entry.lastRetry = providerErrorReason(event);
       return;
     }
     entry.lastEventMs = Date.now();
@@ -999,7 +1033,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
    * (#1364). The stop closes the provider session first, so the turn cannot
    * start late, and `thread retry` resumes a fresh session.
    */
-  async function stopStalledTurnStart(threadId: string): Promise<void> {
+  async function stopStalledTurnStart(
+    threadId: string,
+    entry: { accepted: boolean; lastReason: string },
+  ): Promise<void> {
     try {
       await runtime.stopThread({ threadId });
     } catch (error) {
@@ -1014,7 +1051,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       threadId,
       scope: { kind: "thread" },
       code: "provider_turn_start_failed",
-      message: `The provider did not start this turn within ${Math.round(turnStartStopAfterMs / 60_000)} minutes, so it was stopped. Retry the thread to send the message again.`,
+      message: `The provider did not start this turn within ${Math.round(turnStartStopAfterMs / 60_000)} minutes, so it was stopped. ${describePendingTurnStart(entry)} Retry the thread to send the message again.`,
     });
   }
 
@@ -2210,11 +2247,14 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             providerId: pid,
           });
           assertThreadCanStartTurn(threadId);
-          pendingTurnStarts.set(threadId, {
+          const pendingStart = {
             sinceMs: Date.now(),
             watchdogFired: false,
             stopping: false,
-          });
+            accepted: false,
+            lastReason: "",
+          };
+          pendingTurnStarts.set(threadId, pendingStart);
           markProviderSessionNotIdle(threadId);
           try {
             const turnTimeoutMs = providerRpcTimeoutMs(pid);
@@ -2231,6 +2271,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
                 threadId,
               },
             });
+            pendingStart.accepted = true;
             setThreadRuntimeConfig(threadId, {
               ...currentConfig,
               contributedEnv: resolvedContributedEnv,
@@ -2332,13 +2373,14 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             providerId: pid,
           });
           try {
-            const turnTimeoutMs = providerRpcTimeoutMs(pid);
+            const steerTimeoutMs =
+              pid === "codex" ? 120_000 : providerRpcTimeoutMs(pid);
             await sendCommand({
               proc,
               message: cmd,
               resultSchema: ignoredJsonRpcResultSchema,
-              ...(turnTimeoutMs !== undefined
-                ? { timeoutMs: turnTimeoutMs }
+              ...(steerTimeoutMs !== undefined
+                ? { timeoutMs: steerTimeoutMs }
                 : {}),
               recovery: {
                 providerId: pid,

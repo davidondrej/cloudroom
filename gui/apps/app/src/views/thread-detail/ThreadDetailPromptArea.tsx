@@ -197,6 +197,8 @@ const CLOUD_RECONNECTING_GRACE_MS = 15_000;
 const EMPTY_QUEUED_MESSAGES: readonly ThreadQueuedMessage[] = [];
 
 interface ThreadDetailPromptAreaProps {
+  /** "/" rows Cloudroom answers itself (ThreadDetailView builds them). */
+  appCommands?: FollowUpPromptBoxProps["appCommands"];
   activeBackgroundAgentCount: number;
   canUseGitUi: boolean;
   contextWindowUsage?: ThreadTimelineResponse["contextWindowUsage"];
@@ -404,6 +406,7 @@ import { PromptDraftContextsContext } from "@/components/promptbox/editor/prompt
 
 export function ThreadDetailPromptArea({
   activeBackgroundAgentCount,
+  appCommands,
   canUseGitUi,
   contextWindowUsage,
   environmentCheckout,
@@ -2510,6 +2513,7 @@ export function ThreadDetailPromptArea({
       permission={isCloud ? { ...bottomPermissionConfig, value: "full", supported: false } : bottomPermissionConfig}
       typeahead={typeaheadConfig}
       promptActions={promptActions}
+      appCommands={appCommands}
     />
   );
 

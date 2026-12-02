@@ -627,7 +627,10 @@ async function createWorktree(
 }
 
 const localHead = (path: string) =>
-  exec("git", [...gitSafetyArgs(), "-C", path, "rev-parse", "HEAD"], { windowsHide: true }).then(({ stdout }) => stdout.trim(), () => null);
+  exec("git", [...gitSafetyArgs(), "-C", path, "rev-parse", "HEAD"], { windowsHide: true }).then(({ stdout }) => stdout.trim(), (error: Error) => {
+    // Says which Git call failed and why, not "no commits" (#3137).
+    throw new ApiError(409, "not_a_git_checkout", `Git could not read HEAD in ${path}: ${error.message.trim()}`);
+  });
 
 /** Another computer's HEAD comes from its own host daemon; this process can't read its folders. */
 async function remoteHead(deps: AppDeps, folder: EnvironmentRow): Promise<string | null> {

@@ -68,6 +68,8 @@ export interface AcpSessionParams {
   cwd: string;
   agent: { command: string; args: string[] };
   dialectId?: string | undefined;
+  // The thread's Cloudroom provider, which a rate-limit state it reports must name.
+  providerId?: string | undefined;
   modelSelection?: AcpModelSelection;
   launchReasoningLevel?: ReasoningLevel;
   reasoningCli?: AcpBridgeReasoningCli;
@@ -339,6 +341,7 @@ interface BuildAcpSessionParamsArgs {
   additionalWorkspaceWriteRoots: readonly string[];
   cwd: string;
   dialectId?: string | undefined;
+  providerId?: string | undefined;
   dynamicTools?: readonly DynamicTool[] | undefined;
   launchSpec: AcpLaunchSpec;
   options: AcpSessionExecutionOptions;
@@ -369,6 +372,7 @@ export function buildAcpSessionParams(
       args: [...launchSpec.args],
     },
     ...(args.dialectId === undefined ? {} : { dialectId: args.dialectId }),
+    ...(args.providerId === undefined ? {} : { providerId: args.providerId }),
     ...buildAcpModelParams(
       launchSpec,
       options,

@@ -6,80 +6,77 @@ export const PLUGIN_SDK_PACKAGE_NAME = "@cloudroom/plugin-sdk";
 export const LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME = "@get-bb/plugin-sdk";
 export const LEGACY_PLUGIN_SDK_PACKAGE_NAME = "@bb/plugin-sdk";
 
-export async function pathExists(path: string): Promise<boolean> {
+function sdkPackageForSpecifier(specifier: string): string {
+  for (const pkg of [
+    PLUGIN_SDK_PACKAGE_NAME,
+    LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
+    LEGACY_PLUGIN_SDK_PACKAGE_NAME,
+  ]) {
+    if (specifier === pkg || specifier.startsWith(`${pkg}/`)) return pkg;
+  }
+  return PLUGIN_SDK_PACKAGE_NAME;
+}
+
+export async function pathExists(p: string): Promise<boolean> {
   try {
-    await stat(path);
+    await stat(p);
     return true;
   } catch {
     return false;
   }
 }
 
-function sdkPackageNameForSpecifier(specifier: string): string {
-  for (const name of [
-    PLUGIN_SDK_PACKAGE_NAME,
-    LEGACY_GET_BB_PLUGIN_SDK_PACKAGE_NAME,
-    LEGACY_PLUGIN_SDK_PACKAGE_NAME,
-  ]) {
-    if (specifier === name || specifier.startsWith(`${name}/`)) return name;
-  }
-  return PLUGIN_SDK_PACKAGE_NAME;
-}
-
 export async function installedPluginSdkDirectory(
-  fromDir: string,
-  packageName: string = PLUGIN_SDK_PACKAGE_NAME,
+  startDir: string,
+  packageName = PLUGIN_SDK_PACKAGE_NAME,
 ): Promise<string | null> {
-  let directory = fromDir;
+  let cursor = startDir;
   while (true) {
-    const candidate = join(directory, "node_modules", packageName);
-    if (await pathExists(join(candidate, "package.json"))) return candidate;
-    const parent = dirname(directory);
-    if (parent === directory) return null;
-    directory = parent;
+    const dir = join(cursor, "node_modules", packageName);
+    if (await pathExists(join(dir, "package.json"))) return dir;
+    const up = dirname(cursor);
+    if (up === cursor) return null;
+    cursor = up;
   }
 }
 
 export async function installedPluginSdkExportTarget(
-  packageDir: string,
+  pkgDir: string,
   subpath: string,
 ): Promise<string | null> {
-  let json: unknown;
+  let data: unknown;
   try {
-    json = JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
+    data = JSON.parse(await readFile(join(pkgDir, "package.json"), "utf8"));
   } catch {
     return null;
   }
-  if (!isRecord(json) || !isRecord(json.exports)) return null;
-  let target: unknown = json.exports[subpath];
-  while (isRecord(target)) {
-    target = target.import ?? target.node ?? target.default ?? target.require;
+  if (!isRecord(data) || !isRecord(data.exports)) return null;
+  let node: unknown = data.exports[subpath];
+  while (isRecord(node)) {
+    node = node.import ?? node.node ?? node.default ?? node.require;
   }
-  return typeof target === "string" ? target : null;
+  return typeof node === "string" ? node : null;
 }
 
-export async function describeUnresolvedSdkImport(args: {
+export async function describeUnresolvedSdkImport(opts: {
   specifier: string;
   resolveDir: string;
   need: string;
   esbuildErrors: readonly { text: string }[];
 }): Promise<string> {
-  const sdkPackageName = sdkPackageNameForSpecifier(args.specifier);
-  const packageDir = await installedPluginSdkDirectory(
-    args.resolveDir,
-    sdkPackageName,
-  );
-  if (packageDir === null) {
-    return `"${args.specifier}" is not installed for this plugin (no node_modules/${sdkPackageName}); ${args.need} the SDK as a dependency`;
+  const sdkPkg = sdkPackageForSpecifier(opts.specifier);
+  const pkgDir = await installedPluginSdkDirectory(opts.resolveDir, sdkPkg);
+  if (!pkgDir) {
+    return `"${opts.specifier}" is not installed for this plugin (no node_modules/${sdkPkg}); ${opts.need} the SDK as a dependency`;
   }
-  const subpath = `.${args.specifier.slice(sdkPackageName.length)}`;
-  const target = await installedPluginSdkExportTarget(packageDir, subpath);
-  if (target === null) {
-    return `"${args.specifier}" is not exported by the ${sdkPackageName} installed at ${packageDir}; ${args.need} an SDK version that ships it`;
+  const subpath = `.${opts.specifier.slice(sdkPkg.length)}`;
+  const target = await installedPluginSdkExportTarget(pkgDir, subpath);
+  if (!target) {
+    return `"${opts.specifier}" is not exported by the ${sdkPkg} installed at ${pkgDir}; ${opts.need} an SDK version that ships it`;
   }
-  const targetPath = resolve(packageDir, target);
-  if (!(await pathExists(targetPath))) {
-    return `"${args.specifier}" is installed for this plugin but its dist is not built: run the SDK build (${targetPath} is missing); ${args.need} the built SDK`;
+  const absTarget = resolve(pkgDir, target);
+  if (!(await pathExists(absTarget))) {
+    return `"${opts.specifier}" is installed for this plugin but its dist is not built: run the SDK build (${absTarget} is missing); ${opts.need} the built SDK`;
   }
-  return `"${args.specifier}" could not be resolved from ${packageDir}: ${args.esbuildErrors.map((error) => error.text).join("; ")}`;
+  return `"${opts.specifier}" could not be resolved from ${pkgDir}: ${opts.esbuildErrors.map((e) => e.text).join("; ")}`;
 }

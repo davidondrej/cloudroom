@@ -141,6 +141,14 @@ describe("normalizeLocalFileMarkdownLinks", () => {
     );
   });
 
+  it("turns Windows drive folder destinations into forward-slash paths", () => {
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        "[src](C:\\Users\\me\\proj\\src\\) and [proj](C:\\Users\\me\\proj)",
+      ),
+    ).toBe("[src](<C:/Users/me/proj/src/>) and [proj](<C:/Users/me/proj>)");
+  });
+
   it("wraps Windows drive destinations that contain spaces", () => {
     expect(
       normalizeLocalFileMarkdownLinks(

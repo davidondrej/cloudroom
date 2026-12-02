@@ -163,7 +163,7 @@ export async function startHostDaemon(
         },
       }),
     );
-    const hostWatcher = createHostWatcher();
+    const hostWatcher = createHostWatcher({ dataDir });
     const installShim = createBrowserHarnessShimInstaller(dataDir, (error) =>
       logger.warn({ error }, "Could not write the browser-harness shim"),
     );

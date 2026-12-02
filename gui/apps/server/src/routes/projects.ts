@@ -125,6 +125,7 @@ import {
   resolveWorkspaceProjectSkills,
 } from "../services/skills/workspace-skills.js";
 import { resolveSharedSkills } from "../services/skills/shared-skills.js";
+import { listHarnessCommands } from "../services/providers/harness-commands.js";
 import {
   providerHasNativeRootSurface,
   scanProviderNativeRoots,
@@ -824,6 +825,24 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
               cloudroom(deps).runInCheckout(cloudThread.id, script),
           })
         : Promise.resolve([]);
+    const isCloud =
+      cloudThread !== undefined &&
+      cloudThread !== null &&
+      isCloudThread(cloudThread) &&
+      cloudThread.projectId === projectId;
+    // The harness's own commands. It never fails either; Cloud reads the sandbox and never wakes it.
+    const harnessCommands = listHarnessCommands(deps, {
+      registration,
+      hostId: workspace.hostId,
+      cwd: workspace.cwd,
+      cloud: isCloud
+        ? {
+            threadId: cloudThread.id,
+            run: (script) =>
+              cloudroom(deps).runInCheckout(cloudThread.id, script),
+          }
+        : null,
+    });
     const cacheKey = JSON.stringify([
       projectId,
       query.provider,
@@ -902,6 +921,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
       buildCommandListResponse({
         commands,
         sandboxCommands: await sandboxSkills,
+        harnessCommands: await harnessCommands,
         commandUsage: listCommandUsage(deps),
         includeBuiltinCompact: deps.providerRegistry.supportsManualCompaction(
           query.provider,

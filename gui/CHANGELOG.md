@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 181
+
+Slash commands open real controls (2026-12-02)
+
+### Changes
+
+- Typing / lists each agent's own commands, and /model, /mcp, /status and /loop open Cloudroom's pickers and cards.
+- A new Auto-compact plugin compacts a thread before its context fills up, and the context meter now counts 1M Claude models right.
+- The Director now runs in the Cloud and watches both your Local and Cloud threads.
+- Hermes in the Cloud lets you pick a model and switch it mid-thread.
+- Cloudroom opens when you log in. Turn it off during setup or in Settings.
+- Security fixes.
+
 ## 180
 
 One Cloud setup per team or repo (2026-12-01)

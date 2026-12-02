@@ -4,6 +4,7 @@ import {
   calculateExponentialBackoffDelay,
   createDebouncedCallbackScheduler,
 } from "@cloudroom/domain";
+import { isPathWithinDirectory } from "@cloudroom/process-utils";
 import {
   RootSubscription,
   type ParcelWatcherEventBatch,
@@ -165,6 +166,27 @@ async function createWorkspaceRootWatchSpec(
   };
 }
 
+// Cloudroom's own data directory churns on every turn and can hold many folders (#3167).
+async function resolveDataDirIgnore(
+  rootPath: string,
+  dataDir: string | undefined,
+): Promise<string | null> {
+  if (dataDir === undefined) {
+    return null;
+  }
+  const dataDirPath = await canonicalizePath(dataDir);
+  const relativePath = path.relative(rootPath, dataDirPath);
+  // Parcel reads these characters as a glob, which could also skip a user's folder.
+  if (
+    relativePath === "" ||
+    !isPathWithinDirectory(rootPath, dataDirPath) ||
+    /[*?[\]{}()!]/u.test(relativePath)
+  ) {
+    return null;
+  }
+  return relativePath;
+}
+
 function isPathInsideDotGit(cwd: string, candidatePath: string): boolean {
   const relativePath = path.relative(cwd, candidatePath);
   return relativePath === ".git" || relativePath.startsWith(`.git${path.sep}`);
@@ -173,6 +195,7 @@ function isPathInsideDotGit(cwd: string, candidatePath: string): boolean {
 class WorkspaceStatusWatcher {
   private readonly changedPaths = new Set<string>();
   private readonly changeKinds = new Set<WorkspaceStatusWatchChangeKind>();
+  private dataDirIgnore: string | null = null;
   private disposed = false;
   private gitWorkspace = false;
   private metadataRetryAttempt = 0;
@@ -233,6 +256,10 @@ class WorkspaceStatusWatcher {
 
   private async startAsync(): Promise<void> {
     const rootPath = await canonicalizePath(this.args.cwd);
+    this.dataDirIgnore = await resolveDataDirIgnore(
+      rootPath,
+      this.args.dataDir,
+    );
     if (this.disposed) {
       return;
     }
@@ -297,7 +324,13 @@ class WorkspaceStatusWatcher {
     }
     const subscription = new RootSubscription({
       rootPath: spec.rootPath,
-      subscribeOptions: spec.options,
+      subscribeOptions:
+        spec.kind === "workspace-root" && this.dataDirIgnore !== null
+          ? {
+              ...spec.options,
+              ignore: [...(spec.options?.ignore ?? []), this.dataDirIgnore],
+            }
+          : spec.options,
       retryDelayMs: this.args.retryDelayMs,
       maxRetryDelayMs: this.args.maxRetryDelayMs,
       onEvents: (events) => {
@@ -453,6 +486,7 @@ export function createWorkspaceStatusWatcher(
 ): WorkspaceStatusWatcher {
   return new WorkspaceStatusWatcher({
     cwd: args.cwd,
+    dataDir: args.dataDir,
     debounceMs: WORKSPACE_STATUS_WATCH_DEBOUNCE_MS,
     maxRetryDelayMs: WORKSPACE_STATUS_WATCH_MAX_RETRY_DELAY_MS,
     maxWaitMs: WORKSPACE_STATUS_WATCH_MAX_WAIT_MS,

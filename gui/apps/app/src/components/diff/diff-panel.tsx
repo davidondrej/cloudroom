@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useAtom } from "jotai";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer } from "@/lib/virtualizer";
 import type { DiffFileEntry, DiffPatchEntry } from "@cloudroom/server-contract";
 import type { WorkspaceDiffTarget } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -88,6 +88,9 @@ export function DiffFilesPanel({
   scrollToPath?: string | null;
   target: WorkspaceDiffTarget;
 }) {
+  // The virtualizer is one mutable object, so the React Compiler must not
+  // memoize what this reads from it.
+  "use no memo";
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const {
     requestPaths,

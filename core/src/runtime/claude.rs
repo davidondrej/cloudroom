@@ -1409,11 +1409,12 @@ impl Adapter for Protocol {
                     }
                     if call.kind == "compact" {
                         let completed = self.compacted && value["is_error"] != true;
-                        // The usage snapshot after compaction must clear or show the smaller context.
+                        // The usage snapshot after compaction must reflect the compacted context, or clear stale pre-compact tokens when post_tokens is absent.
                         if completed {
                             let previous_window =
                                 state.last_usage["contextUsage"]["contextWindow"].as_u64();
-                            state.last_usage = usage(value, self.context, previous_window);
+                            state.last_usage =
+                                usage(value, self.context, previous_window, &self.profile.model);
                         }
                         events.push(Event::Compacted {
                             status: if completed { "completed" } else { "failed" }.into(),
@@ -1428,7 +1429,7 @@ impl Adapter for Protocol {
                     .is_some_and(|(id, _)| ids.contains(id.as_str()))
             {
                 let previous_window = state.last_usage["contextUsage"]["contextWindow"].as_u64();
-                state.last_usage = usage(value, self.context, previous_window);
+                state.last_usage = usage(value, self.context, previous_window, &self.profile.model);
                 data["usage"] = state.last_usage.clone();
                 let status = if self.interrupting {
                     "interrupted"
@@ -1616,25 +1617,76 @@ fn prompt_tokens(usage: &Value) -> Option<u64> {
 const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 const LARGE_CONTEXT_WINDOW: u64 = 1_000_000;
 
-fn usage(value: &Value, context: Option<u64>, fallback_window: Option<u64>) -> Value {
+fn strip_model_suffixes(model: &str) -> &str {
+    let base = model.strip_suffix("[1m]").unwrap_or(model);
+    if base.len() > 9
+        && base.as_bytes()[base.len() - 9] == b'-'
+        && base[base.len() - 8..].bytes().all(|b| b.is_ascii_digit())
+    {
+        &base[..base.len() - 9]
+    } else {
+        base
+    }
+}
+
+fn large_context_hint(model: &str) -> Option<u64> {
+    if model.ends_with("[1m]") {
+        return Some(LARGE_CONTEXT_WINDOW);
+    }
+    match strip_model_suffixes(model) {
+        "best" | "fable" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2"
+        | "claude-mythos-5" | "claude-mythos-5-1" | "claude-opus-5-5" | "claude-sonnet-5-5" => {
+            Some(LARGE_CONTEXT_WINDOW)
+        }
+        _ => None,
+    }
+}
+
+fn model_matches_selection(reported: &str, selected: &str) -> bool {
+    let reported = strip_model_suffixes(reported);
+    let selected = strip_model_suffixes(selected);
+    if reported == selected {
+        return true;
+    }
+    matches!(selected, "opus" | "sonnet" | "haiku" | "fable")
+        && reported.starts_with(&format!("claude-{selected}-"))
+}
+
+fn usage(
+    value: &Value,
+    context: Option<u64>,
+    fallback_window: Option<u64>,
+    selected_model: &str,
+) -> Value {
     let mut input = 0u64;
     let mut output = 0u64;
     let mut read = 0u64;
     let mut write = 0u64;
-    let mut window = None;
-    for model in value["modelUsage"]
+    let mut matched_window = None;
+    let mut largest_window = None;
+    let specific_selection =
+        !selected_model.is_empty() && !matches!(selected_model, "default" | "best");
+    for (name, model) in value["modelUsage"]
         .as_object()
         .into_iter()
-        .flat_map(|m| m.values())
+        .flat_map(|m| m.iter())
     {
         input += model["inputTokens"].as_u64().unwrap_or(0);
         output += model["outputTokens"].as_u64().unwrap_or(0);
         read += model["cacheReadInputTokens"].as_u64().unwrap_or(0);
         write += model["cacheCreationInputTokens"].as_u64().unwrap_or(0);
-        // Helper models (such as Haiku) share this map; the conversation model has the largest window.
-        window = window.max(model["contextWindow"].as_u64());
+        let entry_window = model["contextWindow"]
+            .as_u64()
+            .max(large_context_hint(name));
+        largest_window = largest_window.max(entry_window);
+        if specific_selection && model_matches_selection(name, selected_model) {
+            matched_window = matched_window.max(entry_window);
+        }
     }
-    let mut window = window.or(fallback_window);
+    let reported_window = matched_window.or(largest_window);
+    let mut window = reported_window
+        .max(large_context_hint(selected_model))
+        .max(fallback_window);
     if let Some(tokens) = context
         && window.map_or(tokens > DEFAULT_CONTEXT_WINDOW, |size| {
             tokens > size && size < LARGE_CONTEXT_WINDOW
@@ -1644,6 +1696,7 @@ fn usage(value: &Value, context: Option<u64>, fallback_window: Option<u64>) -> V
     }
     let last = &value["usage"];
     let used = prompt_tokens(last).unwrap_or(0);
+    // Never fall back to `result.usage` for contextUsage.tokens: Claude's result frame sums across all tool calls in the turn.
     json!({"contextUsage":{"tokens":context,"contextWindow":window},"tokens":{"input":input,"output":output,"cacheRead":read,"cacheWrite":write,"total":input+output+read+write},"lastUsage":{"input":last["input_tokens"],"output":last["output_tokens"],"cacheRead":last["cache_read_input_tokens"],"cacheWrite":last["cache_creation_input_tokens"],"totalTokens":used+last["output_tokens"].as_u64().unwrap_or(0)},"estimated_cost_usd":value["total_cost_usd"]})
 }
 
@@ -1999,5 +2052,81 @@ mod tests {
                 "{tasks}"
             );
         }
+    }
+
+    #[test]
+    fn context_usage_tracks_main_thread_and_large_windows() {
+        let profile = HarnessConfig {
+            binary: "claude".into(),
+            home: "/nonexistent".into(),
+            model: "claude-opus-5-5".into(),
+            provider: None,
+        };
+        let mut claude = Protocol::new(&profile, "s".into(), None, None).unwrap();
+        let mut state = Progress::default();
+
+        // Without a main-thread assistant frame, result.usage must not become contextUsage.tokens.
+        let req1 = claude.encode(1, "prompt", json!({"text":"hi"}), Some("r1"), &mut state);
+        let u1 = req1["uuid"].as_str().unwrap().to_string();
+        let skill_use = json!({"type":"stream_event","session_id":"s","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_sub","name":"Skill","input":{}}}});
+        claude
+            .receive(&skill_use, skill_use.to_string(), &mut state)
+            .unwrap();
+        let subagent = json!({"type":"assistant","session_id":"s","parent_tool_use_id":"toolu_sub","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":500_000},"content":[]}});
+        claude
+            .receive(&subagent, subagent.to_string(), &mut state)
+            .unwrap();
+        let res1 = json!({"type":"result","session_id":"s","subtype":"success","is_error":false,"user_message_uuid":u1,"usage":{"input_tokens":10,"cache_read_input_tokens":1_500_000,"output_tokens":50},"modelUsage":{"claude-opus-5-5":{"contextWindow":200_000,"inputTokens":10,"outputTokens":50,"cacheReadInputTokens":1_500_000,"cacheCreationInputTokens":0}}});
+        claude.receive(&res1, res1.to_string(), &mut state).unwrap();
+        assert_eq!(state.last_usage["contextUsage"]["tokens"], Value::Null);
+        assert_eq!(
+            state.last_usage["contextUsage"]["contextWindow"],
+            json!(1_000_000)
+        );
+
+        // Main-thread assistant frame updates context; subagent frame after it does not overwrite it.
+        let req2 = claude.encode(2, "prompt", json!({"text":"next"}), Some("r2"), &mut state);
+        let u2 = req2["uuid"].as_str().unwrap().to_string();
+        let main_msg = json!({"type":"assistant","session_id":"s","parent_tool_use_id":null,"message":{"usage":{"input_tokens":100,"cache_read_input_tokens":149_900},"content":[]}});
+        claude
+            .receive(&main_msg, main_msg.to_string(), &mut state)
+            .unwrap();
+        claude
+            .receive(&subagent, subagent.to_string(), &mut state)
+            .unwrap();
+        let res2 = json!({"type":"result","session_id":"s","subtype":"success","is_error":false,"user_message_uuid":u2,"usage":{"input_tokens":100,"cache_read_input_tokens":900_000,"output_tokens":50},"modelUsage":{"claude-opus-5-5":{"contextWindow":200_000,"inputTokens":100,"outputTokens":50,"cacheReadInputTokens":900_000,"cacheCreationInputTokens":0}}});
+        claude.receive(&res2, res2.to_string(), &mut state).unwrap();
+        assert_eq!(state.last_usage["contextUsage"]["tokens"], json!(150_000));
+        assert_eq!(
+            state.last_usage["contextUsage"]["contextWindow"],
+            json!(1_000_000)
+        );
+
+        // A failed compact must not blank the known context.
+        let req3 = claude.encode(3, "compact", json!({"text":"/compact"}), None, &mut state);
+        let u3 = req3["uuid"].as_str().unwrap().to_string();
+        let fail_compact = json!({"type":"result","session_id":"s","subtype":"error","is_error":true,"user_message_uuid":u3});
+        claude
+            .receive(&fail_compact, fail_compact.to_string(), &mut state)
+            .unwrap();
+        assert_eq!(claude.context, Some(150_000));
+        assert_eq!(state.last_usage["contextUsage"]["tokens"], json!(150_000));
+
+        // A completed compact without post_tokens clears tokens to null while keeping contextWindow.
+        let req4 = claude.encode(4, "compact", json!({"text":"/compact"}), None, &mut state);
+        let u4 = req4["uuid"].as_str().unwrap().to_string();
+        let boundary = json!({"type":"system","subtype":"compact_boundary","compact_metadata":{}});
+        claude
+            .receive(&boundary, boundary.to_string(), &mut state)
+            .unwrap();
+        let ok_compact = json!({"type":"result","session_id":"s","subtype":"success","is_error":false,"user_message_uuid":u4});
+        claude
+            .receive(&ok_compact, ok_compact.to_string(), &mut state)
+            .unwrap();
+        assert_eq!(state.last_usage["contextUsage"]["tokens"], Value::Null);
+        assert_eq!(
+            state.last_usage["contextUsage"]["contextWindow"],
+            json!(1_000_000)
+        );
     }
 }

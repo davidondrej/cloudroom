@@ -1,4 +1,5 @@
 import { useMemo, type ComponentProps, type ReactNode } from "react";
+import { ThreadCards } from "@/components/thread/ThreadCards";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -92,18 +93,25 @@ function ThreadDetailSecondaryContentBody({
   );
   const hasForks = (forksQuery.data?.length ?? 0) > 0;
   const metadataContent = useMemo(
-    () =>
-      hasAnyThreadMetadata(metadata, hasForks) ? (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <ThreadMetadataContent {...metadata} />
-        </div>
-      ) : isMetadataLoading ? (
-        <ThreadMetadataLoadingSkeleton />
-      ) : (
-        <div className="px-4 pt-1 text-sm text-muted-foreground">
-          No thread details available.
-        </div>
-      ),
+    () => (
+      <>
+        <ThreadCards
+          thread={metadata.thread}
+          directory={metadata.environment?.path ?? metadata.cloudWorkspacePath ?? null}
+        />
+        {hasAnyThreadMetadata(metadata, hasForks) ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <ThreadMetadataContent {...metadata} />
+          </div>
+        ) : isMetadataLoading ? (
+          <ThreadMetadataLoadingSkeleton />
+        ) : (
+          <div className="px-4 pt-1 text-sm text-muted-foreground">
+            No thread details available.
+          </div>
+        )}
+      </>
+    ),
     [hasForks, isMetadataLoading, metadata],
   );
 

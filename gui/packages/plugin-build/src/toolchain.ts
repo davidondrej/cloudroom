@@ -8,10 +8,10 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { omitNpmScriptPolicyEnv } from "@cloudroom/process-utils";
 import toolchainLock from "../toolchain/package-lock.json" with { type: "json" };
-import toolchainPackage from "../toolchain/package.json" with { type: "json" };
+import toolchainPkg from "../toolchain/package.json" with { type: "json" };
 import { resolvePluginNpmCli } from "./npm-cli.js";
 
-const run = promisify(execFile);
+const execFileAsync = promisify(execFile);
 
 export const NODE_ESM_REQUIRE_BANNER = [
   'import { createRequire as __createRequire } from "node:module";',
@@ -22,16 +22,23 @@ export const NODE_ESM_REQUIRE_BANNER = [
   "var __dirname = __pathDirname(__filename);",
 ].join("\n");
 
-// Fetched toolchains install exactly what toolchain/package-lock.json locks (#2158), so every transitive version
-// passes the 48-hour rule and CVE watch sees it. The lock has integrity hashes but no `resolved` URLs, so npm
-// fetches from the user's registry and scoped registries. Bump: edit toolchain/package.json, then in toolchain/ run
-// `node ../node_modules/npm/bin/npm-cli.js install --package-lock-only --ignore-scripts --min-release-age=2 --omit-lockfile-registry-resolved`
-// (the repo-pinned npm 11; npm 10 silently ignores --min-release-age).
-export const PLUGIN_TOOLCHAIN_PINS = toolchainPackage.dependencies;
-const LOCK_HASH = createHash("sha256")
+// Fetched toolchains install the exact tree locked in toolchain/package-lock.json (#2158)
+// so transitive versions honor the 48-hour release-age rule and stay visible to CVE scans.
+// The lock omits `resolved` URLs so npm uses the caller's configured registry.
+// To bump: edit toolchain/package.json, then run inside toolchain/:
+//   node ../node_modules/npm/bin/npm-cli.js install --package-lock-only --ignore-scripts --min-release-age=2 --omit-lockfile-registry-resolved
+// (Must use the repo-pinned npm 11; npm 10 ignores --min-release-age.)
+export const PLUGIN_TOOLCHAIN_PINS = toolchainPkg.dependencies;
+
+const LOCK_DIGEST = createHash("sha256")
   .update(JSON.stringify(toolchainLock))
   .digest("hex")
   .slice(0, 12);
+
+const PIN_SIGNATURE = Object.entries(PLUGIN_TOOLCHAIN_PINS)
+  .map(([k, v]) => `${k}@${v}`)
+  .sort()
+  .join(",");
 
 export interface PluginBuildToolchain {
   esbuild: string;
@@ -40,76 +47,63 @@ export interface PluginBuildToolchain {
   tailwindCssDir: string;
 }
 
-function pinKey(): string {
-  return Object.entries(PLUGIN_TOOLCHAIN_PINS)
-    .map(([name, version]) => `${name}@${version}`)
-    .sort()
-    .join(",");
-}
-
 export function toolchainCacheDir(baseDir: string): string {
-  const key = Object.values(PLUGIN_TOOLCHAIN_PINS).join("-");
-  return join(baseDir, `toolchain-${key}-${LOCK_HASH}`);
+  return join(
+    baseDir,
+    `toolchain-${Object.values(PLUGIN_TOOLCHAIN_PINS).join("-")}-${LOCK_DIGEST}`,
+  );
 }
 
-function packageDir(require: NodeRequire, name: string): string | null {
-  let dir: string;
+function locatePackageRoot(req: NodeRequire, pkgName: string): string | null {
+  let cursor: string;
   try {
-    dir = dirname(require.resolve(name));
+    cursor = dirname(req.resolve(pkgName));
   } catch {
     return null;
   }
-  for (let depth = 0; depth < 10; depth += 1) {
-    const manifest = join(dir, "package.json");
-    if (existsSync(manifest)) {
+  for (let i = 0; i < 10; i += 1) {
+    const manifestPath = join(cursor, "package.json");
+    if (existsSync(manifestPath)) {
       try {
-        const parsed: unknown = JSON.parse(readFileSync(manifest, "utf8"));
-        if (
-          typeof parsed === "object" &&
-          parsed !== null &&
-          (parsed as { name?: unknown }).name === name
-        ) {
-          return dir;
-        }
+        const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+          name?: unknown;
+        };
+        if (parsed.name === pkgName) return cursor;
       } catch {
         return null;
       }
     }
-    const parent = dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
+    const up = dirname(cursor);
+    if (up === cursor) return null;
+    cursor = up;
   }
   return null;
 }
 
-function readVersion(require: NodeRequire, name: string): string | null {
-  const dir = packageDir(require, name);
-  if (dir === null) return null;
+function installedVersion(req: NodeRequire, pkgName: string): string | null {
+  const root = locatePackageRoot(req, pkgName);
+  if (!root) return null;
   try {
-    const parsed: unknown = JSON.parse(
-      readFileSync(join(dir, "package.json"), "utf8"),
-    );
-    const version =
-      typeof parsed === "object" && parsed !== null
-        ? (parsed as { version?: unknown }).version
-        : undefined;
-    return typeof version === "string" ? version : null;
+    const parsed = JSON.parse(
+      readFileSync(join(root, "package.json"), "utf8"),
+    ) as { version?: unknown };
+    return typeof parsed.version === "string" ? parsed.version : null;
   } catch {
     return null;
   }
 }
 
-function toolchainFrom(require: NodeRequire): PluginBuildToolchain | null {
-  for (const [name, pinned] of Object.entries(PLUGIN_TOOLCHAIN_PINS)) {
-    if (readVersion(require, name) !== pinned) return null;
+function loadToolchain(req: NodeRequire): PluginBuildToolchain | null {
+  for (const [pkg, expected] of Object.entries(PLUGIN_TOOLCHAIN_PINS)) {
+    if (installedVersion(req, pkg) !== expected) return null;
   }
   try {
-    const tailwindCssDir = packageDir(require, "tailwindcss");
-    if (tailwindCssDir === null) return null;
+    const tailwindCssDir = locatePackageRoot(req, "tailwindcss");
+    if (!tailwindCssDir) return null;
     return {
-      esbuild: pathToFileURL(require.resolve("esbuild")).href,
-      tailwindNode: pathToFileURL(require.resolve("@tailwindcss/node")).href,
-      tailwindOxide: pathToFileURL(require.resolve("@tailwindcss/oxide")).href,
+      esbuild: pathToFileURL(req.resolve("esbuild")).href,
+      tailwindNode: pathToFileURL(req.resolve("@tailwindcss/node")).href,
+      tailwindOxide: pathToFileURL(req.resolve("@tailwindcss/oxide")).href,
       tailwindCssDir,
     };
   } catch {
@@ -117,25 +111,20 @@ function toolchainFrom(require: NodeRequire): PluginBuildToolchain | null {
   }
 }
 
-function resolveLocalToolchain(): PluginBuildToolchain | null {
-  return toolchainFrom(createRequire(import.meta.url));
-}
-
-async function isInstalled(dir: string): Promise<boolean> {
+async function readCachedToolchain(
+  dir: string,
+): Promise<PluginBuildToolchain | null> {
   try {
-    const raw = await readFile(join(dir, ".room-toolchain.json"), "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (
-      typeof parsed !== "object" ||
-      parsed === null ||
-      (parsed as { pins?: unknown }).pins !== pinKey()
-    ) {
-      return false;
-    }
+    const stamp = JSON.parse(
+      await readFile(join(dir, ".room-toolchain.json"), "utf8"),
+    ) as {
+      pins?: unknown;
+    };
+    if (stamp.pins !== PIN_SIGNATURE) return null;
   } catch {
-    return false;
+    return null;
   }
-  return toolchainFrom(createRequire(join(dir, "noop.js"))) !== null;
+  return loadToolchain(createRequire(join(dir, "noop.js")));
 }
 
 export async function resolvePluginBuildToolchain(
@@ -146,72 +135,72 @@ export async function resolvePluginBuildToolchain(
     ignoreLocal?: boolean;
   },
 ): Promise<PluginBuildToolchain> {
-  if (options?.ignoreLocal !== true) {
-    const local = resolveLocalToolchain();
-    if (local !== null) return local;
+  if (!options?.ignoreLocal) {
+    const local = loadToolchain(createRequire(import.meta.url));
+    if (local) return local;
   }
 
-  const dir = toolchainCacheDir(baseDir);
-  if (await isInstalled(dir)) {
-    const cached = toolchainFrom(createRequire(join(dir, "noop.js")));
-    if (cached !== null) return cached;
-  }
+  const cacheDir = toolchainCacheDir(baseDir);
+  const existing = await readCachedToolchain(cacheDir);
+  if (existing) return existing;
 
   options?.onFetchStart?.();
-  const startedAt = Date.now();
-  const staging = `${dir}.staging-${randomUUID()}`;
+  const started = Date.now();
+  const stageDir = `${cacheDir}.staging-${randomUUID()}`;
+  const promoteErr = () =>
+    new Error(`could not install the plugin build toolchain into ${cacheDir}`);
+
   try {
-    await mkdir(staging, { recursive: true });
-    await writeFile(
-      join(staging, "package.json"),
-      `${JSON.stringify(toolchainPackage, null, 2)}\n`,
-    );
-    await writeFile(
-      join(staging, "package-lock.json"),
-      `${JSON.stringify(toolchainLock, null, 2)}\n`,
-    );
-    await run(
+    await mkdir(stageDir, { recursive: true });
+    await Promise.all([
+      writeFile(
+        join(stageDir, "package.json"),
+        `${JSON.stringify(toolchainPkg, null, 2)}\n`,
+      ),
+      writeFile(
+        join(stageDir, "package-lock.json"),
+        `${JSON.stringify(toolchainLock, null, 2)}\n`,
+      ),
+    ]);
+
+    await execFileAsync(
       process.execPath,
       [
         resolvePluginNpmCli(),
         "ci",
         "--prefix",
-        staging,
+        stageDir,
         "--ignore-scripts",
         "--no-audit",
         "--no-fund",
       ],
-      {
-        maxBuffer: 1024 * 1024 * 16,
-        env: omitNpmScriptPolicyEnv(process.env),
-      },
+      { maxBuffer: 16 * 1024 * 1024, env: omitNpmScriptPolicyEnv(process.env) },
     );
-    const staged = toolchainFrom(createRequire(join(staging, "noop.js")));
-    if (staged === null) {
+
+    if (!loadToolchain(createRequire(join(stageDir, "noop.js")))) {
       throw new Error(
         "the downloaded plugin build toolchain is incomplete or misversioned",
       );
     }
+
     await writeFile(
-      join(staging, ".room-toolchain.json"),
-      `${JSON.stringify({ pins: pinKey() }, null, 2)}\n`,
+      join(stageDir, ".room-toolchain.json"),
+      `${JSON.stringify({ pins: PIN_SIGNATURE }, null, 2)}\n`,
     );
-    await mkdir(dirname(dir), { recursive: true });
+    await mkdir(dirname(cacheDir), { recursive: true });
     try {
-      await rename(staging, dir);
+      await rename(stageDir, cacheDir);
     } catch {
-      if (!(await isInstalled(dir))) throw new Error(errorPromoting(dir));
+      if (!(await readCachedToolchain(cacheDir))) throw promoteErr();
     }
   } finally {
-    await rm(staging, { recursive: true, force: true });
+    await rm(stageDir, { recursive: true, force: true });
   }
 
-  const promoted = toolchainFrom(createRequire(join(dir, "noop.js")));
-  if (promoted === null) throw new Error(errorPromoting(dir));
-  options?.onFetchDone?.(Date.now() - startedAt);
-  return promoted;
-}
-
-function errorPromoting(dir: string): string {
-  return `could not install the plugin build toolchain into ${dir}`;
+  const finalToolchain = loadToolchain(
+    createRequire(join(cacheDir, "noop.js")),
+  );
+  if (!finalToolchain) throw promoteErr();
+  options?.onFetchDone?.(Date.now() - started);
+  return finalToolchain;
 }

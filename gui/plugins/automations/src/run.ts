@@ -94,7 +94,7 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isProjectGoneError(error: unknown): boolean {
+export function isProjectGoneError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return projectGoneErrorSchema.safeParse(error).success;
 }

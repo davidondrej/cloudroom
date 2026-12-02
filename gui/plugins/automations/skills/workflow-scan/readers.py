@@ -26,6 +26,7 @@ CLI = ((CMD if os.path.isfile(CMD) else shutil.which("room-cli")) if WIN else No
 ID = re.compile(r"(?<![A-Za-z0-9-])([a-z]-[0-9a-f]{8})(?![A-Za-z0-9])(?:, *| +)?")  # a chat ID as extract.py writes it, plus the separator after it
 LEAD = re.compile(r"[\s#|*_`>\[(\d.)+-]*")  # markup before a chat line's own ID: headings, tables, lists, bold, code
 NOT_READ = re.compile(r"^[\s`*>-]*(error \| .*?)[\s`*]*$", re.I | re.M)  # the Cyber reader's clone-error row, on any line, fenced or not (#2710)
+CYBER_ROW = re.compile(r"^[\s`*>-]*(critical|high|medium|none) \| ", re.I | re.M)  # a Cyber reader's report row (cyber-scan/reader.md)
 PENDING = 300  # seconds a reader may wait to start; past it, it is restarted once, then failed (#2515)
 WAVE = 3  # readers started at once on the user's own VPS: 31 at once took one offline before its busy check saw them
 
@@ -225,6 +226,7 @@ def wait(d, limit=540):
             error = NOT_READ.search(output)
             if " | " in output and not error:  # a clone error is a failed reader, never a read (#2710)
                 r["output"], r["invented"] = drop_invented(output, slice_ids(d, n))
+                r["ok"] = now == "idle" and bool(CYBER_ROW.search(output))  # it finished and reported its repo; never a clone error (#3144)
                 continue
             if r["tries"] < 2:
                 cli("thread", "archive", r["id"])

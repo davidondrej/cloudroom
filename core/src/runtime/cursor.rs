@@ -84,7 +84,7 @@ fn cursor_plan_limit(message: &str) -> bool {
 pub(crate) fn capabilities(kind: Kind) -> Value {
     // Agent Zero can't take a prompt right after a cancel, so its follow-ups queue instead of steering.
     json!({"resume":true,"interrupt":true,"system_notice":false,"interactive_dialogs":false,
-        "steer":kind != Kind::AgentZero,"compact":kind == Kind::Antigravity,"rewind":false,"attachments":true,
+        "steer":kind != Kind::AgentZero,"compact":kind == Kind::Antigravity,"rewind":true,"attachments":true,
         "service_tier":kind.fast(),"subagents":false,"usage":kind != Kind::Cursor,"command_guard":false})
 }
 
@@ -774,6 +774,7 @@ impl Adapter for Protocol {
             };
             self.expected = Some(id.clone());
             state.native = Some(id.clone());
+            state.native_path = Some(path.clone());
             events.push(self.record("native_identity", json!({"id":id,"path":path})));
             if let Some(usage) = self.load_usage.take() {
                 events.push(self.record("usage", usage));

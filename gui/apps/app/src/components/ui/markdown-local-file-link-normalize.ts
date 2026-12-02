@@ -383,6 +383,7 @@ function buildAngleBracketWindowsLinkRepair(
   if (
     !parseLocalFileHref({
       absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+      folders: true,
       href: windowsDestination,
     })
   ) {
@@ -442,6 +443,7 @@ function buildLocalFileMarkdownLinkRepair(
       windowsDestination.includes(">") ||
       !parseLocalFileHref({
         absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        folders: true,
         href: windowsDestination,
       })
     ) {

@@ -160,6 +160,11 @@ fn catalog_fingerprint(config: &Config, kind: runtime::Kind) -> u64 {
                 &config.account_home.join(".config/opencode/opencode.jsonc"),
             );
         }
+        runtime::Kind::Hermes => {
+            hash_file(&mut hasher, &profile.home.join("auth.json"));
+            hash_file(&mut hasher, &profile.home.join(".env"));
+            hash_file(&mut hasher, &profile.home.join("config.yaml"));
+        }
         runtime::Kind::Antigravity => {
             hash_file(&mut hasher, &profile.home.join("cloudroom-api-key"));
             hash_file(&mut hasher, &profile.home.join("antigravity-oauth-token"));
@@ -233,6 +238,7 @@ impl Manager {
             runtime::Kind::Claude => &self.claude_models,
             runtime::Kind::Cursor => &self.cursor_models,
             runtime::Kind::OpenCode => &self.opencode_models,
+            runtime::Kind::Hermes => &self.hermes_models,
             runtime::Kind::Antigravity => &self.antigravity_models,
             _ => return None,
         })
@@ -371,6 +377,9 @@ impl Manager {
                 runtime::opencode::list_models(&self.config, &self.storage).await,
                 None,
             ),
+            runtime::Kind::Hermes => {
+                runtime::hermes::list_models(&self.config, &self.storage).await
+            }
             runtime::Kind::Antigravity => (
                 runtime::antigravity::models(&self.config, &self.storage).await,
                 None,
@@ -410,6 +419,12 @@ impl Manager {
                 if kind == runtime::Kind::Antigravity && runtime::antigravity::signed_out(&e) =>
             {
                 (runtime::antigravity::SIGN_IN, false)
+            }
+            Err(e)
+                if kind == runtime::Kind::Hermes
+                    && e.kind() == std::io::ErrorKind::InvalidInput =>
+            {
+                ("model catalog unavailable", false)
             }
             Err(_)
                 if matches!(
@@ -461,6 +476,7 @@ impl Manager {
                         | runtime::Kind::Claude
                         | runtime::Kind::Cursor
                         | runtime::Kind::OpenCode
+                        | runtime::Kind::Hermes
                         | runtime::Kind::Antigravity
                 ) {
                     let manager = Arc::clone(self);
@@ -532,19 +548,27 @@ impl Manager {
                     // Cursor and OpenCode open images from the attached path; fx gets them inline.
                     harness["attachments"] = json!({"images":true,"files":true});
                     harness["provider_selection"] = json!(false);
-                    // fx and Antigravity switch effort per turn; the others keep the launch level.
+                    // fx, Antigravity, and Hermes switch effort per turn; the others keep the launch level.
                     if *kind == runtime::Kind::Fx {
                         harness["reasoning_levels"] =
                             json!([runtime::PI_REASONING_LEVELS, &["max"]].concat());
                     }
-                    if matches!(*kind, runtime::Kind::Fx | runtime::Kind::Antigravity) {
+                    if matches!(
+                        *kind,
+                        runtime::Kind::Fx | runtime::Kind::Antigravity | runtime::Kind::Hermes
+                    ) {
                         harness["prompt_reasoning"] = json!(true);
+                    }
+                    if *kind == runtime::Kind::Hermes {
+                        harness["set_model"] = json!(true);
+                        harness["idle_set_model"] = json!(true);
                     }
                     if include_models
                         && matches!(
                             *kind,
                             runtime::Kind::Cursor
                                 | runtime::Kind::OpenCode
+                                | runtime::Kind::Hermes
                                 | runtime::Kind::Antigravity
                         )
                     {
@@ -574,7 +598,7 @@ impl Manager {
         capabilities
     }
 
-    /// A model pick for Claude, which switches in its session (`set_model`); other agents keep their launch model.
+    /// A model pick for Claude or Hermes, which switch in their session (`set_model`); other agents keep their launch model.
     /// Returns the effort it runs with: the one asked for, or the session's nearest one the model takes.
     pub async fn check_model_switch(
         &self,
@@ -585,17 +609,38 @@ impl Manager {
         if model.is_empty() || model.len() > 256 || model.chars().any(char::is_control) {
             return Err(Error::Conflict("invalid model"));
         }
-        let current = {
+        let (kind, current) = {
             let local = self.local.lock().unwrap();
             let session = local.sessions.get(id).ok_or(Error::NotFound)?;
-            if session.harness != runtime::Kind::Claude {
+            if !matches!(
+                session.harness,
+                runtime::Kind::Claude | runtime::Kind::Hermes
+            ) {
                 return Err(Error::Conflict(
                     "this agent keeps its model; switch agents to change it",
                 ));
             }
-            session.reasoning.clone().unwrap_or_else(|| "none".into())
+            (
+                session.harness,
+                session.reasoning.clone().unwrap_or_else(|| "none".into()),
+            )
         };
-        let kind = runtime::Kind::Claude;
+        if kind == runtime::Kind::Hermes {
+            // Hermes accepts unlisted `provider:model` IDs (e.g. OpenRouter/Venice); every model shares the same effort list.
+            if let Some(level) = reasoning {
+                if !runtime::HERMES_REASONING_LEVELS.contains(&level) {
+                    return Err(Error::Conflict("invalid reasoning effort"));
+                }
+                return Ok(level.to_owned());
+            }
+            return Ok(
+                if runtime::HERMES_REASONING_LEVELS.contains(&current.as_str()) {
+                    current
+                } else {
+                    "medium".into()
+                },
+            );
+        }
         if let Some(level) = reasoning {
             if !self.reasoning_supported(kind, model, level).await? {
                 return Err(Error::Conflict("invalid reasoning effort"));
@@ -623,7 +668,6 @@ impl Manager {
                 session.harness,
                 runtime::Kind::Cursor
                     | runtime::Kind::OpenCode
-                    | runtime::Kind::Hermes
                     | runtime::Kind::Devin
                     | runtime::Kind::Droid
                     | runtime::Kind::Kimi

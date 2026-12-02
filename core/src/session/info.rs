@@ -105,13 +105,17 @@ async fn models(
             | runtime::Kind::Claude
             | runtime::Kind::Cursor
             | runtime::Kind::OpenCode
+            | runtime::Kind::Hermes
             | runtime::Kind::Antigravity
     ) {
         return Ok(Json(fallback()));
     }
-    // OpenCode and Antigravity still answer as before when their list can't be read; a missing Antigravity login
+    // OpenCode, Hermes, and Antigravity still answer as before when their list can't be read; a missing Antigravity login
     // says so (#2634).
-    let soft = matches!(kind, runtime::Kind::OpenCode | runtime::Kind::Antigravity);
+    let soft = matches!(
+        kind,
+        runtime::Kind::OpenCode | runtime::Kind::Hermes | runtime::Kind::Antigravity
+    );
     let sign_in = runtime::antigravity::SIGN_IN;
     if kind == runtime::Kind::Antigravity && runtime::antigravity::needs_login(&m.config) {
         return Err(fail(StatusCode::CONFLICT, sign_in));
@@ -147,8 +151,15 @@ async fn models(
         _ => return Ok(Json(fallback())),
     };
     let mut list: Vec<Value> = Vec::with_capacity(models.len() + 1);
-    if kind == runtime::Kind::OpenCode && !models.iter().any(|model| model.model == "default") {
-        let efforts: Vec<Value> = runtime::OPENCODE_REASONING_LEVELS
+    if matches!(kind, runtime::Kind::OpenCode | runtime::Kind::Hermes)
+        && !models.iter().any(|model| model.model == "default")
+    {
+        let default_levels = if kind == runtime::Kind::Hermes {
+            runtime::HERMES_REASONING_LEVELS
+        } else {
+            runtime::OPENCODE_REASONING_LEVELS
+        };
+        let efforts: Vec<Value> = default_levels
             .iter()
             .map(|level| json!({"reasoningEffort":level}))
             .collect();

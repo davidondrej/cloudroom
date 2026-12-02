@@ -33,6 +33,7 @@ vi.mock("@/hooks/queries/system-queries", () => ({
 
 vi.mock("@/hooks/queries/cloudroom-queries", () => ({
   useCloudroomAccount: () => ({ data: undefined }),
+  useMacAgentWarnings: () => ({ data: {} }),
 }));
 
 vi.mock("@/hooks/useHostDaemon", () => ({

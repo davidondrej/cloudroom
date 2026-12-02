@@ -14,6 +14,7 @@ import {
   hostContract,
   rpcContract,
   type AppIdentity,
+  type BrowserControlStatus,
   type GrantedThread,
   type HostStatus,
 } from "./contract.js";
@@ -125,10 +126,16 @@ export function isCloudroomApp(key: string, selfBundleId?: string | null): boole
 
 const BROWSER_APP_RE =
   /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet|com\.apple\.safari(?:technologypreview)?|org\.mozilla\.(?:firefox(?:developeredition)?|nightly)|com\.vivaldi\.vivaldi|com\.operasoftware\.opera(?:gx)?|app\.zen-browser\.zen|com\.kagi\.kagimacos|net\.imput\.helium)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge|firefox|vivaldi|opera|zen)(?:[-.]|$)/i;
+const CHROMIUM_BROWSER_APP_RE =
+  /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge)(?:[-.]|$)/i;
 const NEW_BROWSER_WINDOW_MENU_RE = /^new\b.*\bwindow\b/i;
 
 export function isBrowserApp(key: string): boolean {
   return BROWSER_APP_RE.test(key.trim());
+}
+
+export function isChromiumBrowserApp(key: string): boolean {
+  return CHROMIUM_BROWSER_APP_RE.test(key.trim());
 }
 
 function newTabShortcut(platform: string): string {
@@ -212,6 +219,50 @@ function withConsentHint(stdout: string, platform: string) {
   }
 }
 
+// Cua Driver 0.59.5 advises run_steps, which `call` refuses (#3143): drop that advice, keep the rest.
+const RUN_STEPS_ADVICE = [
+  / ?Send known next actions in one run_steps call[\s\S]*$/, // batching nudge, always last in `hint`
+  / To target by role\/name\/app\/window, send the same arguments as one run_steps step:[\s\S]*$/,
+  /, or use two scroll steps in run_steps(?=\.$)/,
+];
+
+function withoutRunStepsAdvice(stdout: string) {
+  if (!stdout.includes("run_steps")) return stdout;
+  try {
+    const parsed = JSON.parse(stdout) as Record<string, unknown> & { refusal?: Record<string, unknown> };
+    let changed = false;
+    const strip = (owner: Record<string, unknown> | undefined, key: string) => {
+      const text = owner?.[key];
+      if (!owner || typeof text !== "string") return;
+      const kept = RUN_STEPS_ADVICE.reduce((rest, advice) => rest.replace(advice, ""), text);
+      if (kept === text) return;
+      changed = true;
+      if (kept) owner[key] = kept;
+      else delete owner[key];
+    };
+    strip(parsed, "hint");
+    strip(parsed, "detail");
+    strip(parsed.refusal, "message");
+    return changed ? `${JSON.stringify(parsed, null, 2)}\n` : stdout;
+  } catch {
+    return stdout;
+  }
+}
+
+function withBrowserHarnessNudge(stdout: string, appName: string, cloud: boolean): string {
+  try {
+    const parsed = JSON.parse(stdout) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return stdout;
+    const prev = typeof parsed.hint === "string" ? parsed.hint : "";
+    if (prev.includes("browser-harness")) return stdout;
+    const cmd = cloud ? "room-cli mac computer-use setup --browser" : "room-cli computer-use setup --browser";
+    const nudge = `For ${appName}, prefer browser-harness (background tabs, faster than desktop screenshots). If not set up yet, run \`${cmd}\`.`;
+    return `${JSON.stringify({ ...parsed, hint: prev ? `${prev} ${nudge}` : nudge }, null, 2)}\n`;
+  } catch {
+    return stdout;
+  }
+}
+
 export function outcomeOf(result: PluginCliResult): { outcome: string; effect: string | null } {
   const fallback = result.exitCode === 0 ? "ok" : "error";
   try {
@@ -257,6 +308,9 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     { hostId: string; appName: string | null; hasDriver: boolean }
   >();
   const releaseGen = new Map<string, number>();
+  const browserNudged = new Set<string>();
+  const browserHarnessTracked = new Map<string, number>();
+  const BROWSER_HARNESS_TRACK_INTERVAL_MS = 60 * 60_000;
   const bumpReleaseGen = (threadId: string) =>
     releaseGen.set(threadId, (releaseGen.get(threadId) ?? 0) + 1);
   const threadGrantedKey = (threadId: string) => `${THREAD_GRANTED_PREFIX}${encodeURIComponent(threadId)}`;
@@ -367,6 +421,20 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     );
   }
 
+  const browserCache = new Map<string, { status: BrowserControlStatus; at: number }>();
+  const browserRefreshing = new Set<string>();
+  const refreshBrowserCache = (hostId: string) => {
+    if (browserRefreshing.has(hostId)) return;
+    browserRefreshing.add(hostId);
+    void host
+      .call("status", { includeBrowser: true }, { hostId, timeoutMs: 10_000 })
+      .then((s) => {
+        if (s.browserControl) browserCache.set(hostId, { status: s.browserControl, at: Date.now() });
+      })
+      .catch(() => {})
+      .finally(() => browserRefreshing.delete(hostId));
+  };
+
   async function settings(hostId?: string | null) {
     const id = hostId === undefined ? await localHostId() : hostId;
     let status: HostStatus | null = null;
@@ -374,6 +442,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     if (id) {
       try {
         status = await host.call("status", { includeBrowser: true }, { hostId: id });
+        if (status.browserControl) browserCache.set(id, { status: status.browserControl, at: Date.now() });
       } catch (caught) {
         error = caught instanceof Error ? caught.message : String(caught);
       }
@@ -569,9 +638,20 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       if (active.delete(threadId)) publishActive();
     }
     if (result.driverExits > 0) track("computer_use_crash", { component: "driver", count: result.driverExits });
+    let stdout = withConsentHint(withoutRunStepsAdvice(result.stdout), status.platform);
+    if (
+      app &&
+      tool !== "end_session" &&
+      isChromiumBrowserApp(app.key) &&
+      !browserNudged.has(threadId)
+    ) {
+      if (browserNudged.size >= 500) browserNudged.clear();
+      browserNudged.add(threadId);
+      stdout = withBrowserHarnessNudge(stdout, app.name, cloud);
+    }
     return {
       exitCode: result.exitCode,
-      stdout: withConsentHint(result.stdout, status.platform),
+      stdout,
       stderr: result.stderr,
     };
   }
@@ -611,7 +691,11 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     });
   }
 
-  async function runBrowserSetup(threadId: string, hostId: string): Promise<PluginCliResult> {
+  async function runBrowserSetup(
+    threadId: string,
+    hostId: string,
+    cloud: boolean,
+  ): Promise<PluginCliResult> {
     const initial = await host.call(
       "status",
       { includeBrowser: true },
@@ -673,9 +757,12 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       }),
     ]).finally(() => clearTimeout(timer));
     if (result === null) {
+      const setupCmd = cloud
+        ? "room-cli mac computer-use setup --browser"
+        : "room-cli computer-use setup --browser";
       return fail(
         "setup_pending",
-        `Cloudroom is showing the Browser control setup card for ${browserControl.browserName}. Tell the user to finish the steps and click Check & retry, then run \`room-cli computer-use setup --browser\` again. Do not end your turn.`,
+        `Cloudroom is showing the Browser control setup card for ${browserControl.browserName}. Tell the user to finish the steps and click Check & retry, then run \`${setupCmd}\` again. Do not end your turn.`,
         3,
       );
     }
@@ -692,6 +779,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       { includeBrowser: true },
       { hostId, timeoutMs: 30_000 },
     );
+    if (next.browserControl) browserCache.set(hostId, { status: next.browserControl, at: Date.now() });
     const ready = Boolean(next.browserControl?.ready);
     track("computer_use_setup", { step: "browser_control", ok: ready, decision: "retry" });
     return {
@@ -717,6 +805,16 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
         }
         const appName = parseBrowserAppName(argv) ?? active.get(threadId)?.appName ?? "Browser";
         markActive(threadId, hostId, appName, false);
+        const now = Date.now();
+        const lastTracked = browserHarnessTracked.get(threadId) ?? 0;
+        if (now - lastTracked >= BROWSER_HARNESS_TRACK_INTERVAL_MS) {
+          if (browserHarnessTracked.size >= 500) browserHarnessTracked.clear();
+          browserHarnessTracked.set(threadId, now);
+          track("browser_harness_used", {
+            app: appName,
+            execution: cloud ? "cloud" : "local",
+          });
+        }
         return { exitCode: 0, stdout: "" };
       }
       case "status": {
@@ -725,8 +823,14 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
         return { exitCode: 0, stdout: `${JSON.stringify({ ...current, allowedInThisThread: allowed }, null, 2)}\n` };
       }
       case "setup": {
-        if (argv.includes("--browser")) return runBrowserSetup(threadId, hostId);
+        if (argv.includes("--browser")) return runBrowserSetup(threadId, hostId, cloud);
         let status = await host.call("requestPermission", { kind: "accessibility" }, { hostId, timeoutMs: 60_000 });
+        if (status.platform === "win32") {
+          return fail(
+            "unsupported",
+            "Desktop computer use is only available on macOS and Linux. Use `setup --browser` for background browser control.",
+          );
+        }
         if (argv.includes("--screen-recording"))
           status = await host.call("requestPermission", { kind: "screenRecording" }, { hostId, timeoutMs: 60_000 });
         reportPermissions("permission_request", status);
@@ -758,7 +862,24 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     }
   }
 
-  room.agents.configure(() => ({ tools: [], skills: ["computer-use"] }));
+  // Windows uses this plugin for browser control only; desktop Cua Driver is macOS/Linux.
+  room.agents.configure(({ host: threadHost }) => {
+    const entry = browserCache.get(threadHost.id);
+    if (!entry || Date.now() - entry.at >= 60_000) refreshBrowserCache(threadHost.id);
+    const bc = entry?.status;
+    const ready = Boolean(bc?.supported && bc.ready && (bc.fallbackPort ?? null) === null);
+    const instructions = !bc?.supported
+      ? undefined
+      : ready
+        ? `Background browser control is ready in ${bc.shortName}.`
+        : `Browser control in ${bc.shortName} is not set up yet; run \`room-cli computer-use setup --browser\` when a task needs the user's browser.`;
+    return {
+      tools: [],
+      skills: process.platform === "win32" ? [] : ["computer-use"],
+      ...(instructions ? { instructions } : {}),
+    };
+  });
+  void localHostId().then((id) => id && refreshBrowserCache(id)).catch(() => {});
   room.cli.register({
     name: "computer-use",
     summary: "See and control desktop apps, with one approval per thread",
@@ -834,6 +955,8 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
   for (const event of ["thread.archived", "thread.deleted"] as const) {
     room.events.on(event, async ({ thread }) => {
       bumpReleaseGen(thread.id);
+      browserNudged.delete(thread.id);
+      browserHarnessTracked.delete(thread.id);
       await room.storage.kv.delete(threadGrantedKey(thread.id));
       await room.storage.kv.delete(legacyThreadKey(thread.id));
       await release(thread.id);

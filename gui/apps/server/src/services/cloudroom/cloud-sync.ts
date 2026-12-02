@@ -4,11 +4,11 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Thread } from "@cloudroom/domain";
 import { cloudroomThreads, createRemoteProject, createThread, getProject, getThread, pinThread, projects, setThreadExecutionOverride, threads, updateThread } from "@cloudroom/db";
-import { reasoningLevelSchema } from "@cloudroom/domain";
+import { DIRECTOR_PLUGIN_ID, reasoningLevelSchema } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
@@ -72,6 +72,8 @@ const syncSchema = z.object({
   pins: z.record(z.string(), z.string()).default({}),
   /** Upgraded installs already advanced `cursor` past pins older apps ignored; backfilled once when false. */
   pinsSynced: z.boolean().default(false),
+  /** Existing locally pinned Cloud threads pushed once to the website so rolling disk expiry protects them. */
+  localPinsPushed: z.boolean().default(false),
   /** Children the user restored here under their archived parent (`--keep-parent`, Undo), by child: the parent they
    *  keep while it stays archived. Dropped once that's no longer so (`keeps`). */
   keptParents: z.record(z.string(), z.string()).default({}),
@@ -110,6 +112,7 @@ export class CloudSync {
   private flushingDeletes: Promise<void> | null = null;
   private tag = "";
   private pinBackfillUnsupported = false;
+  private localPinPushUnsupported = false;
   constructor(private readonly deps: Pick<AppDeps, "db" | "hub" | "config"> & Partial<Pick<AppDeps, "logger">>, private readonly host: SyncHost) {}
 
   private loadedFor: string | null = null;
@@ -265,6 +268,7 @@ export class CloudSync {
       try { this.deps.logger?.warn("A Cloud thread uses an agent this version of Cloudroom doesn't know, so it isn't shown here. Update Cloudroom."); } catch { /* the log only */ }
     }
     if (!state.first && !state.pinsSynced) await this.backfillPins(account, state);
+    if (!state.first && !state.localPinsPushed) await this.pushLocalPins(account, state);
     await this.cascadeMissed();
     void this.repair();
   }
@@ -307,9 +311,41 @@ export class CloudSync {
     }
   }
 
+  /** Records a desktop-initiated pin/unpin so `applyPin` doesn't bounce it back on the next thread-changes page. */
+  async notePin(threadId: string, pinnedAt: string | null): Promise<void> {
+    const state = await this.state();
+    if (!state) return;
+    if (pinnedAt) state.pins[threadId] = pinnedAt; else delete state.pins[threadId];
+    await this.save();
+  }
+
+  /** Pushes locally pinned open Cloud threads to the website once so rolling disk expiry protects existing Mac pins. */
+  private async pushLocalPins(account: string, state: SyncState): Promise<void> {
+    if (this.localPinPushUnsupported) return;
+    const pinned = this.deps.db.select({ id: threads.id, pinnedAt: threads.pinnedAt, coreUrl: cloudroomThreads.coreUrl })
+      .from(threads).innerJoin(cloudroomThreads, eq(cloudroomThreads.threadId, threads.id))
+      .where(and(isNotNull(threads.pinnedAt), isNull(threads.archivedAt), isNull(threads.deletedAt))).all()
+      .filter((row) => row.coreUrl === SANDBOX_PREFIX + row.id && row.pinnedAt !== null);
+    try {
+      for (const row of pinned) {
+        if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
+        const iso = new Date(row.pinnedAt!).toISOString();
+        if (state.pins[row.id] && Date.parse(state.pins[row.id]!) === Date.parse(iso)) continue;
+        await this.host.sandboxes.label(row.id, { v: 2, pinned_at: iso });
+        state.pins[row.id] = iso;
+      }
+      state.localPinsPushed = true;
+      await this.save();
+    } catch (error) {
+      const status = error && typeof error === "object" && "status" in error ? Number((error as { status?: unknown }).status) : 0;
+      if (status === 400) { this.localPinPushUnsupported = true; return; }
+      this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Local Cloud thread pins could not be pushed");
+    }
+  }
+
   /** Applies an agent pin once per timestamp. Marks seen only after SQLite commits, so a failed write retries. */
   private applyPin(row: ThreadChange, state: SyncState, buffer: NotificationBuffer, threadId: string): Thread | null {
-    if (!row.pinned_at || row.pinned_at === state.pins[threadId]) return null;
+    if (!row.pinned_at || row.pinned_at === state.pins[threadId] || (state.pins[threadId] && Date.parse(row.pinned_at) === Date.parse(state.pins[threadId]!))) return null;
     let pinned: Thread | null = null;
     if (row.state === "open" && !getThread(this.deps.db, threadId)?.archivedAt) {
       const at = Date.parse(row.pinned_at);
@@ -432,6 +468,15 @@ export class CloudSync {
     }
     // An agent pin applies once per timestamp: a local unpin stays unpinned until an agent pins it again later.
     this.applyPin(row, state, buffer, thread.id);
+    // An older app adopted the account's Cloud Director as a normal visible thread: hide it once upgraded.
+    if (row.director === true && thread.parentThreadId === null) {
+      if (thread.originPluginId !== DIRECTOR_PLUGIN_ID) {
+        this.deps.db.update(threads).set({ originPluginId: DIRECTOR_PLUGIN_ID }).where(eq(threads.id, thread.id)).run();
+      }
+      if (thread.visibility !== "hidden") {
+        updateThread(this.deps.db, buffer, thread.id, { visibility: "hidden" });
+      }
+    }
   }
 
   /** The parent the row asks for here: null for none or a closed one, undefined to keep the current one. A child the
@@ -518,7 +563,13 @@ export class CloudSync {
     if (!projectId) return skip("its project isn't on this computer");
     const adopted = this.deps.db.transaction((tx) => {
       if (getThread(tx, row.thread)) return null;
-      const thread = createThread(tx, buffer, { id: row.thread, executionTarget: "cloud", projectId, providerId: row.harness!, ...(parent ? { parentThreadId: parent } : {}), title: row.title, titleFallback: row.loop ? "Loop run" : null, status: "idle", createdAt: Date.parse(row.created_at), latestAttentionAt: Date.parse(row.updated_at) });
+      const isDirector = row.director === true && parent === null;
+      const thread = createThread(tx, buffer, {
+        id: row.thread, executionTarget: "cloud", projectId, providerId: row.harness!,
+        ...(parent ? { parentThreadId: parent } : {}),
+        ...(isDirector ? { visibility: "hidden" as const, originPluginId: DIRECTOR_PLUGIN_ID, pluginMetadata: { pluginId: DIRECTOR_PLUGIN_ID, metadata: { role: "director" } } } : {}),
+        title: row.title, titleFallback: row.loop ? "Loop run" : null, status: "idle", createdAt: Date.parse(row.created_at), latestAttentionAt: Date.parse(row.updated_at),
+      });
       tx.insert(cloudroomThreads).values({ threadId: row.thread, coreUrl: SANDBOX_PREFIX + row.thread, sessionId: row.session, startRequestId: row.session.replace(/^cr_/, ""), model: row.model!, reasoning: row.reasoning ?? "medium" }).run();
       return thread;
     });

@@ -28,6 +28,13 @@ describe("@cloudroom/templates", () => {
     expect(guide).not.toContain("workspace-write|readonly");
   });
 
+  it("documents revoking an exposed desktop Cloud token", () => {
+    const guide = renderTemplate("roomGuideMachines", {});
+
+    expect(guide).toContain("`sandboxToken` in `cloudroom.json`");
+    expect(guide).toContain("https://www.cloudroom.dev/password");
+  });
+
   it("documents project-aware thread references", () => {
     const guide = renderTemplate("roomGuideThreads", {});
 

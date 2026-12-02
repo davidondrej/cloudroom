@@ -1425,10 +1425,13 @@ def copy_command(copy, token=None, tmp=True):
                'echo "The copy holds names Windows cannot store, or names that differ only in case, so nothing was copied" >&2; c=1; fi; '
                f'[ $c != 0 ] || {{ {COPY_TAR} -xzf "$x/a.tgz" -C "$x/i"; c=$?; }}; ' if WINDOWS else
                (f'cat {staged}/* | ' if staged else '') + f'{COPY_TAR} -xzf - -C "$x/i"; c=$?; ') +
-            # Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break.
-            'if [ $c = 0 ] && ! { { [ -e "$x/i/$n" ] || [ -L "$x/i/$n" ]; } && '
-            '[ $(( $(find "$x/i" -mindepth 1 -maxdepth 1 -print0 | tr -dc \'\\000\' | wc -c) )) = 1 ]; }; '
-            'then echo "The copy held other files, so nothing was copied" >&2; c=1; fi; '
+            # Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break. Each refusal says
+            # which check failed, and an extra entry is named, so a report shows what the Mac's unpack added (#3180).
+            'if [ $c = 0 ]; then if ! { [ -e "$x/i/$n" ] || [ -L "$x/i/$n" ]; }; then '
+            'printf \'The copy did not hold %s, so nothing was copied\\n\' "$n" >&2; c=1; '
+            'elif ! find "$x/i" -mindepth 1 -maxdepth 1 -print0 >"$x/l"; then echo "Could not list the copy, so nothing was copied" >&2; c=1; '
+            'elif [ $(( $(tr -dc \'\\000\' <"$x/l" | wc -c) )) != 1 ]; then '
+            'printf \'The copy held other files, so nothing was copied: %s\\n\' "$(ls -A -- "$x/i" | head -n 5 | tr \'\\n\' \' \')" >&2; c=1; fi; fi; '
             'if [ $c = 0 ]; then '
             # The sandbox makes every file private, so its modes never count (#1066). New files and folders get this Mac's
             # own (its umask), and executables stay executable. Any failed stat or chmod fails the push before it places
@@ -1835,6 +1838,8 @@ class MacJobs:
         if thread:
             path += (f'set -gx ROOM_THREAD_ID {shlex.quote(thread)}; ' if login.endswith('/fish') else
                      f'export ROOM_THREAD_ID={shlex.quote(thread)}; ')
+        # Tell browser-harness shims this command came from a Cloud thread so setup hints use `room-cli mac`.
+        path += ('set -gx ROOM_CLOUD_MAC_RUN 1; ' if login.endswith('/fish') else 'export ROOM_CLOUD_MAC_RUN=1; ')
         # Agents and Core's copy scripts write sh, which fish can't parse (#204), so fish loads its login setup, then
         # hands the unchanged command to sh. Inside fish's '…' only \ and ' are special.
         fish = lambda text: "'" + text.replace('\\', '\\\\').replace("'", "\\'") + "'"

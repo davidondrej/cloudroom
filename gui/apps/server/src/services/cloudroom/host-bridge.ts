@@ -18,7 +18,7 @@ import {
   type DbQueryConnection,
   type DbTransaction,
 } from "@cloudroom/db";
-import type { PromptInput, ReasoningLevel, Thread, ThreadChangeKind, ThreadEventTurnStatus, ThreadEventType } from "@cloudroom/domain";
+import { THREAD_HARNESS_SWITCH_OPERATION, type PromptInput, type ReasoningLevel, type Thread, type ThreadChangeKind, type ThreadEventTurnStatus, type ThreadEventType } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import type { AppDeps, LoggedPendingInteractionWorkSessionDeps, LoggedWorkSessionDeps } from "../../types.js";
@@ -154,13 +154,20 @@ export class CloudHostBridge {
       .orderBy(desc(threads.updatedAt)).limit(limit).all();
   }
 
-  /** A Cloud agent's message to a Local thread, labeled with its sender like any agent message (ADR 0286). */
-  async tellLocal(target: Thread, text: string, senderThreadId: string): Promise<string> {
-    const { acceptThreadSendRequest } = await import("../threads/thread-send-request.js");
+  /** A Cloud agent's message to a Local thread, labeled with its sender like any agent message (ADR 0286). A queued
+   *  one says what it waits for, or that a person must release it (#3184). */
+  async tellLocal(target: Thread, text: string, senderThreadId: string): Promise<{ state: string; status?: string }> {
+    const [{ acceptThreadSendRequest }, { describeCoreWait }] = await Promise.all([import("../threads/thread-send-request.js"), import("../threads/queued-messages.js")]);
     const sent = await acceptThreadSendRequest(this.deps as LoggedPendingInteractionWorkSessionDeps, {
       thread: target, payload: { input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active", senderThreadId },
     });
-    return sent.delivery;
+    if (sent.delivery !== "queued") return { state: sent.delivery };
+    const held = sent.queuedMessage;
+    if (held.pausedByStop) return { state: "queued", status: "Held: the user stopped that thread, so it waits until they message it. Don't send it again." };
+    if (held.waitingOn?.kind === "repeated-message") return { state: "queued", status: "Held: this exact message already ran several times in a row; someone must send or cancel it. Don't send it again." };
+    // describeCoreWait speaks to the user; here the reader is the sending agent.
+    const why = held.waitingOn?.kind === "interaction" ? "the thread is waiting for the user to answer a pending question" : describeCoreWait(held.waitingOn);
+    return { state: "queued", status: `Queued on the user's computer, not delivered yet: ${why}. It goes once that clears.` };
   }
 
   lastCloudUpdatedAt(): number | null {
@@ -198,20 +205,36 @@ export class CloudHostBridge {
   }
 
   nativeRewindBefore(threadId: string, expectedRequestSequence?: number): string | undefined {
-    const row = this.deps.db.select({ data: events.data }).from(events)
+    const row = this.deps.db.select({ sequence: events.sequence, data: events.data }).from(events)
       .where(and(eq(events.threadId, threadId), eq(events.type, "client/turn/requested"), expectedRequestSequence === undefined ? undefined : eq(events.sequence, expectedRequestSequence)))
       .orderBy(desc(events.sequence)).get();
     if (!row) throw new ApiError(409, "invalid_request", "The selected message is no longer available");
+    const switched = this.deps.db.select({ sequence: events.sequence }).from(events)
+      .where(and(
+        eq(events.threadId, threadId),
+        eq(events.type, "system/operation"),
+        sql`json_extract(${events.data}, '$.operation') = ${THREAD_HARNESS_SWITCH_OPERATION}`,
+        sql`json_extract(${events.data}, '$.status') = 'completed'`,
+      ))
+      .orderBy(desc(events.sequence)).limit(1).get()?.sequence ?? 0;
+    if (row.sequence < switched) throw new ApiError(409, "invalid_request", "Messages before a harness switch cannot be edited");
     const requestId = JSON.parse(row.data).requestId;
     if (typeof requestId !== "string") throw new ApiError(409, "invalid_request", "The selected message is not an editable user turn");
     const checkpoints = this.deps.db.select({ data: events.data }).from(events)
-      .where(and(eq(events.threadId, threadId), eq(events.type, "system/operation"))).all();
+      .where(and(eq(events.threadId, threadId), eq(events.type, "system/operation"), gt(events.sequence, switched))).all();
     for (const checkpoint of checkpoints.reverse()) {
       try {
         const data = JSON.parse(checkpoint.data) as { operation?: string; metadata?: { id?: string; request_id?: string | null } };
         if (data.operation !== "checkpoint" || typeof data.metadata?.id !== "string" || typeof data.metadata.request_id !== "string") continue;
         if (hashedRequestId(data.metadata.request_id) === requestId) return data.metadata.id;
       } catch { /* ignore malformed checkpoint rows */ }
+    }
+    // Older Cloud ACP turns predating turn checkpoints still carry their Core request ID on turn/input/accepted.
+    if (getThread(this.deps.db, threadId)?.providerId.startsWith("acp-")) {
+      const accepted = this.deps.db.select({ turnId: events.turnId }).from(events)
+        .where(and(eq(events.threadId, threadId), eq(events.type, "turn/input/accepted"), gt(events.sequence, switched), sql`json_extract(${events.data}, '$.clientRequestId') = ${requestId}`))
+        .orderBy(desc(events.sequence)).limit(1).get();
+      if (accepted?.turnId) return accepted.turnId;
     }
     throw new ApiError(409, "invalid_request", "A native rewind checkpoint is not available for this message");
   }

@@ -1,8 +1,11 @@
-import { ensurePersonalProject, listThreadsWithPendingInteractionState, upsertProjectExecutionDefaults } from "@cloudroom/db";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createThread, ensurePersonalProject, events, listThreadsWithPendingInteractionState, upsertProjectExecutionDefaults } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { continueShare } from "../../src/services/cloudroom/shares.js";
+import * as sandboxesMod from "../../src/services/cloudroom/sandboxes.js";
+import { continueShare, scheduleAutoUpdateShare, shareThread, threadShare } from "../../src/services/cloudroom/shares.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
 import { installFakePersonalWorkspaceProvider } from "../helpers/environment-provider.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
@@ -50,5 +53,81 @@ it.each([
     expect(threads.map((thread) => thread.providerId)).toEqual([agent]);
     // Not the Personal project's remembered full access.
     expect(getLastExecutionOptions(harness.deps, threadId)?.permissionMode).toBe("accept-edits");
+  });
+});
+
+it("auto-updates new shares fail-closed with 30s cooldown, account isolation, and grandfathered manual links", async () => {
+  await withTestHarness(async (harness) => {
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const addMsg = (threadId: string, seq: number, role: "user" | "agent", text: string) => {
+      harness.db.insert(events).values({
+        id: `evt_${threadId}_${seq}`, threadId, scopeKind: "thread", sequence: seq,
+        type: role === "user" ? "client/turn/requested" : "item/completed",
+        itemKind: role === "user" ? null : "agentMessage",
+        data: role === "user" ? JSON.stringify({ input: [{ type: "text", text }] }) : JSON.stringify({ item: { type: "agentMessage", text } }),
+        createdAt: Date.now(),
+      }).run();
+    };
+    ensurePersonalProject(harness.db);
+    const thread = createThread(harness.db, harness.deps.hub, { projectId: PERSONAL_PROJECT_ID, providerId: "claude-code", title: "Share test" });
+    addMsg(thread.id, 1, "user", "Hi");
+    addMsg(thread.id, 2, "agent", "Hello");
+
+    let userId = "usr_A";
+    let remote: { url: string; updatedAt: string } | null = null;
+    const calls: Record<string, unknown>[] = [];
+    const readVars = vi.spyOn(sandboxesMod, "readMacVariables").mockResolvedValue({ MY_API_KEY: "secret_value_1234" });
+    const sandboxes = cloudroom(harness.deps).sandboxes;
+    vi.spyOn(sandboxes, "account").mockImplementation(async () => ({ userId }) as never);
+    vi.spyOn(sandboxes, "followsThreads").mockResolvedValue(false);
+    vi.spyOn(sandboxes, "shares").mockImplementation(async (body: Record<string, unknown>) => {
+      calls.push(body);
+      if (body.action === "save") { remote = { url: "https://cloudroom.dev/s/AAAAAAAAAAAAAAAAAAAAAA", updatedAt: new Date().toISOString() }; return { share: remote }; }
+      if (body.action === "update") return { share: remote ? { ...remote, updatedAt: new Date().toISOString() } : null };
+      return { share: remote };
+    });
+
+    // New share defaults to auto-update; unchanged turn skips before spawning login shell.
+    expect((await shareThread(harness.deps, thread.id)).autoUpdate).toBe(true);
+    scheduleAutoUpdateShare(harness.deps, thread.id, 10);
+    await wait(50);
+    expect(readVars).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(1);
+
+    // Failed macVariables read fails closed (never uploads unscrubbed text); successful read scrubs and updates.
+    addMsg(thread.id, 3, "agent", "Leak secret_value_1234");
+    readVars.mockResolvedValueOnce(null);
+    scheduleAutoUpdateShare(harness.deps, thread.id, 10);
+    await wait(50);
+    expect(calls).toHaveLength(1);
+    scheduleAutoUpdateShare(harness.deps, thread.id, 10);
+    await wait(50);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.action).toBe("update");
+    expect((calls[1]!.messages as { text: string }[])[2]!.text).not.toContain("secret_value_1234");
+
+    // 30s per-thread cooldown holds rapid follow-up replies instead of uploading immediately.
+    addMsg(thread.id, 4, "agent", "Rapid follow-up");
+    scheduleAutoUpdateShare(harness.deps, thread.id, 10);
+    await wait(60);
+    expect(calls).toHaveLength(2);
+
+    // Account switch never deletes another account's share; same-account remote stop cleans it up.
+    userId = "usr_B";
+    remote = null;
+    scheduleAutoUpdateShare(harness.deps, thread.id, 0);
+    await wait(50);
+    expect(await threadShare(harness.deps, thread.id)).not.toBeNull();
+    userId = "usr_A";
+    scheduleAutoUpdateShare(harness.deps, thread.id, 0);
+    await wait(50);
+    expect(await threadShare(harness.deps, thread.id)).toBeNull();
+
+    // Legacy share without `autoUpdate` stays manual even after a manual Update click.
+    await writeFile(join(harness.config.dataDir, "thread-shares.json"), JSON.stringify({
+      [thread.id]: { url: "https://cloudroom.dev/s/BBBBBBBBBBBBBBBBBBBBBB", updatedAt: "2026-11-20T00:00:00.000Z" },
+    }));
+    expect((await threadShare(harness.deps, thread.id))?.autoUpdate).toBe(false);
+    expect((await shareThread(harness.deps, thread.id)).autoUpdate).toBe(false);
   });
 });

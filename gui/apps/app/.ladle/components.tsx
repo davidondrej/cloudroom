@@ -1,11 +1,11 @@
 import { useEffect, useMemo, type ReactNode } from "react";
-import { QueryClientProvider } from "@tanstack/react-query";
 import { WorkerPoolContextProvider } from "@pierre/diffs/react";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { Provider as JotaiProvider, createStore } from "jotai";
 import { MemoryRouter } from "react-router";
+import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import { AppToaster } from "../src/components/AppToaster";
 import { RouteNavigationProvider } from "../src/components/ui/app-route-anchor";
-import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import { setPreferredTheme } from "../src/hooks/useTheme";
 import {
   createDiffWorker,
@@ -14,42 +14,41 @@ import {
 import { createAppQueryClient } from "../src/lib/query-client";
 import "./ladle.css";
 
-if (typeof window !== "undefined") {
-  const params = new URLSearchParams(window.location.search);
-  if (!params.has("theme")) {
-    const stored = window.localStorage.getItem("room.theme");
-    if (stored === "light" || stored === "dark") {
-      params.set("theme", stored);
-      const next = `${window.location.pathname}?${params.toString()}${window.location.hash}`;
-      window.history.replaceState(null, "", next);
-    }
-  }
+function syncThemeQueryParam(): void {
+  if (typeof window === "undefined") return;
+  const query = new URLSearchParams(window.location.search);
+  if (query.has("theme")) return;
+  const saved = window.localStorage.getItem("room.theme");
+  if (saved !== "light" && saved !== "dark") return;
+  query.set("theme", saved);
+  window.history.replaceState(
+    null,
+    "",
+    `${window.location.pathname}?${query}${window.location.hash}`,
+  );
 }
 
-export const Provider = ({
+syncThemeQueryParam();
+
+export function Provider({
   theme,
   children,
 }: {
   theme: "light" | "dark";
   children: ReactNode;
-}) => {
-  const isDark = theme === "dark";
+}) {
   useEffect(() => {
-    setPreferredTheme(isDark ? "dark" : "light");
-  }, [isDark]);
-  const store = useMemo(() => createStore(), []);
-  const queryClient = useMemo(
+    setPreferredTheme(theme);
+  }, [theme]);
+
+  const jotaiStore = useMemo(() => createStore(), []);
+  const client = useMemo(
     () =>
       createAppQueryClient({
         showMutationErrorToasts: false,
         defaultOptions: {
-          mutations: {
-            retry: false,
-          },
-          queries: {
-            gcTime: Infinity,
-            retry: false,
-          },
+          mutations: { retry: false },
+          queries: { gcTime: Infinity, retry: false },
         },
       }),
     [],
@@ -58,8 +57,8 @@ export const Provider = ({
   return (
     <MemoryRouter initialEntries={["/"]}>
       <RouteNavigationProvider>
-        <JotaiProvider store={store}>
-          <QueryClientProvider client={queryClient}>
+        <JotaiProvider store={jotaiStore}>
+          <QueryClientProvider client={client}>
             <WorkerPoolContextProvider
               poolOptions={{
                 workerFactory: createDiffWorker,
@@ -79,4 +78,4 @@ export const Provider = ({
       </RouteNavigationProvider>
     </MemoryRouter>
   );
-};
+}

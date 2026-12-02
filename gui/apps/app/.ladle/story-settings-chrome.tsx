@@ -7,16 +7,16 @@ import {
   SETTINGS_NAV_SECTIONS,
   type SettingsSectionId,
 } from "@/components/settings/settings-sections";
+import { PageShell } from "@/components/ui/page-shell";
 import {
   SidebarInset,
   SidebarProvider,
   SidebarTrigger,
 } from "@/components/ui/sidebar";
-import { PageShell } from "@/components/ui/page-shell";
 import {
-  SETTINGS_ROUTE_PATH,
   SETTINGS_MACHINE_ROUTE_PATH,
   SETTINGS_PROJECT_ROUTE_PATH,
+  SETTINGS_ROUTE_PATH,
   getSettingsRoutePath,
 } from "@/lib/route-paths";
 
@@ -27,20 +27,20 @@ export type SettingsStoryRoute =
 
 export function useSettingsStoryRoute(): SettingsStoryRoute {
   const { pathname } = useLocation();
-  const machineMatch = matchPath(SETTINGS_MACHINE_ROUTE_PATH, pathname);
-  if (machineMatch?.params.hostId !== undefined) {
-    return { kind: "machine", id: machineMatch.params.hostId };
-  }
-  const projectMatch = matchPath(SETTINGS_PROJECT_ROUTE_PATH, pathname);
-  if (projectMatch?.params.projectId !== undefined) {
-    return { kind: "project", id: projectMatch.params.projectId };
-  }
-  const section = SETTINGS_NAV_SECTIONS.find((entry) =>
-    entry.id === "general"
+  const hostId = matchPath(SETTINGS_MACHINE_ROUTE_PATH, pathname)?.params
+    .hostId;
+  if (hostId !== undefined) return { kind: "machine", id: hostId };
+
+  const projectId = matchPath(SETTINGS_PROJECT_ROUTE_PATH, pathname)?.params
+    .projectId;
+  if (projectId !== undefined) return { kind: "project", id: projectId };
+
+  const hit = SETTINGS_NAV_SECTIONS.find((s) =>
+    s.id === "general"
       ? pathname === SETTINGS_ROUTE_PATH
-      : getSettingsRoutePath(entry.id) === pathname,
+      : getSettingsRoutePath(s.id) === pathname,
   );
-  return { kind: "section", id: section?.id ?? "general" };
+  return { kind: "section", id: hit?.id ?? "general" };
 }
 
 export function SettingsStoryChrome({
@@ -53,7 +53,7 @@ export function SettingsStoryChrome({
   contentOwnsPageShell?: boolean;
 }) {
   const route = useSettingsStoryRoute();
-  const resolvedActiveSection =
+  const current: SettingsSectionId =
     activeSection ??
     (route.kind === "section"
       ? route.id
@@ -72,7 +72,7 @@ export function SettingsStoryChrome({
         isResizing={false}
         navigation={{
           activePluginId: null,
-          activeSection: resolvedActiveSection,
+          activeSection: current,
           pluginEntries: [],
           sections: SETTINGS_NAV_SECTIONS,
         }}

@@ -66,6 +66,11 @@ interface ThreadStorageFileLinkOpenResolution {
   request: ThreadStorageFileLinkOpenRequest;
 }
 
+interface ThreadLocalFolderRevealResolution {
+  kind: "reveal-folder";
+  path: string;
+}
+
 interface NormalizeLocalFilePathWithinRootArgs {
   linkPath: string;
   rootPath: string;
@@ -82,7 +87,8 @@ export type ThreadLocalFileLinkResolution =
   | ThreadLocalFileLinkErrorResolution
   | ThreadWorkspaceFileLinkOpenResolution
   | ThreadHostFileLinkOpenResolution
-  | ThreadStorageFileLinkOpenResolution;
+  | ThreadStorageFileLinkOpenResolution
+  | ThreadLocalFolderRevealResolution;
 
 function normalizeLocalFilePathWithinRoot(
   args: NormalizeLocalFilePathWithinRootArgs,
@@ -126,7 +132,17 @@ function normalizeLocalFilePathWithinRoot(
   };
 }
 
+// A folder follows the same path rules as a file, then reveals instead of opening.
 export function resolveThreadLocalFileLink(
+  args: ResolveThreadLocalFileLinkArgs,
+): ThreadLocalFileLinkResolution {
+  const resolution = resolveThreadLocalFileOpen(args);
+  return args.link.folder === true && "request" in resolution
+    ? { kind: "reveal-folder", path: resolution.request.path }
+    : resolution;
+}
+
+function resolveThreadLocalFileOpen(
   args: ResolveThreadLocalFileLinkArgs,
 ): ThreadLocalFileLinkResolution {
   if (isRoutePath({ path: args.link.path })) {

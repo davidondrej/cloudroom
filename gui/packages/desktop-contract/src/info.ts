@@ -64,6 +64,8 @@ export const roomDesktopInfoSchema = z.object({
   installNeedsPassword: z.boolean().optional(),
   lastCheckedAt: isoUtcDateTimeSchema.nullable(),
   latestVersion: z.string().min(1).nullable(),
+  /** Packaged desktop app only: whether Cloudroom opens automatically when signing in to this computer. */
+  openAtLogin: z.boolean().optional(),
   pendingVersion: z.string().min(1).nullable(),
   platform: roomDesktopVersionFeedPlatformSchema,
   serverDaemonLogsAvailable: z.boolean().optional(),
@@ -132,6 +134,8 @@ export interface RoomDesktopApi extends RoomDesktopInfo {
   /** Asks for a fresh list of your Macs (at most once a minute). The new list arrives through onChange. */
   refreshComputers?(): void;
   openServerDaemonLogs?(): Promise<void>;
+  /** Sets whether Cloudroom opens automatically when signing in to this computer. */
+  setOpenAtLogin?(enabled: boolean): Promise<boolean>;
   setTheme(theme: RoomDesktopTheme): void;
   setBadgeCount?(count: number): void;
   focusWindow?(): void;

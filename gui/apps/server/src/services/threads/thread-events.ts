@@ -908,10 +908,10 @@ export function isManualCompactionActive(
   }
 
   const request = parseStoredTurnRequestEvent(requestRow);
-  return (
-    request.target.kind === "new-turn" &&
-    isStandaloneBuiltinCompactCommand(request.input)
-  );
+  const startsNewTurn =
+    request.target.kind === "new-turn" ||
+    (request.target.kind === "auto" && request.target.expectedTurnId === null);
+  return startsNewTurn && isStandaloneBuiltinCompactCommand(request.input);
 }
 
 export function getLastProviderThreadId(

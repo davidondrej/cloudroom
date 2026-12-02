@@ -9,6 +9,7 @@
   "dependencies": {
     "room-plugin-accounts": "workspace:*",
     "room-plugin-ask-user-question": "workspace:*",
+    "room-plugin-auto-compact": "workspace:*",
     "room-plugin-automations": "workspace:*",
     "room-plugin-backup-login": "workspace:*",
     "room-plugin-cloudroom-guide": "workspace:*",
@@ -28,8 +29,6 @@
     "room-plugin-machine-ssh": "workspace:*",
     "room-plugin-monaco-editor": "workspace:*",
     "room-plugin-pdf-preview": "workspace:*",
-    "room-plugin-plugin-api-docs": "workspace:*",
-    "room-plugin-plugin-api-tester": "workspace:*",
     "room-plugin-provider-acp": "workspace:*",
     "room-plugin-provider-claude-code": "workspace:*",
     "room-plugin-provider-cloudroom-agent": "workspace:*",

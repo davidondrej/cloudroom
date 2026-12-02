@@ -13,7 +13,12 @@ import {
   ProjectListSearchThreadsAction,
 } from "./ProjectList";
 import { DEFAULT_BUILT_IN_SIDEBAR_NAVIGATION_ORDER } from "@/components/plugin/pluginNavSidebarOrder";
-import { getPluginsRoutePath, getSkillsRoutePath } from "@/lib/route-paths";
+import {
+  getPluginsRoutePath,
+  getSkillsRoutePath,
+  isPluginsRoutePath,
+  isSkillsRoutePath,
+} from "@/lib/route-paths";
 
 export type BuiltInSidebarNavigationProps = ComponentProps<
   typeof ProjectListNewThreadAction
@@ -89,6 +94,7 @@ export function BuiltInSidebarNavigation({
           icon="Plug02"
           title="Plugins"
           routePath={pluginsRoutePath}
+          isRouteActive={isPluginsRoutePath}
           onNavigate={onNavigate}
         />
       ),
@@ -108,6 +114,7 @@ export function BuiltInSidebarNavigation({
           icon="Zap"
           title="Skills"
           routePath={skillsRoutePath}
+          isRouteActive={isSkillsRoutePath}
           onNavigate={onNavigate}
         />
       ),

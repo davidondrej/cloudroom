@@ -8,6 +8,7 @@ import {
 import { Button } from "@cloudroom/shared-ui/button";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
+import { PluginSettingsSections } from "@/components/plugin/PluginSettingsSections";
 import {
   SettingsBadge,
   SettingsRow,
@@ -307,5 +308,15 @@ export function BrowserSettingsSectionContent({
 
 export function BrowserSettingsSection() {
   const [desktopBrowser] = useState(getDesktopBrowserApi);
-  return <BrowserSettingsSectionContent desktopBrowser={desktopBrowser} />;
+  return (
+    <div className="space-y-8">
+      <PluginSettingsSections
+        pluginId="computer-use"
+        sectionId="browser-control"
+      />
+      <div>
+        <BrowserSettingsSectionContent desktopBrowser={desktopBrowser} />
+      </div>
+    </div>
+  );
 }

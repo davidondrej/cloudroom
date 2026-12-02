@@ -30,7 +30,6 @@ import {
   type ThreadTimelineForkMessageHandler,
   type ThreadTimelineLinkHandler,
   type ThreadTimelineLocalFileLink,
-  type ThreadTimelineLocalFileLinkHandler,
   type ThreadTimelineOpenPluginPanelHandler,
   type TimelineTitleActionResolver,
   useThreadTimelineController,
@@ -63,6 +62,10 @@ import type {
 } from "@/components/right-panel/store/tab-model";
 import { useForkThreadFromMessage } from "@/hooks/useForkThreadFromMessage";
 import { isThreadForkable } from "@cloudroom/client-core";
+import { threadCardAtom, type ThreadCardKind } from "@/components/thread/ThreadCards";
+import { useThreadActions } from "@/components/thread/ThreadActionsProvider";
+import type { PromptAppCommand } from "@/components/promptbox/prompt-box-types";
+import { appSlashRow } from "@/components/promptbox/app-slash-commands";
 import { useRequestEnvironmentAction } from "../../hooks/mutations/environment-mutations";
 import {
   useArchiveThreadAndChildren,
@@ -300,10 +303,9 @@ import {
 } from "@/lib/thread-local-file-links";
 import {
   MarkdownLocalFileContextMenuContext,
-  type MarkdownLinkRouting,
   type MarkdownLocalFileContextMenuItem,
-  type MarkdownLocalFileLinkRouting,
 } from "@/components/ui/markdown-link-routing";
+import { buildMarkdownPreviewLinkRouting } from "@/components/ui/markdown-message-link-routing";
 import {
   useFixedPanelTabsStorageMaintenance,
   useReconciledFixedPanelTabsState,
@@ -471,13 +473,6 @@ type ThreadDetailViewProps =
   | ThreadDetailViewPageProps
   | ThreadDetailViewPaneProps;
 
-interface BuildMarkdownPreviewLinkRoutingArgs {
-  baseDir: string | undefined;
-  onOpenLink: ThreadTimelineLinkHandler;
-  onOpenLocalFileLink: ThreadTimelineLocalFileLinkHandler;
-  rootPath: string | null | undefined;
-}
-
 interface ResolveHostFilePreviewLinkRootPathArgs {
   baseDir: string | undefined;
   threadStorageRootPath: string | null;
@@ -503,38 +498,6 @@ function buildHostConnectionNotice(
         ? `${subject} disconnected. Waiting for reconnection...`
         : `${subject} disconnected`,
     tone: displayStatus === "host-reconnecting" ? "pending" : "error",
-  };
-}
-
-function buildMarkdownPreviewLinkRouting({
-  baseDir,
-  onOpenLink,
-  onOpenLocalFileLink,
-  rootPath,
-}: BuildMarkdownPreviewLinkRoutingArgs): MarkdownLinkRouting {
-  if (rootPath === null || rootPath === undefined) {
-    return {
-      onOpenLink,
-    };
-  }
-
-  const localFileRouting: MarkdownLocalFileLinkRouting = {
-    absoluteLinks: {
-      kind: "contained",
-      rootPath,
-    },
-    onOpenLink: onOpenLocalFileLink,
-  };
-  if (baseDir !== undefined) {
-    localFileRouting.relativeLinks = {
-      baseDir,
-      rootPath,
-    };
-  }
-
-  return {
-    localFile: localFileRouting,
-    onOpenLink,
   };
 }
 
@@ -1185,9 +1148,8 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   }, [settledPendingSentMessageEditId]);
   const canOfferSentMessageEdit =
     thread !== undefined &&
-    (thread.executionTarget === "cloud"
-      ? cloudFeatureSupported(cloudConnection.data, thread.providerId, "rewind")
-      : (threadProviderInfo?.capabilities.supportsSessionRewind ?? false)) &&
+    (thread.executionTarget !== "cloud" ||
+      cloudFeatureSupported(cloudConnection.data, thread.providerId, "rewind")) &&
     thread.archivedAt === null &&
     thread.deletedAt === null &&
     !hasPendingInteraction &&
@@ -1768,6 +1730,46 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     },
     [clearActiveFileTabs, openSecondaryPanel],
   );
+  // This thread's own "/" rows (docs/scopes/skills.md); useAppSlashCommands adds every composer's rows.
+  const setThreadCard = useSetAtom(threadCardAtom);
+  const { requestRename, requestDelete, archiveThreadAndChildren } = useThreadActions();
+  const lastTimelineRow = displayedTimelineRows.at(-1);
+  const slashAppCommands = useMemo<readonly PromptAppCommand[]>(() => {
+    if (!thread) return [];
+    // /mcp, /status and /usage open their card in Thread info.
+    const card = (kind: ThreadCardKind) => () => {
+      setThreadCard({ threadId: thread.id, kind });
+      handleSecondaryPanelChange("thread-info");
+    };
+    return [
+      appSlashRow("mcp", card("mcp")),
+      appSlashRow("usage", card("status")),
+      appSlashRow("status", card("status"), { alias: true }),
+      appSlashRow("rename", () => requestRename(thread)),
+      ...(isForkAvailable && lastTimelineRow
+        ? [appSlashRow("fork", () => void forkThreadFromMessage({ sourceSeqEnd: lastTimelineRow.sourceSeqEnd }))]
+        : []),
+      appSlashRow("new", () => {
+        setRootComposeProjectId(thread.projectId);
+        void navigate(getRootComposeRoutePath(), { state: { focusPrompt: true } });
+      }),
+      // The thread menu's own flows, confirmations included: Archive asks when work is running, Delete always asks.
+      ...(thread.archivedAt === null ? [appSlashRow("archive", () => archiveThreadAndChildren(thread))] : []),
+      appSlashRow("delete", () => window.setTimeout(() => requestDelete(thread), 0)),
+    ];
+  }, [
+    archiveThreadAndChildren,
+    forkThreadFromMessage,
+    handleSecondaryPanelChange,
+    isForkAvailable,
+    lastTimelineRow,
+    navigate,
+    requestDelete,
+    requestRename,
+    setThreadCard,
+    setRootComposeProjectId,
+    thread,
+  ]);
   const secondaryPanelFixedTabs = useMemo<readonly SecondaryPanelFixedTab[]>(
     () =>
       threadFixedViewTabs.map((tab) =>
@@ -2324,6 +2326,24 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         return true;
       }
 
+      if (resolution.kind === "reveal-folder") {
+        // A folder reveals in this computer's file manager, which a Cloud thread's folder is not on.
+        if (isCloudThread) {
+          appToast.error("Cloud thread folders can't open on this computer");
+          return true;
+        }
+        void openPathInDirectoryTarget({
+          lineNumber: null,
+          path: resolution.path,
+          rememberTarget: false,
+          targetId:
+            directoryOpenTargets.find(
+              (target) => target.kind === "file-manager",
+            )?.id ?? "file-manager",
+        });
+        return true;
+      }
+
       if (resolution.kind === "open-workspace-path") {
         openWorkspaceFile(
           {
@@ -2357,7 +2377,14 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       );
       return true;
     },
-    [openHostFile, openStorageFile, openWorkspaceFile],
+    [
+      directoryOpenTargets,
+      isCloudThread,
+      openHostFile,
+      openPathInDirectoryTarget,
+      openStorageFile,
+      openWorkspaceFile,
+    ],
   );
   const handleOpenTimelineLocalFileLink = useCallback(
     (
@@ -2917,6 +2944,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       environmentHostId={environment?.hostId}
       isEnvironmentActionPending={requestEnvironmentAction.isPending}
       onCreateNewThreadInEnvironment={onCreateNewThreadInEnvironment}
+      appCommands={slashAppCommands}
       onPullRequestMerge={handlePullRequestMerge}
       onPullRequestDraft={handlePullRequestDraft}
       onPullRequestReady={handlePullRequestReady}
@@ -3038,7 +3066,7 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
                 : undefined,
               onOpenLink: handleOpenTimelineLink,
               onOpenLocalFileLink: handleOpenTimelineLocalFileLink,
-              rootPath: workspacePreviewRootPath,
+              rootPath: timelineWorkspaceRootPath ?? null,
             })}
             onOpenInEditor={handleOpenFileInEditor}
             onRevealInFinder={handleRevealInFinder}
@@ -3062,10 +3090,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
               baseDir,
               onOpenLink: handleOpenTimelineLink,
               onOpenLocalFileLink: handleOpenTimelineLocalFileLink,
+              // A Cloud thread's checkout contains its links too; the handler still opens them as host files.
               rootPath: resolveHostFilePreviewLinkRootPath({
                 baseDir,
                 threadStorageRootPath,
-                workspaceRootPath: workspacePreviewRootPath,
+                workspaceRootPath: timelineWorkspaceRootPath ?? null,
               }),
             })}
             onOpenInEditor={handleOpenHostFileInEditor}

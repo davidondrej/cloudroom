@@ -19,6 +19,7 @@ import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { cloudCanRunHarness, useCloudroomAccount, useCloudroomSignIn, useImportRoom, useInstalledMacAgents, useMacAgents, useNativeSessions, useProjectSuggestions, useSetCopyLogins, useSetMacAccess } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useHostDaemon, useThisComputer } from "@/hooks/useHostDaemon";
+import { useOpenAtLoginSetting } from "@/hooks/useDesktopUpdateInfo";
 import { usePreferredTheme, type Theme } from "@/hooks/useTheme";
 import { GitForWindowsBanner } from "@/components/layout/DesktopUpdateBanner";
 import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
@@ -956,6 +957,7 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
   const quickCreate = useQuickCreateProjectController();
   const { canUseNativeFolderPicker, clientHostId, hostId } = usePathPickerHost();
   const here = useThisComputer();
+  const openAtLogin = useOpenAtLoginSetting();
   const { localHostId } = useHostDaemon();
   const importRoom = useImportRoom();
   const sessions = useNativeSessions().data?.sessions;
@@ -1046,6 +1048,29 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
               </li>
             ))}
           </ul>
+        </div>
+      )}
+      {openAtLogin.available && (
+        <div className="mt-7 max-w-[640px] border-t border-(--ob-line) pt-5">
+          <label className="flex cursor-pointer items-start gap-2.5 text-[13.5px] font-medium text-(--ob-ink)">
+            <input
+              type="checkbox"
+              checked={openAtLogin.enabled}
+              disabled={openAtLogin.isPending}
+              onChange={(event) => {
+                void openAtLogin
+                  .setEnabled(event.target.checked)
+                  .catch(() => appToast.error("Could not update Open on login."));
+              }}
+              className="mt-[3px] size-3.5 shrink-0 accent-(--ob-muted)"
+            />
+            <span>
+              <span className="block leading-snug">Open Cloudroom on login</span>
+              <span className="mt-0.5 block text-[12.5px] font-normal text-(--ob-muted)">
+                Keeps phone access and local loops ready after a restart.
+              </span>
+            </span>
+          </label>
         </div>
       )}
       <p className="mt-8 text-[13.5px] text-(--ob-muted)">

@@ -53,6 +53,8 @@ export interface PluginHostArtifactSnapshot {
   byteLength: number;
   digest: string;
   generation: string;
+  /** Packaged builtins only: the bytes read at load, served instead of `path`. */
+  bytes?: Uint8Array<ArrayBuffer>;
 }
 
 export interface PluginServiceDeps {

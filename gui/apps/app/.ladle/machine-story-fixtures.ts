@@ -8,17 +8,26 @@ import type { MachineAccessState } from "../src/components/settings/MachineAcces
 const noop = () => {};
 const noopAsync = async () => {};
 
+function withConnectAvailability(
+  base: ServerAccessStatus,
+  availability: ServerAccessStatus["providers"][number]["availability"],
+): ServerAccessStatus {
+  return {
+    ...base,
+    providers: base.providers.map((p) =>
+      p.id === "connect" ? { ...p, availability } : p,
+    ),
+  };
+}
+
 export const CONNECT_UNPAIRED: ServerAccessStatus = {
   providers: [
     {
       id: "connect",
-      displayName: "bb connect",
+      displayName: "Cloudroom Connect",
       description: "Use this Mac's private cloudroom.run address.",
       pluginId: "connect",
-      availability: {
-        status: "setup-required",
-        message: "Pair with bb connect",
-      },
+      availability: { status: "setup-required", message: "Pair with Connect" },
     },
     {
       id: "direct",
@@ -33,35 +42,21 @@ export const CONNECT_UNPAIRED: ServerAccessStatus = {
   urlSource: null,
 };
 
-export const CONNECT_PAIRED: ServerAccessStatus = {
-  ...CONNECT_UNPAIRED,
-  providers: CONNECT_UNPAIRED.providers.map((provider) =>
-    provider.id === "connect"
-      ? {
-          ...provider,
-          availability: {
-            status: "available",
-            serverUrl: "https://bb.example.com",
-          },
-        }
-      : provider,
-  ),
-};
+export const CONNECT_PAIRED: ServerAccessStatus = withConnectAvailability(
+  CONNECT_UNPAIRED,
+  {
+    status: "available",
+    serverUrl: "https://preview.cloudroom.run",
+  },
+);
 
-export const CONNECT_UNAVAILABLE: ServerAccessStatus = {
-  ...CONNECT_UNPAIRED,
-  providers: CONNECT_UNPAIRED.providers.map((provider) =>
-    provider.id === "connect"
-      ? {
-          ...provider,
-          availability: {
-            status: "unavailable",
-            message: "Credential revoked",
-          },
-        }
-      : provider,
-  ),
-};
+export const CONNECT_UNAVAILABLE: ServerAccessStatus = withConnectAvailability(
+  CONNECT_UNPAIRED,
+  {
+    status: "unavailable",
+    message: "Credential revoked",
+  },
+);
 
 export const MANUAL_WITHOUT_URL: ServerAccessStatus = {
   ...CONNECT_UNPAIRED,
@@ -78,7 +73,7 @@ export function machineAccessState(
     disabled: false,
     draft: null,
     error: null,
-    effective: access.providers.find((provider) => provider.id === selected),
+    effective: access.providers.find((p) => p.id === selected),
     configurationMessage: machineServerAccessBlockedReason(access, selected),
     saving: false,
     selected,
@@ -112,7 +107,6 @@ export const MODAL_MACHINE_PROVIDER = machineProvider({
   description: "Create a sandbox in your Modal account.",
   pluginId: "environment-modal-sandbox",
   icon: "Box",
-  logoUrl: null,
   supportsSuspend: true,
 });
 

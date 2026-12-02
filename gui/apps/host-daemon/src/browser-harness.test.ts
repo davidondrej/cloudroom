@@ -323,7 +323,8 @@ it.skipIf(!supported || process.platform !== "linux")(
 
 // 0.1.15 messages that sent agents the wrong way: mac-approve sees only English Google Chrome sheets on the
 // current Space, yet said to run it again (#1295); Chrome rejects at once while it has no window, yet the
-// message named no fix, so every retry failed the same way (#1702); the Allow popup wait had no limit (#2521).
+// message named no fix, so every retry failed the same way (#1702); the Allow popup wait had no limit (#2521); a busy
+// built-in browser lease looked like a network fault (#1830).
 // Each source is 0.1.15's, verbatim.
 it.skipIf(!supported).each([
   [
@@ -356,6 +357,15 @@ it.skipIf(!supported).each([
       '                "Approve that exact popup; browser-harness did not retry or create another connection."\n' +
       "    , approval_wait)\n",
     "permission-blocked: Chrome's Allow popup is still open and the pending daemon was left running. Approve that exact popup; browser-harness did not retry or create another connection. In an unattended run, stop and tell the user to click Allow in Chrome.|90.0",
+  ],
+  [
+    "a refused lease endpoint names a busy or ended lease (#1830)",
+    "daemon.py",
+    "def f():\n" +
+      "                return (\n" +
+      '                    "This can happen when network policy blocks the connection, the WS URL is wrong or expired, or the remote endpoint is down. "\n' +
+      "                ,)\n",
+    "On a Cloudroom browser lease (ws://127.0.0.1:PORT/cdp/...), HTTP 409 means another client, such as a browser-harness daemon with another BU_NAME, holds it: keep using that client (in a Cloudroom agent shell leave BU_NAME unset) or stop it, then retry. A refused connection there (Connect call failed) means the browser endpoint is unreachable: the lease may have ended (then acquire a new lease and connection), or the browser host is not reachable from here (check that host, and that loopback is not sent through a proxy). Otherwise this can happen when network policy blocks the connection, the WS URL is wrong or expired, or the remote endpoint is down. ",
   ],
 ])("%s", async (_name, file, source, expected) => {
   const root = mkdtempSync(join(tmpdir(), "browser-harness-"));

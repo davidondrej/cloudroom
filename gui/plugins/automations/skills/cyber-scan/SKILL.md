@@ -59,7 +59,7 @@ Cheap readers review GitHub repos in the cloud.
 5. **Report:** write `$d/report.json` (format in `report.py`), then run `"$py" "$s/report.py" "$d"`.
    Put the line it prints on its own line in your reply.
    Under it, write 2-3 short plain-English sentences: the biggest risk and the first fix.
-   On `Free plan`, if "Not fully checked" lists GitHub repos with no code review, add one line: Pro reviews the code of up to 8 repos. With 0 readers, say why: this month's Free Cloud threads are used up.
+   On `Free plan`, if "Not fully checked" lists GitHub repos with no code review, add one line: Pro reviews the code of up to 8 repos. With 0 readers, say why: if `room-cli loop scan-progress --data '{}' --json` shows `"readersReason": "region"`, Cloud code review isn't available in your region; else this month's Free Cloud threads are used up.
 6. **Loops:** find the 2 biggest gaps. Pick the 2 loops that would prevent that class of problem from coming back.
    - Base each on the closest security template (`room-cli loop templates`). Tune its prompt to what you found.
    - Each runs on one repo's Cloudroom project. Give its schedule and what it checks.

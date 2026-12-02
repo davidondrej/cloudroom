@@ -14,7 +14,7 @@ import {
 } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Components, Options } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import remarkGfm from "@/components/ui/markdown-gfm";
 import { useSenderThreadMetadataById } from "@/hooks/useSenderThreadMetadataById";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { usePluginDisplayName } from "@/lib/plugin-logos";

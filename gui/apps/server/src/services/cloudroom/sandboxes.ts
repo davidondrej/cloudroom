@@ -46,7 +46,7 @@ const threadChangeSchema = z.object({
   thread: rawThreadIdSchema, session: z.string().regex(/^cr_[A-Za-z0-9_-]{1,80}$/), project: z.string(), project_name: z.string().nullable(),
   repository: z.string().nullable(), title: z.string().nullable(), state: z.enum(["open", "archived", "deleted", "local"]), sandbox: z.string().nullable(),
   harness: z.string().nullable(), model: z.string().nullable(), reasoning: z.string().nullable(), parent: z.string().nullable(),
-  parent_state: z.enum(["open", "closed"]).nullable(), loop: z.boolean(), pinned_at: z.string().nullable().optional().default(null), created_at: z.string(), woke_at: z.string().nullable(), updated_at: z.string(),
+  parent_state: z.enum(["open", "closed"]).nullable(), loop: z.boolean(), hidden: z.boolean().optional(), director: z.boolean().optional(), pinned_at: z.string().nullable().optional().default(null), created_at: z.string(), woke_at: z.string().nullable(), updated_at: z.string(),
 });
 export type ThreadChange = z.infer<typeof threadChangeSchema>;
 const threadPageSchema = z.object({ threads: z.array(threadChangeSchema), next: z.string(), more: z.boolean(), recheck_ms: z.number().int().positive().default(3_600_000), recheck_offline_ms: z.number().int().positive().default(600_000) });
@@ -1176,6 +1176,11 @@ export class SandboxDirectory {
     return z.object({ top: z.number().nullable() }).parse(await this.call({ month }, "wrapped")).top;
   }
 
+  /** Monthly Wrapped: uploads the 2:1 X-card PNG and returns its public share URL (docs/scopes/wrapped.md). */
+  async wrappedShare(input: { month: string; image: string; ref?: string | null }): Promise<string> {
+    return z.object({ url: z.string().url() }).parse(await this.call({ action: "share", ...input }, "wrapped")).url;
+  }
+
   /** Whether the website ranks this account in the bottom 30% by skills run per agent (docs/scopes/skill-suggestions.md). */
   async skillBottom(): Promise<boolean> {
     return z.object({ bottom: z.boolean() }).parse(await this.call({}, "skill-rank")).bottom;
@@ -1474,6 +1479,8 @@ export class SandboxDirectory {
   /** The account's place in the cloud queue, or a blocked region: new Cloud threads wait (docs/scopes/public-launch.md).
    *  Null when it may start them. Refreshed with forNewThreads(). */
   cloudQueue(): CloudQueue | null { return this.queue; }
+  /** When the website last answered the mode check behind cloudQueue(); null before its first answer (#3208). */
+  cloudQueueAt(): number | null { return this.mode?.at ?? null; }
   private capacity: CloudCapacity | null = null;
   /** Non-null when Metal capacity is temporarily reserved for higher plans and this account's tier waits. */
   cloudCapacity(): CloudCapacity | null { return this.capacity; }
@@ -1765,7 +1772,7 @@ export class SandboxDirectory {
   /** Saves a thread's title, project name, harness, model, Core session ID, and the thread that started it on the
    *  website (ADR 0182, 0239, 0256). A `v: 2` label (#237) changes only the fields it sends, and its session only fills
    *  an empty one; the whole label is for websites before that. */
-  async label(thread: string, label: { title?: string | null; project_name?: string | null; project?: string; session?: string; harness?: string; model?: string | null; parent?: string | null; moved?: true; v?: 2 }): Promise<boolean> {
+  async label(thread: string, label: { title?: string | null; project_name?: string | null; project?: string; session?: string; harness?: string; model?: string | null; parent?: string | null; moved?: true; pinned_at?: string | null; hidden?: boolean; v?: 2 }): Promise<boolean> {
     return z.object({ saved: z.boolean() }).catch({ saved: false }).parse(await this.call({ action: "label", thread, ...label })).saved;
   }
   /** The account's Cloud threads changed since `since` (#237), `null` for all of them, 500 a page. */

@@ -12,6 +12,7 @@ import {
   type TypeaheadTrigger,
 } from "@cloudroom/client-core";
 import type { PromptMentionResource } from "@cloudroom/domain";
+import { APP_SLASH_ALIASES } from "@cloudroom/server-contract";
 import type { Transaction } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/react";
 import { appToast } from "@/components/ui/app-toast";
@@ -42,6 +43,7 @@ import type {
   PromptBoxProps,
 } from "./prompt-box-types";
 import type { PromptDocument } from "./usePromptEditor";
+import { openComposerControl } from "./app-slash-commands";
 
 /** A trigger the user closed. Its menu stays shut until the caret leaves this range and returns. */
 interface Dismissal {
@@ -63,7 +65,7 @@ interface PillInsert {
 
 export type CommandSources = Pick<
   PromptBoxProps,
-  "reasoning" | "fastMode" | "modelShortcuts" | "locationCommands"
+  "reasoning" | "fastMode" | "modelShortcuts" | "locationCommands" | "appCommands"
 >;
 
 const DEFAULT_MENTION_TRIGGERS = [DEFAULT_PLUGIN_MENTION_TRIGGER] as const;
@@ -74,19 +76,33 @@ function listOwnCommands(
     reasoning,
     fastMode,
     locationCommands,
-  }: Pick<CommandSources, "reasoning" | "fastMode" | "locationCommands">,
+    appCommands,
+  }: Pick<
+    CommandSources,
+    "reasoning" | "fastMode" | "locationCommands" | "appCommands"
+  >,
 ): ComposerCommandSuggestion[] {
   const needle = query.trim().toLowerCase();
   const matches = (...words: string[]) =>
     needle.length === 0 || words.join(" ").toLowerCase().includes(needle);
 
   const own: ComposerCommandSuggestion[] = [];
+  for (const { name, description, alias, current } of appCommands ?? []) {
+    // A harness's name for the same screen finds the row too: /thinking → effort, /name → rename.
+    const names = [name, ...Object.keys(APP_SLASH_ALIASES).filter((other) => APP_SLASH_ALIASES[other] === name)];
+    if (alias && (!needle || !names.some((other) => other.startsWith(needle)))) continue;
+    const words = description.toLowerCase().split(/\s+/u);
+    if (needle && !names.some((other) => other.includes(needle)) && !words.some((word) => word.startsWith(needle))) {
+      continue;
+    }
+    own.push({ kind: "app", name, description, ...(current ? { current } : {}) });
+  }
   for (const { name, description } of locationCommands ?? []) {
     if (matches(name, description)) {
       own.push({ kind: "location", name, description });
     }
   }
-  if (fastMode && matches("fast", fastMode.label)) {
+  if (fastMode && !appCommands?.some(({ name }) => name === "fast") && matches("fast", fastMode.label)) {
     const description = `Turn ${fastMode.enabled ? "off" : "on"} ${fastMode.label} mode`;
     own.push({ kind: "fast-mode", name: "fast", description });
   }
@@ -160,7 +176,7 @@ export function usePromptTypeahead({
     [track],
   );
 
-  const { reasoning, fastMode, modelShortcuts, locationCommands } =
+  const { reasoning, fastMode, modelShortcuts, locationCommands, appCommands } =
     commandSources;
   const guardSubmit = (submit: () => void) => {
     if (pendingPick.current) {
@@ -184,7 +200,8 @@ export function usePromptTypeahead({
     reasoning?.options.length ||
       fastMode ||
       modelShortcuts?.length ||
-      locationCommands?.length,
+      locationCommands?.length ||
+      appCommands?.length,
   );
   const commandChar = command.trigger ?? (hasOwnCommands ? "/" : null);
   const triggers = useMemo<TypeaheadTrigger[]>(
@@ -411,6 +428,33 @@ export function usePromptTypeahead({
 
   const apply = (item: TypeaheadSuggestion) => {
     switch (item.kind) {
+      case "app": {
+        const row = appCommands?.find(({ name }) => name === item.name);
+        const opens = row?.opens;
+        if (opens) {
+          return runOwnCommand(() => {
+            const dom = api.ref.current?.view.dom;
+            if (dom) requestAnimationFrame(() => openComposerControl(dom, opens));
+          });
+        }
+        const actionCommand = row?.action ? promptActionCommand(row.action) : null;
+        const editor = api.ref.current;
+        if (actionCommand && editor?.isEditable && active?.kind === "command") {
+          return insertPill({
+            editor,
+            range: { from: active.from, to: active.to },
+            resource: promptCommandResourceFromSuggestion({
+              suggestion: actionCommand.suggestion,
+              trigger: actionCommand.trigger,
+            }),
+            serializedText: actionCommand.serializedText,
+            trailingText: actionCommand.trailingText,
+            dismissal: null,
+            clearQuery: () => command.onQueryChange(null),
+          });
+        }
+        return runOwnCommand(row?.onSelect);
+      }
       case "location":
         return runOwnCommand(
           locationCommands?.find(({ name }) => name === item.name)?.onSelect,
@@ -563,6 +607,7 @@ export function usePromptTypeahead({
       reasoning,
       fastMode,
       locationCommands,
+      appCommands,
     });
     if (catalogSearchIndex !== null) {
       const ranked = catalogSearchIndex.search(commandQuery);
@@ -596,6 +641,7 @@ export function usePromptTypeahead({
       hasOwn: own.length > 0 || shortcutSkills.length > 0,
     };
   }, [
+    appCommands,
     catalogSearchIndex,
     command.suggestions,
     commandQuery,

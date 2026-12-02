@@ -238,6 +238,8 @@ export type OwnershipChangeOperationMetadata = z.infer<
 >;
 
 export const THREAD_CONTEXT_CLEAR_OPERATION = "context_clear";
+/** A sent message edit rewound history into a fresh or forked session. Hidden in the timeline. */
+export const THREAD_EDIT_MESSAGE_OPERATION = "edit_message";
 /** A saved Local model pick supersedes the last provider fallback. */
 export const THREAD_MODEL_SELECTION_OPERATION = "model_selection";
 /** The thread moved to another harness or model (ADR 0211): the next turn starts a fresh native session. Hidden in the timeline. */

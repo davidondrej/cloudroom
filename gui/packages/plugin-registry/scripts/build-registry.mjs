@@ -1,256 +1,188 @@
-// Builds the BB plugin component registry (plugin design §5.5): shadcn
-// registry-item JSONs generated from the shared UI kit's component source, so
-// the registry can never drift from the UI the app and builtin plugins ship.
-//
-//   node packages/plugin-registry/scripts/build-registry.mjs [--check]
-//
-// Inputs:
-// - registry.json — the item list (uiItems).
-// - packages/shared-ui/src/components/ui/*.tsx — component source, verbatim.
-//   @cloudroom/shared-ui is itself the plugin/registry flavor: its portal-scope and
-//   useBrowserDimmingModal leaves are already the no-op/plugin variants (the
-//   app injects its own flavors at build time).
-//
-// Every file in an item's transitive @/-import closure becomes its own
-// registry item (named from its basename), referenced via
-// registryDependencies — `npx shadcn add @bb/dialog` pulls the closure
-// automatically. Bare npm imports become item `dependencies` (react and
-// react-dom excluded: the plugin runtime provides them; the shimmed
-// radix/sonner/vaul packages are KEPT as dependencies — the build shims them
-// at bundle time, but plugin authors need their types to typecheck).
-//
-// Output: r/<item>.json + r/index.json, checked in; `--check` exits 1 on any
-// drift (wired into this package's typecheck/test like @cloudroom/templates).
-import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+// Generates shadcn registry items under r/ from packages/shared-ui/src.
+// Usage: node packages/plugin-registry/scripts/build-registry.mjs [--check]
 import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-const packageRoot = path.join(scriptDir, "..");
-const repoRoot = path.join(packageRoot, "..", "..");
-const srcRoot = path.join(repoRoot, "packages", "shared-ui", "src");
-const outDir = path.join(packageRoot, "r");
-
-const config = JSON.parse(
-  await readFile(path.join(packageRoot, "registry.json"), "utf8"),
+const pkgRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "..",
 );
-/** Resolve an import specifier from `importerRel` to an app-src-relative path. */
-function resolveLocal(specifier, importerRel) {
-  let base;
-  if (specifier.startsWith("@/")) {
-    base = specifier.slice(2);
-  } else if (specifier.startsWith(".")) {
-    base = path.posix.normalize(
-      path.posix.join(path.posix.dirname(importerRel), specifier),
+const sharedSrc = path.resolve(pkgRoot, "..", "shared-ui", "src");
+const outDir = path.join(pkgRoot, "r");
+const RUNTIME_EXTERNALS = new Set(["react", "react-dom"]);
+const IMPORT_RE =
+  /(?:^|\n)\s*(?:import|export)[^;]*?from\s+["']([^"']+)["']|(?:^|\n)\s*import\s+["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/g;
+
+const kebabItemName = (rel) =>
+  path
+    .basename(rel)
+    .replace(/\.(tsx?|jsx?)$/, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+    .toLowerCase();
+
+const packageRootOf = (spec) => {
+  const segs = spec.split("/");
+  return spec.startsWith("@") ? `${segs[0]}/${segs[1]}` : segs[0];
+};
+
+function resolveInternal(spec, fromRel) {
+  let raw;
+  if (spec.startsWith("@/")) {
+    raw = spec.slice(2);
+  } else if (spec.startsWith(".")) {
+    raw = path.posix.normalize(
+      path.posix.join(path.posix.dirname(fromRel), spec),
     );
   } else {
     return null;
   }
-  base = base.replace(/\.js$/, "");
-  for (const candidate of [
-    `${base}.ts`,
-    `${base}.tsx`,
-    base,
-    `${base}/index.ts`,
-    `${base}/index.tsx`,
+  const stem = raw.replace(/\.js$/, "");
+  for (const probe of [
+    `${stem}.ts`,
+    `${stem}.tsx`,
+    stem,
+    `${stem}/index.ts`,
+    `${stem}/index.tsx`,
   ]) {
-    if (existsSync(path.join(srcRoot, candidate))) {
-      return candidate;
-    }
+    if (existsSync(path.join(sharedSrc, probe))) return probe;
   }
   throw new Error(
-    `cannot resolve import "${specifier}" from ${importerRel} — registry items must stay within packages/shared-ui/src`,
+    `cannot resolve import "${spec}" from ${fromRel} — registry items must stay within packages/shared-ui/src`,
   );
 }
 
-function importSpecifiersOf(content) {
-  const specs = [];
-  // Static imports/re-exports, bare side-effect imports, and dynamic
-  // `import("...")` calls (icon.tsx loads its extended glyph registry that
-  // way): all three are edges a vendored copy needs to keep resolving.
-  const re =
-    /(?:^|\n)\s*(?:import|export)[^;]*?from\s+["']([^"']+)["']|(?:^|\n)\s*import\s+["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/g;
-  let match;
-  while ((match = re.exec(content)) !== null) {
-    specs.push(match[1] ?? match[2] ?? match[3]);
-  }
-  return specs;
+function targetMeta(rel) {
+  const file = path.basename(rel);
+  if (rel.startsWith("components/ui/hooks/"))
+    return { type: "registry:hook", target: `components/ui/hooks/${file}` };
+  if (rel.startsWith("components/ui/"))
+    return { type: "registry:ui", target: `components/ui/${file}` };
+  if (rel.startsWith("lib/"))
+    return { type: "registry:lib", target: `lib/${file}` };
+  if (rel.startsWith("hooks/"))
+    return { type: "registry:hook", target: `hooks/${file}` };
+  throw new Error(`no registry mapping for ${rel}`);
 }
 
-/** npm package name of a bare specifier ("@scope/pkg/sub" → "@scope/pkg"). */
-function npmPackageOf(specifier) {
-  const parts = specifier.split("/");
-  return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+function collectSpecifiers(source) {
+  const out = [];
+  for (const m of source.matchAll(IMPORT_RE)) {
+    const hit = m[1] ?? m[2] ?? m[3];
+    if (hit) out.push(hit);
+  }
+  return out;
 }
 
-/** react/react-dom come from the plugin runtime; never item dependencies. */
-const RUNTIME_PROVIDED = new Set(["react", "react-dom"]);
-
-/** Item name from an app-src-relative file path. */
-function itemNameFor(relPath) {
-  const base = path.basename(relPath).replace(/\.(tsx?|jsx?)$/, "");
-  // camelCase hooks (useBrowserDimmingModal) → kebab-case item names.
-  return base
-    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
-    .toLowerCase();
-}
-
-/** shadcn item type + install target for an app-src-relative path. */
-function classify(relPath) {
-  const base = path.basename(relPath);
-  if (relPath.startsWith("components/ui/hooks/")) {
-    return { type: "registry:hook", target: `components/ui/hooks/${base}` };
-  }
-  if (relPath.startsWith("components/ui/")) {
-    return { type: "registry:ui", target: `components/ui/${base}` };
-  }
-  if (relPath.startsWith("lib/")) {
-    return { type: "registry:lib", target: `lib/${base}` };
-  }
-  if (relPath.startsWith("hooks/")) {
-    return { type: "registry:hook", target: `hooks/${base}` };
-  }
-  throw new Error(`no registry mapping for ${relPath}`);
-}
-
-// ---------------------------------------------------------------------------
-// Walk every uiItem's closure; each discovered file becomes an item.
-// ---------------------------------------------------------------------------
-const fileByItem = new Map(); // itemName → relPath
-const queue = [];
-for (const name of config.uiItems) {
-  const relPath = `components/ui/${name}.tsx`;
-  if (!existsSync(path.join(srcRoot, relPath))) {
-    throw new Error(`uiItem "${name}" has no source at packages/shared-ui/src/${relPath}`);
-  }
-  queue.push(relPath);
-}
-const seen = new Set();
-const itemMeta = new Map(); // relPath → { dependencies:Set, registryDependencies:Set, content }
-while (queue.length > 0) {
-  const relPath = queue.pop();
-  if (seen.has(relPath)) continue;
-  seen.add(relPath);
-  const itemName = itemNameFor(relPath);
-  const existing = fileByItem.get(itemName);
-  if (existing && existing !== relPath) {
+const { uiItems } = JSON.parse(
+  await readFile(path.join(pkgRoot, "registry.json"), "utf8"),
+);
+const pending = [];
+for (const name of uiItems) {
+  const rel = `components/ui/${name}.tsx`;
+  if (!existsSync(path.join(sharedSrc, rel))) {
     throw new Error(
-      `item name collision: "${itemName}" from both ${existing} and ${relPath}`,
+      `uiItem "${name}" has no source at packages/shared-ui/src/${rel}`,
     );
   }
-  fileByItem.set(itemName, relPath);
+  pending.push(rel);
+}
 
-  const content = await readFile(path.join(srcRoot, relPath), "utf8");
-  const dependencies = new Set();
-  const registryDependencies = new Set();
-  for (const spec of importSpecifiersOf(content)) {
-    const local = resolveLocal(spec, relPath);
+const byName = new Map();
+const graph = new Map();
+while (pending.length > 0) {
+  const rel = pending.pop();
+  if (graph.has(rel)) continue;
+
+  const itemName = kebabItemName(rel);
+  const clash = byName.get(itemName);
+  if (clash && clash !== rel) {
+    throw new Error(
+      `item name collision: "${itemName}" from both ${clash} and ${rel}`,
+    );
+  }
+  byName.set(itemName, rel);
+
+  const content = await readFile(path.join(sharedSrc, rel), "utf8");
+  const deps = new Set();
+  const regDeps = new Set();
+  for (const spec of collectSpecifiers(content)) {
+    const local = resolveInternal(spec, rel);
     if (local === null) {
-      const pkg = npmPackageOf(spec);
-      if (!RUNTIME_PROVIDED.has(pkg)) dependencies.add(pkg);
-      continue;
-    }
-    if (local !== relPath) {
-      registryDependencies.add(itemNameFor(local));
-      queue.push(local);
+      const pkg = packageRootOf(spec);
+      if (!RUNTIME_EXTERNALS.has(pkg)) deps.add(pkg);
+    } else if (local !== rel) {
+      regDeps.add(kebabItemName(local));
+      pending.push(local);
     }
   }
-  itemMeta.set(relPath, { content, dependencies, registryDependencies });
+  graph.set(rel, { content, deps, regDeps });
 }
 
-// ---------------------------------------------------------------------------
-// Emit r/<item>.json + r/index.json.
-// ---------------------------------------------------------------------------
-const generatedFiles = new Map(); // filename → content string
-const indexEntries = [];
-for (const [itemName, relPath] of [...fileByItem.entries()].sort()) {
-  const { content, dependencies, registryDependencies } = itemMeta.get(relPath);
-  const { type, target } = classify(relPath);
-  const item = {
+const emitted = new Map();
+const indexRows = [];
+for (const [name, rel] of [...byName.entries()].sort()) {
+  const { content, deps, regDeps } = graph.get(rel);
+  const { type, target } = targetMeta(rel);
+  const payload = {
     $schema: "https://ui.shadcn.com/schema/registry-item.json",
-    name: itemName,
+    name,
     type,
-    title: itemName,
-    description: `BB ${type.replace("registry:", "")} "${itemName}" — vendored from the BB app's own source (version-matched to this BB release).`,
-    ...(dependencies.size > 0
-      ? { dependencies: [...dependencies].sort() }
+    title: name,
+    description: `BB ${type.replace("registry:", "")} "${name}" — vendored from the BB app's own source (version-matched to this BB release).`,
+    ...(deps.size > 0 ? { dependencies: [...deps].sort() } : {}),
+    ...(regDeps.size > 0
+      ? { registryDependencies: [...regDeps].sort().map((d) => `@bb/${d}`) }
       : {}),
-    ...(registryDependencies.size > 0
-      ? {
-          // Namespaced: the shadcn CLI resolves UNPREFIXED registryDependencies
-          // against the default ui.shadcn.com registry, not the originating
-          // one — cross-item references must carry @bb/ explicitly.
-          registryDependencies: [...registryDependencies]
-            .sort()
-            .map((name) => `@bb/${name}`),
-        }
-      : {}),
-    files: [
-      {
-        path: `registry/${target}`,
-        content,
-        type,
-        target,
-      },
-    ],
+    files: [{ path: `registry/${target}`, content, type, target }],
   };
-  generatedFiles.set(`${itemName}.json`, JSON.stringify(item, null, 2) + "\n");
-  indexEntries.push({ name: itemName, type });
+  emitted.set(`${name}.json`, `${JSON.stringify(payload, null, 2)}\n`);
+  indexRows.push({ name, type });
 }
-generatedFiles.set(
+
+emitted.set(
   "index.json",
-  JSON.stringify(
+  `${JSON.stringify(
     {
       $comment:
         "BB plugin component registry index. Install via: npx shadcn add @bb/<name> (see the plugin-authoring skill).",
-      items: indexEntries.sort((a, b) => a.name.localeCompare(b.name)),
+      items: indexRows.sort((a, b) => a.name.localeCompare(b.name)),
     },
     null,
     2,
-  ) + "\n",
+  )}\n`,
 );
 
-const check = process.argv.includes("--check");
-const existingNames = existsSync(outDir) ? await readdir(outDir) : [];
-let stale = false;
-const staleReasons = [];
-for (const name of existingNames) {
-  if (!generatedFiles.has(name)) {
-    stale = true;
-    staleReasons.push(`extra file r/${name}`);
-  }
+const existing = existsSync(outDir) ? await readdir(outDir) : [];
+const diffs = [];
+for (const f of existing) {
+  if (!emitted.has(f)) diffs.push(`extra file r/${f}`);
 }
-for (const [name, content] of generatedFiles) {
-  const existingPath = path.join(outDir, name);
-  const existing = existsSync(existingPath)
-    ? await readFile(existingPath, "utf8")
-    : null;
-  if (existing !== content) {
-    stale = true;
-    staleReasons.push(
-      existing === null ? `missing r/${name}` : `changed r/${name}`,
-    );
-  }
+for (const [f, expected] of emitted) {
+  const p = path.join(outDir, f);
+  const current = existsSync(p) ? await readFile(p, "utf8") : null;
+  if (current !== expected)
+    diffs.push(current === null ? `missing r/${f}` : `changed r/${f}`);
 }
 
-if (check) {
-  if (stale) {
+if (process.argv.includes("--check")) {
+  if (diffs.length > 0) {
+    const preview =
+      diffs.slice(0, 5).join(", ") + (diffs.length > 5 ? ", …" : "");
     console.error(
-      `plugin registry is stale (${staleReasons.slice(0, 5).join(", ")}${staleReasons.length > 5 ? ", …" : ""}). Run: node packages/plugin-registry/scripts/build-registry.mjs`,
+      `plugin registry is stale (${preview}). Run: node packages/plugin-registry/scripts/build-registry.mjs`,
     );
     process.exit(1);
   }
-  console.log(`plugin registry up to date (${fileByItem.size} items)`);
-} else if (stale) {
+  console.log(`plugin registry up to date (${byName.size} items)`);
+} else if (diffs.length > 0) {
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true });
-  for (const [name, content] of generatedFiles) {
-    await writeFile(path.join(outDir, name), content);
+  for (const [f, content] of emitted) {
+    await writeFile(path.join(outDir, f), content);
   }
-  console.log(
-    `wrote ${generatedFiles.size} files to r/ (${fileByItem.size} items)`,
-  );
+  console.log(`wrote ${emitted.size} files to r/ (${byName.size} items)`);
 } else {
-  console.log(`plugin registry up to date (${fileByItem.size} items)`);
+  console.log(`plugin registry up to date (${byName.size} items)`);
 }

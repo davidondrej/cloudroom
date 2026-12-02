@@ -382,7 +382,10 @@ export function projectRecords(
     if (record.kind === "rewind" && typeof data.id === "string") {
       const checkpoints = tx.select({ data: events.data }).from(events).where(and(eq(events.threadId, threadId), eq(events.type, "system/operation"))).all();
       const checkpoint = checkpoints.map((row) => JSON.parse(row.data)).find((event) => event.operation === "checkpoint" && event.metadata?.id === data.before);
-      const cutoff = typeof checkpoint?.metadata?.request_id === "string" ? requestedTurns(tx, threadId).get(roomRequestId(checkpoint.metadata.request_id))?.sequence : undefined;
+      const cutoffRequestId = typeof checkpoint?.metadata?.request_id === "string"
+        ? checkpoint.metadata.request_id
+        : typeof data.before === "string" ? data.before : undefined;
+      const cutoff = cutoffRequestId ? requestedTurns(tx, threadId).get(roomRequestId(cutoffRequestId))?.sequence : undefined;
       if (cutoff !== undefined) {
         const last = tx.select({ sequence: events.sequence }).from(events).where(eq(events.threadId, threadId)).orderBy(desc(events.sequence)).get();
         deleteThreadEventSuffixInTransaction(tx, { threadId, cutoffSequence: cutoff, oldMaxSequence: last?.sequence ?? cutoff });

@@ -532,59 +532,69 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
       cancelled = true;
     };
   }, [sdk]);
-  const onAdd = useCallback(
-    async (template: LoopTemplate, projectIds: string[], target: LoopTarget) => {
+  const createTemplateLoop = useCallback(
+    async (template: LoopTemplate, projectId: string, target: LoopTarget) => {
       const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       // The template's agent when it is set up here, else each project's default agent.
       const ownAgent = providers.some(
         (provider) => provider.id === template.providerId && provider.available,
       );
+      const defaults = await sdk.projects.defaultExecutionOptions({
+        projectId,
+      });
+      const agent = ownAgent || defaults === null ? template : defaults;
+      if (target === "cloud" && !template.localOnly) {
+        await rpc.call("cloud_template_add", {
+          projectId,
+          name: template.name,
+          prompt: template.prompt,
+          cron: template.cron,
+          timezone,
+          providerId: agent.providerId,
+          model: agent.model,
+          reasoningLevel: agent.reasoningLevel,
+          priority: template.priority,
+          ...(template.secrets !== undefined
+            ? { secrets: [...template.secrets] }
+            : {}),
+        });
+        return;
+      }
+      await rpc.call("automations_create", {
+        projectId,
+        name: template.name,
+        origin: "human",
+        priority: template.priority,
+        trigger: { triggerType: "schedule", cron: template.cron, timezone },
+        execution: {
+          mode: "agent",
+          prompt: template.prompt,
+          providerId: agent.providerId,
+          model: agent.model,
+          reasoningLevel: agent.reasoningLevel,
+          permissionMode: defaults?.permissionMode ?? "full",
+          environment: { type: "project-default" },
+        },
+      });
+    },
+    [providers, rpc, sdk],
+  );
+  const onAdd = useCallback(
+    async (template: LoopTemplate, projectIds: string[], target: LoopTarget) => {
       const results = await Promise.allSettled(
-        projectIds.map(async (projectId) => {
-          const defaults = await sdk.projects.defaultExecutionOptions({
-            projectId,
-          });
-          const agent = ownAgent || defaults === null ? template : defaults;
-          if (target === "cloud" && !template.localOnly) {
-            await rpc.call("cloud_template_add", {
-              projectId,
-              name: template.name,
-              prompt: template.prompt,
-              cron: template.cron,
-              timezone,
-              providerId: agent.providerId,
-              model: agent.model,
-              reasoningLevel: agent.reasoningLevel,
-              priority: template.priority,
-              ...(template.secrets !== undefined
-                ? { secrets: [...template.secrets] }
-                : {}),
-            });
-            return;
-          }
-          await rpc.call("automations_create", {
-            projectId,
-            name: template.name,
-            origin: "human",
-            priority: template.priority,
-            trigger: { triggerType: "schedule", cron: template.cron, timezone },
-            execution: {
-              mode: "agent",
-              prompt: template.prompt,
-              providerId: agent.providerId,
-              model: agent.model,
-              reasoningLevel: agent.reasoningLevel,
-              permissionMode: defaults?.permissionMode ?? "full",
-              environment: { type: "project-default" },
-            },
-          });
-        }),
+        projectIds.map((projectId) =>
+          createTemplateLoop(template, projectId, target),
+        ),
       );
       const failed = results.filter((result) => result.status === "rejected");
       const added = results.length - failed.length;
       if (added > 0) {
+        const where =
+          target === "cloud" && !template.localOnly
+            ? " in the Cloud"
+            : `, on this ${COMPUTER}`;
         toast.success(
-          `${template.name} is on for ${added} repo${added === 1 ? "" : "s"}${target === "cloud" ? " in the Cloud" : `, on this ${COMPUTER}`}.`,
+          `${template.name} is on for ${added} repo${added === 1 ? "" : "s"}${where}.`,
         );
       }
       if (failed[0]?.status === "rejected") {
@@ -595,7 +605,36 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
       }
       onAdded();
     },
-    [navigate, providers, rpc, sdk, onAdded],
+    [createTemplateLoop, navigate, onAdded],
+  );
+  const onAddMany = useCallback(
+    async (
+      batch: readonly LoopTemplate[],
+      projectId: string,
+      target: LoopTarget,
+    ) => {
+      const results = await Promise.allSettled(
+        batch.map((template) => createTemplateLoop(template, projectId, target)),
+      );
+      const failed = results.filter((result) => result.status === "rejected");
+      const added = results.length - failed.length;
+      const projectName = projects?.find((p) => p.id === projectId)?.name;
+      if (added > 0) {
+        const where =
+          target === "cloud" ? " in the Cloud" : `, on this ${COMPUTER}`;
+        toast.success(
+          `${added} ${added === 1 ? "loop is" : "loops are"} on${projectName ? ` for ${projectName}` : ""}${where}.`,
+        );
+      }
+      if (failed[0]?.status === "rejected") {
+        showLoopError(
+          `Couldn't add ${failed.length} ${failed.length === 1 ? "loop" : "loops"}: ${errorText(failed[0].reason)}`,
+          () => navigate.openUrl("https://www.cloudroom.dev/billing"),
+        );
+      }
+      onAdded();
+    },
+    [createTemplateLoop, navigate, onAdded, projects],
   );
   const onAddProject = useCallback(() => {
     // Older apps (SDK < 0.6.55) lack this method.
@@ -607,6 +646,7 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
   return {
     projects,
     onAdd,
+    onAddMany,
     freePlan: plan === "free",
     usage,
     onAddProject,

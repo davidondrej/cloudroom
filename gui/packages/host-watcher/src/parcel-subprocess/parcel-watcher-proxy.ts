@@ -312,7 +312,10 @@ export function createParcelWatcherProxy(
           if (record.confirmation) {
             record.confirmation.reject(new Error(message.message));
           } else {
-            record.callback(new Error(RESCAN_REQUIRED_MESSAGE), []);
+            record.callback(
+              new Error(`${RESCAN_REQUIRED_MESSAGE}: ${message.message}`),
+              [],
+            );
           }
         }
         if (message.recovery === "recycle-child") {

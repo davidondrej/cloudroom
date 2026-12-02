@@ -103,6 +103,8 @@ export interface AcpDialect {
   errorMessages?: Readonly<Record<string, string>>;
   // Replies that mean the plan's limit stopped the turn, when one is the turn's whole output. It fails as a limit.
   limitNotices?: readonly string[];
+  // When set, a held notice fails only if it is this whole error; `resetsInMs` is when the limit lifts, if it says.
+  limitError?(reply: string): { resetsInMs: number | null } | undefined;
   // A clearer error when the agent fails to start; `command` is the launched executable.
   startError?(message: string, command: string): string | undefined;
   // A clearer error when a turn fails with an opaque JSON-RPC error response.
@@ -451,9 +453,46 @@ export function compactionOutcomeForEndTurn(
     : { status: "failed", error: text };
 }
 
+// omp relays a provider's HTTP error as its whole reply, `429 <body>`, adds ` retry-after-ms=<ms>` when the provider
+// said when to retry, and ends the turn normally (F#7460). The body must be the provider's JSON error, or omp's
+// no-body text, or carry that hint, so a reply that only quotes a 429 still completes.
+const OMP_LIMIT_ERROR_PATTERN = /^429 (.+?)(?: retry-after-ms=(\d+))?$/su;
+const providerErrorBodySchema = z.object({ error: z.object({}).passthrough() });
+
+function isProviderErrorBody(body: string): boolean {
+  if (body === "status code (no body)") {
+    return true;
+  }
+  try {
+    return providerErrorBodySchema.safeParse(JSON.parse(body)).success;
+  } catch {
+    return false;
+  }
+}
+
+function ompLimitError(
+  reply: string,
+): { resetsInMs: number | null } | undefined {
+  const match = OMP_LIMIT_ERROR_PATTERN.exec(reply.trim());
+  if (match === null) {
+    return undefined;
+  }
+  const [, body = "", hint] = match;
+  if (hint === undefined && !isProviderErrorBody(body)) {
+    return undefined;
+  }
+  const resetsInMs = Number(hint);
+  return {
+    resetsInMs:
+      Number.isSafeInteger(resetsInMs) && resetsInMs > 0 ? resetsInMs : null,
+  };
+}
+
 export const OMP_ACP_DIALECT: AcpDialect = {
   id: "omp",
   commandResult: ompCommandResult,
+  limitNotices: ["429 "],
+  limitError: ompLimitError,
 };
 
 const openCodeCommandRawOutputSchema = z
@@ -610,14 +649,16 @@ function hermesStartError(message: string): string | undefined {
     return `Hermes's provider OAuth login expired or was revoked. Run 'hermes login' to sign in again. (${message})`;
   }
   if (/\bstorage_unavailable\b/i.test(message)) {
-    return `Hermes's local session database (~/.hermes/state.db) is temporarily locked or unavailable. Wait a moment and retry. (${message})`;
+    return `Hermes's local session database (state.db) is temporarily locked or unavailable. Wait a moment and retry. (${message})`;
   }
   return undefined;
 }
 
 function hermesTurnError(message: string): string | undefined {
+  // Hermes's gateway sends only this code when a turn raises; the reason (such as the provider's
+  // insufficient_credits_for_paid_model) goes only to its errors.log, which `hermes logs errors` reads on every OS (#3181).
   if (/\badmitted_turn_failed\b/i.test(message)) {
-    return `Hermes's gateway failed to complete the turn (${message}). Check your model/provider auth or Hermes logs (~/.hermes/logs/), then retry.`;
+    return `Hermes's gateway failed the turn and kept the reason in its own log (${message}). Run 'hermes logs errors' in a terminal to see why.`;
   }
   if (/Gateway draining:\s*update_paused|\bGateway draining\b/i.test(message)) {
     return `Hermes's gateway paused for an update (${message}). Wait a few seconds and send your message again.`;

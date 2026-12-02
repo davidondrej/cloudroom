@@ -13,6 +13,7 @@ export * from "./schema.js";
 export {
   createQueuedThreadMessageId,
   createEventId,
+  eventIdTime,
   createHostId,
   createThreadProvisioningId,
 } from "./ids.js";

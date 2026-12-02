@@ -154,6 +154,37 @@ const TOKEN_THREADS_SHOWN = 8;
 const noTokens = (): TokenUse => ({ written: 0, read: 0, cached: 0 });
 const allTokens = (use: TokenUse) => use.written + use.read + use.cached;
 
+/** Month-level token totals from each thread's running totals. Returns null when no tokens were reported. */
+export function tokenTotals(db: DbQueryConnection, range: Range): TokenUse | null {
+  const rows = db.all<Pick<TokenRow, "thread" | "at" | "provider" | "output" | "input" | "cacheRead" | "cacheWrite">>(sql`
+    SELECT e.thread_id AS thread, e.created_at AS at, t.provider_id AS provider,
+      json_extract(e.data, '$.tokenUsage.total.outputTokens') AS output,
+      json_extract(e.data, '$.tokenUsage.total.inputTokens') AS input,
+      coalesce(json_extract(e.data, '$.tokenUsage.total.cacheReadInputTokens'),
+        json_extract(e.data, '$.tokenUsage.total.cachedInputTokens')) AS cacheRead,
+      json_extract(e.data, '$.tokenUsage.total.cacheWriteInputTokens') AS cacheWrite
+    FROM threads AS t
+      CROSS JOIN events AS e ON e.thread_id = t.id AND e.type = 'thread/tokenUsage/updated'
+    WHERE t.updated_at >= ${range.start}
+    ORDER BY e.thread_id, e.sequence
+  `);
+  const sum = noTokens();
+  let thread = "", last = noTokens();
+  for (const row of rows) {
+    if (row.thread !== thread) { thread = row.thread; last = noTokens(); }
+    const cacheRead = row.cacheRead ?? 0, input = row.input ?? 0;
+    // Codex counts cache reads inside its input; Claude Code counts them apart, and cache writes too.
+    const total = { written: row.output ?? 0, read: row.provider === "codex" ? input - cacheRead : input + (row.cacheWrite ?? 0), cached: cacheRead };
+    const base = total.written >= last.written ? last : noTokens();
+    last = total;
+    if (dayOf(range, row.at) < 0) continue;
+    sum.written += Math.max(0, total.written - base.written);
+    sum.read += Math.max(0, total.read - base.read);
+    sum.cached += Math.max(0, total.cached - base.cached);
+  }
+  return allTokens(sum) > 0 ? sum : null;
+}
+
 /**
  * Tokens per day, from each thread's running totals. Old token events are pruned (event-pruning.ts), so per-turn
  * numbers are gone, but a thread's total only grows: use between two saved events is the difference, dated by the

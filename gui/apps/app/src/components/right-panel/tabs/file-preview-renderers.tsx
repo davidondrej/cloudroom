@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer } from "@/lib/virtualizer";
 import { Button } from "@cloudroom/shared-ui/button";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -296,6 +296,9 @@ export function CsvFilePreview({
   file: FilePreviewFile;
   onSelectionAddToChat?: (text: string) => void;
 }) {
+  // The virtualizer is one mutable object, so the React Compiler must not
+  // memoize what this reads from it.
+  "use no memo";
   const preview = useMemo(
     () => buildCsvPreviewData(file.contents),
     [file.contents],

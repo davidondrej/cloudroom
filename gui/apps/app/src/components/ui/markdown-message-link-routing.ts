@@ -62,3 +62,41 @@ export function buildMarkdownMessageLinkRouting({
   }
   return routing;
 }
+
+interface BuildMarkdownPreviewLinkRoutingArgs {
+  baseDir: string | undefined;
+  onOpenLink: MarkdownPreviewLinkHandler;
+  onOpenLocalFileLink: MarkdownPreviewLocalFileLinkHandler;
+  rootPath: string | null | undefined;
+}
+
+// A file preview opens only links inside its root. Without one it opens none; the anchor blocks their navigation.
+export function buildMarkdownPreviewLinkRouting({
+  baseDir,
+  onOpenLink,
+  onOpenLocalFileLink,
+  rootPath,
+}: BuildMarkdownPreviewLinkRoutingArgs): MarkdownLinkRouting {
+  if (rootPath === null || rootPath === undefined) {
+    return { onOpenLink };
+  }
+
+  const localFileRouting: MarkdownLocalFileLinkRouting = {
+    absoluteLinks: {
+      kind: "contained",
+      rootPath,
+    },
+    onOpenLink: onOpenLocalFileLink,
+  };
+  if (baseDir !== undefined) {
+    localFileRouting.relativeLinks = {
+      baseDir,
+      rootPath,
+    };
+  }
+
+  return {
+    localFile: localFileRouting,
+    onOpenLink,
+  };
+}

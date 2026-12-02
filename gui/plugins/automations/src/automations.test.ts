@@ -1110,7 +1110,7 @@ describe("automation data access", () => {
     const automation = createScheduledAutomation(db, 1000);
     const room = {
       sdk: {
-        projects: { list: async () => [] },
+        projects: { list: async () => [], get: async () => ({}) },
         hosts: {
           list: async () => [
             {
@@ -1183,7 +1183,10 @@ describe("automation data access", () => {
     };
     const room = {
       sdk: {
-        projects: { list: async () => [{ id: "proj_test" }] },
+        projects: {
+          list: async () => [{ id: "proj_test" }],
+          get: async () => ({}),
+        },
         hosts: {
           list: async () => [
             {
@@ -1305,7 +1308,10 @@ describe("automation data access", () => {
       let threadStatus: string = "active";
       const room = {
         sdk: {
-          projects: { list: async () => [{ id: "proj_test" }] },
+          projects: {
+            list: async () => [{ id: "proj_test" }],
+            get: async () => ({}),
+          },
           hosts: { list: async () => [{ id: "host_test", status: "connected" }] },
           threads: {
             get: async ({ threadId }: { threadId: string }) => ({
@@ -1375,10 +1381,13 @@ describe("automation data access", () => {
     },
   );
 
-  it("keeps automations of hidden projects and pauses those of deleted ones", async () => {
+  it("keeps automations of hidden or unlisted projects and pauses those of deleted ones", async () => {
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
+    const second = createScheduledAutomation(db, 1000, "auto_second");
     let hiddenProjects = [{ id: "proj_test" }];
+    let lookup: Error | null = null;
+    let gets = 0;
     const notExpected = async () => {
       throw new Error("not expected");
     };
@@ -1387,6 +1396,11 @@ describe("automation data access", () => {
         projects: {
           list: async ({ hidden }: { hidden?: boolean }) =>
             hidden ? hiddenProjects : [{ id: "proj_personal" }],
+          get: async ({ projectId }: { projectId: string }) => {
+            gets++;
+            if (lookup) throw lookup;
+            return { id: projectId };
+          },
         },
         hosts: { list: async () => [] },
         threads: { get: notExpected, send: notExpected, spawn: notExpected },
@@ -1412,12 +1426,32 @@ describe("automation data access", () => {
       lastError: null,
     });
 
+    // Both lists omit it, but only a lookup that says it's gone pauses (#3279): a live project or an unclear answer runs.
     hiddenProjects = [];
+    await sweep();
+    expect(gets).toBe(1); // One lookup for both of the project's due loops.
+    lookup = Object.assign(new Error("timed out"), {
+      status: 503,
+      code: "unavailable",
+    });
+    await sweep();
+    expect(getAutomation(db, automation.id)).toMatchObject({
+      enabled: true,
+      nextRunAt: 1000,
+      lastError: null,
+    });
+
+    lookup = Object.assign(new Error("Project not found"), {
+      status: 404,
+      code: "project_not_found",
+    });
     await sweep();
     expect(getAutomation(db, automation.id)).toMatchObject({
       enabled: false,
       lastError: "Paused because its project was deleted",
     });
+    expect(getAutomation(db, second.id)).toMatchObject({ enabled: false });
+    expect(gets).toBe(3);
   });
 
   it("does not repeatedly select degraded agent executions for sweeping", () => {
@@ -3294,13 +3328,13 @@ describe("loop review", () => {
 });
 
 describe("scans_start on the Free plan (#2645)", () => {
-  async function start(planUsage: Record<string, unknown>) {
+  async function start(planUsage: Record<string, unknown>, kind: "workflow" | "cyber" = "workflow", blockedAgo: number | false = false, ...vps: Record<string, unknown>[]) {
     const spawned: { prompt: string; pluginMetadata: unknown }[] = [];
     const saved = new Map<string, unknown>();
     const sdk = {
       cloudroom: {
-        status: async () => ({ plan: "free", planUsage }),
-        vps: async () => ({ connected: false, useForCloud: false }),
+        status: async () => ({ plan: "free", planUsage, cloudQueue: blockedAgo === false ? null : { position: 0, total: 0, regionBlocked: true }, cloudQueueAt: Date.now() - (blockedAgo || 0) }),
+        vps: async () => ({ connected: vps.length > 0, useForCloud: vps.length > 0, busy: null, ...vps.shift() }),
         claudeAuth: async () => null,
         codexAuth: async () => null,
       },
@@ -3311,8 +3345,8 @@ describe("scans_start on the Free plan (#2645)", () => {
     };
     const kv = { get: async (key: string) => saved.get(key), set: async (key: string, value: unknown) => { saved.set(key, value); } };
     const rpc = createRpcHandlers({} as never, sdk as never, undefined, () => {}, { kv: kv as never, pluginId: "automations" });
-    const error = await rpc.scans_start({ kind: "workflow" }).then(() => null, (e: Error) => e);
-    return { error, spawned, saved };
+    const result = await rpc.scans_start({ kind }).catch((e: Error) => e);
+    return { error: result instanceof Error ? result : null, result, spawned, saved };
   }
 
   it("keeps the free scan unused when no Cloud threads are left", async () => {
@@ -3327,6 +3361,22 @@ describe("scans_start on the Free plan (#2645)", () => {
     expect(error).toBeNull();
     expect(spawned[0]?.prompt).toContain("Free plan: at most 2 readers, and Local loops.");
     expect(spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", maxReaders: 2 } });
+  });
+
+  it("gives a Cyber scan no Cloud readers in a blocked region, unless the user's VPS is ready for them (#3208)", async () => {
+    // No VPS, busy, and an older website's answer without `state` or a health report: none of them takes readers.
+    for (const vps of [[], [{ state: "busy" }], [{}]]) {
+      const blocked = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 0, ...vps);
+      expect(blocked.result).toEqual({ threadId: "thr_scan", readersReason: "region" });
+      expect(blocked.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", maxReaders: 0, readersReason: "region" } });
+    }
+    // Online on the one read it makes, though a second read would say busy and unpaired: uncapped, no reason.
+    const ready = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 0, { state: "online" }, { state: "busy", connected: false });
+    expect(ready.result).toEqual({ threadId: "thr_scan" });
+    expect(ready.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber" } });
+    // A region answer over 10 minutes old keeps the usual Free cap.
+    const stale = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 11 * 60_000);
+    expect(stale.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", maxReaders: 3 } });
   });
 });
 
@@ -3747,5 +3797,42 @@ describe("cyber scan certificate errors (#2993)", () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toMatch(/^- this Python \(\/opt\/py\?\/python3\) could not verify HTTPS certificates for api\.github\.com, raw\.githubusercontent\.com, so those lookups failed\. .+ HTTPS$/);
     expect(rest).toEqual([2, [], []]); // the retry recovered: nothing noted; no ssl module: never matches
+  });
+});
+
+describe("cyber scan headline (#3144)", () => {
+  it("never shows a clean headline when no computer, local checkout or reader check completed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-3144-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const script = [
+      "import contextlib, io, json, re, sys, types; sys.path[:0] = [sys.argv[1], sys.argv[1] + '/../workflow-scan']; import collect, report, readers",
+      "collect.sys.platform, collect.mac, collect.shutil.which = 'win32', dict, lambda c: None",
+      "collect.threats = lambda: {'kev': [], 'github_critical': []}",
+      "collect.cli = lambda *a, **k: types.SimpleNamespace(returncode=0, stderr='', stdout='[]')",
+      "collect.active_repos = lambda *a: ([{'name': 'gone', 'github': None, 'path': sys.argv[2] + '/gone', 'last': 0}], 0, [], set())  # git can't read it",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.main(sys.argv[2])",
+      "d = sys.argv[2]; json.dump({'scope': 'Nothing checked', 'findings': []}, open(d + '/report.json', 'w'))",
+      "readers.cli, readers.time.sleep = lambda *a, **k: None, print",
+      "def scan(output=None):  # a GitHub-only repo's reader on its last try, through readers.wait()",
+      "  readers.read = lambda errors, *a: [{'id': 't1', 'status': 'idle'}] if a[1] == 'list' else {'output': output}",
+      "  if output is not None: open(d + '/slices/slice-01.txt', 'w').write('Repo: acme/x\\nLocal copy: no\\n'); json.dump({'readers': {'01': {'id': 't1', 'tries': 2}}, 'all': ['t1'], 'title': 'Cyber scan'}, open(d + '/readers.json', 'w'))",
+      "  with contextlib.redirect_stdout(io.StringIO()): output is None or readers.wait(d)",
+      "  with contextlib.redirect_stdout(io.StringIO()) as o: report.main(d)",
+      "  return head(open(o.getvalue().split()[1]).read())",
+      "head = lambda h: re.search(r'class=\"count\">(.*?)</span>', h).group(1)",
+      "print(json.dumps([scan(), scan(''), scan('fatal: clone failed | x'), scan('HIGH | app.py:3 | a finding | auth')] + [head(report.render({'checked': c})) for c in ({'computer': True, 'repos': 0}, None)]))",
+    ].join("\n");
+    const args = ["-B", "-c", script, join(import.meta.dirname, "../skills/cyber-scan"), join(dir, "out")];
+    const env = { ...process.env, HOME: dir, ROOM_THREAD_STORAGE: "", BB_THREAD_STORAGE: "" };
+    const out = spawnSync("python3", args, { encoding: "utf8", env });
+    expect(out.status, out.stderr).toBe(0);
+    expect(JSON.parse(out.stdout)).toEqual([
+      "Incomplete: nothing checked", // its only local checkout: git couldn't list its files
+      "Incomplete: nothing checked", // its only reader failed
+      "Incomplete: nothing checked", // a clone error is never a read
+      "No serious problems found in what was checked", // its reader read the GitHub-only repo
+      "No serious problems found",
+      "No serious problems found", // no findings.json: as before
+    ]);
   });
 });

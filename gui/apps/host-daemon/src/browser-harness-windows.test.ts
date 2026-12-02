@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { gitShell } from "@cloudroom/process-utils";
 import { afterEach, expect, it } from "vitest";
 import { installWindowsBrowserHarness } from "./browser-harness-windows.js";
@@ -194,5 +195,50 @@ it.runIf(windows ? python : true)(
       Array(4).fill("--disable"),
     );
     expect(JSON.parse(lines[6] ?? "")).toEqual(Array(4).fill(proxy));
+  },
+);
+
+// #3227: a checksum mismatch says what came instead of uv, so the user knows to retry or check their network.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "a wrong download instead of uv fails with its size and a recovery step",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const code =
+      "import runpy, sys; g = runpy.run_path(sys.argv[1])['install'].__globals__; g['HOME'].mkdir(exist_ok=True); g['UV_URL'] = sys.argv[2]; g['install']()";
+    for (const [body, said, fix] of [
+      [
+        "<html>Blocked</html>",
+        "sent 20 bytes, not a ZIP",
+        "open the URL in a browser",
+      ],
+      // An empty but complete ZIP: another file, not a cut-short download.
+      [
+        `PK\x05\x06${"\0".repeat(18)}`,
+        "sent 22 bytes, a ZIP,",
+        "open the URL in a browser",
+      ],
+      [
+        `PK\x03\x04${"\0".repeat(26)}`,
+        "sent 30 bytes, a cut-short ZIP",
+        "stopped early; retry",
+      ],
+    ]) {
+      writeFileSync(join(root, "download"), body ?? "", "latin1");
+      const run = spawnSync(
+        anyPython,
+        [
+          "-I",
+          "-c",
+          code,
+          join(bin, "browser-harness.py"),
+          pathToFileURL(join(root, "download")).href,
+        ],
+        { encoding: "utf8" },
+      );
+      expect(run.stderr).toContain(said);
+      expect(run.stderr).toContain(fix);
+    }
   },
 );

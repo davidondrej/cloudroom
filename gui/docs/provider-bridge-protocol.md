@@ -623,43 +623,19 @@ appends the provider id, so a daemon started with it writes
 `BB_*` allowlist both strip the variable from provider children, so a
 recorded provider never records itself.
 
-Recordings are the input of the parity harness
-(`packages/provider-bridge-protocol/src/testing/parity.ts`): the provider
-lanes replay into a fake child (`replay-provider-child.mjs`, for which the
-recording is the script), the runtime lanes replay into a bridge, and two
-checkouts are diffed on the assembled events and projected rows with
-`pnpm parity --old <checkout> --new .` (`@cloudroom/provider-parity`). Each leg
-assembles and projects with its own checkout's code. Differences a migration
-PR intends go in `recordings/parity-allowlist.json` with the PR and reason;
-an entry that masks nothing is reported stale and fails the run.
-
 Redacted recordings live under `packages/provider-bridge-protocol/recordings`,
 one `<provider>/<cell>` directory per live-QA matrix cell with a
 `manifest.json` (provider, cell, CLI version, date, what the session did);
 `scripts/provider-recordings/redact.mjs` and `package-cells.mjs` produce
 them. `recordings/row-counts.json` pins each cell's event, row,
-`provider/unhandled`, and grammar-drop counts; `parity.self.test.ts` checks
-the pins and replays every cell through the current bridge on each commit,
-and `UPDATE_PARITY_ROW_COUNTS=1` rewrites the pins deliberately. Raw
-recordings stay out of git.
-
-A recording is never rewritten. When a bridge change alters what the bridge
-emits for a recording, `pnpm --filter @cloudroom/provider-parity rerecord
-[--plan-with <recording-time checkout>]` writes the bridge's current output
-to `bridge→runtime.current.ndjson` beside the recorded lane; the self-suite
-pins and compares against that file when it exists, while `pnpm parity`
-still paces a pre-migration leg from the recorded lane (and the current leg
-from the current one). `pnpm parity --dump-dir <dir>` writes both legs'
-normalized event and row lists per cell, for allowlist entries that must
-name a list index. Re-recorded lanes pass through `redact.mjs` before they
-are written. The committed current lanes are the v3 bridges' output for the
-v2 recordings: the stack's assembler reads only v3, so every replayable cell
-carries one, and they assemble to the same pinned counts as the recordings.
+`provider/unhandled`, and grammar-drop counts;
+`apps/server/test/recorded-row-counts.test.ts` checks the pins against the
+committed recordings, and `UPDATE_PARITY_ROW_COUNTS=1` rewrites the pins
+deliberately. Raw recordings stay out of git.
 
 The conformance kit runs the same recordings as its recorded-traffic
 scenario set: `checkRecordedCellReplay` replays a bridge's cells and
-`checkRecordedCellReplay` reports `recorded/<cell>/{replays,
-events-schema-valid, grammar, turn-lifecycle, not-empty}` per cell. Each
-first-party bridge has a `bridge.recorded-conformance.test.ts` beside its
-scripted suite, so conformance reflects the real dialect as well as the
-protocol.
+reports `recorded/<cell>/{replays, events-schema-valid, grammar,
+turn-lifecycle, not-empty}` per cell. Each first-party bridge has a
+`bridge.recorded-conformance.test.ts` beside its scripted suite, so
+conformance reflects the real dialect as well as the protocol.

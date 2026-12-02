@@ -1,3 +1,6 @@
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   CURSOR_ACP_DIALECT,
@@ -9,6 +12,7 @@ import {
   OPENCODE_ACP_DIALECT,
   resolveAcpDialect,
 } from "./dialect.js";
+import { OPENCLAW_ACP_DIALECT } from "./openclaw.js";
 import type { AcpToolCallUpdateEvent } from "./wire.js";
 
 describe("resolveAcpDialect", () => {
@@ -109,6 +113,135 @@ describe("hermes dialect", () => {
     expect(read("{}\n")).toBeUndefined();
     expect(read("default: null\nprovider: auto\n")).toBeUndefined();
   });
+});
+
+describe("openclaw dialect", () => {
+  // #3193: a Gateway before 2026.8.1 refuses `cwd` and `permissionMode`. Older CLIs print that on stderr, newer ones
+  // as JSON.
+  const refusal = (method: string, field: string) =>
+    `invalid sessions.${method} params: at root: unexpected property '${field}'`;
+  it.skipIf(process.platform === "win32").each([
+    {
+      via: "JSON",
+      reply: JSON.stringify({
+        ok: false,
+        error: { message: refusal("create", "cwd") },
+      }),
+      stream: "",
+      method: "create",
+    },
+    {
+      via: "stderr",
+      reply: `Gateway call failed: GatewayClientRequestError: ${refusal("create", "cwd")}`,
+      stream: ">&2",
+      method: "create",
+    },
+    {
+      via: "a resume",
+      reply: JSON.stringify({
+        ok: false,
+        error: { message: refusal("patch", "permissionMode") },
+      }),
+      stream: "",
+      method: "patch",
+      resumeId: "agent:main:cloudroom-1",
+    },
+  ])(
+    "asks for an update when the Gateway refuses the folder ($via), without a retry",
+    async ({ reply, stream, method, resumeId }) => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-openclaw-"));
+      try {
+        const command = path.join(dir, "openclaw");
+        await writeFile(
+          command,
+          `#!/bin/sh\necho "$3" >> "$0.log"\ncat ${stream} <<'EOF'\n${reply}\nEOF\nexit 1\n`,
+        );
+        await chmod(command, 0o755);
+        await expect(
+          OPENCLAW_ACP_DIALECT.openSession!({
+            command,
+            env: process.env,
+            cwd: dir,
+            fullAccess: false,
+            resumeId,
+          }),
+        ).rejects.toThrow("OpenClaw's Gateway is too old");
+        expect(await readFile(`${command}.log`, "utf8")).toBe(
+          `sessions.${method}\n`,
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // 2026.8.x takes the folder, access and effort, but not displayName; a model may refuse the effort. A CLI that
+  // exits without an answer refused nothing, though Node's error echoes every field it was sent.
+  const effort = `thinkingLevel "high" is not supported for openai/gpt-5 (use off|low)`;
+  const title = refusal("create", "displayName");
+  it.skipIf(process.platform === "win32").each([
+    {
+      via: "JSON",
+      field: "displayName",
+      stream: "",
+      reply: JSON.stringify({ ok: false, error: { message: title } }),
+    },
+    {
+      via: "stderr",
+      field: "displayName",
+      stream: ">&2",
+      reply: `Gateway call failed: GatewayClientRequestError: ${title}`,
+    },
+    {
+      via: "effort",
+      field: "thinkingLevel",
+      stream: "",
+      reply: JSON.stringify({ ok: false, error: { message: effort } }),
+    },
+    { via: "a silent exit", field: "displayName", stream: "", reply: "" },
+  ])(
+    "retries without a field only when the Gateway refuses it ($via)",
+    async ({ field, stream, reply }) => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-openclaw-"));
+      try {
+        const command = path.join(dir, "openclaw");
+        await writeFile(
+          command,
+          `#!/bin/sh\necho "$6" >> "$0.log"\ncase "$6" in *${field}*) cat ${stream} <<'EOF'\n${reply}\nEOF\nexit 1;; esac\necho '{"ok":true,"resolved":{"modelProvider":"openai","model":"gpt-5"}}'\n`,
+        );
+        await chmod(command, 0o755);
+        const opened = await OPENCLAW_ACP_DIALECT.openSession!({
+          command,
+          env: process.env,
+          cwd: dir,
+          fullAccess: false,
+          model: "openai/gpt-5",
+          reasoningLevel: "high",
+        }).then(
+          () => true,
+          (error: Error) => error.message,
+        );
+        const calls = (await readFile(`${command}.log`, "utf8"))
+          .trim()
+          .split("\n");
+        if (reply === "") {
+          expect(opened).toMatch(/^OpenClaw could not start the session: /);
+          expect(calls).toHaveLength(1);
+          return;
+        }
+        expect(opened).toBe(true);
+        expect(calls).toHaveLength(2);
+        const retry = JSON.parse(calls[1]!);
+        expect(retry).toMatchObject({ cwd: dir, permissionMode: "guarded" });
+        expect(retry).not.toHaveProperty(field);
+        expect(retry.thinkingLevel).toBe(
+          field === "thinkingLevel" ? undefined : "high",
+        );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("omp command results", () => {
@@ -218,6 +351,24 @@ describe("omp command results", () => {
       expect(result(fields)).toBeUndefined();
     },
   );
+});
+
+describe("omp limit errors (#3217)", () => {
+  const anthropic = `429 {"type":"error","error":{"type":"rate_limit_error","message":"Please try again later."}}`;
+  it.each([
+    [`${anthropic} retry-after-ms=1087000\n`, { resetsInMs: 1_087_000 }],
+    [anthropic, { resetsInMs: null }],
+    ["429 status code (no body)", { resetsInMs: null }],
+    [
+      "429 Rate limit reached for gpt-6 retry-after-ms=20000",
+      { resetsInMs: 20_000 },
+    ],
+    ["429 Too Many Requests", undefined],
+    [`${anthropic} is what Anthropic sends at its limit.`, undefined],
+    [`Anthropic sent ${anthropic}`, undefined],
+  ])("reads %j as %o", (reply, expected) => {
+    expect(OMP_ACP_DIALECT.limitError?.(reply)).toEqual(expected);
+  });
 });
 
 describe("OpenCode command results", () => {
@@ -415,11 +566,12 @@ describe("hermes dialect", () => {
         "hermes",
       ),
     ).toBeUndefined();
-    expect(
-      HERMES_ACP_DIALECT.formatTurnError?.(
-        "Internal error: admitted_turn_failed",
-      ),
-    ).toContain("Hermes's gateway failed to complete the turn");
+    // Points at Hermes's own log on every OS, never at credits (#3181).
+    const failed = HERMES_ACP_DIALECT.formatTurnError?.(
+      "Internal error: admitted_turn_failed",
+    );
+    expect(failed).toContain("Run 'hermes logs errors'");
+    expect(failed).not.toMatch(/~\/\.hermes|credit/i);
     expect(
       HERMES_ACP_DIALECT.formatTurnError?.(
         "Internal error: Gateway disconnected; turn outcome is unknown.",

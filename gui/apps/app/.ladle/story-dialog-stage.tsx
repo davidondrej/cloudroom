@@ -1,18 +1,17 @@
 import type { ReactNode } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 
-const noop = () => {};
-
-interface DialogStageProps {
+export function DialogStage({
+  className,
+  children,
+}: {
   className?: string;
   children: ReactNode;
-}
-
-export function DialogStage({ className, children }: DialogStageProps) {
+}) {
   return (
-    <DialogPrimitive.Root open onOpenChange={noop}>
+    <DialogPrimitive.Root open onOpenChange={() => {}}>
       <div
         className={cn(
           "relative grid w-full max-w-lg grid-cols-[minmax(0,1fr)] gap-4 rounded-lg border bg-background p-6 shadow-lg",

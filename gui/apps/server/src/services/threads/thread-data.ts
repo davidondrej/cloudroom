@@ -222,7 +222,7 @@ export function getTurnErrorText(
     .join(": ");
 }
 
-/** An open turn's silence warning (#977) or provider retry (#1853), while nothing has followed it. */
+/** A turn's start (#3202) or silence (#977) warning, or a provider retry (#1853), while nothing has followed it. */
 export function getOpenTurnWarning(
   db: DbConnection,
   threadId: string,
@@ -247,7 +247,8 @@ export function getOpenTurnWarning(
   if (event.type === "system/error" && event.data.code === "provider_reconnect")
     return `The provider is retrying: ${[event.data.message, event.data.detail].filter(Boolean).join(": ")}`;
   return event.type === "system/error" &&
-    event.data.code === "provider_turn_silent"
+    (event.data.code === "provider_turn_silent" ||
+      event.data.code === "provider_turn_start_timeout")
     ? event.data.message
     : null;
 }

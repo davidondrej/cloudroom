@@ -76,6 +76,7 @@ import {
 import {
   cloudCanRunHarness,
   useCloudroomAccount,
+  useMacAgentWarnings,
 } from "@/hooks/queries/cloudroom-queries";
 import {
   useHostProviderCliStatus,
@@ -366,9 +367,11 @@ function AntigravityCloudCell({
 function CloudLogin({
   provider,
   onOpenAntigravityCloud,
+  warning,
 }: {
   provider: ProviderInfo;
   onOpenAntigravityCloud: (mode: AntigravityCloudDialogMode) => void;
+  warning?: string;
 }) {
   if (provider.id === "acp-antigravity")
     return (
@@ -380,12 +383,29 @@ function CloudLogin({
   if (provider.id === "codex") return <CodexCloudLogin />;
   // Pi, opencode, Hermes, fx, and Devin have no Cloud sign-in: the Cloud reuses this Mac's login (ADR 0130).
   // Cursor (ADR 0161) and the rest can't run in Cloud.
-  return cloudCanRunHarness(provider.id) ? (
+  if (!cloudCanRunHarness(provider.id)) return MAC_ONLY;
+  if (warning) {
+    return (
+      <TooltipProvider delayDuration={250}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              role="img"
+              aria-label={warning}
+              className="flex items-center text-warning-text"
+            >
+              <Icon name="AlertTriangle" aria-hidden className="size-4" />
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-xs">{warning}</TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
+    );
+  }
+  return (
     <Check
       label={`${provider.displayName} runs in the Cloud with this ${COMPUTER}'s login`}
     />
-  ) : (
-    MAC_ONLY
   );
 }
 
@@ -798,10 +818,12 @@ interface ProviderRowProps {
   showCloud: boolean;
   state: SystemProviderState | undefined;
   status: ProviderCliStatus | undefined;
+  cloudWarning?: string;
 }
 
 function ProviderRow({
   canRemove,
+  cloudWarning,
   disabled,
   generalSettings,
   hostId,
@@ -884,6 +906,7 @@ function ProviderRow({
           <CloudLogin
             provider={provider}
             onOpenAntigravityCloud={onOpenAntigravityCloud}
+            warning={cloudWarning}
           />
         }
         auto={
@@ -1179,6 +1202,7 @@ export function ProvidersSettingsSection({
   }, [hostId, queryClient]);
   const hiddenInstallable = useInstallableProviders({ hostId }).data ?? [];
   const showCloud = useCloudroomAccount().data?.ready === true;
+  const macAgentWarnings = useMacAgentWarnings(showCloud).data ?? {};
   const [antigravityDialog, setAntigravityDialog] =
     useState<AntigravityCloudDialogMode | null>(null);
   const serverProviders: ProviderInfo[] = providersQuery.data ?? [];
@@ -1304,6 +1328,7 @@ export function ProvidersSettingsSection({
                 <ProviderRow
                   key={provider.id}
                   canRemove={providers.length > 1}
+                  cloudWarning={showCloud ? macAgentWarnings[provider.id] : undefined}
                   disabled={disabled}
                   generalSettings={generalSettings}
                   hostId={hostId}
@@ -1319,6 +1344,24 @@ export function ProvidersSettingsSection({
               ))}
             </SortableSettingsRowList>
           )}
+          {showCloud
+            ? providers
+                .filter((provider) => Boolean(macAgentWarnings[provider.id]))
+                .map((provider) => (
+                  <p
+                    key={`${provider.id}-cloud-warning`}
+                    role="status"
+                    className="mt-2 flex items-start gap-1.5 text-xs text-warning-text"
+                  >
+                    <Icon
+                      name="AlertTriangle"
+                      className="mt-px size-3.5 shrink-0"
+                      aria-hidden
+                    />
+                    <span>{macAgentWarnings[provider.id]}</span>
+                  </p>
+                ))
+            : null}
           {hostId === null || installable.length === 0 ? null : (
             <>
               <div className="mt-2.5 border-t border-border pb-2.5 pt-3 text-2xs font-medium uppercase tracking-wide text-muted-foreground">

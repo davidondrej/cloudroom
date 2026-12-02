@@ -169,3 +169,21 @@ it("keeps a user's /plan command reachable over the Plan action (#2156)", async 
     ]);
   });
 });
+
+it.each(["thread", "new-thread"] as const)(
+  "leaves /loop and /delete to Cloudroom's own rows in a %s composer, not the Loop action or a command",
+  async (commandScope) => {
+    mockPointer(false);
+    vi.mocked(sdk.projects.commands).mockResolvedValue({
+      commands: ["loop", "delete"].map((name) => ({ name, source: "command" as const, origin: "user" as const, description: "Mine", argumentHint: null })),
+    });
+    const loop = { text: "/loop ", command: { trigger: "/", name: "loop", trailingText: " " } } as const;
+    const { result } = renderHook(
+      () => useCommandSuggestions({ ...BASE_ARGS, commandScope, query: "loop", promptActions: [loop] }),
+      { wrapper: createQueryClientTestHarness().wrapper },
+    );
+    await waitFor(() => expect(vi.mocked(sdk.projects.commands)).toHaveBeenCalled());
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.catalog.filter(({ name }) => name === "loop" || name === "delete")).toEqual([]);
+  },
+);

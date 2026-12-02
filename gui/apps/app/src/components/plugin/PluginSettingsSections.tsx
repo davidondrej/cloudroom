@@ -6,14 +6,18 @@ import { PluginSlotMount } from "./PluginSlotMount";
 
 export function PluginSettingsSections({
   pluginId,
+  sectionId,
   showHeadings = true,
 }: {
   pluginId: string;
+  sectionId?: string;
   showHeadings?: boolean;
 }) {
   const { settingsSections } = usePluginSlots();
   const sections = settingsSections.filter(
-    (section) => section.pluginId === pluginId,
+    (section) =>
+      section.pluginId === pluginId &&
+      (sectionId === undefined || section.id === sectionId),
   );
   if (sections.length === 0) return null;
   return (

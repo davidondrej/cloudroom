@@ -1,6 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { DbQueryConnection } from "@cloudroom/db";
+import { eventIdTime, type DbQueryConnection } from "@cloudroom/db";
 import { sql } from "drizzle-orm";
 import type { ServerLogger } from "../../types.js";
 import type { TelemetryEvent, TelemetryService } from "./telemetry.js";
@@ -31,20 +31,30 @@ const zero = (): Totals => ({ input: 0, cached: 0, cache_write: 0, output: 0 });
  * Tokens Local threads used since the last send (the last 90 days the first time). A thread's totals only grow, so
  * its use is the change since its saved total, dated by the event and counted for the model of the prompt before
  * it. A drop means the agent restarted its count. A thread seen for the first time starts from its last total
- * before the window. Threads are picked by their newest event, since token events don't touch `updated_at`.
+ * before the window. Threads are picked by their newest event, since token events don't touch `updated_at`. After
+ * the first send, only threads with token events written since the last send are read: the rest keep their state.
  */
 export function localTokenUse(db: DbQueryConnection, state: TokenState | null, now = Date.now()): { use: TokenUsage[]; state: TokenState } {
   const from = state?.through ?? now - BACKFILL_DAYS * DAY_MS;
   const newest = (type: string) => sql`coalesce((SELECT max(e.sequence) FROM events AS e WHERE e.thread_id = t.id AND e.type = ${type}), 0)`;
   const before = (type: string) => sql`coalesce((SELECT e.sequence FROM events AS e WHERE e.thread_id = t.id AND e.type = ${type}
     AND e.created_at < ${from} ORDER BY e.sequence DESC LIMIT 1), 0)`;
+  const local = sql`t.execution_target = 'local' AND t.deleted_at IS NULL`;
+  // Event IDs start with the time they were written (ids.ts), so this finds new events without reading every thread.
+  // An hour early, in case the clock moved back.
+  const fresh = state === null ? sql`` : sql`AND t.id IN (SELECT e.thread_id FROM events AS e
+    WHERE e.id >= ${eventIdTime(from - HOUR_MS)} AND e.id < ${eventIdTime(now + HOUR_MS)}
+      AND e.type IN ('thread/tokenUsage/updated', 'client/turn/requested'))`;
   const threads = db.all<{ id: string; provider: string; child: number; seq: number; tokens: number; turns: number }>(sql`
     SELECT t.id AS id, t.provider_id AS provider, t.parent_thread_id IS NOT NULL AS child,
       max(${newest("thread/tokenUsage/updated")}, ${newest("client/turn/requested")}) AS seq,
       ${before("thread/tokenUsage/updated")} AS tokens, ${before("client/turn/requested")} AS turns
-    FROM threads AS t WHERE t.execution_target = 'local' AND t.deleted_at IS NULL
+    FROM threads AS t WHERE ${local} ${fresh}
   `);
   const use = new Map<string, TokenUsage>(), next: TokenState = { through: now, threads: {} };
+  if (state) for (const { id } of db.all<{ id: string }>(sql`SELECT t.id AS id FROM threads AS t WHERE ${local}`)) {
+    if (state.threads[id]) next.threads[id] = state.threads[id];
+  }
   for (const thread of threads) {
     const saved = state?.threads[thread.id], child = thread.child === 1;
     if (saved && thread.seq <= saved.seq) { next.threads[thread.id] = saved; continue; }

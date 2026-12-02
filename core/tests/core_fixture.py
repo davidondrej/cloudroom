@@ -1728,6 +1728,88 @@ for line in sys.stdin:
         self.assertEqual(self.status()["native_id"], forked)
         self.assertEqual((self.repo / (forked + ".requests")).read_text().splitlines(), ["corrected"])
 
+    def test_acp_rewind_restarts_with_prior_transcript(self):
+        home = self.root / "home"
+        log = self.root / "agy-prompts.jsonl"
+        fail_next = self.root / "fail-next-start"
+        (home / ".local" / "bin").mkdir(parents=True, exist_ok=True)
+        (home / ".gemini" / "antigravity-cli" / "conversations").mkdir(parents=True, exist_ok=True)
+        agy = home / ".local" / "bin" / "agy"
+        agy.write_text(f"""#!{sys.executable}
+import json, pathlib, sys, uuid
+fail = pathlib.Path({str(fail_next)!r})
+if fail.exists():
+    fail.unlink()
+    sys.exit(1)
+sid = str(uuid.uuid4())
+n = 0
+for line in sys.stdin:
+    ask = json.loads(line)
+    if "id" not in ask: continue
+    method = ask["method"]
+    if method == "initialize":
+        result = {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}
+    elif method == "session/new":
+        result = {{"sessionId": sid, "configOptions": []}}
+    elif method == "session/prompt":
+        n += 1
+        text = "".join(p.get("text", "") for p in ask["params"]["prompt"] if p.get("type") == "text")
+        open({str(log)!r}, "a").write(json.dumps({{"sid": sid, "text": text}}) + "\\n")
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"reply-{{n}}"}}}}}}}}), flush=True)
+        result = {{"stopReason": "end_turn"}}
+    else:
+        result = {{}}
+    print(json.dumps({{"jsonrpc": "2.0", "id": ask["id"], "result": result}}), flush=True)
+""")
+        agy.chmod(0o755)
+        self.start()
+        self.service.request("POST", "/v1/sessions", {"request_id": "agy1", "harness": "antigravity"}, 202)
+        sid = "cr_agy1"
+        state = lambda: self.service.session(sid)
+        until(lambda: state()["state"] == "idle", "antigravity start", 20)
+        self.assertTrue(state()["capabilities"]["rewind"])
+        original = state()["native_id"]
+        for req, text in [("t1", "first question"), ("t2", "second question")]:
+            self.service.request("POST", f"/v1/sessions/{sid}/prompts", {"request_id": req, "text": text}, 202)
+            until(lambda: state()["state"] == "idle" and state()["receipts"][req]["state"] == "completed", req, 20)
+        # Rewind before turn 2: fresh ACP session receives turn 1's transcript + edited turn 2.
+        self.service.request("POST", f"/v1/sessions/{sid}/rewind", {"request_id": "rw1", "before": "t2", "replacement": {"request_id": "t2_edit", "text": "edited second"}}, 202)
+        until(lambda: state()["state"] == "idle" and state()["receipts"].get("t2_edit", {}).get("state") == "completed", "acp rewind t2", 20)
+        second_native = state()["native_id"]
+        self.assertNotEqual(second_native, original)
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(entries[-1]["sid"], second_native)
+        self.assertIn("first question", entries[-1]["text"])
+        self.assertIn("reply-1", entries[-1]["text"])
+        self.assertIn("conversation-history.md", entries[-1]["text"])
+        self.assertIn("edited second", entries[-1]["text"])
+        self.assertNotIn("second question", entries[-1]["text"])
+        # Rewind before turn 1: fresh ACP session starts clean with no prior history note.
+        self.service.request("POST", f"/v1/sessions/{sid}/rewind", {"request_id": "rw2", "before": "t1", "replacement": {"request_id": "t1_edit", "text": "edited first"}}, 202)
+        until(lambda: state()["state"] == "idle" and state()["receipts"].get("t1_edit", {}).get("state") == "completed", "acp rewind t1", 20)
+        third_native = state()["native_id"]
+        self.assertNotIn(third_native, (original, second_native))
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(entries[-1]["sid"], third_native)
+        self.assertIn("edited first", entries[-1]["text"])
+        self.assertNotIn("conversation-history.md", entries[-1]["text"])
+        self.assertNotIn("first question", entries[-1]["text"])
+        # Unknown checkpoint fails cleanly without losing the session.
+        self.service.request("POST", f"/v1/sessions/{sid}/rewind", {"request_id": "rw_bad", "before": "no-such-turn", "replacement": {"request_id": "bad_edit", "text": "nope"}}, 202)
+        until(lambda: state()["state"] == "idle" and state()["receipts"].get("rw_bad", {}).get("state") == "failed", "bad checkpoint", 20)
+        self.assertEqual(state()["native_id"], third_native)
+        # Replacement crashing on start fails cleanly (idle + no orphan history file) and keeps the live session usable.
+        self.service.request("POST", f"/v1/sessions/{sid}/prompts", {"request_id": "t2_after", "text": "second after reset"}, 202)
+        until(lambda: state()["state"] == "idle" and state()["receipts"]["t2_after"]["state"] == "completed", "t2_after", 20)
+        fail_next.write_text("1")
+        self.service.request("POST", f"/v1/sessions/{sid}/rewind", {"request_id": "rw_crash", "before": "t2_after", "replacement": {"request_id": "crash_edit", "text": "never sent"}}, 202)
+        until(lambda: state()["state"] == "idle" and state()["receipts"].get("rw_crash", {}).get("state") == "failed", "crash on start", 20)
+        self.assertEqual(state()["native_id"], third_native)
+        self.assertFalse((self.repo / ".cloudroom" / "attachments" / "rw_crash").exists())
+        self.service.request("POST", f"/v1/sessions/{sid}/prompts", {"request_id": "t3_ok", "text": "still alive"}, 202)
+        until(lambda: state()["state"] == "idle" and state()["receipts"]["t3_ok"]["state"] == "completed", "after failed rewind", 20)
+        self.assertEqual(state()["native_id"], third_native)
+
     def test_reused_pid_never_kills_unrelated_process(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", self.env["CLOUDROOM_CODEX_BINARY"]],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

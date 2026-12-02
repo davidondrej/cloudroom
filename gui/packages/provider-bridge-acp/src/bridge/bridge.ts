@@ -406,7 +406,32 @@ function limitNotice(dialect: AcpDialect, text: string): string | null {
 }
 
 const isFullNotice = (dialect: AcpDialect, rest: string): boolean =>
-  dialect.limitNotices?.some((notice) => rest.startsWith(notice)) === true;
+  dialect.limitNotices?.some((notice) => rest.startsWith(notice)) === true &&
+  (dialect.limitError === undefined || dialect.limitError(rest) !== undefined);
+
+/** Reports the limit blocked until the reset its notice names, so provider-retry waits it out (#3217). */
+function emitLimitReset(session: AcpThreadSession, notice: string): void {
+  const resetsInMs = session.dialect.limitError?.(notice)?.resetsInMs;
+  const providerId = session.construction.providerId;
+  if (!resetsInMs || providerId === undefined) return;
+  const resetsAtMs = Date.now() + resetsInMs;
+  sendThreadDeltas(session.bbThreadId, [
+    {
+      kind: "provider.rateLimits",
+      rateLimits: {
+        providerId,
+        status: "blocked",
+        kind: "subscription-window",
+        windows: [
+          { providerKey: null, label: null, status: "blocked", resetsAtMs },
+        ],
+        reachedReason: null,
+        overageStatus: null,
+        overageReason: null,
+      },
+    },
+  ]);
+}
 
 /** Shows held-back reply chunks as they came. */
 function releaseHeld(session: AcpThreadSession, updates: unknown[]): void {
@@ -2973,6 +2998,7 @@ function runPrompts(
         const notice = limitNotice(session.dialect, held.text);
         if (stopReason === "end_turn" && !session.stopping && notice !== null && isFullNotice(session.dialect, notice)) {
           dropQueuedTurnInputs(session, "ACP turn ended at the plan's limit");
+          emitLimitReset(session, notice);
           emitSessionError(session, notice.trim(), 429);
           session.activePromptKind = null;
           return;
@@ -3353,6 +3379,7 @@ const acpProviderOptionsSchema = z
   .object({
     additionalWorkspaceWriteRoots: z.array(z.string()).optional(),
     acpDialect: z.string().min(1).optional(),
+    acpProviderId: z.string().min(1).optional(),
     parameterizedModelPicker: z.boolean().optional(),
     primaryModels: z.array(z.string().min(1)).optional(),
     reasoningProbePriorityModelIds: z.array(z.string().min(1)).optional(),
@@ -3542,6 +3569,9 @@ async function handleRequest(
           params.options.providerOptions,
         ),
         dialectId: decodeDialectId(params.options.providerOptions),
+        providerId: acpProviderOptionsSchema.parse(
+          params.options.providerOptions ?? {},
+        ).acpProviderId,
         cwd: params.cwd,
         dynamicTools: params.dynamicTools,
         options: {

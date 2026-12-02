@@ -192,6 +192,7 @@ const stallThreadStart = script?.stallThreadStart ?? false;
  * `turn/completed`, which this sends 100 ms later (#986).
  */
 const steerFindsEndedTurn = script?.steerFindsEndedTurn ?? false;
+const steerRefusalMessage = script?.steerRefusalMessage ?? null;
 const sigtermDelayMs = script?.sigtermDelayMs ?? 0;
 /**
  * `goalStatePath`: a JSON file of Goals by thread id, shared by every fake
@@ -546,14 +547,32 @@ async function handleRequest(message) {
       respond(id, {});
       return;
     }
+    case "review/start": {
+      // Like Codex 0.172: the response and every item use one turn ID, but
+      // turn/started announces another.
+      const reviewTurn = "turn-review-items";
+      respond(id, { turn: { id: reviewTurn, status: "inProgress", items: [] } });
+      const threadId = params.threadId;
+      const review = params.target?.instructions ?? "current changes";
+      notify("item/completed", { threadId, turnId: reviewTurn, item: { type: "enteredReviewMode", id: "rv-in", review } });
+      notify("turn/started", { threadId, turn: { id: "turn-review-announced", status: "inProgress" } });
+      notify("item/completed", { threadId, turnId: reviewTurn, item: { type: "exitedReviewMode", id: "rv-out", review: "Looks fine." } });
+      notify("item/completed", { threadId, turnId: reviewTurn, item: { type: "agentMessage", id: "rv-msg", text: "Looks fine." } });
+      notify("turn/completed", { threadId, turn: { id: reviewTurn, status: "completed", items: [] } });
+      return;
+    }
     case "turn/steer": {
-      if (!steerFindsEndedTurn) {
+      if (!steerFindsEndedTurn && steerRefusalMessage === null) {
         respond(id, {});
         return;
       }
       const endedTurnId = openTurnIdsByThreadId.get(params.threadId);
       openTurnIdsByThreadId.delete(params.threadId);
-      respondError(id, -32600, "no active turn to steer");
+      respondError(
+        id,
+        -32600,
+        steerRefusalMessage ?? "no active turn to steer",
+      );
       if (endedTurnId !== undefined) {
         setTimeout(() => {
           notify("turn/completed", {

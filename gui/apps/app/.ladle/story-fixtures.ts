@@ -1,12 +1,13 @@
 import { useState } from "react";
-import { reconcileReasoningLevel } from "@cloudroom/domain";
-import type {
-  Host,
-  ProjectSource,
-  ProviderInfo,
-  ReasoningLevel,
-  Thread,
-  WorkspaceStatus,
+import { EMPTY_ORDERED_MENTION_SUGGESTIONS } from "@cloudroom/client-core";
+import {
+  reconcileReasoningLevel,
+  type Host,
+  type ProjectSource,
+  type ProviderInfo,
+  type ReasoningLevel,
+  type Thread,
+  type WorkspaceStatus,
 } from "@cloudroom/domain";
 import type {
   ProviderCliKey,
@@ -16,20 +17,17 @@ import type {
   ProjectResponse,
   SystemEnvironmentProvider,
 } from "@cloudroom/server-contract";
-import { EMPTY_ORDERED_MENTION_SUGGESTIONS } from "@cloudroom/client-core";
 import {
-  makeEnvironment as makeEnvironmentFixture,
-  makeHost as makeHostFixture,
+  makeEnvironment as makeDomainEnvironment,
+  makeHost as makeDomainHost,
   makeProviderInfo,
-  makeThread as makeThreadFixture,
-  makeThreadListEntry as makeThreadListEntryFixture,
+  makeThread as makeDomainThread,
+  makeThreadListEntry as makeDomainThreadListEntry,
 } from "@cloudroom/test-helpers/domain-fixtures";
-import { makeProjectResponse } from "../src/test/fixtures/projects";
-import { getProviderIconInfo } from "../src/lib/provider-icon";
 import type { PickerOption } from "../src/components/pickers/OptionPicker";
-import type { ModelPickerOption } from "../src/components/pickers/model-picker-option";
 import type { ProjectSelectorOption } from "../src/components/pickers/ProjectSelector";
 import type { ReuseThreadOption } from "../src/components/pickers/ReuseEnvironmentPicker";
+import type { ModelPickerOption } from "../src/components/pickers/model-picker-option";
 import type { ExecutionControlsProps } from "../src/components/promptbox/ExecutionControls";
 import {
   INERT_TYPEAHEAD_COMMAND_CONFIG,
@@ -38,114 +36,91 @@ import {
   type TypeaheadConfig,
   type TypeaheadMentionConfig,
 } from "../src/components/promptbox/PromptBoxInternal";
+import { getProviderIconInfo } from "../src/lib/provider-icon";
+import { makeProjectResponse } from "../src/test/fixtures/projects";
 
 const noop = () => {};
 
-export const HOST_IDS = {
-  local: "host_local",
-  remote: "host_remote",
-} as const;
-
+export const HOST_IDS = { local: "host_local", remote: "host_remote" } as const;
 export const HOST_NAMES = {
-  local: "Michael's MacBook Pro",
-  remote: "michael-build-box",
+  local: "MacBook Pro",
+  remote: "dev-build-box",
 } as const;
-
 export const PROJECT_IDS = {
-  bb: "proj_bb",
+  bb: "proj_cloudroom",
   pierre: "proj_pierre",
   ingest: "proj_ingest_pipeline",
 } as const;
-
 export const PROJECT_NAMES = {
-  bb: "bb",
+  bb: "cloudroom",
   pierre: "pierre",
   ingest: "ingest-pipeline",
 } as const;
-
 export const BRANCH_NAMES = {
   default: "main",
   feature: "feat/sidebar-rail",
 } as const;
 
 export function makeTypeaheadConfig(
-  mentionOverrides: Partial<TypeaheadMentionConfig> = {},
-  commandOverrides: Partial<TypeaheadCommandConfig> = {},
+  mention: Partial<TypeaheadMentionConfig> = {},
+  command: Partial<TypeaheadCommandConfig> = {},
 ): TypeaheadConfig {
-  const mention: TypeaheadMentionConfig = {
-    results: EMPTY_ORDERED_MENTION_SUGGESTIONS,
-    isLoading: false,
-    isError: false,
-    onQueryChange: noop,
-    ...mentionOverrides,
-  };
   return {
-    mention,
-    command: {
-      ...INERT_TYPEAHEAD_COMMAND_CONFIG,
-      ...commandOverrides,
+    mention: {
+      results: EMPTY_ORDERED_MENTION_SUGGESTIONS,
+      isLoading: false,
+      isError: false,
+      onQueryChange: noop,
+      ...mention,
     },
+    command: { ...INERT_TYPEAHEAD_COMMAND_CONFIG, ...command },
   };
 }
 
 export function makeAttachmentsConfig(
   overrides: Partial<AttachmentsConfig> = {},
 ): AttachmentsConfig {
-  const base: AttachmentsConfig = {
+  return {
     items: [],
     projectId: PROJECT_IDS.bb,
     onAttachFiles: noop,
     onRemove: noop,
     isAttaching: false,
     error: null,
+    ...overrides,
   };
-  return { ...base, ...overrides };
 }
 
-function storyProviderIcon(providerId: string, glyph: string) {
-  return getProviderIconInfo("agent", providerId, {
-    logoUrl: null,
-    icon: { glyph },
-  })?.icon;
-}
+const iconFor = (id: string, glyph: string) =>
+  getProviderIconInfo("agent", id, { logoUrl: null, icon: { glyph } })?.icon;
 
-function makeStoryProvider(
+const providerFixture = (
   id: string,
   displayName: string,
   glyph: string,
-): ProviderInfo {
-  return makeProviderInfo({
-    id,
-    displayName,
-    logoUrl: null,
-    icon: { glyph },
-  });
-}
+): ProviderInfo =>
+  makeProviderInfo({ id, displayName, logoUrl: null, icon: { glyph } });
 
-const storyCodexProvider = makeStoryProvider("codex", "Codex", "Code");
-const storyClaudeCodeProvider = makeStoryProvider(
-  "claude-code",
-  "Claude Code",
-  "Brain",
-);
-const storyCursorProvider = makeStoryProvider("acp-cursor", "Cursor", "Zap");
-export const STORY_CLAUDE_CODE_PROVIDER_ID = storyClaudeCodeProvider.id;
-export const STORY_CURSOR_PROVIDER_ID = storyCursorProvider.id;
+const PROVIDERS_LIST: ProviderInfo[] = [
+  providerFixture("codex", "Codex", "Code"),
+  providerFixture("claude-code", "Claude Code", "Brain"),
+  providerFixture("acp-cursor", "Cursor", "Zap"),
+];
 
+export const STORY_CLAUDE_CODE_PROVIDER_ID = "claude-code";
+export const STORY_CURSOR_PROVIDER_ID = "acp-cursor";
 export const STORY_PROVIDERS_BY_ID: ReadonlyMap<string, ProviderInfo> = new Map(
-  [storyCodexProvider, storyClaudeCodeProvider, storyCursorProvider].map(
-    (provider) => [provider.id, provider],
-  ),
+  PROVIDERS_LIST.map((p) => [p.id, p]),
 );
 
 export const STORY_PROVIDER_OPTIONS: readonly PickerOption<string>[] = [
-  { value: "codex", label: "Codex", icon: storyProviderIcon("codex", "Code") },
+  { value: "codex", label: "Codex", icon: iconFor("codex", "Code") },
   {
     value: "claude-code",
     label: "Claude Code",
-    icon: storyProviderIcon("claude-code", "Sparkles"),
+    icon: iconFor("claude-code", "Sparkles"),
   },
-  { value: "pi", label: "Pi", icon: storyProviderIcon("pi", "Zap") },
+  { value: "pi", label: "Pi", icon: iconFor("pi", "Zap") },
 ];
 
 export const STORY_CODEX_MODELS: readonly PickerOption<string>[] = [
@@ -177,7 +152,7 @@ export const STORY_PI_REASONING: readonly PickerOption<ReasoningLevel>[] = [
   { value: "xhigh", label: "Extra High" },
 ];
 
-const STORY_PI_OPUS_REASONING: readonly PickerOption<ReasoningLevel>[] = [
+const PI_EXTENDED_REASONING: readonly PickerOption<ReasoningLevel>[] = [
   ...STORY_PI_REASONING,
   { value: "max", label: "Max" },
 ];
@@ -213,9 +188,7 @@ export const STORY_PI_MODELS: readonly (ModelPickerOption & {
     value: "openai/gpt-5.3-codex-spark",
     label: "GPT-5.3 Codex Spark",
     routeProviderId: "openai",
-    reasoningOptions: STORY_PI_REASONING.filter(
-      ({ value }) => value !== "none",
-    ),
+    reasoningOptions: STORY_PI_REASONING.filter((o) => o.value !== "none"),
   },
   {
     value: "openai-codex/gpt-5.3-codex-spark",
@@ -227,21 +200,19 @@ export const STORY_PI_MODELS: readonly (ModelPickerOption & {
     value: "anthropic/claude-haiku-4-5",
     label: "Claude Haiku 4.5",
     routeProviderId: "anthropic",
-    reasoningOptions: STORY_PI_REASONING.filter(
-      ({ value }) => value !== "xhigh",
-    ),
+    reasoningOptions: STORY_PI_REASONING.filter((o) => o.value !== "xhigh"),
   },
   {
     value: "anthropic/claude-opus-4-8",
     label: "Claude Opus 4.8",
     routeProviderId: "anthropic",
-    reasoningOptions: STORY_PI_OPUS_REASONING,
+    reasoningOptions: PI_EXTENDED_REASONING,
   },
   {
     value: "anthropic/claude-opus-4-7",
     label: "Claude Opus 4.7",
     routeProviderId: "anthropic",
-    reasoningOptions: STORY_PI_OPUS_REASONING,
+    reasoningOptions: PI_EXTENDED_REASONING,
   },
 ];
 
@@ -275,7 +246,7 @@ export const STORY_PROJECT_SOURCES: readonly ProjectSource[] = [
     projectId: PROJECT_IDS.bb,
     type: "local_path",
     hostId: HOST_IDS.local,
-    path: "/Users/michael/Projects/bb",
+    path: "/Users/dev/code/cloudroom",
     isDefault: true,
     createdAt: 0,
     updatedAt: 0,
@@ -285,7 +256,7 @@ export const STORY_PROJECT_SOURCES: readonly ProjectSource[] = [
     projectId: PROJECT_IDS.bb,
     type: "local_path",
     hostId: HOST_IDS.remote,
-    path: "/home/michael/bb",
+    path: "/home/dev/cloudroom",
     isDefault: false,
     createdAt: 0,
     updatedAt: 0,
@@ -297,13 +268,13 @@ export const STORY_BRANCH_OPTIONS: readonly string[] = [
   "release/1.2",
   "feat/sidebar-rail",
   "fix/timeline-pagination",
-  "bb/refactor-project-creation-thr_jj65bdsiwa",
+  "room/refactor-project-creation-thr_jj65bdsiwa",
 ];
 
 export const STORY_WORKTREE_OPTIONS: readonly ReuseThreadOption[] = [
   {
     environmentId: "env_review_flow",
-    branchName: "bb/review-flow-thr_4hge9xn14m",
+    branchName: "room/review-flow-thr_4hge9xn14m",
     name: null,
     path: null,
     environmentProviderId: "git-worktree",
@@ -314,7 +285,7 @@ export const STORY_WORKTREE_OPTIONS: readonly ReuseThreadOption[] = [
   },
   {
     environmentId: "env_timeline",
-    branchName: "bb/timeline-pagination-thr_qfk8ksbxkk",
+    branchName: "room/timeline-pagination-thr_qfk8ksbxkk",
     name: "Timeline workspace",
     path: null,
     environmentProviderId: "git-worktree",
@@ -322,65 +293,69 @@ export const STORY_WORKTREE_OPTIONS: readonly ReuseThreadOption[] = [
   },
 ];
 
+const envProvider = (
+  id: string,
+  displayName: string,
+  description: string,
+  icon: string,
+  pluginId: string,
+  requires: SystemEnvironmentProvider["requires"],
+): SystemEnvironmentProvider => ({
+  machineProviderId: null,
+  id,
+  displayName,
+  description,
+  icon,
+  logoUrl: null,
+  pluginId,
+  acceptsEmptyInputs: true,
+  machineAvailability: {},
+  availability: null,
+  requires,
+  inputs: null,
+});
+
 export const STORY_ENVIRONMENT_PROVIDERS: readonly SystemEnvironmentProvider[] =
   [
-    {
-      machineProviderId: null,
-      id: "project-checkout",
-      displayName: "Project checkout",
-      description: "Work in this project checkout.",
-      icon: "Laptop",
-      logoUrl: null,
-      pluginId: "environment-project-checkout",
-      acceptsEmptyInputs: true,
-      machineAvailability: {},
-      availability: null,
-      requires: {
+    envProvider(
+      "project-checkout",
+      "Project checkout",
+      "Work in this project checkout.",
+      "Laptop",
+      "environment-project-checkout",
+      {
         projectCheckout: true,
         gitCheckout: false,
         gitRemote: false,
         projectless: false,
       },
-      inputs: null,
-    },
-    {
-      machineProviderId: null,
-      id: "git-worktree",
-      displayName: "Worktree",
-      description: "Create an isolated Git worktree.",
-      icon: "FolderGit",
-      logoUrl: null,
-      pluginId: "environment-git-worktree",
-      acceptsEmptyInputs: true,
-      machineAvailability: {},
-      availability: null,
-      requires: {
+    ),
+    envProvider(
+      "git-worktree",
+      "Worktree",
+      "Create an isolated Git worktree.",
+      "FolderGit",
+      "environment-git-worktree",
+      {
         projectCheckout: true,
         gitCheckout: true,
         gitRemote: false,
         projectless: false,
       },
-      inputs: null,
-    },
-    {
-      machineProviderId: null,
-      id: "personal-workspace",
-      displayName: "Personal workspace",
-      description: "Create a personal directory without a project.",
-      icon: "Folder",
-      logoUrl: null,
-      pluginId: "environment-personal-workspace",
-      acceptsEmptyInputs: true,
-      machineAvailability: {},
-      availability: null,
-      requires: {
+    ),
+    envProvider(
+      "personal-workspace",
+      "Personal workspace",
+      "Create a personal directory without a project.",
+      "Folder",
+      "environment-personal-workspace",
+      {
         projectCheckout: false,
         gitCheckout: false,
         gitRemote: false,
         projectless: true,
       },
-      inputs: null,
-    },
+    ),
   ];
 
 export const STORY_PROJECTS: readonly ProjectSelectorOption[] = [
@@ -391,7 +366,7 @@ export const STORY_PROJECTS: readonly ProjectSelectorOption[] = [
 export function makeExecutionControlsProps(
   overrides: Partial<ExecutionControlsProps> = {},
 ): ExecutionControlsProps {
-  const base: ExecutionControlsProps = {
+  return {
     provider: {
       options: STORY_PROVIDER_OPTIONS,
       selectedId: "codex",
@@ -418,8 +393,8 @@ export function makeExecutionControlsProps(
       options: STORY_CODEX_REASONING,
       onChange: noop,
     },
+    ...overrides,
   };
-  return { ...base, ...overrides };
 }
 
 export function useInteractiveExecutionControls(
@@ -431,49 +406,58 @@ export function useInteractiveExecutionControls(
   const [model, setModel] = useState(base.model.selected);
   const [reasoning, setReasoning] = useState(base.reasoning.value);
   const [serviceTier, setServiceTier] = useState(base.serviceTier?.value);
-  const catalogForProvider = (id: string, selectedModel = model) => {
+
+  const catalogOf = (id: string, activeModel = model) => {
     if (id === base.provider.selectedId) {
       return {
         models: base.model.options,
-        moreModels: base.model.moreOptions,
+        more: base.model.moreOptions,
         reasoning: base.reasoning.options,
       };
     }
+    if (id === "claude-code") {
+      return {
+        models: STORY_CLAUDE_CODE_MODELS,
+        more: STORY_CLAUDE_CODE_MORE_MODELS,
+        reasoning: STORY_CLAUDE_REASONING,
+      };
+    }
+    if (id === "pi") {
+      const piModel = STORY_PI_MODELS.find((o) => o.value === activeModel);
+      return {
+        models: STORY_PI_MODELS,
+        more: [] as readonly ModelPickerOption[],
+        reasoning: piModel?.reasoningOptions ?? STORY_PI_REASONING,
+      };
+    }
     return {
-      models:
-        id === "claude-code"
-          ? STORY_CLAUDE_CODE_MODELS
-          : id === "pi"
-            ? STORY_PI_MODELS
-            : STORY_CODEX_MODELS,
-      moreModels: id === "claude-code" ? STORY_CLAUDE_CODE_MORE_MODELS : [],
-      reasoning:
-        id === "claude-code"
-          ? STORY_CLAUDE_REASONING
-          : id === "pi"
-            ? (STORY_PI_MODELS.find((option) => option.value === selectedModel)
-                ?.reasoningOptions ?? STORY_PI_REASONING)
-            : STORY_CODEX_REASONING,
+      models: STORY_CODEX_MODELS,
+      more: [] as readonly ModelPickerOption[],
+      reasoning: STORY_CODEX_REASONING,
     };
   };
-  const catalog = catalogForProvider(providerId);
+
+  const syncReasoning = (levels: readonly PickerOption<ReasoningLevel>[]) => {
+    if (levels.length === 0) return;
+    setReasoning((prev) =>
+      reconcileReasoningLevel(
+        prev,
+        levels.map((o) => o.value),
+      ),
+    );
+  };
+
+  const cat = catalogOf(providerId);
   return {
     ...base,
     provider: {
       ...base.provider,
       selectedId: providerId,
-      onChange: (id) => {
-        const next = catalogForProvider(id, "");
-        setProviderId(id);
+      onChange(nextId) {
+        const next = catalogOf(nextId, "");
+        setProviderId(nextId);
         setModel(next.models[0]?.value ?? "");
-        if (next.reasoning.length > 0) {
-          setReasoning((current) =>
-            reconcileReasoningLevel(
-              current,
-              next.reasoning.map((option) => option.value),
-            ),
-          );
-        }
+        syncReasoning(next.reasoning);
         setServiceTier(undefined);
       },
     },
@@ -481,24 +465,16 @@ export function useInteractiveExecutionControls(
       ...base.model,
       active: { model },
       selected: model,
-      options: catalog.models,
-      moreOptions: catalog.moreModels,
-      onChange: (value) => {
-        setModel(value);
-        const next = catalogForProvider(providerId, value);
-        if (next.reasoning.length > 0) {
-          setReasoning((current) =>
-            reconcileReasoningLevel(
-              current,
-              next.reasoning.map((option) => option.value),
-            ),
-          );
-        }
+      options: cat.models,
+      moreOptions: cat.more,
+      onChange(nextModel) {
+        setModel(nextModel);
+        syncReasoning(catalogOf(providerId, nextModel).reasoning);
       },
     },
     reasoning: {
       value: reasoning,
-      options: catalog.reasoning,
+      options: cat.reasoning,
       onChange: setReasoning,
     },
     ...(base.serviceTier
@@ -514,8 +490,8 @@ export function useInteractiveExecutionControls(
   };
 }
 
-export function makeThread(overrides: Partial<Thread> = {}): Thread {
-  return makeThreadFixture({
+export const makeThread = (overrides: Partial<Thread> = {}): Thread =>
+  makeDomainThread({
     id: "thr_demo",
     projectId: PROJECT_IDS.bb,
     environmentId: "env_demo",
@@ -523,74 +499,73 @@ export function makeThread(overrides: Partial<Thread> = {}): Thread {
     titleFallback: "Audit recurring permission failures",
     ...overrides,
   });
-}
 
-export function makeThreadListEntry(
-  overrides: Parameters<typeof makeThreadListEntryFixture>[0] = {},
-) {
-  return makeThreadListEntryFixture({
+export const makeThreadListEntry = (
+  overrides: Parameters<typeof makeDomainThreadListEntry>[0] = {},
+) =>
+  makeDomainThreadListEntry({
     id: "thr_demo",
     projectId: PROJECT_IDS.bb,
     title: "Audit recurring permission failures",
     titleFallback: "Audit recurring permission failures",
     ...overrides,
   });
-}
 
-export function makeProject(
+export const makeProject = (
   overrides: Partial<ProjectResponse> = {},
-): ProjectResponse {
-  return makeProjectResponse({
+): ProjectResponse =>
+  makeProjectResponse({
     id: PROJECT_IDS.bb,
     name: PROJECT_NAMES.bb,
     createdAt: 1,
     updatedAt: 2,
     ...overrides,
   });
-}
 
-export function makeHost(overrides: Partial<Host> = {}): Host {
-  return makeHostFixture({
+export const makeHost = (overrides: Partial<Host> = {}): Host =>
+  makeDomainHost({
     id: HOST_IDS.local,
     name: HOST_NAMES.local,
     lastSeenAt: 100,
     updatedAt: 100,
     ...overrides,
   });
-}
+
+const CLI_META: Record<
+  string,
+  { displayName: string; executableName: string; npmPackageName: string | null }
+> = {
+  codex: {
+    displayName: "Codex",
+    executableName: "codex",
+    npmPackageName: "@openai/codex",
+  },
+  "claude-code": {
+    displayName: "Claude Code",
+    executableName: "claude",
+    npmPackageName: "@anthropic-ai/claude-code",
+  },
+};
 
 export function makeProviderCliStatus(
   provider: ProviderCliKey,
   overrides: Partial<ProviderCliStatus> = {},
 ): ProviderCliStatus {
-  const identity =
-    provider === "codex"
-      ? {
-          displayName: "Codex",
-          executableName: "codex",
-          npmPackageName: "@openai/codex",
-        }
-      : provider === "claude-code"
-        ? {
-            displayName: "Claude Code",
-            executableName: "claude",
-            npmPackageName: "@anthropic-ai/claude-code",
-          }
-        : {
-            displayName: "Cursor",
-            executableName: "agent",
-            npmPackageName: null,
-          };
+  const meta = CLI_META[provider] ?? {
+    displayName: "Cursor",
+    executableName: "agent",
+    npmPackageName: null,
+  };
   return {
-    displayName: identity.displayName,
-    executableName: identity.executableName,
-    executablePath: `/usr/local/bin/${identity.executableName}`,
+    displayName: meta.displayName,
+    executableName: meta.executableName,
+    executablePath: `/usr/local/bin/${meta.executableName}`,
     installed: true,
     installSource: "npmGlobal",
     currentVersion: "1.0.0",
     latestVersion: "1.0.0",
     minimumSupportedVersion: null,
-    npmPackageName: identity.npmPackageName,
+    npmPackageName: meta.npmPackageName,
     npmGlobalPackageVersion: null,
     installAction: null,
     needsUpdate: false,
@@ -599,26 +574,25 @@ export function makeProviderCliStatus(
   };
 }
 
-export function makeEnvironment(
-  overrides: Parameters<typeof makeEnvironmentFixture>[0] = {},
-) {
-  return makeEnvironmentFixture({
+export const makeEnvironment = (
+  overrides: Parameters<typeof makeDomainEnvironment>[0] = {},
+) =>
+  makeDomainEnvironment({
     id: "env_demo",
     projectId: PROJECT_IDS.bb,
     hostId: HOST_IDS.local,
-    path: "/Users/michael/Projects/bb",
+    path: "/Users/dev/code/cloudroom",
     branchName: BRANCH_NAMES.feature,
     baseBranch: BRANCH_NAMES.default,
     defaultBranch: BRANCH_NAMES.default,
     updatedAt: 100,
     ...overrides,
   });
-}
 
 export function makeWorkspaceStatus(
   overrides: Partial<WorkspaceStatus> = {},
 ): WorkspaceStatus {
-  const base: WorkspaceStatus = {
+  return {
     workingTree: {
       hasUncommittedChanges: false,
       state: "clean",
@@ -648,6 +622,6 @@ export function makeWorkspaceStatus(
       lineStatsComplete: true,
       files: [],
     },
+    ...overrides,
   };
-  return { ...base, ...overrides };
 }

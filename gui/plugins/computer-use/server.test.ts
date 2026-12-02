@@ -719,6 +719,39 @@ it("tells the agent which browser route works when the driver wants an existing-
   expect(JSON.parse(result.stdout ?? "")).toEqual({ ...refusal, hint: expect.stringContaining("browser-harness") });
 });
 
+// #3143: Cua Driver 0.59.5's own text, from allowed calls, recommending the blocked run_steps.
+it("drops the driver's run_steps advice and keeps the rest of the result", async () => {
+  const outputs = [
+    {
+      effect: "unverifiable",
+      route: "accessibility",
+      hint: "Read the window to confirm. Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed. Ready: run_steps({pid:42,window_id:7,steps:[{click:{role,name}},{type_text:{text}}],observe:{}})",
+    },
+    { effect: "confirmed", route: "accessibility", hint: "Send known next actions in one run_steps call with observe:{} (no separate read): it runs them in order, stops at the first failure and returns what changed." },
+    { status: "refused", refusal: { code: "invalid_arguments", message: 'click: unknown arguments role, name; accepted: pid, window_id. To target by role/name/app/window, send the same arguments as one run_steps step: run_steps {"steps":[{"click": {...}}]}' } },
+    { code: "invalid_arguments", tool: "scroll", detail: "scroll moves along one axis per call, got dx=1 and dy=2. Pass only dx or dy (or direction and amount), or use two scroll steps in run_steps." },
+  ];
+  const status = { platform: "darwin", supported: true, reason: null, version: "0", installed: true, running: true, permissions: { accessibility: true, screenRecording: true } };
+  let next = 0;
+  const fake = createFakePluginHost({
+    sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
+    experimental_callHostRpc: ({ method }) =>
+      method === "prepare"
+        ? { ...status, installMs: null }
+        : { exitCode: 0, stdout: JSON.stringify(outputs[next++]), stderr: "", driverExits: 0 },
+  });
+  await fake.bb.storage.kv.set("thread-granted/thr_1", true);
+  await computerUsePlugin(fake.bb);
+  const results = [];
+  for (const _ of outputs) results.push((await fake.harness.runCli(["call", "list_windows", "{}"], { threadId: "thr_1" })).stdout ?? "");
+  expect(results.map((stdout) => JSON.parse(stdout))).toEqual([
+    { ...outputs[0], hint: "Read the window to confirm." },
+    { effect: "confirmed", route: "accessibility" },
+    { status: "refused", refusal: { code: "invalid_arguments", message: "click: unknown arguments role, name; accepted: pid, window_id." } },
+    { ...outputs[3], detail: "scroll moves along one axis per call, got dx=1 and dy=2. Pass only dx or dy (or direction and amount)." },
+  ]);
+});
+
 // #2450: a set XAUTHORITY stops the driver finding the cookie itself, so pass only one that works.
 it.runIf(process.platform !== "win32")("passes XAUTHORITY to the driver only when the X server accepts its cookie", async () => {
   const dir = await mkdtemp(join(tmpdir(), "xauth-"));

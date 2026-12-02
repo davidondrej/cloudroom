@@ -42,6 +42,12 @@ export interface LoopTemplatesState {
     projectIds: string[],
     target: LoopTarget,
   ) => Promise<void>;
+  /** Creates several templates on one project in a single batch with one summary toast and refresh. */
+  onAddMany?: (
+    templates: readonly LoopTemplate[],
+    projectId: string,
+    target: LoopTarget,
+  ) => Promise<void>;
   /** True on the Free plan: defaults templates to Local so scheduled runs don't burn the 10/month Cloud cap. */
   freePlan?: boolean;
   /** Each template's rough share of the weekly Claude or Codex limit, by template ID. Templates it can't price are missing. */
@@ -341,7 +347,7 @@ function TemplateRepoPicker({
 }
 
 // What a run does beyond reporting, read from the prompt so it can't drift from it.
-function templateAction(template: LoopTemplate): string | null {
+export function templateAction(template: LoopTemplate): string | null {
   if (template.prompt.includes("gh pr create")) return "Opens PR";
   if (template.prompt.includes("gh pr review")) return "Reviews PRs";
   return null;

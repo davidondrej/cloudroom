@@ -1,13 +1,16 @@
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
-import { cloudroomThreads, createThread } from "@cloudroom/db";
+import { cloudroomThreads, createQueuedThreadMessage, createThread } from "@cloudroom/db";
+import { DIRECTOR_PLUGIN_ID } from "@cloudroom/domain";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { binding, commands } from "../../src/services/cloudroom/store.js";
+import { onDaemonSocketClose, onDaemonSocketOpen } from "../../src/ws/daemon-protocol.js";
+import { registerTestHostRpcCapture } from "../helpers/commands.js";
 import { withTestHarness } from "../helpers/test-app.js";
-import { seedHostSession, seedProjectWithSource, seedThread } from "../helpers/seed.js";
+import { seedEnvironment, seedHost, seedHostSession, seedProjectWithSource, seedSession, seedThread, seedThreadRuntimeState } from "../helpers/seed.js";
 
 type Internals = {
-  rt: { me(): Promise<string>; host: { tellLocal: (...args: unknown[]) => Promise<string> } };
+  rt: { me(): Promise<string>; host: { tellLocal: (...args: unknown[]) => Promise<{ state: string; status?: string }> } };
   sandboxes: { call(body: { action?: string; thread?: string }, path?: string): Promise<unknown> };
   children: {
     threadRequest(parent: unknown, client: unknown, record: unknown): Promise<void>;
@@ -18,6 +21,7 @@ type Internals = {
 
 const LIMITED = /only the API keys picked for its Cloud loop/;
 const UNCONFIRMED = /couldn't confirm this sandbox's API keys/;
+const GONE = /No Local or Cloud thread of this user has this ID on the computers that answered\. A Local thread on another computer that is off/;
 
 it("reaches this computer's threads for a Cloud sandbox only with confirmed keys and as Thread access allows (ADR 0286, 0342)", async () => {
   await withTestHarness(async (harness) => {
@@ -32,7 +36,8 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       if (row === "offline") throw new Error("offline");
       return row;
     };
-    const tellLocal = vi.fn(async () => "queued");
+    const realTellLocal = service.rt.host.tellLocal.bind(service.rt.host);
+    const tellLocal = vi.fn(async () => ({ state: "queued" }));
     service.rt.host.tellLocal = tellLocal;
     await service.rt.me();
     try {
@@ -118,9 +123,9 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(new Set(asked)).toEqual(new Set([run.id]));
 
       // Nor reads one: not one in a sandbox of its own, nor a shared subagent another account left on this computer.
-      expect(await read(other.id)).toEqual({ error: expect.stringMatching(/No Local or Cloud thread/) });
+      expect(await read(other.id)).toEqual({ error: expect.stringMatching(GONE) });
       harness.db.update(cloudroomThreads).set({ accountId: "another-account" }).where(eq(cloudroomThreads.threadId, sibling.id)).run();
-      expect(await read(sibling.id)).toEqual({ error: expect.stringMatching(/No Local or Cloud thread/) });
+      expect(await read(sibling.id)).toEqual({ error: expect.stringMatching(GONE) });
 
       // A message sent again under its request ID is delivered once and answered the same.
       tellLocal.mockClear();
@@ -142,6 +147,39 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       row = { secrets: ["SENTRY_TOKEN"], found: true };
       expect(await up({ action: "read", thread: local.id })).toEqual({ error: expect.stringMatching(LIMITED) });
       expect(await up({ action: "tell", thread: local.id, text: "done" })).toMatchObject({ output: { id: local.id } });
+
+      // The user's Cloud Director thread reads and tells Local threads even when general Thread access is off,
+      // while still refusing restricted-secret sandboxes (ADR 20261201-155723).
+      const dir = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "idle", visibility: "hidden", originPluginId: DIRECTOR_PLUGIN_ID });
+      harness.db.insert(cloudroomThreads).values({ threadId: dir.id, coreUrl: `sandbox:${dir.id}`, sessionId: "cr_dir", nativeId: "native", startRequestId: "start_dir", model: "test-model", reasoning: "medium" }).run();
+      const askDir = async (data: object) => {
+        sequence += 1;
+        await service.children.threadRequest(binding(harness.db, dir.id), client, { kind: "thread_request", sequence, timestamp_ms: Date.now(), data: { id: `thread_${sequence}`, ...data } });
+        return answers.pop();
+      };
+      level = "off"; row = { secrets: null, found: true };
+      expect(await askDir({ action: "read", thread: local.id })).toMatchObject({ output: { id: local.id } });
+      expect(await askDir({ action: "tell", thread: local.id, text: "continue" })).toMatchObject({ output: { id: local.id, state: "queued" } });
+      row = { secrets: ["SENTRY_TOKEN"], found: true };
+      expect(await askDir({ action: "read", thread: local.id })).toEqual({ error: expect.stringMatching(LIMITED) });
+
+      // A tell to a Local thread says what really happened there, not always "Sent" (#3184).
+      service.rt.host.tellLocal = realTellLocal; level = "full"; row = { secrets: null, found: true };
+      const m5 = seedHost(harness.deps, { name: "M5" });
+      const env = seedEnvironment(harness.deps, { hostId: m5.id, projectId: project.id, path: "/tmp/m5" });
+      const [held, offline] = [1, 2].map((n) => {
+        const thread = seedThread(harness.deps, { projectId: project.id, environmentId: env.id });
+        seedThreadRuntimeState(harness.deps, { threadId: thread.id, environmentId: env.id, providerThreadId: `provider-${n}` });
+        return thread;
+      });
+      // Held for a person by the repeated-message guard (checked once its machine is on): it never goes by itself.
+      const session = seedSession(harness.deps, m5.id);
+      onDaemonSocketOpen(harness.deps, { hostId: m5.id, sessionId: session.id, socket: registerTestHostRpcCapture(harness.deps, { hostId: m5.id, sessionId: session.id }) });
+      createQueuedThreadMessage(harness.db, harness.hub, { threadId: held.id, senderThreadId: run.id, content: [{ type: "text", text: "run room-cli mac", mentions: [] }], model: "gpt-5", reasoningLevel: "medium", permissionMode: "full", serviceTier: "default", waitingOn: { kind: "repeated-message" }, sendAt: null, payload: { kind: "inline" }, systemNotice: null });
+      expect(await tell(held.id)).toMatchObject({ output: { state: "queued", note: expect.stringMatching(/^Held: .*someone must send or cancel it/) } });
+      // Its machine is off: queued, and why.
+      onDaemonSocketClose(harness.deps, session.id);
+      expect(await tell(offline.id)).toMatchObject({ output: { state: "queued", note: expect.stringMatching(/^Queued on the user's computer, not delivered yet: the "M5" host is not ready\./) } });
     } finally { service.stop(); }
   });
 }, 30_000);

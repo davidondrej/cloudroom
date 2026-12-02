@@ -18,7 +18,6 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -172,8 +171,43 @@ fn tail(path: &str) -> String {
     }
 }
 
+/// Whether a server holds `path`, without ever blocking (#3226): `Some(true)` when it accepted, `Some(false)` when its
+/// accept queue is full (busy but live, never replaced), `None` when nothing listens there.
+#[cfg(target_os = "linux")]
+fn probe(path: &str) -> Option<bool> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn connect(fd: i32, address: *const u8, length: u32) -> i32;
+    }
+    // AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, and a sockaddr_un: a 2-byte family, then the path.
+    let (path, mut address) = (path.as_bytes(), [0u8; 110]);
+    if path.len() >= 108 {
+        return None;
+    }
+    address[..2].copy_from_slice(&1u16.to_ne_bytes());
+    address[2..2 + path.len()].copy_from_slice(path);
+    let fd = unsafe { socket(1, 1 | 0o4000 | 0o2000000, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let _close = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { connect(fd, address.as_ptr(), address.len() as u32) } == 0 {
+        return Some(true);
+    }
+    // EAGAIN or EINPROGRESS.
+    let code = std::io::Error::last_os_error().raw_os_error();
+    matches!(code, Some(11 | 115)).then_some(false)
+}
+#[cfg(not(target_os = "linux"))]
+fn probe(path: &str) -> Option<bool> {
+    std::os::unix::net::UnixStream::connect(path)
+        .ok()
+        .map(|_| true)
+}
+
 fn listening(path: &str) -> bool {
-    UnixStream::connect(path).is_ok()
+    probe(path).is_some()
 }
 
 /// Whether `pid_file` names a live process started as `program`. A resume keeps /tmp but not processes, so a saved
@@ -186,8 +220,9 @@ fn alive(pid_file: &str, program: &str) -> bool {
         .is_some_and(|cmdline| cmdline.split(|&byte| byte == 0).next() == Some(program.as_bytes()))
 }
 
-/// Starts the virtual screen, the accessibility bus and the driver, once.
-fn ensure_desktop() -> Result<String, Error> {
+/// Starts the virtual screen, the accessibility bus and the driver, once. Returns the driver's socket, and false when
+/// its accept queue is full.
+fn ensure_desktop() -> Result<(String, bool), Error> {
     if !Path::new(DRIVER).exists() {
         return Err("Computer use is not installed on this machine (no Cua Driver).".into());
     }
@@ -238,12 +273,30 @@ fn ensure_desktop() -> Result<String, Error> {
         std::fs::write(&atspi, pid.to_string())?;
     }
     let socket = format!("{STATE}/driver.sock");
-    if !listening(&socket) {
-        let _ = std::fs::remove_file(&socket);
-        let driver = detach(DRIVER, &["serve", "--socket", &socket], "driver")?;
-        wait_for("Cua Driver", driver, "driver", || listening(&socket))?;
+    let pid_file = format!("{STATE}/driver.pid");
+    let start = Instant::now();
+    loop {
+        if let Some(ready) = probe(&socket) {
+            return Ok((socket, ready));
+        }
+        // An earlier command's driver can still be starting. It holds the socket's lock, so a second one would refuse
+        // to start (#3226): wait for it instead, until 30 s after its launch, and keep its log.
+        if !alive(&pid_file, DRIVER) {
+            break;
+        }
+        let age = std::fs::metadata(&pid_file)?.modified()?.elapsed();
+        if age.unwrap_or_default().max(start.elapsed()) >= Duration::from_secs(30) {
+            let (pid, log) = (std::fs::read_to_string(&pid_file)?, "driver.log");
+            let (pid, tail) = (pid.trim(), tail(&format!("{STATE}/{log}")));
+            return Err(format!("Cua Driver still isn't ready 30 s after it started (pid {pid}). Last lines of {STATE}/{log}:\n{tail}").into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    Ok(socket)
+    let _ = std::fs::remove_file(&socket);
+    let driver = detach(DRIVER, &["serve", "--socket", &socket], "driver")?;
+    std::fs::write(&pid_file, driver.id().to_string())?;
+    wait_for("Cua Driver", driver, "driver", || listening(&socket))?;
+    Ok((socket, true))
 }
 
 /// One `room-cli computer-use call`, for product diagnostics. Never screen content or typed text.
@@ -362,27 +415,26 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
         );
     }
     let app = target(&args);
-    let socket = match ensure_desktop() {
+    // A driver whose queue stays full, or a client that hangs, fails retryably instead of blocking (#3226).
+    let busy = |why: &str| format!("Cua Driver is busy: {why}. Try again in a few seconds.");
+    let failure = match ensure_desktop() {
+        Ok((socket, true)) => Ok(socket),
+        Ok((_, false)) => Err(("driver_busy", busy("its queue of calls is full").into())),
+        Err(error) => Err(("desktop_unavailable", error)),
+    };
+    let socket = match failure {
         Ok(socket) => socket,
-        Err(error) => {
-            let failure = json!({"error":"desktop_unavailable"}).to_string();
+        Err((code, error)) => {
+            let failure = json!({ "error": code }).to_string();
             report(tool, app, failure.as_bytes(), 1, started).await;
             return Err(error);
         }
     };
-    let run = |args: &serde_json::Map<String, Value>, stderr: Stdio| {
-        desktop_env(&mut Command::new(DRIVER))
-            .args([
-                "call",
-                "--socket",
-                &socket,
-                tool,
-                &Value::Object(args.clone()).to_string(),
-            ])
-            .stderr(stderr)
-            .output()
+    let Some(output) = run(&socket, tool, &args, Stdio::inherit()).await? else {
+        let failure = json!({"error":"driver_busy"}).to_string();
+        report(tool, app, failure.as_bytes(), 1, started).await;
+        return Err(busy("no answer within 10 minutes").into());
     };
-    let output = run(&args, Stdio::inherit())?;
     let code = output.status.code().unwrap_or(1);
     let (mut stdout, mut exit) = (output.stdout.clone(), code);
     // X11 can't capture a hidden, minimized, off-screen or resizing window (#833). Keep its tree and say how to fix it.
@@ -390,7 +442,7 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
         args.insert("include_screenshot".into(), false.into());
         args.remove("screenshot_out_file");
         // A failed retry's own error is dropped: the first one is what the caller sees.
-        if let Ok(retry) = run(&args, Stdio::piped())
+        if let Ok(Some(retry)) = run(&socket, tool, &args, Stdio::piped()).await
             && retry.status.success()
             && let Ok(Value::Object(mut state)) = serde_json::from_slice(&retry.stdout)
         {
@@ -404,6 +456,51 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
     // Diagnostics still see the failed capture.
     report(tool, app, &output.stdout, code, started).await;
     Ok(exit)
+}
+
+/// Runs one `cua-driver call`. `None` when it doesn't answer within 10 minutes, well above the driver's longest own
+/// budget (120 s for an accessibility walk); then it and the copy of itself it forks are stopped (#3226).
+async fn run(
+    socket: &str,
+    tool: &str,
+    args: &serde_json::Map<String, Value>,
+    stderr: Stdio,
+) -> std::io::Result<Option<std::process::Output>> {
+    let mut command = Command::new(DRIVER);
+    desktop_env(&mut command)
+        .args([
+            "call",
+            "--socket",
+            socket,
+            tool,
+            &Value::Object(args.clone()).to_string(),
+        ])
+        .stderr(stderr);
+    let client = tokio::process::Command::from(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = client.id();
+    // Pinned here, so the client still runs in the expiry branch below.
+    let mut wait = std::pin::pin!(client.wait_with_output());
+    let Ok(output) = tokio::time::timeout(Duration::from_secs(600), &mut wait).await else {
+        // Stop the forked copy while its parent is still known, then the client.
+        if let Some(pid) = pid.filter(|&pid| pid > 1) {
+            let copy = format!("PPid:\t{pid}\n");
+            for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+                let status = std::fs::read_to_string(entry.path().join("status"));
+                if status.is_ok_and(|status| status.contains(&copy))
+                    && let Some(id) = entry.file_name().to_str().and_then(|id| id.parse().ok())
+                {
+                    crate::runtime::linux::terminate(id);
+                }
+            }
+            crate::runtime::linux::terminate(pid);
+        }
+        return Ok(None);
+    };
+    output.map(Some)
 }
 
 /// Whether every capture backend failed on X11's GetImage Match error, which a hidden, minimized, off-screen or
@@ -445,7 +542,7 @@ pub async fn cli(args: &[String]) -> Result<i32, Error> {
             Ok(0)
         }
         Some("start") => {
-            let socket = ensure_desktop()?;
+            let (socket, _) = ensure_desktop()?;
             // A running driver keeps an ended label, and only start_session revives it (#1597). Idempotent; on
             // failure or after 5 s (a wedged driver), `start` still succeeds as before. No pipes, so a forked copy
             // of `cua-driver call` can't hold `start` open; the unreaped child's PID is safe to kill.
@@ -501,6 +598,8 @@ pub async fn cli(args: &[String]) -> Result<i32, Error> {
             Ok(desktop_env(&mut command).status()?.code().unwrap_or(1))
         }
         Some("call") => call(args.get(1).ok_or(USAGE)?, args.get(2)).await,
+        // This screen needs no setup. The browser setup hint comes from the user's computer, so it runs there (#3183).
+        Some("setup") => Ok(crate::mac::cli(&[&["computer-use".to_owned()], args].concat()).await?),
         _ => Err(USAGE.into()),
     }
 }

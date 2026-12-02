@@ -36,7 +36,14 @@ Before your first browser task, read the full guide: `browser-harness skill`. It
   - If a site blocks the sandbox browser (bot check, CAPTCHA, or 403), stop retrying.
   - Offer to run the script in their computer's browser instead.
   - With their OK, pipe the same script to `room-cli mac run --write --stdin 'browser-harness'`. Their browser may ask them to click Allow once; tell them.
+  - If remote debugging or macOS Full Disk Access is off on their computer, run `room-cli mac computer-use setup --browser` to show the one-click setup card right in chat, then retry.
   - When you're done, close the tabs you opened with `close_tab()`. An open page keeps drawing on the CPU and uses the user's plan hours.
+
+## Hybrid workflow
+
+- Use `browser-harness` only for steps with no CLI or API, then switch back to CLI or SSH.
+- If a site hits a login wall or 2FA, mark the tab for the user (`mark_tab(tab, "handoff")`) and finish unblocked work while they sign in.
+- If a web build, deploy, or DNS check takes minutes, schedule `room-cli wake` and end your turn instead of polling in a loop.
 
 ## Rules
 

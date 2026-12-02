@@ -4,7 +4,7 @@ import ReactMarkdown, {
   type Options,
   type UrlTransform,
 } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import remarkGfm from "@/components/ui/markdown-gfm";
 
 const ALLOWED_ELEMENTS = [
   "a",

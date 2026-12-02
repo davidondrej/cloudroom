@@ -47,6 +47,7 @@ function TypeaheadMenuIsland({
   fastMode,
   modelShortcuts,
   locationCommands,
+  appCommands,
 }: InnerIslandProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const promptTypeahead = usePromptTypeahead({
@@ -59,6 +60,7 @@ function TypeaheadMenuIsland({
     fastMode,
     modelShortcuts,
     locationCommands,
+    appCommands,
   });
 
   const bridgeTarget = {

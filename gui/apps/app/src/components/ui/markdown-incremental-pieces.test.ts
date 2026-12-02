@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import type { Root } from "mdast";
 import remarkDirective from "./markdown-directive";
-import remarkGfm from "remark-gfm";
+import remarkGfm from "./markdown-gfm";
 import { describe, expect, it } from "vitest";
 import { STREAMING_MARKDOWN_FIXTURES } from "@/test/fixtures/streaming-markdown";
 import {

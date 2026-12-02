@@ -614,8 +614,8 @@ async function sendClaimedQueuedMessageForThread(
   return queuedMessage;
 }
 
-/** The user-facing half of a core wait, for a refused "Send now". */
-function describeCoreWait(waitingOn: QueuedMessageWaitingOn | null): string {
+/** The user-facing half of a core wait, for a refused "Send now" or a Cloud agent's queued tell. */
+export function describeCoreWait(waitingOn: QueuedMessageWaitingOn | null): string {
   switch (waitingOn?.kind) {
     case "provisioning":
       return "the thread's workspace is still being prepared";

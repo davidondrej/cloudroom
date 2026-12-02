@@ -223,15 +223,16 @@ export type PromptAttachment = { name: string; kind: "image" | "file"; localPath
 export type Landed = (error?: string, client?: CloudroomClient, partial?: string) => Promise<void>;
 /** What a label sends to a website that follows threads (#237): only the change made here. A new session's first
  *  stream sends all of it once, and every later run only fills the session. `switch` is an older Core's switch. */
-export type LabelChange = "start" | "backfill" | "title" | "model" | "parent" | "project" | "switch";
+export type LabelChange = "start" | "backfill" | "title" | "model" | "parent" | "project" | "pin" | "switch";
 
 export const LABEL_FIELDS: Record<LabelChange, string[]> = {
-  start: ["title", "project_name", "project", "session", "harness", "model", "parent"],
-  backfill: ["session"],
+  start: ["title", "project_name", "project", "session", "harness", "model", "parent", "hidden"],
+  backfill: ["session", "hidden"],
   title: ["title"],
   model: ["harness", "model"],
   parent: ["parent"],
   project: ["project", "project_name"],
+  pin: ["pinned_at"],
   switch: [],
 };
 

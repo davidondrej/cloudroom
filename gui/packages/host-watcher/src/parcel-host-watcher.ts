@@ -106,8 +106,12 @@ export function collectDataDirSkillsObservedChanges(
   ];
 }
 
-function watchWorkspace(args: WatchWorkspaceArgs): () => Promise<void> {
+function watchWorkspace(
+  args: WatchWorkspaceArgs,
+  dataDir: string | undefined,
+): () => Promise<void> {
   return watchWorkspaceStatus(args.workspacePath, {
+    dataDir,
     onChange: (event) => {
       args.onChange({
         changedPaths: event.changedPaths,
@@ -204,9 +208,11 @@ function watchPathRoot(args: WatchPathRootArgs): () => Promise<void> {
   return () => subscription.dispose();
 }
 
-export function createParcelHostWatcher(): HostWatcher {
+export function createParcelHostWatcher(
+  options: { dataDir?: string } = {},
+): HostWatcher {
   return {
-    watchWorkspace,
+    watchWorkspace: (args) => watchWorkspace(args, options.dataDir),
     watchPathRoot,
     watchThreadStorageRoot,
     watchDataDirSkillsRoot,

@@ -1,37 +1,29 @@
 import { rename } from "node:fs/promises";
-import { setTimeout as delay } from "node:timers/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 
-const WINDOWS_RENAME_ATTEMPTS = 200;
-const WINDOWS_RENAME_RETRY_DELAY_MS = 10;
-const WINDOWS_SHARING_ERROR_CODES = new Set(["EACCES", "EBUSY", "EPERM"]);
+const MAX_WIN_RETRIES = 200;
+const WIN_RETRY_MS = 10;
+const WIN_LOCK_CODES = new Set(["EACCES", "EBUSY", "EPERM"]);
 
-function errorCode(error: unknown): string | null {
-  return error instanceof Error &&
-    "code" in error &&
-    typeof error.code === "string"
-    ? error.code
-    : null;
-}
-
-export async function renameIntoPlace(
-  source: string,
-  destination: string,
-): Promise<void> {
-  for (let attempt = 1; ; attempt += 1) {
+export async function renameIntoPlace(src: string, dst: string): Promise<void> {
+  for (let tries = 1; ; tries += 1) {
     try {
-      await rename(source, destination);
+      await rename(src, dst);
       return;
-    } catch (error) {
-      const code = errorCode(error);
+    } catch (err) {
+      const code =
+        err instanceof Error && "code" in err && typeof err.code === "string"
+          ? err.code
+          : null;
       if (
         process.platform !== "win32" ||
-        attempt >= WINDOWS_RENAME_ATTEMPTS ||
-        code === null ||
-        !WINDOWS_SHARING_ERROR_CODES.has(code)
+        tries >= MAX_WIN_RETRIES ||
+        !code ||
+        !WIN_LOCK_CODES.has(code)
       ) {
-        throw error;
+        throw err;
       }
-      await delay(WINDOWS_RENAME_RETRY_DELAY_MS);
+      await sleep(WIN_RETRY_MS);
     }
   }
 }

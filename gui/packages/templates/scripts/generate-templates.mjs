@@ -1,207 +1,137 @@
-// Generates src/generated/templates.generated.ts from src/templates/*.md.
-//
-// The output is NOT committed: turbo runs this as
-// `@cloudroom/templates#generate:templates` before any task that resolves
-// @cloudroom/templates sources (see the `topo` task in turbo.json). Run it by hand
-// only for a one-off look at the output:
-//
-//   node packages/templates/scripts/generate-templates.mjs
+// Compiles src/templates/*.md into src/generated/templates.generated.ts.
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { writeGeneratedFile } from "./write-generated.mjs";
 
-const packageRoot = path.resolve(
+const pkgRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
 );
-const templatesDir = path.join(packageRoot, "src", "templates");
-const outputPath = path.join(
-  packageRoot,
+const srcDir = path.join(pkgRoot, "src", "templates");
+const outFile = path.join(
+  pkgRoot,
   "src",
   "generated",
   "templates.generated.ts",
 );
-const TEMPLATE_KINDS = new Set(["instruction", "prompt", "system-message"]);
+const VALID_KINDS = new Set(["instruction", "prompt", "system-message"]);
 
-function parseFrontmatter(raw) {
-  const match = /^\uFEFF?---([\s\S]*?)(?:\r?\n---|$)/u.exec(raw);
-  return match
-    ? { data: parse(match[1]) ?? {}, content: raw.slice(match[0].length) }
-    : { data: {}, content: raw };
-}
+const nonEmpty = (v) =>
+  typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
 
-function asNonEmptyString(value) {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function asStringRecord(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-
-  return Object.fromEntries(
-    Object.entries(value).flatMap(([key, rawValue]) => {
-      const normalized = asNonEmptyString(rawValue);
-      // Strip trailing ? from key for the runtime record (optionality is a type-level concern)
-      const cleanKey = key.replace(/\?$/u, "");
-      return normalized ? [[cleanKey, normalized]] : [];
-    }),
-  );
-}
-
-/**
- * Parse the variables field from frontmatter, preserving optionality info.
- * Returns an array of { name, description, optional } objects.
- */
-function parseVariables(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return [];
-  }
-
-  return Object.entries(value).flatMap(([key, rawValue]) => {
-    const description = asNonEmptyString(rawValue);
-    if (!description) return [];
-    const optional = key.endsWith("?");
-    const name = optional ? key.slice(0, -1) : key;
-    return [{ name, description, optional }];
-  });
-}
-
-function toTemplateId(fileName) {
-  const baseName = fileName.replace(/\.md$/u, "");
-  const segments = baseName.split("-");
-  return segments
-    .map((segment, index) =>
-      index === 0
-        ? segment
-        : `${segment.slice(0, 1).toUpperCase()}${segment.slice(1)}`,
+const camelId = (file) =>
+  file
+    .replace(/\.md$/u, "")
+    .split("-")
+    .map((part, i) =>
+      i === 0 ? part : part.slice(0, 1).toUpperCase() + part.slice(1),
     )
     .join("");
+
+function splitFrontmatter(source) {
+  const m = /^\uFEFF?---([\s\S]*?)(?:\r?\n---|$)/u.exec(source);
+  return m
+    ? { meta: parse(m[1]) ?? {}, body: source.slice(m[0].length).trim() }
+    : { meta: {}, body: source.trim() };
 }
 
-/**
- * Extract variable references from a template body.
- * Returns the set of variable names referenced (excluding partial references).
- */
-function extractBodyReferences(body) {
-  const references = new Set();
-
-  // Match {{variableName}}, {{{variableName}}}, and {{#if variableName}}
-  // but NOT {{> partialName}}, {{/if}}, {{else}}
-  const pattern = /\{\{\{?(?:#if\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\}?\}\}/gu;
-  let match;
-  while ((match = pattern.exec(body)) !== null) {
-    references.add(match[1]);
+function readVars(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const list = [];
+  for (const [k, v] of Object.entries(raw)) {
+    const desc = nonEmpty(v);
+    if (!desc) continue;
+    const optional = k.endsWith("?");
+    list.push({
+      name: optional ? k.slice(0, -1) : k,
+      description: desc,
+      optional,
+    });
   }
-
-  return references;
+  return list;
 }
 
-/**
- * Validate that body references match declared variables.
- * Errors on undeclared references, warns on unreferenced declarations.
- */
-function validateVariables(templateId, declaredVars, body) {
-  const declaredNames = new Set(declaredVars.map((v) => v.name));
-  const bodyRefs = extractBodyReferences(body);
-  const errors = [];
+function referencedVars(body) {
+  const names = new Set();
+  for (const m of body.matchAll(
+    /\{\{\{?(?:#if\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\}?\}\}/gu,
+  )) {
+    names.add(m[1]);
+  }
+  return names;
+}
 
-  // Check for body references not declared in frontmatter
-  for (const ref of bodyRefs) {
-    if (!declaredNames.has(ref)) {
+const files = (await readdir(srcDir)).filter((f) => f.endsWith(".md")).sort();
+const defs = [];
+const typeEntries = [];
+const errors = [];
+
+for (const file of files) {
+  const { meta, body } = splitFrontmatter(
+    await readFile(path.join(srcDir, file), "utf8"),
+  );
+  const id = camelId(file);
+  const kind = nonEmpty(meta.kind) ?? "prompt";
+  if (!VALID_KINDS.has(kind))
+    errors.push(`Template "${id}": unknown kind "${kind}"`);
+
+  const vars = readVars(meta.variables);
+  const declared = new Set(vars.map((v) => v.name));
+  const used = referencedVars(body);
+
+  for (const ref of used) {
+    if (!declared.has(ref)) {
       errors.push(
-        `Template "${templateId}": body references "{{${ref}}}" but it is not declared in frontmatter variables`,
+        `Template "${id}": body references "{{${ref}}}" but it is not declared in frontmatter variables`,
       );
     }
   }
-
-  // Warn for declared variables not referenced in body
-  for (const name of declaredNames) {
-    if (!bodyRefs.has(name)) {
+  for (const name of declared) {
+    if (!used.has(name)) {
       console.warn(
-        `Warning: Template "${templateId}": variable "${name}" is declared in frontmatter but not referenced in template body`,
+        `Warning: Template "${id}": variable "${name}" is declared in frontmatter but not referenced in template body`,
       );
     }
   }
 
-  return errors;
-}
-
-const fileNames = (await readdir(templatesDir))
-  .filter((fileName) => fileName.endsWith(".md"))
-  .sort();
-
-const definitions = [];
-const allVariableInfo = [];
-const validationErrors = [];
-
-for (const fileName of fileNames) {
-  const raw = await readFile(path.join(templatesDir, fileName), "utf8");
-  const parsed = parseFrontmatter(raw);
-  const kind = asNonEmptyString(parsed.data.kind) ?? "prompt";
-  const id = toTemplateId(fileName);
-  const variablesParsed = parseVariables(parsed.data.variables);
-  const body = parsed.content.trim();
-
-  if (!TEMPLATE_KINDS.has(kind)) {
-    validationErrors.push(`Template "${id}": unknown kind "${kind}"`);
-  }
-
-  definitions.push({
+  defs.push({
     id,
     body,
-    variables: asStringRecord(parsed.data.variables),
+    variables: Object.fromEntries(vars.map((v) => [v.name, v.description])),
   });
-
-  allVariableInfo.push({ id, variables: variablesParsed });
-
-  // Validate body references against declared variables
-  const errors = validateVariables(id, variablesParsed, body);
-  validationErrors.push(...errors);
+  typeEntries.push({ id, vars });
 }
 
-if (validationErrors.length > 0) {
-  for (const error of validationErrors) {
-    console.error(`Error: ${error}`);
-  }
+if (errors.length > 0) {
+  for (const msg of errors) console.error(`Error: ${msg}`);
   process.exit(1);
 }
 
-// Generate TemplateVariables interface
-function generateTemplateVariablesInterface(variableInfos) {
-  const lines = [];
-  lines.push("export interface TemplateVariables {");
-  for (const { id, variables } of variableInfos) {
-    if (variables.length === 0) {
-      lines.push(`  ${id}: Record<string, never>;`);
-    } else {
-      lines.push(`  ${id}: {`);
-      for (const { name, optional } of variables) {
-        const optionalMark = optional ? "?" : "";
-        lines.push(`    ${name}${optionalMark}: string;`);
-      }
-      lines.push("  };");
-    }
+const ifaceLines = ["export interface TemplateVariables {"];
+for (const { id, vars } of typeEntries) {
+  if (vars.length === 0) {
+    ifaceLines.push(`  ${id}: Record<string, never>;`);
+  } else {
+    ifaceLines.push(`  ${id}: {`);
+    for (const v of vars)
+      ifaceLines.push(`    ${v.name}${v.optional ? "?" : ""}: string;`);
+    ifaceLines.push("  };");
   }
-  lines.push("}");
-  return lines.join("\n");
 }
+ifaceLines.push("}");
 
-const templateVariablesBlock =
-  generateTemplateVariablesInterface(allVariableInfo);
+const code = [
+  "/* oxlint-disable */",
+  "// Generated by packages/templates/scripts/generate-templates.mjs. Do not edit directly.",
+  "",
+  `export const templateDefinitions = ${JSON.stringify(defs, null, 2)} as const;`,
+  "",
+  ifaceLines.join("\n"),
+  "",
+  "export type TemplateId = keyof TemplateVariables;",
+  "",
+].join("\n");
 
-const output = `/* oxlint-disable */
-// Generated by packages/templates/scripts/generate-templates.mjs. Do not edit directly.
-
-export const templateDefinitions = ${JSON.stringify(definitions, null, 2)} as const;
-
-${templateVariablesBlock}
-
-export type TemplateId = keyof TemplateVariables;
-`;
-
-await writeGeneratedFile(outputPath, output);
+await writeGeneratedFile(outFile, code);

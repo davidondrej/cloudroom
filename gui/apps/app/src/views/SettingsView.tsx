@@ -51,6 +51,7 @@ import {
   type ThemePreference,
 } from "@/hooks/useTheme";
 import { useHostDaemon, useLocalHostDaemonAccess } from "@/hooks/useHostDaemon";
+import { useOpenAtLoginSetting } from "@/hooks/useDesktopUpdateInfo";
 import { useAppThemePreview } from "@/hooks/useAppThemePreview";
 import { useBrandMark } from "@/hooks/useBrandMark";
 import { useSlowBackgroundAnimations } from "@/hooks/useSlowBackgroundAnimations";
@@ -1036,6 +1037,30 @@ export function AppearanceSettingsSection({
   );
 }
 
+function OpenAtLoginSettingsSection() {
+  const { available, enabled, isPending, setEnabled } = useOpenAtLoginSetting();
+  if (!available) return null;
+  return (
+    <SettingsSection title="Startup">
+      <div className="space-y-5">
+        <SettingsWithControl
+          label="Open Cloudroom on login"
+          description="Start Cloudroom automatically when you sign in to this computer. Keeps phone access and local loops ready after a restart."
+        >
+          <Switch
+            checked={enabled}
+            disabled={isPending}
+            onCheckedChange={(checked) => {
+              void setEnabled(checked);
+            }}
+            aria-label="Open Cloudroom on login"
+          />
+        </SettingsWithControl>
+      </div>
+    </SettingsSection>
+  );
+}
+
 export function GeneralSettingsSection({
   desktopBrowserAvailable,
   generalSettingsDisabled,
@@ -1056,6 +1081,7 @@ export function GeneralSettingsSection({
   return (
     <>
       <PluginSettingsSections pluginId="time-in-cloudroom" />
+      <OpenAtLoginSettingsSection />
       <SettingsSection title="Threads & editing">
         <div className="space-y-5">
           <SettingsWithControl
@@ -1211,7 +1237,7 @@ export function PrivacySettingsSection({
           label="Share usage data and setup errors"
           description={
             telemetryAllowed
-              ? "Send app starts, thread, message, and skill counts, reply times, Local token totals, active days and minutes, plugin installs, scrubbed turn errors (with startup step times when a new Codex thread times out starting, or, when Cloudroom's background process dies during a Local turn, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs, setup summaries, and short letters-only settings searches that find nothing. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy."
+              ? "Send app starts, thread, message, and skill counts, reply times, Local token totals, active days and minutes, plugin installs, background browser control counts (browser name only, never URLs or page content), scrubbed turn errors (with startup step times when a new Codex thread times out starting, or, when Cloudroom's background process dies during a Local turn, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs, setup summaries, and short letters-only settings searches that find nothing. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy."
               : "Turned off by environment variable (CLOUDROOM_TELEMETRY, ROOM_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server. Details: cloudroom.dev/privacy."
           }
         >

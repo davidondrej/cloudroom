@@ -114,6 +114,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
       plugin("provider-codex", "Codex"),
       plugin("provider-acp", "ACP"),
       plugin("provider-retry", "Retry"),
+      plugin("auto-compact", "Auto-compact"),
       plugin("internet-watch", "Internet"),
       plugin("director", "Director"),
     ],

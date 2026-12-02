@@ -36,12 +36,15 @@ const REPO_PLUGINS_DIRECTORY_NAME = "plugins";
  */
 export const RENAMED_BUILTIN_PLUGINS = [
   // No BB naming in the app (ADR 20261111-160828).
-  { from: "bb-guide", to: "cloudroom-guide", settingKeys: { bbCli: "roomCli" } },
+  {
+    from: "bb-guide",
+    to: "cloudroom-guide",
+    settingKeys: { bbCli: "roomCli" },
+  },
 ];
 
-// Computer use has no Windows driver, so Windows hides it (docs/scopes/windows.md).
-export const WINDOWS_HIDDEN_PLUGIN_NAMES: readonly string[] =
-  process.platform === "win32" ? ["computer-use"] : [];
+// Windows now ships computer-use for background browser control (desktop Cua stays off on win32).
+export const WINDOWS_HIDDEN_PLUGIN_NAMES: readonly string[] = [];
 
 const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
   {
@@ -117,11 +120,6 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "custom-instructions",
     defaultEnabled: true,
     alwaysEnabled: true,
-  },
-  {
-    name: "plugin-api-tester",
-    pluginId: "plugin-api-tester",
-    defaultEnabled: false,
   },
   // RepoSync (docs/scopes/repo-sync.md): off until the user turns it on.
   {
@@ -228,13 +226,14 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     defaultEnabled: true,
   },
   {
-    name: "plugin-api-docs",
-    pluginId: "plugin-api-docs",
-    defaultEnabled: false,
-  },
-  {
     name: "provider-retry",
     pluginId: "provider-retry",
+    defaultEnabled: true,
+    alwaysEnabled: true,
+  },
+  {
+    name: "auto-compact",
+    pluginId: "auto-compact",
     defaultEnabled: true,
     alwaysEnabled: true,
   },
@@ -292,7 +291,14 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "director",
     defaultEnabled: false,
     // Another computer can't steer this one's Director; the phone can (a session, not a machine).
-    relayRefusedRpcs: { save: "machine", open: "machine", pingNow: "machine", fresh: "machine", forget: "machine", skip: "machine" },
+    relayRefusedRpcs: {
+      save: "machine",
+      open: "machine",
+      pingNow: "machine",
+      fresh: "machine",
+      forget: "machine",
+      skip: "machine",
+    },
     refuseMachineCli: true,
   },
 ];
@@ -350,6 +356,8 @@ export const RETIRED_BUNDLED_PLUGIN_NAMES: ReadonlySet<string> = new Set([
   "docs",
   "environment-modal-sandbox",
   "memory",
+  "plugin-api-docs",
+  "plugin-api-tester",
 ]);
 
 const builtinPluginsModuleDir = path.dirname(fileURLToPath(import.meta.url));

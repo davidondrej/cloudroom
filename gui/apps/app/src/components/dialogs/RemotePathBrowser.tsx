@@ -5,7 +5,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer } from "@/lib/virtualizer";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { normalizeProjectPathInput } from "@cloudroom/domain";
 import type { HostDirectoryListing } from "@cloudroom/server-contract";
@@ -89,6 +89,9 @@ export function RemotePathBrowser({
   onDirectoryChange,
   disabled = false,
 }: RemotePathBrowserProps) {
+  // The virtualizer is one mutable object, so the React Compiler must not
+  // memoize what this reads from it.
+  "use no memo";
   const [currentPath, setCurrentPath] = useState<string | null>(initialPath);
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState("");

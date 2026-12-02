@@ -7,6 +7,7 @@ export function watchWorkspaceStatus(
 ): () => Promise<void> {
   const watcher = createWorkspaceStatusWatcher({
     cwd,
+    dataDir: args.dataDir,
     onChange: args.onChange,
     onReady: args.onReady,
     onWatchError: args.onWatchError,

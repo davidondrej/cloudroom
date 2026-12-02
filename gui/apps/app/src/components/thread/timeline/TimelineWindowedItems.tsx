@@ -16,7 +16,7 @@ import {
   defaultRangeExtractor,
   useVirtualizer,
   type Range,
-} from "@tanstack/react-virtual";
+} from "@/lib/virtualizer";
 import {
   DEFAULT_WINDOWING_MIN_ITEM_COUNT,
   NOOP_ITEM_REF,

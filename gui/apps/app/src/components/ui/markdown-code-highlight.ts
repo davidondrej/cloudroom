@@ -1,6 +1,9 @@
 import { escapeHtmlText } from "@cloudroom/domain";
-import { highlight, type LanguageName } from "sugar-high";
-import { lang } from "sugar-high/lang";
+import {
+  highlight,
+  lang,
+  type LanguageName,
+} from "./markdown-code-highlighter.js";
 
 const EXTRA_LANGUAGE_ALIASES: Record<string, LanguageName> = {
   console: "shell",
@@ -10,7 +13,7 @@ const EXTRA_LANGUAGE_ALIASES: Record<string, LanguageName> = {
   hh: "cpp",
   hxx: "cpp",
   less: "css",
-  // No sugar-high lexer, but the JS one colors these reasonably.
+  // No dedicated lexer, but the JS one colors these reasonably.
   mts: "typescript",
   cts: "typescript",
   ...Object.fromEntries(
@@ -44,7 +47,7 @@ function highlightUncached({
           ? EXTRA_LANGUAGE_ALIASES[language]
           : undefined));
   if (resolved === undefined) {
-    // sugar-high would lex an unknown language as JavaScript; keep its line markup, uncolored.
+    // highlight() would lex an unknown language as JavaScript; keep its line markup, uncolored.
     return code === ""
       ? ""
       : code

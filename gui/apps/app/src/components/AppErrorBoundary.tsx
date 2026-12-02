@@ -7,6 +7,21 @@ const MISSING_CODE =
   /Importing a module script failed|Failed to fetch dynamically imported module|error loading dynamically imported module|Unable to preload CSS/i;
 const CHUNK_RELOAD_KEY = "cloudroom:chunk-reload";
 
+// A page left open across an app update asks for old chunk names that no
+// longer exist. Reload to pick up the new build. The preload handler in
+// main.tsx and this boundary share one limit, at most once per minute, so a
+// truly missing file can't cause a reload loop.
+export function reloadForMissingCode(): void {
+  try {
+    const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY));
+    if (Date.now() - lastReload < 60_000) return;
+    sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()));
+  } catch {
+    return; // No storage (private mode): no limit, so no auto-reload.
+  }
+  window.location.reload();
+}
+
 interface AppErrorBoundaryProps {
   children: ReactNode;
 }
@@ -27,16 +42,8 @@ export class AppErrorBoundary extends Component<
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("[Cloudroom] the app crashed", error, info.componentStack);
-    if (macIsOff() && MISSING_CODE.test(error.message)) {
-      try {
-        const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY));
-        if (Date.now() - lastReload >= 60_000) {
-          sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()));
-          window.location.reload();
-        }
-      } catch {
-        // Ignore storage errors (private mode / tests).
-      }
+    if (error instanceof Error && MISSING_CODE.test(error.message)) {
+      reloadForMissingCode();
     }
   }
 
@@ -45,7 +52,7 @@ export class AppErrorBoundary extends Component<
     if (error === null) {
       return this.props.children;
     }
-    if (macIsOff() && MISSING_CODE.test(error.message)) {
+    if (MISSING_CODE.test(error.message)) {
       return (
         <div className="flex h-dvh w-full items-center justify-center bg-background p-6 text-foreground">
           <div className="w-full max-w-md rounded-lg border border-border bg-card p-6">
@@ -66,7 +73,12 @@ export class AppErrorBoundary extends Component<
             <button
               type="button"
               className="mt-2 w-full cursor-pointer rounded-md border border-border px-3 py-2 text-sm text-foreground"
-              onClick={() => window.location.assign("/")}
+              onClick={() => {
+                // Reload at "/" instead of navigating there: the desktop
+                // window's guard sends any other navigation to the browser.
+                window.history.replaceState(null, "", "/");
+                window.location.reload();
+              }}
             >
               Back to threads
             </button>

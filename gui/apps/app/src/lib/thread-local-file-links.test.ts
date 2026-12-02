@@ -56,6 +56,21 @@ describe("resolveThreadLocalFileLink", () => {
     });
   });
 
+  it("reveals folder links under the same path rules as files", () => {
+    const resolve = (hostFileLinksAvailable: boolean) =>
+      resolveThreadLocalFileLink({
+        hostFileLinksAvailable,
+        link: { folder: true, lineRange: null, path: "/Users/me/other/" },
+        threadStorageRootPath: null,
+        workspaceRootPath: "/Users/me/project",
+      });
+    expect(resolve(true)).toEqual({
+      kind: "reveal-folder",
+      path: "/Users/me/other",
+    });
+    expect(resolve(false).kind).toBe("error");
+  });
+
   it("opens paths outside the workspace root as host files", () => {
     expect(
       resolveThreadLocalFileLink({

@@ -20,6 +20,6 @@ export type {
 } from "./host-watcher-types.js";
 export type { WorkspaceStatusWatchChangeKind } from "./watch-status-types.js";
 
-export function createHostWatcher(): HostWatcher {
-  return createParcelHostWatcher();
+export function createHostWatcher(options?: { dataDir?: string }): HostWatcher {
+  return createParcelHostWatcher(options);
 }

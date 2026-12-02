@@ -1,12 +1,5 @@
-// Regenerates src/generated/runtime-export-manifest.generated.ts from the
-// repo's installed shared-runtime packages. `bb plugin build` shims the
-// shared-runtime modules (react, the portaling radix families, sonner, vaul,
-// ...) as ESM re-exports over globalThis.__bbPluginRuntime, and ESM needs
-// static named-export lists — so we introspect the real modules once. The
-// output is not committed: turbo runs this as `@cloudroom/plugin-build#generate`
-// (see turbo.json) before every task that resolves this package's sources.
-//
-//   node packages/plugin-build/scripts/generate-runtime-export-manifest.mjs [--out <path>]
+// Introspects host-provided plugin runtime modules and emits
+// src/generated/runtime-export-manifest.generated.ts.
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -14,10 +7,6 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { RUNTIME_SHIM_NPM_SPECIFIERS } from "../src/runtime-shims.mjs";
 
-// Node 20 does not expose the browser-compatible Navigator global added in
-// later Node releases. Some shared browser runtimes (currently @pierre/diffs)
-// read navigator.userAgent during module initialization, so give export
-// introspection the same minimal environment on every supported Node version.
 if (typeof globalThis.navigator === "undefined") {
   Object.defineProperty(globalThis, "navigator", {
     configurable: true,
@@ -25,26 +14,22 @@ if (typeof globalThis.navigator === "undefined") {
   });
 }
 
-const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-// Resolve React exactly as the host app does — apps/app owns the runtime the
-// shims will read at load time.
-const appRequire = createRequire(
-  path.join(scriptDir, "..", "..", "..", "apps", "app", "package.json"),
-);
+const here = path.dirname(fileURLToPath(import.meta.url));
+const guiRoot = path.resolve(here, "..", "..", "..");
+const appReq = createRequire(path.join(guiRoot, "apps", "app", "package.json"));
+const VALID_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 
-// The shimmed npm modules, from the same list `bb plugin build` shims
-// (src/runtime-shims.mjs) so the manifest can never miss a slot.
-const RUNTIME_MODULE_IDS = RUNTIME_SHIM_NPM_SPECIFIERS;
-
-/**
- * Workspace TypeScript modules exposed as slots. Not requireable, so their
- * export lists come from esbuild metadata like the SDK facade's.
- */
-const RUNTIME_SOURCE_MODULES = {
+const WORKSPACE_SLOTS = {
+  "@cloudroom/plugin-sdk/app": path.join(
+    guiRoot,
+    "packages",
+    "plugin-sdk",
+    "src",
+    "app.ts",
+  ),
   "@cloudroom/shared-ui/question-form-host": path.join(
-    scriptDir,
-    "..",
-    "..",
+    guiRoot,
+    "packages",
     "shared-ui",
     "src",
     "components",
@@ -52,9 +37,8 @@ const RUNTIME_SOURCE_MODULES = {
     "question-form-host.tsx",
   ),
   "@cloudroom/shared-ui/icon": path.join(
-    scriptDir,
-    "..",
-    "..",
+    guiRoot,
+    "packages",
     "shared-ui",
     "src",
     "components",
@@ -62,9 +46,8 @@ const RUNTIME_SOURCE_MODULES = {
     "icon.tsx",
   ),
   "@cloudroom/shared-ui/browser-dimming": path.join(
-    scriptDir,
-    "..",
-    "..",
+    guiRoot,
+    "packages",
     "shared-ui",
     "src",
     "hooks",
@@ -72,62 +55,40 @@ const RUNTIME_SOURCE_MODULES = {
   ),
 };
 
-const IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-
-/**
- * Named exports the shim re-exports statically. Dunder keys (React's
- * internals like __CLIENT_INTERNALS_…) are host-runtime plumbing, not plugin
- * API — plugins get the same object via the default export anyway.
- */
-async function loadRuntimeModule(moduleId) {
+async function importNpmModule(specifier) {
   try {
-    return appRequire(moduleId);
+    return appReq(specifier);
   } catch {
-    // ESM-only package (import-only exports map, e.g. @pierre/diffs):
-    // resolve its export entry by hand through the app's node_modules and
-    // dynamic-import it.
-    const parts = moduleId.split("/");
-    const pkgName = moduleId.startsWith("@")
-      ? parts.slice(0, 2).join("/")
-      : parts[0];
-    const subpath = `.${moduleId.slice(pkgName.length)}`;
-    const pkgDir = path.join(
-      scriptDir,
-      "..",
-      "..",
-      "..",
-      "apps",
-      "app",
-      "node_modules",
-      pkgName,
-    );
+    const segs = specifier.split("/");
+    const pkgName = specifier.startsWith("@")
+      ? `${segs[0]}/${segs[1]}`
+      : segs[0];
+    const subpath = `.${specifier.slice(pkgName.length)}`;
+    const pkgDir = path.join(guiRoot, "apps", "app", "node_modules", pkgName);
     const pkg = JSON.parse(
       await readFile(path.join(pkgDir, "package.json"), "utf8"),
     );
-    const entry = pkg.exports?.[subpath];
-    const rel =
-      typeof entry === "string" ? entry : (entry?.import ?? entry?.default);
-    if (typeof rel !== "string") {
-      throw new Error(`cannot resolve ${moduleId} from ${pkgDir}`);
-    }
-    return await import(pathToFileURL(path.join(pkgDir, rel)).href);
+    const exp = pkg.exports?.[subpath];
+    const target =
+      typeof exp === "string" ? exp : (exp?.import ?? exp?.default);
+    if (typeof target !== "string")
+      throw new Error(`cannot resolve ${specifier} from ${pkgDir}`);
+    return import(pathToFileURL(path.join(pkgDir, target)).href);
   }
 }
 
-async function namedExportsOf(moduleId) {
-  const mod = await loadRuntimeModule(moduleId);
+async function npmExports(specifier) {
+  const mod = await importNpmModule(specifier);
   return Object.keys(mod)
     .filter(
-      (key) =>
-        IDENTIFIER_RE.test(key) && key !== "default" && !key.startsWith("__"),
+      (k) => VALID_IDENT.test(k) && k !== "default" && !k.startsWith("__"),
     )
     .sort();
 }
 
-/** Named JS exports of a TypeScript source module, per esbuild metadata. */
-async function sourceModuleExports(entryPoint) {
-  const result = await build({
-    entryPoints: [entryPoint],
+async function tsSourceExports(entryPath) {
+  const res = await build({
+    entryPoints: [entryPath],
     bundle: false,
     format: "esm",
     logLevel: "silent",
@@ -135,73 +96,54 @@ async function sourceModuleExports(entryPoint) {
     platform: "neutral",
     write: false,
   });
-  const entryOutput = Object.values(result.metafile.outputs).find(
-    (output) => output.entryPoint !== undefined,
+  const out = Object.values(res.metafile.outputs).find(
+    (o) => o.entryPoint !== undefined,
   );
-  if (entryOutput === undefined) {
-    throw new Error(`esbuild did not report exports for ${entryPoint}`);
-  }
-  return entryOutput.exports
-    .filter((name) => IDENTIFIER_RE.test(name) && name !== "default")
+  if (!out) throw new Error(`esbuild did not report exports for ${entryPath}`);
+  return out.exports
+    .filter((k) => VALID_IDENT.test(k) && k !== "default")
     .sort();
 }
 
-const reactVersion = appRequire("react/package.json").version;
-const entryChunks = [];
-function pushEntry(id, names) {
-  entryChunks.push(
-    `  ${JSON.stringify(id)}: [\n${names
-      .map((name) => `    ${JSON.stringify(name)},`)
-      .join("\n")}\n  ],`,
-  );
-}
-pushEntry(
-  "@cloudroom/plugin-sdk/app",
-  await sourceModuleExports(
-    path.join(scriptDir, "..", "..", "plugin-sdk", "src", "app.ts"),
-  ),
+const manifest = {};
+manifest["@cloudroom/plugin-sdk/app"] = await tsSourceExports(
+  WORKSPACE_SLOTS["@cloudroom/plugin-sdk/app"],
 );
-for (const id of RUNTIME_MODULE_IDS) {
-  pushEntry(id, await namedExportsOf(id));
+for (const spec of RUNTIME_SHIM_NPM_SPECIFIERS) {
+  manifest[spec] = await npmExports(spec);
 }
-for (const [id, entryPoint] of Object.entries(RUNTIME_SOURCE_MODULES)) {
-  pushEntry(id, await sourceModuleExports(entryPoint));
+for (const [spec, filePath] of Object.entries(WORKSPACE_SLOTS)) {
+  if (spec === "@cloudroom/plugin-sdk/app") continue;
+  manifest[spec] = await tsSourceExports(filePath);
 }
-const entries = entryChunks.join("\n");
 
-const output = `// GENERATED FILE — do not edit by hand.
-// Named exports of the plugin SDK app facade and shared runtime modules
-// (react@${reactVersion}, the shimmed radix/sonner/vaul/pierre packages, the
-// host-resident clsx/tailwind-merge/cva libraries, and the shared-ui icon
-// module), derived from SDK source/build metadata and the host app's
-// installed copies.
-// Consumed by
-// \`bb plugin build\` to emit static ESM re-export shims over
-// globalThis.__bbPluginRuntime. Generated by
-//   packages/plugin-build/scripts/generate-runtime-export-manifest.mjs
+const reactVersion = appReq("react/package.json").version;
+const body = [
+  "// GENERATED FILE — do not edit by hand.",
+  `// Derived from SDK metadata and host runtime packages (react@${reactVersion}).`,
+  "",
+  `export const RUNTIME_EXPORT_MANIFEST: Record<string, readonly string[]> = ${JSON.stringify(manifest, null, 2)};`,
+  "",
+].join("\n");
 
-export const RUNTIME_EXPORT_MANIFEST: Record<string, readonly string[]> = {
-${entries}
-};
-`;
-
-const outFlagIndex = process.argv.indexOf("--out");
+const outFlag = process.argv.indexOf("--out");
 const outPath =
-  outFlagIndex === -1
+  outFlag === -1
     ? path.join(
-        scriptDir,
+        here,
         "..",
         "src",
         "generated",
         "runtime-export-manifest.generated.ts",
       )
-    : path.resolve(process.argv[outFlagIndex + 1]);
+    : path.resolve(process.argv[outFlag + 1]);
+
 await mkdir(path.dirname(outPath), { recursive: true });
-const tempPath = `${outPath}.${process.pid}.tmp`;
+const stage = `${outPath}.${process.pid}.tmp`;
 try {
-  await writeFile(tempPath, output);
-  await rename(tempPath, outPath);
+  await writeFile(stage, body);
+  await rename(stage, outPath);
 } finally {
-  await rm(tempPath, { force: true });
+  await rm(stage, { force: true });
 }
 console.log(`wrote ${outPath} (react@${reactVersion})`);

@@ -9,6 +9,8 @@ import {
 import { isWindowsNetworkOrDevicePath } from "@cloudroom/domain";
 
 export interface MarkdownPreviewLocalFileLink {
+  // A folder, or an extensionless name a trusted host can't tell from one: reveal it, don't preview it.
+  folder?: true;
   lineRange: FilePreviewLineRange | null;
   path: string;
 }
@@ -56,6 +58,7 @@ interface ResolveRelativeLocalFileHrefArgs extends MarkdownRelativeLocalFileLink
 
 interface ParseLocalFileHrefArgs {
   absoluteLinks: MarkdownAbsoluteLocalFileLinkRouting;
+  folders?: boolean;
   href: string | undefined;
 }
 
@@ -242,9 +245,30 @@ function isValidAbsoluteLocalFilePath({
   );
 }
 
+// A path ending in a separator, or one a trusted host skips only for its extensionless name.
+function parseAbsoluteLocalFolderPath(
+  value: string,
+  requireLikelyFileBasename: boolean,
+): string | null {
+  const path = value.replace(
+    isWindowsDriveLocalFilePath(value) ? /[\\/]+$/u : /\/+$/u,
+    "",
+  );
+  const isFolder =
+    path !== value ||
+    (requireLikelyFileBasename &&
+      !hasLikelyFileBasename(path) &&
+      parseLineSuffix(path)?.lineRange === null);
+  return isFolder &&
+    isValidAbsoluteLocalFilePath({ path, requireLikelyFileBasename: false })
+    ? path
+    : null;
+}
+
 function parseAbsoluteLocalFileHref(
   href: string,
   requireLikelyFileBasename: boolean,
+  folders: boolean,
 ): MarkdownPreviewLocalFileLink | null {
   if (
     href.length === 0 ||
@@ -254,18 +278,24 @@ function parseAbsoluteLocalFileHref(
     return null;
   }
 
-  const parsed = parseLineSuffix(safeDecodeURIComponent(href));
+  const decodedHref = safeDecodeURIComponent(href);
+  const parsed = parseLineSuffix(decodedHref);
   if (
-    !parsed ||
-    !isValidAbsoluteLocalFilePath({
+    parsed &&
+    isValidAbsoluteLocalFilePath({
       path: parsed.path,
       requireLikelyFileBasename,
     })
   ) {
-    return null;
+    return parsed;
   }
 
-  return parsed;
+  const folderPath = folders
+    ? parseAbsoluteLocalFolderPath(decodedHref, requireLikelyFileBasename)
+    : null;
+  return folderPath === null
+    ? null
+    : { folder: true, lineRange: null, path: folderPath };
 }
 
 const URI_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
@@ -325,7 +355,10 @@ export function resolveRelativeLocalFileHref({
     return null;
   }
 
-  return `${normalizedHrefPath}${decodedHref.slice(parsedHref.path.length)}`;
+  // Keep a folder's trailing slash so it still reads as a folder.
+  const folderSuffix =
+    parsedHref.path.endsWith("/") && normalizedHrefPath !== "/" ? "/" : "";
+  return `${normalizedHrefPath}${folderSuffix}${decodedHref.slice(parsedHref.path.length)}`;
 }
 
 function isLinkContainedInRoot({
@@ -354,6 +387,7 @@ function isLinkContainedInRoot({
 
 export function parseLocalFileHref({
   absoluteLinks,
+  folders = false,
   href,
 }: ParseLocalFileHrefArgs): MarkdownPreviewLocalFileLink | null {
   if (!href) {
@@ -380,12 +414,13 @@ export function parseLocalFileHref({
       link = parseAbsoluteLocalFileHref(
         pathname + url.hash,
         requireLikelyFileBasename,
+        folders,
       );
     } catch {
       return null;
     }
   } else {
-    link = parseAbsoluteLocalFileHref(href, requireLikelyFileBasename);
+    link = parseAbsoluteLocalFileHref(href, requireLikelyFileBasename, folders);
   }
 
   if (link === null || absoluteLinks.kind === "trusted-host") {

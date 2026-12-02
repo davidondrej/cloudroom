@@ -24,6 +24,8 @@ import {
 import {
   AUTOMATIONS_PLUGIN_ID,
   getPluginPanelRoutePath,
+  isPluginsRoutePath,
+  isSkillsRoutePath,
 } from "@/lib/route-paths";
 import {
   resetAllCrashedPluginSlotsForTest,
@@ -1557,17 +1559,18 @@ describe("PluginNavSidebarItems", () => {
 
 describe("ResourceNavSidebarItem", () => {
   it.each([
-    ["Plugins", "Plug02", "/plugins"],
-    ["Skills", "Zap", "/skills"],
+    ["Plugins", "Plug02", "/plugins", isPluginsRoutePath],
+    ["Skills", "Zap", "/skills", isSkillsRoutePath],
   ] as const)(
     "renders the static %s icon without plugin-panel options",
-    (title, icon, routePath) => {
+    (title, icon, routePath, isRouteActive) => {
       render(
         <MemoryRouter>
           <ResourceNavSidebarItem
             icon={icon}
             title={title}
             routePath={routePath}
+            isRouteActive={isRouteActive}
           />
         </MemoryRouter>,
       );

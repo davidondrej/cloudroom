@@ -700,9 +700,13 @@ describe("thread-scoped browser CDP", () => {
     );
     expect(
       await rejectedConnection(grant.endpoint, "https://untrusted.example"),
-    ).toBeInstanceOf(Error);
+    ).toHaveProperty("message", "Unexpected server response: 403");
     await connect(grant.endpoint);
-    expect(await rejectedConnection(grant.endpoint)).toBeInstanceOf(Error);
+    // A busy lease says so, unlike a refused one (#1830).
+    expect(await rejectedConnection(grant.endpoint)).toHaveProperty(
+      "message",
+      "Unexpected server response: 409",
+    );
   });
 
   it("expires grants and rejects stale or excessive lease durations", async () => {

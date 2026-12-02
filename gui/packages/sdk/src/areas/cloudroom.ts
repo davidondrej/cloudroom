@@ -54,6 +54,8 @@ export interface CloudroomStatus {
   signInError: string | null;
   /** The account's place in the cloud queue, or a blocked region: new Cloud threads wait. Null when it may start them. */
   cloudQueue?: { position: number; total: number; regionBlocked: boolean } | null;
+  /** When the website last answered the check behind `cloudQueue` (ms). Missing from older servers. */
+  cloudQueueAt?: number | null;
   /** Non-null when Metal capacity is temporarily reserved for higher plans and this account's tier waits. */
   cloudCapacity?: "paid" | "priority" | null;
   /** Free's Cloud is used up (credits or its 10 threads a month) until `resetsAt`. Missing from older servers. */
@@ -343,6 +345,14 @@ export interface CloudSkills {
 export type CloudSkillsChange = { names: string[]; cloud: boolean } | { auto: boolean } | { claim: true };
 /** An MCP server on this Mac (Claude Code or Codex). `macOnly`: it runs a program or uses a path only this Mac has.
  *  `signIn`: a cloud server that uses OAuth, "needed" until the user signs in once for the cloud. */
+/** One MCP server in a thread's harness, from `/mcp` (docs/scopes/skills.md). */
+export interface ThreadMcpServer {
+  name: string;
+  status: "connected" | "needs-auth" | "failed" | "pending" | "disabled" | "configured";
+  toolCount: number | null;
+  error: string | null;
+}
+
 export interface MacMcpServer {
   name: string;
   macOnly: boolean;
@@ -453,8 +463,8 @@ export interface CloudroomArea {
   org(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Shared projects (docs/scopes/shared-projects.md): passes one request to the website's `/api/desktop/project-shares`, signed in as this account. */
   projectShares(input: { action: string } & Record<string, unknown>): Promise<unknown>;
-  /** The Director's lessons (docs/scopes/director.md#learning): passes one request to the website's `/api/desktop/director`, signed in as this account. */
-  director(input: { action: "read" | "teach" } & Record<string, unknown>): Promise<unknown>;
+  /** The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passes one request to the website's `/api/desktop/director`, signed in as this account. */
+  director(input: { action: "read" | "teach" | "sync" | "claim_ping" | "save_scan" } & Record<string, unknown>): Promise<unknown>;
   /** GPUs (docs/scopes/gpus.md): one `room-cli gpu` step for `/api/desktop/gpu`, signed in as this account. */
   gpu(input: { argv: string[]; thread?: string }): Promise<unknown>;
   /** Cloudroom Agent (docs/scopes/cloudroom-agent.md): a token from `/api/desktop/inference` that can only buy inference. */
@@ -474,6 +484,9 @@ export interface CloudroomArea {
   macClis(signal?: AbortSignal): Promise<{ clis: MacCli[] }>;
   /** This Mac's MCP servers. `CloudEnvironment.mcp` says which ones every new cloud thread gets. */
   macMcpServers(signal?: AbortSignal): Promise<{ servers: MacMcpServer[] }>;
+  /** `servers: null`: the harness reports no MCP status. `asleep`: the Cloud sandbox sleeps and was not woken.
+   *  `configured`: the agent reports no status (ACP), so these are the servers set up on this computer. */
+  threadMcpServers(threadId: string, signal?: AbortSignal): Promise<{ servers: ThreadMcpServer[] | null; asleep?: true; configured?: true }>;
   /** Copies MCP servers from this Mac to the Cloud environment, or removes them. */
   setCloudMcp(change: { names: string[]; cloud: boolean; envId?: string | null }): Promise<CloudEnvironment>;
   /** Starts a one-time cloud sign-in to an MCP server; open `url` in the browser. */
@@ -650,6 +663,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     logout: () => transport.readVoid(request("/logout", {})),
     threadStatus: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}`, { signal })) as Promise<CloudroomThreadStatus | null>,
     usage: (view) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/account/usage${view ? `?view=${encodeURIComponent(view)}` : ""}`)) as Promise<CloudroomUsage>,
+    threadMcpServers: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/mcp`, { signal })) as Promise<{ servers: ThreadMcpServer[] | null; asleep?: true; configured?: true }>,
     threadCredits: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/credits`, { signal })) as Promise<CloudroomThreadCredits>,
     threadWorkspace: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/workspace`, { signal })) as Promise<CloudroomThreadWorkspace | null>,
     teleport: (threadId, action = "start", choice) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...choice }) })) as Promise<TeleportProgress & { deferred?: boolean }>,

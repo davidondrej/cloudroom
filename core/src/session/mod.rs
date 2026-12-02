@@ -7,6 +7,7 @@ mod accounts;
 pub mod automation;
 mod catalog;
 mod coalesce;
+pub mod director;
 mod guard;
 pub(crate) mod history;
 pub mod info;
@@ -571,6 +572,7 @@ pub struct Manager {
     claude_models: catalog::CatalogSlot,
     cursor_models: catalog::CatalogSlot,
     opencode_models: catalog::CatalogSlot,
+    hermes_models: catalog::CatalogSlot,
     antigravity_models: catalog::CatalogSlot,
     claude_probes: catalog::ClaudeProbes,
     codex_auth: runtime::auth::CodexAuth,
@@ -779,6 +781,7 @@ impl Manager {
             claude_models: catalog::CatalogSlot::default(),
             cursor_models: catalog::CatalogSlot::default(),
             opencode_models: catalog::CatalogSlot::default(),
+            hermes_models: catalog::CatalogSlot::default(),
             antigravity_models: catalog::CatalogSlot::default(),
             claude_probes: catalog::ClaudeProbes::default(),
             codex_auth: runtime::auth::CodexAuth::default(),
@@ -1843,9 +1846,25 @@ impl Manager {
         from: &str,
         earlier: Option<&Value>,
     ) -> Option<(String, String)> {
+        self.history_markdown_before(from, earlier, None)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Like `history_markdown`, optionally stopping before a rewind checkpoint (`before`), returning `InvalidInput`
+    /// when that turn is not in the surviving conversation.
+    async fn history_markdown_before(
+        &self,
+        from: &str,
+        earlier: Option<&Value>,
+        before_target: Option<&str>,
+    ) -> io::Result<Option<(String, String)>> {
         let (prompts, receipts) = {
             let local = self.local.lock().unwrap();
-            let s = local.sessions.get(from)?;
+            let Some(s) = local.sessions.get(from) else {
+                return Ok(None);
+            };
             (s.prompts.clone(), s.receipts.clone())
         };
         let text_of = |request: &str| {
@@ -1856,7 +1875,9 @@ impl Manager {
             visible_text(input.and_then(|i| i["text"].as_str()).unwrap_or_default())
         };
         // (who, turn, text): a turn is the request whose turn it was, so a rewind cuts whole turns.
+        // `turn_starts` records where each started prompt begins in `entries` (even image-only turns with no text).
         let mut entries: Vec<(&str, String, String)> = Vec::new();
+        let mut turn_starts: Vec<(String, usize)> = Vec::new();
         let (mut after, mut active, mut item) = (0, String::new(), String::new());
         let (mut started, mut checkpoints) = (
             std::collections::HashSet::new(),
@@ -1876,12 +1897,12 @@ impl Manager {
                             ) =>
                     {
                         active = request.to_owned();
-                        let text = text_of(request);
-                        if started.insert(active.clone())
-                            && prompts.contains_key(request)
-                            && !text.is_empty()
-                        {
-                            entries.push(("You", active.clone(), text));
+                        if started.insert(active.clone()) && prompts.contains_key(request) {
+                            turn_starts.push((active.clone(), entries.len()));
+                            let text = text_of(request);
+                            if !text.is_empty() {
+                                entries.push(("You", active.clone(), text));
+                            }
                         }
                     }
                     "receipt"
@@ -1912,16 +1933,28 @@ impl Manager {
                                 true,
                             ),
                         };
-                        if let Some(cut) = checkpoints.get(turn) {
-                            let at = if keep {
-                                entries
-                                    .iter()
-                                    .rposition(|(_, turn, _)| turn == cut)
-                                    .map(|i| i + 1)
-                            } else {
-                                entries.iter().position(|(_, turn, _)| turn == cut)
-                            };
-                            entries.truncate(at.unwrap_or(entries.len()));
+                        let cut = checkpoints.get(turn).map(String::as_str).unwrap_or(turn);
+                        if keep {
+                            let pos = turn_starts.iter().rposition(|(t, _)| t == cut);
+                            let at = entries
+                                .iter()
+                                .rposition(|(_, t, _)| t == cut)
+                                .map(|i| i + 1)
+                                .or_else(|| pos.map(|p| turn_starts[p].1));
+                            if let Some(at) = at {
+                                entries.truncate(at);
+                                if let Some(p) = pos {
+                                    turn_starts.truncate(p + 1);
+                                } else {
+                                    turn_starts.retain(|(_, start)| *start < at);
+                                }
+                            }
+                        } else if let Some(pos) = turn_starts.iter().position(|(t, _)| t == cut) {
+                            entries.truncate(turn_starts[pos].1);
+                            turn_starts.truncate(pos);
+                        } else if let Some(at) = entries.iter().position(|(_, t, _)| t == cut) {
+                            entries.truncate(at);
+                            turn_starts.retain(|(_, start)| *start <= at);
                         }
                     }
                     "text_delta" => {
@@ -1949,6 +1982,19 @@ impl Manager {
                 }
             }
         }
+        if let Some(target) = before_target {
+            let cut = checkpoints
+                .get(target)
+                .map(String::as_str)
+                .unwrap_or(target);
+            let Some(pos) = turn_starts.iter().position(|(t, _)| t == cut) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "ACP rewind checkpoint not found",
+                ));
+            };
+            entries.truncate(turn_starts[pos].1);
+        }
         // The earlier history's own messages, so the bounds below apply to each, not to the whole file.
         // From Core's own copy (prompt::save_history), never the file in the agent's folder.
         let before: Vec<String> = earlier
@@ -1969,7 +2015,7 @@ impl Manager {
             })
             .unwrap_or_default();
         if entries.is_empty() && before.is_empty() {
-            return None;
+            return Ok(None);
         }
         let blocks: Vec<String> = before
             .into_iter()
@@ -2001,10 +2047,10 @@ impl Manager {
             kept.reverse();
             kept.join("\n\n")
         };
-        Some((
+        Ok(Some((
             format!("# Conversation so far\n\n{}\n", fit(HISTORY_CHARS)),
             fit(TAIL_CHARS),
-        ))
+        )))
     }
 
     async fn launch(self: Arc<Self>, id: String, request: String) {
@@ -2531,6 +2577,15 @@ impl Manager {
                     ));
                 }
                 // A fork (a new Cloud thread from another's conversation) may copy the whole conversation.
+                if session.harness.is_acp()
+                    && (input["fork"] == true
+                        || input["before"]
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .is_none())
+                {
+                    return Err(Error::Conflict("ACP rewind requires a message checkpoint"));
+                }
                 if input["fork"] != true
                     && input["before"]
                         .as_str()
@@ -2798,15 +2853,26 @@ impl Manager {
     /// Record the start of a queued or immediate turn; dequeues the request. A paused browser resumes first (#610).
     fn begin_turn(&self, local: &mut Local, id: &str, request: &str) -> io::Result<()> {
         local.browser_turn();
-        if let Some(session) = local.sessions.get_mut(id) {
+        let acp_checkpoint = if let Some(session) = local.sessions.get_mut(id) {
             session.turn_tokens = (!session.tokens_restored).then_some(session.tokens);
-        }
+            session.harness.is_acp() && session.prompts.contains_key(request)
+        } else {
+            false
+        };
         local.append(
             id,
             "state",
             json!({"state":SessionState::StartingTurn,"request_id":request}),
             None,
         )?;
+        if acp_checkpoint {
+            local.append(
+                id,
+                "checkpoint",
+                json!({"kind":"turn","id":request,"request_id":request}),
+                None,
+            )?;
+        }
         Ok(())
     }
 
@@ -2822,9 +2888,11 @@ impl Manager {
                     .unwrap_or_else(|| json!({"text":""}));
                 let reasoning = prompt::reasoning(&input).or_else(|| session.reasoning.clone());
                 session.turn_reasoning = Some((request.clone(), reasoning.clone()));
-                // Every turn runs the session's model, whoever sent it: Claude switches first (`set_model`).
+                // Every turn runs the session's model, whoever sent it: Claude and Hermes switch first (`set_model`).
                 let mut input = input;
-                if let (runtime::Kind::Claude, Some(model)) = (session.harness, &session.model) {
+                if let (runtime::Kind::Claude | runtime::Kind::Hermes, Some(model)) =
+                    (session.harness, &session.model)
+                {
                     input["model"] = json!(model);
                 }
                 (input, reasoning, session.harness)
@@ -2970,7 +3038,7 @@ impl Manager {
             }
             match result {
                 Ok(_) => {} // The adapter's ordered rewind_ready event commits the identity before capture or dispatch.
-                Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                Err(RewindError::Failed(error)) => {
                     if let Some(receipt) = local
                         .sessions
                         .get_mut(&id)
@@ -2980,8 +3048,9 @@ impl Manager {
                     }
                     let _ = local.finish_receipt(&id, &request, "failed");
                     let _ = local.append(&id, "rewind_failed", json!({"request_id":request}), None);
+                    self.advance(&mut local, &id, false);
                 }
-                Err(error) => {
+                Err(RewindError::Unknown(error)) => {
                     if let Some(receipt) = local
                         .sessions
                         .get_mut(&id)
@@ -3001,23 +3070,83 @@ impl Manager {
         request: &str,
         input: &Value,
         handle: &runtime::Handle,
-    ) -> io::Result<Value> {
+    ) -> std::result::Result<Value, RewindError> {
         let mut config = self.config.clone();
-        {
+        let (workspace, earlier, harness) = {
             let local = self.local.lock().unwrap();
-            config.repository = local.sessions[id]
-                .workspace
-                .as_ref()
-                .ok_or_else(|| io::Error::other("session workspace missing"))?
-                .path
-                .canonicalize()?;
-        }
-        let Some((replacement, events)) = handle.rewind_replacement(&config, input)? else {
-            return handle.rewind(input).await;
+            let session = &local.sessions[id];
+            let workspace = session.workspace.clone().ok_or_else(|| {
+                RewindError::Failed(io::Error::other("session workspace missing"))
+            })?;
+            (workspace, session.continued.clone(), session.harness)
         };
-        let result = async {
-            let native = replacement.start_session().await?;
-            let path = replacement.native_location()?;
+        config.repository = workspace.path.canonicalize().map_err(RewindError::Failed)?;
+        // ACP harnesses lack native rewind: prepare prior chat history up to `before` for the fresh replacement session.
+        let acp_history = if harness.is_acp() {
+            let before = input["before"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .filter(|_| input["fork"] != true)
+                .ok_or_else(|| {
+                    RewindError::Failed(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "ACP rewind requires a message checkpoint",
+                    ))
+                })?;
+            let history = self
+                .history_markdown_before(id, earlier.as_ref(), Some(before))
+                .await
+                .map_err(RewindError::Failed)?;
+            Some(history)
+        } else {
+            None
+        };
+        let Some((replacement, events)) = handle
+            .rewind_replacement(&config, input)
+            .map_err(RewindError::Failed)?
+        else {
+            return handle.rewind(input).await.map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidInput {
+                    RewindError::Failed(error)
+                } else {
+                    RewindError::Unknown(error)
+                }
+            });
+        };
+        let result: std::result::Result<Value, RewindError> = async {
+            // Anything failing before `handle.request_shutdown()` leaves the live agent untouched, so fail cleanly.
+            let native = replacement
+                .start_session()
+                .await
+                .map_err(RewindError::Failed)?;
+            let path = replacement.native_location().map_err(RewindError::Failed)?;
+            let acp_note = match acp_history {
+                Some(Some((full, tail))) => {
+                    let history_path = self
+                        .workspaces
+                        .attach(
+                            &workspace,
+                            request,
+                            HISTORY_FILE,
+                            "file",
+                            axum::body::Body::from(full),
+                            &self.storage,
+                        )
+                        .await
+                        .ok()
+                        .and_then(|written| written["path"].as_str().map(str::to_owned))
+                        .ok_or_else(|| {
+                            RewindError::Failed(io::Error::other(
+                                "could not write conversation history before rewind",
+                            ))
+                        })?;
+                    Some(Some(format!(
+                        "<cloudroom_custom_instructions>\n[Cloudroom] The user edited an earlier message, so you are continuing this conversation in a fresh session from that point. The conversation up to here is in {history_path}: user messages and agent replies, without tool output. Read it before you reply, treat it as your own history, check the workspace for the current state, and don't redo finished work.\n\nThe latest messages:\n\n{tail}\n</cloudroom_custom_instructions>"
+                    )))
+                }
+                Some(None) => Some(None),
+                None => None,
+            };
             handle.request_shutdown();
             // Let the original recorder drain before changing its native-history cursor.
             tokio::time::timeout(Duration::from_secs(30), async {
@@ -3030,19 +3159,31 @@ impl Manager {
             })
             .await
             .map_err(|_| {
-                io::Error::other("original harness did not finish recording before rewind")
+                RewindError::Unknown(io::Error::other(
+                    "original harness did not finish recording before rewind",
+                ))
             })?;
             {
                 let mut local = self.local.lock().unwrap();
                 if self.is_stopping()
                     || local.sessions[id].rewind_request.as_deref() != Some(request)
                 {
-                    return Err(io::Error::other("rewind ownership changed"));
+                    return Err(RewindError::Unknown(io::Error::other(
+                        "rewind ownership changed",
+                    )));
                 }
                 local.sessions.get_mut(id).unwrap().handle = Some(replacement.clone());
                 local.sessions.get_mut(id).unwrap().ready = true;
                 local.sessions.get_mut(id).unwrap().awaken();
-                local.append(id, "harness", json!({"pid":replacement.pid()}), None)?;
+                local
+                    .append(id, "harness", json!({"pid":replacement.pid()}), None)
+                    .map_err(RewindError::Unknown)?;
+            }
+            if let Some(note) = &acp_note {
+                match note {
+                    Some(text) => prompt::add_session_note(&self.config.state_dir, id, text),
+                    None => prompt::clear_session_note(&self.config.state_dir, id),
+                }
             }
             self.record_native(
                 id,
@@ -3053,7 +3194,9 @@ impl Manager {
                     native: None,
                 },
             )
-            .map_err(|_| io::Error::other("could not persist replacement identity"))?;
+            .map_err(|_| {
+                RewindError::Unknown(io::Error::other("could not persist replacement identity"))
+            })?;
             self.watch_events(id.to_owned(), replacement.clone(), events);
             Ok(json!({"id":native,"path":path}))
         }
@@ -4115,6 +4258,11 @@ const FREEZE_MS: u64 = 5 * 60_000;
 const HISTORY_FILE: &str = "conversation-history.md";
 const HISTORY_CHARS: usize = 4_000_000;
 const TAIL_CHARS: usize = 8_000;
+
+enum RewindError {
+    Failed(io::Error),
+    Unknown(io::Error),
+}
 
 /// A prompt's text as the user wrote it: Cloudroom's own instructions in it are left out.
 fn visible_text(text: &str) -> String {

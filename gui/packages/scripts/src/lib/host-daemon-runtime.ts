@@ -8,14 +8,12 @@ export interface HostDaemonRuntimeEnvironment extends HostDaemonEntrypointConfig
 }
 
 export function toHostDaemonProcessEnv(
-  environment: HostDaemonRuntimeEnvironment,
+  envMap: HostDaemonRuntimeEnvironment,
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const [key, value] of Object.entries(environment)) {
-    if (value === undefined) {
-      continue;
-    }
-    env[key] = typeof value === "boolean" ? (value ? "1" : "0") : value;
+  const merged: NodeJS.ProcessEnv = { ...process.env };
+  for (const [k, v] of Object.entries(envMap)) {
+    if (v !== undefined)
+      merged[k] = typeof v === "boolean" ? (v ? "1" : "0") : v;
   }
-  return env;
+  return merged;
 }

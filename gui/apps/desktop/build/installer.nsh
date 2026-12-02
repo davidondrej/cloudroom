@@ -348,5 +348,7 @@
   ${ifNot} ${isUpdated}
     !insertmacro cloudroomRemoveOwned "$INSTDIR.next"
     !insertmacro cloudroomRemoveOwned "$INSTDIR.old"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "electron.app.${PRODUCT_NAME}"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCT_NAME}"
   ${endIf}
 !macroend

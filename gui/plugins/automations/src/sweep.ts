@@ -26,6 +26,7 @@ import {
   errorMessage,
   executeAgentRun,
   executeScriptRun,
+  isProjectGoneError,
   type AgentRunApi,
 } from "./run.js";
 
@@ -88,6 +89,7 @@ type SweepApi = AgentRunApi &
   ProjectListApi & {
     sdk: {
       hosts: { list(): Promise<unknown> };
+      projects: { get(input: { projectId: string }): Promise<unknown> };
       threads: {
         queue?: {
           list(args: Parameters<RoomPluginApi["sdk"]["threads"]["queue"]["list"]>[0]): Promise<unknown>;
@@ -357,6 +359,18 @@ export async function sweepDueAutomations(
     last !== undefined &&
     now - last.wall < OVERDUE_SPACING_MS &&
     performance.now() - last.mono < OVERDUE_SPACING_MS;
+  // One lookup per missing project per sweep, shared by its due loops.
+  const lookups = new Map<string, Promise<boolean>>();
+  const projectGone = (projectId: string) => {
+    let gone = lookups.get(projectId);
+    if (!gone) {
+      gone = room.sdk.projects
+        .get({ projectId })
+        .then(() => false, isProjectGoneError);
+      lookups.set(projectId, gone);
+    }
+    return gone;
+  };
   for (const automation of due) {
     const nextRunAt = automation.nextRunAt ?? now;
     const overdue =
@@ -364,8 +378,13 @@ export async function sweepDueAutomations(
       now - Math.max(nextRunAt, lastRunFinishedAt(db, automation.id)) >
         OVERDUE_MS;
     if (overdue && overdueStarted) continue;
-    // A deleted project's automations would run unseen, so pause them.
-    if (projectIds.size > 0 && !projectIds.has(automation.projectId)) {
+    // A deleted project's automations would run unseen, so pause them. A list can miss a live project, so only a
+    // direct lookup that says it's gone pauses; any other answer runs it, as a failed list does (#3279).
+    if (
+      projectIds.size > 0 &&
+      !projectIds.has(automation.projectId) &&
+      (await projectGone(automation.projectId))
+    ) {
       setAutomationEnabled(db, {
         projectId: automation.projectId,
         automationId: automation.id,

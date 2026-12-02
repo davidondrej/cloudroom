@@ -95,9 +95,12 @@ pub struct Run {
     /// A `push`: the helper builds its own unpack from this and ignores `command` (#222).
     #[serde(default)]
     copy: Option<Copy>,
-    /// A `mac computer-use` call, refused at once when the paired computer runs Windows (#2783).
+    /// A `mac computer-use` call, refused at once when the paired computer runs Windows (#2783)
+    /// unless `browser_setup` is set (`status` or `setup --browser`, which work on Windows).
     #[serde(default)]
     computer_use: bool,
+    #[serde(default)]
+    browser_setup: bool,
 }
 /// What a `push` copies, for the Mac helper's own unpack: the item's `name`, its place as typed (`to`), and the Mac
 /// temp folder holding a copy over 16 MiB (`staged`). The helper places only that item, so a sandbox's archive can't
@@ -797,7 +800,10 @@ async fn local_run(
     };
     // After attach, so a Windows helper still connecting is caught and an offline one gets the usual refusal (#2783).
     let os = mac.os.lock().unwrap().clone();
-    if run.computer_use && os.is_some_and(|(d, os)| d == device && os == "windows") {
+    if run.computer_use
+        && !run.browser_setup
+        && os.is_some_and(|(d, os)| d == device && os == "windows")
+    {
         return Err(conflict(NO_WINDOWS_COMPUTER_USE));
     }
     let id = mac.job_id();
@@ -1016,6 +1022,7 @@ fn agent_router() -> Router<Arc<Manager>> {
         .merge(crate::session::report::agent_routes())
         .merge(crate::session::snippets::agent_routes())
         .merge(crate::session::team::agent_routes())
+        .merge(crate::session::director::agent_routes())
         .merge(crate::session::automation::agent_routes())
         .merge(crate::computer_use::agent_routes())
         .merge(crate::gpu::agent_routes())
@@ -1271,8 +1278,8 @@ room-cli mac pull MAC_PATH [VM_PATH]
 room-cli mac push VM_PATH [MAC_PATH]
 room-cli mac result JOB
 room-cli mac status
-room-cli mac computer-use status | tools [TOOL] | call TOOL ['JSON'] [--purpose WHY]
-(computer-use: macOS and Linux only; Windows has no desktop control.)
+room-cli mac computer-use status | setup --browser | tools [TOOL] | call TOOL ['JSON'] [--purpose WHY]
+(desktop control: macOS and Linux only; status and setup --browser also work on Windows.)
 Runs on the user's paired Mac as the user, in their home folder by default.
 Flags go before COMMAND: room-cli mac run --cwd DIR 'COMMAND'. Later words,
 flags included, go to COMMAND. DIR is relative to their home folder, or absolute.
@@ -1362,16 +1369,24 @@ const SHOTS: &str = "/tmp/cloudroom-mac-computer-use";
 /// shows it and the user approves computer use once per thread (docs/scopes/computer-use.md). This sandbox's own screen
 /// stays `room-cli computer-use`. Every call counts as a change: Read-only refuses it, Ask first asks.
 async fn computer_use(socket: &str, args: &[String]) -> io::Result<i32> {
-    let thread = std::env::var("ROOM_THREAD_ID").unwrap_or_default();
-    if thread.is_empty()
-        || !thread
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(io::Error::other(
-            "Run this from a Cloudroom thread (ROOM_THREAD_ID is not set).",
-        ));
-    }
+    // A shared child has no app thread, so only its browser setup card goes without one: the helper's exported, verified
+    // owning thread names it (#3183). Every other call needs its own thread, so a child never uses its parent's approval.
+    let thread = match std::env::var("ROOM_THREAD_ID") {
+        Err(std::env::VarError::NotPresent) if args == ["setup", "--browser"] => String::new(),
+        Ok(thread)
+            if !thread.is_empty()
+                && thread
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            format!("ROOM_THREAD_ID={thread} ")
+        }
+        _ => {
+            return Err(io::Error::other(
+                "Run this from a Cloudroom thread (ROOM_THREAD_ID is not set).",
+            ));
+        }
+    };
     let mut random = [0; 8];
     io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut random)?;
     let id = hex(&random);
@@ -1379,18 +1394,38 @@ async fn computer_use(socket: &str, args: &[String]) -> io::Result<i32> {
     let mark = format!("cloudroom-computer-use-{id}");
     let words: Vec<String> = args.iter().map(|word| literal(word)).collect();
     let command = format!(
-        "{APP_CLI} echo {mark}; ROOM_THREAD_ID={thread} \"$c\" computer-use {}",
+        "{APP_CLI} echo {mark}; {thread}\"$c\" computer-use {}",
         words.join(" ")
     );
-    let body = json!({"command":command,"stdin":"","cwd":null,"write":true,"computer_use":true});
+    let browser_setup = matches!(args.first().map(String::as_str), Some("status"))
+        || (matches!(args.first().map(String::as_str), Some("setup"))
+            && args.iter().any(|word| word == "--browser"));
+    let body = json!({
+        "command": command,
+        "stdin": "",
+        "cwd": null,
+        "write": true,
+        "computer_use": true,
+        "browser_setup": browser_setup
+    });
     let mut value = request(socket, "POST", "/jobs", Some(body)).await?;
     if value["state"] == "done"
         && let Some(stdout) = value["stdout"].as_str().and_then(unhex)
     {
-        value["stdout"] = hex(&save_shots(&stdout, &mark, &id)?).into();
+        let mut stdout = save_shots(&stdout, &mark, &id)?;
+        // An app older than the helper's owning-thread export can't name a shared child's thread (#3183).
+        if thread.is_empty()
+            && serde_json::from_slice::<Value>(&stdout).is_ok_and(|v| v["error"] == "no_thread")
+        {
+            stdout =
+                format!("{}\n", json!({"error": "no_thread", "message": NO_OWNER})).into_bytes();
+        }
+        value["stdout"] = hex(&stdout).into();
     }
     print_result(value).await
 }
+
+const NO_OWNER: &str = "This shared child has no thread of its own, and the Cloudroom app on the user's computer is too old to use its parent's. Ask the user to update Cloudroom on that computer, or to finish browser setup there in Settings > Plugins > Computer Use (Browser control), then retry.";
 
 /// Drops what came before `mark`, and saves the screenshots the app sends Cloud threads inline (`NAME_png_b64`) here,
 /// as `NAME_file` paths like a Local thread gets: the agent can't read the user's computer's files.

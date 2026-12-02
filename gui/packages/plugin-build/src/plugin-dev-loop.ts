@@ -1,10 +1,8 @@
-const DEBOUNCE_MS = 300;
-const IGNORED_SEGMENTS = new Set(["dist", "node_modules", ".git"]);
+const DEBOUNCE_WINDOW_MS = 300;
+const SKIP_SEGMENTS = new Set(["dist", "node_modules", ".git"]);
 
-export function isIgnoredPluginDevPath(relativePath: string): boolean {
-  return relativePath
-    .split(/[\\/]/)
-    .some((segment) => IGNORED_SEGMENTS.has(segment));
+export function isIgnoredPluginDevPath(relPath: string): boolean {
+  return relPath.split(/[\\/]/).some((seg) => SKIP_SEGMENTS.has(seg));
 }
 
 export interface PluginDevLoopTargets {
@@ -12,97 +10,88 @@ export interface PluginDevLoopTargets {
   hasHost: boolean;
 }
 
-interface PluginDevLoopDeps {
+const msgOf = (err: unknown) =>
+  err instanceof Error ? err.message : String(err);
+
+export function createPluginDevLoop(deps: {
   pluginId: string;
   targets: () => Promise<PluginDevLoopTargets>;
   buildApp: () => Promise<void>;
   buildHost: () => Promise<void>;
   reloadPlugin: () => Promise<void>;
   log: (line: string) => void;
-}
+}) {
+  const dirty = new Set<string>();
+  let debounce: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+  let chain = Promise.resolve();
 
-interface PluginDevLoop {
-  handleChange: (relativePath: string) => void;
-  settled: () => Promise<void>;
-  dispose: () => void;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-export function createPluginDevLoop(deps: PluginDevLoopDeps): PluginDevLoop {
-  const pending = new Set<string>();
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let disposed = false;
-  let queueTail: Promise<void> = Promise.resolve();
-  async function runCycle(files: readonly string[]): Promise<void> {
-    if (disposed) return;
-    const parts = [
+  const runBuild = async (files: readonly string[]) => {
+    if (closed) return;
+    const notes = [
       `${files.length} file${files.length === 1 ? "" : "s"} changed`,
     ];
+
     let targets: PluginDevLoopTargets;
     try {
       targets = await deps.targets();
-    } catch (error) {
-      parts.push(`manifest read failed: ${errorMessage(error)}`);
-      deps.log(`${parts.join(" · ")} — fix and save to retry`);
+    } catch (err) {
+      deps.log(
+        `${notes[0]} · manifest read failed: ${msgOf(err)} — fix and save to retry`,
+      );
       return;
     }
-    if (targets.hasApp) {
-      const startedAt = Date.now();
+
+    const steps: Array<[boolean, string, string, () => Promise<void>]> = [
+      [targets.hasApp, "rebuilt app", "build failed", deps.buildApp],
+      [targets.hasHost, "rebuilt host", "host build failed", deps.buildHost],
+    ];
+
+    for (const [enabled, okVerb, errLabel, fn] of steps) {
+      if (!enabled) continue;
+      const t0 = Date.now();
       try {
-        await deps.buildApp();
-        parts.push(
-          `rebuilt app in ${Math.max(0, Math.round(Date.now() - startedAt))}ms`,
+        await fn();
+        notes.push(
+          `${okVerb} in ${Math.max(0, Math.round(Date.now() - t0))}ms`,
         );
-      } catch (error) {
-        parts.push(`build failed: ${errorMessage(error)}`);
-        deps.log(`${parts.join(" · ")} — fix and save to retry`);
+      } catch (err) {
+        notes.push(`${errLabel}: ${msgOf(err)}`);
+        deps.log(`${notes.join(" · ")} — fix and save to retry`);
         return;
       }
     }
-    if (targets.hasHost) {
-      const startedAt = Date.now();
-      try {
-        await deps.buildHost();
-        parts.push(
-          `rebuilt host in ${Math.max(0, Math.round(Date.now() - startedAt))}ms`,
-        );
-      } catch (error) {
-        parts.push(`host build failed: ${errorMessage(error)}`);
-        deps.log(`${parts.join(" · ")} — fix and save to retry`);
-        return;
-      }
-    }
+
     try {
       await deps.reloadPlugin();
-      parts.push(`reloaded ${deps.pluginId}`);
-    } catch (error) {
-      parts.push(`reload failed: ${errorMessage(error)}`);
+      notes.push(`reloaded ${deps.pluginId}`);
+    } catch (err) {
+      notes.push(`reload failed: ${msgOf(err)}`);
     }
-    deps.log(parts.join(" · "));
-  }
-  function flush(): void {
-    timer = null;
-    if (pending.size === 0) return;
-    const files = [...pending];
-    pending.clear();
-    queueTail = queueTail.then(() => runCycle(files));
-  }
+    deps.log(notes.join(" · "));
+  };
+
+  const trigger = () => {
+    debounce = null;
+    if (dirty.size === 0) return;
+    const batch = [...dirty];
+    dirty.clear();
+    chain = chain.then(() => runBuild(batch));
+  };
+
   return {
-    handleChange(relativePath) {
-      if (disposed || isIgnoredPluginDevPath(relativePath)) return;
-      pending.add(relativePath);
-      if (timer !== null) clearTimeout(timer);
-      timer = setTimeout(flush, DEBOUNCE_MS);
+    handleChange(relPath: string) {
+      if (closed || isIgnoredPluginDevPath(relPath)) return;
+      dirty.add(relPath);
+      if (debounce !== null) clearTimeout(debounce);
+      debounce = setTimeout(trigger, DEBOUNCE_WINDOW_MS);
     },
-    settled: () => queueTail,
+    settled: () => chain,
     dispose() {
-      disposed = true;
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
-      pending.clear();
+      closed = true;
+      if (debounce !== null) clearTimeout(debounce);
+      debounce = null;
+      dirty.clear();
     },
   };
 }

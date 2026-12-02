@@ -993,17 +993,18 @@ export function ResourceNavSidebarItem({
   icon,
   title,
   routePath,
+  isRouteActive,
   onNavigate,
 }: {
   icon: IconName;
   title: string;
   routePath: string;
+  isRouteActive: (pathname: string) => boolean;
   onNavigate?: () => void;
 }) {
   const navigate = useNavigate();
   const { pathname } = useLocation();
-  const isActive =
-    pathname === routePath || pathname.startsWith(`${routePath}/`);
+  const isActive = isRouteActive(pathname);
   return (
     <Button
       type="button"
