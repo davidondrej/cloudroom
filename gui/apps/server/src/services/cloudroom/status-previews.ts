@@ -291,7 +291,7 @@ export class CloudStatusPreviews {
         ready: true, account, signedOut, selfHosted, projectId, storage, harnesses: capabilities.harnesses,
         sync: capabilities.sync ? { ...await syncStatus(this.rt.host.deps), issue: this.syncIssue } : null,
         previews: capabilities.previews ? await this.previews() : null,
-        workspaces: capabilities.workspaces, teleport: capabilities.teleport, repository: capabilities.repository,
+        workspaces: capabilities.workspaces, teleport: capabilities.teleport, repository: capabilities.repository, sandbox: capabilities.sandbox ?? null,
         model: capabilities.harnesses.find((h) => h.id === "codex")?.model ?? null,
         steer: capabilities.steer, rewind: capabilities.rewind, attachments: capabilities.attachments,
         compact: capabilities.compact, queue_edit: capabilities.queue_edit, queue_cancel: capabilities.queue_cancel,

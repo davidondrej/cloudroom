@@ -1,7 +1,8 @@
 #!/bin/bash
 # Install Cloudroom core on a fresh Ubuntu 24.04 VM from a CI-tested release (docs/setup.md).
 #   curl -fsSL https://cloudroom.dev/install.sh -o install.sh
-#   sudo bash install.sh [--version X.Y.Z]
+#   sudo bash install.sh [--version X.Y.Z] [--sandbox docker|podman]
+# --sandbox runs each session's agent in its own container (adr/0002-container-per-session.md). Install the engine first.
 # History stays in the local journal (ADR 0237). To save it elsewhere, set CLOUDROOM_API_URL to a compatible server.
 set -euo pipefail
 
@@ -9,12 +10,14 @@ REPO=davidondrej/cloudroom
 LIB=/usr/local/lib/cloudroom
 ETC=/etc/cloudroom
 version=''
+sandbox=''
 
 fail() { echo "Cloudroom install failed: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case $1 in
     --version) version=${2:-}; [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail '--version needs X.Y.Z'; shift 2 ;;
+    --sandbox) sandbox=${2:-}; [[ $sandbox =~ ^(docker|podman)$ ]] || fail '--sandbox needs docker or podman'; shift 2 ;;
     *) fail "unknown option $1" ;;
   esac
 done
@@ -22,6 +25,10 @@ done
 [ "$(id -u)" = 0 ] || fail 'run as root, for example with sudo'
 command -v systemctl >/dev/null || fail 'systemd is required'
 [ -f /sys/fs/cgroup/cgroup.controllers ] || fail 'cgroup v2 is required'
+if [ -n "$sandbox" ]; then
+  command -v "$sandbox" >/dev/null || fail "--sandbox $sandbox: install $sandbox first"
+  "$sandbox" info >/dev/null 2>&1 || fail "--sandbox $sandbox: $sandbox is installed but not running"
+fi
 [ ! -e $ETC/core.env ] || fail "$ETC/core.env already exists. This script only does fresh installs; see docs/setup.md to upgrade."
 . /etc/os-release
 [ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 24.04 ] || echo "Warning: only Ubuntu 24.04 is tested; this is ${PRETTY_NAME:-unknown}." >&2
@@ -85,6 +92,14 @@ install -m 755 "$stage/cloudroom" $LIB/cloudroom
 install -m 755 "$stage/install/configure.py" $LIB/configure.py
 install -m 755 "$stage/install/previews.py" $LIB/previews.py
 install -m 644 "$stage/install/cloudroom.service" /etc/systemd/system/cloudroom.service
+# The session image's recipe, readable by the service account that builds it. Releases before it lack the folder.
+if [ -d "$stage/install/sandbox" ]; then
+  install -d -m 755 $LIB/sandbox
+  install -m 644 "$stage/install/sandbox/Dockerfile" $LIB/sandbox/Dockerfile
+  install -m 755 "$stage/install/sandbox/build.sh" $LIB/sandbox/build.sh
+elif [ -n "$sandbox" ]; then
+  fail 'this release has no sandbox image; install a newer --version'
+fi
 
 echo 'Writing configuration...'
 token=$(openssl rand -hex 32)
@@ -101,7 +116,9 @@ EOF
   if [ -n "$api" ]; then echo "CLOUDROOM_API_URL=$api" >> $ETC/core.env; else echo 'CLOUDROOM_LOCAL_HISTORY=1' >> $ETC/core.env; fi
 )
 chown cloudroom:cloudroom $ETC/core.env
-python3 $LIB/configure.py --storage-only $ETC
+python3 $LIB/configure.py --storage-only $ETC ${sandbox:+--sandbox "$sandbox"} ||
+  fail "the disk policy or sandbox is not set up. Fix the error above, then run:
+  sudo python3 $LIB/configure.py --storage-only $ETC ${sandbox:+--sandbox $sandbox} && sudo python3 $LIB/previews.py --tunnel /var/lib/cloudroom/history && sudo systemctl daemon-reload && sudo systemctl enable --now cloudroom"
 # Mac access, secret requests, and previews, with no new account and no SSH changes. Core still runs without them.
 python3 $LIB/previews.py --tunnel /var/lib/cloudroom/history >/dev/null ||
   echo 'Warning: Mac access, secret requests, and previews are not set up. Upgrading Core retries this.' >&2

@@ -23,16 +23,19 @@ type Context = import("@cloudroom/plugin-sdk").PluginInstructionContext;
 /**
  * The system prompt for a Local or a Cloud thread: the shared lines plus that kind's own.
  * `vps`: the account has its own VPS connected (ADR 0319), so its Cloud threads may run there.
+ * `containers`: the user's own Core runs each thread in a container, which has a virtual desktop like a sandbox but no sudo.
  */
-export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud", options: { vps?: boolean; ownCore?: boolean } = {}): string | undefined {
+export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud", options: { vps?: boolean; ownCore?: boolean; containers?: boolean } = {}): string | undefined {
   const settings = getAppSettings(db);
   return settings.systemPromptEnabled
     ? renderTemplate("standardAgentAppendInstructions", {
         local: kind === "local" ? "on" : "",
         cloud: kind === "cloud" ? "on" : "",
-        // A Cloud thread runs in a Cloudroom sandbox unless it runs on the user's own Core server (#3106).
-        sandbox: kind === "cloud" && !options.ownCore ? "on" : "",
-        ownCore: kind === "cloud" && options.ownCore ? "on" : "",
+        // A Cloud thread runs in a Cloudroom sandbox unless it runs on the user's own Core server (#3106),
+        // and that server only lacks a desktop when it doesn't give each thread a container.
+        sandbox: kind === "cloud" && (!options.ownCore || options.containers) ? "on" : "",
+        ownCore: kind === "cloud" && options.ownCore && !options.containers ? "on" : "",
+        containers: kind === "cloud" && options.ownCore && options.containers ? "on" : "",
         bugReports: settings.bugReportsEnabled ? "on" : "",
         mac: process.platform === "win32" ? "" : "on",
         windows: process.platform === "win32" ? "on" : "",

@@ -2,9 +2,9 @@
 
 Cloudroom Core runs Codex or Pi through an HTTP API. No Cloudroom account or GUI is required. Start with Codex below; [Pi configuration](harnesses.md#configure) uses the same service and API.
 
-Use a **fresh VM for one trusted user**, with sudo access, systemd, cgroup v2, and space for your repositories and tools. Disk warnings start at 5 GB available; there is no fixed agent allowance or additional reserve. The installer does not configure quotas or change `/etc/fstab`. Containers and other Linux distributions are outside this guide.
+Use a **fresh VM for one trusted user**, with sudo access, systemd, cgroup v2, and space for your repositories and tools. Disk warnings start at 5 GB available; there is no fixed agent allowance or additional reserve. The installer does not configure quotas or change `/etc/fstab`. Running Core itself inside a container, and other Linux distributions, are outside this guide.
 
-Agents run without approval prompts and share their account's files. Do not give that account sudo or access to a Docker socket.
+Agents run without approval prompts and share their account's files. Do not give that account sudo or access to a Docker socket. To give each thread its own container instead, see [One container per thread](#one-container-per-thread); the agent has no sudo there either.
 
 ## Quick install
 
@@ -182,6 +182,101 @@ Never use `tailscale funnel` for Core: it opens the API to the whole internet.
 
 In the [Cloudroom app](https://github.com/davidondrej/cloudroom/releases/latest), open **Settings → Cloudroom account → Connect your own Core** (v83 or newer). From v154, first-run setup also offers **Use my own Core** at the top right. Enter the HTTPS URL and the token from `sudo grep ^CLOUDROOM_TOKEN= /etc/cloudroom/core.env`; the whole `CLOUDROOM_TOKEN=…` line works too. No Cloudroom account is needed. Cloud threads then run on this machine and share its files.
 
+## One container per thread
+
+By default every thread runs on the host, as the one `cloudroom-agent` account. With a `sandbox` entry in `storage.json`, Core runs each thread's agent in its own Docker or Podman container instead. It is off until you add the entry. Core, its journal, the API and the queue stay on the host. [ADR 0002](../adr/0002-container-per-session.md) has the design and what it does not isolate.
+
+**What a container separates:** other threads' project folders, processes, `/tmp` and the virtual screen (computer use gets its own `:99` per thread). **What it does not:** the agent home, which holds every login (Codex, Claude Code and the rest), is mounted into every container, and Core still runs some programs from it on the host (probes and logins). A compromised thread can read those tokens, and by replacing such a program it can run code on the host as the agent account, which reads every thread's folder. Use this to keep well-behaved threads apart and limit what one runaway thread breaks, not to run code you do not trust.
+
+### Set it up
+
+You need Core installed as above, with cgroup v2 (`cgroup_root` set in `storage.json`; a sandbox is refused without it). Starting from a clean Ubuntu 24.04 server:
+
+```sh
+sudo apt-get install -y docker.io
+sudo docker info > /dev/null && echo ok
+```
+
+On a fresh machine, the quick install does the rest:
+
+```sh
+sudo bash install.sh --sandbox docker
+```
+
+It checks the engine first, installs the image files under `/usr/local/lib/cloudroom/sandbox/`, then runs `configure.py --sandbox docker`. If that last step fails, it prints the command to rerun.
+
+On a machine that already has Core, install the image files yourself, then configure and restart. Run these from the unpacked release folder (`core-$v/`, as in [Upgrade](#upgrade)) or from `core/` in a source checkout. Restarting interrupts running work, so do it when agents are idle:
+
+```sh
+sudo install -d -m 755 /usr/local/lib/cloudroom/sandbox
+sudo install -m 644 install/sandbox/Dockerfile /usr/local/lib/cloudroom/sandbox/Dockerfile
+sudo install -m 755 install/sandbox/build.sh /usr/local/lib/cloudroom/sandbox/build.sh
+sudo python3 /usr/local/lib/cloudroom/configure.py --storage-only /etc/cloudroom \
+  --sandbox docker --sandbox-memory 2g --sandbox-cpus 2 --sandbox-pids 1024
+sudo systemctl restart cloudroom
+```
+
+On a fresh source build, install the image files, then run the same `configure.py` command in step 4 instead of the plain one, before you start the service. The limits are optional; leave one out and that limit is off. The sandbox options go last, after `--storage-only /etc/cloudroom`.
+
+What `configure.py` does:
+
+- Docker: adds `cloudroom` to the `docker` group. That group is root on this machine. Core already holds root-like powers ([ADR 0001](../adr/0001-accept-privileged-core-service.md)); the agent account never joins the group, and the engine's socket is never mounted into a container. The group applies once the service restarts.
+- Runs `docker info` as `cloudroom`, then builds the image as `cloudroom`, so it lands in the store Core uses. The tag is `cloudroom-sandbox:<core version>`. It is Debian 13 with Node.js 24, git, Chromium, Xvfb, D-Bus, AT-SPI, openbox and Cua Driver, plus an agent user with the host agent's UID, GID and home. It has no sudo, and Core runs every container with no capabilities and `no-new-privileges`: the mounts are the host's own folders, so root inside could leave a setuid-root file there for the host. Agents install tools in their home instead (`npm --prefix ~/.local`, `pip install --user`, `cargo install`).
+- Writes the `sandbox` entry into `/etc/cloudroom/storage.json` and keeps everything else in it. See [the entry](storage.md#sandbox-one-container-per-session). Running it again with the same entry writes nothing but does rebuild the image.
+
+Harnesses installed as in step 1 work unchanged. A harness in a system folder (`/usr`, `/usr/local`) is mounted alone, without the folder around it: a single binary as its file, an npm package (`npm --global --prefix /usr/local`) as its package folder, and Core runs the package's own script inside. Anything else in the agent home is mounted with it. A harness home outside the agent home (such as `CLOUDROOM_CODEX_HOME`) is mounted too.
+
+### Check it
+
+```sh
+api http://127.0.0.1:9840/v1/capabilities     # contains "sandbox": {"engine": "docker", "image": ...}
+sudo docker ps --filter label=cloudroom.session
+```
+
+Start a session ([first task](#5-run-your-first-task)). Its container is named `cloudroom-<session id>`, for example `cloudroom-cr_quickstart`, and carries the label `cloudroom.session=<session id>`. If the container cannot start, the thread fails with "The session's container could not start" and the engine's own message.
+
+### What is inside
+
+Each container has the same paths as the host, so every path Core hands the agent stays true:
+
+| Mount | Mode |
+| --- | --- |
+| the session's folder | read-write |
+| the agent home (`/home/cloudroom-agent`), with every login | read-write |
+| `/run/cloudroom`: agent helpers and Core's `mac` and `preview` sockets | read-only |
+| `/usr/local/lib/cloudroom/cloudroom` (the file, which is `room-cli`) | read-only |
+| `cache_dir` (the npm cache) | read-write |
+| a harness home outside the agent home | read-write |
+| a harness binary outside the agent home | read-only (the file alone when it sits in `/usr`, `/bin`, `/sbin` or `/lib`, else its folder) |
+
+Everything else, including `/tmp`, is the container's own. The container's init is the engine's `--init` running `sleep infinity`; Core runs the agent with `exec` as the agent's UID, so files it writes keep their host owner. Core tracks each container's processes through its cgroup and stops, freezes and counts them as it does on the host.
+
+Terminals opened in a session run in that session's container. Terminals without a session stay on the host.
+
+### Limits
+
+`memory`, `cpus` and `pids` apply to **each** container, not to all threads together. A limit you do not set is off. Disk is not limited per container; the [disk guard](storage.md) still watches the host. When `cpus` is set, tools that size themselves from the CPU count (OpenMP, Python, Node) follow it.
+
+### Sleep, wake, close
+
+- A thread's container is created on its first launch. A thread that is idle for 30 minutes sleeps: its agent stops and so does its container (`docker stop`). Files in the mounts stay, and so does the rest of the container's filesystem. A session's open terminal keeps its container running while the agent sleeps; it stops once that terminal closes.
+- The next prompt starts the same container again and resumes the conversation.
+- Close or archive removes it (`docker rm -f`), along with anything outside the mounts.
+- At Core start, every labelled container is stopped, and those whose thread is closed or archived are removed. At Core shutdown some containers may stop and others keep running; the next start clears them either way.
+- Limits, image and mounts are set when a container is created. Each container carries a hash of them; a stopped container whose settings changed (a new image after an upgrade, new limits) is made again on its next start. A running one keeps its own until it stops, at the latest when its session sleeps or Core restarts. Making it again drops anything written outside the mounts; project files and the agent home, where agents install their tools, stay.
+
+### What does not work, or is unverified
+
+- **Previews:** a dev server must listen on `0.0.0.0`; `127.0.0.1` or `::1` gets a clear error, because Core dials the container's IP. Only [tunnel mode](previews.md#machines-without-inbound-ssh) (`previews.py --tunnel`) works. SSH-mode previews refuse container servers. Two threads may both serve the same port; the first one's preview stays, and the second is asked to use another port. Previews from a container have not been run against a real engine yet.
+- **OpenClaw** refuses to start, because its gateway runs on the host.
+- **Chromium** runs with `--no-sandbox` (set in the image): without capabilities it can make neither of its own sandboxes, and the container is the boundary. A headless Chromium starts in the image; computer use driving it has not been tested.
+- **Upgrades** (`update.py upgrade`) install the new image files and build `cloudroom-sandbox:<new version>` as `cloudroom` before Core stops, then point `storage.json` at it after the swap (and back on a rollback). A failed build is reported in the upgrade's notes and keeps the old image. This needs the release folder to include `install/sandbox/`.
+- Tested on Docker 29 with the image above (`tests/sandbox_e2e.rs` and an ignored `Workload` test, run with `--ignored`). Podman has not been run.
+
+### Podman
+
+Core drives `podman` with the same arguments, but only **rootful** Podman works: rootless Podman maps the agent's UID to another one and puts containers outside the cgroup Core watches, so the installer refuses it (it checks `podman info` as `cloudroom`). Give `cloudroom` access to the rootful service yourself (enable `podman.socket`, allow the `cloudroom` group on it, and set `remote = true` in `cloudroom`'s `containers.conf`), install `catatonit` for `--init`, then run `configure.py` with `--sandbox podman`. Podman has not been run against this code yet.
+
 ## Your own server vs Cloudroom Cloud
 
 **Works on your own server:**
@@ -189,13 +284,14 @@ In the [Cloudroom app](https://github.com/davidondrej/cloudroom/releases/latest)
 - Codex and Pi, set up in `core.env`. Claude Code, Cursor, OpenCode, Hermes, Devin, Droid, Kimi Code, fx, OpenClaw, and Agent Zero's `a0` bridge turn on once they are installed and signed in under the agent account.
 - Cloud threads from the desktop app, with Mac access, web previews, secret requests, and synced skills and logins.
 - Saved history, kept on this machine.
+- Computer use, only with [containers](#one-container-per-thread) on: each thread gets its own screen.
 
 **Cloudroom Cloud only:**
 
-- GPUs, Cloud loops, and computer use. Local loops still work.
+- GPUs and Cloud loops. Local loops still work.
 - Settings → Cloud environment (API keys, repos, setup script). Install your tools on the server yourself.
 - Phone access while your Mac is off.
-- One isolated sandbox per thread. Here, every thread shares one machine, so use it for one trusted user.
+- A separate machine per thread. Here every thread shares one machine, so use it for one trusted user. With [containers](#one-container-per-thread) off, threads share one account and its files. With them on, each thread has its own container (project files, processes, `/tmp`, screen) on the same kernel, but all of them share the agent home and its logins.
 
 **History:** to back it up, run `sudo systemctl stop cloudroom`, copy `CLOUDROOM_STATE_DIR` (default `/var/lib/cloudroom/history`), then start it again. Moving history from Cloudroom Cloud to your server isn't supported yet.
 

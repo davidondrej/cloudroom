@@ -1,5 +1,7 @@
 //! Preview registration, not web-server or harness lifecycle ownership.
-use crate::{config::Config, observability::Signal};
+use crate::{
+    config::Config, observability::Signal, runtime::sandbox::Container, session::Containers,
+};
 use axum::{
     Json, Router,
     body::Body,
@@ -14,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::{
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream as StdUnixStream,
@@ -64,6 +66,9 @@ struct Setup {
 #[serde(deny_unknown_fields)]
 struct Entry {
     generation: String,
+    /// The session whose container serves the port; absent for a server on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container: Option<String>,
 }
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +146,10 @@ pub struct Previews {
     /// the pairing again only when a Mac command needs it, so until then pairing and previews work as without a pick.
     /// A plain pick while it is away pins another computer for that task, and this stays.
     remembered: Mutex<Option<String>>,
+    /// Sandboxed sessions' running containers (session/sleep.rs). The session manager keeps it; previews read it to
+    /// find a server listening in a thread's container, and the engine (`engine`) to find that container's address.
+    pub(crate) containers: Containers,
+    engine: Option<String>,
 }
 #[derive(Debug)]
 pub struct Failure(StatusCode, String);
@@ -259,6 +268,10 @@ impl Previews {
             reserved: Mutex::default(),
             pinned: Mutex::default(),
             remembered: Mutex::new(remembered),
+            containers: Containers::default(),
+            engine: (config.storage.as_ref())
+                .and_then(|p| p.sandbox.as_ref())
+                .map(|s| s.engine.clone()),
             sandbox: config
                 .instance
                 .as_deref()
@@ -468,33 +481,81 @@ impl Previews {
         *guard = Some(setup);
         Ok(json!({"configured":true}))
     }
-    fn port_allowed(&self, port: u16) -> Result<()> {
-        if port < 1024 || port == self.core_port || port == self.setup()?.port {
+    /// The server's address once its listener is checked: 127.0.0.1 on the host, or the address of the thread's
+    /// container, where only the agent's wildcard bind answers.
+    async fn port_allowed(&self, port: u16, container: Option<&Container>) -> Result<SocketAddr> {
+        let setup = self.setup()?;
+        if port < 1024 || port == self.core_port || port == setup.port {
             return Err(conflict(
                 "Only non-administrative application ports can be previewed",
             ));
         }
-        if !agent_listener(port, self.setup()?.agent_uid)? {
+        let Some(container) = container else {
+            if !agent_listener(port, setup.agent_uid)? {
+                return Err(conflict(
+                    "Start the HTTP server as the agent account before requesting a preview",
+                ));
+            }
+            return Ok((Ipv4Addr::LOCALHOST, port).into());
+        };
+        // SSH previews may open only loopback destinations (`authorized_keys`).
+        if !setup.tunnel {
             return Err(conflict(
-                "Start the HTTP server as the agent account before requesting a preview",
+                "Previews from a thread's container need tunnel previews (previews.py --tunnel)",
             ));
         }
-        Ok(())
+        let init = *container.init.first().ok_or(conflict(CONTAINER_GONE))?;
+        container_listener(init, port, setup.agent_uid)?;
+        let engine = self.engine.as_deref().ok_or(conflict(CONTAINER_GONE))?;
+        Ok((container_address(engine, &container.name).await?, port).into())
     }
-    pub async fn register(&self, port: u16) -> Result<Value> {
-        self.port_allowed(port)?;
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
-        )
-        .await
-        .map_err(|_| conflict("The cloud server did not accept a connection within 2 seconds"))?
-        .map_err(|error| {
-            Failure(
+    /// From the agent socket: a thread in a container reads and closes only its own container's previews, never
+    /// another thread's on the same port. Host callers see every preview, as before.
+    fn own(&self, port: u16, caller: Option<i32>) -> Result<()> {
+        let Some(caller) = caller.and_then(|pid| self.containers.of_process(pid)) else {
+            return Ok(());
+        };
+        let owner = (self.saved.lock().unwrap().previews.get(&port))
+            .and_then(|entry| entry.container.clone());
+        match owner {
+            Some(owner) if owner != caller.session => Err(Failure(
+                StatusCode::NOT_FOUND,
+                format!("Port {port} has no preview from this thread"),
+            )),
+            _ => Ok(()),
+        }
+    }
+    /// From the agent socket: `container` is the caller's, when it runs in a thread's container.
+    pub async fn register(&self, port: u16, container: Option<&Container>) -> Result<Value> {
+        let address = self.port_allowed(port, container).await?;
+        tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(address))
+            .await
+            .map_err(|_| conflict("The cloud server did not accept a connection within 2 seconds"))?
+            .map_err(|error| {
+                Failure(
+                    StatusCode::CONFLICT,
+                    format!("The cloud server is not listening on {address}: {error}"),
+                )
+            })?;
+        let session = container.map(|c| c.session.clone());
+        // Each container has its own ports, so two threads may both serve 5173: the first keeps the preview while its
+        // container runs, rather than losing it (and its open tabs) to the second.
+        let owner = (self.saved.lock().unwrap().previews.get(&port))
+            .and_then(|entry| entry.container.clone());
+        if let Some(owner) = owner.filter(|owner| Some(owner) != session.as_ref())
+            && self.containers.get(&owner).is_some()
+        {
+            return Err(Failure(
                 StatusCode::CONFLICT,
-                format!("The cloud server is not listening on 127.0.0.1:{port}: {error}"),
-            )
-        })?;
+                format!("Port {port} is another thread's preview. Serve this one on another port."),
+            ));
+        }
+        // The same port served from somewhere else is a new preview: its tunnels go, its URL is new.
+        let moved = (self.saved.lock().unwrap().previews.get(&port))
+            .is_some_and(|entry| entry.container != session);
+        if moved {
+            self.close(port)?;
+        }
         let mut saved = self.saved.lock().unwrap();
         // The app listens again, so an error its helper reported is from before: wait for the helper's next check (#2931).
         let failing = saved.previews.get(&port).is_some_and(|entry| {
@@ -520,7 +581,13 @@ impl Previews {
                     .unwrap_or_default()
                     .as_nanos()
             );
-            next.previews.insert(port, Entry { generation });
+            next.previews.insert(
+                port,
+                Entry {
+                    generation,
+                    container: session,
+                },
+            );
             self.save(&next)?;
             *saved = next;
             *self.reset.lock().unwrap() = Instant::now();
@@ -759,17 +826,28 @@ impl Previews {
         if !self.setup()?.tunnel {
             return Err(conflict("Previews on this VM use SSH"));
         }
-        {
+        let session = {
             let saved = self.saved.lock().unwrap();
-            if !saved.devices.contains_key(device) || !saved.previews.contains_key(&port) {
-                return Err(Failure(
-                    StatusCode::FORBIDDEN,
-                    "Preview or device is not registered".into(),
-                ));
+            match saved.previews.get(&port) {
+                Some(entry) if saved.devices.contains_key(device) => entry.container.clone(),
+                _ => {
+                    return Err(Failure(
+                        StatusCode::FORBIDDEN,
+                        "Preview or device is not registered".into(),
+                    ));
+                }
             }
-        }
-        self.port_allowed(port)?;
-        TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        };
+        let container = match session {
+            Some(session) => Some(
+                self.containers
+                    .get(&session)
+                    .ok_or(conflict(CONTAINER_GONE))?,
+            ),
+            None => None,
+        };
+        let address = self.port_allowed(port, container.as_ref()).await?;
+        TcpStream::connect(address)
             .await
             .map_err(|_| conflict("The cloud server is not listening"))
     }
@@ -828,7 +906,8 @@ async fn local_open(
     Json(input): Json<Port>,
 ) -> Result<Json<Value>> {
     local_auth(&p, peer)?;
-    Ok(Json(p.register(input.port).await?))
+    let container = peer.1.and_then(|pid| p.containers.of_process(pid));
+    Ok(Json(p.register(input.port, container.as_ref()).await?))
 }
 async fn local_list(
     State(p): State<Arc<Previews>>,
@@ -843,6 +922,7 @@ async fn local_get(
     RoutePath(port): RoutePath<u16>,
 ) -> Result<Json<Value>> {
     local_auth(&p, peer)?;
+    p.own(port, peer.1)?;
     Ok(Json(p.view(port)?))
 }
 async fn local_close(
@@ -851,6 +931,7 @@ async fn local_close(
     RoutePath(port): RoutePath<u16>,
 ) -> Result<Json<Value>> {
     local_auth(&p, peer)?;
+    p.own(port, peer.1)?;
     Ok(Json(p.close(port)?))
 }
 
@@ -957,7 +1038,7 @@ async fn open(
     State(m): State<Arc<crate::session::Manager>>,
     Json(p): Json<Port>,
 ) -> Result<Json<Value>> {
-    Ok(Json(m.previews.register(p.port).await?))
+    Ok(Json(m.previews.register(p.port, None).await?))
 }
 async fn status(
     State(m): State<Arc<crate::session::Manager>>,
@@ -1011,9 +1092,71 @@ async fn report(
 }
 
 fn agent_listener(port: u16, uid: u32) -> io::Result<bool> {
+    Ok(listeners("self", port)?
+        .iter()
+        .find(|uids| !uids.is_empty())
+        .is_some_and(|uids| uids.iter().all(|owner| *owner == uid)))
+}
+
+/// A sandboxed session's server is dialed at its container's address (`container_address`), which a bind to
+/// 127.0.0.1 inside the container never answers, so only the agent's wildcard binds count there.
+fn container_listener(init: i32, port: u16, uid: u32) -> Result<()> {
+    let [loopback, any4, any6] = listeners(&init.to_string(), port)?;
+    let wildcard: Vec<_> = any4.iter().chain(&any6).collect();
+    if !wildcard.is_empty() && wildcard.iter().all(|owner| **owner == uid) {
+        return Ok(());
+    }
+    // `localhost` may resolve to ::1 (Vite does): loopback too. Only here: a host preview keeps its own rules.
+    let ipv6_loopback = fs::read_to_string(format!("/proc/{init}/net/tcp6")).is_ok_and(|table| {
+        table.lines().skip(1).any(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            fields.len() > 3
+                && fields[3] == "0A"
+                && fields[1].rsplit_once(':').is_some_and(|(address, number)| {
+                    address == "00000000000000000000000001000000"
+                        && u16::from_str_radix(number, 16).ok() == Some(port)
+                })
+        })
+    });
+    if wildcard.is_empty() && (!loopback.is_empty() || ipv6_loopback) {
+        return Err(conflict(
+            "The server listens only on loopback (127.0.0.1 or ::1) inside this thread's container; start it on \
+             0.0.0.0 (for example --host 0.0.0.0) so the preview can reach it",
+        ));
+    }
+    Err(conflict(
+        "Start the HTTP server as the agent account before requesting a preview",
+    ))
+}
+
+const CONTAINER_GONE: &str = "This thread's container is not running; send the thread a message to wake it, then open the preview again";
+
+/// The container's address on its network (`--network`, never `host`), from the engine Core drives.
+async fn container_address(engine: &str, name: &str) -> Result<IpAddr> {
+    let format = "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}";
+    let output = tokio::process::Command::new(engine)
+        .args(["inspect", "--format", format, name])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(5), output)
+        .await
+        .map_err(|_| conflict("The container engine did not answer within 5 seconds"))??;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let address = text.split_whitespace().find_map(|word| word.parse().ok());
+    match address {
+        Some(address) if output.status.success() => Ok(address),
+        _ => Err(conflict(CONTAINER_GONE)),
+    }
+}
+
+/// Owners of listeners on `port` in the network namespace of `/proc/<process>`: exact loopback binds, then the IPv4
+/// and IPv6 wildcards. Other addresses prove nothing.
+fn listeners(process: &str, port: u16) -> io::Result<[Vec<u32>; 3]> {
     let mut owners: [Vec<u32>; 3] = Default::default();
-    for name in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        for line in fs::read_to_string(name)?.lines().skip(1) {
+    for name in ["tcp", "tcp6"] {
+        let path = format!("/proc/{process}/net/{name}");
+        for line in fs::read_to_string(path)?.lines().skip(1) {
             let fields: Vec<_> = line.split_whitespace().collect();
             if fields.len() <= 7 || fields[3] != "0A" {
                 continue;
@@ -1034,10 +1177,7 @@ fn agent_listener(port: u16, uid: u32) -> io::Result<bool> {
             owners[priority].push(fields[7].parse().map_err(io::Error::other)?);
         }
     }
-    Ok(owners
-        .iter()
-        .find(|uids| !uids.is_empty())
-        .is_some_and(|uids| uids.iter().all(|owner| *owner == uid)))
+    Ok(owners)
 }
 
 #[cfg(target_os = "linux")]
@@ -1145,9 +1285,7 @@ fn only_the_forwarded_loopback_listener_proves_ownership() {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-#[tokio::test]
-async fn reopening_a_failed_preview_checks_it_again() {
-    // #2931: after a sleep the helper reported the app down; the app listens again and the agent reopens the preview.
+fn test_previews(tunnel: bool, engine: Option<String>) -> Previews {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let name = format!(
         "cloudroom-previews-{}-{}",
@@ -1162,10 +1300,10 @@ async fn reopening_a_failed_preview_checks_it_again() {
         port: 0,
         host_key_file: PathBuf::new(),
         agent_uid: fs::metadata("/proc/self").unwrap().uid(),
-        tunnel: true,
+        tunnel,
     };
-    let previews = Previews {
-        directory: directory.clone(),
+    Previews {
+        directory,
         setup: Mutex::new(Some(setup)),
         saved: Mutex::default(),
         reports: Mutex::default(),
@@ -1181,7 +1319,17 @@ async fn reopening_a_failed_preview_checks_it_again() {
         sandbox: true,
         pinned: Mutex::default(),
         remembered: Mutex::default(),
-    };
+        containers: Containers::default(),
+        engine,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn reopening_a_failed_preview_checks_it_again() {
+    // #2931: after a sleep the helper reported the app down; the app listens again and the agent reopens the preview.
+    let previews = test_previews(true, None);
+    let directory = previews.directory.clone();
     let device = "a".repeat(32);
     let key = format!("ssh-ed25519 {}", "A".repeat(68));
     previews
@@ -1206,27 +1354,125 @@ async fn reopening_a_failed_preview_checks_it_again() {
             })
             .unwrap();
     };
-    let first = previews.register(port).await.unwrap();
+    let first = previews.register(port, None).await.unwrap();
     report(&first["generation"], Some("Cloud HTTP server unavailable"));
     // The same preview, pending until the helper checks it again; its next report decides.
-    let reopened = previews.register(port).await.unwrap();
+    let reopened = previews.register(port, None).await.unwrap();
     assert_eq!(reopened["generation"], first["generation"]);
     assert_eq!(reopened["state"], "pending", "{reopened}");
     report(&first["generation"], None);
-    assert_eq!(previews.register(port).await.unwrap()["state"], "ready");
+    assert_eq!(
+        previews.register(port, None).await.unwrap()["state"],
+        "ready"
+    );
     // An error the helper confirms after the reopen still reaches the agent.
     report(&first["generation"], Some("Cloud HTTP server unavailable"));
-    assert_eq!(previews.register(port).await.unwrap()["state"], "pending");
+    assert_eq!(
+        previews.register(port, None).await.unwrap()["state"],
+        "pending"
+    );
     report(&first["generation"], Some("Cloud HTTP server unavailable"));
     let status = previews.view(port).unwrap();
     assert_eq!(
         (&status["state"], &status["message"]),
         (&json!("error"), &json!("Cloud HTTP server unavailable"))
     );
-    previews.register(port).await.unwrap();
+    previews.register(port, None).await.unwrap();
     previews.close(port).unwrap();
     assert!(previews.reopened.lock().unwrap().is_empty());
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_containers_server_must_listen_on_every_address() {
+    // This process stands in for the container's init: its network namespace is the one checked.
+    let (pid, uid) = (
+        std::process::id() as i32,
+        fs::metadata("/proc/self").unwrap().uid(),
+    );
+    let any = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let port = any.local_addr().unwrap().port();
+    container_listener(pid, port, uid).unwrap();
+    assert!(container_listener(pid, port, uid + 1).is_err());
+    let local = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = local.local_addr().unwrap().port();
+    let error = container_listener(pid, port, uid).unwrap_err();
+    assert!(error.1.contains("0.0.0.0"), "{}", error.1);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn a_preview_from_a_container_dials_the_containers_address() {
+    // A fake engine answers `inspect` with the container's address: loopback here, where the server really is.
+    let bin = std::env::temp_dir().join(format!("cloudroom-engine-{}", std::process::id()));
+    fs::create_dir_all(&bin).unwrap();
+    let engine = bin.join("docker");
+    fs::write(
+        &engine,
+        "#!/bin/sh\n[ \"$1\" = inspect ] && echo '127.0.0.1 '\n",
+    )
+    .unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+    let previews = test_previews(true, Some(engine.display().to_string()));
+    let container = Container {
+        session: "s1".into(),
+        name: "cloudroom-s1".into(),
+        directory: PathBuf::from("/"),
+        cgroup: PathBuf::from("/sys/fs/cgroup/test"),
+        init: vec![std::process::id() as i32],
+    };
+    let device = "b".repeat(32);
+    previews
+        .saved
+        .lock()
+        .unwrap()
+        .devices
+        .insert(device.clone(), String::new());
+    let app = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let port = app.local_addr().unwrap().port();
+    let first = previews.register(port, Some(&container)).await.unwrap();
+    let saved = previews.saved.lock().unwrap().previews[&port]
+        .container
+        .clone();
+    assert_eq!(saved.as_deref(), Some("s1"));
+    // Asleep, its container is gone from the running list: the tunnel says so instead of dialing the host.
+    let error = previews.connect(port, &device).await.unwrap_err();
+    assert_eq!(error.1, CONTAINER_GONE);
+    previews.containers.insert(container.clone());
+    previews.connect(port, &device).await.unwrap();
+    // Another thread's container, or the host, serving the same port while this container runs: refused, never a
+    // takeover of this thread's preview and its open tabs.
+    let other = Container {
+        session: "s2".into(),
+        name: "cloudroom-s2".into(),
+        ..container.clone()
+    };
+    for caller in [Some(&other), None] {
+        let error = previews.register(port, caller).await.unwrap_err();
+        assert!(error.1.contains("another thread's preview"), "{}", error.1);
+    }
+    assert_eq!(
+        previews.saved.lock().unwrap().previews[&port]
+            .container
+            .as_deref(),
+        Some("s1")
+    );
+    // Once that container stops (its session sleeps), the same port registered from the host is a new preview.
+    previews.containers.forget("s1");
+    let host = previews.register(port, None).await.unwrap();
+    assert_ne!(host["generation"], first["generation"]);
+    assert_eq!(
+        previews.saved.lock().unwrap().previews[&port].container,
+        None
+    );
+    // SSH previews open only loopback destinations.
+    let ssh = test_previews(false, Some(engine.display().to_string()));
+    let error = ssh.register(port, Some(&container)).await.unwrap_err();
+    assert!(error.1.contains("--tunnel"), "{}", error.1);
+    for dir in [&previews.directory, &ssh.directory, &bin] {
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 pub fn authorized_keys(registry: &Path, uid: u32) -> io::Result<()> {

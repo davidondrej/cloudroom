@@ -28,13 +28,14 @@ export function useOwnCoreConnection(onConnected?: () => void) {
 }
 
 /** Connects a core the user hosts, by URL and token, without a Cloudroom account (core docs/setup.md). */
-export function SelfHostedCoreForm({ connected, ready, error }: { connected: boolean; ready: boolean; error: string | null }) {
+export function SelfHostedCoreForm({ connected, ready, error, engine }: { connected: boolean; ready: boolean; error: string | null; engine?: string }) {
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
   const change = useOwnCoreConnection(() => setToken(""));
   if (connected) {
     return <div className="space-y-2 border-t pt-3">
       <p role="status">{ready ? "Connected to your own Core." : error ?? "Your Core is not reachable right now."}</p>
+      {ready && engine && <p role="status" className="text-xs text-muted-foreground">Threads run in their own containers ({engine})</p>}
       {change.failure && <p role="alert">{change.failure}</p>}
       <Button variant="outline" disabled={change.isPending} onClick={() => change.mutate(null)}>Disconnect</Button>
     </div>;

@@ -30,6 +30,8 @@ export interface CloudroomStatus {
   signedOut?: boolean;
   /** Connected to a core the user hosts, by URL and token, without a Cloudroom account. */
   selfHosted?: boolean;
+  /** Set when the self-hosted core runs each thread in its own container. */
+  sandbox?: { engine: string; image: string } | null;
   projectId: string | null;
   repository: string | null;
   model: string | null;

@@ -1,10 +1,15 @@
 //! Linux workload containment. The installer delegates only this service's cgroup. Containers without
 //! cgroups (a policy without `cgroup_root`) mark each workload's processes with an inherited variable instead.
-use crate::workspace::storage::Policy;
+use super::sandbox::{self, Container};
+use crate::workspace::storage::{Policy, Sandbox};
 use std::{
+    collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{process::Command, sync::watch};
@@ -191,6 +196,176 @@ enum Group {
     /// Every process carrying `CLOUDROOM_WORKLOAD=<id>`. Core shares the agent's account here, so it may signal
     /// them. Processes that clear their environment or switch user (sudo) escape; the sandbox is the boundary.
     Marked(String),
+    /// One `exec` into a session's container (runtime/sandbox.rs), which other workloads share: see `Exec`.
+    Container(Box<Exec>),
+}
+
+/// Runs each exec's program under `sh`, which stays as its parent: the only process an exec starts that Core can tell
+/// apart, by its command line, since Core can't read the environment of the agent's processes in a container.
+const WRAPPER: &str = r#""$@"; exit $?"#;
+const WRAPPED: &str = "cloudroom-workload=";
+
+/// A workload in a session's container. The agent, its terminals and a relaunch after a model switch share the
+/// container, so each owns only its exec: the root (the `WRAPPER` shell whose parent, the engine's shim, is outside the
+/// container), every descendant of it, and with a terminal of its own (`-t` makes the root a session leader) every
+/// process still in its session, such as `nohup` jobs whose shell exited. The agent's exec also owns the orphans the
+/// container's init adopted (daemons, `setsid` jobs), as its cgroup holds them on the host, and freezes the whole
+/// container; a terminal's never touches another exec's processes, the agent's included.
+struct Exec {
+    sandbox: Sandbox,
+    container: Container,
+    id: String,
+    /// False once attached as a terminal.
+    agent: AtomicBool,
+    /// The root's host PID and start time, once seen: its session outlives it.
+    root: Mutex<Option<(i32, u64)>>,
+}
+
+/// A container process, from `/proc/PID/stat`.
+struct Proc {
+    pid: i32,
+    parent: i32,
+    session: i32,
+    stopped: bool,
+}
+
+impl Exec {
+    /// This exec's live processes, and its root's PID while it runs. Never the container's init.
+    fn processes(&self) -> io::Result<(Option<i32>, Vec<Proc>)> {
+        let all = processes(&self.container.cgroup)?;
+        let inside: HashSet<i32> = all.iter().map(|p| p.pid).collect();
+        let init = &self.container.init;
+        let mut root = self.root.lock().unwrap();
+        if root.is_none() {
+            let marker = format!("{WRAPPED}{}", self.id);
+            *root = all
+                .iter()
+                .filter(|p| !inside.contains(&p.parent) && !init.contains(&p.pid))
+                .find(|p| wrapped(p.pid, marker.as_bytes()))
+                .and_then(|p| Some((p.pid, stat(p.pid)?.2)));
+        }
+        // A PID reused after the root exited names another process, and its session someone else's.
+        let live = root.filter(|(pid, start)| stat(*pid).is_none_or(|(_, _, now)| now == *start));
+        let agent = self.agent.load(Ordering::Relaxed);
+        let mut owned: HashSet<i32> = (all.iter())
+            .filter(|p| {
+                live.is_some_and(|(root, _)| p.pid == root || p.session == root)
+                    || (agent && init.contains(&p.parent))
+            })
+            .map(|p| p.pid)
+            .collect();
+        loop {
+            let before = owned.len();
+            for p in &all {
+                if owned.contains(&p.parent) {
+                    owned.insert(p.pid);
+                }
+            }
+            if owned.len() == before {
+                break;
+            }
+        }
+        let owned: Vec<Proc> = (all.into_iter())
+            .filter(|p| owned.contains(&p.pid) && !init.contains(&p.pid))
+            .collect();
+        let root = live
+            .map(|(pid, _)| pid)
+            .filter(|pid| owned.iter().any(|p| p.pid == *pid));
+        Ok((root, owned))
+    }
+
+    /// SIGKILLs this exec's processes. Each is stopped first, so none forks out of the tree between reading it and
+    /// killing it; a child of a killed root would otherwise become an orphan, the agent's.
+    fn kill(&self) -> io::Result<()> {
+        let mut stopped = HashSet::new();
+        for _ in 0..8 {
+            let (_, found) = self.processes()?;
+            let new: Vec<i32> = (found.iter().map(|p| p.pid))
+                .filter(|pid| !stopped.contains(pid))
+                .collect();
+            if new.is_empty() {
+                break;
+            }
+            for pid in new {
+                signal(pid, SIGSTOP);
+                stopped.insert(pid);
+            }
+        }
+        stopped.into_iter().for_each(|pid| signal(pid, SIGKILL));
+        Ok(())
+    }
+}
+
+/// The live processes in a container's cgroup. A stopped container has no cgroup, and so none.
+fn processes(cgroup: &Path) -> io::Result<Vec<Proc>> {
+    let procs = match fs::read_to_string(cgroup.join("cgroup.procs")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        procs => procs?,
+    };
+    Ok((procs.lines())
+        .filter_map(|line| {
+            let pid: i32 = line.parse().ok()?;
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+            let state = fields.next()?.chars().next()?;
+            let mut number = || fields.next()?.parse::<i32>().ok();
+            let (parent, _group, session) = (number()?, number()?, number()?);
+            (!matches!(state, 'Z' | 'X')).then_some(Proc {
+                pid,
+                parent,
+                session,
+                stopped: matches!(state, 'T' | 't'),
+            })
+        })
+        .collect())
+}
+
+/// Whether a process is an exec's `WRAPPER` with this marker.
+fn wrapped(pid: i32, marker: &[u8]) -> bool {
+    fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+        let mut args = cmdline.split(|b| *b == 0);
+        args.next() == Some(b"/bin/sh")
+            && args.next() == Some(b"-c")
+            && args.next() == Some(WRAPPER.as_bytes())
+            && args.next() == Some(marker)
+    })
+}
+
+/// `command` under `WRAPPER`, with the same variables and folder; `sandbox::exec` carries them into the container.
+fn wrap(command: &Command, id: &str) -> Command {
+    let own = command.as_std();
+    let mut wrapped = Command::new("/bin/sh");
+    wrapped
+        .args(["-c", WRAPPER, &format!("{WRAPPED}{id}")])
+        // The harness, not the wrapper, may be a link into an npm package that only its package is mounted for.
+        .arg(super::sandbox::program(own.get_program()))
+        .args(own.get_args())
+        .env_clear();
+    for (name, value) in own.get_envs() {
+        match value {
+            Some(value) => wrapped.env(name, value),
+            None => wrapped.env_remove(name),
+        };
+    }
+    if let Some(directory) = own.get_current_dir() {
+        wrapped.current_dir(directory);
+    }
+    wrapped
+}
+
+/// Computer use's virtual screen and helpers in a container, by program: Core can't read their `CLOUDROOM_DESKTOP`
+/// there. Apps it launches look like any background job.
+fn screen(pid: i32) -> bool {
+    [
+        b"Xvfb".as_slice(),
+        b"dbus-daemon",
+        b"openbox",
+        b"at-spi-bus-launcher",
+        b"at-spi2-registryd",
+        b"cua-driver",
+    ]
+    .iter()
+    .any(|name| program(pid, name))
 }
 
 pub struct Workload {
@@ -219,13 +394,21 @@ impl Workload {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        let group = match &policy.cgroup_root {
-            Some(root) => {
+        let group = match (&policy.sandbox, &policy.scope, &policy.cgroup_root) {
+            // Only a session's launch has a scope: Core's own commands stay on the host.
+            (Some(sandbox), Some(container), _) => Group::Container(Box::new(Exec {
+                sandbox: sandbox.clone(),
+                container: container.clone(),
+                id,
+                agent: AtomicBool::new(true),
+                root: Mutex::new(None),
+            })),
+            (.., Some(root)) => {
                 let directory = root.join(id);
                 fs::create_dir(&directory)?;
                 Group::Cgroup(directory)
             }
-            None => Group::Marked(id),
+            (.., None) => Group::Marked(id),
         };
         let (paused, _) = watch::channel(false);
         Ok(Self {
@@ -234,7 +417,16 @@ impl Workload {
             agent: Some((policy.agent_uid, policy.agent_gid)),
         })
     }
+    /// Makes `command` start in this workload, as the agent. In a container it becomes the engine's `exec`, run as
+    /// Core's account: only its program, arguments, variables and folder carry over, so set stdio and hooks after.
     pub fn attach(&self, command: &mut Command, policy: &Policy) -> io::Result<()> {
+        self.enter(command, policy, false)
+    }
+    /// `attach` for a terminal's shell: in a container its exec gets a terminal (`-t`) and owns only its own processes.
+    pub fn attach_terminal(&self, command: &mut Command, policy: &Policy) -> io::Result<()> {
+        self.enter(command, policy, true)
+    }
+    fn enter(&self, command: &mut Command, policy: &Policy, terminal: bool) -> io::Result<()> {
         let (uid, gid) = (policy.agent_uid, policy.agent_gid);
         let directory = match &self.group {
             Group::Cgroup(directory) => Some(directory.as_path()),
@@ -242,8 +434,22 @@ impl Workload {
                 command.env("CLOUDROOM_WORKLOAD", id);
                 None
             }
+            Group::Container(exec) => {
+                exec.agent.store(!terminal, Ordering::Relaxed);
+                let wrapped = wrap(command, &exec.id);
+                *command =
+                    sandbox::exec(&exec.sandbox, policy, &exec.container, &wrapped, terminal)?;
+                return Ok(());
+            }
         };
         as_agent(command, uid, gid, directory, !policy.agent_sudo)
+    }
+    /// The session container this workload runs in, if any.
+    pub fn container(&self) -> Option<&str> {
+        match &self.group {
+            Group::Container(exec) => Some(&exec.container.name),
+            _ => None,
+        }
     }
     pub fn paused(&self) -> watch::Receiver<bool> {
         self.paused.subscribe()
@@ -253,11 +459,16 @@ impl Workload {
         if !frozen && !*self.paused.borrow() {
             return Ok(());
         }
-        if let Group::Cgroup(directory) = &self.group {
-            fs::write(
+        match &self.group {
+            Group::Cgroup(directory) => fs::write(
                 directory.join("cgroup.freeze"),
                 if frozen { "1" } else { "0" },
-            )?;
+            )?,
+            // The engine freezes the container's cgroup; `settled` reads it back.
+            Group::Container(exec) if exec.agent.load(Ordering::Relaxed) => {
+                sandbox::pause(&exec.sandbox, &exec.container, frozen).await?
+            }
+            _ => {}
         }
         if frozen {
             self.paused.send_replace(true);
@@ -275,24 +486,32 @@ impl Workload {
         }
         Ok(())
     }
-    /// Whether every process reached the requested state. Marked groups are signalled again on each check,
-    /// so processes forked during a freeze are stopped too.
+    /// Whether every process reached the requested state. Marked groups and a terminal's exec are signalled again
+    /// on each check, so processes forked during a freeze are stopped too.
     fn settled(&self, frozen: bool) -> io::Result<bool> {
-        match &self.group {
-            Group::Cgroup(directory) => Ok(fs::read_to_string(directory.join("cgroup.events"))?
+        let events = |directory: &Path| {
+            Ok(fs::read_to_string(directory.join("cgroup.events"))?
                 .lines()
-                .any(|l| l == if frozen { "frozen 1" } else { "frozen 0" })),
-            Group::Marked(id) => {
-                let pending: Vec<_> = members(Some(id))?
-                    .into_iter()
-                    .filter(|m| m.stopped != frozen)
-                    .collect();
-                for m in &pending {
-                    signal(m.pid, if frozen { SIGSTOP } else { SIGCONT });
-                }
-                Ok(pending.is_empty())
+                .any(|l| l == if frozen { "frozen 1" } else { "frozen 0" }))
+        };
+        let pending: Vec<_> = match &self.group {
+            Group::Cgroup(directory) => return events(directory),
+            Group::Container(exec) if exec.agent.load(Ordering::Relaxed) => {
+                return events(&exec.container.cgroup);
             }
+            Group::Container(exec) => (exec.processes()?.1.into_iter())
+                .filter(|p| p.stopped != frozen)
+                .map(|p| p.pid)
+                .collect(),
+            Group::Marked(id) => (members(Some(id))?.into_iter())
+                .filter(|m| m.stopped != frozen)
+                .map(|m| m.pid)
+                .collect(),
+        };
+        for pid in &pending {
+            signal(*pid, if frozen { SIGSTOP } else { SIGCONT });
         }
+        Ok(pending.is_empty())
     }
     fn pids(&self) -> io::Result<Vec<i32>> {
         Ok(match &self.group {
@@ -301,6 +520,13 @@ impl Workload {
                 .filter_map(|line| line.parse().ok())
                 .collect(),
             Group::Marked(id) => members(Some(id))?.into_iter().map(|m| m.pid).collect(),
+            // Without its root: the wrapper is the exec's plumbing, so counts match a launch on the host.
+            Group::Container(exec) => {
+                let (root, found) = exec.processes()?;
+                (found.into_iter().map(|p| p.pid))
+                    .filter(|pid| Some(*pid) != root)
+                    .collect()
+            }
         })
     }
     /// Idle sleep treats processes beyond the launch count as background jobs. Codex starts its code-mode
@@ -311,7 +537,11 @@ impl Workload {
             self.pids()
                 .ok()?
                 .iter()
-                .filter(|pid| !helper(**pid) && !desktop(**pid))
+                .filter(|pid| {
+                    !helper(**pid)
+                        && !desktop(**pid)
+                        && !(matches!(self.group, Group::Container(_)) && screen(**pid))
+                })
                 .count(),
         )
     }
@@ -359,13 +589,20 @@ impl Workload {
         Ok(())
     }
     /// Its processes outside the harness's own group, other than helpers (tool commands): pid, group, start time.
+    /// In a container `harness` is the engine's client on the host, so the harness's group is its exec root's.
     fn tools(&self, harness: u32) -> io::Result<Vec<(i32, i32, u64)>> {
-        let own_group = stat(harness as i32).map(|(_, group, _)| group);
-        Ok((self.pids()?.into_iter())
+        let (harness, pids) = match &self.group {
+            Group::Container(exec) => match exec.processes()? {
+                (Some(root), found) => (root, found.into_iter().map(|p| p.pid).collect()),
+                // No root, no harness group to spare: nothing is a tool command.
+                (None, _) => return Ok(Vec::new()),
+            },
+            _ => (harness as i32, self.pids()?),
+        };
+        let own_group = stat(harness).map(|(_, group, _)| group);
+        Ok((pids.into_iter())
             .filter_map(|pid| stat(pid).map(|(_, group, started)| (pid, group, started)))
-            .filter(|(pid, group, _)| {
-                *pid != harness as i32 && Some(*group) != own_group && !helper(*pid)
-            })
+            .filter(|(pid, group, _)| *pid != harness && Some(*group) != own_group && !helper(*pid))
             .collect())
     }
     pub fn terminate(&self) -> io::Result<()> {
@@ -378,12 +615,32 @@ impl Workload {
                     .for_each(|m| signal(m.pid, SIGKILL));
                 Ok(())
             }
+            Group::Container(exec) => exec.kill(),
         }
     }
     pub async fn stop(&self) -> io::Result<()> {
         match &self.group {
             Group::Cgroup(directory) => clear_cgroup(directory).await,
             Group::Marked(id) => clear_marked(Some(id)).await,
+            Group::Container(exec) => {
+                tokio::time::timeout(super::SHUTDOWN_GRACE, async {
+                    while !exec.processes()?.1.is_empty() {
+                        exec.kill()?;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Ok::<_, io::Error>(())
+                })
+                .await
+                .map_err(|_| {
+                    io::Error::other("workload exit unconfirmed; refusing replacement")
+                })??;
+                // Its paused container would refuse the next exec.
+                if *self.paused.borrow() && exec.agent.load(Ordering::Relaxed) {
+                    sandbox::pause(&exec.sandbox, &exec.container, false).await?;
+                    self.paused.send_replace(false);
+                }
+                Ok(())
+            }
         }
     }
     /// At startup: ends every workload an earlier run of this service left behind.
@@ -397,8 +654,20 @@ impl Workload {
 impl Drop for Workload {
     fn drop(&mut self) {
         let _ = self.terminate();
-        if let Group::Cgroup(directory) = &self.group {
-            let _ = fs::remove_dir(directory); // Busy kernel groups are left intact, never recursively deleted.
+        match &self.group {
+            Group::Cgroup(directory) => {
+                let _ = fs::remove_dir(directory); // Busy kernel groups are left intact, never recursively deleted.
+            }
+            // Its paused container would refuse the next exec; `stop` usually thawed it already.
+            Group::Container(exec)
+                if *self.paused.borrow() && exec.agent.load(Ordering::Relaxed) =>
+            {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let (sandbox, container) = (exec.sandbox.clone(), exec.container.clone());
+                    runtime.spawn(async move { sandbox::pause(&sandbox, &container, false).await });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1122,5 +1391,321 @@ bash -c 'printf %s "${ANTHROPIC_API_KEY-unset}"'"#;
             let _ = child.wait();
         }
         let _ = fs::remove_file(file);
+    }
+
+    // Container workloads (sandbox). None of these call a real engine; tests/sandbox_e2e.rs and the ignored test below do.
+
+    fn sandbox_policy(scope: Option<Container>, cgroup_root: Option<&Path>) -> Policy {
+        let uid = uid(std::process::id() as i32).unwrap();
+        let mut policy: Policy = serde_json::from_value(serde_json::json!({"agent_uid": uid,
+            "agent_gid": uid, "cache_dir": "/tmp", "cgroup_root": cgroup_root, "agent_sudo": true,
+            "sandbox": {"engine": "docker", "image": "cloudroom-sandbox:test"}}))
+        .unwrap();
+        policy.scope = scope;
+        policy
+    }
+
+    fn fake_container(cgroup: &Path, init: Vec<i32>) -> Container {
+        Container {
+            session: "s1".into(),
+            name: "cloudroom-s1".into(),
+            directory: "/tmp".into(),
+            cgroup: cgroup.into(),
+            init,
+        }
+    }
+
+    #[test]
+    fn attach_runs_the_command_through_the_engine() {
+        super::super::sandbox::fake_engine("/usr/bin/docker".into());
+        let root = std::env::temp_dir().join(format!("sandbox-attach-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let policy = sandbox_policy(Some(fake_container(&root, vec![])), Some(&root));
+        let mut command = Command::new("/bin/true");
+        command.arg("--flag").env("SECRET", "sk-secret");
+        Workload::create(&policy)
+            .unwrap()
+            .attach(&mut command, &policy)
+            .unwrap();
+        let command = command.as_std();
+        assert_eq!(command.get_program(), "/usr/bin/docker");
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[..2], ["exec", "-i"]);
+        assert!(!args.contains(&"-t".to_owned()));
+        // The container runs the wrapper as `/bin/sh` exactly, the path `wrapped` matches: never a host link's target
+        // (on Debian and Ubuntu /bin/sh links to /usr/bin/dash).
+        let at = args.iter().position(|a| a == "cloudroom-s1").unwrap();
+        assert_eq!(args[at + 1..at + 4], ["/bin/sh", "-c", WRAPPER]);
+        assert!(args.ends_with(&["/bin/true".to_owned(), "--flag".to_owned()]));
+        assert!(!args.iter().any(|a| a.contains("sk-secret")), "{args:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Through `Workload` against a real engine: the exec's root is found (`wrapped`), its process counts, and `stop`
+    /// really ends it inside the container. Needs Docker and the cloudroom-sandbox image, like tests/sandbox_e2e.rs:
+    ///   cargo test --lib -- --ignored a_real_container_workload
+    #[tokio::test]
+    #[ignore]
+    async fn a_real_container_workload_counts_and_stops_its_agent() {
+        use crate::{runtime::sandbox, workspace::storage::Sandbox};
+        let root =
+            std::env::temp_dir().join(format!("cloudroom-workload-e2e-{}", std::process::id()));
+        for name in ["repo", "home", "cache", "state"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let engine = Sandbox {
+            engine: std::env::var("CLOUDROOM_TEST_SANDBOX_ENGINE")
+                .unwrap_or_else(|_| "docker".into()),
+            image: std::env::var("CLOUDROOM_TEST_SANDBOX_IMAGE")
+                .unwrap_or_else(|_| format!("cloudroom-sandbox:{}", env!("CARGO_PKG_VERSION"))),
+            memory: None,
+            cpus: None,
+            pids: None,
+            network: "bridge".into(),
+        };
+        // The test's own account: the service signals container processes with CAP_KILL, a test only its own.
+        let own = uid(std::process::id() as i32).unwrap();
+        let mut policy: Policy = serde_json::from_value(serde_json::json!({"agent_uid": own,
+            "agent_gid": own, "cache_dir": root.join("cache"), "cgroup_root": null, "agent_sudo": true}))
+        .unwrap();
+        policy.sandbox = Some(engine.clone());
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: "x".repeat(32),
+            state_dir: root.join("state"),
+            repository: root.join("repo"),
+            api_url: None,
+            store: "workload-e2e".into(),
+            instance: None,
+            account_home: root.join("home"),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: Some(policy.clone()),
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(300),
+            previous_exit_wait: Duration::from_secs(1),
+        };
+        let session = "cloudroom-workload-e2e";
+        let result: io::Result<()> = async {
+            let container = sandbox::ensure(&engine, &config, session).await?;
+            policy.scope = Some(container.clone());
+            let workload = Workload::create(&policy)?;
+            let mut command = Command::new("sleep");
+            command.arg("300").current_dir(root.join("repo"));
+            workload.attach(&mut command, &policy)?;
+            let mut client = command.spawn()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while workload.process_count().unwrap_or(0) == 0 {
+                if std::time::Instant::now() > deadline {
+                    return Err(io::Error::other(
+                        "the agent's process was never found in its container",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            workload.stop().await?;
+            let left = sandbox::pids(&container)?;
+            let _ = client.kill().await;
+            if !left.is_empty() {
+                return Err(io::Error::other(format!(
+                    "stop left processes in the container: {left:?}"
+                )));
+            }
+            Ok(())
+        }
+        .await;
+        let _ = sandbox::remove(&engine, session).await;
+        let _ = fs::remove_dir_all(&root);
+        result.unwrap();
+    }
+
+    #[test]
+    fn only_a_launch_with_a_scope_runs_in_the_container() {
+        let root = std::env::temp_dir().join(format!("sandbox-groups-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let scope = fake_container(&root, vec![]);
+        let group = |policy: &Policy| match &Workload::create(policy).unwrap().group {
+            Group::Container(exec) => format!("container {}", exec.container.name),
+            Group::Cgroup(_) => "cgroup".into(),
+            Group::Marked(_) => "marked".into(),
+        };
+        assert_eq!(
+            group(&sandbox_policy(Some(scope.clone()), Some(&root))),
+            "container cloudroom-s1"
+        );
+        // Core's own commands (no scope) stay on the host as before, as does a scope without a sandbox.
+        assert_eq!(group(&sandbox_policy(None, Some(&root))), "cgroup");
+        assert_eq!(group(&sandbox_policy(None, None)), "marked");
+        let mut unsandboxed = sandbox_policy(Some(scope), None);
+        unsandboxed.sandbox = None;
+        assert_eq!(group(&unsandboxed), "marked");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_exec_keeps_its_program_variables_and_folder_under_the_wrapper() {
+        let mut command = Command::new("/usr/bin/claude");
+        command
+            .args(["--print", "a b"])
+            .env_clear()
+            .env("SECRET", "value")
+            .env_remove("GONE")
+            .current_dir("/srv/work");
+        let wrapped = wrap(&command, "agent-1-2");
+        let std = wrapped.as_std();
+        assert_eq!(std.get_program(), "/bin/sh");
+        let args: Vec<_> = std.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                WRAPPER,
+                "cloudroom-workload=agent-1-2",
+                "/usr/bin/claude",
+                "--print",
+                "a b"
+            ]
+        );
+        let envs: Vec<_> = std.get_envs().collect();
+        assert!(envs.contains(&("SECRET".as_ref(), Some("value".as_ref()))));
+        assert!(envs.iter().all(|(name, _)| *name != "GONE"));
+        assert_eq!(std.get_current_dir(), Some(Path::new("/srv/work")));
+        // The wrapper runs the program with its arguments intact and passes its exit status on.
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", WRAPPER, "cloudroom-workload=x", "sh", "-c"])
+            .arg("printf '%s|' \"$@\"; exit 3")
+            .args(["sh", "a b", "*"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "a b|*|");
+        assert_eq!(output.status.code(), Some(3));
+    }
+
+    /// Children of `pid`, or members of session `sid`, from /proc.
+    fn related(field: usize, pid: i32) -> Vec<i32> {
+        (fs::read_dir("/proc").unwrap().flatten())
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|child| {
+                fs::read_to_string(format!("/proc/{child}/stat")).is_ok_and(|stat| {
+                    stat.rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.split_whitespace().nth(field))
+                        == Some(pid.to_string().as_str())
+                })
+            })
+            .collect()
+    }
+    fn alive(pid: i32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            !matches!(
+                stat.rsplit_once(") ")
+                    .and_then(|(_, rest)| rest.chars().next()),
+                Some('Z' | 'X') | None
+            )
+        })
+    }
+    fn state(pid: i32) -> char {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat.rsplit_once(") ").unwrap().1.chars().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_terminals_workload_never_touches_the_agents_processes() {
+        use std::os::unix::process::CommandExt;
+        unsafe extern "C" {
+            fn setsid() -> i32;
+        }
+        // A fake container: real processes listed in a cgroup.procs of our own. Its init has a child (an orphan the
+        // container adopted); the agent's exec and a terminal's run under the wrapper with their real markers.
+        let cgroup = std::env::temp_dir().join(format!("sandbox-exec-{}", std::process::id()));
+        fs::create_dir_all(&cgroup).unwrap();
+        let mut init = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & wait; sleep 30"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let exec = |id: &str, script: &str, leader: bool| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", WRAPPER, &format!("{WRAPPED}{id}"), "sh", "-c", script]);
+            if leader {
+                // `-t` makes a terminal's exec lead its own session.
+                unsafe {
+                    command.pre_exec(|| match setsid() {
+                        -1 => Err(io::Error::last_os_error()),
+                        _ => Ok(()),
+                    });
+                }
+            }
+            command.spawn().unwrap()
+        };
+        let mut agent_root = exec("agent-test", "sleep 30; :", false);
+        // The terminal's shell leaves a job that outlives its subshell, then runs a command.
+        let mut terminal_root = exec("terminal-test", "(sleep 30 &); sleep 30; :", true);
+        std::thread::sleep(Duration::from_millis(300));
+        let init_pid = init.id() as i32;
+        let (agent_pid, terminal_pid) = (agent_root.id() as i32, terminal_root.id() as i32);
+        let orphan = related(1, init_pid);
+        let agent_tree = related(1, agent_pid);
+        let terminal_tree: Vec<i32> = related(3, terminal_pid);
+        assert_eq!((orphan.len(), agent_tree.len()), (1, 1));
+        // Its root, the command's shell and sleep, and the job that left the tree but not the session.
+        assert_eq!(terminal_tree.len(), 4, "{terminal_tree:?}");
+        let mut procs = vec![init_pid, agent_pid, terminal_pid];
+        procs.extend(orphan.iter().chain(&agent_tree).chain(&terminal_tree));
+        procs.sort();
+        procs.dedup();
+        let listed: String = procs.iter().map(|pid| format!("{pid}\n")).collect();
+        fs::write(cgroup.join("cgroup.procs"), listed).unwrap();
+        let workload = |id: &str, agent: bool| Workload {
+            group: Group::Container(Box::new(Exec {
+                sandbox: serde_json::from_value(
+                    serde_json::json!({"engine": "docker", "image": "test"}),
+                )
+                .unwrap(),
+                container: fake_container(&cgroup, vec![init_pid]),
+                id: id.into(),
+                agent: AtomicBool::new(agent),
+                root: Mutex::new(None),
+            })),
+            paused: watch::channel(false).0,
+            agent: None,
+        };
+        let agent = workload("agent-test", true);
+        let terminal = workload("terminal-test", false);
+        // Counts leave out the wrapper and init: the agent's sleep and the adopted orphan.
+        assert_eq!(agent.process_count(), Some(2));
+        // The harness's group is its exec root's: the orphan, in a group of its own, is a tool command.
+        let tools: Vec<i32> = (agent.tools(0).unwrap().into_iter())
+            .map(|(pid, ..)| pid)
+            .collect();
+        assert_eq!(tools, orphan);
+        // A terminal's freeze stops only its own processes.
+        terminal.freeze(true).await.unwrap();
+        assert!(terminal_tree.iter().all(|pid| state(*pid) == 'T'));
+        assert!(
+            (agent_tree.iter().chain(&orphan).chain([&agent_pid])).all(|pid| state(*pid) != 'T')
+        );
+        terminal.freeze(false).await.unwrap();
+        assert!(terminal_tree.iter().all(|pid| state(*pid) != 'T'));
+        // Ending the terminal kills its tree and session, never the agent's exec, its orphans or init.
+        drop(terminal);
+        let _ = terminal_root.wait();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            terminal_tree.iter().all(|pid| !alive(*pid)),
+            "{terminal_tree:?}"
+        );
+        assert!(agent_root.try_wait().unwrap().is_none());
+        assert!((agent_tree.iter().chain(&orphan)).all(|pid| alive(*pid)));
+        // The agent's stop ends its exec and the orphans, never init.
+        agent.stop().await.unwrap();
+        let _ = agent_root.wait();
+        assert!((agent_tree.iter().chain(&orphan)).all(|pid| !alive(*pid)));
+        assert!(init.try_wait().unwrap().is_none());
+        let _ = init.kill();
+        let _ = init.wait();
+        let _ = fs::remove_dir_all(cgroup);
     }
 }

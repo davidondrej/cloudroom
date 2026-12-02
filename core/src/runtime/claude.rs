@@ -305,6 +305,12 @@ pub(super) async fn run_output(
         .storage
         .as_ref()
         .map(|policy| {
+            // Core's own probe stays on the host even with a session's config: in the session's container it would
+            // pass for the agent's exec, and its stop would end the agent's background jobs.
+            let policy = &crate::workspace::storage::Policy {
+                scope: None,
+                ..policy.clone()
+            };
             let group = super::linux::Workload::create(policy)?;
             group.attach(&mut command, policy)?;
             Ok::<_, io::Error>(group)

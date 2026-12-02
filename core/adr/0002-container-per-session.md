@@ -1,0 +1,30 @@
+# 0002 — One container per session
+
+Status: proposed (issue #202)
+
+## Context
+
+A self-hosted Core runs every session's agent as one account, `cloudroom-agent`. Sessions share processes, `/tmp`, the one virtual screen and every project folder. Hosted Cloudroom gives each thread its own sandbox, and a self-hoster who wants the same has no way to get it.
+
+## Decision
+
+With a `sandbox` entry in `storage.json`, Core runs each session's agent in its own Docker or Podman container, keyed by session ID. Off by default; without the entry nothing changes.
+
+- Core drives the engine's CLI as its service account (`cloudroom`, in the `docker` group for Docker, or rootful Podman). Agents never get the engine's socket: it is never mounted, and the agent account is not in the group. Rootless Podman is refused: it remaps the agent's UID and hides containers from Core's cgroup.
+- One container per session, named `cloudroom-<session ID>` and labelled `cloudroom.session`. It is created on the first launch, runs `sleep infinity` under the engine's init, and receives the agent with `exec` as the host's agent UID and GID. It stops when the session sleeps, starts on the next prompt, and is removed on close or archive. At Core start, labelled containers are stopped and those without a live session removed. At shutdown some may stop and others keep running; that next start clears them either way.
+- Core, its queue, journal, API and the engine stay on the host. Core keeps the `exec` process's stdin and stdout as it keeps a harness's today.
+- Killing `exec`'s client does not kill what runs inside. So Core tracks the container's processes on the host through its cgroup (world-readable `cgroup.procs`, `cgroup.events`) and signals them by host PID with the `CAP_KILL` it already has. Freeze uses the engine's `pause`, confirmed in `cgroup.events`. Core cannot read other accounts' `environ`, so each workload is told apart by a marker in its command line.
+- Mounts keep the host's paths, so every path Core gives the agent stays true: the session folder, the whole agent home, `/run/cloudroom` (read-only), the Core binary as `room-cli` (read-only file), `cache_dir`, and harness homes and binaries outside the agent home.
+- Every container runs with no capabilities (`--cap-drop ALL`) and `no-new-privileges`, and the image has no sudo. The mounts are the host's own folders without user remapping, so root inside could leave a setuid-root file or a device node there for the host to use. Chromium runs with `--no-sandbox`: it can make neither of its own sandboxes, and the container is the boundary.
+- `run` never pulls (`--pull=never`), and every engine command times out after 120 s, so a missing image or a hung engine fails a launch with a reason instead of stalling every launch.
+- Agent variables reach `exec` by name, so their values stay off the command line. The exception is variables the engine's CLI reads itself (`HOME`, `PATH`, `XDG_*`, `DOCKER_*`, `CONTAINERS_*` and the like): an agent's own values for them go in `exec`'s arguments, so the engine keeps Core's. Don't keep a secret in a variable with one of those names.
+
+## Consequences
+
+- **Isolated:** project files of other sessions, processes, `/tmp`, and the screen (each container has its own, so computer use gets one `:99` per session). Limits (`memory`, `cpus`, `pids`) apply per container.
+- **Not isolated:** the agent home, with every login, is mounted into every container. A compromised thread can still read agent tokens, and can write the shared home, `cache_dir` and its own session folder. Core still runs some programs from that home on the host (probes and logins, such as `claude auth status`), so a thread that replaces one gets code running on the host as the agent account, which can read every session's folder. This is not a boundary against a hostile thread; it separates well-behaved threads' files, processes, `/tmp` and screens, and limits what one runaway thread can break. It adds to [ADR 0001](0001-accept-privileged-core-service.md)'s accepted risk: `docker` group membership is root on the host, and Core holds it.
+- **Previews:** a container on the default bridge network has its own loopback, so Core dials the container's IP. A server must listen on `0.0.0.0`; one on `127.0.0.1` or `::1` is refused with a clear error. Only tunnel mode works; SSH-mode previews refuse container servers. Each container has its own ports, so two threads may serve the same one: the first keeps the preview while its container runs, the second is refused, and a thread can read and close only its own previews (the list still shows every thread's).
+- **OpenClaw** is refused: its gateway runs every session's tools on the host.
+- **Terminals** of a session run in its container; terminals without a session stay on the host. Core's own probes and logins also stay on the host. A session's open terminal keeps its container running while the agent sleeps, until it closes. Processes the container's init adopted (orphans) count as the agent's, so stopping the agent also stops a terminal's orphaned background jobs. A terminal is refused while the disk guard has the container paused.
+- **Settings are set at creation** and labelled with their hash. A stopped container whose settings changed is made again on its next start, losing what the agent installed outside its folders; a running one keeps its own until it stops. `update.py` builds each release's image before the swap, points `storage.json` at it, and afterwards removes sandbox images other than the new one and the one a rollback needs.
+- **Tested** on Docker 29 with the built image: two sessions isolated from each other, sleep and wake keeping the same container, restart cleanup, two virtual screens at once, and a real `Workload` finding and stopping its agent (`tests/sandbox_e2e.rs`, and an ignored test in `runtime/linux.rs`). **Not tested** against a real engine: Podman, previews from a container, freeze on a full disk, and Chromium driven by computer use (a headless Chromium does start in the image).

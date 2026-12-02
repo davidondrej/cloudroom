@@ -1,5 +1,10 @@
 //! Idle sessions release their harness process and resume on the next message (ADR 0031).
 use super::*;
+use crate::runtime::sandbox::{self, Container};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 /// ADR 0031: stop the harness after 30 minutes without active work.
 const IDLE_SLEEP_MS: u64 = 30 * 60 * 1000;
@@ -529,6 +534,8 @@ impl Manager {
                 local.append(id, "state", json!({"state":SessionState::Sleeping}), None)?;
             }
             local.finish_receipt(id, &request, "completed")?;
+            // An archive of a session already asleep: its stopped container goes now.
+            self.settle_container(id);
         }
         Ok(receipt)
     }
@@ -551,7 +558,9 @@ impl Manager {
         for request in pending {
             local.finish_receipt(id, &request, "completed")?;
         }
-        self.wake(local, id)
+        self.wake(local, id)?;
+        self.settle_container(id);
+        Ok(())
     }
 
     /// Work arrived for a sleeping session: resume its native conversation.
@@ -562,6 +571,147 @@ impl Manager {
             self.schedule_resume(local, id, false)?;
         }
         Ok(())
+    }
+}
+
+/// Sandboxed sessions' containers (runtime/sandbox.rs, ADR 0002): the one each runs in now, and a lock per session
+/// that orders its engine calls, so a sleep's `stop` never lands after the next wake's `ensure`.
+#[derive(Default)]
+pub(crate) struct Containers {
+    running: Mutex<HashMap<String, Container>>,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Containers {
+    fn lock(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap();
+        locks.entry(session.to_owned()).or_default().clone()
+    }
+
+    /// The running container of `session`.
+    pub(crate) fn get(&self, session: &str) -> Option<Container> {
+        self.running.lock().unwrap().get(session).cloned()
+    }
+
+    /// The running container whose cgroup holds host process `pid`: a sandboxed agent's commands descend from the
+    /// engine's shim, never from the harness Core started, so their ancestors can't name the session.
+    pub(crate) fn of_process(&self, pid: i32) -> Option<Container> {
+        self.holding(&cgroup_of(pid)?)
+    }
+
+    fn holding(&self, cgroup: &Path) -> Option<Container> {
+        let running = self.running.lock().unwrap();
+        (running.values())
+            .find(|c| c.cgroup != Path::new(CGROUPS) && cgroup.starts_with(&c.cgroup))
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&self, container: Container) {
+        let mut running = self.running.lock().unwrap();
+        running.insert(container.session.clone(), container);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget(&self, session: &str) {
+        self.running.lock().unwrap().remove(session);
+    }
+}
+
+const CGROUPS: &str = "/sys/fs/cgroup";
+
+/// Host process `pid`'s cgroup directory (cgroup v2), as `Container.cgroup` names one.
+fn cgroup_of(pid: i32) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    Some(Path::new(CGROUPS).join(path.trim().trim_start_matches('/')))
+}
+
+impl Manager {
+    fn sandbox(&self) -> Option<&crate::workspace::storage::Sandbox> {
+        self.config.storage.as_ref()?.sandbox.as_ref()
+    }
+
+    /// The session's container, created or started, when Core runs sessions in containers; None otherwise. A launch
+    /// calls it before taking `local`: the engine can be slow. Also for a terminal that opens in the session.
+    pub(crate) async fn ensure_container(&self, id: &str) -> io::Result<Option<Container>> {
+        let Some(sandbox) = self.sandbox() else {
+            return Ok(None);
+        };
+        let folder = {
+            let local = self.local.lock().unwrap();
+            let session = local.sessions.get(id);
+            let workspace = session.and_then(|s| s.workspace.as_ref());
+            workspace.map(|w| w.path.clone())
+        };
+        let mut config = self.config.clone();
+        config.repository = folder
+            .ok_or_else(|| io::Error::other("session workspace missing"))?
+            .canonicalize()?;
+        let containers = &self.previews.containers;
+        let lock = containers.lock(id);
+        let _ordered = lock.lock().await;
+        let container = sandbox::ensure(sandbox, &config, id).await?;
+        let mut running = containers.running.lock().unwrap();
+        running.insert(id.to_owned(), container.clone());
+        Ok(Some(container))
+    }
+
+    /// After a session's agent stopped, its container stops while the session sleeps (files stay), and goes once the
+    /// session is closed or archived. In the background, after any `ensure` already waiting: a session starting
+    /// again by then keeps its container running.
+    pub(crate) fn settle_container(self: &Arc<Self>, id: &str) {
+        let Some(sandbox) = self.sandbox().cloned() else {
+            return;
+        };
+        let (manager, id) = (self.clone(), id.to_owned());
+        tokio::spawn(async move {
+            let containers = &manager.previews.containers;
+            let lock = containers.lock(&id);
+            let _ordered = lock.lock().await;
+            let remove = {
+                let local = manager.local.lock().unwrap();
+                let Some(s) = local.sessions.get(&id) else {
+                    return;
+                };
+                if s.handle.is_some() || s.busy() {
+                    return;
+                }
+                s.archived || s.close_request.is_some() || s.state == SessionState::Closed
+            };
+            // A sleeping session's open terminal keeps its container, and what runs in it, until it closes.
+            if !remove && manager.terminals.in_container(&sandbox::name(&id)) {
+                return;
+            }
+            containers.running.lock().unwrap().remove(&id);
+            let result = if remove {
+                sandbox::remove(&sandbox, &id).await
+            } else {
+                sandbox::stop(&sandbox, &id).await
+            };
+            if let Err(error) = result {
+                let action = if remove { "removed" } else { "stopped" };
+                eprintln!("Session {id}'s container could not be {action}: {error}");
+            }
+        });
+    }
+
+    /// At Core's start, before any launch: the last run's containers stop, and those of closed or archived sessions
+    /// go. A failure is only logged: each launch's `ensure` then says what is wrong with the engine.
+    pub(super) async fn clear_containers(&self) {
+        let Some(sandbox) = self.sandbox() else {
+            return;
+        };
+        let keep: Vec<String> = {
+            let local = self.local.lock().unwrap();
+            (local.sessions.values())
+                .filter(|s| s.state != SessionState::Closed && !s.archived)
+                .map(|s| s.session_id.clone())
+                .collect()
+        };
+        if let Err(error) = sandbox::clear(sandbox, &keep).await {
+            eprintln!("Sessions' containers could not be cleared: {error}");
+        }
     }
 }
 
@@ -613,6 +763,71 @@ fn repo_targets(local: &Local) -> Vec<crate::workspace::repo_sync::Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn container(session: &str, cgroup: &str) -> Container {
+        Container {
+            session: session.into(),
+            name: format!("cloudroom-{session}"),
+            directory: "/".into(),
+            cgroup: cgroup.into(),
+            init: vec![],
+        }
+    }
+
+    #[test]
+    fn a_process_belongs_to_the_container_whose_cgroup_holds_it() {
+        let containers = Containers::default();
+        let scope = "/sys/fs/cgroup/system.slice/docker-ab.scope";
+        containers.insert(container("s1", scope));
+        // A container's cgroup can't be the root: it would claim every process on the host.
+        containers.insert(container("s2", CGROUPS));
+        let found = |path: &str| containers.holding(Path::new(path)).map(|c| c.session);
+        assert_eq!(found(scope).as_deref(), Some("s1"));
+        assert_eq!(found(&format!("{scope}/init")).as_deref(), Some("s1"));
+        assert_eq!(found("/sys/fs/cgroup/system.slice/docker-abc.scope"), None);
+        assert_eq!(found("/sys/fs/cgroup/system.slice/cloudroom.service"), None);
+        let own = cgroup_of(std::process::id() as i32).expect("this process's cgroup");
+        assert!(own.starts_with(CGROUPS), "{}", own.display());
+        assert_eq!(containers.of_process(i32::MAX), None);
+    }
+
+    #[tokio::test]
+    async fn without_a_sandbox_sessions_get_no_container() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-no-sandbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let m = Manager::open(config).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        m.local
+            .lock()
+            .unwrap()
+            .append("s1", "receipt", start, None)
+            .unwrap();
+        // Launches run on the host as before: no engine call, no scope, nothing for previews to find.
+        assert_eq!(m.ensure_container("s1").await.unwrap(), None);
+        m.settle_container("s1");
+        m.clear_containers().await;
+        assert_eq!(m.previews.containers.get("s1"), None);
+        assert_eq!(m.harness_session(&[std::process::id()]), None);
+        assert!(m.capabilities(false).await.get("sandbox").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_listed_bash_task_is_trusted_for_an_hour() {

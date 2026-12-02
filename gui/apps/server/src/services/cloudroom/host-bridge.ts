@@ -312,9 +312,9 @@ export class CloudHostBridge {
     else cloudTurnsElsewhere.delete(threadId);
   }
 
-  buildSystemPrompt(threadId: string, projectId: string, vps: boolean, projectNote?: string, ownCore = false): string | undefined {
+  buildSystemPrompt(threadId: string, projectId: string, vps: boolean, projectNote?: string, ownCore = false, containers = false): string | undefined {
     return [
-      cloudroomSystemPrompt(this.deps.db, "cloud", { vps, ownCore }),
+      cloudroomSystemPrompt(this.deps.db, "cloud", { vps, ownCore, containers }),
       cloudPluginInstructions({ threadId, projectId }),
       projectNote,
     ].filter(Boolean).join("\n\n") || undefined;

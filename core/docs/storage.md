@@ -37,7 +37,7 @@ Follow [setup](setup.md). `install/configure.py --storage-only DIRECTORY` create
 
 New installations bind plain HTTP to `127.0.0.1:9840`. Keep this default for an HTTPS proxy on the same VM. An external HTTPS gateway may require `CLOUDROOM_LISTEN=0.0.0.0:9840` during provisioning, but first restrict port 9840 to that gateway over a private or encrypted connection. The installer does not configure TLS or firewall rules. Retries preserve the existing listen address.
 
-The policy retains `agent_uid`, `agent_gid`, `cache_dir`, and `cgroup_root`. Optional `warning_bytes`, `pause_bytes`, and `resume_bytes` default to the rules above. The core requires Linux, a protected service account, and delegated cgroups. Agent paths must share the monitored filesystem. The service recreates its disposable cache directory on boot; no quota restoration or filesystem remount is needed.
+The policy retains `agent_uid`, `agent_gid`, `cache_dir`, and `cgroup_root`. Optional `warning_bytes`, `pause_bytes`, and `resume_bytes` default to the rules above. An optional [`sandbox`](#sandbox-one-container-per-session) entry runs each session in its own container. The core requires Linux, a protected service account, and delegated cgroups. Agent paths must share the monitored filesystem. The service recreates its disposable cache directory on boot; no quota restoration or filesystem remount is needed.
 
 `CLOUDROOM_STORAGE_POLICY` remains required. Never use `CLOUDROOM_UNPROTECTED_TEST_MODE` to bypass a broken live installation.
 
@@ -50,6 +50,36 @@ Some machines are containers without cgroup delegation or the capabilities above
 - skips npm cache cleanup, which needs frozen cgroups, and allows a memory-backed `/var/tmp`.
 
 A policy without cgroups and without `agent_sudo` is rejected.
+
+## Sandbox (one container per session)
+
+An optional `sandbox` entry in `/etc/cloudroom/storage.json` runs each session's agent in its own container ([ADR 0002](../adr/0002-container-per-session.md), [setup](setup.md#one-container-per-thread)). Without it, nothing changes: every agent runs on the host. Core reads the file at start, so a change needs a restart.
+
+```json
+"sandbox": {"engine": "docker", "image": "cloudroom-sandbox:0.1.136", "memory": "2g", "cpus": 2, "pids": 1024, "network": "bridge"}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `engine` | required | `docker` or `podman`, found on Core's `PATH`. Podman must be rootful. |
+| `image` | required | The image every container runs. `configure.py` builds `cloudroom-sandbox:<core version>`. |
+| `memory` | none | `--memory`: digits with an optional one-letter suffix `b`, `k`, `m` or `g`, either case, such as `2g`. |
+| `cpus` | none | `--cpus`: a number above 0, such as `2` or `1.5`. |
+| `pids` | none | `--pids-limit`: a whole number above 0. |
+| `network` | `bridge` | `--network`. Never `host`. |
+
+Core refuses to start with a policy that breaks any of these:
+
+- `cgroup_root` must be set. Core keeps its own launches in the delegated cgroup beside the containers, so a sandbox cannot be combined with the [container mode](#containers) above (`"cgroup_root": null`).
+- `engine` is exactly `docker` or `podman`.
+- Every value goes on the engine's command line, so `image` and `network` must be non-empty, must not start with `-`, and may hold only visible ASCII without `=` or spaces. `memory` must match the form above.
+- `network` is never `host` and never contains `:` (`container:…`, Podman's `ns:…`): each would share the host's (or another container's) ports and abstract sockets with the agent again.
+- `cpus` must be finite and above 0, and `pids` above 0.
+- Unknown keys in `sandbox` are an error, so a misspelled limit never silently turns off.
+
+A limit you leave out means no limit. The limits apply to each container, not to all together. `/v1/capabilities` reports `sandbox: {engine, image}` when the entry is set and omits the field otherwise.
+
+`configure.py --storage-only /etc/cloudroom --sandbox docker|podman [--sandbox-memory 2g] [--sandbox-cpus N] [--sandbox-pids N]` writes the entry after building the image, and checks the values the same way. It always writes `"network": "bridge"`; edit the file for another network. Without `--sandbox`, an existing entry is kept as it is.
 
 ## Upgrade an existing quota-based VM
 

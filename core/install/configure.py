@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Configure a preinstalled core from private JSON on stdin. Never log that JSON."""
+import grp
 import json
+import math
 import os
 from pathlib import Path
 import pwd
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +15,11 @@ from urllib.parse import urlsplit
 
 CODE_ROOT = Path('/code')
 CACHE_ROOT = Path('/var/cache/cloudroom-agent')
+SANDBOX_ROOT = Path('/usr/local/lib/cloudroom/sandbox')
+
+
+class SandboxError(ValueError):
+    """A sandbox problem the administrator must fix. Its message holds no secret, so it is shown."""
 
 
 def accounts():
@@ -25,7 +34,8 @@ def accounts():
     return service, agent
 
 
-def setup_storage(directory, service, agent):
+def setup_storage(directory, service, agent, sandbox=None):
+    """`sandbox` (from `sandbox_options`) adds or replaces the storage.json `sandbox` entry; None leaves it as it is."""
     policy = directory / 'storage.json'
     if not directory.is_absolute() or directory.is_symlink() or policy.is_symlink() or CACHE_ROOT.is_symlink():
         raise ValueError('Storage configuration paths must be absolute and not symlinks')
@@ -35,12 +45,100 @@ def setup_storage(directory, service, agent):
     CACHE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chown(CACHE_ROOT, agent.pw_uid, agent.pw_gid)
     CACHE_ROOT.chmod(0o700)
-    if not policy.exists():
+    current = json.loads(policy.read_text()) if sandbox is not None and policy.exists() else None
+    if sandbox is not None:
+        # Core contains its own launches in the delegated cgroup beside the containers (Policy::load).
+        if current is not None and current.get('cgroup_root') is None:
+            raise SandboxError('A sandbox needs cgroups; this storage.json has cgroup_root null')
+        entry = setup_sandbox(sandbox, service, agent)
+        if current is not None and current.get('sandbox') == entry:
+            return
+        current = {**(current or default_policy(agent)), 'sandbox': entry}
+        fd, temp = tempfile.mkstemp(dir=directory, prefix='.storage-')
+        try:
+            with os.fdopen(fd, 'w') as file:
+                json.dump(current, file)
+                file.flush(); os.fsync(file.fileno())
+                os.fchown(file.fileno(), service.pw_uid, service.pw_gid)
+            os.replace(temp, policy)
+        finally:
+            Path(temp).unlink(missing_ok=True)
+    elif not policy.exists():
         with os.fdopen(os.open(policy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'w') as file:
-            json.dump({'agent_uid': agent.pw_uid, 'agent_gid': agent.pw_gid,
-                       'cache_dir': str(CACHE_ROOT), 'cgroup_root': '/sys/fs/cgroup/system.slice/cloudroom.service/agents'}, file)
+            json.dump(default_policy(agent), file)
             file.flush(); os.fsync(file.fileno())
             os.fchown(file.fileno(), service.pw_uid, service.pw_gid)
+
+
+def default_policy(agent):
+    return {'agent_uid': agent.pw_uid, 'agent_gid': agent.pw_gid,
+            'cache_dir': str(CACHE_ROOT), 'cgroup_root': '/sys/fs/cgroup/system.slice/cloudroom.service/agents'}
+
+
+def sandbox_options(arguments):
+    """`--sandbox ENGINE [--sandbox-memory 2g] [--sandbox-cpus 2] [--sandbox-pids 1024]`, checked as Sandbox::validate
+    checks them. None without `--sandbox`. A missing limit means none."""
+    if len(arguments) % 2 or len(set(arguments[::2])) != len(arguments) // 2:
+        raise SandboxError('Sandbox options take one value each')
+    options = dict(zip(arguments[::2], arguments[1::2]))
+    if set(options) - {'--sandbox', '--sandbox-memory', '--sandbox-cpus', '--sandbox-pids'}:
+        raise SandboxError('Unknown option')
+    if '--sandbox' not in options:
+        if options:
+            raise SandboxError('Sandbox limits need --sandbox')
+        return None
+    if options['--sandbox'] not in ('docker', 'podman'):
+        raise SandboxError('--sandbox must be docker or podman')
+    sandbox = {'engine': options['--sandbox']}
+    if '--sandbox-memory' in options:
+        if not re.fullmatch(r'[0-9]+[bkmgBKMG]?', options['--sandbox-memory']):
+            raise SandboxError('--sandbox-memory takes a size such as 2g')
+        sandbox['memory'] = options['--sandbox-memory']
+    if '--sandbox-cpus' in options:
+        try:
+            cpus = float(options['--sandbox-cpus'])
+        except ValueError:
+            cpus = math.nan
+        if not (math.isfinite(cpus) and cpus > 0):
+            raise SandboxError('--sandbox-cpus takes a positive number')
+        sandbox['cpus'] = int(cpus) if cpus.is_integer() else cpus
+    if '--sandbox-pids' in options:
+        if not re.fullmatch(r'[1-9][0-9]*', options['--sandbox-pids']) or int(options['--sandbox-pids']) >= 2 ** 32:
+            raise SandboxError('--sandbox-pids takes a positive whole number')
+        sandbox['pids'] = int(options['--sandbox-pids'])
+    return sandbox
+
+
+def setup_sandbox(sandbox, service, agent):
+    """Lets the service account drive the engine, builds the image as that account, and returns the storage.json
+    entry. Core uses the engine's CLI, so the engine must work for `cloudroom` without root."""
+    engine = sandbox['engine']
+    if not shutil.which(engine):
+        raise SandboxError(f'{engine} is not installed')
+    if engine == 'docker':
+        # Core runs `docker` as the service account, which reaches the daemon only through the docker group. That
+        # group is root on this machine; Core already holds root-equivalent capabilities (adr/0001), and agents
+        # never get the socket (it is never mounted into a container).
+        try:
+            members = grp.getgrnam('docker').gr_mem
+        except KeyError:
+            raise SandboxError('Docker has no docker group; rootless Docker is not supported') from None
+        if service.pw_name not in members:
+            subprocess.run(['usermod', '--append', '--groups', 'docker', service.pw_name], check=True)
+    # Podman needs the same trust set up by hand: rootless Podman maps the agent's UID to another one and puts
+    # containers outside Core's view of cgroups, so `cloudroom` must reach the rootful service instead (podman.socket
+    # with group access for cloudroom, and `remote = true` in cloudroom's containers.conf).
+    as_service = ['runuser', '-u', service.pw_name, '--']
+    check = subprocess.run([*as_service, engine, 'info', '--format', '{{json .}}'], cwd='/',
+                           capture_output=True, text=True)
+    if check.returncode != 0:
+        raise SandboxError(f'{service.pw_name} cannot use {engine}; is it running?')
+    if engine == 'podman' and json.loads(check.stdout).get('host', {}).get('security', {}).get('rootless', True):
+        raise SandboxError('Podman is rootless for cloudroom; give it the rootful service as described in configure.py')
+    image = f'cloudroom-sandbox:{installed_version()}'
+    subprocess.run([*as_service, str(SANDBOX_ROOT / 'build.sh'), engine, image, str(agent.pw_uid), str(agent.pw_gid), agent.pw_dir],
+                   cwd='/', check=True)
+    return {'engine': engine, 'image': image, **{k: v for k, v in sandbox.items() if k != 'engine'}, 'network': 'bridge'}
 
 
 def installed_version():
@@ -49,7 +147,7 @@ def installed_version():
     return output.split()[1]
 
 
-def configure(data, directory=Path('/etc/cloudroom')):
+def configure(data, directory=Path('/etc/cloudroom'), sandbox=None):
     if os.geteuid() != 0:
         raise ValueError('Run as the provisioning administrator')
     # apiUrl (ADR 0232) is where a new Core saves history; older setup requests don't send it.
@@ -114,24 +212,31 @@ def configure(data, directory=Path('/etc/cloudroom')):
     workspaces.mkdir(mode=0o700, exist_ok=True)
     os.chown(workspaces, agent.pw_uid, agent.pw_gid)
     workspaces.chmod(0o700)
-    setup_storage(directory, service, agent)
+    setup_storage(directory, service, agent, sandbox)
     subprocess.run(['systemctl', 'enable', '--now', 'cloudroom.service'], check=True)
     print('Core installed. Agent setup is still required.')
 
 
 if __name__ == '__main__':
     try:
-        if len(sys.argv) == 3 and sys.argv[1] == '--storage-only':
-            setup_storage(Path(sys.argv[2]), *accounts())
+        # Sandbox options go last, after the mode and its directory (sandbox_options).
+        first = next((i for i, a in enumerate(sys.argv) if a.startswith('--sandbox')), len(sys.argv))
+        arguments, sandbox = sys.argv[1:first], sandbox_options(sys.argv[first:])
+        if len(arguments) == 2 and arguments[0] == '--storage-only':
+            setup_storage(Path(arguments[1]), *accounts(), sandbox)
             print('Disk policy configured. No quotas or filesystem settings changed.')
+            if sandbox:
+                print('Sessions run in their own containers. Restart Core if it runs: sudo systemctl restart cloudroom')
         else:
             raw = sys.stdin.buffer.read(16385)
             if len(raw) > 16384:
                 raise ValueError('Setup input is too large')
-            if len(sys.argv) > 2:
-                raise ValueError('Use configure.py [protected-configuration-directory]')
-            configure(json.loads(raw), Path(sys.argv[1]) if len(sys.argv) == 2 else Path('/etc/cloudroom'))
-    except (ValueError, OSError, KeyError, subprocess.SubprocessError):
-        # Native exceptions may include the database password; keep provider logs generic.
+            if len(arguments) > 1:
+                raise ValueError('Use configure.py [protected-configuration-directory] [--sandbox docker|podman ...]')
+            configure(json.loads(raw), Path(arguments[0]) if arguments else Path('/etc/cloudroom'), sandbox)
+    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
+        # Native exceptions may include the database password; keep provider logs generic. Sandbox messages are ours.
         print('Core configuration failed. Inspect protected configuration and service status.', file=sys.stderr)
+        if isinstance(error, SandboxError):
+            print(error, file=sys.stderr)
         sys.exit(1)

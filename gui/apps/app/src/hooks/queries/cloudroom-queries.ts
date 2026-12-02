@@ -16,6 +16,7 @@ import { getMutationErrorMessage, showMutationErrorToast } from "@/lib/mutation-
 export const cloudroomStatusSchema = z.object({
   ready: z.boolean(),
   selfHosted: z.boolean().optional(),
+  sandbox: z.object({ engine: z.string(), image: z.string() }).nullable().optional(),
   storage: z.object({
     enabled: z.boolean(), level: z.enum(["normal", "low_space", "blocked"]),
     reason: z.enum(["disk_capacity", "measurement_unavailable", "unprotected_test_mode"]),

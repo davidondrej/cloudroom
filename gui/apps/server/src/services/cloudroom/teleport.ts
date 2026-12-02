@@ -1168,7 +1168,7 @@ class Teleport {
               }
             : {}),
           ...(capability.system_prompt === true
-            ? { system_prompt: cloudroomSystemPrompt(this.deps.db, "cloud", { ownCore: !cloudroom(this.deps).teleportUrl(state.threadId).startsWith(SANDBOX_PREFIX) }) }
+            ? { system_prompt: cloudroomSystemPrompt(this.deps.db, "cloud", { ownCore: !cloudroom(this.deps).teleportUrl(state.threadId).startsWith(SANDBOX_PREFIX), containers: Boolean(capability.sandbox) }) }
             : {}),
           // Core gives the agent's shells ROOM_THREAD_ID and ROOM_PROJECT_ID, like Local (#199).
           ...(capability.room_ids === true
