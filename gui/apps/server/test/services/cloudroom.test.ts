@@ -233,6 +233,54 @@ it.each(["pi", "codex"])("recovers an idle %s stream without sending messages or
   }
 }, 30000);
 
+it.each([
+  { name: "with", sandbox: { engine: "docker", image: "cloudroom-sandbox:0.1.136" } },
+  { name: "without", sandbox: undefined },
+])("gives a self-hosted Core $name a sandbox entry the matching prompt and status", async ({ sandbox }) => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  const core = createServer(async (req, res) => {
+    const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url === "/v1/health") return json({});
+    if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, system_prompt: true, ...(sandbox ? { sandbox } : {}), harnesses: [{ id: "codex", model: "test-model" }] });
+    if (req.url === "/v1/ready") return json({ ready: true });
+    if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(); return; }
+    if (req.method !== "POST") return json({}, 404);
+    let text = ""; for await (const chunk of req) text += chunk;
+    const body = JSON.parse(text);
+    json({ session_id: "cr_box", receipt: { request_id: body.request_id, command: req.url === "/v1/sessions" ? "start" : "prompt", state: "accepted", input: {} }, saving: {} }, 202);
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address(); if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  const request = (path: string, body?: unknown) => harness.app.request(`/api/v1${path}`, { method: body === undefined ? "GET" : "POST", headers: { "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  try {
+    await service.configure({ url: `http://127.0.0.1:${address.port}`, token: "x".repeat(40) });
+    // The settings form reads the engine from the status; a Core without a sandbox entry reports none.
+    expect(await (await request("/cloudroom")).json()).toMatchObject({ ready: true, sandbox: sandbox ?? null });
+    const response = await request("/threads", { executionTarget: "cloud", requestId: "box-start", projectId: project.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "high", environment: { type: "project-default" }, input: [{ type: "text", text: "Hello", mentions: [] }] });
+    expect(response.status).toBe(201);
+    const thread = await response.json();
+    const prompt = JSON.parse(command(harness.db, `first_${thread.id}`)!.input).system_prompt as string;
+    if (sandbox) {
+      expect(prompt).toContain("cloud-computer-use");
+      expect(prompt).not.toContain("It has no virtual desktop");
+      // Its own container on the user's server: no sudo there, so tools go in the home folder.
+      expect(prompt).toContain("runs in its own container on the user's own Core server");
+      expect(prompt).toContain("This container has no sudo.");
+      expect(prompt).not.toContain("sudo -n true");
+    } else {
+      expect(prompt).not.toContain("cloud-computer-use");
+      expect(prompt).toContain("It has no virtual desktop");
+      expect(prompt).toContain("sudo -n true");
+      expect(prompt).not.toContain("This container has no sudo.");
+    }
+  } finally {
+    service.stop(); core.closeAllConnections(); await new Promise<void>(resolve => core.close(() => resolve())); await harness.cleanup();
+  }
+}, 30000);
+
 it("reads checkout metadata from the thread's cloud session, never its local project", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);

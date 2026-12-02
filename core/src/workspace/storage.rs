@@ -30,6 +30,72 @@ pub struct Policy {
     pub pause_bytes: u64,
     #[serde(default = "resume")]
     pub resume_bytes: u64,
+    /// One container per session (adr/0002-container-per-session.md). None keeps every agent on the host.
+    #[serde(default)]
+    pub sandbox: Option<Sandbox>,
+    /// The session container a launch runs in. Set by the session manager after `sandbox::ensure`, never read from
+    /// the file. None runs on the host even with `sandbox`: Core's own probes, logins and disk-gated commands.
+    #[serde(skip)]
+    pub scope: Option<crate::runtime::sandbox::Container>,
+}
+
+/// The `sandbox` entry of storage.json. A missing limit means none.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Sandbox {
+    /// The engine's binary name, found on PATH: `docker` or `podman`, which take the same arguments.
+    pub engine: String,
+    pub image: String,
+    /// `--memory`, such as `2g`.
+    #[serde(default)]
+    pub memory: Option<String>,
+    /// `--cpus`.
+    #[serde(default)]
+    pub cpus: Option<f64>,
+    /// `--pids-limit`.
+    #[serde(default)]
+    pub pids: Option<u32>,
+    /// `--network`. Never `host`: Xvfb's abstract socket and every port would be shared again.
+    #[serde(default = "bridge")]
+    pub network: String,
+}
+fn bridge() -> String {
+    "bridge".into()
+}
+
+impl Sandbox {
+    /// Every value goes on the engine's command line, so none may start an option or hold a space.
+    pub fn validate(&self) -> io::Result<()> {
+        let word = |value: &str| {
+            !value.is_empty()
+                && !value.starts_with('-')
+                && value.bytes().all(|b| b.is_ascii_graphic() && b != b'=')
+        };
+        let memory = self.memory.as_deref().is_none_or(|memory| {
+            let digits = memory.trim_end_matches(['b', 'k', 'm', 'g', 'B', 'K', 'M', 'G']);
+            !digits.is_empty()
+                && memory.len() - digits.len() <= 1
+                && digits.bytes().all(|b| b.is_ascii_digit())
+        });
+        let valid = matches!(self.engine.as_str(), "docker" | "podman")
+            && word(&self.image)
+            && memory
+            && self.cpus.is_none_or(|cpus| cpus.is_finite() && cpus > 0.0)
+            && self.pids.is_none_or(|pids| pids > 0)
+            && word(&self.network)
+            && self.network != "host"
+            // `host`, `container:…`, Podman's `ns:…`: anything naming another namespace shares its ports again.
+            && !self.network.contains(':');
+        if !valid {
+            return Err(io::Error::other("invalid sandbox policy"));
+        }
+        Ok(())
+    }
+
+    /// The `sandbox` field of /v1/capabilities.
+    pub fn capability(&self) -> serde_json::Value {
+        serde_json::json!({"engine": self.engine, "image": self.image})
+    }
 }
 fn warning() -> u64 {
     5_000_000_000
@@ -56,6 +122,13 @@ impl Policy {
             return Err(io::Error::other(
                 "cgroups are required unless the sandbox is the security boundary (agent_sudo)",
             ));
+        }
+        if let Some(sandbox) = &policy.sandbox {
+            // Containers need the service's delegated cgroup: Core's own launches stay contained beside them.
+            if policy.container() {
+                return Err(io::Error::other("a sandbox needs cgroup_root"));
+            }
+            sandbox.validate()?;
         }
         // Neither the policy nor its ancestors may be replaced by agent writes.
         for part in path.ancestors() {

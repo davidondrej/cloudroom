@@ -216,9 +216,11 @@ impl Terminal {
                 if unsafe { geteuid() } == 0 {
                     std::os::unix::fs::fchown(&slave, Some(policy.agent_uid), None)?;
                 }
-                let group = linux::Workload::create(policy)?;
-                group.attach(&mut process, policy)?;
                 process.env("npm_config_cache", policy.cache_dir.join("npm"));
+                let group = linux::Workload::create(policy)?;
+                // In a session's container this becomes the engine's client, which the stdio and session below
+                // then give the terminal, as they would the shell.
+                group.attach_terminal(&mut process, policy)?;
                 Some(group)
             }
             None => None,
@@ -473,6 +475,16 @@ impl Terminals {
         })
     }
 
+    /// Whether a terminal still open runs in this session container: its sleep then leaves the container running, as
+    /// a terminal on the host outlives its agent's sleep.
+    pub fn in_container(&self, name: &str) -> bool {
+        self.open.lock().unwrap().values().any(|t| {
+            t.output.lock().unwrap().exit.is_none()
+                && (t.group.lock().unwrap().as_ref()).and_then(|group| group.container())
+                    == Some(name)
+        })
+    }
+
     pub fn summary(&self) -> Value {
         let open = self.open.lock().unwrap();
         let running = open
@@ -562,15 +574,59 @@ async fn attach(
             }
             .filter(|path| path.is_dir())
             .unwrap_or_else(|| manager.config.repository.clone());
+            // With a sandbox, a session's terminal runs in that session's container, beside its agent.
+            let mut config = manager.config.clone();
+            let mut contained = None;
+            if let (Some(policy), Some(session)) = (config.storage.as_mut(), &input.session)
+                && policy.sandbox.is_some()
+            {
+                // On a full disk the guard has paused the container: starting it here would wake what filled it.
+                if manager.storage.blocks() {
+                    return refuse(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The disk is nearly full, so this session's container is paused. Free space, then open the terminal again.",
+                    );
+                }
+                // Through the manager: the session's own folder, and ordered against its sleep's stop.
+                match manager.ensure_container(session).await {
+                    Ok(container) => {
+                        contained = container.is_some().then(|| session.clone());
+                        policy.scope = container;
+                    }
+                    Err(error) => {
+                        return refuse(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            format!("The session's container could not start: {error}"),
+                        );
+                    }
+                }
+            }
             match manager.terminals.open(
-                &manager.config,
+                &config,
                 &id,
                 cwd,
                 input.cols,
                 input.rows,
                 input.command.as_deref(),
             ) {
-                Ok(terminal) => terminal,
+                Ok(terminal) => {
+                    // A sleeping session kept its container for this terminal (session/sleep.rs): once it exits or
+                    // closes, the container may stop.
+                    if let Some(session) = contained {
+                        let (manager, watched) = (manager.clone(), terminal.clone());
+                        tokio::spawn(async move {
+                            let mut changed = watched.changed.subscribe();
+                            loop {
+                                let done = watched.output.lock().unwrap().exit.is_some();
+                                if done || changed.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                            manager.settle_container(&session);
+                        });
+                    }
+                    terminal
+                }
                 Err(error) => {
                     return refuse(
                         StatusCode::SERVICE_UNAVAILABLE,

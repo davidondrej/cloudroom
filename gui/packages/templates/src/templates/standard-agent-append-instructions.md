@@ -9,6 +9,7 @@ variables:
   cloud: Non-empty in a Cloud thread.
   sandbox: Non-empty in a Cloud thread in a Cloudroom sandbox, which has a virtual desktop and sudo.
   ownCore: Non-empty in a Cloud thread on the user's own Core server instead, which has no virtual desktop (#3106). Exactly one of sandbox and ownCore is set in a Cloud thread.
+  containers: Optional. Non-empty with sandbox when that sandbox is a container on the user's own Core server, which has a virtual desktop but no sudo (core/adr/0002).
   bugReports: Optional. Non-empty while Settings → Send agent feedback is on (ADR 0158).
   mac: Optional. Non-empty off Windows, where Local computer use exists.
   windows: Optional. Non-empty on Windows, which hides Local computer use.
@@ -64,6 +65,9 @@ You are working inside Cloudroom, an IDE for managing coding agents in projects,
 {{/if}}
 {{#if sandbox}}
 - To control desktop apps, read the `cloud-computer-use` skill.
+{{/if}}
+{{#if containers}}
+- This Cloud thread runs in its own container on the user's own Core server, not in a Cloudroom sandbox.
 {{/if}}
 {{#if ownCore}}
 - This Cloud thread runs on the user's own Core server, not in a Cloudroom sandbox.
@@ -214,6 +218,9 @@ You are working inside Cloudroom, an IDE for managing coding agents in projects,
 {{#if ownCore}}
 - On this server, sudo works only if its owner allows it. Check with `sudo -n true`.
 - Without sudo, ask the user to install system packages.
+{{/if}}
+{{#if containers}}
+- This container has no sudo. Install tools in your home folder (`npm install --prefix ~/.local`, `pip install --user`, `cargo install`), or ask the user to add system packages to the sandbox image.
 {{/if}}
 {{#if local}}
 - Local threads: ask before installing missing tools. It's the user's computer.

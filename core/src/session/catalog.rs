@@ -604,6 +604,7 @@ impl Manager {
         for feature in crate::FEATURES {
             capabilities[*feature] = json!(true);
         }
+        sandbox_capability(&mut capabilities, self.config.storage.as_ref());
         capabilities
     }
 
@@ -734,6 +735,16 @@ impl Manager {
     }
 }
 
+/// Apps give a self-hosted Core's agents the sandbox prompt only when each session gets its own container (ADR 0002).
+fn sandbox_capability(
+    capabilities: &mut Value,
+    policy: Option<&crate::workspace::storage::Policy>,
+) {
+    if let Some(sandbox) = policy.and_then(|p| p.sandbox.as_ref()) {
+        capabilities["sandbox"] = sandbox.capability();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,6 +757,30 @@ mod tests {
             reasoning_levels: vec!["high".into()],
             service_tiers: vec![],
         }]
+    }
+
+    #[test]
+    fn capabilities_name_the_sandbox_only_when_set() {
+        let policy = |extra: Value| {
+            let mut policy = json!({"agent_uid":1000,"agent_gid":1000,"cache_dir":"/cache","cgroup_root":"/sys/fs/cgroup/cloudroom"});
+            policy
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<crate::workspace::storage::Policy>(policy).unwrap()
+        };
+        let sandbox = json!({"sandbox":{"engine":"docker","image":"cloudroom-sandbox:0.1.136","memory":"2g","cpus":2}});
+        let mut capabilities = json!({"version":1});
+        sandbox_capability(&mut capabilities, Some(&policy(sandbox)));
+        assert_eq!(
+            capabilities["sandbox"],
+            json!({"engine":"docker","image":"cloudroom-sandbox:0.1.136"})
+        );
+        for policy in [Some(policy(json!({}))), None] {
+            let mut capabilities = json!({"version":1});
+            sandbox_capability(&mut capabilities, policy.as_ref());
+            assert_eq!(capabilities, json!({"version":1}));
+        }
     }
 
     #[test]

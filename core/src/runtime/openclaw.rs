@@ -274,6 +274,14 @@ pub async fn stop() {
 }
 
 pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Command> {
+    // The one Gateway runs every session's tools on the server and listens on its loopback, which a session's
+    // container can't reach: running there would only look contained.
+    if (config.storage.as_ref()).is_some_and(|p| p.sandbox.is_some() && p.scope.is_some()) {
+        return Err(invalid(
+            "OpenClaw can't run in a session container yet: its shared Gateway runs every session's tools on the server"
+                .into(),
+        ));
+    }
     let (port, token) =
         running().ok_or_else(|| io::Error::other("OpenClaw's Gateway is not running"))?;
     let mut command = child_command(&profile.binary, config);

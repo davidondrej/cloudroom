@@ -162,6 +162,8 @@ export const capabilitiesSchema = z.object({
   long_prompts: z.boolean().default(false),
   cloud_threads: z.boolean().default(false),
   room_ids: z.boolean().default(false),
+  /** Present when the self-hosted core runs each session in its own container (core `sandbox` policy). */
+  sandbox: z.object({ engine: z.string(), image: z.string() }).optional(),
   harnesses: z.array(z.object({
     id: z.string(),
     model: z.string(),

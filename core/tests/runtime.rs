@@ -304,6 +304,8 @@ async fn workload_cleanup_requires_confirmed_empty_group() {
         warning_bytes: 5,
         pause_bytes: 2,
         resume_bytes: 3,
+        sandbox: None,
+        scope: None,
     });
     let caller = config.clone();
     let cleanup = tokio::spawn(async move { runtime::reconcile(&caller).await });

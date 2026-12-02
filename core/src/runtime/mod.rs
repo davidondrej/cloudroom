@@ -36,6 +36,7 @@ pub(crate) mod opencode;
 mod pi;
 pub(crate) mod pi_auth;
 mod process;
+pub mod sandbox;
 pub mod terminal;
 
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
@@ -1454,7 +1455,7 @@ pub(super) fn command(binary: &Path, config: &Config) -> Command {
     }
     // Memory and CPU limits (linux.rs). The user's own value wins; lists keep it after ours.
     let helpers = linux::helpers_ready();
-    for (name, value) in linux::agent_env() {
+    for (name, value) in &contained_env(config, linux::agent_env()) {
         if !helpers
             && matches!(
                 *name,
@@ -1485,6 +1486,29 @@ pub(super) fn command(binary: &Path, config: &Config) -> Command {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     command
+}
+
+/// `linux::agent_env`, for a launch in a session's container with a CPU limit: that limit counts, not Core's own
+/// quota, and Node gets cpus.cjs, which reads the container's own cpu.max. Every path it names is mounted there.
+fn contained_env(config: &Config, host: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+    let mut env = host.to_vec();
+    let cpus = (config.storage.as_ref())
+        .filter(|policy| policy.scope.is_some())
+        .and_then(|policy| policy.sandbox.as_ref()?.cpus);
+    if let Some(cpus) = cpus {
+        let count = (cpus.ceil() as u64).max(1).to_string();
+        env.retain(|(name, _)| !matches!(*name, "OMP_NUM_THREADS" | "PYTHON_CPU_COUNT"));
+        env.extend([
+            ("OMP_NUM_THREADS", count.clone()),
+            ("PYTHON_CPU_COUNT", count),
+        ]);
+        for (name, value) in &mut env {
+            if *name == "NODE_OPTIONS" {
+                *value = value.replace("/keys.cjs", "/cpus.cjs");
+            }
+        }
+    }
+    env
 }
 
 pub async fn reconcile(config: &Config) -> io::Result<()> {
@@ -1599,6 +1623,67 @@ fn plan_limit_error(provider: &str, resets: Option<u64>, said: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_containers_cpu_limit_reaches_its_agents() {
+        let mut policy: crate::workspace::storage::Policy = serde_json::from_value(serde_json::json!({
+            "agent_uid": 1000, "agent_gid": 1000, "cache_dir": "/cache", "cgroup_root": "/sys/fs/cgroup/cloudroom",
+            "sandbox": {"engine": "docker", "image": "cloudroom-sandbox:0.1.136", "cpus": 1.5}
+        }))
+        .unwrap();
+        let dir = std::env::temp_dir();
+        let mut config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir,
+            default_harness: super::Kind::Codex,
+            harnesses: Default::default(),
+            storage: Some(policy.clone()),
+            rpc_timeout: std::time::Duration::from_secs(30),
+            diagnostic_upload: std::time::Duration::from_secs(1),
+            previous_exit_wait: std::time::Duration::ZERO,
+        };
+        // A host without a CPU quota: Node gets keys.cjs and no count is set.
+        let host = vec![
+            ("BASH_ENV", "/run/cloudroom/agent/bash-env.sh".to_owned()),
+            (
+                "NODE_OPTIONS",
+                "--require /run/cloudroom/agent/keys.cjs".to_owned(),
+            ),
+        ];
+        let value = |config: &crate::config::Config, name: &str| {
+            let env = super::contained_env(config, &host);
+            env.into_iter()
+                .find(|(own, _)| *own == name)
+                .map(|(_, value)| value)
+        };
+        // Core's own probes and logins run on the host: its own quota, as before.
+        assert_eq!(super::contained_env(&config, &host), host);
+        policy.scope = Some(super::sandbox::Container {
+            session: "s1".into(),
+            name: "cloudroom-s1".into(),
+            directory: "/".into(),
+            cgroup: "/sys/fs/cgroup/test".into(),
+            init: vec![],
+        });
+        config.storage = Some(policy);
+        assert_eq!(value(&config, "OMP_NUM_THREADS").as_deref(), Some("2"));
+        assert_eq!(value(&config, "PYTHON_CPU_COUNT").as_deref(), Some("2"));
+        let node = value(&config, "NODE_OPTIONS");
+        assert_eq!(
+            node.as_deref(),
+            Some("--require /run/cloudroom/agent/cpus.cjs")
+        );
+        assert_eq!(
+            value(&config, "BASH_ENV"),
+            Some("/run/cloudroom/agent/bash-env.sh".into())
+        );
+    }
+
     #[test]
     fn co_author_hook_strips_real_repositories_and_keeps_fixtures() {
         let root =
