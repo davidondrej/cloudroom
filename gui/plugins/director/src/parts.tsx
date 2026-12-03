@@ -213,7 +213,7 @@ export function useSettings() {
   const guard = useRef({ version: 0, busy: 0 });
   const { rpc, view, setView, refresh } = useDirector(guard);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [action, setAction] = useState<null | "run" | "scan" | "reset">(null);
   const [switching, setSwitching] = useState(false);
   const switches = useRef(0);
   /** Saves run one at a time, so an older answer never lands on a newer change. */
@@ -298,24 +298,29 @@ export function useSettings() {
   const addLesson = (input: LessonCreate) => mutateLessons(null, () => rpc.call("addLesson", input));
 
   /** Runs after the saves still on their way, so a ping right after an edit uses it. */
-  const run = (method: "pingNow" | "skip") => {
-    setBusy(true);
+  const run = (method: "pingNow" | "skip", onDone?: (next: View) => void) => {
+    setAction("run");
     setError(null);
     saves.current
       .then(() => rpc.call(method, null))
-      .then(setView, (cause: unknown) => setError(message(cause)))
-      .finally(() => setBusy(false));
+      .then((next) => {
+        setView(next);
+        onDone?.(next);
+      }, (cause: unknown) => setError(message(cause)))
+      .finally(() => setAction(null));
   };
-  /** Starts a thread scan after pending saves, returning the Director's thread ID on success. */
-  const scan = (onReady: (threadId: string) => void) => {
-    setBusy(true);
+  /** Starts a thread scan or resets the Director chat after pending saves, returning the thread ID. */
+  const launch = (kind: "scan" | "reset", method: "scanNow" | "resetChat", onReady: (threadId: string) => void) => {
+    setAction(kind);
     setError(null);
     saves.current
-      .then(() => rpc.call("scanNow", null))
+      .then(() => rpc.call(method, null))
       .then(({ threadId }) => onReady(threadId), (cause: unknown) => setError(message(cause)))
-      .finally(() => setBusy(false));
+      .finally(() => setAction(null));
   };
-  return { view, save, run, scan, forget, updateLesson, addLesson, busy, switching, error };
+  const scan = (onReady: (threadId: string) => void) => launch("scan", "scanNow", onReady);
+  const reset = (onReady: (threadId: string) => void) => launch("reset", "resetChat", onReady);
+  return { view, save, run, scan, reset, forget, updateLesson, addLesson, busy: action !== null, resetting: action === "reset", switching, error };
 }
 
 /** How well taught the Director is, in numbers and one sentence. */

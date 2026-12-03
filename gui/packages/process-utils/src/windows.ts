@@ -177,6 +177,18 @@ export function resolveWindowsShim(request: {
   };
 }
 
+/** The app's own Python, for skill scripts and browser-harness: Windows' `python3` is often the Store alias (#2358). Only on Windows, and only if the file is there. */
+export function bundledWindowsPython(
+  cliDirectory: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const python = resolve(
+    cliDirectory,
+    "../../server/dist/assets/python/python.exe",
+  );
+  return platform === "win32" && existsSync(python) ? python : undefined;
+}
+
 /**
  * `node.exe` from PATH's fully qualified folders only (`C:\…` or `\\server\share`), never the working folder,
  * a drive-relative `C:dir` or a rooted `\dir` (both resolve against the working folder's drive). An env without

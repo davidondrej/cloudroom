@@ -144,6 +144,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Navigation", "sidebar"],
     ["Collapse subagents", "sidebar child threads subthreads fold hide expand"],
     ["Subagent bar", "child threads subthreads top bar header hide show"],
+    ["Archived threads", "sidebar archive line footer hide show"],
     ["Harness icons", "sidebar claude code codex provider agent logo"],
     ["Source code", "syntax highlighting renderer"],
     ["Diffs", "changes renderer"],

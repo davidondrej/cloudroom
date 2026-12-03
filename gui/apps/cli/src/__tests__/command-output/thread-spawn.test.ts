@@ -846,6 +846,70 @@ describe("room-cli thread spawn command output", () => {
     );
   });
 
+  it.each([
+    ["visible", "No notice will come when this thread is done"],
+    ["cloud", "You will be notified when this thread is done."],
+    ["hidden", "You will be notified when this thread is done."],
+    ["unreadable", "You may not be notified when this thread is done"],
+    ["inherited", "You will be notified when this thread is done."],
+  ] as const)(
+    "room-cli thread spawn --parent-self of a hidden child tells a %s parent whether a notice comes (#3464)",
+    async (parentVisibility, receipt) => {
+      vi.stubEnv("ROOM_THREAD_ID", "thr_parent");
+      const post = vi.fn(async () =>
+        fixtures.makeThread({
+          id: "thr_child",
+          projectId: "proj-1",
+          providerId: "codex",
+          parentThreadId: "thr_parent",
+          visibility: "hidden",
+        }),
+      );
+      const get = vi.fn(async (_: { param: { id: string } }) =>
+        parentVisibility === "unreadable"
+          ? new Response("down", { status: 500 })
+          : fixtures.makeThread({
+              id: "thr_parent",
+              projectId: "proj-1",
+              providerId: "codex",
+              visibility: parentVisibility === "hidden" ? "hidden" : "visible",
+              ...(parentVisibility === "cloud"
+                ? { executionTarget: "cloud" as const }
+                : {}),
+            }),
+      );
+      stubServerApi({ "v1.threads.$post": post, "v1.threads.:id.$get": get });
+
+      await runCommand(
+        [
+          "thread",
+          "spawn",
+          "--project",
+          "proj-1",
+          "--parent-self",
+          ...(parentVisibility === "inherited"
+            ? []
+            : ["--visibility", "hidden"]),
+          "--prompt",
+          "read",
+        ],
+        register,
+      );
+
+      // An inherited hidden visibility means a hidden parent: no read needed.
+      expect(get.mock.calls.map(([args]) => args.param.id)).toEqual(
+        parentVisibility === "inherited" ? [] : ["thr_parent"],
+      );
+      const line = collectLogLines(vi.mocked(console.log)).find((l) =>
+        l.includes("when this thread is done"),
+      );
+      expect(line).toContain(receipt);
+      expect(line?.includes("room-cli thread output thr_child")).toBe(
+        !receipt.startsWith("You will be notified"),
+      );
+    },
+  );
+
   it("room-cli thread spawn rejects --parent-self without ROOM_THREAD_ID", async () => {
     const post = vi.fn(async () =>
       fixtures.makeThread({
@@ -1377,6 +1441,107 @@ describe("room-cli thread spawn command output", () => {
         "Thread spawned: thread-cloud",
         line,
       ]);
+    },
+  );
+
+  // [target, flags, project's remembered provider, app's default agent, model sent]
+  it.each([
+    [
+      "--provider acp-antigravity",
+      ["--provider", "acp-antigravity"],
+      "claude-code",
+      "claude-code",
+      "claude-opus-5-5",
+    ],
+    [
+      "--provider claude-code",
+      ["--provider", "claude-code"],
+      "acp-antigravity",
+      null,
+      "claude-opus-5-5[1m]",
+    ],
+    [
+      "the project's remembered provider",
+      [],
+      "acp-antigravity",
+      "claude-code",
+      "claude-opus-5-5",
+    ],
+    [
+      "the app's default agent, Claude Code",
+      [],
+      null,
+      "claude-code",
+      "claude-opus-5-5[1m]",
+    ],
+    [
+      "the app's default agent, another one",
+      [],
+      null,
+      "acp-antigravity",
+      "claude-opus-5-5",
+    ],
+    ["no default agent, as before", [], null, null, "claude-opus-5-5[1m]"],
+    [
+      "a fork's source provider",
+      ["--origin-kind", "fork", "--source-thread", "thr_src"],
+      "acp-antigravity",
+      null,
+      "claude-opus-5-5[1m]",
+    ],
+  ] as const)(
+    "room-cli thread spawn keeps the caller's [1m] model only for a Claude Code child, by %s (#3479)",
+    async (_target, flags, projectProvider, defaultProviderId, model) => {
+      vi.stubEnv("ROOM_THREAD_ID", "thr_caller");
+      const post = vi.fn(async () =>
+        fixtures.makeThread({
+          id: "thread-1",
+          projectId: "proj-1",
+          providerId: "claude-code",
+        }),
+      );
+      const callerDefaults = vi.fn(async () => ({
+        model: "claude-opus-5-5[1m]",
+      }));
+      stubServerApi({
+        "v1.threads.$post": post,
+        "v1.threads.:id.default-execution-options.$get": callerDefaults,
+        "v1.projects.:id.default-execution-options.$get": vi.fn(async () =>
+          projectProvider === null ? null : { providerId: projectProvider },
+        ),
+        "v1.system.config.$get": vi.fn(async () => ({
+          generalSettings: { defaultProviderId },
+        })),
+        "v1.threads.:id.$get": vi.fn(async () =>
+          fixtures.makeThread({
+            id: "thr_src",
+            projectId: "proj-1",
+            providerId: "claude-code",
+          }),
+        ),
+      });
+
+      await runCommand(
+        [
+          "thread",
+          "spawn",
+          "--project",
+          "proj-1",
+          "--model",
+          "claude-opus-5-5",
+          "--prompt",
+          "hi",
+          ...flags,
+        ],
+        register,
+      );
+
+      expect(post).toHaveBeenCalledWith({
+        json: expect.objectContaining({ model }),
+      });
+      expect(callerDefaults).toHaveBeenCalledTimes(
+        flags[1] === "acp-antigravity" ? 0 : 1,
+      );
     },
   );
 

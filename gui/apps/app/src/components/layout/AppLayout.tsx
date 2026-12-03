@@ -83,6 +83,7 @@ import {
   BROWSER_SIDEBAR_TRIGGER_INSET_CLASS,
   CHROME_ROW_CLASS,
   getRoomDesktopInfo,
+  MACOS_APP_REGION_NO_DRAG_CLASS,
   MACOS_CHROME_CONTROL_AXIS_CLASS,
   MACOS_CHROME_CONTROL_NO_DRAG_CLASS,
   MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS,
@@ -264,17 +265,51 @@ function TopBanners({
   return <div className={cn("flex shrink-0 flex-col", reserve)}>{children}</div>;
 }
 
+// Plugins and Skills sit outside the main view, like Settings.
+const ADDON_ROUTE_PATTERN = /^\/(plugins|skills)(?=[/?#]|$)/;
+
+// With the sidebar closed, Settings, Plugins, and Skills keep a one-click way back to the main view.
+function BackToAppChip({ to, className }: { to: string; className: string }) {
+  const shortcut = useAppCommandShortcut("app.back");
+  return (
+    <Link
+      to={to}
+      data-testid="back-to-app-chip"
+      aria-keyshortcuts={shortcut?.ariaKeyshortcuts}
+      className={cn(
+        "group inline-flex h-9 items-center gap-2 rounded-full bg-primary pr-4 pl-3 text-[13px] font-semibold whitespace-nowrap text-primary-foreground shadow-[0_6px_20px_rgba(0,0,0,0.45)] transition-[filter] hover:brightness-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+        MACOS_APP_REGION_NO_DRAG_CLASS,
+        className,
+      )}
+    >
+      <Icon name="ArrowLeft" className="size-4" />
+      <span>Back to app</span>
+      {shortcut ? (
+        <span className="-ml-2 max-w-0 overflow-hidden opacity-0 transition-[max-width,margin,opacity] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)] group-hover:ml-0 group-hover:max-w-12 group-hover:opacity-100 group-focus-visible:ml-0 group-focus-visible:max-w-12 group-focus-visible:opacity-100 motion-reduce:transition-none">
+          <span className="block rounded-full bg-black/15 px-1.5 py-0.5 text-[10px] leading-none">
+            {shortcut.label === "Escape" ? "Esc" : shortcut.label}
+          </span>
+        </span>
+      ) : null}
+    </Link>
+  );
+}
+
 interface SidebarTriggerOverlayProps {
+  backToAppRoutePath: string | null;
   reserveMacosTrafficLights: boolean;
   usesDesktopChrome: boolean;
 }
 
 function SidebarTriggerOverlay({
+  backToAppRoutePath,
   reserveMacosTrafficLights,
   usesDesktopChrome,
 }: SidebarTriggerOverlayProps) {
   const isCompactViewport = useIsCompactViewport();
   const isSidebarShowing = useIsSidebarShowing();
+  const showBackChip =
+    backToAppRoutePath !== null && !isSidebarShowing && !isCompactViewport;
   const closeOnMobile = useCloseMobileSidebar();
   const shortcut = useAppCommandShortcut("sidebar.toggle");
   // While the floating card shows, the toggle rides its top row: move with the card's 8px inset.
@@ -325,6 +360,12 @@ function SidebarTriggerOverlay({
             className="absolute left-full ml-1"
           />
         </div>
+        {showBackChip ? (
+          <BackToAppChip
+            to={backToAppRoutePath}
+            className="absolute top-[calc(var(--room-app-chrome-row-height)+10px)] left-[7px]"
+          />
+        ) : null}
       </div>
     );
   }
@@ -352,6 +393,12 @@ function SidebarTriggerOverlay({
             MACOS_CHROME_CONTROL_AXIS_CLASS,
           )}
         />
+        {showBackChip ? (
+          <BackToAppChip
+            to={backToAppRoutePath}
+            className="absolute top-full left-[12px] mt-2.5"
+          />
+        ) : null}
       </div>
     );
   }
@@ -375,6 +422,12 @@ function SidebarTriggerOverlay({
         shortcut={shortcut}
         className="absolute left-full ml-1"
       />
+      {showBackChip ? (
+        <BackToAppChip
+          to={backToAppRoutePath}
+          className="absolute top-full left-[12px] mt-2.5"
+        />
+      ) : null}
     </div>
   );
 }
@@ -623,7 +676,20 @@ export function AppLayout({ children }: AppLayoutProps) {
   const navPanelChrome = usePluginNavPanelChrome();
   const isGlobalSettingsView =
     matchPath(`${SETTINGS_ROUTE_PATH}/*`, location.pathname) !== null;
-  const backToAppRoutePath = isGlobalSettingsView ? appRoutePath : null;
+  const isAddonPage = ADDON_ROUTE_PATTERN.test(location.pathname);
+  // The last thread or home page, so "Back to app" never lands on another Plugin or Skills page.
+  const [lastMainRoutePath, setLastMainRoutePath] = useState(
+    getRootComposeRoutePath,
+  );
+  const isMainPage = !isGlobalSettingsView && !isAddonPage;
+  if (isMainPage && lastMainRoutePath !== appRoutePath) {
+    setLastMainRoutePath(appRoutePath);
+  }
+  const backToAppRoutePath = isMainPage
+    ? null
+    : isGlobalSettingsView && !ADDON_ROUTE_PATTERN.test(appRoutePath)
+      ? appRoutePath
+      : lastMainRoutePath;
   const pluginPanelMatch = matchPath(
     PLUGIN_PANEL_ROUTE_PATH,
     location.pathname,
@@ -926,7 +992,7 @@ export function AppLayout({ children }: AppLayoutProps) {
                 mode={isGlobalSettingsView ? "settings" : "app"}
                 onResizeMouseDown={handleResizeMouseDown}
                 isResizing={isSidebarResizing}
-                appRoutePath={appRoutePath}
+                appRoutePath={backToAppRoutePath ?? appRoutePath}
                 settingsRoutePath={settingsRoutePath}
               />
               <SidebarInset>
@@ -973,6 +1039,7 @@ export function AppLayout({ children }: AppLayoutProps) {
                 </div>
               </SidebarInset>
               <SidebarTriggerOverlay
+                backToAppRoutePath={backToAppRoutePath}
                 reserveMacosTrafficLights={reserveMacosTrafficLights}
                 usesDesktopChrome={usesDesktopChrome}
               />

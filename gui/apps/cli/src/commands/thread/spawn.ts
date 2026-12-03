@@ -317,15 +317,41 @@ async function resolveProviderEnvironment(args: {
   };
 }
 
+// Only Claude Code runs `<model>[1m]`; any other provider rejects it as an unknown model (#3479).
 async function resolveCallerPreferredModel(
   sdk: ReturnType<typeof createCliRoomSdk>,
-  requestedModel: string,
+  args: {
+    requestedModel: string;
+    providerId: string | undefined;
+    projectId: string;
+    forkSourceThreadId: string | undefined;
+  },
 ): Promise<string> {
+  const { requestedModel } = args;
   const selfId = resolveContextThreadId();
-  if (!selfId) return requestedModel;
+  if (!selfId || (args.providerId && args.providerId !== "claude-code")) {
+    return requestedModel;
+  }
   try {
     const opts = await sdk.threads.defaultExecutionOptions({ threadId: selfId });
-    return opts?.model === `${requestedModel}[1m]` ? opts.model : requestedModel;
+    if (opts?.model !== `${requestedModel}[1m]`) return requestedModel;
+    // Without --provider the server picks it: a text fork keeps its source's (a native fork's can differ; assumed
+    // the same here), else the project's remembered one, else the app's default agent.
+    const providerId =
+      args.providerId ||
+      (args.forkSourceThreadId
+        ? (await sdk.threads.get({ threadId: args.forkSourceThreadId }))
+            .providerId
+        : ((
+            await sdk.projects.defaultExecutionOptions({
+              projectId: args.projectId,
+            })
+          )?.providerId ??
+          (await sdk.system.config()).generalSettings.defaultProviderId));
+    // With no default agent the server takes the first available provider, which the CLI can't see: keep the 1M model.
+    return !providerId || providerId === "claude-code"
+      ? opts.model
+      : requestedModel;
   } catch (err) {
     if (err instanceof RoomRequestTimeoutError) throw err;
     return requestedModel;
@@ -407,6 +433,34 @@ async function pollPendingReadback(
     if (Date.now() + PENDING_POLL_STEP_MS > deadline) return "pending";
     await new Promise((r) => setTimeout(r, PENDING_POLL_STEP_MS));
   }
+}
+
+// A hidden child of a visible Local parent finishes without a notice (child-thread-notifications.ts), so say so (#3464).
+// A Cloud parent hears every child turn (cloudroom/children.ts noticeCloudParent).
+// Without --visibility a child copies its parent's, so only an explicitly hidden child needs the parent read.
+async function parentNoticeReceipt(
+  sdk: ReturnType<typeof createCliRoomSdk>,
+  thread: Pick<Thread, "id" | "visibility">,
+  parentThreadId: string,
+  requestedHidden: boolean,
+): Promise<string> {
+  const parentVisible =
+    requestedHidden &&
+    thread.visibility === "hidden" &&
+    (await sdk.threads
+      .get({
+        threadId: parentThreadId,
+        signal: AbortSignal.timeout(READBACK_TIMEOUT_MS),
+      })
+      .then(
+        (parent) =>
+          parent.visibility === "visible" && parent.executionTarget !== "cloud",
+        () => null,
+      ));
+  if (parentVisible === false) {
+    return "You will be notified when this thread is done.";
+  }
+  return `${parentVisible ? "No notice will come" : "You may not be notified"} when this thread is done: a hidden child of a visible Local thread finishes silently. Read its result with: room-cli thread output ${thread.id}`;
 }
 
 function renderSpawnedThread(t: Thread): void {
@@ -721,7 +775,14 @@ export function registerSpawnCommand(
         let thread: ThreadResponse;
         try {
           const model =
-            opts.model && (await resolveCallerPreferredModel(sdk, opts.model));
+            opts.model &&
+            (await resolveCallerPreferredModel(sdk, {
+              requestedModel: opts.model,
+              providerId,
+              projectId,
+              forkSourceThreadId:
+                opts.originKind === "fork" ? opts.sourceThread : undefined,
+            }));
           const input = await uploadClientAttachmentInputs({
             input: buildPromptInputs({
               message: opts.prompt,
@@ -876,7 +937,14 @@ export function registerSpawnCommand(
           thread.parentThreadId &&
           thread.parentThreadId === resolveContextThreadId()
         ) {
-          console.log("You will be notified when this thread is done.");
+          console.log(
+            await parentNoticeReceipt(
+              sdk,
+              thread,
+              thread.parentThreadId,
+              visibility === "hidden",
+            ),
+          );
         }
         renderSpawnedThread(thread);
       }),

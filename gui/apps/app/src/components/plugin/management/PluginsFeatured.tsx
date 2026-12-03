@@ -28,6 +28,36 @@ const TEAL = "#00957f";
 const YELLOW = "#ffc21a";
 const RED = "#ef3b2d";
 
+/** Director card's periodic purple border comet (David, 2026-12-03): fires 5s after opening Plugins, then every 60s. */
+const DIRECTOR_ORBIT_CSS = `@property --director-orbit-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: -55deg;
+}
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes director-orbit-trace {
+    0% { --director-orbit-angle: -55deg; opacity: 0; }
+    0.5% { opacity: 1; }
+    3.4% { --director-orbit-angle: 305deg; opacity: 1; }
+    4%, 100% { --director-orbit-angle: 345deg; opacity: 0; }
+  }
+  @keyframes director-orbit-glow {
+    0% { --director-orbit-angle: -55deg; opacity: 0; }
+    0.6% { opacity: 0.65; }
+    3.4% { --director-orbit-angle: 305deg; opacity: 0.65; }
+    4%, 100% { --director-orbit-angle: 345deg; opacity: 0; }
+  }
+  [data-director-orbit="trace"] {
+    animation: director-orbit-trace 60s cubic-bezier(0.45, 0.05, 0.55, 0.95) 5s infinite backwards;
+  }
+  [data-director-orbit="glow"] {
+    animation: director-orbit-glow 60s cubic-bezier(0.45, 0.05, 0.55, 0.95) 5s infinite backwards;
+  }
+}`;
+
+const DIRECTOR_ORBIT_GRADIENT =
+  "conic-gradient(from var(--director-orbit-angle), transparent 0deg, transparent 240deg, rgba(167,139,250,0.4) 295deg, #8b5cf6 324deg, #a78bfa 342deg, #f5f3ff 356deg, transparent 360deg)";
+
 /** The optional plugins we build ourselves, shown as cards on top of the Plugins page. `inks` are the first and second
  *  ink of the card's picture. */
 const OURS: {
@@ -36,6 +66,12 @@ const OURS: {
   glyph: Glyph;
   inks: [string, string];
 }[] = [
+  {
+    id: "director",
+    text: "Unblocks stuck threads.",
+    glyph: "target",
+    inks: [RED, BLUE],
+  },
   {
     id: "provider-cloudroom-agent",
     text: "Keep going past plan limits.",
@@ -53,12 +89,6 @@ const OURS: {
     text: "Cloud work lands on main.",
     glyph: "merge",
     inks: [PINK, TEAL],
-  },
-  {
-    id: "director",
-    text: "Unblocks stuck threads.",
-    glyph: "target",
-    inks: [RED, BLUE],
   },
 ];
 
@@ -236,8 +266,10 @@ export function PluginsFeatured({
   const official = rows.filter(
     (row) => row.entry?.marketplace === OFFICIAL_MARKETPLACE,
   ).length;
+  const hasDirector = ours.some(({ row }) => row.pluginId === "director");
   return (
     <section aria-label="Made by Cloudroom" className="@container">
+      {hasDirector ? <style>{DIRECTOR_ORBIT_CSS}</style> : null}
       <div className="flex items-center justify-between px-1 pb-2">
         <h2 className="text-sm font-medium text-foreground">
           Made by Cloudroom
@@ -254,39 +286,76 @@ export function PluginsFeatured({
         ) : null}
       </div>
       <div className="grid grid-cols-2 gap-2.5 @3xl:grid-cols-4">
-        {ours.map(({ row, text, glyph, inks, number }) => (
-          <div
-            key={row.key}
-            data-testid={`plugin-card-${row.pluginId}`}
-            className="group relative h-[7.25rem] overflow-hidden rounded-xl p-3.5 text-[#1b1a17] transition-[filter] hover:brightness-105"
-            style={{ background: PAPER }}
-          >
-            <Print glyph={glyph} inks={inks} number={number} />
-            <button
-              type="button"
-              aria-label={`Open ${row.title} details`}
-              onClick={(event) =>
-                onOpenPlugin(
-                  row.pluginId,
-                  event.currentTarget,
-                  row.entry?.marketplace,
-                )
-              }
-              className="absolute inset-0 cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-            <div className="pointer-events-none relative flex h-full flex-col justify-between">
-              <div>
-                <p className="truncate text-sm font-bold">{row.title}</p>
-                <p className="mt-0.5 line-clamp-2 max-w-[56%] text-xs leading-snug opacity-70">
-                  {text}
-                </p>
-              </div>
-              <div data-row-action className="pointer-events-auto w-fit">
-                <Control row={row} onInstall={onInstall} />
+        {ours.map(({ row, text, glyph, inks, number }) => {
+          const isDirector = row.pluginId === "director";
+          const card = (
+            <div
+              data-testid={`plugin-card-${row.pluginId}`}
+              className={`group relative overflow-hidden p-3.5 text-[#1b1a17] transition-[filter] hover:brightness-105 ${
+                isDirector
+                  ? "h-full rounded-[10.5px]"
+                  : "h-[7.25rem] rounded-xl"
+              }`}
+              style={{ background: PAPER }}
+            >
+              <Print glyph={glyph} inks={inks} number={number} />
+              <button
+                type="button"
+                aria-label={`Open ${row.title} details`}
+                onClick={(event) =>
+                  onOpenPlugin(
+                    row.pluginId,
+                    event.currentTarget,
+                    row.entry?.marketplace,
+                  )
+                }
+                className="absolute inset-0 cursor-pointer rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              />
+              <div className="pointer-events-none relative flex h-full flex-col justify-between">
+                <div>
+                  <p className="truncate text-sm font-bold">{row.title}</p>
+                  <p className="mt-0.5 line-clamp-2 max-w-[56%] text-xs leading-snug opacity-70">
+                    {text}
+                  </p>
+                </div>
+                <div data-row-action className="pointer-events-auto w-fit">
+                  <Control row={row} onInstall={onInstall} />
+                </div>
               </div>
             </div>
-          </div>
-        ))}
+          );
+
+          if (!isDirector) return <div key={row.key}>{card}</div>;
+
+          return (
+            <div key={row.key} className="relative h-[7.25rem] rounded-xl">
+              <div
+                aria-hidden
+                data-director-orbit="glow"
+                className="pointer-events-none absolute -inset-[2px] rounded-[14px] opacity-0"
+                style={{
+                  background: DIRECTOR_ORBIT_GRADIENT,
+                  filter: "blur(7px)",
+                }}
+              />
+              <div
+                className="relative h-full overflow-hidden rounded-xl p-[1.5px]"
+                style={{
+                  background: "rgba(167, 139, 250, 0.36)",
+                  boxShadow: "0 0 0 1px rgba(167, 139, 250, 0.16)",
+                }}
+              >
+                <div
+                  aria-hidden
+                  data-director-orbit="trace"
+                  className="pointer-events-none absolute -inset-1 opacity-0"
+                  style={{ background: DIRECTOR_ORBIT_GRADIENT }}
+                />
+                <div className="relative h-full">{card}</div>
+              </div>
+            </div>
+          );
+        })}
       </div>
     </section>
   );

@@ -17,6 +17,7 @@ import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomError, type SessionRecord } from "./client.js";
 import { sharedChildId } from "./cloud-threads.js";
 import { CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectFollowUp, type CloudProvider } from "./events.js";
+import { defuseInstructions } from "./host-bridge.js";
 import {
   AGENT_FORK_WAIT,
   AGENT_FORKS,
@@ -372,7 +373,7 @@ export class CloudChildren {
       // of the account: only the child's home sends it, and never to another account's thread.
       const saved = isCloudThread(parent) ? binding(this.rt.host.db, parentId) : null;
       if (isCloudThread(parent) && (!saved || !this.rt.isHome(childId) || await this.rt.otherAccountThread(saved))) return;
-      await this.rt.host.hooks.childTold?.(parent, childId, text, queue);
+      await this.rt.host.hooks.childTold?.(parent, childId, defuseInstructions(text), queue);
     };
     const next: Promise<void> = (this.telling.get(parentId) ?? Promise.resolve()).then(send)
       .catch((error: unknown) => this.rt.host.warn("A Cloud child's message to its parent was not delivered", error, { threadId: parentId, childId }))
@@ -455,7 +456,8 @@ export class CloudChildren {
         : status === "interrupted"
           ? `[Cloudroom] Child thread ${name} was interrupted. If the user stopped it, do not restart or replace its work unless they ask.`
           : `[Cloudroom] Child thread ${name} failed or its outcome is uncertain.${cause ? ` Cause: ${cause.trim().replace(/\.$/, "")}.` : ""} ${status === "not_started" ? "It did not start." : "Its turn did not finish; resend the task if it still matters."}`;
-    if (this.queuePrompt(parent.id, `notice_${createHash("sha256").update(`${child.id}:${turn}`).digest("hex").slice(0, 40)}`, text) && !moving) this.rt.host.rememberChildReport(report);
+    // The child's title, reply and cause never carry the envelope Cloudroom's own instructions come in.
+    if (this.queuePrompt(parent.id, `notice_${createHash("sha256").update(`${child.id}:${turn}`).digest("hex").slice(0, 40)}`, defuseInstructions(text)) && !moving) this.rt.host.rememberChildReport(report);
   }
 
   /** Whether a child's Core reports its turns itself: its session's start named a parent thread, which an agent switch
@@ -511,7 +513,7 @@ export class CloudChildren {
         return;
       }
       if (input.action === "archive") this.rt.host.hooks.archiveRequest?.(child.id);
-      else if (input.action === "tell" && input.text) this.queuePrompt(child.id, once("tell"), input.text);
+      else if (input.action === "tell" && input.text) this.queuePrompt(child.id, once("tell"), defuseInstructions(input.text));
       else if (input.action === "stop" && !command(this.rt.host.db, once("stop"))) {
         this.hooks.enqueue(child.id, once("stop"), "stop", {});
         void this.hooks.deliver(child.id).catch(() => {});
@@ -714,8 +716,10 @@ export class CloudChildren {
     return saved && sandboxThread(saved.coreUrl) !== target.id && !await this.rt.otherAccountThread(saved) ? target : null;
   }
 
-  private async tellOther(sender: string, target: Thread, text: string, id: string) {
+  private async tellOther(sender: string, target: Thread, said: string, id: string) {
     if (target.archivedAt) throw new ApiError(409, "thread_archived", "That thread is archived: agents can read it, not message it.");
+    // An older Core passes an agent's words on as they were written.
+    const text = defuseInstructions(said);
     let sent: { state: string; status?: string } = { state: "queued" };
     if (target.executionTarget === "local") sent = await this.rt.host.tellLocal(target, text, sender);
     else this.queuePrompt(target.id, id, `[message from thread:${sender}]\n\n${text}`, sender);

@@ -14,7 +14,7 @@ import {
   RESET_GRACE_MS,
   RESET_JITTER_MS,
   decideRetry,
-} from "./src/retry-policy.js";
+} from "./retry-policy.js";
 
 type QueueEntry = ReturnType<typeof makeQueueEntry>;
 
@@ -111,13 +111,15 @@ interface RetryRequest {
   reason?: string;
 }
 
+/** `queued` is the server's live queue: a delete removes its row, and a row already gone is a 404. */
 function createHost(queued: QueueEntry[] = []) {
   const deleted: QueuedMessageTarget[] = [];
   const sent: QueuedMessageSend[] = [];
   const retries: RetryRequest[] = [];
   const sdk: CreateFakePluginHostOptions["sdk"] = {
     threads: {
-      queue: { list: async () => queued },
+      queue: { list: async () => [...queued] },
+      get: async () => ({ dispatchingMessageCount: 0 }),
       retry: async (args: RetryRequest) => {
         retries.push(args);
         return {
@@ -133,6 +135,12 @@ function createHost(queued: QueueEntry[] = []) {
       queuedMessages: {
         delete: async (args: QueuedMessageTarget) => {
           deleted.push(args);
+          const index = queued.findIndex(
+            (row) => row.id === args.queuedMessageId,
+          );
+          if (index < 0)
+            throw Object.assign(new Error("gone"), { status: 404 });
+          queued.splice(index, 1);
           return { ok: true };
         },
         send: async (args: QueuedMessageSend) => {
@@ -558,17 +566,92 @@ describe("provider retry plugin", () => {
     const host = createHost([queuedRetry()]);
     await plugin(host.bb);
 
-    const cancelled = await host.harness.runCli(["cancel", THREAD_ID]);
-    expect(cancelled.exitCode).toBe(0);
-    expect(host.deleted).toEqual([
-      { threadId: THREAD_ID, queuedMessageId: "queued_1" },
-    ]);
-
     const retried = await host.harness.runCli(["retry", THREAD_ID]);
     expect(retried.exitCode).toBe(0);
     expect(host.sent).toEqual([
       { threadId: THREAD_ID, queuedMessageId: "queued_1", mode: "auto" },
     ]);
+
+    const cancelled = await host.harness.runCli(["cancel", THREAD_ID]);
+    expect(cancelled.exitCode).toBe(0);
+    expect(host.deleted).toEqual([
+      { threadId: THREAD_ID, queuedMessageId: "queued_1" },
+    ]);
+    await host.harness.dispose();
+  });
+
+  it("cancels every retry of the thread and keeps its other queued messages (#3447)", async () => {
+    // Core requeues a user's follow-up as a retry of it when the computer
+    // never confirmed it or refused it for a running turn: still the user's.
+    // A requeued retry (attempt 3) is still a retry.
+    const requeued = (id: string, reason: string, attempt: number) =>
+      queuedRetry({
+        id,
+        payload: { kind: "retry", retryOfTurnRequestId: id, attempt, reason },
+      });
+    const host = createHost([
+      queuedRetry(),
+      makeQueueEntry({ id: "queued_user", threadId: THREAD_ID }),
+      requeued("queued_unconfirmed", "Computer disconnected", 2),
+      requeued("queued_refused", "Another turn was running", 2),
+      queuedRetry({ id: "queued_2" }),
+      requeued("queued_retry_refused", "Another turn was running", 3),
+    ]);
+    await plugin(host.bb);
+
+    const cancelled = await host.harness.runCli(["cancel", THREAD_ID]);
+    expect(cancelled).toMatchObject({
+      exitCode: 0,
+      stdout: `Cancelled 3 provider retries for ${THREAD_ID}.\n`,
+    });
+    expect(host.deleted.map((row) => row.queuedMessageId)).toEqual([
+      "queued_1",
+      "queued_2",
+      "queued_retry_refused",
+    ]);
+    await host.harness.dispose();
+  });
+
+  it("says a retry may still run instead of claiming it cancelled (#3447)", async () => {
+    // queued_1 is sent between the list and its delete, and queued_3 is
+    // scheduled while the cancel runs; a drain is sending another row.
+    const queued = [queuedRetry(), queuedRetry({ id: "queued_2" })];
+    const host = createHost(queued);
+    host.harness.sdk.stub("threads.queuedMessages.delete", async (args) => {
+      const { queuedMessageId } = args as QueuedMessageTarget;
+      if (queuedMessageId === "queued_1") {
+        throw Object.assign(new Error("gone"), { status: 404 });
+      }
+      queued.splice(0, 2, queuedRetry({ id: "queued_3" }));
+      return { ok: true };
+    });
+    host.harness.sdk.stub("threads.get", async () => ({
+      dispatchingMessageCount: 1,
+    }));
+    await plugin(host.bb);
+
+    const cancelled = await host.harness.runCli([
+      "cancel",
+      THREAD_ID,
+      "--json",
+    ]);
+    expect(cancelled.exitCode).toBe(1);
+    expect(JSON.parse(cancelled.stdout ?? "")).toEqual({
+      ok: false,
+      threadId: THREAD_ID,
+      cancelled: ["queued_2"],
+      missed: ["queued_1"],
+      remaining: ["queued_3"],
+      dispatching: 1,
+    });
+
+    // The drain claimed the only retry before the cancel listed the queue.
+    queued.splice(0);
+    const claimed = await host.harness.runCli(["cancel", THREAD_ID]);
+    expect(claimed.exitCode).toBe(1);
+    expect(claimed.stderr).toContain(
+      `Cloudroom is sending a queued message to ${THREAD_ID} right now, which may be a retry.`,
+    );
     await host.harness.dispose();
   });
 
@@ -598,13 +681,207 @@ describe("provider retry plugin", () => {
         httpStatusCode: null,
       },
       inputAccepted: false,
-      rateLimits: null,
+      rateLimits: rateLimits(),
       attemptNumber: 1,
       interruptionReason: null,
       turnStartedBeforeBoot: false,
     });
 
     expect(host.retries).toEqual([]);
+    await host.harness.dispose();
+  });
+
+  it("declines blocked windows with null reset instead of reading unblocked windows", () => {
+    expect(
+      decideRetry({
+        failure: failure({
+          rateLimits: rateLimits({
+            windows: [
+              {
+                providerKey: "session",
+                label: "Session",
+                status: "blocked",
+                resetsAtMs: null,
+              },
+              {
+                providerKey: "weekly",
+                label: "Weekly",
+                status: "allowed",
+                resetsAtMs: RESET_AT_MS,
+              },
+            ],
+          }),
+        }),
+        maximumWaitMs: null,
+        now: NOW_MS,
+        random: 0,
+      }),
+    ).toEqual({ kind: "decline", reason: "not-resettable" });
+    expect(
+      decideRetry({
+        failure: failure({ rateLimits: rateLimits({ status: "allowed" }) }),
+        maximumWaitMs: null,
+        now: NOW_MS,
+        random: 0,
+      }),
+    ).toEqual({ kind: "decline", reason: "no-rate-limit-state" });
+  });
+
+  it("rejects missing or empty thread ids before calling delete or send", async () => {
+    const host = createHost([queuedRetry()]);
+    await plugin(host.bb);
+
+    const missing = await host.harness.runCli(["cancel"]);
+    expect(missing.exitCode).toBe(2);
+    expect(missing.stderr).toContain(
+      "room-cli provider-retry cancel <thread-id>",
+    );
+
+    // An explicit empty thread id or blank context must fail rather than widen scope or fall back.
+    const emptyCancel = await host.harness.runCli(["cancel", "   "], {
+      threadId: THREAD_ID,
+    });
+    expect(emptyCancel.exitCode).toBe(2);
+    const emptyRetry = await host.harness.runCli(["retry", ""], {
+      threadId: THREAD_ID,
+    });
+    expect(emptyRetry.exitCode).toBe(2);
+    const emptyStatus = await host.harness.runCli(["status", ""], {
+      threadId: THREAD_ID,
+    });
+    expect(emptyStatus.exitCode).toBe(2);
+    const blankContextStatus = await host.harness.runCli(["status", "--json"], {
+      threadId: "   ",
+    });
+    expect(blankContextStatus.exitCode).toBe(2);
+    const unknownFlag = await host.harness.runCli(
+      ["cancel", "--thread-id=other"],
+      { threadId: THREAD_ID },
+    );
+    expect(unknownFlag.exitCode).toBe(2);
+    const extraPositional = await host.harness.runCli([
+      "cancel",
+      THREAD_ID,
+      "extra",
+    ]);
+    expect(extraPositional.exitCode).toBe(2);
+    expect(host.deleted).toEqual([]);
+    expect(host.sent).toEqual([]);
+    expect(
+      host.harness.inspection.sdk.callsTo("threads.queue.list"),
+    ).toHaveLength(0);
+
+    // Padded IDs stay literal and never silently act on a trimmed thread id.
+    const paddedCancel = await host.harness.runCli([
+      "cancel",
+      ` ${THREAD_ID} `,
+    ]);
+    expect(paddedCancel.exitCode).toBe(1);
+    expect(host.deleted).toEqual([]);
+
+    const unknown = await host.harness.runCli(["unknown"]);
+    expect(unknown.exitCode).toBe(2);
+    expect(unknown.stderr).toContain("Usage: room-cli provider-retry");
+    await host.harness.dispose();
+  });
+
+  it("uses context threadId, skips invalid/non-retry rows, and handles out-of-range timestamps", async () => {
+    const nonRetry = makeQueueEntry({
+      id: "queued_msg",
+      threadId: THREAD_ID,
+      sendAt: null,
+    });
+    const blankIdRetry = queuedRetry({ id: "   ", sendAt: 1e16 });
+    const pendingRetry = queuedRetry({ id: "queued_pending", sendAt: null });
+    const otherThreadRetry = queuedRetry({
+      id: "queued_other",
+      threadId: "thread-other",
+    });
+    const host = createHost([
+      nonRetry,
+      otherThreadRetry,
+      blankIdRetry,
+      pendingRetry,
+    ]);
+    await plugin(host.bb);
+
+    const status = await host.harness.runCli(["status"], {
+      threadId: THREAD_ID,
+    });
+    expect(status.exitCode).toBe(0);
+    expect(status.stdout).toBe(
+      `${THREAD_ID}\t   \tpending\n${THREAD_ID}\tqueued_pending\tpending\n`,
+    );
+
+    const cancelJson = await host.harness.runCli(["cancel", "--json"], {
+      threadId: THREAD_ID,
+    });
+    expect(cancelJson.exitCode).toBe(0);
+    expect(JSON.parse(cancelJson.stdout ?? "")).toEqual({
+      ok: true,
+      threadId: THREAD_ID,
+      cancelled: ["queued_pending"],
+      missed: [],
+      remaining: [],
+      dispatching: 0,
+    });
+    expect(host.deleted).toEqual([
+      { threadId: THREAD_ID, queuedMessageId: "queued_pending" },
+    ]);
+
+    const missJson = await host.harness.runCli([
+      "retry",
+      "thread-missing",
+      "--json",
+    ]);
+    expect(missJson.exitCode).toBe(1);
+    expect(JSON.parse(missJson.stdout ?? "")).toEqual({
+      ok: false,
+      threadId: "thread-missing",
+    });
+    await host.harness.dispose();
+  });
+
+  it("handles loopFallback RPC reads and updates and swallows retry SDK errors", async () => {
+    const automationsCalls: unknown[] = [];
+    let fallbackState = true;
+    const host = createFakePluginHost({
+      pluginId: PLUGIN_ID,
+      sdk: {
+        threads: {
+          retry: async () => {
+            throw new Error("already queued");
+          },
+        },
+        cloudroom: {
+          automations: async (args: { action: string; fallback?: boolean }) => {
+            automationsCalls.push(args);
+            if (args.fallback !== undefined) {
+              fallbackState = args.fallback;
+            }
+            return { fallback: fallbackState };
+          },
+        },
+      },
+    });
+    await plugin(host.bb);
+
+    expect(await host.harness.callRpc("loopFallback", {})).toEqual({
+      fallback: true,
+    });
+    expect(
+      await host.harness.callRpc("loopFallback", { fallback: false }),
+    ).toEqual({ fallback: false });
+    expect(automationsCalls).toEqual([
+      { action: "settings" },
+      { action: "settings", fallback: false },
+    ]);
+
+    const { errors } = await host.harness.behavior.emitThreadEvent(
+      "turn.failed",
+      failure(),
+    );
+    expect(errors).toEqual([]);
     await host.harness.dispose();
   });
 });

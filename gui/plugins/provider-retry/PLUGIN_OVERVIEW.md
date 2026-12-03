@@ -19,6 +19,6 @@ The plugin reacts to each failed turn. It only retries app restarts, overload er
 
 ## CLI
 
-- `bb provider-retry status [thread-id] [--json]`: show pending retries.
-- `bb provider-retry retry <thread-id>`: send a pending retry now.
-- `bb provider-retry cancel <thread-id>`: cancel a pending retry.
+- `room-cli provider-retry status [thread-id] [--json]`: show pending retries.
+- `room-cli provider-retry retry <thread-id>`: send a pending retry now.
+- `room-cli provider-retry cancel <thread-id>`: cancel every pending retry of the thread. If one may still run, it says so and exits 1.

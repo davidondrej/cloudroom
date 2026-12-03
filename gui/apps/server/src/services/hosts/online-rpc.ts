@@ -472,7 +472,7 @@ function requestHostOnlineRpcResponse(
   return sending.then(({ response }) => response);
 }
 
-function silentDaemonSession(
+export function silentDaemonSession(
   deps: Pick<WorkSessionDeps, "db" | "hub">,
   hostId: string,
 ) {
@@ -483,6 +483,21 @@ function silentDaemonSession(
     session.leaseExpiresAt <= Date.now()
     ? session
     : null;
+}
+
+/** Whether the host's daemon sent anything since `since`: every message renews its lease (#3493). */
+export function daemonSpokeSince(
+  deps: Pick<WorkSessionDeps, "db" | "hub">,
+  hostId: string,
+  since: number,
+): boolean {
+  const sessionId = deps.hub.getDaemonSessionIdForHost(hostId);
+  const session = sessionId && getSessionById(deps.db, { sessionId });
+  return (
+    !!session &&
+    session.status === "active" &&
+    session.leaseExpiresAt - session.leaseTimeoutMs >= since
+  );
 }
 
 // Every daemon message renews its lease, and the daemon drops a socket after

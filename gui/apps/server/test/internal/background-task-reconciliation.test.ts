@@ -22,6 +22,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { settleDanglingBackgroundTasks } from "../../src/services/threads/background-task-reconciliation.js";
 import { retryFailedTurn } from "../../src/services/threads/turn-retry.js";
+import { buildTurnFailedEvent } from "../../src/services/threads/turn-failed.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
 import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
 import {
@@ -896,6 +897,101 @@ describe("active thread disconnect reconciliation triggers", () => {
       // A thread that failed for another reason stays failed, as before.
       await postCompleted(failed.id, "t-1");
       expect(getThread(harness.deps.db, failed.id)?.status).toBe("error");
+    });
+  });
+
+  it("settles a thread still active after its turn completed at a restart, not one whose newest turn didn't (#3460)", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, host, project, thread } = seedThreadFixture(
+        harness,
+        { thread: { status: "active" } },
+      );
+      const providerThreadId = "claude-session-1";
+      const request = (threadId: string) =>
+        seedThreadRuntimeState(harness.deps, {
+          environmentId: environment.id,
+          providerThreadId,
+          threadId,
+          sequenceStart: getLatestThreadSequence(harness.db, { threadId }) + 1,
+        });
+      const start = (threadId: string, turnId: string) =>
+        seedTurnStarted(harness.deps, {
+          environmentId: environment.id,
+          providerThreadId,
+          threadId,
+          turnId,
+        });
+      const end = (
+        threadId: string,
+        turnId: string,
+        status: "completed" | "interrupted",
+      ) =>
+        seedStoredEvent(harness.deps, {
+          threadId,
+          sequence: getLatestThreadSequence(harness.db, { threadId }) + 1,
+          type: "turn/completed",
+          scope: turnScope(turnId),
+          providerThreadId,
+          data: { providerThreadId, status },
+        });
+      const active = () =>
+        seedThread(harness.deps, {
+          projectId: project.id,
+          environmentId: environment.id,
+          status: "active",
+        }).id;
+      // Its turn's success landed but left it active.
+      request(thread.id);
+      start(thread.id, "turn-1");
+      end(thread.id, "turn-1", "completed");
+      // Revived, then lost again: only Cloudroom's `interrupted` end.
+      const revived = active();
+      request(revived);
+      start(revived, "turn-1");
+      end(revived, "turn-1", "interrupted");
+      // The agent's own turn after a background job (#1114), lost after the first one completed.
+      const background = active();
+      request(background);
+      start(background, "turn-1");
+      end(background, "turn-1", "completed");
+      start(background, "turn-2");
+      end(background, "turn-2", "interrupted");
+      // A steer into the running turn, then that turn's success: no turn started after the steer.
+      const steered = active();
+      request(steered);
+      start(steered, "turn-1");
+      request(steered);
+      end(steered, "turn-1", "completed");
+
+      const response = await harness.app.request("/internal/session/open", {
+        method: "POST",
+        headers: internalAuthHeaders(harness, { hostId: host.id }),
+        body: JSON.stringify({
+          hostId: host.id,
+          instanceId: "instance-restarted",
+          hostName: host.name,
+          hasMachineCredential: false,
+          platform: "darwin",
+          dataDir: "/tmp/host-daemon-stale-active",
+          localApiPort: null,
+          protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+          activeThreads: [],
+        }),
+      });
+
+      expect(response.status).toBe(201);
+      // Nothing failed, so no restart retry runs its finished work again.
+      expect(getThread(harness.deps.db, thread.id)?.status).toBe("idle");
+      expect(
+        listEvents(harness.deps.db, { threadId: thread.id }).at(-1)?.type,
+      ).toBe("turn/completed");
+      // The others fail as before, with what provider-retry's "App restarted" retry reads.
+      for (const threadId of [revived, background, steered]) {
+        expect(getThread(harness.deps.db, threadId)?.status).toBe("error");
+        expect(
+          buildTurnFailedEvent(harness.deps.db, threadId)?.interruptionReason,
+        ).toBe("host-daemon-restarted");
+      }
     });
   });
 

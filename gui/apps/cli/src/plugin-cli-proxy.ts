@@ -115,7 +115,8 @@ export function describeUnreachableServer(
   if (diag.blocked) {
     return (
       `Cannot reach Cloudroom at ${baseUrl}: ${diag.blocked} — the connection was blocked. ` +
-      `Cloudroom may still be running; check sandbox or firewall rules for this shell.`
+      `Cloudroom may still be running. In an agent's sandbox, run this command outside the sandbox (the user must ` +
+      `approve it); otherwise check firewall rules for this shell.`
     );
   }
   if (diag.refused) {

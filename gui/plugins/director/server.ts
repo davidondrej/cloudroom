@@ -6,7 +6,7 @@ import { canRunDirectorInCloud, configForCloud, mergeScans, remoteDirectorSchema
 import { DEFAULT_GOAL, KEEP_LEARNING, LEARNING_MODE, askFirst, learnedSchema, lessonsFor, lessonsText, milestoneHint, nextMilestone, type Learned } from "./src/learn.js";
 import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
-import { RECENT_MS, focusThreads, pruneSeen } from "./src/pick.js";
+import { focusThreads, pruneSeen } from "./src/pick.js";
 import { DEFAULT_PING, DEFAULT_ROLE, INTRO, WELCOME_ONLY, WELCOME_THEN, pingText, roleChange, titleOf, welcome } from "./src/prompt.js";
 import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, buildScanDigest, parseScanProposal, scanPrompt, scansMapSchema, type ScanRecord } from "./src/scan.js";
 import { GUARDED_PROVIDERS, formatGuardPause, providerLabel, readBlockedProviders, usageGuardModeSchema, type UsageGuardMap } from "./src/usage-guard.js";
@@ -21,6 +21,8 @@ const SYNC_MS = 10 * 60_000;
 const FIRST_PING_MS = 60_000;
 /** A harness's model list is read again at most this often. */
 const MODELS_MS = 10 * 60_000;
+/** How long learning mode waits for the user's answer before moving on. */
+const ANSWER_WAIT_MS = 24 * 60 * 60_000;
 
 export const configSchema = z.object({
   ping: z.boolean(),
@@ -168,6 +170,8 @@ export const directorRpc = defineRpcContract({
   pingNow: { input: z.null(), output: viewSchema },
   /** Run a fast one-turn scan of recent threads and propose learnings in the Director's thread. */
   scanNow: { input: z.null(), output: z.object({ threadId: z.string() }) },
+  /** Archive the current Director thread and immediately start a fresh one, keeping lessons, logs, and settings. */
+  resetChat: { input: z.null(), output: z.object({ threadId: z.string() }) },
   /** Save the user's kept learnings from an inline scan card. */
   saveScan: {
     input: z.object({ id: z.string().min(1).max(32), keptIds: z.array(z.string().min(1).max(16)).min(1).max(MAX_SCAN_LESSONS) }),
@@ -880,7 +884,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** It proposed something and waits for the user's answer, for a day at most. A new Director thread never saw the
    *  proposal, and a failed turn may never have shown it, so neither waits — unless the error came from our own compaction. */
   const waiting = (known: Learned | null, live: { id: string; status: string; latestAttentionAt: number } | null) => {
-    if (known === null || config.autonomous || known.reviewed >= known.goal || live === null || state.subject?.open !== true || Date.now() - state.subject.at > RECENT_MS) return false;
+    if (known === null || config.autonomous || known.reviewed >= known.goal || live === null || state.subject?.open !== true || Date.now() - state.subject.at > ANSWER_WAIT_MS) return false;
     if (live.status !== "error") return true;
     return state.compact?.threadId === live.id && state.compact.failedAttentionAt === live.latestAttentionAt;
   };
@@ -1102,7 +1106,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           projectIds: config.projectIds,
           watchLoops: config.watchLoops,
           directorThreadId: live?.id ?? null,
-          teaching,
           blockedProviders,
         });
         const candidates = unseen.length > 0 ? unseen : force ? all : [];
@@ -1116,7 +1119,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
               projectIds: config.projectIds,
               watchLoops: config.watchLoops,
               directorThreadId: live?.id ?? null,
-              teaching,
             }).unseen.find((row) => row.providerId && blocked[row.providerId]);
             const entry = skipped?.providerId ? blocked[skipped.providerId] : undefined;
             if (skipped?.providerId && entry) {
@@ -1418,12 +1420,37 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       return { threadId };
     });
   };
-  const fresh = () =>
+  /** Archive current Director thread(s) and clear local + Cloud thread pointers. Call inside `inTurn`. */
+  async function clearThread(): Promise<void> {
+    const ids = [...new Set([state.threadId, state.fallbackThreadId, state.migratingFromThreadId].filter((id): id is string => id !== null))];
+    await Promise.all(ids.map((threadId) => room.sdk.threads.archive({ threadId }).catch(() => {})));
+    cloudSent = null;
+    runningNotified = false;
+    await setState({
+      threadId: null,
+      fallbackThreadId: null,
+      migratingFromThreadId: null,
+      role: null,
+      spawnRole: null,
+      subject: null,
+      spentTurn: null,
+      scanPending: null,
+      compact: null,
+      pendingAgentSync: false,
+    });
+    await pushToCloud({
+      threadId: null,
+      state: { role: null, spawnRole: null, subject: null, spentTurn: null, scanPending: null },
+    });
+  }
+  const fresh = () => inTurn(clearThread);
+  const resetChat = () =>
     inTurn(async () => {
-      if (state.threadId !== null) await room.sdk.threads.archive({ threadId: state.threadId }).catch(() => {});
-      if (state.fallbackThreadId !== null) await room.sdk.threads.archive({ threadId: state.fallbackThreadId }).catch(() => {});
-      await setState({ threadId: null, fallbackThreadId: null, role: null, spawnRole: null, subject: null, scanPending: null, compact: null, pendingAgentSync: false });
-      void pushToCloud({ threadId: null, state: { role: null, spawnRole: null, subject: null, scanPending: null } });
+      await clearThread();
+      const intro = await welcomeText(null);
+      const threadId = await say(intro === null ? INTRO : intro + WELCOME_ONLY);
+      await markWelcomed(threadId);
+      return { threadId };
     });
   const count = (lessons: unknown[]) => `${lessons.length} lesson${lessons.length === 1 ? "" : "s"}`;
   const taught = (known: Learned) => `${Math.min(known.reviewed, known.goal)} of ${known.goal} turns taught`;
@@ -1575,6 +1602,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const { threadId } = await scanNow();
       return { threadId };
     },
+    resetChat,
     async saveScan({ id, keptIds }) {
       return saveScan(id, keptIds);
     },

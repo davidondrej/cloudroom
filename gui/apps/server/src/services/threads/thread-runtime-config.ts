@@ -21,6 +21,7 @@ import type { LoggedWorkSessionDeps } from "../../types.js";
 import { throwEnvironmentNotReady } from "../lib/lifecycle-api-errors.js";
 import { requireLiveThreadStoragePath } from "./thread-storage.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
+import { daemonSpokeSince, silentDaemonSession } from "../hosts/online-rpc.js";
 import {
   listPluginAgentTools,
   listPluginInstructionContributions,
@@ -63,8 +64,19 @@ export interface ThreadRuntimeCommandEnvironment {
 interface ResolveThreadRuntimeCommandConfigArgs {
   environment: ThreadRuntimeCommandEnvironment;
   model: string;
+  /** A message to a running agent: a slow host gets the thread's last config instead. */
+  reuseLastIfSlow?: boolean;
   thread: Thread;
 }
+
+// A busy host can take 30 s per file scan, and a message to a running agent
+// waited on all of them before it was even saved (#3493).
+const REUSE_LAST_CONFIG_AFTER_MS = 5_000;
+const LAST_CONFIGS_MAX = 100;
+const lastConfigs = new Map<
+  string,
+  { at: number; config: ResolvedThreadRuntimeCommandConfig; key: string }
+>();
 
 export interface ResolvedThreadRuntimeCommandConfig {
   contributedEnv: HostDaemonContributedEnvEntry[];
@@ -112,7 +124,62 @@ function resolveDynamicTools(
   ];
 }
 
+/** The thread's config as read now. With `reuseLastIfSlow`, a read that takes over 5 s gives the config the thread
+ *  last got for the same place and model, if the daemon has spoken since the read began; the read still finishes and
+ *  serves the next one. A failed read fails. */
 export async function resolveThreadRuntimeCommandConfig(
+  deps: LoggedWorkSessionDeps,
+  args: ResolveThreadRuntimeCommandConfigArgs,
+): Promise<ResolvedThreadRuntimeCommandConfig> {
+  const threadId = args.thread.id;
+  const key = JSON.stringify([
+    args.thread.providerId,
+    args.thread.projectId,
+    args.environment.id,
+    args.environment.hostId,
+    args.environment.path,
+    args.model,
+  ]);
+  const at = Date.now();
+  const read = readThreadRuntimeCommandConfig(deps, args).then((config) => {
+    // An older read that ends late never replaces a newer one.
+    if ((lastConfigs.get(threadId)?.at ?? at) <= at) {
+      lastConfigs.delete(threadId);
+      lastConfigs.set(threadId, { at, config, key });
+      const oldest = lastConfigs.keys().next().value;
+      if (lastConfigs.size > LAST_CONFIGS_MAX && oldest !== undefined)
+        lastConfigs.delete(oldest);
+    }
+    return config;
+  });
+  const last = lastConfigs.get(threadId);
+  const hostId = args.environment.hostId;
+  // A silent daemon wouldn't take the turn either, so the send waits for the
+  // read and its error queues the message instead of losing it.
+  if (
+    !args.reuseLastIfSlow ||
+    last?.key !== key ||
+    silentDaemonSession(deps, hostId) !== null
+  ) {
+    return read;
+  }
+  read.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read,
+      new Promise<ResolvedThreadRuntimeCommandConfig>((resolve) => {
+        timer = setTimeout(() => {
+          if (daemonSpokeSince(deps, hostId, at)) resolve(last.config);
+        }, REUSE_LAST_CONFIG_AFTER_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readThreadRuntimeCommandConfig(
   deps: LoggedWorkSessionDeps,
   args: ResolveThreadRuntimeCommandConfigArgs,
 ): Promise<ResolvedThreadRuntimeCommandConfig> {

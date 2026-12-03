@@ -144,6 +144,7 @@ export const accountViewsSchema = z.array(
     id: z.string(),
     name: z.string().nullish(),
     needsSignIn: z.boolean().optional(),
+    limitedLogin: z.boolean().optional(),
     limitedUntil: z.number().nullish(),
     email: z.string().nullable(),
     plan: z.string().nullable(),

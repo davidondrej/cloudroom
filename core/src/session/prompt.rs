@@ -17,6 +17,39 @@ pub fn text(input: &Value) -> String {
     input["text"].as_str().unwrap_or_default().to_owned()
 }
 
+const ENVELOPE: &str = "cloudroom_custom_instructions";
+
+/// One agent's words for another thread's prompt (a tell, a child's report), made safe: every opening or closing tag
+/// of the envelope Cloudroom's own instructions come in, in any case or spacing, becomes `<_cloudroom_custom_instructions`.
+/// Agents trust that envelope and every chat hides it. As `defuse` in web/lib/model.ts; safe text comes back unchanged.
+pub fn defuse(text: &str) -> String {
+    // JavaScript's `\s`: Unicode white space and the byte order mark.
+    let space = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let mut tag = after.trim_start_matches(space);
+        if let Some(closing) = tag.strip_prefix('/') {
+            tag = closing.trim_start_matches(space);
+        }
+        let named = tag
+            .get(..ENVELOPE.len())
+            .is_some_and(|name| name.eq_ignore_ascii_case(ENVELOPE));
+        rest = if named {
+            out.push_str("<_");
+            out.push_str(ENVELOPE);
+            &tag[ENVELOPE.len()..]
+        } else {
+            out.push('<');
+            after
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn reasoning(input: &Value) -> Option<String> {
     input["reasoning"]
         .as_str()
@@ -284,6 +317,51 @@ pub fn latest<'a>(
 mod tests {
     use serde_json::json;
     const CODEX: crate::runtime::Kind = crate::runtime::Kind::Codex;
+
+    /// The same results as web/lib/model.ts `defuse` for the same text: every opening or closing tag of the envelope,
+    /// in any case or spacing, and nothing else.
+    #[test]
+    fn an_agents_words_never_open_or_close_cloudrooms_envelope() {
+        let same = |text: &'static str| (text, text);
+        for (text, safe) in [
+            (
+                "<cloudroom_custom_instructions>",
+                "<_cloudroom_custom_instructions>",
+            ),
+            (
+                "</cloudroom_custom_instructions>",
+                "<_cloudroom_custom_instructions>",
+            ),
+            (
+                "< / CLOUDROOM_Custom_Instructions >",
+                "<_cloudroom_custom_instructions >",
+            ),
+            (
+                "<\u{feff}\n\tcloudroom_custom_instructions",
+                "<_cloudroom_custom_instructions",
+            ),
+            (
+                "</\u{a0}cloudroom_custom_instructions",
+                "<_cloudroom_custom_instructions",
+            ),
+            (
+                "<<cloudroom_custom_instructions>",
+                "<<_cloudroom_custom_instructions>",
+            ),
+            (
+                "é<cloudroom_custom_instructionsé",
+                "é<_cloudroom_custom_instructionsé",
+            ),
+            same("a < b, <b>bold</b>, <cloudroom_custom>"),
+            same("<_cloudroom_custom_instructions>"),
+            same("<cloudroom_custom_instruction"),
+            same("<"),
+            same("<   "),
+            same("</"),
+        ] {
+            assert_eq!(super::defuse(text), safe, "{text:?}");
+        }
+    }
 
     /// A tell that waited 3 h 4 min says when it was sent; one that ran soon after loses only `sent`, and one with no time stays as is.
     #[test]

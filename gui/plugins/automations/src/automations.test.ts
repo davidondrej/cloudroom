@@ -201,14 +201,12 @@ function createAutomationServiceRoom() {
       },
       providers: {
         list: async () =>
-          [
-            {
-              id: "codex",
-              capabilities: {
-                permissionModes: ["accept-edits", "auto", "full"],
-              },
+          ["codex", "claude-code"].map((id) => ({
+            id,
+            capabilities: {
+              permissionModes: ["accept-edits", "auto", "full"],
             },
-          ] as never,
+          })) as never,
       },
       threads: {
         get: async () => {
@@ -1436,6 +1434,73 @@ describe("automation data access", () => {
     },
   );
 
+  // A same-thread loop's failed run waits while its thread still works on the run's own message, and a turn that took
+  // it and completed recovers the run, so its daily slot never fires again. A person's own turns never count (#3488).
+  it.each([
+    ["its retry waits", "error", "", "retry req_1", 1],
+    ["its limit retry waits", "error", "", "limit req_1", 1],
+    ["its retry is being sent", "error+sending", "", "", 1],
+    ["its retry runs", "active", "req_r", "", 1],
+    ["its queued message waits", "error", "", "inline", 1],
+    ["its queued message Stop paused", "error", "", "inline paused", 2],
+    ["its retry completed", "idle", "req_r completed", "", 1],
+    ["a person's turn completed", "idle", "req_user completed", "", 2],
+    ["a person's turn runs", "active", "req_user", "", 2],
+    ["a person's turn's retry waits", "error", "", "retry req_user", 2],
+  ] as const)("a same-thread loop's failed run when %s (#3488)", async (_name, status, newest, queued, sends) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1000);
+    onTestFinished(() => void vi.useRealTimers());
+    const db = createTestDb();
+    createAutomation(db, {
+      id: "auto_a", projectId: "proj_test", name: "daily", enabled: true, origin: "human", createdByThreadId: null, nextRunAt: 1000,
+      trigger: { triggerType: "schedule", cron: "0 6 * * *", timezone: "UTC" }, runMode: "agent",
+      execution: { mode: "agent", prompt: "check", providerId: "claude-code", model: "opus", reasoningLevel: "medium", permissionMode: "full", environment: { type: "project-default" }, targetThreadId: "thr_loop" },
+    } as never);
+    const turn = (t: string, id: string, end?: string) => [
+      ...(end ? [{ type: "turn/completed", scope: { turnId: t }, data: { status: end } }] : []),
+      { type: "turn/input/accepted", scope: { turnId: t }, data: { clientRequestId: id } },
+      { type: "turn/started", scope: { turnId: t }, data: {} },
+    ];
+    const record = (requestId: string, data = {}) => ({ type: "client/turn/requested", scope: {}, data: { requestId, input: [], ...data } });
+    const [kind, of] = queued.split(" ");
+    let threadStatus = "idle";
+    let events: unknown[] = [];
+    let sent = 0;
+    const base = createAutomationServiceRoom();
+    const threads = {
+      ...base.sdk.threads,
+      get: async () => ({ id: "thr_loop", status: threadStatus.split("+")[0], archivedAt: null, deletedAt: null, dispatchingMessageCount: threadStatus.includes("sending") ? 1 : 0 }),
+      send: async () =>
+        kind === "inline"
+          ? (sent++, { ok: true, delivery: "queued", queuedMessage: { id: "q_b", content: [{ type: "text", text: "loop" }] } })
+          : { ok: true, delivery: "sent", requestId: `req_${++sent}` },
+      queue: {
+        list: async () =>
+          kind
+            ? [{ id: kind === "inline" ? "q_b" : "q_r", threadId: "thr_loop", failureReason: null, pausedByStop: of === "paused", payload: kind === "inline" ? { kind } : { kind: "retry", retryOfTurnRequestId: of, reason: kind === "limit" ? "Rate limited" : "Provider overloaded" } }]
+            : [],
+      },
+      events: { list: async () => events },
+    };
+    const room = { ...base, sdk: { ...base.sdk, hosts: { list: async () => [{ status: "connected" }] }, threads } } as never;
+    const sweep = (now: number) => sweepDueAutomations(room, db, { pluginDataDir: "/tmp", serverUrl: "", now });
+
+    await sweep(1000);
+    // Its turn fails, then the thread goes on: provider-retry re-runs it, or a person sends their own message.
+    events = [...turn("t1", "req_1", "failed"), record("req_1")];
+    await closeAutomationRunForSettledThread(room, db, { threadId: "thr_loop", status: "failed", error: "Overloaded" });
+    const [request, end] = newest.split(" ");
+    if (request)
+      events = [...turn("t2", request, end), record(request, request === "req_r" ? { retryOfRequestId: "req_1", queuedMessageId: "q_r" } : {}), ...events];
+    threadStatus = status;
+    const retryAt = getAutomation(db, "auto_a")!.nextRunAt!;
+    await sweep(retryAt);
+    expect(sent).toBe(sends);
+    // Held, it is still due; recovered or run again, it waits for tomorrow's 6:00.
+    expect(getAutomation(db, "auto_a")!.nextRunAt).toBe(sends === 1 && end !== "completed" ? retryAt : 6 * 3_600_000);
+  });
+
   it("keeps automations of hidden or unlisted projects and pauses those of deleted ones", async () => {
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
@@ -1857,14 +1922,18 @@ describe("automation service", () => {
   });
 
   it("asks for loop reports only when they can be sent (#872)", async () => {
+    // `identity` is the saved account reports are sent with. A slow account status no longer hides a sign-out (#3472).
+    const slow = () =>
+      new Promise((resolve) =>
+        setTimeout(() => resolve({ account: null, signedOut: true }), 2_200),
+      );
     const rows = [
-      { status: async () => ({ account: null, signedOut: true }), ask: false },
-      { status: async () => ({ account: { id: "u" }, signedOut: false }), ask: true },
-      { status: async () => ({ account: null, error: "unreadable" }), ask: true },
-      { status: () => Promise.reject(new Error("down")), ask: true },
-      { status: () => new Promise(() => {}), ask: true },
+      { identity: async () => null, status: slow, ask: false },
+      { identity: async () => "u", ask: true },
+      { identity: () => Promise.reject(new Error("unreadable")), ask: true },
+      { identity: () => new Promise(() => {}), ask: true },
     ];
-    for (const { status, ask } of rows) {
+    for (const { identity, status, ask } of rows) {
       const db = createTestDb();
       const automation = createScheduledAutomation(db, 1000);
       const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 1 });
@@ -1872,14 +1941,18 @@ describe("automation service", () => {
       const base = createAutomationServiceRoom();
       const thread = { id: "thr_run", archivedAt: null, deletedAt: null, status: "active" };
       const spawn = async (input: { prompt?: string }) => (prompts.push(input.prompt!), thread as never);
-      const cloudroom = { automations: async () => ({ reports: [] }), status: status as never };
+      const cloudroom = {
+        automations: async () => ({ reports: [] }),
+        status: status as never,
+        snippets: identity as never,
+      };
       const room = { ...base, sdk: { ...base.sdk, cloudroom, threads: { ...base.sdk.threads, spawn } } };
       await executeAgentRun(room, db, { automation, run, execution: automation.execution as never, onFailure: () => {} });
       expect(prompts[0]!.includes("room-cli loop report")).toBe(ask);
       const service = createAutomationService({ bb: room, db, pluginDataDir: "/tmp", serverUrl: "" });
       const report = () => service.report({ threadId: "thr_run", outcome: "done", confidence: "high", reason: "ok", actions: [] });
       await (ask ? expect(report()).resolves.toEqual({ reported: true }) : expect(report()).rejects.toThrow("need a Cloudroom sign-in"));
-      if (status !== rows[1]!.status) continue;
+      if (identity !== rows[1]!.identity) continue;
       // A retried or continued turn still reports its run after the thread failed or went idle early (#1293).
       await closeAutomationRunForSettledThread(room, db, { threadId: "thr_run", status: "failed" });
       await expect(report()).resolves.toEqual({ reported: true });
@@ -2014,8 +2087,12 @@ it("loop list --json pages with --limit and --offset when it is too big for one 
   const threads = { ...room.sdk.threads, get: async () => (lookupDown ? Promise.reject(new Error("offline")) : { projectId: "proj_test", providerId: "codex" }), defaultExecutionOptions: async () => ({ model: "gpt-5", permissionMode: "full" }) };
   const cloudLoop = { id: "cloud_1", name: "c", thread_id: "thr_cloud", cron: "0 9 * * *", timezone: "UTC", enabled: true, runs: 0 };
   const automations = async () => (cloudDown ? Promise.reject(new Error("offline")) : { automations: [cloudLoop] });
-  const status = async () => ({ signedOut: isSignedOut });
-  const sdk = { ...room.sdk, threads, cloudroom: { automations, status } } as never;
+  const snippets = async () => (isSignedOut ? null : "user_1");
+  const sdk = {
+    ...room.sdk,
+    threads,
+    cloudroom: { automations, snippets },
+  } as never;
   let cli: PluginCliRegistration | undefined;
   const service = createAutomationService({ bb: { ...room, sdk }, db: createTestDb(), pluginDataDir: "/tmp", serverUrl: "" });
   registerAutomationCli({ bb: { sdk, cli: { register: (r) => void (cli = r) } }, service });
@@ -2111,6 +2188,7 @@ describe("automation CLI --script-file", () => {
           permissionMode:
             { thr_manual: "accept-edits", thr_auto: "auto", thr_ws: "auto", thr_far: "auto" }[threadId] ??
             "full",
+          model: "claude-opus-5-5[1m]",
         }),
       },
       system: { config: async () => ({ primaryHostId: "host_laptop" }) },
@@ -2339,6 +2417,47 @@ describe("automation CLI --script-file", () => {
       expect((await t.cli.run(agentPath, {})).stderr).toContain(
         "More than one machine is connected",
       );
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  it("saves the calling thread's [1m] model only on a Claude Code loop (#3479)", async () => {
+    const t = await setup();
+    const loop =
+      "--project proj_test --name m --in 30m --prompt hi --environment /work --json".split(
+        " ",
+      );
+    const save = async (argv: string[]) =>
+      JSON.parse(
+        (
+          await t.cli.run([...argv, "--model", "claude-opus-5-5"], {
+            threadId: "thr_env",
+          })
+        ).stdout!,
+      );
+    try {
+      for (const [provider, model] of [
+        ["codex", "claude-opus-5-5"],
+        ["claude-code", "claude-opus-5-5[1m]"],
+      ]) {
+        const created = await save([
+          "create",
+          ...loop,
+          "--provider",
+          provider!,
+        ]);
+        expect(created.execution.model).toBe(model);
+        // An update without --provider checks the saved loop's.
+        const updated = await save([
+          "update",
+          created.id,
+          "--project",
+          "proj_test",
+          "--json",
+        ]);
+        expect(updated.execution.model).toBe(model);
+      }
     } finally {
       await t.cleanup();
     }
@@ -2738,6 +2857,49 @@ describe("script environment", () => {
       else process.env.NODE_ENV = previous;
       await rm(pluginDataDir, { recursive: true, force: true });
     }
+  });
+
+  it("gives Windows scripts the app's own Python, as Local threads get it (#3467)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bb-auto-python-"));
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    onTestFinished(async () => {
+      Object.defineProperty(process, "platform", platform);
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    });
+    const python = join(
+      root,
+      "server",
+      "dist",
+      "assets",
+      "python",
+      "python.exe",
+    );
+    await mkdir(join(python, ".."), { recursive: true });
+    await writeFile(python, "");
+    vi.stubEnv("ROOM_CLI_DIR", join(root, "host-daemon", "dist"));
+    vi.stubEnv("ROOM_PYTHON", undefined);
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const run = (env?: Record<string, string>) =>
+      executeStoredScript({
+        pluginDataDir: root,
+        automationId: "auto_python",
+        runId: "run_python",
+        projectId: "proj_test",
+        scriptSource:
+          "console.log(`ROOM_PYTHON=${process.env.ROOM_PYTHON}`);\n",
+        interpreter: "node",
+        timeoutMs: 5_000,
+        env,
+        serverUrl: "http://127.0.0.1:38886",
+      });
+    expect((await run()).output).toContain(`ROOM_PYTHON=${python}\n`);
+    // A loop's own ROOM_PYTHON (a venv, or the manual workaround) is kept.
+    expect(
+      (await run({ ROOM_PYTHON: "C:\\venv\\python.exe" })).output,
+    ).toContain("ROOM_PYTHON=C:\\venv\\python.exe\n");
+    await rm(python);
+    expect((await run()).output).toContain("ROOM_PYTHON=undefined");
   });
 });
 

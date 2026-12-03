@@ -900,8 +900,18 @@ export function registerPluginRoutes(
       return context.json({ ok: false, error: problem.error }, problem.status);
     }
     const gate = getGateAuthKind(context);
-    const refused = BUNDLED_PLUGINS.find((bundled) => bundled.pluginId === id)
-      ?.relayRefusedRpcs?.[method];
+    const bundled = BUNDLED_PLUGINS.find((entry) => entry.pluginId === id);
+    const explicitRefusal =
+      bundled?.relayRefusedRpcs !== undefined &&
+      Object.hasOwn(bundled.relayRefusedRpcs, method)
+        ? bundled.relayRefusedRpcs[method]
+        : undefined;
+    const refused =
+      explicitRefusal ??
+      (bundled?.refuseMachineRpcsExcept !== undefined &&
+      !bundled.refuseMachineRpcsExcept.includes(method)
+        ? "machine"
+        : undefined);
     if (
       gate !== null &&
       (refused === "all" || (refused === "machine" && gate === "machine"))

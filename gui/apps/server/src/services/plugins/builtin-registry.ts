@@ -11,6 +11,7 @@ export interface BundledPluginDefinition {
   official?: boolean;
   refuseMachineCli?: boolean;
   refuseMachineCliSubcommands?: readonly string[];
+  refuseMachineRpcsExcept?: readonly string[];
   relayRefusedRpcs?: Readonly<Record<string, "machine" | "all">>;
   relayRefusedSettings?: Readonly<Record<string, "machine" | "all">>;
 }
@@ -291,14 +292,8 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "director",
     defaultEnabled: false,
     // Another computer can't steer this one's Director; the phone can (a session, not a machine).
-    relayRefusedRpcs: {
-      save: "machine",
-      open: "machine",
-      pingNow: "machine",
-      fresh: "machine",
-      forget: "machine",
-      skip: "machine",
-    },
+    // Fail closed so newly added write/steering RPCs can't slip past remote-host isolation.
+    refuseMachineRpcsExcept: ["get", "logs"],
     refuseMachineCli: true,
   },
 ];

@@ -852,6 +852,7 @@ class FakeContentView implements DesktopBrowserHostContentView {
 class FakeHostWindow implements DesktopBrowserHostWindow {
   public contentBounds: DesktopBrowserHostContentBounds;
   public destroyed = false;
+  public focused = true;
   public readonly contentView = new FakeContentView();
   public readonly webContents: FakeHostWebContents;
 
@@ -866,6 +867,10 @@ class FakeHostWindow implements DesktopBrowserHostWindow {
 
   isDestroyed(): boolean {
     return this.destroyed;
+  }
+
+  isFocused(): boolean {
+    return this.focused;
   }
 }
 
@@ -3311,6 +3316,74 @@ describe("DesktopBrowserViewManager", () => {
     expect(hostWindow.webContents.sentPayloads.at(-1)).toEqual({
       tabId: "browser:a",
     });
+  });
+
+  it("keeps the keyboard out of another thread's hidden tab until it is shown (#3466)", async () => {
+    const focusHostWebContents = vi.fn();
+    const manager = createDesktopBrowserViewManager({
+      partition: "persist:test",
+      focusHostWebContents,
+    });
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 96,
+    });
+    hostWindow.focused = false;
+    manager.createTab({
+      hostWindow,
+      tabId: "browser:hidden",
+      threadId: "thread-2",
+      url: "https://example.com",
+      profile: { kind: "automation", id: "agent" },
+      viewport: { width: 640, height: 400 },
+    });
+    const view = requireFakeView(0);
+    const page = createDesktopBrowserCdpAdapter({
+      manager,
+      createTab: vi.fn(async () => "browser:hidden"),
+      activateTab: vi.fn(async () => undefined),
+      closeTab: vi.fn(async () => undefined),
+    }).listTabs({ hostWebContentsId: 96, threadId: "thread-2" })[0];
+    if (page === undefined) throw new Error("Expected a native CDP page");
+    page.attach();
+    const sentMethods = () =>
+      view.webContents.debugger.sendCommand.mock.calls.map(
+        ([method]) => method,
+      );
+    const nextTick = () => new Promise((resolve) => setImmediate(resolve));
+
+    await expect(page.send("Page.bringToFront", {})).resolves.toEqual({});
+    expect(sentMethods()).not.toContain("Page.bringToFront");
+    manager.focus({ hostWindow, tabId: "browser:hidden" });
+    expect(view.webContents.focusCalls).toBe(0);
+    // Other paths can still give the hidden view native focus on macOS.
+    view.webContents.emitFocus();
+    await nextTick();
+    expect(focusHostWebContents).not.toHaveBeenCalled();
+    hostWindow.focused = true;
+    view.webContents.emitFocus();
+    expect(focusHostWebContents).not.toHaveBeenCalled();
+    await nextTick();
+    expect(focusHostWebContents).toHaveBeenCalledWith(96);
+    expect(hostWindow.webContents.sentChannels).not.toContain(
+      "room-desktop:browser:focused",
+    );
+
+    manager.setVisible({
+      hostWindow,
+      request: { tabId: "browser:hidden", visible: true },
+    });
+    manager.focus({ hostWindow, tabId: "browser:hidden" });
+    view.webContents.emitFocus();
+    await page.send("Page.bringToFront", {});
+    await nextTick();
+    expect(view.webContents.focusCalls).toBe(2);
+    expect(focusHostWebContents).toHaveBeenCalledTimes(1);
+    expect(hostWindow.webContents.sentPayloads.at(-1)).toEqual({
+      tabId: "browser:hidden",
+    });
+    expect(sentMethods()).toContain("Page.bringToFront");
+    page.detach();
   });
 
   it("defers hidden memory-eviction recovery until the panel shows the current page", () => {

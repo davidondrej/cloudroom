@@ -3,6 +3,7 @@ import { useAtom } from "jotai";
 import {
   collapseChildThreadsAtom,
   showLoopMarkAtom,
+  showSidebarArchivedAtom,
   showSubagentBarAtom,
 } from "@/components/sidebar/sidebarCollapsedAtoms";
 import { SettingsWithControl } from "@/components/ui/settings-section";
@@ -22,6 +23,23 @@ export function CollapseSubagentsSetting() {
         checked={collapsed}
         onCheckedChange={setCollapsed}
         aria-label={COLLAPSE_SUBAGENTS_SETTING_LABEL}
+      />
+    </SettingsWithControl>
+  );
+}
+
+export function SidebarArchivedSetting() {
+  const [show, setShow] = useAtom(showSidebarArchivedAtom);
+
+  return (
+    <SettingsWithControl
+      label="Archived threads"
+      description="Shows an Archived line at the bottom of the sidebar. Click it to browse and restore archived threads."
+    >
+      <Switch
+        checked={show}
+        onCheckedChange={setShow}
+        aria-label="Archived threads"
       />
     </SettingsWithControl>
   );

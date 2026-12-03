@@ -74,9 +74,11 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   Direct-ID lifecycle and messaging operations remain available. A root thread
   is visible by default; a child thread inherits its parent's visibility, so a
   hidden thread's subagents are hidden too. Pass `--visibility` to override the
-  inherited value. A hidden child still reports its turns and blockers to its
-  parent thread; only forks and side chats stay silent. Promote or hide an
-  existing thread with `room-cli thread update <id> --visibility visible|hidden`.
+  inherited value. A child reports its turns and blockers to its parent thread,
+  except a hidden child of a visible Local parent: it reports only blockers, so
+  read its result with `room-cli thread output <id>`. A Cloud parent hears every
+  turn. Forks and side chats stay silent. Promote or hide an existing thread with
+  `room-cli thread update <id> --visibility visible|hidden`.
 - Stop a finished hidden worker with `room-cli thread stop <id>` to release its agent
   runtime promptly. Archive it first when it no longer belongs in active thread
   lists. Stop preserves the thread and supports a later resume.

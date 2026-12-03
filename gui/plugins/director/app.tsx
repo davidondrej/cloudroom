@@ -236,7 +236,7 @@ function Row() {
                   ? "[--director-near:36%] [--director-mid:14%] hover:[--director-near:46%] hover:[--director-mid:20%]"
                   : "[--director-near:24%] [--director-mid:8%] hover:[--director-near:42%] hover:[--director-mid:18%]";
 
-  // Reserve amber bars for left-for-you items first so overflow never pushes them off (David, 2026-12-03).
+  // Reserve gray bars for left-for-you items first so overflow never pushes them off (David, 2026-12-03).
   const shownNeeds = Math.min(needsYou, MAX_BARS);
   const shownActed = Math.min(acted, MAX_BARS - shownNeeds);
   const overflow = totalUnread > MAX_BARS;
@@ -295,16 +295,13 @@ function Row() {
                       <span
                         key={`n-${i}`}
                         className="h-[11px] w-[2.5px] rounded-full"
-                        style={{
-                          background: "var(--attention)",
-                          boxShadow: "0 0 6px color-mix(in oklab, var(--attention) 65%, transparent)",
-                        }}
+                        style={{ background: "var(--subtle-foreground)" }}
                       />
                     ))}
                     {overflow ? (
                       <span
                         className="ml-0.5 font-mono text-[11px] font-semibold leading-none"
-                        style={{ color: shownNeeds > 0 ? "var(--attention)" : ink }}
+                        style={{ color: shownNeeds > 0 ? "var(--subtle-foreground)" : ink }}
                       >
                         +
                       </span>
@@ -367,12 +364,11 @@ function Row() {
                   <div key={item.id} className="flex items-center gap-2">
                     <span
                       className="h-[9px] w-[2.5px] shrink-0 rounded-full"
-                      style={{ background: item.kind === "needs_you" ? "var(--attention)" : ink }}
+                      style={{ background: item.kind === "needs_you" ? "var(--subtle-foreground)" : ink }}
                     />
                     <span className="min-w-0 flex-1 truncate text-foreground/90">{item.threadTitle}</span>
                     <span
-                      className="shrink-0 font-mono text-[10.5px]"
-                      style={{ color: item.kind === "needs_you" ? "var(--attention)" : "var(--subtle-foreground)" }}
+                      className="shrink-0 font-mono text-[10.5px] text-subtle-foreground"
                     >
                       {DIGEST_VERB[item.kind]}
                     </span>

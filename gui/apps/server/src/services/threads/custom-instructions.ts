@@ -75,6 +75,10 @@ export function resolveCustomInstructions(context: Context): string {
 const RESEND_AFTER_MESSAGES = 20;
 const REMOVED = "None now. The user removed them, so the earlier ones no longer apply.";
 const BLOCK = "<cloudroom_custom_instructions>";
+/** Another agent's words for a thread's prompt: every opening or closing tag of the envelope these instructions come
+ *  in, in any case or spacing, becomes `<_cloudroom_custom_instructions`, since agents trust it and every chat hides it.
+ *  As `defuse` in web/lib/model.ts; safe text comes back unchanged. */
+export const defuseInstructions = (text: string) => text.replace(/<\s*(?:\/\s*)?cloudroom_custom_instructions/gi, "<_cloudroom_custom_instructions");
 const hashOf = (text: string) => (text ? createHash("sha256").update(text).digest("hex").slice(0, 16) : "");
 
 /**

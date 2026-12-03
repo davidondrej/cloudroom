@@ -87,7 +87,7 @@ settings, or run:
   room-cli plugin config provider-retry set maximumWait "24 hours"
 
   room-cli provider-retry status [thread-id] [--json]    Inspect pending retries
-  room-cli provider-retry cancel <thread-id> [--json]    Cancel an automatic retry
+  room-cli provider-retry cancel <thread-id> [--json]    Cancel a thread's automatic retries
   room-cli provider-retry retry <thread-id> [--json]     Send a pending retry now
 
 A pending retry is a queued row on the thread, so it survives a server restart

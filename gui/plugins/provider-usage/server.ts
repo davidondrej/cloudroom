@@ -392,6 +392,7 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
         );
         for (const machine of machines) {
           if (machine.id.startsWith("source:")) continue;
+          if (!machine.primary && providerId === "acp-antigravity") continue;
           const index = machine.providers.findIndex(
             (provider) => provider.providerId === providerId,
           );
@@ -400,28 +401,50 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
             local ??
             (metadata ? normalizedProvider(metadata, undefined) : null);
           if (base === null) continue;
-          const mapped = accounts.flatMap((account): UsageProvider[] => {
-            if (account.id === "local")
-              return local
-                ? [
-                    localEntry(machine, {
-                      ...local,
-                      accountId: "local",
-                      inUse: account.inUse,
-                    }),
-                  ]
-                : [];
-            return [
-              {
+          let mapped: UsageProvider[];
+          if (!machine.primary && providerId === CLAUDE_PROVIDER_ID) {
+            // Only token-only Claude accounts apply on other machines (#531); drop primary's local and profile-backed accounts.
+            const remoteAccounts = accounts.filter(
+              (account) =>
+                account.id !== "local" && account.limitedLogin === true,
+            );
+            const remoteInUse = remoteAccounts.some((account) => account.inUse);
+            mapped = [
+              ...(local ? [{ ...local, inUse: !remoteInUse }] : []),
+              ...remoteAccounts.map((account) => ({
                 ...base,
                 id: `accounts:${account.id}`,
                 accountLabel: account.name ?? account.email,
                 accountId: account.id,
                 inUse: account.inUse,
                 usage: accountUsage(account),
-              },
+              })),
             ];
-          });
+            if (mapped.length === 0) continue;
+          } else {
+            mapped = accounts.flatMap((account): UsageProvider[] => {
+              if (account.id === "local")
+                return local
+                  ? [
+                      localEntry(machine, {
+                        ...local,
+                        accountId: "local",
+                        inUse: account.inUse,
+                      }),
+                    ]
+                  : [];
+              return [
+                {
+                  ...base,
+                  id: `accounts:${account.id}`,
+                  accountLabel: account.name ?? account.email,
+                  accountId: account.id,
+                  inUse: account.inUse,
+                  usage: accountUsage(account),
+                },
+              ];
+            });
+          }
           if (index < 0) machine.providers.push(...mapped);
           else machine.providers.splice(index, 1, ...mapped);
         }

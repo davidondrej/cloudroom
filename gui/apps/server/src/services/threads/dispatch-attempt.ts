@@ -44,6 +44,7 @@ import { ApiError } from "../../errors.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import { requirePublicProject } from "../lib/entity-lookup.js";
 import { isHostUnavailableApiError } from "../hosts/online-rpc.js";
+import { isCommandTimeoutError } from "../lib/error-log-fields.js";
 import {
   goneThreadEnvironmentDetails,
   throwThreadNotWritable,
@@ -891,13 +892,25 @@ async function runDispatchAttempt(
   } catch (error) {
     // The host dropped during the send's host reads, before anything was
     // saved (#1283). Decide once more: a host still away queues the message
-    // for its reconnect, and one already back gets it now.
-    if (!saving && isHostUnavailableApiError(error)) {
-      if (!reattempted.host) {
+    // for its reconnect, and one already back gets it now. A host that only
+    // timed out is still there, so reading it again would just wait again.
+    const timedOut = !saving && isCommandTimeoutError(error);
+    if (timedOut || (!saving && isHostUnavailableApiError(error))) {
+      if (!timedOut && !reattempted.host) {
         return reattempt(getThread(deps.db, thread.id), "host");
       }
       // A drain keeps its row, so only a listening sender hears "not queued".
       if (args.source.kind !== "inline") throw error;
+      // A running agent gets it after its turn, like any message queued
+      // behind it: nothing was saved or sent, so it sends once (#3493). An
+      // archived, deleted or teleported thread refuses it as a re-decision does.
+      const current = getThread(deps.db, thread.id);
+      if (current?.status === "active" && payload.mode !== "start") {
+        ensureLocalDispatchAllowed(deps, thread.id);
+        ensureThreadIsWritable(current, true);
+        return waitOn({ kind: "thread-busy" }, null);
+      }
+      if (timedOut) throw error;
       const host =
         dispatchEnvironmentAndHost(deps, thread.environmentId).host?.name ??
         "the host";

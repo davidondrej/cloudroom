@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 185
+
+Pinned threads come first (2026-12-03)
+
+### Changes
+
+- With All threads selected, the Director still spends at least half its attention on your pinned threads.
+- A Reset chat button in Director settings starts a fresh Director chat in one click. Lessons and settings stay.
+- An Archived line at the bottom of the sidebar opens your latest archived threads.
+- With the sidebar closed, a Back to app button takes you home from Settings, Plugins, and Skills.
+- Restarting the app no longer reruns a Local turn that already finished, and agents' hidden browser tabs no longer take your typing.
+- Security fixes.
+
 ## 184
 
 Every saved lesson, now editable (2026-12-03)

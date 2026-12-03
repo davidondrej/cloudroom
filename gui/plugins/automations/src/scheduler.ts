@@ -29,6 +29,7 @@ import {
   executeAgentRun,
   executeScriptRun,
   isProjectGoneError,
+  threadTurns,
   type AgentRunApi,
 } from "./run.js";
 import { computeNextRecurringTime } from "./schedule-helpers.js";
@@ -73,10 +74,16 @@ const liveThreadSchema = z
 const queuedRowsSchema = z.array(
   z
     .object({
+      id: z.string(),
       threadId: z.string(),
       failureReason: z.string().nullish(),
+      pausedByStop: z.boolean().optional(),
       payload: z
-        .object({ kind: z.string(), reason: z.string().nullish() })
+        .object({
+          kind: z.string(),
+          reason: z.string().nullish(),
+          retryOfTurnRequestId: z.string().nullish(),
+        })
         .passthrough(),
     })
     .passthrough(),
@@ -177,20 +184,91 @@ async function lastThreadHolds(
   if (
     last.status === "failed" &&
     idleThreadSchema.safeParse(thread).success &&
-    recoverableRun(db, last.id) !== null &&
-    (await savedReports(room, [last.id], [])).runs.get(last.id)?.status !==
-      "failed" &&
-    recoverFailedRun(db, last.id, now)
-  ) {
-    publishAutomationChange(room, automation.projectId, [
-      "automations-changed",
-      "automation-runs-changed",
-    ]);
+    (await recovered(room, db, automation, last.id, now))
+  )
     return true;
-  }
   return (
     busyThreadSchema.safeParse(thread).success ||
     (oneAgent && (await failedStreakWorksOn(room, db, automation, now)))
+  );
+}
+
+/** Recovers a failed run whose thread did its work (#1443), unless its saved report says it failed. */
+async function recovered(
+  room: SchedulerApi,
+  db: Db,
+  automation: AutomationRow,
+  runId: string,
+  now: number,
+): Promise<boolean> {
+  if (
+    recoverableRun(db, runId) === null ||
+    (await savedReports(room, [runId], [])).runs.get(runId)?.status ===
+      "failed" ||
+    !recoverFailedRun(db, runId, now)
+  )
+    return false;
+  publishAutomationChange(room, automation.projectId, [
+    "automations-changed",
+    "automation-runs-changed",
+  ]);
+  return true;
+}
+
+/** A same-thread loop's failed run (#3488): while its thread still works on the run's own message (a turn that took it
+ *  runs, or its retry or queued row waits), the loop's retry waits, for 6 hours at most. Once a turn that took it
+ *  completed, the run is recovered as above. A person's own turns in that thread never count. */
+async function targetThreadHolds(
+  room: SchedulerApi,
+  db: Db,
+  automation: AutomationRow,
+  threadId: string,
+  thread: unknown,
+  now: number,
+): Promise<boolean> {
+  // Healthy loops skip the run history read.
+  if (automation.lastRunStatus !== "failed") return false;
+  const [last] = listAutomationRuns(db, {
+    automationId: automation.id,
+    limit: 1,
+  });
+  const sentId = last?.sentId;
+  const live = liveThreadSchema.safeParse(thread);
+  if (
+    last?.status !== "failed" ||
+    !sentId ||
+    last.threadId !== threadId ||
+    now - (last.finishedAt ?? 0) > RECOVERY_WAIT_MS ||
+    !live.success
+  )
+    return false;
+  const { turns, sent } = await threadTurns(room, threadId);
+  const mine = turns.filter((turn) => turn.ids.includes(sentId));
+  if (
+    mine.some((turn) => turn.ended === "completed") &&
+    (await recovered(room, db, automation, last.id, now))
+  )
+    return true;
+  // Its newest turn took the message, and the thread still runs it or sends its retry.
+  if (
+    mine[0] !== undefined &&
+    mine[0] === turns[0] &&
+    (busyThreadSchema.safeParse(thread).success ||
+      (live.data.dispatchingMessageCount ?? 0) > 0)
+  )
+    return true;
+  const rows = queuedRowsSchema.safeParse(
+    await room.sdk.threads.queue?.list({ threadId }).catch(() => null),
+  );
+  // A limit's retry too: a same-thread loop has no other agent to hand its run to. A row Stop paused waits for the user.
+  return (rows.data ?? []).some(
+    (row) =>
+      row.threadId === threadId &&
+      !row.failureReason &&
+      !row.pausedByStop &&
+      (row.payload.kind === "retry"
+        ? sent(row.payload.retryOfTurnRequestId ?? "").includes(sentId)
+        : sentId.startsWith(`${row.id}#`)),
   );
 }
 
@@ -312,16 +390,21 @@ async function processDueAutomation(
     return "held";
   }
 
-  if (
-    execution.mode === "agent" &&
-    args.automation.targetThreadId !== null &&
-    steerCancelsThreadSchema.safeParse(
-      await room.sdk.threads
-        .get({ threadId: args.automation.targetThreadId })
-        .catch(() => null),
-    ).success
-  ) {
-    return "held";
+  const threadId = args.automation.targetThreadId;
+  if (execution.mode === "agent" && threadId !== null) {
+    const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
+    if (
+      steerCancelsThreadSchema.safeParse(thread).success ||
+      (await targetThreadHolds(
+        room,
+        db,
+        args.automation,
+        threadId,
+        thread,
+        args.now,
+      ))
+    )
+      return "held";
   }
 
   const claim = claimAutomationScheduledRun(db, {

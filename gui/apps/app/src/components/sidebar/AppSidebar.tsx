@@ -55,6 +55,7 @@ import {
 import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
 import { usePaneContentSplitDrag } from "./usePaneContentSplitDrag";
 import { MacAccessChip } from "./MacAccessChip";
+import { SidebarArchived } from "./SidebarArchived";
 import { ViewingMacBar } from "@/components/settings/YourComputers";
 import { CloudCapacityChip, CloudQueueChip, PlanCard } from "@/components/CloudQueue";
 import {
@@ -696,7 +697,8 @@ export function AppSidebar({
         data-testid="app-sidebar-navigation-divider"
       />
       <SidebarContent
-        className={cn(isCompactCustomizeModeActive && "hidden")}
+        // The footer's Archived list shrinks before the threads do.
+        className={cn("min-h-24", isCompactCustomizeModeActive && "hidden")}
         aria-hidden={isCompactCustomizeModeActive ? true : undefined}
         inert={isCompactCustomizeModeActive ? true : undefined}
         onPointerLeave={closePurposeCard}
@@ -709,7 +711,7 @@ export function AppSidebar({
           onNavigate={closeOnMobile}
         />
       </SidebarContent>
-      <SidebarFooter className="relative">
+      <SidebarFooter className="relative min-h-0">
         <OverflowFade placement="above" tone="sidebar" size="sm" />
         <PluginSidebarFooterDisclosure
           item={pluginSidebarFooter.activeItem}
@@ -718,6 +720,13 @@ export function AppSidebar({
         />
         <div ref={cardsRef} className="empty:hidden" />
         <PlanCard />
+        {isCompactCustomizeModeActive ? null : (
+          <SidebarArchived
+            cardOpen={pluginSidebarFooter.activeKey !== null}
+            onCloseCard={pluginSidebarFooter.dismiss}
+            onNavigate={closeOnMobile}
+          />
+        )}
         <SidebarMenu className="flex-row flex-wrap-reverse items-center gap-1">
           <PluginSidebarFooterItems
             activeDisclosureKey={pluginSidebarFooter.activeKey}

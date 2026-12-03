@@ -721,18 +721,22 @@ async function refuseBroaderSavedLoop(
 }
 
 // Agents copy the short Claude ID from their system prompt (claude-opus-5-5),
-// which silently picks the 200K model. Keep the caller's exact 1M variant.
+// which silently picks the 200K model. Keep the caller's exact 1M variant, but
+// only for Claude Code: any other provider rejects `[1m]` on every run (#3479).
 async function preferCallerModel(
   room: Pick<RoomPluginApi, "sdk">,
   ctx: Pick<PluginCliContext, "threadId">,
   model: string,
+  providerId: () => string | undefined,
 ): Promise<string> {
   if (ctx.threadId === undefined) return model;
   try {
     const own = await room.sdk.threads.defaultExecutionOptions({
       threadId: ctx.threadId,
     });
-    return own?.model === `${model}[1m]` ? own.model : model;
+    return own?.model === `${model}[1m]` && providerId() === "claude-code"
+      ? own.model
+      : model;
   } catch {
     return model;
   }
@@ -894,7 +898,9 @@ async function buildExecution(
         mode: "agent",
         prompt,
         providerId: provider,
-        model: agents ? model : await preferCallerModel(room, ctx, model),
+        model: agents
+          ? model
+          : await preferCallerModel(room, ctx, model, () => provider),
         reasoningLevel:
           agents?.[0]?.reasoningLevel ??
           (reasoning === undefined ? "medium" : parseReasoningLevel(reasoning)),
@@ -987,6 +993,7 @@ async function buildAgentExecutionUpdate(
   room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
   ctx: Pick<PluginCliContext, "threadId">,
+  savedProviderId: () => string | undefined,
 ): Promise<AgentExecutionUpdate | undefined> {
   const agentOptionNames = [
     "prompt",
@@ -1020,7 +1027,12 @@ async function buildAgentExecutionUpdate(
     update.providerId = requireFlag(args, "provider");
   }
   if (args.flags.has("model")) {
-    update.model = await preferCallerModel(room, ctx, requireFlag(args, "model"));
+    update.model = await preferCallerModel(
+      room,
+      ctx,
+      requireFlag(args, "model"),
+      () => update.providerId ?? savedProviderId(),
+    );
   }
   if (args.flags.has("reasoning")) {
     update.reasoningLevel = parseReasoningLevel(requireFlag(args, "reasoning"));
@@ -1107,7 +1119,14 @@ async function buildUpdateRequest(
     request.execution = built.execution;
     scriptSource = built.scriptSource;
   } else {
-    const agentUpdate = await buildAgentExecutionUpdate(room, args, ctx);
+    const agentUpdate = await buildAgentExecutionUpdate(room, args, ctx, () => {
+      const saved = service
+        .list({ projectId })
+        .find(({ id }) => id === automationId);
+      return saved && "execution" in saved && saved.execution.mode === "agent"
+        ? saved.execution.providerId
+        : undefined;
+    });
     if (agentUpdate !== undefined) {
       request.agent = agentUpdate;
     }

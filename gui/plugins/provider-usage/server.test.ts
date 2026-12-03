@@ -4,6 +4,7 @@ import {
   makeHostResponse,
 } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
+import type { UsageSnapshot } from "./usage-schema.js";
 import { usageListMethod, usageFetchMethod } from "./usage-source-contract.js";
 
 it("lists cheaply, fetches only the selected source/provider, preserves failed measurements, and evicts removed resources", async () => {
@@ -766,6 +767,248 @@ it("keeps a host resource label that differs from its provider name", async () =
         },
       ],
     });
+  } finally {
+    await harness.lifecycle.dispose();
+  }
+});
+
+it("keeps remote machines on their own Claude/Antigravity logins while preserving token-only Claude, Codex, and Cursor accounts", async () => {
+  type AccountRow = {
+    id: string;
+    name: string | null;
+    email: string | null;
+    plan: string | null;
+    inUse: boolean;
+    limitedLogin?: boolean;
+    limitedUntil: number | null;
+    windows: { label: string; usedPercent: number; resetsAt: number | null }[];
+  };
+  let claudeAccounts: AccountRow[] = [
+    {
+      id: "local",
+      name: null,
+      email: "danielcor@gmail.com",
+      plan: "Max",
+      inUse: true,
+      limitedLogin: false,
+      limitedUntil: null,
+      windows: [{ label: "Five-hour limit", usedPercent: 0, resetsAt: null }],
+    },
+    {
+      id: "peakbot",
+      name: null,
+      email: "daniel@peakbot.com",
+      plan: "Max",
+      inUse: false,
+      limitedLogin: false,
+      limitedUntil: null,
+      windows: [{ label: "Five-hour limit", usedPercent: 100, resetsAt: null }],
+    },
+  ];
+  const makeMeasurement = (email: string, usedPercent: number) => ({
+    observedAt: Date.now(),
+    usage: {
+      status: "ok",
+      accountEmail: email,
+      planLabel: "Max",
+      windows: [
+        {
+          id: "five",
+          kind: "five-hour",
+          label: "Five-hour limit",
+          model: null,
+          usedPercent,
+          resetsAt: null,
+          cost: null,
+        },
+      ],
+    },
+  });
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "provider-usage",
+    sdk: {
+      system: { config: async () => ({ primaryHostId: "here" }) },
+      hosts: {
+        list: async () => [
+          makeHostResponse({ id: "here", name: "This Computer", status: "connected" }),
+          makeHostResponse({ id: "wsl", name: "WSL", status: "connected" }),
+        ],
+      },
+      providers: {
+        list: async () => [
+          { id: "claude-code", displayName: "Claude Code", logoUrl: null },
+          { id: "codex", displayName: "Codex", logoUrl: null },
+          { id: "acp-cursor", displayName: "Cursor", logoUrl: null },
+          { id: "acp-antigravity", displayName: "Antigravity", logoUrl: null },
+        ],
+      },
+      plugins: {
+        experimental_discoverRpc: async ({ method } = {}) =>
+          method === "accounts.list"
+            ? [{ pluginId: "accounts", method, displayName: "Accounts" }]
+            : [{ pluginId: "host-usage", method: usageListMethod, displayName: "Host" }],
+        callRpc: async ({ method, input }) => {
+          if (method === usageListMethod) {
+            return {
+              resources: [
+                {
+                  id: "here-claude",
+                  providerId: "claude-code",
+                  label: "Claude Code",
+                  scope: { kind: "host", hostId: "here", hostName: "This Computer" },
+                },
+                {
+                  id: "wsl-claude",
+                  providerId: "claude-code",
+                  label: "Claude Code",
+                  scope: { kind: "host", hostId: "wsl", hostName: "WSL" },
+                },
+                {
+                  id: "wsl-codex",
+                  providerId: "codex",
+                  label: "Codex",
+                  scope: { kind: "host", hostId: "wsl", hostName: "WSL" },
+                },
+                {
+                  id: "wsl-cursor",
+                  providerId: "acp-cursor",
+                  label: "Cursor",
+                  scope: { kind: "host", hostId: "wsl", hostName: "WSL" },
+                },
+                {
+                  id: "wsl-agy",
+                  providerId: "acp-antigravity",
+                  label: "Antigravity",
+                  scope: { kind: "host", hostId: "wsl", hostName: "WSL" },
+                },
+              ],
+            };
+          }
+          if (method === usageFetchMethod) {
+            const resourceId = (input as { resourceId?: string } | undefined)?.resourceId;
+            if (resourceId === "here-claude") return makeMeasurement("danielcor@gmail.com", 0);
+            if (resourceId === "wsl-claude") return makeMeasurement("daniel@peakbot.com", 100);
+            if (resourceId === "wsl-codex") return makeMeasurement("wsl-codex@example.com", 10);
+            if (resourceId === "wsl-cursor") return makeMeasurement("wsl-cursor@example.com", 20);
+            return makeMeasurement("wsl-agy@example.com", 30);
+          }
+          if (method === "accounts.list") {
+            const provider = (input as { provider?: string } | undefined)?.provider;
+            if (provider === "claude-code") return claudeAccounts;
+            if (provider === "codex") {
+              return [
+                { id: "local", name: null, email: "mac-codex@example.com", plan: null, inUse: false, limitedUntil: null, windows: [] },
+                { id: "codex-2", name: null, email: "added-codex@example.com", plan: "Pro", inUse: true, limitedUntil: null, windows: [] },
+              ];
+            }
+            if (provider === "acp-cursor") {
+              return [
+                { id: "local", name: null, email: "mac-cursor@example.com", plan: null, inUse: false, limitedUntil: null, windows: [] },
+                { id: "cursor-2", name: null, email: "added-cursor@example.com", plan: "Pro", inUse: true, limitedUntil: null, windows: [] },
+              ];
+            }
+            if (provider === "acp-antigravity") {
+              return [
+                { id: "local", name: null, email: "mac-agy@example.com", plan: null, inUse: false, limitedUntil: null, windows: [] },
+                { id: "agy-2", name: null, email: "added-agy@example.com", plan: "Pro", inUse: true, limitedUntil: null, windows: [] },
+              ];
+            }
+          }
+          return [];
+        },
+      },
+    },
+  });
+  try {
+    plugin(bb);
+    const load = () =>
+      harness.callRpc("getUsage", {
+        force: false,
+        machineIds: ["here", "wsl"],
+        providerId: null,
+        maxAgeMs: 60_000,
+      }) as Promise<UsageSnapshot>;
+
+    // Daniel's case: WSL's own Claude login matches an added profile-backed account.
+    const first = await load();
+    const wsl = first.machines.find((m) => m.id === "wsl")!;
+    const here = first.machines.find((m) => m.id === "here")!;
+
+    const wslClaude = wsl.providers.filter((p) => p.providerId === "claude-code");
+    expect(wslClaude).toHaveLength(1);
+    expect(wslClaude[0]).toMatchObject({
+      id: "host-usage:wsl-claude",
+      accountLabel: null,
+      inUse: true,
+      usage: { status: "ok", accountEmail: "daniel@peakbot.com" },
+    });
+    expect(wslClaude[0]!.accountId).toBeUndefined();
+
+    // Primary still gets both Claude accounts in its switcher.
+    expect(here.providers.filter((p) => p.providerId === "claude-code")).toMatchObject([
+      { accountId: "local", inUse: true },
+      { accountId: "peakbot", accountLabel: "daniel@peakbot.com", inUse: false },
+    ]);
+
+    // Antigravity added accounts are dropped from remote WSL; Codex and Cursor stay.
+    const wslAgy = wsl.providers.filter((p) => p.providerId === "acp-antigravity");
+    expect(wslAgy).toHaveLength(1);
+    expect(wslAgy[0]!.accountId).toBeUndefined();
+    expect(wsl.providers.filter((p) => p.providerId === "codex")).toMatchObject([
+      { accountId: "local", inUse: false },
+      { accountId: "codex-2", accountLabel: "added-codex@example.com", inUse: true },
+    ]);
+    expect(wsl.providers.filter((p) => p.providerId === "acp-cursor")).toMatchObject([
+      { accountId: "local", inUse: false },
+      { accountId: "cursor-2", accountLabel: "added-cursor@example.com", inUse: true },
+    ]);
+
+    // Switching primary to the profile-backed Claude account still leaves WSL on its own row (inUse: true).
+    claudeAccounts = [
+      { ...claudeAccounts[0]!, inUse: false },
+      { ...claudeAccounts[1]!, inUse: true },
+    ];
+    const afterProfileSwitch = await load();
+    const wslAfterProfile = afterProfileSwitch.machines
+      .find((m) => m.id === "wsl")!
+      .providers.filter((p) => p.providerId === "claude-code");
+    expect(wslAfterProfile).toHaveLength(1);
+    expect(wslAfterProfile[0]).toMatchObject({
+      id: "host-usage:wsl-claude",
+      inUse: true,
+      usage: { status: "ok", accountEmail: "daniel@peakbot.com" },
+    });
+    expect(wslAfterProfile[0]!.accountId).toBeUndefined();
+
+    // A token-only Claude account (!account.profile -> limitedLogin: true) still applies on remote WSL.
+    claudeAccounts = [
+      { ...claudeAccounts[0]!, inUse: false },
+      { ...claudeAccounts[1]!, inUse: false },
+      {
+        id: "token-only",
+        name: null,
+        email: "legacy@example.com",
+        plan: "Pro",
+        inUse: true,
+        limitedLogin: true,
+        limitedUntil: null,
+        windows: [{ label: "Five-hour limit", usedPercent: 25, resetsAt: null }],
+      },
+    ];
+    const withTokenOnly = await load();
+    const wslWithToken = withTokenOnly.machines
+      .find((m) => m.id === "wsl")!
+      .providers.filter((p) => p.providerId === "claude-code");
+    expect(wslWithToken).toMatchObject([
+      { id: "host-usage:wsl-claude", inUse: false },
+      {
+        id: "accounts:token-only",
+        accountId: "token-only",
+        accountLabel: "legacy@example.com",
+        inUse: true,
+      },
+    ]);
+    expect(wslWithToken[0]!.accountId).toBeUndefined();
   } finally {
     await harness.lifecycle.dispose();
   }

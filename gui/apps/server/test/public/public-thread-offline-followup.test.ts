@@ -1,11 +1,15 @@
 import {
+  archiveThread,
   createQueuedThreadMessage,
+  getThread,
+  hostDaemonSessions,
   listEvents,
   listQueuedThreadMessages,
 } from "@cloudroom/db";
+import { eq } from "drizzle-orm";
 import { queuedMessageWaitingOnSchema } from "@cloudroom/domain";
 import { sendMessageResponseSchema } from "@cloudroom/server-contract";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
 import { queueParentSystemMessage } from "../../src/services/threads/parent-system-messages.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
@@ -16,6 +20,7 @@ import {
 import {
   listQueuedThreadCommands,
   registerTestHostRpcCapture,
+  reportQueuedCommandSuccess,
   waitForQueuedCommand,
 } from "../helpers/commands.js";
 import { readJson } from "../helpers/json.js";
@@ -48,6 +53,28 @@ describe("offline host follow-ups", () => {
       mode: "steer-if-active",
       status: "idle",
       waitingOn: { kind: "host-offline", hostName: "M5" },
+    },
+    {
+      // A loaded host never answers the send's skill scan (#3493)...
+      slowHost: "scan",
+      mode: "steer-if-active",
+      status: "active",
+      waitingOn: { kind: "thread-busy" },
+    },
+    {
+      // ...but a thread archived meanwhile refuses it (#3493)...
+      slowHost: "scan",
+      archivedDuringSend: true,
+      mode: "steer-if-active",
+      status: "active",
+      waitingOn: { kind: "thread-busy" },
+    },
+    {
+      // ...or went silent with its socket still open, a stale lease (#3493).
+      slowHost: "lease",
+      mode: "steer-if-active",
+      status: "active",
+      waitingOn: { kind: "thread-busy" },
     },
   ] as const)("queues an offline $status follow-up", async (testCase) => {
     await withTestHarness(async (harness) => {
@@ -100,25 +127,80 @@ describe("offline host follow-ups", () => {
           mentions: [],
         },
       ];
-      const eventCountBeforeSend = listEvents(harness.db, {
-        threadId: thread.id,
-      }).length;
-
-      const response = await harness.app.request(
-        `/api/v1/threads/${thread.id}/send`,
-        {
+      const sendFollowUp = (text = input) =>
+        harness.app.request(`/api/v1/threads/${thread.id}/send`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            input,
+            input: text,
             mode: testCase.mode,
             model: "gpt-5",
             permissionMode: "full",
             reasoningLevel: "medium",
             serviceTier: "default",
           }),
-        },
-      );
+        });
+      if ("slowHost" in testCase) {
+        const session = seedSession(harness.deps, host.id);
+        const socket = registerTestHostRpcCapture(harness.deps, {
+          hostId: host.id,
+          sessionId: session.id,
+        });
+        const send = socket.send.bind(socket);
+        socket.send = (data) => {
+          if (
+            testCase.slowHost !== "scan" ||
+            !data.includes('"host.list_files"')
+          )
+            return send(data);
+          if ("archivedDuringSend" in testCase)
+            archiveThread(harness.db, harness.hub, thread.id);
+        };
+        if (testCase.slowHost === "lease") {
+          // A message this session read the thread's setup, which a silent
+          // host must not reuse: the turn would never reach it.
+          const primed = await sendFollowUp([
+            { type: "text", text: "Earlier", mentions: [] },
+          ]);
+          expect(await readJson(primed)).toMatchObject({ delivery: "sent" });
+          await reportQueuedCommandSuccess(
+            harness,
+            await waitForQueuedCommand(
+              harness,
+              ({ command }) => command.type === "turn.submit",
+            ),
+            { appliedAs: "steer" },
+          );
+          harness.db
+            .update(hostDaemonSessions)
+            .set({ leaseExpiresAt: Date.now() - 1 })
+            .where(eq(hostDaemonSessions.id, session.id))
+            .run();
+        }
+        vi.useFakeTimers({
+          toFake: ["setTimeout", "clearTimeout", "Date"],
+          shouldAdvanceTime: true,
+        });
+      }
+      const eventCountBeforeSend = listEvents(harness.db, {
+        threadId: thread.id,
+      }).length;
+
+      let answered = false;
+      const sending = Promise.resolve(sendFollowUp()).finally(() => {
+        answered = true;
+      });
+      // A host that never answers: the send waits out its timeouts.
+      while ("slowHost" in testCase && !answered) {
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      vi.useRealTimers();
+      const response = await sending;
+      if ("archivedDuringSend" in testCase) {
+        expect(response.status).toBe(409);
+        expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
+        return;
+      }
 
       expect(response.status).toBe(200);
       const body = sendMessageResponseSchema.parse(await readJson(response));
@@ -129,6 +211,7 @@ describe("offline host follow-ups", () => {
       if (body.delivery !== "queued") {
         throw new Error("expected the offline follow-up to queue");
       }
+      expect(getThread(harness.db, thread.id)?.status).toBe(testCase.status);
 
       const queued = listQueuedThreadMessages(harness.db, thread.id);
       expect(queued).toHaveLength(1);

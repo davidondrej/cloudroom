@@ -64,6 +64,8 @@ export interface RoomHttpErrorArgs {
   code: string | null;
   message: string;
   status: number;
+  /** Connect's marked 503: the computer running Cloudroom is asleep or closed. */
+  tunnelOffline?: boolean;
 }
 
 function formatDuration(ms: number): string {
@@ -83,6 +85,7 @@ export class RoomHttpError extends Error {
   readonly body: unknown;
   readonly code: string | null;
   readonly status: number;
+  readonly tunnelOffline: boolean;
 
   constructor(args: RoomHttpErrorArgs) {
     super(`HTTP ${args.status}: ${args.message}`);
@@ -90,6 +93,7 @@ export class RoomHttpError extends Error {
     this.body = args.body;
     this.code = args.code;
     this.status = args.status;
+    this.tunnelOffline = args.tunnelOffline ?? false;
   }
 }
 
@@ -189,6 +193,28 @@ export function createRequestTimeoutFetch(options: RequestTimeoutFetchOptions): 
   };
 }
 
+/** No answer from Cloudroom: the socket failed (a sandbox's EPERM, nothing listening), a machine proxy or relay
+ *  answered 502/504 for it (#2446), or Connect marked its 503 as the computer being offline. `room-cli status`
+ *  fails on this instead of printing an empty status (#3461). */
+export function isRoomUnreachableError(
+  err: unknown,
+  seen = new Set<unknown>(),
+): boolean {
+  if (err instanceof RoomHttpError)
+    return err.status === 502 || err.status === 504 || err.tunnelOffline;
+  if (typeof err !== "object" || err === null || seen.has(err)) return false;
+  seen.add(err);
+  const { code, cause, errors } = err as {
+    code?: unknown;
+    cause?: unknown;
+    errors?: unknown;
+  };
+  if (typeof code === "string") return true;
+  return [cause, ...(Array.isArray(errors) ? errors : [])].some((e) =>
+    isRoomUnreachableError(e, seen),
+  );
+}
+
 function hasCauseCode(err: unknown, code: string): boolean {
   if (!(err instanceof TypeError)) return false;
   const cause = err.cause as { code?: unknown } | null | undefined;
@@ -241,7 +267,9 @@ export async function resolveResponse<TResponse extends SdkResponseLike>(promise
   }
   if (!res.ok) {
     const info = await parseHttpFailure(res);
-    throw new RoomHttpError({ ...info, status: res.status });
+    const tunnelOffline =
+      res.status === 503 && res.headers.get("x-room-tunnel-offline") === "1";
+    throw new RoomHttpError({ ...info, status: res.status, tunnelOffline });
   }
   return res;
 }

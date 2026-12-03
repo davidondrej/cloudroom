@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  heartbeatSession,
   markThreadDeleted,
   setExperiments,
   setThreadExecutionOverride,
@@ -44,6 +45,7 @@ import {
   configuredAcpProvider,
   stubHostArtifact,
 } from "../helpers/provider-registry.js";
+import { createDeferredPromise } from "@cloudroom/test-helpers";
 import type { TestAppHarness } from "../helpers/test-app.js";
 import { textInput } from "../helpers/prompt-input.js";
 import { withTestHarness } from "../helpers/test-app.js";
@@ -1642,6 +1644,101 @@ describe("thread runtime config", () => {
           }),
         ]),
       );
+    });
+  });
+
+  it("gives a running agent's message its last config when the host is slow (#3493)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-runtime-slow",
+      });
+      let listFiles: "answer" | "stall" | "fail" = "answer";
+      let stalled = createDeferredPromise<void>();
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: ({ command }) => {
+          if (command.type === "host.list_skills")
+            return { ok: true, result: { skills: [] } };
+          if (command.type !== "host.list_files")
+            return { ok: false, errorCode: "ENOENT", errorMessage: "missing" };
+          if (listFiles === "stall") {
+            stalled.resolve();
+            return new Promise<never>(() => undefined);
+          }
+          return listFiles === "fail"
+            ? { ok: false, errorCode: "EACCES", errorMessage: "denied" }
+            : { ok: true, result: { files: [], truncated: false } };
+        },
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/remote/runtime-slow",
+      });
+      const thread = seedThread(harness.deps, {
+        environmentId: environment.id,
+        projectId: project.id,
+        status: "active",
+      });
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-slow",
+        threadId: thread.id,
+      });
+      const execution = await buildExecutionOptions(
+        harness.deps,
+        {},
+        { threadId: thread.id },
+      );
+      const steer = () =>
+        prepareTurnSubmitCommandPayload(harness.deps, {
+          environment,
+          execution,
+          permissionEscalation: "ask",
+          input: textInput("steer"),
+          target: { mode: "auto", expectedTurnId: null },
+          thread,
+        });
+      const first = await steer();
+
+      listFiles = "stall";
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+      try {
+        // A daemon silent since the read began wouldn't take the turn either.
+        let settled = false;
+        void steer().then(
+          () => (settled = true),
+          () => (settled = true),
+        );
+        await stalled.promise;
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(settled).toBe(false);
+
+        // One that still speaks gets the thread's last config.
+        stalled = createDeferredPromise<void>();
+        const reused = steer();
+        await stalled.promise;
+        heartbeatSession(
+          harness.db,
+          session.id,
+          Date.now() + session.leaseTimeoutMs,
+        );
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect((await reused).resumeContext.injectedSkillSources).toBe(
+          first.resumeContext.injectedSkillSources,
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+      // A failed read is never answered with the old config.
+      listFiles = "fail";
+      await expect(steer()).rejects.toMatchObject({
+        body: { code: "EACCES" },
+      });
     });
   });
 

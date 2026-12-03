@@ -60,6 +60,7 @@ import {
   childOutcomeSystemMessageKind,
   systemMessageKindForTemplate,
 } from "./system-message-kind.js";
+import { defuseInstructions } from "./custom-instructions.js";
 import { getLastThreadOutput, getTurnErrorText } from "./thread-data.js";
 import {
   releaseMovedOnChildNotices,
@@ -265,9 +266,12 @@ function formatChildThreadCompletionOutputExcerpt(
   if (!trimmedOutput?.replace(/[\u200B-\u200D\u2060\uFEFF]/gu, "")) {
     return "No final output was recorded.";
   }
-  return truncateChildThreadOutput(
-    trimmedOutput,
-    CHILD_THREAD_TERMINAL_OUTPUT_EXCERPT_CHAR_LIMIT,
+  // The child's words never carry the envelope Cloudroom's own instructions come in.
+  return defuseInstructions(
+    truncateChildThreadOutput(
+      trimmedOutput,
+      CHILD_THREAD_TERMINAL_OUTPUT_EXCERPT_CHAR_LIMIT,
+    ),
   );
 }
 
@@ -278,7 +282,7 @@ function formatChildThreadNeedsAttentionSummary(
   if (!trimmedSummary) {
     return CHILD_THREAD_NEEDS_ATTENTION_FALLBACK_SUMMARY;
   }
-  return trimmedSummary;
+  return defuseInstructions(trimmedSummary);
 }
 
 function hasRunningBackgroundCommands(
@@ -425,7 +429,9 @@ function formatChildThreadFailureReason(
   prefix: string,
 ): string {
   const trimmed = reason && withoutHtmlPages(reason).trim();
-  return trimmed ? `${prefix}${truncateChildThreadOutput(trimmed, limit)}` : "";
+  return trimmed
+    ? `${prefix}${defuseInstructions(truncateChildThreadOutput(trimmed, limit))}`
+    : "";
 }
 
 function getChildThreadFailureReason(

@@ -490,6 +490,7 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/apps/host-daemon/src/**",
+        "$TURBO_ROOT$/plugins/automations/src/**",
         "$TURBO_ROOT$/plugins/drafts/server.ts"
       ]
     },

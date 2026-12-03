@@ -80,8 +80,10 @@ Spawning:
   --include-hidden is passed; direct-ID operations remain available.
   A new child thread inherits the visibility of its parent, so the subagents of
   a hidden thread stay hidden too. Pass --visibility to override the inherited
-  value. A hidden child still reports its turns and blockers to its parent
-  thread; only source-derived forks stay silent.
+  value. A child reports its turns and blockers to its parent thread, except a
+  hidden child of a visible Local parent: it reports only blockers, so read its
+  result with room-cli thread output <id>. A Cloud parent hears every turn.
+  Source-derived forks stay silent.
   A machine selector accepts an exact ID or an unambiguous name. It works with
   an unmanaged --environment path, --new-environment worktree, or the personal
   workspace. It cannot be combined with an existing environment ID because that

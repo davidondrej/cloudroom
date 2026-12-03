@@ -393,6 +393,8 @@ export async function prepareTurnSubmitCommandPayload(
     thread: args.thread,
     environment: args.environment,
     model: args.execution.model,
+    reuseLastIfSlow:
+      args.thread.status === "active" && args.target.mode !== "start",
   });
   return buildPreparedTurnSubmitCommandPayload({
     deps,

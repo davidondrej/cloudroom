@@ -190,6 +190,107 @@ describe("room-cli status command output", () => {
     const lines = collectLogLines(vi.mocked(console.log));
     expect(lines.some((line) => line.includes("Pinned:"))).toBe(true);
   });
+
+  const noConnection = (code: string) => async () => {
+    throw new TypeError("fetch failed", {
+      cause: Object.assign(new Error(`connect ${code} 127.0.0.1:39886`), {
+        code,
+      }),
+    });
+  };
+  const answer = (status: number, body: object) => async () =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  it("fails with the sandbox diagnostic when no request reaches Cloudroom (#3461)", async () => {
+    vi.stubEnv("ROOM_THREAD_ID", "thread-1");
+    const getThread = vi.fn(noConnection("EPERM"));
+    stubServerApi({
+      "v1.system.config.$get": noConnection("EPERM"),
+      "v1.threads.:id.$get": getThread,
+    });
+
+    await expect(runCommand(["status", "--json"], register)).rejects.toThrow(
+      "process.exit:1",
+    );
+
+    expect(console.log).not.toHaveBeenCalled();
+    expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain(
+      "EPERM — the connection was blocked. Cloudroom may still be running. In an agent's sandbox, run this command outside the sandbox",
+    );
+    expect(getThread).not.toHaveBeenCalled();
+  });
+
+  it("fails on Connect's marked offline 503 only, with its message (#3461)", async () => {
+    const offline = (headers: Record<string, string>) => async () =>
+      new Response('cloudroom: "Studio Mac" is offline. Wake it.\n', {
+        status: 503,
+        headers,
+      });
+    stubServerApi({ "v1.system.config.$get": offline({}) });
+    await runCommand(["status", "--json"], register);
+    expect(
+      JSON.parse(collectLogPayloads(vi.mocked(console.log))[0]!),
+    ).toMatchObject({ dataDir: null, thread: null });
+
+    stubServerApi({
+      "v1.system.config.$get": offline({ "x-room-tunnel-offline": "1" }),
+    });
+    await expect(runCommand(["status", "--json"], register)).rejects.toThrow(
+      "process.exit:1",
+    );
+    expect(vi.mocked(console.log)).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain(
+      'HTTP 503: cloudroom: "Studio Mac" is offline. Wake it.',
+    );
+  });
+
+  it("prints empty context for a reachable server, and keeps context past a failed later read (#3461)", async () => {
+    vi.stubEnv("ROOM_PROJECT_ID", "proj-1");
+    vi.stubEnv("ROOM_THREAD_ID", "thread-1");
+    vi.mocked(fetch).mockImplementation(answer(200, { plugins: [] }));
+    const api = {
+      "v1.system.config.$get": async () => ({ dataDir: "/data" }),
+      "v1.projects.:id.$get": answer(404, {
+        code: "project_not_found",
+        error: "Project not found",
+      }),
+      "v1.threads.:id.$get": answer(404, {
+        code: "thread_not_found",
+        error: "Thread not found",
+      }),
+    };
+    stubServerApi(api);
+
+    await runCommand(["status", "--json"], register);
+    expect(
+      JSON.parse(collectLogPayloads(vi.mocked(console.log))[0]!),
+    ).toMatchObject({ dataDir: "/data", project: null, thread: null });
+
+    stubServerApi({
+      ...api,
+      "v1.projects.:id.$get": async () => ({ id: "proj-1", name: "Alpha" }),
+      "v1.threads.:id.$get": async () =>
+        fixtures.makeThread({
+          id: "thread-1",
+          projectId: "proj-1",
+          providerId: "codex",
+        }),
+      "v1.threads.:id.timeline.$get": answer(504, { error: "Timed out" }),
+      "v1.threads.$get": noConnection("ECONNRESET"),
+    });
+    await runCommand(["status", "--json"], register);
+    expect(
+      JSON.parse(collectLogPayloads(vi.mocked(console.log))[1]!),
+    ).toMatchObject({
+      project: { id: "proj-1" },
+      thread: { id: "thread-1" },
+      pendingTodos: null,
+      childThreads: null,
+    });
+  });
 });
 
 function stubServer(plugins: Array<{ id: string; status: string }>): void {

@@ -292,13 +292,21 @@ const REPORT_ASK =
 const REPORT_ASK_NEXT =
   'Before replying, run `room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason "why"`, plus up to ten `--action "..."` values (optional `--next 15m|24h` to adjust only the next run): group related changes into one, as the run\'s transcript keeps the full details.';
 
-/** Reports are saved on the website, so a signed-out app can't send them (#872). Only a confirmed sign-out counts:
- *  a failed, unknown, or slow (over 2 s) status keeps today's report instruction. */
+/** Reports are saved on the website, so a signed-out app can't send them (#872). The server's `identity` read is the saved
+ *  account reports are sent with, read from disk without the website or the account status's slower checks (#3472). Only
+ *  its null counts as signed out: a failed, unknown, or slow (over 2 s) read keeps today's report instruction. */
 export async function signedOut(sdk: FallbackSdk): Promise<boolean> {
   try {
     const signal = AbortSignal.timeout(2_000);
-    const late = new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null)));
-    return (await Promise.race([sdk.cloudroom?.status?.(signal), late]))?.signedOut === true;
+    const late = new Promise<undefined>((resolve) =>
+      signal.addEventListener("abort", () => resolve(undefined)),
+    );
+    return (
+      (await Promise.race([
+        sdk.cloudroom?.snippets?.({ action: "identity" }),
+        late,
+      ])) === null
+    );
   } catch {
     return false;
   }
@@ -846,41 +854,75 @@ const queuedSentId = (id: string, content: unknown[]) => {
   return `${id}#${createHash("sha256").update(JSON.stringify(content, sorted)).digest("hex")}`;
 };
 
-/** The IDs of what the thread's current root turn took: each request Core accepted into it, and the queued row it
- *  delivered with the content it carried (#1100). A retry, such as one after a plan limit, adds the request it re-runs
- *  (#2763). A loop stores one per run, so the turn its message started reports. */
+/** The thread's root turns in its newest turn events, newest first, with how each ended (null while it runs) and the
+ *  IDs of what it took: each request Core accepted into it, and the queued row it delivered with the content it carried
+ *  (#1100). A retry, such as one after a plan limit, adds the request it re-runs (#2763). `sent` gives one request's. */
+export async function threadTurns(
+  room: AgentRunApi,
+  threadId: string,
+): Promise<{
+  turns: { ids: string[]; ended: string | null }[];
+  sent: (id: string) => string[];
+}> {
+  const events = ((await room.sdk.threads.events
+    ?.list({
+      threadId,
+      types: [
+        "turn/started",
+        "turn/completed",
+        "turn/input/accepted",
+        "client/turn/requested",
+      ],
+      order: "desc",
+      limit: "100",
+    })
+    .catch(() => [])) ?? []) as TurnEvent[];
+  const kids = new Set(
+    events.filter((e) => e.data.parentToolCallId).map((e) => e.scope.turnId),
+  );
+  const requests = new Map(
+    events.flatMap((e) =>
+      e.type === "client/turn/requested"
+        ? [[e.data.requestId, e.data] as const]
+        : [],
+    ),
+  );
+  const sent = (id: string) => {
+    const { queuedMessageId, input = [] } = requests.get(id) ?? {};
+    return queuedMessageId ? [id, queuedSentId(queuedMessageId, input)] : [id];
+  };
+  const turns = events.flatMap(({ type, scope: { turnId } }) => {
+    if (type !== "turn/started" || !turnId || kids.has(turnId)) return [];
+    const end = events.find(
+      (e) => e.type === "turn/completed" && e.scope.turnId === turnId,
+    );
+    const took = events.flatMap((e) =>
+      e.type === "turn/input/accepted" &&
+      e.scope.turnId === turnId &&
+      e.data.clientRequestId
+        ? [e.data.clientRequestId]
+        : [],
+    );
+    // A request read without its record could map to another run: incomplete evidence reports nothing.
+    const ids = took.some((id) => !requests.has(id))
+      ? []
+      : took.flatMap((id) => {
+          const original = requests.get(id)!.retryOfRequestId;
+          return original ? [...sent(id), ...sent(original)] : sent(id);
+        });
+    return [{ ids, ended: end ? (end.data.status ?? "") : null }];
+  });
+  return { turns, sent };
+}
+
+/** What the thread's current root turn took (threadTurns). A loop stores one per run, so the turn its message started
+ *  reports. */
 export async function currentTurnSentIds(
   room: AgentRunApi,
   threadId: string,
 ): Promise<string[]> {
-  const events = (await room.sdk.threads.events
-    ?.list({
-      threadId,
-      types: ["turn/started", "turn/completed", "turn/input/accepted", "client/turn/requested"],
-      order: "desc",
-      limit: "100",
-    })
-    .catch(() => [])) as TurnEvent[] | undefined;
-  if (!events) return [];
-  const kids = new Set(events.filter((e) => e.data.parentToolCallId).map((e) => e.scope.turnId));
-  const turn = events.find((e) => e.type === "turn/started" && !kids.has(e.scope.turnId))?.scope.turnId;
-  if (!turn || events.some((e) => e.type === "turn/completed" && e.scope.turnId === turn)) return [];
-  const took = events.flatMap((e) =>
-    e.type === "turn/input/accepted" && e.scope.turnId === turn && e.data.clientRequestId ? [e.data.clientRequestId] : [],
-  );
-  const requests = new Map(
-    events.flatMap((e) => (e.type === "client/turn/requested" ? [[e.data.requestId, e.data] as const] : [])),
-  );
-  // A request read without its record could map to another run: incomplete evidence reports nothing.
-  if (took.some((id) => !requests.has(id))) return [];
-  const ids = (id: string) => {
-    const { queuedMessageId, input = [] } = requests.get(id) ?? {};
-    return queuedMessageId ? [id, queuedSentId(queuedMessageId, input)] : [id];
-  };
-  return took.flatMap((id) => {
-    const original = requests.get(id)!.retryOfRequestId;
-    return original ? [...ids(id), ...ids(original)] : ids(id);
-  });
+  const [turn] = (await threadTurns(room, threadId)).turns;
+  return turn?.ended === null ? turn.ids : [];
 }
 
 // Idle is not success when the user stopped the run (#911). Only on a thread

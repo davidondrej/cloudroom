@@ -545,7 +545,8 @@ For user-level defaults across projects, create `AGENTS.md` in the bb data dir:
 <dataDir>/AGENTS.md
 ```
 
-For repo-specific guidance, create `.bb/AGENTS.md` at the workspace root:
+For repo-specific guidance in Local threads, create `.bb/AGENTS.md` at the
+workspace root (`.cloudroom/AGENTS.md` is read first when present):
 
 ```
 <workspace>/.bb/AGENTS.md
@@ -561,16 +562,19 @@ No agent loads `.bb/AGENTS.md` natively, and provider-native instruction files
 (`CLAUDE.md` for Claude Code, a repo-root `AGENTS.md` for Codex) remain
 provider-specific. bb reads the files above itself and injects them, so use them
 for guidance you want every bb thread to receive regardless of provider.
+Cloud threads never read the workspace file or workspace skills;
+run `room-cli guide agent-configuration` on the desktop for the files they use.
 
 ## Skills
 
 User-level skills live under `~/.cloudroom/skills/<name>/SKILL.md`, shared by
 every Cloudroom instance on the computer. Older versions kept them in
-`<dataDir>/skills`; the server moves them on start. Project skills live under
-`<workspace>/.bb/skills/<name>/SKILL.md` and override same-named user or plugin
-skills. Running plugins contribute another tier: `skills/<name>/SKILL.md`
-files in an installed plugin (relocatable via the manifest's `bb.skills` field)
-are imported while the plugin is loaded, subject to its agent configuration.
+`<dataDir>/skills`; the server moves them on start. Local project skills live
+under `<workspace>/.cloudroom/skills/<name>/SKILL.md` (or the older
+`.bb/skills/`) and override same-named user or plugin skills. Running plugins
+contribute another tier: `skills/<name>/SKILL.md` files in an installed plugin
+(relocatable via the manifest's `bb.skills` field) are imported while the
+plugin is loaded, subject to its agent configuration.
 Project and user skills override plugin skills by name. BB guide owns the
 four bundled core skills and can disable them together or individually.
 
@@ -1085,8 +1089,8 @@ bb plugin config provider-retry set maximumWait "24 hours"
 A pending retry is a queued row on the thread, not an in-process timer, so it
 survives a restart and shows its reason and time on the queue card above the
 composer — the one surface that narrates the wait. Inspect them with
-`bb provider-retry status`, cancel one on that card or with
-`bb provider-retry cancel <thread-id>` (stopping the thread also cancels it), or run
+`bb provider-retry status`, cancel one on that card, cancel all of a thread's with
+`bb provider-retry cancel <thread-id>` (stopping the thread also cancels them), or run
 `bb provider-retry retry <thread-id>` to send it now instead of waiting. Limits
 that do not reset on a clock — credit and spend-control exhaustion — schedule
 nothing, because waiting does not fix them.

@@ -219,6 +219,7 @@ export interface DesktopBrowserHostWindow {
   contentView: DesktopBrowserHostContentView;
   getContentBounds(): DesktopBrowserHostContentBounds;
   isDestroyed(): boolean;
+  isFocused?(): boolean;
   isMinimized?(): boolean;
   webContents: DesktopBrowserHostWebContents;
 }
@@ -724,6 +725,22 @@ export function createDesktopBrowserViewManager(
     webContents.on("page-title-updated", notifyAutomationTabs);
 
     webContents.on("focus", () => {
+      // macOS lets a hidden view become first responder, so the user's typing would land in
+      // another thread's hidden page (#3466). Hand it back after the native focus change ends,
+      // and only to a window that already has focus: never raise or activate one.
+      if (!entry.visible) {
+        setImmediate(() => {
+          if (
+            entries.get(key) === entry &&
+            !entry.visible &&
+            !hostWindow.isDestroyed() &&
+            hostWindow.isFocused?.() === true
+          ) {
+            args.focusHostWebContents(hostWindow.webContents.id);
+          }
+        });
+        return;
+      }
       if (entry.suppressNextFocusNotification) {
         entry.suppressNextFocusNotification = false;
         return;
@@ -1237,7 +1254,9 @@ export function createDesktopBrowserViewManager(
       destroyEntry(hostWindow, browserViewKey(hostWindow, tabId));
     },
     focus({ hostWindow, tabId }) {
-      withEntry({ hostWindow, tabId }, focusEntryWithoutNotifying);
+      withEntry({ hostWindow, tabId }, (entry) => {
+        if (entry.visible) focusEntryWithoutNotifying(entry);
+      });
     },
     navigate({ hostWindow, request }) {
       withEntry({ hostWindow, tabId: request.tabId }, (entry) => {

@@ -2189,6 +2189,8 @@ function interruptActiveThreads(
   const threadIds = args.threads.map((thread) => thread.threadId);
   const effectiveReason = args.cause ?? args.reason;
   const lifecycleEvent = lifecycleEventForInterruptedThread(effectiveReason);
+  const answered = new Set<string>();
+  const settled: Thread[] = [];
 
   deps.db.transaction(
     (tx) => {
@@ -2202,6 +2204,14 @@ function interruptActiveThreads(
       for (const thread of args.threads) {
         const state = stateByThreadId.get(thread.threadId);
         const activeTurnId = state?.activeTurnId ?? null;
+        // A stale `active` row runs nothing: failing it would retry finished work (#3460).
+        if (
+          activeTurnId === null &&
+          latestRequestAnswered(tx, thread.threadId)
+        ) {
+          answered.add(thread.threadId);
+          continue;
+        }
         const providerThreadId = state?.latestProviderThreadId ?? null;
         const failureMessage =
           threadCommandFailureMessageForInterruption(effectiveReason);
@@ -2255,14 +2265,27 @@ function interruptActiveThreads(
 
       appendThreadEventsInTransaction(tx, eventArgs);
       for (const thread of args.threads) {
-        applyLoggedThreadLifecycleEventInTransaction(
+        const outcome = applyLoggedThreadLifecycleEventInTransaction(
           { db: tx, hub: deps.hub, logger: deps.logger },
-          { event: lifecycleEvent, threadId: thread.threadId },
+          {
+            event: answered.has(thread.threadId)
+              ? { type: "run.succeeded" }
+              : lifecycleEvent,
+            threadId: thread.threadId,
+          },
         );
+        if (outcome.applied && answered.has(thread.threadId))
+          settled.push(outcome.thread);
       }
     },
     { behavior: "immediate" },
   );
+  for (const thread of settled)
+    deps.hub.notifyThread(
+      thread.id,
+      ["status-changed"],
+      buildThreadStatusChangeMetadata(deps, thread),
+    );
 
   deps.pendingInteractions.interruptPendingInteractionsForThreadIds({
     threadIds: results.map((result) => result.threadId),
@@ -2346,6 +2369,46 @@ export function countHostInterruptionsAfter(
         ),
       )
       .get()?.count ?? 0
+  );
+}
+
+/** The newest root turn started after the thread's latest request and ended as completed: that request got its
+ *  answer. Cloudroom's own `interrupted` end, a steer into an older turn, or a newer turn still running keeps the
+ *  retry (#3460). */
+function latestRequestAnswered(
+  db: DbQueryConnection,
+  threadId: string,
+): boolean {
+  const request = getLastStoredTurnRequestEvent(db, threadId);
+  if (request === null) return false;
+  const newest = db
+    .select({
+      sequence: events.sequence,
+      // Spelled out: Drizzle leaves a column in a select field unqualified, which the subquery would read as its own.
+      completed: sql<number>`EXISTS (
+        SELECT 1 FROM events AS completed
+        WHERE completed.thread_id = events.thread_id
+          AND completed.turn_id = events.turn_id
+          AND completed.type = 'turn/completed'
+          AND completed.parent_tool_call_id IS NULL
+          AND json_extract(completed.data, '$.status') = 'completed'
+      )`,
+    })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, threadId),
+        eq(events.type, "turn/started"),
+        isNull(events.parentToolCallId),
+      ),
+    )
+    .orderBy(desc(events.sequence))
+    .limit(1)
+    .get();
+  return (
+    newest !== undefined &&
+    newest.sequence > request.sequence &&
+    newest.completed === 1
   );
 }
 

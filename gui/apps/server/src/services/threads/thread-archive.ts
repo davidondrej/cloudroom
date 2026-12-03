@@ -1,3 +1,5 @@
+import Database from "better-sqlite3";
+import { join } from "node:path";
 import {
   cancelProviderEnvironmentCreation,
   sweepProviderEnvironment,
@@ -346,7 +348,17 @@ export function archiveThreadAndChildren(
 ): ArchiveThreadAndChildrenResult {
   const kept = args.includeLive
     ? new Set<string>()
-    : listKeptLiveThreads(deps, args.parentThread, new Set(args.liveThreadIds));
+    : listKeptLiveThreads(
+        deps,
+        args.parentThread,
+        new Set([
+          ...(args.liveThreadIds ?? []),
+          ...listThreadsAwaitingWake(
+            deps,
+            family.filter((thread) => thread.id !== args.parentThread.id),
+          ),
+        ]),
+      );
   const archivedThreadIds: string[] = [];
 
   // A kept thread keeps its side chats too. Check every target before the first write.
@@ -400,6 +412,44 @@ function listKeptLiveThreads(
   };
   for (const child of listNonDeletedChildThreads(deps.db, { parentThreadId: root.id })) walk(child, false);
   return kept;
+}
+
+/** Threads a one-time loop will prompt again (`room-cli wake`, `loop create --in/--at`, #3458). Archiving one pauses that
+ *  wake (docs/scopes/loops.md), so an agent's archive of a thread above it leaves it open, like a working child. The
+ *  Loops plugin keeps them in its own database, only read here. No database yet, or unreadable: none, as before. */
+function listThreadsAwaitingWake(
+  deps: Pick<AppDeps, "config" | "logger">,
+  threads: readonly Pick<Thread, "id">[],
+): string[] {
+  if (threads.length === 0) return [];
+  let loops: Database.Database;
+  try {
+    loops = new Database(
+      join(deps.config.dataDir, "plugins", "automations", "data.db"),
+      {
+        readonly: true,
+        fileMustExist: true,
+      },
+    );
+  } catch {
+    return [];
+  }
+  try {
+    return loops
+      .prepare(
+        "SELECT DISTINCT target_thread_id FROM automations WHERE enabled = 1 AND trigger_type = 'once' AND target_thread_id IN (SELECT value FROM json_each(?))",
+      )
+      .pluck()
+      .all(JSON.stringify(threads.map((thread) => thread.id))) as string[];
+  } catch (error) {
+    deps.logger.warn(
+      { error },
+      "Reading pending wakes failed; archiving as if none",
+    );
+    return [];
+  } finally {
+    loops.close();
+  }
 }
 
 function isLiveThread(

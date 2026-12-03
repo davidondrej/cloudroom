@@ -74,6 +74,7 @@ export interface HostHooks {
 export { createKeyedLock };
 export { TELEMETRY_ID_FILE_NAME } from "../system/telemetry.js";
 export { forgetSentMessage } from "../system/first-response-telemetry.js";
+export { defuseInstructions } from "../threads/custom-instructions.js";
 
 /** Threads made by importing old chats. They are not agents the user started (ADR 20261102-073449). */
 export const importedThreadIds = async (deps: Pick<AppDeps, "config">): Promise<string[]> => [

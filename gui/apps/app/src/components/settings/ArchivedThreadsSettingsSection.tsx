@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "react-router";
+import { Link } from "react-router";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
@@ -13,9 +13,10 @@ import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Pill } from "@cloudroom/shared-ui/pill";
-import { ThreadUnarchiveButton } from "@/components/thread/ThreadUnarchiveButton";
-import { appToast } from "@/components/ui/app-toast";
-import { useUnarchiveThread } from "@/hooks/mutations/thread-state-mutations";
+import {
+  ThreadUnarchiveButton,
+  useRestoreArchivedThread,
+} from "@/components/thread/ThreadUnarchiveButton";
 import {
   hasThreadSearchableQuery,
   useArchivedThreadCounts,
@@ -35,8 +36,6 @@ import { getThreadDisplayTitle } from "@/lib/thread-title";
 
 const ALL_PROJECTS = "all";
 const ARCHIVED_THREAD_SEARCH_LIMIT = 50;
-/** As long as the Archived toast's Undo, so there is time to click Open. */
-const RESTORED_TOAST_DURATION_MS = 8_000;
 
 const KIND_OPTIONS: ReadonlyArray<{
   label: string;
@@ -99,7 +98,6 @@ function threadCountLabel(count: number): string {
 }
 
 export function ArchivedThreadsSettingsSection() {
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState<ArchivedThreadsKindFilter>("all");
@@ -128,54 +126,7 @@ export function ArchivedThreadsSettingsSection() {
     ...(projectId === ALL_PROJECTS ? {} : { projectId }),
     ...(kind === "all" ? {} : { hasParent: kind === "child" }),
   });
-  const { mutateAsync: unarchive } = useUnarchiveThread();
-  // When each row was restored here. It hides at once, in the list and in search results alike, and every click keeps
-  // its own state. Archived again later (a newer archivedAt), the row shows again.
-  const [restoredAt, setRestoredAt] = useState<ReadonlyMap<string, number>>(
-    () => new Map(),
-  );
-  const restoreThread = (thread: ThreadListEntry) => {
-    const at = Date.now();
-    setRestoredAt((current) => new Map(current).set(thread.id, at));
-    // The threads archived with it come back with it, still under it, as the Archived toast's Undo does.
-    unarchive({ id: thread.id, withChildren: true }).then(
-      (result) => {
-        // An older server (this app viewing another computer's) names none.
-        const unarchivedThreadIds = result.unarchivedThreadIds ?? [thread.id];
-        const others = unarchivedThreadIds.length - 1;
-        if (others > 0)
-          setRestoredAt((current) => {
-            const next = new Map(current);
-            for (const id of unarchivedThreadIds) next.set(id, at);
-            return next;
-          });
-        appToast.success("Restored", {
-          compact: true,
-          duration: RESTORED_TOAST_DURATION_MS,
-          id: `thread-restored-${thread.id}`,
-          description:
-            getThreadDisplayTitle(thread) + (others > 0 ? ` +${others}` : ""),
-          action: {
-            label: "Open",
-            onClick: () =>
-              navigate(
-                getThreadRoutePath({
-                  projectId: thread.projectId,
-                  threadId: thread.id,
-                }),
-              ),
-          },
-        });
-      },
-      // The mutation shows the error; the row comes back.
-      () =>
-        setRestoredAt((current) => {
-          const next = new Map(current);
-          next.delete(thread.id);
-          return next;
-        }),
-    );
-  };
+  const { restore: restoreThread, restoredAt } = useRestoreArchivedThread();
 
   const projects = useMemo(() => {
     if (!sidebarNavigation.data) return [];

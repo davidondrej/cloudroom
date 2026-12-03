@@ -4,6 +4,7 @@ import { delimiter, dirname, isAbsolute, join, win32 } from "node:path";
 import { promisify } from "node:util";
 import { access, mkdir, rm, stat, writeFile } from "node:fs/promises";
 import {
+  bundledWindowsPython,
   gitShell,
   normalizeWindowsEnv,
   terminateWindowsProcessTrees,
@@ -582,6 +583,17 @@ export async function executeStoredScript(args: {
   if (roomPath !== null) {
     scriptEnv.ROOM_CLI = roomPath;
   }
+  // The same Python Local threads get from the host daemon, which finds it from this ROOM_CLI_DIR too (#3467).
+  // A ROOM_PYTHON the loop sets itself (any case on Windows) stays.
+  const cliDir = process.env.ROOM_CLI_DIR?.trim();
+  const python =
+    cliDir && isAbsolute(cliDir) ? bundledWindowsPython(cliDir) : undefined;
+  const hasPython = Object.keys(scriptEnv).some((key) =>
+    process.platform === "win32"
+      ? key.toUpperCase() === "ROOM_PYTHON"
+      : key === "ROOM_PYTHON",
+  );
+  if (python !== undefined && !hasPython) scriptEnv.ROOM_PYTHON = python;
   const cwd = scriptsRoot(args.pluginDataDir);
   await mkdir(cwd, { recursive: true });
   let shellWarning = "";

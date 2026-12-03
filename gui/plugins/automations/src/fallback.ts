@@ -15,7 +15,7 @@ type AgentExecution = Extract<AutomationExecution, { mode: "agent" }>;
 export type FallbackSdk = {
   system?: Pick<RoomPluginApi["sdk"]["system"], "usageLimits" | "providerStates">;
   cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
-    Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "status">>;
+    Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "snippets">>;
   threads: {
     get?(args: { threadId: string }): Promise<unknown>;
     stop?(args: { threadId: string }): Promise<unknown>;

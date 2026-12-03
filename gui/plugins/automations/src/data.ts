@@ -47,7 +47,7 @@ const AUTOMATION_RUN_COLUMNS = `id, automation_id AS automationId, run_mode AS r
   thread_id AS threadId, status, trigger, skip_reason AS skipReason,
   error, failure_kind AS failureKind, output, exit_code AS exitCode,
   idempotency_key AS idempotencyKey, scheduled_for AS scheduledFor,
-  started_at AS startedAt, finished_at AS finishedAt`;
+  started_at AS startedAt, finished_at AS finishedAt, sent_id AS sentId`;
 
 export type Db = Database.Database;
 
@@ -132,6 +132,8 @@ export interface AutomationRunRow {
   scheduledFor: number;
   startedAt: number;
   finishedAt: number | null;
+  /** Core's ID for the message a same-thread run sent (#1100). */
+  sentId: string | null;
 }
 
 type DecodedAutomationRow =
@@ -2114,7 +2116,7 @@ export function listReviewRuns(
        r.thread_id AS threadId, r.status, r.trigger, r.skip_reason AS skipReason,
        r.error, r.failure_kind AS failureKind, r.output, r.exit_code AS exitCode,
        r.idempotency_key AS idempotencyKey, r.scheduled_for AS scheduledFor,
-       r.started_at AS startedAt, r.finished_at AS finishedAt,
+       r.started_at AS startedAt, r.finished_at AS finishedAt, r.sent_id AS sentId,
        a.name, a.project_id AS projectId, a.target_thread_id AS targetThreadId
      FROM automation_runs r JOIN automations a ON a.id = r.automation_id
      WHERE r.started_at >= ? AND r.status != 'skipped'

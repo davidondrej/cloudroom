@@ -36,6 +36,12 @@ export const showLoopMarkAtom = createBooleanPreferenceAtom(
   true,
 );
 
+/** The sidebar footer's "Archived" line. This device only, on by default. */
+export const showSidebarArchivedAtom = createBooleanPreferenceAtom(
+  "room.sidebar.archived",
+  true,
+);
+
 export const expandedThreadIdsAtom = createSyncedPreferenceAtom(
   "sidebar.expandedThreads",
 );

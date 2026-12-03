@@ -69,6 +69,7 @@ import { CodeRendererSettings } from "@/components/settings/CodeRendererSettings
 import {
   CollapseSubagentsSetting,
   LoopMarkSetting,
+  SidebarArchivedSetting,
   SubagentBarSetting,
 } from "@/components/settings/CollapseSubagentsSetting";
 import { SidebarThreadListSetting } from "@/components/settings/SidebarThreadListSetting";
@@ -886,6 +887,7 @@ export function AppearanceSettingsSection({
         <SidebarNavigationSetting />
         <CollapseSubagentsSetting />
         <SubagentBarSetting />
+        <SidebarArchivedSetting />
         <HarnessIconsSetting />
         <CodeRendererSettings />
         <SettingsWithControl label="Theme">

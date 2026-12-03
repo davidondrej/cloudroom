@@ -233,24 +233,31 @@ function UsageGuard({ config, save }: Ready) {
   );
 }
 
-function Actions({ run, scan, busy, config, onClose }: Ready) {
+function Actions({ view, run, scan, reset, busy, resetting, config, onClose }: Ready) {
   const navigate = useRoomNavigate();
+  const openThread = (threadId: string | null) => {
+    onClose();
+    if (threadId) navigate.toThread(threadId);
+  };
   return (
-    <div className="flex flex-wrap gap-2">
-      <Quiet onClick={() => run("pingNow")} disabled={busy}>
-        Ping now
-      </Quiet>
-      <Quiet
-        onClick={() =>
-          scan((threadId) => {
-            onClose();
-            navigate.toThread(threadId);
-          })
-        }
-        disabled={busy || !config.learning}
+    <div className="space-y-2">
+      <div className="grid grid-cols-2 gap-2">
+        <Quiet onClick={() => run("pingNow", ({ threadId }) => openThread(threadId))} disabled={busy}>
+          Ping now
+        </Quiet>
+        <Quiet onClick={() => scan(openThread)} disabled={busy || !config.learning}>
+          Scan threads
+        </Quiet>
+      </div>
+      <button
+        type="button"
+        onClick={() => reset(openThread)}
+        disabled={busy || view.threadId === null}
+        className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-state-hover px-3 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-state-active hover:text-foreground disabled:cursor-default disabled:opacity-50"
       >
-        Scan threads
-      </Quiet>
+        <Icon name="RotateCcw" className={`size-3.5 ${resetting ? "animate-spin" : ""}`} />
+        {resetting ? "Resetting…" : "Reset chat"}
+      </button>
     </div>
   );
 }

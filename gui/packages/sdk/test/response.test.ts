@@ -3,6 +3,7 @@ import {
   RoomHttpError,
   createRequestTimeoutFetch,
   DEFAULT_ROOM_REQUEST_TIMEOUT_MS,
+  isRoomUnreachableError,
   readJsonResponse,
   readVoidResponse,
 } from "../src/http.js";
@@ -353,6 +354,39 @@ describe("readJsonResponse()", () => {
     await expect(
       readJsonResponse(Promise.reject(error)),
     ).rejects.toBeInstanceOf(RangeError);
+  });
+
+  it("tells a request Cloudroom never answered from one it answered (#3461)", async () => {
+    const http = (status: number) =>
+      new RoomHttpError({
+        body: null,
+        code: "thread_not_found",
+        message: "",
+        status,
+      });
+    const failed = (cause: unknown) => new TypeError("fetch failed", { cause });
+    const refused = await readJsonResponse(
+      Promise.reject(failed({ code: "ECONNREFUSED" })),
+    ).catch((e: unknown) => e);
+
+    expect(
+      isRoomUnreachableError(
+        failed(Object.assign(new Error("connect EPERM"), { code: "EPERM" })),
+      ),
+    ).toBe(true);
+    expect(isRoomUnreachableError(refused)).toBe(true);
+    expect(
+      isRoomUnreachableError(failed(new AggregateError([{ code: "EACCES" }]))),
+    ).toBe(true);
+    expect(
+      [502, 504].map((status) => isRoomUnreachableError(http(status))),
+    ).toEqual([true, true]);
+    expect(isRoomUnreachableError(http(404))).toBe(false);
+    expect(
+      isRoomUnreachableError(
+        new TypeError("Cannot read properties of undefined"),
+      ),
+    ).toBe(false);
   });
 });
 
