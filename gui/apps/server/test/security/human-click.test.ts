@@ -129,6 +129,131 @@ describe("human clicks (ADR 0260)", () => {
     });
   });
 
+  it("shows a community catalog plugin as not reviewed and pins the click to the commit shown", async () => {
+    const { app, harness, post, signed } = await start();
+    const catalogInstall = "/api/v1/plugin-catalog/install";
+    const resolvedSource = {
+      kind: "git" as const,
+      url: "https://github.com/someone/notes.git",
+      range: ">=0.1.0",
+      resolvedTag: "v0.3.0",
+      resolvedCommit: "c".repeat(40),
+    };
+    const listing = {
+      kind: "marketplace" as const,
+      entryId: "notes",
+      pluginId: "notes",
+      displayName: "Notes",
+      marketplace: "bb-community",
+      marketplaceDisplayName: "BB Community",
+      official: false,
+      author: {
+        name: "someone",
+        github: "someone",
+        url: "https://github.com/someone",
+      },
+      source: "git:https://github.com/someone/notes.git@semver:>=0.1.0",
+      resolvedSource,
+      compatible: true,
+      incompatibleReason: null,
+    };
+    const plan = vi
+      .spyOn(harness.pluginCatalogService, "installPlan")
+      .mockResolvedValue(listing);
+    const installed = vi
+      .spyOn(harness.pluginCatalogService, "install")
+      .mockResolvedValue({ id: "notes" } as InstalledPlugin);
+
+    const asked = await post(catalogInstall, {}, { entryId: "notes" });
+    expect(asked.status).toBe(403);
+    const { requestId } = (await asked.json()) as { requestId: string };
+    expect(
+      await (await app.request("/api/v1/human-clicks")).json(),
+    ).toMatchObject({
+      requests: [
+        {
+          id: requestId,
+          rows: [
+            { label: "plugin", value: "Notes" },
+            { label: "catalog entry", value: "notes" },
+            { label: "marketplace", value: "BB Community (bb-community)" },
+            // Cloudroom's own catalog lists any GitHub repo tagged cloudroom-plugin, with no review.
+            {
+              label: "reviewed",
+              value: "no: anyone can list a plugin in this catalog",
+            },
+            { label: "author", value: "someone" },
+            {
+              label: "repository",
+              value: "https://github.com/someone/notes.git",
+            },
+            { label: "ref", value: ">=0.1.0" },
+            { label: "tag", value: "v0.3.0" },
+            { label: "commit", value: "c".repeat(40) },
+          ],
+        },
+      ],
+    });
+    expect(installed).not.toHaveBeenCalled();
+
+    expect(
+      (await signed(`/api/v1/human-clicks/${requestId}/approve`)).status,
+    ).toBe(200);
+    expect(installed).toHaveBeenCalledWith({
+      entryId: "notes",
+      marketplace: "bb-community",
+      confirmedSource: resolvedSource,
+    });
+
+    // A source that can't be resolved has no commit to approve, so it is never shown.
+    plan.mockResolvedValue({
+      ...listing,
+      resolvedSource: {
+        kind: "git",
+        url: "https://github.com/someone/notes.git",
+        range: ">=0.1.0",
+        unresolvedReason: "no release runs on this Cloudroom",
+      },
+    });
+    const unresolved = await post(catalogInstall, {}, { entryId: "notes" });
+    expect(unresolved.status).toBe(422);
+    expect(await unresolved.json()).toMatchObject({
+      error: expect.stringContaining("no release runs on this Cloudroom"),
+    });
+    expect(installed).toHaveBeenCalledTimes(1);
+  });
+
+  it("counts requests still being checked toward the five that may wait", async () => {
+    const { harness, post } = await start();
+    let release = (): void => {};
+    const checking = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Checking a catalog install downloads its release, so a burst of asks must not start a download each.
+    const plan = vi
+      .spyOn(harness.pluginCatalogService, "installPlan")
+      .mockImplementation(async () => {
+        await checking;
+        throw new Error("unknown plugin catalog entry");
+      });
+    const ask = () =>
+      post("/api/v1/plugin-catalog/install", {}, { entryId: "notes" });
+
+    const held = Array.from({ length: 5 }, ask);
+    await vi.waitFor(() => expect(plan).toHaveBeenCalledTimes(5));
+    const extra = await ask();
+    expect(extra.status).toBe(403);
+    expect(await extra.json()).toMatchObject({
+      message: expect.stringContaining("Too many requests"),
+    });
+    expect(plan).toHaveBeenCalledTimes(5);
+
+    release();
+    for (const response of await Promise.all(held)) {
+      expect(response.status).toBe(422);
+    }
+  });
+
   it("installs a registry skill only after a person approves the entry shown", async () => {
     const { app, post, signed, signer } = await start();
     // skills.sh answers for whichever entry is asked for.

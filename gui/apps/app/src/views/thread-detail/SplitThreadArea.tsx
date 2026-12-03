@@ -31,6 +31,7 @@ import {
   dimInactiveSplitsAtom,
   maximizedPaneIdAtom,
   splitLayoutAtom,
+  warmDirectorThreadAtom,
 } from "@/lib/split-layout/atoms";
 import {
   computePaneRects,
@@ -259,49 +260,85 @@ function updateKeptSinglePaneThreads(
   activeThread: { projectId: string; threadId: string } | null,
   clearAll: boolean,
   nextSeq: number,
+  pinnedThread: { projectId: string; threadId: string } | null = null,
 ): readonly KeptSinglePaneThread[] {
-  if (clearAll) {
-    return current.length === 0 ? current : [];
-  }
-  if (activeThread === null) {
-    return current;
-  }
-  const existingIndex = current.findIndex(
-    (entry) => entry.threadId === activeThread.threadId,
+  if (clearAll) return current.length === 0 ? current : [];
+  const pinnedId = pinnedThread?.threadId ?? null;
+  let next: readonly KeptSinglePaneThread[] = current.filter(
+    (e) =>
+      e.lastUsedSeq !== 0 ||
+      e.threadId === pinnedId ||
+      e.threadId === activeThread?.threadId,
   );
+  if (next.length === current.length) next = current;
+  if (pinnedThread) {
+    const pinIndex = next.findIndex((e) => e.threadId === pinnedId);
+    if (pinIndex === -1) {
+      next = [...next, { ...pinnedThread, lastUsedSeq: 0 }];
+    } else if (
+      next[pinIndex]!.lastUsedSeq !== 0 ||
+      next[pinIndex]!.projectId !== pinnedThread.projectId
+    ) {
+      const updated = [...next];
+      updated[pinIndex] = { ...pinnedThread, lastUsedSeq: 0 };
+      next = updated;
+    }
+  }
+  const trimLru = (list: readonly KeptSinglePaneThread[]) => {
+    let result = list;
+    for (;;) {
+      let lruCount = 0;
+      let evictIndex = -1;
+      for (let i = 0; i < result.length; i += 1) {
+        const entry = result[i]!;
+        if (entry.threadId === pinnedId) continue;
+        lruCount += 1;
+        if (
+          entry.threadId !== activeThread?.threadId &&
+          (evictIndex === -1 ||
+            entry.lastUsedSeq < result[evictIndex]!.lastUsedSeq)
+        ) {
+          evictIndex = i;
+        }
+      }
+      if (lruCount <= SINGLE_PANE_KEEP_ALIVE_LIMIT || evictIndex === -1) {
+        return result;
+      }
+      result = result.filter((_, i) => i !== evictIndex);
+    }
+  };
+  if (activeThread === null) return trimLru(next);
+  const existingIndex = next.findIndex((e) => e.threadId === activeThread.threadId);
   if (existingIndex !== -1) {
-    const existing = current[existingIndex]!;
+    const existing = next[existingIndex]!;
+    const isPinned = existing.threadId === pinnedId;
     if (
       existing.projectId === activeThread.projectId &&
-      current.every((entry) => entry.lastUsedSeq <= existing.lastUsedSeq)
+      (isPinned || next.every((e) => e.lastUsedSeq <= existing.lastUsedSeq))
     ) {
-      return current;
+      return trimLru(next);
     }
-    const next = [...current];
-    next[existingIndex] = {
-      projectId: activeThread.projectId,
-      threadId: activeThread.threadId,
-      lastUsedSeq: nextSeq,
-    };
-    return next;
+    const updated = [...next];
+    updated[existingIndex] = { ...activeThread, lastUsedSeq: isPinned ? 0 : nextSeq };
+    return trimLru(updated);
   }
-  const inserted: KeptSinglePaneThread = {
-    projectId: activeThread.projectId,
-    threadId: activeThread.threadId,
-    lastUsedSeq: nextSeq,
+  const inserted = {
+    ...activeThread,
+    lastUsedSeq: activeThread.threadId === pinnedId ? 0 : nextSeq,
   };
-  if (current.length < SINGLE_PANE_KEEP_ALIVE_LIMIT) {
-    return [...current, inserted];
-  }
-  let lruIndex = 0;
-  for (let index = 1; index < current.length; index += 1) {
-    if (current[index]!.lastUsedSeq < current[lruIndex]!.lastUsedSeq) {
-      lruIndex = index;
+  let lruCount = 0;
+  let lruIndex = -1;
+  for (let i = 0; i < next.length; i += 1) {
+    if (next[i]!.threadId === pinnedId) continue;
+    lruCount += 1;
+    if (lruIndex === -1 || next[i]!.lastUsedSeq < next[lruIndex]!.lastUsedSeq) {
+      lruIndex = i;
     }
   }
-  const next = [...current];
-  next[lruIndex] = inserted;
-  return next;
+  if (lruCount < SINGLE_PANE_KEEP_ALIVE_LIMIT) return [...next, inserted];
+  const updated = [...next];
+  updated[lruIndex] = inserted;
+  return trimLru(updated);
 }
 
 export function SplitThreadArea(props: SplitThreadAreaProps = {}) {
@@ -319,6 +356,9 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
   const store = useStore();
   const [storedLayout, setLayout] = useAtom(splitLayoutAtom);
   const dimsInactiveSplits = useAtomValue(dimInactiveSplitsAtom);
+  const [warmDirectorThread, setWarmDirectorThread] = useAtom(
+    warmDirectorThreadAtom,
+  );
   const [maximizedPaneId, setMaximizedPaneIdAtom] =
     useAtom(maximizedPaneIdAtom);
   const secondaryPanelRegistry = useMemo(
@@ -389,20 +429,27 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
     singlePaneActiveThread,
     clearKeptPool,
     keptPool.seq + 1,
+    clearKeptPool ? null : warmDirectorThread,
   );
   if (nextKeptEntries !== keptPool.entries) {
     setKeptPool({ seq: keptPool.seq + 1, entries: nextKeptEntries });
   }
-  const evictKeptThread = useCallback((staleThreadId: string) => {
-    setKeptPool((current) => {
-      const filtered = current.entries.filter(
-        (entry) => entry.threadId !== staleThreadId,
+  const evictKeptThread = useCallback(
+    (staleThreadId: string) => {
+      setWarmDirectorThread((current) =>
+        current?.threadId === staleThreadId ? null : current,
       );
-      return filtered.length === current.entries.length
-        ? current
-        : { ...current, entries: filtered };
-    });
-  }, []);
+      setKeptPool((current) => {
+        const filtered = current.entries.filter(
+          (entry) => entry.threadId !== staleThreadId,
+        );
+        return filtered.length === current.entries.length
+          ? current
+          : { ...current, entries: filtered };
+      });
+    },
+    [setWarmDirectorThread],
+  );
   const isSplitActive = splitWorkspaceActive && panes.length > 1;
   const maximizedPane =
     layout !== null && maximizedPaneId !== null

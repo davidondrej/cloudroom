@@ -424,6 +424,32 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     });
   });
 
+  it("imports a Codex chat whose only user lines are setup context, keeping its replies (#3345)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "import-codex-replies-"));
+    const codexDir = join(root, "codex", "sessions");
+    await mkdir(codexDir, { recursive: true });
+    for (const [name, value] of [["PI_CODING_AGENT_DIR", "pi"], ["HERMES_HOME", "hermes"], ["CLAUDE_CONFIG_DIR", "claude"], ["CODEX_HOME", "codex"], ["T3CODE_HOME", "t3"]]) {
+      vi.stubEnv(name!, join(root, value!));
+    }
+    const id = "0199a000-0000-7000-8000-00000000000f";
+    const message = (role: string, text: string) => ({ type: "response_item", payload: { type: "message", role, content: [{ type: "input_text", text }] } });
+    await writeFile(join(codexDir, `rollout-2026-10-01T10-00-00-${id}.jsonl`), [
+      { type: "session_meta", payload: { id, cwd: root, source: "vscode", originator: "Codex Desktop" } },
+      { type: "event_msg", payload: { type: "task_started" } },
+      { type: "turn_context", payload: { model: "gpt-test" } },
+      message("user", "<user_instructions>\nSetup\n</user_instructions>"),
+      message("user", "<environment_context>\n  <cwd>/project</cwd>\n</environment_context>"),
+      ...[1, 2, 3, 4, 5, 6, 7, 8].map((n) => message("assistant", `Reply ${n}`)),
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-replies" });
+      expect((await listNativeSessions(harness.deps)).map((session) => session.id)).toEqual([id]);
+      const result = await importAll(harness, host.id, [{ harness: "codex", id }]);
+      expect(result.skipped).toEqual([]);
+      expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ role: "agent", text: `Reply ${n}` })));
+    });
+  }, 60_000);
+
   it("ignores null Claude message content parts", async () => {
     const root = await mkdtemp(join(tmpdir(), "import-claude-null-"));
     const project = join(root, "project");
@@ -692,6 +718,9 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     await withTestHarness(async (harness) => {
       const hostId = seedHostSession(harness.deps, { id: "host-import-dates" }).host.id;
       expect((await listNativeSessions(harness.deps)).map(({ id }) => id)).toEqual(["chat-3", "chat-2", "chat-1"]);
+      // `room-cli import --id` (#1071): an unknown ID or a chat it would skip imports nothing, so chat-3 still imports below.
+      await writeFile(join(root, "claude", "projects", "p", "chat-gone.jsonl"), JSON.stringify({ type: "user", cwd: join(root, "gone"), timestamp: at(1, 0), message: { role: "user", content: "Gone" } }));
+      await expect(importNativeSessions(harness.deps, hostId, ["chat-3", "nope", "chat-gone"].map((id) => ({ harness: "claude-code" as const, id })), undefined, true)).rejects.toThrow(/nope: Not found.*chat-gone: Its folder no longer exists/);
       const result = await importAll(harness, hostId, [3, 2, 1, 1].map((month) => ({ harness: "claude-code", id: `chat-${month}` })));
       const threads = () => result.imported.map(({ threadId }) => getThread(harness.deps.db, threadId)!);
       expect(threads().map((thread) => [thread.title, thread.createdAt, thread.latestAttentionAt])).toEqual([3, 2, 1].map((month) => [`Chat ${month}`, Date.parse(at(month, 0)), Date.parse(at(month, 5))]));

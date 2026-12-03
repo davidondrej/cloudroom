@@ -523,7 +523,7 @@ describe("telemetry service", () => {
       });
       telemetry.capture({
         name: "harness_switched",
-        properties: { execution: "local", from: "acp-acme-internal", to: "acp-opencode", resend: false },
+        properties: { execution: "local", from: "acp-acme-internal", to: "acp-opencode", resend: false, outcome: "ok" },
       });
       telemetry.capture({
         name: "first_response",

@@ -797,6 +797,104 @@ describe("plugin install flows", () => {
       );
     });
 
+    it("resolves a catalog range to the release its install picks, and installs that commit once confirmed", async () => {
+      const repoDir = join(workDir, "repo-catalog-compatible");
+      await writePluginFixture(repoDir, {
+        name: "bb-plugin-catalog-compatible",
+      });
+      await initGitRepo(repoDir);
+      const compatible = await commitAll(repoDir, "1.0.0");
+      await git(repoDir, ["tag", "v1.0.0"]);
+      await writePluginFixture(repoDir, {
+        name: "bb-plugin-catalog-compatible",
+        pluginSdkRange: ">=99.0.0",
+      });
+      await commitAll(repoDir, "2.0.0 needs a newer plugin SDK");
+      await git(repoDir, ["tag", "v2.0.0"]);
+      const listing = {
+        marketplace: "bb-community",
+        entryId: "catalog-compatible",
+        pluginId: "catalog-compatible",
+        source: `git:${repoDir}@semver:>=0.1.0`,
+        selection: ROOT_PLUGIN_SOURCE_SELECTION,
+      };
+
+      // The newest tag can't run here, so the plan shows what the install will pick: v1.0.0, not v2.0.0.
+      await expect(service.resolveCatalogGitSource(listing)).resolves.toEqual({
+        outcome: "resolved",
+        commit: compatible,
+        tag: "v1.0.0",
+      });
+      const probed = materializationCount;
+      expect(probed).toBe(2);
+
+      const entry = await service.installCatalogPlugin({
+        ...listing,
+        expectedGitCommit: compatible,
+      });
+      expect(entry).toMatchObject({
+        id: "catalog-compatible",
+        status: "running",
+      });
+      expect(
+        getInstalledPluginRegistration(db, "catalog-compatible"),
+      ).toMatchObject({
+        sourceGitResolvedTag: "v1.0.0",
+        gitResolvedCommit: compatible,
+      });
+      // The install reuses the plan's checks of both releases and downloads only the one it installs.
+      expect(materializationCount).toBe(probed + 1);
+    });
+
+    it("reports a catalog git source no release of which can run here", async () => {
+      const repoDir = join(workDir, "repo-catalog-none-compatible");
+      await writePluginFixture(repoDir, {
+        name: "bb-plugin-none-compatible",
+        pluginSdkRange: ">=99.0.0",
+      });
+      await initGitRepo(repoDir);
+      await commitAll(repoDir, "needs a newer plugin SDK");
+      await git(repoDir, ["tag", "v1.0.0"]);
+
+      await expect(
+        service.resolveCatalogGitSource({
+          marketplace: "bb-community",
+          entryId: "none-compatible",
+          pluginId: "none-compatible",
+          source: `git:${repoDir}@semver:>=0.1.0`,
+          selection: ROOT_PLUGIN_SOURCE_SELECTION,
+        }),
+      ).resolves.toMatchObject({
+        outcome: "unavailable",
+        detail: expect.stringContaining(">=99.0.0"),
+      });
+    });
+
+    it("refuses a catalog listing that names an abbreviated commit", async () => {
+      const repoDir = join(workDir, "repo-catalog-short-commit");
+      await writePluginFixture(repoDir, { name: "bb-plugin-short-commit" });
+      await initGitRepo(repoDir);
+      const sha = await commitAll(repoDir, "init");
+      const plan = (ref: string) =>
+        service.resolveCatalogGitSource({
+          marketplace: "acme-plugins",
+          entryId: "short-commit",
+          pluginId: "short-commit",
+          source: `git:${repoDir}@ref:${ref}`,
+          selection: ROOT_PLUGIN_SOURCE_SELECTION,
+        });
+
+      // Another commit could share the short id, so a person could approve one release and get another.
+      await expect(plan(sha.slice(0, 7))).resolves.toMatchObject({
+        outcome: "unavailable",
+        detail: expect.stringContaining("full 40-character commit"),
+      });
+      await expect(plan(sha)).resolves.toEqual({
+        outcome: "resolved",
+        commit: sha,
+      });
+    });
+
     it("refuses a git plugin that shadows a builtin after materialization", async () => {
       const repoDir = join(workDir, "repo-connect");
       await writePluginFixture(repoDir, { name: "bb-plugin-connect" });

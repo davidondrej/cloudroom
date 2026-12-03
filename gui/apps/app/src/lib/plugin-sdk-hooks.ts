@@ -6,9 +6,10 @@ import {
   useRef,
   useSyncExternalStore,
 } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { matchPath, useLocation, useNavigate } from "react-router";
 import type { PromptTextMention } from "@cloudroom/domain";
+import type { ThreadResponse } from "@cloudroom/server-contract";
 import type {
   RoomContext,
   RoomNavigate,
@@ -70,7 +71,14 @@ import {
 import { useRouteState } from "@/hooks/useRouteState";
 import { useServerConnectionState } from "@/hooks/useServerConnectionState";
 import { wsManager } from "@/lib/ws";
-import { pluginSdkSettingsQueryKey } from "@/hooks/queries/query-keys";
+import {
+  pluginSdkSettingsQueryKey,
+  threadQueryKey,
+} from "@/hooks/queries/query-keys";
+import {
+  findSidebarNavigationThreadPlaceholder,
+  getCachedThreadListPlaceholder,
+} from "@/hooks/cache-owners/query-cache";
 import { useAppNavigationHost } from "@/lib/app-navigation-host";
 import { useOptionalQuickCreateProject } from "@/hooks/useQuickCreateProject";
 import { normalizeExperimentalFileOpenOptions } from "@/lib/live-file-navigation";
@@ -307,6 +315,7 @@ export function useRoomNavigate(): RoomNavigate {
   const location = useLocation();
   const openThreadPanelHandler = usePluginThreadPanelOpenHandler();
   const navigate = useNavigate();
+  const queryClient = useContext(QueryClientContext);
   const appNavigation = useAppNavigationHost();
   const setRootComposeProjectId = useSetRootComposeProjectId();
   // A ref: the controller is a new object on every provider render, and navigate must keep its identity.
@@ -316,17 +325,36 @@ export function useRoomNavigate(): RoomNavigate {
     quickCreateProjectRef.current = quickCreateProject;
   });
   const toThread = useCallback(
-    (threadId: string) => {
+    (threadId: string, options?: { split?: boolean; replace?: boolean }) => {
+      const navOptions = options?.replace ? { replace: true } : undefined;
+      const cached =
+        queryClient?.getQueryData<ThreadResponse>(threadQueryKey(threadId)) ??
+        (queryClient
+          ? (getCachedThreadListPlaceholder(queryClient, threadId) ??
+            findSidebarNavigationThreadPlaceholder(queryClient, threadId))
+          : undefined);
+      if (cached) {
+        void navigate(
+          getThreadRoutePath({ projectId: cached.projectId, threadId }),
+          navOptions,
+        );
+        return;
+      }
       void sdk.threads
         .get({ threadId })
-        .then((thread) =>
-          navigate(
+        .then((thread) => {
+          queryClient?.setQueryData<ThreadResponse>(
+            threadQueryKey(thread.id),
+            (previous) => previous ?? thread,
+          );
+          return navigate(
             getThreadRoutePath({ projectId: thread.projectId, threadId }),
-          ),
-        )
-        .catch(() => navigate(`/threads/${threadId}`));
+            navOptions,
+          );
+        })
+        .catch(() => navigate(`/threads/${threadId}`, navOptions));
     },
-    [navigate],
+    [navigate, queryClient],
   );
   const toProject = useCallback(
     (projectId: string) => {

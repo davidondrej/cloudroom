@@ -1,9 +1,11 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
-import type {
-  RoomPluginApi,
-  PluginCliContext,
-  PluginCliResult,
+import {
+  PLUGIN_CLI_OUTPUT_MAX_BYTES,
+  type RoomPluginApi,
+  type PluginCliContext,
+  type PluginCliOutputLimitError,
+  type PluginCliResult,
 } from "@cloudroom/plugin-sdk";
 import { looksLikePath, permissionModeRank } from "@cloudroom/domain";
 import { z } from "zod";
@@ -35,6 +37,8 @@ import {
 import {
   AUTOMATION_SCRIPT_TIMEOUT_DEFAULT_MS,
   DEFAULT_LOOP_PRIORITY,
+  INTERVAL_SECONDS_MAX,
+  INTERVAL_SECONDS_MIN,
   MAX_LOOP_AGENTS,
   automationScriptInterpreterSchema,
   permissionModeSchema,
@@ -42,6 +46,7 @@ import {
   serviceTierSchema,
 } from "./rpc-types.js";
 import { interpreterForPath } from "./script-files.js";
+import { signedOut } from "./run.js";
 
 const DURATION_PATTERN =
   /^(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/iu;
@@ -132,42 +137,140 @@ function parseRunAt(value: string): number {
   return runAt;
 }
 
-function parseRunIn(value: string): number {
-  const match = DURATION_PATTERN.exec(value.trim());
+function parseDurationSeconds(value: string, flagName: string): number {
+  const trimmed = value.trim();
+  const match = DURATION_PATTERN.exec(trimmed);
   if (!match) {
     throw new Error(
-      BARE_NUMBER.test(value.trim())
-        ? `--in ${noUnit(value.trim(), "--in 24h")}`
-        : "--in must be a duration like 5m, 2h, or 24h.",
+      BARE_NUMBER.test(trimmed)
+        ? `${flagName} ${noUnit(trimmed, flagName === "--every" ? "--every 5s" : `${flagName} 24h`)}`
+        : flagName === "--every"
+          ? "--every must be a duration like 5s, 30s, 5m, or 2h."
+          : `${flagName} must be a duration like 5m, 2h, or 24h.`,
     );
   }
   const amount = Number.parseInt(match[1] ?? "", 10);
-  if (amount <= 0) throw new Error("--in must be greater than zero.");
+  if (amount <= 0) throw new Error(`${flagName} must be greater than zero.`);
   const unit = (match[2] ?? "").toLowerCase();
   const multiplier = unit.startsWith("s")
-    ? 1_000
+    ? 1
     : unit.startsWith("m")
-      ? 60_000
+      ? 60
       : unit.startsWith("h")
-        ? 60 * 60_000
-        : 24 * 60 * 60_000;
-  return Date.now() + amount * multiplier;
+        ? 3_600
+        : 86_400;
+  return amount * multiplier;
+}
+
+function parseDurationMs(value: string, flagName: string): number {
+  return parseDurationSeconds(value, flagName) * 1_000;
+}
+
+function parseRunIn(value: string): number {
+  return Date.now() + parseDurationSeconds(value, "--in") * 1_000;
+}
+
+function parseEverySeconds(value: string): number {
+  const seconds = parseDurationSeconds(value, "--every");
+  if (seconds < INTERVAL_SECONDS_MIN || seconds > INTERVAL_SECONDS_MAX) {
+    throw new Error(
+      `--every must be between ${INTERVAL_SECONDS_MIN}s and 24h (e.g. 5s, 30s, 5m).`,
+    );
+  }
+  return seconds;
+}
+
+const BRANCH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+const DEFAULT_BACKOFF_MAX_MS = 24 * 60 * 60_000;
+
+function formatDurationShort(ms: number): string {
+  if (ms % 86_400_000 === 0) return `${ms / 86_400_000}d`;
+  if (ms % 3_600_000 === 0) return `${ms / 3_600_000}h`;
+  return `${Math.round(ms / 60_000)}m`;
+}
+
+function parseLoopControls(args: ParsedArgs): {
+  ifChanged?: { branch?: string } | null;
+  backoff?: { maxMs: number } | null;
+} {
+  const hasIfChanged = args.flags.has("if-changed");
+  const hasNoIfChanged = boolFlag(args, "no-if-changed");
+  if (hasIfChanged && hasNoIfChanged) {
+    throw new Error("Use --if-changed or --no-if-changed, not both.");
+  }
+  let ifChanged: { branch?: string } | null | undefined;
+  if (hasNoIfChanged) {
+    ifChanged = null;
+  } else if (hasIfChanged) {
+    const raw = args.flags.get("if-changed");
+    if (typeof raw === "string" && raw.trim()) {
+      const branch = raw.trim();
+      if (
+        !BRANCH_RE.test(branch) ||
+        branch.startsWith("-") ||
+        branch.includes("..") ||
+        branch.endsWith("/") ||
+        branch.endsWith(".lock")
+      ) {
+        throw new Error("Invalid branch name for --if-changed.");
+      }
+      ifChanged = { branch };
+    } else {
+      ifChanged = {};
+    }
+  }
+  const hasBackoff = args.flags.has("backoff");
+  const hasNoBackoff = boolFlag(args, "no-backoff");
+  const rawMax = optionalFlag(args, "max-interval");
+  if (hasNoBackoff && (hasBackoff || rawMax !== undefined)) {
+    throw new Error("Use --backoff/--max-interval or --no-backoff, not both.");
+  }
+  let backoff: { maxMs: number } | null | undefined;
+  if (hasNoBackoff) {
+    backoff = null;
+  } else if (hasBackoff || rawMax !== undefined) {
+    backoff = {
+      maxMs: rawMax !== undefined ? parseDurationMs(rawMax, "--max-interval") : DEFAULT_BACKOFF_MAX_MS,
+    };
+  }
+  return {
+    ...(ifChanged !== undefined ? { ifChanged } : {}),
+    ...(backoff !== undefined ? { backoff } : {}),
+  };
+}
+
+function cloudControls(args: ParsedArgs): {
+  if_changed?: string | boolean | null;
+  backoff?: boolean | null;
+  max_interval?: string;
+} {
+  const { ifChanged, backoff } = parseLoopControls(args);
+  const rawMax = optionalFlag(args, "max-interval");
+  return {
+    ...(ifChanged !== undefined
+      ? { if_changed: ifChanged === null ? null : (ifChanged.branch ?? true) }
+      : {}),
+    ...(backoff !== undefined ? { backoff: backoff === null ? null : true } : {}),
+    ...(rawMax !== undefined ? { max_interval: rawMax } : {}),
+  };
 }
 
 function buildTrigger(args: ParsedArgs): CreateAutomationInput["trigger"] {
   const cron = flag(args, "cron");
+  const every = flag(args, "every");
   const at = flag(args, "at");
   const runIn = flag(args, "in");
   const webhook = boolFlag(args, "webhook");
   const triggerFlags = [
     cron !== undefined,
+    every !== undefined,
     at !== undefined,
     runIn !== undefined,
     webhook,
   ].filter(Boolean).length;
   if (triggerFlags !== 1) {
     throw new Error(
-      "Provide exactly one trigger flag: --cron, --at, --in, or --webhook.",
+      "Provide exactly one trigger flag: --cron, --every, --at, --in, or --webhook.",
     );
   }
   if (webhook) {
@@ -184,11 +287,14 @@ function buildTrigger(args: ParsedArgs): CreateAutomationInput["trigger"] {
   if (flag(args, "timezone") !== undefined) {
     throw new Error("--timezone is only used with --cron.");
   }
+  if (every !== undefined) {
+    return { triggerType: "interval", intervalSeconds: parseEverySeconds(every) };
+  }
   if (at !== undefined) return { triggerType: "once", runAt: parseRunAt(at) };
   if (runIn !== undefined)
     return { triggerType: "once", runAt: parseRunIn(runIn) };
   throw new Error(
-    "Provide exactly one trigger flag: --cron, --at, --in, or --webhook.",
+    "Provide exactly one trigger flag: --cron, --every, --at, --in, or --webhook.",
   );
 }
 
@@ -283,7 +389,7 @@ async function applyTemplate(
   );
   const agent = ownAgent || defaults === null ? template : defaults;
   const mode = defaults?.permissionMode ?? "full";
-  const scheduled = ["cron", "at", "in", "webhook"].some((name) =>
+  const scheduled = ["cron", "every", "at", "in", "webhook"].some((name) =>
     args.flags.has(name),
   );
   const sameThread =
@@ -782,6 +888,7 @@ async function buildExecution(
     const serviceTier = flag(args, "service-tier");
     const parsedServiceTier =
       serviceTier === undefined ? undefined : parseServiceTier(serviceTier);
+    const controls = parseLoopControls(args);
     return {
       execution: {
         mode: "agent",
@@ -804,6 +911,8 @@ async function buildExecution(
         ),
         environment,
         ...(targetThreadId ? { targetThreadId } : {}),
+        ...(controls.ifChanged ? { ifChanged: controls.ifChanged } : {}),
+        ...(controls.backoff ? { backoff: controls.backoff } : {}),
       },
     };
   }
@@ -817,7 +926,12 @@ async function buildExecution(
     args.flags.has("target-thread") ||
     args.flags.has("environment") ||
     args.flags.has("new-environment") ||
-    args.flags.has("base-branch")
+    args.flags.has("base-branch") ||
+    args.flags.has("if-changed") ||
+    args.flags.has("no-if-changed") ||
+    args.flags.has("backoff") ||
+    args.flags.has("max-interval") ||
+    args.flags.has("no-backoff")
   ) {
     throw new Error("Script loops do not accept agent execution flags.");
   }
@@ -886,11 +1000,19 @@ async function buildAgentExecutionUpdate(
     "environment",
     "new-environment",
     "base-branch",
+    "if-changed",
+    "no-if-changed",
+    "backoff",
+    "max-interval",
+    "no-backoff",
   ] as const;
   if (!agentOptionNames.some((name) => args.flags.has(name))) return undefined;
 
   validateAgentTargetOptions(args);
   const update: AgentExecutionUpdate = {};
+  const controls = parseLoopControls(args);
+  if (controls.ifChanged !== undefined) update.ifChanged = controls.ifChanged;
+  if (controls.backoff !== undefined) update.backoff = controls.backoff;
   const agents = parseAgents(args);
   if (agents) update.agents = agents;
   if (args.flags.has("prompt")) update.prompt = requireFlag(args, "prompt");
@@ -946,6 +1068,7 @@ async function buildUpdateRequest(
   Object.assign(request, parsePriority(args));
   if (
     flag(args, "cron") !== undefined ||
+    flag(args, "every") !== undefined ||
     flag(args, "timezone") !== undefined ||
     flag(args, "at") !== undefined ||
     flag(args, "in") !== undefined
@@ -1007,10 +1130,19 @@ function formatTimestamp(value: number | null): string {
   return value === null ? "-" : new Date(value).toLocaleString();
 }
 
+function formatIntervalShort(seconds: number): string {
+  if (seconds % 3_600 === 0) return `every ${seconds / 3_600}h`;
+  if (seconds % 60 === 0) return `every ${seconds / 60}m`;
+  return `every ${seconds}s`;
+}
+
 function formatAutomationTrigger(automation: AutomationResponse): string {
   if (automation.trigger.triggerType === "webhook") return "on webhook";
   if (automation.trigger.triggerType === "once") {
     return `once at ${formatTimestamp(automation.trigger.runAt)}`;
+  }
+  if (automation.trigger.triggerType === "interval") {
+    return formatIntervalShort(automation.trigger.intervalSeconds);
   }
   return `${automation.trigger.cron} (${automation.trigger.timezone})`;
 }
@@ -1063,6 +1195,16 @@ function printAutomation(
       `  Permission: ${automation.execution.permissionMode}`,
       `  Target:    ${automation.execution.targetThreadId ?? "new thread each run"}`,
     );
+    if (automation.execution.ifChanged) {
+      lines.push(
+        `  If changed: ${automation.execution.ifChanged.branch ?? "default branch"}`,
+      );
+    }
+    if (automation.execution.backoff) {
+      lines.push(
+        `  Backoff:   up to ${formatDurationShort(automation.execution.backoff.maxMs)}${automation.execution.backoff.streak ? ` (quiet streak: ${automation.execution.backoff.streak})` : ""}`,
+      );
+    }
   }
   if (automation.lastError) lines.push(`  Error:     ${automation.lastError}`);
   lines.push("");
@@ -1199,8 +1341,8 @@ function printRunTable(runs: AutomationRunResponse[]): string {
 function helpText(): string {
   return `Loop commands (room-cli automation is the same command)
 
-room-cli loop list --project <id>          Also lists the Cloud loops whose thread is in that project
-room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
+room-cli loop list --project <id> [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project
+room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
 room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time (same as loop wake)
 room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Cloud on paid plans, Local by default on Free; the template fills in the rest
 room-cli loop templates                    Ready-made loops, with their priority, schedule, and agent
@@ -1214,7 +1356,7 @@ room-cli loop delete <loopId> --project <id> --yes
 room-cli loop hook <loopId> --project <id>   Replace a webhook loop's secret URL
 room-cli loop review [--all]                List what loops did in the last 7 days (threads they started, script output, failures)
 room-cli loop review mark <itemId...> [--undo]
-room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]...   Inside a loop run: record what it did and why (reason up to 500 characters; up to 10 actions of up to 200)
+room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]... [--next 15m|24h]   Inside a loop run: record what it did and why (optional --next overrides only the next run on scheduled loops)
 room-cli loop scan-progress --data JSON   Inside a Workflow or Cyber scan: save its progress for the progress card
 room-cli loop settings [--stop-at-limit on|off] [--fallback on|off]   Cloud loops wait while their agent is at its plan limit; loops at a Claude or Codex limit switch to the other (both on by default)
 
@@ -1232,7 +1374,7 @@ A --webhook loop, Local or Cloud, runs when its secret URL gets a POST: create p
 the requests that arrived as data. Cloud runs start within seconds; this Mac checks for Local ones about once a minute,
 and they wait while it is off. A Local webhook loop made here starts paused: a person turns it on in Loops.
 A URL takes up to 64 KB a request, but a Cloud run reads only up to its first 16 KB, less with a long prompt: send bigger reports as a link or in parts.
-room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--priority 1-4] [--secrets <KEY,.env|none|all>]
+room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--priority 1-4] [--secrets <KEY,.env|none|all>]
 room-cli loop create --cloud --project <id> --name <name> --cron <expr> --timezone <tz> --script-file <path> --jev <questions.json> (--act-file <path> | --act <inline>) [--secrets ...]
 A Jev loop runs no agent (paid plans; a few Cloud Credits per thousand items). Its script prints items, one per line,
 JSON objects best. Jev, a fast decision model, answers the --jev questions for each item: {"id": {"type": "noul" |
@@ -1249,7 +1391,7 @@ Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts on
 room-cli loop list --cloud [--thread <cloudThreadId>]   All Cloud loops, in every project
 room-cli loop show|pause|resume|run|hook <cloudLoopId>
 room-cli loop runs <cloudLoopId> [--limit <count>]   What each run did, from its loop report
-room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--secrets <KEY,.env|none|all>]
+room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--secrets <KEY,.env|none|all>]
   (--target-thread, --environment, and --new-environment are Local only: a Cloud loop can't move)
 room-cli loop delete <cloudLoopId> --yes
 `;
@@ -1269,9 +1411,15 @@ function isCloudCommand(args: ParsedArgs): boolean {
 const JEV_FLAGS = ["jev", "act", "act-file"];
 
 function cloudSchedule(args: ParsedArgs): { cron: string | null; timezone?: string; run_at: string | null } | null {
+  if (args.flags.has("every")) {
+    throw new Error("--every is only supported on Local loops for now. Use --cron for Cloud loops.");
+  }
   if (!["cron", "at", "in"].some((name) => args.flags.has(name))) return null;
   const trigger = buildTrigger(args);
   if (trigger.triggerType === "webhook") throw new Error("A webhook loop has no schedule.");
+  if (trigger.triggerType === "interval") {
+    throw new Error("--every is only supported on Local loops for now. Use --cron for Cloud loops.");
+  }
   return trigger.triggerType === "schedule"
     ? { cron: trigger.cron, timezone: trigger.timezone, run_at: null }
     : { cron: null, run_at: new Date(trigger.runAt).toISOString() };
@@ -1304,17 +1452,101 @@ function printCloudAutomation(a: CloudAutomation): string {
   const agent = a.agents?.length ? `\n  Agents (take turns, next: run ${a.runs % a.agents.length + 1}): ${a.agents.map(one).join("  ⇄  ")}` : a.jev_action ? "" : a.agent ? `\n  Agent: ${one(a.agent)}` : "";
   const secrets = a.new_thread && a.secrets !== undefined ? `\n  Secrets: ${a.secrets === null ? "all API keys and .env files" : a.secrets.join(", ") || "none"}` : "";
   const env = a.environment_id ? `\n  Environment: ${a.environment_id}` : "";
-  return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${env}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
+  const controls = [
+    ...(a.if_changed ? [`if-changed: ${a.if_changed === true ? "default branch" : a.if_changed}`] : []),
+    ...(a.backoff ? [`backoff: up to ${formatDurationShort(a.backoff.max_ms)}${a.backoff.streak ? ` (streak ${a.backoff.streak})` : ""}`] : []),
+  ];
+  const controlLine = controls.length ? `\n  Controls: ${controls.join(" · ")}` : "";
+  return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${env}${controlLine}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
 }
 
-async function projectCloudAutomations(room: Pick<RoomPluginApi, "sdk">, projectId: string): Promise<CloudAutomation[]> {
+async function projectCloudAutomations(room: Pick<RoomPluginApi, "sdk">, projectId: string, strict = false): Promise<CloudAutomation[]> {
   const { automations = [] } = await room.sdk.cloudroom.automations({ action: "list" });
-  const threadIds = [...new Set(automations.map((a) => a.thread_id))];
+  const threadIds = [...new Set(automations.filter((a) => a.thread_id !== projectId).map((a) => a.thread_id))];
   const projects = new Map(await Promise.all(threadIds.map(async (threadId) => {
-    const thread = await room.sdk.threads.get({ threadId }).catch(() => null);
+    const thread = await room.sdk.threads.get({ threadId }).catch((error: unknown) => {
+      // A thread this computer doesn't know isn't in the project. Strict (paged) lists fail on any other error.
+      if (strict && (error as { status?: unknown } | null)?.status !== 404) throw error;
+      return null;
+    });
     return [threadId, thread && "projectId" in thread ? thread.projectId : null] as const;
   })));
   return automations.filter((a) => a.thread_id === projectId || projects.get(a.thread_id) === projectId);
+}
+
+/** `loop list --project`: Local loops, newest first, then the project's Cloud loops. --limit and --offset page through
+ *  them, and a page too big for one CLI reply fails with the biggest --limit that fits at that offset (#2857). */
+async function runListCommand(
+  room: Pick<RoomPluginApi, "sdk">,
+  service: Pick<AutomationService, "list">,
+  args: ParsedArgs,
+  jsonError: boolean,
+): Promise<PluginCliResult> {
+  const projectId = requireFlag(args, "project");
+  const result = service.list({ projectId });
+  const paged = args.flags.has("limit") || args.flags.has("offset");
+  const cloud = await projectCloudAutomations(room, projectId, paged).then(
+    (automations) => ({ automations, error: "" }),
+    (error: unknown) => ({
+      automations: [],
+      error: `Cloud loops unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+    }),
+  );
+  const json = boolFlag(args, "json");
+  const offset = Number(flag(args, "offset") ?? 0);
+  if (!Number.isInteger(offset) || offset < 0) throw new Error("--offset must be 0 or a positive integer.");
+  const end = offset + parseLimit(args, Infinity);
+  // Same shape as the host's own output-limit error, which picks JSON only for a literal --json.
+  const fail = (error: { code: string; message: string }): PluginCliResult =>
+    jsonError ? { exitCode: 1, stdout: JSON.stringify({ error }) } : { exitCode: 1, stderr: error.message };
+  // An empty page would look like the end of the list, so a page that needs Cloud loops fails and can be retried.
+  // Signed out, there are no Cloud loops to wait for, so the page just shows the Local ones.
+  if (cloud.error && end > result.length && paged && !(await signedOut(room.sdk))) {
+    return fail({ code: "cloud_loops_unavailable", message: `${cloud.error.trim()}. Retry this page.` });
+  }
+  const render = (stop: number): PluginCliResult => {
+    const local = result.slice(offset, stop);
+    const cloudPage = cloud.automations.slice(Math.max(0, offset - result.length), Math.max(0, stop - result.length));
+    const text =
+      (local.length === 0 ? "" : printAutomationTable(local)) +
+      (cloudPage.length === 0 ? "" : `Cloud loops\n${cloudPage.map(printCloudAutomation).join("")}`);
+    return {
+      exitCode: 0,
+      stdout:
+        optionalJson(args, [...local, ...cloudPage.map((automation) => ({ ...automation, cloud: true }))]) ??
+        (text || (cloud.error ? "No Local loops found\n" : "No loops found\n")),
+      ...(cloud.error ? { stderr: cloud.error } : {}),
+    };
+  };
+  // Counted like the host's output limit: stdout plus stderr, in UTF-8 bytes.
+  const sizes = (page: PluginCliResult): [number, number] => [Buffer.byteLength(page.stdout ?? ""), Buffer.byteLength(page.stderr ?? "")];
+  const fits = (page: PluginCliResult) => sizes(page)[0] + sizes(page)[1] <= PLUGIN_CLI_OUTPUT_MAX_BYTES;
+  const page = render(end);
+  // Even an empty page is too big (a huge Cloud warning): the host's own error says so.
+  if (fits(page) || !fits(render(offset))) return page;
+  let fit = 0;
+  let over = Math.min(end, result.length + cloud.automations.length) - offset;
+  while (over - fit > 1) {
+    const mid = Math.floor((fit + over) / 2);
+    if (fits(render(offset + mid))) fit = mid;
+    else over = mid;
+  }
+  const [stdoutBytes, stderrBytes] = sizes(page);
+  const totalBytes = stdoutBytes + stderrBytes;
+  const big = result[offset] ?? cloud.automations[offset - result.length]!;
+  const next =
+    fit > 0
+      ? `Page it: room-cli loop list --project ${projectId}${json ? " --json" : ""} --limit ${fit} --offset ${offset}, then go on from --offset ${offset + fit}.`
+      : `Loop ${big.id} alone is too big for one page. Read it with room-cli loop show ${big.id}${offset < result.length ? ` --project ${projectId}` : ""}, then go on from --offset ${offset + 1}.`;
+  const error: PluginCliOutputLimitError = {
+    code: "plugin_cli_output_too_large",
+    message: `The loop list is ${totalBytes} bytes, over the ${PLUGIN_CLI_OUTPUT_MAX_BYTES}-byte CLI limit. ${next}`,
+    maxBytes: PLUGIN_CLI_OUTPUT_MAX_BYTES,
+    stdoutBytes,
+    stderrBytes,
+    totalBytes,
+  };
+  return fail(error);
 }
 
 /** The agent a fresh-thread cloud loop runs, when --provider, --model, or --reasoning picks one, or the agents that take
@@ -1404,7 +1636,7 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     if (!schedule) throw new Error("Provide exactly one trigger flag: --cron, --at, --in, or --webhook.");
     const jev = await cloudJev(room, args, ctx, true);
     return one({ action: "create", ...(thread ? { thread } : { project }), name: requireFlag(args, "name"), prompt: jev.prompt ?? requireFlag(args, "prompt"), ...(jev.jev_action === undefined ? {} : { jev_action: jev.jev_action }), ...schedule, enabled: !boolFlag(args, "disabled"),
-      ...(boolFlag(args, "new-thread") ? { new_thread: true } : boolFlag(args, "same-thread") ? { new_thread: false } : {}), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudEnv(args) }, "created");
+      ...(boolFlag(args, "new-thread") ? { new_thread: true } : boolFlag(args, "same-thread") ? { new_thread: false } : {}), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudEnv(args), ...cloudControls(args) }, "created");
   }
   if (args.command === "update") {
     // A Cloud loop can't move to another thread or environment (#2361): refuse before any request, never claim it moved.
@@ -1413,7 +1645,7 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     // Nor can it switch between re-prompting a thread and fresh threads (#3392): refuse, never report success.
     const mode = ["same-thread", "new-thread"].find((name) => args.flags.has(name));
     if (mode) throw new Error(`--${mode} works only with create: a Cloud loop's thread mode can't change after it's made. "room-cli loop create --cloud ... --${mode}" makes a new loop with that mode.`);
-    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudEnv(args) };
+    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudEnv(args), ...cloudControls(args) };
     return one({ action: "update", id: requireId(), ...fields }, "updated");
   }
   if (args.command === "pause" || args.command === "resume") return one({ action: "update", id: requireId(), enabled: args.command === "resume" }, args.command === "pause" ? "paused" : "resumed");
@@ -1551,14 +1783,22 @@ async function runReportCommand(
 ): Promise<PluginCliResult> {
   if (!ctx.threadId) throw new Error("Run room-cli loop report from inside a loop run's thread.");
   const actions = argv.flatMap((arg, index) => (arg === "--action" && argv[index + 1] !== undefined ? [argv[index + 1]!] : []));
-  await service.report({
+  const nextFlag = optionalFlag(args, "next");
+  const nextMs = nextFlag !== undefined ? parseDurationMs(nextFlag, "--next") : undefined;
+  const result = await service.report({
     threadId: ctx.threadId,
     outcome: requireFlag(args, "outcome"),
     confidence: requireFlag(args, "confidence"),
     reason: requireFlag(args, "reason"),
     actions,
+    ...(nextMs !== undefined ? { nextMs } : {}),
   });
-  return { exitCode: 0, stdout: optionalJson(args, { reported: true }) ?? "Loop run reported\n" };
+  return {
+    exitCode: 0,
+    stdout:
+      optionalJson(args, result) ??
+      `Loop run reported${result.nextRunAt ? ` (next run: ${formatTimestamp(result.nextRunAt)})` : ""}\n`,
+  };
 }
 
 const WAKE_USAGE =
@@ -1616,7 +1856,7 @@ export function registerAutomationCli(args: {
       {
         name: "list",
         summary: "List a project's Local and Cloud loops",
-        usage: "room-cli loop list --project <id> [--json]",
+        usage: "room-cli loop list --project <id> [--limit <count>] [--offset <n>] [--json]",
       },
       {
         name: "create",
@@ -1683,7 +1923,7 @@ export function registerAutomationCli(args: {
         name: "report",
         summary: "Inside a loop run: record what it did, why, and how sure it was",
         usage:
-          'room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason "..." [--action "..."]...',
+          'room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason "..." [--action "..."]... [--next 15m|24h]',
       },
       {
         name: "scan-progress",
@@ -1748,31 +1988,7 @@ export function registerAutomationCli(args: {
         if (command === "review") return await runReviewCommand(service, parsed);
         if (command === "report") return await runReportCommand(service, argv, parsed, ctx);
         if (command === "scan-progress") return await runScanProgressCommand(bb, parsed, ctx, trackScan);
-        if (command === "list") {
-          const projectId = requireFlag(parsed, "project");
-          const result = service.list({ projectId });
-          const cloud = await projectCloudAutomations(bb, projectId).then(
-            (automations) => ({ automations, error: "" }),
-            (error: unknown) => ({
-              automations: [],
-              error: `Cloud loops unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
-            }),
-          );
-          const json = optionalJson(parsed, [
-            ...result,
-            ...cloud.automations.map((automation) => ({ ...automation, cloud: true })),
-          ]);
-          const text =
-            (result.length === 0 ? "" : printAutomationTable(result)) +
-            (cloud.automations.length === 0
-              ? ""
-              : `Cloud loops\n${cloud.automations.map(printCloudAutomation).join("")}`);
-          return {
-            exitCode: 0,
-            stdout: json ?? (text || (cloud.error ? "No Local loops found\n" : "No loops found\n")),
-            ...(cloud.error ? { stderr: cloud.error } : {}),
-          };
-        }
+        if (command === "list") return await runListCommand(bb, service, parsed, argv.includes("--json"));
         if (command === "create") {
           const projectId = requireFlag(parsed, "project");
           const { execution, scriptSource } = await buildExecution(

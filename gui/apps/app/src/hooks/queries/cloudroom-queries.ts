@@ -1,4 +1,4 @@
-import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { COMPUTER_TITLE, deriveProjectNameFromPath, reasoningLevelSchema, serviceTierSchema, type ReasoningLevel, type Thread } from "@cloudroom/domain";
 import type { CloudroomStatus, MacAccessLevel, NativeSession, RepoSuggestion, SessionImportResult } from "@cloudroom/sdk/browser";
@@ -208,6 +208,9 @@ export const cloudroomConnectionQuery = { queryKey: ["cloudroom-connection"], qu
 export function useCloudroomConnection(enabled = true) {
   return useQuery({ ...cloudroomConnectionQuery, enabled, refetchInterval: 10000 });
 }
+/** The Cloud status right now, for code that asks at one moment instead of watching. Always fresh: a copy up to 10
+ *  seconds old could miss a region block or the cloud queue. */
+export const fetchCloudroomConnection = (queryClient: QueryClient) => queryClient.fetchQuery({ ...cloudroomConnectionQuery, staleTime: 0 });
 
 const macAgentsResponseSchema = z.object({
   agents: z.array(z.string()),

@@ -39,6 +39,7 @@ import {
   slowSandbox,
   STALE_REWAKES,
   staleSandboxAddress,
+  startFailure,
   unreachableSandbox,
   unsentWork,
   WEBSITE_CHILD,
@@ -47,7 +48,7 @@ import {
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
-import { forgetSentMessage } from "./host-bridge.js";
+import { forgetSentMessage, resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { baseBranch, binding, bindings, command, commands, openBinding, projectCopyProgress, saveBinding, saveCommandState, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
@@ -371,7 +372,7 @@ export class CloudDelivery {
         return null;
       }
       if (harness === "acp-antigravity" && !fork) {
-        const failure = await this.lifecycle.startFailure(client, started.sessionId, true);
+        const failure = await startFailure(client, started.sessionId, true);
         if (failure) {
           // Core stored a terminal receipt for this start. Retry with a fresh ID, preserving the first prompt.
           saveBinding(this.rt.host.db, threadId, { startRequestId: randomUUID() });
@@ -544,9 +545,18 @@ export class CloudDelivery {
       const text = context ? `${enriched.text}\n\n${context}` : enriched.text;
       const content = context && Array.isArray(enriched.content) ? [...enriched.content, { type: "text", text: `\n${context}` }] : enriched.content;
       const options = { ...(capabilities.structured_prompt && content !== undefined ? { content: content as never } : {}), ...(attachments.length ? { attachments: attachments as never } : {}), ...(parsed.service_tier ? { service_tier: parsed.service_tier } : {}) };
+      const autoCompactWindow =
+        capabilities.auto_compact_window && harness === "claude-code" && !fork
+          ? await resolveClaudeAutoCompactWindowForCloud(
+              threadId,
+              this.rt.host.getThread(threadId)?.projectId,
+              saved.model,
+              (message, error, meta) => this.rt.host.warn(message, error, meta),
+            )
+          : undefined;
       return fork
         ? client.rewind(sessionId, `fork_${threadId}`, fork.before, fork.last_turn_id, { request_id: pending.id, text, ...(parsed.reasoning ? { reasoning: parsed.reasoning } : {}), ...options }, true)
-        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}) }, signal));
+        : hedge((signal) => client.prompt(sessionId, pending.id, text, parsed.reasoning, { ...options, ...(autoCompactWindow === undefined ? {} : { auto_compact_window: autoCompactWindow }), ...(parsed.sender_thread_id ? { sender: parsed.sender_thread_id } : {}) }, signal));
     }
     if (pending.command === "edit") {
       const parsed = z.object({
@@ -578,7 +588,7 @@ export class CloudDelivery {
         if (error instanceof CloudroomError && error.status === 404 && !error.code && !this.rt.modelSwitchers.has(key)) {
           const takes = await this.messaging.switchesModels(saved.coreUrl, harness, () => this.rt.capabilities(client, null, { models: false })).catch(() => null);
           if (takes === false) {
-            this.messaging.keepModel(threadId, pending);
+            this.messaging.keepModel(threadId, pending, error);
             return null;
           }
         }
@@ -635,7 +645,7 @@ export class CloudDelivery {
       void this.deliver(threadId).catch(() => {});
       return "return";
     }
-    if (pending.command === "model") { this.messaging.keepModel(threadId, pending); return "continue"; }
+    if (pending.command === "model") { this.messaging.keepModel(threadId, pending, error); return "continue"; }
     if (pending.command === "cancel") {
       // A refused queue delete fails its own request, never the thread. Unless the agent already runs the
       // message, one Core never confirmed is deleted here all the same: a refusal must not get it sent.

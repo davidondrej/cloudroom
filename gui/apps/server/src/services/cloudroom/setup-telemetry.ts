@@ -7,7 +7,7 @@ import { stripTextGitUrlCredentials } from "@cloudroom/domain";
 import { execPortableFile, findCliExecutable, type KnownCli } from "@cloudroom/process-utils";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import type { AppDeps } from "../../types.js";
-import { TELEMETRY_ID_FILE_NAME, type TelemetryValue } from "../system/telemetry.js";
+import { TELEMETRY_ID_FILE_NAME, type TelemetryExecution, type TelemetryValue } from "../system/telemetry.js";
 import { claudeAuthStatus, claudeBinary } from "./claude-token.js";
 import { macAccess } from "./previews.js";
 import type { SandboxDirectory } from "./sandboxes.js";
@@ -108,6 +108,15 @@ function scrubPaths(text: string): string {
     // One segment from the root is a slash command, like Claude's `/login`. A worktree under a dot folder
     // (`~/.gui-cloudroom/.../worktrees/`, `~/.codex/worktrees/`) holds a project, so it is never a tool folder.
     .replace(PATH, path => !WORKTREE.test(path) && (TOOL_PATH.test(path) || /^\/[^/\\]+$/.test(path)) ? path : "<path>");
+}
+
+/** A Cloud session's in-place model pick (`harness_switched` with `in_session`), with its error scrubbed. */
+export function captureModelSwitch(
+  telemetry: AppDeps["telemetry"] | undefined,
+  details: { execution: TelemetryExecution; provider: string; outcome: "ok" | "failed"; step: string | null; code: string | null; ms: number; message: string | null },
+): void {
+  const { execution, provider, outcome, step, code, ms, message } = details;
+  telemetry?.capture({ name: "harness_switched", properties: { execution, from: provider, to: provider, resend: false, outcome, in_session: true, step, code, ms, error_message: scrub(message) } });
 }
 
 /** Drops tokens, keys, credentials, emails, URL queries, long random strings, and every path outside tool and system

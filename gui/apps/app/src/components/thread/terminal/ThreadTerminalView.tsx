@@ -48,6 +48,7 @@ import {
   requestTerminalLinkOpen,
   routeTerminalLinks,
   type TerminalLinkTarget,
+  wrappedUrlLinks,
 } from "./terminal-links";
 
 export const TERMINAL_FONT_FAMILY =
@@ -927,7 +928,7 @@ export function ThreadTerminalView({
           linkHandlers,
         ),
         routeTerminalLinks(
-          new UrlRegexProvider(terminal),
+          wrappedUrlLinks(terminal, UrlRegexProvider),
           "detected-url",
           linkHandlers,
         ),

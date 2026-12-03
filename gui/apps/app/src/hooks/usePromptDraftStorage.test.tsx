@@ -145,6 +145,29 @@ describe("usePromptDraftStorage", () => {
     warn.mockRestore();
   });
 
+  it("keeps working in memory when the window denies storage access", () => {
+    const scope = uniqueScope();
+    const denied = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("Access is denied for this document.", "SecurityError");
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const { result } = renderHook(() => ({
+        draft: usePromptDraftStorage(scope),
+        failed: useFailedPromptMessages(getPromptDraftAccessor(scope).storageKey),
+      }));
+      expect(result.current.draft.text).toBe("");
+      act(() => result.current.draft.setDraft({ text: "typed", mentions: [], attachments: [] }));
+      expect(result.current.draft.text).toBe("typed");
+      act(() => result.current.draft.clear());
+      expect(result.current.draft.text).toBe("");
+      expect(result.current.failed.count).toBe(0);
+    } finally {
+      denied.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("flushes a deferred write when the page is hidden", () => {
     vi.useFakeTimers();
     const scope = uniqueScope();

@@ -452,7 +452,7 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             })?;
         handle.set_live_model(model);
     }
-    let mut settings = json!({"fastMode":false,"effortLevel":null});
+    let mut settings = json!({"fastMode":false,"effortLevel":null,"autoCompactWindow":null});
     if let Some(reasoning) = input["reasoning"].as_str().or(handle.reasoning.as_deref()) {
         settings["effortLevel"] = if reasoning == "none" {
             Value::Null
@@ -460,9 +460,24 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
             json!(reasoning)
         };
     }
+    let auto_compact_window = input["auto_compact_window"].as_u64();
+    if let Some(window) = auto_compact_window {
+        settings["autoCompactWindow"] = json!(window);
+    }
     handle
         .call("apply_flag_settings", json!({"settings":settings}))
         .await?;
+    if handle.note_auto_compact_window(auto_compact_window) {
+        let model = handle.live_model();
+        match auto_compact_window {
+            Some(window) => {
+                eprintln!("Claude autoCompactWindow={window} (model={model}, request={request})")
+            }
+            None => eprintln!(
+                "Claude autoCompactWindow=default (cleared, model={model}, request={request})"
+            ),
+        }
+    }
     // Attachments staged by Workspace go as notes Claude opens with its Read tool, as Local's Claude does. Read
     // shrinks each photo, so an accepted batch never has to fit one 16 MiB native frame as base64 (#1122).
     let images = (input["content"].as_array().into_iter().flatten())

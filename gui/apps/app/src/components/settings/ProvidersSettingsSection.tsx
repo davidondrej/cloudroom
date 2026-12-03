@@ -700,7 +700,22 @@ function ProviderMenu({
               <Icon name="UserRound" /> Accounts…
             </DropdownMenuItem>
           ) : null}
-          {onMakeDefault || hasAccounts ? <DropdownMenuSeparator /> : null}
+          {provider.pluginId ? (
+            <DropdownMenuItem
+              onSelect={() =>
+                navigate(
+                  getPluginConfigurationRoutePath({
+                    pluginId: provider.pluginId,
+                  }),
+                )
+              }
+            >
+              <Icon name="Settings" /> Settings…
+            </DropdownMenuItem>
+          ) : null}
+          {onMakeDefault || hasAccounts || provider.pluginId ? (
+            <DropdownMenuSeparator />
+          ) : null}
           {isAntigravityCloud ? (
             <>
               <DropdownMenuItem
@@ -1282,7 +1297,7 @@ export function ProvidersSettingsSection({
   return (
     <SettingsSection
       title="Harness"
-      description="Your agents: logins, versions, updates, the default, and their order in the model picker. Provider-specific settings are in the tabs above."
+      description="Your agents: logins, versions, updates, the default, and their order in the model picker."
     >
       {providersQuery.isPending ? (
         <p className="text-sm text-muted-foreground">Loading providers…</p>

@@ -537,6 +537,8 @@ pub struct Handle {
     baseline: Arc<Mutex<Option<String>>>,
     /// The model Claude runs now: its launch model, then each one a prompt switched it to (`set_model`).
     live_model: Arc<Mutex<String>>,
+    /// Last `autoCompactWindow` applied to Claude via `apply_flag_settings`, to log only changes.
+    auto_compact_window: Arc<Mutex<Option<u64>>>,
     /// ACP agent capabilities from `initialize`; empty for other harnesses.
     acp: Arc<Mutex<Value>>,
     /// The ACP session's latest config options (model, effort); only fx and Antigravity keep them.
@@ -830,6 +832,7 @@ impl Handle {
                 reasoning: resume.as_ref().and_then(|saved| saved.reasoning.clone()),
                 baseline: Arc::new(Mutex::new(None)),
                 live_model,
+                auto_compact_window: Arc::new(Mutex::new(None)),
                 acp: Arc::new(Mutex::new(Value::Null)),
                 acp_config: Arc::new(Mutex::new(Value::Null)),
                 rpc_timeout: config.rpc_timeout,
@@ -867,6 +870,14 @@ impl Handle {
     }
     pub(super) fn set_live_model(&self, model: &str) {
         *self.live_model.lock().unwrap() = model.to_owned();
+    }
+    pub(super) fn note_auto_compact_window(&self, window: Option<u64>) -> bool {
+        let mut current = self.auto_compact_window.lock().unwrap();
+        if *current == window {
+            return false;
+        }
+        *current = window;
+        true
     }
 
     pub fn pid(&self) -> u32 {

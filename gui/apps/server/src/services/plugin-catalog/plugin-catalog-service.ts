@@ -42,12 +42,7 @@ import {
   type PluginManifest,
 } from "../plugins/manifest.js";
 import type { PluginService } from "../plugins/plugin-service.js";
-import {
-  evaluateCompatibility,
-  listGitSemverTags,
-  resolveGitRef,
-  selectGitSemverTag,
-} from "../plugins/update-resolver.js";
+import { evaluateCompatibility } from "../plugins/update-resolver.js";
 import { fetchMarketplaceIcons } from "./marketplace-icons.js";
 import {
   fetchMarketplaceStats,
@@ -152,7 +147,10 @@ export function createPluginCatalogService(deps: {
   dataDir: string;
   plugins: Pick<
     PluginService,
-    "installOfficialPlugin" | "installCatalogPlugin" | "resolveCatalogNpmSource"
+    | "installOfficialPlugin"
+    | "installCatalogPlugin"
+    | "resolveCatalogNpmSource"
+    | "resolveCatalogGitSource"
   >;
   bundledPlugins?: readonly BundledPluginRegistration[];
   fetch?: MarketplaceFetch;
@@ -446,7 +444,6 @@ export function createPluginCatalogService(deps: {
     collections: readonly PluginCatalogCollectionMembership[];
   }): Promise<PluginCatalogSearchResult | null> {
     const { entry, row, catalog } = args;
-    const official = isReservedMarketplace(row.name);
     const bundled = bundledRegistration(entry);
     const manifest =
       bundled === undefined ? null : await entryManifest(bundled);
@@ -500,7 +497,8 @@ export function createPluginCatalogService(deps: {
         marketplaceName: row.name,
         displayName: catalog.displayName,
       }),
-      official,
+      // Only plugins that ship inside Cloudroom count as reviewed, never a marketplace listing.
+      official: bundled !== undefined,
       author: entryAuthor(entry),
       installed:
         args.installedEntryIds.has(catalogEntryKey(row.name, entryId)) ||
@@ -781,30 +779,30 @@ export function createPluginCatalogService(deps: {
     );
   }
 
+  // The install's own resolver, so the commit a person confirms is the one installed: a range lands on its newest
+  // release that runs on this Cloudroom, not just its newest tag.
   async function resolveGitEntrySource(
+    row: PluginMarketplaceRow,
+    entry: MarketplaceEntry,
     git: Extract<MarketplaceEntry["source"], { git: unknown }>["git"],
   ): Promise<PluginCatalogResolvedSource> {
     const base = gitSourceView(git);
+    const { source, selection } = resolvedEntrySource(entry);
     try {
-      if ("ref" in git) {
-        const resolved = await resolveGitRef({ url: git.url, ref: git.ref });
-        return resolved.outcome === "resolved"
-          ? { ...base, resolvedCommit: resolved.commit }
-          : { ...base, unresolvedReason: resolved.detail };
-      }
-      const tagPrefix = git.tagPrefix ?? "";
-      const tags = await listGitSemverTags({ url: git.url, tagPrefix });
-      const selected = selectGitSemverTag({ tags, range: git.range });
-      return selected === null
+      const resolved = await deps.plugins.resolveCatalogGitSource({
+        marketplace: row.name,
+        entryId: entry.id,
+        pluginId: entry.id,
+        source,
+        selection,
+      });
+      return resolved.outcome === "resolved"
         ? {
             ...base,
-            unresolvedReason: `no release tag of ${git.url} matches ${git.range}`,
+            ...(resolved.tag === undefined ? {} : { resolvedTag: resolved.tag }),
+            resolvedCommit: resolved.commit,
           }
-        : {
-            ...base,
-            resolvedTag: selected.tag,
-            resolvedCommit: selected.commit,
-          };
+        : { ...base, unresolvedReason: resolved.detail };
     } catch (error) {
       return { ...base, unresolvedReason: marketplaceErrorMessage(error) };
     }
@@ -842,20 +840,14 @@ export function createPluginCatalogService(deps: {
   }
 
   async function resolvedEntrySourceView(
+    row: PluginMarketplaceRow,
     entry: MarketplaceEntry,
-    official: boolean,
   ): Promise<PluginCatalogResolvedSource> {
     if ("bundled" in entry.source) {
       throw new Error("a bundled marketplace entry has no remote source");
     }
-    if ("npm" in entry.source) {
-      const npm = entry.source.npm;
-      if (official) return npmSourceView(npm);
-      return resolveNpmEntrySource(npm);
-    }
-    const git = entry.source.git;
-    if (official) return gitSourceView(git);
-    return resolveGitEntrySource(git);
+    if ("npm" in entry.source) return resolveNpmEntrySource(entry.source.npm);
+    return resolveGitEntrySource(row, entry, entry.source.git);
   }
 
   type ConfirmedEntryBinding =
@@ -865,7 +857,7 @@ export function createPluginCatalogService(deps: {
   async function installMarketplaceEntry(
     row: PluginMarketplaceRow,
     entry: MarketplaceEntry,
-    binding?: ConfirmedEntryBinding,
+    binding: ConfirmedEntryBinding,
   ): Promise<InstalledPlugin> {
     if (isBundledMarketplaceEntry(entry)) {
       throw new Error("a bundled marketplace entry must install from disk");
@@ -880,8 +872,8 @@ export function createPluginCatalogService(deps: {
       ...(resolved.npmRegistry === undefined
         ? {}
         : { npmRegistry: resolved.npmRegistry }),
-      ...(binding?.kind === "git" ? { expectedGitCommit: binding.commit } : {}),
-      ...(binding?.kind === "npm"
+      ...(binding.kind === "git" ? { expectedGitCommit: binding.commit } : {}),
+      ...(binding.kind === "npm"
         ? {
             expectedNpmVersion: binding.version,
             ...(binding.integrity === undefined
@@ -892,16 +884,19 @@ export function createPluginCatalogService(deps: {
     });
   }
 
-  async function confirmedThirdPartySource(args: {
+  // Cloudroom reviews no marketplace listing, its own catalog included (crawled from GitHub with no review step), so
+  // every listed install is bound to the exact commit or version a person confirmed.
+  async function confirmedListedSource(args: {
+    row: PluginMarketplaceRow;
     entry: MarketplaceEntry;
     confirmed: PluginCatalogResolvedSource | undefined;
   }): Promise<ConfirmedEntryBinding> {
     if (args.confirmed === undefined) {
       throw new Error(
-        "install refused: confirm the third-party marketplace source first",
+        "install refused: confirm the listed source first; its install plan names the exact commit or version",
       );
     }
-    const current = await resolvedEntrySourceView(args.entry, false);
+    const current = await resolvedEntrySourceView(args.row, args.entry);
     if (!isDeepStrictEqual(current, args.confirmed)) {
       throw new Error(
         "install refused: the marketplace source changed after confirmation; review it again",
@@ -1183,7 +1178,6 @@ export function createPluginCatalogService(deps: {
         };
       }
       const { row, entry } = resolved;
-      const official = isReservedMarketplace(row.name);
       const sdkRange = entryMinPluginSdk(entry);
       const compatibility =
         sdkRange === undefined ? null : compatibilityProblem({ sdkRange });
@@ -1194,10 +1188,11 @@ export function createPluginCatalogService(deps: {
         displayName: entry.displayName,
         marketplace: row.name,
         marketplaceDisplayName: catalogOf(row)?.displayName ?? row.name,
-        official,
+        // Always false: only bundled plugins are reviewed. Clients send confirmedSource when it is false.
+        official: false,
         author: entryAuthor(entry),
         source: resolvedEntrySource(entry).source,
-        resolvedSource: await resolvedEntrySourceView(entry, official),
+        resolvedSource: await resolvedEntrySourceView(row, entry),
         compatible: compatibility === null,
         incompatibleReason: compatibility,
       };
@@ -1214,25 +1209,18 @@ export function createPluginCatalogService(deps: {
         if (bundled !== undefined) {
           if (input.confirmedSource !== undefined) {
             throw new Error(
-              "install refused: confirmedSource applies only to third-party marketplaces",
+              "install refused: confirmedSource applies only to marketplace listings, not bundled plugins",
             );
           }
           const { problem } = await requireBundledManifest(bundled);
           if (problem !== null) throw new Error(`install refused: ${problem}`);
           return deps.plugins.installOfficialPlugin(bundled.name);
         }
-        const thirdParty = !isReservedMarketplace(current.row.name);
-        if (!thirdParty && input.confirmedSource !== undefined) {
-          throw new Error(
-            "install refused: confirmedSource applies only to third-party marketplaces",
-          );
-        }
-        const binding = thirdParty
-          ? await confirmedThirdPartySource({
-              entry: current.entry,
-              confirmed: input.confirmedSource,
-            })
-          : undefined;
+        const binding = await confirmedListedSource({
+          row: current.row,
+          entry: current.entry,
+          confirmed: input.confirmedSource,
+        });
         return installMarketplaceEntry(current.row, current.entry, binding);
       });
     },

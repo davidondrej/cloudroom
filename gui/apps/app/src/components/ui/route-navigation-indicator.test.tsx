@@ -77,4 +77,31 @@ describe("useDelayedBusyIndicator", () => {
     advance(0);
     expect(state()).toBe("hidden");
   });
+
+  it("keeps the indicator visible if busy resumes before the hold timer completes", () => {
+    vi.useFakeTimers();
+    const view = render(<Probe busy />);
+
+    advance(ROUTE_NAVIGATION_INDICATOR_REVEAL_DELAY_MS);
+    expect(state()).toBe("visible");
+
+    view.rerender(<Probe busy={false} />);
+    advance(ROUTE_NAVIGATION_INDICATOR_MIN_VISIBLE_MS / 2);
+    expect(state()).toBe("visible");
+
+    view.rerender(<Probe busy />);
+    advance(ROUTE_NAVIGATION_INDICATOR_MIN_VISIBLE_MS * 2);
+    expect(state()).toBe("visible");
+
+    view.rerender(<Probe busy={false} />);
+    expect(state()).toBe("hidden");
+
+    // A new navigation starting immediately after must still wait the full reveal delay.
+    view.rerender(<Probe busy />);
+    expect(state()).toBe("hidden");
+    advance(ROUTE_NAVIGATION_INDICATOR_REVEAL_DELAY_MS - 1);
+    expect(state()).toBe("hidden");
+    advance(1);
+    expect(state()).toBe("visible");
+  });
 });

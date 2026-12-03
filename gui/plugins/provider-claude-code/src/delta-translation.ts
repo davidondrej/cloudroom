@@ -1432,6 +1432,17 @@ export function createClaudeDeltaTranslator(
     return statesByThreadId.get(threadId)?.mirror.turnOpen === true;
   }
 
+  function getClaudeModelContextWindow(threadId: string): {
+    selectedModel: string | null;
+    modelContextWindow: number | null;
+  } {
+    const state = statesByThreadId.get(threadId);
+    return {
+      selectedModel: state?.selectedModel ?? null,
+      modelContextWindow: state?.selectedModelContextWindow ?? null,
+    };
+  }
+
   function setClaudeModelContextWindowHint(
     threadId: string,
     model: string,
@@ -1448,6 +1459,7 @@ export function createClaudeDeltaTranslator(
     buildSessionSettlementDeltas,
     cancelInput,
     configureInjectedTools,
+    getClaudeModelContextWindow,
     hasOpenTurn,
     runningTaskIds,
     setClaudeModelContextWindowHint,

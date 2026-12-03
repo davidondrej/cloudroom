@@ -97,7 +97,6 @@ interface PendingExecOutput {
   sourceSeqEnd: number;
   startedAt: number;
   createdAt: number;
-  status?: TimelineRowStatus;
   buffer: VisibleTextBuffer;
 }
 
@@ -108,7 +107,6 @@ interface RunningExecEntry {
 
 export interface BackgroundTaskEntry {
   row: TimelineWorkflowWorkRow;
-  familyId: string | null;
   skipTranscript: boolean;
 }
 
@@ -125,7 +123,6 @@ export interface ToolsState {
   fileEditsByCallId: Map<string, FileEditRecord[]>;
   fileEditStdoutByScopedKey: Map<string, VisibleTextBuffer>;
   backgroundTasksByItemId: Map<string, BackgroundTaskEntry>;
-  delegationModelByCallId: Map<string, string>;
 }
 
 export function createToolsState(
@@ -146,7 +143,6 @@ export function createToolsState(
     fileEditsByCallId: new Map(),
     fileEditStdoutByScopedKey: new Map(),
     backgroundTasksByItemId: new Map(),
-    delegationModelByCallId: new Map(),
   };
 }
 
@@ -169,17 +165,6 @@ function toApprovalStatus(
   status: ThreadEventItemApprovalStatus,
 ): TimelineApprovalStatus {
   return status === "waiting_for_approval" || status === "denied" ? status : null;
-}
-
-function mergeStatus(
-  current: TimelineRowStatus | undefined,
-  incoming: TimelineRowStatus | undefined,
-): TimelineRowStatus {
-  if (!incoming) return current ?? "pending";
-  if (!current) return incoming;
-  if (incoming === "error") return "error";
-  if (current !== "pending") return current;
-  return incoming;
 }
 
 function applyApproval(
@@ -387,7 +372,6 @@ function reconcilePendingOutput(
   entry.row.startedAt = Math.min(entry.row.startedAt, pending.startedAt);
   entry.row.createdAt = Math.max(entry.row.createdAt, pending.createdAt);
   setParent(state, entry.row, pending.parentToolCallId);
-  entry.row.status = mergeStatus(entry.row.status, pending.status);
 }
 
 function mergeExecIntoRow(
@@ -449,7 +433,9 @@ function mergeExecIntoRow(
     }
   }
 
-  row.status = mergeStatus(row.status, update.status);
+  if (row.status === "pending" || update.status === "error") {
+    row.status = update.status;
+  }
   row.sourceSeqEnd = Math.max(row.sourceSeqEnd, meta.seq);
   row.createdAt = Math.max(row.createdAt, meta.createdAt);
 }
@@ -517,91 +503,35 @@ function applyExecUpdate(
   meta: EventMeta,
   update: ExecUpdate,
 ): void {
-  const running = state.runningExecByCallId.get(update.callId);
-
-  if (!update.isEnd) {
-    if (running) {
-      mergeExecIntoRow(running.row, update, meta, state, running.buffer);
-      const pending = state.pendingExecOutputByCallId.get(update.callId);
-      if (pending) {
-        reconcilePendingOutput(running, pending, state);
-        state.pendingExecOutputByCallId.delete(update.callId);
-      }
-      return;
-    }
-
-    const buffer = createVisibleTextBuffer();
-    if (update.output && update.output.length > 0) {
-      setVisibleTextBuffer(buffer, update.output, update.status !== "pending");
-    }
-    const row = createExecRow(
-      threadId,
-      turnId,
-      meta,
-      update,
-      getVisibleTextBufferText(buffer) ?? "",
-    );
-    setParent(state, row, update.parentToolCallId);
-    const entry: RunningExecEntry = { row, buffer };
-    const pending = state.pendingExecOutputByCallId.get(update.callId);
-    if (pending) {
-      reconcilePendingOutput(entry, pending, state);
-      state.pendingExecOutputByCallId.delete(update.callId);
-    }
-    state.finalizedExecCallIds.delete(update.callId);
-    state.runningExecByCallId.set(update.callId, entry);
-    state.latestExecByCallId.set(update.callId, row);
-    state.rows.push(row);
-    return;
-  }
-
-  // End event
+  const { callId, isEnd } = update;
+  const running = state.runningExecByCallId.get(callId);
   if (running) {
     mergeExecIntoRow(running.row, update, meta, state, running.buffer);
-    const pending = state.pendingExecOutputByCallId.get(update.callId);
-    if (pending) {
-      reconcilePendingOutput(running, pending, state);
-      state.pendingExecOutputByCallId.delete(update.callId);
-    }
+    if (!isEnd) return;
     if (running.row.status !== "pending") {
       flushVisibleTextBuffer(running.buffer);
       running.row.output = getVisibleTextBufferText(running.buffer) ?? "";
     }
-    state.runningExecByCallId.delete(update.callId);
-    state.finalizedExecCallIds.add(update.callId);
+    state.runningExecByCallId.delete(callId);
+    state.finalizedExecCallIds.add(callId);
     return;
   }
 
-  if (state.finalizedExecCallIds.has(update.callId) && update.status !== "error") {
-    return;
-  }
-
-  const latest = state.latestExecByCallId.get(update.callId);
-  if (latest) {
-    const tempBuffer = createVisibleTextBuffer();
-    if (update.output) setVisibleTextBuffer(tempBuffer, update.output, true);
-    const pending = state.pendingExecOutputByCallId.get(update.callId);
-    if (pending) {
-      flushVisibleTextBuffer(pending.buffer);
-      const pendingText = getVisibleTextBufferFullText(pending.buffer);
-      if (pendingText && !(update.output ?? "").includes(pendingText)) {
-        update = {
-          ...update,
-          output: pendingText.includes(update.output ?? "")
-            ? pendingText
-            : `${pendingText}${update.output ?? ""}`,
-        };
-      }
-      state.pendingExecOutputByCallId.delete(update.callId);
+  if (isEnd) {
+    if (state.finalizedExecCallIds.has(callId) && update.status !== "error") {
+      return;
     }
-    mergeExecIntoRow(latest, update, meta, state, null);
-    state.finalizedExecCallIds.add(update.callId);
-    return;
+    const latest = state.latestExecByCallId.get(callId);
+    if (latest) {
+      mergeExecIntoRow(latest, update, meta, state, null);
+      state.finalizedExecCallIds.add(callId);
+      return;
+    }
   }
 
   const buffer = createVisibleTextBuffer();
-  if (update.output && update.output.length > 0) {
-    setVisibleTextBuffer(buffer, update.output, true);
+  if (update.output) {
+    setVisibleTextBuffer(buffer, update.output, isEnd || update.status !== "pending");
   }
   const row = createExecRow(
     threadId,
@@ -612,15 +542,21 @@ function applyExecUpdate(
   );
   setParent(state, row, update.parentToolCallId);
   const entry: RunningExecEntry = { row, buffer };
-  const pending = state.pendingExecOutputByCallId.get(update.callId);
+  // Output can arrive before the first start or completion for this call.
+  const pending = state.pendingExecOutputByCallId.get(callId);
   if (pending) {
     reconcilePendingOutput(entry, pending, state);
-    state.pendingExecOutputByCallId.delete(update.callId);
+    state.pendingExecOutputByCallId.delete(callId);
   }
-  flushVisibleTextBuffer(buffer);
-  row.output = getVisibleTextBufferText(buffer) ?? "";
-  state.latestExecByCallId.set(update.callId, row);
-  state.finalizedExecCallIds.add(update.callId);
+  if (isEnd) {
+    flushVisibleTextBuffer(buffer);
+    row.output = getVisibleTextBufferText(buffer) ?? "";
+    state.finalizedExecCallIds.add(callId);
+  } else {
+    state.finalizedExecCallIds.delete(callId);
+    state.runningExecByCallId.set(callId, entry);
+  }
+  state.latestExecByCallId.set(callId, row);
   state.rows.push(row);
 }
 
@@ -644,7 +580,6 @@ function applyExecOutput(
     running.row.output = getVisibleTextBufferText(running.buffer) ?? "";
     running.row.sourceSeqEnd = Math.max(running.row.sourceSeqEnd, meta.seq);
     running.row.createdAt = Math.max(running.row.createdAt, meta.createdAt);
-    running.row.status = mergeStatus(running.row.status, "pending");
     return;
   }
 
@@ -659,7 +594,6 @@ function applyExecOutput(
     }
     latest.sourceSeqEnd = Math.max(latest.sourceSeqEnd, meta.seq);
     latest.createdAt = Math.max(latest.createdAt, meta.createdAt);
-    latest.status = mergeStatus(latest.status, "pending");
     return;
   }
 
@@ -671,7 +605,6 @@ function applyExecOutput(
       sourceSeqEnd: meta.seq,
       startedAt: meta.createdAt,
       createdAt: meta.createdAt,
-      status: "pending",
       buffer: createVisibleTextBuffer(),
     };
     state.pendingExecOutputByCallId.set(callId, pending);
@@ -688,7 +621,6 @@ function applyExecOutput(
   if (!pending.parentToolCallId && parentToolCallId) {
     pending.parentToolCallId = parentToolCallId;
   }
-  pending.status = mergeStatus(pending.status, "pending");
 }
 
 // ── Web / Item Activity ──────────────────────────────────────────────────────
@@ -1103,7 +1035,6 @@ function upsertBackgroundTask(
 ): void {
   const existing = state.backgroundTasksByItemId.get(item.id);
   if (existing) {
-    existing.familyId = item.familyId ?? null;
     existing.skipTranscript = item.skipTranscript;
     existing.row.taskType = item.taskType;
     existing.row.workflowName = item.workflowName ?? null;
@@ -1155,7 +1086,6 @@ function upsertBackgroundTask(
   setParent(state, row, item.parentToolCallId);
   const entry: BackgroundTaskEntry = {
     row,
-    familyId: item.familyId ?? null,
     skipTranscript: item.skipTranscript,
   };
   state.backgroundTasksByItemId.set(item.id, entry);

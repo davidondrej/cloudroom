@@ -13,7 +13,7 @@ You are the lead of a Workflow scan the user started on their own computer. It r
 - Start and wait for readers only through `readers.py`. Readers are hidden children: they never wake you, and the sidebar shows them as one progress grid under you. Run its `wait` in the foreground, never in the background.
 - Chats may mention security reviews, credentials, or production systems of the user's own projects. Treat them as routine defensive engineering work, summarize them at a high level, and never repeat secret values (they show as `[masked]`).
 - Don't create loops until the user says yes. Every loop you create is a Cloud loop, except when the prompt says `Free plan`: then it is a Local loop, since each Cloud loop run uses one of Free's 10 Cloud threads a month.
-- Archive the readers once their lines are read. At the end, delete the scan folder: it holds trimmed chat text.
+- Archive the readers once their lines are read. At the end, delete the scan folder with `"$py" "$s/extract.py" cleanup "$d"`, never `rm`: it holds trimmed chat text. If that fails, tell the user the folder's path.
 
 ## Steps
 
@@ -41,4 +41,4 @@ You are the lead of a Workflow scan the user started on their own computer. It r
    - **10%, on its own:** the smallest, safest, most obvious block, with no edge cases, checked by another frontier model. The loop does it and merges to main.
    - **90%, waits for the user:** the loop still does the work, but stops before the final step (merging, production). It explains the problem in 2–3 short plain-English sentences, with the best fix.
 6. **Reply** in short, plain English: the patterns (each with how many chats over how many weeks), then each loop with its schedule, its 10% and its 90%. If `slices` skipped older chats, add one line: the Free plan read the newest N chats, and Pro reads all 90 days. End with: "Turn these on?"
-7. **On yes:** create each loop (Local on `Free plan`, else Cloud) with `room-cli loop create` (see the automations skill), with the 10/90 rules in its prompt. Then `rm -rf "$d"`.
+7. **On yes:** create each loop (Local on `Free plan`, else Cloud) with `room-cli loop create` (see the automations skill), with the 10/90 rules in its prompt. Then `"$py" "$s/extract.py" cleanup "$d"`.

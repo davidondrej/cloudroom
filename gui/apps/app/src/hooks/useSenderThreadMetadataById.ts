@@ -17,7 +17,7 @@ import {
   THREADS_QUERY_KEY,
   threadsQueryKey,
 } from "@/hooks/queries/query-keys";
-import { getCachedSidebarNavigationThreads } from "@/hooks/cache-owners/query-cache";
+import { getCachedSidebarMentionableThreads } from "@/hooks/cache-owners/query-cache";
 import {
   getCachedThreadLists,
   iterateThreadListCacheEntries,
@@ -79,7 +79,8 @@ function buildSenderThreadMetadataById(
     return metadataById;
   }
 
-  for (const thread of getCachedSidebarNavigationThreads(queryClient)) {
+  // Mentionable: the Director's hidden thread too, so its messages carry its name.
+  for (const thread of getCachedSidebarMentionableThreads(queryClient)) {
     addSenderThreadMetadata(metadataById, thread);
   }
 

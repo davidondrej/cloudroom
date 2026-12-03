@@ -3,14 +3,14 @@ import type { PluginThreadEventPayloads } from "@cloudroom/plugin-sdk";
 export type Thread = PluginThreadEventPayloads["thread.idle"]["thread"];
 export type Interaction =
   PluginThreadEventPayloads["interaction.pending"]["interaction"];
-export type Kind = "question" | "error" | "finished";
+export type Kind = "question" | "loop" | "error" | "finished";
 
 export interface PendingEvents {
   bodies: Partial<Record<Kind, string>>;
   eventAt: number;
 }
 
-const KIND_PRIORITY: readonly Kind[] = ["question", "error", "finished"];
+const KIND_PRIORITY: readonly Kind[] = ["question", "loop", "error", "finished"];
 const TITLE_MAX_LENGTH = 80;
 const BODY_MAX_LENGTH = 180;
 
@@ -66,7 +66,7 @@ export function resolveNotification(
   thread: Thread,
   events: PendingEvents,
   openInteraction: Interaction | null,
-): { title: string; body: string } | null {
+): { kind: Kind; title: string; body: string } | null {
   if (
     thread.deletedAt !== null ||
     thread.archivedAt !== null ||
@@ -79,6 +79,8 @@ export function resolveNotification(
   if (!unread && lastReadAt >= events.eventAt) return null;
   const stillTrue: Record<Kind, boolean> = {
     question: openInteraction !== null,
+    // A Cloud loop run's needs-you report; its thread may show as read, as adopted runs do.
+    loop: thread.status === "idle",
     error: thread.status === "error",
     finished: thread.status === "idle" && unread,
   };
@@ -92,6 +94,7 @@ export function resolveNotification(
       ? describeInteraction(openInteraction)
       : (events.bodies[kind] ?? "");
   return {
+    kind,
     title: truncate(threadTitle(thread), TITLE_MAX_LENGTH),
     body: truncate(body, BODY_MAX_LENGTH),
   };

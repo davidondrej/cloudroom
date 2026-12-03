@@ -21,7 +21,7 @@ const PRELOAD_MAX_WAIT_MS = 3_000;
 const PRELOAD_MAX_THREADS = 50;
 const lastWakeAt = new Map<string, number>();
 
-function requestCloudThreadWake(
+export function requestCloudThreadWake(
   threadId: string,
   reason: CloudWakeReason,
   minInterval = WAKE_INTERVAL_MS,
@@ -108,8 +108,10 @@ export function useSidebarPreload(sidebarRef: RefObject<HTMLElement | null>): vo
       const bottom = Math.min(box.bottom, window.innerHeight);
       if (box.width <= 0 || box.right <= 0 || box.left >= window.innerWidth || bottom <= top) return;
       const threads = new Set<string>();
-      for (const row of content.querySelectorAll<HTMLElement>("a[data-sidebar-thread-id]")) {
-        const id = row.dataset.sidebarThreadId;
+      for (const row of content.querySelectorAll<HTMLElement>(
+        "a[data-sidebar-thread-id], [data-director-thread-id]",
+      )) {
+        const id = row.dataset.sidebarThreadId ?? row.dataset.directorThreadId;
         const rect = row.getBoundingClientRect();
         if (id && rect.height > 0 && rect.bottom > top && rect.top < bottom) threads.add(id);
         if (threads.size === PRELOAD_MAX_THREADS) break;

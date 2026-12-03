@@ -375,6 +375,8 @@ function requireSkillPluginsRoot(): string {
 
 const THREAD_STOP_CLOSE_TIMEOUT_MS = 4_000;
 const TURN_INTERRUPT_TIMEOUT_MS = 2_000;
+// Claude reads an interrupt only after a running MCP refresh (#2144).
+const MCP_REFRESH_STOP_WAIT_MS = 5_000;
 /** Same text as `UNDELIVERED_MESSAGE_WARNING` in @cloudroom/domain (the bridge test checks). */
 const UNDELIVERED_MESSAGE_WARNING =
   "May not have been delivered: the agent stopped before reading it";
@@ -1082,10 +1084,9 @@ function createThreadAttachment(
     threadIdRef: args.threadIdRef,
   };
   attachment.residentSession = createThreadSession(attachment);
-  settingsSignatures.set(
-    attachment,
-    settingsSignature(readConfigEnvOverrides(args.sessionConstructionConfig.config)),
-  );
+  const initialEnv = readConfigEnvOverrides(args.sessionConstructionConfig.config);
+  settingsSignatures.set(attachment, settingsSignature(initialEnv));
+  quietSignatures.set(attachment, quietSignature(initialEnv));
   return attachment;
 }
 
@@ -1660,6 +1661,10 @@ function createOnSdkMessage(
         void threadSession.contextUsageCollector.capture({
           read: () => threadSession.session.getContextUsage(),
           providerSessionId: providerThreadId,
+          sessionModelContext: () =>
+            threadSession.translator.getClaudeModelContextWindow(
+              args.threadIdRef.current,
+            ),
           isCurrent: () =>
             getCurrentThreadSession({
               sessionSerial: args.sessionSerial,
@@ -1824,12 +1829,24 @@ const ACCOUNT_ENV_KEYS = new Set([
   "CLAUDE_CONFIG_DIR",
   "CLAUDE_SECURESTORAGE_CONFIG_DIR",
 ]);
+const QUIET_ENV_KEYS = new Set([
+  ...ACCOUNT_ENV_KEYS,
+  "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+]);
 const settingsSignatures = new WeakMap<ThreadAttachment, string>();
-function settingsSignature(env: Readonly<Record<string, string>>): string {
+const quietSignatures = new WeakMap<ThreadAttachment, string>();
+function envSignatureWithout(
+  env: Readonly<Record<string, string>>,
+  excluded: ReadonlySet<string>,
+): string {
   return environmentSignature(
-    Object.fromEntries(Object.entries(env).filter(([key]) => !ACCOUNT_ENV_KEYS.has(key))),
+    Object.fromEntries(Object.entries(env).filter(([key]) => !excluded.has(key))),
   );
 }
+const settingsSignature = (env: Readonly<Record<string, string>>) =>
+  envSignatureWithout(env, ACCOUNT_ENV_KEYS);
+const quietSignature = (env: Readonly<Record<string, string>>) =>
+  envSignatureWithout(env, QUIET_ENV_KEYS);
 
 const sessionConfigEnvVarsSchema = z.record(z.string(), z.string());
 
@@ -1862,6 +1879,9 @@ function applyTurnEnvironment(
   const settings = settingsSignature(envOverrides);
   const accountOnly = settingsSignatures.get(attachment) === settings;
   settingsSignatures.set(attachment, settings);
+  const quiet = quietSignature(envOverrides);
+  const quietOnly = quietSignatures.get(attachment) === quiet;
+  quietSignatures.set(attachment, quiet);
   attachment.sessionConstructionConfig = {
     ...attachment.sessionConstructionConfig,
     config,
@@ -1874,8 +1894,10 @@ function applyTurnEnvironment(
     attachment.residentSession.restartBeforeNextTurn = {
       reason: accountOnly
         ? "Switched Claude account; the session was rebuilt to use it."
-        : "Execution settings changed; the Claude session was rebuilt to apply them.",
-      showRuntimeNote: !accountOnly,
+        : quietOnly
+          ? "Updated Claude auto-compact window; the session was rebuilt to apply it."
+          : "Execution settings changed; the Claude session was rebuilt to apply them.",
+      showRuntimeNote: !quietOnly,
     };
   }
 }
@@ -2821,6 +2843,15 @@ async function runTurnInput(
       intent === "steer" ? visibleSteerPreview(params.input) : undefined,
     );
     threadSession.turnRunning = true;
+    if (intent === "new-turn") {
+      // In the background: ToolSearch finds the new servers' tools during this turn.
+      void threadSession.session.refreshMcpServers().catch((error) => {
+        if (threadSession.closing || threadSession.streamEnded) return;
+        logBridgeError(
+          `Failed to refresh MCP servers: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    }
     emitCanonicalTurnInputAccepted(threadSession, acceptance, params.threadId);
     threadSession.attachment.permissionEscalation = params.permissionEscalation;
     sendResult(id, { threadId: params.threadId });
@@ -2987,6 +3018,7 @@ async function interruptRunningTurn(
   const result = new Promise<true>((resolve) => {
     threadSession.interruptedTurn = () => resolve(true);
   });
+  await threadSession.session.mcpRefreshSettled(MCP_REFRESH_STOP_WAIT_MS);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<false>((resolve) => {
     timer = setTimeout(() => resolve(false), TURN_INTERRUPT_TIMEOUT_MS);

@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 184
+
+Every saved lesson, now editable (2026-12-03)
+
+### Changes
+
+- The Director has a fullscreen manager for what it learned: view, pause, edit, add, or delete each lesson, with undo.
+- Director settings are redesigned, with a Learning / Autonomous switch and presets for where it can work.
+- Settings → Agents shrinks from 10 tabs to 4, and a new Changelog tab sits under General.
+- Claude Code's auto-compact now follows Cloudroom's Auto-compact setting, and the context meter shows the model's real window.
+- Loops can skip a run when nothing changed in Git, and can pick their own next run time.
+- Security fixes.
+
 ## 183
 
 Cloud threads wake up quicker (2026-12-02)

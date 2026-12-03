@@ -205,4 +205,73 @@ describe("CompactLongPressMenu", () => {
     expect(event.defaultPrevented).toBe(true);
     expect(onOpenChange).toHaveBeenCalledWith(true);
   });
+
+  it("supports pen long press, ignores non-primary touch, and cancels on pointerCancel", () => {
+    vi.useFakeTimers();
+    const { row, onOpenChange } = renderRow();
+
+    // Non-primary touch is ignored.
+    fireEvent.pointerDown(row, {
+      pointerId: 3,
+      pointerType: "touch",
+      isPrimary: false,
+      clientX: 100,
+      clientY: 100,
+    });
+    act(() => {
+      vi.advanceTimersByTime(LONG_PRESS_MS);
+    });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    // pointerCancel cancels an active touch press.
+    touchPointerDown(row, 100, 100);
+    fireEvent.pointerCancel(row, { pointerId: 1, pointerType: "touch" });
+    act(() => {
+      vi.advanceTimersByTime(LONG_PRESS_MS);
+    });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    // Pen pointer opens after LONG_PRESS_MS.
+    fireEvent.pointerDown(row, {
+      pointerId: 4,
+      pointerType: "pen",
+      isPrimary: true,
+      clientX: 100,
+      clientY: 100,
+    });
+    act(() => {
+      vi.advanceTimersByTime(LONG_PRESS_MS);
+    });
+    expect(onOpenChange).toHaveBeenCalledWith(true);
+  });
+
+  it("suppresses the trailing click when contextmenu opens during an active touch press and clears timers on unmount", () => {
+    vi.useFakeTimers();
+    const onOpenChange = vi.fn();
+    const { row, onRowClick, unmount } = renderRow({ onOpenChange });
+
+    touchPointerDown(row);
+    fireEvent.contextMenu(row);
+    expect(onOpenChange).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(true);
+
+    // Pending long-press timer was cancelled so advancing time does not double-open.
+    act(() => {
+      vi.advanceTimersByTime(LONG_PRESS_MS);
+    });
+    expect(onOpenChange).toHaveBeenCalledTimes(1);
+
+    // Trailing click after touch contextmenu is swallowed.
+    fireEvent.click(row);
+    expect(onRowClick).not.toHaveBeenCalled();
+
+    // Unmounting mid-press never invokes onOpenChange after the delay.
+    onOpenChange.mockClear();
+    touchPointerDown(row);
+    unmount();
+    act(() => {
+      vi.advanceTimersByTime(LONG_PRESS_MS);
+    });
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
 });

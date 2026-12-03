@@ -34,8 +34,40 @@ const identitySchema = z.object({
   email: z.email().nullable(),
 });
 
-async function runGh(args: string[]): Promise<string> {
+type GhRunner = (args: string[], token?: string) => Promise<string>;
+type Identity = z.infer<typeof identitySchema>;
+const identityTtlMs = 10 * 60_000;
+// One /user read per gh token per 10 minutes, shared by concurrent callers: every turn, terminal and live command on
+// a machine host resolves credentials, and each read spent the account's REST quota (#1976). Keyed by runner so
+// tests stay isolated. Only a rate-limited refresh keeps the token's last identity; any other failure (401, 403,
+// malformed reply) evicts it, as on main. A failed first read is not cached. The read runs as that token
+// (GH_TOKEN), so a gh account switch mid-call can't pair one account's token with another's name.
+const identities = new WeakMap<
+  GhRunner,
+  { token: string; at: number; user: Promise<Identity> }
+>();
+
+function githubIdentity(run: GhRunner, token: string): Promise<Identity> {
+  const cached = identities.get(run);
+  if (cached?.token === token && Date.now() - cached.at < identityTtlMs)
+    return cached.user;
+  const user = run(["api", "--hostname", "github.com", "user"], token)
+    .then((stdout) => identitySchema.parse(JSON.parse(stdout)))
+    .catch((error: unknown) => {
+      const rateLimited = /rate limit|\(HTTP 429\)/iu.test(
+        String((error as { stderr?: unknown }).stderr),
+      );
+      if (cached?.token === token && rateLimited) return cached.user;
+      if (identities.get(run)?.user === user) identities.delete(run);
+      throw error;
+    });
+  identities.set(run, { token, at: Date.now(), user });
+  return user;
+}
+
+async function runGh(args: string[], token?: string): Promise<string> {
   const { stdout } = await exec("gh", args, {
+    ...(token && { env: { ...process.env, GH_TOKEN: token } }),
     timeout: 15_000,
     maxBuffer: 1024 * 1024,
     windowsHide: true,
@@ -86,7 +118,7 @@ export function withAiCoAuthorStripping(
 }
 
 export async function resolveGitCredentials(
-  run = runGh,
+  run: GhRunner = runGh,
 ): Promise<HostDaemonContributedEnvEntry[]> {
   try {
     const token = z
@@ -95,9 +127,7 @@ export async function resolveGitCredentials(
       .min(1)
       .regex(/^[^\s\x00]+$/u)
       .parse(await run(["auth", "token", "--hostname", "github.com"]));
-    const user = identitySchema.parse(
-      JSON.parse(await run(["api", "--hostname", "github.com", "user"])),
-    );
+    const user = await githubIdentity(run, token);
     const email =
       user.email ?? `${user.id}+${user.login}@users.noreply.github.com`;
     return [
@@ -120,7 +150,7 @@ export async function resolveGitCredentials(
   }
 }
 
-export async function machineGitHealth(run = runGh) {
+export async function machineGitHealth(run: GhRunner = runGh) {
   const entries = await resolveGitCredentials(run);
   return {
     status: entries.length ? ("ready" as const) : ("not configured" as const),

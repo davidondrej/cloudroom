@@ -5,6 +5,9 @@ export const PERCENT_MAX = 95;
 export const PERCENT_PRESETS = [60, 75, 85] as const;
 export const TOKENS_MIN = 50_000;
 export const TOKENS_MAX = 10_000_000;
+export const CLAUDE_AUTO_COMPACT_BUFFER = 33_000;
+export const CLAUDE_AUTO_COMPACT_MIN_WINDOW = 100_000;
+const CLAUDE_200K_MODEL = /^claude-(?:(?:opus|sonnet)-4(?:-[0-6]|-\d{8}|$)|haiku-4(?:[-.]|$)|.*-3-)/u;
 
 const percentSchema = z.number().int().min(PERCENT_MIN).max(PERCENT_MAX);
 const maxTokensSchema = z.number().int().min(TOKENS_MIN).max(TOKENS_MAX);
@@ -103,6 +106,27 @@ export function evaluateAutoCompact(
     return { trigger: true, reason: `${formatTokens(usage.usedTokens)} >= ${formatTokens(rule.maxTokens)}` };
   }
   return { trigger: false };
+}
+
+/**
+ * Target `CLAUDE_CODE_AUTO_COMPACT_WINDOW` when Cloudroom's Auto-compact owns
+ * this Claude Code model, or null to leave Claude Code's own default untouched.
+ */
+export function resolveClaudeAutoCompactWindow(
+  config: AutoCompactConfig,
+  model: string | null,
+): number | null {
+  const rule = resolveCompactRule(config, "claude-code", model);
+  if (!rule || (rule.percent === null && rule.maxTokens === null)) return null;
+  const modelWindow =
+    model && !model.endsWith("[1m]") && CLAUDE_200K_MODEL.test(model) ? 200_000 : 1_000_000;
+  const pctTokens = rule.percent !== null ? Math.round((rule.percent / 100) * modelWindow) : null;
+  const limit =
+    pctTokens !== null && rule.maxTokens !== null
+      ? Math.min(pctTokens, rule.maxTokens)
+      : (pctTokens ?? rule.maxTokens);
+  if (limit === null) return null;
+  return Math.min(modelWindow, Math.max(CLAUDE_AUTO_COMPACT_MIN_WINDOW, limit + CLAUDE_AUTO_COMPACT_BUFFER));
 }
 
 /** Parses "75", "75%", or ""/"off" -> null. Returns undefined when invalid. */

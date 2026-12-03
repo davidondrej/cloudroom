@@ -42,6 +42,7 @@ import { turnRequestLabel } from "@cloudroom/client-core";
 import { TurnRequestLabel } from "./TurnRequestLabel.js";
 import { useOverflowMeasurement } from "./conversation-message-overflow.js";
 import { PromptMentionPill } from "./ConversationMessageMentions.js";
+import { RouteAnchor } from "@/components/ui/app-route-anchor.js";
 import { useThreadTitleDisplayText } from "@/components/thread/ThreadTitleMentions.js";
 import { getThreadRoutePath } from "@/lib/route-paths";
 import { ChildLoginFix, childLoginFailure } from "./ChildLoginFix.js";
@@ -480,6 +481,87 @@ function systemMessageIsTitleOnly(
   return (
     systemMessageKind === "ownership-assigned" ||
     systemMessageKind === "ownership-removed"
+  );
+}
+
+interface PluginSenderMessageProps {
+  linkRouting?: MarkdownLinkRouting;
+  mentions: readonly PromptTextMention[];
+  pluginId: string;
+  resolveMentionLink?: PromptMentionLinkResolver;
+  resolveSegmentLinkHref?: TimelineTitleLinkResolver;
+  sourceName: string;
+  sourceProjectId: string | null;
+  sourceThreadId: string;
+  text: string;
+}
+
+/**
+ * A message a plugin's own thread sent (the Director): one row with its name, then the message.
+ * The name opens that thread. The plugin gives the row its icon and color through `data-plugin-sender`.
+ */
+export function PluginSenderMessage({
+  linkRouting,
+  mentions,
+  pluginId,
+  resolveMentionLink,
+  resolveSegmentLinkHref,
+  sourceName,
+  sourceProjectId,
+  sourceThreadId,
+  text,
+}: PluginSenderMessageProps) {
+  const name = useThreadTitleDisplayText(sourceName);
+  const href =
+    sourceProjectId !== null
+      ? getThreadRoutePath({
+          projectId: sourceProjectId,
+          threadId: sourceThreadId,
+        })
+      : (resolveSegmentLinkHref?.({
+          kind: "thread",
+          threadId: sourceThreadId,
+        }) ?? null);
+  const nameClassName =
+    "shrink-0 text-[12.5px] font-semibold text-muted-foreground no-underline";
+  return (
+    <div className="w-full py-1">
+      <div
+        data-plugin-sender={pluginId}
+        className="flex items-baseline gap-2 rounded-md py-2 pl-2.5 pr-3 text-sm leading-relaxed text-foreground"
+      >
+        {href === null ? (
+          <span data-plugin-sender-name="" className={nameClassName}>
+            {name}
+          </span>
+        ) : (
+          <RouteAnchor
+            data-plugin-sender-name=""
+            className={cn(nameClassName, "hover:underline")}
+            href={href}
+          >
+            {name}
+          </RouteAnchor>
+        )}
+        <div className="min-w-0 flex-1">
+          <MarkdownPreview
+            content={text}
+            imagePolicy="alt-text"
+            linkRouting={linkRouting}
+            promptMentions={{
+              mentions,
+              resolveLinkHref: resolveSegmentLinkHref,
+              resolveMentionLink,
+            }}
+            threadMentions={{
+              mentions,
+              preserveSoftBreaks: true,
+              resolveLinkHref: resolveSegmentLinkHref,
+            }}
+          />
+        </div>
+      </div>
+    </div>
   );
 }
 

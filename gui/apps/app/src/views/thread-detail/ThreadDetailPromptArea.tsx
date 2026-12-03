@@ -2447,7 +2447,33 @@ export function ThreadDetailPromptArea({
   const cloudStatusDismissed = dismissedCloudStatus === cloudStatusKey;
   const cloudWaitingLink = cloudWaiting ? splitUpgradeLink(cloudWaiting) : null;
   const cloudErrorLink = cloudError ? splitUpgradeLink(plainError(cloudError)) : null;
-  const cloudRestoreCard = cloudRestore ? <CloudRestoreNotice restore={cloudRestore} /> : null;
+  const cloudStateFresh = !cloudState.isStale || cloudState.isFetchedAfterMount;
+  const cloudAwake = cloudState.data ? cloudState.data.awake : true;
+  const cloudPendingDelivery = (cloudState.data?.pendingDelivery ?? 0) > 0;
+  const cloudWaitingForSend = Boolean(
+    cloudState.data?.sessionId &&
+      (cloudPendingDelivery ||
+        sendMessage.isPending ||
+        ((runtimeDisplayStatus === "starting" || runtimeDisplayStatus === "active") && !cloudAwake)),
+  );
+  const cloudRestoreCard =
+    cloudStateFresh &&
+    !cloudError &&
+    !cloudReconnectingNow &&
+    !cloudReconnecting &&
+    !cloudState.data?.paused &&
+    !cloudState.data?.failedStart &&
+    !teleporting &&
+    !movingToLocal ? (
+      <CloudRestoreNotice
+        key={thread.id}
+        restore={cloudRestore}
+        awake={cloudAwake}
+        engaged={hasPromptDraftInput || cloudWaitingForSend}
+        pendingDelivery={cloudPendingDelivery}
+        waitingForSend={cloudWaitingForSend}
+      />
+    ) : null;
   const cloudReconnectingPill = cloudReconnecting ? (
     <CloudReconnectingPill
       cloudOffline={cloudOffline}
@@ -2461,7 +2487,7 @@ export function ThreadDetailPromptArea({
       onUpgrade={() => openUpgrade("limit_link")}
     />
   ) : null;
-  const cloudNotice = cloudLimitNotice ?? (isCloud && !remoteDisconnected && !shouldHideComposer && !loginRow && !cloudState.data?.usageLimit && (cloudError || cloudRestore || cloudReconnecting || cloudState.data?.failedStart) ? (<>
+  const cloudNotice = cloudLimitNotice ?? (isCloud && !remoteDisconnected && !shouldHideComposer && !loginRow && !cloudState.data?.usageLimit && (cloudError || cloudRestoreCard || cloudReconnecting || cloudState.data?.failedStart) ? (<>
     {cloudRestoreCard}
     {cloudReconnectingPill}
     {cloudFixPrompt && !cloudStatusDismissed && <div role="alert" aria-label="Cloud thread status" className="flex min-w-0 max-w-full items-center gap-2 justify-self-center rounded-full border border-border bg-background py-1 pl-3 pr-1.5 text-xs text-muted-foreground">

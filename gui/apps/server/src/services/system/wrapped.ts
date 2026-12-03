@@ -155,22 +155,45 @@ async function readYearlyGitCommits(deps: AppDeps, year: number, range: Range, e
   return counts;
 }
 
-export async function readWrapped(deps: AppDeps, query: { month: string; utcOffsetMinutes: number }, now = Date.now()): Promise<Wrapped> {
-  const isYear = /^\d{4}$/.test(query.month);
-  const offset = query.utcOffsetMinutes * 60_000;
-  let year: number;
+// A finished period's numbers are worked out once per app run. They block the event loop for seconds on a big
+// history, so a request sent again after Connect drops gets them at once instead of dropping Connect again (#3123).
+const finished = new Map<string, Promise<Omit<Wrapped, "top">>>();
+
+/** `monthEnd`: the period's real end (next month's or year's local midnight), from the app. Its offset, taken mid-period, can be an hour off after a clock change. */
+export async function readWrapped(deps: AppDeps, query: { month: string; utcOffsetMinutes: number; monthEnd?: number }, now = Date.now()): Promise<Wrapped> {
+  const { range, end } = periodRange(query.month, query.utcOffsetMinutes);
+  const key = `${query.month}\n${query.utcOffsetMinutes}`;
+  // The real end lies within 14 hours of the offset's end. One further off is ignored.
+  const over = (query.monthEnd !== undefined && Math.abs(query.monthEnd - end) <= 14 * 3_600_000 ? query.monthEnd : end) <= now;
+  let numbers = over ? finished.get(key) : undefined;
+  if (!numbers) {
+    numbers = readNumbers(deps, query.month, range, end);
+    if (over) { finished.set(key, numbers); numbers.catch(() => finished.delete(key)); }
+  }
+  const wrapped = await numbers;
+  // The website ranks finished periods only.
+  return { ...wrapped, top: wrapped.agents > 0 && end <= now ? await rank(deps, query.month) : null };
+}
+
+function periodRange(period: string, utcOffsetMinutes: number): { range: Range; end: number } {
+  const offset = utcOffsetMinutes * 60_000;
   let range: Range;
-  if (isYear) {
-    year = Number(query.month);
+  if (/^\d{4}$/.test(period)) {
+    const year = Number(period);
     const startUtc = Date.UTC(year, 0, 1);
     const endUtc = Date.UTC(year + 1, 0, 1);
     range = { start: startUtc - offset, days: Math.round((endUtc - startUtc) / DAY_MS), offset };
   } else {
-    const [y, month] = query.month.split("-").map(Number) as [number, number];
-    year = y;
+    const [y, month] = period.split("-").map(Number) as [number, number];
     range = { start: Date.UTC(y, month - 1, 1) - offset, days: new Date(Date.UTC(y, month, 0)).getUTCDate(), offset };
   }
-  const end = range.start + range.days * DAY_MS;
+  return { range, end: range.start + range.days * DAY_MS };
+}
+
+async function readNumbers(deps: AppDeps, period: string, range: Range, end: number): Promise<Omit<Wrapped, "top">> {
+  const isYear = /^\d{4}$/.test(period);
+  const year = Number(period.slice(0, 4));
+  const offset = range.offset;
 
   // Every thread started in the period is one agent.
   const harnesses = deps.db.all<{ provider: string; agents: number; cloud: number; subagents: number }>(sql`
@@ -257,7 +280,7 @@ export async function readWrapped(deps: AppDeps, query: { month: string; utcOffs
   }
 
   return {
-    month: query.month,
+    month: period,
     agents,
     cloud: total((row) => row.cloud),
     subagents: total((row) => row.subagents),
@@ -273,7 +296,5 @@ export async function readWrapped(deps: AppDeps, query: { month: string; utcOffs
     tokens: tokenData.totals,
     ...(commits !== undefined ? { commits } : {}),
     ...(monthly !== undefined ? { monthly } : {}),
-    // The website ranks finished periods only.
-    top: agents > 0 && end <= now ? await rank(deps, query.month) : null,
   };
 }

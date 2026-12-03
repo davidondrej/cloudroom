@@ -18,6 +18,7 @@ import { useCreateProject } from "@/hooks/mutations/project-mutations";
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { cloudCanRunHarness, useCloudroomAccount, useCloudroomSignIn, useImportRoom, useInstalledMacAgents, useMacAgents, useNativeSessions, useProjectSuggestions, useSetCopyLogins, useSetMacAccess } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
+import { useStartFirstAgent, type SetupConnectedAgents } from "@/hooks/useFirstAgent";
 import { useHostDaemon, useThisComputer } from "@/hooks/useHostDaemon";
 import { useOpenAtLoginSetting } from "@/hooks/useDesktopUpdateInfo";
 import { usePreferredTheme, type Theme } from "@/hooks/useTheme";
@@ -113,13 +114,21 @@ export function Onboarding() {
   // Stay open once shown: adding a folder or importing chats creates projects, which would otherwise end the first run mid-step.
   useEffect(() => { if (firstRun) setOpen(true); }, [firstRun, setOpen]);
   const visible = open || firstRun;
+  // Started here, not in Setup: this component stays mounted after setup closes, so the first-agent launch can finish.
+  const startFirstAgent = useStartFirstAgent();
   if (!visible) return null;
-  return <Setup signedOut={signedOut} fresh={projects?.length === 0} close={() => { setDismissed(true); setOpen(false); }} />;
+  const close = (agents: SetupConnectedAgents, autoStart = true) => {
+    if (autoStart && !dismissed && getRoomDesktopInfo() !== null) startFirstAgent(agents);
+    setDismissed(true);
+    setOpen(false);
+  };
+  return <Setup signedOut={signedOut} fresh={projects?.length === 0} close={close} />;
 }
 
-function Setup({ signedOut, fresh, close }: { signedOut: boolean; fresh: boolean; close: () => void }) {
+function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fresh: boolean; close: (agents: SetupConnectedAgents, autoStart?: boolean) => void }) {
   const theme = usePreferredTheme();
   const progress = useSetupProgress();
+  const close = (autoStart = true) => closeSetup(progress.agents, autoStart);
   const { done, account } = progress;
   const lab = progress.gitlab.state;
   const gitlabChosen = lab?.waiting || (lab?.login && !lab.expired && progress.github.data?.state !== "connected");
@@ -143,9 +152,9 @@ function Setup({ signedOut, fresh, close }: { signedOut: boolean; fresh: boolean
       shownChoices.current.logins && saves && account.data?.copyLogins !== choices.copyLogins && saveCopyLogins.mutateAsync(choices.copyLogins),
     ]);
   };
-  const leave = () => {
+  const leave = (autoStart = true) => {
     void saveShownChoices();
-    close();
+    close(autoStart);
   };
   useFirstAgentDefault(progress.agents);
   const first = done.findIndex((isDone) => !isDone);
@@ -945,7 +954,7 @@ function GithubStep({ progress, next, stay }: { progress: ReturnType<typeof useS
 type AddedFolder = { name: string; path: string };
 
 function ProjectStep({ close, added, setAdded, imported, setImported }: {
-  close: () => void;
+  close: (autoStart?: boolean) => void;
   added: AddedFolder[];
   setAdded: (update: (list: AddedFolder[]) => AddedFolder[]) => void;
   imported: boolean;
@@ -988,7 +997,7 @@ function ProjectStep({ close, added, setAdded, imported, setImported }: {
     if (canUseNativeFolderPicker) return add.mutate(undefined);
     selectCloudForNewThreads();
     track("project", "started", "folder");
-    close();
+    close(false);
     quickCreate.openCreateDialog();
   };
   const bringWorkOver = () => {

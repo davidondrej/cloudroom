@@ -1,6 +1,5 @@
 import {
   LOCAL_WORKFLOW_TASK_TYPE,
-  isBackgroundAgentTaskType,
   isBackgroundCommandTaskType,
   requireThreadEventScopeTurnId,
   type ActiveThinking,
@@ -559,27 +558,6 @@ function selectActiveBackgroundLists(
     }
     return undefined;
   };
-
-  // Enrich background agent models across task families (only from native delegation models)
-  const modelByFamily = new Map<string, string>();
-  for (const entry of state.tools.backgroundTasksByItemId.values()) {
-    if (!isBackgroundAgentTaskType(entry.row.taskType)) continue;
-    const genMatch = /#(\d+)$/.exec(entry.row.itemId);
-    const familyKey =
-      entry.familyId !== null
-        ? `family:${entry.familyId}`
-        : genMatch && Number(genMatch[1]) > 1
-          ? entry.row.itemId.slice(0, -genMatch[0].length)
-          : entry.row.itemId;
-    const parentId = state.parentByRow.get(entry.row);
-    const parentModel = parentId
-      ? state.tools.delegationModelByCallId.get(parentId)
-      : undefined;
-    const model =
-      parentModel ?? entry.row.model ?? modelByFamily.get(familyKey) ?? null;
-    entry.row.model = model;
-    if (model !== null) modelByFamily.set(familyKey, model);
-  }
 
   const workflows: TimelineWorkflowWorkRow[] = [];
   const bgCandidates: TimelineWorkflowWorkRow[] = [];

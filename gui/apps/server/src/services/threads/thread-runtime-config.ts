@@ -213,6 +213,7 @@ export async function resolveThreadRuntimeCommandConfig(
       providerId: args.thread.providerId,
       threadId: args.thread.id,
       projectId: project.id,
+      ...(args.model ? { model: args.model } : {}),
     }),
   );
   const injectedSkillSources = resolveSkillCatalog(deps, {

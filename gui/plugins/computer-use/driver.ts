@@ -1,19 +1,19 @@
 export const DRIVER = {
-  version: "0.69.2",
-  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.69.2",
+  version: "0.70.2",
+  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.70.2",
   macTeamId: "YCK386LBJ7",
   assets: {
     darwin: {
-      file: "cua-driver-rs-0.69.2-darwin-universal-binary.tar.gz",
-      sha256: "51f29ce2f0e8364f5e3fcf1fe5c5c50e63b8d8c20e49597313b09c76d13b3e0b",
+      file: "cua-driver-rs-0.70.2-darwin-universal-binary.tar.gz",
+      sha256: "ac633ecb36d5121cf016b43bd6757567d486994412610ffc0aa56475d430738d",
     },
     "linux-x64": {
-      file: "cua-driver-rs-0.69.2-linux-x86_64-binary.tar.gz",
-      sha256: "a5230c0e2796fe76cc32e039dcf46ddf83f5fc9f3928312a6781a3692db0e7e2",
+      file: "cua-driver-rs-0.70.2-linux-x86_64-binary.tar.gz",
+      sha256: "24c921e69a2b8e66844253c58be104406e85e97d01226fad3e832f515cbb2e35",
     },
     "linux-arm64": {
-      file: "cua-driver-rs-0.69.2-linux-arm64-binary.tar.gz",
-      sha256: "aa3c4595db5b4ec218a3e2215e84cabcdd86e75b326579546ae1f5a796a01919",
+      file: "cua-driver-rs-0.70.2-linux-arm64-binary.tar.gz",
+      sha256: "4d240b42f95a2c54e70c131dded2884da6b0cb9432f2d4de6ebe4a2c7db7659c",
     },
   },
 } as const;

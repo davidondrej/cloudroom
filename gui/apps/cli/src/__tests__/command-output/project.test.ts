@@ -34,6 +34,13 @@ describe("room-cli project command output", () => {
     );
   });
 
+  it("documents that hiding a project keeps its threads running (#3449)", async () => {
+    const help = await getHelpOutput(["project", "hide"], register);
+
+    expect(help).toContain("Its threads and loops keep running");
+    expect(help).not.toMatch(/archive its threads/u);
+  });
+
   it("documents project creation machine selectors", async () => {
     const help = await getHelpOutput(["project", "create"], register);
 

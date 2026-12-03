@@ -20,7 +20,7 @@ import {
   type WorkflowSettings,
 } from "./contract.js";
 import { checkAgainstSchema, parseWorkflowScript, runInSandbox } from "./sandbox.js";
-import type { CallRow, RunRow, WorkflowStore } from "./store.js";
+import { V175_RUN_REASON, type CallRow, type RunRow, type WorkflowStore } from "./store.js";
 
 const MAX_NOTIFICATION_ATTEMPTS = 5;
 const WORKFLOW_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -309,6 +309,7 @@ export class WorkflowEngine {
     if (input.resumedFromRunId) {
       const prior = this.#store.getRun(input.resumedFromRunId);
       if (!prior) throw new Error(`Prior workflow run "${input.resumedFromRunId}" not found`);
+      if (prior.replay_safety_version < 2) throw new Error(V175_RUN_REASON);
       if (prior.status === "queued" || prior.status === "running") {
         throw new Error("Can only resume from a completed, failed, or cancelled run");
       }
@@ -480,12 +481,29 @@ export class WorkflowEngine {
     this.onThreadFailed(threadId, "Worker thread was deleted");
   }
 
+  async #stopV175Workers(signal: AbortSignal): Promise<void> {
+    for (const call of this.#store.listV175WorkersToStop()) {
+      if (signal.aborted) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const stopped = await Promise.race([
+        this.#api.sdk.threads.stop({ threadId: call.child_thread_id }).then(
+          () => true,
+          (err: unknown) => (err as { code?: unknown } | null)?.code === "thread_not_found",
+        ),
+        new Promise<false>((resolve) => (timer = setTimeout(() => resolve(false), 5_000))),
+      ]).finally(() => clearTimeout(timer));
+      if (stopped && !signal.aborted) this.#store.clearCallThread(call.id);
+    }
+  }
+
   async runWorkerLoop(signal: AbortSignal): Promise<void> {
     try {
       const { orphanedThreadIds } = this.#store.recoverInterruptedRuns();
       for (const tid of orphanedThreadIds) {
         await this.#api.sdk.threads.stop({ threadId: tid }).catch(() => {});
       }
+      // In the background: slow stops must not hold up runs or reload. Unstopped ids retry next start.
+      void this.#stopV175Workers(signal).catch((err) => this.#api.log.warn(`Stopping v175 workers failed: ${String(err)}`));
     } catch (err) {
       this.#api.log.warn(`Workflow startup recovery warning: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -792,7 +810,8 @@ export class WorkflowEngine {
       await this.#api.sdk.threads.send({
         threadId: run.origin_thread_id,
         mode: "steer-if-active",
-        input: [{ type: "text", text: body, mentions: [] }],
+        // v175 sent results agent-only; keep that for its migrated runs.
+        input: [{ type: "text", text: body, mentions: [], ...(run.replay_safety_version < 2 ? { visibility: "agent-only" as const } : {}) }],
       });
       this.#store.markNotified(run.id, "delivered", null);
     } catch (err) {

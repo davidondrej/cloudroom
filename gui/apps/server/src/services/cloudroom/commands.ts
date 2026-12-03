@@ -228,7 +228,7 @@ class CloudroomService {
   restore(threadId: string, retry?: boolean) { return this.lifecycle.restore(threadId, retry); }
   restoredSince(threadId: string, at: number) { return this.rt.restoredSince(threadId, at); }
   sideChat(source: Thread, request: ForkThreadRequest) { return this.lifecycle.sideChat(source, request); }
-  switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>) { return this.lifecycle.switchHarness(thread, target, prepare); }
+  switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void) { return this.lifecycle.switchHarness(thread, target, prepare, onStep); }
   moveProject(thread: Thread, projectId: string, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>) { return this.lifecycle.moveProject(thread, projectId, prepare); }
 
   // Messaging, queue & controls

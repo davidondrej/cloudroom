@@ -74,6 +74,7 @@ export async function providerLoginEnvironment(
     providerId: string;
     threadId?: string;
     projectId?: string;
+    model?: string;
   },
 ): Promise<HostDaemonContributedEnvEntry[]> {
   const { providerId, ...pluginContext } = context;

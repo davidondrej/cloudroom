@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRealtime, useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -8,11 +8,12 @@ import type { LogEntry, LogKind } from "./logs.js";
 const CHANGED: typeof ChangedChannel = "changed";
 
 export type DirectorMode = "agent" | "logs";
-type LogsFilter = "all" | "acted" | "needs_you";
+type LogsFilter = "all" | "auto" | "dry_run" | "needs_you";
 
 const FILTERS: ReadonlyArray<[LogsFilter, string]> = [
   ["all", "All"],
-  ["acted", "Acted"],
+  ["auto", "Auto"],
+  ["dry_run", "Dry run"],
   ["needs_you", "Left for you"],
 ];
 
@@ -21,8 +22,9 @@ const VERB: Record<LogKind, string> = {
   retried: "retried",
   needs_you: "left for you",
   finished: "finished",
-  corrected: "corrected",
+  proposed: "proposed",
   approved: "approved",
+  corrected: "corrected",
 };
 
 const formatClock = (at: number) =>
@@ -59,24 +61,23 @@ function groupByDay(entries: readonly LogEntry[]) {
   return groups;
 }
 
-/** Option 2 — Structured Log Stream (David, 2026-12-02). */
-function DirectorLogsOverlay({ color }: { color: string }) {
-  const rpc = useRpc<typeof directorRpc>();
-  const navigate = useRoomNavigate();
+/** Pure structured log stream (Option 2 — David, 2026-12-02). */
+export function DirectorLogsList({
+  entries,
+  color,
+  onOpenThread,
+}: {
+  entries: readonly LogEntry[] | null;
+  color: string;
+  onOpenThread(threadId: string): void;
+}) {
   const [filter, setFilter] = useState<LogsFilter>("all");
-  const [entries, setEntries] = useState<LogEntry[] | null>(null);
   const [expandedId, setExpandedId] = useState<string | null | undefined>(undefined);
-
-  const load = useCallback(() => {
-    void rpc.call("logs", { limit: 300 }).then(setEntries).catch(() => {});
-  }, [rpc]);
-
-  useEffect(load, [load]);
-  useRealtime(CHANGED, load);
 
   const visible = useMemo(() => {
     if (!entries) return [];
-    if (filter === "acted") return entries.filter((e) => e.kind !== "needs_you" && e.kind !== "finished");
+    if (filter === "auto") return entries.filter((e) => e.mode === "autonomous");
+    if (filter === "dry_run") return entries.filter((e) => e.mode === "dry_run");
     if (filter === "needs_you") return entries.filter((e) => e.kind === "needs_you");
     return entries;
   }, [entries, filter]);
@@ -115,7 +116,7 @@ function DirectorLogsOverlay({ color }: { color: string }) {
           <div className="px-2 py-8">
             <p className="text-sm text-muted-foreground">No Director logs yet.</p>
             <p className="mt-1 text-xs text-subtle-foreground">
-              Each thread the Director checks, unblocks, retries, or leaves for you will appear here.
+              Each thread the Director checks, proposes, unblocks, retries, or leaves for you will appear here.
             </p>
           </div>
         ) : visible.length === 0 ? (
@@ -141,7 +142,13 @@ function DirectorLogsOverlay({ color }: { color: string }) {
               <div className="border-t border-border/40">
                 {group.items.map((entry) => {
                   const open = openId === entry.id;
-                  const verbColor = entry.kind === "unblocked" ? accentInk : entry.kind === "needs_you" ? "var(--foreground)" : "var(--muted-foreground)";
+                  const isAuto = entry.mode === "autonomous";
+                  const verbColor =
+                    isAuto && (entry.kind === "unblocked" || entry.kind === "retried")
+                      ? accentInk
+                      : entry.kind === "needs_you" || entry.kind === "approved" || entry.kind === "corrected"
+                        ? "var(--foreground)"
+                        : "var(--muted-foreground)";
                   return (
                     <div key={entry.id} className={`border-b border-border/30 transition-colors ${open ? "bg-state-hover/35" : ""}`}>
                       <button
@@ -149,33 +156,40 @@ function DirectorLogsOverlay({ color }: { color: string }) {
                         aria-expanded={open}
                         onClick={() => setExpandedId(open ? null : entry.id)}
                         className="grid w-full cursor-pointer items-center gap-3 px-2 py-2.5 text-left hover:bg-state-hover/30"
-                        style={{ gridTemplateColumns: "46px 84px 1fr auto 16px" }}
+                        style={{ gridTemplateColumns: "46px 84px 1fr 56px auto 16px" }}
                       >
                         <span className="font-mono text-xs tabular-nums text-subtle-foreground">{formatClock(entry.at)}</span>
                         <span className="truncate font-mono" style={{ color: verbColor, fontSize: "11.5px" }}>{VERB[entry.kind]}</span>
                         <span className="min-w-0 truncate text-sm text-foreground">{entry.threadTitle}</span>
-                        <span className="hidden shrink-0 text-xs text-subtle-foreground sm:inline">{entry.project}</span>
+                        <span
+                          className="shrink-0 text-right font-mono"
+                          style={{ color: isAuto ? accentInk : "var(--subtle-foreground)", fontSize: "11px" }}
+                        >
+                          {isAuto ? "auto" : "dry run"}
+                        </span>
+                        <span className="hidden max-w-[110px] shrink-0 truncate text-xs text-subtle-foreground sm:inline">{entry.project}</span>
                         <Icon name={open ? "ChevronDown" : "ChevronRight"} className="size-3.5 text-subtle-foreground/65" />
                       </button>
 
                       {open ? (
                         <div className="pb-3.5 pr-3 pt-0.5" style={{ paddingLeft: "66px" }}>
-                          <div className="grid gap-x-3 gap-y-2 text-xs" style={{ gridTemplateColumns: "42px 1fr" }}>
+                          <div className="grid gap-x-3 gap-y-2 text-xs" style={{ gridTemplateColumns: "46px 1fr" }}>
                             <span className="pt-0.5 font-mono text-subtle-foreground">why</span>
                             <span className="text-sm leading-relaxed text-muted-foreground">{entry.why}</span>
                             {entry.sent ? (
                               <>
-                                <span className="pt-0.5 font-mono text-subtle-foreground">sent</span>
+                                <span className="pt-0.5 font-mono text-subtle-foreground">{entry.kind === "proposed" ? "draft" : "sent"}</span>
                                 <span className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground/85">“{entry.sent}”</span>
                               </>
                             ) : null}
                             <span />
                             <div className="flex flex-wrap items-center gap-3 pt-0.5 text-xs text-subtle-foreground">
+                              <span>{isAuto ? "autonomous" : "dry run"}</span>
                               <span className="sm:hidden">{entry.project}</span>
                               {entry.rule ? <span>rule: {entry.rule}</span> : null}
                               <button
                                 type="button"
-                                onClick={() => navigate.toThread(entry.threadId)}
+                                onClick={() => onOpenThread(entry.threadId)}
                                 className="ml-auto inline-flex cursor-pointer items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
                               >
                                 Open thread
@@ -197,21 +211,40 @@ function DirectorLogsOverlay({ color }: { color: string }) {
   );
 }
 
-/** Portals the `Agent | Logs` switch into the Director header and overlays the Logs view over the body. */
+/** Option 2 — Structured Log Stream (David, 2026-12-02). */
+function DirectorLogsOverlay({ color }: { color: string }) {
+  const rpc = useRpc<typeof directorRpc>();
+  const navigate = useRoomNavigate();
+  const [entries, setEntries] = useState<LogEntry[] | null>(null);
+
+  const load = useCallback(() => {
+    void rpc.call("logs", { limit: 300 }).then(setEntries).catch(() => {});
+  }, [rpc]);
+
+  useEffect(load, [load]);
+  useRealtime(CHANGED, load);
+
+  return <DirectorLogsList entries={entries} color={color} onOpenThread={(id) => navigate.toThread(id)} />;
+}
+
+/** Portals the `Agent / Logs` switch into the Director header and overlays the Logs view over the body. */
 export function DirectorLogsHost({
   threadId,
+  active,
   color,
   mode,
   onModeChange,
 }: {
   threadId: string;
+  active: boolean;
   color: string;
   mode: DirectorMode;
   onModeChange(next: DirectorMode): void;
 }) {
   const [slots, setSlots] = useState<[Element | null, Element | null]>([null, null]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!active) return;
     const attrs = ["data-thread-header-left-slot", "data-thread-body-overlay"] as const;
     const sels = attrs.map((a) => `[${a}="${CSS.escape(threadId)}"]`);
     let cur: [Element | null, Element | null] = [null, null];
@@ -231,33 +264,43 @@ export function DirectorLogsHost({
     const observer = new MutationObserver(find);
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: [...attrs] });
     return () => observer.disconnect();
-  }, [threadId]);
+  }, [active, threadId]);
+
+  if (!active) return null;
+  const headerSlot = slots[0]?.isConnected ? slots[0] : null;
+  const bodySlot = slots[1]?.isConnected ? slots[1] : null;
 
   return (
     <>
-      {slots[0]
+      {headerSlot
         ? createPortal(
-            <div data-room-plugin="director" role="tablist" aria-label="Director view" className="inline-flex items-center rounded-md bg-state-hover/80 p-0.5">
-              {(["agent", "logs"] as const).map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  role="tab"
-                  aria-selected={mode === tab}
-                  onClick={() => onModeChange(tab)}
-                  className={`h-5 cursor-pointer rounded px-2 transition-colors ${
-                    mode === tab ? "bg-composer font-medium text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"
-                  }`}
-                  style={{ fontSize: "11.5px" }}
-                >
-                  {tab === "agent" ? "Agent" : "Logs"}
-                </button>
-              ))}
+            <div data-room-plugin="director" role="tablist" aria-label="Director view" className="ml-4 inline-flex items-center gap-1.5 text-xs leading-none">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "agent"}
+                onClick={() => onModeChange("agent")}
+                className={`cursor-pointer transition-colors ${mode === "agent" ? "text-foreground/80" : "text-subtle-foreground/65 hover:text-foreground/80"}`}
+              >
+                Agent
+              </button>
+              <span aria-hidden="true" className="select-none text-subtle-foreground/30">
+                /
+              </span>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "logs"}
+                onClick={() => onModeChange("logs")}
+                className={`cursor-pointer transition-colors ${mode === "logs" ? "text-foreground/80" : "text-subtle-foreground/65 hover:text-foreground/80"}`}
+              >
+                Logs
+              </button>
             </div>,
-            slots[0],
+            headerSlot,
           )
         : null}
-      {mode === "logs" && slots[1] ? createPortal(<DirectorLogsOverlay color={color} />, slots[1]) : null}
+      {mode === "logs" && bodySlot ? createPortal(<DirectorLogsOverlay color={color} />, bodySlot) : null}
     </>
   );
 }

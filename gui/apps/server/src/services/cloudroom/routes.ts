@@ -220,8 +220,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       hostId: z.string().min(1),
       sessions: z.array(z.object({ harness: z.enum(["claude-code", "codex", "pi", "acp-hermes-agent", "t3code", "conductor"]), id: z.string().min(1) }).strict()).min(1).max(2000),
       claudeConfigDir: z.string().min(1).max(4096).optional(),
+      allOrNothing: z.boolean().optional(),
     }).strict().parse(await context.req.json());
-    return context.json(await importNativeSessions(deps, input.hostId, input.sessions, input.claudeConfigDir));
+    return context.json(await importNativeSessions(deps, input.hostId, input.sessions, input.claudeConfigDir, input.allOrNothing));
   });
   app.post("/api/v1/cloudroom/import/conductor-export", async context => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
@@ -280,7 +281,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // Monthly & Yearly Wrapped (docs/scopes/wrapped.md): GET works out one month (`YYYY-MM`) or year (`YYYY`), POST counts a click.
   const wrappedMonth = z.string().regex(/^\d{4}(?:-(0[1-9]|1[0-2]))?$/);
   app.get("/api/v1/cloudroom/wrapped", async (context) => {
-    const query = z.object({ month: wrappedMonth, utcOffsetMinutes: z.coerce.number().int().min(-840).max(840) }).parse(context.req.query());
+    const query = z.object({ month: wrappedMonth, utcOffsetMinutes: z.coerce.number().int().min(-840).max(840), monthEnd: z.coerce.number().int().optional() }).parse(context.req.query());
     return context.json(await readWrapped(deps, query));
   });
   app.post("/api/v1/cloudroom/wrapped", async (context) => {

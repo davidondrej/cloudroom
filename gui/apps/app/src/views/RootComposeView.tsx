@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type CSSProperties,
+} from "react";
 import { useLocation, useNavigate } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { useProjectSuggestions } from "@/hooks/queries/cloudroom-queries";
@@ -23,6 +29,10 @@ import {
 } from "@/components/promptbox/NewThreadComposer";
 import { ProviderCliVersionBanner } from "@/components/promptbox/banner/ProviderCliVersionBanner";
 import { DesktopUpdateCard } from "@/components/layout/DesktopUpdateBanner";
+import {
+  FIRST_AGENT_COUNTDOWN_SECONDS,
+  useFirstAgentCountdown,
+} from "@/hooks/useFirstAgent";
 import {
   buildProviderCliIssue,
   hasProviderCliAction,
@@ -1884,10 +1894,6 @@ function RootComposeSurface({
     selectedProviderId,
   ]);
 
-  if (!projects && sidebarNavigationError) {
-    return <ProjectsLoadError />;
-  }
-
   const machineSetupDialog = (
     <ProjectMachineSetupDialog
       target={machineSetupTarget}
@@ -1898,7 +1904,32 @@ function RootComposeSurface({
     />
   );
 
-  const promptBox = renderPromptBox({
+  const setFirstAgentPromptText = useCallback(
+    (text: string) => {
+      promptDraft.setTextAndMentions(text, []);
+    },
+    [promptDraft],
+  );
+  const clearFirstAgentPromptIfUnchanged = useCallback(
+    (expectedText: string) => {
+      if (promptDraft.getCurrent().text === expectedText) {
+        promptDraft.clear();
+      }
+    },
+    [promptDraft],
+  );
+  const firstAgent = useFirstAgentCountdown({
+    isComposerSubmitting: isSubmitting,
+    promptText: promptDraft.text,
+    setPromptText: setFirstAgentPromptText,
+    clearPromptIfUnchanged: clearFirstAgentPromptIfUnchanged,
+  });
+
+  if (!projects && sidebarNavigationError) {
+    return <ProjectsLoadError />;
+  }
+
+  const renderedPromptBox = renderPromptBox({
     id: "root-compose-prompt",
     autoFocus: !isProviderCliVersionBlocked,
     allowSoftKeyboardAutoFocus: isCompactViewport,
@@ -1924,6 +1955,28 @@ function RootComposeSurface({
       baseBranch: isForkDraft,
     },
   });
+
+  // The first agent's count-off: a thin ring draws around the send button (app.css), then the prompt sends itself.
+  // The wrapper is always there, so the box is not rebuilt (and does not lose focus) when the count-off starts or ends.
+  const promptBox = (
+    <div
+      className="contents"
+      data-first-agent-countdown={
+        firstAgent.launch
+          ? firstAgent.sending
+            ? "sending"
+            : "counting"
+          : undefined
+      }
+      style={
+        {
+          "--room-send-ring-duration": `${FIRST_AGENT_COUNTDOWN_SECONDS}s`,
+        } as CSSProperties
+      }
+    >
+      {renderedPromptBox}
+    </div>
+  );
 
   return (
     <>

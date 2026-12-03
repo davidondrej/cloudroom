@@ -16,7 +16,8 @@ import type {
 export interface ChildChannel {
   send(message: ParentToChildMessage): void;
   onMessage(listener: (message: ChildToParentMessage) => void): void;
-  onExit(listener: () => void): void;
+  /** `error` is set when the child process emitted one, e.g. it could not start. */
+  onExit(listener: (error?: Error) => void): void;
   kill(): void;
 }
 
@@ -72,6 +73,15 @@ const DEFAULT_PING_TIMEOUT_MS = 15_000;
 const DEFAULT_UNSUBSCRIBE_TIMEOUT_MS = 15_000;
 const DEFAULT_BASE_RESTART_DELAY_MS = 250;
 const DEFAULT_MAX_RESTART_DELAY_MS = 30_000;
+
+function watcherStartError(error: unknown): Error {
+  const code = (error as NodeJS.ErrnoException).code;
+  return new Error(
+    process.platform === "win32" && (code === "UNKNOWN" || code === "EPERM")
+      ? `Windows blocked Cloudroom from starting its file watcher (spawn ${code}). Smart App Control or an IT policy can block Cloudroom.exe. File changes won't show until Windows allows it.`
+      : `Could not start the file watcher: ${error instanceof Error ? error.message : String(error)}`,
+  );
+}
 
 function toEventBatch(
   events: SerializedParcelEvent[],
@@ -184,10 +194,18 @@ export function createParcelWatcherProxy(
       return;
     }
     childReady = false;
-    const spawned = options.spawnChannel();
+    let spawned: ChildChannel;
+    try {
+      spawned = options.spawnChannel();
+    } catch (error) {
+      // fork() throws when Windows blocks Cloudroom.exe (#1583): back off, don't throw from a timer.
+      failedToStart(error);
+      scheduleRespawn();
+      return;
+    }
     channel = spawned;
     spawned.onMessage((message) => handleChildMessage(spawned, message));
-    spawned.onExit(() => handleChildExit(spawned));
+    spawned.onExit((error) => handleChildExit(spawned, error));
   }
 
   function scheduleRespawn(): void {
@@ -231,10 +249,11 @@ export function createParcelWatcherProxy(
     scheduleRespawn();
   }
 
-  function handleChildExit(source: ChildChannel): void {
+  function handleChildExit(source: ChildChannel, error?: Error): void {
     if (source !== channel) {
       return;
     }
+    const wasReady = childReady;
     channel = null;
     childReady = false;
     stopPing();
@@ -243,10 +262,37 @@ export function createParcelWatcherProxy(
     if (disposed) {
       return;
     }
-    log("warn", "Watcher child exited; respawning", {
-      activeSubscriptions: subscriptions.size,
-    });
+    if (error !== undefined && !wasReady) {
+      failedToStart(error);
+    } else {
+      log("warn", "Watcher child exited; respawning", {
+        activeSubscriptions: subscriptions.size,
+      });
+    }
     scheduleRespawn();
+  }
+
+  /** Waiting subscribes fail with the reason (callers retry); active ones replay on respawn. */
+  function failedToStart(error: unknown): void {
+    const reason = watcherStartError(error);
+    log("warn", "Watcher child failed to start; respawning", {
+      activeSubscriptions: subscriptions.size,
+      err: reason.message,
+    });
+    rejectPendingSubscribes(reason);
+  }
+
+  function rejectPendingSubscribes(error: Error): void {
+    for (const record of [...subscriptions.values()]) {
+      const confirmation = record.confirmation;
+      if (confirmation === null) {
+        continue;
+      }
+      subscriptions.delete(record.id);
+      record.confirmation = null;
+      releaseAbortListener(record);
+      confirmation.reject(error);
+    }
   }
 
   function handleChildMessage(

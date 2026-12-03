@@ -76,6 +76,7 @@ pub const FEATURES: &[&str] = &[
     "compact",
     // `thread compact` waits for a running turn to end, then queues its follow-up.
     "compact_after_turn",
+    "auto_compact_window",
     "goal",
     "usage",
     "subagents",
@@ -91,6 +92,8 @@ pub const FEATURES: &[&str] = &[
     "loop_report",
     // `room-cli loop runs ID` in Cloud threads (ADR 20261127-143904): the website then points loop runs at it.
     "loop_runs",
+    // `room-cli loop report --next` and `--if-changed`/`--backoff` (ADR 20261203-111112).
+    "loop_pacing",
     "mac_device",
     "credits_usage",
     "room_ids",

@@ -434,7 +434,7 @@ export function findSidebarNavigationThreadPlaceholder(
   if (!threadId) {
     return undefined;
   }
-  const cached = getCachedSidebarNavigationThreads(queryClient).find(
+  const cached = getCachedSidebarMentionableThreads(queryClient).find(
     (thread) => thread.id === threadId,
   );
   if (cached !== undefined) {
@@ -443,7 +443,7 @@ export function findSidebarNavigationThreadPlaceholder(
   const persisted = readCachedSidebarBootstrap();
   return persisted === null
     ? undefined
-    : listSidebarNavigationThreads(persisted).find(
+    : listSidebarMentionableThreads(persisted).find(
         (thread) => thread.id === threadId,
       );
 }

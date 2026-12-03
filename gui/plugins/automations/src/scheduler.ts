@@ -2,6 +2,7 @@ import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   claimAutomationScheduledRun,
+  claimAutomationScriptTick,
   closeAutomationRun,
   deleteFinishedOnceAutomation,
   getNextWakeAt,
@@ -30,7 +31,7 @@ import {
   isProjectGoneError,
   type AgentRunApi,
 } from "./run.js";
-import { computeNextScheduledTime } from "./schedule-helpers.js";
+import { computeNextRecurringTime } from "./schedule-helpers.js";
 import type { ScriptRunScope } from "./script-runner.js";
 
 const DUE_AUTOMATION_BATCH_SIZE = 100;
@@ -260,19 +261,38 @@ async function processDueAutomation(
   try {
     const trigger = parseAutomationTrigger(args.automation.triggerConfig);
     execution = parseAutomationExecution(args.automation.execution);
-    newNextRunAt =
-      trigger.triggerType !== "schedule"
-        ? null
-        : computeNextScheduledTime({
-            cron: trigger.cron,
-            now: args.now,
-            timezone: trigger.timezone,
-          });
+    newNextRunAt = computeNextRecurringTime(trigger, args.now);
   } catch (error) {
     room.log.error(
       `Skipping due automation ${args.automation.id} with invalid stored configuration: ${errorMessage(error)}`,
     );
     return "skipped";
+  }
+
+  if (execution.mode === "script" && newNextRunAt !== null) {
+    const tick = claimAutomationScriptTick(db, {
+      automationId: args.automation.id,
+      expectedNextRunAt,
+      newNextRunAt,
+      now: args.now,
+    });
+    if (!tick) return "skipped";
+    void executeScriptRun(room, db, {
+      pluginDataDir: args.pluginDataDir,
+      automation: args.automation,
+      run: { id: tick.runId },
+      execution,
+      onFailure: () => undefined,
+      serverUrl: args.serverUrl,
+      scriptRuns: args.scriptRuns,
+      deferred: true,
+      ...(args.onScriptFinished ? { onFinished: args.onScriptFinished } : {}),
+    }).catch((error: unknown) => {
+      room.log.error(
+        `Detached script automation ${args.automation.id} failed unexpectedly: ${errorMessage(error)}`,
+      );
+    });
+    return "started";
   }
 
   if (execution.mode === "agent" && !args.agentHostsAvailable) {
@@ -395,6 +415,7 @@ export async function sweepDueAutomations(
     onScriptFinished?: () => void;
     now?: number;
     housekeeping?: boolean;
+    liveProjects?: () => Promise<Set<string>>;
   },
 ): Promise<SweepOutcome> {
   const now = args.now ?? Date.now();
@@ -425,8 +446,14 @@ export async function sweepDueAutomations(
       hasMoreBatch: false,
     };
   }
-  const projectIds = await liveProjectIds(room);
-  const agentHostsAvailable = await hasConnectedHost(room);
+  const projectIds = await (args.liveProjects
+    ? args.liveProjects()
+    : liveProjectIds(room));
+  const agentHostsAvailable = due.some(
+    (automation) => automation.runMode === "agent",
+  )
+    ? await hasConnectedHost(room)
+    : false;
   const last = lastOverdueStart.get(db);
   let overdueStarted =
     last !== undefined &&
@@ -565,6 +592,16 @@ export function createAutomationScheduler(args: {
 }): AutomationScheduler {
   let wakeWaiter: (() => void) | null = null;
   let nudgedDuringTick = false;
+  let projectsCache: { at: number; ids: Set<string> } | null = null;
+  const cachedLiveProjects = async () => {
+    const now = Date.now();
+    if (projectsCache && now - projectsCache.at < SCHEDULER_MAX_SLEEP_MS) {
+      return projectsCache.ids;
+    }
+    const ids = await liveProjectIds(args.room);
+    if (ids.size > 0) projectsCache = { at: now, ids };
+    return ids;
+  };
 
   const nudge = () => {
     if (wakeWaiter) {
@@ -625,6 +662,7 @@ export function createAutomationScheduler(args: {
             serverUrl: args.serverUrl,
             scriptRuns: args.scriptRuns,
             onScriptFinished: nudge,
+            liveProjects: cachedLiveProjects,
             now: tickNow,
             housekeeping: shouldHousekeep,
           });

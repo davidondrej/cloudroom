@@ -27,12 +27,17 @@ The project's repo follows its template, and each Cloud thread started from this
 A cloud `--script`/`--script-file` runs first, as the agent in the project folder, for up to 60 seconds, with bash unless its `#!` line names another program (say, `python3`): in the automation's own sandbox with fresh threads (set up once, asleep between checks), else in the thread's sandbox. Empty output skips the run with no agent turn; any output is added to the prompt; a non-zero exit is a failed run. The script keeps its own state (say, a cursor file) in that sandbox, in the folder `$ROOM_LOOP_STATE` (exit 2 if it is unset), and needs its logins there too. Never keep state in `~/.cache` or `/tmp`: a sandbox rebuilt from its saved copy loses them.
 
 ```bash
-room-cli loop create --cloud --project <id> --name "..." --prompt "..." --provider <id> --model <model> [--reasoning <level>] (--cron "<expr>" --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--script-file <path>]
+room-cli loop create --cloud --project <id> --name "..." --prompt "..." --provider <id> --model <model> [--reasoning <level>] (--cron "<expr>" --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]]
 room-cli loop create --cloud --thread <cloudThreadId> --same-thread --name "..." --prompt "..." (--cron ... | --at ... | --in ...)
 room-cli loop list --cloud [--thread <cloudThreadId>]
 ```
 
 One loop can take turns between agents: repeat `--agent provider,model[,level]` (2-8 times) instead of `--provider`/`--model`/`--reasoning`, on `create` or `update`, Local or Cloud. Each run gets the next agent; one that can't run is skipped for the next.
+
+Optional controls (scheduled agent loops, Local and Cloud):
+- `--if-changed [branch]` (`--no-if-changed` on `update`): check remote `HEAD` before waking any sandbox or spawning a thread. Skips silently when unchanged; injects new commits in `<git_changes>` when changed. Cloud allows schedules down to every 5 minutes with `--if-changed`.
+- `--backoff [--max-interval 24h]` (`--no-backoff` on `update`): after 3 consecutive quiet `done` reports, double the interval up to `max-interval`; resets on `acted`/`needs-you` or manual `run`.
+- `room-cli loop report ... --next 15m|24h`: override only the next run of a scheduled loop, then snap back to its normal cron.
 
 `list --project <id>` also shows that project's Cloud loops; `list --cloud` shows them for every project.
 
@@ -55,7 +60,7 @@ Choosing a mode:
 
 Use `script` when the output is fully determined by code: watchdogs, threshold alerts, health checks, heartbeats, and API pollers with a fixed output shape. Scripts run on the Cloudroom server, with cwd inside the plugin data directory's `scripts/` area. Script automations do not have an environment field and do not accept environment flags.
 
-Design the script to print nothing when there is nothing to report: an exit-0 run with empty stdout/stderr, or a last non-empty line of `{"wakeAgent": false}`, is recorded as a skipped silent tick. Any other output is captured; non-zero exit or timeout is recorded as a failed run.
+Design the script to print nothing when there is nothing to report: an exit-0 run with empty stdout/stderr, or a last non-empty line of `{"wakeAgent": false}`, is a quiet tick (scheduled Local script loops skip writing empty checks to SQLite and can run as fast as `--every 5s`). Any other output is captured; non-zero exit or timeout is recorded as a failed run.
 
 Use `agent` when the run needs reasoning: summarize a feed, pick interesting items, draft a human-friendly message, or branch on content.
 

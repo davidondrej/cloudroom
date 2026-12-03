@@ -63,7 +63,9 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
 
       // A sandbox with a key list reads, messages and searches none of them, at Full.
       row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null };
-      for (const request of [read, tell, search, () => tell(other.id)]) expect(await request()).toEqual({ error: expect.stringMatching(LIMITED) });
+      for (const request of [read, tell, search]) expect(await request()).toEqual({ error: expect.stringMatching(LIMITED) });
+      // One it doesn't hold gets "not found", which Core holds for the computer holding it, never a refusal (#3124).
+      expect(await tell(other.id)).toEqual({ error: expect.stringMatching(/No Local or Cloud thread/) });
       // Keys the website doesn't confirm refuse too: no row, an answer without `found` (an older website), or none.
       for (const answer of [{ secrets: null, found: false }, { secrets: null }, "offline" as const]) {
         row = answer;

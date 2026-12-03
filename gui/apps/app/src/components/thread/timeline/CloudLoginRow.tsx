@@ -25,6 +25,7 @@ import { useThisComputer } from "@/hooks/useHostDaemon";
 import { ClaudeInlineSignIn, useClaudeConnection } from "@/components/ClaudeConnection";
 import { connectCursorKey, reconnectCloud, useCloudReconnect } from "@/lib/cloud-reconnect";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
+import { withLocalStorage } from "@/lib/browser-storage";
 import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
 import { sdk } from "@/lib/sdk";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
@@ -214,7 +215,7 @@ export function CloudGithubLoginRow({
 }) {
   const dismissKey = `cloudroom.project-copy.dismissed.${threadId}`;
   const missing = isCloudGithubLoginMissing(projectCopy);
-  const [dismissed, setDismissed] = useState(() => typeof window !== "undefined" && Boolean(window.localStorage.getItem(dismissKey)));
+  const [dismissed, setDismissed] = useState(() => Boolean(withLocalStorage((s) => s.getItem(dismissKey), null)));
   const [engaged, setEngaged] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [startingGithub, setStartingGithub] = useState(false);

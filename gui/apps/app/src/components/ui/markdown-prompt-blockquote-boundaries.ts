@@ -1,5 +1,8 @@
-const MARKDOWN_FENCE_START_PATTERN = /^(?: {0,3})(`{3,}|~{3,})/u;
-const MARKDOWN_ANY_INDENT_FENCE_PATTERN = /^\s*(`{3,}|~{3,})/u;
+const STRICT_FENCE_RE = /^ {0,3}(`{3,}|~{3,})/u;
+const ANY_INDENT_FENCE_RE = /^\s*(`{3,}|~{3,})/u;
+const BLANK_LINE_RE = /^[ \t]*$/u;
+const QUOTE_LINE_RE = /^ {0,3}>/u;
+
 export const MARKDOWN_LIST_MARKER_PATTERN =
   /^\s{0,3}(?:[-*+]|\d{1,9}[.)])(?:\s|$)/u;
 export const MARKDOWN_INDENTED_CONTINUATION_PATTERN = /^(?: {2,}|\t)/u;
@@ -13,120 +16,88 @@ export function trimMarkdownLineCarriageReturn(line: string): string {
   return line.endsWith("\r") ? line.slice(0, -1) : line;
 }
 
-function isPromptMarkdownBlankLine(line: string): boolean {
-  return /^[ \t]*$/u.test(trimMarkdownLineCarriageReturn(line));
+function scanFence(
+  line: string,
+  anyIndent: boolean,
+): { fence: MarkdownFence; trailing: string } | null {
+  const text = anyIndent ? line : trimMarkdownLineCarriageReturn(line);
+  const hit = (anyIndent ? ANY_INDENT_FENCE_RE : STRICT_FENCE_RE).exec(text);
+  if (!hit) return null;
+  const run = hit[1]!;
+  return {
+    fence: { character: run[0]!, length: run.length },
+    trailing: text.slice(hit[0].length),
+  };
 }
 
-function isPromptMarkdownBlockquoteLine(line: string): boolean {
-  return /^ {0,3}>/u.test(trimMarkdownLineCarriageReturn(line));
-}
-
-export function parseMarkdownFenceStart(line: string): MarkdownFence | null {
-  const match = MARKDOWN_FENCE_START_PATTERN.exec(
-    trimMarkdownLineCarriageReturn(line),
-  );
-  const marker = match?.[1];
-  if (marker === undefined) {
-    return null;
-  }
-  return { character: marker[0]!, length: marker.length };
-}
-
-export function isMarkdownFenceClose(
+function closesFence(
   line: string,
   fence: MarkdownFence,
+  anyIndent: boolean,
 ): boolean {
-  const value = trimMarkdownLineCarriageReturn(line);
-  const leadingSpaces = /^ {0,3}/u.exec(value)?.[0].length ?? 0;
-  let index = leadingSpaces;
-  while (value[index] === fence.character) {
-    index += 1;
-  }
-  return (
-    index - leadingSpaces >= fence.length &&
-    /^[ \t]*$/u.test(value.slice(index))
-  );
-}
-
-export function parseAnyIndentMarkdownFenceStart(
-  line: string,
-): MarkdownFence | null {
-  const marker = MARKDOWN_ANY_INDENT_FENCE_PATTERN.exec(line)?.[1];
-  if (marker === undefined) {
-    return null;
-  }
-  return { character: marker[0]!, length: marker.length };
-}
-
-export function closesAnyIndentMarkdownFence(
-  line: string,
-  fence: MarkdownFence,
-): boolean {
-  const match = MARKDOWN_ANY_INDENT_FENCE_PATTERN.exec(line);
-  const marker = match?.[1];
-  if (match === null || marker === undefined) {
+  const hit = scanFence(line, anyIndent);
+  if (
+    !hit ||
+    hit.fence.character !== fence.character ||
+    hit.fence.length < fence.length
+  ) {
     return false;
   }
-  return (
-    marker[0] === fence.character &&
-    marker.length >= fence.length &&
-    line.slice(match[0].length).trim().length === 0
-  );
+  return anyIndent
+    ? hit.trailing.trim().length === 0
+    : BLANK_LINE_RE.test(hit.trailing);
 }
 
-export function isMarkdownListLikeLine(line: string): boolean {
-  return (
-    MARKDOWN_LIST_MARKER_PATTERN.test(line) ||
-    MARKDOWN_INDENTED_CONTINUATION_PATTERN.test(line)
-  );
-}
+export const parseMarkdownFenceStart = (line: string): MarkdownFence | null =>
+  scanFence(line, false)?.fence ?? null;
 
+export const isMarkdownFenceClose = (
+  line: string,
+  fence: MarkdownFence,
+): boolean => closesFence(line, fence, false);
+
+export const parseAnyIndentMarkdownFenceStart = (
+  line: string,
+): MarkdownFence | null => scanFence(line, true)?.fence ?? null;
+
+export const closesAnyIndentMarkdownFence = (
+  line: string,
+  fence: MarkdownFence,
+): boolean => closesFence(line, fence, true);
+
+export const isMarkdownListLikeLine = (line: string): boolean =>
+  MARKDOWN_LIST_MARKER_PATTERN.test(line) ||
+  MARKDOWN_INDENTED_CONTINUATION_PATTERN.test(line);
+
+/**
+ * Separates a `>` blockquote line from an immediately following non-quote line
+ * outside code fences so prompt replies are not absorbed as lazy continuations.
+ */
 export function normalizePromptBlockquoteBoundaries(markdown: string): string {
-  const lines = markdown.split("\n");
-  if (lines.length < 2) {
-    return markdown;
-  }
+  if (!markdown.includes("\n") || !markdown.includes(">")) return markdown;
 
-  const normalizedLines: string[] = [];
-  let activeFence: MarkdownFence | null = null;
-  let previousNonblankLineWasBlockquote: boolean | null = null;
+  const out: string[] = [];
+  let fence: MarkdownFence | null = null;
+  let afterQuote = false;
+  let changed = false;
 
-  for (const line of lines) {
-    if (activeFence !== null) {
-      normalizedLines.push(line);
-      if (isMarkdownFenceClose(line, activeFence)) {
-        activeFence = null;
-      }
+  for (const raw of markdown.split("\n")) {
+    if (fence) {
+      out.push(raw);
+      if (closesFence(raw, fence, false)) fence = null;
       continue;
     }
-
-    const lineIsBlank = isPromptMarkdownBlankLine(line);
-    const lineIsBlockquote = isPromptMarkdownBlockquoteLine(line);
-    if (
-      !lineIsBlank &&
-      previousNonblankLineWasBlockquote === true &&
-      !lineIsBlockquote
-    ) {
-      const previousLine = normalizedLines[normalizedLines.length - 1];
-      if (
-        previousLine !== undefined &&
-        !isPromptMarkdownBlankLine(previousLine)
-      ) {
-        normalizedLines.push("");
-      }
+    const line = trimMarkdownLineCarriageReturn(raw);
+    const blank = BLANK_LINE_RE.test(line);
+    const quote = !blank && QUOTE_LINE_RE.test(line);
+    if (!blank && !quote && afterQuote) {
+      out.push("");
+      changed = true;
     }
-
-    normalizedLines.push(line);
-
-    if (lineIsBlank) {
-      continue;
-    }
-
-    previousNonblankLineWasBlockquote = lineIsBlockquote;
-    if (!lineIsBlockquote) {
-      activeFence = parseMarkdownFenceStart(line);
-    }
+    out.push(raw);
+    afterQuote = quote;
+    if (!blank && !quote) fence = parseMarkdownFenceStart(line);
   }
 
-  return normalizedLines.join("\n");
+  return changed ? out.join("\n") : markdown;
 }

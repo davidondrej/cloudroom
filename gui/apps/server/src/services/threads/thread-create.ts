@@ -5,6 +5,9 @@ import {
   reasoningLevelSchema,
 } from "@cloudroom/domain";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
+import { rememberFirstAgent } from "../system/first-agent.js";
+import { noteMessageSent } from "../system/first-response-telemetry.js";
+import type { TelemetryExecution } from "../system/telemetry.js";
 import { prepareLocalFork, prepareLocalForkCode } from "../cloudroom/teleport-local.js";
 import { forkModel, textForkSequence, prepareLocalForkWorktree } from "../cloudroom/fork.js";
 import { messagesSeed } from "./thread-harness-switch.js";
@@ -728,6 +731,14 @@ const createsInFlight = new Map<
   { intent: SpawnIntent; created: Promise<CreatedThread> }
 >();
 
+/** The first agent is no thread or prompt of the user's, but its reply still gets timed (`first_response`), and its
+ *  ID is remembered so that reply, a failure, and the user's follow-ups carry `first_agent`. */
+function trackFirstAgent(deps: ThreadCreateDeps, thread: Thread, execution: TelemetryExecution): Thread {
+  rememberFirstAgent(deps.db, thread.id);
+  noteMessageSent(thread.id, { execution, isChildThread: false, messageSource: "thread_create", provider: thread.providerId });
+  return thread;
+}
+
 /** A retry sent while the first request with its request ID still runs waits
  *  for that request instead of racing it (#860). */
 export async function createThreadOnce(
@@ -877,6 +888,9 @@ export async function createThreadFromRequest(
     const thread = await cloudroom(deps).create({ ...(await withCloudDefaultReasoningLevel(deps, rawRequestInput)), origin: rawRequestInput.origin ?? "sdk", originKind: rawRequestInput.originKind ?? null });
     // Cloud threads count in the same usage events as local ones, tagged with where they run.
     const execution = cloudExecution(deps, thread.id);
+    if (rawRequestInput.origin === "setup") {
+      return { ...trackFirstAgent(deps, thread, execution), cloudDestination: execution === "cloud_sandbox" ? "sandbox" : "vm" };
+    }
     const isChildThread = thread.parentThreadId !== null;
     if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution, is_child_thread: isChildThread, provider: thread.providerId } });
     if (rawRequestInput.input.length > 0) captureUserMessageSentTelemetry(deps, { execution, isChildThread, messageSource: "thread_create", providerId: thread.providerId, threadId: thread.id });
@@ -1204,6 +1218,9 @@ export async function createThreadFromRequest(
   });
   // Imported chats are old work, and hidden threads are background workers, not visible agents.
   if (createArgs.deferFork) return thread;
+  // The first agent (ADR 20261203-150007) is started by Cloudroom, not the user: no thread, prompt, or active day is
+  // counted, so "sent a first prompt" keeps meaning a prompt the user typed. Setup reports it as a `setup_step`.
+  if (request.origin === "setup") return trackFirstAgent(deps, thread, "local");
   if (thread.visibility === "visible") {
     deps.telemetry.capture({
       name: "thread_created",

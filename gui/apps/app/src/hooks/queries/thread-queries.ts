@@ -705,6 +705,30 @@ function liftThreadListPlaceholder(
   };
 }
 
+export async function prefetchThreadDetailBootstrap(
+  queryClient: QueryClient,
+  threadId: string,
+  options?: { gcTime?: number },
+): Promise<void> {
+  if (!threadId) return;
+  const queryKey = threadDetailBootstrapQueryKey(threadId);
+  if (queryClient.getQueryData(queryKey) !== undefined) return;
+  await queryClient.prefetchQuery({
+    queryKey,
+    staleTime: Infinity,
+    ...(options?.gcTime === undefined ? {} : { gcTime: options.gcTime }),
+    queryFn: async ({ signal }) => {
+      const thread = await sdk.threads.get({
+        include: "environment,host",
+        threadId,
+        signal,
+      });
+      ingestThreadDetailBootstrap({ queryClient, thread });
+      return thread;
+    },
+  });
+}
+
 export function useThreadDetailBootstrap(
   id: string,
   options?: ThreadDetailBootstrapQueryOptions,
@@ -992,13 +1016,18 @@ const THREAD_PREFETCH_TIMELINE_STALE_MS = 5_000;
 export async function prefetchThreadTimeline(
   queryClient: QueryClient,
   threadId: string,
+  options?: { gcTime?: number; refresh?: boolean | "force" },
 ): Promise<void> {
   if (!threadId) return;
   const queryKey = threadTimelineQueryKey(threadId);
-  if (queryClient.getQueryData(queryKey) !== undefined) return;
+  if (!options?.refresh && queryClient.getQueryData(queryKey) !== undefined) {
+    return;
+  }
   await queryClient.prefetchQuery({
     queryKey,
-    staleTime: THREAD_PREFETCH_TIMELINE_STALE_MS,
+    staleTime:
+      options?.refresh === "force" ? 0 : THREAD_PREFETCH_TIMELINE_STALE_MS,
+    ...(options?.gcTime === undefined ? {} : { gcTime: options.gcTime }),
     queryFn: ({ signal }) =>
       fetchThreadTimeline({ queryClient, signal, threadId }),
   });

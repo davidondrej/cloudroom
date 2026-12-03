@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, render } from "@testing-library/react";
+import { Provider, createStore } from "jotai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AutoHeightContainer, HeightTransition } from "./height-transition";
+import { layoutAnimationInFlightCountAtom } from "./layoutAnimationAtoms.js";
 
 class ResizeObserverStub implements ResizeObserver {
   static instances: ResizeObserverStub[] = [];
@@ -21,6 +23,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe("HeightTransition", () => {
@@ -78,14 +81,15 @@ function makeResizeEntry(
   target: Element,
   borderBoxBlockSize: number,
   contentRectHeight: number,
+  width = 200,
 ): ResizeObserverEntry {
   return {
     target,
-    contentRect: new DOMRect(0, 0, 200, contentRectHeight),
-    borderBoxSize: [{ blockSize: borderBoxBlockSize, inlineSize: 200 }],
-    contentBoxSize: [{ blockSize: contentRectHeight, inlineSize: 200 }],
+    contentRect: new DOMRect(0, 0, width, contentRectHeight),
+    borderBoxSize: [{ blockSize: borderBoxBlockSize, inlineSize: width }],
+    contentBoxSize: [{ blockSize: contentRectHeight, inlineSize: width }],
     devicePixelContentBoxSize: [
-      { blockSize: borderBoxBlockSize, inlineSize: 200 },
+      { blockSize: borderBoxBlockSize, inlineSize: width },
     ],
   };
 }
@@ -142,6 +146,114 @@ describe("AutoHeightContainer", () => {
     expect(wrapper?.style.transitionDuration).toBe("0s");
     expect(ResizeObserverStub.instances).toEqual([observer]);
     expect(observer?.disconnect).not.toHaveBeenCalled();
+  });
+
+  it("uses intrinsic auto height during width resizes and restores px height once settled", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    const view = render(
+      <AutoHeightContainer>
+        <span>Reflowing content</span>
+      </AutoHeightContainer>,
+    );
+    const inner = view.getByText("Reflowing content").parentElement!;
+    const wrapper = inner.parentElement!;
+    const observer = ResizeObserverStub.instances[0]!;
+    Object.defineProperty(inner, "offsetHeight", {
+      configurable: true,
+      value: 260,
+    });
+
+    // Establish initial width and let initial settle finish.
+    act(() => {
+      observer.callback([makeResizeEntry(inner, 100, 100, 300)], observer);
+    });
+    act(() => {
+      vi.advanceTimersByTime(300);
+      while (rafQueue.length) rafQueue.shift()!(0);
+    });
+    expect(wrapper.style.height).toBe("100px");
+    expect(wrapper.style.transitionDuration).toBe("");
+
+    // Width changes: switches to auto height and holds snap mode.
+    act(() => {
+      observer.callback([makeResizeEntry(inner, 260, 260, 240)], observer);
+    });
+    expect(wrapper.style.height).toBe("auto");
+    expect(wrapper.style.transitionDuration).toBe("0s");
+
+    // Settles after 120ms back to measured px, then restores duration on rAF.
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
+    expect(wrapper.style.height).toBe("260px");
+    expect(wrapper.style.transitionDuration).toBe("0s");
+    act(() => {
+      while (rafQueue.length) rafQueue.shift()!(0);
+    });
+    expect(wrapper.style.transitionDuration).toBe("");
+  });
+
+  it("eases growth after settling, snaps on shrink, and snaps while a layout animation is in flight", () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("ResizeObserver", ResizeObserverStub);
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    const store = createStore();
+    const view = render(
+      <Provider store={store}>
+        <AutoHeightContainer>
+          <span>Streaming response</span>
+        </AutoHeightContainer>
+      </Provider>,
+    );
+    const inner = view.getByText("Streaming response").parentElement!;
+    const wrapper = inner.parentElement!;
+    const observer = ResizeObserverStub.instances[0]!;
+
+    act(() => {
+      observer.callback([makeResizeEntry(inner, 100, 100, 300)], observer);
+      vi.advanceTimersByTime(300);
+      while (rafQueue.length) rafQueue.shift()!(0);
+    });
+
+    // Growth after settle eases (transitionDuration stays "").
+    act(() => {
+      observer.callback([makeResizeEntry(inner, 180, 180, 300)], observer);
+    });
+    expect(wrapper.style.height).toBe("180px");
+    expect(wrapper.style.transitionDuration).toBe("");
+
+    // Shrink snaps immediately and restores on next rAF.
+    act(() => {
+      observer.callback([makeResizeEntry(inner, 120, 120, 300)], observer);
+    });
+    expect(wrapper.style.height).toBe("120px");
+    expect(wrapper.style.transitionDuration).toBe("0s");
+    act(() => {
+      while (rafQueue.length) rafQueue.shift()!(0);
+    });
+    expect(wrapper.style.transitionDuration).toBe("");
+
+    // Growth while a disclosure animation is in flight snaps.
+    store.set(layoutAnimationInFlightCountAtom, 1);
+    act(() => {
+      observer.callback([makeResizeEntry(inner, 220, 220, 300)], observer);
+    });
+    expect(wrapper.style.height).toBe("220px");
+    expect(wrapper.style.transitionDuration).toBe("0s");
   });
 });
 

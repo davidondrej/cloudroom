@@ -657,6 +657,57 @@ describe("createParcelWatcherProxy", () => {
     proxy.dispose();
   });
 
+  it("survives Windows blocking the watcher child and says why (#1583)", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      const children: FakeChild[] = [];
+      const logs: string[] = [];
+      let blocked = false;
+      const proxy = createParcelWatcherProxy({
+        spawnChannel: () => {
+          if (blocked) {
+            // What fork() throws on Windows when it won't start Cloudroom.exe.
+            throw Object.assign(new Error("spawn EPERM"), {
+              code: "EPERM",
+              syscall: "spawn",
+            });
+          }
+          children.push(new FakeChild(() => Promise.resolve([])));
+          return children.at(-1)!.channel;
+        },
+        baseRestartDelayMs: 1_000,
+        log: (_level, message, fields) =>
+          logs.push(`${message} ${fields?.err}`),
+      });
+      const events: string[] = [];
+      await proxy.subscribe("/a", (_error, batch) => {
+        events.push(...batch.map((event) => event.path));
+      });
+
+      blocked = true;
+      children[0]!.exit();
+      const failed = expect(proxy.subscribe("/b", () => {})).rejects.toThrow(
+        "Windows blocked Cloudroom from starting its file watcher (spawn EPERM). Smart App Control",
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      await failed;
+      expect(logs).toContain(
+        "Watcher child failed to start; respawning Windows blocked Cloudroom from starting its file watcher (spawn EPERM). Smart App Control or an IT policy can block Cloudroom.exe. File changes won't show until Windows allows it.",
+      );
+
+      blocked = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(children).toHaveLength(2);
+      children[1]!.parcel.emit("/a", [{ path: "/a/new.txt", type: "create" }]);
+      expect(events).toContain("/a/new.txt");
+      proxy.dispose();
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
   it("rejects pending subscribes when the proxy is disposed", async () => {
     const { proxy, current } = createHarness();
     const pending = proxy.subscribe("/root", () => {});

@@ -1,8 +1,10 @@
-import { createContext, useState } from "react";
+import { createContext, useEffect, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
+import { z } from "zod";
 import { PROVIDER_AUTH_FAILED_TITLE, type ThreadTimelineViewRow } from "@cloudroom/thread-view";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { hideEmail, usePrivacyMode } from "@cloudroom/shared-ui/lib/privacy-mode";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   ClaudeInlineSignIn,
@@ -10,12 +12,22 @@ import {
   useInstallPercent,
   type ClaudeConnectionTarget,
 } from "@/components/ClaudeConnection";
+import { CopyableInlineLabel } from "@/components/ui/copy-button";
 import { useCloudroomThread, useRetryCloudStart } from "@/hooks/queries/cloudroom-queries";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
-import { useSystemProviders } from "@/hooks/queries/system-queries";
+import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
+import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
 import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
 import { sdk } from "@/lib/sdk";
+import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import {
+  nextAccount,
+  switchAccount,
+  usePlanLimitAccounts,
+  type PlanLimitAccount,
+} from "./plan-limit-accounts";
+import { MenuRow, SplitButton } from "./PlanLimitRow";
 
 /** The latest auth-failure error row at the tail of a stopped thread. */
 export const LatestAuthFailureRowIdContext = createContext<string | null>(null);
@@ -146,6 +158,166 @@ function CodexInlineSignIn({
   );
 }
 
+const claudeStartSchema = z.object({ sessionId: z.string(), authorizeUrl: z.string() });
+const claudePollSchema = z.object({
+  status: z.enum(["pending", "complete", "error"]),
+  message: z.string().nullable(),
+  authorizeUrl: z.string().nullish(),
+});
+const maskEmails = (text: string, privacy: boolean) =>
+  text.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, (email) => hideEmail(email, privacy));
+
+/** Inline sign-in / switch controls for an added Claude account managed by the `accounts` plugin. */
+function AddedClaudeInlineSignIn({
+  account,
+  others,
+  threadId,
+  onContinue,
+  continuing,
+}: {
+  account: PlanLimitAccount;
+  others: readonly PlanLimitAccount[];
+  threadId: string;
+  onContinue: () => void;
+  continuing: boolean;
+}) {
+  const [privacy] = usePrivacyMode();
+  const [step, setStep] = useState<{ sessionId: string; url: string; second: boolean } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const onContinueRef = useRef(onContinue);
+  useEffect(() => {
+    onContinueRef.current = onContinue;
+  }, [onContinue]);
+
+  const start = useMutation({
+    mutationFn: async () =>
+      claudeStartSchema.parse(
+        await callPluginRpc(fetch, "accounts", "claude.start", { id: account.id }),
+      ),
+    meta: { showErrorToast: false },
+    onMutate: () => setError(null),
+    onSuccess: (started) => {
+      setStep({ sessionId: started.sessionId, url: started.authorizeUrl, second: false });
+      openUrlInExternalBrowser(started.authorizeUrl);
+    },
+    onError: (cause) => setError(cause instanceof Error ? cause.message : String(cause)),
+  });
+
+  const pickOther = useMutation({
+    mutationFn: (accountId: string) =>
+      switchAccount({ providerId: "claude-code", accountId, threadId, isCloud: false, where: null }),
+    meta: { showErrorToast: false },
+    onMutate: () => setError(null),
+    onError: (cause) => setError(cause instanceof Error ? cause.message : String(cause)),
+  });
+
+  useEffect(() => {
+    if (!step) return;
+    let cancelled = false;
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      void callPluginRpc(fetch, "accounts", "claude.poll", { sessionId: step.sessionId })
+        .then((raw) => {
+          if (cancelled) return;
+          const result = claudePollSchema.parse(raw);
+          if (result.status === "complete") {
+            setStep(null);
+            onContinueRef.current();
+          } else if (result.status === "error") {
+            setStep(null);
+            setError(result.message ?? "Claude sign-in failed.");
+          } else if (result.authorizeUrl && result.authorizeUrl !== step.url) {
+            setStep({ ...step, url: result.authorizeUrl, second: true });
+            openUrlInExternalBrowser(result.authorizeUrl);
+          }
+        })
+        // A failed call keeps polling, as in Settings: the server ends an expired sign-in with `error`.
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [step]);
+
+  const busy = start.isPending || pickOther.isPending;
+
+  return (
+    <div className="flex flex-col gap-2">
+      {step ? (
+        <div className="flex flex-col gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => openUrlInExternalBrowser(step.url)}>
+              <Icon name="ExternalLink" className="size-3.5" aria-hidden />
+              Open sign-in page
+            </Button>
+            <Button type="button" variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setStep(null)}>
+              Cancel
+            </Button>
+          </div>
+          <p className="text-muted-foreground">
+            {step.second
+              ? "Approve once more in your browser for Cloud (2 of 2)."
+              : "Approve in your browser (1 of 2). This updates automatically."}
+          </p>
+          <div className="max-w-sm rounded-md border border-input px-2 py-1">
+            <CopyableInlineLabel text={step.url} label="Copy sign-in link" successMessage="Sign-in link copied." />
+          </div>
+        </div>
+      ) : !account.localSignedOut ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={continuing || busy} onClick={onContinue}>
+            <Icon name="RotateCcw" className="size-3.5" aria-hidden />
+            {continuing ? "Starting…" : "Continue"}
+          </Button>
+          <Button type="button" size="sm" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={() => start.mutate()}>
+            {start.isPending ? "Opening sign-in…" : "Sign in again"}
+          </Button>
+        </div>
+      ) : (
+        // The plan-limit row's layout (David, 2026-12-03): one button signs in, the other switches, its arrow lists accounts.
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => start.mutate()}>
+            <Icon name={start.isPending ? "Spinner" : "RotateCcw"} className={cn("size-3.5", start.isPending && "animate-spin")} aria-hidden />
+            {start.isPending ? "Opening sign-in…" : "Sign in again"}
+          </Button>
+          {pickOther.isPending ? (
+            <Button type="button" size="sm" variant="outline" disabled>
+              <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />
+              Switching account
+            </Button>
+          ) : others.length > 0 ? (
+            <SplitButton
+              logo={null}
+              label="Switch account"
+              onClick={() => {
+                const next = nextAccount(others, "");
+                if (next) pickOther.mutate(next.id);
+              }}
+              menuLabel="Switch to"
+              moreLabel="Other accounts"
+            >
+              {others.map((other) => (
+                <MenuRow key={other.id} logo={null} label={maskEmails(other.label, privacy)} onSelect={() => pickOther.mutate(other.id)} />
+              ))}
+            </SplitButton>
+          ) : null}
+        </div>
+      )}
+      {error ? (
+        <p role="alert" className="text-xs text-destructive">
+          {maskEmails(error, privacy)}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 /**
  * Inline auth-failure row in the timeline (Option A, David 2026-11-21): replaces the raw
  * "Provider authorization failed" error box and the old floating sign-in card above the composer.
@@ -160,7 +332,8 @@ export function AuthFailureRow({
   className?: string;
 }) {
   const thread = useThread(row.threadId).data;
-  const environment = useEnvironment(thread?.environmentId).data;
+  const environmentQuery = useEnvironment(thread?.environmentId);
+  const environment = environmentQuery.data;
   const providers = useSystemProviders().data;
   const isCloud = thread?.executionTarget === "cloud";
   const cloudState = useCloudroomThread(row.threadId, latest && isCloud).data;
@@ -171,6 +344,7 @@ export function AuthFailureRow({
     meta: { showErrorToast: false },
   });
   const [showDetail, setShowDetail] = useState(false);
+  const [privacy] = usePrivacyMode();
 
   const providerId = thread?.providerId ?? "claude-code";
   const provider = providers?.find((entry) => entry.id === providerId) ?? null;
@@ -180,18 +354,49 @@ export function AuthFailureRow({
   const detail = row.kind === "system" ? row.detail : null;
 
   const isClaude = providerId === "claude-code";
+  const hostId = environment?.hostId ?? null;
   const claudeTarget: ClaudeConnectionTarget = isCloud
     ? { target: "cloud" }
-    : {
-        target: "local",
-        hostId: environment?.hostId ?? null,
-        environmentId: thread?.environmentId ?? null,
-      };
+    : { target: "local", hostId, environmentId: thread?.environmentId ?? null };
   const stopped =
     !thread || thread.status === "idle" || thread.status === "error";
   const active = latest && stopped;
-  const claudeAuth = useClaudeConnection(claudeTarget, active && isClaude, false, true);
-  const claudeConnected = isClaude && claudeAuth.data?.state === "connected";
+  const checkAdded = active && isClaude && !isCloud;
+  const claudeAccounts = usePlanLimitAccounts("claude-code", true, {
+    enabled: checkAdded,
+    fresh: true,
+  });
+  const systemConfig = useSystemConfig({ enabled: checkAdded && Boolean(hostId) });
+  const accountsReady =
+    !checkAdded ||
+    (claudeAccounts.loaded &&
+      (!thread?.environmentId || !environmentQuery.isPending) &&
+      (!hostId || !systemConfig.isPending));
+  const onThisComputer =
+    !hostId ||
+    (systemConfig.data?.primaryHostId != null &&
+      hostId === systemConfig.data.primaryHostId);
+  const addedAccount =
+    accountsReady &&
+    claudeAccounts.inUse &&
+    claudeAccounts.inUse.id !== "local" &&
+    (onThisComputer || claudeAccounts.inUse.limitedLogin)
+      ? claudeAccounts.inUse
+      : null;
+  // A thread on another machine runs on the account's one-year token. Signing in here would give the account a full
+  // login, which that machine can't use, so the row only points to Settings.
+  const remoteAccount = addedAccount && !onThisComputer ? addedAccount : null;
+  const claudeAuth = useClaudeConnection(
+    claudeTarget,
+    active && isClaude && (isCloud || (accountsReady && !addedAccount)),
+    false,
+    true,
+  );
+  const claudeConnected =
+    isClaude &&
+    (addedAccount
+      ? !addedAccount.localSignedOut
+      : claudeAuth.data?.state === "connected");
 
   if (!active) {
     return (
@@ -225,6 +430,9 @@ export function AuthFailureRow({
           <Logo className="size-[18px]" />
         </span>
         <span>{name} login expired</span>
+        {addedAccount ? (
+          <span className="text-sm font-normal text-muted-foreground">{maskEmails(addedAccount.label, privacy)}</span>
+        ) : null}
         {claudeConnected ? (
           <span className="inline-flex items-center gap-1 text-sm font-normal text-muted-foreground">
             <Icon name="Check" className="size-3.5 text-success" aria-hidden />
@@ -233,18 +441,33 @@ export function AuthFailureRow({
         ) : null}
       </p>
       <div className="pl-7">
-        {isClaude ? (
-          <ClaudeInlineSignIn
-            target={claudeTarget}
-            onContinue={onContinue}
-            continuing={continuing}
-            fresh
-          />
+        {isClaude && !remoteAccount ? (
+          addedAccount ? (
+            <AddedClaudeInlineSignIn
+              key={addedAccount.id}
+              account={addedAccount}
+              others={claudeAccounts.others}
+              threadId={row.threadId}
+              onContinue={onContinue}
+              continuing={continuing}
+            />
+          ) : isCloud || accountsReady ? (
+            <ClaudeInlineSignIn
+              target={claudeTarget}
+              onContinue={onContinue}
+              continuing={continuing}
+              fresh
+            />
+          ) : null
         ) : providerId === "codex" && !isCloud ? (
           <CodexInlineSignIn onSignedIn={onContinue} continuing={continuing} />
         ) : (
           <div className="flex flex-col gap-2">
-            {command ? (
+            {remoteAccount ? (
+              <p className="text-xs text-muted-foreground">
+                If Continue fails, sign in again in Settings → Agents → Accounts.
+              </p>
+            ) : command ? (
               <p className="text-xs text-muted-foreground">
                 Run <code className="font-mono text-foreground">{command}</code> in your terminal, then continue.
               </p>
@@ -269,7 +492,7 @@ export function AuthFailureRow({
           </p>
         ) : null}
       </div>
-      {detail ? (
+      {detail && !addedAccount ? (
         <div className="pl-7">
           <button
             type="button"

@@ -36,7 +36,7 @@ describe("resolveNotification", () => {
         { bodies: { finished: "y".repeat(200) }, eventAt: 100 },
         null,
       ),
-    ).toEqual({ title: `${"x".repeat(79)}…`, body: `${"y".repeat(179)}…` });
+    ).toEqual({ kind: "finished", title: `${"x".repeat(79)}…`, body: `${"y".repeat(179)}…` });
     expect(
       resolveNotification(
         thread({ title: null, titleFallback: null }),

@@ -14,7 +14,8 @@ import { ApiError } from "../../errors.js";
 import { CloudroomConnectionError, CloudroomError, type CloudroomClient, type SessionRecord } from "./client.js";
 import { CLOUD_HARNESSES, HARNESS_NAMES, isAcpProvider, isCloudProvider, type CloudProvider, type StartStep } from "./events.js";
 import { cloudPausedError, type SandboxAccount } from "./sandboxes.js";
-import { commands, type Binding, type Command } from "./store.js";
+import { hedge } from "./hedge.js";
+import { commands, isDead, type Binding, type Command } from "./store.js";
 
 export const HOSTED_WEBSITE = "https://www.cloudroom.dev";
 export const ROOT_WORKSPACE = "root";
@@ -155,6 +156,7 @@ export const capabilitiesSchema = z.object({
   upload_parts: z.boolean().default(false),
   compact: z.boolean().default(false),
   compact_after_turn: z.boolean().default(false),
+  auto_compact_window: z.boolean().default(false),
   goal: z.boolean().default(false),
   usage: z.boolean().default(false),
   credits_usage: z.boolean().default(false),
@@ -485,6 +487,15 @@ export function refusal(error: unknown): { code: string | null; message: string 
   return { code, message: publicError(error) };
 }
 
+/** Fixed error code for switch/teleport telemetry and logs; never free-form text. */
+export function telemetryErrorCode(error: unknown): string {
+  if (error instanceof ApiError) return error.body.code;
+  if (error instanceof CloudroomConnectionError) return error.networkCode ?? "connection_failed";
+  if (error instanceof CloudroomError) return error.code ?? (error.status !== null ? `http_${error.status}` : "cloudroom_error");
+  if (error instanceof DOMException && error.name === "AbortError") return "timeout";
+  return "unknown";
+}
+
 /** A sandbox put to sleep or stopped answers at its saved address with a 404 or 410 and no Cloudroom code: the address
  *  is stale, not a refusal (feedback #596). A codeless 401 is the same: every wake starts Core with a new token, so after
  *  a sleep (say, the dashboard's Restart) the saved token is stale. */
@@ -569,3 +580,21 @@ export const unsentWork = (db: DbQueryConnection, threadId: string) => {
   const stopped = unsent.some(c => c.command === "stop");
   return unsent.some(c => c.command !== "stop" && c.command !== "model" && c.command !== "unarchive_session" && (!stopped || startsWork(c)));
 };
+
+/** Waits up to 30s for a new session to start. Returns why it stopped, or null once it runs. */
+export async function startFailure(client: CloudroomClient, sessionId: string, requireReady = false): Promise<string | null> {
+  const signal = AbortSignal.timeout(30_000);
+  while (!signal.aborted) {
+    const session = await hedge((attempt) => client.session(sessionId, attempt), { signal }).catch(() => null);
+    if (session?.state === "idle" || (session && Object.values(session.receipts).some((r) => r.command === "start" && r.state === "completed"))) return null;
+    if (session && isDead(session.state)) {
+      const receipt = Object.values(session.receipts).find((r) => r.command === "start" && r.error);
+      if (receipt?.error) return receipt.error;
+      const reasons = (await client.events(sessionId).catch(() => [])).map((record) => record.kind === "state" ? z.object({ reason: z.string() }).safeParse(record.data).data?.reason : undefined);
+      return reasons.filter(Boolean).at(-1) ?? `The new agent stopped (${session.state}).`;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  if (requireReady) throw new CloudroomError("Antigravity is still starting.", 409, "session_waking");
+  return null;
+}

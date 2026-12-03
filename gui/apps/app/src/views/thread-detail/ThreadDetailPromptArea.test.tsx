@@ -1039,6 +1039,48 @@ describe("ThreadDetailPromptArea", () => {
     }
   });
 
+  it("suppresses CloudRestoreNotice during a network reconnect blip and on stale cached data", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const queryKey = ["cloudroom-thread", "thr_1"];
+      testQueryClient.setQueryDefaults(queryKey, { staleTime: Infinity });
+      testQueryClient.setQueryData(queryKey, {
+        sessionId: "cloud-session",
+        paused: false,
+        awake: false,
+        model: "gpt-6-astra",
+        reasoning: "medium",
+        error: null,
+        pendingDelivery: 1,
+        reconnecting: true,
+        restore: null,
+      });
+      const { unmount } = renderPromptArea({ thread: makeThread({ executionTarget: "cloud", status: "active" }) });
+      // During seconds 3-15 of a reconnect blip, neither Load files nor Reconnecting should show.
+      await act(async () => { vi.advanceTimersByTime(5_000); });
+      expect(screen.queryByLabelText("Workspace restore progress")).toBeNull();
+      unmount();
+
+      // Stale cached restore from an earlier visit must not flash before a fresh poll returns.
+      testQueryClient.setQueryDefaults(queryKey, { staleTime: 0, enabled: false });
+      testQueryClient.setQueryData(queryKey, {
+        sessionId: "cloud-session",
+        paused: false,
+        awake: false,
+        model: "gpt-6-astra",
+        reasoning: "medium",
+        error: null,
+        pendingDelivery: 1,
+        reconnecting: false,
+        restore: { state: "running", doneMb: 50, totalMb: 100, pct: 50 },
+      });
+      renderPromptArea({ thread: makeThread({ executionTarget: "cloud", status: "active" }) });
+      expect(screen.queryByLabelText("Workspace restore progress")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ["pi", "openai-codex/gpt-6-astra", "GPT-6 Astra"],
     ["codex", "openai-codex/gpt-6-astra", "GPT-6 Astra"],

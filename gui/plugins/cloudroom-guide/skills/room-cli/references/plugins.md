@@ -59,7 +59,8 @@
     `room-cli plugin install <entry-id>@<marketplace>`. A bare entry id resolves
     across every marketplace. Exactly one match installs. Several matches fail
     and list the `id@marketplace` choices.
-  - A third-party marketplace install first resolves and
+  - Any marketplace listing's install (every catalog entry not bundled with the
+    app, `bb-community` included: nobody reviews it) first resolves and
     prints the true source — npm package with its range or dist-tag, or git
     URL with its ref or semver range, subdirectory, and the exact release tag
     and commit that range currently lands on — plus the marketplace and the

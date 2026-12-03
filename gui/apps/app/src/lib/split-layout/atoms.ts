@@ -51,6 +51,9 @@ export const dimInactiveSplitsAtom = createBooleanPreferenceAtom(
   true,
 );
 
+/** Active Director thread kept warm in a dedicated single-pane `<Activity>` slot outside the 4-thread LRU. */
+export const warmDirectorThreadAtom = atom<ThreadRoutePathArgs | null>(null);
+
 export interface ClosePanesForThreadsResult {
   removedAny: boolean;
   focusedRoute: ThreadRoutePathArgs | null;

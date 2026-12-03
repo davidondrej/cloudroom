@@ -99,6 +99,7 @@ interface ControlledClaudeQuery {
   initializationResult: ReturnType<typeof vi.fn>;
   interrupt: ReturnType<typeof vi.fn>;
   mcpServerStatus: ReturnType<typeof vi.fn>;
+  reloadPlugins: ReturnType<typeof vi.fn>;
   setModel: ReturnType<typeof vi.fn>;
   setPermissionMode: ReturnType<typeof vi.fn>;
   stopTask: ReturnType<typeof vi.fn>;
@@ -311,6 +312,7 @@ function createControlledClaudeQuery(): ControlledClaudeQuery {
     initializationResult: vi.fn(),
     interrupt: vi.fn().mockResolvedValue({ still_queued: [] }),
     mcpServerStatus: vi.fn().mockResolvedValue([]),
+    reloadPlugins: vi.fn().mockResolvedValue({}),
     setModel: vi.fn().mockResolvedValue(undefined),
     setPermissionMode: vi.fn().mockResolvedValue(undefined),
     stopTask: vi.fn().mockResolvedValue(undefined),
@@ -4744,6 +4746,56 @@ describe("bridge", () => {
         ),
       ).toEqual(["interrupted", "completed"]);
     } finally {
+      bridge.restore();
+    }
+  });
+
+  it("reloads a global MCP server Claude has not loaded, and a Stop waits out a slow reload (#2144)", async () => {
+    const bridge = createBridgeJsonRpcTestHarness(handleLine);
+    const configDir = mkdtempSync(join(tmpdir(), "bb-claude-config-"));
+    tempDirs.push(configDir);
+    vi.stubEnv("CLAUDE_CONFIG_DIR", configDir);
+    writeFileSync(join(configDir, ".claude.json"), JSON.stringify({ mcpServers: { late: { command: "late" } }, projects: { "/elsewhere": { disabledMcpServers: [] } } }));
+    const query = createControlledClaudeQuery();
+    let reloadStartedResolve = (): void => {};
+    const reloadStarted = new Promise<void>((resolve) => (reloadStartedResolve = resolve));
+    let finishReload = (_value: unknown): void => {};
+    const reload = new Promise((resolve) => (finishReload = resolve));
+    query.reloadPlugins.mockImplementation(() => {
+      reloadStartedResolve();
+      return reload;
+    });
+    queryMock.mockReturnValue(query);
+    try {
+      sendResumeThread({ bridge, providerThreadId: "session-1", requestId: 1, threadId: "t-mcp" });
+      await bridge.waitForResponse(1);
+      const input = [{ type: "text", text: "use the new tool" }];
+      bridge.sendRequest(2, "turn/start", canonicalTurnParams({ threadId: "t-mcp", providerThreadId: "session-1", input }));
+      await getLatestQueryCall().prompt[Symbol.asyncIterator]().next();
+      await bridge.waitForResponse(2);
+      await reloadStarted;
+      expect(query.reloadPlugins).toHaveBeenCalledOnce();
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      bridge.sendRequest(3, "thread/stop", {
+        threadId: "t-mcp",
+        providerThreadId: "session-1",
+        intent: "interrupt",
+        activeTurnId: null,
+        keepSession: true,
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(query.interrupt).not.toHaveBeenCalled();
+      finishReload({});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(query.interrupt).toHaveBeenCalledOnce();
+      vi.useRealTimers();
+      query.emit(createSuccessfulResultMessage("session-1"));
+      expect((await bridge.waitForResponse(3)).result).toEqual({ ok: true, sessionKept: true });
+      expect(query.close).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
       bridge.restore();
     }
   });

@@ -727,6 +727,9 @@ struct Prompt {
     /// A loop run that must not spend extra credits (ADR 0292); `false` says it is not guarded, even as a resume.
     #[serde(default)]
     plan_only: Option<bool>,
+    /// Cloudroom Auto-compact override for Claude Code's auto-compact window (tokens, >= 100k).
+    #[serde(default)]
+    auto_compact_window: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1328,6 +1331,9 @@ async fn prompt(
     )?;
     if let Some(plan_only) = body.plan_only {
         input["plan_only"] = json!(plan_only);
+    }
+    if let Some(window) = body.auto_compact_window.filter(|&w| w >= 100_000) {
+        input["auto_compact_window"] = json!(window);
     }
     // A tell another thread sent through the app (a header, as older Cores refuse unknown body fields): when Core took
     // it, so a turn it waits long for says so (prompt::with_sent_time). A user's own prompt has none.

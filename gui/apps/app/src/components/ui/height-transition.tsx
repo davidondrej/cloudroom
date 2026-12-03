@@ -14,196 +14,201 @@ import {
 } from "@/lib/shared-resize-observer";
 import { layoutAnimationInFlightCountAtom } from "./layoutAnimationAtoms.js";
 
-const HEIGHT_TRANSITION_DURATION_MS = 180;
-const HEIGHT_TRANSITION_EASE_CSS = "cubic-bezier(0.16, 1, 0.3, 1)";
-const PAUSE_COLLAPSED_DESCENDANT_ANIMATIONS_CLASS =
-  "[&_*]:![animation-play-state:paused]";
+const EASE_MS = 180;
+const EASE_CURVE = "cubic-bezier(0.16, 1, 0.3, 1)";
+const PAUSED_DESCENDANTS_CLASS = "[&_*]:![animation-play-state:paused]";
+const SETTLE_WINDOW_MS = 250;
+const WIDTH_AUTO_SETTLE_MS = 120;
 
-interface SnapState {
-  savedDuration: string | null;
-  restoreFrame: number | null;
+function createSnapDriver(el: HTMLElement) {
+  let savedDuration: string | null = null;
+  let frame: number | null = null;
+
+  const stopFrame = () => {
+    if (frame === null) return;
+    cancelAnimationFrame(frame);
+    frame = null;
+  };
+
+  const pause = () => {
+    stopFrame();
+    if (savedDuration === null) savedDuration = el.style.transitionDuration;
+    el.style.transitionDuration = "0s";
+  };
+
+  return {
+    pause,
+    setPx(px: number, snap: boolean) {
+      const prev = parseFloat(el.style.height);
+      if (snap || (Number.isFinite(prev) && px < prev)) {
+        pause();
+        frame = requestAnimationFrame(() => {
+          frame = null;
+          if (savedDuration === null) return;
+          el.style.transitionDuration = savedDuration;
+          savedDuration = null;
+        });
+      }
+      el.style.height = `${px}px`;
+    },
+    setAuto() {
+      pause();
+      el.style.height = "auto";
+    },
+    dispose() {
+      stopFrame();
+      if (savedDuration !== null) {
+        el.style.transitionDuration = savedDuration;
+        savedDuration = null;
+      }
+    },
+  };
 }
 
-interface IntrinsicHeightResizeState {
-  restoreTimerId: number | null;
-  usingIntrinsicHeight: boolean;
-}
-
-interface ScheduleIntrinsicHeightRestoreArgs {
-  inner: HTMLElement;
-  snapState: SnapState;
-  target: HTMLElement;
-  resizeState: IntrinsicHeightResizeState;
-}
-
-function enterSnapMode(target: HTMLElement, state: SnapState): void {
-  if (state.savedDuration === null) {
-    state.savedDuration = target.style.transitionDuration;
-  }
-  target.style.transitionDuration = "0s";
-}
-
-function scheduleRestore(target: HTMLElement, state: SnapState): void {
-  if (state.restoreFrame !== null) {
-    cancelAnimationFrame(state.restoreFrame);
-  }
-  state.restoreFrame = requestAnimationFrame(() => {
-    state.restoreFrame = null;
-    if (state.savedDuration === null) return;
-    target.style.transitionDuration = state.savedDuration;
-    state.savedDuration = null;
-  });
-}
-
-function applyHeight(
-  target: HTMLElement,
-  nextHeight: string,
-  snap: boolean,
-  state: SnapState,
-): void {
-  const currentHeightPx = parseFloat(target.style.height);
-  const nextHeightPx = parseFloat(nextHeight);
-  const heightDecreasing =
-    Number.isFinite(currentHeightPx) &&
-    Number.isFinite(nextHeightPx) &&
-    nextHeightPx < currentHeightPx;
-  if (snap || heightDecreasing) {
-    enterSnapMode(target, state);
-    scheduleRestore(target, state);
-  }
-  target.style.height = nextHeight;
-}
-
-function cleanupSnapState(target: HTMLElement | null, state: SnapState): void {
-  if (state.restoreFrame !== null) {
-    cancelAnimationFrame(state.restoreFrame);
-    state.restoreFrame = null;
-  }
-  if (state.savedDuration !== null && target) {
-    target.style.transitionDuration = state.savedDuration;
-    state.savedDuration = null;
-  }
-}
-
-function enterIntrinsicHeightMode(
-  target: HTMLElement,
-  resizeState: IntrinsicHeightResizeState,
-  snapState: SnapState,
-): void {
-  enterSnapMode(target, snapState);
-  if (resizeState.usingIntrinsicHeight) {
-    return;
-  }
-  target.style.height = "auto";
-  resizeState.usingIntrinsicHeight = true;
-}
-
-function scheduleIntrinsicHeightRestore({
+function attachHeightObserver({
+  wrapper,
   inner,
-  resizeState,
-  snapState,
-  target,
-}: ScheduleIntrinsicHeightRestoreArgs): void {
-  if (resizeState.restoreTimerId !== null) {
-    window.clearTimeout(resizeState.restoreTimerId);
-  }
-  resizeState.restoreTimerId = window.setTimeout(() => {
-    resizeState.restoreTimerId = null;
-    if (!resizeState.usingIntrinsicHeight) {
-      return;
-    }
-    resizeState.usingIntrinsicHeight = false;
-    applyHeight(target, `${inner.offsetHeight}px`, true, snapState);
-  }, AUTO_HEIGHT_WIDTH_RESIZE_SETTLE_MS);
+  store,
+  visible,
+  autoHeightOnWidthResize,
+}: {
+  wrapper: HTMLElement;
+  inner: HTMLElement;
+  store: ReturnType<typeof useStore>;
+  visible: boolean;
+  autoHeightOnWidthResize: boolean;
+}) {
+  const driver = createSnapDriver(wrapper);
+  let lastWidth: number | null = null;
+  let snapNextResize = false;
+  let settled = !autoHeightOnWidthResize;
+  let inAutoMode = false;
+  let autoTimer: number | null = null;
+  let settleTimer = autoHeightOnWidthResize
+    ? window.setTimeout(() => {
+        settled = true;
+      }, SETTLE_WINDOW_MS)
+    : null;
+
+  const stopAutoTimer = () => {
+    if (autoTimer === null) return;
+    window.clearTimeout(autoTimer);
+    autoTimer = null;
+  };
+
+  const extendSettle = () => {
+    if (settled) return;
+    if (settleTimer !== null) window.clearTimeout(settleTimer);
+    settleTimer = window.setTimeout(() => {
+      settled = true;
+      settleTimer = null;
+    }, SETTLE_WINDOW_MS);
+  };
+
+  const snapNow = () => {
+    stopAutoTimer();
+    inAutoMode = false;
+    driver.setPx(visible ? inner.offsetHeight : 0, true);
+  };
+
+  const unobserve = observeSharedResize(inner, {
+    read(entry) {
+      const width = entry?.contentRect?.width;
+      const widthChanged =
+        lastWidth !== null && width !== undefined && width !== lastWidth;
+      const snap =
+        widthChanged ||
+        snapNextResize ||
+        !settled ||
+        store.get(layoutAnimationInFlightCountAtom) > 0;
+      snapNextResize = false;
+      if (width !== undefined) lastWidth = width;
+
+      if (autoHeightOnWidthResize && (widthChanged || inAutoMode)) {
+        return { kind: "auto" as const };
+      }
+      const measured =
+        (entry ? observedBorderBoxBlockSize(entry) : undefined) ??
+        inner.offsetHeight;
+      return { kind: "px" as const, px: visible ? measured : 0, snap };
+    },
+    write(plan) {
+      if (plan.kind === "auto") {
+        if (inAutoMode) driver.pause();
+        else {
+          driver.setAuto();
+          inAutoMode = true;
+        }
+        stopAutoTimer();
+        autoTimer = window.setTimeout(() => {
+          autoTimer = null;
+          if (!inAutoMode) return;
+          inAutoMode = false;
+          driver.setPx(inner.offsetHeight, true);
+        }, WIDTH_AUTO_SETTLE_MS);
+        extendSettle();
+        return;
+      }
+      driver.setPx(plan.px, plan.snap);
+      extendSettle();
+    },
+  });
+
+  const unsubscribeVisibility = subscribeToDocumentVisibility(() => {
+    if (!isDocumentVisible()) return;
+    snapNextResize = true;
+    snapNow();
+  });
+
+  return {
+    snapNow,
+    dispose() {
+      unobserve();
+      unsubscribeVisibility();
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      stopAutoTimer();
+      driver.dispose();
+    },
+  };
 }
 
-function cancelIntrinsicHeightRestore(
-  resizeState: IntrinsicHeightResizeState,
-): void {
-  if (resizeState.restoreTimerId === null) {
-    return;
-  }
-  window.clearTimeout(resizeState.restoreTimerId);
-  resizeState.restoreTimerId = null;
-}
-
-function getObservedInnerHeight(
-  entry: ResizeObserverEntry | undefined,
-  inner: HTMLElement,
-): number {
-  const observed =
-    entry === undefined ? undefined : observedBorderBoxBlockSize(entry);
-  return observed ?? inner.offsetHeight;
-}
-
-interface HeightTransitionProps {
+export function HeightTransition({
+  visible,
+  children,
+}: {
   visible: boolean;
   children: ReactNode;
-}
-
-export function HeightTransition({ visible, children }: HeightTransitionProps) {
+}) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const store = useStore();
+
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
     const inner = innerRef.current;
     if (!wrapper || !inner) return;
     wrapper.style.height = visible ? `${inner.offsetHeight}px` : "0px";
     if (typeof ResizeObserver === "undefined") return;
-    let lastWidth: number | null = null;
-    let pendingVisibilitySnap = false;
-    const snapState: SnapState = { savedDuration: null, restoreFrame: null };
-    const unobserveInner = observeSharedResize(inner, {
-      read: (entry) => {
-        const width = entry?.contentRect?.width;
-        const widthChanged =
-          lastWidth !== null && width !== undefined && width !== lastWidth;
-        const layoutAnimationActive =
-          store.get(layoutAnimationInFlightCountAtom) > 0;
-        const snap =
-          widthChanged || pendingVisibilitySnap || layoutAnimationActive;
-        pendingVisibilitySnap = false;
-        if (width !== undefined) {
-          lastWidth = width;
-        }
-        return {
-          nextHeight: visible
-            ? `${getObservedInnerHeight(entry, inner)}px`
-            : "0px",
-          snap,
-        };
-      },
-      write: ({ nextHeight, snap }) => {
-        applyHeight(wrapper, nextHeight, snap, snapState);
-      },
-    });
-    const onVisibility = () => {
-      if (!isDocumentVisible()) return;
-      pendingVisibilitySnap = true;
-      const nextHeight = visible ? `${inner.offsetHeight}px` : "0px";
-      applyHeight(wrapper, nextHeight, true, snapState);
-    };
-    const unsubscribeFromDocumentVisibility =
-      subscribeToDocumentVisibility(onVisibility);
-    return () => {
-      unobserveInner();
-      unsubscribeFromDocumentVisibility();
-      cleanupSnapState(wrapper, snapState);
-    };
-  }, [visible, store]);
+    return attachHeightObserver({
+      wrapper,
+      inner,
+      store,
+      visible,
+      autoHeightOnWidthResize: false,
+    }).dispose;
+  }, [store, visible]);
+
   return (
     <div
       ref={wrapperRef}
-      className={cn(!visible && PAUSE_COLLAPSED_DESCENDANT_ANIMATIONS_CLASS)}
+      className={cn(!visible && PAUSED_DESCENDANTS_CLASS)}
       style={{
         overflowX: "visible",
         overflowY: "clip",
         opacity: visible ? 1 : 0,
-        transition: `height ${HEIGHT_TRANSITION_DURATION_MS}ms ${HEIGHT_TRANSITION_EASE_CSS}, opacity ${HEIGHT_TRANSITION_DURATION_MS}ms ${HEIGHT_TRANSITION_EASE_CSS}`,
+        transition: `height ${EASE_MS}ms ${EASE_CURVE}, opacity ${EASE_MS}ms ${EASE_CURVE}`,
       }}
     >
-      {}
       <div ref={innerRef} style={{ display: "flow-root" }}>
         {children}
       </div>
@@ -211,133 +216,56 @@ export function HeightTransition({ visible, children }: HeightTransitionProps) {
   );
 }
 
-interface AutoHeightContainerProps {
-  children: ReactNode;
-  snapRevision?: string;
-}
-
-const AUTO_HEIGHT_INITIAL_SETTLE_MS = 250;
-const AUTO_HEIGHT_WIDTH_RESIZE_SETTLE_MS = 120;
-
-function useSnapHeightGrowth(): boolean {
-  const isPointerCoarse = usePointerCoarse();
-  const prefersReducedMotion = usePrefersReducedMotion();
-  return isPointerCoarse || prefersReducedMotion || !supportsScrollAnchoring();
-}
-
 export function AutoHeightContainer({
   children,
   snapRevision,
-}: AutoHeightContainerProps) {
-  const snapGrowth = useSnapHeightGrowth();
-  const durationMs = snapGrowth ? 0 : HEIGHT_TRANSITION_DURATION_MS;
+}: {
+  children: ReactNode;
+  snapRevision?: string;
+}) {
+  const isCoarse = usePointerCoarse();
+  const reducedMotion = usePrefersReducedMotion();
+  const durationMs =
+    isCoarse || reducedMotion || !supportsScrollAnchoring() ? 0 : EASE_MS;
+
   const wrapperRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
-  const snapToCurrentHeightRef = useRef<(() => void) | null>(null);
-  const previousSnapRevisionRef = useRef(snapRevision);
+  const snapNowRef = useRef<(() => void) | null>(null);
+  const prevRevisionRef = useRef(snapRevision);
   const store = useStore();
+
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
     const inner = innerRef.current;
     if (!wrapper || !inner || typeof ResizeObserver === "undefined") return;
     wrapper.style.height = `${inner.offsetHeight}px`;
-    let lastWidth: number | null = null;
-    let pendingVisibilitySnap = false;
-    let initialSettleComplete = false;
-    let initialSettleTimerId = window.setTimeout(() => {
-      initialSettleComplete = true;
-    }, AUTO_HEIGHT_INITIAL_SETTLE_MS);
-    const snapState: SnapState = { savedDuration: null, restoreFrame: null };
-    const resizeState: IntrinsicHeightResizeState = {
-      restoreTimerId: null,
-      usingIntrinsicHeight: false,
-    };
-    const snapToCurrentHeight = () => {
-      cancelIntrinsicHeightRestore(resizeState);
-      resizeState.usingIntrinsicHeight = false;
-      applyHeight(wrapper, `${inner.offsetHeight}px`, true, snapState);
-    };
-    snapToCurrentHeightRef.current = snapToCurrentHeight;
-    const deferInitialSettleComplete = () => {
-      if (initialSettleComplete) {
-        return;
-      }
-      window.clearTimeout(initialSettleTimerId);
-      initialSettleTimerId = window.setTimeout(() => {
-        initialSettleComplete = true;
-      }, AUTO_HEIGHT_INITIAL_SETTLE_MS);
-    };
-    const unobserveInner = observeSharedResize(inner, {
-      read: (entry) => {
-        const width = entry?.contentRect?.width;
-        const widthChanged =
-          lastWidth !== null && width !== undefined && width !== lastWidth;
-        const layoutAnimationActive =
-          store.get(layoutAnimationInFlightCountAtom) > 0;
-        const snap =
-          widthChanged ||
-          pendingVisibilitySnap ||
-          !initialSettleComplete ||
-          layoutAnimationActive;
-        pendingVisibilitySnap = false;
-        if (width !== undefined) {
-          lastWidth = width;
-        }
-        if (widthChanged || resizeState.usingIntrinsicHeight) {
-          return { useIntrinsicHeight: true as const };
-        }
-        return {
-          useIntrinsicHeight: false as const,
-          nextHeight: `${getObservedInnerHeight(entry, inner)}px`,
-          snap,
-        };
-      },
-      write: (sync) => {
-        if (sync.useIntrinsicHeight) {
-          enterIntrinsicHeightMode(wrapper, resizeState, snapState);
-          scheduleIntrinsicHeightRestore({
-            inner,
-            resizeState,
-            snapState,
-            target: wrapper,
-          });
-          deferInitialSettleComplete();
-          return;
-        }
-        applyHeight(wrapper, sync.nextHeight, sync.snap, snapState);
-        deferInitialSettleComplete();
-      },
+    const observer = attachHeightObserver({
+      wrapper,
+      inner,
+      store,
+      visible: true,
+      autoHeightOnWidthResize: true,
     });
-    const onVisibility = () => {
-      if (!isDocumentVisible()) return;
-      pendingVisibilitySnap = true;
-      snapToCurrentHeight();
-    };
-    const unsubscribeFromDocumentVisibility =
-      subscribeToDocumentVisibility(onVisibility);
+    snapNowRef.current = observer.snapNow;
     return () => {
-      snapToCurrentHeightRef.current = null;
-      unobserveInner();
-      unsubscribeFromDocumentVisibility();
-      window.clearTimeout(initialSettleTimerId);
-      cancelIntrinsicHeightRestore(resizeState);
-      cleanupSnapState(wrapper, snapState);
+      snapNowRef.current = null;
+      observer.dispose();
     };
   }, [store]);
+
   useLayoutEffect(() => {
-    if (previousSnapRevisionRef.current === snapRevision) {
-      return;
-    }
-    previousSnapRevisionRef.current = snapRevision;
-    snapToCurrentHeightRef.current?.();
+    if (prevRevisionRef.current === snapRevision) return;
+    prevRevisionRef.current = snapRevision;
+    snapNowRef.current?.();
   }, [snapRevision]);
+
   return (
     <div
       ref={wrapperRef}
       style={{
         overflowX: "visible",
         overflowY: "clip",
-        transition: `height ${durationMs}ms ${HEIGHT_TRANSITION_EASE_CSS}`,
+        transition: `height ${durationMs}ms ${EASE_CURVE}`,
       }}
     >
       <div ref={innerRef} style={{ display: "flow-root" }}>

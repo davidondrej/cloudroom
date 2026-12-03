@@ -8,12 +8,23 @@ import {
 import { useAtomValue, useSetAtom, useStore } from "jotai";
 import { useQueryClient } from "@tanstack/react-query";
 import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
-import { prefetchThreadTimeline } from "@/hooks/queries/thread-queries";
+import {
+  prefetchThreadDetailBootstrap,
+  prefetchThreadTimeline,
+} from "@/hooks/queries/thread-queries";
+import { RECENT_THREAD_GC_TIME } from "@/hooks/cache-owners/recent-thread-cache";
+import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
+import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
+import { warmDirectorThreadAtom } from "@/lib/split-layout/atoms";
 import { isDocumentVisible } from "@/lib/document-visibility";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { setSidebarCards } from "@cloudroom/shared-ui/lib/sidebar-cards";
-import { THREAD_JUMP_APP_COMMAND_IDS } from "@cloudroom/domain";
+import {
+  isMentionableHiddenThread,
+  THREAD_JUMP_APP_COMMAND_IDS,
+  type ThreadListEntry,
+} from "@cloudroom/domain";
 import { useNavigate } from "react-router";
 import { OverflowFade } from "@/components/ui/overflow-fade.js";
 import {
@@ -37,7 +48,10 @@ import { SidebarUpdatesBadge } from "./SidebarUpdatesBadge";
 import { SidebarResizeHandle, SidebarTopReserveRow } from "./SidebarChrome";
 import { SIDEBAR_FOOTER_ACTION_CLASS } from "./sidebarRowClasses";
 import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
-import { useSidebarPreload } from "@/hooks/useCloudThreadWake";
+import {
+  requestCloudThreadWake,
+  useSidebarPreload,
+} from "@/hooks/useCloudThreadWake";
 import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
 import { usePaneContentSplitDrag } from "./usePaneContentSplitDrag";
 import { MacAccessChip } from "./MacAccessChip";
@@ -71,6 +85,202 @@ import { closeSidebarPurposeCardAtom } from "@/components/thread/ThreadPurposeHo
 const NEW_THREAD_PANE_CONTENT = { kind: "new-thread" } as const;
 const SHORTCUT_PRELOAD_DELAY_MS = 400;
 const SHORTCUT_PRELOAD_CONCURRENCY = 2;
+const DIRECTOR_HOVER_PREFETCH_DELAY_MS = 60;
+const DIRECTOR_HOVER_WAKE_DELAY_MS = 200;
+
+const selectPrimaryDirectorThread = (threads: ThreadListEntry[]) =>
+  threads.reduce<ThreadListEntry | null>(
+    (best, thread) =>
+      isMentionableHiddenThread(thread) &&
+      thread.archivedAt === null &&
+      thread.deletedAt === null &&
+      (best === null || thread.updatedAt > best.updatedAt)
+        ? thread
+        : best,
+    null,
+  );
+
+function useDirectorThreadWarmup(
+  sidebarRef: RefObject<HTMLElement | null>,
+  activeThreadId: string | undefined,
+  disabled: boolean,
+): void {
+  const queryClient = useQueryClient();
+  const setWarmDirectorThread = useSetAtom(warmDirectorThreadAtom);
+  const [rowDirectorId, setRowDirectorId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const root = sidebarRef.current;
+    if (!root || disabled) return;
+    const sync = () => {
+      const id =
+        root.querySelector<HTMLElement>("[data-director-thread-id]")?.dataset
+          .directorThreadId ?? null;
+      setRowDirectorId((prev) => (prev === id ? prev : id));
+    };
+    const raf = window.requestAnimationFrame(sync);
+    const observer = new MutationObserver(sync);
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-director-thread-id"],
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, [disabled, sidebarRef]);
+
+  const selectDirector = useCallback(
+    (threads: ThreadListEntry[]) =>
+      (rowDirectorId
+        ? threads.find(
+            (t) =>
+              t.id === rowDirectorId &&
+              t.archivedAt === null &&
+              t.deletedAt === null,
+          )
+        : undefined) ?? selectPrimaryDirectorThread(threads),
+    [rowDirectorId],
+  );
+  const { data: director } = useSidebarNavigationThreadSelection(
+    selectDirector,
+    { includeMentionableHidden: true },
+  );
+  const directorId = director?.id ?? null;
+  const directorProjectId = director?.projectId ?? null;
+  const directorAttentionAt = director?.latestAttentionAt ?? 0;
+  const directorMayBeCloud =
+    director == null || director.executionTarget === "cloud";
+  const activeThreadIdRef = useRef(activeThreadId);
+  useEffect(() => {
+    activeThreadIdRef.current = activeThreadId;
+  }, [activeThreadId]);
+
+  useEffect(() => {
+    if (disabled || !directorId || !directorProjectId) {
+      setWarmDirectorThread(null);
+      return;
+    }
+    let cancelled = false;
+    const isAlreadyCached =
+      queryClient.getQueryData(threadTimelineQueryKey(directorId)) !== undefined;
+    const warm = () => {
+      if (cancelled || !isDocumentVisible()) return;
+      void Promise.all([
+        prefetchThreadDetailBootstrap(queryClient, directorId, {
+          gcTime: RECENT_THREAD_GC_TIME,
+        }).catch(() => {}),
+        activeThreadIdRef.current === directorId
+          ? Promise.resolve()
+          : prefetchThreadTimeline(queryClient, directorId, {
+              gcTime: RECENT_THREAD_GC_TIME,
+              refresh: isAlreadyCached ? "force" : true,
+            }).catch(() => {}),
+      ]).then(() => {
+        if (cancelled) return;
+        setWarmDirectorThread((cur) =>
+          cur?.threadId === directorId && cur.projectId === directorProjectId
+            ? cur
+            : { projectId: directorProjectId, threadId: directorId },
+        );
+      });
+    };
+    let cancelScheduled: (() => void) | undefined;
+    if (isAlreadyCached) {
+      warm();
+    } else if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(warm);
+      cancelScheduled = () => window.cancelIdleCallback(id);
+    } else {
+      const id = window.setTimeout(warm, 200);
+      cancelScheduled = () => window.clearTimeout(id);
+    }
+    return () => {
+      cancelled = true;
+      cancelScheduled?.();
+    };
+  }, [
+    directorAttentionAt,
+    directorId,
+    directorProjectId,
+    disabled,
+    queryClient,
+    setWarmDirectorThread,
+  ]);
+
+  useEffect(() => {
+    const root = sidebarRef.current;
+    if (!root || disabled) return;
+    let prefetchTimer: number | null = null;
+    let wakeTimer: number | null = null;
+    let hoveredId: string | null = null;
+    const cancelHover = () => {
+      hoveredId = null;
+      if (prefetchTimer !== null) {
+        window.clearTimeout(prefetchTimer);
+        prefetchTimer = null;
+      }
+      if (wakeTimer !== null) {
+        window.clearTimeout(wakeTimer);
+        wakeTimer = null;
+      }
+    };
+    const directorIdOf = (target: EventTarget | null) =>
+      target instanceof Element
+        ? target.closest<HTMLElement>("[data-director-thread-id]")?.dataset
+            .directorThreadId ?? null
+        : null;
+    const prefetchRowData = (id: string) => {
+      void prefetchThreadDetailBootstrap(queryClient, id, {
+        gcTime: RECENT_THREAD_GC_TIME,
+      }).catch(() => {});
+      void prefetchThreadTimeline(queryClient, id, {
+        gcTime: RECENT_THREAD_GC_TIME,
+        refresh: true,
+      }).catch(() => {});
+    };
+    const onPointerOver = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
+      const id = directorIdOf(event.target);
+      if (!id || id === hoveredId) return;
+      cancelHover();
+      hoveredId = id;
+      prefetchTimer = window.setTimeout(() => {
+        prefetchTimer = null;
+        prefetchRowData(id);
+      }, DIRECTOR_HOVER_PREFETCH_DELAY_MS);
+      if (directorMayBeCloud) {
+        wakeTimer = window.setTimeout(() => {
+          wakeTimer = null;
+          requestCloudThreadWake(id, "view");
+        }, DIRECTOR_HOVER_WAKE_DELAY_MS);
+      }
+    };
+    const onPointerOut = (event: PointerEvent) => {
+      if (hoveredId && directorIdOf(event.target) !== directorIdOf(event.relatedTarget)) {
+        cancelHover();
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const id = event.button === 0 ? directorIdOf(event.target) : null;
+      if (!id) return;
+      cancelHover();
+      prefetchRowData(id);
+      if (directorMayBeCloud) requestCloudThreadWake(id, "view");
+    };
+    root.addEventListener("pointerover", onPointerOver);
+    root.addEventListener("pointerout", onPointerOut);
+    root.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      cancelHover();
+      root.removeEventListener("pointerover", onPointerOver);
+      root.removeEventListener("pointerout", onPointerOut);
+      root.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [directorMayBeCloud, disabled, queryClient, sidebarRef]);
+}
 
 function collectShortcutPreloadThreadIds(
   root: HTMLElement | null,
@@ -228,12 +438,15 @@ export function AppSidebar({
   >(EMPTY_SIDEBAR_THREAD_SHORTCUT_KEYS);
   const sidebarRef = useRef<HTMLDivElement | null>(null);
   useSidebarPreload(sidebarRef);
+  const preloadDisabled =
+    mobileHosted?.hidden === true || isCompactViewport || isPointerCoarse;
   useShortcutTargetPreload(
     sidebarRef,
     activeProjectId,
     activeThreadId,
-    mobileHosted?.hidden === true || isCompactViewport || isPointerCoarse,
+    preloadDisabled,
   );
+  useDirectorThreadWarmup(sidebarRef, activeThreadId, preloadDisabled);
   const threadShortcutTargetsRef = useRef<
     readonly SidebarThreadShortcutTarget[]
   >([]);

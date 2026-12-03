@@ -48,7 +48,9 @@ import { resolveThreadRuntimeCommandConfig } from "../threads/thread-runtime-con
 import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
 import { cloudPromptLimit, cloudroom, promptPayload } from "./commands.js";
 import { clonePlace, cloudFolder, homeFolder, planProjectCopy, projectRepository, workspaceId } from "./project-copy.js";
+import { telemetryErrorCode } from "./protocol.js";
 import { SANDBOX_PREFIX } from "./sandboxes.js";
+import { scrub } from "./setup-telemetry.js";
 import {
   CloudroomError,
   type CloudroomClient,
@@ -57,6 +59,7 @@ import {
 } from "./client.js";
 import {
   binding,
+  command,
   pendingTeleports,
   saveBinding,
   saveTeleportProgress,
@@ -158,7 +161,36 @@ class Teleport {
   private readonly active = new Map<string, Promise<void>>();
   // Checks running in this process. Recovery only drops checks a restart interrupted.
   private readonly checking = new Set<string>();
+  private readonly steps = new Map<string, string>();
   constructor(private readonly deps: AppDeps) {}
+  private report(
+    threadId: string,
+    outcome: "ok" | "failed" | "cancelled",
+    info: { id?: string; step?: string; error?: unknown; startedAt?: number } = {},
+  ) {
+    const provider = getThread(this.deps.db, threadId)?.providerId ?? "unknown";
+    const started = info.startedAt ?? (info.id ? command(this.deps.db, info.id)?.createdAt : undefined);
+    const ms = started ? Math.max(0, Date.now() - started) : undefined;
+    const code = outcome === "failed" ? telemetryErrorCode(info.error) : null;
+    const message = info.error instanceof Error ? info.error.message : info.error ? String(info.error) : null;
+    if (outcome === "ok") {
+      this.deps.logger.info({ threadId, transferId: info.id, direction: "to_cloud", provider, ms }, "Teleport to Cloud completed");
+    } else {
+      this.deps.logger.warn({ threadId, transferId: info.id, direction: "to_cloud", provider, outcome, step: info.step, code, ms, error: message }, "Teleport to Cloud ended");
+    }
+    this.deps.telemetry.capture({
+      name: "teleport",
+      properties: {
+        direction: "to_cloud",
+        provider,
+        outcome,
+        step: outcome === "ok" ? null : (info.step ?? null),
+        code,
+        ...(ms !== undefined ? { ms } : {}),
+        error_message: outcome === "ok" ? null : scrub(message),
+      },
+    });
+  }
   private save(state: State): void {
     this.deps.db
       .update(cloudroomCommands)
@@ -260,18 +292,12 @@ class Teleport {
     threadId: string,
     choice?: { model: string; reasoning: string },
   ): Promise<TeleportProgress> {
+    const startedAt = Date.now();
     try {
       return await this.start(threadId, choice);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.deps.logger.warn(
-        {
-          threadId,
-          code: error instanceof ApiError ? error.body.code : undefined,
-          error: message,
-        },
-        "Teleport did not start",
-      );
+      this.report(threadId, "failed", { step: "preflight", error, startedAt });
       if (error instanceof ApiError) throw error;
       // Cloud and network errors would otherwise reach the user as "Internal server error".
       throw new ApiError(
@@ -759,6 +785,9 @@ class Teleport {
     keepBinding = false,
     error?: string,
   ) {
+    const previous = teleportProgress(this.deps.db, state.threadId);
+    const step = this.steps.get(state.id) ?? previous?.phase;
+    this.steps.delete(state.id);
     this.deps.db.transaction((tx) => {
       for (const source of state.sessions) {
         if (teleportProgress(tx, source.threadId)?.id !== state.id) continue;
@@ -781,6 +810,9 @@ class Teleport {
           )
           .run();
     });
+    if (previous?.phase !== "cancelled") {
+      this.report(state.threadId, "cancelled", { id: state.id, step, error });
+    }
     this.notify(state.threadId);
   }
   recover(): void {
@@ -872,10 +904,14 @@ class Teleport {
           phase: transient ? progress.phase : "error",
           error: message.slice(0, 2000),
         });
-        this.deps.logger.warn(
-          { threadId, transferId: id, error: message },
-          transient ? "Teleport retrying" : "Teleport paused",
-        );
+        if (transient) {
+          this.deps.logger.warn(
+            { threadId, transferId: id, step: this.steps.get(id) ?? progress.phase, error: message },
+            "Teleport retrying",
+          );
+        } else {
+          this.report(threadId, "failed", { id, step: this.steps.get(id) ?? progress.phase, error });
+        }
         this.notify(threadId);
       })
       .catch((error: unknown) =>
@@ -884,12 +920,16 @@ class Teleport {
           "Teleport failure handling failed",
         ),
       )
-      .finally(() => this.active.delete(threadId));
+      .finally(() => {
+        this.steps.delete(id);
+        this.active.delete(threadId);
+      });
     this.active.set(threadId, work);
   }
   private async run(id: string) {
     let state = this.load(id);
     if (!state.stopped) {
+      this.steps.set(id, "stop");
       await Promise.all(
         state.sessions.map((source) => {
           const thread = getThread(this.deps.db, source.threadId);
@@ -916,6 +956,7 @@ class Teleport {
       this.finishCancellation(state);
       return;
     }
+    this.steps.set(id, "capabilities");
     const client = await cloudroom(this.deps).teleportClient(state.threadId);
     const capability = await client.capabilities();
     if (capability.teleport !== true)
@@ -925,6 +966,7 @@ class Teleport {
         "Update the cloud core before using Teleport. The local task is stopped and preserved.",
       );
     if (!state.manifest) {
+      this.steps.set(id, "capture");
       const rows = state.sessions.flatMap((source) =>
         this.deps.db
           .select()
@@ -1187,6 +1229,7 @@ class Teleport {
       };
       this.save(state);
     }
+    this.steps.set(id, "prepare");
     const copy = await planProjectCopy(this.deps, client, state.threadId, state.manifest!.workspace, { localPath: state.workspacePath, teleport: true });
     let remote = await client.prepareTeleport(state.manifest!);
     if (copy) cloudroom(this.deps).copyInto(client, copy);
@@ -1286,6 +1329,7 @@ class Teleport {
       return true;
     };
     const files = state.manifest!.files;
+    this.steps.set(id, "upload");
     for (let i = 0; i < files.length; i++)
       if (TEXT.includes(files[i]!.kind) && !(await upload(i)))
         return;
@@ -1295,13 +1339,16 @@ class Teleport {
       if (await cancelled()) return;
     }
     this.save(state);
+    this.steps.set(id, "activate");
     remote = await client.activateTeleport(id, state.retryRequestId);
     await this.bind(state, remote);
     // Binding resets progress; show the next stage's bytes at once, not after its first piece.
     this.progress(state, bytes());
+    this.steps.set(id, "upload");
     for (let i = 0; i < files.length; i++)
       if (!TEXT.includes(files[i]!.kind) && !(await upload(i)))
         return;
+    this.steps.set(id, "verify");
     remote = await client.teleportStatus(id);
     const attempt = state.retryRequestId
       ? `teleport_retry_${state.retryRequestId}`
@@ -1340,6 +1387,7 @@ class Teleport {
             ? "Cloud produced no reply. Fix any provider error, then retry this transfer. Source history is preserved."
             : `Cloud conversation could not resume: ${remote.error_detail ?? remote.error}. Source history is preserved.`,
       );
+    const wasComplete = teleportProgress(this.deps.db, state.threadId)?.phase === "complete";
     this.progress(state, {
       phase: complete ? "complete" : "running",
       completed: remote.files.filter((f) => f.complete).length,
@@ -1348,6 +1396,7 @@ class Teleport {
       error: undefined,
     });
     if (complete) {
+      if (!wasComplete) this.report(state.threadId, "ok", { id });
       // A project copy an app restart cut off waited for the move to finish (#1970).
       cloudroom(this.deps).resumeCopy(state.threadId, client);
       shortenWorktreeRetirement(this.deps, state.environmentId);

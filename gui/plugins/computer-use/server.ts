@@ -208,12 +208,20 @@ function consentHint(platform: string) {
   return `Cloudroom doesn't let Cua Driver attach to the user's own browser profile. Use browser-harness, or open a new tab in the existing browser window (${newTabShortcut(platform)} / File > New Tab). Don't launch a separate browser instance unless the user asks.`;
 }
 
-function withConsentHint(stdout: string, platform: string) {
-  if (!stdout.includes("browser_consent_required")) return stdout;
+// Cua Driver returns an empty tree for a window whose AX surface is unresolved (Simulator, #1768).
+// Its escalation's foreground route can still fail, so cap retries instead of letting the agent loop.
+const UNRESOLVED_WINDOW_HINT =
+  "Computer use can't read this window's controls. Click by position on the screenshot with delivery_mode:\"foreground\". If that fails, stop retrying, tell the user, and use another route if one exists (for iOS Simulator, `xcrun simctl` from the shell).";
+
+function withHint(stdout: string, platform: string) {
+  if (!stdout.includes("browser_consent_required") && !stdout.includes("ax_window_unresolved"))
+    return stdout;
   try {
-    const parsed = JSON.parse(stdout) as { refusal?: { code?: unknown } };
-    if (parsed.refusal?.code !== "browser_consent_required") return stdout;
-    return `${JSON.stringify({ ...parsed, hint: consentHint(platform) }, null, 2)}\n`;
+    const parsed = JSON.parse(stdout) as { refusal?: { code?: unknown }; degraded_reason?: unknown };
+    if (parsed.refusal?.code === "browser_consent_required")
+      return `${JSON.stringify({ ...parsed, hint: consentHint(platform) }, null, 2)}\n`;
+    if (!String(parsed.degraded_reason).startsWith("ax_window_unresolved")) return stdout;
+    return `${JSON.stringify({ ...parsed, hint: UNRESOLVED_WINDOW_HINT }, null, 2)}\n`;
   } catch {
     return stdout;
   }
@@ -638,7 +646,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       if (active.delete(threadId)) publishActive();
     }
     if (result.driverExits > 0) track("computer_use_crash", { component: "driver", count: result.driverExits });
-    let stdout = withConsentHint(withoutRunStepsAdvice(result.stdout), status.platform);
+    let stdout = withHint(withoutRunStepsAdvice(result.stdout), status.platform);
     if (
       app &&
       tool !== "end_session" &&

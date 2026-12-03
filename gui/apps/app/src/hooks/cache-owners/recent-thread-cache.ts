@@ -1,11 +1,27 @@
 import { useEffect } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { threadTimelineQueryKeyPrefix } from "../queries/query-keys";
+import type { SidebarBootstrapResponse } from "@cloudroom/server-contract";
+import {
+  sidebarNavigationQueryKey,
+  threadTimelineQueryKeyPrefix,
+} from "../queries/query-keys";
 
 export const RECENT_THREAD_CACHE_LIMIT = 40;
 export const RECENT_THREAD_GC_TIME = Infinity;
 
 const recentThreadIdsByClient = new WeakMap<QueryClient, string[]>();
+
+function isProtectedWarmThread(
+  queryClient: QueryClient,
+  threadId: string,
+): boolean {
+  return (
+    queryClient
+      .getQueryData<SidebarBootstrapResponse>(sidebarNavigationQueryKey())
+      ?.mentionableHiddenThreads?.some((thread) => thread.id === threadId) ??
+    false
+  );
+}
 
 export function rememberRecentThread(
   queryClient: QueryClient,
@@ -22,6 +38,7 @@ export function rememberRecentThread(
   }
   threadIds.unshift(threadId);
   for (const evictedThreadId of threadIds.splice(RECENT_THREAD_CACHE_LIMIT)) {
+    if (isProtectedWarmThread(queryClient, evictedThreadId)) continue;
     queryClient.removeQueries({
       queryKey: threadTimelineQueryKeyPrefix(evictedThreadId),
       type: "inactive",

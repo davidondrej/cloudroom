@@ -4,6 +4,7 @@ import { atom, useAtom } from "jotai";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { PROMPT_STACK_ON_INPUT_CLASS, PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { withLocalStorage } from "@/lib/browser-storage";
 import { useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
 import { LAPTOP_HINT_PROMPT, useLaptopHint, type LaptopHint } from "@/lib/laptop-hints";
 import { useCard, useCardBudget } from "@/lib/popups";
@@ -82,7 +83,7 @@ export function TryCloudCard({ threadId, active, attached, onMove }: { threadId:
   const [first, setFirst] = useState(false);
   const laptop = useLaptopHint("running", { enabled: active && !closed && affordable, commit: first && paid, threadId });
   if (laptop.hint && !laptopSeen) setLaptopSeen(true);
-  const [dismissed, setDismissed] = useState(() => localStorage.getItem(DISMISSED_KEY) === "1");
+  const [dismissed, setDismissed] = useState(() => withLocalStorage((s) => s.getItem(DISMISSED_KEY), null) === "1");
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!active) {

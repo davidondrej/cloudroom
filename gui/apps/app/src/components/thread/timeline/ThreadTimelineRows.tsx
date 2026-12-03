@@ -175,7 +175,10 @@ import {
   type PluginMessageActionSlot,
 } from "@/lib/plugin-slots.js";
 import { runPluginMessageAction } from "@/lib/plugin-message-actions.js";
-import { isPluginSideChatSenderThread } from "@/lib/side-chat-plugin.js";
+import {
+  isPluginSideChatSenderThread,
+  senderPluginId,
+} from "@/lib/side-chat-plugin.js";
 import {
   buildMessageDirectiveRegistry,
   MessageDirectiveRegistryProvider,
@@ -1146,6 +1149,7 @@ const ConversationRowContent = memo(function ConversationRowContent({
         senderIsPluginSideChat={isPluginSideChatSenderThread(
           senderThreadMetadata,
         )}
+        senderPluginId={senderPluginId(senderThreadMetadata)}
         systemMessageKind={row.systemMessageKind}
         systemMessageSubject={row.systemMessageSubject}
         pluginActions={rowPluginActions}

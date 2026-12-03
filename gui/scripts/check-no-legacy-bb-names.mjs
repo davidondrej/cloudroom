@@ -120,6 +120,14 @@ const ALLOWED = new Map([
     new Set(["data-bb-plugin-root", "data-bb-plugin"]),
   ],
   [
+    "gui/apps/app/src/components/ui/overlays-select-sheet-tabs.test.tsx",
+    new Set([
+      "data-bb-plugin-root",
+      "data-bb-plugin",
+      "data-bb-portaled-overlay",
+    ]),
+  ],
+  [
     "gui/apps/app/src/components/ui/theme.css",
     new Set([
       "--bb-sidebar-row-height",
@@ -358,7 +366,10 @@ const ALLOWED = new Map([
   ],
   // Legacy `@get-bb/plugin-sdk` npm package for third-party BB plugins, and the internal workspace name the packer rewrites
   ["gui/apps/cli/src/commands/plugin.ts", new Set(["@get-bb/plugin-sdk"])],
-  ["gui/packages/domain/src/plugin-sdk-version.ts", new Set(["@get-bb/plugin-sdk"])],
+  [
+    "gui/packages/domain/src/plugin-sdk-version.ts",
+    new Set(["@get-bb/plugin-sdk"]),
+  ],
   [
     "gui/packages/plugin-sdk/scripts/pack-cloudroom-sdk.mjs",
     new Set(["@get-bb/plugin-sdk"]),

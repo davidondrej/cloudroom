@@ -79,7 +79,7 @@ export function readPrompts(db: DbQueryConnection, range: Range): PromptRow[] {
       substr(json_extract(e.data, '$.input[0].text'), 1, 32) AS text
     FROM threads AS t
       CROSS JOIN events AS e ON e.thread_id = t.id AND e.type = 'client/turn/requested'
-    WHERE t.updated_at >= ${range.start} AND e.created_at >= ${range.start}
+    WHERE t.updated_at >= ${range.start} AND e.created_at >= ${range.start} AND e.created_at < ${range.start + range.days * DAY_MS}
       AND json_extract(e.data, '$.retryAttempt') IS NULL
   `).filter((row) => {
     const key = `${row.at}\n${row.request}`;

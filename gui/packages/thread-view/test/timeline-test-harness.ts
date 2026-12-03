@@ -14,6 +14,7 @@ import type {
   ResolvedThreadExecutionOptions,
   SystemThreadProvisioningStatus,
   JsonValue,
+  ThreadEventItem,
   ThreadEventItemPresentation,
   ThreadEventRow,
   ThreadEventRowOfType,
@@ -161,7 +162,7 @@ interface ReasoningStartedArgs extends ProviderTurnEventOptions {
   itemId?: string;
 }
 
-interface ToolCallCompletedArgs extends ProviderTurnEventOptions {
+interface ToolCallEventArgs extends ProviderTurnEventOptions {
   arguments?: Record<string, JsonValue>;
   error?: string;
   itemId?: string;
@@ -171,8 +172,6 @@ interface ToolCallCompletedArgs extends ProviderTurnEventOptions {
   status?: "pending" | "completed" | "failed" | "interrupted";
   tool?: string;
 }
-
-type ToolCallStartedArgs = ToolCallCompletedArgs;
 
 interface FileReadEventArgs extends ProviderTurnEventOptions {
   itemId?: string;
@@ -221,7 +220,7 @@ interface ExtensionEventArgs extends ProviderTurnEventOptions {
   status?: "pending" | "completed" | "failed" | "interrupted";
 }
 
-interface CommandCompletedArgs extends ProviderTurnEventOptions {
+interface CommandEventArgs extends ProviderTurnEventOptions {
   aggregatedOutput?: string;
   approvalStatus?: "waiting_for_approval" | "denied" | null;
   command: string;
@@ -232,23 +231,19 @@ interface CommandCompletedArgs extends ProviderTurnEventOptions {
   status?: "pending" | "completed" | "failed" | "interrupted";
 }
 
-type CommandStartedArgs = CommandCompletedArgs;
-
 interface CommandOutputDeltaArgs extends ProviderTurnEventOptions {
   delta: string;
   itemId: string;
   reset?: boolean;
 }
 
-interface WebSearchCompletedArgs extends ProviderTurnEventOptions {
+interface WebSearchEventArgs extends ProviderTurnEventOptions {
   itemId?: string;
   queries: string[];
   resultText?: string | null;
 }
 
-type WebSearchStartedArgs = WebSearchCompletedArgs;
-
-interface WebFetchCompletedArgs extends ProviderTurnEventOptions {
+interface WebFetchEventArgs extends ProviderTurnEventOptions {
   itemId?: string;
   pattern?: string | null;
   prompt?: string | null;
@@ -256,9 +251,7 @@ interface WebFetchCompletedArgs extends ProviderTurnEventOptions {
   url: string;
 }
 
-type WebFetchStartedArgs = WebFetchCompletedArgs;
-
-interface FileChangeCompletedArgs extends ProviderTurnEventOptions {
+interface FileChangeEventArgs extends ProviderTurnEventOptions {
   approvalStatus?: "waiting_for_approval" | "denied" | null;
   changes: Array<{
     diff?: string;
@@ -268,8 +261,6 @@ interface FileChangeCompletedArgs extends ProviderTurnEventOptions {
   itemId?: string;
   status?: "pending" | "completed" | "failed" | "interrupted";
 }
-
-type FileChangeStartedArgs = FileChangeCompletedArgs;
 
 interface ContextCompactionArgs extends ProviderTurnEventOptions {
   itemId?: string;
@@ -363,13 +354,13 @@ export interface TimelineEventFactory {
     args: ClientTurnRejectedArgs,
   ): ThreadEventRowOfType<"client/turn/rejected">;
   commandCompleted(
-    args: CommandCompletedArgs,
+    args: CommandEventArgs,
   ): ThreadEventRowOfType<"item/completed">;
   commandOutputDelta(
     args: CommandOutputDeltaArgs,
   ): ThreadEventRowOfType<"item/commandExecution/outputDelta">;
   commandStarted(
-    args: CommandStartedArgs,
+    args: CommandEventArgs,
   ): ThreadEventRowOfType<"item/started">;
   contextCompactionCompleted(
     args?: ContextCompactionArgs,
@@ -378,10 +369,10 @@ export interface TimelineEventFactory {
     args?: ContextCompactionArgs,
   ): ThreadEventRowOfType<"item/started">;
   fileChangeCompleted(
-    args: FileChangeCompletedArgs,
+    args: FileChangeEventArgs,
   ): ThreadEventRowOfType<"item/completed">;
   fileChangeStarted(
-    args: FileChangeStartedArgs,
+    args: FileChangeEventArgs,
   ): ThreadEventRowOfType<"item/started">;
   inputAccepted(
     args: InputAcceptedArgs,
@@ -427,7 +418,7 @@ export interface TimelineEventFactory {
     args: ThreadProvisioningArgs,
   ): ThreadEventRowOfType<"system/thread-provisioning">;
   toolCallCompleted(
-    args: ToolCallCompletedArgs,
+    args: ToolCallEventArgs,
   ): ThreadEventRowOfType<"item/completed">;
   delegationStarted(
     args: DelegationEventArgs,
@@ -436,7 +427,7 @@ export interface TimelineEventFactory {
     args: DelegationEventArgs,
   ): ThreadEventRowOfType<"item/completed">;
   toolCallStarted(
-    args: ToolCallStartedArgs,
+    args: ToolCallEventArgs,
   ): ThreadEventRowOfType<"item/started">;
   fileReadStarted(
     args: FileReadEventArgs,
@@ -478,16 +469,16 @@ export interface TimelineEventFactory {
     args?: ProviderTurnEventOptions,
   ): ThreadEventRowOfType<"turn/started">;
   webSearchCompleted(
-    args: WebSearchCompletedArgs,
+    args: WebSearchEventArgs,
   ): ThreadEventRowOfType<"item/completed">;
   webSearchStarted(
-    args: WebSearchStartedArgs,
+    args: WebSearchEventArgs,
   ): ThreadEventRowOfType<"item/started">;
   webFetchCompleted(
-    args: WebFetchCompletedArgs,
+    args: WebFetchEventArgs,
   ): ThreadEventRowOfType<"item/completed">;
   webFetchStarted(
-    args: WebFetchStartedArgs,
+    args: WebFetchEventArgs,
   ): ThreadEventRowOfType<"item/started">;
   warning(args?: WarningArgs): ThreadEventRowOfType<"provider/warning">;
 }
@@ -675,6 +666,183 @@ export function createTimelineEventFactory(
     };
   }
 
+  function itemEvents<Args extends ProviderTurnEventOptions>(
+    prefix: string,
+    buildItem: (
+      args: Args,
+      seq: number,
+      defaultStatus: "pending" | "completed",
+    ) => ThreadEventItem,
+  ) {
+    function row<Phase extends "started" | "completed">(phase: Phase, args: Args) {
+      const base = nextProviderTurnScopedRowBase(`${prefix}-${phase}`, args);
+      const defaultStatus = phase === "started" ? "pending" : "completed";
+      return {
+        ...base,
+        type: `item/${phase}` as const,
+        data: {
+          ...providerFields(args),
+          item: buildItem(args, base.seq, defaultStatus),
+        },
+      };
+    }
+
+    return {
+      started: (args: Args) => row("started", args),
+      completed: (args: Args) => row("completed", args),
+    };
+  }
+
+  const command = itemEvents<CommandEventArgs>(
+    "command",
+    (args, seq, defaultStatus) => ({
+      type: "commandExecution",
+      id: args.itemId ?? `command-${seq}`,
+      command: args.command,
+      cwd: args.cwd ?? "/repo",
+      aggregatedOutput: args.aggregatedOutput,
+      exitCode: args.exitCode,
+      status: args.status ?? defaultStatus,
+      approvalStatus: args.approvalStatus ?? null,
+      ...(args.presentation ? { presentation: args.presentation } : {}),
+    }),
+  );
+
+  const contextCompaction = itemEvents<ContextCompactionArgs>(
+    "context-compaction",
+    (args) => ({
+      type: "contextCompaction",
+      id: args.itemId ?? "compact-1",
+      ...(args.parentToolCallId
+        ? { parentToolCallId: args.parentToolCallId }
+        : {}),
+    }),
+  );
+
+  const fileChange = itemEvents<FileChangeEventArgs>(
+    "file-change",
+    (args, seq, defaultStatus) => ({
+      type: "fileChange",
+      id: args.itemId ?? `file-change-${seq}`,
+      changes: args.changes,
+      status: args.status ?? defaultStatus,
+      approvalStatus: args.approvalStatus ?? null,
+    }),
+  );
+
+  const toolCall = itemEvents<ToolCallEventArgs>(
+    "tool-call",
+    (args, seq, defaultStatus) => ({
+      type: "toolCall",
+      id: args.itemId ?? `tool-${seq}`,
+      ...(args.server === undefined ? {} : { server: args.server }),
+      tool: args.tool ?? "exec_command",
+      arguments: args.arguments,
+      result: args.result,
+      error: args.error,
+      status: args.status ?? defaultStatus,
+      ...(args.presentation === undefined
+        ? {}
+        : { presentation: args.presentation }),
+    }),
+  );
+
+  const delegation = itemEvents<DelegationEventArgs>(
+    "delegation",
+    (args, seq, defaultStatus) => ({
+      type: "delegation",
+      id: args.itemId ?? `delegation-${seq}`,
+      childRef: args.childRef,
+      label: args.label,
+      status: args.status ?? defaultStatus,
+      background: args.background ?? false,
+      ...(args.summary === undefined ? {} : { summary: args.summary }),
+      ...(args.presentation === undefined
+        ? {}
+        : { presentation: args.presentation }),
+    }),
+  );
+
+  const fileRead = itemEvents<FileReadEventArgs>(
+    "file-read",
+    (args, seq, defaultStatus) => ({
+      type: "fileRead",
+      id: args.itemId ?? `file-read-${seq}`,
+      path: args.path,
+      ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
+      status: args.status ?? defaultStatus,
+      ...(args.presentation === undefined
+        ? {}
+        : { presentation: args.presentation }),
+    }),
+  );
+
+  const search = itemEvents<SearchEventArgs>(
+    "search",
+    (args, seq, defaultStatus) => ({
+      type: "search",
+      id: args.itemId ?? `search-${seq}`,
+      mode: args.mode,
+      query: args.query,
+      ...(args.path === undefined ? {} : { path: args.path }),
+      ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
+      status: args.status ?? defaultStatus,
+      ...(args.presentation === undefined
+        ? {}
+        : { presentation: args.presentation }),
+    }),
+  );
+
+  const planSteps = itemEvents<PlanStepsEventArgs>(
+    "plan-steps",
+    (args, seq, defaultStatus) => ({
+      type: "planSteps",
+      id: args.itemId ?? `plan-steps-${seq}`,
+      steps: args.steps,
+      ...(args.explanation === undefined
+        ? {}
+        : { explanation: args.explanation }),
+      status: args.status ?? defaultStatus,
+      ...(args.presentation === undefined
+        ? {}
+        : { presentation: args.presentation }),
+    }),
+  );
+
+  const extension = itemEvents<ExtensionEventArgs>(
+    "extension",
+    (args, seq, defaultStatus) => ({
+      type: "extension",
+      id: args.itemId ?? `extension-${seq}`,
+      kind: args.kind,
+      payload: args.payload,
+      status: args.status ?? defaultStatus,
+      presentation: args.presentation,
+    }),
+  );
+
+  const webSearch = itemEvents<WebSearchEventArgs>(
+    "web-search",
+    (args, seq) => ({
+      type: "webSearch",
+      id: args.itemId ?? `web-${seq}`,
+      queries: args.queries,
+      resultText: args.resultText ?? null,
+    }),
+  );
+
+  const webFetch = itemEvents<WebFetchEventArgs>(
+    "web-fetch",
+    (args, seq) => ({
+      type: "webFetch",
+      id: args.itemId ?? `web-fetch-${seq}`,
+      url: args.url,
+      prompt: args.prompt ?? null,
+      pattern: args.pattern ?? null,
+      resultText: args.resultText ?? null,
+    }),
+  );
+
   return {
     assistantDelta(args) {
       const base = nextProviderTurnScopedRowBase("assistant-delta", args);
@@ -772,27 +940,7 @@ export function createTimelineEventFactory(
         },
       };
     },
-    commandCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("command-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "commandExecution",
-            id: args.itemId ?? `command-${base.seq}`,
-            command: args.command,
-            cwd: args.cwd ?? "/repo",
-            aggregatedOutput: args.aggregatedOutput,
-            exitCode: args.exitCode,
-            status: args.status ?? "completed",
-            approvalStatus: args.approvalStatus ?? null,
-            ...(args.presentation ? { presentation: args.presentation } : {}),
-          },
-        },
-      };
-    },
+    commandCompleted: command.completed,
     commandOutputDelta(args) {
       const base = nextProviderTurnScopedRowBase("command-output-delta", args);
       return {
@@ -806,101 +954,15 @@ export function createTimelineEventFactory(
         },
       };
     },
-    commandStarted(args) {
-      const base = nextProviderTurnScopedRowBase("command-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "commandExecution",
-            id: args.itemId ?? `command-${base.seq}`,
-            command: args.command,
-            cwd: args.cwd ?? "/repo",
-            aggregatedOutput: args.aggregatedOutput,
-            exitCode: args.exitCode,
-            status: args.status ?? "pending",
-            approvalStatus: args.approvalStatus ?? null,
-            ...(args.presentation ? { presentation: args.presentation } : {}),
-          },
-        },
-      };
-    },
+    commandStarted: command.started,
     contextCompactionCompleted(args = {}) {
-      const base = nextProviderTurnScopedRowBase(
-        "context-compaction-completed",
-        args,
-      );
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "contextCompaction",
-            id: args.itemId ?? "compact-1",
-            ...(args.parentToolCallId
-              ? { parentToolCallId: args.parentToolCallId }
-              : {}),
-          },
-        },
-      };
+      return contextCompaction.completed(args);
     },
     contextCompactionStarted(args = {}) {
-      const base = nextProviderTurnScopedRowBase(
-        "context-compaction-started",
-        args,
-      );
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "contextCompaction",
-            id: args.itemId ?? "compact-1",
-            ...(args.parentToolCallId
-              ? { parentToolCallId: args.parentToolCallId }
-              : {}),
-          },
-        },
-      };
+      return contextCompaction.started(args);
     },
-    fileChangeCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("file-change-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "fileChange",
-            id: args.itemId ?? `file-change-${base.seq}`,
-            changes: args.changes,
-            status: args.status ?? "completed",
-            approvalStatus: args.approvalStatus ?? null,
-          },
-        },
-      };
-    },
-    fileChangeStarted(args) {
-      const base = nextProviderTurnScopedRowBase("file-change-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "fileChange",
-            id: args.itemId ?? `file-change-${base.seq}`,
-            changes: args.changes,
-            status: args.status ?? "pending",
-            approvalStatus: args.approvalStatus ?? null,
-          },
-        },
-      };
-    },
+    fileChangeCompleted: fileChange.completed,
+    fileChangeStarted: fileChange.started,
     inputAccepted(args) {
       const base = nextProviderTurnScopedRowBase("input-accepted", args);
       return {
@@ -1063,260 +1125,18 @@ export function createTimelineEventFactory(
         },
       };
     },
-    toolCallCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("tool-call-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "toolCall",
-            id: args.itemId ?? `tool-${base.seq}`,
-            ...(args.server === undefined ? {} : { server: args.server }),
-            tool: args.tool ?? "exec_command",
-            arguments: args.arguments,
-            result: args.result,
-            error: args.error,
-            status: args.status ?? "completed",
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    delegationStarted(args) {
-      const base = nextProviderTurnScopedRowBase("delegation-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "delegation",
-            id: args.itemId ?? `delegation-${base.seq}`,
-            childRef: args.childRef,
-            label: args.label,
-            status: args.status ?? "pending",
-            background: args.background ?? false,
-            ...(args.summary === undefined ? {} : { summary: args.summary }),
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    delegationCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("delegation-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "delegation",
-            id: args.itemId ?? `delegation-${base.seq}`,
-            childRef: args.childRef,
-            label: args.label,
-            status: args.status ?? "completed",
-            background: args.background ?? false,
-            ...(args.summary === undefined ? {} : { summary: args.summary }),
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    toolCallStarted(args) {
-      const base = nextProviderTurnScopedRowBase("tool-call-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "toolCall",
-            id: args.itemId ?? `tool-${base.seq}`,
-            ...(args.server === undefined ? {} : { server: args.server }),
-            tool: args.tool ?? "exec_command",
-            arguments: args.arguments,
-            result: args.result,
-            error: args.error,
-            status: args.status ?? "pending",
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    fileReadStarted(args) {
-      const base = nextProviderTurnScopedRowBase("file-read-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "fileRead",
-            id: args.itemId ?? `file-read-${base.seq}`,
-            path: args.path,
-            ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
-            status: args.status ?? "pending",
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    fileReadCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("file-read-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "fileRead",
-            id: args.itemId ?? `file-read-${base.seq}`,
-            path: args.path,
-            ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
-            status: args.status ?? "completed",
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    searchStarted(args) {
-      const base = nextProviderTurnScopedRowBase("search-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "search",
-            id: args.itemId ?? `search-${base.seq}`,
-            mode: args.mode,
-            query: args.query,
-            ...(args.path === undefined ? {} : { path: args.path }),
-            ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
-            status: args.status ?? "pending",
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    searchCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("search-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "search",
-            id: args.itemId ?? `search-${base.seq}`,
-            mode: args.mode,
-            query: args.query,
-            ...(args.path === undefined ? {} : { path: args.path }),
-            ...(args.cmd === undefined ? {} : { cmd: args.cmd }),
-            status: args.status ?? "completed",
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    planStepsStarted(args) {
-      const base = nextProviderTurnScopedRowBase("plan-steps-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "planSteps",
-            id: args.itemId ?? `plan-steps-${base.seq}`,
-            steps: args.steps,
-            ...(args.explanation === undefined
-              ? {}
-              : { explanation: args.explanation }),
-            status: args.status ?? "pending",
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    planStepsCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("plan-steps-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "planSteps",
-            id: args.itemId ?? `plan-steps-${base.seq}`,
-            steps: args.steps,
-            ...(args.explanation === undefined
-              ? {}
-              : { explanation: args.explanation }),
-            status: args.status ?? "completed",
-            ...(args.presentation === undefined
-              ? {}
-              : { presentation: args.presentation }),
-          },
-        },
-      };
-    },
-    extensionStarted(args) {
-      const base = nextProviderTurnScopedRowBase("extension-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "extension",
-            id: args.itemId ?? `extension-${base.seq}`,
-            kind: args.kind,
-            payload: args.payload,
-            status: args.status ?? "pending",
-            presentation: args.presentation,
-          },
-        },
-      };
-    },
-    extensionCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("extension-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "extension",
-            id: args.itemId ?? `extension-${base.seq}`,
-            kind: args.kind,
-            payload: args.payload,
-            status: args.status ?? "completed",
-            presentation: args.presentation,
-          },
-        },
-      };
-    },
+    toolCallCompleted: toolCall.completed,
+    delegationStarted: delegation.started,
+    delegationCompleted: delegation.completed,
+    toolCallStarted: toolCall.started,
+    fileReadStarted: fileRead.started,
+    fileReadCompleted: fileRead.completed,
+    searchStarted: search.started,
+    searchCompleted: search.completed,
+    planStepsStarted: planSteps.started,
+    planStepsCompleted: planSteps.completed,
+    extensionStarted: extension.started,
+    extensionCompleted: extension.completed,
     threadCompacted(args = {}) {
       const base = nextProviderTurnScopedRowBase("thread-compacted", args);
       return {
@@ -1436,74 +1256,10 @@ export function createTimelineEventFactory(
         },
       };
     },
-    webSearchStarted(args) {
-      const base = nextProviderTurnScopedRowBase("web-search-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "webSearch",
-            id: args.itemId ?? `web-${base.seq}`,
-            queries: args.queries,
-            resultText: args.resultText ?? null,
-          },
-        },
-      };
-    },
-    webSearchCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("web-search-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "webSearch",
-            id: args.itemId ?? `web-${base.seq}`,
-            queries: args.queries,
-            resultText: args.resultText ?? null,
-          },
-        },
-      };
-    },
-    webFetchStarted(args) {
-      const base = nextProviderTurnScopedRowBase("web-fetch-started", args);
-      return {
-        ...base,
-        type: "item/started",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "webFetch",
-            id: args.itemId ?? `web-fetch-${base.seq}`,
-            url: args.url,
-            prompt: args.prompt ?? null,
-            pattern: args.pattern ?? null,
-            resultText: args.resultText ?? null,
-          },
-        },
-      };
-    },
-    webFetchCompleted(args) {
-      const base = nextProviderTurnScopedRowBase("web-fetch-completed", args);
-      return {
-        ...base,
-        type: "item/completed",
-        data: {
-          ...providerFields(args),
-          item: {
-            type: "webFetch",
-            id: args.itemId ?? `web-fetch-${base.seq}`,
-            url: args.url,
-            prompt: args.prompt ?? null,
-            pattern: args.pattern ?? null,
-            resultText: args.resultText ?? null,
-          },
-        },
-      };
-    },
+    webSearchStarted: webSearch.started,
+    webSearchCompleted: webSearch.completed,
+    webFetchStarted: webFetch.started,
+    webFetchCompleted: webFetch.completed,
     warning(args = {}) {
       const base = nextThreadScopedRowBase("warning", args);
       return {

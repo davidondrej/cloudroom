@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { isLocalOnlyUrl, isLoopbackHostname } from "./loopback-hostname";
+import {
+  isCloudPreviewUrl,
+  isLocalOnlyUrl,
+  isLoopbackHostname,
+} from "./loopback-hostname";
 
 describe("isLoopbackHostname", () => {
   it.each([
@@ -47,4 +51,12 @@ describe("isLocalOnlyUrl", () => {
   ])("does not treat %s as local-only", (url) => {
     expect(isLocalOnlyUrl(url)).toBe(false);
   });
+});
+
+it("recognizes only room-cli preview links as Cloud previews (#141)", () => {
+  expect(isCloudPreviewUrl("http://p3000-1a2b3c4d.localhost:51234/a")).toBe(
+    true,
+  );
+  expect(isCloudPreviewUrl("http://localhost:3000")).toBe(false);
+  expect(isCloudPreviewUrl("http://pr1608.bb.localhost:3000")).toBe(false);
 });

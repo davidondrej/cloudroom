@@ -326,7 +326,7 @@ export function DeepapiSettingsSection() {
     >
       <SettingsWithControl
         label="Pay with Cloud Credits"
-        description="On by default. Charged at DeepAPI's price, with no extra margin. Off: agents use their built-in web tools."
+        description="On by default. Paid from your Cloud Credits. Off: agents use their built-in web tools."
       >
         <Switch
           aria-label="Pay with Cloud Credits"

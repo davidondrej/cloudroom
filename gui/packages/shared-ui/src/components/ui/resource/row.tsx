@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
+import { cn } from "../../../lib/utils";
 import { Button } from "../button";
-import { EmptyStatePanel } from "../empty-state";
+import { COARSE_POINTER_HOVER_REVEAL_VISIBLE_CLASS } from "../coarse-pointer-visibility";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -8,6 +9,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../dropdown-menu";
+import { EmptyStatePanel } from "../empty-state";
 import { Icon, type IconName } from "../icon";
 import { Skeleton } from "../skeleton";
 import {
@@ -16,14 +18,26 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "../tooltip";
-import { cn } from "../../../lib/utils";
-import { COARSE_POINTER_HOVER_REVEAL_VISIBLE_CLASS } from "../coarse-pointer-visibility";
 
 export function targetsResourceAction(target: EventTarget): boolean {
   return (
-    target instanceof Element &&
-    target.closest("a, button, [data-row-action]") !== null
+    typeof target === "object" &&
+    target !== null &&
+    "closest" in target &&
+    typeof target.closest === "function" &&
+    (target as Element).closest("a, button, [data-row-action]") !== null
   );
+}
+
+function isTargetWithinRow(
+  row: HTMLElement,
+  target: EventTarget | null,
+): boolean {
+  try {
+    return target !== null && row.contains(target as Node);
+  } catch {
+    return false;
+  }
 }
 
 export type ResourceOverflowMenuItem =
@@ -37,6 +51,21 @@ export type ResourceOverflowMenuItem =
       onSelect: () => void;
     }
   | { kind: "separator" };
+
+function ActionTooltip(props: {
+  content: ReactNode;
+  side?: "top" | "right" | "bottom" | "left";
+  children: ReactNode;
+}) {
+  return (
+    <TooltipProvider delayDuration={250}>
+      <Tooltip>
+        <TooltipTrigger asChild>{props.children}</TooltipTrigger>
+        <TooltipContent side={props.side}>{props.content}</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
 
 export function ResourceOverflowMenu({
   label,
@@ -70,19 +99,20 @@ export function ResourceOverflowMenu({
           if (item.kind === "separator") {
             return <DropdownMenuSeparator key={`separator-${index}`} />;
           }
-          const menuItem = (
+          const isDisabled = Boolean(item.disabled);
+          const softDisabled = isDisabled && item.disabledReason !== undefined;
+          const entry = (
             <DropdownMenuItem
-              key={item.label}
+              key={softDisabled ? undefined : item.label}
               variant={item.tone === "destructive" ? "destructive" : "default"}
-              disabled={item.disabled && item.disabledReason === undefined}
-              aria-disabled={item.disabled || undefined}
+              disabled={isDisabled && !softDisabled}
+              aria-disabled={isDisabled || undefined}
               className={cn(
-                item.disabled && "text-muted-foreground",
-                item.disabledReason !== undefined &&
-                  "cursor-not-allowed focus:bg-transparent",
+                isDisabled && "text-muted-foreground",
+                softDisabled && "cursor-not-allowed focus:bg-transparent",
               )}
               onSelect={(event) => {
-                if (item.disabled) {
+                if (isDisabled) {
                   event.preventDefault();
                   return;
                 }
@@ -92,28 +122,23 @@ export function ResourceOverflowMenu({
               {item.icon ? (
                 <Icon
                   name={item.icon}
-                  className={cn(
-                    "size-4 shrink-0",
-                    item.disabled && "opacity-50",
-                  )}
+                  className={cn("size-4 shrink-0", isDisabled && "opacity-50")}
                   aria-hidden
                 />
               ) : null}
               <span className="min-w-0 truncate">{item.label}</span>
             </DropdownMenuItem>
           );
-          if (!item.disabled || item.disabledReason === undefined) {
-            return menuItem;
-          }
-          return (
-            <TooltipProvider key={item.label} delayDuration={250}>
-              <Tooltip>
-                <TooltipTrigger asChild>{menuItem}</TooltipTrigger>
-                <TooltipContent side="left">
-                  {item.disabledReason}
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
+          return softDisabled ? (
+            <ActionTooltip
+              key={item.label}
+              side="left"
+              content={item.disabledReason}
+            >
+              {entry}
+            </ActionTooltip>
+          ) : (
+            entry
           );
         })}
       </DropdownMenuContent>
@@ -140,47 +165,43 @@ export function ResourceActionButton({
   className?: string;
   onClick: () => void;
 }) {
+  const softDisabled = disabled && disabledReason !== undefined;
   return (
-    <TooltipProvider delayDuration={250}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className={cn(
-              "size-6 p-0 text-muted-foreground hover:text-foreground",
-              disabled &&
-                disabledReason !== undefined &&
-                "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted-foreground",
-              className,
-            )}
-            aria-label={label}
-            aria-busy={loading}
-            aria-disabled={disabled || undefined}
-            disabled={disabled && disabledReason === undefined}
-            onClick={(event) => {
-              if (disabled) {
-                event.preventDefault();
-                event.stopPropagation();
-                return;
-              }
-              onClick();
-            }}
-          >
-            <Icon
-              name={loading ? "Loading" : icon}
-              className={cn("size-4", loading && "animate-spin")}
-            />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>
-          {disabled && disabledReason
-            ? disabledReason
-            : (tooltipLabel ?? label)}
-        </TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    <ActionTooltip
+      content={
+        disabled && disabledReason ? disabledReason : (tooltipLabel ?? label)
+      }
+    >
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className={cn(
+          "size-6 p-0 text-muted-foreground hover:text-foreground",
+          softDisabled &&
+            "cursor-not-allowed opacity-50 hover:bg-transparent hover:text-muted-foreground",
+          className,
+        )}
+        aria-label={label}
+        aria-busy={loading}
+        aria-disabled={disabled || undefined}
+        disabled={disabled && !softDisabled}
+        onClick={(event) => {
+          if (disabled) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          onClick();
+        }}
+      >
+        <Icon
+          name={loading ? "Loading" : icon}
+          className={cn("size-4", loading && "animate-spin")}
+          aria-hidden
+        />
+      </Button>
+    </ActionTooltip>
   );
 }
 
@@ -215,8 +236,7 @@ export function ResourceRow({
   openLabel?: string;
   onOpen: () => void;
 }) {
-  const hasLeading =
-    leading !== undefined && leading !== null && leading !== false;
+  const hasLeading = leading != null && leading !== false;
   return (
     <div
       data-resource-row
@@ -229,15 +249,20 @@ export function ResourceRow({
         className,
       )}
       onClick={(event) => {
-        if (targetsResourceAction(event.target)) return;
+        if (
+          !isTargetWithinRow(event.currentTarget, event.target) ||
+          targetsResourceAction(event.target)
+        ) {
+          return;
+        }
         onOpen();
       }}
     >
-      {hasLeading ? (
+      {hasLeading && (
         <span className="flex size-6 shrink-0 items-center justify-center">
           {leading}
         </span>
-      ) : null}
+      )}
       <span className="min-w-0">
         <button
           type="button"
@@ -347,20 +372,8 @@ export function ResourceListState({
   layout?: "list" | "detail";
   maxWidthClassName?: string;
 }) {
-  const frame = (children: ReactNode) =>
-    layout === "detail" ? (
-      <div
-        data-resource-detail-state
-        className={cn("mx-auto w-full", maxWidthClassName)}
-      >
-        {children}
-      </div>
-    ) : (
-      children
-    );
-
-  if (state === "loading") {
-    return frame(
+  const content =
+    state === "loading" ? (
       <ResourceListPanel>
         <span role="status" className="sr-only">
           {message}
@@ -379,23 +392,31 @@ export function ResourceListState({
             </div>
           ))}
         </div>
-      </ResourceListPanel>,
+      </ResourceListPanel>
+    ) : (
+      <EmptyStatePanel
+        role={state === "error" ? "alert" : "status"}
+        className="py-6"
+      >
+        <div className="flex flex-col items-center gap-2">
+          <span>{message}</span>
+          {state === "error" && onRetry ? (
+            <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+              Retry
+            </Button>
+          ) : null}
+        </div>
+      </EmptyStatePanel>
     );
-  }
 
-  return frame(
-    <EmptyStatePanel
-      role={state === "error" ? "alert" : "status"}
-      className="py-6"
+  return layout === "detail" ? (
+    <div
+      data-resource-detail-state
+      className={cn("mx-auto w-full", maxWidthClassName)}
     >
-      <div className="flex flex-col items-center gap-2">
-        <span>{message}</span>
-        {state === "error" && onRetry ? (
-          <Button variant="outline" size="sm" onClick={onRetry}>
-            Retry
-          </Button>
-        ) : null}
-      </div>
-    </EmptyStatePanel>,
+      {content}
+    </div>
+  ) : (
+    content
   );
 }

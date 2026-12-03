@@ -106,8 +106,11 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Show diagnostic events", "debug logs errors"],
   ]),
   ...entries("general", "About", [
-    ["About", "version update check updates changelog github website bb"],
+    ["About", "version update check github website bb"],
     ["Check for updates", "version update relaunch download"],
+  ]),
+  ...entries("changelog", undefined, [
+    ["Changelog", "updates update release notes whats new version changes"],
   ]),
   ...entries("push-notifications", undefined, [["Notifications", "alerts push"]]),
   ...entries("keep-awake", undefined, [["Keep Awake", "sleep caffeinate"]]),
@@ -239,11 +242,17 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Plugin marketplaces", "extensions add store"],
   ]),
   ...entries("plugins", undefined, [["Installed plugins", "extensions"]]),
-  ...entries("command-guard", undefined, [
+  ...entries("defaults", "Command Guard", [
     ["Command Guard", "safety dangerous commands rm block protect"],
   ]),
-  ...entries("auto-compact", undefined, [
+  ...entries("limits", "Retry", [
+    ["Retry", "provider retry overload rate limit wait reset loops fallback"],
+    ["Maximum automatic wait", "retry subscription limit reset hours wait"],
+    ["Switch provider at a limit", "loops fallback claude codex subscription limit"],
+  ]),
+  ...entries("limits", "Auto-compact", [
     ["Auto-compact", "compact context window tokens threshold limit percentage"],
+    ["Auto-compact between turns", "compact context window tokens threshold limit percentage"],
   ]),
   ...entries("system-prompt", undefined, [
     ["Cloudroom system prompt", "instructions agents"],

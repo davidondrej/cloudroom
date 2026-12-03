@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { DEFAULT_SETTINGS, type RunStatus, type WorkflowSettings } from "./contract.js";
 
@@ -101,6 +101,43 @@ export const WORKFLOW_MIGRATIONS: string[] = [
       ON workflow_runs(origin_thread_id, created_at);
   `,
 ];
+
+// v175 shipped a different 8-step history (sha256 of each statement) with the same tables
+// and columns. Re-record those hashes as this history so the host doesn't reject a v175 database.
+// Its defaults and index names differ, so later migrations must work on both schemas.
+// v175 runs that never finished are cancelled, not resumed: v176 replays them differently.
+// Their workers are stopped by the worker loop (listV175WorkersToStop), which retries each start.
+// Pending v175 notices restart their attempt count, so v176 delivers them before pruning.
+// v175 keeps superseded attempts at negative call indexes; listCalls skips them.
+export const V175_MIGRATION_HASHES = [
+  "cb3f719d56d0d09658bef9a0f021ed11496d29c58d9d9c078d239f9dbe78afa6",
+  "25757204d3d451e18471a5122c763c0713f59ea85372aa0ed49400bf599e5071",
+  "caf5bb39ebbd7372639f2421d50ce8427231529489c25c30d1ca71c105ac603d",
+  "d2b6765d51e13028cc32da4b8668d00468a97ae02be20bce217099d6362d3ea1",
+  "ba7ff8bfedbd1f8dc16210aede0bd5deeeb4b340090022355629730d6dd54c14",
+  "8f7b44eb0118c659b96d5f867e01b4fb2a126891c5f3a6dc499641be742337b1",
+  "e2cfdd1965dbb3320046ee9ea102f118a1392a570bc5074ca058ae5e507d7465",
+  "eac1a950ae997157aaa3c69c13065ee3d8e74e4e733b1e371c290160a71b9337",
+];
+
+export const V175_RUN_REASON = "Started on v175; run it again";
+
+export function adoptV175MigrationHistory(db: PluginDatabase): void {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_bb_migrations'").get()) return;
+  const rows = db.prepare("SELECT * FROM _bb_migrations ORDER BY id").all() as Array<{ id: number; statement_hash?: string | null }>;
+  if (rows.length !== V175_MIGRATION_HASHES.length) return;
+  if (!rows.every((row, i) => row.id === i && row.statement_hash === V175_MIGRATION_HASHES[i])) return;
+  const update = db.prepare("UPDATE _bb_migrations SET statement_hash = ? WHERE id = ?");
+  const unfinished = "status IN ('queued', 'running')";
+  const inUnfinishedRun = `run_id IN (SELECT id FROM workflow_runs WHERE ${unfinished}) AND ${unfinished}`;
+  db.transaction(() => {
+    WORKFLOW_MIGRATIONS.forEach((sql, i) => update.run(createHash("sha256").update(sql).digest("hex"), i));
+    const now = Date.now();
+    db.prepare(`UPDATE workflow_calls SET status = 'cancelled', error = ?, finished_at = ? WHERE ${inUnfinishedRun}`).run(V175_RUN_REASON, now);
+    db.prepare(`UPDATE workflow_runs SET status = 'cancelled', error = ?, finished_at = ? WHERE ${unfinished}`).run(V175_RUN_REASON, now);
+    db.prepare("UPDATE workflow_runs SET notification_attempt_count = 0 WHERE notification_sent = 0").run();
+  })();
+}
 
 export interface RunRow {
   id: string;
@@ -362,6 +399,10 @@ export class WorkflowStore {
          FROM workflow_runs
          WHERE status IN ('succeeded', 'failed', 'cancelled')
            AND finished_at IS NOT NULL
+           AND notification_sent = 1
+           AND (replay_safety_version >= 2 OR id NOT IN (
+             SELECT run_id FROM workflow_calls WHERE status = 'cancelled' AND child_thread_id IS NOT NULL
+           ))
            AND id NOT IN (
              SELECT resumed_from_run_id FROM workflow_runs WHERE resumed_from_run_id IS NOT NULL
            )`,
@@ -469,12 +510,26 @@ export class WorkflowStore {
     return (this.#db.prepare("SELECT * FROM workflow_calls WHERE child_thread_id = ?").get(threadId) as CallRow | undefined) ?? null;
   }
 
+  /** Cancelled calls of v175 runs (replay_safety_version < 2) whose worker may still run. */
+  listV175WorkersToStop(): Array<{ id: string; child_thread_id: string }> {
+    return this.#db
+      .prepare(
+        `SELECT c.id, c.child_thread_id FROM workflow_calls c JOIN workflow_runs r ON r.id = c.run_id
+         WHERE c.status = 'cancelled' AND c.child_thread_id IS NOT NULL AND r.replay_safety_version < 2`,
+      )
+      .all() as Array<{ id: string; child_thread_id: string }>;
+  }
+
+  clearCallThread(callId: string): void {
+    this.#db.prepare("UPDATE workflow_calls SET child_thread_id = NULL WHERE id = ?").run(callId);
+  }
+
   listCalls(runId: string): CallRow[] {
-    return this.#db.prepare("SELECT * FROM workflow_calls WHERE run_id = ? ORDER BY call_index ASC").all(runId) as CallRow[];
+    return this.#db.prepare("SELECT * FROM workflow_calls WHERE run_id = ? AND call_index >= 0 ORDER BY call_index ASC").all(runId) as CallRow[];
   }
 
   countCalls(runId: string): number {
-    const row = this.#db.prepare("SELECT COUNT(*) AS n FROM workflow_calls WHERE run_id = ?").get(runId) as { n: number };
+    const row = this.#db.prepare("SELECT COUNT(*) AS n FROM workflow_calls WHERE run_id = ? AND call_index >= 0").get(runId) as { n: number };
     return row.n;
   }
 

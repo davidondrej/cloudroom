@@ -337,7 +337,9 @@ Publishing a plugin to the Cloudroom catalog is automatic:
 2. Set `bbMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md`.
 3. Push a semver tag (`vX.Y.Z`, or `<plugin>/vX.Y.Z` for multi-plugin repos).
 Cloudroom crawls tagged repositories every 6 hours, checks declared SDK compatibility, and
-lists compatible plugins automatically.
+lists compatible plugins automatically. Nobody reviews them, so cloudroom treats every
+community catalog entry like a third-party listing (below): the install shows its author
+and exact source, and installs only the commit or version shown.
 
 cloudroom stores the last catalog that it validated. An invalid manifest keeps that
 catalog. The app also includes a seed snapshot for the first offline start. A
@@ -390,12 +392,15 @@ Several matches fail and list the id@marketplace choices. Every other source
 form — Git repository URLs, path:, npm:, git:, builtin:, and path-like
 syntax — is unchanged and still bypasses catalog resolution.
 
-Before an install from a third-party marketplace, cloudroom resolves and
+Before an install from any marketplace listing (every catalog entry that is not
+bundled with the app, bb-community included), cloudroom resolves and
 shows the true source: the npm package with its range or dist-tag, or the git
 URL with its ref or semver range, its subdirectory, and the exact release tag
-and commit that range currently lands on. The confirmation names the
-marketplace and the entry's author. `--yes` skips the prompt, not the
-resolution. The same disclosure appears in the app's install dialog, and
+and commit that range currently lands on (the newest release that runs on this
+Cloudroom). The confirmation names the marketplace and the entry's author, and
+says that Cloudroom did not review the plugin. Only bundled plugins are
+reviewed. `--yes` skips the prompt, not the resolution. The same disclosure
+appears in the app's install dialog, and
 Settings → Plugin marketplaces adds, refreshes, and removes marketplaces with
 the same server routes the CLI uses.
 The install must still match these confirmed source facts. cloudroom refuses the

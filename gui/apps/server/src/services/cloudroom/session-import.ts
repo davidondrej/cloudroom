@@ -70,8 +70,9 @@ function oneAtATime(task: () => Promise<SessionImportResult>): Promise<SessionIm
   return result;
 }
 
-export function importNativeSessions(deps: AppDeps, hostId: string, wanted: { harness: SessionHarness; id: string }[], claudeDir?: string): Promise<SessionImportResult> {
-  return oneAtATime(() => run(deps, hostId, wanted, async () => findSessions(deps, await claudeSource(claudeDir))));
+// `allOrNothing` (`room-cli import --id`): if any chosen chat is gone after the rescan, create nothing.
+export function importNativeSessions(deps: AppDeps, hostId: string, wanted: { harness: SessionHarness; id: string }[], claudeDir?: string, allOrNothing = false): Promise<SessionImportResult> {
+  return oneAtATime(() => run(deps, hostId, wanted, async () => findSessions(deps, await claudeSource(claudeDir)), allOrNothing));
 }
 
 // `room-cli import claude-code --config-dir`: another Claude Code config folder (a CLAUDE_CONFIG_DIR) on this computer.
@@ -84,19 +85,19 @@ async function claudeSource(dir: string | undefined): Promise<string> {
 // Claude Code forks a session only from its own config folder, so a chat from another one is copied there. The original stays.
 // Claude looks for the session in every project folder there, so a different copy in any of them would be forked instead,
 // losing turns. That chat is skipped and no file is changed.
-async function stageClaudeSession(path: string): Promise<string | undefined> {
+async function stageClaudeSession(path: string, copy = true): Promise<string | undefined> {
   const root = join(claudeHome(), "projects"), target = join(root, basename(dirname(path)), basename(path));
   if (target === path) return;
   const source = await readFile(path);
   let found = false;
   for (const folder of await readdir(root).catch(() => [] as string[])) {
-    const copy = join(root, folder, basename(path));
-    const existing = await readFile(copy).catch(() => null);
+    const other = join(root, folder, basename(path));
+    const existing = await readFile(other).catch(() => null);
     if (!existing) continue;
-    if (!existing.equals(source)) return `A different copy of this chat is already in ${copy}. Remove or update that copy, then import again.`;
-    if (copy === target) found = true;
+    if (!existing.equals(source)) return `A different copy of this chat is already in ${other}. Remove or update that copy, then import again.`;
+    if (other === target) found = true;
   }
-  if (found) return;
+  if (found || !copy) return;
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
   await copyFile(path, target, constants.COPYFILE_EXCL);
 }
@@ -119,7 +120,7 @@ export function importConductorExport(deps: AppDeps, hostId: string, path: strin
   });
 }
 
-async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarness; id: string }[], sessions: () => Promise<Found[]>): Promise<SessionImportResult> {
+async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarness; id: string }[], sessions: () => Promise<Found[]>, allOrNothing = false): Promise<SessionImportResult> {
   requireNonDestroyedHostWithStatus(deps, hostId);
   assertUsableHostId(deps, { hostId });
   requireThisComputer(deps, hostId);
@@ -127,6 +128,15 @@ async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarn
   const mapPath = join(deps.config.dataDir, "session-imports.json");
   const map: Record<string, string> = existsSync(mapPath) ? JSON.parse(await readFile(mapPath, "utf8")) : {};
   const found = new Map((await sessions()).map((session) => [`${session.harness}:${session.id}`, session]));
+  if (allOrNothing) {
+    const blocked: string[] = [];
+    for (const { harness, id } of wanted) {
+      const session = found.get(`${harness}:${id}`);
+      const ready = session ? await prepare(session, false).catch((error) => ({ reason: error instanceof Error ? error.message : String(error) })) : { reason: "Not found, or already in Cloudroom." };
+      if ("reason" in ready) blocked.push(`${id}: ${ready.reason}`);
+    }
+    if (blocked.length) throw new ApiError(409, "import_not_found", `Nothing was imported. ${blocked.join(" ")}`);
+  }
   const result: SessionImportResult = { imported: [], skipped: [] };
   const handled = new Set<string>();
   for (const { harness, id } of wanted) {
@@ -136,13 +146,10 @@ async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarn
     const session = found.get(key);
     const skip = (reason: string) => result.skipped.push({ harness, id, title: session?.title ?? id, reason });
     if (!session) { skip("Not found, or already in Cloudroom."); continue; }
-    if (!existsSync(session.cwd)) { skip(`Its folder no longer exists: ${session.cwd}`); continue; }
     try {
-      const turns = harness === "claude-code" ? await claudeTurns(session.path) : harness === "codex" ? await codexTurns(session.path) : await moreTurns(session);
-      if (!turns.length) { skip(harness === "codex" ? "This Codex chat has no text messages Cloudroom can read, for example only images or shell commands." : "No messages to bring over."); continue; }
-      const conflict = harness === "claude-code" ? await stageClaudeSession(session.path) : undefined;
-      if (conflict) { skip(conflict); continue; }
-      const thread = await createImportedThread(deps, hostId, session, turns);
+      const ready = await prepare(session, true);
+      if ("reason" in ready) { skip(ready.reason); continue; }
+      const thread = await createImportedThread(deps, hostId, session, ready.turns);
       map[key] = thread.id;
       if (session.native?.id) map[`${session.native.harness}:${session.native.id}`] = thread.id;
       await writeFile(mapPath, JSON.stringify(map, null, 2), { mode: 0o600 });
@@ -153,6 +160,16 @@ async function run(deps: AppDeps, hostId: string, wanted: { harness: SessionHarn
     }
   }
   return result;
+}
+
+// Why an import skips this chat, or its turns. `copy` stages a Claude chat from another config folder into the default one.
+async function prepare(session: Found, copy: boolean): Promise<{ reason: string } | { turns: Turn[] }> {
+  const { harness } = session;
+  if (!existsSync(session.cwd)) return { reason: `Its folder no longer exists: ${session.cwd}` };
+  const turns = harness === "claude-code" ? await claudeTurns(session.path) : harness === "codex" ? await codexTurns(session.path) : await moreTurns(session);
+  if (!turns.length) return { reason: harness === "codex" ? "This Codex chat has no text messages Cloudroom can read, for example only images or shell commands." : "No messages to bring over." };
+  const conflict = harness === "claude-code" ? await stageClaudeSession(session.path, copy) : undefined;
+  return conflict ? { reason: conflict } : { turns };
 }
 
 async function findSessions(deps: AppDeps, claudeDir: string, left?: LeftOut): Promise<Found[]> {
@@ -282,7 +299,9 @@ async function codexTurns(path: string): Promise<Turn[]> {
     model = next ?? model;
     const at = time || Date.now();
     if (user) { turns.push({ at, text: user, model, replies: [] }); continue; }
-    if (reply) turns.at(-1)?.replies.push({ at, text: reply });
+    // A chat an agent started can have only setup context as user lines. Keep its replies, under a turn with no user text.
+    if (reply && !turns.length) turns.push({ at, text: "", model, replies: [] });
+    if (reply) turns.at(-1)!.replies.push({ at, text: reply });
   }
   return turns;
 }

@@ -19,6 +19,7 @@ import { appendStartProgress, projectRecords } from "../../src/services/cloudroo
 import type { SessionRecord } from "../../src/services/cloudroom/client.js";
 import { getLastThreadOutput, getOpenTurnWarning } from "../../src/services/threads/thread-data.js";
 import { teleports } from "../../src/services/cloudroom/teleport.js";
+import { readWrapped } from "../../src/services/system/wrapped.js";
 import { SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 import { beginProjectDeletion } from "../../src/services/projects/project-deletion.js";
@@ -26,7 +27,7 @@ import { availableModelFixture } from "../helpers/available-models.js";
 import { registerProviderHostRpcResponder } from "../helpers/host-rpc.js";
 import { seedEnvironment, seedEvent, seedHostSession, seedPrimaryHost, seedProjectWithSource, seedThread, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
 import { THREAD_HARNESS_SWITCH_OPERATION, threadScope, turnScope } from "@cloudroom/domain";
-import { archiveThread, unarchiveThread, createThread, listQueuedThreadMessages, getThread, setProjectGitRemoteUrlIfMissing, upsertProjectExecutionDefaults, events, cloudroomThreads, cloudroomCommands } from "@cloudroom/db";
+import { archiveThread, unarchiveThread, createThread, listQueuedThreadMessages, getThread, setProjectGitRemoteUrlIfMissing, upsertProjectExecutionDefaults, events, cloudroomThreads, cloudroomCommands, threads } from "@cloudroom/db";
 
 /** The app tags each prompt, steer, edit and rewind with its install (#237): `tagged` names one, `untagged` reads one. */
 const untagged = (id: string | undefined) => id?.replace(/^app_[a-f0-9]{12}_/, "");
@@ -1510,6 +1511,9 @@ it("credits Claude usage that arrives after a follow-up was sent to the turn tha
       expect(await send(thread.id, turn)).toMatchObject({ delivery: "sent" });
       record("state", { state: "starting_turn", request_id: turn });
       record("receipt", { request_id: turn, command: "prompt", state: "failed", error: limit });
+      record("state", { state: "idle" });
+      const ended = records.length;
+      await expect.poll(() => harness.db.select().from(cloudroomThreads).get()!.cursor >= ended && getThread(harness.db, thread.id)?.status === "idle").toBe(true);
     }
     record("receipt", { request_id: "four", command: "prompt", state: "failed", error: limit });
     const repeated = records.length;
@@ -2643,4 +2647,30 @@ it("rewinds a Cloud ACP turn without a saved checkpoint by falling back to turn/
     core.close();
     await harness.cleanup();
   }
+});
+
+it("works out a finished month's Wrapped once per app run, so asking again after Connect drops doesn't stall again (#3123)", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const agents = async () => {
+    const { id } = seedThread(harness.deps, { projectId: project.id });
+    harness.db.update(threads).set({ createdAt: Date.UTC(2020, 0, 15) }).where(eq(threads.id, id)).run();
+    return ((await (await harness.app.request("/api/v1/cloudroom/wrapped?month=2020-01&utcOffsetMinutes=0")).json()) as { agents: number }).agents;
+  };
+  try {
+    expect(await agents()).toBe(1);
+    expect(await agents()).toBe(1);
+    // The month's real end comes from the app: an hour before its mid-month offset's after a clock change.
+    const at = (hour: number) => readWrapped(harness.deps, { month: "2020-01", utcOffsetMinutes: 60, monthEnd: Date.UTC(2020, 0, 31, 22) }, Date.UTC(2020, 0, 31, hour, 30));
+    expect((await at(21)).agents).toBe(2);
+    expect((await agents(), await at(21)).agents).toBe(3);
+    expect((await at(22)).agents).toBe(3);
+    expect((await agents(), await at(22)).agents).toBe(3);
+    expect((await agents(), await readWrapped(harness.deps, { month: "2020-01", utcOffsetMinutes: 60, monthEnd: 0 }, Date.UTC(2020, 0, 20))).agents).toBe(5); // a bogus end isn't trusted
+    // A finished year is kept too.
+    const year = () => readWrapped(harness.deps, { month: "2020", utcOffsetMinutes: 0, monthEnd: Date.UTC(2021, 0, 1) }, Date.UTC(2021, 0, 2));
+    expect((await year()).agents).toBe(5);
+    expect((await agents(), await year()).agents).toBe(5);
+  } finally { await harness.cleanup(); }
 });

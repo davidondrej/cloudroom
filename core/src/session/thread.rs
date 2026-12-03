@@ -76,7 +76,7 @@ const LOCAL_ONLY: [&str; 25] = [
 /// access, so both Mac commands need `--write`, as in helper/jobs.rs.
 fn mark_note(verb: &str) -> String {
     format!(
-        "`room-cli thread {verb}` prints no messages: it only changes a thread's unread dot in the user's app. Run it only when the user asks: room-cli mac run --write '~/.local/bin/room-cli thread {verb} THREAD_ID'. To read a thread's messages: room-cli thread log THREAD_ID for any of the user's threads (find one with room-cli thread search WORDS), or room-cli team read THREAD_ID for a teammate's. With --write, Full Mac access runs it at once and Ask first asks the user; with Read-only, ask the user to run it on their Mac."
+        "`room-cli thread {verb}` prints no messages: it only changes a thread's unread dot in the user's app. Run it only when the user asks: room-cli mac run --write '~/.local/bin/room-cli thread {verb} THREAD_ID'. To read a thread's messages: room-cli thread log THREAD_ID for any of the user's threads (find one with room-cli thread search WORDS). With --write, Full Mac access runs it at once and Ask first asks the user; with Read-only, ask the user to run it on their Mac."
     )
 }
 /// `thread compact`'s follow-up unless `--then` or `--no-then`. The Local CLI sends the same.
@@ -84,7 +84,9 @@ const COMPACT_THEN: &str = "Keep going with your task. If it's done, say what we
 const SPAWN_NOTE: &str = "Started in this sandbox and folder. Keep working: Cloudroom sends you a message each time it finishes a turn.";
 const STARTING_NOTE: &str = "Still starting: Cloudroom keeps starting it, and `thread archive --self` waits up to 75 s for it to start.";
 const CANCELLED_NOTE: &str = "The children in cancelled_starts were still starting after 75 s. This archive stopped waiting, so they may not get their prompt.";
-const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code (commits and uncommitted changes, without dependencies or gitignored files except your allowed `.env` files; nested Git repos arrive empty or without history), on its own branch. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
+// The copy is async; Git history usually arrives only when the folder has commits and a GitHub.com or GitLab.com origin
+// (web/lib/cloud-start.ts, #198).
+const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code, which may still be landing after this answer; the child's `room-cli files wait` waits for it. It gets your commits and uncommitted changes usually only when your folder has commits and its `origin` is on GitHub.com or GitLab.com (without dependencies or gitignored files except your allowed `.env` files; nested Git repos arrive empty or without history); otherwise it usually gets only your files. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
 /// What `thread tell` answers once its message is steered, unconfirmed or queued: for a subagent, which reports back,
 /// or for another thread, which doesn't (#177). The website words its own relayed tells the same.
 const CHILD_NOTES: [&str; 3] = [
@@ -164,8 +166,13 @@ pub(super) fn start_error(m: &Manager, parent: &str, child: &str) -> Option<Stri
 }
 
 enum Outcome {
-    /// Waiting for the app: the fork's thread ID, or why it could not make it.
-    Waiting(oneshot::Sender<Result<String, String>>),
+    /// Waiting for the app: the fork's thread ID, or why it could not make it. A thread request also holds a miss
+    /// (`missed`) for up to its grace, since another computer may hold the thread (#3124).
+    Waiting(
+        oneshot::Sender<Result<String, String>>,
+        Option<Result<String, String>>,
+        Duration,
+    ),
     /// The app made the fork.
     Started(String, Instant),
     /// The app did not answer in time (or the agent gave up): a late fork is cancelled.
@@ -859,12 +866,12 @@ async fn ask_app(
         let mut children = CHILDREN.lock().unwrap();
         children.retain(|_, outcome| match outcome {
             Outcome::Started(_, at) | Outcome::Here(at) => at.elapsed() < OUTCOME_KEPT,
-            Outcome::Waiting(_) => true,
+            Outcome::Waiting(..) => true,
         });
         match children.get(&slot) {
             Some(Outcome::Started(thread, _)) => return Ok(Asked::Started(thread.clone())),
             Some(Outcome::Here(_)) => return Ok(Asked::Missed),
-            Some(Outcome::Waiting(_)) => {
+            Some(Outcome::Waiting(..)) => {
                 return Err(fail(
                     StatusCode::CONFLICT,
                     "A request with this request_id is already starting",
@@ -872,14 +879,17 @@ async fn ask_app(
             }
             None => {}
         }
-        children.insert(slot.clone(), Outcome::Waiting(reply));
+        children.insert(
+            slot.clone(),
+            Outcome::Waiting(reply, None, grace(kind, &data)),
+        );
     }
     // If the agent stops waiting before the app answers, nothing starts and a late start is cancelled.
     struct Pending(String);
     impl Drop for Pending {
         fn drop(&mut self) {
             let mut children = CHILDREN.lock().unwrap();
-            if let Some(outcome @ Outcome::Waiting(_)) = children.get_mut(&self.0) {
+            if let Some(outcome @ Outcome::Waiting(..)) = children.get_mut(&self.0) {
                 *outcome = Outcome::Here(Instant::now());
             }
         }
@@ -895,10 +905,12 @@ async fn ask_app(
             let mut children = CHILDREN.lock().unwrap();
             match children.get_mut(&slot) {
                 Some(Outcome::Started(thread, _)) => Ok(Asked::Started(thread.clone())),
-                Some(outcome) => {
-                    *outcome = Outcome::Here(Instant::now());
-                    Ok(Asked::Missed)
-                }
+                // A computer that lacks the thread answered, and the one holding it didn't in time.
+                Some(outcome) => match std::mem::replace(outcome, Outcome::Here(Instant::now())) {
+                    Outcome::Waiting(_, Some(Ok(output)), _) => Ok(Asked::Started(output)),
+                    Outcome::Waiting(_, Some(Err(error)), _) => Ok(Asked::Refused(error)),
+                    _ => Ok(Asked::Missed),
+                },
                 None => Ok(Asked::Missed),
             }
         }
@@ -962,16 +974,17 @@ async fn answer_child(
             StatusCode::NOT_FOUND,
             "Unknown or expired child request",
         )),
-        Some(Outcome::Waiting(reply)) => {
-            let output = input.output.map(|output| output.to_string());
-            let result = match output.or(input.thread) {
-                Some(thread) => {
-                    children.insert(slot, Outcome::Started(thread.clone(), Instant::now()));
-                    Ok(thread)
+        Some(Outcome::Waiting(reply, held, grace)) => {
+            // A computer without the thread answers too, and another may hold it: its miss waits for theirs (#3124).
+            if !grace.is_zero() && missed(&input) {
+                if held.is_none() {
+                    tokio::spawn(settle_miss(slot.clone(), grace));
                 }
-                None => Err(input.error.unwrap_or_else(|| "unknown error".into())),
-            };
-            let _ = reply.send(result);
+                let held = held.or(Some(answer(input)));
+                children.insert(slot, Outcome::Waiting(reply, held, grace));
+                return accepted;
+            }
+            settle(&mut children, slot, reply, answer(input));
             accepted
         }
         Some(outcome) => {
@@ -987,6 +1000,62 @@ async fn answer_child(
                 ))
             }
         }
+    }
+}
+
+/// An app's answer: a started child's ID or a thread request's output, else why not.
+fn answer(input: ChildAnswer) -> Result<String, String> {
+    match input
+        .output
+        .map(|output| output.to_string())
+        .or(input.thread)
+    {
+        Some(thread) => Ok(thread),
+        None => Err(input.error.unwrap_or_else(|| "unknown error".into())),
+    }
+}
+
+/// How long a read or search holds a miss for a computer that holds the thread (#3124): within Core's wait and near
+/// what one computer took before, since its own miss waits this long too. A tell never waits: one delivered after
+/// Core said "not found" could be sent again and arrive twice.
+fn grace(kind: &str, data: &Value) -> Duration {
+    match (kind, data["action"].as_str()) {
+        ("thread_request", Some("search")) => Duration::from_secs(3),
+        ("thread_request", Some("read")) => Duration::from_secs(5),
+        _ => Duration::ZERO,
+    }
+}
+
+/// The app's answer decides the request: a started child or an output is kept for a repeat.
+fn settle(
+    children: &mut HashMap<String, Outcome>,
+    slot: String,
+    reply: oneshot::Sender<Result<String, String>>,
+    result: Result<String, String>,
+) {
+    if let Ok(thread) = &result {
+        children.insert(slot, Outcome::Started(thread.clone(), Instant::now()));
+    }
+    let _ = reply.send(result);
+}
+
+/// A held miss decides the request once its grace passes without an answer that has the thread.
+async fn settle_miss(slot: String, grace: Duration) {
+    tokio::time::sleep(grace).await;
+    let mut children = CHILDREN.lock().unwrap();
+    if let Some(Outcome::Waiting(_, Some(_), _)) = children.get(&slot)
+        && let Some(Outcome::Waiting(reply, Some(miss), _)) = children.remove(&slot)
+    {
+        settle(&mut children, slot, reply, miss);
+    }
+}
+
+/// A thread request's answer from a computer that doesn't hold the thread: no such thread, or no matching titles
+/// (gui/apps/server/src/services/cloudroom/children.ts `threadRequest`).
+fn missed(input: &ChildAnswer) -> bool {
+    match &input.output {
+        Some(output) => output["threads"].as_array().is_some_and(Vec::is_empty),
+        None => (input.error.as_deref()).is_some_and(|e| e.starts_with("No Local or Cloud thread")),
     }
 }
 
@@ -2505,6 +2574,56 @@ mod tests {
             assert!(!session_id(bad), "{bad:?}");
         }
         assert!(!session_id(&format!("cr_{}", "a".repeat(81))));
+    }
+
+    // #3124: Core kept the first answer, so a computer without the thread ("not found", no titles) beat a slower one
+    // holding it. A miss now waits its grace for an answer that has the thread, and is used only after that.
+    #[tokio::test]
+    async fn a_computer_without_the_thread_waits_for_one_holding_it() {
+        use super::{CHILDREN, Outcome, answer_child, grace};
+        use axum::{Json, extract::Path};
+        use std::time::Duration;
+        let found = json!({"output":{"threads":[{"id":"thr_parent"}],"more":false}});
+        let empty = json!({"output":{"threads":[],"more":false}});
+        let missing = json!({"error":"No Local or Cloud thread of this user has this ID."});
+        // Only side-effect-free requests wait: a tell's "not found" goes at once, as before.
+        let wait = |action: &str| grace("thread_request", &json!({ "action": action }));
+        assert!(!wait("read").is_zero() && !wait("search").is_zero());
+        assert!(wait("tell").is_zero() && grace("fork_request", &json!({})).is_zero());
+        for (n, (first, then)) in [
+            (&empty, Some(&found)),
+            (&missing, Some(&found)),
+            (&missing, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (reply, mut got) = tokio::sync::oneshot::channel();
+            let grace = Duration::from_millis(200);
+            CHILDREN.lock().unwrap().insert(
+                format!("cr_3124/thread_{n}"),
+                Outcome::Waiting(reply, None, grace),
+            );
+            let send = |a: &serde_json::Value| {
+                answer_child(
+                    Path(("cr_3124".into(), format!("thread_{n}"))),
+                    Json(serde_json::from_value(a.clone()).unwrap()),
+                )
+            };
+            assert!(send(first).await.is_ok());
+            assert!(got.try_recv().is_err(), "a miss waits");
+            match then {
+                Some(then) => {
+                    tokio::time::sleep(grace / 2).await;
+                    assert!(send(then).await.is_ok());
+                    assert_eq!(got.try_recv().unwrap(), Ok(found["output"].to_string()));
+                }
+                None => {
+                    tokio::time::sleep(grace * 2).await;
+                    assert!(got.try_recv().unwrap().unwrap_err().starts_with("No Local"));
+                }
+            }
+        }
     }
 
     // #2242: the Mac commands it prints must run as printed: the caller's verb, no shell pipe, and --write.

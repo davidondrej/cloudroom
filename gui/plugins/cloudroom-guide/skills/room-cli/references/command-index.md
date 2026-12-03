@@ -57,17 +57,17 @@ This index lists every command path that the core CLI registers. Read the task-s
 
 - `room-cli import`
 - `room-cli import bb`
-- `room-cli import claude-code [--days N] [--config-dir FOLDER] [--dry-run] [--json]`
-- `room-cli import codex [--days N] [--dry-run] [--json]`
-- `room-cli import pi [--days N] [--dry-run] [--json]`
-- `room-cli import hermes [--days N] [--dry-run] [--json]`
-- `room-cli import t3code [--days N] [--dry-run] [--json]`
-- `room-cli import conductor [--days N] [--path EXPORT] [--dry-run] [--json]`
+- `room-cli import claude-code [--days N] [--id ID]... [--config-dir FOLDER] [--dry-run] [--json]`
+- `room-cli import codex [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import pi [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import hermes [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import t3code [--days N] [--id ID]... [--dry-run] [--json]`
+- `room-cli import conductor [--days N] [--id ID]... [--path EXPORT] [--dry-run] [--json]`
 - `room-cli import share LINK [--json]`
 
 `import bb` copies every open BB thread into an idle Local thread with its full history, title, harness, and model. It forks each native session, so it sends no prompts and never changes BB. Re-running skips threads already imported.
 
-`import claude-code`, `import codex`, `import pi`, `import hermes`, `import t3code`, and `import conductor` copy this Mac's chats from the last N days (default 30) into idle Local threads. Each forks the native session on its first new message, so the agent keeps its memory; Hermes chats come over as text instead, as hidden context for a fresh session. T3 Code chats keep T3's titles; its Claude Code and Codex chats fork, and chats from other agents come over as text. `import conductor` reads Conductor's Mac database the same way; `--path` instead imports every chat in a Conductor Cloud export (its unzipped folder or the .zip). Claude Code chats keep their memory even without a transcript on this Mac, because Cloudroom rebuilds the session from Conductor's copy. The timeline shows user and agent messages. Cloudroom's own sessions, script runs, subagents, and already-imported chats are skipped. `--dry-run` lists the chats without importing. Both name what they leave out: a chat with no typed message by title, the rest as a count per reason. `import claude-code --config-dir FOLDER` reads another Claude Code config folder (a `CLAUDE_CONFIG_DIR`) instead of the default; each imported chat is copied into the default folder so it keeps its memory, and the original stays. Run it on the Mac that runs the Cloudroom app: the chats are read there, and another Mac's `room-cli` is refused. The same picker is in Settings → Import chats.
+`import claude-code`, `import codex`, `import pi`, `import hermes`, `import t3code`, and `import conductor` copy this Mac's chats from the last N days (default 30) into idle Local threads. Each forks the native session on its first new message, so the agent keeps its memory; Hermes chats come over as text instead, as hidden context for a fresh session. T3 Code chats keep T3's titles; its Claude Code and Codex chats fork, and chats from other agents come over as text. `import conductor` reads Conductor's Mac database the same way; `--path` instead imports every chat in a Conductor Cloud export (its unzipped folder or the .zip). Claude Code chats keep their memory even without a transcript on this Mac, because Cloudroom rebuilds the session from Conductor's copy. The timeline shows user and agent messages. Cloudroom's own sessions, script runs, subagents, and already-imported chats are skipped. `--dry-run` lists the chats with their IDs without importing. Both name what they leave out: a chat with no typed message by title, the rest as a count per reason. `--id ID` (repeatable) imports only those chats, whatever their age; if any ID is unknown, already imported, or would be skipped, nothing is imported. `--id` can't be combined with `conductor --path`. `import claude-code --config-dir FOLDER` reads another Claude Code config folder (a `CLAUDE_CONFIG_DIR`) instead of the default; each imported chat is copied into the default folder so it keeps its memory, and the original stays. Run it on the Mac that runs the Cloudroom app: the chats are read there, and another Mac's `room-cli` is refused. The same picker is in Settings → Import chats.
 
 `cloud share` makes a read-only `cloudroom.dev/s/...` link to a thread's messages (no tool output or files, secrets removed), or updates its copy; `--stop` deletes it. `import share` copies a shared thread into a new Local thread whose agent starts by reading it.
 

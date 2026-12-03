@@ -1815,6 +1815,8 @@ export interface ExperimentalPluginProviderEnvContext {
   threadId?: string;
   projectId?: string;
   hostId: string;
+  /** The model selected for this turn, when known. */
+  model?: string;
 }
 
 export interface ExperimentalPluginProviderEnvEntry {

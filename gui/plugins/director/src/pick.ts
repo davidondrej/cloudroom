@@ -1,6 +1,7 @@
 /** What the focus gate reads from a thread list row. */
 export interface Row {
   id: string;
+  providerId?: string | undefined;
   title: string | null;
   titleFallback: string | null;
   projectId: string;
@@ -30,6 +31,8 @@ export interface FocusOptions {
   directorThreadId?: string | null;
   /** In learning mode, never-reviewed threads are listed ahead of threads reviewed earlier. */
   teaching?: boolean;
+  /** Harnesses currently paused by the usage guard (skip waking threads on them). */
+  blockedProviders?: ReadonlySet<string> | undefined;
 }
 
 /** A thread must be stopped this long first: the user may still be typing to it. */
@@ -61,11 +64,12 @@ export function pruneSeen(seen: Readonly<Record<string, number>>, now: number): 
  */
 export function focusThreads(
   rows: readonly Row[],
-  { now, seen, pinnedOnly, projectIds, watchLoops, directorThreadId, teaching = false }: FocusOptions,
+  { now, seen, pinnedOnly, projectIds, watchLoops, directorThreadId, teaching = false, blockedProviders }: FocusOptions,
 ): { all: Row[]; unseen: Row[] } {
   const eligible = rows.filter(
     (row) =>
       row.id !== directorThreadId &&
+      (!blockedProviders || !row.providerId || !blockedProviders.has(row.providerId)) &&
       (row.status === "idle" || row.status === "error") &&
       row.parentThreadId === null &&
       row.visibility === "visible" &&

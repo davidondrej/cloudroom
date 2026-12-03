@@ -21,6 +21,7 @@ import {
 import { CLOUD_LOCKED_REASON, showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
 import { macIsOff } from "@/cloud/cloud-mode";
 import { fetchWithAppSurface } from "@/lib/app-surface";
+import { withLocalStorage } from "@/lib/browser-storage";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { ProviderRequirementBanner } from "./banner/ProviderRequirementBanner";
 import { CloudClaudeStrip, useCloudClaudeMissing } from "./banner/CloudClaudeStrip";
@@ -625,7 +626,7 @@ export function NewThreadComposer({
   const vps = useCloudVps();
   const vpsConnected = vps.data?.connected === true;
   const [cloudTarget, setCloudTarget] = useState<"vps" | "cloud" | null>(() => {
-    const saved = localStorage.getItem(CLOUD_TARGET_KEY);
+    const saved = withLocalStorage((s) => s.getItem(CLOUD_TARGET_KEY), null);
     return saved === "vps" || saved === "cloud" ? saved : null;
   });
   const wantedCloudTarget = !vpsConnected ? "cloud" : cloudTarget ?? (vps.data?.useForCloud ? "vps" : "cloud");

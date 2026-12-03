@@ -398,8 +398,7 @@ export async function getAcpProviderInstallationStatus(
     compareVersions(latestVersion, currentVersion) > 0;
   // A too-old or outdated CLI gets its installer again as an Update (#1156).
   const installAction =
-    args.installer === undefined ||
-    (installed && !unsupported && !needsUpdate)
+    args.installer === undefined || (installed && !unsupported && !needsUpdate)
       ? null
       : installed
         ? {
@@ -829,7 +828,8 @@ function normalizeAntigravityUsage(
   };
 }
 
-const probeAntigravityStatusLine = (command: string) => readAntigravityStatus(command);
+const probeAntigravityStatusLine = (command: string) =>
+  readAntigravityStatus(command);
 
 const antigravityAcpTierSchema = z.object({
   id: z.number().optional(),
@@ -923,17 +923,17 @@ async function probeAntigravityTier(
 }
 
 /** agy keeps its sign-in in the OS keyring, so ask agy itself: signed out, `agy models` says "Please sign in" and
- *  exits 1. It asks Google for the list, so the answer is kept a minute. Any other failure is not a signed-out CLI. */
+ *  exits 1. It asks Google for the list, so a signed-in answer is kept a minute. Signed out answers at once, so it
+ *  is asked again: a sign-in that just ended shows (#2784). Any other failure is not a signed-out CLI. */
 async function readAntigravityAccount(
   command: string,
 ): Promise<{ email: string | null } | null> {
   if (
     antigravityAccount?.command === command &&
+    antigravityAccount.signedIn &&
     antigravityAccount.expiresAt > Date.now()
   ) {
-    return antigravityAccount.signedIn
-      ? { email: antigravityAccount.email }
-      : null;
+    return { email: antigravityAccount.email };
   }
   const signedIn = await execFileAsync(command, ["models"], {
     timeout: USAGE_FETCH_TIMEOUT_MS,

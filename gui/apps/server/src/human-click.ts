@@ -17,6 +17,7 @@ import {
 import { getThread } from "@cloudroom/db";
 import { pluginIdSchema } from "@cloudroom/domain";
 import {
+  CURATED_PLUGIN_MARKETPLACE_NAME,
   pluginCatalogInstallRequestSchema,
   pluginInstallRequestSchema,
   registrySkillInstallRequestSchema,
@@ -209,7 +210,27 @@ async function describe(
     if (!plan.compatible) {
       throw new Error(plan.incompatibleReason ?? "incompatible plugin");
     }
-    const bundled = plan.kind === "bundled";
+    if (plan.kind === "bundled") {
+      return {
+        title: "Install this plugin?",
+        verb: "Install",
+        rows: rows([
+          ["plugin", plan.displayName],
+          ["catalog entry", plan.entryId],
+          ["marketplace", "bundled with Cloudroom"],
+          ["reviewed", "by Cloudroom"],
+          ["source", plan.source],
+        ]),
+        path,
+        body: input.data,
+      };
+    }
+    // A card must name the exact commit or version a click installs.
+    const unresolved = plan.resolvedSource.unresolvedReason;
+    if (unresolved !== undefined) {
+      throw new Error(`the listed source could not be resolved: ${unresolved}`);
+    }
+    // Only bundled plugins are reviewed. Cloudroom's own catalog lists any GitHub repo tagged cloudroom-plugin.
     return {
       title: "Install this plugin?",
       verb: "Install",
@@ -219,31 +240,25 @@ async function describe(
           ["catalog entry", plan.entryId],
           [
             "marketplace",
-            bundled
-              ? "bundled with Cloudroom"
-              : `${plan.marketplaceDisplayName} (${plan.marketplace})`,
+            `${plan.marketplaceDisplayName} (${plan.marketplace})`,
           ],
           [
             "reviewed",
-            bundled || plan.official
-              ? "by Cloudroom"
+            plan.marketplace === CURATED_PLUGIN_MARKETPLACE_NAME
+              ? "no: anyone can list a plugin in this catalog"
               : "no: a third-party marketplace",
           ],
-          ["author", bundled || plan.official ? null : plan.author.name],
+          ["author", plan.author.name],
         ]),
-        ...(bundled
-          ? rows([["source", plan.source]])
-          : sourceRows(plan.resolvedSource)),
+        ...sourceRows(plan.resolvedSource),
       ],
       path,
-      // The marketplace and source shown here are the ones installed: a changed listing is refused.
-      body: bundled
-        ? input.data
-        : {
-            entryId: plan.entryId,
-            marketplace: plan.marketplace,
-            ...(plan.official ? {} : { confirmedSource: plan.resolvedSource }),
-          },
+      // The marketplace and the exact commit or version shown here are the ones installed: a change is refused.
+      body: {
+        entryId: plan.entryId,
+        marketplace: plan.marketplace,
+        confirmedSource: plan.resolvedSource,
+      },
     };
   }
   const input = pluginInstallRequestSchema.safeParse(body);
@@ -282,6 +297,7 @@ export function installHumanClick(
         : "Human clicks: plugin and skill installs and raising Mac access need a click in the app",
   );
   const requests = new Map<string, ClickRequest>();
+  let describing = 0;
   const approved = new WeakSet<Request>();
   const ownToken = deps.callerProofs.issueInternal();
   // Kept from now, so a later wrapper around app.fetch can't swap the approved request for a copy.
@@ -414,19 +430,28 @@ export function installHumanClick(
     if (text.length > MAX_BODY_LENGTH) {
       return refuse("The request is too large.", { status: 413 });
     }
+    // Describing a catalog install downloads its release to check it, so requests still being described count too.
+    const waitingCount = (): number => {
+      sweep();
+      return (
+        describing +
+        [...requests.values()].filter((request) => request.status === "waiting")
+          .length
+      );
+    };
+    if (waitingCount() >= MAX_WAITING) return refuse(TOO_MANY_MESSAGE);
     let described: Described;
+    describing += 1;
     try {
       described = await describe(action, path, JSON.parse(text), services);
     } catch (error) {
       return refuse(error instanceof Error ? error.message : String(error), {
         status: 422,
       });
+    } finally {
+      describing -= 1;
     }
-    sweep();
-    const waiting = [...requests.values()].filter(
-      (request) => request.status === "waiting",
-    );
-    if (waiting.length >= MAX_WAITING) return refuse(TOO_MANY_MESSAGE);
+    if (waitingCount() >= MAX_WAITING) return refuse(TOO_MANY_MESSAGE);
     const thread = getThread(
       deps.db,
       context.req.header(HUMAN_CLICK_THREAD_HEADER) ?? "",

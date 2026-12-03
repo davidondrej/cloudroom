@@ -82,6 +82,12 @@ export function completeClaudeInference(
     });
     delete env.CLAUDECODE;
     delete env.CLAUDE_AGENT_SDK_CLIENT_APP;
+    // Without a folder it answers from the prompt alone: the user's own CLAUDE.md and memory could name an
+    // unrelated project in a thread title (#3105). The --settings copy wins over an `env` in their settings.json.
+    const promptOnlyEnv = input.folder
+      ? {}
+      : { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" };
+    Object.assign(env, promptOnlyEnv);
     const schema = JSON.stringify(input.outputSchema);
     const child = spawnClaude(
       [
@@ -103,7 +109,9 @@ export function completeClaudeInference(
         "--settings",
         JSON.stringify({
           disableAllHooks: true,
-          ...(input.folder ? { permissions: { deny: SECRET_FILES.map((path) => `Read(${path})`) } } : {}),
+          ...(input.folder
+            ? { permissions: { deny: SECRET_FILES.map((path) => `Read(${path})`) } }
+            : { env: promptOnlyEnv }),
         }),
         "--strict-mcp-config",
         "--mcp-config",

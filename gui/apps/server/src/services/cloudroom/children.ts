@@ -638,7 +638,9 @@ export class CloudChildren {
     if (!held && request.action !== "search") await new Promise((resolve) => setTimeout(resolve, 3_000));
     let answer: { output: unknown } | { error: string };
     try {
-      const refusal = await this.outsideRefusal(parent, request.action, held);
+      // A thread this computer lacks gets "not found" without the check, which Core holds for the computer holding
+      // it: that one's own check decides, so a refusal here never beats it (#3124).
+      const refusal = !held && request.action !== "search" ? null : await this.outsideRefusal(parent, request.action, held);
       if (refusal) throw new ApiError(403, "thread_access", refusal);
       // A slow check can outlast Core's wait: nothing is read or sent for a request it gave up on.
       if (!await live()) return;

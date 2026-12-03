@@ -18,7 +18,7 @@ const NPM_CLAUDE_CMD =
 // Answers `auth status --json` as signed in, and `-p` with one result that echoes its arguments and prompt.
 const FAKE_CLAUDE = `const args = process.argv.slice(2), out = (v) => console.log(JSON.stringify(v));
 if (args[0] === "auth") out({ loggedIn: true });
-else { let stdin = ""; process.stdin.on("data", (c) => (stdin += c)).on("end", () => out({ type: "result", result: JSON.stringify({ args, stdin }) })); }`;
+else { let stdin = ""; process.stdin.on("data", (c) => (stdin += c)).on("end", () => out({ type: "result", result: JSON.stringify({ args, stdin, mds: process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS }) })); }`;
 
 const root = mkdtempSync(join(tmpdir(), "claude-npm-shim-"));
 const cli = join(root, "node_modules", "@anthropic-ai", "claude-code");
@@ -46,8 +46,11 @@ afterAll(() => {
 it("runs helper calls through npm's claude.cmd on Windows", async () => {
   const result = await completeClaudeInference({ serviceId: "claude-code", model: "haiku", reasoningEffort: "none",
     prompt: 'Name "this" thread', outputSchema: { type: "object" }, timeoutMs: 10_000 });
-  expect(result).toMatchObject({ ok: true, value: { stdin: 'Name "this" thread' } });
+  // The user's own CLAUDE.md and memory never reach a title (#3105).
+  expect(result).toMatchObject({ ok: true, value: { stdin: 'Name "this" thread', mds: "1" } });
   const args = result.ok ? (result.value.args as string[]) : [];
+  expect(JSON.parse(args[args.indexOf("--settings") + 1]).env).toEqual({
+    CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1", CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" });
   expect(args.slice(args.indexOf("--tools"), args.indexOf("--tools") + 2)).toEqual(["--tools", ""]);
   expect(args.at(-1)).toMatch(/^Answer with only a JSON object.*\n\{"type":"object"\}$/su);
 });

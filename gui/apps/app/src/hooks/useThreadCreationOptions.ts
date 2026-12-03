@@ -477,8 +477,11 @@ export function useThreadCreationOptions(
     (executionOptionsQuery.isLoading ||
       (executionOptionsQuery.isPlaceholderData &&
         (executionOptionsQuery.data?.models.length ?? 0) === 0)));
-  const modelLoadError = agySelected ? null :
-    executionOptionsQuery.data?.modelLoadError ?? NO_MODEL_LOAD_ERROR;
+  const modelLoadError = agySelected
+    ? agyAuth.isError && cloudCatalogProviderId
+      ? { providerId: cloudCatalogProviderId, code: "failed" as const }
+      : null
+    : executionOptionsQuery.data?.modelLoadError ?? NO_MODEL_LOAD_ERROR;
   const modelLoadFailed = agySelected ? agyAuth.isError :
     executionOptionsQuery.isError || modelLoadError !== null;
   const modelCatalogIsVerified = agySelected ? (selfHostedModels !== undefined || agyAuth.data !== undefined) :
@@ -575,29 +578,34 @@ export function useThreadCreationOptions(
     [effectiveProviderId, providers],
   );
 
+  const cloudTarget = options?.cloud === true;
   const providerOptions = useMemo(
     (): ProviderPickerOption[] =>
-      providers.map((p) => ({
-        value: p.id,
-        label: p.displayName,
-        icon: getProviderIconInfo("agent", p.id, p)?.icon,
-        ...(p.strings?.brandPrefix === undefined
-          ? {}
-          : { brandPrefix: p.strings.brandPrefix }),
-        ...(p.strings?.planModeCopy === undefined
-          ? {}
-          : { planModeCopy: p.strings.planModeCopy }),
-        ...(p.strings?.installUrl === undefined
-          ? {}
-          : { installUrl: p.strings.installUrl }),
-        ...(p.strings?.signInCommand === undefined
-          ? {}
-          : { signInCommand: p.strings.signInCommand }),
-        ...(p.strings?.signInHint === undefined
-          ? {}
-          : { signInHint: p.strings.signInHint }),
-      })),
-    [providers],
+      providers.map((p) => {
+        // Cloud Antigravity signs in via the Cloud bar, never the Mac CLI (`agy acp --login`).
+        const cloudAgy = cloudTarget && p.id === "acp-antigravity";
+        return {
+          value: p.id,
+          label: p.displayName,
+          icon: getProviderIconInfo("agent", p.id, p)?.icon,
+          ...(p.strings?.brandPrefix === undefined
+            ? {}
+            : { brandPrefix: p.strings.brandPrefix }),
+          ...(p.strings?.planModeCopy === undefined
+            ? {}
+            : { planModeCopy: p.strings.planModeCopy }),
+          ...(p.strings?.installUrl === undefined
+            ? {}
+            : { installUrl: p.strings.installUrl }),
+          ...(cloudAgy || p.strings?.signInCommand === undefined
+            ? {}
+            : { signInCommand: p.strings.signInCommand }),
+          ...(cloudAgy || p.strings?.signInHint === undefined
+            ? {}
+            : { signInHint: p.strings.signInHint }),
+        };
+      }),
+    [cloudTarget, providers],
   );
 
   const activeProviderCapabilities = selectedProviderInfo?.capabilities;

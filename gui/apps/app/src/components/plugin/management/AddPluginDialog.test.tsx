@@ -21,8 +21,6 @@ function installPlanFor(url: string): unknown {
   const params = new URL(url, "https://bb.test").searchParams;
   const entryId = params.get("entryId") ?? "";
   const marketplace = params.get("marketplace") ?? "bb-community";
-  const official =
-    marketplace === "bb-community" || marketplace === "room-official";
   return {
     kind: "marketplace",
     entryId,
@@ -41,7 +39,8 @@ function installPlanFor(url: string): unknown {
         : marketplace === "bb-community"
           ? "BB Community"
           : "Acme Plugins",
-    official,
+    // The server reviews no listing, its own catalog included.
+    official: false,
     author: { name: "Acme", url: "https://github.com/acme" },
     source: "git:https://github.com/acme/plugins.git@semver:^1.0.0",
     resolvedSource: {
@@ -253,7 +252,7 @@ describe("AddPluginDialog", () => {
     });
     expect(
       screen.getByText(
-        "Install this BB Community plugin from its listed source repository.",
+        "Install this plugin from the source its marketplace lists.",
       ),
     ).not.toBeNull();
     expect(screen.queryByText(/bundled with BB/)).toBeNull();
@@ -272,7 +271,7 @@ describe("AddPluginDialog", () => {
     });
     expect(
       screen.getByText(
-        "Install this BB Community plugin from its listed npm package.",
+        "Install this plugin from the source its marketplace lists.",
       ),
     ).not.toBeNull();
   });
@@ -482,7 +481,133 @@ describe("AddPluginDialog", () => {
     });
   });
 
-  it("does not resolve a plan for an official catalog entry", async () => {
+  it("shows a community listing's author and exact commit, and installs only that commit", async () => {
+    const requests = stubFetch();
+    renderDialog({
+      entryId: "notes",
+      pluginId: "notes",
+      marketplace: "bb-community",
+      publisherLabel: "BB Community",
+      displayName: "Community Notes",
+      icon: "Zap",
+      iconUrl: null,
+      iconTinted: false,
+      source: "git:https://github.com/acme/plugins.git@>=0.1.0 (tags vX.Y.Z)",
+    });
+
+    await vi.waitFor(() => {
+      expect(screen.getByText("a".repeat(40))).toBeTruthy();
+    });
+    expect(
+      screen.getByText(/where anyone can list a plugin\. Cloudroom does not review it\./),
+    ).toBeTruthy();
+    expect(screen.queryByText(/reviewed by Cloudroom/)).toBeNull();
+    expect(screen.getByRole("link", { name: "Acme" }).getAttribute("href")).toBe(
+      "https://github.com/acme",
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /install community notes/i }),
+    );
+    await vi.waitFor(() => {
+      const post = requests.find(
+        (request) => request.url === "/api/v1/plugin-catalog/install",
+      );
+      expect(JSON.parse(String(post?.init?.body))).toEqual({
+        entryId: "notes",
+        marketplace: "bb-community",
+        confirmedSource: {
+          kind: "git",
+          url: "https://github.com/acme/plugins.git",
+          range: "^1.0.0",
+          resolvedTag: "v1.2.3",
+          resolvedCommit: "a".repeat(40),
+        },
+      });
+    });
+  });
+
+  it("shows the npm version an install is pinned to", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.startsWith("/api/v1/plugin-catalog/install-plan")
+          ? jsonResponse({
+              plan: {
+                ...(installPlanFor(url) as Record<string, unknown>),
+                source: "npm:bb-plugin-widgets@^1.0.0",
+                resolvedSource: {
+                  kind: "npm",
+                  package: "bb-plugin-widgets",
+                  range: "^1.0.0",
+                  resolvedVersion: "1.4.2",
+                  resolvedIntegrity: "sha512-listed",
+                },
+              },
+            })
+          : jsonResponse({ error: "not found" }, 404),
+      ),
+    );
+    renderDialog({
+      entryId: "widgets",
+      pluginId: "widgets",
+      marketplace: "bb-community",
+      publisherLabel: "BB Community",
+      displayName: "Widgets",
+      icon: "Zap",
+      iconUrl: null,
+      iconTinted: false,
+      source: "npm:bb-plugin-widgets@^1.0.0",
+    });
+
+    await vi.waitFor(() => {
+      expect(screen.getByText("1.4.2")).toBeTruthy();
+    });
+    expect(screen.getByText("resolves to version")).toBeTruthy();
+  });
+
+  it("resolves the source again after a refused install, before another click", async () => {
+    const requests = stubFetch(
+      {
+        error:
+          "install refused: the marketplace source changed after confirmation; review it again",
+      },
+      422,
+    );
+    vi.spyOn(appToast, "error").mockReturnValue("toast");
+    renderDialog({
+      entryId: "notes",
+      pluginId: "notes",
+      marketplace: "bb-community",
+      publisherLabel: "BB Community",
+      displayName: "Community Notes",
+      icon: "Zap",
+      iconUrl: null,
+      iconTinted: false,
+      source: "git:https://github.com/acme/plugins.git@>=0.1.0 (tags vX.Y.Z)",
+    });
+    const plans = () =>
+      requests.filter((request) =>
+        request.url.startsWith("/api/v1/plugin-catalog/install-plan"),
+      ).length;
+    const button = () =>
+      screen.getByRole("button", {
+        name: /install community notes/i,
+      }) as HTMLButtonElement;
+    await vi.waitFor(() => expect(button().disabled).toBe(false));
+    expect(plans()).toBe(1);
+
+    fireEvent.click(button());
+    await vi.waitFor(() => expect(plans()).toBe(2));
+    await vi.waitFor(() => expect(button().disabled).toBe(false));
+    expect(
+      requests.filter(
+        (request) => request.url === "/api/v1/plugin-catalog/install",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("does not resolve a plan for a bundled plugin", async () => {
     const requests = stubFetch();
     renderDialog({
       entryId: "linear",

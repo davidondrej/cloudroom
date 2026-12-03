@@ -87,6 +87,7 @@ import {
 import { PluginsOverview } from "@/components/plugin/PluginsOverview";
 import { PluginDetailPaneView } from "@/views/ToolsView";
 import { SETTINGS_PLUGIN_ROUTE_PATH } from "@/lib/route-paths";
+import { PluginSettingsForm } from "@/components/plugin/PluginSettings";
 import { PluginSettingsSections } from "@/components/plugin/PluginSettingsSections";
 import { FileOpenersSettingsSection } from "@/components/settings/FileOpenersSettingsSection";
 import { VoiceInputSettingsSection } from "@/components/settings/VoiceInputSettingsSection";
@@ -101,6 +102,7 @@ import {
   ThreadPurposeSettingsSection,
 } from "@/components/settings/ThreadNamingSettingsSection";
 import { AboutSettingsSection } from "@/components/settings/AboutSettingsSection";
+import { ChangelogSettingsSection } from "@/components/settings/ChangelogSettingsSection";
 import { KeyboardSettingsSection } from "@/components/settings/KeyboardSettingsSection";
 import { BrowserSettingsSection } from "@/components/settings/BrowserSettingsSection";
 import { AdvancedMachineSettings, MachinesSettingsSection } from "@/components/settings/MachinesSettingsSection";
@@ -1240,7 +1242,7 @@ export function PrivacySettingsSection({
           label="Share usage data and setup errors"
           description={
             telemetryAllowed
-              ? `Send app starts, visible thread, message, and skill counts, reply times, Local token totals, active days and minutes, plugin installs, background browser control counts (browser name only, never URLs or page content), scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, or, when Cloudroom's background process dies during a Local turn, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs, setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, and short letters-only settings searches that find nothing. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy.`
+              ? `Send app starts, visible thread, message, and skill counts, reply times, Local token totals, active days and minutes, plugin installs, background browser control counts (browser name only, never URLs or page content), agent/model switch and Local/Cloud teleport outcomes (with timing, conflict count, and scrubbed errors on failure), scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, or, when Cloudroom's background process dies during a Local turn, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs, setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, and short letters-only settings searches that find nothing. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy.`
               : "Turned off by environment variable (CLOUDROOM_TELEMETRY, ROOM_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server. Details: cloudroom.dev/privacy."
           }
         >
@@ -1408,7 +1410,64 @@ export function SettingsView() {
   if (activePluginId !== null) {
     content = <SettingsPluginPage pluginId={activePluginId} inFlow />;
   } else if (activeSection === "defaults") {
-    content = <DefaultsSettingsSection />;
+    content = (
+      <>
+        <DefaultsSettingsSection />
+        <SettingsSection
+          title="Command Guard"
+          description="For Codex and Pi (Local and Cloud), plus Local Claude Code. Start a new session after changing this setting. This is not a sandbox; running commands and personal guards are unchanged."
+        >
+          <SettingsWithControl
+            label="Command Guard"
+            description="Helps prevent whole-home deletion, disk wipes, hosted repository deletion, and fork bombs."
+          >
+            <Switch
+              checked={generalSettings.commandGuardEnabled}
+              disabled={
+                systemConfigQuery.data === undefined ||
+                updateGeneralSettingsMutation.isPending
+              }
+              onCheckedChange={(enabled) =>
+                updateGeneralSettingsMutation.mutate({
+                  ...generalSettings,
+                  commandGuardEnabled: enabled,
+                })
+              }
+              aria-label="Command Guard"
+            />
+          </SettingsWithControl>
+          {updateGeneralSettingsMutation.error && (
+            <p role="alert">{updateGeneralSettingsMutation.error.message}</p>
+          )}
+        </SettingsSection>
+      </>
+    );
+  } else if (activeSection === "limits") {
+    content = (
+      <>
+        <SettingsSection
+          title="Retry"
+          description="Retry turns after transient provider overloads and subscription limits reset."
+          plain
+          bodyClassName="space-y-4"
+        >
+          <div className="rounded-lg bg-surface-recessed px-4 py-3.5">
+            <PluginSettingsForm pluginId="provider-retry" />
+          </div>
+          <PluginSettingsSections
+            pluginId="provider-retry"
+            showHeadings={false}
+          />
+        </SettingsSection>
+        <SettingsSection
+          title="Auto-compact"
+          description="Automatically compact threads between turns when context hits a percentage or token limit."
+          plain
+        >
+          <PluginSettingsSections pluginId="auto-compact" />
+        </SettingsSection>
+      </>
+    );
   } else if (activeSection === "cloud-environment") {
     content = <CloudEnvironmentSettingsSection />;
   } else if (activeSection === "auto-delete") {
@@ -1484,6 +1543,8 @@ export function SettingsView() {
     content = <KeyboardSettingsSection />;
   } else if (activeSection === "browser") {
     content = <BrowserSettingsSection />;
+  } else if (activeSection === "changelog") {
+    content = <ChangelogSettingsSection />;
   } else if (activeSection === "files") {
     content = (
       <>
@@ -1510,20 +1571,6 @@ export function SettingsView() {
     content = <ReferralsSettingsSection />;
   } else if (activeSection === "machines") {
     content = <MachinesSettingsPage />;
-  } else if (activeSection === "command-guard") {
-    content = (
-      <SettingsSection title="Command Guard" description="For Codex and Pi (Local and Cloud), plus Local Claude Code. Start a new session after changing this setting. This is not a sandbox; running commands and personal guards are unchanged.">
-        <SettingsWithControl label="Command Guard" description="Helps prevent whole-home deletion, disk wipes, hosted repository deletion, and fork bombs.">
-          <Switch
-            checked={generalSettings.commandGuardEnabled}
-            disabled={systemConfigQuery.data === undefined || updateGeneralSettingsMutation.isPending}
-            onCheckedChange={(enabled) => updateGeneralSettingsMutation.mutate({ ...generalSettings, commandGuardEnabled: enabled })}
-            aria-label="Command Guard"
-          />
-        </SettingsWithControl>
-        {updateGeneralSettingsMutation.error && <p role="alert">{updateGeneralSettingsMutation.error.message}</p>}
-      </SettingsSection>
-    );
   } else if (activeSection === "system-prompt") {
     content = (
       <SettingsSection title="System prompt" description="Cloudroom's built-in instructions for every Local and Cloud agent: how Cloudroom works, Git rules, and building defaults. Project and custom instructions still apply. Start a new session after changing this setting.">
@@ -1635,9 +1682,13 @@ export function SettingsView() {
     );
   }
 
+  const isWideSection = activeSection === "changelog";
   return (
-    <PageShell contentClassName="pt-4 md:pt-5">
-      <div className="mx-auto w-full max-w-3xl">
+    <PageShell
+      maxWidthClassName={isWideSection ? "max-w-[992px]" : undefined}
+      contentClassName="pt-4 md:pt-5"
+    >
+      <div className={cn("mx-auto w-full", isWideSection ? "max-w-[960px]" : "max-w-3xl")}>
         {groupTabs}
         <div key={searchTargetKey} id={SETTINGS_CONTENT_ID} className="space-y-10">
           {content}

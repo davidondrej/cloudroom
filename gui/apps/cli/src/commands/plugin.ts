@@ -32,12 +32,13 @@ import {
   type PluginBuildToolchain,
 } from "@cloudroom/plugin-build";
 import { RoomHttpError, pluginMutationResponseSchema } from "@cloudroom/sdk";
-import type {
-  InstalledPlugin,
-  PluginApplyUpdateResult,
-  PluginCatalogInstallPlan,
-  PluginCatalogResolvedSource,
-  PluginUpdateCheckEntry,
+import {
+  CURATED_PLUGIN_MARKETPLACE_NAME,
+  type InstalledPlugin,
+  type PluginApplyUpdateResult,
+  type PluginCatalogInstallPlan,
+  type PluginCatalogResolvedSource,
+  type PluginUpdateCheckEntry,
 } from "@cloudroom/server-contract";
 import {
   migratePluginToPackageLayout,
@@ -647,6 +648,12 @@ function formatCatalogSource(src: PluginCatalogResolvedSource): string[] {
     return [
       `  npm package: ${src.package}@${src.range ?? src.tag ?? "latest"}`,
       ...(src.registry !== undefined ? [`  registry: ${src.registry}`] : []),
+      ...(src.resolvedVersion !== undefined
+        ? [`  resolves to version: ${src.resolvedVersion}`]
+        : []),
+      ...(src.unresolvedReason !== undefined
+        ? [`  not resolved right now: ${src.unresolvedReason}`]
+        : []),
     ];
   }
   const lines = [`  git repository: ${src.url}`];
@@ -669,20 +676,22 @@ function formatCatalogSource(src: PluginCatalogResolvedSource): string[] {
   return lines;
 }
 
+// Only bundled plugins are reviewed by Cloudroom; no marketplace listing is, its own catalog included.
 function describeInstallPlan(plan: PluginCatalogInstallPlan): string {
   if (plan.kind === "bundled") {
     return `Installing ${plan.displayName}, bundled with Cloudroom (${plan.source})`;
-  }
-  if (plan.official) {
-    return `Installing ${plan.displayName} from the ${plan.marketplaceDisplayName} marketplace, reviewed by Cloudroom (${plan.source})`;
   }
   const author =
     plan.author.url !== null
       ? `${plan.author.name} (${plan.author.url})`
       : plan.author.name;
+  const listing =
+    plan.marketplace === CURATED_PLUGIN_MARKETPLACE_NAME
+      ? "anyone can list a plugin there"
+      : "a third-party marketplace";
   return [
     `Installing ${plan.displayName} (${plan.entryId}@${plan.marketplace})`,
-    `  marketplace: ${plan.marketplaceDisplayName} — a third-party marketplace, not reviewed by Cloudroom`,
+    `  marketplace: ${plan.marketplaceDisplayName} — ${listing}, not reviewed by Cloudroom`,
     `  author: ${author}`,
     ...formatCatalogSource(plan.resolvedSource),
   ].join("\n");
@@ -845,7 +854,7 @@ function registerPluginCatalogSubcommands(
   plugin
     .command("search <query>")
     .description(
-      "Search every plugin the store lists: the plugins bundled with the app, the reserved cloudroom-community marketplace catalog Cloudroom reviews, and any third-party marketplace added on this host. The Marketplace column names the source; only cloudroom-community is reviewed by Cloudroom",
+      "Search every plugin the store lists: the plugins bundled with the app, the bb-community catalog (any public GitHub repo tagged cloudroom-plugin, plus compatible BB plugins), and any third-party marketplace added on this host. The Marketplace column names the source; only the bundled plugins are reviewed by Cloudroom",
     )
     .option("--json", "Output JSON")
     .action(
@@ -962,7 +971,7 @@ function registerPluginCatalogSubcommands(
   plugin
     .command("install <source>")
     .description(
-      "Install a catalog entry by name or <entry>@<marketplace>, a Git repository URL, a local path, builtin:<name>, git:<url>[@<ref|semver-range>], or npm:<name>@<version>. A catalog entry from a third-party marketplace is not reviewed by Cloudroom, so its confirmation names the marketplace, the author, and the exact resolved source (managed sources validate engines ranges and build artifacts; bundled plugin ids are reserved)",
+      "Install a catalog entry by name or <entry>@<marketplace>, a Git repository URL, a local path, builtin:<name>, git:<url>[@<ref|semver-range>], or npm:<name>@<version>. Only bundled plugins are reviewed by Cloudroom, so any other catalog entry's confirmation names the marketplace, the author, and the exact resolved commit or version, and the install is pinned to it (managed sources validate engines ranges and build artifacts; bundled plugin ids are reserved)",
     )
     .option(
       "--subdirectory <path>",

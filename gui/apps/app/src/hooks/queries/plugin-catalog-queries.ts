@@ -108,6 +108,9 @@ export function useCatalogInstallPlan(
     staleTime: 0,
     gcTime: 0,
     retry: false,
+    // Each resolve can clone the plugin's repository, so not on every focus. A source that moved since is refused
+    // at install, and the dialog resolves it again.
+    refetchOnWindowFocus: false,
   });
 }
 

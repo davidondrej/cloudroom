@@ -1,4 +1,4 @@
-Get a system notification when an agent asks a question, stops on an error, or finishes a turn. Turn web and desktop delivery on or off in Settings → Notifications.
+Get a system notification when an agent asks a question, stops on an error, or finishes a turn, or when a Cloud loop run this computer handles reports `needs-you` (once per run). Turn web and desktop delivery on or off in Settings → Notifications.
 
 ## Delivery
 

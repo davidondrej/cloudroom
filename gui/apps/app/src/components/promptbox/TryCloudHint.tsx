@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { COMPUTER } from "@cloudroom/domain";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
+import { withLocalStorage } from "@/lib/browser-storage";
 import { LAPTOP_HINT_PROMPT, useLaptopHint, type LaptopHint } from "@/lib/laptop-hints";
 import { reportUpgradePromptClick, useUpgradePromptViewed } from "@/lib/upgrade-prompt";
 
@@ -31,12 +32,12 @@ export function TryCloudHint({ draftLength, github, onUseCloud }: { draftLength:
   const [laptopSeen, setLaptopSeen] = useState(false);
   const laptop = useLaptopHint("new-thread", { enabled: !closed && draftLength >= MIN_DRAFT_LENGTH, github });
   if (laptop.hint && !laptopSeen) setLaptopSeen(true);
-  const [snoozed, setSnoozed] = useState(() => Date.now() - Number(localStorage.getItem(SHOWN_AT_KEY) ?? 0) < 3 * DAY);
+  const [snoozed, setSnoozed] = useState(() => Date.now() - Number(withLocalStorage((s) => s.getItem(SHOWN_AT_KEY), null) ?? 0) < 3 * DAY);
   const lastCloudAt = connection?.lastCloudAt;
   const show = !closed && !laptopSeen && !snoozed && draftLength >= MIN_DRAFT_LENGTH && connection?.ready === true && !connection.cloudQueue && !connection.cloudCapacity
     && lastCloudAt !== undefined && (lastCloudAt === null || Date.now() - lastCloudAt > 2 * DAY);
   useEffect(() => {
-    if (show || laptop.hint) localStorage.setItem(SHOWN_AT_KEY, String(Date.now()));
+    if (show || laptop.hint) withLocalStorage((s) => s.setItem(SHOWN_AT_KEY, String(Date.now())), undefined);
   }, [show, laptop.hint]);
   const where = laptop.hint ? LAPTOP_HINT_PROMPT[laptop.hint] : show ? "new_thread_cloud" : null;
   useUpgradePromptViewed(where);

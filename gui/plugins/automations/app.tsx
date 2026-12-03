@@ -811,6 +811,9 @@ function localLoop(automation: AutomationResponse): LoopDialogLoop {
     runs: automation.runCount,
     ...(agent ? { prompt: execution.prompt } : {}),
     cron: trigger.triggerType === "schedule" ? trigger.cron : null,
+    intervalSeconds:
+      trigger.triggerType === "interval" ? trigger.intervalSeconds : null,
+    allowIntervals: execution.mode === "script",
     timezone: trigger.triggerType === "schedule" ? trigger.timezone : "UTC",
     webhook: trigger.triggerType === "webhook",
     agent: agent
@@ -844,6 +847,12 @@ function localLoop(automation: AutomationResponse): LoopDialogLoop {
       : "Local · script",
     secrets: { fixed: `Everything on this ${COMPUTER}` },
     ...(agent ? { usageKey: { automationId: automation.id } } : {}),
+    ...(agent && execution.ifChanged
+      ? { ifChanged: execution.ifChanged.branch ?? true }
+      : {}),
+    ...(agent && execution.backoff
+      ? { backoff: { maxMs: execution.backoff.maxMs, streak: execution.backoff.streak ?? 0 } }
+      : {}),
     paused: failurePause(
       {
         enabled: automation.enabled,
@@ -956,10 +965,27 @@ function LocalLoopDialog({
       await rpc.call("automations_update", {
         ...route,
         ...(Object.keys(agent).length > 0 ? { agent } : {}),
-        ...(changes.cron !== undefined &&
-        readable.trigger.triggerType === "schedule"
-          ? { trigger: { ...readable.trigger, cron: changes.cron } }
-          : {}),
+        ...(changes.intervalSeconds !== undefined
+          ? {
+              trigger: {
+                triggerType: "interval" as const,
+                intervalSeconds: changes.intervalSeconds,
+              },
+            }
+          : changes.cron !== undefined &&
+              (readable.trigger.triggerType === "schedule" ||
+                readable.trigger.triggerType === "interval")
+            ? {
+                trigger: {
+                  triggerType: "schedule" as const,
+                  cron: changes.cron,
+                  timezone:
+                    readable.trigger.triggerType === "schedule"
+                      ? readable.trigger.timezone
+                      : Intl.DateTimeFormat().resolvedOptions().timeZone,
+                },
+              }
+            : {}),
       });
       toast.success("Saved");
       refetch();

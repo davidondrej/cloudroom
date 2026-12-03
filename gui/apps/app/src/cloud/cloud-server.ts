@@ -771,6 +771,7 @@ class CloudServer {
         })
         .catch((failure: unknown) => {
           if (failure instanceof SignedOutError) window.location.reload();
+          if (request.signal.aborted) throw failure;
           return json(
             {
               message:
@@ -1152,6 +1153,20 @@ class CloudServer {
       request.method === "POST"
     ) {
       return this.attachments.stage(request);
+    }
+    if (
+      path === "/api/v1/cloudroom/account/antigravity" &&
+      request.method === "POST"
+    ) {
+      const body = object(await request.json().catch(() => null));
+      try {
+        return json(await cloudApi.antigravity(body, request.signal));
+      } catch (error) {
+        if (error instanceof CloudError) {
+          return json({ message: error.message }, error.status);
+        }
+        throw error;
+      }
     }
     if (path === "/api/v1/cloudroom/account/activity") {
       if (Date.now() - this.warmedAt >= WARM_EVERY_MS) {

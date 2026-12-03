@@ -1,0 +1,94 @@
+// @vitest-environment jsdom
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CloudRestore } from "@/hooks/queries/cloudroom-queries";
+import { CloudRestoreNotice } from "./CloudUsageLimitNotice";
+
+const running = (pct: number): CloudRestore => ({ state: "running", doneMb: pct, totalMb: 100, pct });
+const queued = (queuePos?: number): CloudRestore => ({ state: "queued", doneMb: 0, totalMb: 0, pct: 0, queuePos });
+
+beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }));
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("CloudRestoreNotice", () => {
+  it("stays hidden while just reading and never flashes Ready on wake", () => {
+    const { rerender } = render(
+      <CloudRestoreNotice restore={running(48)} awake={false} engaged={false} pendingDelivery={false} waitingForSend={false} />,
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+    rerender(
+      <CloudRestoreNotice restore={null} awake={true} engaged={false} pendingDelivery={false} waitingForSend={false} />,
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("stays hidden on fast warm wakes (< 3s) after send", () => {
+    const { rerender } = render(
+      <CloudRestoreNotice restore={null} awake={false} engaged={true} pendingDelivery={true} waitingForSend={true} />,
+    );
+    act(() => { vi.advanceTimersByTime(2_900); });
+    expect(screen.queryByRole("status")).toBeNull();
+    rerender(
+      <CloudRestoreNotice restore={null} awake={true} engaged={false} pendingDelivery={false} waitingForSend={false} />,
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("steps Load files -> Start agent -> Ready (1.2s) for a sent message", () => {
+    const { rerender } = render(
+      <CloudRestoreNotice restore={queued(3)} awake={false} engaged={true} pendingDelivery={true} waitingForSend={true} />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("#3 in queue");
+
+    rerender(
+      <CloudRestoreNotice restore={running(64)} awake={false} engaged={true} pendingDelivery={true} waitingForSend={true} />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("64%");
+    expect((document.querySelector(".bg-primary") as HTMLElement | null)?.style.width).toBe("64%");
+
+    // Sandbox wakes while prompt is still being delivered -> Step 2 (Start agent).
+    rerender(
+      <CloudRestoreNotice restore={null} awake={true} engaged={true} pendingDelivery={true} waitingForSend={true} />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("Start agent");
+    expect(screen.getByRole("status").textContent).not.toContain("64%");
+
+    // Prompt accepted -> Ready flash for 1.2s, then gone.
+    rerender(
+      <CloudRestoreNotice restore={null} awake={true} engaged={false} pendingDelivery={false} waitingForSend={false} />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("Ready");
+    act(() => { vi.advanceTimersByTime(1_200); });
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("hides immediately when restore drops while still asleep (error or 90s prune)", () => {
+    const { rerender } = render(
+      <CloudRestoreNotice restore={running(48)} awake={false} engaged={true} pendingDelivery={false} waitingForSend={false} />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("48%");
+
+    rerender(
+      <CloudRestoreNotice restore={null} awake={false} engaged={false} pendingDelivery={false} waitingForSend={false} />,
+    );
+    expect(screen.queryByRole("status")).toBeNull();
+    act(() => { vi.advanceTimersByTime(60_000); });
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("caps Start agent at 30s without falsely flashing Ready", () => {
+    const { rerender } = render(
+      <CloudRestoreNotice restore={running(80)} awake={false} engaged={true} pendingDelivery={true} waitingForSend={true} />,
+    );
+    rerender(
+      <CloudRestoreNotice restore={null} awake={true} engaged={true} pendingDelivery={true} waitingForSend={true} />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("Start agent");
+
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+});

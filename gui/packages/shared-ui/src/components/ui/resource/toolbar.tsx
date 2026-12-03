@@ -1,4 +1,5 @@
 import { Fragment, useState, type ReactNode } from "react";
+import { cn } from "../../../lib/utils";
 import { Button } from "../button";
 import {
   DropdownMenu,
@@ -18,7 +19,43 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "../tooltip";
-import { cn } from "../../../lib/utils";
+
+const MENU_LABEL_CLASS = "text-xs font-normal text-subtle-foreground";
+
+export interface ResourceOption {
+  id: string;
+  label: string;
+  leading?: ReactNode;
+  description?: string;
+  disabled?: boolean;
+  omitDirection?: boolean;
+}
+
+export interface ResourceFilterGroup {
+  id: string;
+  label: string;
+  options: readonly ResourceOption[];
+  selectedValues: readonly string[];
+  onChange: (values: string[]) => void;
+}
+
+export interface ResourceCreateTemplate {
+  label: string;
+  description: string;
+  prompt: string;
+  icon?: IconName;
+}
+
+export interface ResourceCreateMenuAction {
+  label: string;
+  icon: IconName;
+  onSelect: () => void;
+}
+
+export interface ResourceCreateTemplateGroup {
+  label: string;
+  templates: readonly ResourceCreateTemplate[];
+}
 
 export function ResourceToolbar({
   searchValue,
@@ -75,16 +112,7 @@ export function ResourceTabDescription({ children }: { children: ReactNode }) {
   return <p className="text-sm leading-5 text-muted-foreground">{children}</p>;
 }
 
-export interface ResourceOption {
-  id: string;
-  label: string;
-  leading?: ReactNode;
-  description?: string;
-  disabled?: boolean;
-  omitDirection?: boolean;
-}
-
-function ResourceOptionContent({
+function OptionLabel({
   option,
   compact = false,
 }: {
@@ -120,67 +148,93 @@ function ResourceOptionContent({
   );
 }
 
-const RESOURCE_MENU_TRIGGER_ENGAGED_CLASS =
-  "bg-state-active text-foreground hover:bg-state-active";
-
-const RESOURCE_MENU_TRIGGER_RESTING_CLASS = "border border-input bg-background";
-
-function ResourceMenuTrigger({
-  label,
-  icon,
-  active = false,
-  open = false,
-  tooltip = label,
-  quiet = false,
-}: {
-  label: string;
+function IconMenuShell(props: {
   icon: IconName;
-  active?: boolean;
-  open?: boolean;
+  label: string;
   tooltip?: ReactNode;
+  mobileTitle: string;
+  active?: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   quiet?: boolean;
+  contentClassName?: string;
+  children: ReactNode;
 }) {
   return (
-    <TooltipProvider delayDuration={250}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type="button"
-              variant="outline"
-              size="icon"
-              className={cn(
-                "size-8 shrink-0 rounded-md p-0 text-muted-foreground",
-                quiet
-                  ? "border-0 bg-transparent hover:text-foreground"
-                  : RESOURCE_MENU_TRIGGER_RESTING_CLASS,
-                (open || active) && RESOURCE_MENU_TRIGGER_ENGAGED_CLASS,
-              )}
-              aria-label={label}
-            >
-              <Icon name={icon} className="size-4" aria-hidden />
-            </Button>
-          </DropdownMenuTrigger>
-        </TooltipTrigger>
-        <TooltipContent side="bottom">{tooltip}</TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+    <DropdownMenu onOpenChange={props.onOpenChange}>
+      <TooltipProvider delayDuration={250}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DropdownMenuTrigger asChild>
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                aria-label={props.label}
+                className={cn(
+                  "size-8 shrink-0 rounded-md p-0 text-muted-foreground",
+                  props.quiet
+                    ? "border-0 bg-transparent hover:text-foreground"
+                    : "border border-input bg-background",
+                  (props.open || props.active) &&
+                    "bg-state-active text-foreground hover:bg-state-active",
+                )}
+              >
+                <Icon name={props.icon} className="size-4" aria-hidden />
+              </Button>
+            </DropdownMenuTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">
+            {props.tooltip ?? props.label}
+          </TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
+      <DropdownMenuContent
+        align="end"
+        mobileTitle={props.mobileTitle}
+        className={props.contentClassName}
+      >
+        {props.children}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }
 
-function nextSelectedValues(
-  option: ResourceOption,
-  checked: boolean,
-  selectedValues: readonly string[],
-): string[] | null {
-  if (option.disabled) return null;
-  const next = new Set(selectedValues);
-  if (checked) {
-    next.add(option.id);
-  } else {
-    next.delete(option.id);
-  }
-  return [...next];
+function CheckboxSection(props: {
+  label: string;
+  options: readonly ResourceOption[];
+  selected: ReadonlySet<string>;
+  getSelectedValues: () => readonly string[];
+  compact: boolean;
+  onToggle: (values: string[]) => void;
+}) {
+  return (
+    <>
+      <DropdownMenuLabel
+        className={cn(MENU_LABEL_CLASS, props.compact && "md:px-1.5 md:py-1")}
+      >
+        {props.label}
+      </DropdownMenuLabel>
+      {props.options.map((option) => (
+        <DropdownMenuCheckboxItem
+          key={option.id}
+          checked={props.selected.has(option.id)}
+          disabled={option.disabled}
+          className={cn(props.compact && "md:py-1 md:pl-1.5 md:pr-7")}
+          onSelect={(event) => event.preventDefault()}
+          onCheckedChange={(checked) => {
+            if (option.disabled) return;
+            const next = new Set(props.getSelectedValues());
+            if (checked === true) next.add(option.id);
+            else next.delete(option.id);
+            props.onToggle([...next]);
+          }}
+        >
+          <OptionLabel option={option} compact={props.compact} />
+        </DropdownMenuCheckboxItem>
+      ))}
+    </>
+  );
 }
 
 export function ResourceMultiSelectMenu({
@@ -200,67 +254,30 @@ export function ResourceMultiSelectMenu({
 }) {
   const [open, setOpen] = useState(false);
   const selected = new Set(selectedValues);
-  const activeOptions = options.filter((option) => selected.has(option.id));
-  const activeSelectedCount = activeOptions.length;
-  const selectionSummary =
-    activeSelectedCount === 0 ? "All" : `${activeSelectedCount} selected`;
-  const triggerLabel =
-    activeSelectedCount === 0
-      ? label
-      : `${label}: ${activeSelectedCount} selected`;
-  const triggerTooltip = `${label}: ${selectionSummary}`;
-
-  function updateValue(option: ResourceOption, checked: boolean) {
-    const next = nextSelectedValues(option, checked, selectedValues);
-    if (next === null) return;
-    onChange(next);
-  }
+  const count = options.filter((opt) => selected.has(opt.id)).length;
+  const summary = count === 0 ? "All" : `${count} selected`;
 
   return (
-    <DropdownMenu onOpenChange={setOpen}>
-      <ResourceMenuTrigger
-        label={triggerLabel}
-        icon={icon}
-        active={activeSelectedCount > 0}
-        open={open}
-        tooltip={triggerTooltip}
+    <IconMenuShell
+      icon={icon}
+      label={count === 0 ? label : `${label}: ${count} selected`}
+      tooltip={`${label}: ${summary}`}
+      mobileTitle={label}
+      active={count > 0}
+      open={open}
+      onOpenChange={setOpen}
+      contentClassName={compact ? "w-max max-w-64 md:p-0.5" : "min-w-44"}
+    >
+      <CheckboxSection
+        label={label}
+        options={options}
+        selected={selected}
+        getSelectedValues={() => selectedValues}
+        compact={compact}
+        onToggle={(values) => onChange(values)}
       />
-      <DropdownMenuContent
-        align="end"
-        mobileTitle={label}
-        className={cn(compact ? "w-max max-w-64 md:p-0.5" : "min-w-44")}
-      >
-        <DropdownMenuLabel
-          className={cn(
-            "text-xs font-normal text-subtle-foreground",
-            compact && "md:px-1.5 md:py-1",
-          )}
-        >
-          {label}
-        </DropdownMenuLabel>
-        {options.map((option) => (
-          <DropdownMenuCheckboxItem
-            key={option.id}
-            checked={selected.has(option.id)}
-            disabled={option.disabled}
-            className={cn(compact && "md:py-1 md:pl-1.5 md:pr-7")}
-            onSelect={(event) => event.preventDefault()}
-            onCheckedChange={(checked) => updateValue(option, checked === true)}
-          >
-            <ResourceOptionContent option={option} compact={compact} />
-          </DropdownMenuCheckboxItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
+    </IconMenuShell>
   );
-}
-
-export interface ResourceFilterGroup {
-  id: string;
-  label: string;
-  options: readonly ResourceOption[];
-  selectedValues: readonly string[];
-  onChange: (values: string[]) => void;
 }
 
 export function ResourceFilterMenu({
@@ -273,79 +290,50 @@ export function ResourceFilterMenu({
   quiet?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const renderedGroups = groups
+  const sections = groups
     .filter((group) => group.options.length > 0)
     .map((group) => {
       const selected = new Set(group.selectedValues);
-      const activeOptions = group.options.filter((option) =>
-        selected.has(option.id),
-      );
-      return { group, selected, activeOptions };
+      const activeLabels = group.options
+        .filter((opt) => selected.has(opt.id))
+        .map((opt) => opt.label);
+      return { group, selected, activeLabels };
     });
-  const activeSummaries = renderedGroups
-    .filter(({ activeOptions }) => activeOptions.length > 0)
-    .map(
-      ({ group, activeOptions }) =>
-        `${group.label}: ${activeOptions.map((option) => option.label).join(", ")}`,
-    );
-  const hasActiveFilter = activeSummaries.length > 0;
-  const triggerLabel = hasActiveFilter
-    ? `Filters: ${activeSummaries.join("; ")}`
-    : "Filters";
+
+  const summary = sections
+    .filter((s) => s.activeLabels.length > 0)
+    .map((s) => `${s.group.label}: ${s.activeLabels.join(", ")}`)
+    .join("; ");
+  const hasActive = summary.length > 0;
 
   return (
-    <DropdownMenu onOpenChange={setOpen}>
-      <ResourceMenuTrigger
-        label={triggerLabel}
-        icon="SlidersHorizontal"
-        active={hasActiveFilter}
-        open={open}
-        tooltip={hasActiveFilter ? activeSummaries.join("; ") : "Filters: All"}
-        quiet={quiet}
-      />
-      <DropdownMenuContent
-        align="end"
-        mobileTitle="Filters"
-        className={cn(compact ? "w-max max-w-64 md:p-0.5" : "min-w-44")}
-      >
-        {renderedGroups.map(({ group, selected }, groupIndex) => (
-          <Fragment key={group.id}>
-            {groupIndex > 0 ? <DropdownMenuSeparator /> : null}
-            {}
-            <DropdownMenuGroup aria-label={group.label}>
-              <DropdownMenuLabel
-                className={cn(
-                  "text-xs font-normal text-subtle-foreground",
-                  compact && "md:px-1.5 md:py-1",
-                )}
-              >
-                {group.label}
-              </DropdownMenuLabel>
-              {group.options.map((option) => (
-                <DropdownMenuCheckboxItem
-                  key={option.id}
-                  checked={selected.has(option.id)}
-                  disabled={option.disabled}
-                  className={cn(compact && "md:py-1 md:pl-1.5 md:pr-7")}
-                  onSelect={(event) => event.preventDefault()}
-                  onCheckedChange={(checked) => {
-                    const next = nextSelectedValues(
-                      option,
-                      checked === true,
-                      group.selectedValues,
-                    );
-                    if (next === null) return;
-                    group.onChange(next);
-                  }}
-                >
-                  <ResourceOptionContent option={option} compact={compact} />
-                </DropdownMenuCheckboxItem>
-              ))}
-            </DropdownMenuGroup>
-          </Fragment>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <IconMenuShell
+      icon="SlidersHorizontal"
+      label={hasActive ? `Filters: ${summary}` : "Filters"}
+      tooltip={hasActive ? summary : "Filters: All"}
+      mobileTitle="Filters"
+      active={hasActive}
+      open={open}
+      onOpenChange={setOpen}
+      quiet={quiet}
+      contentClassName={compact ? "w-max max-w-64 md:p-0.5" : "min-w-44"}
+    >
+      {sections.map(({ group, selected }, idx) => (
+        <Fragment key={group.id}>
+          {idx > 0 && <DropdownMenuSeparator />}
+          <DropdownMenuGroup aria-label={group.label}>
+            <CheckboxSection
+              label={group.label}
+              options={group.options}
+              selected={selected}
+              getSelectedValues={() => group.selectedValues}
+              compact={compact}
+              onToggle={(values) => group.onChange(values)}
+            />
+          </DropdownMenuGroup>
+        </Fragment>
+      ))}
+    </IconMenuShell>
   );
 }
 
@@ -369,117 +357,87 @@ export function ResourceSortMenu({
   quiet?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const selectedOption = options.find((option) => option.id === value);
-  const directionLabel = direction === "asc" ? "ascending" : "descending";
-  const sortStateLabel =
-    selectedOption === undefined
+  const activeOption = options.find((opt) => opt.id === value);
+  const sortLabel =
+    activeOption === undefined
       ? `Sort: ${placeholderLabel}`
-      : selectedOption.omitDirection === true
-        ? `Sort: ${selectedOption.label}`
-        : `Sort: ${selectedOption.label}, ${directionLabel}`;
+      : activeOption.omitDirection === true
+        ? `Sort: ${activeOption.label}`
+        : `Sort: ${activeOption.label}, ${direction === "asc" ? "ascending" : "descending"}`;
+  const rowClass = cn(
+    "flex items-center justify-between gap-3",
+    compact && "md:gap-2 md:px-1.5 md:py-1",
+  );
 
   return (
-    <DropdownMenu onOpenChange={setOpen}>
-      {}
-      <ResourceMenuTrigger
-        label={sortStateLabel}
-        icon="ArrowUpDown"
-        active={onClear !== undefined && value !== null}
-        open={open}
-        quiet={quiet}
-      />
-      <DropdownMenuContent
-        align="end"
-        mobileTitle="Sort"
-        className={cn("min-w-40", compact && "md:p-0.5")}
+    <IconMenuShell
+      icon="ArrowUpDown"
+      label={sortLabel}
+      mobileTitle="Sort"
+      active={onClear !== undefined && value !== null}
+      open={open}
+      onOpenChange={setOpen}
+      quiet={quiet}
+      contentClassName={cn("min-w-40", compact && "md:p-0.5")}
+    >
+      <DropdownMenuLabel
+        className={cn(MENU_LABEL_CLASS, compact && "md:px-1.5 md:py-1")}
       >
-        <DropdownMenuLabel
-          className={cn(
-            "text-xs font-normal text-subtle-foreground",
-            compact && "md:px-1.5 md:py-1",
-          )}
+        Sort by
+      </DropdownMenuLabel>
+      {onClear && (
+        <DropdownMenuItem
+          role="menuitemradio"
+          aria-checked={value === null}
+          className={rowClass}
+          onSelect={(event) => {
+            event.preventDefault();
+            onClear();
+          }}
         >
-          Sort by
-        </DropdownMenuLabel>
-        {onClear === undefined ? null : (
+          {placeholderLabel}
+          <Icon
+            name="Check"
+            aria-hidden
+            className={cn(
+              "size-4 text-subtle-foreground",
+              value === null ? "opacity-100" : "opacity-0",
+            )}
+          />
+        </DropdownMenuItem>
+      )}
+      {options.map((option) => {
+        const isSelected = option.id === value;
+        return (
           <DropdownMenuItem
+            key={option.id}
+            disabled={option.disabled}
             role="menuitemradio"
-            aria-checked={value === null}
+            aria-checked={isSelected}
+            className={rowClass}
             onSelect={(event) => {
               event.preventDefault();
-              onClear();
+              if (!option.disabled) onChange(option.id);
             }}
-            className={cn(
-              "flex items-center justify-between gap-3",
-              compact && "md:gap-2 md:px-1.5 md:py-1",
-            )}
           >
-            {placeholderLabel}
+            <OptionLabel option={option} compact={compact} />
             <Icon
-              name="Check"
+              name={direction === "asc" ? "ArrowUp" : "ArrowDown"}
               aria-hidden
               className={cn(
                 "size-4 text-subtle-foreground",
-                value === null ? "opacity-100" : "opacity-0",
+                option.omitDirection === true
+                  ? "hidden"
+                  : isSelected
+                    ? "opacity-100"
+                    : "opacity-0",
               )}
             />
           </DropdownMenuItem>
-        )}
-        {options.map((option) => {
-          const selected = option.id === value;
-          return (
-            <DropdownMenuItem
-              key={option.id}
-              disabled={option.disabled}
-              role="menuitemradio"
-              aria-checked={selected}
-              onSelect={(event) => {
-                event.preventDefault();
-                if (option.disabled) return;
-                onChange(option.id);
-              }}
-              className={cn(
-                "flex items-center justify-between gap-3",
-                compact && "md:gap-2 md:px-1.5 md:py-1",
-              )}
-            >
-              <ResourceOptionContent option={option} compact={compact} />
-              <Icon
-                name={direction === "asc" ? "ArrowUp" : "ArrowDown"}
-                aria-hidden
-                className={cn(
-                  "size-4 text-subtle-foreground",
-                  option.omitDirection === true
-                    ? "hidden"
-                    : selected
-                      ? "opacity-100"
-                      : "opacity-0",
-                )}
-              />
-            </DropdownMenuItem>
-          );
-        })}
-      </DropdownMenuContent>
-    </DropdownMenu>
+        );
+      })}
+    </IconMenuShell>
   );
-}
-
-export interface ResourceCreateTemplate {
-  label: string;
-  description: string;
-  prompt: string;
-  icon?: IconName;
-}
-
-export interface ResourceCreateMenuAction {
-  label: string;
-  icon: IconName;
-  onSelect: () => void;
-}
-
-export interface ResourceCreateTemplateGroup {
-  label: string;
-  templates: readonly ResourceCreateTemplate[];
 }
 
 export function ResourceCreateButton({
@@ -495,9 +453,8 @@ export function ResourceCreateButton({
   menuActions?: readonly ResourceCreateMenuAction[];
   onCreate: (prompt?: string) => void;
 }) {
-  const groups: readonly ResourceCreateTemplateGroup[] = templateGroups ?? [
-    { label: "Examples", templates },
-  ];
+  const groups = templateGroups ?? [{ label: "Examples", templates }];
+
   return (
     <div className="flex shrink-0 items-stretch">
       <Button
@@ -533,10 +490,10 @@ export function ResourceCreateButton({
           ))}
           {groups.map((group, index) => (
             <Fragment key={group.label}>
-              {index > 0 || menuActions.length > 0 ? (
+              {(index > 0 || menuActions.length > 0) && (
                 <DropdownMenuSeparator />
-              ) : null}
-              <DropdownMenuLabel className="text-xs font-normal text-subtle-foreground">
+              )}
+              <DropdownMenuLabel className={MENU_LABEL_CLASS}>
                 {group.label}
               </DropdownMenuLabel>
               {group.templates.map((template) => (

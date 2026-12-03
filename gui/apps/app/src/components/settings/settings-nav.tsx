@@ -76,7 +76,10 @@ export function useSettingsNavState(): SettingsNavState {
     location.pathname,
   );
   const activeProjectId = projectMatch?.params.projectId ?? null;
-  const sectionParam = sectionMatch?.params.section;
+  const rawSectionParam = sectionMatch?.params.section;
+  // Command Guard moved into Defaults (2026-12-03); keep old links working.
+  const sectionParam =
+    rawSectionParam === "command-guard" ? "defaults" : rawSectionParam;
   const hasUnknownSection =
     sectionParam !== undefined && !isSettingsSectionId(sectionParam);
   const activeSection: SettingsSectionId | null =

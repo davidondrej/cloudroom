@@ -1,10 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
-import { PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
+import {
+  PROMPT_STACK_CARD_ROW_HEIGHT,
+  PROMPT_STACK_INLAY_SEGMENT_CLASS,
+  PromptStackCard,
+} from "@/components/promptbox/banner/PromptStackCard";
 import { useCloudroomAccount, type CloudDisk, type CloudRestore } from "@/hooks/queries/cloudroom-queries";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { sdk } from "@/lib/sdk";
@@ -135,24 +139,122 @@ export function ContinueFromCopyButton({ threadId }: { threadId: string }) {
   );
 }
 
-/** Right-aligned minimal progress card while a sleeping sandbox restores from R2 (matches ProjectCopyNotice). */
-export function CloudRestoreNotice({ restore }: { restore: CloudRestore }) {
-  const detail = restore.state === "queued"
-    ? (restore.queuePos && restore.queuePos > 1 ? `#${restore.queuePos} in queue` : "Queued")
-    : restore.pct > 0 ? `${restore.pct}%` : null;
+const WAKE_GRACE_MS = 3_000;
+const STARTING_CAP_MS = 30_000;
+const READY_FLASH_MS = 1_200;
+
+type RestorePhase = "waking" | "loading" | "starting" | "ready";
+
+function RestoreSpinner() {
   return (
-    <PromptStackCard ariaLabel="Workspace restore progress" className="ml-auto mr-3 w-fit max-w-[calc(100%-1.5rem)] overflow-hidden sm:mr-4">
-      <div role="status" className="flex min-w-0 items-center gap-2 px-3 py-1.5 text-xs">
-        <svg viewBox="0 0 16 16" aria-hidden className="size-3.5 shrink-0 animate-spin">
-          <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" className="stroke-border" />
-          <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" strokeLinecap="round" strokeDasharray="10 40" className="stroke-primary" />
-        </svg>
-        <span className="shrink-0 font-medium text-foreground">Syncing workspace</span>
-        {detail && <><span aria-hidden className="text-subtle-foreground">·</span><span className="tabular-nums text-muted-foreground">{detail}</span></>}
+    <svg viewBox="0 0 16 16" aria-hidden className="size-3.5 shrink-0 animate-spin">
+      <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" className="stroke-border" />
+      <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" strokeLinecap="round" strokeDasharray="11 40" className="stroke-primary" />
+    </svg>
+  );
+}
+
+function RestoreCheck() {
+  return (
+    <span className="grid size-3.5 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground">
+      <Icon name="Check" aria-hidden className="size-2.5" />
+    </span>
+  );
+}
+
+/** Right-aligned 2-step progress card (Load files -> Start agent) while a sleeping Cloud sandbox wakes.
+ *  Background restore still runs on click (ADR 20261202-175706); this card stays hidden while just reading. */
+export function CloudRestoreNotice({
+  restore,
+  awake,
+  engaged,
+  pendingDelivery,
+  waitingForSend,
+}: {
+  restore: CloudRestore | null;
+  awake: boolean;
+  engaged: boolean;
+  pendingDelivery: boolean;
+  waitingForSend: boolean;
+}) {
+  const [waitingSlow, setWaitingSlow] = useState(false);
+  const [startingTimedOut, setStartingTimedOut] = useState(false);
+  const [phase, setPhase] = useState<RestorePhase | null>(null);
+
+  const nextPhase: RestorePhase | null = restore && !awake && (engaged || phase !== null)
+    ? "loading"
+    : !phase
+      ? (waitingSlow && !awake ? "waking" : null)
+      : phase === "ready"
+        ? "ready"
+        : awake
+          ? (pendingDelivery ? (startingTimedOut ? null : "starting") : "ready")
+          : phase === "waking" && waitingSlow
+            ? "waking"
+            : null;
+  if (nextPhase !== phase) setPhase(nextPhase);
+
+  const waitGraceActive = waitingForSend && !awake && !restore && nextPhase !== "loading" && nextPhase !== "starting";
+  useEffect(() => {
+    if (!waitGraceActive) return;
+    const timer = window.setTimeout(() => setWaitingSlow(true), WAKE_GRACE_MS);
+    return () => { window.clearTimeout(timer); setWaitingSlow(false); };
+  }, [waitGraceActive]);
+
+  useEffect(() => {
+    if (nextPhase !== "starting") return;
+    const timer = window.setTimeout(() => setStartingTimedOut(true), STARTING_CAP_MS);
+    return () => { window.clearTimeout(timer); setStartingTimedOut(false); };
+  }, [nextPhase]);
+
+  useEffect(() => {
+    if (nextPhase !== "ready") return;
+    const timer = window.setTimeout(() => setPhase(null), READY_FLASH_MS);
+    return () => window.clearTimeout(timer);
+  }, [nextPhase]);
+
+  if (!nextPhase) return null;
+
+  const step1Done = nextPhase === "starting" || nextPhase === "ready";
+  const step2Done = nextPhase === "ready";
+  const detail = !step1Done && restore
+    ? restore.state === "queued"
+      ? (restore.queuePos && restore.queuePos > 1 ? `#${restore.queuePos} in queue` : "Queued")
+      : restore.pct > 0 ? `${restore.pct}%` : null
+    : null;
+  const barPct = step2Done
+    ? 100
+    : step1Done
+      ? 99
+      : restore && restore.pct > 0
+        ? Math.max(4, Math.min(99, restore.pct))
+        : null;
+
+  return (
+    <PromptStackCard
+      ariaLabel="Workspace restore progress"
+      className="ml-auto mr-3 w-fit max-w-[calc(100%-1.5rem)] overflow-hidden sm:mr-4"
+      style={{ minHeight: PROMPT_STACK_CARD_ROW_HEIGHT }}
+    >
+      <div role="status" className="p-0.5 text-xs">
+        <ol className={cn("flex min-w-0 items-center gap-1.5", PROMPT_STACK_INLAY_SEGMENT_CLASS)}>
+          <li className={cn("flex shrink-0 items-center gap-1.5 transition-colors duration-300", step1Done ? "text-muted-foreground" : "text-foreground")}>
+            {step1Done ? <RestoreCheck /> : <RestoreSpinner />}
+            <span className={cn(!step1Done && "font-medium")}>Load files</span>
+            {detail && <span className="tabular-nums text-muted-foreground">{detail}</span>}
+          </li>
+          <li aria-hidden className="flex items-center">
+            <span className={cn("h-px w-4 transition-colors duration-300", step1Done ? "bg-primary/65" : "bg-border")} />
+          </li>
+          <li className={cn("flex shrink-0 items-center gap-1.5 transition-colors duration-300", step1Done ? "text-foreground" : "text-muted-foreground/50")}>
+            {step2Done ? <RestoreCheck /> : step1Done ? <RestoreSpinner /> : <span aria-hidden className="mx-0.5 size-2.5 rounded-full border border-current" />}
+            <span className={cn(step1Done && "font-medium")}>{step2Done ? "Ready" : "Start agent"}</span>
+          </li>
+        </ol>
       </div>
-      <div className="h-px overflow-hidden bg-border">
-        {restore.pct > 0
-          ? <div className="h-full bg-primary transition-[width] duration-500" style={{ width: `${Math.max(4, restore.pct)}%` }} />
+      <div className="h-0.5 overflow-hidden bg-border">
+        {barPct !== null
+          ? <div className="h-full bg-primary transition-[width] duration-500" style={{ width: `${barPct}%` }} />
           : <div className="h-full w-1/3 animate-indeterminate-progress bg-gradient-to-r from-transparent via-primary to-transparent" />}
       </div>
     </PromptStackCard>

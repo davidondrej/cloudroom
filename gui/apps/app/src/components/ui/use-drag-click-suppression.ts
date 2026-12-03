@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 
 const DRAG_CLICK_SUPPRESSION_MS = 350;
 
@@ -10,66 +10,58 @@ interface UseDragClickSuppressionResult {
   consumeDragClickSuppression: ConsumeDragClickSuppression;
 }
 
+interface SuppressionState {
+  active: boolean;
+  timer: number | null;
+}
+
+function cancelTimer(state: SuppressionState): void {
+  if (state.timer === null) return;
+  window.clearTimeout(state.timer);
+  state.timer = null;
+}
+
 export function useDragClickSuppression(): UseDragClickSuppressionResult {
-  const suppressClickRef = useRef(false);
-  const timeoutRef = useRef<number | null>(null);
+  const stateRef = useRef<SuppressionState>({ active: false, timer: null });
 
-  const clearScheduledTimeout = useCallback(() => {
-    if (timeoutRef.current === null) {
-      return;
-    }
-    window.clearTimeout(timeoutRef.current);
-    timeoutRef.current = null;
-  }, []);
-
-  const clearSuppression = useCallback(() => {
-    clearScheduledTimeout();
-    suppressClickRef.current = false;
-  }, [clearScheduledTimeout]);
-
-  const beginDragClickSuppression = useCallback(() => {
-    clearScheduledTimeout();
-    suppressClickRef.current = true;
-  }, [clearScheduledTimeout]);
-
-  const clearDragClickSuppressionSoon = useCallback(() => {
-    clearScheduledTimeout();
-    timeoutRef.current = window.setTimeout(() => {
-      timeoutRef.current = null;
-      suppressClickRef.current = false;
-    }, DRAG_CLICK_SUPPRESSION_MS);
-  }, [clearScheduledTimeout]);
-
-  const consumeDragClickSuppression =
-    useCallback<ConsumeDragClickSuppression>(() => {
-      if (!suppressClickRef.current) {
-        return false;
-      }
-      clearSuppression();
-      return true;
-    }, [clearSuppression]);
+  const controls = useMemo<UseDragClickSuppressionResult>(
+    () => ({
+      beginDragClickSuppression() {
+        cancelTimer(stateRef.current);
+        stateRef.current.active = true;
+      },
+      clearDragClickSuppressionSoon() {
+        cancelTimer(stateRef.current);
+        stateRef.current.timer = window.setTimeout(() => {
+          stateRef.current.timer = null;
+          stateRef.current.active = false;
+        }, DRAG_CLICK_SUPPRESSION_MS);
+      },
+      consumeDragClickSuppression() {
+        if (!stateRef.current.active) return false;
+        cancelTimer(stateRef.current);
+        stateRef.current.active = false;
+        return true;
+      },
+    }),
+    [],
+  );
 
   useEffect(() => {
-    const handleDocumentClick = (event: MouseEvent) => {
-      if (!consumeDragClickSuppression()) {
-        return;
-      }
+    const state = stateRef.current;
+    const onDocumentClick = (event: MouseEvent) => {
+      if (!controls.consumeDragClickSuppression()) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
     };
-
-    document.addEventListener("click", handleDocumentClick, true);
+    document.addEventListener("click", onDocumentClick, true);
     return () => {
-      document.removeEventListener("click", handleDocumentClick, true);
+      document.removeEventListener("click", onDocumentClick, true);
+      cancelTimer(state);
+      state.active = false;
     };
-  }, [consumeDragClickSuppression]);
+  }, [controls]);
 
-  useEffect(() => clearScheduledTimeout, [clearScheduledTimeout]);
-
-  return {
-    beginDragClickSuppression,
-    clearDragClickSuppressionSoon,
-    consumeDragClickSuppression,
-  };
+  return controls;
 }

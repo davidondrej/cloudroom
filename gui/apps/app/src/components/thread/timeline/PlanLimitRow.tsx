@@ -794,7 +794,7 @@ function LogoIcon({ logo, className }: { logo: Logo; className: string }) {
   );
 }
 
-function SplitButton({
+export function SplitButton({
   logo,
   label,
   onClick,
@@ -903,7 +903,7 @@ function ContinuePicker({
   );
 }
 
-function MenuRow({
+export function MenuRow({
   logo,
   label,
   detail,

@@ -196,6 +196,33 @@ describe("machine Git environment", () => {
     }
   });
 
+  it("shares one GitHub identity read per token across repeated and concurrent resolutions (#1976)", async () => {
+    let token = "token-a";
+    let revoked = false;
+    const run = vi.fn(async (args: string[], _as?: string) => {
+      if (args[0] === "auth") return token;
+      if (revoked)
+        throw Object.assign(new Error("gh failed"), {
+          stderr: "gh: Bad credentials (HTTP 401)\n",
+        });
+      return JSON.stringify({ login: token, id: 1, email: null });
+    });
+    await resolveGitCredentials(run);
+    await Promise.all([1, 2, 3].map(() => machineGitHealth(run)));
+    token = "token-b";
+    const switched = await resolveGitCredentials(run);
+    const users = run.mock.calls.filter(([args]) => args[0] === "api");
+    expect(users.map(([, as]) => as)).toEqual(["token-a", "token-b"]);
+    expect(switched).toContainEqual(
+      expect.objectContaining({ name: "GIT_AUTHOR_NAME", value: "token-b" }),
+    );
+    revoked = true;
+    const later = Date.now() + 11 * 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    expect(await resolveGitCredentials(run)).toEqual([]);
+    vi.restoreAllMocks();
+  });
+
   it("returns no credentials and safe health for gh failure or malformed identity", async () => {
     for (const run of [
       async () => {

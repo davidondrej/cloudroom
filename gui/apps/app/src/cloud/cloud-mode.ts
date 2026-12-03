@@ -1,8 +1,7 @@
 import { COMPUTER } from "@cloudroom/domain";
 import { wsManager } from "@/lib/ws";
 
-export const isPhoneRelay = () =>
-  window.location.hostname.endsWith(".cloudroom.run");
+export { isPhoneRelay } from "./phone-relay";
 
 export const isPhoneApp = () =>
   window.location.hostname === "app.cloudroom.run";

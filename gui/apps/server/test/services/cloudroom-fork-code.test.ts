@@ -440,7 +440,15 @@ it("decouples Cloud side chats: lazy start, pre-send harness switch, direct star
     harness.db.update(cloudroomThreads).set({ coreUrl: `sandbox:${source.id}`, cursor: 0 }).where(eq(cloudroomThreads.threadId, side.id)).run();
     const closeSpy = vi.spyOn(CloudroomClient.prototype, "close");
     vi.spyOn(service.sandboxes, "connection").mockResolvedValue({ url: "https://core.invalid", token: "x".repeat(40), gate: null } as never);
-    vi.spyOn(service.sandboxes, "automations").mockResolvedValue({ automations: [] } as never);
+    // Core's resume loop after a Cursor plan limit doesn't block the switch; it's deleted after (#2364).
+    const resumeLoop = { id: "loop-1", name: `Resume after Cursor plan limit · ${oldSessionId}`, session_id: oldSessionId, enabled: true };
+    let deleted: (id: unknown) => void = () => {};
+    const loopDeleted = new Promise<unknown>((resolve) => (deleted = resolve));
+    vi.spyOn(service.sandboxes, "automations").mockImplementation(async (body) => {
+      if (body.action === "list") return { automations: [resumeLoop] } as never;
+      if (body.action === "delete") deleted(body.id);
+      return {} as never;
+    });
     const midSwitch = await harness.app.request(`/api/v1/threads/${side.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
@@ -453,6 +461,7 @@ it("decouples Cloud side chats: lazy start, pre-send harness switch, direct star
     expect(startSpy.mock.calls[1]?.[1]).toBe("claude-code");
     expect(startSpy.mock.calls[1]?.[2]).toMatchObject({ model: "claude-opus-4-6", workspace: "ws-1" });
     expect(closeSpy).toHaveBeenCalledWith(oldSessionId, expect.any(String));
+    await expect(loopDeleted).resolves.toBe("loop-1");
     expect(sessionSpy).toHaveBeenCalled();
     service.stop();
   } finally {

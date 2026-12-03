@@ -1,0 +1,228 @@
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { z } from "zod";
+
+export const usageGuardModeSchema = z.enum(["auto", "80", "90", "off"]);
+export type UsageGuardMode = z.infer<typeof usageGuardModeSchema>;
+
+export interface UsageGuardEntry {
+  percent: number;
+  cap: number;
+  resetsAt: number | null;
+  updatedAt: number;
+}
+export type UsageGuardMap = Record<string, UsageGuardEntry>;
+export interface GuardWindow {
+  usedPercent: number;
+  resetsAt: number | null;
+}
+export interface GuardAccount {
+  id: string;
+  inUse: boolean;
+  plan: string | null;
+  authenticated: boolean;
+  limitedUntil: number | null;
+  windows: readonly GuardWindow[];
+}
+
+export const GUARDED_PROVIDERS = ["claude-code", "codex", "acp-antigravity"] as const;
+const GUARDED_SET = new Set<string>(GUARDED_PROVIDERS);
+const PROVIDER_LABELS: Record<string, string> = { "claude-code": "Claude", codex: "Codex", "acp-antigravity": "Antigravity" };
+const USAGE_MAX_AGE_MS = 15 * 60_000;
+const RPC_TIMEOUT_MS = 5_000;
+
+const accountsListSchema = z.array(
+  z.object({
+    id: z.string(),
+    plan: z.string().nullable().optional(),
+    inUse: z.boolean().optional(),
+    limitedUntil: z.number().nullable().optional(),
+    needsSignIn: z.boolean().optional(),
+    signedOut: z.boolean().optional(),
+    localSignedOut: z.boolean().optional(),
+    windows: z.array(z.object({ usedPercent: z.number(), resetsAt: z.number().nullable() })).optional(),
+  }),
+);
+const usageSnapshotSchema = z.object({
+  machines: z.array(
+    z.object({
+      primary: z.boolean().optional(),
+      providers: z.array(
+        z.object({
+          providerId: z.string(),
+          accountId: z.string().optional(),
+          usage: z
+            .object({
+              status: z.string(),
+              planLabel: z.string().nullable().optional(),
+              windows: z.array(z.object({ usedPercent: z.number(), resetsAt: z.string().nullable() })).optional(),
+            })
+            .nullable()
+            .optional(),
+        }),
+      ),
+    }),
+  ),
+});
+
+export const providerLabel = (providerId: string): string => PROVIDER_LABELS[providerId] ?? providerId;
+export const formatGuardPause = (providerId: string, entry: UsageGuardEntry): string =>
+  `Paused · ${providerLabel(providerId)} at ${entry.percent}% (${entry.cap}% cap)`;
+
+/** High-tier ($100–$200) plans cap at 90%; $20, Free, Team/Business, and unknown plans cap at 80%. */
+export function capForPlan(providerId: string, plan: string | null | undefined, mode: UsageGuardMode): number | null {
+  if (mode === "off") return null;
+  if (mode === "80") return 80;
+  if (mode === "90") return 90;
+  const p = plan?.trim() ?? "";
+  if (providerId === "claude-code" && /\b(max|ultra)\b|max_(5|20)x/iu.test(p)) return 90;
+  if (providerId === "codex" && /^pro\b/iu.test(p)) return 90;
+  if (providerId === "acp-antigravity" && /\bultra\b/iu.test(p)) return 90;
+  return 80;
+}
+
+function peakUsage(account: GuardAccount, cap: number, now: number): { percent: number; resetsAt: number | null } {
+  let percent = 0;
+  let resetsAt: number | null = null;
+  const note = (used: number, reset: number | null) => {
+    if (used > percent) percent = used;
+    if (used >= cap && reset !== null && reset > now && (resetsAt === null || reset < resetsAt)) resetsAt = reset;
+  };
+  if (account.limitedUntil !== null && account.limitedUntil > now) note(100, account.limitedUntil);
+  for (const w of account.windows) {
+    if (w.resetsAt === null || w.resetsAt > now) note(w.usedPercent, w.resetsAt);
+  }
+  return { percent, resetsAt };
+}
+
+/** Blocks autonomous work at/above cap unless another authenticated account on the same harness has headroom. */
+export function evaluateProviderGuard(
+  providerId: string,
+  accounts: readonly GuardAccount[],
+  mode: UsageGuardMode,
+  now = Date.now(),
+): UsageGuardEntry | null {
+  if (mode === "off" || !GUARDED_SET.has(providerId) || accounts.length === 0) return null;
+  const active = accounts.find((a) => a.inUse) ?? accounts[0]!;
+  const cap = capForPlan(providerId, active.plan, mode);
+  if (cap === null) return null;
+  const peak = peakUsage(active, cap, now);
+  if (peak.percent < cap) return null;
+  const hasBackup = accounts.some((other) => {
+    if (other === active || !other.authenticated) return false;
+    const otherCap = capForPlan(providerId, other.plan, mode) ?? cap;
+    return peakUsage(other, otherCap, now).percent < otherCap;
+  });
+  if (hasBackup) return null;
+  return { percent: Math.min(100, Math.round(peak.percent)), cap, resetsAt: peak.resetsAt, updatedAt: now };
+}
+
+const parseIsoMs = (v: string | null | undefined): number | null => {
+  const ms = v ? Date.parse(v) : Number.NaN;
+  return Number.isFinite(ms) ? ms : null;
+};
+
+async function readNativeUsage(room: RoomPluginApi, needed: readonly string[]) {
+  const out = new Map<string, { plan: string | null; windows: GuardWindow[] }>();
+  if (needed.length === 0) return out;
+  try {
+    const snap = await room.sdk.plugins.callRpc({
+      pluginId: "provider-usage",
+      method: "getUsage",
+      input: { force: false, machineIds: null, providerId: null, maxAgeMs: USAGE_MAX_AGE_MS },
+      outputSchema: usageSnapshotSchema,
+      signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+    });
+    const primary = snap.machines.find((m) => m.primary) ?? snap.machines[0];
+    for (const providerId of needed) {
+      const hit = primary?.providers.find(
+        (p) => p.providerId === providerId && (!p.accountId || p.accountId === "local") && p.usage?.status === "ok",
+      );
+      if (hit?.usage?.status === "ok") {
+        out.set(providerId, {
+          plan: hit.usage.planLabel ?? null,
+          windows: (hit.usage.windows ?? []).map((w) => ({ usedPercent: w.usedPercent, resetsAt: parseIsoMs(w.resetsAt) })),
+        });
+      }
+    }
+    return out;
+  } catch {}
+  await Promise.all(
+    needed.map(async (providerId) => {
+      const usage = (await room.sdk.system.usageLimits({ providerId }).catch(() => null))?.[providerId];
+      if (usage?.status === "ok") {
+        out.set(providerId, {
+          plan: usage.planLabel ?? null,
+          windows: usage.windows.map((w) => ({ usedPercent: w.usedPercent, resetsAt: parseIsoMs(w.resetsAt) })),
+        });
+      }
+    }),
+  );
+  return out;
+}
+
+/** Checks cached plan + usage across `providers` with zero extra network polling. */
+export async function readBlockedProviders(
+  room: RoomPluginApi,
+  providers: readonly string[],
+  mode: UsageGuardMode,
+  now = Date.now(),
+): Promise<UsageGuardMap> {
+  if (mode === "off") return {};
+  const targets = [...new Set(providers)].filter((id) => GUARDED_SET.has(id));
+  if (targets.length === 0) return {};
+
+  const accountsPlugin = (await room.sdk.plugins.experimental_discoverRpc({ method: "accounts.list" }).catch(() => [])).find(
+    (source) => source.method === "accounts.list",
+  );
+  const byProvider = new Map<string, GuardAccount[]>();
+  if (accountsPlugin) {
+    await Promise.all(
+      targets.map(async (providerId) => {
+        const list = await room.sdk.plugins
+          .callRpc({
+            pluginId: accountsPlugin.pluginId,
+            method: "accounts.list",
+            input: { provider: providerId },
+            outputSchema: accountsListSchema,
+            signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+          })
+          .catch(() => null);
+        if (!list) return;
+        byProvider.set(
+          providerId,
+          list.map((r) => ({
+            id: r.id,
+            inUse: r.inUse === true,
+            plan: r.plan ?? null,
+            authenticated: !r.signedOut && !r.localSignedOut && !r.needsSignIn,
+            limitedUntil: r.limitedUntil ?? null,
+            windows: r.windows ?? [],
+          })),
+        );
+      }),
+    );
+  }
+
+  const needNative = targets.filter((id) => {
+    const list = byProvider.get(id);
+    const local = list?.find((a) => a.id === "local");
+    return !list?.length || Boolean(local && (local.plan === null || local.windows.length === 0));
+  });
+  const nativeByProvider = await readNativeUsage(room, needNative);
+
+  const blocked: UsageGuardMap = {};
+  for (const providerId of targets) {
+    const native = nativeByProvider.get(providerId);
+    let accounts = byProvider.get(providerId) ?? [];
+    if (accounts.length === 0 && native) {
+      accounts = [{ id: "local", inUse: true, plan: native.plan, authenticated: true, limitedUntil: null, windows: native.windows }];
+    } else if (native) {
+      accounts = accounts.map((a) =>
+        a.id === "local" ? { ...a, plan: a.plan ?? native.plan, windows: a.windows.length ? a.windows : native.windows } : a,
+      );
+    }
+    const entry = evaluateProviderGuard(providerId, accounts, mode, now);
+    if (entry !== null) blocked[providerId] = entry;
+  }
+  return blocked;
+}

@@ -46,6 +46,7 @@ import {
 } from "./ConversationAttachments.js";
 import {
   GeneratedConversationMessage,
+  PluginSenderMessage,
   generatedConversationBodySlice,
 } from "./GeneratedConversationMessage.js";
 import {
@@ -120,6 +121,8 @@ interface ConversationMessageContentUserProps extends ConversationMessageContent
   senderThreadProjectId?: string;
   senderThreadTitle: string | null;
   senderIsPluginSideChat: boolean;
+  /** Set when a plugin's own thread (the Director) sent it. */
+  senderPluginId?: string | null;
   systemMessageKind: TimelineUserConversationRow["systemMessageKind"];
   systemMessageSubject: TimelineUserConversationRow["systemMessageSubject"];
   threadId?: string;
@@ -195,6 +198,8 @@ interface UserConversationMessageProps {
   senderThreadProjectId: string | null;
   senderThreadTitle: string | null;
   senderIsPluginSideChat: boolean;
+  /** Set when a plugin's own thread (the Director) sent it. */
+  senderPluginId?: string | null;
   systemMessageKind: TimelineUserConversationRow["systemMessageKind"];
   systemMessageSubject: TimelineUserConversationRow["systemMessageSubject"];
   text: string;
@@ -498,6 +503,7 @@ function UserConversationMessage({
   senderThreadProjectId,
   senderThreadTitle,
   senderIsPluginSideChat,
+  senderPluginId = null,
   systemMessageKind,
   systemMessageSubject,
   text,
@@ -570,6 +576,21 @@ function UserConversationMessage({
       rangeStart: body.startOffset,
       rangeEnd: body.startOffset + body.text.length,
     });
+    if (senderPluginId !== null && generatedSource.sourceThreadId !== null) {
+      return (
+        <PluginSenderMessage
+          linkRouting={linkRouting}
+          mentions={bodyMentions}
+          pluginId={senderPluginId}
+          resolveMentionLink={resolveMentionLink}
+          resolveSegmentLinkHref={resolveSegmentLinkHref}
+          sourceName={generatedSource.sourceName}
+          sourceProjectId={generatedSource.sourceProjectId}
+          sourceThreadId={generatedSource.sourceThreadId}
+          text={body.text}
+        />
+      );
+    }
     return (
       <GeneratedConversationMessage
         {...generatedSource}
@@ -891,6 +912,7 @@ export function ConversationMessageContent(
         senderThreadProjectId={props.senderThreadProjectId ?? null}
         senderThreadTitle={props.senderThreadTitle}
         senderIsPluginSideChat={props.senderIsPluginSideChat}
+        senderPluginId={props.senderPluginId}
         systemMessageKind={props.systemMessageKind}
         systemMessageSubject={props.systemMessageSubject}
         text={text}

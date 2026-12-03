@@ -5,6 +5,15 @@ import {
   type ContextEntry,
   type ContextSnapshot,
 } from "@cloudroom/plugin-sdk/provider-bridge";
+import {
+  modelMatchesSelection,
+  resolveLargeClaudeContextWindow,
+} from "../sdk-extraction.js";
+
+export interface ClaudeSessionModelContext {
+  selectedModel: string | null;
+  modelContextWindow: number | null;
+}
 
 const tokens = z.number().int().nonnegative();
 const namedTokens = z.object({ name: z.string().min(1), tokens });
@@ -144,20 +153,60 @@ function categoryEntries(report: Report, category: Category): ContextEntry[] {
     });
 }
 
+function resolveSnapshotContextWindow(
+  report: Report,
+  sessionModelContext?: ClaudeSessionModelContext,
+): number {
+  // Claude Code v2.1.334+ reports the auto-compact window (e.g. 400k) in rawMaxTokens.
+  // Always keep the model's real context window; autoCompactAtTokens carries the compact limit.
+  let contextWindowTokens = report.rawMaxTokens;
+  const largeModelWindow = resolveLargeClaudeContextWindow(report.model);
+  if (largeModelWindow !== null && largeModelWindow > contextWindowTokens) {
+    contextWindowTokens = largeModelWindow;
+  }
+  const sessionWindow = sessionModelContext?.modelContextWindow ?? null;
+  const selectedModel = sessionModelContext?.selectedModel ?? null;
+  if (
+    sessionWindow !== null &&
+    sessionWindow > contextWindowTokens &&
+    (!selectedModel ||
+      selectedModel === "default" ||
+      selectedModel === "best" ||
+      modelMatchesSelection(report.model, selectedModel))
+  ) {
+    contextWindowTokens = sessionWindow;
+  }
+  return contextWindowTokens;
+}
+
 export function normalizeClaudeContextUsage(
   value: unknown,
   metadata: Pick<
     ContextSnapshot,
     "capturedAt" | "providerSessionId" | "providerTurnId"
   >,
+  sessionModelContext?: ClaudeSessionModelContext,
 ): ContextSnapshot {
   const report = reportSchema.parse(value);
+  const contextWindowTokens = resolveSnapshotContextWindow(
+    report,
+    sessionModelContext,
+  );
+  const expandedWindow = contextWindowTokens > report.rawMaxTokens;
+  const usedAndReservedTokens = expandedWindow
+    ? report.categories.reduce((sum, category) => {
+        const kind = categoryKind(category);
+        return kind === "used" || kind === "reserved"
+          ? sum + category.tokens
+          : sum;
+      }, 0)
+    : 0;
   const occurrences = new Map<string, number>();
   return contextSnapshotSchema.parse({
     ...metadata,
     model: report.model,
     usedTokens: report.totalTokens,
-    contextWindowTokens: report.rawMaxTokens,
+    contextWindowTokens,
     autoCompactAtTokens: report.isAutoCompactEnabled
       ? (report.autoCompactThreshold ?? null)
       : null,
@@ -165,11 +214,16 @@ export function normalizeClaudeContextUsage(
     categories: report.categories.map((category) => {
       const occurrence = occurrences.get(category.name) ?? 0;
       occurrences.set(category.name, occurrence + 1);
+      const kind = categoryKind(category);
+      const categoryTokens =
+        expandedWindow && kind === "free"
+          ? Math.max(0, contextWindowTokens - usedAndReservedTokens)
+          : category.tokens;
       return {
         id: JSON.stringify(["claude", category.name, occurrence]),
         label: category.name,
-        kind: categoryKind(category),
-        tokens: category.tokens,
+        kind,
+        tokens: categoryTokens,
         entries: categoryEntries(report, category),
       };
     }),
@@ -188,6 +242,7 @@ export class ClaudeContextUsageCollector {
     isCurrent: () => boolean;
     publish: (snapshot: ContextSnapshot) => void;
     providerSessionId: string;
+    sessionModelContext?: () => ClaudeSessionModelContext;
   }): Promise<void> {
     const revision = ++this.revision;
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -202,11 +257,15 @@ export class ClaudeContextUsageCollector {
       if (report === null || revision !== this.revision || !args.isCurrent())
         return;
       args.publish(
-        normalizeClaudeContextUsage(report, {
-          capturedAt: new Date().toISOString(),
-          providerSessionId: args.providerSessionId,
-          providerTurnId: null,
-        }),
+        normalizeClaudeContextUsage(
+          report,
+          {
+            capturedAt: new Date().toISOString(),
+            providerSessionId: args.providerSessionId,
+            providerTurnId: null,
+          },
+          args.sessionModelContext?.(),
+        ),
       );
     } catch {
       return;

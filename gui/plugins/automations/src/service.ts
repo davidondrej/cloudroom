@@ -70,7 +70,8 @@ import {
 } from "./run.js";
 import {
   computeInitialNextRunAt,
-  computeNextScheduledTime,
+  computeNextRecurringTime,
+  validateIntervalDefinition,
   validateOnceDefinition,
   validateScheduleDefinition,
 } from "./schedule-helpers.js";
@@ -125,7 +126,7 @@ export interface AutomationService {
   markReviewed(input: { itemIds: string[]; reviewed: boolean }): { ok: true };
   linkThread(input: { runId: string; threadId: string }): { linked: boolean };
   /** `room-cli loop report` in a Local loop run: saved with Cloud runs on the website (ADR 0298). */
-  report(input: LoopReport): Promise<{ reported: true }>;
+  report(input: LoopReport): Promise<{ reported: true; nextRunAt?: number }>;
 }
 
 export interface LoopReport {
@@ -134,6 +135,33 @@ export interface LoopReport {
   confidence: string;
   reason: string;
   actions: string[];
+  nextMs?: number;
+}
+
+const MIN_LOCAL_NEXT_MS = 60_000;
+const MAX_LOCAL_PACING_MS = 30 * 24 * 60 * 60_000;
+const MIN_LOCAL_BACKOFF_MAX_MS = 15 * 60_000;
+const LOCAL_BACKOFF_AFTER = 3;
+
+function validateLoopControls(
+  trigger: ResolvedCreateAutomationInput["trigger"],
+  execution: AutomationExecution,
+): void {
+  if (execution.mode !== "agent") return;
+  if (execution.ifChanged && trigger.triggerType !== "schedule") {
+    throw new Error("--if-changed only applies to scheduled (--cron) loops.");
+  }
+  if (execution.backoff) {
+    if (trigger.triggerType !== "schedule") {
+      throw new Error("--backoff only applies to scheduled (--cron) loops.");
+    }
+    if (
+      execution.backoff.maxMs < MIN_LOCAL_BACKOFF_MAX_MS ||
+      execution.backoff.maxMs > MAX_LOCAL_PACING_MS
+    ) {
+      throw new Error("Use --max-interval between 15m and 30d (for example 24h).");
+    }
+  }
 }
 
 function requireProjectAutomation(
@@ -154,8 +182,25 @@ function validateTrigger(
       cron: trigger.cron,
       timezone: trigger.timezone,
     });
+  } else if (trigger.triggerType === "interval") {
+    validateIntervalDefinition(trigger.intervalSeconds);
   } else if (trigger.triggerType === "once") {
     validateOnceDefinition({ runAt: trigger.runAt, now });
+  }
+}
+
+function assertTriggerAllowedForExecution(
+  trigger: ResolvedCreateAutomationInput["trigger"],
+  execution: Pick<AutomationExecution, "mode">,
+): void {
+  if (
+    trigger.triggerType === "interval" &&
+    trigger.intervalSeconds < 60 &&
+    execution.mode !== "script"
+  ) {
+    throw new Error(
+      "Sub-minute intervals (under 60s) are only supported for script loops.",
+    );
   }
 }
 
@@ -165,11 +210,7 @@ function computeNextRunAt(
 ): number | null {
   if (trigger.triggerType === "webhook") return null;
   if (trigger.triggerType === "once") return trigger.runAt;
-  return computeNextScheduledTime({
-    cron: trigger.cron,
-    timezone: trigger.timezone,
-    now,
-  });
+  return computeNextRecurringTime(trigger, now);
 }
 
 const MAX_WAITING_WAKES = 5;
@@ -377,6 +418,25 @@ function applyAgentExecutionUpdate(
   } else if (update.serviceTier !== undefined) {
     next.serviceTier = update.serviceTier;
   }
+  if (update.ifChanged === null) {
+    delete next.ifChanged;
+  } else if (update.ifChanged !== undefined) {
+    const keepSha =
+      execution.ifChanged &&
+      (execution.ifChanged.branch ?? "") === (update.ifChanged.branch ?? "")
+        ? execution.ifChanged.lastSha
+        : undefined;
+    next.ifChanged = {
+      ...(update.ifChanged.branch ? { branch: update.ifChanged.branch } : {}),
+      ...(keepSha ? { lastSha: keepSha } : {}),
+    };
+  }
+  if (update.backoff === null) {
+    delete next.backoff;
+  } else if (update.backoff !== undefined) {
+    next.backoff = { maxMs: update.backoff.maxMs, streak: 0 };
+  }
+  // A new list starts with its first agent; one agent, or a change to the agent alone, ends the turns.
   const [first, ...rest] = update.agents ?? [];
   if (first !== undefined) {
     Object.assign(next, {
@@ -613,6 +673,8 @@ export function createAutomationService(args: {
       assertLoopWorkspace(project, payload.execution);
       const now = Date.now();
       validateTrigger(payload.trigger, now);
+      assertTriggerAllowedForExecution(payload.trigger, payload.execution);
+      validateLoopControls(payload.trigger, payload.execution);
       assertNotRecursiveCreation(db, payload);
       await checkLoopAgents(bb, payload.execution);
       if (payload.execution.mode === "agent") {
@@ -777,6 +839,47 @@ export function createAutomationService(args: {
       }
       if (patch.execution !== undefined)
         assertLoopWorkspace(project, patch.execution);
+      assertTriggerAllowedForExecution(
+        patch.trigger ?? currentAutomation.trigger,
+        patch.execution ?? currentExecution,
+      );
+      const nextTrigger = patch.trigger ?? currentAutomation.trigger;
+      const explicitControls =
+        (input.agent !== undefined &&
+          (input.agent.ifChanged !== undefined || input.agent.backoff !== undefined)) ||
+        (input.execution?.mode === "agent" &&
+          (input.execution.ifChanged !== undefined || input.execution.backoff !== undefined));
+      if (
+        patch.trigger !== undefined &&
+        nextTrigger.triggerType !== "schedule" &&
+        !explicitControls &&
+        (patch.execution ?? currentExecution).mode === "agent"
+      ) {
+        const exec = (patch.execution ?? currentExecution) as Extract<
+          AutomationExecution,
+          { mode: "agent" }
+        >;
+        if (exec.ifChanged !== undefined || exec.backoff !== undefined) {
+          const { ifChanged: _ic, backoff: _bo, ...rest } = exec;
+          patch.execution = rest;
+        }
+      }
+      validateLoopControls(nextTrigger, patch.execution ?? currentExecution);
+      if (
+        patch.trigger !== undefined &&
+        (patch.execution ?? currentExecution).mode === "agent"
+      ) {
+        const exec = (patch.execution ?? currentExecution) as Extract<
+          AutomationExecution,
+          { mode: "agent" }
+        >;
+        if (exec.backoff?.streak) {
+          patch.execution = {
+            ...exec,
+            backoff: { maxMs: exec.backoff.maxMs, streak: 0 },
+          };
+        }
+      }
       if (
         "problem" in currentAutomation &&
         currentAutomation.problem === "missing-agent-prompt" &&
@@ -865,6 +968,18 @@ export function createAutomationService(args: {
       const { trigger } = canonical;
       const now = Date.now();
       validateTrigger(trigger, now);
+      if (canonical.execution.mode === "agent" && canonical.execution.backoff?.streak) {
+        updateAutomation(db, {
+          projectId: input.projectId,
+          automationId: current.id,
+          patch: {
+            execution: {
+              ...canonical.execution,
+              backoff: { maxMs: canonical.execution.backoff.maxMs, streak: 0 },
+            },
+          },
+        });
+      }
       const updated = setAutomationEnabled(db, {
         projectId: input.projectId,
         automationId: current.id,
@@ -889,13 +1004,25 @@ export function createAutomationService(args: {
         "run",
       );
       const now = Date.now();
+      let runExecution = execution;
+      if (execution.mode === "agent" && execution.backoff?.streak) {
+        runExecution = {
+          ...execution,
+          backoff: { maxMs: execution.backoff.maxMs, streak: 0 },
+        };
+        updateAutomation(db, {
+          projectId: automation.projectId,
+          automationId: automation.id,
+          patch: { execution: runExecution },
+        });
+      }
       const { run, deduped } = createManualRun(db, {
         automationId: automation.id,
         runMode: automation.runMode,
         idempotencyKey: input.idempotencyKey ?? null,
         now,
       });
-      if (!deduped) void dispatchRun(automation, run, execution);
+      if (!deduped) void dispatchRun(automation, run, runExecution);
       return { run: toAutomationRunResponse(run) };
     },
 
@@ -999,6 +1126,18 @@ export function createAutomationService(args: {
             "This loop run already reported from this thread and has finished, so its report stays.",
           );
       }
+      if (input.nextMs !== undefined) {
+        if (automation.triggerType !== "schedule") {
+          throw new Error("--next only applies to scheduled (--cron) loops.");
+        }
+        if (
+          !Number.isFinite(input.nextMs) ||
+          input.nextMs < MIN_LOCAL_NEXT_MS ||
+          input.nextMs > MAX_LOCAL_PACING_MS
+        ) {
+          throw new Error("Use --next between 1m and 30d (for example 15m or 24h).");
+        }
+      }
       await bb.sdk.cloudroom.automations({
         action: "report",
         local: automation.id,
@@ -1011,6 +1150,68 @@ export function createAutomationService(args: {
         reason: input.reason,
         actions: input.actions,
       });
+      // Self-pacing (ADR 20261203-111112): one-shot --next override and/or opt-in --backoff streak update.
+      // Ignore stale reports from older runs so they never move the current schedule or streak.
+      let pacedNextRunAt: number | undefined;
+      const decoded = decodeAutomationRow(automation).automation;
+      const latestRun = listAutomationRuns(db, { automationId: automation.id, limit: 1 })[0];
+      if (
+        !("problem" in decoded) &&
+        decoded.enabled &&
+        decoded.trigger.triggerType === "schedule" &&
+        (!latestRun || latestRun.id === run.id)
+      ) {
+        const now = Date.now();
+        const outcome = input.outcome.replace(/-/g, "_");
+        const exec = decoded.execution.mode === "agent" ? decoded.execution : null;
+        let streak = exec?.backoff?.streak ?? 0;
+        let nextExec: AutomationExecution | undefined;
+        if (exec?.backoff) {
+          if (outcome === "done") {
+            if (exec.backoff.lastRun !== run.id) {
+              streak += 1;
+              nextExec = {
+                ...exec,
+                backoff: { maxMs: exec.backoff.maxMs, streak, lastRun: run.id },
+              };
+            }
+          } else if (outcome === "acted" || outcome === "needs_you") {
+            streak = 0;
+            if (exec.backoff.streak || exec.backoff.lastRun) {
+              nextExec = { ...exec, backoff: { maxMs: exec.backoff.maxMs, streak: 0 } };
+            }
+          }
+        }
+        if (input.nextMs !== undefined) {
+          pacedNextRunAt = now + input.nextMs;
+        } else if (exec?.backoff && outcome === "done" && streak >= LOCAL_BACKOFF_AFTER) {
+          const t1 = computeNextRecurringTime(decoded.trigger, now);
+          const t2 = t1 !== null ? computeNextRecurringTime(decoded.trigger, t1) : null;
+          if (t1 !== null && t2 !== null) {
+            const baseGap = Math.max(t2 - t1, 60_000);
+            const gap = Math.min(
+              baseGap * 2 ** (streak - LOCAL_BACKOFF_AFTER + 1),
+              exec.backoff.maxMs,
+            );
+            pacedNextRunAt = Math.max(t1, now + gap);
+          }
+        }
+        if (nextExec !== undefined || pacedNextRunAt !== undefined) {
+          updateAutomation(db, {
+            projectId: automation.projectId,
+            automationId: automation.id,
+            patch: {
+              ...(nextExec ? { execution: nextExec } : {}),
+              ...(pacedNextRunAt !== undefined ? { nextRunAt: pacedNextRunAt } : {}),
+            },
+          });
+          if (pacedNextRunAt !== undefined) onScheduleChange?.();
+          publishAutomationChange(bb, automation.projectId, "automations-changed");
+        }
+      }
+      // A failed run's thread that came back to report did the run's work, so the run gets no retry, unless it
+      // reports that it failed (#1443). A skipped agent run, such as a plan limit's that a retry resumed, takes its
+      // report's outcome, so Review shows it (#2763).
       if (
         (run.status === "failed" &&
           input.outcome !== "failed" &&
@@ -1034,7 +1235,10 @@ export function createAutomationService(args: {
           REVIEW_SIGNAL_PROJECT,
           "automation-runs-changed",
         );
-      return { reported: true };
+      return {
+        reported: true,
+        ...(pacedNextRunAt !== undefined ? { nextRunAt: pacedNextRunAt } : {}),
+      };
     },
 
     linkThread(input) {

@@ -1056,6 +1056,52 @@
   animation-play-state: paused;
 }
 
+/* The first agent's count-off (useFirstAgent.ts): a thin ring draws once around the send button, then the prompt
+ * sends itself. While the thread is being created, a short arc circles instead. */
+@property --room-send-ring {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@keyframes room-send-ring {
+  to {
+    --room-send-ring: 360deg;
+  }
+}
+
+[data-first-agent-countdown] [data-promptbox-submit-action] {
+  position: relative;
+}
+
+[data-first-agent-countdown] [data-promptbox-submit-action]::after {
+  content: "";
+  position: absolute;
+  inset: -4.5px;
+  padding: 1.5px;
+  border-radius: inherit;
+  pointer-events: none;
+  background: conic-gradient(
+    var(--primary) var(--room-send-ring),
+    color-mix(in oklab, var(--primary) 18%, transparent) 0
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: room-send-ring var(--room-send-ring-duration, 3s) linear forwards;
+}
+
+[data-first-agent-countdown="sending"] [data-promptbox-submit-action]::after {
+  background: conic-gradient(
+    from var(--room-send-ring),
+    var(--primary) 25%,
+    color-mix(in oklab, var(--primary) 18%, transparent) 0
+  );
+  animation: room-send-ring 0.9s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .room-hero-chip {
     animation: none;
@@ -1066,6 +1112,12 @@
   .room-hero-progress-fill {
     animation: none;
     transform: scaleX(1);
+  }
+
+  /* A full, still ring: the count-off still runs, it just isn't drawn. */
+  [data-first-agent-countdown] [data-promptbox-submit-action]::after {
+    --room-send-ring: 360deg;
+    animation: none;
   }
 }
 

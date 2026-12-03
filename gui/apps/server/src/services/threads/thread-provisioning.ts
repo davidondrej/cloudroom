@@ -23,6 +23,7 @@ import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
 import {
   appendClientTurnEvent,
   appendPreparedClientTurnRequestedEventWithNotificationInTransaction,
+  appendThreadProvisioningEvent,
   buildCwdBranchEntries,
   createClientTurnRequestId,
 } from "./thread-events.js";
@@ -208,6 +209,23 @@ async function startThreadIfEnvironmentReady(
         { threadId: args.thread.id },
         "Seed-without-run thread was no longer starting; idle settle skipped",
       );
+    } else if (args.context.state.provisionEventSequence !== null) {
+      // No thread start will close the row this setup opened, so the timeline would call it interrupted (#3322).
+      // Best effort: a failed write leaves that row as before and must not fail the settled thread.
+      try {
+        appendThreadProvisioningEvent(deps, {
+          threadId: args.thread.id,
+          environmentId: args.environment.id,
+          provisioningId: args.context.state.provisioningId,
+          status: "completed",
+          entries: [],
+        });
+      } catch (error) {
+        deps.logger.warn(
+          { threadId: args.thread.id, ...runtimeErrorLogFields(deps.config, error) },
+          "Failed to close the provisioning row of a thread settled without a run",
+        );
+      }
     }
     return;
   }

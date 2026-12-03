@@ -23,6 +23,7 @@ import {
   dimInactiveSplitsAtom,
   maximizedPaneIdAtom,
   splitLayoutAtom,
+  warmDirectorThreadAtom,
 } from "@/lib/split-layout/atoms";
 import { wsManager } from "@/lib/ws";
 import {
@@ -2343,5 +2344,71 @@ describe("SplitThreadArea", () => {
     expect(screen.queryByTestId("pane-thr-1")).toBeNull();
     expect(screen.getByTestId("pane-thr-2").style.display).toBe("none");
     expect(screen.getByTestId("pane-thr-5").style.display).toBe("");
+  });
+
+  it("pins the warmed Director thread outside the 4-thread LRU and drops it cleanly when unpinned", async () => {
+    function NavHarness() {
+      const navigate = useNavigate();
+      return (
+        <>
+          <SplitThreadArea />
+          {["thr-2", "thr-3", "thr-4", "thr-5", "thr-dir"].map((id) => (
+            <button
+              key={id}
+              type="button"
+              data-testid={`go-${id}`}
+              onClick={() => navigate(threadPath(id))}
+            >
+              {id}
+            </button>
+          ))}
+        </>
+      );
+    }
+    const store = createStore();
+    store.set(warmDirectorThreadAtom, {
+      projectId: PERSONAL_PROJECT_ID,
+      threadId: "thr-dir",
+    });
+    render(
+      <TooltipProvider delayDuration={0}>
+        <JotaiProvider store={store}>
+          <QueryClientProvider client={queryClient}>
+            <MemoryRouter initialEntries={[threadPath("thr-1")]}>
+              <NavHarness />
+            </MemoryRouter>
+          </QueryClientProvider>
+        </JotaiProvider>
+      </TooltipProvider>,
+    );
+
+    expect(await screen.findByTestId("pane-thr-1")).toBeTruthy();
+    expect(screen.getByTestId("pane-thr-dir").style.display).toBe("none");
+
+    for (const id of ["thr-2", "thr-3", "thr-4", "thr-5"]) {
+      fireEvent.click(screen.getByTestId(`go-${id}`));
+      expect(await screen.findByTestId(`pane-${id}`)).toBeTruthy();
+    }
+
+    expect(screen.queryByTestId("pane-thr-1")).toBeNull();
+    expect(screen.getByTestId("pane-thr-dir").style.display).toBe("none");
+
+    fireEvent.click(screen.getByTestId("go-thr-dir"));
+    expect((await screen.findByTestId("pane-thr-dir")).style.display).toBe("");
+    for (const id of ["thr-2", "thr-3", "thr-4", "thr-5"]) {
+      expect(screen.getByTestId(`pane-${id}`).style.display).toBe("none");
+    }
+
+    fireEvent.click(screen.getByTestId("go-thr-5"));
+    expect((await screen.findByTestId("pane-thr-5")).style.display).toBe("");
+    act(() => {
+      store.set(warmDirectorThreadAtom, null);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("pane-thr-dir")).toBeNull();
+    });
+    for (const id of ["thr-2", "thr-3", "thr-4"]) {
+      expect(screen.getByTestId(`pane-${id}`).style.display).toBe("none");
+    }
   });
 });

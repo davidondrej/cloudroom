@@ -55,3 +55,12 @@ export function isLocalOnlyUrl(url: string): boolean {
     return false;
   }
 }
+
+/** `room-cli preview` links (`p3000-1a2b3c4d.localhost`) open only on the paired computer (#141). */
+export function isCloudPreviewUrl(url: string): boolean {
+  try {
+    return /^p\d+-[0-9a-f]{8}\.localhost$/u.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}

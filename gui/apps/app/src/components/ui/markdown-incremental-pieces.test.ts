@@ -20,6 +20,7 @@ import {
   createMarkdownPieceCache,
   findMarkdownPieceCandidates,
   resolveMarkdownPieces,
+  seedMarkdownPieceCache,
   type MarkdownPieceCache,
   type MarkdownPieceRenderConfig,
 } from "./markdown-incremental-pieces";
@@ -301,8 +302,7 @@ const FUZZ_BLOCKS: readonly string[] = [
 
 describe("remarkDirective", () => {
   it("bounds container nesting to avoid quadratic parsing", () => {
-    const body =
-      ":::note\n".repeat(2048) + "text\n" + ":::\n".repeat(2048);
+    const body = ":::note\n".repeat(2048) + "text\n" + ":::\n".repeat(2048);
     const result = renderWholeDocument(body);
     expect(result.html).toContain("text");
     expect(result.html).toContain(":::note");
@@ -326,6 +326,14 @@ describe("findMarkdownPieceCandidates", () => {
   it("keeps loose list items together and treats only spaces and tabs as blank", () => {
     expect(findMarkdownPieceCandidates("- a\n\n- b\n\nc")).toEqual([10]);
     expect(findMarkdownPieceCandidates("a\n\u00a0\nb\r\n\r\nc")).toEqual([9]);
+  });
+
+  it("does not close a math block on an embedded carriage return or Unicode line separator", () => {
+    for (const sep of ["\r", "\u2028", "\u2029"]) {
+      expect(findMarkdownPieceCandidates(`$$x\na${sep}b$$\n\nNext`)).toEqual(
+        [],
+      );
+    }
   });
 });
 
@@ -513,6 +521,126 @@ describe("resolveMarkdownPieces", () => {
     );
     expect(cache.latchedWholeDocumentPrefix).toBeNull();
     expect(before.children).toHaveLength(3);
+  });
+
+  it("annotates document-wide image offsets across incremental pieces and global-ref documents", () => {
+    const cache = createMarkdownPieceCache();
+    const intro = "Intro.\n\n";
+    const imgBlock = "![pic](https://example.com/a.png)\n\n";
+    resolveMarkdownPieces(cache, config, intro);
+    const incremental = resolveMarkdownPieces(
+      cache,
+      config,
+      `${intro}${imgBlock}`,
+    );
+    const incrementalImg = findMarkdownElement(incremental.children, "img");
+    expect(
+      (incrementalImg?.props as Record<string, unknown>)[
+        "data-markdown-image-offset"
+      ],
+    ).toBe(intro.length);
+
+    const withRef = `${intro}${imgBlock}[ref]: https://example.com\n\nUse [ref].`;
+    const whole = resolveMarkdownPieces(cache, config, withRef);
+    const wholeImg = findMarkdownElement(whole.children, "img");
+    expect(
+      (wholeImg?.props as Record<string, unknown>)[
+        "data-markdown-image-offset"
+      ],
+    ).toBe(intro.length);
+  });
+
+  it("annotates document-wide offsets on images synthesized by a remark transform", () => {
+    const remarkSynthesizeImage = () => (tree: Root) => {
+      for (const child of tree.children) {
+        if (
+          child.type === "paragraph" &&
+          child.children[0]?.type === "text" &&
+          child.children[0].value === "GEN_IMG"
+        ) {
+          child.children = [
+            {
+              type: "image",
+              url: "https://example.com/gen.png",
+              alt: "generated",
+              position: child.children[0].position,
+            },
+          ];
+        }
+      }
+    };
+    const transformConfig: MarkdownPieceRenderConfig = {
+      ...config,
+      remarkPlugins: [...config.remarkPlugins, remarkSynthesizeImage],
+    };
+    const cache = createMarkdownPieceCache();
+    const intro = "Intro.\n\n";
+    resolveMarkdownPieces(cache, transformConfig, intro);
+    const result = resolveMarkdownPieces(
+      cache,
+      transformConfig,
+      `${intro}GEN_IMG`,
+    );
+    const img = findMarkdownElement(result.children, "img");
+    expect(
+      (img?.props as Record<string, unknown>)["data-markdown-image-offset"],
+    ).toBe(intro.length);
+  });
+
+  it("handles a long document with an image and reference-like text in linear time", () => {
+    const paragraphs = Array.from(
+      { length: 2_500 },
+      (_, i) => `Paragraph ${i} with ]: and [^ text.`,
+    ).join("\n\n");
+    const body = `${paragraphs}\n\n![pic](https://example.com/a.png)`;
+    const result = resolveMarkdownPieces(
+      createMarkdownPieceCache(),
+      config,
+      body,
+    );
+    const img = findMarkdownElement(result.children, "img");
+    expect(
+      (img?.props as Record<string, unknown>)["data-markdown-image-offset"],
+    ).toBe(paragraphs.length + 2);
+  }, 5_000);
+
+  it("reuses a seeded cache entry immediately and refreshes it when the body grows", () => {
+    const sourceCache = createMarkdownPieceCache();
+    const initial = "Intro.\n\n";
+    resolveMarkdownPieces(sourceCache, config, initial);
+    const seededEntry = sourceCache.entries[0]!;
+
+    const recorded: string[] = [];
+    const recordingConfig = createRecordingConfig(recorded);
+    const freshCache = createMarkdownPieceCache();
+    seedMarkdownPieceCache(freshCache, recordingConfig, initial, seededEntry);
+
+    const hit = resolveMarkdownPieces(freshCache, recordingConfig, initial);
+    expect(recorded).toEqual([]);
+    expect(hit.children).toBe(seededEntry.children);
+
+    const grown = resolveMarkdownPieces(
+      freshCache,
+      recordingConfig,
+      `${initial}Next.`,
+    );
+    expect(recorded).toEqual(["Next."]);
+    expect(grown.children[0]).not.toBe(seededEntry.children[0]);
+    expect(describeMarkdownChildren(grown.children, grown.mounts)).toEqual(
+      renderWholeDocument(`${initial}Next.`),
+    );
+
+    const refSourceCache = createMarkdownPieceCache();
+    const refBody = "See [docs].\n\n[docs]: https://example.com\n\n";
+    resolveMarkdownPieces(refSourceCache, config, refBody);
+    const refCache = createMarkdownPieceCache();
+    seedMarkdownPieceCache(
+      refCache,
+      config,
+      refBody,
+      refSourceCache.entries[0]!,
+    );
+    expect(refCache.latchedWholeDocumentPrefix).toBe(refBody);
   });
 
   it("matches a single document for every prefix of seeded block sequences", () => {

@@ -10,7 +10,7 @@ import {
   type WorkflowSettings,
 } from "./contract.js";
 import { WorkflowEngine } from "./engine.js";
-import { WORKFLOW_MIGRATIONS, WorkflowStore } from "./store.js";
+import { WORKFLOW_MIGRATIONS, WorkflowStore, adoptV175MigrationHistory } from "./store.js";
 
 const runToolSchema = z
   .object({
@@ -30,6 +30,7 @@ const toolErr = (msg: string): PluginAgentToolResult => ({ content: [{ type: "te
 export default async function registerWorkflowsPlugin(api: RoomPluginApi) {
   const settingsHandle = api.settings.define(SETTING_DESCRIPTORS);
   const db = api.storage.database();
+  adoptV175MigrationHistory(db);
   api.storage.migrate(db, [...WORKFLOW_MIGRATIONS]);
 
   let initial: WorkflowSettings = DEFAULT_SETTINGS;

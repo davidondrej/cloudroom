@@ -107,6 +107,15 @@ impl Journal {
             .mode(0o600)
             .open(directory.join("lock"))?;
         // Its own kind: a restart's new Core waits while the old one still exits (#1968).
+        // Tests run in parallel and fork children, which hold a copy of a just-dropped lock until they exec.
+        #[cfg(test)]
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        #[cfg(test)]
+        while matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         lock.try_lock().map_err(|error| match error {
             fs::TryLockError::WouldBlock => {
                 io::Error::new(io::ErrorKind::WouldBlock, "state directory already in use")

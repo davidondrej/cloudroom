@@ -28,6 +28,8 @@ import {
   cloudroom,
   isCloudThread,
 } from "../cloudroom/commands.js";
+import { telemetryErrorCode } from "../cloudroom/protocol.js";
+import { scrub } from "../cloudroom/setup-telemetry.js";
 import { teleportBlocked } from "../cloudroom/store.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import { storeAttachment } from "../projects/attachments.js";
@@ -86,29 +88,77 @@ export async function switchThreadHarness(
   target: HarnessSwitch,
   options: { resend?: boolean } = {},
 ): Promise<HarnessSwitchResend | null> {
-  const replyBy = Date.now() + RESEND_REPLY_WITHIN_MS;
-  const run: SwitchRun = { cloud: false, switched: false, late: false };
+  const startedAt = Date.now();
+  const initial = getThread(deps.db, threadId);
+  const execution = initial && isCloudThread(initial) ? cloudExecution(deps, threadId) : "local";
+  const fromProvider = initial?.providerId ?? "unknown";
+  const replyBy = startedAt + RESEND_REPLY_WITHIN_MS;
+  const run: SwitchRun = { cloud: false, switched: false, late: false, step: "validate" };
+  const record = (
+    outcome: "ok" | "failed",
+    info: { step?: string | null; code?: string | null; error?: unknown } = {},
+  ) => {
+    const ms = Math.max(0, Date.now() - startedAt);
+    const message = info.error instanceof Error ? info.error.message : info.error ? String(info.error) : null;
+    if (outcome === "ok") {
+      deps.logger.info({ threadId, execution, from: fromProvider, to: target.providerId, resend: options.resend === true, ms }, "Thread harness switched");
+    } else {
+      deps.logger.warn({ threadId, execution, from: fromProvider, to: target.providerId, resend: options.resend === true, step: info.step, code: info.code, ms, err: info.error }, "Thread harness switch failed");
+    }
+    deps.telemetry.capture({
+      name: "harness_switched",
+      properties: {
+        execution,
+        from: fromProvider,
+        to: target.providerId,
+        resend: options.resend === true,
+        outcome,
+        in_session: false,
+        step: outcome === "failed" ? (info.step ?? null) : null,
+        code: outcome === "failed" ? (info.code ?? null) : null,
+        ms,
+        error_message: outcome === "failed" ? scrub(message) : null,
+      },
+    });
+  };
   const work = switchThenResend(deps, threadId, target, options, replyBy, run);
   let timer: NodeJS.Timeout | undefined;
-  const result = await Promise.race([
-    work,
-    new Promise<"late">((resolve) => {
-      timer = setTimeout(resolve, replyBy - Date.now(), "late");
-    }),
-  ]).finally(() => clearTimeout(timer));
-  if (result !== "late") return result;
-  // Cloud's switch can't be cancelled midway, and a finished switch without resend is done.
-  if (run.cloud || (run.switched && !options.resend)) return work;
-  const status = run.switched
-    ? getThread(deps.db, threadId)?.status
-    : undefined;
-  if (status !== undefined && status !== "idle" && status !== "error") {
-    return { delivery: "starting" };
+  try {
+    const raced = await Promise.race([
+      work,
+      new Promise<"late">((resolve) => {
+        timer = setTimeout(resolve, replyBy - Date.now(), "late");
+      }),
+    ]).finally(() => clearTimeout(timer));
+    let result: HarnessSwitchResend | null;
+    if (raced !== "late") {
+      result = raced;
+    } else if (run.cloud || (run.switched && !options.resend)) {
+      // Cloud's switch can't be cancelled midway, and a finished switch without resend is done.
+      result = await work;
+    } else {
+      const status = run.switched ? getThread(deps.db, threadId)?.status : undefined;
+      if (status !== undefined && status !== "idle" && status !== "error") {
+        void work.catch(() => {});
+        result = { delivery: "starting" };
+      } else {
+        // Whatever hasn't switched or sent yet now never will, so the answer stays true.
+        run.late = true;
+        void work.catch(() => {});
+        if (!run.switched) throw switchTimeout();
+        result = { delivery: "failed", error: "it took too long" };
+      }
+    }
+    if (result?.delivery === "failed") {
+      record("failed", { step: "resend", code: "resend_failed", error: result.error });
+    } else {
+      record("ok");
+    }
+    return result;
+  } catch (error) {
+    record("failed", { step: run.step, code: telemetryErrorCode(error), error });
+    throw error;
   }
-  // Whatever hasn't switched or sent yet now never will, so the answer stays true.
-  run.late = true;
-  if (run.switched) return { delivery: "failed", error: "it took too long" };
-  throw switchTimeout();
 }
 
 /** Once `late`, the reply went out; the work still running must neither switch nor send. */
@@ -116,6 +166,7 @@ interface SwitchRun {
   cloud: boolean;
   switched: boolean;
   late: boolean;
+  step: string;
 }
 
 function switchTimeout(): ApiError {
@@ -187,15 +238,18 @@ async function switchThenResend(
         thread,
         { ...target, reasoningLevel: target.reasoningLevel ?? null },
         prepare,
+        (step) => { run.step = step; },
       );
       return thread;
     }
+    run.step = "override";
     const resolveOverride = await resolveHarnessSwitchOverride(
       deps,
       thread,
       target,
     );
     if (run.late) throw switchTimeout();
+    run.step = "validate";
     requireReady(deps, thread, target);
     const environment = thread.environmentId
       ? getEnvironment(deps.db, thread.environmentId)
@@ -204,6 +258,7 @@ async function switchThenResend(
     // even mid-turn: a failed turn can leave the host running one, which refuses the new agent (#856).
     // An unstarted idle fresh side chat never launched a provider process, so it skips the stop round-trip.
     if (!(unstartedLocalFork && thread.status === "idle")) {
+      run.step = "stop";
       await stopThreadForCurrentState(deps, thread, environment ?? null, {
         releaseMidTurn: true,
       }).catch((error: unknown) => {
@@ -214,6 +269,7 @@ async function switchThenResend(
         );
       });
     }
+    run.step = "save";
     // Read once the stop has saved the old agent's last reply: one read for the seed and the inherited effort (#2692).
     const history = historyRows(deps, thread);
     const override = resolveOverride(lastTurnReasoningLevel(history));
@@ -232,18 +288,9 @@ async function switchThenResend(
   deps.hub.notifyThread(threadId, ["events-appended", "execution-options-changed"], {
     projectId: from.projectId,
   });
-  deps.telemetry.capture({
-    name: "harness_switched",
-    properties: {
-      execution: isCloudThread(from) ? cloudExecution(deps, threadId) : "local",
-      from: from.providerId,
-      to: target.providerId,
-      resend: options.resend === true,
-    },
-  });
-  return options.resend
-    ? resendAfterSwitch(deps, threadId, replyBy, () => run.late)
-    : null;
+  if (!options.resend) return null;
+  run.step = "resend";
+  return resendAfterSwitch(deps, threadId, replyBy, () => run.late);
 }
 
 /** An agent that can't build its launch options (say Cloudroom Agent, signed out) says why before the current one stops. */

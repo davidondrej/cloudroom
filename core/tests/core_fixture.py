@@ -115,7 +115,7 @@ def codex():
                     Path("crash-ready").touch()
                     while not Path("release-crash").exists():
                         time.sleep(.01)
-                    os._exit(1)
+                    os.kill(os.getpid(), signal.SIGSEGV)  # A native crash, like Codex's signal 11 (#2360).
                 if text in ("reject", "late-reject"):
                     if text == "late-reject":
                         Path("reject-ready").touch()
@@ -1591,6 +1591,8 @@ for line in sys.stdin:
         self.wait(lambda: self.status()["receipts"]["pending"]["state"] == "completed", "agent crash recovery")
         self.ready()
         self.assertEqual(self.status()["receipts"]["crash"]["state"], "unknown_after_restart")
+        # #2360: the lost turn names its agent and the diagnostic that holds its stderr, even after the recovery.
+        self.assertRegex(self.status()["receipts"]["crash"]["error"], r"^Codex: harness \D+ \(signal 11; diagnostic \S+\)$")
         (self.repo / "release-crash").unlink(); (self.repo / "crash-ready").unlink()
         self.prompt("crash2", "crash")
         self.wait(lambda: (self.repo / "crash-ready").exists(), "second crash gate")
@@ -1598,6 +1600,7 @@ for line in sys.stdin:
         (self.repo / "reject-resume").touch(); (self.repo / "release-crash").touch()
         self.wait(lambda: self.status()["state"] == "process_lost", "failed resume")
         self.wait(lambda: self.status()["receipts"]["unrun"]["state"] == "failed", "failed pending receipt")
+        self.assertRegex(self.status()["receipts"]["unrun"]["error"], r"^Native resume failed.* \(after Codex: harness \D+ \(signal 11; diagnostic \S+\)\)$")
         launches = len([r for r in self.service.records("cr_seed") if r["kind"] == "harness" and r["data"]["pid"] is not None])
         time.sleep(.5)
         self.assertEqual(len([r for r in self.service.records("cr_seed") if r["kind"] == "harness" and r["data"]["pid"] is not None]), launches)

@@ -46,6 +46,8 @@ import { requireHostDataDir, saveChatFileCopyForThread } from "../threads/thread
 import { cloudroom } from "./commands.js";
 import { RECORD_VALUES, values, type CloudroomClient } from "./client.js";
 import { clonePlace, projectRepository, remoteKey, SKIPPED } from "./project-copy.js";
+import { telemetryErrorCode } from "./protocol.js";
+import { scrub } from "./setup-telemetry.js";
 import { claudeTranscriptThrough, cloudForkPoint, FORK_HARNESSES, isFiles, localCheckpoint, sourceCode } from "./fork.js";
 import { binding, localTeleports, teleportProgress } from "./store.js";
 
@@ -93,6 +95,9 @@ export const teleportingToLocal = (threadId: string) => localTeleports.has(threa
 
 export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<{ conflicts: number }> {
   if (localTeleports.has(threadId)) throw new ApiError(409, "teleport_in_progress", "Teleport to Local is already running.");
+  const startedAt = Date.now();
+  const provider = getThread(deps.db, threadId)?.providerId ?? "unknown";
+  let stage = "preflight";
   const step = (value?: TeleportLocalStep) => {
     if (value) localTeleports.set(threadId, value);
     else localTeleports.delete(threadId);
@@ -100,7 +105,24 @@ export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<
   };
   step("stopping");
   try {
-    return await run(deps, threadId, step);
+    const result = await run(deps, threadId, step, (next) => { stage = next; });
+    const ms = Math.max(0, Date.now() - startedAt);
+    deps.logger.info({ threadId, direction: "to_local", provider, ms, conflicts: result.conflicts }, "Teleport to Local completed");
+    deps.telemetry.capture({
+      name: "teleport",
+      properties: { direction: "to_local", provider, outcome: "ok", step: null, code: null, ms, conflicts: result.conflicts, error_message: null },
+    });
+    return result;
+  } catch (error) {
+    const ms = Math.max(0, Date.now() - startedAt);
+    const code = telemetryErrorCode(error);
+    const message = error instanceof Error ? error.message : String(error);
+    deps.logger.warn({ threadId, direction: "to_local", provider, step: stage, code, ms, err: error }, "Teleport to Local failed");
+    deps.telemetry.capture({
+      name: "teleport",
+      properties: { direction: "to_local", provider, outcome: "failed", step: stage, code, ms, error_message: scrub(message) },
+    });
+    throw error;
   } finally {
     // A Teleport that didn't land lets go of Core's freeze at once, instead of after its 5 minutes (#237).
     const frozen = freezes.get(threadId);
@@ -112,7 +134,7 @@ export async function teleportToLocal(deps: AppDeps, threadId: string): Promise<
 
 const freezes = new Map<string, NonNullable<Awaited<ReturnType<ReturnType<typeof cloudroom>["freezeForTeleport"]>>>>();
 
-async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalStep) => void): Promise<{ conflicts: number }> {
+async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalStep) => void, onStage: (stage: string) => void): Promise<{ conflicts: number }> {
   const thread = getThread(deps.db, threadId);
   const saved = binding(deps.db, threadId);
   const harness = thread?.providerId as Harness | undefined;
@@ -133,12 +155,15 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   const environment = await localEnvironment(deps, thread);
   const client = await cloudroom(deps).teleportClient(threadId, "teleport_local");
   // Other computers' sends wait until this lands (Core's freeze, #237); every message Core queued must be here first.
+  onStage("freeze");
   const frozen = await cloudroom(deps).freezeForTeleport(threadId, client, saved.sessionId);
   if (frozen) freezes.set(threadId, frozen);
   await frozen?.check();
 
+  onStage("stop");
   await cloudroom(deps).control(threadId, "stop");
   await waitUntilStopped(client, saved.sessionId);
+  onStage("download");
   step("downloading");
 
   const vmPath = (await vm(client, findNative(harness, nativeId))).toString().trim();
@@ -155,6 +180,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     cloudChanges(client, cloud.path, history, thread.createdAt, allowed, place?.repository),
     downloadEach(client, lineage, allowed),
   ]);
+  onStage("copy");
   step("copying");
   if (harness === "acp-cursor" || harness === "acp-opencode" || harness === "acp-antigravity") await vm(client, `rm -f ${quote(vmPath)}`).catch(() => {});
   // A parent file that differs on the Mac is set aside, unless another Local thread is still using it.
@@ -173,6 +199,7 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   const kept = await applyChanges(environment.path, changes.archive, aside, changes.base, changes.top ? place?.top : undefined, changes.older);
   // The freeze still holds and nothing new was queued, so nothing sent meanwhile is lost.
   await frozen?.check();
+  onStage("switch");
   step("switching");
 
   const queued = cloudroom(deps).queue(threadId);

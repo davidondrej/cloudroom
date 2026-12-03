@@ -117,8 +117,16 @@ def report(d, state, stage):
     cli("loop", "scan-progress", "--data=" + json.dumps(data))
 
 
+def prompt_file(state):
+    """The reader prompt spawn saved: a scan's own (SCAN_READER_PROMPT) or this folder's reader.md. The app stages skills
+    in a folder that moves across its restarts and updates: a saved path gone since is the same skill's file here (#3494)."""
+    path = state.get("prompt") or os.path.join(HERE, "reader.md")
+    here = os.path.join(os.path.dirname(HERE), os.path.basename(os.path.dirname(path)), os.path.basename(path))
+    return here if not os.path.isfile(path) and os.path.isfile(here) else path
+
+
 def start(d, state, n):
-    prompt = open(state.get("prompt") or os.path.join(HERE, "reader.md"), encoding="utf-8").read() + open(os.path.join(d, "slices", f"slice-{n}.txt"), encoding="utf-8").read()
+    prompt = open(prompt_file(state), encoding="utf-8").read() + open(os.path.join(d, "slices", f"slice-{n}.txt"), encoding="utf-8").read()
     prompt = prompt.replace("\0", " ")  # a chat's NUL byte would stop the launch: process arguments can't hold one (#2569)
     prompt_args = ["--prompt", prompt]
     if WIN:  # too long for ROOM_CLI_ARGV (32K); room-cli reads the file back as UTF-8

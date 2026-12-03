@@ -81,8 +81,13 @@ const LARGE_CLAUDE_CONTEXT_MODELS = new Set([
   "claude-fable-5",
   "claude-fable-5-1",
   "claude-fable-5-2",
+  "claude-haiku-5-5",
   "claude-mythos-5",
   "claude-mythos-5-1",
+  "claude-mythos-5-2",
+  "claude-opus-4-7",
+  "claude-opus-4-8",
+  "claude-opus-5",
   "claude-opus-5-5",
   "claude-sonnet-5-5",
   "fable",
@@ -404,7 +409,7 @@ function stripClaudeModelSuffixes(model: string): string {
   return model.replace(/\[1m\]$/u, "").replace(/-\d{8}$/u, "");
 }
 
-function modelMatchesSelection(
+export function modelMatchesSelection(
   reportedModel: string,
   selectedModel: string,
 ): boolean {
@@ -474,16 +479,24 @@ function extractModelContextWindow(
   return largestContextWindow;
 }
 
-export function resolveClaudeModelContextWindowHint(
-  selectedModel: string,
-): number | null {
-  const normalized = selectedModel.replace(/-\d{8}$/u, "");
+export function resolveLargeClaudeContextWindow(model: string): number | null {
+  const normalized = model.replace(/-\d{8}$/u, "");
   if (
-    selectedModel.endsWith("[1m]") ||
-    LARGE_CLAUDE_CONTEXT_MODELS.has(selectedModel) ||
+    model.endsWith("[1m]") ||
+    LARGE_CLAUDE_CONTEXT_MODELS.has(model) ||
     LARGE_CLAUDE_CONTEXT_MODELS.has(normalized)
   ) {
     return LARGE_CLAUDE_CONTEXT_WINDOW;
+  }
+  return null;
+}
+
+export function resolveClaudeModelContextWindowHint(
+  selectedModel: string,
+): number | null {
+  const largeWindow = resolveLargeClaudeContextWindow(selectedModel);
+  if (largeWindow !== null) {
+    return largeWindow;
   }
   if (selectedModel === "default") {
     return null;

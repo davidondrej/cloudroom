@@ -1,4 +1,5 @@
 import { useState, useSyncExternalStore } from "react";
+import { Link } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
@@ -25,13 +26,18 @@ import {
   runAppUpdateCheck,
   subscribeAppUpdateCheck,
 } from "./app-update-check-store";
+import { getSettingsSectionRoutePath } from "./settings-sections";
 
-const ABOUT_LINKS = [
+type AboutLink =
+  | { label: string; href: string }
+  | { label: string; to: string };
+
+const ABOUT_LINKS: readonly AboutLink[] = [
   { label: "cloudroom.dev", href: "https://www.cloudroom.dev" },
-  { label: "Changelog", href: "https://www.cloudroom.dev/changelog" },
+  { label: "Changelog", to: getSettingsSectionRoutePath("changelog") },
   { label: "GitHub", href: "https://github.com/davidondrej/cloudroom" },
   { label: "Built on BB", href: "https://github.com/get-bb/bb" },
-] as const;
+];
 
 function shortVersion(version: string): string {
   return /^v?\d+(?:\.\d+)*/.exec(version)?.[0] ?? version;
@@ -224,20 +230,29 @@ export function AboutSettingsSection() {
 
         <SettingsRow className="flex-wrap gap-x-2 gap-y-1 text-xs text-muted-foreground">
           {ABOUT_LINKS.map((link, index) => (
-            <span key={link.href} className="inline-flex items-center gap-2">
+            <span key={link.label} className="inline-flex items-center gap-2">
               {index > 0 ? <span aria-hidden>·</span> : null}
-              <a
-                href={link.href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="rounded-sm hover:text-foreground hover:underline hover:underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                onClick={(event) => {
-                  event.preventDefault();
-                  openUrlInExternalBrowser(link.href);
-                }}
-              >
-                {link.label}
-              </a>
+              {"to" in link ? (
+                <Link
+                  to={link.to}
+                  className="rounded-sm hover:text-foreground hover:underline hover:underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  {link.label}
+                </Link>
+              ) : (
+                <a
+                  href={link.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-sm hover:text-foreground hover:underline hover:underline-offset-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    openUrlInExternalBrowser(link.href);
+                  }}
+                >
+                  {link.label}
+                </a>
+              )}
             </span>
           ))}
         </SettingsRow>

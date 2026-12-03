@@ -42,6 +42,10 @@ export type CloudAutomation = {
   priority?: number;
   /** API keys and `.env` its runs get (ADR 0342); null for all. Missing until the website's 0103 update. */
   secrets?: string[] | null;
+  /** Opt-in git change gate (--if-changed, ADR 20261203-111112): true (default branch) or branch name. */
+  if_changed?: string | true | null;
+  /** Opt-in quiet-streak backoff (--backoff, ADR 20261203-111112). */
+  backoff?: { max_ms: number; streak: number } | null;
 };
 export type CloudAutomationChanges = {
   prompt?: string;

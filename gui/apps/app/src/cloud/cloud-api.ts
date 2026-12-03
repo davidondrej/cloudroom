@@ -89,6 +89,10 @@ export interface CloudApi {
     body: Record<string, unknown>,
   ): Promise<T>;
   gpu<T = Record<string, unknown>>(body: Record<string, unknown>): Promise<T>;
+  antigravity(
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>>;
   stop(threadId: string): Promise<void>;
   archive(
     threadId: string,
@@ -226,6 +230,13 @@ export const cloudApi: CloudApi = {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(body),
+    }),
+  antigravity: (body, signal) =>
+    request<Record<string, unknown>>("antigravity", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
     }),
   stop: async (threadId) => void (await post(threadId, { action: "stop" })),
   archive: (threadId, includeLive = true) =>

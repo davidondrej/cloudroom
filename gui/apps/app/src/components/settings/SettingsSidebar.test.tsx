@@ -13,6 +13,7 @@ import {
 import { SettingsSidebarContent } from "./SettingsSidebar";
 
 const pluginEntries = [
+  "accounts",
   "cloudroom-guide",
   "connect",
   "custom-instructions",
@@ -113,10 +114,10 @@ describe("SettingsSidebarContent navigation", () => {
     renderSidebar({ activeSection: "browser" });
     expect(currentRow()).toEqual(["General"]);
     cleanup();
-    renderSidebar({ activeSection: null, activePluginId: "provider-codex" });
+    renderSidebar({ activeSection: null, activePluginId: "accounts" });
     expect(currentRow()).toEqual(["Agents"]);
     cleanup();
-    renderSidebar({ activeSection: "command-guard" });
+    renderSidebar({ activeSection: "limits" });
     expect(currentRow()).toEqual(["Agents"]);
   });
 

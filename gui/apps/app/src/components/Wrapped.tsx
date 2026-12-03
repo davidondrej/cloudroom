@@ -11,6 +11,7 @@ import cloudUrl from "../../../../assets/room-cloud.png";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { getLocalStorage } from "@/lib/browser-storage";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
+import { wsManager } from "@/lib/ws";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import {
   drawWrappedCard,
@@ -52,6 +53,13 @@ const answerAtom = atom(null, (_get, set, answer: { month: string; open: boolean
   if (answer.open) set(openAtom, true);
 });
 let viewed = "";
+
+/** Resolves when the app is connected to its server: now, or on its next reconnect. */
+const connected = (signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+  if (wsManager.getConnectionState() === "connected") return resolve();
+  const off = wsManager.onConnected(() => { off(); resolve(); });
+  signal.addEventListener("abort", () => { off(); reject(signal.reason); }, { once: true });
+});
 
 /** On Jan 1st (all of January), default to the full year that just ended, with December as the secondary toggle. */
 function currentPeriods(now = new Date()): { primary: string; secondary: string | null } {
@@ -481,8 +489,14 @@ export function Wrapped() {
 
   const stored = useMemo(() => saved(month), [month]);
   const fetchPeriod = async (period: string, signal: AbortSignal): Promise<WrappedData> => {
-    // That period's own UTC offset: a clock change since then would shift every hour by one.
-    const response = await fetchWithAppSurface(`${PATH}?month=${period}&utcOffsetMinutes=${-wrappedMidMonth(period).getTimezoneOffset()}`, { signal });
+    // That period's own UTC offset: a clock change since then would shift every hour by one. The period's real end
+    // (the next month's or year's local midnight) tells the server when it is over, so its numbers can be kept (#3123).
+    const [year, index = 12] = period.split("-").map(Number) as [number, number?];
+    const url = `${PATH}?month=${period}&utcOffsetMinutes=${-wrappedMidMonth(period).getTimezoneOffset()}&monthEnd=${new Date(year, index, 1).getTime()}`;
+    // A load cut off by a dropped connection (Connect's relay answers 504 after 30 s) is asked again once,
+    // as soon as the app is connected again.
+    let response = await fetchWithAppSurface(url, { signal }).catch((error: unknown) => { if (signal.aborted) throw error; return null; });
+    if (response === null || response.status >= 502) { await connected(signal); response = await fetchWithAppSurface(url, { signal }); }
     if (!response.ok) throw new Error("Wrapped is unavailable.");
     const data = await response.json() as WrappedData;
     if (period === month) getLocalStorage()?.setItem(SAVED_KEY, JSON.stringify(data));

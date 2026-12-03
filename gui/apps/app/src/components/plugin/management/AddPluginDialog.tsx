@@ -68,19 +68,6 @@ export function addPluginInitialFromEntry(entry: {
   };
 }
 
-function catalogInstallDescription(
-  source: string,
-  publisherLabel: string,
-): string {
-  if (source.startsWith("builtin:")) {
-    return "Install this plugin, bundled with Cloudroom.";
-  }
-  if (source.startsWith("npm:")) {
-    return `Install this ${publisherLabel} plugin from its listed npm package.`;
-  }
-  return `Install this ${publisherLabel} plugin from its listed source repository.`;
-}
-
 interface AddPluginDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -139,6 +126,12 @@ function resolvedSourceRows(
       ...(source.registry === undefined
         ? []
         : [{ label: "registry", value: source.registry }]),
+      ...(source.resolvedVersion === undefined
+        ? []
+        : [{ label: "resolves to version", value: source.resolvedVersion }]),
+      ...(source.unresolvedReason === undefined
+        ? []
+        : [{ label: "not resolved", value: source.unresolvedReason }]),
     ];
   }
   return [
@@ -170,7 +163,7 @@ function resolvedSourceRows(
   ];
 }
 
-function ThirdPartySourceDisclosure({
+function ListedSourceDisclosure({
   plan,
   pending,
   error,
@@ -211,9 +204,23 @@ function ThirdPartySourceDisclosure({
   return (
     <div className="space-y-1.5 rounded-md border border-border bg-muted/30 px-3 py-2">
       <p className="text-2xs text-subtle-foreground">
-        Listed by{" "}
-        <span className="text-foreground">{plan.marketplaceDisplayName}</span>,
-        a third-party marketplace that Cloudroom does not review.
+        {plan.marketplace === CURATED_PLUGIN_MARKETPLACE_NAME ? (
+          <>
+            Listed in{" "}
+            <span className="text-foreground">
+              {plan.marketplaceDisplayName}
+            </span>
+            , where anyone can list a plugin. Cloudroom does not review it.
+          </>
+        ) : (
+          <>
+            Listed by{" "}
+            <span className="text-foreground">
+              {plan.marketplaceDisplayName}
+            </span>
+            , a third-party marketplace that Cloudroom does not review.
+          </>
+        )}
       </p>
       <dl className="space-y-0.5">
         <div className="flex gap-2">
@@ -262,12 +269,10 @@ function AddPluginDialogContent({
   const queryClient = useQueryClient();
   const [sourceText, setSourceText] = useState("");
   const request = buildRequest(initial, sourceText);
-  const thirdParty =
-    initial !== null &&
-    initial.marketplace !== CURATED_PLUGIN_MARKETPLACE_NAME &&
-    !initial.source.startsWith("builtin:");
+  // Only bundled plugins are reviewed. Every listed one shows its author and exact source, and installs pinned to it.
+  const listed = initial !== null && !initial.source.startsWith("builtin:");
   const planQuery = useCatalogInstallPlan(
-    thirdParty && initial !== null
+    listed && initial !== null
       ? { entryId: initial.entryId, marketplace: initial.marketplace }
       : null,
   );
@@ -280,7 +285,7 @@ function AddPluginDialogContent({
         ? installCatalogPlugin(fetch, {
             entryId: body.entryId,
             marketplace: body.marketplace,
-            ...(thirdParty && plan?.kind === "marketplace"
+            ...(plan?.kind === "marketplace" && !plan.official
               ? { confirmedSource: plan.resolvedSource }
               : {}),
           })
@@ -295,6 +300,8 @@ function AddPluginDialogContent({
     },
     onError: (error) => {
       const detail = pluginAdminErrorMessage(error);
+      // The listed source may have moved: show what it resolves to now, and let the person click Install again.
+      if (listed) void planQuery.refetch();
       if (initial === null) {
         appToast.error("Plugin installation failed", { description: detail });
         return;
@@ -317,12 +324,9 @@ function AddPluginDialogContent({
         <DialogDescription>
           {initial === null
             ? "Install from npm, a Git repository, or a local path."
-            : thirdParty
+            : listed
               ? "Install this plugin from the source its marketplace lists."
-              : catalogInstallDescription(
-                  initial.source,
-                  initial.publisherLabel,
-                )}
+              : "Install this plugin, bundled with Cloudroom."}
         </DialogDescription>
       </DialogHeader>
       <div className="space-y-3">
@@ -357,10 +361,10 @@ function AddPluginDialogContent({
           </div>
         )}
 
-        {thirdParty ? (
-          <ThirdPartySourceDisclosure
+        {listed ? (
+          <ListedSourceDisclosure
             plan={plan}
-            pending={planQuery.isPending}
+            pending={planQuery.isFetching}
             error={planQuery.error}
           />
         ) : null}
@@ -399,8 +403,7 @@ function AddPluginDialogContent({
           disabled={
             request === null ||
             install.isPending ||
-            (thirdParty && planQuery.isPending) ||
-            (thirdParty && plan === undefined)
+            (listed && (planQuery.isFetching || plan === undefined))
           }
           aria-busy={install.isPending}
           onClick={() => {

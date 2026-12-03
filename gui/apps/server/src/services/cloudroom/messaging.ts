@@ -44,11 +44,13 @@ import {
   sameStoredPrompt,
   startsWork,
   takesNoEffort,
+  telemetryErrorCode,
   unsentWork,
   validateFollowUpReasoning,
   validateReasoning,
   type Capabilities,
 } from "./protocol.js";
+import { captureModelSwitch } from "./setup-telemetry.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
@@ -289,63 +291,89 @@ export class CloudMessaging {
   async changeModel(thread: Thread, model: string, reasoningLevel: ReasoningLevel | null, checkIdleSession?: () => void): Promise<boolean> {
     const saved = binding(this.rt.host.db, thread.id);
     if (!saved?.sessionId || thread.archivedAt || thread.deletedAt || this.rt.peek(thread.id)?.switching) return false;
-    await this.rt.requireOwnThread(saved);
-    const sandbox = sandboxThread(saved.coreUrl);
-    const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
-    const asleep = sandbox !== null && !this.rt.sandboxes.isAwake(sandbox);
-    const live = async () => this.rt.capabilities(await this.rt.client(saved, false));
-    const knownProfile = known ? harnessProfile(known, thread.providerId) : undefined;
-    const knownHasModel = !checkIdleSession || Boolean(knownProfile?.models?.some((item) => item.model === model));
-    // Reuse the cached catalog so switching stays local (~3ms); delivery rolls back if an older Core refuses.
-    const catalog = known && knownHasModel
-      ? known
-      : !asleep
-        ? checkIdleSession
-          ? await live()
-          : await live().catch(() => known)
-        : known;
-    if (!catalog) return false;
-    const profile = harnessProfile(catalog, thread.providerId);
-    if (!profile?.set_model) return false;
-    if (checkIdleSession) {
-      if (!profile.idle_set_model) return false;
-      if (!profile.models?.some((item) => item.model === model)) throw new ApiError(409, "model_unavailable", "That model is unavailable in this Cloud session.");
-      checkIdleSession();
-      const current = binding(this.rt.host.db, thread.id);
-      const entry = this.rt.peek(thread.id);
-      if (current?.sessionId !== saved.sessionId || entry?.switching || (entry?.activeSends ?? 0) > 0) {
-        throw new ApiError(409, "thread_changed", "The thread changed while checking the model. Try again when it is idle.");
+    const startedAt = Date.now();
+    const execution = sandboxThread(saved.coreUrl) ? "cloud_sandbox" : "cloud_vm";
+    let step = "capabilities";
+    let declinedByCore = false;
+    const capture = (outcome: "ok" | "failed", error?: unknown) => {
+      const ms = Math.max(0, Date.now() - startedAt);
+      const code = outcome === "failed" ? telemetryErrorCode(error) : null;
+      const message = error instanceof Error ? error.message : error ? String(error) : null;
+      if (outcome === "ok") {
+        this.rt.host.logger?.info({ threadId: thread.id, execution, provider: thread.providerId, inSession: true, ms }, "Cloud model switched in session");
+      } else {
+        this.rt.host.logger?.warn({ threadId: thread.id, execution, provider: thread.providerId, inSession: true, step, code, ms, err: error }, "Cloud model switch failed");
       }
-      if (current.model === model) return true;
-      if (current.model !== saved.model) throw new ApiError(409, "thread_changed", "Another model was selected. Try again.");
+      captureModelSwitch(this.rt.host.deps.telemetry, { execution, provider: thread.providerId, outcome, step: outcome === "failed" ? step : null, code, ms, message: outcome === "failed" ? message : null });
+    };
+    try {
+      await this.rt.requireOwnThread(saved);
+      const sandbox = sandboxThread(saved.coreUrl);
+      const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
+      const asleep = sandbox !== null && !this.rt.sandboxes.isAwake(sandbox);
+      const live = async () => this.rt.capabilities(await this.rt.client(saved, false));
+      const knownProfile = known ? harnessProfile(known, thread.providerId) : undefined;
+      const knownHasModel = !checkIdleSession || Boolean(knownProfile?.models?.some((item) => item.model === model));
+      // Reuse the cached catalog so switching stays local (~3ms); delivery rolls back if an older Core refuses.
+      const catalog = known && knownHasModel
+        ? known
+        : !asleep
+          ? checkIdleSession
+            ? await live()
+            : await live().catch(() => known)
+          : known;
+      if (!catalog) return false;
+      const profile = harnessProfile(catalog, thread.providerId);
+      if (!profile?.set_model) return false;
+      step = "validate";
+      if (checkIdleSession) {
+        if (!profile.idle_set_model) return false;
+        if (!profile.models?.some((item) => item.model === model)) throw new ApiError(409, "model_unavailable", "That model is unavailable in this Cloud session.");
+        checkIdleSession();
+        const current = binding(this.rt.host.db, thread.id);
+        const entry = this.rt.peek(thread.id);
+        if (current?.sessionId !== saved.sessionId || entry?.switching || (entry?.activeSends ?? 0) > 0) {
+          throw new ApiError(409, "thread_changed", "The thread changed while checking the model. Try again when it is idle.");
+        }
+        if (current.model === model) return true;
+        if (current.model !== saved.model) throw new ApiError(409, "thread_changed", "Another model was selected. Try again.");
+      }
+      const current = this.queue.currentReasoning(thread.id, saved);
+      const levels = reasoningLevels(thread.providerId, model, catalog) as ReasoningLevel[] | undefined;
+      const reasoning = reasoningLevelSchema.parse(reasoningLevel ?? (levels?.length ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current));
+      validateReasoning(thread.providerId, model, reasoning, catalog);
+      // Core records the effort with the model, so a wake resumes on a level the model takes; edits send it too. A newer
+      // pick replaces an unsent one, and keeps what the thread ran before both.
+      const waiting = commands(this.rt.host.db, thread.id).filter((item) => item.command === "model" && item.state === "sending");
+      const before = waiting[0] ? JSON.parse(waiting[0].input).before : { model: saved.model, reasoning: saved.reasoning, override: this.rt.host.getExecutionOverride(thread.id)?.reasoningLevelOverride ?? null };
+      const id = randomUUID();
+      this.rt.host.db.transaction((tx) => {
+        for (const item of waiting) saveCommandState(tx, thread.id, item.id, "cancelled");
+        saveBinding(tx, thread.id, { model, reasoning });
+        this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoning }, tx);
+        this.queue.insertCommand(tx, thread, id, "model", { model, reasoning, before, ...(checkIdleSession ? { idleSessionId: saved.sessionId } : {}) });
+      });
+      this.rt.notify(thread.id);
+      if (checkIdleSession && !asleep) {
+        step = "set_model";
+        // A dropped connection leaves a durable pick ahead of its prompt. A definitive refusal restores the previous model.
+        await this.hooks.deliver(thread.id).catch(() => {});
+        const state = command(this.rt.host.db, id)?.state;
+        if (!state || !["sending", "accepted", "completed"].includes(state)) {
+          declinedByCore = state === "failed";
+          throw new ApiError(409, "model_unavailable", "Core declined the model switch. Choose another model.");
+        }
+      } else if (!asleep) void this.hooks.deliver(thread.id).catch(() => {});
+      capture("ok");
+      return true;
+    } catch (error) {
+      if (!declinedByCore) capture("failed", error);
+      throw error;
     }
-    const current = this.queue.currentReasoning(thread.id, saved);
-    const levels = reasoningLevels(thread.providerId, model, catalog) as ReasoningLevel[] | undefined;
-    const reasoning = reasoningLevelSchema.parse(reasoningLevel ?? (levels?.length ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current));
-    validateReasoning(thread.providerId, model, reasoning, catalog);
-    // Core records the effort with the model, so a wake resumes on a level the model takes; edits send it too. A newer
-    // pick replaces an unsent one, and keeps what the thread ran before both.
-    const waiting = commands(this.rt.host.db, thread.id).filter((item) => item.command === "model" && item.state === "sending");
-    const before = waiting[0] ? JSON.parse(waiting[0].input).before : { model: saved.model, reasoning: saved.reasoning, override: this.rt.host.getExecutionOverride(thread.id)?.reasoningLevelOverride ?? null };
-    const id = randomUUID();
-    this.rt.host.db.transaction((tx) => {
-      for (const item of waiting) saveCommandState(tx, thread.id, item.id, "cancelled");
-      saveBinding(tx, thread.id, { model, reasoning });
-      this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoning }, tx);
-      this.queue.insertCommand(tx, thread, id, "model", { model, reasoning, before, ...(checkIdleSession ? { idleSessionId: saved.sessionId } : {}) });
-    });
-    this.rt.notify(thread.id);
-    if (checkIdleSession && !asleep) {
-      // A dropped connection leaves a durable pick ahead of its prompt. A definitive refusal restores the previous model.
-      await this.hooks.deliver(thread.id).catch(() => {});
-      const state = command(this.rt.host.db, id)?.state;
-      if (!state || !["sending", "accepted", "completed"].includes(state)) throw new ApiError(409, "model_unavailable", "Core declined the model switch. Choose another model.");
-    } else if (!asleep) void this.hooks.deliver(thread.id).catch(() => {});
-    return true;
   }
 
   /** Core didn't take a model pick (`model` command): the thread shows the model it still runs. */
-  keepModel(threadId: string, pick: Command): void {
+  keepModel(threadId: string, pick: Command, error?: unknown): void {
     const { before, idleSessionId } = modelPickSchema.parse(JSON.parse(pick.input));
     if (command(this.rt.host.db, pick.id)?.state !== "sending") return;
     this.rt.host.db.transaction((tx) => {
@@ -354,8 +382,15 @@ export class CloudMessaging {
       saveBinding(tx, threadId, { model: before.model, reasoning: before.reasoning });
       this.rt.host.setExecutionOverride({ threadId, reasoningLevelOverride: before.override }, tx);
     });
-    this.rt.host.logger?.warn({ threadId }, "Cloud model pick not taken; the thread keeps its model");
-    this.rt.host.notifyThread(threadId, ["execution-options-changed"], { projectId: this.rt.host.getThread(threadId)?.projectId });
+    const thread = this.rt.host.getThread(threadId);
+    const saved = binding(this.rt.host.db, threadId);
+    const execution = sandboxThread(saved?.coreUrl ?? "") ? "cloud_sandbox" : "cloud_vm";
+    const provider = thread?.providerId ?? "unknown";
+    const code = error ? telemetryErrorCode(error) : "model_not_taken";
+    const message = error instanceof Error ? error.message : error ? String(error) : "Cloud model pick not taken";
+    this.rt.host.logger?.warn({ threadId, execution, provider, step: "set_model", code, err: error }, "Cloud model pick not taken; the thread keeps its model");
+    captureModelSwitch(this.rt.host.deps.telemetry, { execution, provider, outcome: "failed", step: "set_model", code, ms: Math.max(0, Date.now() - pick.createdAt), message });
+    this.rt.host.notifyThread(threadId, ["execution-options-changed"], { projectId: thread?.projectId });
   }
 
   /** Check the Mac's saved command before replaying a send whose reply was lost. */

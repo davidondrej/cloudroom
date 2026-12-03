@@ -153,9 +153,7 @@ function ComputerUseActionRow({
             "size-3.5 shrink-0",
             isPending
               ? "bb-sidebar-computer-use-laptop"
-              : isError
-                ? "text-destructive-text"
-                : "text-muted-foreground/60 transition-colors group-hover:text-muted-foreground",
+              : "text-muted-foreground/60 transition-colors group-hover:text-muted-foreground",
           )}
           aria-hidden
         />
@@ -166,9 +164,7 @@ function ComputerUseActionRow({
                 "shrink-0",
                 isPending
                   ? "text-foreground/75"
-                  : isError
-                    ? "text-destructive-text"
-                    : "text-muted-foreground/65 transition-colors group-hover:text-muted-foreground",
+                  : "text-muted-foreground/65 transition-colors group-hover:text-muted-foreground",
               )}
             >
               {isPending ? action.pendingLabel : action.completedLabel}
@@ -199,7 +195,7 @@ function ComputerUseActionRow({
             <LiveDurationText startedAt={row.startedAt} />
           </span>
         ) : isError ? (
-          <span className="shrink-0 text-xs text-destructive-text">
+          <span className="shrink-0 text-xs text-muted-foreground/60">
             {durationMs !== null && durationMs > 1_000
               ? `${durationToCompactString(durationMs)}, error`
               : "error"}
@@ -337,7 +333,7 @@ function ComputerUseChapterRowComponent({
           {errorCount > 0 ? (
             <>
               <span aria-hidden>·</span>
-              <span className="text-destructive-text">
+              <span>
                 {errorCount} {errorCount === 1 ? "error" : "errors"}
               </span>
             </>

@@ -272,6 +272,17 @@ export interface PluginService {
     | { outcome: "resolved"; version: string; integrity: string }
     | { outcome: "unavailable"; detail: string }
   >;
+  /** The commit (and release tag) a catalog git entry's install would pick right now. */
+  resolveCatalogGitSource(args: {
+    marketplace: string;
+    entryId: string;
+    pluginId: string;
+    source: string;
+    selection: PluginSourceSelection;
+  }): Promise<
+    | { outcome: "resolved"; commit: string; tag?: string }
+    | { outcome: "unavailable"; detail: string }
+  >;
   installPath(path: string): Promise<InstalledPlugin>;
   checkForUpdates(id?: string): Promise<PluginUpdateCheckEntry[]>;
   startPeriodicUpdateChecks(): void;
@@ -392,6 +403,7 @@ export interface PluginService {
   resolveProviderEnv(args: {
     providerId: string;
     context: ExperimentalPluginProviderEnvContext;
+    pluginId?: string;
   }): Promise<PluginResolvedProviderEnv>;
   resolveProviderEnvHealth(args: {
     providerId: string;
@@ -425,6 +437,9 @@ export interface PluginService {
 const DEFAULT_MENTION_SEARCH_TIMEOUT_MS = 2_000;
 const DEFAULT_MENTION_RESOLVE_TIMEOUT_MS = 10_000;
 const DEFAULT_PROVIDER_ENV_RESOLVE_TIMEOUT_MS = 5_000;
+// A turn that asks for its provider env while plugins still load waits until this long after startup began: a
+// plugin's load ends within its own 30 s limit (#1190).
+const STARTUP_PROVIDER_ENV_WAIT_MS = 30_000;
 const DEFAULT_STABILIZATION_WINDOW_MS = 30_000;
 const DEFAULT_ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const SCHEDULE_SWEEP_BATCH_SIZE = 100;
@@ -574,6 +589,9 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
   // listens, and an event with no listener is dropped: so they wait here and are announced once plugins load.
   let heldTurnFailures: Map<string, string | null> | null = null;
   let heldTurnFailuresSettled: Promise<void> | null = null;
+  // Set while start() loads plugins, so a turn's env never skips Accounts just because it hasn't loaded yet (#1190).
+  let startupLoad: Promise<void> | null = null;
+  let startupDeadline = 0;
   // Built lazily inside the emitter: with no listener the failure path
   // pays one map lookup and never touches the database.
   const announceTurnFailed = (threadId: string) =>
@@ -1406,6 +1424,9 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       heldTurnFailures = new Map();
       let settle = () => {};
       heldTurnFailuresSettled = new Promise((resolve) => (settle = resolve));
+      let markLoaded = () => {};
+      startupLoad = new Promise((resolve) => (markLoaded = resolve));
+      startupDeadline = performance.now() + STARTUP_PROVIDER_ENV_WAIT_MS;
       try {
         await backfillNormalizedPluginRegistrations();
         await withPluginOperationLock(REGISTRATION_MUTATION_KEY, async () => {
@@ -1419,6 +1440,8 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
         await reconcileBundled();
         await loadAll();
       } finally {
+        startupLoad = null;
+        markLoaded();
         const held = [...(heldTurnFailures ?? [])];
         heldTurnFailures = null;
         void Promise.all(
@@ -1617,6 +1640,20 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
 
     resolveCatalogNpmSource: (args) =>
       managedPluginArtifacts.resolveNpmCandidateForPlan(args),
+
+    resolveCatalogGitSource: (entry) =>
+      managedPluginArtifacts.resolveGitCandidateForPlan({
+        source: entry.source,
+        selection: entry.selection,
+        context: {
+          provenance: {
+            kind: "catalog",
+            marketplace: entry.marketplace,
+            entryId: entry.entryId,
+          },
+          expectedPluginId: entry.pluginId,
+        },
+      }),
 
     installPath: (path) =>
       withPluginOperationLock(REGISTRATION_MUTATION_KEY, () =>
@@ -2211,10 +2248,26 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       return { tools, selectedSkillIdsByPlugin, dynamicInstructions };
     },
 
-    async resolveProviderEnv({ providerId, context }) {
+    async resolveProviderEnv({ providerId, context, pluginId: onlyPluginId }) {
+      // Only a thread's turn waits: helper calls (naming, a plugin's own AI call while it loads) never do.
+      const threadId = context.threadId;
+      if (threadId !== undefined) {
+        // One deadline for all turns: a turn that already waited for providers waits only what is left of it.
+        const left = startupDeadline - performance.now();
+        if (startupLoad && left > 0) await settledWithin(startupLoad, left);
+        const notRunning = listInstalledPlugins(deps.db)
+          .filter((row) => row.enabled && !loaded.has(row.id))
+          .map((row) => row.id);
+        if (notRunning.length > 0)
+          logger.warn(
+            { providerId, threadId, notRunning },
+            "Turn env resolved while plugins are not running; their env is missing from this turn",
+          );
+      }
       const entries: PluginResolvedProviderEnv["entries"] = [];
       const ownerByName = new Map<string, string>();
       for (const [pluginId, plugin] of loaded) {
+        if (onlyPluginId !== undefined && pluginId !== onlyPluginId) continue;
         const resolve = plugin.handle.providerEnvResolvers.get(providerId);
         if (resolve === undefined) continue;
         const outcome = await invokeWrapped(
@@ -2229,7 +2282,13 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
               `timed out after ${providerEnvResolveTimeoutMs}ms`,
             ),
         );
-        if (!outcome.ok) continue;
+        if (!outcome.ok) {
+          logger.warn(
+            { providerId, pluginId, threadId },
+            "Plugin provider env dropped for this turn (error or timeout)",
+          );
+          continue;
+        }
         for (const entry of outcome.value) {
           const earlierPluginId = ownerByName.get(entry.name);
           if (earlierPluginId !== undefined) {

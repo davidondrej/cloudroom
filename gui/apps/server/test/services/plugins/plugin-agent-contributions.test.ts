@@ -282,6 +282,54 @@ describe("plugin agent contributions reach thread runtime config", () => {
     }
   });
 
+  // After a restart, a turn's env can be asked for while Accounts still loads (#1190).
+  it("a turn's env waits for plugins still loading at startup", async () => {
+    const db = createConnection(":memory:");
+    migrate(db);
+    const create = () =>
+      createPluginService({
+        aiServices: createAiServiceRegistry(),
+        telemetry: createNoopTelemetryService(),
+        db,
+        hub: {
+          getDaemonSessionIdForHost: () => null,
+          notifyPluginSignal: () => 0,
+          notifySystem: () => {},
+        },
+        logger,
+        dataDir: join(pluginsDir, "startup-data"),
+        appVersion: "0.9.0",
+        loadTimeoutMs: 5_000,
+        bundledPlugins: [],
+      });
+    const root = await writePlugin(pluginsDir, {
+      name: "bb-plugin-slow-account",
+      serverSource: `
+        export default async function plugin(bb) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          bb.providers.experimental_contributeEnv("claude-code", () => [
+            { name: "CLAUDE_CONFIG_DIR", value: "/fake/profile", reason: "test" },
+          ]);
+        }
+      `,
+    });
+    const installer = create();
+    await installer.installPath(root);
+    await installer.stop();
+    const service = create();
+    try {
+      const starting = service.start();
+      const { entries } = await service.resolveProviderEnv({
+        providerId: "claude-code",
+        context: { threadId: "t", projectId: "p", hostId: "h" },
+      });
+      expect(entries.map((entry) => entry.value)).toEqual(["/fake/profile"]);
+      await starting;
+    } finally {
+      await service.stop();
+    }
+  });
+
   afterEach(async () => {
     await harness.pluginService.stop();
     await harness.cleanup();

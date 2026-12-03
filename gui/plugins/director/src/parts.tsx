@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { experimental_ProviderIcon as ProviderIcon, experimental_useProviders as useProviders, useRealtime, useRpc, type StandardSchemaV1InferOutput } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import type { CHANGED as ChangedChannel, directorRpc } from "../server.js";
-import { DEFAULT_GOAL } from "./learn.js";
+import { DEFAULT_GOAL, type Lesson } from "./learn.js";
 
 export type View = StandardSchemaV1InferOutput<(typeof directorRpc)["get"]["output"]>;
 export type Config = View["config"];
+export type LessonUpdate = StandardSchemaV1InferOutput<(typeof directorRpc)["updateLesson"]["input"]>;
+export type LessonCreate = StandardSchemaV1InferOutput<(typeof directorRpc)["addLesson"]["input"]>;
 
 const CHANGED: typeof ChangedChannel = "changed";
 /** The app marks where the row goes; the plugin never targets the sidebar's own classes. */
@@ -20,10 +22,15 @@ export const COLORS = ["#a78bfa", "", "#7dd3fc", "#fdba74", "#f9a8d4", "#fca5a5"
 export const INTERVALS: ReadonlyArray<[label: string, minutes: number]> = [["5 min", 5], ["15 min", 15], ["1 hour", 60], ["6 hours", 360]];
 export const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-export function useDirector() {
+export function useDirector(guard?: RefObject<{ version: number; busy: number }>) {
   const rpc = useRpc<typeof directorRpc>();
   const [view, setView] = useState<View | null>(null);
-  const refresh = useCallback(() => void rpc.call("get", null).then(setView, () => {}), [rpc]);
+  const refresh = useCallback(() => {
+    const start = guard?.current.version;
+    void rpc.call("get", null).then((next) => {
+      if (!guard || (guard.current.busy === 0 && guard.current.version === start)) setView(next);
+    }, () => {});
+  }, [rpc, guard]);
   useEffect(refresh, [refresh]);
   useRealtime(CHANGED, refresh);
   return { rpc, view, setView, refresh };
@@ -130,6 +137,18 @@ export const MAX_THREADS_MAX = 20;
 export const COMPACT_MIN = 30;
 export const COMPACT_MAX = 95;
 export const COMPACT_PRESETS: ReadonlyArray<number> = [30, 50, 70, 85];
+export const USAGE_GUARDS: ReadonlyArray<[label: string, value: Config["usageGuard"]]> = [
+  ["Auto", "auto"],
+  ["80%", "80"],
+  ["90%", "90"],
+  ["Off", "off"],
+];
+export const usageGuardHint = (mode: Config["usageGuard"]) =>
+  mode === "off"
+    ? "Off. Director keeps running regardless of plan limits."
+    : mode === "auto"
+      ? "Pauses at 80% on $20 plans and 90% on $100+ plans when no 2nd account has headroom."
+      : `Pauses at ${mode}% in any window when no 2nd account has headroom.`;
 
 /** Context usage percent that triggers auto-compaction (30–95). Typed freely, saved on leaving the box or on Enter. */
 export function CompactPercent({ value, disabled = false, className = "", onSave }: { value: number; disabled?: boolean; className?: string; onSave(next: number): void }) {
@@ -189,9 +208,10 @@ export function MaxThreads({ value, onSave }: { value: number; onSave(next: numb
   );
 }
 
-/** What a settings surface needs: the view, a save that queues, and the two actions. */
+/** What a settings surface needs: the view, a save that queues, and the lesson/ping actions. */
 export function useSettings() {
-  const { rpc, view, setView, refresh } = useDirector();
+  const guard = useRef({ version: 0, busy: 0 });
+  const { rpc, view, setView, refresh } = useDirector(guard);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState(false);
@@ -200,6 +220,8 @@ export function useSettings() {
   const saves = useRef<Promise<void>>(Promise.resolve());
   /** The newest unsaved settings, so two quick changes build on each other. */
   const unsaved = useRef<Config | null>(null);
+  /** Lesson writes run one at a time so rapid toggles never race on the website. */
+  const lessonOps = useRef<Promise<unknown>>(Promise.resolve());
 
   const save = (change: Partial<Config>) => {
     if (view === null) return;
@@ -207,7 +229,8 @@ export function useSettings() {
     const next = { ...base, ...change };
     const harnessSwitch = view.threadId !== null && change.agent !== undefined && change.agent.providerId !== base.agent.providerId;
     unsaved.current = next;
-    setView({ ...view, config: next });
+    guard.current.version += 1;
+    setView((prev) => (prev ? { ...prev, config: next } : prev));
     setError(null);
     if (harnessSwitch) {
       switches.current += 1;
@@ -220,7 +243,7 @@ export function useSettings() {
           // A newer change is still on its way; its own answer redraws the form.
           if (unsaved.current !== next) return;
           unsaved.current = null;
-          setView(saved);
+          setView((prev) => (guard.current.busy > 0 && prev ? { ...saved, learned: prev.learned } : saved));
         },
         (cause: unknown) => {
           // A refused save must not stay in the form, or every later save would carry it.
@@ -235,10 +258,45 @@ export function useSettings() {
         if (switches.current === 0) setSwitching(false);
       });
   };
-  const forget = (id: string) => {
+
+  const mutateLessons = (optimistic: ((list: Lesson[]) => Lesson[]) | null, call: () => Promise<View>): Promise<boolean> => {
     setError(null);
-    rpc.call("forget", { id }).then(setView, (cause: unknown) => setError(message(cause)));
+    guard.current.version += 1;
+    guard.current.busy += 1;
+    if (optimistic) setView((prev) => (prev?.learned ? { ...prev, learned: { ...prev.learned, lessons: optimistic(prev.learned.lessons) } } : prev));
+    const settle = (ok: boolean, saved?: View, cause?: unknown) => {
+      if (--guard.current.busy === 0) {
+        if (ok && saved) setView((prev) => (unsaved.current && prev ? { ...saved, config: prev.config } : saved));
+        else refresh();
+      }
+      if (!ok) setError(message(cause));
+      return ok;
+    };
+    const next = lessonOps.current.then(call, call).then((saved) => settle(true, saved), (cause: unknown) => settle(false, undefined, cause));
+    lessonOps.current = next;
+    return next;
   };
+  const forget = (id: string) => mutateLessons((list) => list.filter((l) => l.id !== id), () => rpc.call("forget", { id }));
+  const updateLesson = (patch: LessonUpdate) =>
+    mutateLessons(
+      (list) =>
+        list.map((l) => {
+          if (l.id !== patch.id) return l;
+          const scope = patch.scope ?? l.scope;
+          const disabled = patch.disabled ?? l.disabled;
+          return {
+            ...l,
+            scope,
+            target: scope === "general" ? null : patch.target !== undefined ? patch.target : l.target,
+            words: patch.words ?? l.words,
+            meaning: patch.meaning ?? l.meaning,
+            disabled: disabled ? true : undefined,
+          };
+        }),
+      () => rpc.call("updateLesson", patch),
+    );
+  const addLesson = (input: LessonCreate) => mutateLessons(null, () => rpc.call("addLesson", input));
+
   /** Runs after the saves still on their way, so a ping right after an edit uses it. */
   const run = (method: "pingNow" | "skip") => {
     setBusy(true);
@@ -257,7 +315,7 @@ export function useSettings() {
       .then(({ threadId }) => onReady(threadId), (cause: unknown) => setError(message(cause)))
       .finally(() => setBusy(false));
   };
-  return { view, save, run, scan, forget, busy, switching, error };
+  return { view, save, run, scan, forget, updateLesson, addLesson, busy, switching, error };
 }
 
 /** How well taught the Director is, in numbers and one sentence. */

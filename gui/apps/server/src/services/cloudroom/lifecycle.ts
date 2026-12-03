@@ -9,7 +9,6 @@ import { CloudroomClient, CloudroomConnectionError, CloudroomError } from "./cli
 import type { CloudChildren } from "./children.js";
 import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectInitialPrompt, type CloudProvider } from "./events.js";
 import { cloudForkPoint, FORK_HARNESSES, localForkPoint } from "./fork.js";
-import { hedge } from "./hedge.js";
 import { copyKey, localProjectNote, planProjectCopy, reportProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
 import {
   assertThreadOwner,
@@ -24,6 +23,7 @@ import {
   reasoningLevels,
   roomIds,
   ROOT_WORKSPACE,
+  startFailure,
   takesNoEffort,
   validateReasoning,
   WEBSITE_CHILD,
@@ -32,7 +32,7 @@ import {
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread } from "./sandboxes.js";
-import { binding, command, commands, coreInUse, isDead, projectCopyProgress, saveBinding, saveCommandState, saveStatus, statusOf, teleportBlocked, type Binding, type Command } from "./store.js";
+import { binding, command, commands, coreInUse, projectCopyProgress, saveBinding, saveCommandState, saveStatus, statusOf, teleportBlocked, type Binding, type Command } from "./store.js";
 import { importCodexLogin } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
 
@@ -492,10 +492,11 @@ export class CloudLifecycle {
   }
 
   /** ADR 0211: a new Core session in the old session's folder. Unstarted side chats switch right in SQLite. */
-  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>): Promise<void> {
+  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void): Promise<void> {
     const saved = binding(this.rt.host.db, thread.id);
     const initial = command(this.rt.host.db, `first_${thread.id}`);
     if (saved && !saved.sessionId && initial?.command === "side_chat") {
+      onStep?.("validate");
       await this.switchUnstartedSideChat(thread, saved, initial, target);
       return;
     }
@@ -503,7 +504,7 @@ export class CloudLifecycle {
       this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId });
       saveBinding(tx, thread.id, { ...started, model: target.model, cursor: 0, nativeId: null, turnId: null, error: null });
       this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoningLevelSchema.safeParse(started.reasoning).data ?? null }, tx);
-    });
+    }, onStep);
   }
 
   private async switchUnstartedSideChat(thread: Thread, saved: Binding, initial: Command, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }): Promise<void> {
@@ -576,9 +577,11 @@ export class CloudLifecycle {
     target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; workspace?: { workspace: string; workspace_name?: string }; projectId?: string; refusal: string },
     prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>,
     apply: (tx: DbTransaction, started: { sessionId: string; startRequestId: string; reasoning: string }) => void,
+    onStep?: (step: string) => void,
   ): Promise<boolean> {
     const continues = { value: false, done: false };
     const entry = this.rt.state(thread.id);
+    onStep?.("validate");
     if (entry.switching || entry.activeSends > 0) throw new ApiError(409, "thread_busy", "Wait until the message is sent, then switch.");
     entry.switching = true;
     try {
@@ -588,15 +591,20 @@ export class CloudLifecycle {
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
       if (!isCloudProvider(target.providerId)) throw new ApiError(400, "cloudroom_unsupported", "This agent can't run in Cloud.");
       const oldSession = saved.sessionId;
+      onStep?.("dependents");
       const resumeLoops = await this.requireNoSessionDependents(thread.id, saved);
+      onStep?.("client");
       const client = await this.rt.client(saved);
+      onStep?.("capabilities");
       const capabilities = await this.rt.capabilities(client);
+      onStep?.("validate");
       if (!harnessProfile(capabilities, target.providerId)) throw new ApiError(400, "cloudroom_unsupported", `${HARNESS_NAMES[target.providerId]} isn't set up in Cloud yet.`);
       const { model, provider } = coreModel(target.providerId, target.model, capabilities);
       const current = this.hooks.currentReasoning(thread.id, saved);
       const levels = reasoningLevels(target.providerId, model, capabilities) as ReasoningLevel[] | undefined;
       const reasoning = target.reasoningLevel ?? (levels?.length ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current);
       validateReasoning(target.providerId, model, reasoning, capabilities);
+      onStep?.("quiet");
       const before = await this.quietSession(client, saved);
       const start = Object.values(before.receipts).find((receipt) => receipt.command === "start");
       // An older thread's start receipt lacks its folder; Core's startup repair saved it on the session (#2934).
@@ -626,6 +634,7 @@ export class CloudLifecycle {
       };
       const ids = roomIds(capabilities, thread.id, target.projectId ?? thread.projectId);
       if (continues.value) {
+        onStep?.("continue");
         const started = await client.continueSession(startRequestId, CLOUD_HARNESSES[target.providerId], oldSession, { model, reasoning, ...(provider ? { provider } : {}), ...workspace, ...ids }).catch((error: unknown) => {
           throw new ApiError(error instanceof CloudroomError && error.status === 409 ? 409 : 503, "cloudroom_switch", `${HARNESS_NAMES[target.providerId as CloudProvider]} couldn't take over in Cloud, so this thread wasn't changed. ${publicError(error)}`);
         });
@@ -635,6 +644,7 @@ export class CloudLifecycle {
         continues.done = true;
         return true;
       }
+      onStep?.("start");
       // A side chat stays a fork of its main thread, so it keeps reaching the main thread's subagents (ADR 0189).
       const sideChatOf = !target.workspace && capabilities.side_chat_any_harness && command(this.rt.host.db, `first_${thread.id}`)?.command === "side_chat"
         ? binding(this.rt.host.db, thread.sourceThreadId ?? "")?.sessionId : null;
@@ -648,7 +658,7 @@ export class CloudLifecycle {
           ...(startInput.parent_thread ? { parent_thread: startInput.parent_thread } : {}),
           ...ids,
         });
-      const failure = await this.startFailure(client, started.session_id);
+      const failure = await startFailure(client, started.session_id);
       if (failure) {
         void client.close(started.session_id, randomUUID()).catch(() => {});
         throw new ApiError(409, "cloudroom_switch", `${HARNESS_NAMES[target.providerId]} couldn't start in Cloud, so this thread wasn't changed. ${failure}`);
@@ -675,23 +685,6 @@ export class CloudLifecycle {
     return false;
   }
 
-  async startFailure(client: CloudroomClient, sessionId: string, requireReady = false): Promise<string | null> {
-    const signal = AbortSignal.timeout(30_000);
-    while (!signal.aborted) {
-      const session = await hedge((attempt) => client.session(sessionId, attempt), { signal }).catch(() => null);
-      if (session?.state === "idle" || (session && Object.values(session.receipts).some((r) => r.command === "start" && r.state === "completed"))) return null;
-      if (session && isDead(session.state)) {
-        const receipt = Object.values(session.receipts).find((r) => r.command === "start" && r.error);
-        if (receipt?.error) return receipt.error;
-        const reasons = (await client.events(sessionId).catch(() => [])).map((record) => record.kind === "state" ? z.object({ reason: z.string() }).safeParse(record.data).data?.reason : undefined);
-        return reasons.filter(Boolean).at(-1) ?? `The new agent stopped (${session.state}).`;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-    if (requireReady) throw new CloudroomError("Antigravity is still starting.", 409, "session_waking");
-    return null;
-  }
-
   /**
    * Running child agents and Cloud automations stay tied to the old session, which a switch closes.
    * Core's own "Resume after … plan limit" loops don't block; their ids come back to delete after the switch.
@@ -705,7 +698,7 @@ export class CloudLifecycle {
     }).safeParse(await this.rt.sandboxes.automations({ action: "list", thread: sandbox }).catch(() => null));
     if (!listed.success) throw new ApiError(503, "cloudroom_switch", "Couldn't check this thread's loops. Try again in a moment.");
     const own = listed.data.automations.filter((automation) => automation.enabled && automation.session_id === saved.sessionId);
-    const resume = own.filter((automation) => automation.id && /^Resume after (Claude |Codex )?plan limit · /.test(automation.name));
+    const resume = own.filter((automation) => automation.id && /^Resume after (Claude |Codex |Cursor )?plan limit · /.test(automation.name));
     if (own.length > resume.length) throw new ApiError(409, "cloudroom_switch", "This thread has a Cloud loop. Pause or delete it, then switch.");
     return resume.map((automation) => automation.id);
   }

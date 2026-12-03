@@ -3,7 +3,7 @@ import type { PluginMessageDirectiveProps } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { DEFAULT_GOAL } from "./learn.js";
 import { Glyph, message, useDirector } from "./parts.js";
-import { MAX_SCAN_CREDIT, type ScanItem } from "./scan.js";
+import type { ScanItem } from "./scan.js";
 
 const DEFAULT_TINT = "#a78bfa";
 
@@ -95,8 +95,7 @@ export function DirectorScanCard({ attributes }: PluginMessageDirectiveProps) {
   const learned = view.learned;
   const goal = scan.savedMeter?.goal ?? learned?.goal ?? DEFAULT_GOAL;
   const currentReviewed = learned?.reviewed ?? 0;
-  const scanCredit = Math.min(keptCount, Math.max(0, MAX_SCAN_CREDIT - currentReviewed));
-  const projected = Math.min(goal, currentReviewed + scanCredit);
+  const projected = Math.min(goal, currentReviewed + keptCount);
 
   return (
     <div

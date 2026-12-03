@@ -21,6 +21,7 @@ import type { PluginService } from "../../../src/services/plugins/plugin-service
 const run = promisify(execFile);
 
 const OFFICIAL_URL = "https://marketplace.test/marketplace/v1/marketplace.json";
+const LISTED_COMMIT = "c".repeat(40);
 const ACME_URL = "https://acme.test/marketplace.json";
 
 const VALID_SVG = Buffer.from(
@@ -78,7 +79,6 @@ describe("third-party marketplaces", () => {
   let dataDir: string;
   let installedCatalogEntries: unknown[];
   const cleanup: string[] = [];
-  const restoreEnv: (() => void)[] = [];
 
   beforeEach(async () => {
     db = createConnection(":memory:");
@@ -90,7 +90,6 @@ describe("third-party marketplaces", () => {
 
   afterEach(async () => {
     db.$client.close();
-    for (const restore of restoreEnv.splice(0)) restore();
     await Promise.all(
       cleanup
         .splice(0)
@@ -102,6 +101,7 @@ describe("third-party marketplaces", () => {
     fetch?: MarketplaceFetch;
     warn?: (message: string) => void;
     resolveNpm?: PluginService["resolveCatalogNpmSource"];
+    resolveGit?: PluginService["resolveCatalogGitSource"];
   }) {
     return createPluginCatalogService({
       db,
@@ -124,6 +124,12 @@ describe("third-party marketplaces", () => {
             version: "1.4.2",
             integrity: "sha512-listed",
           })),
+        resolveCatalogGitSource:
+          options?.resolveGit ??
+          (async () => ({
+            outcome: "resolved" as const,
+            commit: LISTED_COMMIT,
+          })),
       },
       ...(options?.fetch === undefined ? {} : { fetch: options.fetch }),
       ...(options?.warn === undefined ? {} : { warn: options.warn }),
@@ -141,21 +147,6 @@ describe("third-party marketplaces", () => {
       if (icon !== undefined) return svgResponse(icon);
       return new Response("not found", { status: 404 });
     };
-  }
-
-  async function useGitUrlRewrite(url: string, repo: string): Promise<void> {
-    const configFile = join(dataDir, "gitconfig");
-    await writeFile(
-      configFile,
-      `[url "${repo}"]\n\tinsteadOf = ${url}\n`,
-      "utf8",
-    );
-    const previous = process.env.GIT_CONFIG_GLOBAL;
-    process.env.GIT_CONFIG_GLOBAL = configFile;
-    restoreEnv.push(() => {
-      if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-      else process.env.GIT_CONFIG_GLOBAL = previous;
-    });
   }
 
   async function gitMarketplace(args: {
@@ -432,6 +423,10 @@ describe("third-party marketplaces", () => {
           outcome: "unavailable" as const,
           detail: "no registry in this test",
         }),
+        resolveCatalogGitSource: async () => ({
+          outcome: "unavailable" as const,
+          detail: "no git in this test",
+        }),
       },
       fetch: marketplaceFetch({ [OFFICIAL_URL]: manifest("bb-community", []) }),
     });
@@ -695,32 +690,14 @@ describe("third-party marketplaces", () => {
       marketplaceDisplayName: "Acme Plugins",
       author: { name: "Acme", url: "https://github.com/acme" },
     });
-    expect(results[0]?.official).toBe(true);
+    // Cloudroom's own catalog is crawled without review, so none of its entries counts as official.
+    expect(results[0]?.official).toBe(false);
   });
 
   describe("install plans", () => {
-    it("resolves a third-party git range to its current tag and commit", async () => {
-      const repo = await mkdtemp(join(tmpdir(), "bb-plugin-repo-"));
-      cleanup.push(repo);
-      await run("git", ["init", "-q", "-b", "main"], { cwd: repo });
-      await run("git", ["config", "user.email", "test@example.com"], {
-        cwd: repo,
-      });
-      await run("git", ["config", "user.name", "Test"], { cwd: repo });
-      await writeFile(join(repo, "file.txt"), "one");
-      await run("git", ["add", "."], { cwd: repo });
-      await run("git", ["commit", "-qm", "one"], { cwd: repo });
-      await run("git", ["tag", "notes/v1.0.0"], { cwd: repo });
-      await writeFile(join(repo, "file.txt"), "two");
-      await run("git", ["commit", "-qam", "two"], { cwd: repo });
-      await run("git", ["tag", "notes/v1.2.0"], { cwd: repo });
-      await run("git", ["tag", "notes/v2.0.0"], { cwd: repo });
-      const expected = (
-        await run("git", ["rev-parse", "notes/v1.2.0"], { cwd: repo })
-      ).stdout.trim();
+    it("resolves a third-party git range the way its install will", async () => {
+      const resolvedFor: unknown[] = [];
       const listedUrl = "https://acme.test/bb-plugins.git";
-      await useGitUrlRewrite(listedUrl, repo);
-
       const catalog = service({
         fetch: marketplaceFetch({
           [ACME_URL]: manifest("acme-plugins", [
@@ -736,6 +713,14 @@ describe("third-party marketplaces", () => {
             }),
           ]),
         }),
+        resolveGit: async (args) => {
+          resolvedFor.push(args);
+          return {
+            outcome: "resolved" as const,
+            commit: LISTED_COMMIT,
+            tag: "notes/v1.2.0",
+          };
+        },
       });
       await catalog.addMarketplace(ACME_URL);
 
@@ -757,14 +742,28 @@ describe("third-party marketplaces", () => {
           range: "^1.0.0",
           tagPrefix: "notes/",
           resolvedTag: "notes/v1.2.0",
-          resolvedCommit: expected,
+          resolvedCommit: LISTED_COMMIT,
         },
         compatible: true,
       });
+      // The same source and selection the install uses, so the confirmed commit is the one that installs.
+      expect(resolvedFor).toEqual([
+        {
+          marketplace: "acme-plugins",
+          entryId: "notes",
+          pluginId: "notes",
+          source: `git:${listedUrl}@semver:notes/:^1.0.0`,
+          selection: { kind: "subdirectory", path: "plugins/notes" },
+        },
+      ]);
     });
 
     it("reports an unresolvable git source instead of failing the plan", async () => {
       const catalog = service({
+        resolveGit: async () => ({
+          outcome: "unavailable" as const,
+          detail: "install failed: repository not found",
+        }),
         fetch: marketplaceFetch({
           [ACME_URL]: manifest("acme-plugins", [
             entry({
@@ -831,41 +830,106 @@ describe("third-party marketplaces", () => {
       });
     });
 
-    it("names the official catalog without a network round trip", async () => {
+    it("treats Cloudroom's own catalog like any other listing: not reviewed, and pinned", async () => {
       const catalog = service({
         fetch: marketplaceFetch({
           [OFFICIAL_URL]: manifest("bb-community", [
             entry({
-              id: "official-notes",
+              id: "community-notes",
+              author: { name: "Someone", github: "someone" },
               source: {
                 git: {
-                  url: "https://github.invalid/bb/plugins.git",
-                  range: "^1.0.0",
+                  url: "https://github.com/someone/notes.git",
+                  range: ">=0.1.0",
                 },
               },
             }),
           ]),
         }),
+        resolveGit: async () => ({
+          outcome: "resolved" as const,
+          commit: LISTED_COMMIT,
+          tag: "v0.3.0",
+        }),
       });
       await refreshCuratedMarketplace(catalog, 1_000);
 
-      const plan = await catalog.installPlan({ entryId: "official-notes" });
+      const plan = await catalog.installPlan({ entryId: "community-notes" });
       expect(plan).toMatchObject({
         kind: "marketplace",
         marketplace: "bb-community",
-        official: true,
+        official: false,
+        author: { name: "Someone", url: "https://github.com/someone" },
         resolvedSource: {
           kind: "git",
-          url: "https://github.invalid/bb/plugins.git",
-          range: "^1.0.0",
+          url: "https://github.com/someone/notes.git",
+          range: ">=0.1.0",
+          resolvedTag: "v0.3.0",
+          resolvedCommit: LISTED_COMMIT,
         },
       });
-      if (plan.kind !== "marketplace") throw new Error("expected a listing");
       expect(
-        plan.resolvedSource.kind === "git"
-          ? plan.resolvedSource.unresolvedReason
-          : undefined,
-      ).toBeUndefined();
+        (await catalog.search("community-notes")).map(
+          (result) => result.official,
+        ),
+      ).toEqual([false]);
+      if (plan.kind !== "marketplace") throw new Error("expected a listing");
+
+      await expect(
+        catalog.install({ entryId: "community-notes" }),
+      ).rejects.toThrow(/confirm the listed source first/u);
+      expect(installedCatalogEntries).toEqual([]);
+
+      await expect(
+        catalog.install({
+          entryId: "community-notes",
+          confirmedSource: plan.resolvedSource,
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
+      expect(installedCatalogEntries).toEqual([
+        expect.objectContaining({
+          marketplace: "bb-community",
+          entryId: "community-notes",
+          expectedGitCommit: LISTED_COMMIT,
+        }),
+      ]);
+    });
+
+    it("refuses a community install whose release moved after confirmation", async () => {
+      let commit = LISTED_COMMIT;
+      const catalog = service({
+        fetch: marketplaceFetch({
+          [OFFICIAL_URL]: manifest("bb-community", [
+            entry({
+              id: "community-notes",
+              source: {
+                git: {
+                  url: "https://github.com/someone/notes.git",
+                  range: ">=0.1.0",
+                },
+              },
+            }),
+          ]),
+        }),
+        resolveGit: async () => ({
+          outcome: "resolved" as const,
+          commit,
+          tag: "v0.3.0",
+        }),
+      });
+      await refreshCuratedMarketplace(catalog, 1_000);
+      const plan = await catalog.installPlan({ entryId: "community-notes" });
+      if (plan.kind !== "marketplace") throw new Error("expected a listing");
+
+      // The author points the tag at other code between the click and the install.
+      commit = "d".repeat(40);
+      await expect(
+        catalog.install({
+          entryId: "community-notes",
+          confirmedSource: plan.resolvedSource,
+        }),
+      ).rejects.toThrow(/source changed after confirmation/u);
+      expect(installedCatalogEntries).toEqual([]);
     });
   });
 

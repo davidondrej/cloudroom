@@ -347,40 +347,32 @@ export function buildTurnFailedEvent(
     return null;
   }
   const failed = loadFailedTurn(db, threadId);
-  if (failed === null) {
-    if (thread.executionTarget !== "cloud") return null;
-    const cloudError = cloudPlanLimitErrorInfo(db, { threadId, afterSequence: 0 });
-    if (cloudError === null) return null;
-    return {
-      threadId,
-      requestId: "cloud-plan-limit",
-      turnId: null,
-      errorInfo: cloudError,
-      inputAccepted: false,
-      rateLimits: latestRateLimits(db, thread, 0, null),
-      attemptNumber: 1,
-      interruptionReason: null,
-      turnStartedBeforeBoot: false,
-    };
-  }
-  const providerError = loadProviderError(db, { threadId, failed });
+  const cloudError =
+    thread.executionTarget === "cloud"
+      ? cloudPlanLimitErrorInfo(db, {
+          threadId,
+          afterSequence: failed?.requestSequence ?? 0,
+        })
+      : null;
+  if (failed === null && cloudError === null) return null;
+  const providerError = failed ? loadProviderError(db, { threadId, failed }) : null;
   return {
     threadId,
-    requestId: failed.request.requestId,
+    requestId: failed?.request.requestId ?? "cloud-plan-limit",
     turnId: providerError?.turnId ?? null,
     errorInfo:
       providerError?.errorInfo ??
-      doorRejectionErrorInfo(db, { threadId, failed }) ??
-      (thread.executionTarget === "cloud"
-        ? cloudPlanLimitErrorInfo(db, {
-            threadId,
-            afterSequence: failed.requestSequence,
-          })
-        : null),
-    inputAccepted: wasFailedTurnInputAccepted(db, { threadId, failed }),
-    rateLimits: latestRateLimits(db, thread, failed.requestSequence, providerError?.turnId),
-    attemptNumber: retryChain(failed.request).attemptNumber,
-    interruptionReason: interruptionReason(db, { threadId, failed }),
+      (failed ? doorRejectionErrorInfo(db, { threadId, failed }) : null) ??
+      cloudError,
+    inputAccepted: failed ? wasFailedTurnInputAccepted(db, { threadId, failed }) : false,
+    rateLimits: latestRateLimits(
+      db,
+      thread,
+      failed?.requestSequence ?? 0,
+      providerError?.turnId ?? null,
+    ),
+    attemptNumber: failed ? retryChain(failed.request).attemptNumber : 1,
+    interruptionReason: failed ? interruptionReason(db, { threadId, failed }) : null,
     turnStartedBeforeBoot: turnStartedBeforeBoot(thread, failed),
   };
 }

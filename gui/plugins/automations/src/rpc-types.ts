@@ -8,6 +8,8 @@ import {
   AUTOMATION_SCRIPT_MAX_LENGTH,
   AUTOMATION_SCRIPT_TIMEOUT_DEFAULT_MS,
   AUTOMATION_SCRIPT_TIMEOUT_MAX_MS,
+  INTERVAL_SECONDS_MAX,
+  INTERVAL_SECONDS_MIN,
   SCHEDULE_CRON_MAX_LENGTH,
   SCHEDULE_TIMEZONE_MAX_LENGTH,
 } from "./limits.js";
@@ -16,6 +18,8 @@ export {
   AUTOMATION_RUNS_LIMIT_MAX,
   AUTOMATION_SCRIPT_TIMEOUT_DEFAULT_MS,
   AUTOMATION_SCRIPT_TIMEOUT_MAX_MS,
+  INTERVAL_SECONDS_MAX,
+  INTERVAL_SECONDS_MIN,
 } from "./limits.js";
 
 export const permissionModeSchema = z.enum(["accept-edits", "auto", "full"]);
@@ -150,6 +154,16 @@ const automationScheduleTriggerSchema = z
     timezone: z.string().min(1).max(SCHEDULE_TIMEZONE_MAX_LENGTH),
   })
   .strict();
+const automationIntervalTriggerSchema = z
+  .object({
+    triggerType: z.literal("interval"),
+    intervalSeconds: z
+      .number()
+      .int()
+      .min(INTERVAL_SECONDS_MIN)
+      .max(INTERVAL_SECONDS_MAX),
+  })
+  .strict();
 const automationOnceTriggerSchema = z
   .object({
     triggerType: z.literal("once"),
@@ -162,6 +176,7 @@ const automationWebhookTriggerSchema = z
   .strict();
 export const automationTriggerSchema = z.discriminatedUnion("triggerType", [
   automationScheduleTriggerSchema,
+  automationIntervalTriggerSchema,
   automationOnceTriggerSchema,
   automationWebhookTriggerSchema,
 ]);
@@ -179,6 +194,40 @@ export const loopAgentSchema = z
 export const MAX_LOOP_AGENTS = 8;
 export type LoopAgentInput = z.infer<typeof loopAgentSchema>;
 
+/** Opt-in git change gate (--if-changed, ADR 20261203-111112). */
+const SAFE_GIT_BRANCH_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+const GIT_SHA_RE = /^[a-f0-9]{40}$/i;
+export const loopIfChangedSchema = z
+  .object({
+    branch: z
+      .string()
+      .min(1)
+      .max(200)
+      .refine(
+        (b) =>
+          SAFE_GIT_BRANCH_RE.test(b) &&
+          !b.startsWith("-") &&
+          !b.includes("..") &&
+          !b.endsWith("/") &&
+          !b.endsWith(".lock"),
+        "Invalid git branch name",
+      )
+      .optional(),
+    lastSha: z.string().regex(GIT_SHA_RE, "Invalid git commit SHA").optional(),
+  })
+  .strict();
+export type LoopIfChanged = z.infer<typeof loopIfChangedSchema>;
+
+/** Opt-in quiet-streak backoff (--backoff, ADR 20261203-111112). */
+export const loopBackoffSchema = z
+  .object({
+    maxMs: z.number().int().positive(),
+    streak: z.number().int().min(0).optional(),
+    lastRun: z.string().min(1).optional(),
+  })
+  .strict();
+export type LoopBackoff = z.infer<typeof loopBackoffSchema>;
+
 const automationAgentExecutionSchema = z
   .object({
     mode: z.literal("agent"),
@@ -192,6 +241,8 @@ const automationAgentExecutionSchema = z
     targetThreadId: z.string().min(1).optional(),
     /** Two or more agents that take turns; providerId, model and reasoningLevel above are the first's. */
     agents: z.array(loopAgentSchema).min(2).max(MAX_LOOP_AGENTS).optional(),
+    ifChanged: loopIfChangedSchema.optional(),
+    backoff: loopBackoffSchema.optional(),
   })
   .strict();
 
@@ -272,6 +323,8 @@ const agentExecutionUpdateSchema = z
     target: agentExecutionTargetSchema.optional(),
     /** A new list of agents that take turns; one agent ends the turns, and so does changing the agent alone. */
     agents: z.array(loopAgentSchema).min(1).max(MAX_LOOP_AGENTS).optional(),
+    ifChanged: loopIfChangedSchema.nullable().optional(),
+    backoff: loopBackoffSchema.nullable().optional(),
   })
   .strict()
   .refine(
@@ -283,7 +336,9 @@ const agentExecutionUpdateSchema = z
       value.reasoningLevel !== undefined ||
       value.serviceTier !== undefined ||
       value.permissionMode !== undefined ||
-      value.target !== undefined,
+      value.target !== undefined ||
+      value.ifChanged !== undefined ||
+      value.backoff !== undefined,
     { message: "at least one agent execution field is required" },
   );
 export type AgentExecutionUpdate = z.infer<typeof agentExecutionUpdateSchema>;

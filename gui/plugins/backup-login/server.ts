@@ -1,41 +1,59 @@
-import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import {
+  defineRpcContract,
+  type PluginTurnFailedEvent,
+  type RoomPluginApi,
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
-import {
-  DEFAULT_CONFIG,
-  PROVIDERS,
-  STATE_CHANGED,
-  backupLoginRpcContract,
-  configSchema,
-  providerSchema,
-  switchRecordSchema,
-  type BackupLoginConfig,
-  type BackupLoginState,
-  type Provider,
-  type SwitchRecord,
-} from "./src/contract.js";
-import {
-  accountLabel,
-  accountListSchema,
-  atLimit,
-  extractTurnModel,
-  hasExhaustedWindow,
-  isConfirmedPlanLimit,
-  pickBackupAccount,
-  randomDelayMs,
-  type AccountEntry,
-} from "./src/policy.js";
 
 const ACCOUNTS_PLUGIN = "accounts";
 const CONFIG_KEY = "config:v1";
-const HISTORY_KEY = "history:v1";
 const COOLDOWNS_KEY = "cooldowns:v1";
+const MIN_DELAY_MS = 15_000;
+const MAX_DELAY_MS = 45_000;
+const COOLDOWN_MS = 10 * 60_000;
 
-const DEFAULT_MIN_DELAY_MS = 15_000;
-const DEFAULT_MAX_DELAY_MS = 45_000;
-const DEFAULT_COOLDOWN_MS = 10 * 60_000;
-const MAX_HISTORY = 10;
+export const PROVIDERS = [
+  "claude-code",
+  "codex",
+  "acp-cursor",
+  "acp-antigravity",
+] as const;
 
-export { backupLoginRpcContract };
+const providerSchema = z.enum(PROVIDERS);
+export type Provider = z.infer<typeof providerSchema>;
+
+const configSchema = z
+  .object({
+    riskAccepted: z.boolean(),
+    providers: z.array(providerSchema),
+  })
+  .strict();
+type Config = z.infer<typeof configSchema>;
+
+const accountSchema = z.object({
+  id: z.string(),
+  name: z.string().nullish(),
+  email: z.string().nullish(),
+  inUse: z.boolean(),
+  needsSignIn: z.boolean().optional(),
+  signedOut: z.boolean().optional(),
+  localSignedOut: z.boolean().optional(),
+  limitedUntil: z.number().nullish(),
+  windows: z.array(
+    z.object({
+      usedPercent: z.number(),
+      resetsAt: z.number().nullish(),
+      model: z.string().nullish(),
+    }),
+  ),
+});
+const accountListSchema = z.array(accountSchema);
+type Account = z.infer<typeof accountSchema>;
+
+export const backupLoginRpcContract = defineRpcContract({
+  getConfig: { input: z.null(), output: configSchema },
+  setConfig: { input: configSchema, output: configSchema },
+});
 
 export interface BackupLoginOptions {
   minDelayMs?: number;
@@ -50,243 +68,189 @@ interface PendingBatch {
   hasLocal: boolean;
   confirmedPlanLimit: boolean;
   models: Set<string>;
-  modelLookups: Promise<void>[];
-  configVersion: number;
-  initialSnapshot: Promise<string | null>;
-  timer: ReturnType<typeof setTimeout> | null;
+  lookups: Promise<void>[];
+  version: number;
+  initialInUse: Promise<string | null>;
+  timer: ReturnType<typeof setTimeout>;
 }
 
-function loadConfig(raw: unknown): BackupLoginConfig {
+const normalize = (raw: unknown): Config => {
   const parsed = configSchema.safeParse(raw);
-  if (!parsed.success) {
-    return { ...DEFAULT_CONFIG, providers: { ...DEFAULT_CONFIG.providers } };
+  if (!parsed.success || !parsed.data.riskAccepted) {
+    return { riskAccepted: false, providers: [] };
   }
-  return normalizeConfig(parsed.data);
-}
+  return { riskAccepted: true, providers: [...new Set(parsed.data.providers)] };
+};
 
-function normalizeConfig(config: BackupLoginConfig): BackupLoginConfig {
-  if (config.riskAccepted) return config;
-  return {
-    riskAccepted: false,
-    providers: {
-      "claude-code": false,
-      codex: false,
-      "acp-cursor": false,
-      "acp-antigravity": false,
-    },
-  };
-}
+const hasExhaustedWindow = (
+  account: Account,
+  models: ReadonlySet<string>,
+  now: number,
+): boolean =>
+  account.windows.some((w) => {
+    if (w.usedPercent < 100 || (w.resetsAt != null && w.resetsAt <= now)) {
+      return false;
+    }
+    if (!w.model) return true;
+    const family = w.model.toLowerCase();
+    for (const m of models) if (m.toLowerCase().includes(family)) return true;
+    return false;
+  });
 
-function loadHistory(raw: unknown): SwitchRecord[] {
-  const parsed = z.array(switchRecordSchema).safeParse(raw);
-  return parsed.success ? parsed.data.slice(0, MAX_HISTORY) : [];
-}
+const atLimit = (a: Account, models: ReadonlySet<string>, now: number) =>
+  (a.limitedUntil ?? 0) > now || hasExhaustedWindow(a, models, now);
 
-function loadCooldowns(raw: unknown): Map<Provider, number> {
-  const parsed = z.record(z.string(), z.number()).safeParse(raw);
-  const map = new Map<Provider, number>();
-  if (!parsed.success) return map;
-  for (const provider of PROVIDERS) {
-    const ts = parsed.data[provider];
-    if (typeof ts === "number" && Number.isFinite(ts)) map.set(provider, ts);
-  }
-  return map;
-}
+const isConfirmedLimit = (e: PluginTurnFailedEvent): boolean =>
+  e.errorInfo?.providerCode === "cloud_plan_limit" ||
+  e.rateLimits?.status === "blocked" ||
+  (e.rateLimits?.windows.some((w) => w.status === "blocked") ?? false);
+
+const pickBackup = (
+  accounts: readonly Account[],
+  batch: Pick<PendingBatch, "models" | "hasLocal" | "hasCloud">,
+  now: number,
+): Account | null => {
+  const current = accounts.find((a) => a.inUse);
+  if (!current) return null;
+  return (
+    accounts.find(
+      (a) =>
+        a.id !== current.id &&
+        !a.needsSignIn &&
+        !(batch.hasLocal && a.localSignedOut) &&
+        !(batch.hasCloud && a.signedOut) &&
+        (a.id !== "local" || Boolean(a.email)) &&
+        !atLimit(a, batch.models, now),
+    ) ?? null
+  );
+};
+
+const extractModel = (
+  rows: readonly { type?: unknown; data?: unknown }[],
+  requestId: string,
+): string | null => {
+  const reqs = rows.filter((r) => r.type === "client/turn/requested");
+  const pick =
+    reqs.find((r) => (r.data as { requestId?: unknown })?.requestId === requestId) ??
+    reqs[0];
+  const data = pick?.data as
+    | { execution?: { model?: unknown }; request?: { params?: { model?: unknown } } }
+    | undefined;
+  const model = data?.execution?.model ?? data?.request?.params?.model;
+  return typeof model === "string" && model.trim() ? model.trim() : null;
+};
 
 export function createBackupLoginPlugin(options: BackupLoginOptions = {}) {
-  const minDelayMs = options.minDelayMs ?? DEFAULT_MIN_DELAY_MS;
-  const maxDelayMs = options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
-  const cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+  const minDelayMs = options.minDelayMs ?? MIN_DELAY_MS;
+  const maxDelayMs = options.maxDelayMs ?? MAX_DELAY_MS;
+  const cooldownMs = options.cooldownMs ?? COOLDOWN_MS;
   const now = options.now ?? Date.now;
   const rand = options.rand ?? Math.random;
 
   return async function backupLoginPlugin(room: RoomPluginApi): Promise<void> {
-    let config = loadConfig(await room.storage.kv.get<unknown>(CONFIG_KEY));
-    let history = loadHistory(await room.storage.kv.get<unknown>(HISTORY_KEY));
-    const lastSwitchAt = loadCooldowns(
-      await room.storage.kv.get<unknown>(COOLDOWNS_KEY),
+    let config = normalize(await room.storage.kv.get<unknown>(CONFIG_KEY));
+    const savedCooldowns = z
+      .record(z.string(), z.number())
+      .safeParse(await room.storage.kv.get<unknown>(COOLDOWNS_KEY));
+    const cooldowns = new Map<Provider, number>(
+      savedCooldowns.success
+        ? PROVIDERS.flatMap((p) => {
+            const ts = savedCooldowns.data[p];
+            return typeof ts === "number" && Number.isFinite(ts) ? [[p, ts]] : [];
+          })
+        : [],
     );
-    let configVersion = 0;
-    let disposed = false;
 
+    let version = 0;
+    let disposed = false;
     const pending = new Map<Provider, PendingBatch>();
     const switching = new Set<Provider>();
 
-    const currentState = (): BackupLoginState => ({
-      config,
-      history,
-    });
+    const allowed = (p: Provider, v: number) =>
+      !disposed && version === v && config.riskAccepted && config.providers.includes(p);
 
-    const isAuthorized = (provider: Provider, version: number): boolean =>
-      !disposed &&
-      configVersion === version &&
-      config.riskAccepted &&
-      config.providers[provider];
-
-    const clearPending = (provider?: Provider): void => {
-      if (provider !== undefined) {
-        const batch = pending.get(provider);
-        if (batch?.timer) clearTimeout(batch.timer);
-        pending.delete(provider);
-        return;
-      }
-      for (const batch of pending.values()) {
-        if (batch.timer) clearTimeout(batch.timer);
-      }
-      pending.clear();
+    const onCooldown = (p: Provider) => {
+      const last = cooldowns.get(p);
+      return last !== undefined && now() - last < cooldownMs;
     };
 
-    room.onDispose(() => {
-      disposed = true;
-      clearPending();
-    });
-
-    const saveCooldown = async (provider: Provider, ts: number): Promise<void> => {
-      lastSwitchAt.set(provider, ts);
-      if (disposed) return;
-      const record: Record<string, number> = {};
-      for (const [key, value] of lastSwitchAt.entries()) record[key] = value;
-      await room.storage.kv.set(COOLDOWNS_KEY, record).catch(() => {});
+    const recordCooldown = async (p: Provider, ts: number) => {
+      cooldowns.set(p, ts);
+      if (!disposed) {
+        await room.storage.kv
+          .set(COOLDOWNS_KEY, Object.fromEntries(cooldowns))
+          .catch(() => {});
+      }
     };
 
-    const listAccounts = async (
-      provider: Provider,
-    ): Promise<AccountEntry[] | null> => {
-      try {
-        const raw: unknown = await room.sdk.plugins.callRpc({
+    const listAccounts = (provider: Provider): Promise<Account[] | null> =>
+      room.sdk.plugins
+        .callRpc({
           pluginId: ACCOUNTS_PLUGIN,
           method: "accounts.list",
           input: { provider },
           outputSchema: accountListSchema,
           signal: AbortSignal.timeout(10_000),
-        });
-        const parsed = accountListSchema.safeParse(raw);
-        return parsed.success ? parsed.data : null;
-      } catch (error) {
-        if (!disposed) {
-          const message = error instanceof Error ? error.message : String(error);
-          room.log.warn(
-            `Backup Login: could not read ${provider} accounts: ${message}`,
-          );
-        }
-        return null;
-      }
-    };
+        })
+        .then((raw) => accountListSchema.safeParse(raw).data ?? null)
+        .catch(() => null);
 
-    const readTurnModel = async (
-      threadId: string,
-      requestId: string,
-    ): Promise<string | null> => {
-      try {
-        const events = await room.sdk.threads.events.list({
+    const readModel = (threadId: string, requestId: string) =>
+      room.sdk.threads.events
+        .list({
           threadId,
           types: ["client/turn/requested"],
           order: "desc",
           limit: "5",
           signal: AbortSignal.timeout(5_000),
-        });
-        return extractTurnModel(events, requestId);
-      } catch {
-        return null;
-      }
-    };
+        })
+        .then((rows) => extractModel(rows, requestId))
+        .catch(() => null);
 
-    const inCooldown = (provider: Provider): boolean => {
-      const last = lastSwitchAt.get(provider);
-      return last !== undefined && now() - last < cooldownMs;
-    };
+    room.onDispose(() => {
+      disposed = true;
+      for (const batch of pending.values()) clearTimeout(batch.timer);
+      pending.clear();
+    });
 
-    const executeSwitch = async (
-      provider: Provider,
-      batch: PendingBatch,
-    ): Promise<void> => {
+    const runSwitch = async (provider: Provider, batch: PendingBatch) => {
       pending.delete(provider);
-      if (!isAuthorized(provider, batch.configVersion)) return;
-      if (switching.has(provider) || inCooldown(provider)) return;
-
+      if (!allowed(provider, batch.version) || switching.has(provider) || onCooldown(provider)) {
+        return;
+      }
       switching.add(provider);
       try {
-        // Require a successful initial snapshot so manual-switch protection cannot be bypassed.
-        const [initialInUseId] = await Promise.all([
-          batch.initialSnapshot,
-          Promise.all(batch.modelLookups),
-        ]);
-        if (initialInUseId === null) return;
-        if (!isAuthorized(provider, batch.configVersion)) return;
+        const [initialId] = await Promise.all([batch.initialInUse, Promise.all(batch.lookups)]);
+        if (!initialId || !allowed(provider, batch.version)) return;
 
         const accounts = await listAccounts(provider);
-        if (!isAuthorized(provider, batch.configVersion)) return;
-        if (!accounts || accounts.length < 2) return;
+        if (!accounts || accounts.length < 2 || !allowed(provider, batch.version)) return;
 
-        const current = accounts.find((account) => account.inUse);
-        if (!current) return;
-
-        // Abort if the user already switched manually while waiting.
-        if (current.id !== initialInUseId) return;
-
+        const current = accounts.find((a) => a.inUse);
         const ts = now();
-        // Abort if the active account is not actually limited (reset or remote host login).
-        if (!atLimit(current, batch.models, ts)) return;
-        // For ambiguous 429s with no provider plan-limit signal, require a 100% usage window.
-        if (
-          !batch.confirmedPlanLimit &&
-          !hasExhaustedWindow(current, batch.models, ts)
-        ) {
-          return;
-        }
+        if (!current || current.id !== initialId || !atLimit(current, batch.models, ts)) return;
+        if (!batch.confirmedPlanLimit && !hasExhaustedWindow(current, batch.models, ts)) return;
 
-        const pick = pickBackupAccount(accounts, {
-          models: batch.models,
-          hasLocal: batch.hasLocal,
-          hasCloud: batch.hasCloud,
-          now: ts,
-        });
-        if (!pick) {
-          room.log.info(
-            `Backup Login: no available backup account for ${provider}; stopping.`,
-          );
-          return;
-        }
+        const next = pickBackup(accounts, batch, ts);
+        if (!next || !allowed(provider, batch.version)) return;
 
-        // Final consent check right before switching.
-        if (!isAuthorized(provider, batch.configVersion)) return;
-
-        // Omit threadId so Accounts resumes waiting Local threads with their original requestIds
-        // and never overrides an explicit user Stop.
+        // Omit threadId so Accounts resumes Local threads with original requestIds and respects Stop.
         await room.sdk.plugins.callRpc({
           pluginId: ACCOUNTS_PLUGIN,
           method: "accounts.use",
-          input: {
-            provider,
-            id: pick.to.id,
-            cloud: batch.hasCloud,
-          },
+          input: { provider, id: next.id, cloud: batch.hasCloud },
           outputSchema: z.null(),
           signal: AbortSignal.timeout(30_000),
         });
-
-        const completedAt = now();
-        await saveCooldown(provider, completedAt);
-        const record: SwitchRecord = {
-          at: completedAt,
-          provider,
-          from: accountLabel(pick.from),
-          to: accountLabel(pick.to),
-        };
-        history = [record, ...history].slice(0, MAX_HISTORY);
-        if (!disposed) {
-          await room.storage.kv.set(HISTORY_KEY, history);
-          room.realtime.publish(STATE_CHANGED, {});
-          room.log.info(
-            `Backup Login: moved ${provider} from ${record.from} to ${record.to}.`,
-          );
-        }
+        await recordCooldown(provider, now());
+        room.log.info(
+          `Backup Login: moved ${provider} from ${current.name ?? current.email ?? current.id} to ${next.name ?? next.email ?? next.id}.`,
+        );
       } catch (error) {
-        await saveCooldown(provider, now());
+        await recordCooldown(provider, now());
         if (!disposed) {
-          const message = error instanceof Error ? error.message : String(error);
           room.log.warn(
-            `Backup Login: switch failed for ${provider}: ${message}`,
+            `Backup Login: switch failed for ${provider}: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
       } finally {
@@ -295,99 +259,69 @@ export function createBackupLoginPlugin(options: BackupLoginOptions = {}) {
     };
 
     room.events.on("turn.failed", async (event) => {
-      if (disposed || event.errorInfo?.category !== "rate-limit") return;
-      if (!config.riskAccepted) return;
-
-      const versionAtEvent = configVersion;
-      const thread = await room.sdk.threads
-        .get({ threadId: event.threadId })
-        .catch(() => null);
-      if (disposed || !thread) return;
-
-      const parsedProvider = providerSchema.safeParse(thread.providerId);
-      if (!parsedProvider.success) return;
-      const provider = parsedProvider.data;
-
-      if (!isAuthorized(provider, versionAtEvent)) return;
-      // Cloud Antigravity keeps its own login and is not switched by Accounts.
-      if (provider === "acp-antigravity" && thread.executionTarget === "cloud") {
-        return;
-      }
-      if (switching.has(provider) || inCooldown(provider)) return;
+      if (disposed || event.errorInfo?.category !== "rate-limit" || !config.riskAccepted) return;
+      const v = version;
+      const thread = await room.sdk.threads.get({ threadId: event.threadId }).catch(() => null);
+      const parsed = providerSchema.safeParse(thread?.providerId);
+      if (!thread || !parsed.success) return;
+      const provider = parsed.data;
+      if (!allowed(provider, v) || switching.has(provider) || onCooldown(provider)) return;
+      if (provider === "acp-antigravity" && thread.executionTarget === "cloud") return;
 
       const isCloud = thread.executionTarget === "cloud";
-      const confirmed = isConfirmedPlanLimit(event);
-
-      const attachModelLookup = (batch: PendingBatch): void => {
-        const lookup = readTurnModel(event.threadId, event.requestId).then(
-          (model) => {
-            if (model) batch.models.add(model);
-          },
-        );
-        batch.modelLookups.push(lookup);
-      };
-
-      // Coalesce concurrent limit hits for the same provider into one pending switch.
+      const confirmed = isConfirmedLimit(event);
       const existing = pending.get(provider);
       if (existing) {
         existing.hasCloud ||= isCloud;
         existing.hasLocal ||= !isCloud;
         existing.confirmedPlanLimit ||= confirmed;
-        attachModelLookup(existing);
+        existing.lookups.push(
+          readModel(event.threadId, event.requestId).then((m) => {
+            if (m) existing.models.add(m);
+          }),
+        );
         return;
       }
 
-      const initialSnapshot = listAccounts(provider).then(
-        (accounts) => accounts?.find((account) => account.inUse)?.id ?? null,
+      const delay = Math.round(
+        minDelayMs + Math.min(1, Math.max(0, rand())) * Math.max(0, maxDelayMs - minDelayMs),
       );
-
       const batch: PendingBatch = {
         hasCloud: isCloud,
         hasLocal: !isCloud,
         confirmedPlanLimit: confirmed,
         models: new Set<string>(),
-        modelLookups: [],
-        configVersion: versionAtEvent,
-        initialSnapshot,
-        timer: null,
+        lookups: [],
+        version: v,
+        initialInUse: listAccounts(provider).then((list) => list?.find((a) => a.inUse)?.id ?? null),
+        timer: setTimeout(() => void runSwitch(provider, batch), delay),
       };
-      attachModelLookup(batch);
+      batch.timer.unref?.();
+      batch.lookups.push(
+        readModel(event.threadId, event.requestId).then((m) => {
+          if (m) batch.models.add(m);
+        }),
+      );
       pending.set(provider, batch);
-
-      const delay = randomDelayMs(minDelayMs, maxDelayMs, rand);
-      const timer = setTimeout(() => {
-        void executeSwitch(provider, batch);
-      }, delay);
-      timer.unref?.();
-      batch.timer = timer;
     });
 
     room.rpc.register(backupLoginRpcContract, {
-      getState: () => currentState(),
+      getConfig: () => config,
       setConfig: async (input) => {
-        const prev = config;
-        const next = normalizeConfig(input);
+        const next = normalize(input);
         const optedOut =
-          (prev.riskAccepted && !next.riskAccepted) ||
-          PROVIDERS.some(
-            (provider) => prev.providers[provider] && !next.providers[provider],
-          );
-        if (optedOut) configVersion += 1;
+          (config.riskAccepted && !next.riskAccepted) ||
+          config.providers.some((p) => !next.providers.includes(p));
+        if (optedOut) version += 1;
         config = next;
         await room.storage.kv.set(CONFIG_KEY, config);
-        for (const provider of pending.keys()) {
-          if (!config.riskAccepted || !config.providers[provider]) {
-            clearPending(provider);
+        for (const [p, batch] of pending) {
+          if (!config.riskAccepted || !config.providers.includes(p)) {
+            clearTimeout(batch.timer);
+            pending.delete(p);
           }
         }
-        room.realtime.publish(STATE_CHANGED, {});
-        return currentState();
-      },
-      clearHistory: async () => {
-        history = [];
-        await room.storage.kv.set(HISTORY_KEY, history);
-        room.realtime.publish(STATE_CHANGED, {});
-        return currentState();
+        return config;
       },
     });
   };

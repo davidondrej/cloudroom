@@ -11,7 +11,6 @@ import ReactMarkdown, {
   type UrlTransform,
 } from "react-markdown";
 import type { Nodes, Root } from "mdast";
-import { EXIT, visit } from "./markdown-visit.js";
 import {
   EMPTY_MOUNTED_MESSAGE_DIRECTIVES,
   MESSAGE_DIRECTIVE_MOUNT_LIMIT,
@@ -20,8 +19,8 @@ import {
   type MountedMessageDirective,
 } from "./markdown-message-directives.js";
 import {
-  BARE_FENCE_PATTERN,
-  TRAILING_CLOSE_PATTERN,
+  parseMathFenceClose,
+  parseMathFenceOpen,
 } from "./markdown-math-fences.js";
 import {
   closesAnyIndentMarkdownFence,
@@ -34,506 +33,432 @@ import {
   type MarkdownFence,
 } from "./markdown-prompt-blockquote-boundaries.js";
 
-type MarkdownPluginList = NonNullable<ReactMarkdownOptions["remarkPlugins"]>;
+type PluginList = NonNullable<ReactMarkdownOptions["remarkPlugins"]>;
+type MergePolicy = "always" | "on-list" | "never";
 
 export interface MarkdownPieceRenderConfig {
   components: Components;
   messageDirectiveRegistry: MessageDirectiveRegistry | null;
-  rehypePlugins: MarkdownPluginList;
-  remarkPlugins: MarkdownPluginList;
+  rehypePlugins: PluginList;
+  remarkPlugins: PluginList;
   urlTransform: UrlTransform | undefined;
 }
 
-interface MarkdownPieceSummary {
-  endsOpen: boolean;
-  endsWithIndentedCode: boolean;
-  hasGlobalConstructs: boolean;
-  lastTopLevelType: string | null;
-}
-
-interface ResolvedMarkdownPieces {
+interface ResolvedPieces {
   children: readonly ReactNode[];
   mounts: readonly MountedMessageDirective[];
-}
-
-interface MarkdownElementProps {
-  children?: ReactNode;
-  node?: object;
 }
 
 export interface MarkdownPieceEntry {
-  children: readonly ReactNode[];
-  mounts: readonly MountedMessageDirective[];
-  source: string;
-  summary: MarkdownPieceSummary;
-  tagCounts: ReadonlyMap<string, number>;
+  readonly children: readonly ReactNode[];
+  readonly endsOpen: boolean;
+  readonly hasGlobalRefs: boolean;
+  readonly mergePolicy: MergePolicy;
+  readonly mounts: readonly MountedMessageDirective[];
+  readonly source: string;
+  readonly tagCounts: ReadonlyMap<string, number>;
 }
 
 export interface MarkdownPieceCache {
   config: MarkdownPieceRenderConfig | null;
   entries: readonly MarkdownPieceEntry[];
   latchedWholeDocumentPrefix: string | null;
-  resolved: { body: string; result: ResolvedMarkdownPieces } | null;
+  resolved: { body: string; result: ResolvedPieces } | null;
 }
 
-interface MarkdownPieceSummaryTarget {
-  source: string;
-  summary: MarkdownPieceSummary;
-}
+const BLANK_RE = /^[ \t]*$/u;
+const NON_SPACE_START_RE = /^\S/u;
+const STICKY_LIST_RE = /(?:[-*+]|\d{1,9}[.)])(?:\s|$)/uy;
+const MATH_OPEN_SEQ_RE = /^ {0,3}(\${2,})/u;
+const MATH_CLOSE_SEQ_RE = /^ {0,3}(\${2,})[ \t]*$/u;
+const INDEXED_KEY_RE = /^(.+)-(\d+)$/u;
 
-interface ParseMarkdownPieceArgs {
-  config: MarkdownPieceRenderConfig;
-  indexBase: number;
-  offsets: ReadonlyMap<string, number>;
-  source: string;
-  sourceOffset: number;
-}
+const HTML_OPEN_RULES: ReadonlyArray<
+  readonly [RegExp, (html: string) => boolean]
+> = [
+  [
+    /^<(?:pre|script|style|textarea)(?:[\s>]|$)/iu,
+    (h) => /<\/(?:pre|script|style|textarea)>/iu.test(h),
+  ],
+  [/^<!--/u, (h) => h.includes("-->", 4)],
+  [/^<!\[CDATA\[/u, (h) => h.includes("]]>", 9)],
+  [/^<\?/u, (h) => h.includes("?>", 2)],
+  [/^<![A-Za-z]/u, (h) => h.includes(">", 2)],
+];
 
-const MARKDOWN_BLANK_LINE_PATTERN = /^[ \t]*$/u;
-const MARKDOWN_PIECE_START_PATTERN = /^\S/u;
-const MARKDOWN_PIECE_LIST_MARKER_PATTERN = /(?:[-*+]|\d{1,9}[.)])(?:\s|$)/uy;
-const MARKDOWN_MATH_FLOW_OPEN_PATTERN = /^ {0,3}\$\$[^$]*$/u;
-const MARKDOWN_MATH_FLOW_SEQUENCE_PATTERN = /^ {0,3}(\${2,})/u;
-const MARKDOWN_MATH_FLOW_CLOSE_PATTERN = /^ {0,3}(\${2,})[ \t]*$/u;
-const MARKDOWN_LEADING_WHITESPACE_PATTERN = /^[ \t]/u;
-const MARKDOWN_HTML_RAW_OPEN_PATTERN =
-  /^<(?:pre|script|style|textarea)(?:[\s>]|$)/iu;
-const MARKDOWN_HTML_RAW_CLOSE_PATTERN = /<\/(?:pre|script|style|textarea)>/iu;
-const MARKDOWN_HTML_DECLARATION_OPEN_PATTERN = /^<![A-Za-z]/u;
-const MARKDOWN_HTML_INDENT_PATTERN = /^ {0,3}/u;
-const MARKDOWN_ROOT_KEY_PATTERN = /^(.+)-(\d+)$/u;
-const MARKDOWN_LIST_CONTINUATION_TYPES = new Set([
-  "footnoteDefinition",
-  "list",
-]);
-const MARKDOWN_GLOBAL_CONSTRUCT_TYPES = new Set([
+const GLOBAL_NODES = new Set([
   "definition",
   "footnoteDefinition",
   "footnoteReference",
 ]);
-const UNKEYED_MARKDOWN_ROOT_NAME = "#unkeyed";
-const EMPTY_MARKDOWN_TAG_COUNTS: ReadonlyMap<string, number> = new Map();
-const EMPTY_MARKDOWN_PIECE_SUMMARY: MarkdownPieceSummary = {
-  endsOpen: false,
-  endsWithIndentedCode: false,
-  hasGlobalConstructs: false,
-  lastTopLevelType: null,
-};
+const EMPTY_OFFSETS: ReadonlyMap<string, number> = new Map();
 
+/**
+ * Scans `body` for candidate top-level split offsets: unindented non-blank
+ * lines after a blank line, outside code/math fences and loose lists.
+ */
 export function findMarkdownPieceCandidates(body: string): readonly number[] {
-  const candidates: number[] = [];
+  const splits: number[] = [];
   let fence: MarkdownFence | null = null;
-  let mathOpen = false;
-  let previousLineBlank = false;
-  let lastNonBlankLine: string | null = null;
-  let lineStart = 0;
-  while (lineStart < body.length) {
-    const newline = body.indexOf("\n", lineStart);
-    const lineEnd = newline === -1 ? body.length : newline;
-    const line = trimMarkdownLineCarriageReturn(body.slice(lineStart, lineEnd));
-    const blank = MARKDOWN_BLANK_LINE_PATTERN.test(line);
-    if (fence !== null) {
-      if (closesAnyIndentMarkdownFence(line, fence)) {
-        fence = null;
-      }
-    } else if (mathOpen) {
-      if (BARE_FENCE_PATTERN.test(line) || TRAILING_CLOSE_PATTERN.test(line)) {
-        mathOpen = false;
-      }
+  let inMath = false;
+  let prevBlank = false;
+  let lastLine: string | null = null;
+
+  for (let pos = 0; pos < body.length;) {
+    const nl = body.indexOf("\n", pos);
+    const line = trimMarkdownLineCarriageReturn(
+      body.slice(pos, nl === -1 ? body.length : nl),
+    );
+    const blank = BLANK_RE.test(line);
+
+    if (fence) {
+      if (closesAnyIndentMarkdownFence(line, fence)) fence = null;
+    } else if (inMath) {
+      if (parseMathFenceClose(line) !== null) inMath = false;
     } else if (!blank) {
+      const looseList =
+        lastLine !== null &&
+        isMarkdownListLikeLine(lastLine) &&
+        MARKDOWN_LIST_MARKER_PATTERN.test(line);
       if (
-        previousLineBlank &&
-        lastNonBlankLine !== null &&
-        MARKDOWN_PIECE_START_PATTERN.test(line) &&
-        !(
-          isMarkdownListLikeLine(lastNonBlankLine) &&
-          MARKDOWN_LIST_MARKER_PATTERN.test(line)
-        )
+        prevBlank &&
+        lastLine !== null &&
+        NON_SPACE_START_RE.test(line) &&
+        !looseList
       ) {
-        candidates.push(lineStart);
+        splits.push(pos);
       }
       fence = parseAnyIndentMarkdownFenceStart(line);
-      if (fence === null && MARKDOWN_MATH_FLOW_OPEN_PATTERN.test(line)) {
-        mathOpen = true;
+      if (!fence && parseMathFenceOpen(line)) inMath = true;
+    }
+
+    if (!blank) lastLine = line;
+    prevBlank = blank;
+    pos = nl === -1 ? body.length : nl + 1;
+  }
+
+  return splits;
+}
+
+function sliceNode(node: Nodes, source: string): string | null {
+  const s = node.position?.start.offset;
+  const e = node.position?.end.offset;
+  return s !== undefined && e !== undefined && e >= s
+    ? source.slice(s, e)
+    : null;
+}
+
+function edgeLines(slice: string): [first: string, last: string | null] {
+  const nl = slice.indexOf("\n");
+  return nl === -1
+    ? [slice, null]
+    : [slice.slice(0, nl), slice.slice(slice.lastIndexOf("\n") + 1)];
+}
+
+function isOpenNode(node: Nodes, source: string): boolean {
+  const kind: string = node.type;
+  if (kind === "containerDirective") return true;
+  if (node.type === "html") {
+    const html = node.value.replace(/^ {0,3}/u, "");
+    return HTML_OPEN_RULES.some(
+      ([re, closed]) => re.test(html) && !closed(html),
+    );
+  }
+  if (kind !== "code" && kind !== "math") return false;
+
+  const slice = sliceNode(node, source);
+  if (slice === null) return true;
+  const [first, last] = edgeLines(slice);
+
+  if (kind === "code") {
+    const fence = parseMarkdownFenceStart(first);
+    if (!fence) return slice[0] !== " " && slice[0] !== "\t";
+    return last === null || !isMarkdownFenceClose(last, fence);
+  }
+  const open = MATH_OPEN_SEQ_RE.exec(first);
+  if (!open || last === null) return true;
+  const close = MATH_CLOSE_SEQ_RE.exec(trimMarkdownLineCarriageReturn(last));
+  return !close || close[1]!.length < open[1]!.length;
+}
+
+/** O(N) iterative walk (avoids sibling indexOf lookups in unist-style visitors). */
+function hasGlobalConstructNode(root: Root): boolean {
+  const stack: Nodes[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (GLOBAL_NODES.has(node.type)) return true;
+    if ("children" in node && node.children) {
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        stack.push(node.children[i]!);
       }
     }
-    if (!blank) {
-      lastNonBlankLine = line;
-    }
-    previousLineBlank = blank;
-    lineStart = newline === -1 ? body.length : newline + 1;
-  }
-  return candidates;
-}
-
-function markdownNodeSource(node: Nodes, source: string): string | null {
-  const start = node.position?.start.offset;
-  const end = node.position?.end.offset;
-  if (start === undefined || end === undefined || end < start) {
-    return null;
-  }
-  return source.slice(start, end);
-}
-
-function isIndentedMarkdownCode(slice: string): boolean {
-  return (
-    parseMarkdownFenceStart(slice) === null &&
-    MARKDOWN_LEADING_WHITESPACE_PATTERN.test(slice)
-  );
-}
-
-function isMarkdownCodeOpen(slice: string): boolean {
-  const lines = slice.split("\n");
-  const fence = parseMarkdownFenceStart(lines[0] ?? "");
-  if (fence === null) {
-    return !isIndentedMarkdownCode(slice);
-  }
-  return lines.length < 2 || !isMarkdownFenceClose(lines.at(-1) ?? "", fence);
-}
-
-function isMarkdownMathOpen(slice: string): boolean {
-  const lines = slice.split("\n");
-  const open = MARKDOWN_MATH_FLOW_SEQUENCE_PATTERN.exec(lines[0] ?? "");
-  if (open === null || lines.length < 2) {
-    return true;
-  }
-  const close = MARKDOWN_MATH_FLOW_CLOSE_PATTERN.exec(
-    trimMarkdownLineCarriageReturn(lines.at(-1) ?? ""),
-  );
-  return close === null || close[1]!.length < open[1]!.length;
-}
-
-function isMarkdownHtmlOpen(value: string): boolean {
-  const html = value.replace(MARKDOWN_HTML_INDENT_PATTERN, "");
-  if (MARKDOWN_HTML_RAW_OPEN_PATTERN.test(html)) {
-    return !MARKDOWN_HTML_RAW_CLOSE_PATTERN.test(html);
-  }
-  if (html.startsWith("<!--")) {
-    return !html.includes("-->", 4);
-  }
-  if (html.startsWith("<![CDATA[")) {
-    return !html.includes("]]>", 9);
-  }
-  if (html.startsWith("<?")) {
-    return !html.includes("?>", 2);
-  }
-  if (MARKDOWN_HTML_DECLARATION_OPEN_PATTERN.test(html)) {
-    return !html.includes(">", 2);
   }
   return false;
 }
 
-function isMarkdownNodeOpen(node: Nodes, source: string): boolean {
-  const type: string = node.type;
-  if (type === "containerDirective") {
-    return true;
-  }
-  if (node.type === "html") {
-    return isMarkdownHtmlOpen(node.value);
-  }
-  if (type !== "code" && type !== "math") {
-    return false;
-  }
-  const slice = markdownNodeSource(node, source);
-  if (slice === null) {
-    return true;
-  }
-  return type === "code"
-    ? isMarkdownCodeOpen(slice)
-    : isMarkdownMathOpen(slice);
-}
-
-function markdownLastDescendantChainIsOpen(
-  tree: Root,
-  source: string,
-): boolean {
-  let node: Nodes | undefined = tree.children[tree.children.length - 1];
-  while (node !== undefined) {
-    if (isMarkdownNodeOpen(node, source)) {
-      return true;
+/** O(N) iterative walk run after all remark transforms so generated images get offsets too. */
+function annotateImageOffsets(root: Root, sourceOffset: number): void {
+  const stack: Nodes[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === "image") {
+      const offset = node.position?.start.offset;
+      if (offset !== undefined) {
+        node.data ??= {};
+        node.data.hProperties = {
+          ...node.data.hProperties,
+          "data-markdown-image-offset": sourceOffset + offset,
+        };
+      }
     }
-    node =
-      "children" in node ? node.children[node.children.length - 1] : undefined;
-  }
-  return false;
-}
-
-function markdownTreeHasGlobalConstructs(tree: Root): boolean {
-  let found = false;
-  visit(tree, (node) => {
-    if (MARKDOWN_GLOBAL_CONSTRUCT_TYPES.has(node.type)) {
-      found = true;
-      return EXIT;
+    if ("children" in node && node.children) {
+      for (let i = node.children.length - 1; i >= 0; i--) {
+        stack.push(node.children[i]!);
+      }
     }
-    return undefined;
-  });
-  return found;
+  }
 }
 
-function endsWithIndentedMarkdownCode(tree: Root, source: string): boolean {
-  const last = tree.children[tree.children.length - 1];
-  if (last?.type !== "code") {
-    return false;
-  }
-  const slice = markdownNodeSource(last, source);
-  return slice === null || isIndentedMarkdownCode(slice);
+interface PieceMetadata {
+  endsOpen: boolean;
+  hasGlobalRefs: boolean;
+  mergePolicy: MergePolicy;
 }
 
-function remarkMarkdownPieceSummary(target: MarkdownPieceSummaryTarget) {
-  return (tree: Root): void => {
-    const { source } = target;
-    target.summary = {
-      endsOpen: markdownLastDescendantChainIsOpen(tree, source),
-      endsWithIndentedCode: endsWithIndentedMarkdownCode(tree, source),
-      hasGlobalConstructs:
-        (source.includes("]:") || source.includes("[^")) &&
-        markdownTreeHasGlobalConstructs(tree),
-      lastTopLevelType: tree.children[tree.children.length - 1]?.type ?? null,
-    };
-  };
+function inspectPieceTree(tree: Root, source: string): PieceMetadata {
+  const last = tree.children.at(-1);
+
+  let endsOpen = false;
+  for (
+    let cur: Nodes | undefined = last;
+    cur !== undefined;
+    cur = "children" in cur ? cur.children.at(-1) : undefined
+  ) {
+    if (isOpenNode(cur, source)) {
+      endsOpen = true;
+      break;
+    }
+  }
+
+  let mergePolicy: MergePolicy = "never";
+  if (endsOpen) {
+    mergePolicy = "always";
+  } else if (last?.type === "code") {
+    const slice = sliceNode(last, source);
+    if (
+      slice === null ||
+      (parseMarkdownFenceStart(edgeLines(slice)[0]) === null &&
+        (slice[0] === " " || slice[0] === "\t"))
+    ) {
+      mergePolicy = "always";
+    }
+  } else if (last?.type === "list" || last?.type === "footnoteDefinition") {
+    mergePolicy = "on-list";
+  }
+
+  const hasGlobalRefs =
+    (source.includes("]:") || source.includes("[^")) &&
+    hasGlobalConstructNode(tree);
+
+  return { endsOpen, hasGlobalRefs, mergePolicy };
 }
 
-function markdownRootChildren(element: ReactElement): readonly ReactNode[] {
-  if (element.type !== Fragment) {
-    return [element];
-  }
-  const { children } = element.props as { children?: ReactNode };
-  if (children === undefined || children === null) {
-    return [];
-  }
-  return Array.isArray(children) ? children : [children];
-}
-
-function parseMarkdownRootKey(
-  key: string | null,
-): { count: number; name: string } | null {
-  if (key === null) {
-    return null;
-  }
-  const match = MARKDOWN_ROOT_KEY_PATTERN.exec(key);
-  if (match === null) {
-    return null;
-  }
-  return { count: Number(match[2]), name: match[1]! };
-}
-
-function rekeyMarkdownRootChildren(
-  children: readonly ReactNode[],
-  offsets: ReadonlyMap<string, number>,
+function rekeyRootElements(
+  root: ReactElement,
+  runningOffsets: ReadonlyMap<string, number>,
 ): { children: readonly ReactNode[]; tagCounts: ReadonlyMap<string, number> } {
-  const tagCounts = new Map<string, number>();
-  const rekeyed = children.map((child) => {
-    if (!isValidElement(child)) {
-      return child;
-    }
-    const parsedKey = parseMarkdownRootKey(child.key);
-    if (child.key !== null && parsedKey === null) {
-      return child;
-    }
-    const name = parsedKey?.name ?? UNKEYED_MARKDOWN_ROOT_NAME;
-    const count = tagCounts.get(name) ?? 0;
-    tagCounts.set(name, count + 1);
-    const documentCount = count + (offsets.get(name) ?? 0);
-    if (parsedKey !== null && documentCount === parsedKey.count) {
-      return child;
-    }
-    return cloneElement(child, { key: `${name}-${documentCount}` });
+  const raw =
+    root.type !== Fragment
+      ? [root]
+      : ((root.props as { children?: ReactNode }).children ?? null);
+  const items = raw === null ? [] : Array.isArray(raw) ? raw : [raw];
+  const counts = new Map<string, number>();
+
+  const children = items.map((child) => {
+    if (!isValidElement(child)) return child;
+    const hit = child.key === null ? null : INDEXED_KEY_RE.exec(child.key);
+    if (child.key !== null && !hit) return child;
+    const tag = hit ? hit[1]! : "#unkeyed";
+    const local = counts.get(tag) ?? 0;
+    counts.set(tag, local + 1);
+    const total = local + (runningOffsets.get(tag) ?? 0);
+    return hit && total === Number(hit[2])
+      ? child
+      : cloneElement(child, { key: `${tag}-${total}` });
   });
-  return { children: rekeyed, tagCounts };
+
+  return { children, tagCounts: counts };
 }
 
-function parseMarkdownPiece({
-  config,
-  indexBase,
-  offsets,
-  source,
-  sourceOffset,
-}: ParseMarkdownPieceArgs): MarkdownPieceEntry {
-  const summaryTarget: MarkdownPieceSummaryTarget = {
-    source,
-    summary: EMPTY_MARKDOWN_PIECE_SUMMARY,
+function parsePiece(
+  config: MarkdownPieceRenderConfig,
+  source: string,
+  sourceOffset: number,
+  runningOffsets: ReadonlyMap<string, number>,
+  directiveIndexBase: number,
+): MarkdownPieceEntry {
+  let meta: PieceMetadata = {
+    endsOpen: false,
+    hasGlobalRefs: false,
+    mergePolicy: "never",
   };
-  const mounts: MountedMessageDirective[] = [];
-  const remarkPlugins: MarkdownPluginList = [
-    [remarkMarkdownPieceSummary, summaryTarget],
+  const directives: MountedMessageDirective[] = [];
+  const plugins: PluginList = [
+    () => (tree: Root) => {
+      meta = inspectPieceTree(tree, source);
+    },
     ...config.remarkPlugins,
   ];
   if (config.messageDirectiveRegistry !== null) {
-    remarkPlugins.push([
+    plugins.push([
       remarkMessageDirectives,
       {
-        indexBase,
-        limit: Math.max(0, MESSAGE_DIRECTIVE_MOUNT_LIMIT - indexBase),
-        mounts,
+        indexBase: directiveIndexBase,
+        limit: Math.max(0, MESSAGE_DIRECTIVE_MOUNT_LIMIT - directiveIndexBase),
+        mounts: directives,
         registry: config.messageDirectiveRegistry,
       },
     ]);
   }
-  remarkPlugins.push(() => (tree: Root) => {
-    visit(tree, "image", (node) => {
-      if (node.position?.start.offset === undefined) return;
-      node.data ??= {};
-      node.data.hProperties = {
-        ...node.data.hProperties,
-        "data-markdown-image-offset": sourceOffset + node.position.start.offset,
-      };
-    });
+  plugins.push(() => (tree: Root) => {
+    annotateImageOffsets(tree, sourceOffset);
   });
-  const element = ReactMarkdown({
+
+  const root = ReactMarkdown({
     children: source,
     components: config.components,
     rehypePlugins: config.rehypePlugins,
-    remarkPlugins,
+    remarkPlugins: plugins,
     urlTransform: config.urlTransform,
   });
-  const { children, tagCounts } = rekeyMarkdownRootChildren(
-    markdownRootChildren(element),
-    offsets,
-  );
+  const { children, tagCounts } = rekeyRootElements(root, runningOffsets);
+
   return {
     children,
-    mounts: mounts.length === 0 ? EMPTY_MOUNTED_MESSAGE_DIRECTIVES : mounts,
+    endsOpen: meta.endsOpen,
+    hasGlobalRefs: meta.hasGlobalRefs,
+    mergePolicy: meta.mergePolicy,
+    mounts:
+      directives.length === 0 ? EMPTY_MOUNTED_MESSAGE_DIRECTIVES : directives,
     source,
-    summary: summaryTarget.summary,
     tagCounts,
   };
 }
 
-function markdownPieceNeedsMerge(
-  summary: MarkdownPieceSummary,
+function shouldMergeNext(
+  entry: MarkdownPieceEntry,
   body: string,
   end: number,
 ): boolean {
-  if (summary.endsOpen || summary.endsWithIndentedCode) {
-    return true;
-  }
-  if (
-    summary.lastTopLevelType === null ||
-    !MARKDOWN_LIST_CONTINUATION_TYPES.has(summary.lastTopLevelType)
-  ) {
-    return false;
-  }
-  MARKDOWN_PIECE_LIST_MARKER_PATTERN.lastIndex = end;
-  return MARKDOWN_PIECE_LIST_MARKER_PATTERN.test(body);
+  if (entry.mergePolicy === "always") return true;
+  if (entry.mergePolicy === "never") return false;
+  STICKY_LIST_RE.lastIndex = end;
+  return STICKY_LIST_RE.test(body);
 }
 
-function resolveIncrementalMarkdownPieceEntries(
+function partitionIncrementally(
   config: MarkdownPieceRenderConfig,
   body: string,
-  previousEntries: readonly MarkdownPieceEntry[],
-): readonly MarkdownPieceEntry[] | null {
-  const candidates = findMarkdownPieceCandidates(body);
-  const entries: MarkdownPieceEntry[] = [];
-  const offsets = new Map<string, number>();
-  let mountCount = 0;
-  let reusingPreviousEntries = true;
-  let start = 0;
-  let endIndex = 0;
-  while (start < body.length) {
-    while (endIndex < candidates.length && candidates[endIndex]! <= start) {
-      endIndex += 1;
-    }
-    const previous = reusingPreviousEntries
-      ? previousEntries[entries.length]
-      : undefined;
-    const previousMatches =
-      previous !== undefined && body.startsWith(previous.source, start);
-    if (previousMatches) {
-      const previousEnd = start + previous.source.length;
-      let previousEndIndex = endIndex;
-      while (
-        previousEndIndex < candidates.length &&
-        candidates[previousEndIndex]! < previousEnd
-      ) {
-        previousEndIndex += 1;
-      }
-      if ((candidates[previousEndIndex] ?? body.length) === previousEnd) {
-        endIndex = previousEndIndex;
-      } else if (previous.summary.endsOpen) {
-        endIndex = candidates.length;
-      }
-    }
-    let end = candidates[endIndex] ?? body.length;
-    let entry =
-      previousMatches && start + previous.source.length === end
-        ? previous
-        : parseMarkdownPiece({
-            config,
-            indexBase: mountCount,
-            offsets,
-            source: body.slice(start, end),
-            sourceOffset: start,
-          });
-    let merges = 0;
-    while (
-      !entry.summary.hasGlobalConstructs &&
-      end < body.length &&
-      markdownPieceNeedsMerge(entry.summary, body, end)
-    ) {
-      merges += 1;
-      endIndex = merges === 1 ? endIndex + 1 : candidates.length;
-      end = candidates[endIndex] ?? body.length;
-      entry = parseMarkdownPiece({
-        config,
-        indexBase: mountCount,
-        offsets,
-        source: body.slice(start, end),
-        sourceOffset: start,
-      });
-    }
-    if (entry.summary.hasGlobalConstructs) {
-      return null;
-    }
-    if (entry !== previous) {
-      reusingPreviousEntries = false;
-    }
-    entries.push(entry);
-    for (const [name, count] of entry.tagCounts) {
-      offsets.set(name, (offsets.get(name) ?? 0) + count);
-    }
-    mountCount += entry.mounts.length;
-    start = end;
-  }
-  return entries;
-}
+  prevEntries: readonly MarkdownPieceEntry[],
+): { entries: readonly MarkdownPieceEntry[]; reusedCount: number } | null {
+  const splits = findMarkdownPieceCandidates(body);
+  const nextEntries: MarkdownPieceEntry[] = [];
+  const runningOffsets = new Map<string, number>();
+  let directiveCount = 0;
+  let reusedCount = 0;
+  let matchingPrefix = true;
+  let cursor = 0;
+  let splitIdx = 0;
 
-function refreshMarkdownElementTree(child: ReactNode): ReactNode {
-  if (Array.isArray(child)) {
-    return child.map(refreshMarkdownElementTree);
-  }
-  if (!isValidElement<MarkdownElementProps>(child)) {
-    return child;
-  }
-  const { children, node } = child.props;
-  const props = node === undefined ? undefined : { node: { ...node } };
-  if (children === undefined) {
-    return cloneElement(child, props);
-  }
-  if (Array.isArray(children)) {
-    return cloneElement(
-      child,
-      props,
-      ...children.map(refreshMarkdownElementTree),
+  const parseSlice = (from: number, to: number) =>
+    parsePiece(
+      config,
+      body.slice(from, to),
+      from,
+      runningOffsets,
+      directiveCount,
     );
+
+  while (cursor < body.length) {
+    while (splitIdx < splits.length && splits[splitIdx]! <= cursor) splitIdx++;
+
+    const prev = matchingPrefix ? prevEntries[nextEntries.length] : undefined;
+    const prevFits = prev !== undefined && body.startsWith(prev.source, cursor);
+    if (prevFits) {
+      const prevEnd = cursor + prev.source.length;
+      let idx = splitIdx;
+      while (idx < splits.length && splits[idx]! < prevEnd) idx++;
+      if ((splits[idx] ?? body.length) === prevEnd) {
+        splitIdx = idx;
+      } else if (prev.endsOpen) {
+        splitIdx = splits.length;
+      }
+    }
+
+    let end = splits[splitIdx] ?? body.length;
+    let entry =
+      prevFits && cursor + prev.source.length === end
+        ? prev
+        : parseSlice(cursor, end);
+
+    for (
+      let merges = 0;
+      !entry.hasGlobalRefs &&
+      end < body.length &&
+      shouldMergeNext(entry, body, end);
+      merges++
+    ) {
+      splitIdx = merges === 0 ? splitIdx + 1 : splits.length;
+      end = splits[splitIdx] ?? body.length;
+      entry = parseSlice(cursor, end);
+    }
+
+    if (entry.hasGlobalRefs) return null;
+    if (entry === prev) {
+      reusedCount++;
+    } else {
+      matchingPrefix = false;
+    }
+
+    nextEntries.push(entry);
+    for (const [tag, count] of entry.tagCounts) {
+      runningOffsets.set(tag, (runningOffsets.get(tag) ?? 0) + count);
+    }
+    directiveCount += entry.mounts.length;
+    cursor = end;
   }
-  return cloneElement(child, props, refreshMarkdownElementTree(children));
+
+  return { entries: nextEntries, reusedCount };
 }
 
-function buildResolvedMarkdownPieces(
+function cloneFreshNode(node: ReactNode): ReactNode {
+  if (Array.isArray(node)) return node.map(cloneFreshNode);
+  if (!isValidElement<{ children?: ReactNode; node?: object }>(node))
+    return node;
+
+  const { children, node: hastNode } = node.props;
+  const props = hastNode === undefined ? undefined : { node: { ...hastNode } };
+  if (children === undefined) return cloneElement(node, props);
+  if (Array.isArray(children)) {
+    return cloneElement(node, props, ...children.map(cloneFreshNode));
+  }
+  return cloneElement(node, props, cloneFreshNode(children));
+}
+
+function materializePieces(
   entries: readonly MarkdownPieceEntry[],
-  previousEntries: readonly MarkdownPieceEntry[],
-): ResolvedMarkdownPieces {
-  const reusedEntries = new Set(previousEntries);
+  reusedCount: number,
+): ResolvedPieces {
   const children: ReactNode[] = [];
   const mounts: MountedMessageDirective[] = [];
-  for (const entry of entries) {
-    const reused = reusedEntries.has(entry);
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const reused = i < reusedCount;
     if (entry.children.length > 0) {
-      if (children.length > 0) {
-        children.push("\n");
-      }
+      if (children.length > 0) children.push("\n");
       for (const child of entry.children) {
-        children.push(reused ? refreshMarkdownElementTree(child) : child);
+        children.push(reused ? cloneFreshNode(child) : child);
       }
     }
     for (const mount of entry.mounts) {
@@ -542,6 +467,7 @@ function buildResolvedMarkdownPieces(
       );
     }
   }
+
   return {
     children,
     mounts: mounts.length === 0 ? EMPTY_MOUNTED_MESSAGE_DIRECTIVES : mounts,
@@ -565,15 +491,10 @@ export function seedMarkdownPieceCache(
 ): void {
   cache.config = config;
   cache.entries = [entry];
-  cache.latchedWholeDocumentPrefix = entry.summary.hasGlobalConstructs
-    ? body
-    : null;
+  cache.latchedWholeDocumentPrefix = entry.hasGlobalRefs ? body : null;
   cache.resolved = {
     body,
-    result: {
-      children: entry.children,
-      mounts: entry.mounts,
-    },
+    result: { children: entry.children, mounts: entry.mounts },
   };
 }
 
@@ -581,42 +502,42 @@ export function resolveMarkdownPieces(
   cache: MarkdownPieceCache,
   config: MarkdownPieceRenderConfig,
   body: string,
-): ResolvedMarkdownPieces {
+): ResolvedPieces {
   if (cache.config !== config) {
     cache.config = config;
     cache.entries = [];
     cache.latchedWholeDocumentPrefix = null;
     cache.resolved = null;
   }
-  if (cache.resolved !== null && cache.resolved.body === body) {
-    return cache.resolved.result;
-  }
-  const previousEntries = cache.entries;
-  const latchedPrefix = cache.latchedWholeDocumentPrefix;
-  const keepsLatchedPrefix =
-    latchedPrefix !== null && body.startsWith(latchedPrefix);
-  const attemptsPieces = previousEntries.length > 0 && !keepsLatchedPrefix;
-  let entries = attemptsPieces
-    ? resolveIncrementalMarkdownPieceEntries(config, body, previousEntries)
+  if (cache.resolved?.body === body) return cache.resolved.result;
+
+  const prevEntries = cache.entries;
+  const latched = cache.latchedWholeDocumentPrefix;
+  const keepsLatch = latched !== null && body.startsWith(latched);
+  const tryIncremental = prevEntries.length > 0 && !keepsLatch;
+
+  const incremental = tryIncremental
+    ? partitionIncrementally(config, body, prevEntries)
     : null;
-  if (entries === null) {
-    const entry = parseMarkdownPiece({
-      config,
-      indexBase: 0,
-      offsets: EMPTY_MARKDOWN_TAG_COUNTS,
-      source: body,
-      sourceOffset: 0,
-    });
-    entries = [entry];
-    cache.latchedWholeDocumentPrefix = keepsLatchedPrefix
-      ? latchedPrefix
-      : attemptsPieces || entry.summary.hasGlobalConstructs
+
+  let entries: readonly MarkdownPieceEntry[];
+  let reusedCount: number;
+  if (incremental) {
+    entries = incremental.entries;
+    reusedCount = incremental.reusedCount;
+    cache.latchedWholeDocumentPrefix = null;
+  } else {
+    const whole = parsePiece(config, body, 0, EMPTY_OFFSETS, 0);
+    entries = [whole];
+    reusedCount = 0;
+    cache.latchedWholeDocumentPrefix = keepsLatch
+      ? latched
+      : tryIncremental || whole.hasGlobalRefs
         ? body
         : null;
-  } else {
-    cache.latchedWholeDocumentPrefix = null;
   }
-  const result = buildResolvedMarkdownPieces(entries, previousEntries);
+
+  const result = materializePieces(entries, reusedCount);
   cache.entries = entries;
   cache.resolved = { body, result };
   return result;

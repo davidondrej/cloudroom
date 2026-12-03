@@ -551,14 +551,11 @@ export function ModelReasoningPicker({
       ? EMPTY_MODEL_OPTIONS
       : previewMoreModelOptions;
   const hasActiveModelOptions = activeModelOptions.length > 0;
-  const activeModelErrorIsProviderSpecific =
-    activeModelLoadErrorMatches && activeModelLoadError !== null;
   const isShowingModelError =
     !activeModelIsLoading && !hasActiveModelOptions && activeModelLoadFailed;
   const showProviderTabs =
     // A caller's extra choice lives in the strip, so it shows even with one harness.
-    (canSwitchProviders || extraChoice !== undefined) &&
-    (!isShowingModelError || activeModelErrorIsProviderSpecific);
+    canSwitchProviders || extraChoice !== undefined;
 
   const activeBrandPrefix = activeProvider?.brandPrefix;
   const filteredModelOptions = useMemo(() => {

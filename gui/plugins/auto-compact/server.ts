@@ -14,6 +14,7 @@ import {
   parsePercentInput,
   parseTokenInput,
   replaceOverride,
+  resolveClaudeAutoCompactWindow,
   resolveCompactRule,
   type AutoCompactConfig,
   type AutoCompactOverride,
@@ -138,9 +139,21 @@ export function createAutoCompactPlugin(options: { idleDelayMs?: number } = {}) 
     }
 
     const states = new Map<string, ThreadState>();
+    const lastClaudeWindow = new Map<string, string>();
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
     const inFlight = new Set<string>();
     const unsupported = new Set<string>();
+
+    function noteClaudeWindow(threadId: string, key: string): boolean {
+      if (lastClaudeWindow.get(threadId) === key) return false;
+      lastClaudeWindow.delete(threadId);
+      lastClaudeWindow.set(threadId, key);
+      if (lastClaudeWindow.size > MAX_TRACKED_THREADS) {
+        const oldest = lastClaudeWindow.keys().next().value;
+        if (oldest !== undefined) lastClaudeWindow.delete(oldest);
+      }
+      return true;
+    }
 
     function cancelTimer(threadId: string): void {
       const timer = timers.get(threadId);
@@ -257,6 +270,7 @@ export function createAutoCompactPlugin(options: { idleDelayMs?: number } = {}) 
     const dropThread = ({ thread }: { thread: { id: string } }) => {
       cancelTimer(thread.id);
       states.delete(thread.id);
+      lastClaudeWindow.delete(thread.id);
     };
     room.events.on("thread.active", ({ thread }) => cancelTimer(thread.id));
     room.events.on("thread.archived", dropThread);
@@ -265,6 +279,39 @@ export function createAutoCompactPlugin(options: { idleDelayMs?: number } = {}) 
       cancelTimer(thread.id);
       const prev = states.get(thread.id);
       if (prev?.pending) setState(thread.id, idleState(thread.latestAttentionAt, prev.failures + 1));
+    });
+
+    // When Auto-compact is on for Claude Code, raise/sync Claude's own 400k window to match.
+    room.providers.experimental_contributeEnv("claude-code", async (ctx) => {
+      if (!ctx.threadId) return [];
+      if (!config.enabled) {
+        if (lastClaudeWindow.delete(ctx.threadId)) {
+          room.log.info(`Claude auto-compact window for ${ctx.threadId}: cleared (Auto-compact off)`);
+        }
+        return [];
+      }
+      let model = ctx.model ?? null;
+      if (model === null && config.overrides.some((o) => o.providerId === "claude-code" && o.model !== null)) {
+        const exec = await room.sdk.threads.defaultExecutionOptions({ threadId: ctx.threadId }).catch(() => null);
+        model = exec?.model ?? null;
+        if (model === null) {
+          if (noteClaudeWindow(ctx.threadId, "missing-model")) {
+            room.log.warn(`Claude auto-compact window skipped for ${ctx.threadId}: thread model unavailable`);
+          }
+          return [];
+        }
+      }
+      const window = resolveClaudeAutoCompactWindow(config, model);
+      if (noteClaudeWindow(ctx.threadId, `${model ?? ""}:${window ?? "default"}`)) {
+        room.log.info(
+          `Claude auto-compact window for ${ctx.threadId} (${model ?? "default model"}): ${
+            window === null ? "Claude default (disabled by rule)" : `${formatTokens(window)} (${window})`
+          }`,
+        );
+      }
+      return window === null
+        ? []
+        : [{ name: "CLAUDE_CODE_AUTO_COMPACT_WINDOW", value: String(window), reason: "Cloudroom Auto-compact limit" }];
     });
 
     room.rpc.register(autoCompactRpcContract, {

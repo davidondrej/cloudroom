@@ -46,6 +46,7 @@ import type {
 } from "./cloud-view.js";
 import {
   formatAutomationTrigger,
+  formatIntervalSeconds,
   formatScheduleRunTime,
   formatTimeUntil,
   isCloudWebhook,
@@ -73,6 +74,14 @@ const SCHEDULE_PRESETS = [
   "0 */8 * * *",
   "0 9 * * *",
 ];
+const INTERVAL_PRESETS = [5, 15, 30, 60] as const;
+const INTERVAL_PREFIX = "interval:";
+
+function parseIntervalValue(value: string): number | null {
+  if (!value.startsWith(INTERVAL_PREFIX)) return null;
+  const seconds = Number(value.slice(INTERVAL_PREFIX.length));
+  return Number.isInteger(seconds) ? seconds : null;
+}
 
 const IS_MAC =
   typeof navigator !== "undefined" &&
@@ -82,8 +91,11 @@ const RECENT_RUNS = 4;
 const QUIET_CONTROL =
   "h-8 min-w-0 rounded-md border-0 bg-transparent px-2 shadow-none hover:bg-state-hover dark:bg-transparent [&>svg]:opacity-40";
 
-function scheduleLabel(cron: string, timezone: string): string {
-  return formatAutomationTrigger({ triggerType: "schedule", cron, timezone });
+function scheduleLabel(value: string, timezone: string): string {
+  const seconds = parseIntervalValue(value);
+  return seconds !== null
+    ? formatIntervalSeconds(seconds)
+    : formatAutomationTrigger({ triggerType: "schedule", cron: value, timezone });
 }
 
 export function useMinuteClock(): number {
@@ -196,6 +208,7 @@ function cloudAgentValues(
 export type LoopDialogChanges = {
   prompt?: string;
   cron?: string;
+  intervalSeconds?: number;
   agent?: ExperimentalProviderModelPickerValue;
   /** Two or more agents that take turns, one per run; a single one is `agent`. */
   agents?: ExperimentalProviderModelPickerValue[];
@@ -212,6 +225,8 @@ export type LoopDialogLoop = {
   runs: number;
   prompt?: string;
   cron: string | null;
+  intervalSeconds?: number | null;
+  allowIntervals?: boolean;
   timezone: string;
   webhook: boolean;
   agent: ExperimentalProviderModelPickerValue | null;
@@ -223,6 +238,9 @@ export type LoopDialogLoop = {
   /** A fresh-thread Cloud loop's picked API keys and `.env` (null: all of them, ADR 0342), or what other loops get. */
   secrets: { picked: string[] | null } | { fixed: string };
   usageKey?: { automationId: string } | { cloudId: string };
+  /** Optional git change gate (--if-changed) and backoff (--backoff), shown only when enabled. */
+  ifChanged?: string | true | null;
+  backoff?: { maxMs: number; streak: number } | null;
   /** Its own failures paused it (not turned off by hand). */
   paused?: FailurePause | null;
   /** Only on a loop that can run Jev instead of an agent (a scheduled fresh-thread Cloud loop): its script, and with
@@ -586,7 +604,11 @@ export function LoopDialog({
     b: ExperimentalProviderModelPickerValue | null,
   ) => sameAgent(a, b, !loop.cloud);
   const [prompt, setPrompt] = useDraft(loop.prompt ?? "", Object.is);
-  const [cron, setCron] = useDraft(loop.cron, Object.is);
+  const savedSchedule =
+    loop.intervalSeconds != null
+      ? `${INTERVAL_PREFIX}${loop.intervalSeconds}`
+      : loop.cron;
+  const [scheduleValue, setScheduleValue] = useDraft(savedSchedule, Object.is);
   const sameAgents = (
     a: ExperimentalProviderModelPickerValue[] | null,
     b: ExperimentalProviderModelPickerValue[] | null,
@@ -641,18 +663,27 @@ export function LoopDialog({
   const contentRef = useRef<HTMLDivElement>(null);
   const now = useMinuteClock();
 
+  const basePresets = loop.allowIntervals
+    ? [
+        ...INTERVAL_PRESETS.map((seconds) => `${INTERVAL_PREFIX}${seconds}`),
+        ...SCHEDULE_PRESETS,
+      ]
+    : SCHEDULE_PRESETS;
   const scheduleOptions =
-    loop.cron === null || SCHEDULE_PRESETS.includes(loop.cron)
-      ? SCHEDULE_PRESETS
-      : [loop.cron, ...SCHEDULE_PRESETS];
-  const usage = useLoopUsage(loop.usageKey, scheduleOptions);
+    savedSchedule === null || basePresets.includes(savedSchedule)
+      ? basePresets
+      : [savedSchedule, ...basePresets];
+  const usage = useLoopUsage(
+    loop.usageKey,
+    scheduleOptions.filter((option) => parseIntervalValue(option) === null),
+  );
   const trimmed = prompt.trim();
   const promptDirty = basePrompt !== undefined && trimmed !== basePrompt;
   const schedule = loop.webhook
     ? "On webhook"
-    : cron === null
+    : scheduleValue === null
       ? "One time"
-      : scheduleLabel(cron, loop.timezone);
+      : scheduleLabel(scheduleValue, loop.timezone);
   const next = nextRunText(loop, schedule, now);
 
   const apply = (changes: LoopDialogChanges, undo: () => void) =>
@@ -890,15 +921,21 @@ export function LoopDialog({
 
             <div className="mt-4 flex flex-col border-t border-foreground/[0.07] py-2">
               <SettingRow label="Schedule">
-                {loop.webhook || cron === null ? (
+                {loop.webhook || scheduleValue === null ? (
                   <ReadOnlyValue>{schedule}</ReadOnlyValue>
                 ) : (
                   <Select
-                    value={cron}
+                    value={scheduleValue}
                     onValueChange={(value) => {
-                      const previous = cron;
-                      setCron(value);
-                      apply({ cron: value }, () => setCron(previous));
+                      const previous = scheduleValue;
+                      const seconds = parseIntervalValue(value);
+                      setScheduleValue(value);
+                      apply(
+                        seconds !== null
+                          ? { intervalSeconds: seconds }
+                          : { cron: value },
+                        () => setScheduleValue(previous),
+                      );
                     }}
                   >
                     <SelectTrigger
@@ -1031,6 +1068,20 @@ export function LoopDialog({
                   />
                 )}
               </SettingRow>
+              {loop.ifChanged ? (
+                <SettingRow label="Only if changed">
+                  <ReadOnlyValue>
+                    {loop.ifChanged === true ? "Default branch" : loop.ifChanged}
+                  </ReadOnlyValue>
+                </SettingRow>
+              ) : null}
+              {loop.backoff ? (
+                <SettingRow label="Backoff">
+                  <ReadOnlyValue>
+                    {`Up to ${loop.backoff.maxMs % 86_400_000 === 0 ? `${loop.backoff.maxMs / 86_400_000}d` : loop.backoff.maxMs % 3_600_000 === 0 ? `${loop.backoff.maxMs / 3_600_000}h` : `${Math.round(loop.backoff.maxMs / 60_000)}m`}${loop.backoff.streak >= 3 ? ` · quiet ×${loop.backoff.streak}` : ""}`}
+                  </ReadOnlyValue>
+                </SettingRow>
+              ) : null}
               <SettingRow label="Priority">
                 <Select
                   value={String(priority)}
@@ -1221,6 +1272,10 @@ export function CloudLoopDialog({
         : { fixed: "Same as its thread" },
       // A Jev loop uses no agent's weekly limit.
       ...(automation.jev_action ? {} : { usageKey: { cloudId: automation.id } }),
+      ...(automation.if_changed ? { ifChanged: automation.if_changed } : {}),
+      ...(automation.backoff
+        ? { backoff: { maxMs: automation.backoff.max_ms, streak: automation.backoff.streak } }
+        : {}),
       paused: failurePause(
         {
           enabled: automation.enabled,

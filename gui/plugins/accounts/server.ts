@@ -1958,6 +1958,9 @@ export default async function plugin(room: RoomPluginApi) {
           { name: "ANTHROPIC_API_KEY", value: "", reason },
         ];
       }
+      // Otherwise this turn silently runs on this computer's own login, and only this plugin knows why (#1190).
+      if (account && !account.profile)
+        room.log.warn(`Claude account ${account.id}: its saved token can't be read`);
       return [];
     },
   );
@@ -2016,13 +2019,16 @@ export default async function plugin(room: RoomPluginApi) {
         (entry) => entry.id === threadAccount.get(event.threadId)?.id,
       );
       if (
-        account?.profile &&
+        account &&
         event.errorInfo?.providerCode !== "oauth_org_not_allowed" &&
         thread?.providerId === "claude-code" &&
         thread.executionTarget !== "cloud" &&
         !onOwnLogin(thread)
-      )
-        await noteLoginFailed(account.id, Date.now());
+      ) {
+        // An account with only its one-year token has no login to mark: read it now, so a rejected token shows at once.
+        if (account.profile) await noteLoginFailed(account.id, Date.now());
+        else background(refreshUsage(account, true));
+      }
       return;
     }
     const provider = providerSchema.safeParse(thread?.providerId);

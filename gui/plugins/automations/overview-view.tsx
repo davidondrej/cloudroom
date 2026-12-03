@@ -2154,11 +2154,13 @@ export function AutomationOverviewView({
       const orbitLoops = [
         ...activeLocal.map((automation) => ({
           key: automation.id,
-          perDay: cronRunsPerDay(
+          perDay:
             automation.trigger.triggerType === "schedule"
-              ? automation.trigger.cron
-              : null,
-          ),
+              ? cronRunsPerDay(automation.trigger.cron)
+              : automation.trigger.triggerType === "interval" &&
+                  automation.execution.mode === "agent"
+                ? 86_400 / automation.trigger.intervalSeconds
+                : 0,
         })),
         ...activeCloud.map((automation) => ({
           key: cloudKey(automation),

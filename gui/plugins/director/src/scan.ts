@@ -3,9 +3,8 @@ import { z } from "zod";
 import { DEFAULT_GOAL, type Lesson } from "./learn.js";
 import { titleOf } from "./prompt.js";
 
-/** Hard cap on how many lessons one scan can propose and how many meter turns scans can ever credit (David, 2026-11-28). */
+/** Max lessons one scan can propose (David, 2026-11-28). */
 export const MAX_SCAN_LESSONS = 12;
-export const MAX_SCAN_CREDIT = 12;
 /** Fewer real user threads than this gives too little signal; fall back to the normal welcome instead. */
 export const MIN_SCAN_THREADS = 5;
 /** Keep the last few scans in plugin KV so old Director chat messages still render their cards. */

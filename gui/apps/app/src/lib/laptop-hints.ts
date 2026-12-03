@@ -3,6 +3,7 @@ import { isBusyThread } from "@cloudroom/client-core";
 import type { RoomDesktopInfo, RoomDesktopVitals } from "@cloudroom/desktop-contract";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
+import { withLocalStorage } from "@/lib/browser-storage";
 import { useCloudroomAccount, useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
@@ -163,7 +164,7 @@ export function useLaptopHint(place: LaptopPlace, { enabled, github = false, com
       return;
     }
     if (!owner) {
-      localStorage.setItem(SHOWN_KEY, JSON.stringify([...readShown().filter((entry) => Date.now() - entry.at < WEEK), { kind, at: Date.now() }]));
+      withLocalStorage((s) => s.setItem(SHOWN_KEY, JSON.stringify([...readShown().filter((entry) => Date.now() - entry.at < WEEK), { kind, at: Date.now() }])), undefined);
       setOwner({ id, kind });
     }
     return () => {

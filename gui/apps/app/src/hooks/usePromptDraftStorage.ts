@@ -64,8 +64,14 @@ function readPromptDraft(storageKey: string | null): PromptDraftState {
     return promptDraftCache.get(storageKey)?.draft ?? EMPTY_PROMPT_DRAFT;
   }
 
-  const rawValue = window.localStorage.getItem(storageKey);
   const cachedEntry = promptDraftCache.get(storageKey);
+  let rawValue: string | null;
+  try {
+    rawValue = window.localStorage.getItem(storageKey);
+  } catch {
+    // Storage denied (SecurityError): keep the in-memory draft instead of crashing the render.
+    return cachedEntry?.draft ?? EMPTY_PROMPT_DRAFT;
+  }
   if (cachedEntry && cachedEntry.rawValue === rawValue) {
     return cachedEntry.draft;
   }
@@ -131,22 +137,16 @@ function persistPromptDraftCache(storageKey: string): void {
   pendingPromptDraftStorageKeys.delete(storageKey);
 
   const cachedEntry = promptDraftCache.get(storageKey);
-  if (!cachedEntry) {
-    window.localStorage.removeItem(storageKey);
-    return;
-  }
-
-  const serialized = serializePromptDraftStorage(cachedEntry.draft);
-  cachedEntry.rawValue = serialized;
-  if (serialized === null) {
-    window.localStorage.removeItem(storageKey);
-    return;
-  }
+  const serialized = cachedEntry
+    ? serializePromptDraftStorage(cachedEntry.draft)
+    : null;
+  if (cachedEntry) cachedEntry.rawValue = serialized;
 
   try {
-    window.localStorage.setItem(storageKey, serialized);
+    if (serialized === null) window.localStorage.removeItem(storageKey);
+    else window.localStorage.setItem(storageKey, serialized);
   } catch (error) {
-    cachedEntry.rawValue = readStoredPromptDraftValue(storageKey);
+    if (cachedEntry) cachedEntry.rawValue = readStoredPromptDraftValue(storageKey);
     console.warn(
       `[prompt-draft] could not persist draft for ${storageKey}; keeping it in memory only`,
       error,
@@ -298,25 +298,34 @@ export interface FailedPromptMessage {
 const FAILED_MESSAGES_PREFIX = "room.failed-messages:";
 const NO_FAILED_MESSAGES: FailedPromptMessage[] = [];
 const failedMessagesCache = new Map<string, FailedPromptMessage[]>();
+const deniedFailedMessageScans = new Set<string>(); // Scanned while storage was denied: rescan once it works.
 const unsavedFailedMessages = new Map<string, FailedPromptMessage>(); // Storage full: kept for this session.
 const failedMessageKey = (storageKey: string, id: string) => `${FAILED_MESSAGES_PREFIX}${storageKey}:${id}`;
 
 function readFailedMessages(storageKey: string | null): FailedPromptMessage[] {
   if (!storageKey || typeof window === "undefined") return NO_FAILED_MESSAGES;
   const cached = failedMessagesCache.get(storageKey);
-  if (cached) return cached;
+  if (cached && !deniedFailedMessageScans.has(storageKey)) return cached;
   const prefix = failedMessageKey(storageKey, "");
   const byKey = new Map([...unsavedFailedMessages].filter(([key]) => key.startsWith(prefix)));
-  for (let index = 0; index < window.localStorage.length; index += 1) {
-    const key = window.localStorage.key(index);
-    if (!key?.startsWith(prefix)) continue;
-    try {
-      const { uncertain, request, ...draft } = JSON.parse(readStoredPromptDraftValue(key) ?? "") as Omit<FailedPromptMessage, "id">;
-      const id = key.slice(prefix.length);
-      const parsed = parsePromptDraftStorage(JSON.stringify(draft));
-      if (isPromptDraftEmpty(parsed)) continue; // Corrupt or empty record: never show a blank notice.
-      byKey.set(key, { id, uncertain, ...(request ? { request } : {}), draft: parsed });
-    } catch {}
+  try {
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index);
+      if (!key?.startsWith(prefix)) continue;
+      try {
+        const { uncertain, request, ...draft } = JSON.parse(readStoredPromptDraftValue(key) ?? "") as Omit<FailedPromptMessage, "id">;
+        const id = key.slice(prefix.length);
+        const parsed = parsePromptDraftStorage(JSON.stringify(draft));
+        if (isPromptDraftEmpty(parsed)) continue; // Corrupt or empty record: never show a blank notice.
+        byKey.set(key, { id, uncertain, ...(request ? { request } : {}), draft: parsed });
+      } catch {}
+    }
+    deniedFailedMessageScans.delete(storageKey);
+  } catch {
+    // Storage denied: only this session's unsaved messages. Rescanned on each read until it
+    // works, but a still-denied read returns the same array so React's snapshot stays stable.
+    deniedFailedMessageScans.add(storageKey);
+    if (cached) return cached;
   }
   const messages = [...byKey.values()].sort((a, b) => a.id.localeCompare(b.id));
   const result = messages.length > 0 ? messages : NO_FAILED_MESSAGES;

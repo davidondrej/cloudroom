@@ -145,6 +145,9 @@ async function installNpmCandidate(args: {
   ]);
 }
 
+const MAX_KEPT_GIT_PROBES = 256;
+const FULL_GIT_COMMIT_PATTERN = /^[0-9a-f]{40}$/u;
+
 async function cloneGitCommit(
   url: string,
   stagingDir: string,
@@ -577,7 +580,7 @@ export function createManagedPluginArtifacts(
       range: selector.range,
       tagPrefix: selector.kind === "range" ? selector.tagPrefix : "",
       probeCandidate: (candidate) =>
-        probeGitInstallCandidate({
+        probeGitInstallCandidateOnce({
           parsed,
           source,
           selection,
@@ -587,13 +590,47 @@ export function createManagedPluginArtifacts(
     });
   }
 
-  async function probeGitInstallCandidate(args: {
+  type GitInstallProbeArgs = {
     parsed: Extract<ReturnType<typeof parsePluginSource>, { kind: "git" }>;
     source: string;
     selection: PluginSourceSelection;
     context: InstallContext;
     candidate: GitSemverTag;
-  }): Promise<GitCandidateProbeResult> {
+  };
+
+  // A release's manifest never changes, so an install plan, its confirmation, and the install clone each candidate
+  // once, and parallel asks share one clone. A probe that failed (a network error, say) is tried again next time.
+  const probeOutcomes = new Map<string, Promise<GitCandidateProbeResult>>();
+
+  function probeGitInstallCandidateOnce(
+    args: GitInstallProbeArgs,
+  ): Promise<GitCandidateProbeResult> {
+    const key = JSON.stringify([
+      args.parsed.url,
+      args.candidate.commit,
+      args.selection,
+      args.context.expectedPluginId ?? null,
+    ]);
+    const known = probeOutcomes.get(key);
+    if (known !== undefined) return known;
+    const probe = probeGitInstallCandidate(args);
+    probeOutcomes.set(key, probe);
+    const oldest = probeOutcomes.keys().next().value;
+    if (probeOutcomes.size > MAX_KEPT_GIT_PROBES && oldest !== undefined) {
+      probeOutcomes.delete(oldest);
+    }
+    const forget = (): void => {
+      if (probeOutcomes.get(key) === probe) probeOutcomes.delete(key);
+    };
+    void probe.then((result) => {
+      if (result.outcome === "invalid") forget();
+    }, forget);
+    return probe;
+  }
+
+  async function probeGitInstallCandidate(
+    args: GitInstallProbeArgs,
+  ): Promise<GitCandidateProbeResult> {
     const targetDir = gitArtifactCacheDir(
       deps.dataDir,
       args.parsed.cachePath,
@@ -906,6 +943,46 @@ export function createManagedPluginArtifacts(
           ? selected.detail
           : `${selected.newest.display} ${selected.reasons.map((problem) => problem.message).join("; ")}`,
     };
+  }
+
+  /** Resolves a catalog git source the way its install will, so the commit a person confirms is the one installed. */
+  async function resolveGitCandidateForPlan(args: {
+    source: string;
+    selection: PluginSourceSelection;
+    context: InstallContext;
+  }): Promise<
+    | { outcome: "resolved"; commit: string; tag?: string }
+    | { outcome: "unavailable"; detail: string }
+  > {
+    try {
+      const parsed = parsePluginSource(args.source);
+      if (parsed.kind !== "git") {
+        throw new Error(`${args.source} is not a git source`);
+      }
+      const { selector, commit } = await resolveGitSelector(
+        parsed,
+        args.source,
+        args.selection,
+        args.context,
+      );
+      // Git checks out any commit that starts with a short id, so only a full one names the release a person approves.
+      if (!FULL_GIT_COMMIT_PATTERN.test(commit)) {
+        return {
+          outcome: "unavailable",
+          detail: `the listing names the abbreviated commit "${commit}"; a listing must name a full 40-character commit`,
+        };
+      }
+      return {
+        outcome: "resolved",
+        commit,
+        ...(selector.kind === "range" ? { tag: selector.resolvedTag } : {}),
+      };
+    } catch (error) {
+      return {
+        outcome: "unavailable",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   async function installNpmSource(
@@ -1464,6 +1541,7 @@ export function createManagedPluginArtifacts(
     applyNpmCandidate,
     installGitSource,
     installNpmSource,
+    resolveGitCandidateForPlan,
     resolveNpmCandidateForPlan,
     stageGitCandidate,
     validateInstallDir,

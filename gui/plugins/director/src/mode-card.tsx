@@ -36,7 +36,7 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
   const learned = view.learned;
   const goal = learned?.goal ?? DEFAULT_GOAL;
   const done = Math.min(learned?.reviewed ?? 0, goal);
-  const lessonCount = learned?.lessons.length ?? 0;
+  const lessonCount = learned?.lessons.filter((l) => !l.disabled).length ?? 0;
   const maxThreads = view.config.maxThreads;
   const alreadyAutonomous =
     !view.config.learning || view.config.autonomous || (learned !== null && learned.reviewed >= goal);

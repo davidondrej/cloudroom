@@ -14,6 +14,8 @@ export const lessonSchema = z.object({
   target: z.string().nullable(),
   words: z.string(),
   meaning: z.string(),
+  /** Paused by the user: kept in the list, excluded from pings. */
+  disabled: z.boolean().optional(),
 });
 export type Lesson = z.infer<typeof lessonSchema>;
 
@@ -29,11 +31,12 @@ export const learnedSchema = z.object({
 });
 export type Learned = z.infer<typeof learnedSchema>;
 
-/** The lessons that may apply to these threads: general ones, their projects', and their own. Newest first, at most 20. */
+/** The active lessons that may apply to these threads: general ones, their projects', and their own. Newest first, at most 20. */
 export function lessonsFor(lessons: readonly Lesson[], threads: readonly { id: string; project: string }[]): Lesson[] {
   const fits = (lesson: Lesson) =>
-    lesson.scope === "general" ||
-    threads.some((thread) => lesson.target === (lesson.scope === "project" ? thread.project : thread.id));
+    !lesson.disabled &&
+    (lesson.scope === "general" ||
+      threads.some((thread) => lesson.target === (lesson.scope === "project" ? thread.project : thread.id)));
   return lessons.filter(fits).slice(-20).reverse();
 }
 
@@ -49,7 +52,9 @@ const place = (lesson: Lesson) =>
 /** The part of a ping that carries the user's earlier corrections. */
 export function lessonsText(lessons: readonly Lesson[]): string {
   if (lessons.length === 0) return "";
-  const lines = lessons.map((lesson) => `- (${place(lesson)}) "${lesson.words}"${lesson.meaning ? ` You took it as: ${lesson.meaning}` : ""}`);
+  const lines = lessons.map(
+    (lesson) => `- (${place(lesson)}) "${lesson.words}"${lesson.meaning && lesson.meaning !== lesson.words ? ` You took it as: ${lesson.meaning}` : ""}`,
+  );
   return `\n\nWhat I taught you earlier, in my exact words. These are precedents, not permission: check that each one still fits this case.\n${lines.join("\n")}`;
 }
 

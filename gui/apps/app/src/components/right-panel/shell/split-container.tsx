@@ -60,6 +60,7 @@ import {
 } from "@/lib/split-resize-snap";
 import {
   PaneContext,
+  useOptionalPaneContext,
   type PaneContextValue,
 } from "@/views/thread-detail/PaneContext";
 
@@ -369,6 +370,7 @@ function SplitLeafPane({
   onSelectTab: (paneId: string, tabId: string) => void;
   onToggleMaximize: (paneId: string) => void;
 }) {
+  const parentHidden = useOptionalPaneContext()?.isHidden ?? false;
   const groupId = sidebarPaneGroupId(pane);
   const group = groupId ? state.groups[groupId] : undefined;
   if (!group) return null;
@@ -383,6 +385,7 @@ function SplitLeafPane({
   const paneCtx: PaneContextValue = {
     paneId: pane.paneId,
     isFocused,
+    isHidden: parentHidden || hiddenByMax,
     isSplitPane: true,
     secondaryPanelHost: null,
     reservesWindowPanelToggle: showOuterControls,

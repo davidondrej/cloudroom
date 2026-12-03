@@ -178,7 +178,7 @@ function GitlabCard() {
     <Card
       icon={<img src="/gitlab.svg" className="size-4" alt="" />}
       title="GitLab"
-      description="Cloud threads use this account for GitLab.com. Local threads use your computer’s Git credentials."
+      description="Cloud threads in Default use this account for GitLab.com. Local threads use your computer’s Git credentials."
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3 text-xs">
         <span>

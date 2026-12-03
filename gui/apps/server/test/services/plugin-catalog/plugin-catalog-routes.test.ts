@@ -55,6 +55,10 @@ describe("plugin catalog routes", () => {
           outcome: "unavailable" as const,
           detail: "no registry in this test",
         }),
+        resolveCatalogGitSource: async () => ({
+          outcome: "unavailable" as const,
+          detail: "no git in this test",
+        }),
       },
       ...(fetchImpl === undefined ? {} : { fetch: fetchImpl }),
     });

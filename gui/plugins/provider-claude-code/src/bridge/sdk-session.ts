@@ -1,4 +1,6 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { access, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   query,
@@ -114,6 +116,32 @@ const MCP_NEEDS_AUTH_COOLDOWNS_MS = [
 ] as const;
 const MCP_RECONNECT_MAX_COOLDOWN_MS = 30 * 60_000;
 const MCP_RECONNECT_COOLDOWN_ATTEMPT_MULTIPLIER = 10;
+
+type ClaudeMcpConfigFile = {
+  mcpServers?: Record<string, unknown>;
+  projects?: Record<string, { disabledMcpServers?: unknown }>;
+};
+
+/**
+ * Server names in Claude's global `mcpServers`. Null when a reload might start
+ * a server the user disabled: Claude's reload skips `disabledMcpServers` for
+ * servers it didn't start with, so any disabled list blocks it.
+ */
+async function readGlobalMcpServers(env: NodeJS.ProcessEnv): Promise<string[] | null> {
+  const home = env.HOME || homedir();
+  const [legacy, config] = await Promise.all([
+    // Claude reads a legacy `.config.json` instead when one exists.
+    access(join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), ".config.json")).then(() => true, () => false),
+    readFile(join(env.CLAUDE_CONFIG_DIR || home, ".claude.json"), "utf8")
+      .then((text) => JSON.parse(text) as ClaudeMcpConfigFile)
+      .catch(() => null),
+  ]);
+  if (legacy || !config) return null;
+  const disabled = Object.values(config.projects ?? {}).some(
+    (project) => Array.isArray(project?.disabledMcpServers) && project.disabledMcpServers.length > 0,
+  );
+  return disabled ? null : Object.keys(config.mcpServers ?? {});
+}
 
 function isCurrentProcessRoot(): boolean {
   return process.getuid?.() === 0;
@@ -365,6 +393,9 @@ export class SdkSession {
   private mcpReconnecting = false;
   private readonly mcpRetryAt = new Map<string, number>();
   private readonly mcpFailureCount = new Map<string, number>();
+  private mcpRefreshing = false;
+  private mcpRefresh: Promise<unknown> | null = null;
+  private mcpReloads = 0;
 
   constructor(
     private readonly options: SdkSessionOptions,
@@ -425,6 +456,43 @@ export class SdkSession {
   async setModel(model: string | undefined): Promise<void> {
     await this.query?.setModel(model);
     this.options.model = model;
+  }
+
+  /**
+   * Adds a server added to Claude's global `mcpServers` mid-thread (#2144).
+   * Loaded servers are untouched, and claude.ai connectors never load this way.
+   */
+  async refreshMcpServers(): Promise<void> {
+    const q = this.query;
+    if (!q || this.mcpRefreshing) return;
+    this.mcpRefreshing = true;
+    try {
+      // At most 2 reloads per Claude: a first try, and a retry if Claude hadn't seen the edit yet (~0.5 s).
+      if (this.mcpReloads >= 2) return;
+      const servers = await readGlobalMcpServers(this.options.env ?? process.env);
+      if (!servers?.length) return;
+      const loaded = new Set((await q.mcpServerStatus()).map((server) => server.name));
+      if (servers.every((name) => loaded.has(name))) return;
+      if (this.query !== q || this.stopping || this.inputDone) return;
+      this.mcpReloads += 1;
+      this.mcpRefresh = q.reloadPlugins().finally(() => {
+        this.mcpRefresh = null;
+      });
+      await this.mcpRefresh;
+    } finally {
+      this.mcpRefreshing = false;
+    }
+  }
+
+  /** Waits, at most `timeoutMs`, for a running refresh: until it ends, Claude reads no interrupt. */
+  async mcpRefreshSettled(timeoutMs: number): Promise<void> {
+    if (!this.mcpRefresh) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      this.mcpRefresh.catch(() => {}),
+      new Promise((resolve) => (timer = setTimeout(resolve, timeoutMs))),
+    ]);
+    clearTimeout(timer);
   }
 
   /** Retries `failed` and `needs-auth` servers, so a sign-in made after the thread started connects (#661). */

@@ -719,6 +719,29 @@ it("tells the agent which browser route works when the driver wants an existing-
   expect(JSON.parse(result.stdout ?? "")).toEqual({ ...refusal, hint: expect.stringContaining("browser-harness") });
 });
 
+// #1768: a window whose AX surface is unresolved has an empty tree; foreground clicks may still fail.
+it("tells the agent to try foreground, then tell the user, when the window's AX surface is unresolved", async () => {
+  const read = { pid: 42, window_id: 7, elements: [], degraded: true, degraded_reason: "ax_window_unresolved: window_id 7 exists and is owned by pid 42" };
+  const escalation = { recommended: "foreground", reason: "observation-only: act with delivery_mode:\"foreground\"." };
+  const status = { platform: "darwin", supported: true, reason: null, version: "0", installed: true, running: true, permissions: { accessibility: true, screenRecording: true } };
+  const replies: Record<string, unknown> = {
+    prepare: { ...status, installMs: null },
+    status,
+    appForPid: { key: "com.apple.iphonesimulator", name: "Simulator" },
+    call: { exitCode: 0, stdout: JSON.stringify({ ...read, escalation }), stderr: "", driverExits: 0 },
+  };
+  const fake = createFakePluginHost({
+    sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
+    experimental_callHostRpc: ({ method }) => replies[method],
+  });
+  await fake.bb.storage.kv.set("thread-granted/thr_1", true);
+  await computerUsePlugin(fake.bb);
+  const result = await fake.harness.runCli(["call", "get_window_state", '{"pid":42,"window_id":7}'], { threadId: "thr_1" });
+  const reply = JSON.parse(result.stdout ?? "");
+  expect(reply).toEqual({ ...read, escalation, hint: expect.stringContaining("tell the user") });
+  expect(reply.hint).toContain('delivery_mode:"foreground"');
+});
+
 // #3143: Cua Driver 0.59.5's own text, from allowed calls, recommending the blocked run_steps.
 it("drops the driver's run_steps advice and keeps the rest of the result", async () => {
   const outputs = [
@@ -971,7 +994,7 @@ describe("thread-level approval", () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.69.2",
+    version: "0.70.2",
     installed: true,
     running: true,
     permissions: { accessibility: true, screenRecording: true },

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useResponsiveOverlayBehavior } from "@cloudroom/shared-ui/responsive-overlay";
+import { useLatestRef } from "@/hooks/useLatestRef";
 
 interface HoverPopoverHandlers {
   onBlur: () => void;
@@ -10,166 +11,183 @@ interface HoverPopoverHandlers {
   onCloseAutoFocus?: (event: Event) => void;
 }
 
-interface UseHoverPopoverOptions {
-  openDelayMs?: number;
-  closeDelayMs?: number;
-  hoverableContent?: boolean;
+interface HoverConfig {
+  supportsHover: boolean;
+  openDelayMs: number;
+  closeDelayMs: number;
+  hoverableContent: boolean;
 }
 
-interface UseHoverPopoverResult {
+interface HoverRuntime {
   open: boolean;
-  triggerHoverProps: HoverPopoverHandlers;
-  contentHoverProps: HoverPopoverHandlers;
-  handleOpenChange: (nextOpen: boolean) => void;
+  timer: number | null;
+  triggerFocus: boolean;
+  contentFocus: boolean;
+  triggerPointer: boolean;
+  contentPointer: boolean;
 }
 
-const DEFAULT_OPEN_DELAY_MS = 0;
-const DEFAULT_CLOSE_DELAY_MS = 160;
 const noop = () => undefined;
-const preventAutoFocus = (event: Event) => {
+const suppressAutoFocus = (event: Event) => {
   event.preventDefault();
 };
 
-const EMPTY_HOVER_PROPS: HoverPopoverHandlers = {
-  onBlur: noop,
-  onFocus: noop,
-  onPointerEnter: noop,
-  onPointerLeave: noop,
-};
+function clearPendingTimer(rt: HoverRuntime): void {
+  if (rt.timer === null) return;
+  window.clearTimeout(rt.timer);
+  rt.timer = null;
+}
 
-const NON_HOVERABLE_CONTENT_PROPS: HoverPopoverHandlers = {
-  onBlur: noop,
-  onFocus: noop,
-  onPointerEnter: noop,
-  onPointerLeave: noop,
-  onOpenAutoFocus: preventAutoFocus,
-  onCloseAutoFocus: preventAutoFocus,
-};
+function scheduleOpen(
+  rt: HoverRuntime,
+  next: boolean,
+  delayMs: number,
+  setOpen: (next: boolean) => void,
+): void {
+  rt.timer = window.setTimeout(() => {
+    rt.timer = null;
+    rt.open = next;
+    setOpen(next);
+  }, delayMs);
+}
+
+function reconcileHoverState(
+  rt: HoverRuntime,
+  cfg: HoverConfig,
+  setOpen: (next: boolean) => void,
+): void {
+  clearPendingTimer(rt);
+  if (!cfg.supportsHover) return;
+
+  if (rt.triggerFocus || rt.contentFocus) {
+    if (!rt.open) {
+      rt.open = true;
+      setOpen(true);
+    }
+    return;
+  }
+
+  if (rt.triggerPointer || (cfg.hoverableContent && rt.contentPointer)) {
+    if (rt.open) return;
+    if (cfg.openDelayMs <= 0) {
+      rt.open = true;
+      setOpen(true);
+      return;
+    }
+    scheduleOpen(rt, true, cfg.openDelayMs, setOpen);
+    return;
+  }
+
+  if (rt.open) scheduleOpen(rt, false, cfg.closeDelayMs, setOpen);
+}
 
 export function useHoverPopover({
-  openDelayMs = DEFAULT_OPEN_DELAY_MS,
-  closeDelayMs = DEFAULT_CLOSE_DELAY_MS,
+  openDelayMs = 0,
+  closeDelayMs = 160,
   hoverableContent = true,
-}: UseHoverPopoverOptions = {}): UseHoverPopoverResult {
+}: {
+  openDelayMs?: number;
+  closeDelayMs?: number;
+  hoverableContent?: boolean;
+} = {}) {
   const { supportsHover } = useResponsiveOverlayBehavior();
   const [open, setOpen] = useState(false);
-  const [isFocusOverTrigger, setIsFocusOverTrigger] = useState(false);
-  const [isFocusOverContent, setIsFocusOverContent] = useState(false);
-  const [isPointerOverTrigger, setIsPointerOverTrigger] = useState(false);
-  const [isPointerOverContent, setIsPointerOverContent] = useState(false);
-  const toggleTimeoutRef = useRef<number | null>(null);
-
-  const clearToggleTimeout = useCallback(() => {
-    if (toggleTimeoutRef.current === null) {
-      return;
-    }
-    window.clearTimeout(toggleTimeoutRef.current);
-    toggleTimeoutRef.current = null;
-  }, []);
+  const cfgRef = useLatestRef<HoverConfig>({
+    supportsHover,
+    openDelayMs,
+    closeDelayMs,
+    hoverableContent,
+  });
+  const rtRef = useRef<HoverRuntime>({
+    open: false,
+    timer: null,
+    triggerFocus: false,
+    contentFocus: false,
+    triggerPointer: false,
+    contentPointer: false,
+  });
 
   useEffect(() => {
-    clearToggleTimeout();
-    if (!supportsHover) return;
-
-    if (isFocusOverTrigger || isFocusOverContent) {
-      if (!open) setOpen(true);
+    const rt = rtRef.current;
+    if (!supportsHover) {
+      clearPendingTimer(rt);
+      rt.triggerPointer = false;
+      rt.contentPointer = false;
       return;
     }
+    if (!hoverableContent) rt.contentPointer = false;
 
-    if (isPointerOverTrigger || isPointerOverContent) {
-      if (open) return;
-
-      if (openDelayMs <= 0) {
-        setOpen(true);
-        return;
-      }
-
-      toggleTimeoutRef.current = window.setTimeout(() => {
-        setOpen(true);
-        toggleTimeoutRef.current = null;
-      }, openDelayMs);
-
-      return clearToggleTimeout;
+    const focused = rt.triggerFocus || rt.contentFocus;
+    const hovered =
+      rt.triggerPointer || (hoverableContent && rt.contentPointer);
+    if (!focused && hovered && !rt.open && rt.timer !== null) {
+      clearPendingTimer(rt);
+      scheduleOpen(rt, true, Math.max(0, openDelayMs), setOpen);
+    } else if (!focused && !hovered && rt.open) {
+      clearPendingTimer(rt);
+      scheduleOpen(rt, false, closeDelayMs, setOpen);
     }
+  }, [closeDelayMs, hoverableContent, openDelayMs, supportsHover]);
 
-    if (!open) return;
-
-    toggleTimeoutRef.current = window.setTimeout(() => {
-      setOpen(false);
-      toggleTimeoutRef.current = null;
-    }, closeDelayMs);
-
-    return clearToggleTimeout;
-  }, [
-    clearToggleTimeout,
-    closeDelayMs,
-    isFocusOverContent,
-    isFocusOverTrigger,
-    supportsHover,
-    isPointerOverContent,
-    isPointerOverTrigger,
-    open,
-    openDelayMs,
-  ]);
-
-  useEffect(() => clearToggleTimeout, [clearToggleTimeout]);
+  useEffect(() => {
+    const rt = rtRef.current;
+    return () => clearPendingTimer(rt);
+  }, []);
 
   const handleOpenChange = useCallback(
     (nextOpen: boolean) => {
+      const rt = rtRef.current;
+      clearPendingTimer(rt);
       if (nextOpen) {
-        clearToggleTimeout();
+        rt.open = true;
         setOpen(true);
+        reconcileHoverState(rt, cfgRef.current, setOpen);
         return;
       }
-
-      setIsPointerOverTrigger(false);
-      setIsPointerOverContent(false);
-      setIsFocusOverTrigger(false);
-      setIsFocusOverContent(false);
-      clearToggleTimeout();
+      rt.triggerFocus = false;
+      rt.contentFocus = false;
+      rt.triggerPointer = false;
+      rt.contentPointer = false;
+      rt.open = false;
       setOpen(false);
     },
-    [clearToggleTimeout],
+    [cfgRef],
   );
 
-  const triggerHoverProps = {
-    ...(!supportsHover
-      ? EMPTY_HOVER_PROPS
-      : {
-          onPointerEnter: () => {
-            setIsPointerOverTrigger(true);
-          },
-          onPointerLeave: () => {
-            setIsPointerOverTrigger(false);
-          },
-        }),
-    onFocus: () => setIsFocusOverTrigger(true),
-    onBlur: () => setIsFocusOverTrigger(false),
+  const update = (
+    key: "triggerFocus" | "contentFocus" | "triggerPointer" | "contentPointer",
+    value: boolean,
+  ) => {
+    if (rtRef.current[key] === value) return;
+    rtRef.current[key] = value;
+    reconcileHoverState(rtRef.current, cfgRef.current, setOpen);
   };
 
-  const contentHoverProps = {
-    ...(!supportsHover
-      ? EMPTY_HOVER_PROPS
-      : hoverableContent
-        ? {
-            onPointerEnter: () => {
-              setIsPointerOverContent(true);
-            },
-            onPointerLeave: () => {
-              setIsPointerOverContent(false);
-            },
-            onOpenAutoFocus: preventAutoFocus,
-            onCloseAutoFocus: preventAutoFocus,
-          }
-        : NON_HOVERABLE_CONTENT_PROPS),
-    onFocus: () => setIsFocusOverContent(true),
-    onBlur: () => setIsFocusOverContent(false),
+  const triggerHoverProps: HoverPopoverHandlers = {
+    onPointerEnter: supportsHover ? () => update("triggerPointer", true) : noop,
+    onPointerLeave: supportsHover
+      ? () => update("triggerPointer", false)
+      : noop,
+    onFocus: () => update("triggerFocus", true),
+    onBlur: () => update("triggerFocus", false),
   };
 
-  return {
-    open,
-    triggerHoverProps,
-    contentHoverProps,
-    handleOpenChange,
+  const contentHoverProps: HoverPopoverHandlers = {
+    onPointerEnter:
+      supportsHover && hoverableContent
+        ? () => update("contentPointer", true)
+        : noop,
+    onPointerLeave:
+      supportsHover && hoverableContent
+        ? () => update("contentPointer", false)
+        : noop,
+    ...(supportsHover && {
+      onOpenAutoFocus: suppressAutoFocus,
+      onCloseAutoFocus: suppressAutoFocus,
+    }),
+    onFocus: () => update("contentFocus", true),
+    onBlur: () => update("contentFocus", false),
   };
+
+  return { open, triggerHoverProps, contentHoverProps, handleOpenChange };
 }

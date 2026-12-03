@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { z } from "zod";
+import { withLocalStorage } from "@/lib/browser-storage";
 
 export const PLUGIN_COMPOSER_ACTION_USAGE_STORAGE_KEY =
   "room.pluginComposerActionUsage.v1";
@@ -19,8 +20,9 @@ const listeners = new Set<() => void>();
 
 function readUsageCounts(): Readonly<Record<string, number>> {
   if (typeof window === "undefined") return EMPTY_USAGE_COUNTS;
-  const storedValue = window.localStorage.getItem(
-    PLUGIN_COMPOSER_ACTION_USAGE_STORAGE_KEY,
+  const storedValue = withLocalStorage(
+    (storage) => storage.getItem(PLUGIN_COMPOSER_ACTION_USAGE_STORAGE_KEY),
+    null,
   );
   if (storedValue === null) return EMPTY_USAGE_COUNTS;
 

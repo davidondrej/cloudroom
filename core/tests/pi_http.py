@@ -51,7 +51,8 @@ class MixedHarnessTests(unittest.TestCase):
         self.assertEqual(session['queue'],[])
         users = [json.loads(line)['message']['content'] for line in Path(session['native_path']).read_text().splitlines() if json.loads(line).get('message',{}).get('role')=='user']
         self.assertEqual(users,['hello','hello'])
-        self.assertEqual(self.service.session('cr_codex')['state'],'idle')
+        # Codex resumes on its own after the restart; it must settle, unaffected by Pi's slow startup.
+        until(lambda:self.service.session('cr_codex')['state']=='idle','codex idle after restart',20)
 
     def test_startup_timeout_preserves_queue_until_explicit_retry(self):
         self.send('pi','original','hello'); self.settled('pi','original')

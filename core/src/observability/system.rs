@@ -20,8 +20,8 @@ const TOP_PROGRAMS: usize = 5;
 /// Idle-burn minutes in a row before Core stops strays and tells the agent about burning jobs (David, 2026-11-09).
 /// A working agent, a queued message, or a calm minute starts the count again.
 const IDLE_STOP_MINUTES: u32 = 15;
-/// Off: a dry run. Core only names the strays it would stop (`would_stop`). Turn on once that has been read.
-const STOP_STRAYS: bool = false;
+/// On (David, 2026-12-02 after 14-day dry run): Core stops burning strays from minute 15 (`stopped`).
+const STOP_STRAYS: bool = true;
 /// A program using this much CPU in an idle-burn minute (a tenth of a CPU) is burning.
 const BURNING_MS: u64 = 6_000;
 /// While a preview was used this recently, nothing stops: Core can't always tell which process serves it.

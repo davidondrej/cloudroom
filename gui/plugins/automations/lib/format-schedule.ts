@@ -104,10 +104,25 @@ export function isCloudWebhook(automation: {
   return automation.cron === null && automation.run_at === null;
 }
 
+export function formatIntervalSeconds(seconds: number): string {
+  if (seconds % 3_600 === 0) {
+    const hours = seconds / 3_600;
+    return hours === 1 ? "Every hour" : `Every ${hours} hours`;
+  }
+  if (seconds % 60 === 0) {
+    const minutes = seconds / 60;
+    return minutes === 1 ? "Every min" : `Every ${minutes} min`;
+  }
+  return `Every ${seconds} sec`;
+}
+
 export function formatAutomationTrigger(trigger: AutomationTrigger): string {
   if (trigger.triggerType === "webhook") return "On webhook";
   if (trigger.triggerType === "once") {
     return "One time";
+  }
+  if (trigger.triggerType === "interval") {
+    return formatIntervalSeconds(trigger.intervalSeconds);
   }
   return formatCronCadence(trigger.cron);
 }
@@ -143,8 +158,10 @@ export function formatScheduleRunTime(timestamp: number): string {
 }
 
 export function formatTimeUntil(timestamp: number, now = Date.now()): string {
-  const minutes = Math.ceil((timestamp - now) / 60_000);
-  if (minutes <= 0) return "now";
+  const diffMs = timestamp - now;
+  if (diffMs <= 0) return "now";
+  if (diffMs < 60_000) return `in ${Math.ceil(diffMs / 1_000)}s`;
+  const minutes = Math.ceil(diffMs / 60_000);
   if (minutes < 60) return `in ${minutes}m`;
   const hours = Math.floor(minutes / 60);
   if (hours >= 24) return `in ${Math.round(hours / 24)}d`;

@@ -13,6 +13,8 @@ const CATALOG_TTL: Duration = Duration::from_secs(15 * 60);
 const CATALOG_FAILURE_TTL: Duration = Duration::from_secs(3 * 60);
 /// Minimum age before an unknown model or effort on session start triggers a fresh catalog probe.
 const CATALOG_REFRESH_TTL: Duration = Duration::from_secs(60);
+/// Successful catalog probes slower than this are recorded as diagnostics so hanging CLIs stand out.
+const SLOW_CATALOG_PROBE_MS: u64 = 5_000;
 
 /// What starting Claude with an exact model its catalog omits found for that model (#1059).
 #[derive(Clone)]
@@ -368,6 +370,7 @@ impl Manager {
                 self.claude_probes.lock().unwrap().clear();
             }
         }
+        let probe_started = Instant::now();
         let (result, exit) = match kind {
             runtime::Kind::Cursor => (
                 runtime::cursor_models::list(&self.config, &self.storage).await,
@@ -386,6 +389,7 @@ impl Manager {
             ),
             _ => runtime::models(&self.config, kind).await,
         };
+        let duration_ms = elapsed_ms(probe_started);
         let crashed = matches!(
             exit,
             Some(runtime::Event::Exited {
@@ -405,8 +409,15 @@ impl Manager {
                 .agent_exit(None, kind, reason, expected, details);
         }
         // A fixed reason, never the agent's own text (#819). A timed-out agent is killed, so check that first.
-        let (failure, log_failure) = match result {
+        let (failure, outcome, log_failure) = match result {
             Ok(models) => {
+                if duration_ms >= SLOW_CATALOG_PROBE_MS {
+                    self.observability.record(Signal::CatalogProbe {
+                        harness: kind,
+                        outcome: "ok",
+                        duration_ms,
+                    });
+                }
                 *cached = Some(CatalogEntry {
                     generation,
                     fingerprint,
@@ -418,36 +429,55 @@ impl Manager {
             Err(e)
                 if kind == runtime::Kind::Antigravity && runtime::antigravity::signed_out(&e) =>
             {
-                (runtime::antigravity::SIGN_IN, false)
+                (runtime::antigravity::SIGN_IN, "signed_out", false)
             }
             Err(e)
                 if kind == runtime::Kind::Hermes
                     && e.kind() == std::io::ErrorKind::InvalidInput =>
             {
-                ("model catalog unavailable", false)
+                ("model catalog unavailable", "unavailable", false)
             }
-            Err(_)
+            Err(e)
                 if matches!(
                     kind,
                     runtime::Kind::Cursor | runtime::Kind::OpenCode | runtime::Kind::Antigravity
                 ) =>
             {
-                ("model catalog unavailable", true)
+                let outcome = if e.kind() == std::io::ErrorKind::TimedOut {
+                    "timeout"
+                } else {
+                    "unavailable"
+                };
+                ("model catalog unavailable", outcome, true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => (
                 "model catalog unavailable (agent timed out listing models)",
+                "timeout",
                 true,
             ),
-            Err(_) if !started => ("model catalog unavailable (agent could not start)", true),
+            Err(_) if !started => (
+                "model catalog unavailable (agent could not start)",
+                "start_failed",
+                true,
+            ),
             Err(_) if crashed => (
                 "model catalog unavailable (agent exited while starting; try again)",
+                "crashed",
                 true,
             ),
             Err(_) => (
                 "model catalog unavailable (agent sent an invalid model list)",
+                "invalid",
                 true,
             ),
         };
+        if log_failure || duration_ms >= SLOW_CATALOG_PROBE_MS {
+            self.observability.record(Signal::CatalogProbe {
+                harness: kind,
+                outcome,
+                duration_ms,
+            });
+        }
         if log_failure {
             eprintln!("{kind:?} {failure}");
         }

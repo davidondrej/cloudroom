@@ -60,6 +60,16 @@ pub(super) const AGY: cursor::Flavor = cursor::Flavor {
     empty_turn: Some("Antigravity ended the turn without a reply."),
 };
 
+/// Google's 401 for a rejected access token as the error's own, only status. agy can hit it mid-turn, and its next
+/// prompt usually works (#2383).
+pub(super) fn token_rejected(message: &str) -> Option<String> {
+    let full = message.matches("(code ").count() == 1
+        && message
+            .split_once("UNAUTHENTICATED (code 401):")
+            .is_some_and(|(_, rest)| rest.contains("Expected OAuth 2 access token"));
+    full.then(|| format!("Antigravity failed the turn: {message} Antigravity rejected its sign-in token during this turn. Send \"continue\" once; if it fails again, sign in to Antigravity again."))
+}
+
 /// How Core's error for Antigravity's quota notice starts. The parent's notice keys on it, never on quoted text.
 pub(crate) const QUOTA_USED_UP: &str = "Antigravity's quota is used up (not Cloudroom's).";
 
@@ -472,6 +482,13 @@ mod tests {
         let mut acp = cursor::Protocol::new(&home, None, super::AGY);
         let id = "00000000-0000-4000-8000-000000000000";
         let mut frames = vec![json!({"id":1,"result":{"sessionId":id}})];
+        let (last, chunks) = match chunks.split_last() {
+            Some((error, rest)) if error.starts_with("error:") => (
+                json!({"id":2,"error":{"code":-32603,"message":&error[6..]}}),
+                rest,
+            ),
+            _ => (json!({"id":2,"result":{"stopReason":"end_turn"}}), chunks),
+        };
         frames.extend(chunks.iter().map(|text| {
             let update = match text.strip_prefix("tool:") {
                 Some(tool) => json!({"sessionUpdate":"tool_call","toolCallId":tool,"status":"completed"}),
@@ -479,7 +496,7 @@ mod tests {
             };
             json!({"method":"session/update","params":{"sessionId":id,"update":update}})
         }));
-        frames.push(json!({"id":2,"result":{"stopReason":"end_turn"}}));
+        frames.push(last);
         let mut state = Progress {
             request: Some("r".into()),
             ..Progress::default()
@@ -529,6 +546,26 @@ mod tests {
         ] {
             let (status, error, _) = turn(&[&reply]);
             assert_eq!((status.as_str(), error.contains("resets, at ")), ("failed", clock), "{reply}");
+        }
+
+        // #2383: Google's rejected-token 401 says to send continue; another error stays as it was.
+        let rejected = "UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.";
+        let (status, error, _) = turn(&[&format!("error:{rejected}")]);
+        assert!(
+            status == "failed"
+                && error.ends_with(
+                    "Send \"continue\" once; if it fails again, sign in to Antigravity again."
+                )
+        );
+        assert_eq!(turn(&["error:boom"]).1, "Antigravity failed the turn: boom");
+        for other in [
+            format!("UNAVAILABLE (code 503): retry after {rejected}"),
+            "Expected OAuth 2 access token. UNAUTHENTICATED (code 401): no".into(),
+        ] {
+            assert_eq!(
+                turn(&[&format!("error:{other}")]).1,
+                format!("Antigravity failed the turn: {other}")
+            );
         }
 
         let plain = "Antigravity's quota is used up (not Cloudroom's). Resend the task after it resets. Antigravity said: Individual quota reached.";

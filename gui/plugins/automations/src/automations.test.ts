@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import {
   access,
+  chmod,
   mkdtemp,
   mkdir,
   readFile,
@@ -2007,6 +2008,45 @@ it("room-cli wake says it made a loop, shows it in loop list, and how to cancel 
   expect(await list()).toBe("No Local loops found\n");
 });
 
+it("loop list --json pages with --limit and --offset when it is too big for one reply (#2857)", async () => {
+  const room = createAutomationServiceRoom();
+  let cloudDown = false, lookupDown = false, isSignedOut = false;
+  const threads = { ...room.sdk.threads, get: async () => (lookupDown ? Promise.reject(new Error("offline")) : { projectId: "proj_test", providerId: "codex" }), defaultExecutionOptions: async () => ({ model: "gpt-5", permissionMode: "full" }) };
+  const cloudLoop = { id: "cloud_1", name: "c", thread_id: "thr_cloud", cron: "0 9 * * *", timezone: "UTC", enabled: true, runs: 0 };
+  const automations = async () => (cloudDown ? Promise.reject(new Error("offline")) : { automations: [cloudLoop] });
+  const status = async () => ({ signedOut: isSignedOut });
+  const sdk = { ...room.sdk, threads, cloudroom: { automations, status } } as never;
+  let cli: PluginCliRegistration | undefined;
+  const service = createAutomationService({ bb: { ...room, sdk }, db: createTestDb(), pluginDataDir: "/tmp", serverUrl: "" });
+  registerAutomationCli({ bb: { sdk, cli: { register: (r) => void (cli = r) } }, service });
+  for (let i = 0; i < 240; i++) await cli!.run(["wake", "5m", "字".repeat(4500)], { threadId: "thr_me" });
+  const list = async (...extra: string[]) => {
+    const result = await cli!.run(["list", "--project", "proj_test", "--json", ...extra], {});
+    return { exitCode: result.exitCode, body: JSON.parse(result.stdout ?? "") };
+  };
+  expect((await list()).body.error).toMatchObject({ code: "plugin_cli_output_too_large", message: expect.stringMatching(/--limit \d+ --offset 0,/) });
+  const ids: string[] = [];
+  for (let offset = 0, limit = "100"; ; ) {
+    const { body } = await list("--limit", limit, "--offset", String(offset));
+    if (body.error) {
+      limit = /--limit (\d+) --offset/.exec(body.error.message)![1]!;
+      continue;
+    }
+    if (body.length === 0) break;
+    ids.push(...body.map((loop: { id: string }) => loop.id));
+    offset += body.length;
+  }
+  expect([ids.length, new Set(ids).size, ids.at(-1)]).toEqual([241, 241, "cloud_1"]);
+  for (const down of ["cloud", "thread lookup"]) {
+    [cloudDown, lookupDown] = [down === "cloud", down !== "cloud"];
+    expect(await list("--limit", "5", "--offset", "238")).toMatchObject({ exitCode: 1, body: { error: { code: "cloud_loops_unavailable" } } });
+  }
+  // Signed out, Cloud loops can't exist, so the last pages show the Local loops instead of failing.
+  [cloudDown, lookupDown, isSignedOut] = [true, false, true];
+  expect(await list("--limit", "5", "--offset", "238")).toMatchObject({ exitCode: 0, body: [{}, {}] });
+  expect(await list("--limit", "5", "--offset", "240")).toMatchObject({ exitCode: 0, body: [] });
+});
+
 it("a bare number, PowerShell's unquoted 1d, says to use 24h instead of making a 2001 date (#3207)", async () => {
   const create = vi.fn();
   let cli: PluginCliRegistration | undefined;
@@ -3314,6 +3354,24 @@ describe("scans_start on the Free plan (#2645)", () => {
   });
 });
 
+describe("workflow scan chat redaction", () => {
+  it("handles repeated unclosed noise tags in linear time", () => {
+    const result = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        "import sys; sys.path.insert(0, sys.argv[1]); import extract; print(extract.clean(sys.stdin.read()), end='')",
+        join(import.meta.dirname, "../skills/workflow-scan"),
+      ],
+      { encoding: "utf8", input: "<system-reminder>a".repeat(10_000), timeout: 2_000 },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("<system-reminder>a".repeat(10_000));
+  });
+});
+
 describe("scan readers on Windows (#2810)", () => {
   it("start the app's ROOM_CLI_CMD when it exists, else room-cli on PATH", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bb-2810-"));
@@ -3351,6 +3409,74 @@ readers.wait(d)`, join(import.meta.dirname, "../skills/workflow-scan"), status, 
     for (const [status, cloud, why] of [["error", { error: login }, login], ["pending", { waiting: quota }, quota]] as const) {
       expect(run(status, cloud).stdout).toContain(`Readers 01 could not run: ${why}`);
     }
+  });
+
+  it("wait restarts a reader with its skill's reader.md after an app restart moved the skills folder (#3494)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-3494-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const skills = join(import.meta.dirname, "../skills");
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `
+import json, os, subprocess, sys; sys.path.insert(0, sys.argv[1] + "/workflow-scan"); import readers
+d = sys.argv[2]; os.mkdir(d + "/slices"); open(d + "/slices/slice-01.txt", "w").write("Repo: acme/x\\n")
+json.dump({"provider": "p", "model": "m", "all": [], "prompt": d + "/old-skills/cyber-scan/reader.md", "readers": {"01": {"id": "t1", "tries": 1}}}, open(d + "/readers.json", "w"))
+def cli(*a, **k):
+    if a[:2] == ("thread", "spawn"): print(a[a.index("--prompt") + 1], end="", file=sys.stderr)
+    return subprocess.CompletedProcess(a, 0, json.dumps([{"id": "t1", "status": "error"}] if a[:2] == ("thread", "list") else {"id": "t2"}), "")
+readers.cli = cli
+readers.wait(d, 20)`,
+        skills,
+        dir,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(out.stderr).toBe(
+      (await readFile(join(skills, "cyber-scan/reader.md"), "utf8")) +
+        "Repo: acme/x\n",
+    );
+  });
+});
+
+describe("workflow scan cleanup (#3076)", () => {
+  it("deletes only a folder the scan made, never an unrelated folder or a symlink", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-3076-"));
+    const nested = join(dir, "scan", "slices", "nested");
+    onTestFinished(async () => {
+      await chmod(nested, 0o700).catch(() => {});
+      await chmod(dir, 0o700).catch(() => {});
+      await rm(dir, { recursive: true, force: true });
+    });
+    const scan = join(dir, "scan");
+    const run = (...args: string[]) =>
+      spawnSync("python3", [join(import.meta.dirname, "../skills/workflow-scan/extract.py"), ...args], {
+        env: { ...process.env, HOME: dir },
+      }).status;
+    expect(run("index", scan, "--days", "1")).toBe(0);
+    await mkdir(nested, { recursive: true });
+    await writeFile(join(nested, "slice.txt"), "chat text");
+    await writeFile(join(scan, "readers.json.tmp"), "{}");
+    await symlink(scan, join(dir, "alias"));
+    await symlink(nested, join(dir, "up"));
+    const alias = join(dir, "alias");
+    for (const target of [dir, alias]) expect(run("index", target, "--days", "1")).toBe(1);
+    for (const target of ["", dir, nested, alias, alias + "/", alias + "/.", join(dir, "up") + "/../scan"]) {
+      expect(run("cleanup", target)).toBe(1);
+    }
+    expect((await readdir(dir)).sort()).toEqual(["alias", "scan", "up"]);
+    await chmod(nested, 0o500); // a failed delete keeps the marker, so cleanup can run again
+    expect(run("cleanup", scan)).toBe(1);
+    expect(await readdir(scan)).toContain(".cloudroom-scan");
+    await chmod(nested, 0o700);
+    await chmod(dir, 0o500); // a failed rmdir puts the marker back
+    expect(run("cleanup", scan)).toBe(1);
+    expect(await readdir(scan)).toEqual([".cloudroom-scan"]);
+    await chmod(dir, 0o700);
+    expect(run("cleanup", scan + "/")).toBe(0);
+    expect((await readdir(dir)).sort()).toEqual(["alias", "up"]);
   });
 });
 

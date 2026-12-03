@@ -3,6 +3,7 @@ import {
   useMemo,
   useState,
   type FocusEvent,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import { atom, useAtom, useAtomValue, useStore } from "jotai";
@@ -16,10 +17,12 @@ import {
 } from "@cloudroom/shared-ui/hover-card";
 import type { ThreadPurpose } from "@cloudroom/domain";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { Icon } from "@cloudroom/shared-ui/icon";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { useLoopLines, type LoopLine } from "@/lib/loop-threads";
+import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 
 export const threadPurposeShowInSidebarAtom = createSyncedPreferenceAtom(
   "threadPurpose.showInSidebar",
@@ -131,7 +134,44 @@ async function loadThreadCredits(threadId: string, signal?: AbortSignal) {
 const updatedText = (purpose: ThreadPurpose) =>
   `updated ${formatRelativeTime({ timestamp: purpose.updatedAt, now: Date.now() }).toLowerCase()}`;
 
-function ThreadCredits({ threadId }: { threadId: string }) {
+function ClosePurposeButton({
+  onClose,
+  className,
+}: {
+  onClose: () => void;
+  className?: string;
+}) {
+  const handleClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    // Hard kill switch: hide the popper wrapper immediately even if effects are paused.
+    event.currentTarget
+      .closest<HTMLElement>("[data-radix-popper-content-wrapper]")
+      ?.style.setProperty("display", "none", "important");
+    onClose();
+  };
+  return (
+    <button
+      type="button"
+      aria-label="Close purpose card"
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={handleClick}
+      className={cn(
+        "-mr-1 inline-flex size-6 shrink-0 items-center justify-center rounded-md text-white/30 transition-colors hover:bg-white/10 hover:text-white/80",
+        className,
+      )}
+    >
+      <Icon name="X" className="size-3.5" aria-hidden />
+    </button>
+  );
+}
+
+function ThreadCredits({
+  threadId,
+  onClose,
+}: {
+  threadId: string;
+  onClose: () => void;
+}) {
   const query = useQuery({
     queryKey: ["cloudroom-thread-credits", threadId],
     queryFn: ({ signal }) => loadThreadCredits(threadId, signal),
@@ -142,6 +182,7 @@ function ThreadCredits({ threadId }: { threadId: string }) {
   const note = query.isPending ? "Loading…" : !data ? "Couldn't load Cloud Credits." : total === null ? "Not available yet."
     : data.pending ? "Breakdown not ready yet. Usage data arrives every few minutes."
     : data.rows.length === 0 ? `No Cloud Credits used${data.partial ? " in the last 7 days" : ""}.` : null;
+  const hasRowsFooter = Boolean(data && total !== null && data.rows.length > 0);
   return (
     <div className="flex min-w-0 flex-1 basis-0 flex-col bg-black p-5 font-mono text-xs">
       <div className="flex items-baseline justify-between">
@@ -160,17 +201,29 @@ function ThreadCredits({ threadId }: { threadId: string }) {
           ))}
         </div>
       )}
-      {data && total !== null && data.rows.length > 0 ? (
-        <div className="mt-auto flex justify-between gap-3 border-t border-dashed border-white/15 pt-2.5 text-white/45">
-          <span>{[data.awakeMinutes > 0 ? `${durationToCompactString(data.awakeMinutes * 60_000)} awake` : "", data.partial ? "last 7 days" : ""].filter(Boolean).join(" · ")}</span>
-          <span>total <span className="text-white">{Math.round(total).toLocaleString("en-US")}</span></span>
+      {hasRowsFooter ? (
+        <div className="mt-auto flex items-center justify-between gap-3 border-t border-dashed border-white/15 pt-2.5 text-white/45">
+          <span>{[data!.awakeMinutes > 0 ? `${durationToCompactString(data!.awakeMinutes * 60_000)} awake` : "", data!.partial ? "last 7 days" : ""].filter(Boolean).join(" · ")}</span>
+          <span className="flex items-center gap-2">
+            <span>total <span className="text-white">{Math.round(total!).toLocaleString("en-US")}</span></span>
+            <ClosePurposeButton onClose={onClose} className="-my-1" />
+          </span>
         </div>
-      ) : null}
+      ) : (
+        <div className="mt-auto flex justify-end pt-2">
+          <ClosePurposeButton onClose={onClose} className="-mb-1" />
+        </div>
+      )}
     </div>
   );
 }
 
-function PurposeCreditsCard({ purpose, loops, threadId }: SidebarPurposeCard & { threadId: string }) {
+function PurposeCreditsCard({
+  purpose,
+  loops,
+  threadId,
+  onClose,
+}: SidebarPurposeCard & { threadId: string; onClose: () => void }) {
   return (
     <div className="flex">
       <div className="flex min-w-0 flex-1 basis-0 flex-col gap-3 bg-primary p-5 text-primary-foreground">
@@ -187,7 +240,7 @@ function PurposeCreditsCard({ purpose, loops, threadId }: SidebarPurposeCard & {
         {loops.length ? <LoopChips loops={loops} /> : null}
         {purpose ? <div className="mt-auto pt-2 text-xs opacity-60">{updatedText(purpose)}</div> : null}
       </div>
-      <ThreadCredits threadId={threadId} />
+      <ThreadCredits threadId={threadId} onClose={onClose} />
     </div>
   );
 }
@@ -202,17 +255,34 @@ export function ThreadPurposeHoverCard({
   threadId: string;
 }) {
   const loops = useLoopLines(threadId);
-  if (!purpose && !loops.length) return children;
+  const isPaneHidden = useOptionalPaneContext()?.isHidden ?? false;
+  const hasCard = Boolean(purpose || loops.length);
+  const canOpen = hasCard && !isPaneHidden;
+  const [open, setOpen] = useState(false);
+  if (!canOpen && open) setOpen(false);
+  if (!hasCard) return children;
   return (
-    <HoverCard openDelay={250} closeDelay={100}>
+    <HoverCard
+      open={canOpen && open}
+      onOpenChange={(next) => setOpen(canOpen && next)}
+      openDelay={250}
+      closeDelay={100}
+    >
       <HoverCardTrigger asChild>{children}</HoverCardTrigger>
-      <HoverCardContent
-        align="start"
-        sideOffset={8}
-        className="w-[660px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl p-0 shadow-xl"
-      >
-        <PurposeCreditsCard purpose={purpose} loops={loops} threadId={threadId} />
-      </HoverCardContent>
+      {canOpen ? (
+        <HoverCardContent
+          align="start"
+          sideOffset={8}
+          className="w-[660px] max-w-[calc(100vw-2rem)] overflow-hidden rounded-xl p-0 shadow-xl"
+        >
+          <PurposeCreditsCard
+            purpose={purpose}
+            loops={loops}
+            threadId={threadId}
+            onClose={() => setOpen(false)}
+          />
+        </HoverCardContent>
+      ) : null}
     </HoverCard>
   );
 }

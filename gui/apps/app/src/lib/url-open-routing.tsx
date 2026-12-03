@@ -12,6 +12,9 @@ import {
   useOpenLinksInAppBrowserPreference,
 } from "@/lib/in-app-browser-link-preference";
 import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
+import { isPhoneRelay } from "@/cloud/phone-relay";
+import { appToast } from "@/components/ui/app-toast";
+import { isCloudPreviewUrl } from "@/lib/loopback-hostname";
 
 type OpenInAppBrowserUrl = (url: string) => void;
 
@@ -57,9 +60,17 @@ export function openUrlInExternalBrowser(url: string): void {
     desktopInfo.openExternalUrl(url);
     return;
   }
-  if (typeof window !== "undefined") {
-    window.open(url, "_blank", "noopener,noreferrer");
+  if (typeof window === "undefined") return;
+  const open = () => window.open(url, "_blank", "noopener,noreferrer");
+  if (isPhoneRelay() && isCloudPreviewUrl(url)) {
+    appToast.warning("Cloud previews open only on your computer", {
+      description:
+        "Open this link in Cloudroom on the computer paired with this sandbox.",
+      action: { label: "Open anyway", onClick: open },
+    });
+    return;
   }
+  open();
 }
 
 export function UrlOpenRoutingProvider({

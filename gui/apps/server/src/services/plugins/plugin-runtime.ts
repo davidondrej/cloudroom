@@ -1974,9 +1974,12 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     const rows = listInstalledPlugins(deps.db).filter(
       (row) => !loaded.has(row.id),
     );
-    await Promise.all(
+    // Every load ends before this does, so one plugin's failure never ends startup while another still loads (#1190).
+    const results = await Promise.allSettled(
       rows.map((row) => withLifecycleLock(row.id, () => loadOne(row))),
     );
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
   }
 
   function wireLookup<T>(

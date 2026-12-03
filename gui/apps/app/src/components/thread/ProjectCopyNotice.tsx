@@ -10,6 +10,7 @@ import { FixPrompt } from "@/components/ui/fix-prompt";
 import { useRetryProjectCopy } from "@/hooks/queries/cloudroom-queries";
 import { useThisComputer } from "@/hooks/useHostDaemon";
 import { projectFilesFixPrompt } from "@/lib/fix-prompts";
+import { withLocalStorage } from "@/lib/browser-storage";
 
 const megabytes = (bytes: number) => Math.max(1, Math.round(bytes / 1e6));
 export const timeLeft = (seconds: number) => seconds < 60 ? "under a minute left" : `about ${Math.round(seconds / 60)} min left`;
@@ -27,7 +28,7 @@ export function ProjectCopyNotice({ thread }: { thread: Thread }) {
   const failed = progress.phase === "error";
   const warned = progress.phase === "complete";
   const waiting = progress.phase === "waiting";
-  if ((failed || warned) && window.localStorage.getItem(dismissKey) === dismissed) return null;
+  if ((failed || warned) && withLocalStorage((s) => s.getItem(dismissKey), null) === dismissed) return null;
   if (!failed && !warned) {
     const cloning = progress.phase === "cloning";
     const [title, detail] = waiting
@@ -72,7 +73,7 @@ export function ProjectCopyNotice({ thread }: { thread: Thread }) {
         <BannerActionSlot hideInTiny={false}>
           {!thread.teleport && !warned && <PromptBannerActionButton disabled={retry.isPending} onClick={() => retry.mutate()}>Try again</PromptBannerActionButton>}
           {!warned && <FixPrompt iconOnly prompt={projectFilesFixPrompt(thread.id, progress.error)} />}
-          <button type="button" aria-label="Dismiss" className="flex size-5 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground" onClick={() => { window.localStorage.setItem(dismissKey, dismissed); rerender(); }}>
+          <button type="button" aria-label="Dismiss" className="flex size-5 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground" onClick={() => { withLocalStorage((s) => s.setItem(dismissKey, dismissed), undefined); rerender(); }}>
             <Icon name="X" className="size-3" aria-hidden />
           </button>
         </BannerActionSlot>

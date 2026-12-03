@@ -100,6 +100,7 @@ import {
   markCustomInstructionsLost,
 } from "./custom-instructions.js";
 import { ApiError } from "../../errors.js";
+import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../environments/environment-provider-ids.js";
 import { ensureHostSessionReadyForWork } from "../hosts/host-lifecycle.js";
 import {
   HOST_CONNECTION_INTERRUPTED,
@@ -864,6 +865,29 @@ function threadFailureMessage(
     : `${report.errorMessage.replace(/\.$/u, "")}. ${hint}`;
 }
 
+/**
+ * The host only says the folder is missing. For a Cloudroom worktree it didn't
+ * park or remove, say where its work is and how to go on (#1969).
+ */
+function vanishedWorktreeMessage(
+  deps: ThreadCommandResultSettlementDeps,
+  environmentId: string | null,
+): string | null {
+  const row =
+    environmentId === null ? null : getEnvironment(deps.db, environmentId);
+  if (
+    row === null ||
+    row.environmentProviderId !== DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree ||
+    !row.providerOwnsPath ||
+    row.parkedAt !== null ||
+    row.teardownStatus !== null ||
+    row.path === null ||
+    row.branchName === null
+  )
+    return null;
+  return `This thread's worktree folder is missing or can't be reached: ${row.path}. Its committed work is on branch ${row.branchName}. If the folder was moved, put it back; if it was deleted, its uncommitted changes are gone. To continue in a new thread, use New Thread → Worktree → Branch from ${row.branchName}.`;
+}
+
 function settleThreadCommandFailure(
   args: SettleThreadCommandFailureArgs,
 ): CommandResultSideEffectsResult {
@@ -872,11 +896,13 @@ function settleThreadCommandFailure(
   if (!thread || thread.deletedAt !== null) {
     return emptyCommandResultSideEffects();
   }
-  const errorMessage = threadFailureMessage(
-    args.deps,
-    thread.providerId,
-    args.report,
-  );
+  const vanished =
+    args.report.errorCode === "path_not_found"
+      ? vanishedWorktreeMessage(args.deps, thread.environmentId)
+      : null;
+  const errorMessage =
+    vanished ??
+    threadFailureMessage(args.deps, thread.providerId, args.report);
   // The failed message may never have reached the agent, so the next one carries the custom instructions again.
   if (carriesCustomInstructions(args.command.input)) {
     markCustomInstructionsLost(args.deps.db, thread.id);
@@ -941,7 +967,7 @@ function settleThreadCommandFailure(
         if (!isFirstFailureReportSinceStatusChange(thread.id)) return;
         await queueChildThreadTurnNotificationBestEffort(deps, {
           childThread: thread,
-          failureReason: args.report.errorMessage,
+          failureReason: vanished ?? args.report.errorMessage,
           parentThreadId,
           turnStatus: "failed",
         });

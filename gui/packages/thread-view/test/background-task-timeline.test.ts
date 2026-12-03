@@ -740,7 +740,7 @@ describe("background task timeline projection", () => {
     ]);
   });
 
-  it("projects the spawning delegation model onto an active background agent", () => {
+  it("leaves the active agent's model unknown when its spawning tool requests a model", () => {
     const timeline = buildTimeline(
       [
         turnStarted("turn-1", 1),
@@ -793,7 +793,7 @@ describe("background task timeline projection", () => {
     ]);
   });
 
-  it("carries the model into a restarted agent generation without a parent call", () => {
+  it("leaves the model unknown on a restarted agent without a parent call", () => {
     const timeline = buildTimeline(
       [
         turnStarted("turn-1", 1),
@@ -841,7 +841,7 @@ describe("background task timeline projection", () => {
     ]);
   });
 
-  it("correlates restarted generations through the explicit familyId under assembler-minted item ids", () => {
+  it("leaves the model unknown across agent generations with an explicit familyId", () => {
     const timeline = buildTimeline(
       [
         turnStarted("turn-1", 1),
@@ -892,7 +892,7 @@ describe("background task timeline projection", () => {
     ]);
   });
 
-  it("preserves the model on a completed background-agent row", () => {
+  it("leaves the model unknown on the completed background-agent row", () => {
     const timeline = buildTimeline([
       turnStarted("turn-1", 1),
       modelAgentToolCallStarted(2),

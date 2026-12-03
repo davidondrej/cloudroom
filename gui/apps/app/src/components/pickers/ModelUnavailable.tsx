@@ -188,7 +188,16 @@ export function ModelUnavailable({
     mutationFn: async (restart: boolean) => {
       const queryKey = systemExecutionOptionsQueryKey(identity);
       if (!restart) {
-        await queryClient.refetchQueries({ queryKey, exact: true });
+        await Promise.all([
+          queryClient.refetchQueries({ queryKey, exact: true }),
+          ...(providerId === "acp-antigravity"
+            ? [
+                queryClient.refetchQueries({
+                  queryKey: ["cloudroom-antigravity-login"],
+                }),
+              ]
+            : []),
+        ]);
         return;
       }
       const result = await restartProviderModels(queryClient, providerId, routing);

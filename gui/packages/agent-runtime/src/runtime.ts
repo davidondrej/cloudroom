@@ -664,7 +664,12 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       });
     } catch (recoveryError) {
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(message, { cause: recoveryError });
+      // Say the unarchive failed: the provider's advice ("run codex unarchive") can fail the same way (#3043).
+      // Fixed text: the provider's reason (in `cause`) can read as a missing session, which starts a fresh one.
+      throw new Error(
+        `${message}\n\nCloudroom tried to unarchive it first, but that failed too.`,
+        { cause: recoveryError },
+      );
     }
 
     return sendRequestWithRecovery({

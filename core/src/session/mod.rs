@@ -17,7 +17,6 @@ pub mod report;
 mod sleep;
 pub mod snippets;
 mod state;
-pub mod team;
 mod tokens;
 pub use state::SessionState;
 pub(crate) use tokens::Tokens;
@@ -142,6 +141,9 @@ pub struct Session {
     // Why the session failed or lost its process, with harness stderr, for `thread output`.
     #[serde(skip)]
     failure: Option<String>,
+    /// The agent loss an automatic recovery resumes from, named again if that resume fails (#2360).
+    #[serde(skip)]
+    crash: Option<String>,
     #[serde(skip)]
     has_dispatched: bool,
     pub last_sequence: u64,
@@ -1087,6 +1089,7 @@ impl Manager {
         if let Some(fields) = input.as_object_mut() {
             for key in [
                 "plan_only",
+                "auto_compact_window",
                 "ended",
                 "thread_id",
                 "project_id",
@@ -1460,16 +1463,67 @@ impl Manager {
         (thread_id, project_id): (Option<String>, Option<String>),
     ) -> Result<(String, Receipt, bool)> {
         let id = format!("cr_{request}");
-        let existing = self
-            .local
-            .lock()
-            .unwrap()
-            .sessions
-            .get(&id)
-            .and_then(|s| s.receipts.get(&request).cloned());
+        let (existing, from_harness) = {
+            let local = self.local.lock().unwrap();
+            let existing = local
+                .sessions
+                .get(&id)
+                .and_then(|s| s.receipts.get(&request).cloned());
+            let from_harness = local.sessions.get(&from).map(|s| s.harness);
+            (existing, from_harness)
+        };
         if let Some(receipt) = existing {
             return self.continue_again(from, id, receipt).await;
         }
+        let Some(from_harness) = from_harness else {
+            return Err(Error::NotFound);
+        };
+        let to_harness = harness.unwrap_or(from_harness);
+        let started_at = Instant::now();
+        let mut step = "validate";
+        let result = self
+            .run_continue(
+                request,
+                from,
+                id.clone(),
+                (harness, model, reasoning, provider),
+                (workspace, workspace_name),
+                (thread_id, project_id),
+                &mut step,
+            )
+            .await;
+        let (outcome, failed_step) = match &result {
+            Ok((_, _, true)) => ("pending", Some(step)),
+            Ok((_, _, false)) => ("ok", None),
+            Err(_) => ("failed", Some(step)),
+        };
+        self.observability.record(Signal::HarnessSwitch {
+            session_id: id,
+            from_harness,
+            to_harness,
+            outcome,
+            step: failed_step,
+            duration_ms: elapsed_ms(started_at),
+        });
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_continue(
+        self: &Arc<Self>,
+        request: String,
+        from: String,
+        id: String,
+        (harness, model, reasoning, provider): (
+            Option<runtime::Kind>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+        (workspace, workspace_name): (Option<String>, Option<String>),
+        (thread_id, project_id): (Option<String>, Option<String>),
+        step: &mut &'static str,
+    ) -> Result<(String, Receipt, bool)> {
         let (old, options) = {
             let mut local = self.local.lock().unwrap();
             let s = local.sessions.get(&from).ok_or(Error::NotFound)?;
@@ -1540,7 +1594,9 @@ impl Manager {
         let release = |manager: &Self| {
             let _ = manager.note(&from, "continuing", json!({"session":null}));
         };
+        *step = "history";
         let history = self.history_markdown(&from, earlier.as_ref()).await;
+        *step = "start";
         let started = self
             .start(
                 request.clone(),
@@ -1560,6 +1616,7 @@ impl Manager {
         };
         // Its history goes into its own folder, where its agent reads it; a note on its first prompt points there.
         // Without it the new agent would start blank, so the switch stops instead.
+        *step = "attach_history";
         let path = match (&receipt.workspace, history.as_ref()) {
             (Some(folder), Some((full, _))) => {
                 let written = self
@@ -1609,7 +1666,7 @@ impl Manager {
                 ),
             );
         }
-        let pending = self.land_continue(from, id.clone()).await?;
+        let pending = self.land_continue(from, id.clone(), step).await?;
         Ok((id, receipt, pending))
     }
 
@@ -1640,7 +1697,12 @@ impl Manager {
                     return Err(Error::Conflict("request_id already has different content"));
                 }
                 Some(_) if holding => {
-                    return Ok((id.clone(), receipt, self.land_continue(from, id).await?));
+                    let mut step = "wait_ready";
+                    return Ok((
+                        id.clone(),
+                        receipt,
+                        self.land_continue(from, id, &mut step).await?,
+                    ));
                 }
                 Some(_) if matches!(state, Some(SessionState::Closing | SessionState::Closed)) => {
                     return Err(Error::Conflict(
@@ -1659,7 +1721,13 @@ impl Manager {
 
     /// Waits until the new agent started, then hands the website the new session (#237). An agent that doesn't start
     /// ends the switch, and the old session takes work again. True while the website hasn't answered yet.
-    async fn land_continue(self: &Arc<Self>, from: String, id: String) -> Result<bool> {
+    async fn land_continue(
+        self: &Arc<Self>,
+        from: String,
+        id: String,
+        step: &mut &'static str,
+    ) -> Result<bool> {
+        *step = "wait_ready";
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let state = self
@@ -1691,6 +1759,7 @@ impl Manager {
             self.settle_continue(&from, &id, false);
             return Err(failure);
         }
+        *step = "website";
         let pending = self
             .finish_continue(from.clone(), id.clone(), CONTINUE_WAIT)
             .await?;
@@ -3585,6 +3654,7 @@ impl Manager {
     }
 
     async fn relaunch(self: Arc<Self>, id: String) {
+        let crash = (self.local.lock().unwrap().sessions.get_mut(&id)).and_then(|s| s.crash.take());
         let Ok(_startup) = self.startups.acquire().await else {
             return;
         };
@@ -3787,7 +3857,8 @@ impl Manager {
                         "Native resume failed; inspect native history and protected local harness diagnostics for this session, then retry explicitly after correcting the cause.",
                     )
                 };
-                let lost = format!("{reason} Cause: {error}");
+                let after = crash.map_or(String::new(), |crash| format!(" (after {crash})"));
+                let lost = format!("{reason} Cause: {error}{after}");
                 let _ = local.append(
                     &id,
                     "state",
@@ -4176,9 +4247,11 @@ impl Manager {
                     })
                     .map(|r| r.request_id.clone())
                     .collect();
-                let lost = failed.clone().unwrap_or_else(|| match &cause {
-                    Some(cause) => format!("{reason}: {cause} ({exit})"),
-                    None => format!("{reason} ({exit})"),
+                // Names the agent and the diagnostic with its stderr: an automatic recovery keeps neither (#2360).
+                let harness = local.sessions[id].harness;
+                let cause = cause.map_or(String::new(), |cause| format!(": {cause}"));
+                let lost = failed.clone().unwrap_or_else(|| {
+                    format!("{harness:?}: {reason}{cause} ({exit}; diagnostic {diagnostic_id})")
                 });
                 if let Some(request) = request {
                     // Keep the cause on the lost turn: an automatic recovery leaves the thread idle and error-free. A
@@ -4241,6 +4314,8 @@ impl Manager {
                 local.sessions.get_mut(id).unwrap().credits_stop = None;
                 if recover {
                     self.schedule_resume(&mut local, id, true)?;
+                    // Set only once it is scheduled: the resume takes it first, after this lock, so no other sees it.
+                    local.sessions.get_mut(id).unwrap().crash = Some(lost);
                 }
             }
         }

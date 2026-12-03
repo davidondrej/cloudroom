@@ -114,6 +114,7 @@ const closedStreamFile = process.env.FAKE_ACP_CLOSED_STREAM_FILE;
 let closedStreamPrompts =
   closedStreamFile !== undefined && !existsSync(closedStreamFile) ? 0 : -1;
 if (closedStreamPrompts === 0) writeFileSync(closedStreamFile, "");
+let failedOnce = false;
 const thoughtLevelConfig = process.env.FAKE_ACP_THOUGHT_LEVEL_CONFIG === "1";
 const unmappedReasoningConfig =
   process.env.FAKE_ACP_UNMAPPED_REASONING_CONFIG === "1";
@@ -510,6 +511,13 @@ async function handlePrompt(message) {
             data: { details: "WritableIterable is closed" },
           },
     });
+    return;
+  }
+
+  if (process.env.FAKE_ACP_PROMPT_ERROR_ONCE && !failedOnce) {
+    failedOnce = true;
+    activePromptId = null;
+    send({ jsonrpc: "2.0", id: message.id, error: JSON.parse(process.env.FAKE_ACP_PROMPT_ERROR_ONCE) });
     return;
   }
 

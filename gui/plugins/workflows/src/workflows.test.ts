@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
-import { DEFAULT_SETTINGS } from "./contract.js";
+import { DEFAULT_SETTINGS, type WorkflowRunView } from "./contract.js";
 import { computeWorkflowCallCacheKey } from "./engine.js";
 import { parseWorkflowScript, runInSandbox, validateJsonSchema } from "./sandbox.js";
 import registerWorkflowsPlugin from "./server.js";
-import { WORKFLOW_MIGRATIONS, WorkflowStore } from "./store.js";
+import { V175_MIGRATION_HASHES, WORKFLOW_MIGRATIONS, WorkflowStore } from "./store.js";
 
 const SAMPLE_SCRIPT = `
 export const meta = {
@@ -505,5 +505,65 @@ describe("workflows plugin server, store & CLI", () => {
 
   it("keeps all 8 migration definitions intact", () => {
     expect(WORKFLOW_MIGRATIONS).toHaveLength(8);
+  });
+
+  it("loads a v175 database: cancels unfinished runs, stops their workers, delivers pending notices", async () => {
+    const send = vi.fn(async (_: unknown) => ({ delivery: "sent", ok: true }));
+    const spawn = vi.fn(async () => ({ id: "thr_new" }));
+    const stop = vi.fn(async (_: { threadId: string }) => ({ ok: true, cancelledRetries: 0 }));
+    stop.mockRejectedValueOnce(new Error("host offline"));
+    const get = vi.fn(async () => ({ id: "thr_done", environmentId: "env_1", providerId: "claude-code" }));
+    const defaultExecutionOptions = vi.fn(async () => null);
+    const threads = { send, spawn, stop, get, defaultExecutionOptions };
+    const { bb, harness } = createFakePluginHost({ pluginId: "workflows", sdk: { threads } as never });
+    const db = bb.storage.database();
+    db.exec("CREATE TABLE _bb_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL, statement_hash TEXT)");
+    for (const sql of WORKFLOW_MIGRATIONS) db.exec(sql);
+    V175_MIGRATION_HASHES.forEach((hash, id) => db.prepare("INSERT INTO _bb_migrations VALUES (?, 0, ?)").run(id, hash));
+    const run = db.prepare(`INSERT INTO workflow_runs (id, project_id, origin_thread_id, environment_id, origin_provider, origin_model,
+      origin_reasoning_level, origin_permission_mode, name, source, source_hash, args_json, status, settings_json, created_at, finished_at, notification_sent)
+      VALUES (?, 'proj_1', ?, 'env_1', 'claude-code', 'sonnet', 'high', 'full', 'Old', ?, 'h', 'null', ?, '{}', 1, ?, ?)`);
+    const call = db.prepare(`INSERT INTO workflow_calls (id, run_id, call_index, cache_key, prompt, options_json, resolved_provider,
+      resolved_model, resolved_reasoning_level, resolved_permission_mode, child_thread_id, status, result_json, created_at)
+      VALUES (?, ?, ?, 'k', 'a', '{}', 'claude-code', 'sonnet', 'high', 'full', ?, ?, '1', 1)`);
+    run.run("wfr_done", "thr_done", SAMPLE_SCRIPT, "succeeded", Date.now(), 1);
+    call.run("wfc_done", "wfr_done", 0, "thr_w1", "succeeded");
+    call.run("wfc_superseded", "wfr_done", -1_000_000, "thr_w0", "failed");
+    call.run("wfc_cancelled", "wfr_done", 1, "thr_w3", "cancelled");
+    run.run("wfr_queued", "thr_queued", SAMPLE_SCRIPT, "queued", null, 0);
+    run.run("wfr_running", "thr_running", SAMPLE_SCRIPT, "running", null, 0);
+    call.run("wfc_running", "wfr_running", 0, "thr_w2", "running");
+    run.run("wfr_expired", "thr_expired", SAMPLE_SCRIPT, "succeeded", Date.now() - 40 * 86_400_000, 0);
+    db.prepare("UPDATE workflow_runs SET notification_attempt_count = 5 WHERE id = 'wfr_expired'").run();
+    const workers = (handle = db) => handle.prepare("SELECT child_thread_id FROM workflow_calls WHERE status = 'cancelled' AND child_thread_id IS NOT NULL").all();
+
+    await registerWorkflowsPlugin(bb);
+    const service = harness.runService("workflow-worker");
+    await vi.waitFor(() => {
+      expect(send).toHaveBeenCalledTimes(3);
+      expect(stop).toHaveBeenCalledTimes(2);
+    });
+    service.controller.abort();
+    await service.done;
+
+    expect(spawn).not.toHaveBeenCalled();
+    expect(JSON.stringify(send.mock.calls)).toContain("wfr_expired");
+    expect(send.mock.calls.every(([arg]) => JSON.stringify(arg).includes('"visibility":"agent-only"'))).toBe(true);
+    const resume = await harness.callAgentTool("room_workflow_run", { script: SAMPLE_SCRIPT, resumeRunId: "wfr_done" }, { projectId: "proj_1", threadId: "thr_done" });
+    expect(JSON.stringify(resume)).toContain("Started on v175; run it again");
+    expect(workers()).toHaveLength(1); // the failed stop keeps its thread id
+    const view = async (threadId: string) => ((await harness.callRpc("workflowRunView", { threadId })) as { run: WorkflowRunView }).run;
+    expect((await view("thr_done")).unphasedCalls.map((c) => c.index)).toEqual([0, 1]);
+    for (const threadId of ["thr_queued", "thr_running"]) {
+      expect(await view(threadId)).toMatchObject({ status: "cancelled", error: "Started on v175; run it again" });
+    }
+
+    const restarted = await harness.lifecycle.reload(registerWorkflowsPlugin);
+    const again = restarted.harness.runService("workflow-worker");
+    await vi.waitFor(() => expect(workers(restarted.bb.storage.database())).toHaveLength(0));
+    again.controller.abort();
+    await again.done;
+    expect(stop).toHaveBeenCalledTimes(3);
+    expect(stop.mock.calls.map(([arg]) => arg.threadId)).toEqual(expect.arrayContaining(["thr_w2", "thr_w3"]));
   });
 });

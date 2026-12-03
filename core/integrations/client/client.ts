@@ -726,7 +726,7 @@ export class CloudroomClient {
     id: string,
     prompt: string,
     reasoning?: string,
-    extra: { content?: Json; attachments?: Json; service_tier?: string; sender?: string } = {},
+    extra: { content?: Json; attachments?: Json; service_tier?: string; sender?: string; auto_compact_window?: number } = {},
     signal?: AbortSignal,
   ) {
     if ((!prompt.trim() && extra.attachments === undefined) || new TextEncoder().encode(prompt).length > 256 * 1024) {
@@ -742,6 +742,7 @@ export class CloudroomClient {
         ...(extra.content === undefined ? {} : { content: extra.content }),
         ...(extra.attachments === undefined ? {} : { attachments: extra.attachments }),
         ...(extra.service_tier ? { service_tier: extra.service_tier } : {}),
+        ...(extra.auto_compact_window === undefined ? {} : { auto_compact_window: extra.auto_compact_window }),
       },
       sessionId,
       // Another thread's tell: Core notes when it took it (#2633). A header, as older Cores refuse unknown body fields.

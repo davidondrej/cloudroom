@@ -174,7 +174,7 @@ OpenClaw sessions always strip, even with the setting off. Use
 session after changing it. Cloud threads need a core with `strip_ai_co_authors`
 support.
 
-The **Command Guard** toggle in Settings → Agents → Command Guard defaults to on. It blocks a
+The **Command Guard** toggle in Settings → Agents → Defaults defaults to on. It blocks a
 small set of catastrophic shell-command patterns in new Local Codex/Pi/Claude
 Code sessions and Cloud Codex/Pi sessions. Use
 `room-cli settings general commandGuardEnabled <true|false>` or the existing

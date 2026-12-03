@@ -49,6 +49,7 @@ import { assertValidParentThread, isParentNotifiableChildThread } from "../threa
 import { buildThreadStatusChangeMetadata } from "../threads/thread-runtime-display.js";
 import { deriveTitleFallback, shouldGenerateThreadTitle } from "../threads/title-generation.js";
 import { messagesFromRows, threadMessageRows, type ThreadMessage } from "../threads/thread-transcript.js";
+import { resolvePluginProviderEnv } from "../plugins/plugin-agent-contributions.js";
 import { cloudPromptLimit, hashedRequestId } from "./protocol.js";
 import { binding, type Command } from "./store.js";
 
@@ -396,4 +397,24 @@ export class CloudHostBridge {
     const { createThreadFromRequest } = await import("../threads/thread-create.js");
     return createThreadFromRequest(this.deps as Parameters<typeof createThreadFromRequest>[0], request);
   }
+}
+
+/** The Auto-compact plugin's Claude window for a Cloud prompt, if it sets a valid one. */
+export async function resolveClaudeAutoCompactWindowForCloud(
+  threadId: string,
+  projectId: string | undefined,
+  model: string,
+  warn: (message: string, error: unknown, meta?: Record<string, unknown>) => void,
+): Promise<number | undefined> {
+  const entries = await resolvePluginProviderEnv({
+    providerId: "claude-code",
+    pluginId: "auto-compact",
+    context: { hostId: "", threadId, ...(projectId ? { projectId } : {}), model },
+  }).catch((error: unknown) => {
+    warn("Could not resolve Claude auto-compact window for Cloud prompt", error, { threadId, model });
+    return [];
+  });
+  const raw = entries.find((entry) => entry.name === "CLAUDE_CODE_AUTO_COMPACT_WINDOW")?.value;
+  const parsed = typeof raw === "string" ? Number(raw) : NaN;
+  return Number.isInteger(parsed) && parsed >= 100_000 ? parsed : undefined;
 }

@@ -213,6 +213,28 @@ describe("thread provisioning recovery", () => {
     });
   });
 
+  it("closes the provisioning row when an import settles idle without a run (#3322)", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-settle" });
+      const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+      const environment = seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id, path: "/tmp/import-settle", status: "ready" });
+      const thread = seedThread(harness.deps, { projectId: project.id, environmentId: environment.id, status: "starting" });
+      const context = createThreadStartup({
+        clientRequestId: encodeClientTurnRequestIdNumber({ value: 1 }), environmentIntent: { type: "reuse", environmentId: environment.id },
+        execution: THREAD_START_EXECUTION, fork: null, input: [], titleProvided: true, seedWithoutRun: true,
+      });
+      const { provisioningId } = context.state;
+      const provisionEventSequence = appendThreadProvisioningEvent(harness.deps, { threadId: thread.id, environmentId: environment.id, provisioningId, status: "active", entries: [] });
+      saveThreadProvisionContext({ replace: false, db: harness.db, threadId: thread.id, context: { ...context, state: { ...context.state, environmentId: environment.id, provisionEventSequence } } });
+
+      await advanceThreadProvisioning(harness.deps, { threadId: thread.id });
+
+      expect(getThread(harness.db, thread.id)?.status).toBe("idle");
+      const last = listEvents(harness.db, { threadId: thread.id }).filter((event) => event.type === "system/thread-provisioning").at(-1);
+      expect(JSON.parse(last!.data)).toMatchObject({ provisioningId, status: "completed" });
+    });
+  });
+
   it("does not fail an already active thread when provisioning is advanced again", async () => {
     await withTestHarness(async (harness) => {
       const { host } = seedHostSession(harness.deps, {

@@ -1081,9 +1081,12 @@ impl Adapter for Protocol {
                             events.push(limited);
                             super::plan_limit_error("Cursor", None, message)
                         }
-                        (None, Some(message)) => {
-                            format!("{} failed the turn: {message}", self.flavor.name)
-                        }
+                        (None, Some(message)) => (self.flavor.harness == "antigravity")
+                            .then(|| super::antigravity::token_rejected(message))
+                            .flatten()
+                            .unwrap_or_else(|| {
+                                format!("{} failed the turn: {message}", self.flavor.name)
+                            }),
                         (None, None) => {
                             format!("{} ended the turn without a reason", self.flavor.name)
                         }

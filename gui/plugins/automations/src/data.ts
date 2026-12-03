@@ -4,7 +4,7 @@ import {
   type CloudLoginProvider,
 } from "@cloudroom/domain/cloud-login";
 import { createAutomationId, createAutomationRunId } from "./ids.js";
-import { computeNextScheduledTime } from "./schedule-helpers.js";
+import { computeNextRecurringTime } from "./schedule-helpers.js";
 import { scriptAgents } from "./script-files.js";
 import {
   automationExecutionSchema,
@@ -428,7 +428,7 @@ export function getNextWakeAt(db: Db, after = 0): number | null {
          FROM automations
         WHERE enabled = 1
           AND pause_reason IS NULL
-          AND trigger_type IN ('schedule', 'once')
+          AND trigger_type IN ('schedule', 'interval', 'once')
           AND next_run_at IS NOT NULL
           AND next_run_at > @after
           AND NOT EXISTS (
@@ -935,6 +935,7 @@ export function deleteAutomation(
 ): boolean {
   const existing = getAutomationForProject(db, args);
   if (!existing) return false;
+  pendingScriptsByDb.get(db)?.delete(args.automationId);
   db.transaction(() => {
     stmt(db, `DELETE FROM automation_runs WHERE automation_id = ?`).run(
       args.automationId,
@@ -954,6 +955,186 @@ export function deleteAutomation(
   return true;
 }
 
+export interface PendingScriptTick {
+  runId: string;
+  automationId: string;
+  scheduledFor: number;
+  startedAt: number;
+  nextRunAt: number;
+  materialized: boolean;
+}
+
+const pendingScriptsByDb = new WeakMap<Db, Map<string, PendingScriptTick>>();
+
+function pendingScripts(db: Db): Map<string, PendingScriptTick> {
+  let map = pendingScriptsByDb.get(db);
+  if (!map) {
+    map = new Map();
+    pendingScriptsByDb.set(db, map);
+  }
+  return map;
+}
+
+function findPendingByRunId(
+  db: Db,
+  runId: string,
+): PendingScriptTick | undefined {
+  const map = pendingScriptsByDb.get(db);
+  if (!map) return undefined;
+  for (const tick of map.values()) {
+    if (tick.runId === runId) return tick;
+  }
+  return undefined;
+}
+
+function materializePending(
+  db: Db,
+  pending: PendingScriptTick,
+): AutomationRunRow | null {
+  if (pending.materialized) return getAutomationRun(db, pending.runId);
+  return db.transaction(() => {
+    if (!getAutomation(db, pending.automationId)) return null;
+    stmt(
+      db,
+      `INSERT INTO automation_runs (
+         id, automation_id, run_mode, thread_id, status, trigger, skip_reason,
+         error, failure_kind, output, exit_code, idempotency_key,
+         scheduled_for, started_at, finished_at
+       ) VALUES (
+         @id, @automationId, 'script', NULL, 'running', 'schedule', NULL,
+         NULL, NULL, NULL, NULL, NULL,
+         @scheduledFor, @startedAt, NULL
+       )`,
+    ).run({
+      id: pending.runId,
+      automationId: pending.automationId,
+      scheduledFor: pending.scheduledFor,
+      startedAt: pending.startedAt,
+    });
+    stmt(
+      db,
+      `UPDATE automations SET
+         last_run_at = @startedAt,
+         run_count = run_count + 1,
+         last_run_status = 'running',
+         updated_at = @startedAt
+       WHERE id = @automationId`,
+    ).run({ automationId: pending.automationId, startedAt: pending.startedAt });
+    pending.materialized = true;
+    return getAutomationRun(db, pending.runId);
+  })();
+}
+
+/** Claims a repeating scheduled script tick in memory so quiet checks write no automation_runs row. */
+export function claimAutomationScriptTick(
+  db: Db,
+  args: {
+    automationId: string;
+    expectedNextRunAt: number;
+    newNextRunAt: number;
+    now: number;
+  },
+): PendingScriptTick | null {
+  const map = pendingScripts(db);
+  if (map.has(args.automationId)) return null;
+  const claimed = db.transaction(() => {
+    if (getRunningAutomationRun(db, args.automationId)) return false;
+    return (
+      stmt(
+        db,
+        `UPDATE automations SET next_run_at = @newNextRunAt
+          WHERE id = @automationId
+            AND enabled = 1
+            AND pause_reason IS NULL
+            AND trigger_type IN ('schedule', 'interval')
+            AND next_run_at = @expectedNextRunAt`,
+      ).run({
+        automationId: args.automationId,
+        expectedNextRunAt: args.expectedNextRunAt,
+        newNextRunAt: args.newNextRunAt,
+      }).changes === 1
+    );
+  })();
+  if (!claimed) return null;
+  const tick: PendingScriptTick = {
+    runId: createAutomationRunId(),
+    automationId: args.automationId,
+    scheduledFor: args.expectedNextRunAt,
+    startedAt: args.now,
+    nextRunAt: args.newNextRunAt,
+    materialized: false,
+  };
+  map.set(args.automationId, tick);
+  return tick;
+}
+
+/** Settles an in-memory scheduled script tick: quiet checks stay out of automation_runs; output, failure, or a linked thread persists the run. */
+export function finishAutomationScriptTick(
+  db: Db,
+  args: {
+    runId: string;
+    status: "succeeded" | "failed" | "skipped";
+    skipReason?: string | null;
+    error?: string | null;
+    failureKind?: AutomationFailureKind | null;
+    output?: string | null;
+    exitCode?: number | null;
+    now: number;
+  },
+): { notify: boolean; nextRunAt: number | null } {
+  const pending = findPendingByRunId(db, args.runId);
+  if (pending) pendingScriptsByDb.get(db)?.delete(pending.automationId);
+  if (!pending || !db.open) {
+    return { notify: false, nextRunAt: pending?.nextRunAt ?? null };
+  }
+  if (!pending.materialized && args.status === "skipped") {
+    const existing = getAutomation(db, pending.automationId);
+    if (!existing) return { notify: false, nextRunAt: pending.nextRunAt };
+    const preservePause =
+      !existing.enabled &&
+      (existing.pauseReason === "archived" ||
+        existing.pauseReason === "sign_in");
+    const clearedFailure =
+      existing.consecutiveFailures > 0 ||
+      (!preservePause &&
+        (existing.lastError !== null || existing.pauseReason !== null));
+    stmt(
+      db,
+      `UPDATE automations SET
+         last_run_at = @now,
+         last_finished_at = @now,
+         consecutive_failures = 0,
+         pause_reason = CASE WHEN @preservePause = 1 THEN pause_reason ELSE NULL END,
+         pause_meta = CASE WHEN @preservePause = 1 THEN pause_meta ELSE NULL END,
+         retry_at = CASE WHEN @preservePause = 1 THEN retry_at ELSE NULL END,
+         last_error = CASE WHEN @preservePause = 1 THEN last_error ELSE NULL END,
+         updated_at = CASE WHEN @clearedFailure = 1 THEN @now ELSE updated_at END
+       WHERE id = @automationId`,
+    ).run({
+      automationId: pending.automationId,
+      now: args.now,
+      preservePause: boolToInt(preservePause),
+      clearedFailure: boolToInt(clearedFailure),
+    });
+    return { notify: clearedFailure, nextRunAt: pending.nextRunAt };
+  }
+  db.transaction(() => {
+    const run = materializePending(db, pending);
+    if (!run) return;
+    closeAutomationRun(db, {
+      runId: run.id,
+      status: args.status,
+      skipReason: args.skipReason ?? null,
+      error: args.error ?? null,
+      failureKind: args.failureKind ?? null,
+      output: args.output ?? null,
+      exitCode: args.exitCode ?? null,
+      now: args.now,
+    });
+  })();
+  return { notify: true, nextRunAt: pending.nextRunAt };
+}
+
 export function listDueAutomations(
   db: Db,
   args: { now: number; limit: number; overdueBefore?: number },
@@ -961,13 +1142,14 @@ export function listDueAutomations(
   if (args.limit <= 0) return [];
   const overdueBefore = args.overdueBefore ?? Number.MIN_SAFE_INTEGER;
   const pageSize = Math.max(args.limit, 100);
+  const inFlight = pendingScriptsByDb.get(db);
   const query = stmt(
     db,
     `SELECT ${AUTOMATION_COLUMNS}
        FROM automations
       WHERE enabled = 1
         AND pause_reason IS NULL
-        AND trigger_type IN ('schedule', 'once')
+        AND trigger_type IN ('schedule', 'interval', 'once')
         AND next_run_at IS NOT NULL
         AND next_run_at <= ?
         AND NOT EXISTS (
@@ -987,6 +1169,7 @@ export function listDueAutomations(
     if (page.length === 0) break;
     offset += page.length;
     for (const row of page) {
+      if (inFlight?.has(row.id)) continue;
       if (!("error" in decodeAutomationRow(row))) due.push(row);
       if (due.length === args.limit) return due;
     }
@@ -1031,12 +1214,17 @@ export function claimAutomationScheduledRun(
       !row ||
       !row.enabled ||
       row.pauseReason !== null ||
-      (row.triggerType !== "schedule" && row.triggerType !== "once") ||
+      (row.triggerType !== "schedule" &&
+        row.triggerType !== "interval" &&
+        row.triggerType !== "once") ||
       row.nextRunAt !== args.expectedNextRunAt
     ) {
       return { advanced: false };
     }
-    if (getRunningAutomationRun(db, args.automationId)) {
+    if (
+      getRunningAutomationRun(db, args.automationId) ||
+      pendingScriptsByDb.get(db)?.has(args.automationId)
+    ) {
       return { advanced: false };
     }
     const skip = args.skipReason != null;
@@ -1117,7 +1305,8 @@ function recordAutomationFailure(
   const held =
     automation.enabled &&
     args.failureKind === "unavailable" &&
-    automation.triggerType === "schedule" &&
+    (automation.triggerType === "schedule" ||
+      automation.triggerType === "interval") &&
     consecutiveFailures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES;
   // Turned off by hand while this run went on, it stays off: no pause_reason, so it never tries again on its own.
   const paused =
@@ -1260,13 +1449,7 @@ export function closeAutomationRun(
         try {
           const trigger = parseAutomationTrigger(automation.triggerConfig);
           restoredNextRunAt =
-            trigger.triggerType === "schedule"
-              ? computeNextScheduledTime({
-                  cron: trigger.cron,
-                  timezone: trigger.timezone,
-                  now: args.now,
-                })
-              : automation.retryAt;
+            computeNextRecurringTime(trigger, args.now) ?? automation.retryAt;
         } catch {
           restoredNextRunAt = automation.retryAt;
         }
@@ -1426,10 +1609,7 @@ export function releaseSignInHolds(
     ).run({
       id: row.id,
       enabled: boolToInt(trigger.triggerType !== "once"),
-      next:
-        trigger.triggerType === "schedule"
-          ? computeNextScheduledTime({ ...trigger, now })
-          : null,
+      next: computeNextRecurringTime(trigger, now),
       now,
     });
   }
@@ -1461,12 +1641,8 @@ export function recoverableRun(
   )
     return null;
   const trigger = parseAutomationTrigger(automation.triggerConfig);
-  if (trigger.triggerType !== "schedule") return null;
-  const slot = computeNextScheduledTime({
-    cron: trigger.cron,
-    timezone: trigger.timezone,
-    now: run.startedAt,
-  });
+  const slot = computeNextRecurringTime(trigger, run.startedAt);
+  if (slot === null) return null;
   return pendingAt < slot ? { automationId: automation.id, slot } : null;
 }
 
@@ -1545,6 +1721,11 @@ export function createManualRun(
     }
     const running = getRunningAutomationRun(db, args.automationId);
     if (running) return { run: running, deduped: true };
+    const pending = pendingScriptsByDb.get(db)?.get(args.automationId);
+    if (pending) {
+      const materialized = materializePending(db, pending);
+      if (materialized) return { run: materialized, deduped: true };
+    }
     const runId = createAutomationRunId();
     stmt(
       db,
@@ -2000,7 +2181,10 @@ export function linkRunThread(
   db: Db,
   args: { runId: string; threadId: string; now: number },
 ): AutomationRow | null {
-  const run = getAutomationRun(db, args.runId);
+  const pending = findPendingByRunId(db, args.runId);
+  const run =
+    getAutomationRun(db, args.runId) ??
+    (pending ? materializePending(db, pending) : null);
   if (!run || run.status !== "running" || run.threadId === args.threadId) {
     return null;
   }

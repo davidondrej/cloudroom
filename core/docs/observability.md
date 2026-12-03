@@ -20,6 +20,8 @@ One internal module; no alerts, external collector, or new dependency. Diagnosti
 - `storage_stale`: the disk guard loop measured more than five seconds late; `gap_ms` is how long. Recorded only during stalls.
 - `restart_recovery`: an unfinished receipt swept when Core started (`Manager::open`): `session_id`, `command`, `prior_state`, `new_state`, `session_state`, `was_queued`, `was_cancelled`, and `previous_exit` (`null` on a clean wake). Recorded only when a receipt is swept.
 - `drain_open_receipts`: a non-terminal, non-queued receipt still open when `POST /v1/drain` accepted a clean sleep: `session_id`, `command`, `state`, and `was_cancelled`. Recorded only on leaked receipts.
+- `harness_switch`: outcome of an in-place session switch (`continue_session`), recorded inside its detached task even when the caller disconnects: `session_id`, `from_harness`, `to_harness`, `outcome` (`ok`, `pending`, or `failed`), `step` (`null` on `ok`, otherwise `validate`, `history`, `start`, `attach_history`, `wait_ready`, or `website`), and `duration_ms`.
+- `catalog_probe`: a slow (`>= 5000` ms) or failed model catalog probe for one harness CLI: `harness`, `outcome` (`ok`, `signed_out`, `timeout`, `start_failed`, `crashed`, `invalid`, or `unavailable`), and `duration_ms`.
 - `diagnostics`: cumulative dropped-record, local-write-failure and upload-failure counts for this process.
 
 Ordinary local/uploaded diagnostics contain only fixed diagnostic fields and correlation IDs. No credentials, prompts, native history, filesystem paths, request bodies or raw URLs. The separate, protected stderr capture below is the only raw-output exception. History and recovery remain with their existing owners.

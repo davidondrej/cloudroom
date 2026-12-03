@@ -374,7 +374,7 @@ function AutoCompactSettings() {
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span>
-          Cloud threads auto-compact while the Cloudroom desktop app is open. Subagents and Director threads are skipped (Director has its own setting).
+          Cloud threads auto-compact while the Cloudroom desktop app is open. When on, overrides Claude Code's 400k auto-compact limit. Subagents and Director threads are skipped (Director has its own setting).
           {unsupportedNames.length > 0 ? ` No manual compaction: ${unsupportedNames.join(", ")}.` : ""}
         </span>
         <span className={error ? "text-destructive" : "text-muted-foreground"} role={error ? "alert" : "status"} aria-live="polite">

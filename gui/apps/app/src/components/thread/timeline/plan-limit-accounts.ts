@@ -17,6 +17,7 @@ const accountsSchema = z.array(
     email: z.string().nullish(),
     inUse: z.boolean(),
     needsSignIn: z.boolean().optional(),
+    limitedLogin: z.boolean().optional(),
     localSignedOut: z.boolean().optional(),
     limitedUntil: z.number().nullish(),
     windows: z.array(
@@ -35,6 +36,8 @@ export interface PlanLimitAccount {
   label: string;
   limitedUntil: number | null;
   windows: AccountView["windows"];
+  limitedLogin?: boolean;
+  localSignedOut?: boolean;
 }
 
 /**
@@ -74,8 +77,12 @@ export function nextAccount(
  * The thread agent's accounts (ADR 0194). Every other signed-in account is offered, even at its limit. A Local thread
  * isn't offered one its turn would fail on at once (#2678).
  */
-export function usePlanLimitAccounts(providerId: string, local: boolean) {
-  const enabled = PROVIDERS.has(providerId);
+export function usePlanLimitAccounts(
+  providerId: string,
+  local: boolean,
+  options?: { enabled?: boolean; fresh?: boolean },
+) {
+  const enabled = (options?.enabled ?? true) && PROVIDERS.has(providerId);
   const queryClient = useQueryClient();
   useEffect(() => {
     if (!enabled) return;
@@ -94,7 +101,7 @@ export function usePlanLimitAccounts(providerId: string, local: boolean) {
         }),
       ),
     enabled,
-    staleTime: 60_000,
+    staleTime: options?.fresh ? 0 : 60_000,
     refetchOnWindowFocus: false,
   });
   const accounts = (data ?? [])
@@ -112,6 +119,8 @@ export function usePlanLimitAccounts(providerId: string, local: boolean) {
       inUse: account.inUse,
       limitedUntil: account.limitedUntil ?? null,
       windows: account.windows,
+      limitedLogin: Boolean(account.limitedLogin),
+      localSignedOut: Boolean(account.localSignedOut),
     }));
   return {
     inUse: accounts.find((account) => account.inUse) ?? null,
@@ -144,11 +153,13 @@ export async function switchAccount(args: {
   accountId: string;
   threadId: string;
   isCloud: boolean;
+  where?: "limit_card" | null;
 }): Promise<void> {
+  const where = args.where === undefined ? "limit_card" : args.where;
   await callPluginRpc(fetch, PLUGIN, "accounts.use", {
     provider: args.providerId,
     id: args.accountId,
-    where: "limit_card",
+    ...(where ? { where } : {}),
     cloud: args.isCloud,
     ...(args.isCloud ? {} : { threadId: args.threadId }),
   });

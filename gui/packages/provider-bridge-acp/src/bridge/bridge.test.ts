@@ -2461,6 +2461,31 @@ describe("acp bridge", () => {
     });
   });
 
+  it("tells the user to send continue after Antigravity's rejected-token 401, which then completes (#2383)", async () => {
+    const message = "UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential.";
+    const requestLog = join(workspaceDir, "requests.jsonl");
+    const envVars = { FAKE_ACP_PROMPT_ERROR_ONCE: JSON.stringify({ code: -32603, message }), FAKE_ACP_REQUEST_LOG: requestLog };
+    const { providerThreadId } = await startThread({ envVars, dialectId: "antigravity" });
+    for (const [index, text] of ["work", "continue"].entries()) {
+      sendTurnRequest("turn/start", providerThreadId, { input: [{ type: "text", text, mentions: [] }] });
+      await waitFor(() => threadEventsOfType("turn/completed")[index], text);
+    }
+    expect(notifications("error")[0]?.params).toMatchObject({ message: `${message} Antigravity rejected its sign-in token during this turn. Send "continue" once; if it fails again, sign in to Antigravity again.` });
+    expect(threadEventsOfType("turn/completed").map((event) => event.status)).toEqual(["failed", "completed"]);
+    expect(agentMessageTexts()).toContain("echo:continue");
+    const requests = loggedAcpRequests(requestLog);
+    expect(requests.filter((request) => request.method === "session/new")).toHaveLength(1);
+    const prompts = requests.filter((request) => request.method === "session/prompt");
+    expect(prompts.map((request) => request.params?.sessionId)).toEqual([providerThreadId, providerThreadId]);
+
+    // A 503 that quotes an earlier 401 is not the token's rejection.
+    const quoted = `UNAVAILABLE (code 503): retry after ${message}`;
+    const other = await startThread({ envVars: { FAKE_ACP_PROMPT_ERROR_ONCE: JSON.stringify({ code: -32603, message: quoted }) }, dialectId: "antigravity" });
+    sendTurnRequest("turn/start", other.providerThreadId, { input: [{ type: "text", text: "work", mentions: [] }] });
+    await waitFor(() => notifications("error")[1], "second error");
+    expect(notifications("error")[1]?.params).toMatchObject({ message: quoted });
+  });
+
   const firstReplyHint =
     /^The agent's starting prompt and your message don't fit.*new thread with a shorter message.*larger window\. The compaction/;
   it.each<{ restore?: Record<string, string>; fork?: true; hint: RegExp }>([

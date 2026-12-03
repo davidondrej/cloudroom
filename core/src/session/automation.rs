@@ -18,14 +18,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{io, sync::Arc};
 
-const USAGE: &str = "room-cli loop create --name NAME --prompt TEXT|--prompt-file PATH (--cron 'MIN HOUR DAY MONTH WEEKDAY' [--timezone ZONE] | --at ISO_TIME | --in 30m | --webhook) [--new-thread|--same-thread] [--script TEXT|--script-file PATH] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--priority 1-4] [--secrets KEY,.env|none|all] [--parent THREAD|none]
+const USAGE: &str = "room-cli loop create --name NAME --prompt TEXT|--prompt-file PATH (--cron 'MIN HOUR DAY MONTH WEEKDAY' [--timezone ZONE] | --at ISO_TIME | --in 30m | --webhook) [--new-thread|--same-thread] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]] [--backoff [--max-interval 24h]] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--priority 1-4] [--secrets KEY,.env|none|all] [--parent THREAD|none]
 room-cli wake WHEN \"PROMPT\"   A timer or reminder: wakes this thread once, in 5m/2h/1d or at an ISO time, within about a minute
 room-cli loop list
-room-cli loop update ID [--name NAME] [--priority 1-4] [--prompt TEXT] [--cron EXPR [--timezone ZONE] | --at ISO_TIME | --in 30m] [--script TEXT|--script-file PATH] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--secrets KEY,.env|none|all] [--parent THREAD|none]
+room-cli loop update ID [--name NAME] [--priority 1-4] [--prompt TEXT] [--cron EXPR [--timezone ZONE] | --at ISO_TIME | --in 30m] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]|--no-if-changed] [--backoff [--max-interval 24h]|--no-backoff] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--secrets KEY,.env|none|all] [--parent THREAD|none]
 room-cli loop pause|resume|run|delete|hook ID
-room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]...
+room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]... [--next 15m|24h]
 room-cli loop runs ID [--limit 1-100]   A loop's past runs, newest first (20 by default): each run's thread, start and end, and its loop report. Only loops in this thread's project
-A loop runs on a schedule even while the user's Mac is off (`room-cli automation` is the same command): every minute with a script, else at most every 15 minutes. `run ID` makes it due now and turns a paused loop back on; `pause ID` keeps it off until `resume ID`. A --webhook loop runs when its secret URL gets a POST instead: create prints the URL once, `hook ID` replaces it, and each run gets the requests that arrived as data. A URL takes up to 64 KB a request, but a run reads only up to its first 16 KB, less with a long prompt: send bigger reports as a link or in parts. Each --cron run starts a fresh Cloud thread in its own sandbox, from this thread's project and agent; --same-thread re-prompts this thread instead. A one-time --at/--in run re-prompts this thread; --new-thread gives it a fresh one. A fresh-thread automation saves this thread's settings, so it keeps running after this thread is archived. Its runs use this thread's agent unless --provider, --model, or --reasoning picks another (fresh-thread loops only); `list` shows every loop on the account, with each one's project_id and agent, and `update` changes the agent. --agent, given 2 to 8 times, makes agents that take turns: each run gets the next one in order, and one Cloud can't run (a plan limit, a login, a model) is skipped for the next; one --agent ends the turns. --priority is P1 (essential) to P4 (niche); loops start at P3. --secrets picks the only API keys (names from Settings → Cloud environment) a fresh-thread loop's runs and script get, plus .env for the project's .env files: pick just what the prompt and script need, like --secrets SENTRY_TOKEN,.env, or none. A new fresh-thread loop needs it, except in a thread with picked keys, which passes them on; `list` shows each loop's secrets (null: all). Any picked list, even .env or none, blocks `room-cli mac` in its runs. A loop that needs the Mac keeps all keys: make or widen it from a Cloud thread with all keys or the desktop CLI, since a thread with picked keys passes them on and can't widen a loop; `update --secrets all` fixes only later runs. --parent picks a manager for a fresh-thread loop: an open Cloud thread in its project that each run starts under, so it can steer and archive them and they can `thread tell --parent` it; `none` clears it. A run whose manager is archived or gone starts top-level. A script runs first (60 s), in the automation's own sandbox with fresh threads, else in this one: no output skips the run (exit 0 or 1; other exit codes fail it, and 3 failures in a row pause it), and its output is added to the prompt. It keeps its state (a cursor, a seen list) in $ROOM_LOOP_STATE, never ~/.cache or /tmp, which a rebuilt sandbox loses; if that is unset, exit 2. Cloudroom fills in the next run within a minute; check `list` for it or an error. Inside a loop run, `report` records what the run did, why, and how sure it was (ADR 0298): a --reason of up to 500 characters and up to 10 --action values of up to 200 characters each, like --action \"merged #419\": group related changes, as the run's transcript keeps the details.";
+A loop runs on a schedule even while the user's Mac is off (`room-cli automation` is the same command): every minute with a script, every 5 minutes with --if-changed, else at most every 15 minutes. --if-changed [BRANCH] checks the repo's remote HEAD via API before waking any sandbox: unchanged ticks skip for zero credits, and new commits are passed in <git_changes>. --backoff [--max-interval 24h] doubles the interval after 3 consecutive quiet `done` runs (up to max-interval) and resets on `acted`/`needs-you`. `report --next 15m|24h` overrides only the next run of a scheduled loop, then snaps back to its cron. `run ID` makes it due now and turns a paused loop back on; `pause ID` keeps it off until `resume ID`. A --webhook loop runs when its secret URL gets a POST instead: create prints the URL once, `hook ID` replaces it, and each run gets the requests that arrived as data. A URL takes up to 64 KB a request, but a run reads only up to its first 16 KB, less with a long prompt: send bigger reports as a link or in parts. Each --cron run starts a fresh Cloud thread in its own sandbox, from this thread's project and agent; --same-thread re-prompts this thread instead. A one-time --at/--in run re-prompts this thread; --new-thread gives it a fresh one. A fresh-thread automation saves this thread's settings, so it keeps running after this thread is archived. Its runs use this thread's agent unless --provider, --model, or --reasoning picks another (fresh-thread loops only); `list` shows every loop on the account, with each one's project_id and agent, and `update` changes the agent. --agent, given 2 to 8 times, makes agents that take turns: each run gets the next one in order, and one Cloud can't run (a plan limit, a login, a model) is skipped for the next; one --agent ends the turns. --priority is P1 (essential) to P4 (niche); loops start at P3. --secrets picks the only API keys (names from Settings → Cloud environment) a fresh-thread loop's runs and script get, plus .env for the project's .env files: pick just what the prompt and script need, like --secrets SENTRY_TOKEN,.env, or none. A new fresh-thread loop needs it, except in a thread with picked keys, which passes them on; `list` shows each loop's secrets (null: all). Any picked list, even .env or none, blocks `room-cli mac` in its runs. A loop that needs the Mac keeps all keys: make or widen it from a Cloud thread with all keys or the desktop CLI, since a thread with picked keys passes them on and can't widen a loop; `update --secrets all` fixes only later runs. --parent picks a manager for a fresh-thread loop: an open Cloud thread in its project that each run starts under, so it can steer and archive them and they can `thread tell --parent` it; `none` clears it. A run whose manager is archived or gone starts top-level. A script runs first (60 s), in the automation's own sandbox with fresh threads, else in this one: no output skips the run (exit 0 or 1; other exit codes fail it, and 3 failures in a row pause it), and its output is added to the prompt. It keeps its state (a cursor, a seen list) in $ROOM_LOOP_STATE, never ~/.cache or /tmp, which a rebuilt sandbox loses; if that is unset, exit 2. Cloudroom fills in the next run within a minute; check `list` for it or an error. Inside a loop run, `report` records what the run did, why, and how sure it was (ADR 0298): a --reason of up to 500 characters and up to 10 --action values of up to 200 characters each, like --action \"merged #419\": group related changes, as the run's transcript keeps the details.";
 const MAX_PROMPT: usize = 32_000;
 
 #[derive(Deserialize, Serialize)]
@@ -81,6 +81,28 @@ pub struct Body {
     // `runs` (ADR 20261127-143904): how many of the newest runs, 1-100.
     #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<u8>,
+    // ADR 20261203-111112: optional git change gate (--if-changed) and self-pacing (--backoff / --next).
+    #[serde(
+        default,
+        deserialize_with = "some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    if_changed: Option<Value>,
+    #[serde(
+        default,
+        deserialize_with = "some_value",
+        skip_serializing_if = "Option::is_none"
+    )]
+    backoff: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_interval: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
+/// Preserves explicit JSON `null` as `Some(Value::Null)` so `--no-if-changed`/`--no-backoff` survive round-trip.
+fn some_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -332,6 +354,16 @@ fn check(input: &Body) -> Result<(), Failure> {
             "Use --secrets with API key names and .env, separated by commas, or none or all",
         );
     }
+    if let Some(next) = &input.next
+        && (next.trim().is_empty() || next.len() > 32)
+    {
+        return bad("Use --next with a delay like 15m, 2h, or 1d");
+    }
+    if let Some(max) = &input.max_interval
+        && (max.trim().is_empty() || max.len() > 32)
+    {
+        return bad("Use --max-interval with a duration like 12h or 24h");
+    }
     if input.action == "report" {
         let text = |t: Option<&String>, max: usize| {
             t.is_some_and(|t| !t.trim().is_empty() && t.trim().chars().count() <= max)
@@ -512,6 +544,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                 ("--outcome", "outcome"),
                 ("--confidence", "confidence"),
                 ("--reason", "reason"),
+                ("--next", "next"),
             ] {
                 if let Some(value) = flag(&words, name) {
                     body[key] = json!(value);
@@ -612,10 +645,43 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                 ("--reasoning", "reasoning"),
                 ("--secrets", "secrets"),
                 ("--parent", "parent"),
+                ("--max-interval", "max_interval"),
             ] {
                 if let Some(value) = flag(&words, name) {
                     body[key] = json!(value);
                 }
+            }
+            let if_changed_inline = words.iter().find_map(|w| w.strip_prefix("--if-changed="));
+            let if_changed_pos = words.iter().position(|w| *w == "--if-changed");
+            let no_if_changed = words.contains(&"--no-if-changed");
+            if no_if_changed && (if_changed_inline.is_some() || if_changed_pos.is_some()) {
+                eprintln!("Use --if-changed or --no-if-changed, not both.");
+                return Ok(2);
+            }
+            if no_if_changed {
+                body["if_changed"] = Value::Null;
+            } else if let Some(branch) = if_changed_inline {
+                body["if_changed"] = if branch.is_empty() {
+                    json!(true)
+                } else {
+                    json!(branch)
+                };
+            } else if let Some(pos) = if_changed_pos {
+                match words.get(pos + 1).copied().filter(|w| !w.starts_with('-')) {
+                    Some(branch) => body["if_changed"] = json!(branch),
+                    None => body["if_changed"] = json!(true),
+                }
+            }
+            let has_backoff = words.contains(&"--backoff");
+            let no_backoff = words.contains(&"--no-backoff");
+            if has_backoff && no_backoff {
+                eprintln!("Use --backoff or --no-backoff, not both.");
+                return Ok(2);
+            }
+            if no_backoff {
+                body["backoff"] = Value::Null;
+            } else if has_backoff {
+                body["backoff"] = json!(true);
             }
             let agents: Vec<&str> = words
                 .windows(2)

@@ -3,7 +3,8 @@ The Director keeps your other agents moving. It is a normal thread that wakes on
 ## What you get
 
 - A **Director** row at the top of the sidebar, above Pinned. It opens the Director's thread. Hover it for three dots that open its settings.
-- An **Agent | Logs** switch in the Director's header to view a persistent structured log of every thread the Director checked, unblocked, retried, or left for you—and why (`room-cli director logs`).
+- A message the Director sent shows in that thread as one row in its color, with its icon and name. Click the name to open the Director.
+- A quiet **Agent / Logs** switch in the Director's header to view a persistent structured log of every thread the Director checked, unblocked, retried, or left for you—and why (`room-cli director logs`).
 - An automatic ping you turn on yourself, once an hour by default. Each ping wakes the Director with stopped threads in your focus so it picks up to 5 to act on (configurable, 1–20; 1 at a time while learning).
 - No model turn when nothing in focus has changed.
 - A learning mode. For its first 30 turns the Director asks before it acts, and it remembers each correction you give it. At 10 and 20 learnings (or whenever you ask in chat) it offers a one-click card to start acting on its own early while keeping your lessons. Lessons are saved with your Cloudroom account, so they follow you to every computer.

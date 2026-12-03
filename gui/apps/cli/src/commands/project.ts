@@ -411,7 +411,7 @@ export function registerProjectCommands(
     {
       name: "hide",
       hidden: true,
-      desc: "Hide a project from the sidebar and archive its threads. Nothing is deleted.",
+      desc: "Hide a project from the sidebar. Its threads and loops keep running. Nothing is archived or deleted.",
       verb: "hidden",
     },
     {

@@ -217,14 +217,16 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
   for (const [command, harness, app] of [["claude-code", "claude-code", "Claude Code"], ["codex", "codex", "Codex"], ["pi", "pi", "Pi"], ["hermes", "acp-hermes-agent", "Hermes Agent"], ["t3code", "t3code", "T3 Code"], ["conductor", "conductor", "Conductor"]] as const) {
     const sub = group.command(command).description(`Copy recent ${app} chats from ${THIS_COMPUTER} into idle Local threads with their messages.${harness === "acp-hermes-agent" ? " Text only: the agent reads the old messages instead of resuming the session." : harness === "t3code" || harness === "conductor" ? " Claude Code and Codex chats keep their memory; chats from other agents come over as text." : ""}${harness === "conductor" ? " --path imports every chat in a Conductor Cloud export (its unzipped folder or the .zip)." : ""} Sends no prompts; ${app} is never changed.`)
       .option("--days <days>", "Only chats active in the last N days", "30")
+      .option("--id <id>", "Only this chat, by the ID --dry-run prints. Repeat for more. Ignores --days", (id: string, ids: string[]) => [...ids, id], [] as string[])
       .option("--dry-run", "List the chats without importing them")
       .option("--json", "Print JSON");
     if (harness === "conductor") sub.option("--path <path>", "A Conductor Cloud export: its unzipped folder or the .zip");
     if (harness === "claude-code") sub.option("--config-dir <folder>", "Read chats from another Claude Code config folder (a CLAUDE_CONFIG_DIR). Each imported chat is copied into the default one; the original stays");
-    sub.action(action(async (options: JsonOutputOptions & { days: string; dryRun?: boolean; path?: string; configDir?: string }) => {
+    sub.action(action(async (options: JsonOutputOptions & { days: string; id: string[]; dryRun?: boolean; path?: string; configDir?: string }) => {
         if (harness === "conductor" || !options.dryRun) {
           (await import("../plugin-cli-proxy.js")).allowLongRequests();
         }
+        if (options.path !== undefined && options.id.length) throw new Error("--id can't be used with --path: an export imports as a whole.");
         const sdk = createCliRoomSdk(getUrl()).cloudroom;
         if (options.path && options.dryRun) {
           const { sessions } = await sdk.conductorExport(resolve(options.path));
@@ -244,30 +246,33 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
         const since = Date.now() - Number(options.days) * 86_400_000;
         const configDir = options.configDir === undefined ? undefined : resolve(options.configDir);
         const found = await sdk.nativeSessions(undefined, configDir);
-        // Chats the listing left out show with a reason, so none vanish silently (#2314).
+        // Chats the listing left out show with a reason, so none vanish silently (#2314). `--id` picks chats whatever their age (#1071).
         const mine = <T extends { harness: string }>(items: T[] = []) => items.filter((item) => item.harness === harness);
-        const recent = (item: { updatedAt: number }) => item.updatedAt >= since;
-        const sessions = mine(found.sessions).filter(recent);
-        const skipped = mine(found.skipped).filter(recent).map(({ updatedAt: _updatedAt, ...chat }) => chat);
-        const older = mine(found.sessions).length + mine(found.skipped).length - sessions.length - skipped.length;
-        const leftOut = [...mine(found.leftOut), ...older ? [{ harness, reason: `older than ${options.days} days (use --days)`, count: older }] : []];
+        const chosen = (item: { id: string; updatedAt: number }) => options.id.length ? options.id.includes(item.id) : item.updatedAt >= since;
+        const sessions = mine(found.sessions).filter(chosen);
+        const skipped = mine(found.skipped).filter(chosen).map(({ updatedAt: _updatedAt, ...chat }) => chat);
+        const missing = options.id.filter((id) => !sessions.some((session) => session.id === id));
+        if (missing.length) throw new Error(`Nothing was imported. ${missing.map((id) => `${id}: ${skipped.find((chat) => chat.id === id)?.reason ?? `no new ${app} chat with this ID (unknown or already imported).`}`).join(" ")}`);
+        const older = options.id.length ? 0 : mine(found.sessions).length + mine(found.skipped).length - sessions.length - skipped.length;
+        const leftOut = options.id.length ? [] : [...mine(found.leftOut), ...older ? [{ harness, reason: `older than ${options.days} days (use --days)`, count: older }] : []];
         const printLeftOut = () => {
           for (const chat of skipped) console.log(`Skipped   ${chat.title}: ${chat.reason}`);
           for (const { count, reason } of leftOut) console.log(`Left out  ${count} chat${count === 1 ? "" : "s"} ${reason}`);
         };
         if (options.dryRun || !sessions.length) {
           if (outputJson(options, { sessions, skipped, leftOut })) return;
-          for (const session of sessions) console.log(`${session.title}  (${session.cwd})`);
+          for (const session of sessions) console.log(`${session.title}  (${session.cwd})  ${session.id}`);
           if (!sessions.length) console.log(`No new ${app} chats from the last ${options.days} days.`);
           printLeftOut();
           return;
         }
         if (!options.json) printLeftOut();
-        // Batches of 20 like the app, so each request stays short and progress prints as it goes.
+        // Batches of 20 like the app, so each request stays short and progress prints as it goes. `--id` sends one all-or-nothing batch.
         const hostId = await resolveLocalHostId();
         const result: Awaited<ReturnType<typeof sdk.importSessions>> = { imported: [], skipped: [...skipped] };
-        for (let index = 0; index < sessions.length; index += 20) {
-          const batch = await sdk.importSessions(hostId, sessions.slice(index, index + 20).map(({ harness, id }) => ({ harness, id })), configDir);
+        const size = options.id.length ? sessions.length : 20;
+        for (let index = 0; index < sessions.length; index += size) {
+          const batch = await sdk.importSessions(hostId, sessions.slice(index, index + size).map(({ harness, id }) => ({ harness, id })), configDir, options.id.length > 0 || undefined);
           result.imported.push(...batch.imported);
           result.skipped.push(...batch.skipped);
           if (options.json) continue;

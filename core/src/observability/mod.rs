@@ -129,6 +129,21 @@ pub(crate) enum Signal {
         state: String,
         was_cancelled: bool,
     },
+    /// Outcome of an in-place session switch (`continue_session`), recorded inside its detached task.
+    HarnessSwitch {
+        session_id: String,
+        from_harness: Kind,
+        to_harness: Kind,
+        outcome: &'static str,
+        step: Option<&'static str>,
+        duration_ms: u64,
+    },
+    /// Slow (>= 5s) or failed model catalog probe for one harness CLI.
+    CatalogProbe {
+        harness: Kind,
+        outcome: &'static str,
+        duration_ms: u64,
+    },
     Diagnostics {
         dropped: u64,
         local_write_failures: u64,

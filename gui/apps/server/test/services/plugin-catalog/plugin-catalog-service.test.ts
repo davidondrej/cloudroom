@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createPluginCatalogService } from "../../../src/services/plugin-catalog/plugin-catalog-service.js";
 import { refreshCuratedMarketplace } from "../../helpers/plugin-catalog.js";
 import type { MarketplaceFetch } from "../../../src/services/plugin-catalog/marketplace-http.js";
+import type { PluginService } from "../../../src/services/plugins/plugin-service.js";
 import {
   CURATED_MARKETPLACE_V1_URL,
   CURATED_MARKETPLACE_V2_URL,
@@ -32,6 +33,7 @@ import {
 const MANIFEST_URL = "https://marketplace.test/marketplace.json";
 const ICON_URL = "https://marketplace.test/icons/widgets.svg";
 const STATS_URL = "https://marketplace.test/stats.json";
+const LISTED_COMMIT = "c".repeat(40);
 const V1_MANIFEST_URL = CURATED_MARKETPLACE_V1_URL;
 const V2_MANIFEST_URL = CURATED_MARKETPLACE_V2_URL;
 const CUSTOM_V1_MANIFEST_URL =
@@ -97,6 +99,7 @@ describe("plugin catalog service", () => {
   let db: DbConnection;
   let installedNames: string[];
   let installedCatalogEntries: unknown[];
+  let resolvedGitSources: unknown[];
 
   let dataDir: string;
 
@@ -105,6 +108,7 @@ describe("plugin catalog service", () => {
     migrate(db);
     installedNames = [];
     installedCatalogEntries = [];
+    resolvedGitSources = [];
     dataDir = await mkdtemp(join(tmpdir(), "bb-catalog-data-"));
   });
 
@@ -120,6 +124,7 @@ describe("plugin catalog service", () => {
     fetch?: MarketplaceFetch;
     marketplaceUrl?: string;
     warn?: (message: string) => void;
+    resolveNpm?: PluginService["resolveCatalogNpmSource"];
   }) {
     return createPluginCatalogService({
       db,
@@ -135,10 +140,16 @@ describe("plugin catalog service", () => {
           installedCatalogEntries.push(args);
           throw new Error("catalog installation stopped by test");
         },
-        resolveCatalogNpmSource: async () => ({
-          outcome: "unavailable" as const,
-          detail: "no registry in this test",
-        }),
+        resolveCatalogNpmSource:
+          options?.resolveNpm ??
+          (async () => ({
+            outcome: "unavailable" as const,
+            detail: "no registry in this test",
+          })),
+        resolveCatalogGitSource: async (args) => {
+          resolvedGitSources.push(args);
+          return { outcome: "resolved" as const, commit: LISTED_COMMIT };
+        },
       },
       ...(options?.bundledPlugins === undefined
         ? {}
@@ -1096,22 +1107,46 @@ describe("plugin catalog service", () => {
   });
 
   describe("catalog installs", () => {
-    async function refreshedCatalog(entry: Record<string, unknown>) {
+    async function refreshedCatalog(
+      entry: Record<string, unknown>,
+      options?: { resolveNpm?: PluginService["resolveCatalogNpmSource"] },
+    ) {
       const catalog = service({
         fetch: async (url) =>
           url === MANIFEST_URL
             ? jsonResponse(manifest([entry]))
             : new Response(VALID_SVG, { status: 200 }),
+        ...(options?.resolveNpm === undefined
+          ? {}
+          : { resolveNpm: options.resolveNpm }),
       });
       await refreshCuratedMarketplace(catalog, 1_000);
       return catalog;
     }
 
-    it("routes a subdirectory entry through the install pipeline", async () => {
+    async function confirmedSource(
+      catalog: ReturnType<typeof service>,
+      entryId: string,
+    ) {
+      const plan = await catalog.installPlan({ entryId });
+      if (plan.kind !== "marketplace") throw new Error("expected a listing");
+      return plan.resolvedSource;
+    }
+
+    it("routes a subdirectory entry through the install pipeline, pinned to the confirmed commit", async () => {
       const catalog = await refreshedCatalog(remoteEntry());
+      // Cloudroom's own catalog is crawled without review: an install must confirm the exact source first.
       await expect(catalog.install({ entryId: "widgets" })).rejects.toThrow(
-        "catalog installation stopped by test",
+        /confirm the listed source first/u,
       );
+      expect(installedCatalogEntries).toEqual([]);
+
+      await expect(
+        catalog.install({
+          entryId: "widgets",
+          confirmedSource: await confirmedSource(catalog, "widgets"),
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
       expect(installedCatalogEntries).toEqual([
         {
           marketplace: "bb-community",
@@ -1119,12 +1154,22 @@ describe("plugin catalog service", () => {
           pluginId: "widgets",
           source: "git:https://github.com/acme/plugins.git@v1.0.0",
           selection: { kind: "subdirectory", path: "plugins/widgets" },
+          expectedGitCommit: LISTED_COMMIT,
         },
       ]);
+      // The plan and its confirmation resolve exactly what the install installs.
+      const resolvedFor = {
+        marketplace: "bb-community",
+        entryId: "widgets",
+        pluginId: "widgets",
+        source: "git:https://github.com/acme/plugins.git@v1.0.0",
+        selection: { kind: "subdirectory", path: "plugins/widgets" },
+      };
+      expect(resolvedGitSources).toEqual([resolvedFor, resolvedFor]);
       expect(installedNames).toEqual([]);
     });
 
-    it("routes an npm entry with its dist-tag and registry", async () => {
+    it("routes an npm entry with its dist-tag and registry, pinned to the confirmed version", async () => {
       const catalog = await refreshedCatalog(
         remoteEntry({
           icon: "Zap",
@@ -1136,10 +1181,20 @@ describe("plugin catalog service", () => {
             },
           },
         }),
+        {
+          resolveNpm: async () => ({
+            outcome: "resolved" as const,
+            version: "2.0.0-beta.3",
+            integrity: "sha512-listed",
+          }),
+        },
       );
-      await expect(catalog.install({ entryId: "widgets" })).rejects.toThrow(
-        "catalog installation stopped by test",
-      );
+      await expect(
+        catalog.install({
+          entryId: "widgets",
+          confirmedSource: await confirmedSource(catalog, "widgets"),
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
       expect(installedCatalogEntries).toEqual([
         {
           marketplace: "bb-community",
@@ -1148,6 +1203,8 @@ describe("plugin catalog service", () => {
           source: "npm:bb-plugin-widgets@beta",
           selection: ROOT_PLUGIN_SOURCE_SELECTION,
           npmRegistry: "https://npm.acme.test",
+          expectedNpmVersion: "2.0.0-beta.3",
+          expectedNpmIntegrity: "sha512-listed",
         },
       ]);
     });
@@ -1164,9 +1221,12 @@ describe("plugin catalog service", () => {
         compatible: true,
         incompatibleReason: null,
       });
-      await expect(catalog.install({ entryId: "widgets" })).rejects.toThrow(
-        "catalog installation stopped by test",
-      );
+      await expect(
+        catalog.install({
+          entryId: "widgets",
+          confirmedSource: await confirmedSource(catalog, "widgets"),
+        }),
+      ).rejects.toThrow("catalog installation stopped by test");
     });
 
     it("reads the installed flag from catalog provenance", async () => {

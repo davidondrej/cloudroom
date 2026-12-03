@@ -1073,6 +1073,14 @@
   -webkit-app-region: no-drag;
 }
 
+/* React <Activity mode="hidden"> only hides DOM inside the pane subtree, not
+ * portals in document.body. Hide any portaled overlay whose owning pane is hidden. */
+[data-room-pane-hidden],
+[data-radix-popper-content-wrapper]:has(> [data-room-pane-hidden]) {
+  display: none !important;
+  pointer-events: none !important;
+}
+
 @layer utilities {
   .room-thread-title {
     @apply flex min-w-0 items-baseline;

@@ -2,7 +2,7 @@ import {
   createFakePluginHost,
   makeThreadResponse,
 } from "@cloudroom/plugin-sdk/testing";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Interaction, Thread } from "./rules.js";
 import { createPushNotificationsPlugin } from "./server.js";
 
@@ -37,7 +37,14 @@ function question(threadId: string, prompt: string): Interaction {
   };
 }
 
+const LOOP = "0123456789ab4cde8f0123456789abcd";
+// Each thread's run reports needs-you, unless a test swaps the lookup.
+const needsYou = async (threads: string[]) => ({
+  reports: threads.map((thread_id) => ({ request: `auto_${LOOP}_${thread_id.replace(/\D/g, "")}`, thread_id, outcome: "needs_you", reason: "Pick a base branch\nmore" })),
+});
+
 async function setup() {
+  let lookup: (threads: string[]) => Promise<unknown> = needsYou;
   const threads = new Map<string, Thread>();
   const interactions = new Map<string, Interaction[]>();
   const fake = createFakePluginHost({
@@ -53,6 +60,9 @@ async function setup() {
           list: async ({ threadId }) => interactions.get(threadId) ?? [],
         },
       },
+      cloudroom: {
+        automations: (input: { threads?: string[] }) => lookup(input.threads ?? []),
+      } as never,
     },
   });
   await createPushNotificationsPlugin({ coalesceMs: COALESCE_MS })(fake.bb);
@@ -61,6 +71,8 @@ async function setup() {
   return {
     behavior,
     interactions,
+    lookup: (next: typeof lookup) => (lookup = next),
+    loopRun: (overrides: Partial<Thread> = {}) => ({ executionTarget: "cloud" as const, titleFallback: "Loop run", title: "Nightly sweep · repo", latestAttentionAt: 0, lastReadAt: 1, ...overrides }),
     signals: fake.harness.realtimeSignals,
     setThread(overrides: Partial<Thread> = {}) {
       const thread = makeThreadResponse({
@@ -73,10 +85,11 @@ async function setup() {
       threads.set(thread.id, thread);
       return thread;
     },
-    idle: (thread: Thread, text = "Done") =>
+    idle: (thread: Thread, text = "Done", notify?: false) =>
       behavior.emitThreadEvent("thread.idle", {
         thread,
         lastAssistantText: text,
+        ...(notify === false ? { notify } : {}),
       }),
     settle: () =>
       new Promise((resolve) => setTimeout(resolve, COALESCE_MS * 4)),
@@ -123,6 +136,55 @@ describe("push-notifications server", () => {
         },
       ]);
     } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("alerts once per Cloud loop run this computer handles, managed runs too, after it is published (#704)", async () => {
+    const host = await setup();
+    try {
+      const run = host.setThread(host.loopRun());
+      await host.idle(run, "Done", false);
+      await host.settle(); // another computer sent this turn: quiet
+      expect(host.signals).toEqual([]);
+      host.setThread({ ...run, status: "active" });
+      await host.idle(run);
+      await host.settle(); // resumed before the flush: quiet, and not recorded
+      host.setThread({ ...run, status: "idle" });
+      await host.idle(run);
+      await host.settle();
+      await host.idle(run);
+      await host.settle(); // already alerted
+      const managed = host.setThread(host.loopRun({ parentThreadId: "manager-1" }));
+      await host.idle(managed);
+      await host.settle();
+      expect(host.signals.map((signal) => signal.payload)).toEqual([
+        expect.objectContaining({ body: "Loop Nightly sweep needs you: Pick a base branch", threadId: run.id }),
+        expect.objectContaining({ body: "Loop Nightly sweep needs you: Pick a base branch", threadId: managed.id }),
+      ]);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("keeps the usual alert and its timing when the loop report is slow, and a managed run quiet (#704)", async () => {
+    const host = await setup();
+    try {
+      host.lookup(() => new Promise(() => {}));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      const unread = { latestAttentionAt: Date.now() + 60_000, lastReadAt: null };
+      await host.idle(host.setThread(unread), "Plain turn");
+      await host.idle(host.setThread(host.loopRun(unread)), "Opened a PR");
+      await host.idle(host.setThread(host.loopRun({ ...unread, parentThreadId: "manager-1" })), "Managed");
+      const bodies = () => host.signals.map((signal) => (signal.payload as { body: string }).body);
+      await vi.advanceTimersByTimeAsync(COALESCE_MS - 1);
+      expect(bodies()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bodies()).toEqual(["Plain turn", "Opened a PR"]); // both at the usual time
+      await vi.advanceTimersByTimeAsync(COALESCE_MS * 4);
+      expect(bodies()).toEqual(["Plain turn", "Opened a PR"]);
+    } finally {
+      vi.useRealTimers();
       await host.cleanup();
     }
   });

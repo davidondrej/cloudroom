@@ -666,20 +666,32 @@ describe("createAgentRuntime command contracts", () => {
 
   it("reports the archived-session error when unarchiving fails", async () => {
     const { record, runtime } = createArchivedSessionRuntime({
-      env: scriptedEchoProcessEnv({ unarchiveFails: true }),
+      env: scriptedEchoProcessEnv({
+        failMethods: [
+          {
+            method: "thread/unarchive",
+            message: "no rollout found for thread id prov-unarchive-fails",
+          },
+        ],
+      }),
     });
 
     try {
-      await expect(
-        runtime.resumeThread({
-          environmentId: "env-1",
-          projectId: "p1",
-          providerId: "codex",
-          providerThreadId: "prov-unarchive-fails",
-          threadId: "t-unarchive-fails",
-          options: fullRuntimeOptions,
-        }),
-      ).rejects.toThrow(/session prov-unarchive-fails is archived/);
+      const failed = runtime.resumeThread({
+        environmentId: "env-1",
+        projectId: "p1",
+        providerId: "codex",
+        providerThreadId: "prov-unarchive-fails",
+        threadId: "t-unarchive-fails",
+        options: fullRuntimeOptions,
+      });
+      await expect(failed).rejects.toThrow(
+        /session prov-unarchive-fails is archived[^]*tried to unarchive it first, but that failed too/,
+      );
+      // Not read as a missing session (#3043): that would start a fresh one.
+      await expect(failed).rejects.not.toThrow(
+        /no rollout found for thread id/i,
+      );
       const requests = record.read();
       expect(requests).toContainEqual({
         method: "thread/unarchive",

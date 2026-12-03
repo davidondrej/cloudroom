@@ -3,6 +3,7 @@ import {
   archiveThread,
   createPendingInteraction,
   createQueuedThreadMessage,
+  environments,
   getQueuedThreadMessage,
   getThread,
   listEvents,
@@ -20,6 +21,7 @@ import {
   type ThreadChangedMessage,
 } from "@cloudroom/domain";
 import { groupHostDaemonEvents } from "@cloudroom/host-daemon-contract";
+import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMMAND_TIMEOUT_MS } from "../../src/constants.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
@@ -1894,6 +1896,14 @@ describe("turn submit failure settlement", () => {
       errorMessage: "Authentication required: run cursor-agent login",
       message: "Authentication required: run cursor-agent login",
     },
+    // A Cloudroom worktree whose folder is gone says where its work is (#1969).
+    {
+      worktree: true,
+      errorCode: "path_not_found",
+      errorMessage: "Unmanaged workspace path does not exist: /wt/thr_7",
+      message:
+        "This thread's worktree folder is missing or can't be reached: /wt/thr_7. Its committed work is on branch room/task-7. If the folder was moved, put it back; if it was deleted, its uncommitted changes are gone. To continue in a new thread, use New Thread → Worktree → Branch from room/task-7.",
+    },
   ])("records a terminal rejection for the failed client request ($providerId $errorCode)", async (failure) => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedProviderThreadFixture({
@@ -1911,6 +1921,12 @@ describe("turn submit failure settlement", () => {
         threadId: thread.id,
         turnId: "turn-active",
       });
+      if (failure.worktree)
+        harness.db
+          .update(environments)
+          .set({ environmentProviderId: "git-worktree", providerOwnsPath: true, path: "/wt/thr_7", branchName: "room/task-7" })
+          .where(eq(environments.id, environment.id))
+          .run();
       const activeThread = getThread(harness.db, thread.id);
       if (!activeThread) throw new Error("Expected an active thread");
 

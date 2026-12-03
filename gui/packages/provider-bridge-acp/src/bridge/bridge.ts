@@ -253,6 +253,12 @@ const LOST_SESSION_MESSAGE =
 /** OpenCode's own words (v2.x, then 1.x, which ACP prefixes with "Internal error: ") for a chat it can't compact any smaller; every later prompt fails the same way (#2780). */
 const OPENCODE_COMPACTION_LIMIT_MESSAGE =
   /^(?:Internal error: )?(?:The compaction request cannot be reduced further without losing the latest exchange or checkpoint|Conversation history too large to compact - exceeds model context limit|Session too large to compact - context exceeds model limit even after stripping media)(?::|$)/;
+/** Google's 401 for a rejected access token as the error's own, only status. agy can hit it mid-turn, and its next prompt usually works (#2383). */
+const antigravityTokenRejected = (message: string): boolean =>
+  message.split("(code ").length === 2 &&
+  message.split("UNAUTHENTICATED (code 401):")[1]?.includes("Expected OAuth 2 access token") === true;
+const ANTIGRAVITY_TOKEN_REJECTED_HINT =
+  'Antigravity rejected its sign-in token during this turn. Send "continue" once; if it fails again, sign in to Antigravity again.';
 const COMPACTION_LIMIT_HINT =
   "This chat is too long for the agent to compact, so resending fails the same way. The chat is kept: start a new thread to continue (a child's parent can start a replacement child). ";
 /** The same error before the agent's first reply: its starting prompt and the user's message overflow the model (#3107). */
@@ -2995,7 +3001,9 @@ function runPrompts(
                 ? `${message}. The agent lost this session; your next message restarts it.`
                 : session.dialect.id === "opencode" && OPENCODE_COMPACTION_LIMIT_MESSAGE.test(message)
                   ? `${session.replied ? COMPACTION_LIMIT_HINT : FIRST_REPLY_CONTEXT_HINT}${message}`
-                  : formattedError,
+                  : session.dialect.id === "antigravity" && antigravityTokenRejected(message)
+                    ? `${message} ${ANTIGRAVITY_TOKEN_REJECTED_HINT}`
+                    : formattedError,
             agentErrorHttpStatus(data),
           );
           session.promptErrorEmitted = true;
