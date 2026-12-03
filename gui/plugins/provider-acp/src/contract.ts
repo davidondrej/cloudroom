@@ -21,6 +21,7 @@ export const antigravityLoginStatus = z.object({
   state: z.enum([
     "missing",
     "waiting",
+    "connecting",
     "connected",
     "unavailable",
     "error",

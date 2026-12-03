@@ -6,7 +6,7 @@
  * - `agy acp` answers ACP `initialize`, `session/list` and `logout`. It is
  *   signed in while the file named by FAKE_AGY_LOGIN_FILE exists.
  * - `agy acp --login` prints the sign-in link the real CLI prints, then reads
- *   one line: "good-code" signs in and exits 0, anything else exits 1.
+ *   one line: "good-code" signs in, "unsaved-code" exits 0 without saving.
  *   FAKE_AGY_ENV_FILE receives the SSH_CONNECTION it was started with.
  */
 
@@ -22,10 +22,13 @@ if (process.argv.includes("--login")) {
       process.env.FAKE_AGY_ENV_FILE,
       process.env.SSH_CONNECTION ?? "",
     );
+  process.stdout.write("Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?");
+  await new Promise((resolve) => setTimeout(resolve, 50));
   process.stdout.write(
-    "Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?client_id=fake&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=fake-state\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n",
+    "client_id=fake&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=fake-state\n\nThen paste the authorization code, or the full URL of the page you land on, and press Enter:\n",
   );
   lines.once("line", (line) => {
+    if (line === "unsaved-code") process.exit(0);
     if (line === "good-code") {
       writeFileSync(loginFile, "signed-in");
       process.exit(0);

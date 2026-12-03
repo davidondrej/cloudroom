@@ -57,7 +57,8 @@ export default async function acpProvidersPlugin(
       const target = hostId ?? (await room.sdk.system.config()).primaryHostId;
       if (!target) throw new Error("No local machine is connected.");
       return {
-        ...(await host.call("antigravityLogin", input, { hostId: target })),
+        // Starting a login can take a 15s status check plus 20s to get the link.
+        ...(await host.call("antigravityLogin", input, { hostId: target, timeoutMs: 60_000 })),
         host_id: target,
       };
     },

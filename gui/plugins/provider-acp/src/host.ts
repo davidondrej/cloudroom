@@ -23,9 +23,9 @@ export default experimental_defineHostEntry({
   handlers: {
     async antigravityLogin(input, context) {
       // A pending sign-in lives in this worker, so it must outlast the call.
-      lease ??= context.experimental_retainWorker();
       const result = await antigravityLogin.run(input);
-      if (result.state !== "waiting") release();
+      if (result.state === "waiting" || result.state === "connecting")
+        lease ??= context.experimental_retainWorker();
       return result;
     },
     probeAgent: async (input, context) =>
