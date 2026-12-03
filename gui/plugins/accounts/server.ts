@@ -1136,21 +1136,38 @@ export default async function plugin(room: RoomPluginApi) {
     plan: string | null;
     windows: UsageWindow[];
   } = { at: 0, connected: false, email: null, plan: null, windows: [] };
+  // The host may still report the old account's usage for a minute after logout.
+  let verifyUsageAfterLogout = false;
+  const nativeAgyAccount = (action: "logout" | "status") =>
+    room.sdk.plugins.callRpc({
+      pluginId: "provider-acp",
+      method: "antigravityAccount",
+      input: { action },
+      outputSchema: z.object({ state: z.string(), message: z.string().nullable() }),
+    });
   let antigravityLocalReading: Promise<void> | null = null;
   const refreshAntigravityLocal = (force = false): Promise<void> => {
     if (antigravityLocalReading) return antigravityLocalReading;
     if (!force && antigravityLocal.at > 0 && Date.now() - antigravityLocal.at < USAGE_EVERY_MS)
       return Promise.resolve();
     const run = (async () => {
+      const previous = antigravityLocal;
       const response = await room.sdk.system
         .usageLimits({ providerId: "acp-antigravity" })
         .catch(() => null);
       const now = Date.now();
-      if (response === null) {
-        antigravityLocal = { ...antigravityLocal, at: now };
+      const usage = response?.["acp-antigravity"];
+      if (usage?.status === "ok" && verifyUsageAfterLogout) {
+        const native = await nativeAgyAccount("status").catch(() => null);
+        if (native?.state !== "connected") return;
+      }
+      // A logout can finish while either read is in flight.
+      if (antigravityLocal !== previous) return;
+      if (response === null || usage?.status === "error") {
+        antigravityLocal = { ...previous, at: now };
         return;
       }
-      const usage = response["acp-antigravity"];
+      verifyUsageAfterLogout = false;
       const next =
         usage?.status === "ok"
           ? {
@@ -1170,16 +1187,14 @@ export default async function plugin(room: RoomPluginApi) {
                   checkedAt: now,
                 })),
             }
-          : usage?.status === "error"
-            ? { ...antigravityLocal, at: now }
-            : { at: now, connected: false, email: null, plan: null, windows: [] };
+          : { at: now, connected: false, email: null, plan: null, windows: [] };
       const moved =
         next.connected !== antigravityLocal.connected ||
         next.email !== antigravityLocal.email ||
         next.plan !== antigravityLocal.plan ||
         JSON.stringify(next.windows) !== JSON.stringify(antigravityLocal.windows);
       antigravityLocal = next;
-      const signedOut = usage?.status !== "ok" && usage?.status !== "error";
+      const signedOut = !next.connected;
       if (signedOut !== agyMacSignedOut) {
         agyMacSignedOut = signedOut;
         await changed();
@@ -2047,6 +2062,17 @@ export default async function plugin(room: RoomPluginApi) {
           throw error;
         }
         telemetry.add("acp-antigravity", add, "done", "login");
+        return null;
+      },
+      "antigravity.logout": async () => {
+        const result = await nativeAgyAccount("logout");
+        if (result.state !== "missing" || result.message)
+          throw new Error(result.message ?? "Could not confirm Antigravity signed out.");
+        verifyUsageAfterLogout = true;
+        antigravityLocal = { at: Date.now(), connected: false, email: null, plan: null, windows: [] };
+        agyMacSignedOut = true;
+        ids("acp-antigravity");
+        await changed();
         return null;
       },
       "antigravity.cancel": async ({ sessionId }) => {

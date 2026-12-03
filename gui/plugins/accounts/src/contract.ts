@@ -120,6 +120,7 @@ export const accountsRpcContract = defineRpcContract({
     output: ok,
   },
   "antigravity.cancel": { input: poll, output: ok },
+  "antigravity.logout": { input: z.null(), output: ok },
   "claude.poll": { input: poll, output: polled },
   "codex.poll": { input: poll, output: polled },
 });

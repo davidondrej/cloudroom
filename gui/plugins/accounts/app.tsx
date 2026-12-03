@@ -760,7 +760,7 @@ function CodeRow({ rpc, mac, close }: { rpc: Rpc; mac?: boolean; close: () => vo
 }
 
 type GoogleLogin = {
-  state: "missing" | "waiting" | "connected" | "unavailable" | "error" | "expired";
+  state: "missing" | "waiting" | "connecting" | "connected" | "unavailable" | "error" | "expired";
   message: string | null;
   login_id: string | null;
   verification_url: string | null;
@@ -788,7 +788,7 @@ async function antigravityAccount(input: GoogleLoginInput): Promise<GoogleLogin>
 }
 
 /** Antigravity's Google login on this computer: null while it's checked, or when the ACP plugin is off. */
-function useGoogleLogin(enabled: boolean) {
+function useGoogleLogin(enabled: boolean, rpc: Rpc) {
   const [login, setLogin] = useState<GoogleLogin | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -805,11 +805,42 @@ function useGoogleLogin(enabled: boolean) {
       cancelled = true;
     };
   }, [enabled]);
+  const requestId = login?.login_id;
+  useEffect(() => {
+    if (!requestId || busy) return;
+    let cancelled = false;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const next = await antigravityAccount({ action: "status", requestId });
+        if (cancelled) return;
+        setLogin(next);
+        if (!next.login_id) {
+          setError(next.message);
+          return;
+        }
+      } catch {
+        // The exchange continues on the host if the connection drops.
+      }
+      if (!cancelled) timer = window.setTimeout(poll, 1500);
+    };
+    timer = window.setTimeout(poll, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [requestId, busy]);
   const run = useCallback(async (input: GoogleLoginInput) => {
     setBusy(true);
     setError(null);
     try {
-      const next = await antigravityAccount(input);
+      let next: GoogleLogin;
+      if (input.action === "logout") {
+        await rpc.call("antigravity.logout", null);
+        next = { state: "missing", message: null, login_id: null, verification_url: null };
+      } else {
+        next = await antigravityAccount(input);
+      }
       setLogin(next);
       if (next.message && next.state !== "unavailable") setError(next.message);
       return next;
@@ -819,7 +850,7 @@ function useGoogleLogin(enabled: boolean) {
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [rpc]);
   return { login, busy, error, run };
 }
 type Google = ReturnType<typeof useGoogleLogin>;
@@ -832,6 +863,20 @@ function GoogleSignIn({ google }: { google: Google }) {
   const { login, busy, run } = google;
   if (!login) return null;
   const waiting = login.state === "waiting" && login.login_id ? login : null;
+  if (login.state === "connecting" && login.login_id)
+    return (
+      <div className="flex items-center gap-3 text-sm text-muted-foreground">
+        <span role="status">Connecting to Antigravity…</span>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={busy}
+          onClick={() => void run({ action: "cancel", requestId: login.login_id! })}
+        >
+          Cancel
+        </Button>
+      </div>
+    );
   if (!waiting)
     return (
       <div className="flex items-center gap-3 rounded-lg border border-dashed border-border py-2 pl-3.5 pr-2 text-sm">
@@ -943,7 +988,7 @@ function AccountsSection({
   const [signingOut, setSigningOut] = useState(false);
   const [accounts, setAccounts] = useState<AccountView[] | null>(null);
   const antigravity = provider === "acp-antigravity";
-  const google = useGoogleLogin(antigravity);
+  const google = useGoogleLogin(antigravity, rpc);
   const [adding, setAdding] = useState<{
     mac: boolean;
     id: string | null;
@@ -1202,9 +1247,7 @@ function AccountsSection({
                   antigravity && account.id === LOCAL && google.login !== null
                     ? () =>
                         void google.run({ action: "logout" }).then((next) => {
-                          // The usage reader still remembers the login for up to a minute.
-                          if (next?.state === "missing")
-                            setAccounts((list) => list?.filter((row) => row.id !== LOCAL) ?? list);
+                          if (next?.state === "missing") load();
                         })
                     : undefined
                 }

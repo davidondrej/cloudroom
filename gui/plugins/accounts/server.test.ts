@@ -8,6 +8,7 @@ import {
   makeTurnFailedEvent,
 } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
+import * as agy from "./src/antigravity.js";
 
 const dirs: string[] = [];
 afterEach(() =>
@@ -368,6 +369,52 @@ it("Antigravity accounts.use syncs the selected account to Cloud", async () => {
     await harness.callRpc("accounts.clear", { provider: "acp-antigravity" });
     expect(await bb.storage.kv.get("antigravity-cloud:v1")).toBeNull();
   } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it("switches local turns to the next Antigravity account despite cached pre-logout usage", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-agy-logout-"));
+  dirs.push(dataDir);
+  vi.stubEnv("HOME", dataDir);
+  const { bb, harness } = createFakePluginHost({ pluginId: "accounts", dataDir });
+  const usage = vi.spyOn(agy, "agyUsage").mockResolvedValue({ plan: null, windows: [] });
+  try {
+    let nativeState = "connected";
+    harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: { action?: string } }) => {
+      if (method !== "antigravityAccount") return null;
+      if (input.action === "logout") nativeState = "missing";
+      return { state: nativeState, message: null };
+    });
+    harness.sdk.stub("system.usageLimits", async () => ({
+      "acp-antigravity": { status: "ok", accountEmail: "local@example.com", windows: [] },
+    }));
+    const provider = "acp-antigravity";
+    const file = path.join(dataDir, "plugins", "accounts", "antigravity", "b", agy.AGY_TOKEN);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, JSON.stringify({ token: { access_token: "fake", refresh_token: "grant-b" } }));
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    await bb.storage.kv.set("accounts:v1", [{ ...account("b"), provider }]);
+    await bb.storage.kv.set("order:v1", { "claude-code": [], [provider]: ["local", "b"] });
+    await plugin(bb);
+    expect(await harness.callRpc("accounts.list", { provider })).toMatchObject([
+      { id: "local", inUse: true }, { id: "b", inUse: false },
+    ]);
+    await harness.callRpc("antigravity.logout", null);
+    expect(await bb.storage.kv.get("order:v1")).toMatchObject({ [provider]: ["b"] });
+    expect(await harness.resolveProviderEnv(provider, { hostId: "h", projectId: "p", threadId: "t" }))
+      .toContainEqual(expect.objectContaining({ name: "CLOUDROOM_ANTIGRAVITY_ACCOUNT", value: "b" }));
+    expect(await harness.callRpc("accounts.list", { provider, refresh: true })).toMatchObject([
+      { id: "b", inUse: true },
+    ]);
+    // Signing in again restores the Local row without changing the account running threads.
+    nativeState = "connected";
+    expect(await harness.callRpc("accounts.list", { provider, refresh: true })).toMatchObject([
+      { id: "b", inUse: true }, { id: "local", inUse: false },
+    ]);
+  } finally {
+    await harness.dispose();
+    usage.mockRestore();
     vi.unstubAllEnvs();
   }
 });
