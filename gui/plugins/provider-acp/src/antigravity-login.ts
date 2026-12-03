@@ -11,16 +11,11 @@ const LIFETIME_MS = 10 * 60_000;
 const CHECK_TIMEOUT_MS = 15_000;
 const CHECK_TTL_MS = 15_000;
 const LINK_TIMEOUT_MS = 20_000;
-const CODE_TIMEOUT_MS = 30_000;
 // ACP's reserved auth-required error.
 const AUTH_REQUIRED_CODE = -32000;
-/**
- * The CLI opens a browser itself unless it runs in an SSH session, where it
- * only prints the link. Cloudroom opens the link where the user is (this may
- * be another machine, or a phone), so the login always runs the SSH way.
- */
-const PRINT_LINK_ENV = { SSH_CONNECTION: "127.0.0.1 1 127.0.0.1 22" };
-const SIGN_IN_LINK = /https:\/\/accounts\.google\.com\/[^\s"'<>]+/u;
+// Wait for the delimiter: a pipe can split the URL anywhere, including in its query.
+const SIGN_IN_LINK = /https:\/\/accounts\.google\.com\/[^\s"'<>]+(?=[\s"'<>])/u;
+const nativeEnvironment = () => ({ ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
 
 const status = (
   state: AntigravityLoginStatus["state"],
@@ -66,11 +61,11 @@ type AcpAnswer =
  * in: `session/list` succeeds when it is, and is refused at once when it is
  * not. Nothing is created and no browser opens.
  */
-function askAcp(executable: string, method: string): Promise<AcpAnswer> {
+function askAcp(executable: string, method: string, env: NodeJS.ProcessEnv): Promise<AcpAnswer> {
   return new Promise((resolve) => {
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(executable, ["acp"], { cwd: os.tmpdir(), stdio: "pipe" });
+      child = spawn(executable, ["acp"], { cwd: os.tmpdir(), env, stdio: "pipe", windowsHide: true });
     } catch {
       resolve({ ok: false, code: null, missing: true });
       return;
@@ -137,6 +132,20 @@ function askAcp(executable: string, method: string): Promise<AcpAnswer> {
   });
 }
 
+async function nativeStatus(executable: string, env: NodeJS.ProcessEnv): Promise<AntigravityLoginStatus> {
+  const answer = await askAcp(executable, "session/list", env);
+  return answer.ok
+    ? status("connected")
+    : answer.code === AUTH_REQUIRED_CODE
+      ? status("missing")
+      : status(
+          "unavailable",
+          answer.missing
+            ? "Antigravity is not installed on this machine."
+            : "Could not check Antigravity on this machine.",
+        );
+}
+
 function signInLink(text: string): string | null {
   const match = SIGN_IN_LINK.exec(text)?.[0];
   if (!match || match.length > 8192) return null;
@@ -163,7 +172,7 @@ export class AntigravityLogin {
   private queue: Promise<unknown> = Promise.resolve();
   private child: ChildProcessWithoutNullStreams | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private ended: Promise<void> = Promise.resolve();
+  private finished: { requestId: string; result: AntigravityLoginStatus } | null = null;
 
   run(input: AntigravityLoginInput): Promise<AntigravityLoginStatus> {
     const result = this.queue.then(() => this.action(input));
@@ -190,17 +199,7 @@ export class AntigravityLogin {
   private async check(force = false): Promise<AntigravityLoginStatus> {
     if (this.child || (!force && Date.now() - this.checkedAt < CHECK_TTL_MS))
       return this.value;
-    const answer = await askAcp(this.executable(), "session/list");
-    this.value = answer.ok
-      ? status("connected")
-      : answer.code === AUTH_REQUIRED_CODE
-        ? status("missing")
-        : status(
-            "unavailable",
-            answer.missing
-              ? "Antigravity is not installed on this machine."
-              : "Could not check Antigravity on this machine.",
-          );
+    this.value = await nativeStatus(this.executable(), nativeEnvironment());
     this.checkedAt = Date.now();
     return this.value;
   }
@@ -208,7 +207,10 @@ export class AntigravityLogin {
   private async action(
     input: AntigravityLoginInput,
   ): Promise<AntigravityLoginStatus> {
-    if (input.action === "status") return this.check();
+    if (input.action === "status") {
+      if (this.finished && input.requestId === this.finished.requestId) return this.finished.result;
+      return this.check();
+    }
     if (input.action === "cancel") {
       if (input.requestId === this.value.login_id) {
         this.stop();
@@ -217,8 +219,9 @@ export class AntigravityLogin {
       return this.check();
     }
     if (input.action === "logout") {
+      this.finished = null;
       this.stop();
-      const answer = await askAcp(this.executable(), "logout");
+      const answer = await askAcp(this.executable(), "logout", nativeEnvironment());
       if (!answer.ok && answer.code !== AUTH_REQUIRED_CODE)
         return {
           ...(await this.check(true)),
@@ -229,14 +232,13 @@ export class AntigravityLogin {
     if (input.action === "complete") {
       const child = this.child;
       // One line only: the CLI reads the code up to Enter.
-      const code = input.code?.trim().split(/\s/u)[0];
-      if (!child || input.requestId !== this.value.login_id || !code)
+      const code = input.code?.trim();
+      if (!child || this.value.state !== "waiting" || input.requestId !== this.value.login_id || !code)
         return this.value;
+      if (!/^[!-~]{1,4096}$/u.test(code))
+        return { ...this.value, message: "Paste the code Google showed." };
+      this.value = { ...status("connecting"), login_id: this.value.login_id };
       child.stdin.write(`${code}\n`);
-      await Promise.race([
-        this.ended,
-        new Promise((resolve) => setTimeout(resolve, CODE_TIMEOUT_MS).unref()),
-      ]);
       return this.value;
     }
     await this.check(true);
@@ -251,29 +253,30 @@ export class AntigravityLogin {
   }
 
   private async start(requestId: string): Promise<AntigravityLoginStatus> {
-    const child = spawn(this.executable(), ["acp", "--login"], {
+    // Use the same credential store for sign-in, verification, and local turns.
+    const executable = this.executable();
+    const env = nativeEnvironment();
+    const child = spawn(executable, ["acp", "--login", "--disable-telemetry"], {
       cwd: os.homedir(),
-      env: { ...process.env, ...PRINT_LINK_ENV },
+      env,
+      windowsHide: true,
       stdio: "pipe",
     });
     this.child = child;
+    this.finished = null;
     this.value = { ...status("waiting"), login_id: requestId };
     let output = "";
     let linked: () => void = () => {};
     const link = new Promise<void>((resolve) => {
       linked = resolve;
     });
-    let finished: () => void = () => {};
-    this.ended = new Promise<void>((resolve) => {
-      finished = resolve;
-    });
     const end = (next: AntigravityLoginStatus) => {
       if (this.child !== child) return;
       this.value = next;
+      this.finished = { requestId, result: next };
       this.checkedAt = next.state === "connected" ? Date.now() : 0;
       this.stop();
       linked();
-      finished();
     };
     const failed = () =>
       end(
@@ -285,9 +288,12 @@ export class AntigravityLogin {
         ),
       );
     child.once("error", failed);
-    child.once("exit", (code) =>
-      code === 0 ? end(status("connected")) : failed(),
-    );
+    child.once("close", async (code) => {
+      if (this.child !== child) return;
+      if (code !== 0 || this.value.state !== "connecting") return failed();
+      const verified = await nativeStatus(executable, env);
+      end(verified.state === "connected" ? verified : status("error", "Could not verify the desktop login. Try signing in again."));
+    });
     child.stdin.on("error", () => undefined);
     child.stderr.resume();
     child.stdout.setEncoding("utf8");
