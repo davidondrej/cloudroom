@@ -3,11 +3,11 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 import { Miniflare, Response as MiniflareResponse } from "miniflare";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { decodeFrame, encodeFrame, type Frame } from "@cloudroom/tunnel-contract";
 import { OFFLINE_HEADER } from "./pages";
 import { GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, MACHINE_CREDENTIAL_HEADER, PHONE_SESSION_HEADER, RELAY_SIGNAL_HEADER, SESSION_COOKIE, TUNNEL_SESSION_HEADER, TUNNEL_TARGET_HEADER } from "./protocol-headers";
-import { accountSignedOut, parseVisitorHost, requestForTunnelDo, returnUrl, vpsRevoke } from "./worker";
+import worker, { accountSignedOut, parseVisitorHost, requestForTunnelDo, returnUrl, vpsRevoke } from "./worker";
 import { DESKTOP_SESSION_TTL_MS, KEEP, MACS_PER_ACCOUNT, SESSION_TTL_MS, createMacSession, createMachine, createShareCode, serverByHandle, sha256Hex } from "./store";
 
 type ClientWebSocket = NonNullable<
@@ -53,6 +53,22 @@ async function bundle(): Promise<string> {
 
 function fetchRelay(url: string, init: RequestInit = {}) {
   return mf.dispatchFetch(url, { redirect: "manual", ...init } as never);
+}
+
+// Exercise the real registration route and D1 queries while controlling when the old tunnel closes.
+function vpsRegistration(db: D1Database, close: (handle: string) => Promise<Response>) {
+  const env = {
+    DB: db, BASE_DOMAIN: BASE, WEBSITE_URL: "https://website.test",
+    TUNNEL_DO: { idFromName: (handle: string) => handle, get: (handle: string) => ({
+      fetch: (request: Request) => {
+        expect(new URL(request.url).pathname).toBe("/__control/close");
+        return close(handle);
+      },
+    }) },
+  } as unknown as Parameters<typeof worker.fetch>[1];
+  return (token: string) => worker.fetch(new Request(`https://${BASE}/api/vps/register`, {
+    method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}",
+  }), env, {} as ExecutionContext);
 }
 
 async function register(installId = INSTALL_ID) {
@@ -268,6 +284,73 @@ describe("Cloudroom Connect relay", () => {
     const again = await registerVps("a".repeat(64), "alpha");
     expect(await rows()).toEqual([{ handle: again.handle, name: "alpha" }, { handle: second.handle, name: "beta" }]);
     website = () => MiniflareResponse.json({ userId: "user-1" });
+  });
+
+  it("retains a failed VPS close for retry before issuing replacement credentials", async () => {
+    const userId = "vps-register-retry";
+    const db = await mf.getD1Database("DB");
+    const websiteFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ userId }));
+    try {
+      const attempts: string[] = [];
+      let legacyAvailable = false;
+      const register = vpsRegistration(db, async (handle) => {
+        attempts.push(handle);
+        return new Response(null, { status: handle === "oldlegacy" && !legacyAvailable ? 503 : 204 });
+      });
+      const token = "5".repeat(64);
+      const original = await (await register(token)).json() as { handle: string; credential: string };
+      const sibling = await (await register("6".repeat(64))).json() as { handle: string; credential: string };
+      await db.prepare("INSERT INTO server (id, user_id, install_id, handle, credential_hash, kind, created_at) VALUES (?, ?, ?, ?, ?, 'vps', ?)")
+        .bind("old-row", userId, `vps-${userId}`, "oldlegacy", await sha256Hex("old-key"), Date.now()).run();
+
+      const failed = await register(token);
+      expect(failed.status).toBe(503);
+      expect(await failed.json()).not.toHaveProperty("credential");
+      expect(attempts.sort()).toEqual([original.handle, "oldlegacy"].sort());
+      const old = await serverByHandle(db, "oldlegacy", true);
+      expect(old).not.toBeNull();
+      expect(old!.credentialHash).not.toBe(await sha256Hex("old-key"));
+      const staleDial = await fetchRelay(`https://${original.handle}.${BASE}/__tunnel?v=2`, {
+        headers: { upgrade: "websocket", authorization: `Bearer ${original.credential}` },
+      });
+      expect(staleDial.status).toBe(401);
+
+      legacyAvailable = true;
+      attempts.length = 0;
+      const retry = await register(token);
+      expect(retry.status).toBe(200);
+      expect(attempts).toContain("oldlegacy");
+      expect(await serverByHandle(db, "oldlegacy", true)).toBeNull();
+      expect(await serverByHandle(db, original.handle, true)).toBeNull();
+      const next = await retry.json() as { handle: string; credential: string };
+      expect((await serverByHandle(db, next.handle, true))?.credentialHash).toBe(await sha256Hex(next.credential));
+      expect((await serverByHandle(db, sibling.handle, true))?.credentialHash).toBe(await sha256Hex(sibling.credential));
+    } finally {
+      websiteFetch.mockRestore();
+    }
+  });
+
+  it("keeps the winning VPS registration when an earlier close finishes late", async () => {
+    const userId = "vps-register-overlap";
+    const db = await mf.getD1Database("DB");
+    const websiteFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ userId }));
+    try {
+      const token = "7".repeat(64);
+      const register = vpsRegistration(db, async () => new Response(null, { status: 204 }));
+      expect((await register(token)).status).toBe(200);
+      let winner: { handle: string; credential: string } | undefined;
+      const delayed = vpsRegistration(db, async () => {
+        const response = await register(token);
+        expect(response.status).toBe(200);
+        winner = await response.json() as typeof winner;
+        return new Response(null, { status: 204 });
+      });
+      expect((await delayed(token)).status).toBe(503);
+      expect(winner).toBeDefined();
+      expect((await serverByHandle(db, winner!.handle, true))?.credentialHash).toBe(await sha256Hex(winner!.credential));
+    } finally {
+      websiteFetch.mockRestore();
+    }
   });
 
   it("shows the code page to a phone that is not signed in", async () => {

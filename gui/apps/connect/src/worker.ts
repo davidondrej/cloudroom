@@ -53,9 +53,9 @@ import {
   registerVps,
   retireAccountMacs,
   retireAccountServers,
-  retireAccountVps,
   retireKey,
   retireServer,
+  retireVps,
   serverByCredential,
   serverByHandle,
   serverById,
@@ -479,8 +479,11 @@ async function vpsRegister(request: Request, env: Env): Promise<Response> {
   if (userId === null) {
     return json({ error: "Cloudroom could not verify this VPS. Try again soon." }, 503);
   }
-  const { credential, replacedHandles } = await registerVps(env.DB, userId, token, handle, name);
-  if (replacedHandles.length) await controlAll(env, replacedHandles, "close");
+  const installId = `vps:${await sha256Hex(token)}`;
+  const cleanup = await retireVpsTunnels(env, userId, installId);
+  if (cleanup instanceof Response) return cleanup;
+  const credential = await registerVps(env.DB, userId, installId, handle, name);
+  if (credential === null) return json({ error: "Another VPS registration is in progress. Try again." }, 503);
   // A disconnect or re-pair while this ran (#2754) must not leave a live relay row, so it is checked again.
   const again = await verify(true);
   if (again !== userId) {
@@ -492,19 +495,23 @@ async function vpsRegister(request: Request, env: Env): Promise<Response> {
   return json({ handle, credential, baseDomain: env.BASE_DOMAIN });
 }
 
-/** The website disconnected an account's VPS (#2754): retire its relay credential, close its tunnel, and delete its row.
- *  Safe to repeat; leaves the account's Macs, remote hosts, and phone sessions untouched. */
-export async function vpsRevoke(request: Request, env: Env): Promise<Response> {
-  const verified = await websiteCall(request, env);
-  if (verified instanceof Response) return verified;
-  const { userId } = verified;
-  const retired = await retireAccountVps(env.DB, userId);
+/** Keep retired rows until every close succeeds so a retry can still find the old tunnels. */
+async function retireVpsTunnels(env: Env, userId: string, installId?: string): Promise<{ revoked: boolean } | Response> {
+  const retired = await retireVps(env.DB, userId, installId);
   if (retired.length > 0) {
     const closed = await controlAll(env, retired.map((row) => row.handle), "close");
     if (!closed) return json({ error: "Could not close VPS tunnel. Try again." }, 503);
     await deleteRetiredVps(env.DB, userId, retired);
   }
-  return json({ revoked: retired.length > 0 });
+  return { revoked: retired.length > 0 };
+}
+
+/** The website disconnected an account's VPS (#2754). Macs, remote hosts, and phone sessions keep working. */
+export async function vpsRevoke(request: Request, env: Env): Promise<Response> {
+  const verified = await websiteCall(request, env);
+  if (verified instanceof Response) return verified;
+  const cleanup = await retireVpsTunnels(env, verified.userId);
+  return cleanup instanceof Response ? cleanup : json(cleanup);
 }
 
 /** A VPS's ports are its sandboxes' Cores and its service's API, which check their own tokens (ADR 0319). The relay
