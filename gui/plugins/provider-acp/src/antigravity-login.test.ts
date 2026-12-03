@@ -19,6 +19,7 @@ beforeEach(() => {
   envFile = join(dir, "env");
   vi.stubEnv("FAKE_AGY_LOGIN_FILE", loginFile);
   vi.stubEnv("FAKE_AGY_ENV_FILE", envFile);
+  vi.stubEnv("SSH_CONNECTION", undefined);
   stopped = 0;
   login = new AntigravityLogin(
     () => {
@@ -34,6 +35,13 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+async function outcome(requestId: string) {
+  return vi.waitUntil(async () => {
+    const next = await login.run({ action: "status", requestId });
+    return next.state !== "connecting" ? next : false;
+  });
+}
+
 describe("Antigravity sign-in on this machine", () => {
   it("signs in with Google's link and a pasted code, then signs out", async () => {
     expect(await login.run({ action: "status" })).toMatchObject({
@@ -42,11 +50,8 @@ describe("Antigravity sign-in on this machine", () => {
 
     const waiting = await login.run({ action: "login", requestId: "first" });
     expect(waiting).toMatchObject({ state: "waiting", login_id: "first" });
-    expect(waiting.verification_url).toMatch(
-      /^https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?/u,
-    );
-    // The CLI must only print the link: Cloudroom opens it where the user is.
-    expect(readFileSync(envFile, "utf8")).not.toBe("");
+    expect(new URL(waiting.verification_url!).searchParams.get("state")).toBe("fake-state");
+    expect(readFileSync(envFile, "utf8")).toBe("");
 
     expect(
       await login.run({
@@ -54,7 +59,8 @@ describe("Antigravity sign-in on this machine", () => {
         requestId: "first",
         code: " good-code \n",
       }),
-    ).toMatchObject({ state: "connected", login_id: null });
+    ).toMatchObject({ state: "connecting", login_id: "first" });
+    expect(await outcome("first")).toMatchObject({ state: "connected" });
     expect(existsSync(loginFile)).toBe(true);
     expect(await login.run({ action: "status" })).toMatchObject({
       state: "connected",
@@ -70,7 +76,8 @@ describe("Antigravity sign-in on this machine", () => {
     await login.run({ action: "login", requestId: "first" });
     expect(
       await login.run({ action: "complete", requestId: "first", code: "bad" }),
-    ).toEqual({
+    ).toMatchObject({ state: "connecting" });
+    expect(await outcome("first")).toEqual({
       state: "error",
       message: "Google did not accept that code. Start the sign-in again.",
       login_id: null,
@@ -79,6 +86,13 @@ describe("Antigravity sign-in on this machine", () => {
 
     const again = await login.run({ action: "login", requestId: "second" });
     expect(again).toMatchObject({ state: "waiting", login_id: "second" });
+  });
+
+  it("checks the native login even when the exchange exits successfully", async () => {
+    await login.run({ action: "login", requestId: "unsaved" });
+    await login.run({ action: "complete", requestId: "unsaved", code: "unsaved-code" });
+    expect(await outcome("unsaved")).toMatchObject({ state: "error" });
+    expect(await login.run({ action: "status" })).toMatchObject({ state: "missing" });
   });
 
   it("ignores a code or a cancel meant for another sign-in", async () => {
@@ -108,6 +122,7 @@ describe("Antigravity sign-in on this machine", () => {
       requestId: "first",
       code: "good-code",
     });
+    await outcome("first");
     expect(
       await login.run({ action: "login", requestId: "second" }),
     ).toMatchObject({ state: "connected", login_id: null });

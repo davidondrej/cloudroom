@@ -23,7 +23,7 @@ afterEach(() => {
 
 /** The ACP plugin's sign-in RPC, as the Accounts page reaches it over HTTP. `state` is agy's login. */
 function stubAgy(start: "connected" | "missing" | "unavailable") {
-  const agy = { state: start as string, actions: [] as string[] };
+  const agy = { state: start as string, actions: [] as string[], loginId: null as string | null };
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -34,20 +34,22 @@ function stubAgy(start: "connected" | "missing" | "unavailable") {
         code?: string;
       };
       if (body.action && body.action !== "status") agy.actions.push(body.action);
-      let loginId: string | null = null;
-      if (body.action === "logout") agy.state = "missing";
+      if (body.action === "status" && agy.state === "connecting") {
+        agy.state = "connected";
+        agy.loginId = null;
+      }
       if (body.action === "login") {
         agy.state = "waiting";
-        loginId = body.requestId ?? null;
+        agy.loginId = body.requestId ?? null;
       }
-      if (body.action === "complete" && body.code === "good-code") agy.state = "connected";
+      if (body.action === "complete" && body.code === "good-code") agy.state = "connecting";
       return new Response(
         JSON.stringify({
           ok: true,
           result: {
             state: agy.state,
             message: null,
-            login_id: loginId,
+            login_id: agy.loginId,
             verification_url: agy.state === "waiting" ? LINK : null,
             host_id: "host_mac",
           },
@@ -76,15 +78,22 @@ const googleRow: AccountView = {
 };
 
 /** The Accounts page. Its Antigravity list follows agy's login, as the server's usage reader does. */
-function page(agy: { state: string }, added: AccountView[] = []) {
+function page(agy: ReturnType<typeof stubAgy>, added: AccountView[] = []) {
   return renderSlot(
     app.settingsSections[0]!,
     {},
     {
       rpc: {
+        "antigravity.logout": () => {
+          agy.state = "missing";
+          agy.actions.push("logout");
+          return null;
+        },
         "accounts.list": (input: unknown) =>
           (input as { provider: string }).provider === "acp-antigravity"
-            ? [...(agy.state === "connected" ? [googleRow] : []), ...added]
+            ? agy.state === "connected"
+              ? [googleRow, ...added]
+              : added.map((row, i) => ({ ...row, inUse: i === 0 }))
             : [],
       },
     },
@@ -118,7 +127,8 @@ describe("Accounts page: Antigravity's Google login", () => {
     const code = await section.findByLabelText("Google sign-in code");
     fireEvent.change(code, { target: { value: " good-code " } });
     fireEvent.click(section.getByRole("button", { name: "Connect" }));
-    await section.findByText("me@example.com · Google AI Pro");
+    await section.findByText("Connecting to Antigravity…");
+    await section.findByText("me@example.com · Google AI Pro", {}, { timeout: 5000 });
     expect(agy.actions).toEqual(["login", "complete"]);
   });
 
@@ -133,7 +143,7 @@ describe("Accounts page: Antigravity's Google login", () => {
     });
     fireEvent.click(await within(document.body).findByRole("menuitem", { name: "Sign out" }));
     await section.findByRole("button", { name: "Sign in with Google" });
-    section.getByRole("radio", { name: "Use work@example.com" });
+    expect(section.getByRole("radio", { name: "Use work@example.com" }).getAttribute("aria-checked")).toBe("true");
     expect(section.queryByText("me@example.com · Google AI Pro")).toBeNull();
   });
 
