@@ -358,21 +358,24 @@ export function retireAccountMacs(db: D1Database, userId: string): Promise<strin
   return retire(db, "user_id = ? AND owner_server_id IS NULL AND kind IS NULL", userId);
 }
 
-/** Retires an account's VPS relay credential before closing its tunnel (#2754).
- *  Returns each retired handle and hash so deletion after close only removes the retired row. */
-export async function retireAccountVps(
+/** Registration retires its own install and the legacy account row. A website disconnect retires every VPS
+ *  on the account (#2754). Each row's retired hash guards deletion after close. */
+export async function retireVps(
   db: D1Database,
   userId: string,
+  installId?: string,
 ): Promise<{ handle: string; credentialHash: string }[]> {
+  const installIds = installId === undefined ? [] : [installId, `vps-${userId}`];
   const { results } = await db
-    .prepare(`UPDATE server SET credential_hash = ${RETIRED_HASH} WHERE user_id = ? AND kind = 'vps' RETURNING handle, credential_hash`)
-    .bind(userId)
+    .prepare(`UPDATE server SET credential_hash = ${RETIRED_HASH} WHERE user_id = ? AND kind = 'vps'
+      ${installIds.length ? "AND install_id IN (?, ?)" : ""} RETURNING handle, credential_hash`)
+    .bind(userId, ...installIds)
     .all<{ handle: string; credential_hash: string }>();
   for (const row of results) drop(servers, row.handle);
   return results.map((row) => ({ handle: row.handle, credentialHash: row.credential_hash }));
 }
 
-/** Deletes VPS rows previously retired by `retireAccountVps`, matching handle and retired hash so a concurrent re-pair is untouched. */
+/** Match both the handle and the retired hash so a concurrent re-pair is untouched. */
 export async function deleteRetiredVps(
   db: D1Database,
   userId: string,
@@ -468,23 +471,14 @@ export async function registerServer(
 
 export const newHandle = () => randomString(HANDLE_ALPHABET, 10);
 
-/** Gives one of an account's VPSs its address (ADR 0319). Each VPS has its own row, keyed by its VPS token, so an
- *  account can connect several. Registering again replaces that VPS's old row, so the website's saved handle, which it
- *  got before this ran, is always the live one. A row from before several VPSs (keyed by the account) goes too: if it
- *  was another VPS's, that VPS registers again under its own key the next time it connects. */
-export async function registerVps(db: D1Database, userId: string, token: string, handle: string, name: string | null): Promise<{ credential: string; replacedHandles: string[] }> {
-  const installId = `vps:${await sha256Hex(token)}`;
+/** Claim this VPS's install after its previous tunnels close. A concurrent registration may already hold it. */
+export async function registerVps(db: D1Database, userId: string, installId: string, handle: string, name: string | null): Promise<string | null> {
   const credential = randomToken();
-  const old = await db
-    .prepare("DELETE FROM server WHERE user_id = ? AND kind = 'vps' AND install_id IN (?, ?) RETURNING handle")
-    .bind(userId, installId, `vps-${userId}`)
-    .all<{ handle: string }>();
-  for (const row of old.results) drop(servers, row.handle);
-  await db
-    .prepare("INSERT INTO server (id, user_id, install_id, handle, credential_hash, name, kind, created_at) VALUES (?, ?, ?, ?, ?, ?, 'vps', ?)")
+  const created = await db
+    .prepare("INSERT INTO server (id, user_id, install_id, handle, credential_hash, name, kind, created_at) VALUES (?, ?, ?, ?, ?, ?, 'vps', ?) ON CONFLICT (user_id, install_id) DO NOTHING")
     .bind(crypto.randomUUID(), userId, installId, handle, await sha256Hex(credential), name, Date.now())
     .run();
-  return { credential, replacedHandles: old.results.map((row) => row.handle) };
+  return created.meta.changes === 1 ? credential : null;
 }
 
 export async function markServerSeen(
