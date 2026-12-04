@@ -2523,7 +2523,11 @@ async function startAgentSession(
       error instanceof Error
         ? dialect.startError?.(error.message, params.agent.command)
         : undefined;
-    throw startError === undefined ? error : new Error(startError);
+    if (startError === undefined) throw error;
+    // A reworded model rejection stays one: a mid-thread switch reloads the previous session on it (#2822).
+    throw error instanceof AcpModelRejectedError
+      ? new AcpModelRejectedError(error.rejectedModelId, startError, error)
+      : new Error(startError);
   } finally {
     recoveryAbort?.removeEventListener("abort", onRecoveryAbort);
   }
@@ -3021,7 +3025,10 @@ function runPrompts(
         const notice = limitNotice(session.dialect, held.text);
         if (stopReason === "end_turn" && !session.stopping && notice !== null && isFullNotice(session.dialect, notice)) {
           dropQueuedTurnInputs(session, "ACP turn ended at the plan's limit");
-          const other = session.dialect.noticeError?.(notice, session.connection.pid);
+          const other = session.dialect.noticeError?.(notice, {
+            pid: session.connection.pid,
+            home: session.env.HOME,
+          });
           if (other === undefined) emitLimitReset(session, notice);
           emitSessionError(session, other ?? notice.trim(), other === undefined ? 429 : undefined);
           session.activePromptKind = null;

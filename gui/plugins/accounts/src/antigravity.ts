@@ -1,8 +1,9 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { z } from "zod";
 import { findCliExecutable } from "@cloudroom/process-utils";
 import {
@@ -10,6 +11,10 @@ import {
   readAntigravityStatus,
 } from "@cloudroom/process-utils/antigravity-status";
 import type { UsageWindow } from "./contract.js";
+
+const execFileAsync = promisify(execFile);
+const REFRESH_BUFFER_MS = 2 * 60_000;
+const REFRESH_TIMEOUT_MS = 15_000;
 
 // agy keeps this computer's login in the Keychain. In an SSH session it reads only this file under HOME instead, and a
 // HOME without the login Keychain makes it save there too (agy 1.5.14, docs/scopes/multiple-subscriptions.md, 35).
@@ -26,14 +31,26 @@ const loginSchema = z.looseObject({
   token: z.looseObject({
     access_token: z.string().min(1),
     refresh_token: z.string().min(1),
+    expiry: z.string().optional(),
   }),
   id_token_email: z.string().optional(),
 });
 
 /** An account's login file. The refresh token names the grant: agy renews the access token beside it. */
-export function readAgyLogin(text: string): { email: string | null; grant: string } {
+export function readAgyLogin(text: string): {
+  email: string | null;
+  grant: string;
+  expiryMs: number | null;
+  raw: Record<string, unknown>;
+} {
   const login = loginSchema.parse(JSON.parse(text));
-  return { email: login.id_token_email ?? null, grant: login.token.refresh_token };
+  const parsedExpiry = login.token.expiry ? Date.parse(login.token.expiry) : NaN;
+  return {
+    email: login.id_token_email ?? null,
+    grant: login.token.refresh_token,
+    expiryMs: Number.isFinite(parsedExpiry) ? parsedExpiry : null,
+    raw: login,
+  };
 }
 const grantOf = (text: string) => {
   try {
@@ -43,31 +60,71 @@ const grantOf = (text: string) => {
   }
 };
 
-/** Puts the account in use's login where agy reads it in an SSH session, or takes it away (null) for this computer's
- *  own login. A login Cloudroom didn't add there, such as agy signed in over SSH, is never replaced or deleted. */
-export async function placeAgyLogin(
-  text: string | null,
-  added: ReadonlySet<string>,
-  home = os.homedir(),
-): Promise<void> {
-  const file = path.join(home, AGY_TOKEN);
-  const before = await fs.readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
-  const ours = before === null || added.has(grantOf(before) ?? "");
-  // Already this account: keep the access token agy renewed there.
-  if (text !== null && before !== null && grantOf(before) === grantOf(text)) return;
-  if (text === null) {
-    if (before !== null && ours) await fs.rm(file, { force: true });
-    return;
-  }
-  if (!ours)
-    throw new Error(`${file} holds another Antigravity login. Move it away, then try again.`);
+async function writeAtomic(file: string, text: string): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomUUID()}.tmp`;
   await fs.writeFile(temp, text, { mode: 0o600 });
   await fs.rename(temp, file);
+}
+
+/** Puts the account in use's login where agy reads it in an SSH session, or restores/clears it (null) for this
+ *  computer's own login. Any unrecognized login sitting there (e.g. an SSH login or agy's Keychain fallback copy) is
+ *  backed up first and restored when returning to This Mac, so switching never gets locked out or loses a login. */
+export async function placeAgyLogin(
+  text: string | null,
+  added: ReadonlySet<string>,
+  home = os.homedir(),
+  backupPath?: string,
+): Promise<void> {
+  const file = path.join(home, AGY_TOKEN);
+  const readOptional = (target: string) =>
+    fs.readFile(target, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+  const before = await readOptional(file);
+  const beforeGrant = before === null ? null : grantOf(before);
+  const ours = before === null || (beforeGrant !== null && added.has(beforeGrant));
+  if (text === null) {
+    const backup = backupPath ? await readOptional(backupPath) : null;
+    if (backup !== null) {
+      if (ours) {
+        await writeAtomic(file, backup);
+        await fs.rm(backupPath!, { force: true });
+      }
+    } else if (before !== null && ours) {
+      await fs.rm(file, { force: true });
+    }
+    return;
+  }
+  const desiredGrant = readAgyLogin(text).grant;
+  // Already this account: keep the access token agy renewed there.
+  if (before !== null && beforeGrant === desiredGrant) return;
+  if (!ours) {
+    if (!backupPath)
+      throw new Error(`${file} holds another Antigravity login. Move it away, then try again.`);
+    // Never overwrite the original backup with a later unrecognized file.
+    if ((await readOptional(backupPath)) === null) await writeAtomic(backupPath, before!);
+  }
+  await writeAtomic(file, text);
+}
+
+/** Reads an account's OAuth login JSON, letting unmodified `agy` refresh the access token first if it is expiring. */
+export async function readFreshAgyOAuth(home: string): Promise<Record<string, unknown>> {
+  const file = path.join(home, AGY_TOKEN);
+  let parsed = readAgyLogin(await fs.readFile(file, "utf8"));
+  if (parsed.expiryMs !== null && parsed.expiryMs <= Date.now() + REFRESH_BUFFER_MS) {
+    const agy = findCliExecutable("agy");
+    if (agy) {
+      await execFileAsync(agy, ["models"], {
+        timeout: REFRESH_TIMEOUT_MS,
+        env: { ...process.env, HOME: home, ...AGY_FILE_LOGIN, ...AGY_NO_AUTO_UPDATE },
+        windowsHide: true,
+      }).catch(() => {});
+      parsed = readAgyLogin(await fs.readFile(file, "utf8"));
+    }
+  }
+  return parsed.raw;
 }
 
 const bucketSchema = z.looseObject({

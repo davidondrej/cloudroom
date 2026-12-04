@@ -15,7 +15,6 @@ import {
   ArrowDown01Icon,
   ArrowLeft01Icon,
   ArrowRight01Icon,
-  BotIcon,
   BubbleChatIcon,
   Bug01Icon,
   Cancel01Icon,
@@ -61,6 +60,7 @@ import {
   type ExtendedIconName,
 } from "./icon-registry";
 import {
+  SoftBotIcon,
   SoftEditIcon,
   SoftFolderIcon,
   SoftMoreIcon,
@@ -117,7 +117,7 @@ const CORE_ICON_MAP = {
   AlertCircle: AlertCircleIcon,
   AlertTriangle: Alert02Icon,
   Archive: Archive03Icon,
-  Bot: BotIcon,
+  Bot: SoftBotIcon,
   Bug: Bug01Icon,
   Check: Tick02Icon,
   ChevronDown: ArrowDown01Icon,

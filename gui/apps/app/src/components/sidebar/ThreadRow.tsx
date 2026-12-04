@@ -123,15 +123,13 @@ import { showLoopMarkAtom } from "./sidebarCollapsedAtoms";
 
 const SIDEBAR_TITLE_DOUBLE_CLICK_MS = 400;
 
-/** A small glyph or word after the title (other project, shared sandbox); a click opens the row, hovering names it. */
+/** A small glyph after the title (other project); a click opens the row, hovering names it. */
 function ThreadTitleMark({
   icon,
-  text,
   label,
   onClick,
 }: {
-  icon?: IconName;
-  text?: string;
+  icon: IconName;
   label: string;
   onClick: () => void;
 }) {
@@ -148,7 +146,7 @@ function ThreadTitleMark({
             onClick();
           }}
         >
-          {icon ? <Icon name={icon} className="size-3.5" aria-hidden /> : <span className="text-[11px] leading-none" aria-hidden>{text}</span>}
+          <Icon name={icon} className="size-3.5" aria-hidden />
         </span>
       </TooltipTrigger>
       <TooltipContent side="top">{label}</TooltipContent>
@@ -1044,13 +1042,6 @@ function ThreadRowComponent({
           <ThreadTitleMark
             icon="FolderExport"
             label={crossProjectLabel}
-            onClick={() => rowLinkRef.current?.click()}
-          />
-        ) : null}
-        {thread.sharedSandbox ? (
-          <ThreadTitleMark
-            text="Shared"
-            label="Runs in a shared Cloud sandbox"
             onClick={() => rowLinkRef.current?.click()}
           />
         ) : null}

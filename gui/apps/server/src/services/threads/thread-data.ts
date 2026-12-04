@@ -325,9 +325,13 @@ export function getTurnErrorText(
   const eventRow = parseStoredEventRow(row);
   if (eventRow.type !== "system/error" && eventRow.type !== "provider/error")
     return null;
-  return [eventRow.data.message, eventRow.data.detail]
-    .filter((part) => part !== undefined && part.trim() !== "")
-    .join(": ");
+  return (
+    [eventRow.data.message, eventRow.data.detail]
+      .filter((part) => part !== undefined && part.trim() !== "")
+      .join(": ")
+      // Google's account-check link is for the thread's own card, never for another agent's prompt.
+      .replace(/\s*https:\/\/accounts\.google\.com\/\S+/gu, "")
+  );
 }
 
 /** A turn's start (#3202) or silence (#977) warning, or a provider retry (#1853), while nothing has followed it. */

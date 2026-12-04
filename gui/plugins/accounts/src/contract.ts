@@ -109,9 +109,10 @@ export const accountsRpcContract = defineRpcContract({
   // Cursor accounts are added with a user API key from cursor.com/dashboard.
   "cursor.add": { input: z.object({ apiKey: z.string().max(4096) }), output: ok },
   // Antigravity accounts sign in with Google: open the link, then paste the code Google shows. `mac` signs in this
-  // computer's own login, as the agent's Log in does, instead of adding an account.
+  // computer's own login, as the agent's Log in does, instead of adding an account. `cloud` with `mac` approves this
+  // computer's login for Cloud once, matching Claude Code's "Approve for Cloud".
   "antigravity.start": {
-    input: z.object({ mac: z.boolean().optional() }).nullable(),
+    input: z.object({ mac: z.boolean().optional(), cloud: z.boolean().optional() }).nullable(),
     output: z.object({ sessionId: z.string(), authorizeUrl: z.string() }),
   },
   "antigravity.complete": {

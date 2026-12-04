@@ -299,8 +299,13 @@ impl Local {
                 _ => {}
             }
             // An archived thread's leftover jobs, or a low-disk pause, never keep the sandbox awake.
-            if !session.archived && !session.storage_paused && session.has_background_jobs() {
-                counts.background += 1;
+            if !session.archived && !session.storage_paused {
+                if session.has_background_jobs() {
+                    counts.background += 1;
+                }
+                if session.has_awaited_background_jobs() {
+                    counts.awaited += 1;
+                }
             }
             counts.last_activity = counts.last_activity.max(session.last_activity);
         }

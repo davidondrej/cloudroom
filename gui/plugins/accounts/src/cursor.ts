@@ -140,9 +140,8 @@ export async function cursorUsage(apiKey: string): Promise<UsageWindow[]> {
   return windows;
 }
 
-/** The email of the Mac's own Cursor CLI login, or null when it is signed out. Read like Cloud's copy of it
- *  (sandboxes.ts macCursorLogin), so macOS shows no prompt. */
-export async function localCursorEmail(): Promise<string | null> {
+/** Whether this computer's Cursor CLI holds a local login, plus its email when Cursor answers. */
+export async function localCursorStatus(): Promise<{ signedIn: boolean; email: string | null }> {
   const file = cursorAuthFile();
   const token = file
     ? await fs
@@ -170,7 +169,10 @@ export async function localCursorEmail(): Promise<string | null> {
           () => null,
         )
       : null;
-  return token
-    ? ((await account(token).catch(() => null))?.email ?? null)
-    : null;
+  if (!token) return { signedIn: false, email: null };
+  return { signedIn: true, email: (await account(token).catch(() => null))?.email ?? null };
 }
+
+/** The email of the Mac's own Cursor CLI login, or null when signed out or unreachable. */
+export const localCursorEmail = async (): Promise<string | null> =>
+  (await localCursorStatus()).email;

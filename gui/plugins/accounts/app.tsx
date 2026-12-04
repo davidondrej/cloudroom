@@ -48,8 +48,8 @@ import {
 
 type Rpc = ReturnType<typeof useRpc<typeof accountsRpcContract>>;
 
-// Agents Cloudroom can sign out (Disconnect, ADR 0327). Their last account is removed that way.
-const SIGNS_OUT: ReadonlySet<Provider> = new Set(["claude-code", "codex"]);
+// Agents Cloudroom can Disconnect (ADR 0327). Their last account is removed that way.
+const SIGNS_OUT: ReadonlySet<Provider> = new Set(["claude-code", "codex", "acp-cursor"]);
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -643,7 +643,7 @@ function KeyRow({ rpc, close }: { rpc: Rpc; close: () => void }) {
 }
 
 /** Antigravity accounts sign in with Google like Cloud does: the link opens, and Google shows a code to paste back. */
-function CodeRow({ rpc, close }: { rpc: Rpc; close: () => void }) {
+function CodeRow({ rpc, mac, close }: { rpc: Rpc; mac?: boolean; close: () => void }) {
   const navigate = useRoomNavigate();
   const [session, setSession] = useState<{ id: string; url: string } | null>(null);
   const [code, setCode] = useState("");
@@ -654,7 +654,7 @@ function CodeRow({ rpc, close }: { rpc: Rpc; close: () => void }) {
   useEffect(() => {
     let cancelled = false;
     let started: string | null = null;
-    rpc.call("antigravity.start", null).then(
+    rpc.call("antigravity.start", mac ? { mac: true, cloud: true } : null).then(
       (next) => {
         started = next.sessionId;
         if (cancelled) {
@@ -707,7 +707,7 @@ function CodeRow({ rpc, close }: { rpc: Rpc; close: () => void }) {
         />
         {session || busy ? (
           <Button size="sm" disabled={busy || !code.trim()} onClick={add}>
-            {busy ? "Signing in…" : "Add"}
+            {busy ? "Signing in…" : mac ? "Approve" : "Add"}
           </Button>
         ) : error ? (
           <Button size="sm" onClick={retry}>
@@ -772,8 +772,8 @@ function AccountsSection({
   const rpc = useRpc<typeof accountsRpcContract>();
   const sdk = useSdk();
   const { providers } = useProviders();
-  // Removing This Mac or the last account asks first: both sign the computer out.
-  const [confirming, setConfirming] = useState<{ name: string; last: boolean; inUse: boolean } | null>(null);
+  // Removing This Mac or a Disconnect agent's last account asks first: both sign the computer out.
+  const [confirming, setConfirming] = useState<{ name: string; last: boolean; alone: boolean; inUse: boolean } | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [accounts, setAccounts] = useState<AccountView[] | null>(null);
   const [adding, setAdding] = useState<{
@@ -995,21 +995,19 @@ function AccountsSection({
                   )
                 }
                 onRemove={
-                  // This Mac and the last account sign the computer out, so they ask first. The last one goes through
-                  // Disconnect: Cloud can't keep running on it.
-                  (account.id === LOCAL || accounts.length === 1) && SIGNS_OUT.has(provider)
+                  // This Mac and a Disconnect agent's last account sign the computer out, so they ask first.
+                  account.id === LOCAL || (accounts.length === 1 && SIGNS_OUT.has(provider))
                     ? () =>
                         setConfirming({
                           name: hideEmail(account.name ?? fallbackName(account, index), privacy),
-                          last: accounts.length === 1,
+                          last: accounts.length === 1 && SIGNS_OUT.has(provider),
+                          alone: accounts.length === 1,
                           inUse: account.inUse,
                         })
-                    : account.id !== LOCAL
-                      ? () =>
-                          void run(() =>
-                            rpc.call("accounts.remove", { provider, id: account.id }),
-                          )
-                      : undefined
+                    : () =>
+                        void run(() =>
+                          rpc.call("accounts.remove", { provider, id: account.id }),
+                        )
                 }
                 onSignInAgain={
                   provider === "claude-code" && account.id !== LOCAL
@@ -1035,6 +1033,7 @@ function AccountsSection({
           ) : provider === "acp-antigravity" ? (
             <CodeRow
               rpc={rpc}
+              mac={adding.mac}
               close={() => {
                 setAdding(null);
                 load();
@@ -1070,9 +1069,11 @@ function AccountsSection({
             <DialogDescription>
               {confirming?.last
                 ? `It's your last ${name} account, so this signs ${name} out on this ${COMPUTER}, including in Terminal, and removes its Cloud login. Sign in again anytime.`
-                : `Signs ${name} out on this ${COMPUTER}, including in Terminal. Your other accounts stay${
-                    confirming?.inUse ? ", and the next one takes over" : ""
-                  }. Sign in again anytime.`}
+                : confirming?.alone
+                  ? `Signs ${name} out on this ${COMPUTER}, including in Terminal. Cloud keeps its own ${name} login. Sign in again anytime.`
+                  : `Signs ${name} out on this ${COMPUTER}, including in Terminal. Your other accounts stay${
+                      confirming?.inUse ? ", and the next one takes over" : ""
+                    }. Sign in again anytime.`}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

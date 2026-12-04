@@ -26,6 +26,7 @@ import {
 
 const SAVED_MEASUREMENTS_KEY = "measurements:v1";
 const CLAUDE_PROVIDER_ID = "claude-code";
+const ANTIGRAVITY_PROVIDER_ID = "acp-antigravity";
 // Claude /api/oauth/usage throttles hard per token; poll on a randomized 15–45 min cadence.
 const CLAUDE_POLL_MIN_MS = 15 * 60_000;
 const CLAUDE_POLL_MAX_MS = 45 * 60_000;
@@ -316,13 +317,14 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
     return { sources, bySource };
   };
 
-  const hasActiveAddedClaude = (
+  const hasActiveAddedAccount = (
     bySource: Map<string, AccountListEntry[]>,
+    providerId: string,
   ): boolean => {
     for (const entries of bySource.values()) {
-      const claude = entries.find((e) => e.providerId === CLAUDE_PROVIDER_ID);
+      const entry = entries.find((e) => e.providerId === providerId);
       if (
-        claude?.accounts.some(
+        entry?.accounts.some(
           (account) => account.id !== "local" && account.inUse === true,
         )
       ) {
@@ -331,6 +333,8 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
     }
     return false;
   };
+  const hasActiveAddedClaude = (bySource: Map<string, AccountListEntry[]>) =>
+    hasActiveAddedAccount(bySource, CLAUDE_PROVIDER_ID);
 
   const applyAccounts = (
     machines: UsageMachine[],
@@ -735,6 +739,10 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
     }
     if (evicted) persistMeasurements();
     const addedClaudeActive = hasActiveAddedClaude(initialAccounts.bySource);
+    const addedAgyActive = hasActiveAddedAccount(
+      initialAccounts.bySource,
+      ANTIGRAVITY_PROVIDER_ID,
+    );
     const selected = [...inventories.values()].flatMap((source) =>
       source.resources
         .filter((resource) => {
@@ -742,10 +750,11 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
             resource.scope.kind === "shared"
               ? `source:${source.pluginId}`
               : resource.scope.hostId;
-          // Skip fetching "This Mac" Claude when an added account is active and overrides it.
+          // Skip fetching "This Mac" Claude or Antigravity when an added account is active and overrides it.
           if (
-            addedClaudeActive &&
-            resource.providerId === CLAUDE_PROVIDER_ID &&
+            ((addedClaudeActive && resource.providerId === CLAUDE_PROVIDER_ID) ||
+              (addedAgyActive &&
+                resource.providerId === ANTIGRAVITY_PROVIDER_ID)) &&
             resource.scope.kind === "host" &&
             resource.scope.hostId === config?.primaryHostId
           ) {

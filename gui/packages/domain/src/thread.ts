@@ -436,8 +436,6 @@ export const threadSchema = z.object({
   teleport: teleportProgressSchema.optional(),
   teleportLocalStep: z.enum(teleportLocalSteps).optional(),
   projectCopy: projectCopyProgressSchema.optional(),
-  /** A Cloud child started with --shared-sandbox: it runs in a shared Cloud sandbox, not its own (#2089). */
-  sharedSandbox: z.literal(true).optional(),
   projectId: z.string(),
   environmentId: z.string().nullable(),
   providerId: z.string(),
@@ -497,5 +495,8 @@ export const threadListEntrySchema = threadWithRuntimeSchema.extend({
   environmentWorkspaceDisplayKind: environmentWorkspaceDisplayKindSchema,
   /** The thread that sent the latest turn's message (the Director, another agent), when one did. */
   lastSenderThreadId: z.string().nullable().optional(),
+  /** The model and effort picked for the next turn, else the last turn's; null before the first turn. Set only by GET /threads. */
+  model: z.string().nullable().optional(),
+  reasoningLevel: z.string().nullable().optional(),
 });
 export type ThreadListEntry = z.infer<typeof threadListEntrySchema>;

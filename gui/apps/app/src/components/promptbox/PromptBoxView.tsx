@@ -627,7 +627,7 @@ export function PromptActionRow({
             state={voiceAction.phase}
             stream={voice.stream}
             onConfirm={voice.stop}
-            onSend={isPointerCoarse ? voice.stopAndSend : undefined}
+            onSend={voice.stopAndSend}
             onCancel={voiceAction.cancel}
           />
         </div>

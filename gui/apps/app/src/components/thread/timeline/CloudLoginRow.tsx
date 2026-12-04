@@ -1,5 +1,5 @@
 import { createContext, useEffect, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import {
   cloudLoginName,
@@ -16,6 +16,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   useCloudroomAccount,
   useCloudroomThread,
+  useMacAgents,
   useRetryCloudStart,
   useRetryProjectCopy,
   useSetCopyLogins,
@@ -199,6 +200,156 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
         </p>
       ) : null}
       {provider === "acp-cursor" && state.error && status.authRequired && !busy ? <CursorKeyForm /> : null}
+    </div>
+  );
+}
+
+const HERMES = "acp-hermes-agent";
+// Core's two refusals (core/src/runtime/hermes.rs): no key or login at all, or none that works for the model's provider.
+const HERMES_NO_CLOUD_LOGIN = /Hermes has no (working )?API key or login[^]*? in Cloud/u;
+// A Local start: Hermes couldn't switch to the model, and the bridge names the sign-in command (provider-bridge-acp's dialect.ts).
+const HERMES_NO_LOCAL_LOGIN = /\bHermes\b[^]*\bmodel_resolution_failed\b/u;
+type HermesLogin = "missing" | "provider" | "local";
+
+/** Hermes failed for its login. In Cloud: `missing`, or `provider` when it has one that fails for this model's
+ *  provider. `local`: on this computer, the model's provider isn't signed in. */
+export function hermesLoginRow(row: ThreadTimelineViewRow): HermesLogin | null {
+  if (row.kind !== "system" || (row.systemKind !== "error" && !failedStart(row))) return null;
+  const text = `${row.title}\n${row.detail ?? ""}`;
+  const cloud = HERMES_NO_CLOUD_LOGIN.exec(text);
+  if (cloud) return cloud[1] ? "provider" : "missing";
+  // Core words its own Cloud model failures, and says where the login comes from.
+  return HERMES_NO_LOCAL_LOGIN.test(text) && !text.includes(" in Cloud") ? "local" : null;
+}
+
+// A pasted key's prefix names its provider: Hermes's id for it, and the variable Hermes reads in Cloud.
+const HERMES_KEYS = [["sk-or-", "openrouter", "OPENROUTER_API_KEY"], ["sk-ant-", "anthropic", "ANTHROPIC_API_KEY"], ["sk-", "openai-api", "OPENAI_API_KEY"]] as const;
+// Threads whose login was already copied and retried without a click: once each, so a login that doesn't help can't loop.
+const healedThreads = new Set<string>();
+
+/** Hermes has no login for the model. Cloud first fixes itself: this computer's Hermes login is copied and the message
+ *  resent, once. Otherwise: Hermes's own sign-in or a pasted API key, then a retry, instead of the raw error box. */
+export function HermesLoginRow({ row, reason, latest, className }: { row: ThreadTimelineViewRow; reason: HermesLogin; latest: boolean; className?: string }) {
+  const cloud = reason !== "local";
+  const account = useCloudroomAccount(latest && cloud).data;
+  // A disabled query still answers from its cache, so a Local thread asks nothing of Cloud's data.
+  const found = useMacAgents(latest && cloud).data?.includes(HERMES) === true && cloud;
+  const setCopyLogins = useSetCopyLogins();
+  const queryClient = useQueryClient();
+  const here = useThisComputer();
+  const [key, setKey] = useState("");
+  const [details, setDetails] = useState(false);
+  const agent = useSystemProviders().data?.find((entry) => entry.id === HERMES) ?? null;
+  const Logo = getProviderIconInfo("agent", HERMES, agent).icon;
+  const text = row.kind === "system" ? (row.detail ?? row.title) : "";
+  // On this computer the bridge names the model's provider (`hermes auth add nous`): Nous signs in, the others take a key.
+  const provider = /hermes auth add ([\w-]+)/u.exec(text)?.[1];
+  const copyOff = found && Boolean(account?.account) && account?.copyLogins !== true;
+  const retry = useMutation({
+    mutationFn: async (allowCopy: boolean) => {
+      if (allowCopy) await setCopyLogins.mutateAsync(true);
+      // Cloud: the server puts this computer's Hermes login into the thread's sandbox, then sends the failed message again.
+      if (cloud) await sdk.cloudroom.retryHermes(row.threadId);
+      else await sdk.threads.retry({ threadId: row.threadId, reason: "Added a Hermes login" });
+    },
+    meta: { showErrorToast: false },
+  });
+  const signIn = useMutation({
+    mutationFn: async (apiKey?: string) => {
+      const known = HERMES_KEYS.find(([prefix]) => apiKey?.startsWith(prefix));
+      if (apiKey && !known && (cloud || !provider)) throw new Error("Paste an OpenRouter, Anthropic, or OpenAI key. Add other providers in Settings → Cloud environment.");
+      if (known && provider && known[1] !== provider) throw new Error(`That is a key for ${known[1]}. This model needs one for ${provider}.`);
+      // Cloud: the website saves it in the thread's own environment and has it in the sandbox before it answers.
+      if (apiKey && cloud) await sdk.cloudroom.updateEnvironment({ action: "set", variables: { [known![2]]: apiKey }, thread: row.threadId });
+      else await sdk.cloudroom.hermesSignIn(apiKey ? (provider ?? known![1]) : "nous", apiKey);
+      setKey("");
+      await queryClient.invalidateQueries({ queryKey: ["cloudroom-mac-agents"] });
+      // Signed in for Cloud while login copying is off: the row asks before it copies.
+      if (apiKey || !cloud || account?.copyLogins === true) await retry.mutateAsync(false);
+    },
+    meta: { showErrorToast: false },
+  });
+  // Self-heal: a Hermes login on this computer, copying already allowed, and a failure from the last 5 minutes.
+  const heal = latest && found && account?.copyLogins === true;
+  const failedAt = row.kind === "system" ? row.createdAt : 0;
+  const { mutate: startRetry } = retry;
+  useEffect(() => {
+    if (!heal || healedThreads.has(row.threadId) || Date.now() - failedAt > 5 * 60_000) return;
+    healedThreads.add(row.threadId);
+    startRetry(false);
+  }, [heal, row.threadId, failedAt, startRetry]);
+  const logo = (size: string) => (
+    <span className="inline-flex shrink-0" style={agent ? getProviderIconTintStyle(agent) : undefined}>
+      <Logo className={cn(size, "text-muted-foreground")} />
+    </span>
+  );
+  if (!latest) {
+    return (
+      <p className={cn("flex items-center gap-2 py-1 text-sm text-muted-foreground", className)}>
+        {logo("size-3.5")}
+        Hermes had no working login{cloud ? " in Cloud" : " for this model"}
+      </p>
+    );
+  }
+  const healing = retry.isPending && found && !signIn.isPending && (retry.variables || account?.copyLogins === true);
+  const busy = signIn.isPending ? (signIn.variables ? "Saving key…" : "Finish signing in in your browser…") : healing ? "Copying login to Cloud…" : retry.isPending ? "Retrying…" : null;
+  const error = signIn.error ?? retry.error;
+  return (
+    <div className={cn("flex flex-col gap-3 py-1", className)}>
+      <p className="flex flex-wrap items-center gap-2.5 text-base font-semibold text-foreground">
+        {logo("size-[18px]")}
+        <span>{healing ? "Fixing Hermes's login" : copyOff ? "Cloud needs your Hermes login" : `Hermes isn't signed in${cloud ? " in Cloud" : " for this model"}`}</span>
+        <button type="button" aria-expanded={details} onClick={() => setDetails((open) => !open)} className="inline-flex cursor-pointer items-center gap-0.5 rounded-full border px-2 py-0.5 text-xs font-normal text-muted-foreground transition-colors hover:text-foreground">
+          Details
+          <Icon name={details ? "ChevronDown" : "ChevronRight"} className="size-3" aria-hidden />
+        </button>
+      </p>
+      {details ? <p className="-mt-1.5 max-w-[620px] whitespace-pre-wrap pl-7 font-mono text-xs leading-relaxed text-muted-foreground">{text}</p> : null}
+      <p className="-mt-1.5 max-w-[620px] pl-7 text-sm text-muted-foreground">
+        {healing ? (
+          `Found Hermes's login on ${here}. Copying it to Cloud and resending your message.`
+        ) : copyOff ? (
+          `Found Hermes on ${here}. Login copying stays off until you allow it.`
+        ) : cloud ? (
+          `Paste a provider API key: the most reliable way in Cloud. Or sign in with Nous Portal on ${here}.`
+        ) : provider && provider !== "nous" ? (
+          <>This model needs a key for <span className="text-foreground">{provider}</span>. Paste it, or pick a model from a provider you're signed in to.</>
+        ) : (
+          "Sign in with Nous Portal to use this model, or pick a model from a provider you're signed in to."
+        )}
+      </p>
+      {busy ? (
+        <div className="flex pl-7">
+          <Button type="button" size="sm" variant="outline" disabled>
+            <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />
+            {busy}
+          </Button>
+        </div>
+      ) : (
+        <form className="flex flex-wrap items-center gap-2 pl-7" onSubmit={(event) => { event.preventDefault(); signIn.mutate(key.trim()); }}>
+          {copyOff ? (
+            <Button type="button" size="sm" onClick={() => retry.mutate(true)}>Copy {here === "this PC" ? "PC" : COMPUTER_TITLE} logins &amp; retry</Button>
+          ) : null}
+          {provider === "nous" ? null : (
+            <>
+              <input type="password" autoComplete="off" aria-label="Provider API key" placeholder="Paste an API key" value={key} onChange={(event) => setKey(event.target.value)} className="h-8 w-64 rounded-md border bg-background px-2.5 text-sm" />
+              <Button type="submit" size="sm" variant={cloud && !copyOff ? "default" : "outline"} disabled={!key.trim()}>Connect</Button>
+            </>
+          )}
+          {!found && (!provider || provider === "nous") ? (
+            <Button type="button" size="sm" variant={cloud ? "outline" : "default"} onClick={() => signIn.mutate(undefined)}>Sign in with Nous Portal</Button>
+          ) : null}
+          <Button type="button" size="sm" variant="ghost" onClick={() => retry.mutate(false)}>
+            <Icon name="RotateCcw" className="size-3.5" aria-hidden />
+            Retry
+          </Button>
+        </form>
+      )}
+      {error ? (
+        <p role="alert" className="-mt-1 pl-7 text-sm text-destructive-text">
+          {error.message.replace(/^HTTP \d+: /, "")}
+        </p>
+      ) : null}
     </div>
   );
 }

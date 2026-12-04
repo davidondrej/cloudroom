@@ -867,11 +867,12 @@ pub(super) fn notice(
         "interrupted" => format!(
             "[Cloudroom] Child thread {name} was interrupted. If the user stopped it, do not restart or replace its work unless they ask."
         ),
-        // It continues by itself at the reset or after an account switch (accounts.rs).
+        // It continues by itself at the reset, after an account switch, or after a new sign-in (accounts.rs).
         // Not Antigravity's quota: nothing resumes it, so its parent resends (#2598).
         _ if error.as_deref().is_some_and(|e| {
-            e.contains(crate::runtime::PLAN_LIMIT)
-                && !e.starts_with(crate::runtime::antigravity::QUOTA_USED_UP)
+            e.contains(crate::runtime::LOGIN_REJECTED)
+                || (e.contains(crate::runtime::PLAN_LIMIT)
+                    && !e.starts_with(crate::runtime::antigravity::QUOTA_USED_UP))
         }) =>
         {
             format!(

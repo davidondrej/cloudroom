@@ -28,9 +28,10 @@ import {
   type PlanLimitAccount,
 } from "./plan-limit-accounts";
 import { isGoogleVerifyRow } from "./GoogleVerifyRow";
+import { hermesLoginRow } from "./CloudLoginRow";
 import { MenuRow, SplitButton } from "./PlanLimitRow";
 
-/** The latest auth-failure error row at the tail of a stopped thread. */
+/** The latest auth-failure or Hermes-login error row at the tail of a stopped thread. */
 export const LatestAuthFailureRowIdContext = createContext<string | null>(null);
 
 const LOGIN_COMMANDS: Record<string, string> = {
@@ -64,7 +65,7 @@ export function findLatestAuthFailureRowId(
       candidates = last.children;
       continue;
     }
-    return last && (isAuthFailureRow(last) || isGoogleVerifyRow(last)) ? last.id : null;
+    return last && (isAuthFailureRow(last) || isGoogleVerifyRow(last) || hermesLoginRow(last)) ? last.id : null;
   }
 }
 
@@ -340,8 +341,12 @@ export function AuthFailureRow({
   const cloudState = useCloudroomThread(row.threadId, latest && isCloud).data;
   const retryCloudStart = useRetryCloudStart(row.threadId);
   const retry = useMutation({
-    mutationFn: () =>
-      sdk.threads.retry({ threadId: row.threadId, reason: "Signed in again" }),
+    // Turn retry is Local-only. Core continues a Cloud thread itself once a new login lands; this follow-up is the
+    // manual way, for a sandbox that was asleep then.
+    mutationFn: (): Promise<unknown> =>
+      isCloud
+        ? sdk.threads.send({ threadId: row.threadId, mode: "auto", input: [{ type: "text", text: "Continue where you left off.", mentions: [] }] })
+        : sdk.threads.retry({ threadId: row.threadId, reason: "Signed in again" }),
     meta: { showErrorToast: false },
   });
   const [showDetail, setShowDetail] = useState(false);
@@ -393,8 +398,10 @@ export function AuthFailureRow({
     false,
     true,
   );
+  // Cloud only knows a login is saved, not that Claude accepts it.
   const claudeConnected =
     isClaude &&
+    !isCloud &&
     (addedAccount
       ? !addedAccount.localSignedOut
       : claudeAuth.data?.state === "connected");
@@ -458,6 +465,7 @@ export function AuthFailureRow({
               onContinue={onContinue}
               continuing={continuing}
               fresh
+              rejected={isCloud}
             />
           ) : null
         ) : providerId === "codex" && !isCloud ? (

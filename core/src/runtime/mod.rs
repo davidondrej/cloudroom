@@ -660,7 +660,11 @@ impl Handle {
         }
         let file_identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
         // Read before the command does, so a login saved in between causes a restart, never a miss.
-        let login = matches!(kind, Kind::Claude).then(|| claude::login(config));
+        let login = match kind {
+            Kind::Claude => Some(claude::login(config)),
+            Kind::Antigravity => Some(antigravity::login(config)),
+            _ => None,
+        };
         let mcp_login = matches!(kind, Kind::Claude).then(|| claude::mcp_login(config));
         let (command, adapter, session_file, context_file): (_, Box<dyn Adapter>, _, _) = match kind
         {
@@ -887,10 +891,14 @@ impl Handle {
     pub(super) fn stderr_tail(&self) -> String {
         self.process.stderr_tail()
     }
-    /// A new Claude sign-in or API key was saved after this agent started.
+    /// A new Claude or Antigravity sign-in or API key was saved after this agent started.
     pub fn login_changed(&self, config: &Config) -> bool {
-        self.login
-            .is_some_and(|login| login != claude::login(config))
+        let current = match self.kind {
+            Kind::Claude => claude::login(config),
+            Kind::Antigravity => antigravity::login(config),
+            _ => return false,
+        };
+        self.login.is_some_and(|login| login != current)
     }
     /// A new cloud MCP sign-in was saved after this agent started.
     pub fn mcp_login_changed(&self, config: &Config) -> bool {
@@ -1536,6 +1544,8 @@ pub async fn wait_for_exit(pid: u32) -> io::Result<()> {
 
 /// Every plan-limit error says this, so a parent's notice can tell it from a crash.
 pub(crate) const PLAN_LIMIT: &str = "plan limit (not Cloudroom's).";
+/// Every rejected-login error says this, so the app offers sign-in instead of the provider's raw words.
+pub(crate) const LOGIN_REJECTED: &str = "login was rejected (not Cloudroom's).";
 /// Core resumes a limited thread at the reset only if it is this soon (provider-retry's rule).
 pub(crate) const RESUME_WITHIN_MS: u64 = 6 * 60 * 60 * 1000;
 

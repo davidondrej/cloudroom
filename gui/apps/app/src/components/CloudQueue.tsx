@@ -134,9 +134,15 @@ const share = (used: number, limit: number) => limit > 0 ? Math.min(used / limit
 /** When plan credits refill, all at once (ADR 20261108-142517). A paid plan's wait for that payment, charged during
  *  the day, so it's late only once the day is over. Older websites send none. */
 export function refillText(resetsAt: string | null | undefined, now = Date.now()) {
-  if (!resetsAt) return "Your credits refill every month.";
-  if (now >= Date.parse(resetsAt) + 86_400_000) return "Your credits refill once your next payment goes through.";
-  return `Your credits refill on ${new Date(resetsAt).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" })}.`;
+  const date = refillDate(resetsAt, now);
+  if (date) return `Your credits refill on ${date}.`;
+  return resetsAt ? "Your credits refill once your next payment goes through." : "Your credits refill every month.";
+}
+
+/** The refill day, like "Dec 24"; null when unknown or that payment is late. */
+export function refillDate(resetsAt: string | null | undefined, now = Date.now()) {
+  if (!resetsAt || now >= Date.parse(resetsAt) + 86_400_000) return null;
+  return new Date(resetsAt).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 }
 
 export function CreditsBar({ plan, limit, extra, extraTotal, className, planClassName, edgeClassName }: { plan: number; limit: number; extra: number; extraTotal: number; className: string; planClassName: string; edgeClassName: string }) {

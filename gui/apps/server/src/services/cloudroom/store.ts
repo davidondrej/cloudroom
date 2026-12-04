@@ -91,18 +91,15 @@ export function listThreadTransferProgress(db: DbQueryConnection, threadIds: rea
   return result;
 }
 
-/** The Cloud children here that run in another thread's sandbox (`--shared-sandbox`), not their own (#2089). */
-export function sharedSandboxChildren(db: DbQueryConnection, threadIds: readonly string[]): Set<string> {
-  const shared = new Set<string>();
+/** The model and effort each of these Cloud threads runs with. */
+export function cloudExecutions(db: DbQueryConnection, threadIds: readonly string[]): Map<string, { model: string; reasoningLevel: string }> {
+  const result = new Map<string, { model: string; reasoningLevel: string }>();
   for (let offset = 0; offset < threadIds.length; offset += TRANSFER_PROGRESS_BATCH_SIZE) {
-    for (const row of db.select({ threadId: cloudroomThreads.threadId, coreUrl: cloudroomThreads.coreUrl }).from(cloudroomThreads)
-      .where(and(inArray(cloudroomThreads.threadId, threadIds.slice(offset, offset + TRANSFER_PROGRESS_BATCH_SIZE)), like(cloudroomThreads.coreUrl, `${SANDBOX_PREFIX}%`))).all()) {
-      if (row.coreUrl !== SANDBOX_PREFIX + row.threadId) shared.add(row.threadId);
-    }
+    for (const { threadId, ...run } of db.select({ threadId: cloudroomThreads.threadId, model: cloudroomThreads.model, reasoningLevel: cloudroomThreads.reasoning }).from(cloudroomThreads)
+      .where(inArray(cloudroomThreads.threadId, threadIds.slice(offset, offset + TRANSFER_PROGRESS_BATCH_SIZE))).all()) result.set(threadId, run);
   }
-  return shared;
+  return result;
 }
-
 // The saved Git status can be large, and bindings are read every 1.5 s, so only lastGitStatus() reads it.
 const { lastGitStatus: _lastGitStatus, ...bindingColumns } = getTableColumns(cloudroomThreads);
 export type Binding = Omit<typeof cloudroomThreads.$inferSelect, "lastGitStatus">;

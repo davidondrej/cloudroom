@@ -2,6 +2,7 @@ import {
   PERSONAL_PROJECT_ID,
   threadListEntrySchema,
   type Thread,
+  type ThreadListEntry,
 } from "@cloudroom/domain";
 import {
   columnWidths,
@@ -49,33 +50,48 @@ export function printJsonLines(rows: readonly unknown[]): void {
 const MAX_TITLE_WIDTH = 60;
 
 export function printThreadTable(
-  threads: Thread[],
+  threads: ThreadListEntry[],
   projectNames: ReadonlyMap<string, string>,
 ): void {
-  // Older servers send no event time; their table stays as it was (#3294).
-  const columns = threads.some((thread) => thread.lastActivityAt != null)
-    ? 6
-    : 5;
+  // Older servers send no event time (#3294) and no model; their table stays as it was.
+  const hidden = [
+    threads.every((thread) => thread.lastActivityAt == null) && 5,
+    threads.every((thread) => thread.model == null) && 6,
+  ];
+  const keep = <T>(cells: T[]): T[] =>
+    cells.filter((_, i) => !hidden.includes(i));
   const rows = threads.map((thread) =>
-    [
+    keep([
       `@thread:${thread.id}`,
       truncateCell(formatThreadListTitle(thread), MAX_TITLE_WIDTH),
       formatThreadListProject(thread, projectNames),
       formatThreadListStatus(thread),
       formatAge(thread.updatedAt),
       thread.lastActivityAt == null ? "-" : formatAge(thread.lastActivityAt),
-    ].slice(0, columns),
+      formatThreadListModel(thread),
+    ]),
   );
   printBorderlessTable(
     {
-      head: ["ID", "Title", "Project", "Status", "Updated", "Activity"].slice(
-        0,
-        columns,
-      ),
-      colWidths: columnWidths(rows, [4, 5, 7, 12, 7, 8].slice(0, columns)),
+      head: keep([
+        "ID",
+        "Title",
+        "Project",
+        "Status",
+        "Updated",
+        "Activity",
+        "Model",
+      ]),
+      colWidths: columnWidths(rows, keep([4, 5, 7, 12, 7, 8, 5])),
     },
     rows,
   );
+}
+
+/** "claude-opus-5-5 (high)": the model and effort of the next turn, else the last one. */
+function formatThreadListModel(thread: ThreadListEntry): string {
+  const effort = thread.reasoningLevel ? ` (${thread.reasoningLevel})` : "";
+  return thread.model ? thread.model + effort : "-";
 }
 
 function formatThreadListTitle(thread: Thread): string {

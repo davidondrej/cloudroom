@@ -121,8 +121,9 @@ describe("@cloudroom/templates", () => {
       "Put generated executables in `/tmp` or the project.",
     );
     expect(local).not.toContain("/var/tmp");
-    // #2538: a quiet background wait can stop after 10 minutes (Metal), so agents set a wake instead.
-    expect(cloud).toContain("a quiet wait (polling, `sleep`, a Monitor) can stop after 10 minutes.");
+    // #2538 + 2026-12-03: quiet background waits stop after 10 minutes; CI waits use `room-cli wait ci`.
+    expect(cloud).toContain("a quiet wait (polling, `sleep`, a background watcher) stops after 10 minutes.");
+    expect(cloud).toContain("Wait for GitHub CI with `room-cli wait ci");
     expect(cloud).not.toContain("awake for 2 hours, then stop");
   });
 

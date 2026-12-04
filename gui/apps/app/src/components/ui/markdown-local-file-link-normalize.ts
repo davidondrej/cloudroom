@@ -4,553 +4,467 @@ import {
   type MarkdownAbsoluteLocalFileLinkRouting,
 } from "./markdown-local-file-link.js";
 
-interface MarkdownFence {
-  character: MarkdownFenceCharacter;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})\s*$/;
+const INDENTED_CODE_RE = /^(?: {4}|\t)/;
+const INLINE_SPACE_RE = /[ \t]/;
+const MALFORMED_QUOTE_CANDIDATE_RE = /[ \t]["']/;
+const MARKDOWN_ESCAPE_RE = /\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g;
+
+const TRUSTED_HOST: MarkdownAbsoluteLocalFileLinkRouting = {
+  kind: "trusted-host",
+};
+
+interface FenceState {
+  char: string;
   length: number;
 }
 
-interface LocalFileMarkdownLinkRepair {
+interface PayloadParts {
+  leading: string;
+  destination: string;
+  suffix: string;
+}
+
+interface LinkRepair {
   endIndex: number;
   replacement: string;
 }
 
-interface CountRepeatedCharacterArgs {
-  character: string;
-  startIndex: number;
-  value: string;
+interface BacktickRun {
+  start: number;
+  end: number;
+  maxLenAfter: number;
 }
 
-interface InlineLinkPayloadParts {
-  destination: string;
-  leadingWhitespace: string;
-  suffix: string;
+function isSpaceOrTab(code: number): boolean {
+  return code === 32 || code === 9;
 }
 
-interface InlineLinkDestinationEnds {
-  markdown: (number | null)[];
-  windows: (number | null)[];
-}
+// Track for each index on a line whether the most recent '[' before it was unescaped.
+function buildOpenBracketMask(line: string): Uint8Array {
+  const mask = new Uint8Array(line.length);
+  let hasOpen = 0;
+  let backslashes = 0;
 
-type MarkdownFenceCharacter = "`" | "~";
-
-const MARKDOWN_FENCE_PATTERN = /^( {0,3})(`{3,}|~{3,})/u;
-const MARKDOWN_INDENTED_CODE_PATTERN = /^(?: {4}|\t)/u;
-const MARKDOWN_LINK_DESTINATION_OPEN = "](";
-const MARKDOWN_WHITESPACE_PATTERN = /[ \t]/u;
-const MARKDOWN_ESCAPABLE_CHARACTER_PATTERN =
-  /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/u;
-const TRUSTED_HOST_ABSOLUTE_LINKS = {
-  kind: "trusted-host",
-} satisfies MarkdownAbsoluteLocalFileLinkRouting;
-
-function splitMarkdownLines(content: string): string[] {
-  const lines: string[] = [];
-  let startIndex = 0;
-
-  while (startIndex < content.length) {
-    const newlineIndex = content.indexOf("\n", startIndex);
-    if (newlineIndex === -1) {
-      lines.push(content.slice(startIndex));
-      return lines;
+  for (let i = 0; i < line.length; i += 1) {
+    mask[i] = hasOpen;
+    const code = line.charCodeAt(i);
+    if (code === 91) {
+      hasOpen = backslashes % 2 === 0 ? 1 : 0;
     }
-
-    lines.push(content.slice(startIndex, newlineIndex + 1));
-    startIndex = newlineIndex + 1;
+    backslashes = code === 92 ? backslashes + 1 : 0;
   }
 
-  return lines;
+  return mask;
 }
 
-function parseMarkdownFence(line: string): MarkdownFence | null {
-  const match = MARKDOWN_FENCE_PATTERN.exec(line);
-  const fenceMarker = match?.[2];
-  if (!fenceMarker) {
-    return null;
-  }
+// Index maximal backtick runs and each run's suffix-max closing run length so inline code-span
+// skipping runs in O(n) total time across the line with exact parity.
+function indexBacktickRuns(line: string): BacktickRun[] {
+  const runs: BacktickRun[] = [];
+  let i = 0;
 
-  const firstCharacter = fenceMarker[0];
-  if (firstCharacter !== "`" && firstCharacter !== "~") {
-    return null;
-  }
-
-  return {
-    character: firstCharacter,
-    length: fenceMarker.length,
-  };
-}
-
-function isMarkdownFenceClose(line: string, fence: MarkdownFence): boolean {
-  const trimmedLine = line.replace(/\r?\n$/u, "");
-  const leadingWhitespaceMatch = /^( {0,3})/u.exec(trimmedLine);
-  const markerStartIndex = leadingWhitespaceMatch?.[0].length ?? 0;
-  let markerLength = 0;
-
-  for (
-    let index = markerStartIndex;
-    index < trimmedLine.length && trimmedLine[index] === fence.character;
-    index += 1
-  ) {
-    markerLength += 1;
-  }
-
-  if (markerLength < fence.length) {
-    return false;
-  }
-
-  return trimmedLine.slice(markerStartIndex + markerLength).trim().length === 0;
-}
-
-function countRepeatedCharacter({
-  character,
-  startIndex,
-  value,
-}: CountRepeatedCharacterArgs): number {
-  let count = 0;
-
-  for (
-    let index = startIndex;
-    index < value.length && value[index] === character;
-    index += 1
-  ) {
-    count += 1;
-  }
-
-  return count;
-}
-
-function findCodeSpanEnd(value: string, openingIndex: number): number | null {
-  const markerLength = countRepeatedCharacter({
-    character: "`",
-    startIndex: openingIndex,
-    value,
-  });
-  const closingMarker = "`".repeat(markerLength);
-  const closingIndex = value.indexOf(
-    closingMarker,
-    openingIndex + markerLength,
-  );
-
-  return closingIndex === -1 ? null : closingIndex + markerLength;
-}
-
-function buildOpeningLabelBracketPrefixes(value: string): boolean[] {
-  const prefixes = Array<boolean>(value.length + 1).fill(false);
-  let hasOpeningLabelBracket = false;
-  let backslashCount = 0;
-
-  for (let index = 0; index < value.length; index += 1) {
-    prefixes[index] = hasOpeningLabelBracket;
-    const character = value[index];
-    if (character === "[") {
-      hasOpeningLabelBracket = backslashCount % 2 === 0;
-    }
-    backslashCount = character === "\\" ? backslashCount + 1 : 0;
-  }
-
-  prefixes[value.length] = hasOpeningLabelBracket;
-  return prefixes;
-}
-
-function buildInlineLinkDestinationEnds(
-  value: string,
-  backslashIsPathSeparator: boolean,
-): (number | null)[] {
-  const destinationEnds = Array<number | null>(value.length).fill(null);
-  const openingParentheses: number[] = [];
-
-  for (let index = 0; index < value.length; index += 1) {
-    const character = value[index];
-
-    if (character === "\n" || character === "\r") {
-      openingParentheses.length = 0;
+  while (i < line.length) {
+    if (line.charCodeAt(i) !== 96) {
+      i += 1;
       continue;
     }
+    const start = i;
+    while (i < line.length && line.charCodeAt(i) === 96) {
+      i += 1;
+    }
+    runs.push({ start, end: i, maxLenAfter: 0 });
+  }
 
-    if (
-      character === "\\" &&
-      index + 1 < value.length &&
-      !backslashIsPathSeparator
-    ) {
-      index += 1;
+  let suffixMax = 0;
+  for (let r = runs.length - 1; r >= 0; r -= 1) {
+    const run = runs[r];
+    if (run !== undefined) {
+      run.maxLenAfter = suffixMax;
+      suffixMax = Math.max(suffixMax, run.end - run.start);
+    }
+  }
+
+  return runs;
+}
+
+function buildParenCloseMap(
+  line: string,
+  treatBackslashAsPathSeparator: boolean,
+): Int32Array {
+  const closes = new Int32Array(line.length).fill(-1);
+  const stack: number[] = [];
+
+  for (let i = 0; i < line.length; i += 1) {
+    const code = line.charCodeAt(i);
+    if (code === 10 || code === 13) {
+      stack.length = 0;
       continue;
     }
-
-    if (character === "(") {
-      openingParentheses.push(index);
+    if (code === 92 && !treatBackslashAsPathSeparator && i + 1 < line.length) {
+      i += 1;
       continue;
     }
-
-    if (character === ")") {
-      const openingIndex = openingParentheses.pop();
-      if (openingIndex !== undefined) {
-        destinationEnds[openingIndex] = index;
+    if (code === 40) {
+      stack.push(i);
+    } else if (code === 41) {
+      const openIndex = stack.pop();
+      if (openIndex !== undefined) {
+        closes[openIndex] = i;
       }
     }
   }
 
-  return destinationEnds;
+  return closes;
 }
 
-function isMarkdownWhitespace(value: string | undefined): boolean {
-  return value === " " || value === "\t";
-}
-
-function trimMarkdownWhitespaceEnd(value: string): number {
-  let endIndex = value.length;
-  while (endIndex > 0 && isMarkdownWhitespace(value[endIndex - 1])) {
-    endIndex -= 1;
-  }
-  return endIndex;
-}
-
-function findMarkdownWhitespaceEnd(value: string): number {
-  let endIndex = 0;
-  while (endIndex < value.length && isMarkdownWhitespace(value[endIndex])) {
-    endIndex += 1;
-  }
-  return endIndex;
-}
-
-function isValidQuotedLinkTitle(value: string, quote: string): boolean {
-  if (value.length < 2 || value[0] !== quote) {
-    return false;
-  }
-
-  for (let index = 1; index < value.length; index += 1) {
-    const character = value[index];
-    if (character === "\\" && index + 1 < value.length) {
-      index += 1;
+function findQuotedTitleBoundary(
+  core: string,
+  quoteCode: number,
+): number | null {
+  let i = 0;
+  while (i < core.length - 1) {
+    if (
+      !isSpaceOrTab(core.charCodeAt(i)) ||
+      core.charCodeAt(i + 1) !== quoteCode
+    ) {
+      i += 1;
       continue;
     }
-    if (character === quote) {
-      return index === value.length - 1;
+    let j = i + 2;
+    while (j < core.length) {
+      const code = core.charCodeAt(j);
+      if (code === 92 && j + 1 < core.length) {
+        j += 2;
+        continue;
+      }
+      if (code === quoteCode) {
+        break;
+      }
+      j += 1;
     }
-  }
-
-  return false;
-}
-
-function isValidParenthesizedLinkTitle(value: string): boolean {
-  if (value.length < 2 || value[0] !== "(") {
-    return false;
-  }
-
-  let depth = 1;
-  for (let index = 1; index < value.length; index += 1) {
-    const character = value[index];
-    if (character === "\\" && index + 1 < value.length) {
-      index += 1;
-      continue;
+    if (j === core.length - 1) {
+      return i;
     }
-    if (character === "(") {
-      depth += 1;
-      continue;
-    }
-    if (character !== ")") {
-      continue;
-    }
-
-    depth -= 1;
-    if (depth === 0) {
-      return index === value.length - 1;
-    }
-  }
-
-  return false;
-}
-
-function isValidLinkTitle(value: string): boolean {
-  const delimiter = value[0];
-  if (delimiter === '"' || delimiter === "'") {
-    return isValidQuotedLinkTitle(value, delimiter);
-  }
-  return isValidParenthesizedLinkTitle(value);
-}
-
-function hasMalformedQuotedLinkTitleCandidate(value: string): boolean {
-  for (let index = 0; index < value.length - 1; index += 1) {
-    if (!isMarkdownWhitespace(value[index])) {
-      continue;
-    }
-
-    const titleStart = value[index + 1];
-    if (titleStart !== '"' && titleStart !== "'") {
-      continue;
-    }
-
-    if (!isValidQuotedLinkTitle(value.slice(index + 1), titleStart)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-function findInlineLinkTitleBoundary(value: string): number | null {
-  let titleBoundaryIndex: number | null = null;
-
-  for (let index = 0; index < value.length - 1; index += 1) {
-    if (!isMarkdownWhitespace(value[index])) {
-      continue;
-    }
-
-    const titleStart = value[index + 1];
-    if (titleStart !== '"' && titleStart !== "'" && titleStart !== "(") {
-      continue;
-    }
-
-    if (isValidLinkTitle(value.slice(index + 1))) {
-      titleBoundaryIndex = index;
-    }
-  }
-
-  return titleBoundaryIndex;
-}
-
-function splitInlineLinkPayload(value: string): InlineLinkPayloadParts | null {
-  const leadingWhitespaceEndIndex = findMarkdownWhitespaceEnd(value);
-  const trailingWhitespaceStartIndex = trimMarkdownWhitespaceEnd(value);
-  const leadingWhitespace = value.slice(0, leadingWhitespaceEndIndex);
-  const trailingWhitespace = value.slice(trailingWhitespaceStartIndex);
-  const core = value.slice(
-    leadingWhitespaceEndIndex,
-    trailingWhitespaceStartIndex,
-  );
-  const titleBoundaryIndex = findInlineLinkTitleBoundary(core);
-  if (titleBoundaryIndex === null) {
-    if (hasMalformedQuotedLinkTitleCandidate(core)) {
+    if (j >= core.length) {
       return null;
     }
+    // Every quote in (i + 1, j) was escaped, so no earlier unescaped title can start before j.
+    i = Math.max(i + 1, j - 1);
+  }
+  return null;
+}
 
-    return {
-      destination: core,
-      leadingWhitespace,
-      suffix: trailingWhitespace,
-    };
+function findParenthesizedTitleBoundary(core: string): number | null {
+  const stack: number[] = [];
+  let poppedAtEnd: number | undefined;
+
+  for (let i = 0; i < core.length; i += 1) {
+    const code = core.charCodeAt(i);
+    if (code === 92 && i + 1 < core.length) {
+      i += 1;
+      continue;
+    }
+    if (code === 40) {
+      stack.push(i);
+    } else if (code === 41) {
+      const openIndex = stack.pop();
+      if (i === core.length - 1) {
+        poppedAtEnd = openIndex;
+      }
+    }
+  }
+
+  if (
+    poppedAtEnd !== undefined &&
+    poppedAtEnd > 0 &&
+    isSpaceOrTab(core.charCodeAt(poppedAtEnd - 1))
+  ) {
+    return poppedAtEnd - 1;
+  }
+  return null;
+}
+
+function splitLinkPayload(raw: string): PayloadParts | null {
+  let start = 0;
+  while (start < raw.length && isSpaceOrTab(raw.charCodeAt(start))) {
+    start += 1;
+  }
+  let end = raw.length;
+  while (end > start && isSpaceOrTab(raw.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+
+  const leading = raw.slice(0, start);
+  const trailing = raw.slice(end);
+  const core = raw.slice(start, end);
+  if (core.length === 0) {
+    return { leading, destination: "", suffix: trailing };
+  }
+
+  const lastCode = core.charCodeAt(core.length - 1);
+  let titleBoundary: number | null = null;
+  if (lastCode === 34 || lastCode === 39) {
+    titleBoundary = findQuotedTitleBoundary(core, lastCode);
+  } else if (lastCode === 41) {
+    titleBoundary = findParenthesizedTitleBoundary(core);
+  }
+
+  if (titleBoundary === null) {
+    if (MALFORMED_QUOTE_CANDIDATE_RE.test(core)) {
+      return null;
+    }
+    return { leading, destination: core, suffix: trailing };
   }
 
   return {
-    destination: core.slice(0, titleBoundaryIndex),
-    leadingWhitespace,
-    suffix: `${core.slice(titleBoundaryIndex)}${trailingWhitespace}`,
+    leading,
+    destination: core.slice(0, titleBoundary),
+    suffix: `${core.slice(titleBoundary)}${trailing}`,
   };
 }
 
-function unescapeMarkdownEscapes(value: string): string {
-  let output = "";
-  let lastCopiedIndex = 0;
-
-  for (let index = 0; index < value.length - 1; index += 1) {
-    if (value[index] !== "\\") {
-      continue;
-    }
-
-    const escapedCharacter = value[index + 1] ?? "";
-    if (!MARKDOWN_ESCAPABLE_CHARACTER_PATTERN.test(escapedCharacter)) {
-      continue;
-    }
-
-    output += value.slice(lastCopiedIndex, index);
-    output += escapedCharacter;
-    lastCopiedIndex = index + 2;
-    index += 1;
-  }
-
-  return lastCopiedIndex === 0 ? value : output + value.slice(lastCopiedIndex);
-}
-
-function isLocalFileMarkdownDestination(destination: string): boolean {
-  return destination.startsWith("/") || destination.startsWith("file://");
-}
-
-function buildAngleBracketWindowsLinkRepair(
-  value: string,
-  openingIndex: number,
-): LocalFileMarkdownLinkRepair | null {
-  const closingIndex = value.indexOf(">", openingIndex + 1);
-  if (closingIndex === -1) {
-    return null;
-  }
-  const destination = value.slice(openingIndex + 1, closingIndex);
-  if (
-    !isWindowsDriveLocalFilePath(destination) ||
-    !destination.includes("\\") ||
-    destination.includes("<")
-  ) {
-    return null;
-  }
-  const windowsDestination = destination.replaceAll("\\", "/");
-  if (
-    !parseLocalFileHref({
-      absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
-      folders: true,
-      href: windowsDestination,
-    })
-  ) {
-    return null;
-  }
-  return {
-    endIndex: closingIndex + 1,
-    replacement: `<${windowsDestination}>`,
-  };
-}
-
-function buildLocalFileMarkdownLinkRepair(
-  value: string,
-  closingBracketIndex: number,
-  destinationEnds: InlineLinkDestinationEnds,
-  openingLabelBracketPrefixes: boolean[],
-): LocalFileMarkdownLinkRepair | null {
-  if (
-    value.slice(
-      closingBracketIndex,
-      closingBracketIndex + MARKDOWN_LINK_DESTINATION_OPEN.length,
-    ) !== MARKDOWN_LINK_DESTINATION_OPEN ||
-    !openingLabelBracketPrefixes[closingBracketIndex]
-  ) {
-    return null;
-  }
-
-  const destinationStartIndex =
-    closingBracketIndex + MARKDOWN_LINK_DESTINATION_OPEN.length;
-  if (value[destinationStartIndex] === "<") {
-    return buildAngleBracketWindowsLinkRepair(value, destinationStartIndex);
-  }
-
-  const destinationStart = value.slice(destinationStartIndex);
-  const backslashIsPathSeparator = isWindowsDriveLocalFilePath(
-    destinationStart.slice(findMarkdownWhitespaceEnd(destinationStart)),
-  );
-  const destinationEndIndex =
-    (backslashIsPathSeparator
-      ? destinationEnds.windows
-      : destinationEnds.markdown)[destinationStartIndex - 1] ?? null;
-  if (destinationEndIndex === null) {
-    return null;
-  }
-
-  const payload = splitInlineLinkPayload(
-    value.slice(destinationStartIndex, destinationEndIndex),
-  );
+function repairBareDestination(raw: string): string | null {
+  const payload = splitLinkPayload(raw);
   if (payload === null) {
     return null;
   }
 
   if (isWindowsDriveLocalFilePath(payload.destination)) {
-    const windowsDestination = payload.destination.replaceAll("\\", "/");
+    const normalized = payload.destination.replaceAll("\\", "/");
     if (
-      windowsDestination.includes("<") ||
-      windowsDestination.includes(">") ||
-      !parseLocalFileHref({
-        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+      normalized.includes("<") ||
+      normalized.includes(">") ||
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST,
         folders: true,
-        href: windowsDestination,
-      })
+        href: normalized,
+      }) === null
+    ) {
+      return null;
+    }
+    return `${payload.leading}<${normalized}>${payload.suffix}`;
+  }
+
+  const destination = payload.destination.replace(MARKDOWN_ESCAPE_RE, "$1");
+  if (
+    !INLINE_SPACE_RE.test(destination) ||
+    destination.includes("<") ||
+    destination.includes(">") ||
+    (!destination.startsWith("/") && !destination.startsWith("file://")) ||
+    parseLocalFileHref({
+      absoluteLinks: TRUSTED_HOST,
+      href: destination,
+    }) === null
+  ) {
+    return null;
+  }
+  return `${payload.leading}<${destination}>${payload.suffix}`;
+}
+
+function repairLine(line: string): string {
+  if (!line.includes("](")) {
+    return line;
+  }
+
+  const openBracketMask = buildOpenBracketMask(line);
+  const backtickRuns = line.includes("`") ? indexBacktickRuns(line) : null;
+  let backtickRunIndex = 0;
+  let cachedCloseAngle = -2;
+  let cachedOpenAngle = -2;
+  let markdownParenCloses: Int32Array | null = null;
+  let windowsParenCloses: Int32Array | null = null;
+
+  const getParenClose = (
+    openParenIndex: number,
+    isWindows: boolean,
+  ): number => {
+    if (isWindows) {
+      windowsParenCloses ??= buildParenCloseMap(line, true);
+      return windowsParenCloses[openParenIndex] ?? -1;
+    }
+    markdownParenCloses ??= buildParenCloseMap(line, false);
+    return markdownParenCloses[openParenIndex] ?? -1;
+  };
+
+  const tryRepairAngleBracketWindows = (
+    openAngleIndex: number,
+  ): LinkRepair | null => {
+    if (cachedCloseAngle === -1) {
+      return null;
+    }
+    if (cachedCloseAngle <= openAngleIndex) {
+      cachedCloseAngle = line.indexOf(">", openAngleIndex + 1);
+      if (cachedCloseAngle === -1) {
+        return null;
+      }
+    }
+    if (
+      !isWindowsDriveLocalFilePath(
+        line.slice(openAngleIndex + 1, openAngleIndex + 4),
+      )
+    ) {
+      return null;
+    }
+    if (cachedOpenAngle !== -1 && cachedOpenAngle <= openAngleIndex) {
+      cachedOpenAngle = line.indexOf("<", openAngleIndex + 1);
+    }
+    if (cachedOpenAngle !== -1 && cachedOpenAngle < cachedCloseAngle) {
+      return null;
+    }
+    const rawDest = line.slice(openAngleIndex + 1, cachedCloseAngle);
+    if (!rawDest.includes("\\")) {
+      return null;
+    }
+    const normalized = rawDest.replaceAll("\\", "/");
+    if (
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST,
+        folders: true,
+        href: normalized,
+      }) === null
     ) {
       return null;
     }
     return {
-      endIndex: destinationEndIndex,
-      replacement: `${payload.leadingWhitespace}<${windowsDestination}>${payload.suffix}`,
+      endIndex: cachedCloseAngle + 1,
+      replacement: `<${normalized}>`,
     };
-  }
-
-  const destination = unescapeMarkdownEscapes(payload.destination);
-  if (
-    !MARKDOWN_WHITESPACE_PATTERN.test(destination) ||
-    destination.includes("<") ||
-    destination.includes(">") ||
-    !isLocalFileMarkdownDestination(destination) ||
-    !parseLocalFileHref({
-      absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
-      href: destination,
-    })
-  ) {
-    return null;
-  }
-
-  return {
-    endIndex: destinationEndIndex,
-    replacement: `${payload.leadingWhitespace}<${destination}>${payload.suffix}`,
   };
-}
 
-function normalizeLocalFileMarkdownLinksInLine(line: string): string {
-  let output = "";
-  let lastCopiedIndex = 0;
-  let index = 0;
-  const destinationEnds = {
-    markdown: buildInlineLinkDestinationEnds(line, false),
-    windows: buildInlineLinkDestinationEnds(line, true),
-  };
-  const openingLabelBracketPrefixes = buildOpeningLabelBracketPrefixes(line);
+  let out = "";
+  let copiedTo = 0;
+  let i = 0;
 
-  while (index < line.length) {
-    if (line[index] === "`") {
-      const codeSpanEndIndex = findCodeSpanEnd(line, index);
-      index = codeSpanEndIndex ?? index + 1;
-      continue;
+  while (i < line.length) {
+    const code = line.charCodeAt(i);
+
+    if (code === 96 && backtickRuns !== null) {
+      while (backtickRunIndex < backtickRuns.length) {
+        const current = backtickRuns[backtickRunIndex];
+        if (current === undefined || current.end > i) {
+          break;
+        }
+        backtickRunIndex += 1;
+      }
+      const run = backtickRuns[backtickRunIndex];
+      if (run !== undefined) {
+        const matchLen = Math.min(run.end - i, run.maxLenAfter);
+        if (matchLen === 0) {
+          i = run.end;
+        } else {
+          for (let q = backtickRunIndex + 1; q < backtickRuns.length; q += 1) {
+            const candidate = backtickRuns[q];
+            if (
+              candidate !== undefined &&
+              candidate.end - candidate.start >= matchLen
+            ) {
+              i = candidate.start + matchLen;
+              backtickRunIndex = q;
+              break;
+            }
+          }
+        }
+        continue;
+      }
     }
 
-    const repair = buildLocalFileMarkdownLinkRepair(
-      line,
-      index,
-      destinationEnds,
-      openingLabelBracketPrefixes,
-    );
-    if (!repair) {
-      index += 1;
-      continue;
+    if (
+      code === 93 &&
+      openBracketMask[i] === 1 &&
+      line.charCodeAt(i + 1) === 40
+    ) {
+      const destStart = i + 2;
+      let repair: LinkRepair | null = null;
+
+      if (line.charCodeAt(destStart) === 60) {
+        repair = tryRepairAngleBracketWindows(destStart);
+      } else {
+        let firstNonSpace = destStart;
+        while (
+          firstNonSpace < line.length &&
+          isSpaceOrTab(line.charCodeAt(firstNonSpace))
+        ) {
+          firstNonSpace += 1;
+        }
+        const isWindows = isWindowsDriveLocalFilePath(
+          line.slice(firstNonSpace, firstNonSpace + 3),
+        );
+        const maybeLocal =
+          isWindows ||
+          line.startsWith("/", firstNonSpace) ||
+          line.startsWith("\\/", firstNonSpace) ||
+          line.startsWith("file", firstNonSpace);
+        const destEnd = maybeLocal
+          ? getParenClose(destStart - 1, isWindows)
+          : -1;
+        if (destEnd !== -1) {
+          const replacement = repairBareDestination(
+            line.slice(destStart, destEnd),
+          );
+          if (replacement !== null) {
+            repair = { endIndex: destEnd, replacement };
+          }
+        }
+      }
+
+      if (repair !== null) {
+        out += line.slice(copiedTo, destStart);
+        out += repair.replacement;
+        copiedTo = repair.endIndex;
+        i = repair.endIndex;
+        continue;
+      }
     }
 
-    output += line.slice(
-      lastCopiedIndex,
-      index + MARKDOWN_LINK_DESTINATION_OPEN.length,
-    );
-    output += repair.replacement;
-    lastCopiedIndex = repair.endIndex;
-    index = repair.endIndex;
+    i += 1;
   }
 
-  if (lastCopiedIndex === 0) {
-    return line;
-  }
-
-  return output + line.slice(lastCopiedIndex);
+  return copiedTo === 0 ? line : out + line.slice(copiedTo);
 }
 
 export function normalizeLocalFileMarkdownLinks(content: string): string {
-  if (!content.includes(MARKDOWN_LINK_DESTINATION_OPEN)) {
+  if (!content.includes("](")) {
     return content;
   }
 
-  const lines = splitMarkdownLines(content);
-  let fence: MarkdownFence | null = null;
-  let normalizedContent = "";
+  let fence: FenceState | null = null;
+  let out = "";
+  let copiedTo = 0;
+  let lineStart = 0;
 
-  for (const line of lines) {
-    if (fence) {
-      normalizedContent += line;
-      if (isMarkdownFenceClose(line, fence)) {
+  while (lineStart < content.length) {
+    const newlineIndex = content.indexOf("\n", lineStart);
+    const lineEnd = newlineIndex === -1 ? content.length : newlineIndex + 1;
+    const line = content.slice(lineStart, lineEnd);
+
+    if (fence !== null) {
+      const closeMatch = FENCE_CLOSE_RE.exec(line);
+      if (
+        closeMatch?.[1] &&
+        closeMatch[1][0] === fence.char &&
+        closeMatch[1].length >= fence.length
+      ) {
         fence = null;
       }
-      continue;
+    } else {
+      const openMatch = FENCE_OPEN_RE.exec(line);
+      const fenceMarker = openMatch?.[1];
+      if (fenceMarker !== undefined) {
+        fence = { char: fenceMarker.charAt(0), length: fenceMarker.length };
+      } else if (!INDENTED_CODE_RE.test(line)) {
+        const repaired = repairLine(line);
+        if (repaired !== line) {
+          out += content.slice(copiedTo, lineStart);
+          out += repaired;
+          copiedTo = lineEnd;
+        }
+      }
     }
 
-    const openingFence = parseMarkdownFence(line);
-    if (openingFence) {
-      normalizedContent += line;
-      fence = openingFence;
-      continue;
-    }
-
-    if (MARKDOWN_INDENTED_CODE_PATTERN.test(line)) {
-      normalizedContent += line;
-      continue;
-    }
-
-    normalizedContent += normalizeLocalFileMarkdownLinksInLine(line);
+    lineStart = lineEnd;
   }
 
-  return normalizedContent;
+  return copiedTo === 0 ? content : out + content.slice(copiedTo);
 }

@@ -310,11 +310,15 @@ export function ClaudeInlineSignIn({
   onContinue,
   continuing = false,
   fresh = false,
+  rejected = false,
 }: {
   target: ClaudeConnectionTarget;
   onContinue?: () => void;
   continuing?: boolean;
   fresh?: boolean;
+  /** Claude rejected a login that still reads as connected (Cloud only knows one is saved): sign-in leads, and
+   *  nothing continues by itself here, since "connected" proves no new login. Core continues the thread when one lands. */
+  rejected?: boolean;
 }) {
   const {
     auth,
@@ -334,9 +338,9 @@ export function ClaudeInlineSignIn({
     if (auth.data && !connected) sawSignedOut.current = true;
     else if (connected && sawSignedOut.current) {
       sawSignedOut.current = false;
-      onContinue?.();
+      if (!rejected) onContinue?.();
     }
-  }, [auth.data, connected, onContinue]);
+  }, [auth.data, connected, onContinue, rejected]);
 
   return (
     <div className="flex flex-col gap-2">
@@ -346,7 +350,8 @@ export function ClaudeInlineSignIn({
             <Button
               type="button"
               size="sm"
-              variant="outline"
+              variant={rejected ? "ghost" : "outline"}
+              className={rejected ? "order-last text-muted-foreground" : undefined}
               disabled={continuing}
               onClick={onContinue}
             >
@@ -357,13 +362,14 @@ export function ClaudeInlineSignIn({
           <Button
             type="button"
             size="sm"
-            variant="ghost"
-            className="text-muted-foreground"
+            variant={rejected ? "outline" : "ghost"}
+            className={rejected ? undefined : "text-muted-foreground"}
             disabled={action.isPending}
             onClick={() => action.mutate({ kind: "login", force: true })}
           >
             {action.isPending ? "Opening sign-in…" : "Sign in again"}
           </Button>
+          {rejected && target.target === "cloud" ? <ClaudeApiKeyForm inline /> : null}
         </div>
       ) : state === "waiting" && auth.data?.installing_since ? (
         <div className="flex flex-col gap-2">

@@ -1047,15 +1047,24 @@ impl Adapter for Protocol {
                 }
                 let silent = stop == Some("end_turn") && !self.replied;
                 // Antigravity ends a turn its quota stopped like any other, with the notice as its reply (#2598).
-                let quota = (self.flavor.harness == "antigravity"
+                let agy_notice = self.flavor.harness == "antigravity"
                     && stop == Some("end_turn")
-                    && self.outputs == 1)
-                    .then(|| {
-                        super::antigravity::quota_error(&state.last_text).or_else(|| {
-                            super::antigravity::verify_error(&state.last_text, &self.home)
-                        })
-                    })
+                    && self.outputs == 1;
+                let agy_quota = agy_notice
+                    .then(|| super::antigravity::quota_error(&state.last_text))
                     .flatten();
+                let quota = agy_quota.clone().or_else(|| {
+                    agy_notice
+                        .then(|| super::antigravity::verify_error(&state.last_text))
+                        .flatten()
+                });
+                if agy_quota.is_some() {
+                    let mut limited = super::plan_limited("antigravity", None);
+                    if let Event::Record { data, .. } = &mut limited {
+                        data["model_only"] = json!(true);
+                    }
+                    events.push(limited);
+                }
                 let status = match stop {
                     _ if (silent && self.flavor.empty_turn.is_some()) || quota.is_some() => {
                         "failed"

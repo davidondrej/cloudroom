@@ -53,6 +53,7 @@ import {
 import {
   cloudPausedError,
   hasMacCodexLogin,
+  macCursorLogin,
   SANDBOX_PREFIX,
   SandboxAsleep,
   SandboxDirectory,
@@ -212,7 +213,11 @@ export class CloudRuntime implements SyncHost {
     this.sandboxes.skipLogins = async () => {
       const markers = await loginMarkers(host.deps);
       // Disconnect signed these CLIs out, so a login on this Mac now is a new sign-in (ADR 0327).
-      const signedInAgain = { codex: hasMacCodexLogin, claude: async () => await macClaudeSignedIn() === true };
+      const signedInAgain = {
+        codex: hasMacCodexLogin,
+        claude: async () => await macClaudeSignedIn() === true,
+        cursor: async () => (await macCursorLogin()) !== null,
+      };
       for (const [name, signedIn] of Object.entries(signedInAgain)) {
         if (markers[name] === "signed-out" && await signedIn()) {
           await markLogin(host.deps, name, null);

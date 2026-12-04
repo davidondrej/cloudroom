@@ -68,6 +68,15 @@ export function isPlanLimitReply(text: string): boolean {
   return /^\s*⚠?\s*(?:Individual|Third-party) quota reached\b/u.test(text);
 }
 
+/**
+ * Antigravity's turn error for Google's account check: exactly the notice, or the notice and Google's link (the
+ * bridge's `antigravityVerifyError`). Null for any other error; "" when it has no link.
+ */
+export function googleVerifyLink(title: string, detail: string | null): string | null {
+  const match = /^Verification Required(?:\n(https:\/\/accounts\.google\.com\/\S+))?\s*$/u.exec(detail ?? title);
+  return match ? (match[1] ?? "") : null;
+}
+
 export const OUTAGE_TITLE = "Google is having an outage";
 /** One line per retry: "⚠ API error (attempt 1): UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server". */
 const NO_CAPACITY_LINE_RE =
@@ -99,6 +108,8 @@ const CORE_PLAN_LIMIT = "plan limit (not Cloudroom's).";
 /** How Core's error for Antigravity's quota notice starts (core/src/runtime/antigravity.rs `QUOTA_USED_UP`, #2598). */
 export const ANTIGRAVITY_QUOTA_USED_UP =
   "Antigravity's quota is used up (not Cloudroom's).";
+/** How Core marks a login the agent rejected mid-thread (core/src/runtime/mod.rs `LOGIN_REJECTED`). */
+const CORE_LOGIN_REJECTED = "login was rejected (not Cloudroom's).";
 /** Claude/Codex plan-limit text when an older Core or saved history missed the wrapper ("You've hit your Fable limit · resets …"). */
 const PROVIDER_PLAN_LIMIT_RE =
   /\bYou['’]ve (?:hit|reached) your (?:\S+\s+){0,4}limit\b/iu;
@@ -398,6 +409,10 @@ export function buildErrorRow(
       } else if (event.type === "provider/error") {
         title = rawDetail ?? rawMessage;
         detail = null;
+      } else if (rawMessage.includes(CORE_LOGIN_REJECTED)) {
+        // The sign-in row (AuthFailureRow), with the agent's own words under it.
+        title = PROVIDER_AUTH_FAILED_TITLE;
+        detail = rawMessage.replace(/^.*?said: /su, "");
       } else {
         title = rawMessage;
         detail = detailBeyondTitle(rawDetail, rawMessage);

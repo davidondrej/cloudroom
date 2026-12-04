@@ -240,6 +240,9 @@ pub struct Session {
     // The latest turn stopped on a subscription usage limit.
     #[serde(skip)]
     usage_limited: bool,
+    // Claude rejected the login on its latest reply: a new login continues the thread, as after a usage limit.
+    #[serde(skip)]
+    login_rejected: bool,
     // The user switched accounts while this turn ran on the old login: if the limit stops it, it continues on the
     // new one at once (ADR 20261107-082836).
     #[serde(skip)]
@@ -3444,7 +3447,7 @@ impl Manager {
         let replaced = session.switched_mid_turn
             || (turn_ended
                 && (session.handle.as_ref()).is_some_and(|h| h.login_changed(&self.config)));
-        if replaced && session.usage_limited && session.can_resume() {
+        if replaced && (session.usage_limited || session.login_rejected) && session.can_resume() {
             let queued = session.has_work();
             local.sessions.get_mut(id).unwrap().switched_mid_turn = false;
             let _ = local.append(id, "state", json!({"state":SessionState::Idle}), None);
@@ -3930,6 +3933,7 @@ impl Manager {
             runtime::Event::Authentication { accepted } => {
                 if local.sessions[id].harness == runtime::Kind::Claude {
                     self.claude_auth.request(accepted, &self.observability);
+                    local.sessions.get_mut(id).unwrap().login_rejected = !accepted;
                 }
             }
             runtime::Event::ChildRequest(child) => {

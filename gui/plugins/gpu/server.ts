@@ -4,7 +4,7 @@ import { constants as fsConstants } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { isAgentProtectedPath } from "@cloudroom/domain";
+import { foldFileName, isAgentProtectedPath } from "@cloudroom/domain";
 import type { RoomPluginApi, PluginCliContext, PluginCliResult } from "@cloudroom/plugin-sdk";
 import { replySchema } from "./contract.js";
 
@@ -257,9 +257,10 @@ async function linkTarget(path: string): Promise<string | null> {
 }
 
 /**
- * The places inside the thread's folder that hold settings under another name: its Git folders, and the targets of
- * settings that are symlinks, at its top level (a `.claude` or `.bashrc` link) and just inside its settings and Git
- * folders (`.git/hooks -> ../githooks`). Claude Code's sandbox protects those targets too.
+ * The places inside the thread's folder that hold settings: its top-level settings themselves, so the merge knows them
+ * by identity under any spelling; its Git folders under any name; and the targets of settings that are symlinks, at
+ * its top level (a `.claude` or `.bashrc` link) and just inside its settings and Git folders (`.git/hooks -> ../githooks`).
+ * Claude Code's sandbox protects those targets too.
  */
 async function settingsPlaces(rootReal: string): Promise<string[]> {
   const gitDirs = await checkoutGitDirs(rootReal);
@@ -271,6 +272,7 @@ async function settingsPlaces(rootReal: string): Promise<string[]> {
   };
   for (const name of await readdir(rootReal)) {
     if (!isAgentProtectedPath(name)) continue;
+    places.push(join(rootReal, name));
     await follow(join(rootReal, name));
     const real = await realpath(join(rootReal, name)).catch(() => null);
     if (real !== null && (await lstat(real).catch(() => null))?.isDirectory()) folders.add(real);
@@ -631,11 +633,13 @@ async function download(dir: string, url: string, cwd: string, dataDir: string |
     return [];
   }
   const settings = await settingsPlaces(rootReal);
-  // Any case, as macOS and Windows match names.
-  const fold = (path: string) => path.normalize("NFC").toLowerCase();
-  const foldedSettings = settings.map(fold);
-  const isSettings = (rel: string) =>
-    isAgentProtectedPath(rel) || foldedSettings.some((place) => isWithinDir(place, fold(join(rootReal, rel))));
+  // Names below the thread's folder in any spelling the file system treats as the same (foldFileName).
+  const foldNames = (rel: string) => rel.split(/[\\/]+/u).filter(Boolean).map(foldFileName);
+  const settingsNames = settings.map((place) => foldNames(relative(rootReal, place)));
+  const isSettings = (rel: string) => {
+    const names = foldNames(rel);
+    return isAgentProtectedPath(rel) || settingsNames.some((place) => place.every((name, at) => names[at] === name));
+  };
   const destRel = relative(rootReal, targetDir);
   if (isSettings(destRel)) {
     throw new Error(`Directory "${dir}" is part of the ${SETTINGS} this thread may not write. Pick another folder, or switch this thread to Full Access.`);

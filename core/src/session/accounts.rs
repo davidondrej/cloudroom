@@ -142,6 +142,7 @@ impl Session {
             runtime::Kind::Claude => "Claude ",
             runtime::Kind::Codex => "Codex ",
             runtime::Kind::Cursor => "Cursor ",
+            runtime::Kind::Antigravity => "Antigravity ",
             _ => "",
         };
         format!("Resume after {provider}plan limit · {}", self.session_id)
@@ -320,8 +321,14 @@ impl Manager {
         self.continue_limited(&[runtime::Kind::Cursor])
     }
 
-    /// Send "keep working" to these harnesses' sessions stopped by a usage limit. Turns still running on the old login
-    /// continue too, once the limit stops them (`advance`).
+    /// The website wrote a new Antigravity login: continue quota-stopped Antigravity work on the new login.
+    pub fn antigravity_switched(self: &Arc<Self>) -> Vec<String> {
+        self.invalidate_catalog(runtime::Kind::Antigravity);
+        self.continue_limited(&[runtime::Kind::Antigravity])
+    }
+
+    /// Send "keep working" to these harnesses' sessions stopped by a usage limit or a rejected login. Turns still
+    /// running on the old login continue too, once it stops them (`advance`).
     fn continue_limited(self: &Arc<Self>, harnesses: &[runtime::Kind]) -> Vec<String> {
         if self.is_stopping() || self.storage.blocks() {
             return Vec::new();
@@ -336,7 +343,7 @@ impl Manager {
             .sessions
             .values()
             .filter(|s| {
-                s.usage_limited
+                (s.usage_limited || s.login_rejected)
                     && !s.archived
                     && harnesses.contains(&s.harness)
                     // Awake and idle, going to sleep (the app's switch asks for it), or asleep.
@@ -1090,6 +1097,75 @@ mod tests {
             !local.sessions["a"]
                 .resume_accepts("auto_aaaa1111_1792500000", &json!({"text":"keep working"}))
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn antigravity_switched_resumes_limited_sessions() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-agy-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: runtime::Kind::Antigravity,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let manager = Manager::open(config).unwrap();
+        {
+            let mut local = manager.local.lock().unwrap();
+            let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"antigravity"}});
+            local.append("a", "receipt", start, None).unwrap();
+            local
+                .append(
+                    "a",
+                    "native_identity",
+                    json!({"id":"n1","path":"/n1.jsonl"}),
+                    None,
+                )
+                .unwrap();
+            local
+                .append("a", "state", json!({"state":"sleeping"}), None)
+                .unwrap();
+            local
+                .append("a", "usage_limited", json!({"harness":"antigravity"}), None)
+                .unwrap();
+            assert_eq!(
+                local.sessions["a"].resume_name(),
+                "Resume after Antigravity plan limit · a"
+            );
+        }
+        assert_eq!(manager.antigravity_switched(), vec!["a".to_string()]);
+        // A session whose login Claude rejected continues the same way once a new Claude login is saved.
+        {
+            let mut local = manager.local.lock().unwrap();
+            let start = json!({"request_id":"s2","command":"start","state":"completed","input":{"harness":"claude-code"}});
+            local.append("b", "receipt", start, None).unwrap();
+            let native = json!({"id":"n2","path":"/n2.jsonl"});
+            local.append("b", "native_identity", native, None).unwrap();
+            let sleeping = json!({"state":"sleeping"});
+            local.append("b", "state", sleeping, None).unwrap();
+        }
+        assert!(manager.claude_switched().is_empty());
+        manager
+            .local
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut("b")
+            .unwrap()
+            .login_rejected = true;
+        assert_eq!(manager.claude_switched(), vec!["b".to_string()]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

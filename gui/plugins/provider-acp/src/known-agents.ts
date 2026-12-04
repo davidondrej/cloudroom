@@ -276,7 +276,7 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     id: "acp-hermes-agent",
     displayName: "Hermes Agent",
     icon: declaredIcon("hermes-agent"),
-    signInCommand: "hermes login",
+    signInCommand: "hermes model",
     installUrl: "https://hermes-agent.nousresearch.com",
     installer: {
       scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",

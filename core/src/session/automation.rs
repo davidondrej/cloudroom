@@ -20,6 +20,7 @@ use std::{io, sync::Arc};
 
 const USAGE: &str = "room-cli loop create --name NAME --prompt TEXT|--prompt-file PATH (--cron 'MIN HOUR DAY MONTH WEEKDAY' [--timezone ZONE] | --at ISO_TIME | --in 30m | --webhook) [--new-thread|--same-thread] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]] [--backoff [--max-interval 24h]] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--priority 1-4] [--secrets KEY,.env|none|all] [--parent THREAD|none]
 room-cli wake WHEN \"PROMPT\"   A timer or reminder: wakes this thread once, in 5m/2h/1d or at an ISO time, within about a minute
+room-cli wait ci [--pr NUM|URL] [--sha SHA] [--repo OWNER/REPO] [--timeout 2h] [--no-ci-timeout 15m] [\"PROMPT\"]   Wait for GitHub CI while this sandbox sleeps; wakes this thread once CI settles, fails, times out, or never starts
 room-cli loop list
 room-cli loop update ID [--name NAME] [--priority 1-4] [--prompt TEXT] [--cron EXPR [--timezone ZONE] | --at ISO_TIME | --in 30m] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]|--no-if-changed] [--backoff [--max-interval 24h]|--no-backoff] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--secrets KEY,.env|none|all] [--parent THREAD|none]
 room-cli loop pause|resume|run|delete|hook ID
@@ -98,6 +99,17 @@ pub struct Body {
     max_interval: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next: Option<String>,
+    // `wait ci`: control-plane GitHub CI wait while the sandbox sleeps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_ci_timeout: Option<String>,
 }
 
 /// Preserves explicit JSON `null` as `Some(Value::Null)` so `--no-if-changed`/`--no-backoff` survive round-trip.
@@ -364,6 +376,44 @@ fn check(input: &Body) -> Result<(), Failure> {
     {
         return bad("Use --max-interval with a duration like 12h or 24h");
     }
+    if input.action == "wait_ci" {
+        if input
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.trim().is_empty() || r.len() > 200)
+        {
+            return bad("Invalid --repo");
+        }
+        if input
+            .pr
+            .as_ref()
+            .is_some_and(|p| p.trim().is_empty() || p.len() > 300)
+        {
+            return bad("Invalid --pr");
+        }
+        if input
+            .sha
+            .as_ref()
+            .is_some_and(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return bad("Invalid --sha: pass a 40-character commit SHA");
+        }
+        if input
+            .timeout
+            .as_ref()
+            .is_some_and(|t| t.trim().is_empty() || t.len() > 32)
+        {
+            return bad("Invalid --timeout: use a duration like 30m or 2h");
+        }
+        if input
+            .no_ci_timeout
+            .as_ref()
+            .is_some_and(|t| t.trim().is_empty() || t.len() > 32)
+        {
+            return bad("Invalid --no-ci-timeout: use a duration like 15m");
+        }
+        return Ok(());
+    }
     if input.action == "report" {
         let text = |t: Option<&String>, max: usize| {
             t.is_some_and(|t| !t.trim().is_empty() && t.trim().chars().count() <= max)
@@ -477,6 +527,90 @@ fn delay(value: &str) -> Option<String> {
 }
 
 const WAKE_USAGE: &str = "room-cli wake WHEN \"PROMPT\"   Wake this thread once with a prompt: a timer or a reminder. WHEN is a delay like 5m, 2h, 1d, or an ISO time. Cloudroom checks once a minute, so it fires within about a minute of then.";
+const WAIT_USAGE: &str = "room-cli wait ci [--pr NUM|URL] [--sha SHA] [--repo OWNER/REPO] [--timeout 2h] [--no-ci-timeout 15m] [\"PROMPT\"]   Watch GitHub CI from Cloudroom while this sandbox sleeps. Auto-detects repo and HEAD commit from Git when omitted, then wakes this thread once CI passes, fails, times out, moves, or never starts.";
+
+fn git_stdout(args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn wait_ci_body(args: &[String]) -> Result<Value, String> {
+    let mut body = json!({"action": "wait_ci"});
+    let mut i = 0;
+    let mut prompt_words: Vec<&str> = Vec::new();
+    let mut has_repo = false;
+    let mut has_pr_url = false;
+    let mut has_pr = false;
+    let mut has_sha = false;
+    while i < args.len() {
+        let word = args[i].as_str();
+        if word == "--json" {
+            i += 1;
+            continue;
+        }
+        let take = |name: &str, idx: &mut usize| -> Result<&str, String> {
+            *idx += 1;
+            args.get(*idx)
+                .map(String::as_str)
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        match word {
+            "--repo" => {
+                body["repo"] = json!(take("--repo", &mut i)?);
+                has_repo = true;
+            }
+            "--pr" => {
+                let value = take("--pr", &mut i)?;
+                has_pr = true;
+                if value.contains("github.com/") {
+                    has_pr_url = true;
+                }
+                body["pr"] = json!(value);
+            }
+            "--sha" => {
+                body["sha"] = json!(take("--sha", &mut i)?);
+                has_sha = true;
+            }
+            "--timeout" => {
+                body["timeout"] = json!(take("--timeout", &mut i)?);
+            }
+            "--no-ci-timeout" => {
+                body["no_ci_timeout"] = json!(take("--no-ci-timeout", &mut i)?);
+            }
+            "--prompt" => {
+                body["prompt"] = json!(take("--prompt", &mut i)?);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown flag: {other}\n{WAIT_USAGE}"));
+            }
+            other => prompt_words.push(other),
+        }
+        i += 1;
+    }
+    if !prompt_words.is_empty() {
+        if body.get("prompt").is_some() {
+            return Err("Pass prompt text either positionally or with --prompt, not both.".into());
+        }
+        body["prompt"] = json!(prompt_words.join(" "));
+    }
+    if !has_repo
+        && !has_pr_url
+        && let Some(origin) = git_stdout(&["remote", "get-url", "origin"])
+    {
+        body["repo"] = json!(origin);
+    }
+    if !has_sha
+        && !has_pr
+        && let Some(head) = git_stdout(&["rev-parse", "HEAD"])
+    {
+        body["sha"] = json!(head);
+    }
+    Ok(body)
+}
 
 /// `wake 5m TEXT` as the one-time `create` it stands for, so setting a timer is one short line.
 fn wake(args: &[String]) -> Option<Vec<String>> {
@@ -511,6 +645,28 @@ fn wake(args: &[String]) -> Option<Vec<String>> {
 
 /// `room-cli loop ...` in Cloud threads; on the Mac, `room-cli loop create --cloud` does the same.
 pub async fn cli(args: &[String]) -> io::Result<i32> {
+    if args.first().map(String::as_str) == Some("wait") {
+        let rest = &args[1..];
+        if rest.is_empty() || rest.iter().any(|w| matches!(w.as_str(), "--help" | "-h")) {
+            println!("{WAIT_USAGE}");
+            return Ok(0);
+        }
+        if rest.first().map(String::as_str) != Some("ci") {
+            eprintln!("Unknown wait target. {WAIT_USAGE}");
+            return Ok(2);
+        }
+        let body = match wait_ci_body(&rest[1..]) {
+            Ok(body) => body,
+            Err(message) => {
+                eprintln!("{message}");
+                return Ok(2);
+            }
+        };
+        let answer =
+            crate::mac::request(crate::mac::SOCKET, "POST", "/automation", Some(body)).await?;
+        println!("{answer}");
+        return Ok(0);
+    }
     let woken;
     let wake_call = args.first().map(String::as_str) == Some("wake");
     let args = if wake_call {

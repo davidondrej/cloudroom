@@ -216,7 +216,7 @@ export function registerProviderCommands(
   provider
     .command("disconnect <providerId>")
     .description(
-      "Sign Claude Code or Codex out on this computer and in Cloud, and remove added accounts",
+      "Sign Claude Code, Codex, or Cursor out on this computer and in Cloud, and remove added accounts",
     )
     .action(
       action(async (providerId: string) => {

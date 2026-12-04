@@ -189,8 +189,8 @@ class CloudroomService {
   restartAwake(providerId: "claude-code" | "codex") { this.auth.restartAwake(providerId); }
   cloudLogins() { return this.auth.cloudLogins(); }
   loginOwner() { return this.auth.loginOwner(); }
-  cursorAuth(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string) { return this.auth.cursorAuth(action, requestId, apiKey); }
-  cursorAccount(requestId: string, apiKey: string | null) { return this.auth.cursorAccount(requestId, apiKey); }
+  cursorAuth(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string, follow?: boolean) { return this.auth.cursorAuth(action, requestId, apiKey, follow); }
+  cursorAccount(requestId: string, apiKey: string | null, follow?: boolean) { return this.auth.cursorAccount(requestId, apiKey, follow); }
   piApiKey(provider: string, apiKey: string) { return this.auth.piApiKey(provider, apiKey); }
   codexAuth(action?: "login" | "cancel", requestId?: string) { return this.auth.codexAuth(action, requestId); }
 
@@ -250,6 +250,7 @@ class CloudroomService {
   goal(thread: Thread, goal: { status?: "active" | "paused"; objective?: string; clear?: boolean }) { return this.messaging.goal(thread, goal); }
   editMessage(thread: Thread, payload: EditMessageRequest) { return this.messaging.editMessage(thread, payload); }
   retryStart(threadId: string) { return this.messaging.retryStart(threadId); }
+  retryHermes(threadId: string) { return this.messaging.retryHermes(threadId); }
 
   // Delivery engine
   start() { this.delivery.start(); }

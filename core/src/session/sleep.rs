@@ -131,6 +131,15 @@ impl Session {
                     .is_some_and(|(now, baseline)| now > baseline))
     }
 
+    /// Harness-tracked background tasks the agent expects a callback from (distinct from detached dev servers).
+    pub(super) fn has_awaited_background_jobs(&self) -> bool {
+        let (Some(handle), Some(awake)) = (&self.handle, self.awake) else {
+            return false;
+        };
+        awake.pid == handle.pid()
+            && (self.listed_bash(now_ms()) || !self.background_tasks.is_empty())
+    }
+
     /// Started in its parent's sandbox: still true once detached, as when its archived parent kept it open (#603).
     pub(super) fn shared_child(&self) -> bool {
         self.parent_session.is_some()

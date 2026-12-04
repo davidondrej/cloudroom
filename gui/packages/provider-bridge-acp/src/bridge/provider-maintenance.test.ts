@@ -247,6 +247,53 @@ describe("ACP provider maintenance", () => {
     },
   );
 
+  it.skipIf(process.platform === "win32")(
+    "deduplicates and serializes concurrent Antigravity probes so agy never races on Keychain writes",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-serial-"));
+      try {
+        const command = path.join(dir, "agy");
+        await writeFile(
+          command,
+          `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.24"; exit 0; fi
+if ! mkdir "${dir}/lock" 2>/dev/null; then
+  echo "CONCURRENT" >> "${dir}/overlap"
+  exit 45
+fi
+trap 'rmdir "${dir}/lock" 2>/dev/null' EXIT
+if [ "$1" = "models" ]; then
+  echo "1" >> "${dir}/models-count"
+  sleep 0.15
+  echo "gemini-4-neon"
+  exit 0
+fi
+exit 0
+`,
+        );
+        await chmod(command, 0o755);
+        const target = {
+          maintenance: ANTIGRAVITY_ACP_MAINTENANCE,
+          installer: undefined,
+          command,
+        };
+        const [health1, health2] = await Promise.all([
+          getAcpProviderHealth(target),
+          getAcpProviderHealth(target),
+        ]);
+        expect(health1).toMatchObject({ health: { status: "ready" } });
+        expect(health2).toMatchObject({ health: { status: "ready" } });
+        expect(existsSync(path.join(dir, "overlap"))).toBe(false);
+        const modelsCalls = (await readFile(path.join(dir, "models-count"), "utf8"))
+          .trim()
+          .split("\n");
+        expect(modelsCalls).toHaveLength(1);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("runs Kimi's PowerShell installer on Windows, not the Unix script (#1696)", () => {
     const installer = acpInstallerSchema.parse({
       scriptUrl: "https://code.kimi.com/kimi-code/install.sh",

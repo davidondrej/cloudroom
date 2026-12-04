@@ -596,7 +596,7 @@ function FailedNote({
   );
 }
 
-const SIGNS_OUT = new Set(["claude-code", "codex"]);
+const SIGNS_OUT = new Set(["claude-code", "codex", "acp-cursor"]);
 /** Agents with several accounts, on Settings → Agents → Accounts (the Accounts plugin). */
 const HAS_ACCOUNTS = new Set([
   "claude-code",
@@ -626,6 +626,7 @@ function useAgentAction(onDone: () => void) {
         queryClient.invalidateQueries({ queryKey: systemConfigQueryKey() }),
         queryClient.invalidateQueries({ queryKey: ["claude-connection"] }),
         queryClient.invalidateQueries({ queryKey: ["cloudroom-codex-auth"] }),
+        queryClient.invalidateQueries({ queryKey: ["cloudroom-cursor-auth"] }),
         queryClient.invalidateQueries({
           queryKey: ["cloudroom-antigravity-login"],
         }),

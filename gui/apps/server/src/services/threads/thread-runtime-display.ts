@@ -355,7 +355,7 @@ function toThreadResponseWithHost(
   };
 }
 
-import { listThreadTransferProgress, localTeleports, projectCopyProgress, queuedPrompts as cloudQueuedPrompts, sharedSandboxChildren, teleportProgress } from "../cloudroom/store.js";
+import { listThreadTransferProgress, localTeleports, projectCopyProgress, queuedPrompts as cloudQueuedPrompts, teleportProgress } from "../cloudroom/store.js";
 import { asleepSince } from "../cloudroom/cloud-sync.js";
 
 export function toThreadResponseFromThread(
@@ -374,7 +374,6 @@ export function toThreadResponseFromThread(
     ...(teleportProgress(deps.db, args.thread.id) ? { teleport: teleportProgress(deps.db, args.thread.id)! } : {}),
     ...(localTeleports.has(args.thread.id) ? { teleportLocalStep: localTeleports.get(args.thread.id)! } : {}),
     ...(projectCopyProgress(deps.db, args.thread.id) ? { projectCopy: projectCopyProgress(deps.db, args.thread.id)! } : {}),
-    ...(args.thread.parentThreadId && args.thread.executionTarget === "cloud" && sharedSandboxChildren(deps.db, [args.thread.id]).size ? { sharedSandbox: true as const } : {}),
     ...(asleepSince.has(args.thread.id) ? { asleepSince: asleepSince.get(args.thread.id)! } : {}),
     activeBackgroundAgentCount: background?.activeBackgroundAgentCount ?? 0,
     activeBackgroundCommandCount: background?.activeBackgroundCommandCount ?? 0,
@@ -602,10 +601,6 @@ export function toThreadListEntryResponses(
     deps.db,
     args.threads.map((thread) => thread.id),
   );
-  const sharedSandbox = sharedSandboxChildren(
-    deps.db,
-    args.threads.flatMap((thread) => thread.parentThreadId && thread.executionTarget === "cloud" ? [thread.id] : []),
-  );
   return args.threads.map((thread) => {
     const response = toThreadListEntryResponseFromLatestSession({
       activity: activityByThreadId.get(thread.id) ?? EMPTY_THREAD_ACTIVITY,
@@ -621,7 +616,7 @@ export function toThreadListEntryResponses(
       thread,
     });
     const lastSenderThreadId = lastSenderByThreadId.get(thread.id);
-    return { ...response, ...transferProgressByThreadId.get(thread.id), ...(sharedSandbox.has(thread.id) ? { sharedSandbox: true as const } : {}), ...(lastSenderThreadId ? { lastSenderThreadId } : {}) };
+    return { ...response, ...transferProgressByThreadId.get(thread.id), ...(lastSenderThreadId ? { lastSenderThreadId } : {}) };
   });
 }
 

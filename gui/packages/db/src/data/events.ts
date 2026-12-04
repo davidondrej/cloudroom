@@ -1112,16 +1112,17 @@ export function getHighWaterMarks(
   return result;
 }
 
-/** The thread that sent each thread's latest turn request (a Director or other agent message), for those that have one. */
-export function listLatestTurnSenderThreadIds(
+/** `json_extract(data, paths)` of each thread's latest turn request; null for a thread with none. */
+function latestTurnRequestValues(
   db: DbQueryConnection,
   threadIds: readonly string[],
-): Map<string, string> {
-  const rows = queryInSqliteVariableBatches({
+  paths: string,
+): { threadId: string; value: unknown }[] {
+  return queryInSqliteVariableBatches({
     dedupeKey: (threadId) => threadId,
     fixedVariableCount: 0,
     queryBatch: (ids) =>
-      db.all<{ threadId: string; sender: unknown }>(sql`
+      db.all<{ threadId: string; value: unknown }>(sql`
         WITH requested(thread_id) AS (
           VALUES ${sql.join(
             ids.map((id) => sql`(${id})`),
@@ -1129,23 +1130,49 @@ export function listLatestTurnSenderThreadIds(
           )}
         )
         SELECT thread_id AS threadId, (
-          SELECT json_extract(data, '$.senderThreadId') FROM events
+          SELECT json_extract(data, ${sql.raw(paths)}) FROM events
           WHERE events.thread_id = requested.thread_id
             AND events.type = 'client/turn/requested'
           ORDER BY sequence DESC
           LIMIT 1
-        ) AS sender
+        ) AS value
         FROM requested
       `),
     values: threadIds,
     variableCountPerValue: 1,
   });
+}
+
+/** The thread that sent each thread's latest turn request (a Director or other agent message), for those that have one. */
+export function listLatestTurnSenderThreadIds(
+  db: DbQueryConnection,
+  threadIds: readonly string[],
+): Map<string, string> {
   return new Map(
-    rows.flatMap((row) =>
-      typeof row.sender === "string" && row.sender !== ""
-        ? [[row.threadId, row.sender]]
-        : [],
+    latestTurnRequestValues(db, threadIds, "'$.senderThreadId'").flatMap(
+      (row) =>
+        typeof row.value === "string" && row.value !== ""
+          ? [[row.threadId, row.value]]
+          : [],
     ),
+  );
+}
+
+/** The model and effort of each thread's latest turn request, for those that have one. */
+export function listLatestTurnExecutionsByThreadIds(
+  db: DbQueryConnection,
+  threadIds: readonly string[],
+): Map<string, { model: string | null; reasoningLevel: string | null }> {
+  return new Map(
+    latestTurnRequestValues(
+      db,
+      threadIds,
+      "'$.execution.model', '$.execution.reasoningLevel'",
+    ).flatMap((row) => {
+      if (typeof row.value !== "string") return [];
+      const [model = null, reasoningLevel = null] = JSON.parse(row.value);
+      return [[row.threadId, { model, reasoningLevel }]];
+    }),
   );
 }
 

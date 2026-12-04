@@ -864,6 +864,24 @@ it("tells the user to remove forced API login when Codex refuses ChatGPT sign-in
   }
 });
 
+it.runIf(process.platform === "linux")("copies a Linux Cursor login kept in the OS secret store, not only in auth.json (#3304)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cursor-secret-store-"));
+  try {
+    // What newer Cursor CLIs leave on a Linux desktop: a marker in auth.json, and the login in the Secret Service (fake tokens).
+    await mkdir(join(dir, "cursor"));
+    await writeFile(join(dir, "secret-tool"), `#!/bin/sh\n[ "$*" = "search --all service cursor-credentials account cursor-user" ] && cat "${dir}/out"\n`, { mode: 0o755 });
+    for (const [name, value] of [["PATH", `${dir}:${process.env.PATH}`], ["XDG_CONFIG_HOME", dir]]) vi.stubEnv(name, value);
+    const { macCursorLogin } = await import("../../src/services/cloudroom/sandboxes.js");
+    const item = (secret: string) => `[/1]\nlabel = Cursor\n${secret ? `secret = ${secret}\n` : ""}`, one = item('{"accessToken":"fake-a","refreshToken":"fake-r"}');
+    const copy = async (auth: string, out: string) => { await writeFile(join(dir, "cursor", "auth.json"), auth); await writeFile(join(dir, "out"), out); return JSON.parse(await macCursorLogin() ?? "null"); };
+    expect(await copy('{"storedIn":"os-secret-store"}', one)).toEqual({ accessToken: "fake-a", refreshToken: "fake-r" });
+    // A file with any sign-in field, or signed out, is the CLI's own answer; malformed, locked, or several items read as none.
+    for (const auth of ['{"storedIn":"os-secret-store","accessToken":null}', '{"storedIn":"os-secret-store","refreshToken":"x"}', '{"storedIn":"os-secret-store","signedOut":true}'])
+      expect(await copy(auth, one)).toBeNull();
+    for (const out of [item("{not json"), item(""), one + one]) expect(await copy('{"storedIn":"os-secret-store"}', out)).toBeNull();
+  } finally { vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it("sleeping cloud threads share one awake-list check per app, and a thread woken elsewhere connects without a wake", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);

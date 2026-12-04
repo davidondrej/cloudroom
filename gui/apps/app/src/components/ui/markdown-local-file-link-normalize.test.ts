@@ -181,4 +181,200 @@ describe("normalizeLocalFileMarkdownLinks", () => {
     const content = String.raw`\](`.repeat(16_000);
     expect(normalizeLocalFileMarkdownLinks(content)).toBe(content);
   }, 1_000);
+
+  it("handles complex titles, nested brackets, code spans, and fences accurately", () => {
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        "[![img](/Users/me/My Images/a.png)](/Users/me/My Notes/b.md)",
+      ),
+    ).toBe("[![img](</Users/me/My Images/a.png>)](</Users/me/My Notes/b.md>)");
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        "[a](/Users/me/My (1) Notes/x.md (Title (nested)))",
+      ),
+    ).toBe("[a](</Users/me/My (1) Notes/x.md> (Title (nested)))");
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        String.raw`[a](/Users/me/My Notes/x.md "Title with \"quotes\"")`,
+      ),
+    ).toBe(String.raw`[a](</Users/me/My Notes/x.md> "Title with \"quotes\"")`);
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        "x ```inline``` [a](/Users/me/My Notes/x.md)",
+      ),
+    ).toBe("x ```inline``` [a](</Users/me/My Notes/x.md>)");
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        String.raw`[see \[index\] and ` +
+          "`arr[0]`" +
+          "](/Users/me/My Notes/x.md)",
+      ),
+    ).toBe(
+      String.raw`[see \[index\] and ` +
+        "`arr[0]`" +
+        "](</Users/me/My Notes/x.md>)",
+    );
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        "[a](/Users/me/My Notes/a.md) " +
+          "`\\[`" +
+          " stray](/Users/me/My Notes/b.md)",
+      ),
+    ).toBe(
+      "[a](</Users/me/My Notes/a.md>) " +
+        "`\\[`" +
+        " stray](/Users/me/My Notes/b.md)",
+    );
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        String.raw`\`` +
+          "`[a](/Users/me/My Notes/a.md)` and [b](/Users/me/My Notes/b.md)",
+      ),
+    ).toBe(
+      String.raw`\`` +
+        "`[a](/Users/me/My Notes/a.md)` and [b](</Users/me/My Notes/b.md>)",
+    );
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        String.raw`[a \`` + "`code`](/Users/me/My Notes/a.md)",
+      ),
+    ).toBe(String.raw`[a \`` + "`code`](</Users/me/My Notes/a.md>)");
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        ["```foo `bar`", "[a](/Users/me/My Notes/a.md)", "end ```"].join("\n"),
+      ),
+    ).toBe(
+      ["```foo `bar`", "[a](/Users/me/My Notes/a.md)", "end ```"].join("\n"),
+    );
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        ["# Heading with `", "[a](/Users/me/My Notes/a.md) `x`"].join("\n"),
+      ),
+    ).toBe(
+      ["# Heading with `", "[a](</Users/me/My Notes/a.md>) `x`"].join("\n"),
+    );
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        '[![icon](icon.png "variant ]")](/Users/me/My Notes/a.md)',
+      ),
+    ).toBe('[![icon](icon.png "variant ]")](</Users/me/My Notes/a.md>)');
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        ["[See", "![icon](icon.png)](/Users/me/My Notes/a.md)"].join("\n"),
+      ),
+    ).toBe(
+      ["[See", "![icon](icon.png)](</Users/me/My Notes/a.md>)"].join("\n"),
+    );
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        ["[a](<C:\\foo", "> [b](<C:\\ok\\x.md>)"].join("\n"),
+      ),
+    ).toBe(["[a](<C:\\foo", "> [b](<C:/ok/x.md>)"].join("\n"));
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        ["[a](/Users/me/My Notes/a.md\\", "/b.md)"].join("\n"),
+      ),
+    ).toBe(["[a](/Users/me/My Notes/a.md\\", "/b.md)"].join("\n"));
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        [
+          "Example ``[doc](/Users/me/My Notes/a.md) and `file`",
+          "continued``.",
+        ].join("\n"),
+      ),
+    ).toBe(
+      [
+        "Example ``[doc](/Users/me/My Notes/a.md) and `file`",
+        "continued``.",
+      ].join("\n"),
+    );
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        '[one](a.md "type `` or `") [notes](/Users/me/My Notes/a.md) `code`',
+      ),
+    ).toBe(
+      '[one](a.md "type `` or `") [notes](</Users/me/My Notes/a.md>) `code`',
+    );
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        '[ref](a.md "[b\\](/A B/c\\`d.md)") [doc](/A B/doc.md) `ok`',
+      ),
+    ).toBe('[ref](a.md "[b\\](</A B/c`d.md>)") [doc](</A B/doc.md>) `ok`');
+
+    expect(
+      normalizeLocalFileMarkdownLinks('[doc](/my notes.md "a\\\rb")'),
+    ).toBe('[doc](</my notes.md> "a\\\rb")');
+
+    expect(
+      normalizeLocalFileMarkdownLinks(
+        [
+          "````md",
+          "```",
+          "[inside](/Users/me/My Notes/a.md)",
+          "````",
+          "~~~",
+          "[tilde](/Users/me/My Notes/b.md)",
+          "~~~",
+          "[outside](/Users/me/My Notes/c.md)",
+        ].join("\n"),
+      ),
+    ).toBe(
+      [
+        "````md",
+        "```",
+        "[inside](/Users/me/My Notes/a.md)",
+        "````",
+        "~~~",
+        "[tilde](/Users/me/My Notes/b.md)",
+        "~~~",
+        "[outside](</Users/me/My Notes/c.md>)",
+      ].join("\n"),
+    );
+  });
+
+  it("stays linear on adversarial angle-bracket, paren, backtick, and title inputs", () => {
+    const angle = "[a](<C:\\".repeat(16_000) + ">";
+    expect(normalizeLocalFileMarkdownLinks(angle)).toBe(angle);
+
+    const nestedNonLocal = "[a]( ".repeat(8_000) + ")".repeat(8_000);
+    expect(normalizeLocalFileMarkdownLinks(nestedNonLocal)).toBe(
+      nestedNonLocal,
+    );
+
+    const backticks =
+      "x " + "`".repeat(16_000) + " [a](/Users/me/My Notes/x.md)";
+    expect(normalizeLocalFileMarkdownLinks(backticks)).toBe(
+      "x " + "`".repeat(16_000) + " [a](</Users/me/My Notes/x.md>)",
+    );
+
+    const alternatingBackticks =
+      "x " + "` ".repeat(8_000) + "[a](/Users/me/My Notes/x.md)";
+    expect(normalizeLocalFileMarkdownLinks(alternatingBackticks)).toBe(
+      "x " + "` ".repeat(8_000) + "[a](</Users/me/My Notes/x.md>)",
+    );
+
+    const parenTitle =
+      "[a](/Users/me/My Notes/x.md" + " (x".repeat(16_000) + "))";
+    expect(normalizeLocalFileMarkdownLinks(parenTitle)).toBe(parenTitle);
+
+    const quoteSpam =
+      "[a](/Users/me/My Notes/x.md" + ' "a'.repeat(16_000) + ")";
+    expect(normalizeLocalFileMarkdownLinks(quoteSpam)).toBe(quoteSpam);
+  }, 1_000);
 });

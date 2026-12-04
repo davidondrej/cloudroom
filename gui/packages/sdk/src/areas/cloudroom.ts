@@ -193,7 +193,7 @@ export type CloudRepoSync = { repo: string; branch: string; every: number; on: b
 export type CloudEnvironmentChange =
   | { action: "repoSync"; envId?: string | null; repo: string; on?: boolean; branch?: string; every?: number; remove?: boolean }
   | { action: "githubBranches"; envId?: string | null; repo: string }
-  | { action: "set"; envId?: string | null; variables: Record<string, string> }
+  | { action: "set"; envId?: string | null; variables: Record<string, string>; thread?: string }
   | { action: "remove"; envId?: string | null; name: string }
   | { action: "setup"; envId?: string | null; setup: string }
   | { action: "commitEmail"; envId?: string | null; email: string }
@@ -388,7 +388,11 @@ export interface CloudroomArea {
   cursorApiKey(requestId: string, apiKey: string): Promise<CloudroomCodexAuth>;
   /** The Accounts plugin's Cursor account in use becomes the Cloud login: its API key, or with `null` this computer's own
    *  Cursor login again. */
-  cursorAccount(input: { requestId: string; apiKey: string | null; switched?: CloudAccountSwitch }): Promise<CloudroomCodexAuth>;
+  cursorAccount(input: { requestId: string; apiKey: string | null; follow?: boolean; switched?: CloudAccountSwitch }): Promise<CloudroomCodexAuth>;
+  /** The Accounts plugin's Antigravity account in use becomes the Cloud login. */
+  antigravityAccount(input: { oauth: Record<string, unknown>; switched?: CloudAccountSwitch }): Promise<{ connected?: boolean; email?: string | null; catalog?: string | null }>;
+  /** Current Cloud Antigravity login state (non-secret). */
+  antigravityStatus(signal?: AbortSignal): Promise<{ connected?: boolean; email?: string | null }>;
   piApiKey(provider: string, apiKey: string): Promise<{ providers: string[] }>;
   codexAuth(signal?: AbortSignal): Promise<CloudroomCodexAuth>;
   codexLogin(requestId: string): Promise<CloudroomCodexAuth>;
@@ -441,6 +445,8 @@ export interface CloudroomArea {
   setCopyLogins(enabled: boolean): Promise<void>;
   /** Copies this computer's enabled logins to cloud sandboxes right away. */
   copyLoginsNow(): Promise<void>;
+  /** Signs Hermes in on this computer: the provider's sign-in in the browser, or a pasted API key. Resolves once saved. */
+  hermesSignIn(provider: string, apiKey?: string): Promise<void>;
   /** Whether DeepAPI is paid from the account's Cloud Credits (Settings → General → DeepAPI). */
   setDeepapi(enabled: boolean): Promise<void>;
   environment(signal?: AbortSignal, envId?: string | null): Promise<CloudEnvironment>;
@@ -498,6 +504,8 @@ export interface CloudroomArea {
   /** One website read per thread a minute at most (the app server caches it). */
   threadCredits(threadId: string, signal?: AbortSignal): Promise<CloudroomThreadCredits>;
   retryStart(threadId: string): Promise<void>;
+  /** The Hermes login row's retry: this computer's Hermes login reaches the thread's sandbox, then the failed message is sent again. */
+  retryHermes(threadId: string): Promise<void>;
   /** Clears package caches and Git-ignored dependency and build folders on a Cloud thread's sandbox, even while a full disk pauses its agent. */
   clearDisk(threadId: string): Promise<{ freedBytes: number }>;
   /** Copies a Cloud thread's project into its folder again after the copy failed. */
@@ -604,6 +612,8 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     cancelCursorLogin: (requestId) => transport.readJson(request("/cursor/cancel", { requestId })) as Promise<CloudroomCodexAuth>,
     cursorApiKey: (requestId, apiKey) => transport.readJson(request("/cursor/key", { requestId, apiKey })) as Promise<CloudroomCodexAuth>,
     cursorAccount: (input) => transport.readJson(request("/cursor/account", input)) as Promise<CloudroomCodexAuth>,
+    antigravityAccount: (input) => transport.readJson(request("/antigravity", { action: "sync", ...input })) as Promise<{ connected?: boolean; email?: string | null; catalog?: string | null }>,
+    antigravityStatus: (signal) => transport.readJson(request("/antigravity", { action: "status" }, signal)) as Promise<{ connected?: boolean; email?: string | null }>,
     piApiKey: (provider, apiKey) => transport.readJson(request("/pi/key", { provider, apiKey })) as Promise<{ providers: string[] }>,
     codexAuth: (signal) => transport.readJson(request("/codex", undefined, signal)) as Promise<CloudroomCodexAuth>,
     codexLogin: (requestId) => transport.readJson(request("/codex/login", { requestId })) as Promise<CloudroomCodexAuth>,
@@ -638,6 +648,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     cancel: () => transport.readVoid(request("/cancel", {})),
     setMacAccess: (access) => transport.readVoid(request("/mac-access", typeof access === "boolean" ? { enabled: access } : { level: access })),
     setCopyLogins: (enabled) => transport.readVoid(request("/copy-logins", { enabled })),
+    hermesSignIn: (provider, apiKey) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/mac/hermes-login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider, apiKey }) })),
     copyLoginsNow: () => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/mac/logins`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     setDeepapi: (enabled) => transport.readVoid(request("/deepapi", { enabled })),
     environment: (signal, envId) => transport.readJson(request(envId ? `/environment?envId=${encodeURIComponent(envId)}` : "/environment", undefined, signal)) as Promise<CloudEnvironment>,
@@ -695,6 +706,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     connectAccount: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`)) as Promise<{ accountId: string | null; blocked?: string }>,
     connectRegister: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<CloudroomConnectRegistration>,
     retryStart: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/retry-start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
+    retryHermes: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/retry-hermes`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     clearDisk: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/clear-disk`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<{ freedBytes: number }>,
   };
 }

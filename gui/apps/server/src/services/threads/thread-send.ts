@@ -15,6 +15,7 @@ import type {
 } from "@cloudroom/domain";
 import {
   flattenPromptInputGroups,
+  directorSenderNote,
   isStandaloneBuiltinClearCommand,
 } from "@cloudroom/domain";
 import type { SendMessageRequest } from "@cloudroom/server-contract";
@@ -125,12 +126,14 @@ interface ResolveMessageSenderArgs {
 }
 
 interface FormatAgentThreadInputArgs {
+  db: DbConnection;
   input: PromptInput[];
   senderThreadId: string;
 }
 
 interface BuildAgentThreadMessageTextArgs {
   messageText: string;
+  senderNote: string;
   senderThreadId: string;
 }
 
@@ -324,6 +327,7 @@ function buildAgentThreadMessageText(
 ): string {
   return renderTemplate("agentThreadMessage", {
     messageText: args.messageText,
+    senderNote: args.senderNote,
     senderThreadId: args.senderThreadId,
   });
 }
@@ -331,12 +335,15 @@ function buildAgentThreadMessageText(
 export function formatAgentThreadInput(
   args: FormatAgentThreadInputArgs,
 ): PromptInput[] {
+  // Only the server names the Director, so no agent's text can claim to be it (docs/scopes/director.md).
+  const senderNote = directorSenderNote(getThread(args.db, args.senderThreadId));
   const firstTextIndex = args.input.findIndex((item) => item.type === "text");
   if (firstTextIndex === -1) {
     const textItem: TextPromptInput = {
       type: "text",
       text: buildAgentThreadMessageText({
         messageText: "",
+        senderNote,
         senderThreadId: args.senderThreadId,
       }),
       mentions: [],
@@ -352,6 +359,7 @@ export function formatAgentThreadInput(
       ...item,
       text: buildAgentThreadMessageText({
         messageText: item.text,
+        senderNote,
         senderThreadId: args.senderThreadId,
       }),
     };
@@ -555,6 +563,7 @@ async function sendThreadMessageWithoutContextClear(
     ? payload.inputGroups.map((inputGroup) =>
         senderThreadId
           ? formatAgentThreadInput({
+              db: deps.db,
               input: inputGroup,
               senderThreadId,
             })
@@ -566,6 +575,7 @@ async function sendThreadMessageWithoutContextClear(
       ? flattenPromptInputGroups(inputGroups)
       : senderThreadId
         ? formatAgentThreadInput({
+            db: deps.db,
             input: payload.input,
             senderThreadId,
           })

@@ -118,31 +118,12 @@ pub(super) fn quota_error(reply: &str) -> Option<String> {
     ))
 }
 
-/// Google blocked the account until its owner passes a check. agy's whole reply is "⚠ Verification Required", and
-/// Google's link is only in agy's own log. The turn's error is the notice and that link: the app shows its card for it.
-pub(super) fn verify_error(reply: &str, home: &Path) -> Option<String> {
+/// Google blocked the account until its owner passes a check: agy's whole reply is "⚠ Verification Required". The
+/// turn's error is that notice, and the app shows its card for it. Google's link stays in agy's own log: Core reads
+/// no agent-written file for it.
+pub(super) fn verify_error(reply: &str) -> Option<String> {
     const NOTICE: &str = "Verification Required";
-    if reply.trim().trim_start_matches('⚠').trim() != NOTICE {
-        return None;
-    }
-    // Each `agy acp` run has its own log, named by start time: this turn's is among the newest.
-    let mut logs: Vec<_> = std::fs::read_dir(home.join("log"))
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("acp-server-"))
-        })
-        .collect();
-    logs.sort();
-    let link = logs.iter().rev().take(5).find_map(|log| {
-        let text = std::fs::read_to_string(log).ok()?;
-        let link = &text[text.rfind("https://accounts.google.com/")?..];
-        let end = link.find(|c: char| c == '"' || c == '\\' || c.is_whitespace())?;
-        Some(format!("{NOTICE}\n{}", &link[..end]))
-    });
-    Some(link.unwrap_or_else(|| NOTICE.into()))
+    (reply.trim().trim_start_matches('⚠').trim() == NOTICE).then(|| NOTICE.into())
 }
 
 /// Real `agy acp` compaction ends silently (`end_turn`, no text). A quota notice or an empty-chat reply means nothing
@@ -152,7 +133,7 @@ pub(super) fn compaction_rejected(reply: &str) -> bool {
     if text.is_empty() {
         return false;
     }
-    if quota_error(text).is_some() {
+    if quota_error(text).is_some() || verify_error(text).is_some() {
         return true;
     }
     let lower = text.to_ascii_lowercase();
@@ -211,6 +192,30 @@ fn cli(config: &Config, profile: &HarnessConfig) -> io::Result<Command> {
         Err(e) => return Err(e),
     }
     Ok(command)
+}
+
+/// Fingerprint of the Antigravity login (`refresh_token` and API key, never `access_token`) so hourly token refreshes
+/// keep sessions running while switching Google accounts restarts idle `agy acp` processes on the new login.
+pub(super) fn login(config: &Config) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    let Some(profile) = config.harnesses.get(&Kind::Antigravity) else {
+        return hasher.finish();
+    };
+    std::fs::read(profile.home.join(KEY)).ok().hash(&mut hasher);
+    if let Ok(text) = std::fs::read_to_string(profile.home.join("antigravity-oauth-token")) {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(refresh) = parsed
+                .get("token")
+                .and_then(|token| token.get("refresh_token"))
+                .and_then(serde_json::Value::as_str)
+        {
+            refresh.hash(&mut hasher);
+        } else {
+            text.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Command> {
@@ -494,8 +499,12 @@ pub(super) fn validate(
 #[cfg(test)]
 mod tests {
     use super::super::{Adapter, Event, Progress, cursor};
+    use crate::config::{Config, HarnessConfig};
+    use crate::runtime::Kind;
     use serde_json::{Value, json};
     use std::io::{Error, ErrorKind};
+    use std::path::PathBuf;
+    use std::time::Duration;
 
     /// One recorded-shape Antigravity ACP turn of message chunks, or "tool:" calls: its status, error, and
     /// Core's usage-limit record.
@@ -558,11 +567,12 @@ mod tests {
             "\n⚠ Individual quota",
             &format!(" reached. {upgrade} Resets in 1h24m24s.\n"),
         ]);
-        assert_eq!((status.as_str(), limit), ("failed", Value::Null));
+        let expected_limit = json!({"harness":"antigravity","resets_at_ms":null,"model_only":true});
+        assert_eq!((status.as_str(), limit), ("failed", expected_limit.clone()));
         let verify = turn(&["\n⚠ Verification Required\n"]);
         assert_eq!(
-            (verify.0.as_str(), verify.1.as_str()),
-            ("failed", "Verification Required")
+            (verify.0.as_str(), verify.1.as_str(), verify.2),
+            ("failed", "Verification Required", Value::Null)
         );
         assert!(
             error.starts_with(super::QUOTA_USED_UP) && !error.contains(crate::runtime::PLAN_LIMIT)
@@ -603,7 +613,7 @@ mod tests {
         let plain = "Antigravity's quota is used up (not Cloudroom's). Resend the task after it resets. Antigravity said: Individual quota reached.";
         assert_eq!(
             turn(&["Individual quota reached."]),
-            ("failed".into(), plain.into(), Value::Null)
+            ("failed".into(), plain.into(), expected_limit)
         );
 
         // The notice is the turn's whole output only; after other text or a tool, the turn did work.
@@ -642,5 +652,62 @@ mod tests {
         assert!(super::signed_out(&ours));
         assert!(!super::signed_out(&Error::from_raw_os_error(13)));
         assert!(!super::signed_out(&Error::other(super::SIGN_IN)));
+    }
+
+    #[test]
+    fn login_fingerprint_ignores_access_token_refresh_and_tracks_account_switch() {
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-agy-login-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let agy_home = dir.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&agy_home).unwrap();
+        let mut harnesses = std::collections::BTreeMap::new();
+        harnesses.insert(
+            Kind::Antigravity,
+            HarnessConfig {
+                binary: PathBuf::from("agy"),
+                home: agy_home.clone(),
+                model: "default".into(),
+                provider: None,
+            },
+        );
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: Kind::Antigravity,
+            harnesses,
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let token = agy_home.join("antigravity-oauth-token");
+        std::fs::write(
+            &token,
+            r#"{"token":{"access_token":"a1","refresh_token":"r1"}}"#,
+        )
+        .unwrap();
+        let first = super::login(&config);
+        // Hourly access-token refresh keeps the same fingerprint.
+        std::fs::write(
+            &token,
+            r#"{"token":{"access_token":"a2","refresh_token":"r1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(super::login(&config), first);
+        // Switching to another Google account changes the fingerprint.
+        std::fs::write(
+            &token,
+            r#"{"token":{"access_token":"a2","refresh_token":"r2"}}"#,
+        )
+        .unwrap();
+        assert_ne!(super::login(&config), first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

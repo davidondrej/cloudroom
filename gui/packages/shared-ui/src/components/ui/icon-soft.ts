@@ -67,6 +67,18 @@ export const SoftAccountIcon: IconSvgElement = [
   path("M4.5 20.5c.9-3.5 3.8-5.75 7.5-5.75s6.6 2.25 7.5 5.75", "1"),
 ];
 
+// The agent: a wide robot head. Square and boxy, so it never reads as the round Account person.
+export const SoftBotIcon: IconSvgElement = [
+  [
+    "rect",
+    { x: 2.5, y: 8, width: 19, height: 11.5, rx: 5.75, ...STROKE, key: "0" },
+  ],
+  ["circle", { cx: 8, cy: 13.75, r: 1.45, fill: "currentColor", key: "1" }],
+  ["circle", { cx: 16, cy: 13.75, r: 1.45, fill: "currentColor", key: "2" }],
+  path("M12 8V5.75", "3"),
+  ["circle", { cx: 12, cy: 4.5, r: 1.35, fill: "currentColor", key: "4" }],
+];
+
 export const SoftFolderIcon: IconSvgElement = [
   path(
     "M2.5 7.5A3 3 0 0 1 5.5 4.5h3.2c.8 0 1.55.4 2 1.05l1.1 1.45H18.5a3 3 0 0 1 3 3v7.5a3 3 0 0 1-3 3h-13a3 3 0 0 1-3-3z",

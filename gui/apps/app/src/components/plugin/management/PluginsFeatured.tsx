@@ -73,16 +73,16 @@ const OURS: {
     inks: [RED, BLUE],
   },
   {
-    id: "provider-cloudroom-agent",
-    text: "Keep going past plan limits.",
-    glyph: "cloud",
-    inks: [BLUE, PINK],
-  },
-  {
     id: "snippets",
     text: "Keyword in, full text out.",
     glyph: "snippets",
     inks: [TEAL, YELLOW],
+  },
+  {
+    id: "provider-cloudroom-agent",
+    text: "Keep going past plan limits.",
+    glyph: "cloud",
+    inks: [BLUE, PINK],
   },
   {
     id: "repo-sync",
@@ -161,8 +161,30 @@ function Drawing({
   }
 }
 
+/** The dots fade out from the drawing; `--bloom` is where they end (44% at rest), so a hover can grow them. */
 const HALFTONE_FADE =
-  "radial-gradient(circle at 80% 62%, black 0%, black 18%, transparent 44%)";
+  "radial-gradient(circle at 80% 62%, black 0%, black calc(var(--bloom, 44%) * 0.41), transparent var(--bloom, 44%))";
+
+/** Ink bloom on hover (David's pick, 2026-12-04): the halftone spreads out and its dots swell, the drawing springs up
+ *  and turns, and the second ink slips a little further off register. */
+const INK_BLOOM_CSS = `@property --bloom {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 44%;
+}
+@property --dot {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 1.15px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-print-dots] { transition: --bloom 750ms cubic-bezier(.2,.8,.2,1), --dot 750ms cubic-bezier(.2,.8,.2,1); }
+  [data-print-art] { transform-origin: 70% 80%; transition: transform 520ms cubic-bezier(.34,1.56,.64,1); }
+  [data-print-plate] { transition: transform 600ms cubic-bezier(.34,1.56,.64,1) 60ms; }
+  [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-dots] { --bloom: 70%; --dot: 1.5px; }
+  [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-art] { transform: scale(1.16) rotate(-7deg); }
+  [data-plugin-card]:is(:hover, :has(:focus-visible)) [data-print-plate] { transform: translate(3px, 2px); }
+}`;
 const PAPER_GRAIN = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0.2  0 0 0 0 0.15  0 0 0 0 0.1  0 0 0 0.5 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>")`;
 
 /** The print behind a card's text: halftone dots in the second ink, the drawing in both inks with the second pass a
@@ -179,20 +201,24 @@ function Print({
   return (
     <div aria-hidden className="pointer-events-none absolute inset-0">
       <div
+        data-print-dots
         className="absolute inset-0"
         style={{
-          backgroundImage: `radial-gradient(${second} 1.15px, transparent 1.6px)`,
+          backgroundImage: `radial-gradient(${second} var(--dot, 1.15px), transparent calc(var(--dot, 1.15px) + 0.45px))`,
           backgroundSize: "5.5px 5.5px",
           maskImage: HALFTONE_FADE,
           WebkitMaskImage: HALFTONE_FADE,
         }}
       />
       <svg
+        data-print-art
         viewBox="0 0 100 100"
         className="absolute -bottom-3 -right-1 size-[6.4rem]"
       >
         <g transform="translate(6 5)" style={{ mixBlendMode: "multiply" }}>
-          <Drawing glyph={glyph} ink={second} knockout={second} />
+          <g data-print-plate>
+            <Drawing glyph={glyph} ink={second} knockout={second} />
+          </g>
         </g>
         <g style={{ mixBlendMode: "multiply" }}>
           <Drawing glyph={glyph} ink={first} knockout={PAPER} />
@@ -250,7 +276,7 @@ function Control({
   );
 }
 
-/** "Made by Cloudroom": a card per plugin of ours that this app knows. A card opens the plugin's details; its control
+/** "Featured": a card per plugin of ours that this app knows. A card opens the plugin's details; its control
  *  installs it or turns it on. Null when none is known (an unreachable catalog and none installed). */
 export function PluginsFeatured({
   rows,
@@ -268,11 +294,12 @@ export function PluginsFeatured({
   ).length;
   const hasDirector = ours.some(({ row }) => row.pluginId === "director");
   return (
-    <section aria-label="Made by Cloudroom" className="@container">
+    <section aria-label="Featured" className="@container">
+      <style>{INK_BLOOM_CSS}</style>
       {hasDirector ? <style>{DIRECTOR_ORBIT_CSS}</style> : null}
       <div className="flex items-center justify-between px-1 pb-2">
         <h2 className="text-sm font-medium text-foreground">
-          Made by Cloudroom
+          Featured
         </h2>
         {official > ours.length ? (
           <button
@@ -291,6 +318,7 @@ export function PluginsFeatured({
           const card = (
             <div
               data-testid={`plugin-card-${row.pluginId}`}
+              data-plugin-card
               className={`group relative overflow-hidden p-3.5 text-[#1b1a17] transition-[filter] hover:brightness-105 ${
                 isDirector
                   ? "h-full rounded-[10.5px]"

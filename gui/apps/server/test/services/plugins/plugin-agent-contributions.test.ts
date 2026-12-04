@@ -261,6 +261,11 @@ describe("plugin agent contributions reach thread runtime config", () => {
               throw new Error("resolver exploded");
             });
             bb.providers.experimental_contributeEnv("claude-code", () => new Promise(() => {}));
+            bb.providers.experimental_contributeEnv("acp-antigravity", () => {
+              const err = new Error("broken account login");
+              err.name = "ProviderLoginError";
+              throw err;
+            });
           }
         `,
       });
@@ -277,6 +282,15 @@ describe("plugin agent contributions reach thread runtime config", () => {
       await expect(
         service.resolveProviderEnv({ providerId: "claude-code", context }),
       ).resolves.toEqual({ entries: [] });
+      await expect(
+        service.resolveProviderEnv({ providerId: "acp-antigravity", context }),
+      ).rejects.toMatchObject({
+        status: 409,
+        body: {
+          code: "provider_login_error",
+          message: "broken account login",
+        },
+      });
     } finally {
       await service.stop();
     }

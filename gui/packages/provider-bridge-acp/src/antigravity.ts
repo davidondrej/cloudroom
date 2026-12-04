@@ -153,12 +153,14 @@ export const ANTIGRAVITY_VERIFY_NOTICE = "Verification Required";
  * Google blocks an account until its owner passes a check. agy's ACP reply is only "⚠ Verification Required": the
  * link to the check is just in agy's own log, named after its PID. The turn fails with the notice and that link.
  */
-export function antigravityVerifyError(pid: number | undefined): string {
+export function antigravityVerifyError(agent: { pid: number | undefined; home: string | undefined }): string {
   let link: string | undefined;
   try {
-    const dir = join(homedir(), ".gemini", "antigravity-cli", "log");
-    const log = readdirSync(dir).filter((name) => name.endsWith(`-${pid}.log`)).sort().at(-1);
-    link = log && readFileSync(join(dir, log), "utf8").match(/https:\/\/accounts\.google\.com\/[^"\s\\]+/gu)?.at(-1);
+    const dir = join(agent.home || homedir(), ".gemini", "antigravity-cli", "log");
+    const log = readdirSync(dir).filter((name) => name.endsWith(`-${agent.pid}.log`)).sort().at(-1);
+    link =
+      log &&
+      [...readFileSync(join(dir, log), "utf8").matchAll(/"validation_url":\s*"(https:\/\/accounts\.google\.com\/[^"\s\\]+)"/gu)].at(-1)?.[1];
   } catch {
     // No log, no link: the card still explains the check.
   }

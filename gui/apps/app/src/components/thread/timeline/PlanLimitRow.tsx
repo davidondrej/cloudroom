@@ -271,11 +271,13 @@ export function PlanLimitRow({
     );
   }
   const isCloud = thread.executionTarget === "cloud";
-  // Cloud keeps its own Antigravity login, so a switch there is a new Google sign-in (ADR 20261204-122220).
   const cloudAgy = isCloud && thread.providerId === "acp-antigravity";
+  const cloudAgySignIn = cloudAgy && accounts.others.length === 0;
   const pickAccount = (accountId?: string) => {
-    if (cloudAgy) return setSignIn(true);
-    if (!accountId) return;
+    if (cloudAgySignIn || !accountId) {
+      if (cloudAgy) setSignIn(true);
+      return;
+    }
     setBusy("Switching account");
     accountSwitch.mutate({
       providerId: thread.providerId,
@@ -290,12 +292,8 @@ export function PlanLimitRow({
     (selfLimit !== "plan limit" ? selfLimit : limitName(detail));
   const reset = formatUsageReset(selfResetsAt) ?? detailReset(detail, rowAt);
   const canSwitch = !refusal && (cloudAgy || accounts.others.length > 0);
-  // The Mac's accounts can't say which one Cloud is on: there they all list, none checked.
-  const inUse = cloudAgy ? null : accounts.inUse;
-  const listed =
-    cloudAgy && accounts.inUse
-      ? [accounts.inUse, ...accounts.others]
-      : accounts.others;
+  const inUse = accounts.inUse;
+  const listed = accounts.others;
   const vendor = thread.providerId === "codex" ? "OpenAI" : name;
   const SelfIcon = self?.icon;
   const retryAt = refusal || !selfResetsAt ? null : Date.parse(selfResetsAt);

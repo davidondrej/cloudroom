@@ -1712,6 +1712,9 @@ function createFakePluginHostInternal(
       try {
         return validatePluginProviderEnvEntries(await resolve(context));
       } catch (error) {
+        if (error instanceof Error && error.name === "ProviderLoginError") {
+          throw error;
+        }
         emitLog(
           "warn",
           `provider environment contribution failed: ${error instanceof Error ? error.message : String(error)}`,

@@ -7,7 +7,7 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
-import { cursorAuthFile, execPortableFile, findCliExecutable, hermesHome, killPortableProcess, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
+import { cursorAuthFile, execPortableFile, findCliExecutable, hermesHome, killPortableProcess, readCursorAuth, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
 import { rawThreadIdSchema, reasoningLevelSchema, COMPUTER, type ThreadCreateOrigin } from "@cloudroom/domain";
 import { z } from "zod";
 import { threadCreditMinutesSchema } from "./thread-credits.js";
@@ -57,7 +57,7 @@ const awakeSchema = z.object({
   recheck_ms: z.number().int().min(1_000).max(3_600_000).catch(60_000),
 });
 export type SandboxAccount = { website: string; userId: string; token: string };
-type AccountRequest = { account: SandboxAccount; signal: AbortSignal };
+export type AccountRequest = { account: SandboxAccount; signal: AbortSignal };
 const ACCOUNT_CHANGED = "The Cloudroom account changed. Try again.";
 /** Throws when a reset aborted `signal`; a caller's own timeout is left to fail as before. */
 const cancelled = (signal: AbortSignal) => { if (signal.reason instanceof CloudroomError) throw signal.reason; };
@@ -496,13 +496,16 @@ function withoutComments(text: string): string {
   return kept.length ? `${kept.join("\n")}\n` : "";
 }
 
+/** A provider key Hermes keeps in config.yaml instead of auth.json or .env. Core accepts it too (core/src/runtime/hermes.rs). */
+export const HERMES_CONFIG_KEY = /^[ \t]*api_key[ \t]*:[ \t]*["']?[^\s"'#]/m;
+
 /** This computer's Hermes login, API keys, and providers, or null when Hermes has none here. */
 async function macHermesLogin(): Promise<string | null> {
   const home = hermesHome();
   const read = (file: string) => readFile(join(home, file), "utf8").catch(() => "");
   const [auth, env, config] = await Promise.all([read("auth.json"), read(".env").then(withoutComments), read("config.yaml").then(withoutComments)]);
   const login = Object.fromEntries(Object.entries({ auth, env, config }).filter(([, value]) => value.trim()));
-  return auth.trim() || env.trim() ? JSON.stringify(login) : null;
+  return auth.trim() || env.trim() || HERMES_CONFIG_KEY.test(config) ? JSON.stringify(login) : null;
 }
 
 /** This computer's Kimi Code login: config.toml (providers, models, API keys) and every OAuth token in credentials/, one
@@ -591,13 +594,13 @@ export async function macOpenclawLogin(): Promise<string | null> {
 }
 
 /** This computer's Cursor CLI login in the file shape the CLI keeps on Linux, or null when Cursor is signed out here.
- *  On macOS the CLI stores it in the Keychain through /usr/bin/security, so reading it the same way shows no macOS prompt. */
+ *  On macOS the CLI stores it in the Keychain through /usr/bin/security, so reading it the same way shows no macOS prompt.
+ *  On a Linux desktop newer CLIs keep it in the Secret Service, which `readCursorAuth` reads without a prompt (#3304). */
 export async function macCursorLogin(): Promise<string | null> {
   const login = (accessToken: unknown, refreshToken: unknown) =>
     typeof accessToken === "string" && accessToken && typeof refreshToken === "string" && refreshToken ? JSON.stringify({ accessToken, refreshToken }, null, 2) : null;
-  const file = cursorAuthFile();
-  if (file) {
-    const saved = await readFile(file, "utf8").then(text => JSON.parse(text) as { accessToken?: unknown; refreshToken?: unknown } | null, () => null);
+  if (cursorAuthFile()) {
+    const saved = await readCursorAuth();
     return login(saved?.accessToken, saved?.refreshToken);
   }
   if (process.platform !== "darwin") return null;
@@ -746,7 +749,8 @@ export type CloudEnvironment = z.infer<typeof environmentSchema>;
 const envIdField = z.string().nullable().optional();
 export const cloudEnvironmentRequestSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("get"), envId: envIdField }),
-  z.object({ action: z.literal("set"), envId: envIdField, variables: z.record(z.string(), z.string()) }),
+  // `thread`: the website saves into that thread's own environment and has the key in its sandbox before it answers.
+  z.object({ action: z.literal("set"), envId: envIdField, variables: z.record(z.string(), z.string()), thread: z.string().optional() }),
   z.object({ action: z.literal("remove"), envId: envIdField, name: z.string().min(1) }),
   z.object({ action: z.literal("setup"), envId: envIdField, setup: z.string() }),
   z.object({ action: z.literal("commitEmail"), envId: envIdField, email: z.string().max(1000) }),
@@ -1905,6 +1909,9 @@ export class SandboxDirectory {
     }
   }
 
+  /** The account signed in now, bound before reading a login for `saveLogin`, so a switch during the read fails instead of saving to the next account (#1940). */
+  bindLogin(): Promise<AccountRequest> { return this.bind(); }
+
   /** Saves a login for every sandbox of this account (ADR 0145), skipping values already uploaded. */
   /** A `background` save (not one the user just asked for) is dropped while the login is disconnected (ADR 0327).
    *  `chosen` marks a GitHub login the user just connected by hand: only that may replace a picked-repos login (#2084).
@@ -1915,7 +1922,7 @@ export class SandboxDirectory {
     only?: AccountRequest,
     background = false,
     chosen = false,
-    extra?: { accountMode?: "add"; envId?: string | null },
+    extra?: { accountMode?: "add"; envId?: string | null; thread?: string },
   ): Promise<boolean> {
     const signal = this.session.signal;
     return this.withLogins(async () => {
@@ -1930,19 +1937,27 @@ export class SandboxDirectory {
     value: string,
     only: AccountRequest,
     chosen = false,
-    extra?: { accountMode?: "add"; envId?: string | null },
+    extra?: { accountMode?: "add"; envId?: string | null; thread?: string },
   ): Promise<void> {
     const digest = createHash("sha256").update(value).digest("hex");
     // Explicit user actions (`chosen` or adding another GitHub account) always upload.
-    if (!chosen && !extra?.accountMode && this.uploaded.get(name) === digest) return;
+    if (!chosen && !extra?.accountMode && !extra?.thread && this.uploaded.get(name) === digest) return;
     const session = this.session.signal;
     const body: Record<string, unknown> = { name, value };
     if (chosen) body.chosen = true;
     if (extra?.accountMode) body.accountMode = extra.accountMode;
     if (extra?.envId) body.envId = extra.envId;
+    if (extra?.thread) body.thread = extra.thread;
     await this.call(body, "logins", only);
     // A caller-bound save outlives a reset, but its digest never fills the next account's cache.
     if (!session.aborted && !extra?.accountMode) this.uploaded.set(name, digest);
+  }
+
+  /** This computer's Hermes login, saved and written into one thread's awake sandbox: other sandboxes get a Hermes login
+   *  at wake only. Nothing is sent while the user keeps Hermes's login out of Cloud. */
+  async copyMacHermes(thread: string): Promise<void> {
+    const value = await macHermesLogin();
+    if (value) await this.saveLogin("hermes", value, undefined, true, false, { thread });
   }
 
   /** The account's Codex accounts, which only the website renews (codex-accounts.ts). Sent to `account` or nowhere. */
@@ -2170,7 +2185,7 @@ export class SandboxDirectory {
       await this.call({action:"remove", name:"antigravity"}, "logins", only);
       return {connected:false, catalog:null};
     }
-    return z.object({ restart: z.boolean().optional(), refreshDue: z.boolean().optional(), connected: z.boolean().optional(), catalog: z.string().nullable().optional(), url: z.string().url().optional(), ticket: z.string().optional(), cancelled: z.boolean().optional() }).parse(await this.call(input, "antigravity", only));
+    return z.object({ restart: z.boolean().optional(), refreshDue: z.boolean().optional(), connected: z.boolean().optional(), catalog: z.string().nullable().optional(), email: z.string().nullable().optional(), url: z.string().url().optional(), ticket: z.string().optional(), cancelled: z.boolean().optional() }).parse(await this.call(input, "antigravity", only));
   }
 
   removeLogin(name: Exclude<SandboxLogin, "mcp">): Promise<void> {

@@ -151,7 +151,8 @@ export function reportLimitCardViewed(card: {
 export async function switchAccount(args: {
   providerId: string;
   accountId: string;
-  threadId: string;
+  /** Omitted: the pick continues no thread of its own, and none is noted as stopped by a limit. */
+  threadId?: string;
   isCloud: boolean;
   where?: "limit_card" | null;
 }): Promise<void> {
@@ -161,6 +162,6 @@ export async function switchAccount(args: {
     id: args.accountId,
     ...(where ? { where } : {}),
     cloud: args.isCloud,
-    ...(args.isCloud ? {} : { threadId: args.threadId }),
+    ...(args.isCloud || !args.threadId ? {} : { threadId: args.threadId }),
   });
 }

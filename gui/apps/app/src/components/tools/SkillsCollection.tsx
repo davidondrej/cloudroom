@@ -559,7 +559,6 @@ export function SkillsOverview({
               leading={toolbarLeading}
               action={
                 <CreateWithTemplatesButton
-                  kind="skill"
                   label="New skill"
                   onCreate={onCreateSkill}
                 />

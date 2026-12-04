@@ -612,40 +612,18 @@ describe("resource toolbar, filter, multi-select, sort, and create menus", () =>
     expect(onClear).toHaveBeenCalledTimes(1);
   });
 
-  it("fires bare create, menu actions, and grouped template prompts in ResourceCreateButton", () => {
+  it("fires bare create and template prompts in ResourceCreateButton", () => {
     const onCreate = vi.fn();
-    const onImport = vi.fn();
 
     render(
       <ResourceCreateButton
         label="New skill"
         templates={[
-          { label: "Fallback", description: "Unused", prompt: "fallback" },
-        ]}
-        menuActions={[
-          { label: "Import from disk", icon: "Folder", onSelect: onImport },
-        ]}
-        templateGroups={[
           {
-            label: "Examples",
-            templates: [
-              {
-                label: "PR review",
-                description: "Reviews PRs",
-                prompt: "Create PR review skill",
-                icon: "GitPullRequest",
-              },
-            ],
-          },
-          {
-            label: "Capabilities",
-            templates: [
-              {
-                label: "CLI tool",
-                description: "Adds CLI",
-                prompt: "Create CLI skill",
-              },
-            ],
+            label: "PR review",
+            description: "Reviews PRs",
+            prompt: "Create PR review skill",
+            icon: "GitPullRequest",
           },
         ]}
         onCreate={onCreate}
@@ -654,11 +632,6 @@ describe("resource toolbar, filter, multi-select, sort, and create menus", () =>
 
     fireEvent.click(screen.getByRole("button", { name: "New skill" }));
     expect(onCreate).toHaveBeenCalledWith();
-
-    openRadixMenu(screen.getByRole("button", { name: "New skill options" }));
-    expect(screen.getAllByRole("separator")).toHaveLength(2);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Import from disk" }));
-    expect(onImport).toHaveBeenCalledTimes(1);
 
     openRadixMenu(screen.getByRole("button", { name: "New skill options" }));
     fireEvent.click(

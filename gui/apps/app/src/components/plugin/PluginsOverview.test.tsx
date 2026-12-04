@@ -186,13 +186,12 @@ describe("PluginsOverview", () => {
     expect(screen.queryByRole("tab", { name: "Browse" })).toBeNull();
     expect(screen.queryByRole("tab", { name: /Installed/ })).toBeNull();
     expect(screen.getByRole("button", { name: "New plugin" })).toBeTruthy();
-    fireEvent.pointerDown(
-      screen.getByRole("button", { name: "New plugin options" }),
-    );
     expect(
-      screen.getByRole("menuitem", { name: "Install from source" }),
+      screen.getByRole("button", { name: "Install from source" }),
     ).toBeTruthy();
-    fireEvent.keyDown(document, { key: "Escape" });
+    expect(
+      screen.queryByRole("button", { name: "New plugin options" }),
+    ).toBeNull();
 
     const catalogRequests = () =>
       vi.mocked(fetch).mock.calls.filter(([input]) => {

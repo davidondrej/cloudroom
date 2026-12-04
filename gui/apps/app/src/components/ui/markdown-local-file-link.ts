@@ -19,55 +19,27 @@ export type MarkdownPreviewLocalFileLinkHandler = (
   link: MarkdownPreviewLocalFileLink,
 ) => boolean;
 
-interface MarkdownTrustedAbsoluteLocalFileLinkRouting {
-  kind: "trusted-host";
-}
-
-interface MarkdownContainedAbsoluteLocalFileLinkRouting {
-  kind: "contained";
-  rootPath: string;
-}
-
 export type MarkdownAbsoluteLocalFileLinkRouting =
-  | MarkdownTrustedAbsoluteLocalFileLinkRouting
-  | MarkdownContainedAbsoluteLocalFileLinkRouting;
+  | { kind: "trusted-host" }
+  | { kind: "contained"; rootPath: string };
 
 export interface MarkdownRelativeLocalFileLinkRouting {
   baseDir: string;
   rootPath: string;
 }
 
-interface LocalFileHrefParts {
-  lineRange: FilePreviewLineRange | null;
-  path: string;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/u;
+const FILE_URL_WINDOWS_DRIVE_RE = /^\/[A-Za-z]:\//u;
+const HASH_LINE_RE = /#L([0-9]+)(?:C[0-9]+)?(?:-L?([0-9]+)(?:C[0-9]+)?)?$/u;
+const COLON_LINE_RE = /:([0-9]+)(?:-([0-9]+)|:[0-9]+)?$/u;
+const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
+const HOME_RELATIVE_RE = /^~(?:[^/]*\/|$)/u;
+
+export function isWindowsDriveLocalFilePath(path: string): boolean {
+  return WINDOWS_DRIVE_RE.test(path);
 }
 
-interface LocalFilePathValidationArgs {
-  requireLikelyFileBasename: boolean;
-  path: string;
-}
-
-interface ParseLineRangeArgs {
-  endValue: string | undefined;
-  startValue: string;
-}
-
-interface ResolveRelativeLocalFileHrefArgs extends MarkdownRelativeLocalFileLinkRouting {
-  href: string | undefined;
-}
-
-interface ParseLocalFileHrefArgs {
-  absoluteLinks: MarkdownAbsoluteLocalFileLinkRouting;
-  folders?: boolean;
-  href: string | undefined;
-}
-
-interface IsLinkContainedInRootArgs {
-  link: MarkdownPreviewLocalFileLink;
-  rootPath: string;
-}
-
-function safeDecodeURIComponent(value: string): string {
+function safeDecode(value: string): string {
   try {
     return decodeURIComponent(value);
   } catch {
@@ -75,52 +47,25 @@ function safeDecodeURIComponent(value: string): string {
   }
 }
 
-function parsePositiveInteger(value: string): number | null {
-  if (!/^[0-9]+$/u.test(value)) {
-    return null;
-  }
-  const parsedValue = Number(value);
-  return Number.isSafeInteger(parsedValue) && parsedValue > 0
-    ? parsedValue
-    : null;
-}
-
-function parseLineRange({
-  endValue,
-  startValue,
-}: ParseLineRangeArgs): FilePreviewLineRange | null {
-  const startLineNumber = parsePositiveInteger(startValue);
-  if (startLineNumber === null) {
-    return null;
-  }
+function parseLineRangeStrings(
+  startText: string,
+  endText?: string,
+): FilePreviewLineRange | null {
+  const startLineNumber = Number(startText);
   const endLineNumber =
-    endValue === undefined ? startLineNumber : parsePositiveInteger(endValue);
-  if (endLineNumber === null) {
-    return null;
-  }
-  return createFilePreviewLineRange({
-    endLineNumber,
-    startLineNumber,
-  });
+    endText === undefined ? startLineNumber : Number(endText);
+  return createFilePreviewLineRange({ startLineNumber, endLineNumber });
 }
 
-function parseLineSuffix(value: string): LocalFileHrefParts | null {
-  const hashLineMatch = value.match(
-    /#L([0-9]+)(?:C[0-9]+)?(?:-L?([0-9]+)(?:C[0-9]+)?)?$/u,
-  );
-  if (hashLineMatch) {
-    const lineRange = parseLineRange({
-      endValue: hashLineMatch[2],
-      startValue: hashLineMatch[1] ?? "",
-    });
-    if (lineRange === null) {
-      return null;
-    }
-
-    return {
-      lineRange,
-      path: value.slice(0, hashLineMatch.index),
-    };
+function splitLineSuffix(
+  value: string,
+): { path: string; lineRange: FilePreviewLineRange | null } | null {
+  const hashLine = HASH_LINE_RE.exec(value);
+  if (hashLine) {
+    const lineRange = parseLineRangeStrings(hashLine[1] ?? "", hashLine[2]);
+    return lineRange === null
+      ? null
+      : { path: value.slice(0, hashLine.index), lineRange };
   }
 
   const hashIndex = value.indexOf("#");
@@ -133,75 +78,21 @@ function parseLineSuffix(value: string): LocalFileHrefParts | null {
     ) {
       return null;
     }
-
-    return {
-      lineRange: null,
-      path: value.slice(0, hashIndex),
-    };
+    return { path: value.slice(0, hashIndex), lineRange: null };
   }
 
-  const colonLineRangeMatch = value.match(/:([0-9]+)-([0-9]+)$/u);
-  if (colonLineRangeMatch) {
-    const lineRange = parseLineRange({
-      endValue: colonLineRangeMatch[2],
-      startValue: colonLineRangeMatch[1] ?? "",
-    });
-    if (lineRange === null) {
-      return null;
-    }
-
-    return {
-      lineRange,
-      path: value.slice(0, colonLineRangeMatch.index),
-    };
+  const colonLine = COLON_LINE_RE.exec(value);
+  if (colonLine) {
+    const lineRange = parseLineRangeStrings(colonLine[1] ?? "", colonLine[2]);
+    return lineRange === null
+      ? null
+      : { path: value.slice(0, colonLine.index), lineRange };
   }
 
-  const colonLineColumnMatch = value.match(/:([0-9]+):[0-9]+$/u);
-  if (colonLineColumnMatch) {
-    const lineRange = parseLineRange({
-      endValue: undefined,
-      startValue: colonLineColumnMatch[1] ?? "",
-    });
-    if (lineRange === null) {
-      return null;
-    }
-
-    return {
-      lineRange,
-      path: value.slice(0, colonLineColumnMatch.index),
-    };
-  }
-
-  const colonLineMatch = value.match(/:([0-9]+)$/u);
-  if (colonLineMatch) {
-    const lineRange = parseLineRange({
-      endValue: undefined,
-      startValue: colonLineMatch[1] ?? "",
-    });
-    if (lineRange === null) {
-      return null;
-    }
-
-    return {
-      lineRange,
-      path: value.slice(0, colonLineMatch.index),
-    };
-  }
-
-  return {
-    lineRange: null,
-    path: value,
-  };
+  return { path: value, lineRange: null };
 }
 
-const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:[\\/]/u;
-const FILE_URL_WINDOWS_DRIVE_PATHNAME_PATTERN = /^\/[A-Za-z]:\//u;
-
-export function isWindowsDriveLocalFilePath(path: string): boolean {
-  return WINDOWS_DRIVE_PATH_PATTERN.test(path);
-}
-
-function isAbsoluteLocalFilePathStart(path: string): boolean {
+function isAbsoluteLocalPathStart(path: string): boolean {
   return (
     (path.startsWith("/") || isWindowsDriveLocalFilePath(path)) &&
     !isWindowsNetworkOrDevicePath(path)
@@ -209,244 +100,206 @@ function isAbsoluteLocalFilePathStart(path: string): boolean {
 }
 
 function hasLikelyFileBasename(path: string): boolean {
-  const segments = isWindowsDriveLocalFilePath(path)
-    ? path.split(/[\\/]/u)
-    : path.split("/");
-  const basename = segments[segments.length - 1] ?? "";
-  return basename.startsWith(".") || basename.includes(".");
+  const sepIndex = isWindowsDriveLocalFilePath(path)
+    ? Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+    : path.lastIndexOf("/");
+  return path.indexOf(".", sepIndex + 1) !== -1;
 }
 
-function hasControlCharacter(value: string): boolean {
-  for (const character of value) {
-    const codePoint = character.codePointAt(0);
-    if (codePoint !== undefined && codePoint < 0x20) {
+function containsControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    if (value.charCodeAt(i) < 0x20) {
       return true;
     }
   }
-
   return false;
 }
 
-function isValidAbsoluteLocalFilePath({
-  path,
-  requireLikelyFileBasename,
-}: LocalFilePathValidationArgs): boolean {
-  return (
-    isAbsoluteLocalFilePathStart(path) &&
-    path !== "/" &&
-    !path.endsWith("/") &&
-    !(isWindowsDriveLocalFilePath(path) && path.endsWith("\\")) &&
-    !path.includes("\n") &&
-    !path.includes("\r") &&
-    !path.includes("?") &&
-    !path.includes("#") &&
-    !hasControlCharacter(path) &&
-    (!requireLikelyFileBasename || hasLikelyFileBasename(path))
-  );
+function isValidAbsolutePath(
+  path: string,
+  requireFileBasename: boolean,
+): boolean {
+  if (!isAbsoluteLocalPathStart(path) || path === "/" || path.endsWith("/")) {
+    return false;
+  }
+  if (isWindowsDriveLocalFilePath(path) && path.endsWith("\\")) {
+    return false;
+  }
+  if (path.includes("?") || path.includes("#") || containsControlChar(path)) {
+    return false;
+  }
+  return !requireFileBasename || hasLikelyFileBasename(path);
 }
 
-// A path ending in a separator, or one a trusted host skips only for its extensionless name.
-function parseAbsoluteLocalFolderPath(
-  value: string,
-  requireLikelyFileBasename: boolean,
+function parseAbsoluteFolderPath(
+  decodedHref: string,
+  requireFileBasename: boolean,
 ): string | null {
-  const path = value.replace(
-    isWindowsDriveLocalFilePath(value) ? /[\\/]+$/u : /\/+$/u,
+  const trimmed = decodedHref.replace(
+    isWindowsDriveLocalFilePath(decodedHref) ? /[\\/]+$/u : /\/+$/u,
     "",
   );
-  const isFolder =
-    path !== value ||
-    (requireLikelyFileBasename &&
-      !hasLikelyFileBasename(path) &&
-      parseLineSuffix(path)?.lineRange === null);
-  return isFolder &&
-    isValidAbsoluteLocalFilePath({ path, requireLikelyFileBasename: false })
-    ? path
-    : null;
+  const hadTrailingSeparator = trimmed.length !== decodedHref.length;
+  const isExtensionlessCandidate =
+    requireFileBasename &&
+    !hasLikelyFileBasename(trimmed) &&
+    splitLineSuffix(trimmed)?.lineRange === null;
+  if (
+    (!hadTrailingSeparator && !isExtensionlessCandidate) ||
+    !isValidAbsolutePath(trimmed, false)
+  ) {
+    return null;
+  }
+  return trimmed;
 }
 
-function parseAbsoluteLocalFileHref(
+function parseAbsoluteHref(
   href: string,
-  requireLikelyFileBasename: boolean,
+  requireFileBasename: boolean,
   folders: boolean,
 ): MarkdownPreviewLocalFileLink | null {
   if (
     href.length === 0 ||
     href.trim() !== href ||
-    !isAbsoluteLocalFilePathStart(href)
+    !isAbsoluteLocalPathStart(href)
   ) {
     return null;
   }
 
-  const decodedHref = safeDecodeURIComponent(href);
-  const parsed = parseLineSuffix(decodedHref);
-  if (
-    parsed &&
-    isValidAbsoluteLocalFilePath({
-      path: parsed.path,
-      requireLikelyFileBasename,
-    })
-  ) {
-    return parsed;
+  const decoded = safeDecode(href);
+  const split = splitLineSuffix(decoded);
+  if (split !== null && isValidAbsolutePath(split.path, requireFileBasename)) {
+    return split;
   }
 
-  const folderPath = folders
-    ? parseAbsoluteLocalFolderPath(decodedHref, requireLikelyFileBasename)
-    : null;
+  if (!folders) {
+    return null;
+  }
+  const folderPath = parseAbsoluteFolderPath(decoded, requireFileBasename);
   return folderPath === null
     ? null
     : { folder: true, lineRange: null, path: folderPath };
 }
 
-const URI_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
-
-const HOME_RELATIVE_PATH_PATTERN = /^~(?:[^/]*\/|$)/u;
+function extractFileUrlHref(href: string): string | null {
+  try {
+    const url = new URL(href);
+    if (url.host.length > 0 || url.search.length > 0) {
+      return null;
+    }
+    const pathname = FILE_URL_WINDOWS_DRIVE_RE.test(url.pathname)
+      ? url.pathname.slice(1)
+      : url.pathname;
+    return `${pathname}${url.hash}`;
+  } catch {
+    return null;
+  }
+}
 
 export function resolveRelativeLocalFileHref({
   baseDir,
   href,
   rootPath,
-}: ResolveRelativeLocalFileHrefArgs): string | null {
-  if (!href) {
+}: MarkdownRelativeLocalFileLinkRouting & {
+  href: string | undefined;
+}): string | null {
+  if (!href || href.trim() !== href) {
     return null;
   }
 
-  const decodedHref = safeDecodeURIComponent(href);
-  const parsedHref = parseLineSuffix(decodedHref);
+  const decoded = safeDecode(href);
+  const split = splitLineSuffix(decoded);
   if (
-    href.trim() !== href ||
-    decodedHref.trim() !== decodedHref ||
-    parsedHref === null ||
-    parsedHref.path.length === 0 ||
-    parsedHref.path.startsWith("/") ||
-    HOME_RELATIVE_PATH_PATTERN.test(parsedHref.path) ||
-    parsedHref.path.startsWith("#") ||
-    parsedHref.path.startsWith("?") ||
-    URI_SCHEME_PATTERN.test(parsedHref.path)
+    decoded.trim() !== decoded ||
+    split === null ||
+    split.path.length === 0 ||
+    split.path.startsWith("/") ||
+    split.path.startsWith("#") ||
+    split.path.startsWith("?") ||
+    HOME_RELATIVE_RE.test(split.path) ||
+    URI_SCHEME_RE.test(split.path)
   ) {
     return null;
   }
 
-  const normalizedBaseDir = normalizeAbsoluteFilePath({ path: baseDir });
-  const normalizedRootPath = normalizeAbsoluteFilePath({ path: rootPath });
+  const normalizedBase = normalizeAbsoluteFilePath({ path: baseDir });
+  const normalizedRoot = normalizeAbsoluteFilePath({ path: rootPath });
   if (
-    normalizedBaseDir === null ||
-    normalizedRootPath === null ||
+    normalizedBase === null ||
+    normalizedRoot === null ||
     !isAbsoluteFilePathWithinRoot({
-      candidatePath: normalizedBaseDir,
-      rootPath: normalizedRootPath,
+      candidatePath: normalizedBase,
+      rootPath: normalizedRoot,
     })
   ) {
     return null;
   }
 
-  const joinedPath =
-    normalizedBaseDir === "/"
-      ? `/${parsedHref.path}`
-      : `${normalizedBaseDir}/${parsedHref.path}`;
-  const normalizedHrefPath = normalizeAbsoluteFilePath({ path: joinedPath });
+  const joined =
+    normalizedBase === "/"
+      ? `/${split.path}`
+      : `${normalizedBase}/${split.path}`;
+  const resolved = normalizeAbsoluteFilePath({ path: joined });
   if (
-    normalizedHrefPath === null ||
+    resolved === null ||
     !isAbsoluteFilePathWithinRoot({
-      candidatePath: normalizedHrefPath,
-      rootPath: normalizedRootPath,
+      candidatePath: resolved,
+      rootPath: normalizedRoot,
     })
   ) {
     return null;
   }
 
-  // Keep a folder's trailing slash so it still reads as a folder.
-  const folderSuffix =
-    parsedHref.path.endsWith("/") && normalizedHrefPath !== "/" ? "/" : "";
-  return `${normalizedHrefPath}${folderSuffix}${decodedHref.slice(parsedHref.path.length)}`;
-}
-
-function isLinkContainedInRoot({
-  link,
-  rootPath,
-}: IsLinkContainedInRootArgs): MarkdownPreviewLocalFileLink | null {
-  const normalizedPath = normalizeAbsoluteFilePath({ path: link.path });
-  if (normalizedPath === null) {
-    return null;
-  }
-
-  if (
-    !isAbsoluteFilePathWithinRoot({
-      candidatePath: normalizedPath,
-      rootPath,
-    })
-  ) {
-    return null;
-  }
-
-  return {
-    ...link,
-    path: normalizedPath,
-  };
+  const trailingSlash = split.path.endsWith("/") && resolved !== "/" ? "/" : "";
+  return `${resolved}${trailingSlash}${decoded.slice(split.path.length)}`;
 }
 
 export function parseLocalFileHref({
   absoluteLinks,
   folders = false,
   href,
-}: ParseLocalFileHrefArgs): MarkdownPreviewLocalFileLink | null {
+}: {
+  absoluteLinks: MarkdownAbsoluteLocalFileLinkRouting;
+  folders?: boolean;
+  href: string | undefined;
+}): MarkdownPreviewLocalFileLink | null {
   if (!href) {
     return null;
   }
 
-  const requireLikelyFileBasename =
-    absoluteLinks.kind === "trusted-host" && !href.startsWith("file://");
-  let link: MarkdownPreviewLocalFileLink | null;
-  if (href.startsWith("file://")) {
-    try {
-      const url = new URL(href);
-      if (url.host.length > 0) {
-        return null;
-      }
-      if (url.search.length > 0) {
-        return null;
-      }
-      const pathname = FILE_URL_WINDOWS_DRIVE_PATHNAME_PATTERN.test(
-        url.pathname,
-      )
-        ? url.pathname.slice(1)
-        : url.pathname;
-      link = parseAbsoluteLocalFileHref(
-        pathname + url.hash,
-        requireLikelyFileBasename,
-        folders,
-      );
-    } catch {
-      return null;
-    }
-  } else {
-    link = parseAbsoluteLocalFileHref(href, requireLikelyFileBasename, folders);
+  const isFileUrl = href.startsWith("file://");
+  const targetHref = isFileUrl ? extractFileUrlHref(href) : href;
+  if (targetHref === null) {
+    return null;
   }
 
+  const requireFileBasename =
+    absoluteLinks.kind === "trusted-host" && !isFileUrl;
+  const link = parseAbsoluteHref(targetHref, requireFileBasename, folders);
   if (link === null || absoluteLinks.kind === "trusted-host") {
     return link;
   }
 
-  return isLinkContainedInRoot({
-    link,
-    rootPath: absoluteLinks.rootPath,
-  });
+  const normalizedPath = normalizeAbsoluteFilePath({ path: link.path });
+  if (
+    normalizedPath === null ||
+    !isAbsoluteFilePathWithinRoot({
+      candidatePath: normalizedPath,
+      rootPath: absoluteLinks.rootPath,
+    })
+  ) {
+    return null;
+  }
+  return { ...link, path: normalizedPath };
 }
 
-function encodeFileUrlPath(path: string): string {
-  return path.split("/").map(encodeURIComponent).join("/");
-}
-
-function buildLineRangeAnchorFragment(
-  lineRange: FilePreviewLineRange | null,
-): string {
+function formatLineAnchor(lineRange: FilePreviewLineRange | null): string {
   if (lineRange === null) {
     return "";
   }
-  if (lineRange.startLineNumber === lineRange.endLineNumber) {
-    return `#L${lineRange.startLineNumber}`;
-  }
-  return `#L${lineRange.startLineNumber}-L${lineRange.endLineNumber}`;
+  return lineRange.startLineNumber === lineRange.endLineNumber
+    ? `#L${lineRange.startLineNumber}`
+    : `#L${lineRange.startLineNumber}-L${lineRange.endLineNumber}`;
 }
 
 export function buildLocalFileAnchorHref(
@@ -455,15 +308,10 @@ export function buildLocalFileAnchorHref(
 ): string | undefined {
   if (link && isWindowsDriveLocalFilePath(link.path)) {
     const [drive = "", ...segments] = link.path.split(/[\\/]+/u);
-    return `file:///${drive}/${segments
-      .map(encodeURIComponent)
-      .join("/")}${buildLineRangeAnchorFragment(link.lineRange)}`;
+    return `file:///${drive}/${segments.map(encodeURIComponent).join("/")}${formatLineAnchor(link.lineRange)}`;
   }
   if (!link || !link.path.startsWith("/")) {
     return originalHref;
   }
-
-  return `file://${encodeFileUrlPath(link.path)}${buildLineRangeAnchorFragment(
-    link.lineRange,
-  )}`;
+  return `file://${link.path.split("/").map(encodeURIComponent).join("/")}${formatLineAnchor(link.lineRange)}`;
 }

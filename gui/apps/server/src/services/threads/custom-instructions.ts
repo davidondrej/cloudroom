@@ -1,4 +1,5 @@
 import {
+  DIRECTOR_PLUGIN_ID,
   isStandaloneBuiltinClearCommand,
   isStandaloneBuiltinCompactCommand,
   isStandaloneBuiltinContextCommand,
@@ -7,7 +8,7 @@ import {
 } from "@cloudroom/domain";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { getAppSettings, latestContextResetSequence, threadCustomInstructions as sent, type DbConnection, type DbQueryConnection } from "@cloudroom/db";
+import { getAppSettings, getInstalledPlugin, latestContextResetSequence, threadCustomInstructions as sent, type DbConnection, type DbQueryConnection } from "@cloudroom/db";
 import { renderTemplate } from "@cloudroom/templates";
 import { ApiError } from "../../errors.js";
 import { listPluginInstructionContributions } from "../plugins/plugin-agent-contributions.js";
@@ -37,6 +38,7 @@ export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud",
         mac: process.platform === "win32" ? "" : "on",
         windows: process.platform === "win32" ? "on" : "",
         vps: options.vps ? "on" : "",
+        director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",
       })
     : undefined;
 }

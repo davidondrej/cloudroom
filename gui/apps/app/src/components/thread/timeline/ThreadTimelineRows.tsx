@@ -98,6 +98,8 @@ import { isBackgroundCommandTaskType } from "@cloudroom/domain";
 import { BackgroundCommandBubble } from "./BackgroundCommandBubble.js";
 import { LoopRunMarker, loopRun } from "./LoopRunMarker.js";
 import {
+  HermesLoginRow,
+  hermesLoginRow,
   CloudLoginRow,
   cloudLoginRowProvider,
   findLatestCloudLoginRowId,
@@ -1733,6 +1735,17 @@ function TimelineRowView({
     return (
       <GoogleVerifyRow
         row={row}
+        latest={row.id === latestAuthFailureRowId}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+  const hermesLogin = hermesLoginRow(row);
+  if (hermesLogin) {
+    return (
+      <HermesLoginRow
+        row={row}
+        reason={hermesLogin}
         latest={row.id === latestAuthFailureRowId}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />

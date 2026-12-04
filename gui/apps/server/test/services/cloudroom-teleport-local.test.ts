@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -33,6 +33,12 @@ import {
   moveAntigravityWorkspace,
 } from "@cloudroom/process-utils/antigravity-status";
 
+// Like Windows, the real path of a file reached by its short name (GI7F2A~1 below) ends in its long name, .git.
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, realpath: async (path: string) => (await fs.realpath(path)).replace(/\/GI7F2A~1$/, "/.git") };
+});
+
 it("Teleport to Local never overwrites Mac work and never writes into .git", async () => {
   const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-local-"));
   const root = join(temp, "mac");
@@ -64,6 +70,60 @@ it("Teleport to Local never overwrites Mac work and never writes into .git", asy
     expect([read("main.txt"), read("wip.txt"), read("clean.txt"), read("new.txt")]).toEqual(["mac", "mac", "cloud", "cloud"]);
     expect([read(".cloudroom/teleport/run/main.txt"), read(".cloudroom/teleport/run/wip.txt")]).toEqual(["cloud", "cloud"]);
     expect(existsSync(join(root, ".git/hooks/pre-commit"))).toBe(false);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+// Windows opens each of these as .git or .cloudroom: GIT~1 is .git's short name, and it drops trailing dots and spaces
+// and reads "::$DATA" as the file itself (#3544). A worktree's .git file must not take a cloud "gitdir:" this way.
+it.skipIf(process.platform === "win32")("Teleport to Local never writes a name Windows opens as .git or .cloudroom", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-ntfs-"));
+  const [root, cloud] = ["mac", "cloud"].map((name) => join(temp, name));
+  const planted = ["GIT~1", "sub/Git~2/config", ".git.", "sub/.git .", ".git::$DATA", "CLOUDR~1/plugins.json", ".cloudroom /plugins.json"];
+  // Too long for a short name, which has at most 8 characters before its dot.
+  const ordinary = ["ok.txt", "docs/git~12345/notes.txt", "CLOUDR~12/a.txt", "sub/.gitignore"];
+  try {
+    mkdirSync(root);
+    writeFileSync(join(root, ".git"), "gitdir: ../repo/.git/worktrees/mac\n");
+    for (const path of [...planted, ...ordinary]) {
+      mkdirSync(dirname(join(cloud, path)), { recursive: true });
+      writeFileSync(join(cloud, path), "gitdir: ./.evil\n");
+    }
+    const archive = join(temp, "changes.tgz");
+    execFileSync(tarCommand(), ["-czf", archive, "-C", cloud, ...planted, ...ordinary]);
+
+    expect(await applyChanges(root, readFileSync(archive), "run", null)).toEqual([]);
+    expect(planted.filter((path) => existsSync(join(root, path)))).toEqual([]);
+    expect(ordinary.filter((path) => existsSync(join(root, path)))).toEqual(ordinary);
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+// Windows can give .git any short name, like GI7F2A~1, and names the file by its long name in its real path. A hard link
+// plays that short name here: the same file by another name, which `git status` doesn't list (#3544).
+it.skipIf(process.platform === "win32")("Teleport to Local never writes over a worktree's .git file by another name", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-alias-"));
+  const [root, cloud, store] = ["mac", "cloud", "store"].map((name) => join(temp, name));
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args]).toString().trim();
+  try {
+    [root, cloud].forEach((folder) => mkdirSync(folder));
+    git("init", "-q", "--separate-git-dir", store);
+    writeFileSync(join(root, "a.txt"), "base");
+    git("add", ".");
+    git("commit", "-qm", "base");
+    const gitfile = readFileSync(join(root, ".git"), "utf8");
+    linkSync(join(root, ".git"), join(root, "GI7F2A~1"));
+    mkdirSync(join(store, "info"), { recursive: true });
+    writeFileSync(join(store, "info", "exclude"), "GI7F2A~1\n");
+    writeFileSync(join(cloud, "GI7F2A~1"), "gitdir: ./.evil\n");
+    const archive = join(temp, "changes.tgz");
+    execFileSync(tarCommand(), ["-czf", archive, "-C", cloud, "GI7F2A~1"]);
+
+    expect(await applyChanges(root, readFileSync(archive), "run", git("rev-parse", "HEAD"))).toEqual(["GI7F2A~1"]);
+    expect(readFileSync(join(root, "GI7F2A~1"), "utf8")).toBe(gitfile);
+    expect(readFileSync(join(root, ".cloudroom", "teleport", "run", "GI7F2A~1"), "utf8")).toBe("gitdir: ./.evil\n");
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }

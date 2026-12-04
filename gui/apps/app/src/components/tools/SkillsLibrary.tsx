@@ -771,7 +771,6 @@ export function SkillsLibrary() {
               leading={modeToggle}
               action={
                 <CreateWithTemplatesButton
-                  kind="skill"
                   label="New skill"
                   onCreate={handleCreateSkill}
                 />

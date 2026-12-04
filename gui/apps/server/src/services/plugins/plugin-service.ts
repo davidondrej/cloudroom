@@ -8,6 +8,7 @@ import { readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { Context } from "hono";
+import { ApiError } from "../../errors.js";
 import {
   CUSTOM_THEME_CSS_MAX_LENGTH,
   deepFreezePluginMetadata,
@@ -2283,6 +2284,23 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
             ),
         );
         if (!outcome.ok) {
+          if (
+            outcome.cause instanceof Error &&
+            outcome.cause.name === "ProviderLoginError"
+          ) {
+            throw new ApiError(409, "provider_login_error", outcome.cause.message);
+          }
+          if (
+            providerId === "acp-antigravity" &&
+            outcome.cause instanceof Error &&
+            outcome.cause.message.startsWith("timed out after ")
+          ) {
+            throw new ApiError(
+              409,
+              "provider_login_error",
+              "Timed out preparing the selected Antigravity account. Try again or switch accounts.",
+            );
+          }
           logger.warn(
             { providerId, pluginId, threadId },
             "Plugin provider env dropped for this turn (error or timeout)",

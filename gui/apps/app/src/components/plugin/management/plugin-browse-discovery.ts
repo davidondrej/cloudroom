@@ -5,7 +5,7 @@ import {
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
 
-/** "cloudroom" is the "See all" of the Made by Cloudroom cards; it has no button in the filter toggle. */
+/** "cloudroom" is the "See all" of the Featured cards; it has no button in the filter toggle. */
 export type PluginListFilter = "all" | "installed" | "updates" | "cloudroom";
 
 /** The catalog of the plugins Cloudroom builds itself. */

@@ -26,7 +26,7 @@ import {
 import { browserRequestProblem } from "../../browser-request-guard.js";
 import { cancelClaudeToken, claudePlan, connectClaude, isClaudeApiKey, withClaudeTokenRun } from "./claude-token.js";
 import { startClaudeVersionSync } from "./harness-versions.js";
-import { macAgentWarnings, macInstalledAgents, macSignedInAgents } from "./mac-agents.js";
+import { macAgentWarnings, macHermesSignIn, macInstalledAgents, macSignedInAgents } from "./mac-agents.js";
 import { disconnectAgent, restoreAgent, signOutMac } from "./agent-logins.js";
 import { autoDeleteDaysSchema, readAutoDelete, saveAutoDelete, startAutoDeleteSync } from "./auto-delete.js";
 import { threadAccessSchema, threadAccessSettingSchema } from "./thread-access.js";
@@ -774,8 +774,24 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       z.object({ action: z.literal("complete"), ticket, code: z.string().min(1).max(4096) }).strict(),
       z.object({ action: z.literal("cancel"), ticket }).strict(),
       z.object({ action: z.literal("key"), requestId, apiKey: z.string().min(1).max(4096) }).strict(),
+      z.object({
+        action: z.literal("sync"),
+        oauth: z.record(z.string(), z.unknown()),
+        catalog: z.string().max(32768).optional(),
+        switched: switchedSchema,
+      }).strict(),
     ]).safeParse(await context.req.json().catch(() => null));
     if (!input.success) throw new ApiError(400, "invalid_antigravity_auth", "Invalid Antigravity sign-in request.");
+    if (input.data.action === "sync") {
+      const { switched, ...payload } = input.data;
+      noteCloudAccountSwitch("acp-antigravity", switched);
+      const result = await cloudroom(deps).antigravityLogin(payload).catch((error: unknown) => {
+        forgetCloudAccountSwitch("acp-antigravity");
+        throw error;
+      });
+      if (!result.connected) forgetCloudAccountSwitch("acp-antigravity");
+      return context.json(result);
+    }
     return context.json(await cloudroom(deps).antigravityLogin(input.data));
   });
   for (const action of ["login", "cancel", "key"] as const) {
@@ -791,10 +807,10 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.post("/api/v1/cloudroom/account/cursor/account", async context => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
     if (problem) return context.json({ message: "Use the local Cloudroom app." }, problem.status);
-    const parsed = z.object({ requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), apiKey: z.string().min(1).max(4096).regex(/^[!-~]+$/).nullable(), switched: switchedSchema }).strict().safeParse(await context.req.json().catch(() => null));
+    const parsed = z.object({ requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), apiKey: z.string().min(1).max(4096).regex(/^[!-~]+$/).nullable(), follow: z.boolean().optional(), switched: switchedSchema }).strict().safeParse(await context.req.json().catch(() => null));
     if (!parsed.success) throw new ApiError(400, "invalid_cursor_auth", "Invalid Cursor account request.");
     noteCloudAccountSwitch("acp-cursor", parsed.data.switched);
-    const status = await cloudroom(deps).cursorAccount(parsed.data.requestId, parsed.data.apiKey).catch((error: unknown) => {
+    const status = await cloudroom(deps).cursorAccount(parsed.data.requestId, parsed.data.apiKey, parsed.data.follow).catch((error: unknown) => {
       forgetCloudAccountSwitch("acp-cursor");
       throw error;
     });
@@ -846,6 +862,14 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json({ agents, installed: macInstalledAgents(), warnings });
   });
   app.post("/api/v1/cloudroom/mac/logins", async context => { await cloudroom(deps).copyLoginsNow(); return context.json({ ok: true }); });
+  app.post("/api/v1/cloudroom/mac/hermes-login", async context => {
+    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+    if (problem) return context.json({ message: "Use the local Cloudroom app." }, problem.status);
+    const parsed = z.object({ provider: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/), apiKey: z.string().regex(/^[\w.:-]{8,500}$/).optional() }).strict().safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, "invalid_hermes_login", "That doesn't look like an API key.");
+    await macHermesSignIn(parsed.data.provider, parsed.data.apiKey).catch((error: Error) => { throw new ApiError(400, "hermes_login", error.message); });
+    return context.json({ ok: true });
+  });
   app.get("/api/v1/cloudroom/account/github", async context => context.json(await githubAuth(deps)));
   app.post("/api/v1/cloudroom/account/github/mac", async context => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
@@ -967,6 +991,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json(await cloudroom(deps).messageDelivery(id, requestId));
   });
   app.get("/api/v1/cloudroom/threads/:id/workspace", async (context) => context.json(await cloudroom(deps).threadWorkspace(context.req.param("id"), context.req.raw.signal)));
+  app.post("/api/v1/cloudroom/threads/:id/retry-hermes", async (context) => {
+    const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
+    if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);
+    await cloudroom(deps).retryHermes(context.req.param("id"));
+    return context.json({ ok: true });
+  });
   app.post("/api/v1/cloudroom/threads/:id/retry-start", async (context) => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
     if (problem) return context.json({ message: "Use the local Cloudroom app or CLI." }, problem.status);

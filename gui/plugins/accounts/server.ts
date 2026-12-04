@@ -31,7 +31,7 @@ import {
   cursorSecretSchema,
   cursorUsage,
   isCursorKey,
-  localCursorEmail,
+  localCursorStatus,
 } from "./src/cursor.js";
 import {
   ACCOUNTS_CHANGED,
@@ -52,6 +52,7 @@ import {
   isAgyCode,
   placeAgyLogin,
   readAgyLogin,
+  readFreshAgyOAuth,
 } from "./src/antigravity.js";
 import { afterUsage, limitMark, limitMarkSchema } from "./src/limit-mark.js";
 import { limitedThreads } from "./src/limited-threads.js";
@@ -152,16 +153,31 @@ export default async function plugin(room: RoomPluginApi) {
   const profilePath = (profile: string) => path.join(profilesDir, profile);
   // Each added Antigravity account's own HOME, holding its login (src/antigravity.ts). Named by the account's id.
   const agyDir = path.join(path.dirname(secretsDir), "antigravity");
+  const agyBackup = path.join(path.dirname(secretsDir), "antigravity-local-backup.json");
+  const agyMacCloudDir = path.join(path.dirname(secretsDir), "antigravity-mac-cloud");
   const agyHome = (id: string) => path.join(agyDir, id);
   const readAgy = (id: string) => fs.readFile(path.join(agyHome(id), AGY_TOKEN), "utf8");
   const agyLogin = new AntigravityLogin();
   // Sign-ins of this computer's own Antigravity login. Their HOME is the real one: never deleted.
   const agyMacLogins = new Set<string>();
+  // One-time Cloud approvals for This Mac's Antigravity login, stored in agyMacCloudDir.
+  const agyMacCloudLogins = new Map<string, string>();
   // Sign-ins in progress: the new account's id, and when the add began (telemetry).
   const agyAdds = new Map<string, { id: string; startedAt: number }>();
+  const agyPlaceErrors = new Map<string, string>();
   room.onDispose(() => agyLogin.stopAll());
   // A read said this computer's agy is signed out (or gone). Not set before the first read or by a failed one.
   let agyMacSignedOut = false;
+  let cursorLocal: { signedIn: boolean; email: string | null; at: number } | null = null;
+  const refreshCursorLocal = async () => {
+    const read = await localCursorStatus();
+    cursorLocal = {
+      signedIn: read.signedIn,
+      email: read.signedIn ? (read.email ?? cursorLocal?.email ?? null) : null,
+      at: Date.now(),
+    };
+    return cursorLocal;
+  };
   const dropProfile = async (profile: string) => {
     if (stillNamed("profile", profile)) return;
     try {
@@ -275,6 +291,13 @@ export default async function plugin(room: RoomPluginApi) {
   let cloudQueue: Promise<unknown> = Promise.resolve();
   // Before Cursor accounts, Cloud used a copy of the Mac's own Cursor login.
   let cursorInCloud = z.string().catch(LOCAL).parse(await kv.get("cursor-cloud:v1"));
+  // Cloud Antigravity follows the selected account; null means Cloud still holds its pre-existing login.
+  let agyInCloud = z.string().nullable().catch(null).parse(await kv.get("antigravity-cloud:v1"));
+  let agyCloudStale = false;
+  let agyCloudPending: string | null = null;
+  let agyCloudQueue: Promise<unknown> = Promise.resolve();
+  const agyMacCloudSchema = z.object({ email: z.string() });
+  let agyMacCloud = agyMacCloudSchema.nullable().catch(null).parse(await kv.get("antigravity-mac-cloud:v1"));
   // Every account's last bars are kept across restarts: an account not in use is rarely read again, and its reset
   // times stay true until they pass.
   const usage = new Map<string, Usage>(
@@ -356,9 +379,12 @@ export default async function plugin(room: RoomPluginApi) {
     thread.providerId === "claude-code" &&
     thread.executionTarget !== "cloud" &&
     ownLogin.has(thread.id);
-  // Cloud keeps its own Antigravity login, so no account here runs or limits a Cloud Antigravity thread.
-  const cloudAgy = (thread: { providerId: string; executionTarget?: string } | null) =>
-    thread?.providerId === "acp-antigravity" && thread.executionTarget === "cloud";
+  const AGY_MAC_NEEDS_CLOUD = `Approve This ${COMPUTER_TITLE}'s Antigravity login for Cloud once in Settings → Agents → Accounts first.`;
+  const providerLoginError = (message: string) => {
+    const error = new Error(message);
+    error.name = "ProviderLoginError";
+    return error;
+  };
   // This computer is the host the server saved in its own host-id file, never a guess from connected hosts. A failed
   // read keeps the last id read; before any, every host is another machine and runs on its own login (#2758).
   let thisComputer = "";
@@ -408,7 +434,8 @@ export default async function plugin(room: RoomPluginApi) {
     publishChanged();
     return {
       cloud: followInCloud(connect),
-      cursor: followCursorInCloud(),
+      cursor: followCursorInCloud(connect),
+      antigravity: followAntigravityInCloud(),
       resumed: Promise.all([
         noteInUse("claude-code", current("claude-code")),
         noteInUse("acp-cursor", current("acp-cursor")),
@@ -445,7 +472,11 @@ export default async function plugin(room: RoomPluginApi) {
     ];
     // A hidden Mac login leaves the order, so it comes back last.
     const hidden =
-      provider === "claude-code" ? !macShown() : provider === "acp-antigravity" && agyMacSignedOut;
+      provider === "claude-code"
+        ? !macShown()
+        : provider === "acp-antigravity"
+          ? agyMacSignedOut
+          : provider === "acp-cursor" && cursorLocal?.signedIn === false;
     if (saved.length > 0 && hidden)
       order[provider] = order[provider].filter((id) => id !== LOCAL);
     return order[provider];
@@ -589,7 +620,7 @@ export default async function plugin(room: RoomPluginApi) {
   };
 
   // Cloud keeps one Cursor login per user too: the account in use, or a copy of the Mac's own login.
-  const followCursorInCloud = async (): Promise<string | null> => {
+  const followCursorInCloud = async (connect = false): Promise<string | null> => {
     const id = current("acp-cursor");
     if (id === cursorInCloud) return null;
     const account = accounts.find((entry) => entry.id === id);
@@ -598,6 +629,7 @@ export default async function plugin(room: RoomPluginApi) {
       const status = await room.sdk.cloudroom.cursorAccount({
         requestId: randomUUID(),
         apiKey: account ? await readCursorKey(account) : null,
+        follow: !connect,
         ...(switched ? { switched } : {}),
       });
       if (status.state !== "connected") return "Cursor isn't connected in Cloud.";
@@ -611,28 +643,81 @@ export default async function plugin(room: RoomPluginApi) {
     }
   };
 
+  // Cloud keeps one Antigravity login per user, following the selected account. Switching back to This Mac needs one
+  // Google sign-in approval for Cloud once (matching Claude Code's Decision 22), avoiding macOS Keychain prompts.
+  const agyMacCloudReady = () =>
+    Boolean(
+      antigravityLocal.email &&
+        agyMacCloud?.email.toLowerCase() === antigravityLocal.email.toLowerCase(),
+    );
+  const agyMacNeedsCloud = () =>
+    !agyMacCloudReady() && (agyCloudPending ?? agyInCloud) !== null && (agyCloudPending ?? agyInCloud) !== LOCAL;
+  const followAntigravityInCloud = (): Promise<string | null> => {
+    const run = agyCloudQueue.then(() => followAntigravityOnce());
+    agyCloudQueue = run.catch(() => null);
+    return run;
+  };
+  const followAntigravityOnce = async (): Promise<string | null> => {
+    const id = current("acp-antigravity");
+    if (id === agyInCloud) return null;
+    const account = accounts.find((entry) => entry.id === id);
+    if (!account && !(id === LOCAL && agyMacCloudReady())) return null;
+    if (typeof room.sdk.cloudroom?.antigravityAccount !== "function") return null;
+    agyCloudPending = id;
+    try {
+      const oauth = await readFreshAgyOAuth(account ? agyHome(account.id) : agyMacCloudDir);
+      const switched = await cloudSwitch("acp-antigravity", agyInCloud, id);
+      const status = await room.sdk.cloudroom.antigravityAccount({
+        oauth,
+        ...(switched ? { switched } : {}),
+      });
+      if (!status.connected) {
+        agyCloudStale = false;
+        return "Antigravity isn't connected in Cloud.";
+      }
+      agyInCloud = id;
+      agyCloudStale = false;
+      await kv.set("antigravity-cloud:v1", id);
+      return null;
+    } catch (error) {
+      const status = typeof (error as { status?: unknown })?.status === "number" ? (error as { status: number }).status : null;
+      // Retry only transient failures; 4xx/auth/cap errors wait for the next manual switch or re-auth.
+      agyCloudStale = status === null || status >= 500;
+      const message = error instanceof Error ? error.message : String(error);
+      room.log.warn(`Cloud could not switch Antigravity accounts: ${message}`);
+      return message;
+    } finally {
+      agyCloudPending = null;
+    }
+  };
+
   // agy reads the account in use's login from one file; this computer's own login needs none (src/antigravity.ts).
   // Every folder on disk counts as ours, so a removed account's login still gets replaced. One at a time.
   let agyQueue: Promise<unknown> = Promise.resolve();
-  const placeAgy = (): Promise<void> => {
-    const run = agyQueue.then(async () => {
-      const id = current("acp-antigravity");
-      const grants = await Promise.all(
-        (await fs.readdir(agyDir).catch(() => [])).map((entry) =>
-          readAgy(entry).then(
-            (text) => readAgyLogin(text).grant,
-            () => null,
-          ),
+  const syncAgyFile = async (clear = false) => {
+    const id = current("acp-antigravity");
+    const grants = await Promise.all(
+      (await fs.readdir(agyDir).catch(() => [])).map((entry) =>
+        readAgy(entry).then(
+          (text) => readAgyLogin(text).grant,
+          () => null,
         ),
-      );
-      await placeAgyLogin(
-        id === LOCAL ? null : await readAgy(id),
-        new Set(grants.filter((grant) => grant !== null)),
-      );
-    });
+      ),
+    );
+    await placeAgyLogin(
+      clear || id === LOCAL ? null : await readAgy(id),
+      new Set(grants.filter((grant) => grant !== null)),
+      undefined,
+      agyBackup,
+    );
+    if (agyPlaceErrors.delete(id)) publishChanged();
+  };
+  const withAgyQueue = <T>(work: () => Promise<T>): Promise<T> => {
+    const run = agyQueue.then(work);
     agyQueue = run.catch(() => {});
     return run;
   };
+  const placeAgy = (): Promise<void> => withAgyQueue(() => syncAgyFile());
   // A Local turn runs on an added Antigravity account only once its login is in place; otherwise on this computer's
   // own login (another one sits in the file, #3171).
   const agyPlaced = async (provider: Provider, id: string): Promise<boolean> =>
@@ -641,9 +726,12 @@ export default async function plugin(room: RoomPluginApi) {
     placeAgy().then(
       () => true,
       (error: unknown) => {
-        room.log.warn(
-          `Antigravity account not used: ${error instanceof Error ? error.message : String(error)}`,
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        room.log.warn(`Antigravity account not used: ${message}`);
+        if (agyPlaceErrors.get(id) !== message) {
+          agyPlaceErrors.set(id, message);
+          publishChanged();
+        }
         return false;
       },
     );
@@ -870,8 +958,11 @@ export default async function plugin(room: RoomPluginApi) {
       background(refreshPlans());
     }
     if (cloudStale) void followInCloud(false);
+    if (agyCloudStale && current("acp-antigravity") !== agyInCloud) void followAntigravityInCloud();
   }, USAGE_EVERY_MS);
   if (cloudStale) void followInCloud(false);
+  if (current("acp-antigravity") !== LOCAL && current("acp-antigravity") !== agyInCloud)
+    void followAntigravityInCloud();
   timer.unref();
   room.onDispose(() => {
     clearInterval(timer);
@@ -1032,11 +1123,10 @@ export default async function plugin(room: RoomPluginApi) {
     );
   };
   // "This Mac" is the Mac's own Cursor login and stays selectable: Cloud then uses a copy of it, as before accounts.
-  let cursorLocal: { email: string | null; at: number } | null = null;
   const cursorView = async (): Promise<AccountView[]> => {
     if (!cursorLocal || Date.now() - cursorLocal.at > USAGE_EVERY_MS)
-      cursorLocal = { email: await localCursorEmail(), at: Date.now() };
-    return rows("acp-cursor", cursorLocal.email);
+      await refreshCursorLocal();
+    return rows("acp-cursor", cursorLocal?.email ?? null);
   };
   // This Mac's Antigravity subscription, shown in Settings → Agents → Accounts only while connected (David, 2026-11-21).
   let antigravityLocal: {
@@ -1107,12 +1197,19 @@ export default async function plugin(room: RoomPluginApi) {
     const now = Date.now();
     return rows("acp-antigravity", antigravityLocal.email).flatMap((row) =>
       row.id !== LOCAL
-        ? [row]
+        ? [
+            {
+              ...row,
+              error: agyPlaceErrors.get(row.id) ?? row.error,
+              localSignedOut: row.localSignedOut || agyPlaceErrors.has(row.id),
+            },
+          ]
         : antigravityLocal.connected
           ? [
               {
                 ...row,
                 plan: antigravityLocal.plan,
+                needsSignIn: agyMacNeedsCloud(),
                 windows: antigravityLocal.windows.map((window) =>
                   window.resetsAt !== null && window.resetsAt <= now
                     ? { ...window, usedPercent: 0, resetsAt: null }
@@ -1134,8 +1231,7 @@ export default async function plugin(room: RoomPluginApi) {
       await refreshAntigravityLocal(true);
       return antigravityLocal.connected ? antigravityLocal.email : null;
     }
-    cursorLocal = { email: await localCursorEmail(), at: Date.now() };
-    return cursorLocal.email;
+    return (await refreshCursorLocal()).email;
   };
   // "This Mac" Codex usage comes from the reader the usage card uses, on this Mac only. The list never waits for it:
   // it shows the last bars, and one background read at a time refreshes them at most every 5 minutes.
@@ -1425,6 +1521,7 @@ export default async function plugin(room: RoomPluginApi) {
     if (removed?.profile) void dropProfile(removed.profile);
     order[provider] = order[provider].filter((entry) => entry !== id);
     if (removed?.provider === "acp-antigravity") {
+      agyPlaceErrors.delete(id);
       // The next account goes in use before this one's folder, and with it its login, is gone.
       await placeAgy().catch((error: unknown) =>
         room.log.warn(`Antigravity login not switched: ${error instanceof Error ? error.message : String(error)}`),
@@ -1436,30 +1533,51 @@ export default async function plugin(room: RoomPluginApi) {
     await dropSecret(id);
     await saveUsage();
     // Cloud can't follow the Mac's login without its approval, so the next added account goes in use.
-    if (provider === "claude-code" && current(provider) === LOCAL && macNeedsCloud()) {
+    if (
+      (provider === "claude-code" && current(provider) === LOCAL && macNeedsCloud()) ||
+      (provider === "acp-antigravity" && current(provider) === LOCAL && agyMacNeedsCloud())
+    ) {
       const next = ids(provider).find((entry) => entry !== LOCAL);
-      if (next) move(next, 0);
+      if (next) move(next, 0, provider);
     }
     await changed();
   };
 
   // "This Mac" goes while the added accounts stay: the next account takes over first, then this computer signs out.
-  // The last account goes through Disconnect instead (Settings → Agents, or the Accounts page's confirm).
+  // For agents that share Cloud's login, the last account goes through Disconnect instead.
   const removeMac = async (provider: Provider) => {
-    if (provider !== "claude-code" && provider !== "codex")
-      throw new Error(`This ${COMPUTER_TITLE} can't be removed for this agent.`);
     const next = (await views(provider)).find((view) => view.id !== LOCAL);
-    if (!next) throw new Error("This is the last account. Disconnect the agent instead.");
+    if (!next && provider !== "acp-antigravity")
+      throw new Error("This is the last account. Disconnect the agent instead.");
     // Cloud follows in the background, as after any switch.
-    if (current(provider) === LOCAL) await useAccount(provider, next.id, undefined, undefined);
-    await room.sdk.cloudroom.disconnectAgent(provider, { macOnly: true });
-    if (provider === "claude-code") {
-      // The Mac's Cloud approval goes with its login.
-      macCloud = null;
-      await dropSecret(LOCAL);
-      await kv.set("mac-cloud:v1", null);
-      await refreshMac();
+    if (next && current(provider) === LOCAL) await useAccount(provider, next.id, undefined, undefined);
+    if (provider === "acp-antigravity") {
+      // Hold the queue while clearing our placed file so no Local turn races with `agy acp` logout.
+      await withAgyQueue(async () => {
+        await syncAgyFile(true);
+        try {
+          await room.sdk.cloudroom.disconnectAgent(provider, { macOnly: true });
+        } finally {
+          await syncAgyFile().catch((error: unknown) =>
+            room.log.warn(`Antigravity login not restored: ${error instanceof Error ? error.message : String(error)}`),
+          );
+        }
+      });
+      antigravityLocal = { at: Date.now(), connected: false, email: null, plan: null, windows: [] };
+      agyMacSignedOut = true;
+    } else {
+      await room.sdk.cloudroom.disconnectAgent(provider, { macOnly: true });
+      if (provider === "claude-code") {
+        // The Mac's Cloud approval goes with its login.
+        macCloud = null;
+        await dropSecret(LOCAL);
+        await kv.set("mac-cloud:v1", null);
+        await refreshMac();
+      } else if (provider === "acp-cursor") {
+        cursorLocal = { signedIn: false, email: null, at: Date.now() };
+      }
     }
+    if (provider !== "codex") ids(provider);
     await changed();
   };
 
@@ -1529,6 +1647,7 @@ export default async function plugin(room: RoomPluginApi) {
       await refreshAntigravityLocal(true);
       if (!antigravityLocal.connected)
         throw new Error("Sign in to Antigravity on this Mac first: run `agy`.");
+      if (agyMacNeedsCloud()) throw new Error(AGY_MAC_NEEDS_CLOUD);
     }
     if (provider === "claude-code" && id === LOCAL) {
       if (!(await refreshMac()))
@@ -1539,15 +1658,13 @@ export default async function plugin(room: RoomPluginApi) {
     }
     // This Mac without a Cursor login would leave Cloud on the previous account.
     if (provider === "acp-cursor" && id === LOCAL) {
-      cursorLocal = { email: await localCursorEmail(), at: Date.now() };
-      if (!cursorLocal.email)
+      if (!(await refreshCursorLocal()).signedIn)
         throw new Error(
           "Sign in to Cursor on this Mac first: run `cursor-agent login`.",
         );
     }
     const before = [...order[provider]];
     move(id, 0, provider);
-    // Cloud keeps its own Antigravity login for now (docs/scopes/multiple-subscriptions.md, 35).
     if (provider === "acp-antigravity")
       await placeAgy().catch((error: unknown) => {
         order[provider] = before;
@@ -1558,7 +1675,7 @@ export default async function plugin(room: RoomPluginApi) {
       provider === "acp-cursor"
         ? follow.cursor
         : provider === "acp-antigravity"
-          ? null
+          ? follow.antigravity
           : follow.cloud;
     const account = accounts.find((entry) => entry.id === id);
     if (account) background(refreshUsage(account, true));
@@ -1595,7 +1712,10 @@ export default async function plugin(room: RoomPluginApi) {
           provider === "claude-code"
             ? (id !== (cloudPending ?? inCloud) || cloudStale) &&
               (id !== LOCAL || macCloudReady())
-            : provider === "acp-cursor" && id !== cursorInCloud;
+            : provider === "acp-antigravity"
+              ? id !== (agyCloudPending ?? agyInCloud) &&
+                (id !== LOCAL || agyMacCloudReady())
+              : provider === "acp-cursor" && id !== cursorInCloud;
         let picked: Awaited<ReturnType<typeof useAccount>>;
         try {
           picked = await useAccount(provider, id, cloud, threadId);
@@ -1641,6 +1761,14 @@ export default async function plugin(room: RoomPluginApi) {
           order[provider] = before;
           throw new Error(MAC_NEEDS_CLOUD);
         }
+        if (
+          provider === "acp-antigravity" &&
+          current(provider) === LOCAL &&
+          agyMacNeedsCloud()
+        ) {
+          order[provider] = before;
+          throw new Error(AGY_MAC_NEEDS_CLOUD);
+        }
         if (provider === "acp-antigravity")
           await placeAgy().catch((error: unknown) => {
             order[provider] = before;
@@ -1664,6 +1792,17 @@ export default async function plugin(room: RoomPluginApi) {
         )
           throw new Error(
             "Cloud still runs on this account. Use your Mac's Claude login first (one approval), or Disconnect Claude Code.",
+          );
+        const othersAgy = ids("acp-antigravity").filter((entry) => entry !== id && entry !== LOCAL);
+        if (
+          provider === "acp-antigravity" &&
+          id === current(provider) &&
+          othersAgy.length === 0 &&
+          !agyMacCloudReady() &&
+          (agyCloudPending ?? agyInCloud) === id
+        )
+          throw new Error(
+            "Cloud still runs on this account. Approve This Mac for Cloud first, or Disconnect Antigravity.",
           );
         await remove(provider, id);
         return null;
@@ -1692,6 +1831,11 @@ export default async function plugin(room: RoomPluginApi) {
         for (const key of Object.keys(localNames))
           if (key.startsWith(`${provider} `)) delete localNames[key];
         await saveLocalNames();
+        if (provider === "acp-cursor") {
+          cursorLocal = null;
+          cursorInCloud = LOCAL;
+          await kv.set("cursor-cloud:v1", LOCAL);
+        }
         // Disconnect signs Claude out in Cloud too, so the Mac's Cloud token goes as well.
         if (provider === "claude-code") {
           macCloud = null;
@@ -1701,6 +1845,14 @@ export default async function plugin(room: RoomPluginApi) {
           await kv.set("mac-cloud:v1", null);
           await kv.set("cloud:v1", null);
           await kv.set("cloud-stale:v1", false);
+        }
+        if (provider === "acp-antigravity") {
+          agyMacCloud = null;
+          agyInCloud = null;
+          agyCloudStale = false;
+          await fs.rm(agyMacCloudDir, { recursive: true, force: true });
+          await kv.set("antigravity-mac-cloud:v1", null);
+          await kv.set("antigravity-cloud:v1", null);
         }
         return null;
       },
@@ -1813,6 +1965,21 @@ export default async function plugin(room: RoomPluginApi) {
         }
       },
       "antigravity.start": async (input) => {
+        if (input?.mac && input?.cloud) {
+          await refreshAntigravityLocal(true);
+          if (!antigravityLocal.connected || !antigravityLocal.email)
+            throw new Error("Sign in to Antigravity on this Mac first: run `agy`.");
+          const tempHome = path.join(path.dirname(secretsDir), `antigravity-mac-cloud-${randomUUID()}`);
+          await fs.mkdir(tempHome, { recursive: true, mode: 0o700 });
+          try {
+            const started = await agyLogin.start(tempHome, false);
+            agyMacCloudLogins.set(started.sessionId, tempHome);
+            return started;
+          } catch (error) {
+            await fs.rm(tempHome, { recursive: true, force: true });
+            throw error;
+          }
+        }
         if (input?.mac) {
           const started = await agyLogin.start(os.homedir(), true);
           agyMacLogins.add(started.sessionId);
@@ -1828,6 +1995,36 @@ export default async function plugin(room: RoomPluginApi) {
         }
       },
       "antigravity.complete": async ({ sessionId, code }) => {
+        if (agyMacCloudLogins.has(sessionId)) {
+          if (!isAgyCode(code)) throw new Error("Paste the code Google showed.");
+          const tempHome = agyMacCloudLogins.get(sessionId)!;
+          try {
+            const { login } = await agyLogin.complete(sessionId, code);
+            if (!agyMacCloudLogins.delete(sessionId)) throw new Error("This sign-in was cancelled.");
+            const { email } = readAgyLogin(login);
+            if (
+              antigravityLocal.email &&
+              email &&
+              email.toLowerCase() !== antigravityLocal.email.toLowerCase()
+            ) {
+              throw new Error(
+                `Approve with ${antigravityLocal.email} (got ${email}). Sign out of Google or use a private window, then try again.`,
+              );
+            }
+            const target = path.join(agyMacCloudDir, AGY_TOKEN);
+            await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+            const temp = `${target}.${randomUUID()}.tmp`;
+            await fs.writeFile(temp, login, { mode: 0o600 });
+            await fs.rename(temp, target);
+            agyMacCloud = { email: email ?? antigravityLocal.email ?? "" };
+            await kv.set("antigravity-mac-cloud:v1", agyMacCloud);
+            await useAccount("acp-antigravity", LOCAL, true, undefined);
+            return null;
+          } finally {
+            agyMacCloudLogins.delete(sessionId);
+            await fs.rm(tempHome, { recursive: true, force: true });
+          }
+        }
         if (agyMacLogins.has(sessionId)) {
           if (!isAgyCode(code)) throw new Error("Paste the code Google showed.");
           const failed = await agyLogin.complete(sessionId, code).then(() => null, (error: unknown) => error);
@@ -1854,10 +2051,13 @@ export default async function plugin(room: RoomPluginApi) {
       },
       "antigravity.cancel": async ({ sessionId }) => {
         agyMacLogins.delete(sessionId);
+        const macCloudHome = agyMacCloudLogins.get(sessionId);
+        agyMacCloudLogins.delete(sessionId);
         const id = agyAdds.get(sessionId)?.id;
         agyAdds.delete(sessionId);
         agyLogin.cancel(sessionId);
         if (id) await fs.rm(agyHome(id), { recursive: true, force: true });
+        if (macCloudHome) await fs.rm(macCloudHome, { recursive: true, force: true });
         return null;
       },
       // Cursor's one step is the key, so it sends no `started`.
@@ -1983,6 +2183,7 @@ export default async function plugin(room: RoomPluginApi) {
   );
 
   // An added Antigravity account runs agy in file-login mode, reading the login placeAgy put in place.
+  // Fail closed if the selected account's login can't be placed: never silently run on This Mac's account.
   room.providers.experimental_contributeEnv(
     "acp-antigravity",
     async (context: { threadId?: string; hostId?: string }) => {
@@ -1990,10 +2191,21 @@ export default async function plugin(room: RoomPluginApi) {
       // Another machine runs on its own agy login: the account's file is only on this computer.
       if (await onAnotherMachine(context.hostId)) return [];
       const threadId = await newTurn(context.threadId);
-      // A login that can't be put in place leaves the turn on this computer's own, so its limit is This Mac's.
+      if (id === LOCAL) {
+        await placeAgy().catch(() => {});
+        noteThreadAccount(threadId, "acp-antigravity", LOCAL);
+        return [];
+      }
       const placed = await agyPlaced("acp-antigravity", id);
-      noteThreadAccount(threadId, "acp-antigravity", placed ? id : LOCAL);
-      if (id === LOCAL || !placed) return [];
+      if (!placed) {
+        const account = accounts.find((entry) => entry.id === id);
+        const label = account?.email ?? id;
+        const reason = agyPlaceErrors.get(id) ?? "Its saved login could not be placed.";
+        throw providerLoginError(
+          `Could not use Antigravity account ${label}: ${reason} Switch accounts or remove and add it again.`,
+        );
+      }
+      noteThreadAccount(threadId, "acp-antigravity", id);
       const account = accounts.find((entry) => entry.id === id);
       const reason = `Cloudroom account ${account?.email ?? id}`;
       // The account's id changes the env on every switch, so a running agy restarts on the new login.
@@ -2032,13 +2244,16 @@ export default async function plugin(room: RoomPluginApi) {
       return;
     }
     const provider = providerSchema.safeParse(thread?.providerId);
-    if (!provider.success || cloudAgy(thread)) return;
+    if (!provider.success) return;
     // The machine's own login hit its limit: no account here is limited, and no switch here moves the thread.
     if (onOwnLogin(thread)) return;
     // Local turns started before plugin startup have no known account. Cloud uses the selected login.
     const observed = threadAccount.get(event.threadId);
     const ran = observed?.key.startsWith(`${provider.data}:`) ? observed : undefined;
     const used = ran?.id ?? current(provider.data);
+    // Cloud Antigravity only matches the desktop pick once Cloud confirmed following it.
+    if (thread?.executionTarget === "cloud" && provider.data === "acp-antigravity" && agyInCloud !== used)
+      return;
     const several =
       provider.data === "codex"
         ? codexAccounts > 0
@@ -2084,8 +2299,11 @@ export default async function plugin(room: RoomPluginApi) {
   // A turn already running when the limit hit proves nothing, so it never clears it.
   room.events.on("thread.active", ({ thread }) => {
     turnBegan.set(thread.id, Date.now());
-    if (thread.executionTarget === "cloud" && thread.providerId === "claude-code")
-      noteThreadAccount(thread.id, "claude-code", current("claude-code"));
+    if (
+      thread.executionTarget === "cloud" &&
+      (thread.providerId === "claude-code" || thread.providerId === "acp-antigravity")
+    )
+      noteThreadAccount(thread.id, thread.providerId, current(thread.providerId));
   });
   room.events.on("thread.failed", ({ thread }) => {
     turnBegan.delete(thread.id);
@@ -2094,7 +2312,7 @@ export default async function plugin(room: RoomPluginApi) {
     const began = turnBegan.get(thread.id);
     turnBegan.delete(thread.id);
     const provider = providerSchema.safeParse(thread.providerId);
-    if (began === undefined || !provider.success || cloudAgy(thread) || onOwnLogin(thread)) return;
+    if (began === undefined || !provider.success || onOwnLogin(thread)) return;
     // A Local turn on an account's full login that began after the login failed, and ended fine: it works again.
     const observed = threadAccount.get(thread.id);
     const ran = observed?.key.startsWith(`${provider.data}:`) ? observed : undefined;

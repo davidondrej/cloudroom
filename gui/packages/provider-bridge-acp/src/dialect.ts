@@ -107,8 +107,8 @@ export interface AcpDialect {
   limitNotices?: readonly string[];
   // When set, a held notice fails only if it is this whole error; `resetsInMs` is when the limit lifts, if it says.
   limitError?(reply: string): { resetsInMs: number | null } | undefined;
-  // A held notice that is no limit: the turn fails with this error instead. `pid` is the agent's.
-  noticeError?(notice: string, pid: number | undefined): string | undefined;
+  // A held notice that is no limit: the turn fails with this error instead. `agent` is the agent's PID and HOME.
+  noticeError?(notice: string, agent: { pid: number | undefined; home: string | undefined }): string | undefined;
   // False once a held reply can no longer become a limit notice, so it streams as it comes.
   mayBeLimitNotice?(reply: string): boolean;
   // A clearer error when the agent fails to start; `command` is the launched executable.
@@ -635,8 +635,10 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   // agy reports its quota as a plain reply ("⚠ Individual quota reached. … Resets in 24m24s."), not an error, so
   // the Accounts plugin never saw the limit and its switch kept offering spent accounts.
   limitNotices: ["Individual quota reached", "Third-party quota reached", ANTIGRAVITY_VERIFY_NOTICE],
-  noticeError: (notice, pid) =>
-    notice.startsWith(ANTIGRAVITY_VERIFY_NOTICE) ? antigravityVerifyError(pid) : undefined,
+  // Only the notice alone is Google's check: a reply that goes on after it streams as it comes.
+  mayBeLimitNotice: (reply) => !reply.startsWith(ANTIGRAVITY_VERIFY_NOTICE) || reply.trim() === ANTIGRAVITY_VERIFY_NOTICE,
+  noticeError: (notice, agent) =>
+    notice.trim() === ANTIGRAVITY_VERIFY_NOTICE ? antigravityVerifyError(agent) : undefined,
 };
 
 // Agent Zero runs on its own server and reaches the thread's folder only through its `a0` bridge's host tools, which
@@ -656,6 +658,15 @@ export const AGENT_ZERO_ACP_DIALECT: AcpDialect = {
 const MODEL_NAME_PATTERN = /^\S{1,200}$/;
 
 function hermesStartError(message: string): string | undefined {
+  // Hermes's gateway keeps why a model switch failed and sends only this code. For a model the session lists itself,
+  // the reason is almost always its own "<provider> is not connected: no API key or login was found for it".
+  // The bridge's list of every offered model is dropped: the model is on it.
+  const unresolved = /^Model "([^"]+)" rejected:[^]*?\bmodel_resolution_failed\b/i.exec(message);
+  if (unresolved) {
+    const model = unresolved[1]!;
+    const provider = /^([\w-]+):/.exec(model)?.[1];
+    return `Hermes couldn't use ${model}. Its provider${provider ? ` (${provider})` : ""} probably has no API key or login in Hermes. Run '${provider ? `hermes auth add ${provider}` : "hermes model"}' in a terminal, then retry, or pick a model from a provider you're signed in to. (model_resolution_failed)`;
+  }
   if (/^Model ".*" rejected:/i.test(message)) {
     return undefined;
   }
@@ -674,7 +685,7 @@ function hermesStartError(message: string): string | undefined {
   if (
     /\b(?:invalid_grant|refresh token|token has been revoked)\b/i.test(message)
   ) {
-    return `Hermes's provider OAuth login expired or was revoked. Run 'hermes login' to sign in again. (${message})`;
+    return `Hermes's provider OAuth login expired or was revoked. Run 'hermes model' to sign in again. (${message})`;
   }
   if (/\bstorage_unavailable\b/i.test(message)) {
     return `Hermes's local session database (state.db) is temporarily locked or unavailable. Wait a moment and retry. (${message})`;

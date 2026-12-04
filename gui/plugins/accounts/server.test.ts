@@ -145,18 +145,27 @@ it.each([
   );
 });
 
-// Another login sits in the file agy reads an added account's login from, so turns run on This Mac's own login. Its
-// limit is This Mac's, and no limited thread is said to continue on the account it can't run on (#3171).
-it("an Antigravity login that can't be put in place never takes This Mac's limit or a switch", async () => {
+// If agy's Keychain fallback or an SSH login overwrites ~/.gemini/antigravity-cli/antigravity-oauth-token while an
+// added account is active, Cloudroom backs it up, places the selected account back, and restores the backup on This Mac.
+it("Antigravity self-heals when a foreign token overwrites the shared file and restores it on This Mac", async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
   dirs.push(dataDir);
   vi.stubEnv("HOME", dataDir);
   try {
-    const retries: unknown[] = [];
     const { bb, harness } = createFakePluginHost({
       pluginId: "accounts",
       dataDir,
       sdk: {
+        system: {
+          usageLimits: async () => ({
+            "acp-antigravity": {
+              status: "ok",
+              accountEmail: "mac@example.com",
+              planLabel: null,
+              windows: [],
+            },
+          }),
+        },
         threads: {
           get: async ({ threadId }: { threadId: string }) =>
             makeThreadResponse({
@@ -164,24 +173,29 @@ it("an Antigravity login that can't be put in place never takes This Mac's limit
               providerId: "acp-antigravity",
               executionTarget: "local",
             }),
-          retry: async (args: unknown) => void retries.push(args),
         },
       },
     });
     await fs.writeFile(path.join(dataDir, "host-id"), "h");
-    const login = (grant: string) =>
-      JSON.stringify({ token: { access_token: "fake", refresh_token: grant } });
+    const login = (grant: string, email: string) =>
+      JSON.stringify({
+        token: { access_token: "fake", refresh_token: grant },
+        id_token_email: email,
+      });
     const file = (home: string) =>
       path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
     const added = file(
       path.join(dataDir, "plugins", "accounts", "antigravity", "b"),
     );
     await fs.mkdir(path.dirname(added), { recursive: true });
-    await fs.writeFile(added, login("b"));
+    await fs.writeFile(added, login("grant-b", "b@example.com"));
     await bb.storage.kv.set("accounts:v1", [
-      { ...account("b"), provider: "acp-antigravity" },
+      { ...account("b"), provider: "acp-antigravity", email: "b@example.com" },
     ]);
-    await bb.storage.kv.set("order:v1", { "acp-antigravity": ["local", "b"] });
+    await bb.storage.kv.set("order:v1", {
+      "claude-code": ["local"],
+      "acp-antigravity": ["local", "b"],
+    });
     await plugin(bb);
     const turn = (threadId: string) =>
       harness.resolveProviderEnv("acp-antigravity", {
@@ -189,32 +203,170 @@ it("an Antigravity login that can't be put in place never takes This Mac's limit
         projectId: "p",
         hostId: "h",
       });
-    const limit = (threadId: string) =>
-      harness.emitThreadEvent(
-        "turn.failed",
-        makeTurnFailedEvent({
-          threadId,
-          errorInfo: {
-            category: "rate-limit",
-            providerCode: null,
-            httpStatusCode: null,
-          },
-        }),
-      );
-    // "early" began on This Mac before the switch to b; "late" begins after another login took b's place.
-    await turn("early");
     await harness.callRpc("accounts.use", {
       provider: "acp-antigravity",
       id: "b",
     });
-    await fs.writeFile(file(dataDir), login("other"));
-    expect(await turn("late")).toEqual([]);
-    await limit("late");
-    await limit("early");
-    expect(Object.keys((await bb.storage.kv.get("limits:v1")) ?? {})).toEqual([
-      "acp-antigravity:local",
+    // Simulate agy falling back from Keychain and overwriting the shared file with This Mac's token.
+    await fs.writeFile(file(dataDir), login("grant-mac", "mac@example.com"));
+    const env = await turn("after-clobber");
+    expect(env).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", value: "true" }),
+        expect.objectContaining({ name: "CLOUDROOM_ANTIGRAVITY_ACCOUNT", value: "b" }),
+      ]),
+    );
+    expect(JSON.parse(await fs.readFile(file(dataDir), "utf8"))).toMatchObject({
+      token: { refresh_token: "grant-b" },
+    });
+    // A second unrecognized overwrite must not clobber the first saved backup.
+    await fs.writeFile(file(dataDir), login("grant-second-unknown", "other@example.com"));
+    await turn("after-second-clobber");
+    // Returning to This Mac restores the original backed-up token file instead of deleting it.
+    await harness.callRpc("accounts.use", {
+      provider: "acp-antigravity",
+      id: "local",
+    });
+    expect(JSON.parse(await fs.readFile(file(dataDir), "utf8"))).toMatchObject({
+      token: { refresh_token: "grant-mac" },
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+// If the selected added account's own saved login is missing or corrupt, never silently fall back to This Mac.
+it("Antigravity fails closed with ProviderLoginError when the selected account login is broken", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  vi.stubEnv("HOME", dataDir);
+  try {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        system: {
+          usageLimits: async () => ({
+            "acp-antigravity": { status: "unauthenticated" },
+          }),
+        },
+        threads: {
+          get: async ({ threadId }: { threadId: string }) =>
+            makeThreadResponse({
+              id: threadId,
+              providerId: "acp-antigravity",
+              executionTarget: "local",
+            }),
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    await bb.storage.kv.set("accounts:v1", [
+      { ...account("b"), provider: "acp-antigravity", email: "b@example.com" },
     ]);
-    expect(retries).toEqual([]);
+    await bb.storage.kv.set("order:v1", {
+      "claude-code": ["local"],
+      "acp-antigravity": ["b", "local"],
+    });
+    await plugin(bb);
+    let thrown: unknown;
+    try {
+      await harness.resolveProviderEnv("acp-antigravity", {
+        threadId: "t1",
+        projectId: "p",
+        hostId: "h",
+      });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).name).toBe("ProviderLoginError");
+    expect((thrown as Error).message).toContain("b@example.com");
+    const listed = (await harness.callRpc("accounts.list", {
+      provider: "acp-antigravity",
+    })) as Array<{ id: string; error: string | null }>;
+    expect(listed.find((entry) => entry.id === "b")?.error).toBeTruthy();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+// Picking an added Antigravity account syncs its OAuth login to Cloud and reports failures when cloud: true.
+it("Antigravity accounts.use syncs the selected account to Cloud", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  vi.stubEnv("HOME", dataDir);
+  try {
+    const synced: Array<{ oauth: Record<string, unknown> }> = [];
+    let failCloud = false;
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        system: {
+          usageLimits: async () => ({}),
+        },
+        cloudroom: {
+          antigravityAccount: async (input: { oauth: Record<string, unknown> }) => {
+            if (failCloud) throw new Error("cloud down");
+            synced.push(input);
+            return { connected: true, email: "b@example.com", catalog: "gemini-4-neon\tGemini\thigh\thigh" };
+          },
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    const file = (home: string) =>
+      path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+    const login = (grant: string, email: string) =>
+      JSON.stringify({
+        token: { access_token: "fresh-access", refresh_token: grant },
+        id_token_email: email,
+      });
+    for (const id of ["b", "c"]) {
+      const target = file(path.join(dataDir, "plugins", "accounts", "antigravity", id));
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, login(`grant-${id}`, `${id}@example.com`));
+    }
+    await bb.storage.kv.set("accounts:v1", [
+      { ...account("b"), provider: "acp-antigravity", email: "b@example.com" },
+      { ...account("c"), provider: "acp-antigravity", email: "c@example.com" },
+    ]);
+    await bb.storage.kv.set("order:v1", {
+      "claude-code": ["local"],
+      "acp-antigravity": ["local", "b", "c"],
+    });
+    await plugin(bb);
+    await harness.callRpc("accounts.use", {
+      provider: "acp-antigravity",
+      id: "b",
+      cloud: true,
+    });
+    expect(synced).toHaveLength(1);
+    expect(synced[0]?.oauth).toMatchObject({
+      token: { refresh_token: "grant-b" },
+      id_token_email: "b@example.com",
+    });
+    expect(await bb.storage.kv.get("antigravity-cloud:v1")).toBe("b");
+
+    failCloud = true;
+    await expect(
+      harness.callRpc("accounts.use", {
+        provider: "acp-antigravity",
+        id: "c",
+        cloud: true,
+      }),
+    ).rejects.toThrow("Cloud didn't switch accounts: cloud down");
+
+    // Removing c succeeds while b is still in Cloud; removing b (now the last added account in Cloud) is blocked.
+    await harness.callRpc("accounts.remove", { provider: "acp-antigravity", id: "c" });
+    await expect(
+      harness.callRpc("accounts.remove", { provider: "acp-antigravity", id: "b" }),
+    ).rejects.toThrow("Cloud still runs on this account");
+
+    // Disconnect clears Antigravity's Cloud tracking state too.
+    await harness.callRpc("accounts.clear", { provider: "acp-antigravity" });
+    expect(await bb.storage.kv.get("antigravity-cloud:v1")).toBeNull();
   } finally {
     vi.unstubAllEnvs();
   }

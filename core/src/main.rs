@@ -170,10 +170,10 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("automation" | "loop" | "wake")
+        Some("automation" | "loop" | "wake" | "wait")
     ) {
-        // `room-cli wake` is `room-cli loop wake`.
-        let rest = if args[0] == "wake" {
+        // `room-cli wake` and `room-cli wait` route through `automation::cli`.
+        let rest = if matches!(args[0].as_str(), "wake" | "wait") {
             &args[..]
         } else {
             &args[1..]

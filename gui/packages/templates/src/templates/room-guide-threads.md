@@ -177,8 +177,10 @@ Listing:
     --unsectioned                          Show only threads outside sections
     --include-hidden                       Include hidden threads
 
-  The table prints ID, Title, Project, Status, and Updated (time since the
-  last change). Title uses the thread title, then the fallback title from
+  The table prints ID, Title, Project, Status, Updated (time since the
+  last change), Activity (time since the last event), and Model (the model
+  and effort of the next turn, else the last one; JSON keys `model` and
+  `reasoningLevel`). Title uses the thread title, then the fallback title from
   the first prompt, then "-". Long titles are cut at 60 characters. Project
   shows the project name; the personal project shows "-".
   An archived thread is never open, whatever its status says.

@@ -14,7 +14,12 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { ResourceListState } from "@cloudroom/shared-ui/resource-list";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { CreateWithTemplatesButton } from "@/components/create-via-prompt-examples";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@cloudroom/shared-ui/tooltip";
 import { CREATE_PLUGIN_PROMPT } from "@cloudroom/client-core";
 import {
   AddPluginDialog,
@@ -242,30 +247,40 @@ export function PluginsOverview({
     openedChangedAt,
     plugins,
   ]);
-  const startCreatePlugin = (prompt?: string) => {
+  const startCreatePlugin = () => {
     navigate(getRootComposeRoutePath(), {
-      state: {
-        focusPrompt: true,
-        initialPrompt: prompt ?? CREATE_PLUGIN_PROMPT,
-        replaceInitialPrompt: prompt !== undefined,
-      },
+      state: { focusPrompt: true, initialPrompt: CREATE_PLUGIN_PROMPT },
     });
   };
 
   const createActions = (
     <>
-      <CreateWithTemplatesButton
-        kind="plugin"
-        label="New plugin"
-        menuActions={[
-          {
-            label: "Install from source",
-            icon: "Download",
-            onSelect: () => setAddDialog({ open: true, initial: null }),
-          },
-        ]}
-        onCreate={startCreatePlugin}
-      />
+      <TooltipProvider delayDuration={250}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="outline"
+              size="icon"
+              className="size-8 shrink-0 rounded-md border border-input bg-background p-0 text-muted-foreground"
+              aria-label="Install from source"
+              onClick={() => setAddDialog({ open: true, initial: null })}
+            >
+              <Icon name="Download" className="size-4" aria-hidden />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">Install from source</TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
+      <Button
+        type="button"
+        size="sm"
+        className="transition-[color,background-color,border-color,scale] hover:duration-150 motion-safe:hover:scale-105"
+        onClick={startCreatePlugin}
+      >
+        <Icon name="MessageCirclePlus" className="size-4" aria-hidden />
+        New plugin
+      </Button>
     </>
   );
 
@@ -359,7 +374,7 @@ export function PluginsOverview({
                 />
               )}
             </div>
-            <div className="shrink-0 border-t border-sidebar-border p-2 [&>div]:w-full [&>div>button:first-child]:flex-1">
+            <div className="flex shrink-0 items-center gap-1.5 border-t border-sidebar-border p-2 [&>button:last-child]:flex-1 motion-safe:[&>button:last-child]:hover:scale-[1.02]">
               {createActions}
             </div>
           </aside>

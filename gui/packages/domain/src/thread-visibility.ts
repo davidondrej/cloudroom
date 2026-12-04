@@ -18,3 +18,7 @@ export function isMentionableHiddenThread(thread: {
     thread.parentThreadId === null
   );
 }
+
+/** Ends the sender tag of a message from the user's Director thread; empty for any other. As in web/lib/mobile.ts. */
+export const directorSenderNote = (thread: Parameters<typeof isMentionableHiddenThread>[0] | null) =>
+  thread && isMentionableHiddenThread(thread) ? "; the user's Director" : "";

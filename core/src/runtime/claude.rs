@@ -97,8 +97,8 @@ pub(super) fn command(
         ])
         .args([
             "--disallowedTools",
-            // The last five are Claude's own timers: `room-cli wake` and loops replace them.
-            "AskUserQuestion,EnterPlanMode,ExitPlanMode,Agent,Task,Workflow,SendMessage,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger",
+            // The last six are Claude's own timers/watchers: `room-cli wake`, `room-cli wait ci`, and loops replace them.
+            "AskUserQuestion,EnterPlanMode,ExitPlanMode,Agent,Task,Workflow,SendMessage,ScheduleWakeup,CronCreate,CronDelete,CronList,RemoteTrigger,Monitor",
         ])
         .args([
             "--mcp-config",
@@ -713,6 +713,8 @@ pub(super) struct Protocol {
     // Core asked Claude to stop (`close`): a turn this cuts ends with Claude's opaque `[ede_diagnostic]` (#1967).
     closing: bool,
     last_result_failed: bool,
+    // Claude rejected the saved login in this turn.
+    login_rejected: bool,
     // Claude's plan limit rejected this turn: when it resets, if Claude said (ms), and whether it is the account's
     // (not one model's own window).
     limit: Option<(Option<u64>, bool)>,
@@ -757,6 +759,7 @@ impl Protocol {
             close_confirmed: false,
             closing: false,
             last_result_failed: false,
+            login_rejected: false,
             limit: None,
             credits: None,
             overage: None,
@@ -1229,10 +1232,14 @@ impl Adapter for Protocol {
             "native_event"
         };
         if kind == "assistant"
-            && value["error"] == "authentication_failed"
+            && matches!(
+                value["error"].as_str(),
+                Some("authentication_failed" | "oauth_org_not_allowed")
+            )
             && value["isReplay"] != true
         {
             events.push(Event::Authentication { accepted: false });
+            self.login_rejected = true;
         }
         // Claude Code only emits `rate_limit_event` when rate-limit state changes and throttles repeat rejections
         // for 30s, so a back-to-back limited turn reports the limit only on its assistant/result error frames.
@@ -1396,6 +1403,7 @@ impl Adapter for Protocol {
         if kind == "result" {
             // Clear any armed limit on every result so interrupted or unmatched turns never leak into the next turn.
             let mut pending_limit = self.limit.take();
+            let rejected = std::mem::take(&mut self.login_rejected);
             // The next turn, prompted or Claude's own, hears about credits again.
             self.recheck = true;
             self.last_result_failed = value["is_error"] == true;
@@ -1467,6 +1475,9 @@ impl Adapter for Protocol {
                     if cut {
                         "Cloudroom stopped Claude mid-turn, for example to restart its sandbox"
                             .into()
+                    } else if rejected {
+                        let said = result_error(value);
+                        format!("Claude's {} Claude said: {said}", super::LOGIN_REJECTED)
                     } else {
                         result_error(value)
                     }
@@ -1996,6 +2007,12 @@ mod tests {
             assert!(limited.is_none(), "{text}");
             assert!(!error.contains(super::super::PLAN_LIMIT), "{error}");
         }
+        // A rejected login gets Core's fixed words once; the next failure is Claude's own again.
+        let mut rejected = assistant(Value::Null, Value::Null, "OAuth token revoked");
+        rejected["error"] = json!("authentication_failed");
+        let (_, error) = turn(&mut claude, vec![rejected, failed("OAuth token revoked")]);
+        assert!(error.contains(super::super::LOGIN_REJECTED), "{error}");
+        assert_eq!(turn(&mut claude, vec![failed("boom")]).1, "boom");
         // A limit armed before an unmatched (interrupted) result never labels the next unrelated failure.
         claude.limit = Some((None, true));
         let other = json!({"type":"result","session_id":"s","subtype":"error_during_execution","is_error":true,"user_message_uuid":"other"});

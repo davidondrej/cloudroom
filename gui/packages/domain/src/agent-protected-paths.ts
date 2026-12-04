@@ -31,22 +31,39 @@ export const AGENT_PROTECTED_NAMES: ReadonlySet<string> = new Set([
   ".zlogout",
 ]);
 
-// Code points macOS's HFS+ ignores in names, as Git's `is_hfs_dotgit` does.
-const HFS_IGNORABLE = /[‌-‏‪-‮⁪-⁯﻿]/gu;
+// Invisible code points (Default_Ignorable_Code_Point). Linux's case-insensitive folders drop them all from names, and
+// macOS's HFS+ drops some (as Git's `is_hfs_dotgit` knows).
+const IGNORABLE = /\p{Default_Ignorable_Code_Point}/gu;
 
-/** One name as macOS and Windows match it: NFC, any case, no HFS+ ignorables, no NTFS stream (`:`), no trailing dots or spaces. */
-function foldName(name: string): string {
-  const [base = ""] = name.normalize("NFC").replace(HFS_IGNORABLE, "").toLowerCase().split(":");
+/**
+ * One file name as the file systems Cloudroom runs on match it, so that names any of them treats as one fold the same:
+ * full Unicode case folding as APFS and Linux's case-insensitive folders do it (`.vſcode` is `.vscode`, `.proﬁle` is
+ * `.profile`, `µ` is `μ`), NFD, no invisible code points, and Windows' NTFS rules (no `:stream`, no trailing dots or
+ * spaces). Look-alikes they keep apart stay apart: `.gıt` (dotless i) and full-width `.ｇｉｔ` are not `.git`.
+ */
+export function foldFileName(name: string): string {
+  // Lowercase, uppercase, then lowercase again is full case folding (`ß` to `ss`, `ﬁ` to `fi`, `ſ` to `s`), checked
+  // against Unicode 17's CaseFolding.txt for every code point, except two letters that get their case folding here: the
+  // dotless `ı` skips the uppercase, which would make it `i`, and the final `ς` is `σ` wherever it stands.
+  const folded = name
+    .normalize("NFD")
+    .toLowerCase()
+    .replace(/[^\u0131]+/gu, (run) => run.toUpperCase())
+    .toLowerCase()
+    .replaceAll("\u03c2", "\u03c3")
+    .replace(IGNORABLE, "")
+    .normalize("NFD");
+  const [base = ""] = folded.split(":");
   return base.replace(/[. ]+$/u, "");
 }
 
 /**
  * Whether a path relative to a thread's folder is, or lies inside, one of AGENT_PROTECTED_NAMES, in any spelling the
- * file system treats as the same name. A name with `~` and a digit counts too, since an NTFS short name like `GIT~1`
- * reaches `.git`. Same rule on every platform, like Git's `core.protectNTFS`.
+ * file system treats as the same name (foldFileName). A name with `~` and a digit counts too, since an NTFS short name
+ * like `GIT~1` reaches `.git`. Same rule on every platform, like Git's `core.protectNTFS`.
  */
 export function isAgentProtectedPath(relativePath: string): boolean {
   return relativePath
     .split(/[\\/]+/u)
-    .some((name) => AGENT_PROTECTED_NAMES.has(foldName(name)) || /~\d/u.test(name));
+    .some((name) => AGENT_PROTECTED_NAMES.has(foldFileName(name)) || /~\d/u.test(name));
 }

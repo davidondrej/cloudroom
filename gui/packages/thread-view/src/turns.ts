@@ -18,6 +18,7 @@ import type { EventMeta, ThreadEventWithMeta } from "./events.js";
 import {
   ANTIGRAVITY_QUOTA_USED_UP,
   PROVIDER_AUTH_FAILED_TITLE,
+  googleVerifyLink,
   isPlanLimitReply,
   OUTAGE_TITLE,
   splitNoCapacityReply,
@@ -550,6 +551,9 @@ const isAuthFailureRow = (row: TimelineRow | undefined): boolean =>
   row.systemKind === "error" &&
   row.title === PROVIDER_AUTH_FAILED_TITLE;
 
+const isGoogleVerifyRow = (row: TimelineRow | undefined): boolean =>
+  row?.kind === "system" && row.systemKind === "error" && googleVerifyLink(row.title, row.detail) !== null;
+
 const QUOTA_REPLY_TITLE = "Plan limit reached";
 
 /** Antigravity's quota and "no capacity" replies become cards. A busy turn retries dozens of times: only its latest outage shows. */
@@ -631,7 +635,7 @@ function collectEchoDropRowIds(rows: readonly TimelineRow[]): string[] {
   const ids: string[] = [];
   const walk = (list: readonly TimelineRow[]) => {
     for (const row of list) {
-      if (isAuthFailureRow(row) || isPlanLimitRow(row)) ids.push(row.id);
+      if (isAuthFailureRow(row) || isPlanLimitRow(row) || isGoogleVerifyRow(row)) ids.push(row.id);
       if (row.kind === "turn" && row.children) walk(row.children);
     }
   };
@@ -692,7 +696,9 @@ function dropErrorEchoes(
       candidate.role === "assistant" &&
       matchesErrorEcho(candidate.text, error)) ||
       // Core's Antigravity quota error stands for the quota reply the timeline already made a limit row (#2598).
-      (isConvertedQuotaReply(candidate) && isAntigravityQuotaError(error)));
+      (isConvertedQuotaReply(candidate) && isAntigravityQuotaError(error)) ||
+      // Core fails the turn on Google's account check after the reply that the timeline already made its row.
+      (isGoogleVerifyRow(candidate) && isGoogleVerifyRow(error)));
 
   const scan = (list: readonly TimelineRow[]) => {
     for (let i = 0; i < list.length; i += 1) {

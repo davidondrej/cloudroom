@@ -4,7 +4,6 @@ import { describe, expect, it } from "vitest";
 import {
   appendStoredThreadEvent,
   closeSession,
-  cloudroomThreads,
   createConnection,
   createEnvironment,
   createProject,
@@ -388,43 +387,6 @@ describe("thread runtime display", () => {
 
     expect(providerIdByThreadId.get(provided.thread.id)).toBe("git-worktree");
     expect(providerIdByThreadId.get(checkout.thread.id)).toBeNull();
-  });
-
-  it("marks only the Cloud child that runs in its parent's sandbox as shared (#2089)", () => {
-    const { db, hostId, hub } = setup();
-    const { project, thread: parent } = createThreadWithEnvironment({
-      db,
-      hostId,
-    });
-    const [shared] = [parent.id, null].map((sandboxOwner) => {
-      const { id } = createThread(db, noopNotifier, {
-        projectId: project.id,
-        providerId: "codex",
-        executionTarget: "cloud",
-        parentThreadId: parent.id,
-      });
-      db.insert(cloudroomThreads)
-        .values({
-          threadId: id,
-          coreUrl: `sandbox:${sandboxOwner ?? id}`,
-          startRequestId: id,
-          model: "gpt-5",
-          reasoning: "medium",
-        })
-        .run();
-      return id;
-    });
-    const threads = listThreadsWithPendingInteractionState(db, {
-      projectId: project.id,
-    });
-    const entries = toThreadListEntryResponses(
-      { db, hub, providerRegistry },
-      { now: 1_000, threads },
-    );
-
-    expect(
-      entries.filter((entry) => entry.sharedSandbox).map((entry) => entry.id),
-    ).toEqual([shared]);
   });
 
   it("resolves list entry runtime from daemon registration per host", () => {

@@ -8,6 +8,7 @@ import {
   getThread,
   getThreadSectionById,
   listLatestEventTimesByThreadIds,
+  listLatestTurnExecutionsByThreadIds,
   listThreadMentionRowsByIds,
   listThreadsWithPendingInteractionState,
   searchThreadsWithPendingInteractionState,
@@ -63,7 +64,7 @@ import { assertValidParentThread } from "../../services/threads/thread-parent.js
 import { handleThreadOwnershipChange } from "../../services/threads/thread-ownership.js";
 import { applyThreadExecutionOverride } from "../../services/threads/thread-execution-override.js";
 import { cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
-import { binding } from "../../services/cloudroom/store.js";
+import { binding, cloudExecutions } from "../../services/cloudroom/store.js";
 import {
   requireSwitchableThread,
   switchThreadHarness,
@@ -307,17 +308,22 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...(limit !== undefined ? { limit } : {}),
       ...(offset !== undefined ? { offset } : {}),
     });
-    // Local threads only: a Cloud replay can append a long backlog of older events (#3294).
-    const lastActivityAt = listLatestEventTimesByThreadIds(
-      deps.db,
+    const idsOn = (cloud: boolean) =>
       threads.flatMap((thread) =>
-        thread.executionTarget === "cloud" ? [] : [thread.id],
-      ),
-    );
+        (thread.executionTarget === "cloud") === cloud ? [thread.id] : [],
+      );
+    // Local threads only: a Cloud replay can append a long backlog of older events (#3294).
+    const lastActivityAt = listLatestEventTimesByThreadIds(deps.db, idsOn(false));
+    // Model and effort: a Local thread's pick, else its last turn's; a Cloud thread's come from its session.
+    const lastTurns = listLatestTurnExecutionsByThreadIds(deps.db, idsOn(false));
+    const cloudRuns = cloudExecutions(deps.db, idsOn(true));
     return context.json(
-      toThreadListEntryResponses(deps, { threads }).map((entry) => ({
+      toThreadListEntryResponses(deps, { threads }).map((entry, index) => ({
         ...entry,
         lastActivityAt: lastActivityAt.get(entry.id) ?? null,
+        model: threads[index]?.modelOverride ?? lastTurns.get(entry.id)?.model ?? null,
+        reasoningLevel: threads[index]?.reasoningLevelOverride ?? lastTurns.get(entry.id)?.reasoningLevel ?? null,
+        ...cloudRuns.get(entry.id),
       })) satisfies ThreadListEntry[],
     );
   });

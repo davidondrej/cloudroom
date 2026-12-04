@@ -68,7 +68,7 @@ const LIME_CHIP = new Set(["snippets"]);
 import { PluginsFeatured } from "./PluginsFeatured";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
 
-// As wide as the Skills page: the Made by Cloudroom cards need the room.
+// As wide as the Skills page: the Featured cards need the room.
 export const PLUGINS_LIST_BAND_CLASSES =
   "mx-auto w-full max-w-5xl px-4 md:px-5";
 export const PLUGINS_LIST_SCROLL_CONTENT_CLASS = "[&>div]:block!";
@@ -479,8 +479,9 @@ function useUpdateDialog(rows: readonly PluginListRow[]) {
   return [setTargetId, dialog] as const;
 }
 
+/** Hover: the pill springs up and a glint sweeps across it once (David's pick, 2026-12-04). */
 const CATEGORY_PILL_CLASSES =
-  "shrink-0 rounded-full border px-3 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+  "group relative shrink-0 overflow-hidden rounded-full border px-3 py-1 text-xs transition-[scale,border-color,color] duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-safe:hover:scale-[1.06] after:pointer-events-none after:absolute after:inset-y-0 after:-left-12 after:w-10 after:skew-x-[-20deg] after:bg-gradient-to-r after:from-transparent after:via-white/25 after:to-transparent motion-safe:hover:after:left-full motion-safe:hover:after:transition-[left] motion-safe:hover:after:duration-700 motion-safe:hover:after:ease-out";
 
 function CategoryPill({
   label,
@@ -507,12 +508,14 @@ function CategoryPill({
         CATEGORY_PILL_CLASSES,
         selected
           ? "border-transparent bg-state-active font-medium text-foreground"
-          : "border-border text-muted-foreground hover:text-foreground",
+          : "border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground",
       )}
     >
       {label}
       {count === undefined ? null : (
-        <span className="ml-1 text-subtle-foreground">{count}</span>
+        <span className="ml-1 text-subtle-foreground transition-colors duration-300 group-hover:text-muted-foreground">
+          {count}
+        </span>
       )}
     </button>
   );
@@ -554,7 +557,7 @@ function PopularPlugins({
         <div
           role="group"
           aria-label="Plugin categories"
-          className="flex gap-1.5 overflow-x-auto pr-16 [scrollbar-width:none]"
+          className="-my-1 -ml-1 flex gap-1.5 overflow-x-auto py-1 pr-16 pl-1 [scrollbar-width:none]"
         >
           <CategoryPill
             label="All"

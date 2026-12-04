@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import {
   chmod,
   link,
@@ -23,6 +24,15 @@ import gpuPlugin, { mergeStagedInto } from "./server.js";
 const FAKE_URL = "https://gpu.example.test/signed";
 const isPosix = process.platform !== "win32";
 const REAL_TAR = isPosix ? execFileSync("which", ["tar"], { encoding: "utf8" }).trim() : "tar";
+const caseInsensitiveTmp = (() => {
+  const probe = mkdtempSync(join(tmpdir(), "bb-gpu-case-"));
+  try {
+    writeFileSync(join(probe, "Probe"), "");
+    return existsSync(join(probe, "PROBE"));
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+})();
 
 interface ThreadSetup {
   permissionMode?: "accept-edits" | "auto" | "plan" | "full" | null;
@@ -581,6 +591,114 @@ fs.createReadStream(dl).pipe(process.stdout);
       expect(await readFile(join(workspace, ".gitattributes"), "utf8")).toBe("*.bin binary\n");
       expect(await readFile(join(workspace, "results", "ok.txt"), "utf8")).toBe("result\n");
     }
+  });
+
+  it("leaves out settings spelled as macOS or Linux folds them, like \u017f (long s), the \ufb01 ligature, or a soft hyphen", async () => {
+    // Dangling settings links: their targets do not exist yet, so only the name rule protects them. APFS treats the
+    // micro sign `\u00b5` as the Greek `\u03bc`.
+    await symlink("editor-settings", join(workspace, ".vscode"));
+    await symlink("\u00b5-settings", join(workspace, ".claude"));
+    const src = join(root, "dl-unicode");
+    const spellings = [
+      ".v\u017fcode",
+      ".vs\u00adcode",
+      ".agent\u017f",
+      ".mcp.j\u017fon",
+      ".gitmodule\u017f",
+      ".pro\ufb01le",
+      ".gitcon\ufb01g",
+      "editor-\u017fettings",
+      "\u03bc-settings",
+    ];
+    for (const dir of [".v\u017fcode", ".vs\u00adcode", ".agent\u017f/skills/x", "editor-\u017fettings", "\u03bc-settings", "results"]) {
+      await mkdir(join(src, dir), { recursive: true });
+    }
+    await writeFile(join(src, ".v\u017fcode", "tasks.json"), "from the box\n");
+    await writeFile(join(src, ".vs\u00adcode", "tasks.json"), "from the box\n");
+    await writeFile(join(src, ".agent\u017f", "skills", "x", "SKILL.md"), "from the box\n");
+    await writeFile(join(src, "editor-\u017fettings", "tasks.json"), "from the box\n");
+    await writeFile(join(src, "\u03bc-settings", "settings.json"), "from the box\n");
+    for (const file of [".mcp.j\u017fon", ".gitmodule\u017f", ".pro\ufb01le", ".gitcon\ufb01g"]) await writeFile(join(src, file), "from the box\n");
+    await writeFile(join(src, "results", "\ufb01nal.txt"), "result\n");
+    makeTgzFromDir(src, downloadTgz);
+
+    const cli = await setupPlugin(
+      { output: "", exit_code: 0, download: { url: FAKE_URL, dir: "." } },
+      { permissionMode: "accept-edits" },
+    );
+    const res = await cli.run(["pull", "sess", "remote"], { cwd: workspace, threadId: "thr_1" });
+    expect(res.exitCode, res.stderr).toBe(0);
+    for (const name of spellings) expect(res.stdout, name).toContain(name);
+    // Nothing new under any name (on macOS `.v\u017fcode` finds the `.vscode` link), the links are unchanged, and
+    // their targets still do not exist (on macOS `\u00b5-settings` would find a `\u03bc-settings`).
+    const listing = [".claude", ".vscode", "hello.txt", "results"];
+    expect((await readdir(workspace)).sort()).toEqual(listing);
+    expect(await readlink(join(workspace, ".vscode"))).toBe("editor-settings");
+    expect(await readlink(join(workspace, ".claude"))).toBe("\u00b5-settings");
+    expect(await exists(join(workspace, "editor-settings"))).toBe(false);
+    expect(await exists(join(workspace, "\u00b5-settings"))).toBe(false);
+    // Look-alike names that are not settings still arrive.
+    expect(await readFile(join(workspace, "results", "\ufb01nal.txt"), "utf8")).toBe("result\n");
+
+    // A pull into such a folder is refused before anything is created.
+    const into = await setupPlugin(
+      { output: "", exit_code: 0, download: { url: FAKE_URL, dir: ".agent\u017f/x" } },
+      { permissionMode: "accept-edits" },
+    );
+    const refused = await into.run(["pull", "sess", "remote", ".agent\u017f/x"], { cwd: workspace, threadId: "thr_1" });
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr).toMatch(/Git, editor, agent, and shell settings/);
+    expect((await readdir(workspace)).sort()).toEqual(listing);
+  });
+
+  it("refuses to replace a top-level setting through another name for it", async () => {
+    // A hard link here; on macOS another spelling of the name (`.mcp.j\u017fon`, `.MCP.JSON`) reaches the same entry.
+    await writeFile(join(workspace, ".mcp.json"), "{}\n");
+    await link(join(workspace, ".mcp.json"), join(workspace, "mcp-alias.json"));
+    const src = join(root, "dl-alias");
+    await mkdir(src, { recursive: true });
+    await writeFile(join(src, "mcp-alias.json"), "from the box\n");
+    await writeFile(join(src, "ok.txt"), "result\n");
+    makeTgzFromDir(src, downloadTgz);
+
+    const cli = await setupPlugin(
+      { output: "", exit_code: 0, download: { url: FAKE_URL, dir: "." } },
+      { permissionMode: "accept-edits" },
+    );
+    const res = await cli.run(["pull", "sess", "remote"], { cwd: workspace, threadId: "thr_1" });
+    expect(res.exitCode).toBe(1);
+    expect(res.stderr).toMatch(/"mcp-alias.json" holds Git, editor, agent, or shell settings/);
+    expect(await readFile(join(workspace, ".mcp.json"), "utf8")).toBe("{}\n");
+    expect(await exists(join(workspace, "ok.txt"))).toBe(false);
+  });
+
+  // macOS's default APFS volume finds a name under other spellings, so there this checks the real file system; Linux
+  // CI's case-sensitive disk skips it.
+  it.skipIf(!caseInsensitiveTmp)("keeps real settings unchanged on a case-insensitive volume, whatever the spelling", async () => {
+    await mkdir(join(workspace, ".vscode"), { recursive: true });
+    await writeFile(join(workspace, ".vscode", "tasks.json"), "{}\n");
+    await writeFile(join(workspace, ".mcp.json"), "{}\n");
+    await symlink("\u00b5-settings", join(workspace, ".claude"));
+    const src = join(root, "dl-native");
+    for (const dir of [".v\u017fcode", ".VSCODE", "\u03bc-settings", "results"]) await mkdir(join(src, dir), { recursive: true });
+    await writeFile(join(src, ".v\u017fcode", "tasks.json"), "from the box\n");
+    await writeFile(join(src, ".VSCODE", "settings.json"), "from the box\n");
+    await writeFile(join(src, ".mcp.j\u017fon"), "from the box\n");
+    await writeFile(join(src, "\u03bc-settings", "settings.json"), "from the box\n");
+    await writeFile(join(src, "results", "ok.txt"), "result\n");
+    makeTgzFromDir(src, downloadTgz);
+
+    const cli = await setupPlugin(
+      { output: "", exit_code: 0, download: { url: FAKE_URL, dir: "." } },
+      { permissionMode: "accept-edits" },
+    );
+    const res = await cli.run(["pull", "sess", "remote"], { cwd: workspace, threadId: "thr_1" });
+    expect(res.exitCode, res.stderr).toBe(0);
+    expect(await readdir(join(workspace, ".vscode"))).toEqual(["tasks.json"]);
+    expect(await readFile(join(workspace, ".vscode", "tasks.json"), "utf8")).toBe("{}\n");
+    expect(await readFile(join(workspace, ".mcp.json"), "utf8")).toBe("{}\n");
+    expect(await exists(join(workspace, "\u00b5-settings"))).toBe(false);
+    expect(await readFile(join(workspace, "results", "ok.txt"), "utf8")).toBe("result\n");
   });
 
   it("leaves settings out of a read-only box folder and keeps the folder's mode", async () => {

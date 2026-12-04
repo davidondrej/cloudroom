@@ -64,6 +64,7 @@ export function planMeterPercent(meter: PlanMeter): number {
   return meter.limit > 0 ? Math.min(100, (meter.used / meter.limit) * 100) : 100;
 }
 
-export function planMeterLeft(meter: PlanMeter): string {
-  return `${Math.max(0, Math.floor(meter.limit - meter.used)).toLocaleString("en-US")}${meter.unit} left`;
+/** "93,332 credits left"; pass an empty unit for the short "93,332 left". */
+export function planMeterLeft(meter: PlanMeter, unit = meter.unit): string {
+  return `${Math.max(0, Math.floor(meter.limit - meter.used)).toLocaleString("en-US")}${unit} left`;
 }

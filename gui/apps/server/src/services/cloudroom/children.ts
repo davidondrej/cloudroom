@@ -5,6 +5,7 @@ import { cloudroomCommands, cloudroomThreads } from "@cloudroom/db";
 import {
   COMPUTER,
   DIRECTOR_PLUGIN_ID,
+  directorSenderNote,
   rawThreadIdSchema,
   reasoningLevelSchema,
   serviceTierSchema,
@@ -722,7 +723,7 @@ export class CloudChildren {
     const text = defuseInstructions(said);
     let sent: { state: string; status?: string } = { state: "queued" };
     if (target.executionTarget === "local") sent = await this.rt.host.tellLocal(target, text, sender);
-    else this.queuePrompt(target.id, id, `[message from thread:${sender}]\n\n${text}`, sender);
+    else this.queuePrompt(target.id, id, `[message from thread:${sender}${directorSenderNote(this.rt.host.getThread(sender))}]\n\n${text}`, sender);
     return { id: target.id, state: sent.state, note: `${sent.status ?? "Sent."} It isn't your subagent, so it won't report back: read its reply with \`room-cli thread output ${target.id}\`.` };
   }
 

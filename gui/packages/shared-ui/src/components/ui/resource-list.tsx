@@ -8,8 +8,7 @@ export {
 export { useResourceRouteLabel } from "./resource-route-label";
 export {
   ResourceCreateButton,
-  type ResourceCreateMenuAction,
-  type ResourceCreateTemplateGroup,
+  type ResourceCreateTemplate,
   ResourceFilterMenu,
   ResourceMultiSelectMenu,
   ResourceSortMenu,

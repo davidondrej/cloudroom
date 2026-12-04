@@ -46,17 +46,6 @@ export interface ResourceCreateTemplate {
   icon?: IconName;
 }
 
-export interface ResourceCreateMenuAction {
-  label: string;
-  icon: IconName;
-  onSelect: () => void;
-}
-
-export interface ResourceCreateTemplateGroup {
-  label: string;
-  templates: readonly ResourceCreateTemplate[];
-}
-
 export function ResourceToolbar({
   searchValue,
   searchPlaceholder,
@@ -443,18 +432,12 @@ export function ResourceSortMenu({
 export function ResourceCreateButton({
   label,
   templates,
-  templateGroups,
-  menuActions = [],
   onCreate,
 }: {
   label: string;
   templates: readonly ResourceCreateTemplate[];
-  templateGroups?: readonly ResourceCreateTemplateGroup[];
-  menuActions?: readonly ResourceCreateMenuAction[];
   onCreate: (prompt?: string) => void;
 }) {
-  const groups = templateGroups ?? [{ label: "Examples", templates }];
-
   return (
     <div className="flex shrink-0 items-stretch">
       <Button
@@ -482,40 +465,27 @@ export function ResourceCreateButton({
           className="min-w-40 w-max"
           mobileTitle="Examples"
         >
-          {menuActions.map((action) => (
-            <DropdownMenuItem key={action.label} onSelect={action.onSelect}>
-              <Icon name={action.icon} className="size-4" aria-hidden />
-              {action.label}
+          <DropdownMenuLabel className={MENU_LABEL_CLASS}>
+            Examples
+          </DropdownMenuLabel>
+          {templates.map((template) => (
+            <DropdownMenuItem
+              key={template.label}
+              className="py-2"
+              onSelect={() => onCreate(template.prompt)}
+            >
+              {template.icon ? (
+                <Icon
+                  name={template.icon}
+                  className="size-4 shrink-0 text-muted-foreground"
+                  aria-hidden
+                />
+              ) : null}
+              <span className="min-w-0 truncate text-sm text-foreground">
+                {template.label}
+              </span>
+              <span className="sr-only">: {template.description}</span>
             </DropdownMenuItem>
-          ))}
-          {groups.map((group, index) => (
-            <Fragment key={group.label}>
-              {(index > 0 || menuActions.length > 0) && (
-                <DropdownMenuSeparator />
-              )}
-              <DropdownMenuLabel className={MENU_LABEL_CLASS}>
-                {group.label}
-              </DropdownMenuLabel>
-              {group.templates.map((template) => (
-                <DropdownMenuItem
-                  key={template.label}
-                  className="py-2"
-                  onSelect={() => onCreate(template.prompt)}
-                >
-                  {template.icon ? (
-                    <Icon
-                      name={template.icon}
-                      className="size-4 shrink-0 text-muted-foreground"
-                      aria-hidden
-                    />
-                  ) : null}
-                  <span className="min-w-0 truncate text-sm text-foreground">
-                    {template.label}
-                  </span>
-                  <span className="sr-only">: {template.description}</span>
-                </DropdownMenuItem>
-              ))}
-            </Fragment>
           ))}
         </DropdownMenuContent>
       </DropdownMenu>

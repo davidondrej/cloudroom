@@ -77,9 +77,13 @@ const exec = promisify(execFile);
 // User-facing wording: Windows says "PC", as in claude-token.ts.
 const computer = process.platform === "win32" ? "PC" : COMPUTER;
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-// Cloud files must never land in a .git folder, where Git runs hooks and config commands on the Mac.
-// Lowercase and NFC, because macOS treats ".GIT" as ".git".
-const inGit = (path: string) => path.normalize("NFC").toLowerCase().split(/[\\/]/).includes(".git");
+// Cloud files must never land in a .git folder, where Git runs hooks and config commands on the Mac, or in .cloudroom.
+// Lowercase and NFC, because macOS treats ".GIT" as ".git". Windows reads ".git::$DATA" as .git itself, most of its
+// programs drop trailing dots and spaces, and GIT~1 is .git's usual short name (8.3 names have at most 8 characters),
+// so names are cut the same way, like Git's core.protectNTFS (#3544). `inside` catches other short names by real name.
+const parts = (path: string) => path.normalize("NFC").toLowerCase().split(/[\\/]/).map((part) => part.replace(/:.*/, "").replace(/[. ]+$/, ""));
+const inGit = (path: string) => parts(path).some((part) => part === ".git" || /^git~\d{1,4}$/.test(part));
+const inCloudroom = (path: string) => parts(path).some((part) => part === ".cloudroom" || /^cloudr~\d$/.test(part));
 /** Packs the NUL-separated paths on stdin in the cloud. Windows can't make symlinks without Developer Mode, so a Windows
  *  host gets copies of what changed links point to, and only dangling links are left out. A folder link would arrive
  *  empty, and a link out of the project would copy cloud files (say, credentials) into it, so either fails the pack with
@@ -756,8 +760,8 @@ async function copyChanges(root: string, real: string, archive: Buffer, aside: s
     await mkdir(staged);
     await exec(tarCommand(), ["-xzf", file, "-C", staged], { windowsHide: true });
     const paths = (await exec(tarCommand(), ["-tzf", file], { maxBuffer: 64 * 1024 * 1024, windowsHide: true })).stdout.split(process.platform === "win32" ? /\r?\n/ : "\n")
-      .map((path) => path.split("/").filter((part) => part !== ".").join("/")).filter((path) => path && !path.endsWith("/") && !isAbsolute(path) && !path.split("/").includes("..") && !inGit(path)
-        && !path.toLowerCase().split(/[\\/]/).includes(".cloudroom"));
+      .map((path) => path.split("/").filter((part) => part !== ".").join("/")).filter((path) => path && !path.endsWith("/") && !isAbsolute(path) && !path.split("/").includes("..")
+        && !inGit(path) && !inCloudroom(path));
     const top = (await git(root, ["rev-parse", "--show-toplevel"]))?.trim();
     const dirty = base && top && (await realpath(top).catch(() => null)) === real ? await dirtyPaths(root, base) : null;
     // `H`: tracked with no assume-unchanged or skip-worktree flag, which would hide edits from `git status`.
@@ -805,7 +809,9 @@ async function landsAt(root: string, path: string): Promise<string> {
 }
 
 async function inside(root: string, path: string): Promise<boolean> {
-  let folder = dirname(path);
+  // A file already there counts by its real name: on Windows, any short name of a worktree's .git file is .git (#3544).
+  // A link counts by its folder, since `cp` replaces the link, not what it points to.
+  let folder = (await lstat(path).catch(() => null))?.isSymbolicLink() === false ? path : dirname(path);
   while (!(await lstat(folder).catch(() => null))) folder = dirname(folder);
   const real = await realpath(folder).catch(() => null);
   // A symlink from an earlier teleport could still point into .git.

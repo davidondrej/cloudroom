@@ -1,9 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { execPortableFile, findCliExecutable, findCliOnPath, hermesHome } from "@cloudroom/process-utils";
+import { execPortableFile, findCliExecutable, findCliOnPath, hermesHome, spawnPortableProcess } from "@cloudroom/process-utils";
 import { AGY_NO_AUTO_UPDATE } from "@cloudroom/process-utils/antigravity-status";
-import { macAgentZeroLogin, macCursorLogin, macKimiLogin, macOpenclawLogin, macOpencodeLogin, macVariables } from "./sandboxes.js";
+import { HERMES_CONFIG_KEY, macAgentZeroLogin, macCursorLogin, macKimiLogin, macOpenclawLogin, macOpencodeLogin, macVariables } from "./sandboxes.js";
 
 const read = (path: string) => readFile(path, "utf8").catch(() => "");
 const parse = (text: string | null): unknown => { try { return text ? JSON.parse(text) : null; } catch { return null; } };
@@ -20,7 +20,7 @@ const AGENTS: [id: string, cli: string, signedIn: () => Promise<boolean>][] = [
   ["acp-cursor", "cursor-agent", async () => Boolean(process.env.CURSOR_API_KEY) || (await macCursorLogin()) !== null],
   ["acp-hermes-agent", "hermes", async () => {
     const home = hermesHome();
-    return hasSecret(parse(await read(join(home, "auth.json")))) || setsSecret(await read(join(home, ".env")));
+    return hasSecret(parse(await read(join(home, "auth.json")))) || setsSecret(await read(join(home, ".env"))) || HERMES_CONFIG_KEY.test(await read(join(home, "config.yaml")));
   }],
   ["acp-openclaw", "openclaw", async () => (await macOpenclawLogin()) !== null],
   ["acp-grok", "grok", async () => Boolean(process.env.XAI_API_KEY) || hasSecret(parse(await read(join(dir("GROK_HOME", ".grok"), "auth.json"))))],
@@ -47,6 +47,23 @@ const AGENTS: [id: string, cli: string, signedIn: () => Promise<boolean>][] = [
 export async function macSignedInAgents(): Promise<string[]> {
   const found = await Promise.all(AGENTS.map(async ([id, cli, signedIn]) => findCliExecutable(cli) && await signedIn().catch(() => false) ? id : null));
   return found.filter(id => id !== null);
+}
+
+/** Signs Hermes in on this computer with Hermes's own command: the provider's browser sign-in (Hermes opens the page),
+ *  or a pasted API key. Returns once Hermes has saved it. */
+export async function macHermesSignIn(provider: string, apiKey?: string): Promise<void> {
+  const hermes = findCliExecutable("hermes");
+  if (!hermes) throw new Error("Hermes isn't installed on this computer.");
+  const args = ["auth", "add", provider, "--type", ...(apiKey ? ["api-key", `--api-key=${apiKey}`] : ["oauth"])];
+  // No input is attached: Hermes's "Import these credentials? [Y/n]" takes its default instead of waiting for 10 minutes.
+  const child = spawnPortableProcess({ command: hermes, args, stdio: ["ignore", "pipe", "pipe"], timeout: 10 * 60_000, windowsHide: true });
+  let output = "";
+  for (const stream of [child.stdout, child.stderr]) stream?.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+  const code = await new Promise<number | null>((resolve) => { child.on("error", () => resolve(null)); child.on("exit", resolve); });
+  if (code === 0) return;
+  // Hermes's last line says why, without the key.
+  const said = output.trim().split("\n").at(-1)?.trim().replaceAll(apiKey || "\0", "your key").replace(/[.:]+$/, "");
+  throw new Error(`Hermes sign-in didn't finish${said ? `: ${said}` : ""}. Try again.`);
 }
 
 /** Supported agent CLIs found on PATH, without reading fallback folders or auth files (used for onboarding telemetry). */

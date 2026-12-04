@@ -715,6 +715,11 @@ let antigravityAccount: {
   email: string | null;
   expiresAt: number;
 } | null = null;
+let antigravityAccountPending: {
+  command: string;
+  promise: Promise<{ email: string | null } | null>;
+} | null = null;
+let antigravityProbeQueue: Promise<unknown> = Promise.resolve();
 let antigravityUsageCache: {
   command: string;
   result: ProviderUsageResult;
@@ -729,6 +734,13 @@ let antigravityTierCache: {
   tier: string | null;
   expiresAt: number;
 } | null = null;
+
+/** Runs "This Mac" `agy` probes one at a time so concurrent runs never race on macOS Keychain writes (`exit status 45`). */
+function serializeAntigravityProbe<T>(run: () => Promise<T>): Promise<T> {
+  const next = antigravityProbeQueue.then(run, run);
+  antigravityProbeQueue = next.catch(() => {});
+  return next;
+}
 
 const antigravityQuotaBucketSchema = z
   .object({
@@ -829,7 +841,7 @@ function normalizeAntigravityUsage(
 }
 
 const probeAntigravityStatusLine = (command: string) =>
-  readAntigravityStatus(command);
+  serializeAntigravityProbe(() => readAntigravityStatus(command));
 
 const antigravityAcpTierSchema = z.object({
   id: z.number().optional(),
@@ -860,60 +872,63 @@ async function probeAntigravityTier(
   ) {
     return antigravityTierCache.tier;
   }
-  const tier = await new Promise<string | null>((resolve) => {
-    const child = spawn(command, ["acp"], {
-      cwd: os.tmpdir(),
-      env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
-      stdio: ["pipe", "pipe", "ignore"],
-      windowsHide: true,
-    });
-    let done = false;
-    let buffer = "";
-    const finish = (value: string | null) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      child.kill();
-      resolve(value);
-    };
-    const timer = setTimeout(
-      () => finish(null),
-      ANTIGRAVITY_ACP_TIER_TIMEOUT_MS,
-    );
-    child.on("error", () => finish(null));
-    child.on("exit", () => finish(null));
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      buffer += chunk;
-      let newline = buffer.indexOf("\n");
-      while (newline !== -1) {
-        const line = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-        newline = buffer.indexOf("\n");
-        if (!line) continue;
-        try {
-          const parsed = antigravityAcpTierSchema.safeParse(JSON.parse(line));
-          if (parsed.success && parsed.data.id === 2) {
-            finish(parsed.data.result?._meta?.antigravity?.tier?.name ?? null);
-            return;
+  const tier = await serializeAntigravityProbe(
+    () =>
+      new Promise<string | null>((resolve) => {
+        const child = spawn(command, ["acp"], {
+          cwd: os.tmpdir(),
+          env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
+          stdio: ["pipe", "pipe", "ignore"],
+          windowsHide: true,
+        });
+        let done = false;
+        let buffer = "";
+        const finish = (value: string | null) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          child.kill();
+          resolve(value);
+        };
+        const timer = setTimeout(
+          () => finish(null),
+          ANTIGRAVITY_ACP_TIER_TIMEOUT_MS,
+        );
+        child.on("error", () => finish(null));
+        child.on("exit", () => finish(null));
+        child.stdout.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          buffer += chunk;
+          let newline = buffer.indexOf("\n");
+          while (newline !== -1) {
+            const line = buffer.slice(0, newline).trim();
+            buffer = buffer.slice(newline + 1);
+            newline = buffer.indexOf("\n");
+            if (!line) continue;
+            try {
+              const parsed = antigravityAcpTierSchema.safeParse(JSON.parse(line));
+              if (parsed.success && parsed.data.id === 2) {
+                finish(parsed.data.result?._meta?.antigravity?.tier?.name ?? null);
+                return;
+              }
+            } catch {}
           }
-        } catch {}
-      }
-    });
-    child.stdin.write(
-      `${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: { protocolVersion: 1, clientCapabilities: {} },
-      })}\n${JSON.stringify({
-        jsonrpc: "2.0",
-        id: 2,
-        method: "session/new",
-        params: { cwd: os.tmpdir(), mcpServers: [] },
-      })}\n`,
-    );
-  });
+        });
+        child.stdin.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: 1, clientCapabilities: {} },
+          })}\n${JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "session/new",
+            params: { cwd: os.tmpdir(), mcpServers: [] },
+          })}\n`,
+        );
+      }),
+  );
   antigravityTierCache = {
     key,
     tier,
@@ -935,29 +950,47 @@ async function readAntigravityAccount(
   ) {
     return { email: antigravityAccount.email };
   }
-  const signedIn = await execFileAsync(command, ["models"], {
-    timeout: USAGE_FETCH_TIMEOUT_MS,
-    env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
-    windowsHide: true,
-  }).then(
-    () => true,
-    (error: { stdout?: string; stderr?: string }) => {
-      if (/please sign in/iu.test(`${error.stdout ?? ""}${error.stderr ?? ""}`))
-        return false;
-      throw error;
-    },
-  );
-  const email =
-    signedIn && antigravityAccount?.command === command
-      ? antigravityAccount.email
-      : null;
-  antigravityAccount = {
-    command,
-    signedIn,
-    email,
-    expiresAt: Date.now() + ANTIGRAVITY_ACCOUNT_TTL_MS,
-  };
-  return signedIn ? { email } : null;
+  if (antigravityAccountPending?.command === command) {
+    return antigravityAccountPending.promise;
+  }
+  const promise = serializeAntigravityProbe(async () => {
+    if (
+      antigravityAccount?.command === command &&
+      antigravityAccount.signedIn &&
+      antigravityAccount.expiresAt > Date.now()
+    ) {
+      return { email: antigravityAccount.email };
+    }
+    const signedIn = await execFileAsync(command, ["models"], {
+      timeout: USAGE_FETCH_TIMEOUT_MS,
+      env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
+      windowsHide: true,
+    }).then(
+      () => true,
+      (error: { stdout?: string; stderr?: string }) => {
+        if (/please sign in/iu.test(`${error.stdout ?? ""}${error.stderr ?? ""}`))
+          return false;
+        throw error;
+      },
+    );
+    const email =
+      signedIn && antigravityAccount?.command === command
+        ? antigravityAccount.email
+        : null;
+    antigravityAccount = {
+      command,
+      signedIn,
+      email,
+      expiresAt: Date.now() + ANTIGRAVITY_ACCOUNT_TTL_MS,
+    };
+    return signedIn ? { email } : null;
+  }).finally(() => {
+    if (antigravityAccountPending?.promise === promise) {
+      antigravityAccountPending = null;
+    }
+  });
+  antigravityAccountPending = { command, promise };
+  return promise;
 }
 
 async function collectAntigravityUsage(

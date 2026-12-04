@@ -414,15 +414,15 @@ export class CloudAccountAuth {
 
   async antigravityLogin(input: Record<string, unknown>) {
     const result = await this.rt.sandboxes.antigravityLogin(input);
-    if (result.connected && (input.action === "complete" || input.action === "key")) {
+    if (result.connected && (input.action === "complete" || input.action === "key" || input.action === "sync")) {
       this.loopLogins = null;
       this.resumeStarts("acp-antigravity");
     }
     return result;
   }
 
-  async cursorAuth(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string) {
-    const status = await this.cursorAuthStatus(action, requestId, apiKey);
+  async cursorAuth(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string, follow = false) {
+    const status = await this.cursorAuthStatus(action, requestId, apiKey, follow);
     // A new Cursor login: the starts that waited for it continue by themselves.
     if (status.state === "connected" && (action === "login" || action === "key")) {
       this.loopLogins = null;
@@ -431,21 +431,24 @@ export class CloudAccountAuth {
     return status;
   }
 
-  private async cursorAuthStatus(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string) {
+  private async cursorAuthStatus(action?: "login" | "cancel" | "key", requestId?: string, apiKey?: string, follow = false) {
     const sandbox = await this.sandboxLogin("cursor");
     if (sandbox) {
       // Signing in copies this Mac's Cursor login; clicking is the consent, even when automatic copying is off.
       if (action === "login") {
+        if (!follow) await markLogin(this.rt.host.deps, "cursor", null);
+        const only = await this.rt.sandboxes.bindLogin();
         const login = await macCursorLogin();
         if (!login) throw new ApiError(409, "cursor_auth_required", `Cursor is not signed in on this ${COMPUTER}. Run \`cursor-agent login\` in your terminal, then click Sign in with Cursor again, or use a Cursor API key.`);
-        await this.rt.sandboxes.saveLogin("cursor", login);
+        if (!await this.rt.sandboxes.saveLogin("cursor", login, only, follow)) return sandbox;
         return { ...sandbox, state: "connected" as const };
       }
       if (action !== "key") return sandbox.state === "connected" ? sandbox : { ...sandbox, message: `Cloud threads use this ${COMPUTER}'s Cursor login, or a Cursor user API key.` };
       const key = apiKey?.trim() ?? "";
       if (!/^[\x21-\x7e]{1,4096}$/.test(key)) throw new ApiError(400, "invalid_request", "Enter a valid Cursor API key.");
       if (await cursorKeyRejected(key)) throw new ApiError(400, "invalid_request", "Cursor says this API key is invalid. Check it and try again.");
-      await this.rt.sandboxes.saveLogin("cursor", JSON.stringify({ apiKey: key }));
+      if (!follow) await markLogin(this.rt.host.deps, "cursor", null);
+      if (!await this.rt.sandboxes.saveLogin("cursor", JSON.stringify({ apiKey: key }), undefined, follow)) return sandbox;
       if ((await this.rt.savedConnection())?.token) await this.vmCursorAuth(action, requestId, key).catch((error) => this.rt.host.warn("Cursor could not be connected on the VM", error));
       return { ...sandbox, state: "connected" as const };
     }
@@ -454,15 +457,16 @@ export class CloudAccountAuth {
 
   /** The Accounts plugin's Cursor account in use: its key becomes the Cloud login, and this Mac's own Cursor login stops
    *  copying over it. `null` (This Mac) copies this Mac's login again, and fails when it has none. */
-  cursorAccount(requestId: string, apiKey: string | null) {
+  cursorAccount(requestId: string, apiKey: string | null, follow = false) {
     return this.rt.sandboxes.withLogins(async () => {
       if (apiKey === null) {
         if (!await macCursorLogin()) throw new ApiError(409, "cursor_auth_required", `Cursor is not signed in on this ${COMPUTER}. Run \`cursor-agent login\`, then pick This ${COMPUTER_TITLE} again.`);
-        await setCopyMacLogin(this.rt.host.deps, "cursor", true);
-        return this.cursorAuth("login", requestId);
+        const status = await this.cursorAuth("login", requestId, undefined, follow);
+        if (status.state === "connected") await setCopyMacLogin(this.rt.host.deps, "cursor", true);
+        return status;
       }
-      const status = await this.cursorAuth("key", requestId, apiKey);
-      await setCopyMacLogin(this.rt.host.deps, "cursor", false);
+      const status = await this.cursorAuth("key", requestId, apiKey, follow);
+      if (status.state === "connected") await setCopyMacLogin(this.rt.host.deps, "cursor", false);
       return status;
     });
   }

@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { experimental_ProviderModelPicker as AgentPicker, useRoomNavigate } from "@cloudroom/plugin-sdk/app";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import { DirectorLearningsView, FULLSCREEN_DIALOG, lessonsCount } from "./learnings-view.js";
@@ -182,24 +183,32 @@ function Where({ view, config, save }: Ready) {
   );
 }
 
+/** The Director's tile in the header is its own picker: a click opens the icons and colors, so the settings need no Look section (David, 2026-12-04, design D of 4). */
 function Look({ config, save }: Ready) {
   return (
-    <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center gap-0.5">
-        {ICONS.map((icon) => (
-          <button key={icon} type="button" aria-label={icon} aria-pressed={config.icon === icon} onClick={() => save({ icon })} className="cursor-pointer rounded-lg p-1 hover:bg-state-hover aria-pressed:bg-state-active">
-            <Tile icon={icon} color={config.color} size={22} />
-          </button>
-        ))}
-      </div>
-      <div className="flex flex-wrap items-center gap-1">
-        {COLORS.map((color) => (
-          <button key={color || "accent"} type="button" aria-label={color || "App color"} aria-pressed={config.color === color} onClick={() => save({ color })} className="cursor-pointer rounded-full p-1 hover:bg-state-hover aria-pressed:bg-state-active">
-            <span className="block size-5 rounded-full" style={{ background: color || "var(--primary)" }} />
-          </button>
-        ))}
-      </div>
-    </div>
+    <Popover>
+      <PopoverTrigger asChild>
+        <button type="button" aria-label="Change icon and color" title="Change icon and color" className="-m-[3px] shrink-0 cursor-pointer rounded-[9px] p-[3px] transition-colors hover:bg-state-active data-[state=open]:bg-state-active">
+          <Tile icon={config.icon} color={config.color} size={40} />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" sideOffset={8} aria-label="Look" mobileTitle="Look" className="w-[250px] space-y-2.5 p-3" onOpenAutoFocus={(event) => event.preventDefault()}>
+        <div className="flex flex-wrap items-center gap-0.5">
+          {ICONS.map((icon) => (
+            <button key={icon} type="button" aria-label={icon} aria-pressed={config.icon === icon} onClick={() => save({ icon })} className="cursor-pointer rounded-lg p-1 hover:bg-state-hover aria-pressed:bg-state-active">
+              <Tile icon={icon} color={config.color} size={22} />
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center gap-1">
+          {COLORS.map((color) => (
+            <button key={color || "accent"} type="button" aria-label={color || "App color"} aria-pressed={config.color === color} onClick={() => save({ color })} className="cursor-pointer rounded-full p-1 hover:bg-state-hover aria-pressed:bg-state-active">
+              <span className="block size-5 rounded-full" style={{ background: color || "var(--primary)" }} />
+            </button>
+          ))}
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -563,7 +572,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
           <>
             <div className="flex shrink-0 flex-col px-7 pb-6 pt-7 max-md:px-4 max-md:pt-2 md:w-[304px] md:overflow-y-auto md:bg-state-hover">
               <div className="flex shrink-0 items-center gap-3.5">
-                <Tile icon={config.icon} color={config.color} size={40} />
+                <Look {...props} />
                 <div className="min-w-0">
                   <DialogTitle className="text-[19px] font-semibold tracking-[-0.01em] text-foreground">Director</DialogTitle>
                   <Status {...props} />
@@ -626,7 +635,6 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                     )}
                     {section("Agent", <Agent {...props} />)}
                     <Where {...props} />
-                    {section("Look", <Look {...props} />)}
                   </div>
                   <div className="space-y-5">
                     <CompactPrompt key={config.role} field="role" value={config.role} fallback={view.defaults.role} onSave={(role) => props.save({ role })} onExpand={() => setExpandedPrompt("role")} />

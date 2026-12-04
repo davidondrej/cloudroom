@@ -1,7 +1,10 @@
 /// <reference path="./cross-spawn.d.ts" />
+import { execFile } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, posix, resolve, sep, win32 } from "node:path";
+import { promisify } from "node:util";
 import parseCrossSpawnCommand from "cross-spawn/lib/parse.js";
 
 // Windows process helpers, hand-ported from get-bb/bb#4610, #5429 and #5997
@@ -31,6 +34,20 @@ export function cursorAuthFile(
     return posix.join(env.XDG_CONFIG_HOME || posix.join(home, ".config"), "cursor", "auth.json");
   }
   return null;
+}
+
+/** The Cursor CLI's saved login on Linux and Windows (auth.json), or null. Newer CLIs on a Linux desktop keep it in the
+ *  Secret Service and leave only a `storedIn` marker in auth.json (#3304). Then one item is read with `secret-tool search`
+ *  without --unlock, like the CLI's own check, so a locked keyring shows no prompt; several matches read as none. */
+export async function readCursorAuth(file = cursorAuthFile()): Promise<Record<string, unknown> | null> {
+  const parse = (text: string | undefined) => {
+    try { const value: unknown = JSON.parse(text ?? ""); return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null; } catch { return null; }
+  };
+  const saved = file ? parse(await readFile(file, "utf8").catch(() => undefined)) : null;
+  if (process.platform !== "linux" || saved?.storedIn !== "os-secret-store" || !Object.keys(saved).every(key => key === "storedIn" || key === "dpopKey")) return saved;
+  const out = await promisify(execFile)("secret-tool", ["search", "--all", "service", "cursor-credentials", "account", "cursor-user"], { timeout: 10_000 }).then(result => result.stdout, () => "");
+  const secrets = [...out.matchAll(/^secret = (.*)$/gm)];
+  return out.match(/^\[/gm)?.length === 1 && secrets.length === 1 ? parse(secrets[0]![1]) : null;
 }
 
 /** Hermes Agent's data folder: HERMES_HOME, else %LOCALAPPDATA%\hermes on Windows (falling back to ~/.hermes when only that exists), else ~/.hermes. */

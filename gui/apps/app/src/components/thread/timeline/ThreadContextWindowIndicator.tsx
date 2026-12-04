@@ -1,9 +1,11 @@
 import { useId, useState } from "react";
+import { Link } from "react-router";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
 import type { ThreadContextWindowUsage } from "@cloudroom/server-contract";
 import { useHoverPopover } from "../../ui/hooks/use-hover-popover.js";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { getSettingsRoutePath } from "@/lib/route-paths";
 import {
   calculateContextWindowUsagePercent,
   estimateContextTurnsLeft,
@@ -342,23 +344,40 @@ export function ThreadContextWindowCard({
           </span>
         </div>
       )}
-      {detailsOpen ? null : autoCompactPercent !== null &&
-        autoCompactAtTokens !== null ? (
-        <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span className="tabular-nums">
-            Auto-compacts at {autoCompactPercent}% (
-            {formatCompactTokenCount(autoCompactAtTokens)})
-          </span>
-          {usage.compactions ? (
-            <span className="tabular-nums">Compacted {usage.compactions}×</span>
-          ) : null}
-        </div>
-      ) : usage.compactions ? (
+      {!detailsOpen && usage.compactions ? (
         <p className="mt-1.5 text-xs text-muted-foreground">
           Compacted {usage.compactions}{" "}
           {usage.compactions === 1 ? "time" : "times"}
         </p>
       ) : null}
+      {detailsOpen ||
+      autoCompactPercent === null ||
+      autoCompactAtTokens === null ? null : (
+        <Link
+          to={getSettingsRoutePath("limits")}
+          state={{ settingsTarget: "Auto-compact" }}
+          className="mt-2.5 flex items-center justify-between gap-2 rounded-lg bg-foreground/[0.06] px-2.5 py-2 text-xs transition-colors duration-200 ease-out hover:bg-foreground/10 focus-visible:bg-foreground/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+        >
+          <span className="flex items-center gap-1.5 text-foreground">
+            <Icon
+              name="Settings"
+              className="size-3.5 text-muted-foreground"
+              aria-hidden
+            />
+            <span>
+              Auto-compacts at{" "}
+              <span className="font-medium tabular-nums">
+                {autoCompactPercent}% (
+                {formatCompactTokenCount(autoCompactAtTokens)})
+              </span>
+            </span>
+          </span>
+          <span className="flex items-center gap-0.5 text-muted-foreground">
+            Change
+            <Icon name="ChevronRight" className="size-3" aria-hidden />
+          </span>
+        </Link>
+      )}
       {note ? (
         <p className="mt-2 text-xs text-muted-foreground">{note}</p>
       ) : null}

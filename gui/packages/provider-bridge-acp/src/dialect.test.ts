@@ -582,6 +582,13 @@ describe("hermes dialect", () => {
         "hermes",
       ),
     ).toBeUndefined();
+    // A listed model Hermes can't resolve: name the sign-in command, never the list of every offered model.
+    const unresolved = HERMES_ACP_DIALECT.startError?.(
+      'Model "nous:anthropic/claude-opus-5.5" rejected: Internal error: model_resolution_failed. This session offers: nous:anthropic/claude-fable-5.2, nous:anthropic/claude-opus-5.5.',
+      "hermes",
+    );
+    expect(unresolved).toContain("Run 'hermes auth add nous' in a terminal");
+    expect(unresolved).not.toContain("claude-fable-5.2");
     // Points at Hermes's own log on every OS, never at credits (#3181).
     const failed = HERMES_ACP_DIALECT.formatTurnError?.(
       "Internal error: admitted_turn_failed",

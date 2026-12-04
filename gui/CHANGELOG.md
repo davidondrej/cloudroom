@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 187
+
+Sign back in from the chat (2026-12-04)
+
+### Changes
+
+- When a Cloud Claude Code login stops working mid-thread, the chat shows a sign-in button, and the thread continues once you sign in.
+- Hermes now offers sign-in or a pasted API key right in the chat, instead of a raw error.
+- Antigravity stays on the Google account you pick, Local and Cloud, and you can remove This Mac for Cursor and Antigravity.
+- The auto-compact line in the context popover opens its setting in one click.
+- Security fixes.
+
 ## 186
 
 Clear Antigravity error cards (2026-12-04)

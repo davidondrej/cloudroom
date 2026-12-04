@@ -50,6 +50,10 @@ pub fn router(manager: Arc<Manager>, token: String) -> Router {
         .route("/v1/accounts/codex/switched", post(codex_switched))
         .route("/v1/accounts/claude/switched", post(claude_switched))
         .route("/v1/accounts/cursor/switched", post(cursor_switched))
+        .route(
+            "/v1/accounts/antigravity/switched",
+            post(antigravity_switched),
+        )
         .route("/v1/accounts/codex/cancel", post(codex_cancel))
         .route("/v1/workspaces/{id}", get(workspace))
         .route("/v1/workspaces/{id}/alive", post(workspace_alive))
@@ -357,6 +361,10 @@ async fn claude_switched(State(manager): State<Arc<Manager>>) -> Json<Value> {
 /// The website wrote a new Cursor login to this sandbox: the user picked another Cursor account.
 async fn cursor_switched(State(manager): State<Arc<Manager>>) -> Json<Value> {
     Json(json!({"continued":manager.cursor_switched()}))
+}
+/// The website wrote a new Antigravity login to this sandbox: the user picked another Google account.
+async fn antigravity_switched(State(manager): State<Arc<Manager>>) -> Json<Value> {
+    Json(json!({"continued":manager.antigravity_switched()}))
 }
 async fn codex_cancel(
     State(manager): State<Arc<Manager>>,

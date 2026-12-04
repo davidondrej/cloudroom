@@ -52,6 +52,7 @@ import {
 } from "./protocol.js";
 import { captureModelSwitch } from "./setup-telemetry.js";
 import type { CloudQueue } from "./queue.js";
+import { retryHermes } from "./hermes-retry.js";
 import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
@@ -665,6 +666,9 @@ export class CloudMessaging {
     this.hooks.start();
     await this.hooks.deliver(threadId);
   }
+
+  /** The Hermes login row's retry (ADR 20261109); see hermes-retry.ts. */
+  retryHermes(threadId: string): Promise<void> { return retryHermes(this.rt, this.queue, this.hooks.deliver, (id) => this.retryStart(id), threadId); }
 
   failStart(threadId: string, message: string, cause?: unknown, step = "start"): void {
     // The raw cause (say, a vendor's 404 text) and how long after its creation the start failed, for late notices (#1076).

@@ -97,6 +97,42 @@ describe("parseLocalFileHref", () => {
       path: "/work space/app.ts",
       lineRange: { startLineNumber: 3, endLineNumber: 3 },
     });
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href: "/workspace/src/app.ts#L12-15",
+      }),
+    ).toEqual({
+      path: "/workspace/src/app.ts",
+      lineRange: { startLineNumber: 12, endLineNumber: 15 },
+    });
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href: "/workspace/src/app.ts:12:0",
+      }),
+    ).toEqual({
+      path: "/workspace/src/app.ts",
+      lineRange: { startLineNumber: 12, endLineNumber: 12 },
+    });
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href: "/workspace/src/app.ts:1:2-5",
+      }),
+    ).toEqual({
+      path: "/workspace/src/app.ts:1",
+      lineRange: { startLineNumber: 2, endLineNumber: 5 },
+    });
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href: "/workspace/src/app.ts:1:2:3",
+      }),
+    ).toEqual({
+      path: "/workspace/src/app.ts:1",
+      lineRange: { startLineNumber: 2, endLineNumber: 2 },
+    });
   });
 
   it("applies the same containment policy to absolute paths and file URLs", () => {
@@ -141,8 +177,14 @@ describe("parseLocalFileHref", () => {
       "file://host/workspace/app.ts",
       "//workspace/app.ts",
       "/workspace/app.ts:0",
+      "/workspace/app.ts:0:12",
+      "/workspace/app.ts:12-0",
+      "/workspace/app.ts:999999999999999999999",
       "/workspace/app.ts#L0",
       "/workspace/app.ts#L10-L9",
+      "/workspace/app.ts#L10-L999999999999999999999",
+      "/workspace/app.ts#",
+      "/workspace/with#hash/app.ts#L12",
       "/workspace/app.ts:10-9",
       "/work%00space/file.ts",
       "/workspace/no-extension",
@@ -183,11 +225,28 @@ describe("parseLocalFileHref", () => {
     for (const href of [
       "/",
       "C:/",
+      "C:\\",
       "/workspace/Makefile:12",
+      "/workspace/Makefile:0",
       "/workspace/src#x",
     ]) {
       expect(parseFolder(href)).toBeNull();
     }
+    expect(
+      parseLocalFileHref({
+        absoluteLinks: CONTAINED_WORKSPACE_ABSOLUTE_LINKS,
+        folders: true,
+        href: "/workspace/src/",
+      }),
+    ).toEqual({
+      folder: true,
+      lineRange: null,
+      path: "/workspace/src",
+    });
+    expect(parseFolder("file:///workspace/src")).toEqual({
+      lineRange: null,
+      path: "/workspace/src",
+    });
     expect(
       parseLocalFileHref({
         absoluteLinks: CONTAINED_WORKSPACE_ABSOLUTE_LINKS,
