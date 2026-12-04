@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router";
 import type { TimelineNonOperationSystemRow } from "@cloudroom/server-contract";
 import { ANTIGRAVITY_QUOTA_USED_UP } from "@cloudroom/thread-view";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -23,6 +24,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { formatUsageReset } from "@cloudroom/shared-ui/lib/usage-format";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
 import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
+import { sdk } from "@/lib/sdk";
 import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import {
@@ -34,6 +36,7 @@ import {
   useProviderCliFix,
 } from "@/components/pickers/ModelUnavailable";
 import { ModelReasoningPicker } from "@/components/pickers/ModelReasoningPicker";
+import { AntigravityCloudDialog } from "@/components/AntigravityCloudLogin";
 import {
   CLOUDROOM_AGENT_ID,
   usePlanLimitAgents,
@@ -120,6 +123,8 @@ export function PlanLimitRow({
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
+  const [signIn, setSignIn] = useState(false);
+  const navigate = useNavigate();
   // Kept from the click: the thread moves to `to` midway, and `from` is the agent that hit the limit.
   const [switching, setSwitching] = useState<{
     from: Agent | null;
@@ -141,6 +146,12 @@ export function PlanLimitRow({
   const retry = useMutation({
     meta: { errorMessage: "Couldn't schedule the retry." },
     mutationFn: scheduleRetry,
+  });
+  // After a new Cloud sign-in, the turn the limit stopped runs again.
+  const resume = useMutation({
+    meta: { errorMessage: "Couldn't continue the thread." },
+    mutationFn: () => sdk.threads.retry({ threadId, reason: "Switched account" }),
+    onError: () => setBusy(null),
   });
   const pending = accountSwitch.isPending;
   useEffect(() => {
@@ -260,7 +271,11 @@ export function PlanLimitRow({
     );
   }
   const isCloud = thread.executionTarget === "cloud";
-  const pickAccount = (accountId: string) => {
+  // Cloud keeps its own Antigravity login, so a switch there is a new Google sign-in (ADR 20261204-122220).
+  const cloudAgy = isCloud && thread.providerId === "acp-antigravity";
+  const pickAccount = (accountId?: string) => {
+    if (cloudAgy) return setSignIn(true);
+    if (!accountId) return;
     setBusy("Switching account");
     accountSwitch.mutate({
       providerId: thread.providerId,
@@ -274,11 +289,13 @@ export function PlanLimitRow({
     modelLimitName(detail) ??
     (selfLimit !== "plan limit" ? selfLimit : limitName(detail));
   const reset = formatUsageReset(selfResetsAt) ?? detailReset(detail, rowAt);
-  // Cloud keeps its own Antigravity login, so picking an account here can't move a Cloud Antigravity thread.
-  const canSwitch =
-    !refusal &&
-    accounts.others.length > 0 &&
-    !(isCloud && thread.providerId === "acp-antigravity");
+  const canSwitch = !refusal && (cloudAgy || accounts.others.length > 0);
+  // The Mac's accounts can't say which one Cloud is on: there they all list, none checked.
+  const inUse = cloudAgy ? null : accounts.inUse;
+  const listed =
+    cloudAgy && accounts.inUse
+      ? [accounts.inUse, ...accounts.others]
+      : accounts.others;
   const vendor = thread.providerId === "codex" ? "OpenAI" : name;
   const SelfIcon = self?.icon;
   const retryAt = refusal || !selfResetsAt ? null : Date.parse(selfResetsAt);
@@ -319,44 +336,17 @@ export function PlanLimitRow({
         </div>
       ) : canSwitch || primary || retryAt || offersAgent ? (
         <div className="flex flex-wrap items-center gap-2 pl-7">
-          {retryAt ? (
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={retry.isPending || retry.isSuccess}
-              onClick={() =>
-                retry.mutate({
-                  projectId: thread.projectId,
-                  threadId,
-                  providerId: thread.providerId,
-                  model,
-                  reasoningLevel,
-                  permissionMode,
-                  runAt: retryAt,
-                })
-              }
-            >
-              <Icon
-                name={retry.isSuccess ? "Check" : "Clock"}
-                className="size-3.5"
-                aria-hidden
-              />
-              {retry.isSuccess ? "Retries" : "Retry"} at {clockTime(retryAt)}
-            </Button>
-          ) : null}
           {canSwitch ? (
             <SplitButton
               logo={self}
               label="Switch account"
-              onClick={() => {
-                const next = nextAccount(accounts.others, model);
-                if (next) pickAccount(next.id);
-              }}
+              onClick={() =>
+                pickAccount(nextAccount(accounts.others, model)?.id)
+              }
               menuLabel="Switch to"
               moreLabel="Other accounts"
             >
-              {accounts.others.map((account) => (
+              {listed.map((account) => (
                 <MenuRow
                   key={account.id}
                   logo={self}
@@ -365,12 +355,24 @@ export function PlanLimitRow({
                   onSelect={() => pickAccount(account.id)}
                 />
               ))}
-              {accounts.inUse ? (
+              {inUse ? (
                 <>
                   <DropdownMenuSeparator />
-                  <MenuRow logo={self} label={accounts.inUse.label} checked />
+                  <MenuRow logo={self} label={inUse.label} checked />
                 </>
               ) : null}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                className="gap-2"
+                onSelect={() =>
+                  navigate(
+                    `/settings/plugins/accounts?agent=${encodeURIComponent(thread.providerId)}`,
+                  )
+                }
+              >
+                <Icon name="Settings" className="size-4" aria-hidden />
+                Manage accounts
+              </DropdownMenuItem>
             </SplitButton>
           ) : null}
           {primary ? (
@@ -410,12 +412,48 @@ export function PlanLimitRow({
                     : "Continue with Cloudroom Agent"}
             </Button>
           ) : null}
+          {retryAt ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={retry.isPending || retry.isSuccess}
+              onClick={() =>
+                retry.mutate({
+                  projectId: thread.projectId,
+                  threadId,
+                  providerId: thread.providerId,
+                  model,
+                  reasoningLevel,
+                  permissionMode,
+                  runAt: retryAt,
+                })
+              }
+            >
+              <Icon
+                name={retry.isSuccess ? "Check" : "Clock"}
+                className="size-3.5"
+                aria-hidden
+              />
+              {retry.isSuccess ? "Retries" : "Retry"} at {clockTime(retryAt)}
+            </Button>
+          ) : null}
           {setupFailed ? (
             <span role="status" className="text-sm text-muted-foreground">
               Cloudroom Agent didn't finish setting up.
             </span>
           ) : null}
         </div>
+      ) : null}
+      {cloudAgy ? (
+        <AntigravityCloudDialog
+          mode={signIn ? "google" : null}
+          onClose={() => setSignIn(false)}
+          onConnected={() => {
+            setBusy("Switching account");
+            resume.mutate();
+          }}
+        />
       ) : null}
       {refusal && detail ? (
         <div className="pl-7 text-sm text-muted-foreground">
@@ -850,16 +888,19 @@ export function SplitButton({
 
 /** "Continue with <agent>" opens the composer's model picker on that agent: every other agent is a tab, each on its
  *  matching model, and picking a model switches the thread. */
-function ContinuePicker({
+export function ContinuePicker({
   primary,
   agents,
   environmentId,
   onPick,
+  label,
 }: {
   primary: PlanLimitAgent;
   agents: PlanLimitAgent[];
   environmentId: string | null;
   onPick: (agent: PlanLimitAgent) => void;
+  /** A plain button with this text, instead of "Continue with <agent> ⌄". */
+  label?: string;
 }) {
   const [providerId, setProviderId] = useState(primary.providerId);
   const agent =
@@ -869,8 +910,10 @@ function ContinuePicker({
       customTrigger={
         <Button type="button" size="sm" variant="outline">
           <LogoIcon logo={primary} className="size-3.5" />
-          Continue with {primary.name}
-          <Icon name="ChevronDown" className="size-3.5" aria-hidden />
+          {label ?? `Continue with ${primary.name}`}
+          {label ? null : (
+            <Icon name="ChevronDown" className="size-3.5" aria-hidden />
+          )}
         </Button>
       }
       providerOptions={agents.map((option) => ({

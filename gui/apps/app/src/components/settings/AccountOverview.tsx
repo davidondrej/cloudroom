@@ -10,6 +10,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useClaudeConnection } from "@/components/ClaudeConnection";
 import { useCloudLogin } from "@/components/CodexConnectionPanel";
 import { CreditsBar, refillText } from "@/components/CloudQueue";
+import { AccountStandingBar } from "@/components/settings/LeaderboardSection";
 import { formatReferralDollars, useReferrals } from "@/components/settings/ReferralsSettingsSection";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
 import { SETTINGS_CARD_CLASS, SETTINGS_CARD_ROW_CLASS } from "@/components/ui/settings-section";
@@ -72,6 +73,7 @@ export function AccountOverview({ email: real, onSignOut }: { email: string; onS
       ]} />
       <PartnerCheque email={email} />
     </div>
+    <AccountStandingBar />
   </>;
 }
 

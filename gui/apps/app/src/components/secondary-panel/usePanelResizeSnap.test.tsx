@@ -8,17 +8,9 @@ import {
   PanelResizeHandle,
   type ImperativePanelGroupHandle,
   type ImperativePanelHandle,
-} from "react-resizable-panels";
+} from "@cloudroom/shared-ui/lib/resizable-panels";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { usePanelResizeSnap } from "@/components/right-panel/shell/panel-resize";
-
-vi.mock("react-resizable-panels", async () => {
-  const { createRequire } = await import("node:module");
-  const { dirname, join } = await import("node:path");
-  const require = createRequire(import.meta.url);
-  const root = dirname(require.resolve("react-resizable-panels/package.json"));
-  return require(join(root, "dist/react-resizable-panels.browser.development.cjs.js"));
-});
 
 const frames = new Map<number, FrameRequestCallback>();
 let nextFrameId = 0;

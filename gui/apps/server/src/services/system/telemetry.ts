@@ -151,6 +151,8 @@ export type TelemetryEvent =
     }
   /** Skills run and agents started on this computer per finished UTC `day`; built in skill-telemetry.ts. */
   | { name: "skill_usage"; properties: { day: string; skill_runs: number; threads: number } }
+  /** Local and Cloud agent turn duration (seconds) per UTC `day`; built in agent-hours-telemetry.ts. */
+  | { name: "agent_hours"; properties: { day: string; local_s: number; cloud_s: number } }
   | {
       /** A sent message that got no reply and no error (first-response-telemetry.ts). */
       name: "turn_silent";

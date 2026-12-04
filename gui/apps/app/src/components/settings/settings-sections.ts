@@ -9,6 +9,7 @@ import type { PluginSettingsEntry } from "./plugin-settings-entries";
 export const SETTINGS_NAV_SECTIONS = [
   { icon: "UserRound", id: "account", label: "Account" },
   { icon: "ChartColumn", id: "analytics", label: "Analytics" },
+  { icon: "Star", id: "leaderboard", label: "Leaderboard" },
   { icon: "Link", id: "referrals", label: "Referrals" },
   { icon: "Settings", id: "general", label: "General" },
   { icon: "Star", id: "defaults", label: "Defaults" },
@@ -88,7 +89,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
     icon: "UserRound",
     id: "account",
     label: "Account",
-    members: [section("account"), section("analytics"), section("referrals")],
+    members: [section("account"), section("analytics"), section("leaderboard"), section("referrals")],
   },
   {
     icon: "Settings",

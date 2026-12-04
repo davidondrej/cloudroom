@@ -8,7 +8,7 @@ export const button = "inline-flex items-center gap-1.5 rounded-md border border
 export const primary = "inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50";
 export const errorText = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure));
 
-export function SettingsTab() {
+export function SettingsTab({ pane }: { pane: "settings" | "environment" }) {
   const rpc = useRpc<typeof orgRpcContract>();
   const [view, setView] = useState<OrgSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -23,11 +23,12 @@ export function SettingsTab() {
   const org = view?.org;
   const shown = error && <p role="alert" className="text-xs text-destructive">{error}</p>;
   if (!org) return shown || (!view && <p className="text-xs text-muted-foreground">Loading…</p>);
+  if (pane === "environment") return <div className="space-y-6"><Environment org={org} busy={busy} change={change} />{shown}</div>;
   return (
     <div className="space-y-6">
       <div className="grid items-start gap-4 md:grid-cols-2">
         <Members org={org} email={view.email} busy={busy} change={change} />
-        <Repos org={org} busy={busy} change={change} />
+        <Repos title="Repos" repos={org.repos} admin={org.role === "admin"} busy={busy} save={(repos) => change({ action: "repos", repos })} />
       </div>
       <Permissions org={org} busy={busy} change={change} />
       <Prompts org={org} busy={busy} change={change} />
@@ -138,14 +139,15 @@ function InviteLink({ link, seats, busy, change }: { link: string; seats: number
 const RECENT = 8;
 const repoFromText = (text: string) => text.trim().replace(/^(https?:\/\/)?(www\.)?github\.com\//i, "").split(/[/?#]/).slice(0, 2).join("/").replace(/\.git$/i, "").toLowerCase();
 
-function Repos({ org, busy, change }: { org: Org; busy: boolean; change: Change }) {
+// One picker for the team's repos and the shared environment's extra repos.
+function Repos({ title, repos, admin, busy, save }: { title: string; repos: string[]; admin: boolean; busy: boolean; save: (repos: string[]) => unknown }) {
   const rpc = useRpc<typeof orgRpcContract>();
   const [github, setGithub] = useState<{ login: string | null; repos: string[] } | null>(null);
   const [search, setSearch] = useState("");
-  const admin = org.role === "admin";
   useEffect(() => { if (admin) void rpc.call("githubRepos", {}).then(setGithub, () => setGithub({ login: null, repos: [] })); }, [rpc, admin]);
-  const picked = (repo: string) => org.repos.includes(repo.toLowerCase());
-  const toggle = (repo: string) => { const key = repo.toLowerCase(); void change({ action: "repos", repos: picked(key) ? org.repos.filter((each) => each !== key) : [...org.repos, key] }); };
+  const same = (repo: string) => (each: string) => each.toLowerCase() === repo.toLowerCase();
+  const picked = (repo: string) => repos.some(same(repo));
+  const toggle = (repo: string) => void save(picked(repo) ? repos.filter((each) => !same(repo)(each)) : [...repos, repo]);
   const label = (repo: string) => (github?.login && repo.split("/")[0]?.toLowerCase() === github.login.toLowerCase() ? repo.split("/")[1] : repo);
   const chip = (repo: string, on: boolean, onClick?: () => void) => (
     <button key={repo} type="button" title={repo} aria-pressed={on} disabled={!onClick || busy} onClick={onClick}
@@ -154,17 +156,17 @@ function Repos({ org, busy, change }: { org: Org; busy: boolean; change: Change 
     </button>
   );
   if (!admin) return (
-    <Section title="Repos" count={org.repos.length}>
-      <div className="flex flex-wrap gap-1.5 p-4">{org.repos.length ? org.repos.map((repo) => chip(repo, true)) : <p className="text-xs text-muted-foreground">No repos yet. Admins pick them.</p>}</div>
+    <Section title={title} count={repos.length}>
+      <div className="flex flex-wrap gap-1.5 p-4">{repos.length ? repos.map((repo) => chip(repo, true)) : <p className="text-xs text-muted-foreground">No repos yet. Admins pick them.</p>}</div>
     </Section>
   );
   const available = github?.repos ?? [], query = search.trim().toLowerCase(), typed = repoFromText(search);
   const recent = available.slice(0, RECENT);
-  const shown = query ? [...available, ...org.repos.filter((repo) => !available.some((each) => each.toLowerCase() === repo))].filter((repo) => repo.toLowerCase().includes(query) || repo.toLowerCase() === typed).slice(0, 30)
-    : [...recent, ...org.repos.filter((repo) => !recent.some((each) => each.toLowerCase() === repo))];
-  const addTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && !shown.some((repo) => repo.toLowerCase() === typed);
+  const shown = query ? [...available, ...repos.filter((repo) => !available.some(same(repo)))].filter((repo) => repo.toLowerCase().includes(query) || repo.toLowerCase() === typed).slice(0, 30)
+    : [...recent, ...repos.filter((repo) => !recent.some(same(repo)))];
+  const addTyped = /^[\w.-]+\/[\w.-]+$/.test(typed) && !shown.some(same(typed));
   return (
-    <Section title="Repos" count={org.repos.length}>
+    <Section title={title} count={repos.length}>
       <div className="space-y-3 p-4">
         <div className="flex flex-wrap gap-1.5">
           {shown.map((repo) => chip(repo, picked(repo), () => toggle(repo)))}
@@ -177,6 +179,56 @@ function Repos({ org, busy, change }: { org: Org; busy: boolean; change: Change 
             className="min-w-0 flex-1 bg-transparent text-foreground outline-none placeholder:text-muted-foreground" />
         </label>
       </div>
+    </Section>
+  );
+}
+
+// The team's shared Cloud environment (docs/scopes/org-cloud-environment.md): admins edit, members see names only.
+// Matches the Environment tab of /org on the website; keep the two in sync.
+function Environment({ org, busy, change }: { org: Org; busy: boolean; change: Change }) {
+  const admin = org.role === "admin", shared = org.environment, save = (patch: object) => change({ action: "environment", ...patch });
+  return (
+    <>
+      <p className="text-xs text-muted-foreground">
+        Every teammate's Cloud threads in your {org.repos.length === 1 ? "team repo" : `${org.repos.length} team repos`} start with these. A teammate's own key or MCP server with the same name wins. Changes apply the next time a thread wakes.{!admin && " Only admins edit them."}
+      </p>
+      <div className="grid items-start gap-4 md:grid-cols-2">
+        <Named title="API keys" rows={shared.keys.map((name) => ({ name, detail: "••••••••" }))} fields={["ANTHROPIC_API_KEY", "Value"]} secret admin={admin} busy={busy}
+          note="Values are encrypted and never shown again. Agents in team threads can read them." set={(name, value) => save({ key: { name, value } })} />
+        <Named title="MCP servers" rows={shared.mcp.map((server) => ({ name: server.name, detail: server.url }))} fields={["linear", "https://mcp.linear.app/mcp"]} admin={admin} busy={busy}
+          note="Shared addresses only. Each teammate signs in to a server themselves." set={(name, url) => save({ mcp: { name, url } })} />
+      </div>
+      <div className="grid items-start gap-4 md:grid-cols-2">
+        <Repos title="Extra repos" repos={shared.repos} admin={admin} busy={busy} save={(repos) => save({ repos })} />
+        <Editor title="Setup script" value={shared.setup} max={20000} busy={busy} readOnly={!admin} save={(setup) => save({ setup })}
+          placeholder={admin ? "# Runs once in each new team sandbox.\npip install -q duckdb" : "No setup script."} />
+      </div>
+    </>
+  );
+}
+
+/** Named rows with a two-field add form: API keys and MCP servers. Saving a name again replaces it. */
+function Named({ title, rows, fields, secret = false, note, admin, busy, set }: { title: string; rows: { name: string; detail: string }[]; fields: [string, string]; secret?: boolean; note: string; admin: boolean; busy: boolean; set: (name: string, value?: string) => Promise<boolean> }) {
+  const [name, setName] = useState(""), [value, setValue] = useState("");
+  const add = async (event: FormEvent) => { event.preventDefault(); if (await set(name.trim(), value.trim())) { setName(""); setValue(""); } };
+  const input = "min-w-0 flex-1 rounded-md border border-border bg-transparent px-3 py-1.5 font-mono text-xs outline-none focus:border-foreground/30";
+  return (
+    <Section title={title} count={rows.length} action={!admin && <span title="Only admins edit this" className="text-muted-foreground"><Icon name="Lock" className="size-3.5" /></span>}>
+      {admin && (
+        <form className="flex gap-2 border-b border-border p-3" onSubmit={add}>
+          <input value={name} onChange={(event) => setName(event.target.value)} placeholder={fields[0]} maxLength={64} spellCheck={false} aria-label={`${title}: name`} className={input} />
+          <input type={secret ? "password" : "text"} value={value} onChange={(event) => setValue(event.target.value)} placeholder={fields[1]} autoComplete="off" spellCheck={false} aria-label={`${title}: value`} className={input} />
+          <button className={primary} disabled={busy || !name.trim() || !value.trim()}><Icon name="Plus" className="size-3.5" />Add</button>
+        </form>
+      )}
+      {rows.length > 0 && <ul className="divide-y divide-border border-b border-border">{rows.map((row) => (
+        <li key={row.name} className="flex items-center gap-3 px-4 py-2.5">
+          <code className="min-w-0 flex-1 truncate text-xs text-foreground">{row.name}</code>
+          <span className="max-w-[55%] truncate font-mono text-xs text-muted-foreground">{row.detail}</span>
+          {admin && <button type="button" className="text-muted-foreground enabled:hover:text-destructive" disabled={busy} aria-label={`Remove ${row.name}`} onClick={() => confirm(`Remove ${row.name}?`) && void set(row.name)}><Icon name="Trash2" className="size-3.5" /></button>}
+        </li>
+      ))}</ul>}
+      <p className="px-4 py-2.5 text-xs text-muted-foreground">{note}</p>
     </Section>
   );
 }

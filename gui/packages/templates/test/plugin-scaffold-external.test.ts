@@ -43,7 +43,6 @@ const EXTERNAL_DEPENDENCIES = [
   "@types/react",
   "@types/react-dom",
   "better-sqlite3",
-  "class-variance-authority",
   "clsx",
   "cron-parser",
   "hono",

@@ -8,7 +8,18 @@ export const EMPTY_FORK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 export const EMPTY_FORK_SWEEP_PAGE_SIZE = 100;
 
-const KEPT_FORK_KEY_PREFIX = "kept-fork:";
+const KEPT_PREFIX = "kept-fork:";
+const nonEmpty = z.string().trim().min(1);
+const reasoningLevels = z.enum([
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "ultracode",
+]);
 
 export interface SideChatTimelineRowLike {
   kind: string;
@@ -18,100 +29,179 @@ export interface SideChatTimelineRowLike {
 }
 
 export function resolveReplySeedText(anchorText: string): string | null {
-  const anchor = anchorText.trim();
-  return anchor.length > 0 ? anchor : null;
+  const trimmed = anchorText.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export function timelineRowsContainUserMessage(
   rows: readonly SideChatTimelineRowLike[],
 ): boolean {
-  const visit = (row: SideChatTimelineRowLike): boolean => {
-    if (row.kind === "conversation") {
-      return row.role === "user";
+  const stack: SideChatTimelineRowLike[] = [];
+  const pushDefined = (list: readonly SideChatTimelineRowLike[]) => {
+    for (let i = 0; i < list.length; i += 1) {
+      if (i in list && list[i] != null) stack.push(list[i]!);
     }
-    return row.kind === "turn" && row.children != null
-      ? row.children.some(visit)
-      : false;
   };
-  return rows.some(visit);
-}
-
-interface SideChatForkCandidate {
-  originKind: string | null;
-  originPluginId: string | null;
-  visibility: string;
-  archivedAt: number | null;
-  createdAt: number;
-}
-
-function isOwnLiveHiddenFork(
-  thread: SideChatForkCandidate,
-  pluginId: string,
-): boolean {
-  return (
-    thread.originKind === "fork" &&
-    thread.originPluginId === pluginId &&
-    thread.visibility === "hidden" &&
-    thread.archivedAt === null
-  );
+  pushDefined(rows);
+  while (stack.length > 0) {
+    const row = stack.pop()!;
+    if (row.kind === "conversation") {
+      if (row.role === "user") return true;
+    } else if (row.kind === "turn" && row.children) {
+      pushDefined(row.children);
+    }
+  }
+  return false;
 }
 
 export const sideChatRpcContract = defineRpcContract({
   createSideChat: {
-    input: z
-      .object({
-        sourceThreadId: z.string().trim().min(1),
-        anchorText: z.string(),
-        providerId: z.string().trim().min(1).optional(),
-        model: z.string().trim().min(1).optional(),
-        reasoningLevel: z
-          .enum(["none", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"])
-          .optional(),
-      })
-      .strict(),
-    output: z.object({ threadId: z.string() }).strict(),
+    input: z.strictObject({
+      sourceThreadId: nonEmpty,
+      anchorText: z.string(),
+      providerId: nonEmpty.optional(),
+      model: nonEmpty.optional(),
+      reasoningLevel: reasoningLevels.optional(),
+    }),
+    output: z.strictObject({ threadId: z.string() }),
   },
   sendToMain: {
-    input: z
-      .object({
-        sourceThreadId: z.string().trim().min(1),
-        senderThreadId: z.string().trim().min(1),
-        text: z.string().trim().min(1),
-      })
-      .strict(),
-    output: z.object({ ok: z.literal(true) }).strict(),
+    input: z.strictObject({
+      sourceThreadId: nonEmpty,
+      senderThreadId: nonEmpty,
+      text: nonEmpty,
+    }),
+    output: z.strictObject({ ok: z.literal(true) }),
   },
 });
 
-export default async function plugin(room: RoomPluginApi) {
+function formatError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function formatCreatedAt(timestamp: number): string {
+  const date = new Date(timestamp);
+  return Number.isNaN(date.getTime()) ? String(timestamp) : date.toISOString();
+}
+
+async function tryCheckFork(
+  room: RoomPluginApi,
+  threadId: string,
+  createdAt: number,
+): Promise<"archived" | "kept" | "retry"> {
+  let step = "timeline read failed";
+  try {
+    const timeline = await room.sdk.threads.timeline({
+      threadId,
+      includeNestedRows: "true",
+    });
+    if (
+      timeline.timelinePage?.hasOlderRows === true ||
+      timeline.contextBoundarySeq != null ||
+      timelineRowsContainUserMessage(timeline.rows)
+    ) {
+      return "kept";
+    }
+
+    step = "queued-message read failed";
+    const queued = await room.sdk.threads.queuedMessages.list({ threadId });
+    if (queued.length > 0) return "kept";
+
+    step = "archive failed";
+    await room.sdk.threads.archive({ threadId });
+  } catch (error) {
+    room.log.warn(
+      `empty-fork sweep skipped ${threadId} (${step}: ${formatError(error)})`,
+    );
+    return "retry";
+  }
+
+  room.log.info(
+    `empty-fork sweep archived ${threadId} (no user messages, created ${formatCreatedAt(createdAt)})`,
+  );
+  return "archived";
+}
+
+async function sweepEmptyForks(room: RoomPluginApi): Promise<void> {
+  const now = Date.now();
+  const cachedKept = new Set(await room.storage.kv.list(KEPT_PREFIX));
+  const liveKept = new Set<string>();
+  const seen = new Set<string>();
+
+  for (let offset = 0; ;) {
+    const page = await room.sdk.threads.list({
+      includeHidden: true,
+      originKind: "fork",
+      originPluginId: room.pluginId,
+      archived: false,
+      limit: EMPTY_FORK_SWEEP_PAGE_SIZE,
+      offset,
+    });
+
+    let archived = 0;
+    for (const thread of page) {
+      if (
+        thread.originKind !== "fork" ||
+        thread.originPluginId !== room.pluginId ||
+        thread.visibility !== "hidden" ||
+        thread.archivedAt !== null ||
+        seen.has(thread.id)
+      ) {
+        continue;
+      }
+      seen.add(thread.id);
+
+      const keptKey = `${KEPT_PREFIX}${thread.id}`;
+      if (cachedKept.has(keptKey)) {
+        liveKept.add(keptKey);
+        continue;
+      }
+      if (
+        !Number.isFinite(thread.createdAt) ||
+        now - thread.createdAt <= EMPTY_FORK_MAX_AGE_MS
+      ) {
+        continue;
+      }
+
+      const verdict = await tryCheckFork(room, thread.id, thread.createdAt);
+      if (verdict === "archived") {
+        archived += 1;
+      } else if (verdict === "kept") {
+        await room.storage.kv.set(keptKey, true);
+        liveKept.add(keptKey);
+      }
+    }
+
+    if (page.length < EMPTY_FORK_SWEEP_PAGE_SIZE) break;
+    offset += page.length - archived;
+  }
+
+  for (const key of cachedKept) {
+    if (!liveKept.has(key)) await room.storage.kv.delete(key);
+  }
+}
+
+export default async function plugin(room: RoomPluginApi): Promise<void> {
   room.rpc.register(sideChatRpcContract, {
-    async createSideChat({
-      sourceThreadId,
-      anchorText,
-      providerId,
-      model,
-      reasoningLevel,
-    }) {
-      const seedText = resolveReplySeedText(anchorText);
+    async createSideChat(input) {
+      const seed = resolveReplySeedText(input.anchorText);
       const fork = await room.sdk.threads.fork({
-        sourceThreadId,
+        sourceThreadId: input.sourceThreadId,
         fresh: true,
         visibility: "hidden",
-        ...(providerId !== undefined ? { providerId } : {}),
-        ...(model !== undefined ? { model } : {}),
-        ...(reasoningLevel !== undefined ? { reasoningLevel } : {}),
-        ...(seedText !== null
-          ? {
-              agentContextSeed: [
-                {
-                  type: "text" as const,
-                  text: `${REPLY_SEED_PREFIX}${seedText}`,
-                  mentions: [],
-                  visibility: "agent-only" as const,
-                },
-              ],
-            }
-          : {}),
+        ...(input.providerId && { providerId: input.providerId }),
+        ...(input.model && { model: input.model }),
+        ...(input.reasoningLevel && { reasoningLevel: input.reasoningLevel }),
+        ...(seed && {
+          agentContextSeed: [
+            {
+              type: "text",
+              text: `${REPLY_SEED_PREFIX}${seed}`,
+              mentions: [],
+              visibility: "agent-only",
+            },
+          ],
+        }),
       });
       return { threadId: fork.id };
     },
@@ -125,96 +215,7 @@ export default async function plugin(room: RoomPluginApi) {
     },
   });
 
-  room.background.schedule("empty-fork-cleanup", "13 * * * *", async () => {
-    const now = Date.now();
-    const keptKeys = new Set(await room.storage.kv.list(KEPT_FORK_KEY_PREFIX));
-    const stillLive = new Set<string>();
-    let offset = 0;
-    for (;;) {
-      const page = await room.sdk.threads.list({
-        includeHidden: true,
-        originKind: "fork",
-        originPluginId: room.pluginId,
-        archived: false,
-        limit: EMPTY_FORK_SWEEP_PAGE_SIZE,
-        offset,
-      });
-      if (page.length === 0) break;
-      let retained = 0;
-      for (const thread of page) {
-        if (!isOwnLiveHiddenFork(thread, room.pluginId)) {
-          retained += 1;
-          continue;
-        }
-        if (now - thread.createdAt <= EMPTY_FORK_MAX_AGE_MS) {
-          retained += 1;
-          continue;
-        }
-        const keptKey = `${KEPT_FORK_KEY_PREFIX}${thread.id}`;
-        if (keptKeys.has(keptKey)) {
-          stillLive.add(keptKey);
-          retained += 1;
-          continue;
-        }
-        const outcome = await sweepEmptyFork(thread.id, thread.createdAt);
-        if (outcome === "archived") continue;
-        if (outcome === "kept") {
-          await room.storage.kv.set(keptKey, true);
-          stillLive.add(keptKey);
-        }
-        retained += 1;
-      }
-      if (page.length < EMPTY_FORK_SWEEP_PAGE_SIZE) break;
-      offset += retained;
-    }
-    for (const key of keptKeys) {
-      if (!stillLive.has(key)) await room.storage.kv.delete(key);
-    }
-  });
-
-  async function sweepEmptyFork(
-    threadId: string,
-    createdAt: number,
-  ): Promise<"archived" | "kept" | "skipped"> {
-    try {
-      const timeline = await room.sdk.threads.timeline({
-        threadId,
-        includeNestedRows: "true",
-      });
-      if (timelineRowsContainUserMessage(timeline.rows)) return "kept";
-    } catch (error) {
-      room.log.warn(
-        `empty-fork sweep skipped ${threadId} (timeline read failed: ${
-          error instanceof Error ? error.message : String(error)
-        })`,
-      );
-      return "skipped";
-    }
-    try {
-      const queued = await room.sdk.threads.queuedMessages.list({ threadId });
-      if (queued.length > 0) return "kept";
-    } catch (error) {
-      room.log.warn(
-        `empty-fork sweep skipped ${threadId} (queued-message read failed: ${
-          error instanceof Error ? error.message : String(error)
-        })`,
-      );
-      return "skipped";
-    }
-    try {
-      await room.sdk.threads.archive({ threadId });
-      room.log.info(
-        `empty-fork sweep archived ${threadId} (no user messages, ` +
-          `created ${new Date(createdAt).toISOString()})`,
-      );
-      return "archived";
-    } catch (error) {
-      room.log.warn(
-        `empty-fork sweep failed to archive ${threadId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
-      return "skipped";
-    }
-  }
+  room.background.schedule("empty-fork-cleanup", "13 * * * *", () =>
+    sweepEmptyForks(room),
+  );
 }

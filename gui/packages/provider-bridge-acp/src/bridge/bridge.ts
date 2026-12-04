@@ -3021,8 +3021,9 @@ function runPrompts(
         const notice = limitNotice(session.dialect, held.text);
         if (stopReason === "end_turn" && !session.stopping && notice !== null && isFullNotice(session.dialect, notice)) {
           dropQueuedTurnInputs(session, "ACP turn ended at the plan's limit");
-          emitLimitReset(session, notice);
-          emitSessionError(session, notice.trim(), 429);
+          const other = session.dialect.noticeError?.(notice, session.connection.pid);
+          if (other === undefined) emitLimitReset(session, notice);
+          emitSessionError(session, other ?? notice.trim(), other === undefined ? 429 : undefined);
           session.activePromptKind = null;
           return;
         }

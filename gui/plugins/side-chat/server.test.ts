@@ -362,4 +362,226 @@ describe("empty-fork sweep", () => {
 
     expect(archive).not.toHaveBeenCalled();
   });
+
+  it("retries a fork whose archive call fails without marking it kept", async () => {
+    const now = Date.now();
+    const fork = makeThreadResponse({
+      id: "thr_archive_flaky",
+      originKind: "fork",
+      originPluginId: PLUGIN_ID,
+      visibility: "hidden",
+      createdAt: now - EMPTY_FORK_MAX_AGE_MS - 60_000,
+    });
+    const archive = vi
+      .fn<(_args: { threadId: string }) => Promise<{ ok: boolean }>>()
+      .mockRejectedValueOnce(new Error("archive failed"))
+      .mockResolvedValueOnce({ ok: true });
+    const { harness } = await loadPlugin({
+      list: async () => [fork],
+      timeline: async () => timelineResult([]),
+      archive,
+      queuedMessages: { list: async () => [] },
+    });
+
+    await harness.runSchedule("empty-fork-cleanup");
+    await harness.runSchedule("empty-fork-cleanup");
+
+    expect(archive).toHaveBeenCalledTimes(2);
+  });
+
+  it("prunes stale kept-fork keys once a fork is no longer listed", async () => {
+    const now = Date.now();
+    const fork = makeThreadResponse({
+      id: "thr_kept_then_gone",
+      originKind: "fork",
+      originPluginId: PLUGIN_ID,
+      visibility: "hidden",
+      createdAt: now - EMPTY_FORK_MAX_AGE_MS - 60_000,
+    });
+    let activeForks = [fork];
+    const timeline = vi.fn(async () =>
+      timelineResult([turnRow([conversationRow("used", "user")])]),
+    );
+    const { bb, harness } = await loadPlugin({
+      list: async () => activeForks,
+      timeline,
+      archive: async () => ({ ok: true }),
+      queuedMessages: { list: async () => [] },
+    });
+
+    await harness.runSchedule("empty-fork-cleanup");
+    expect(await bb.storage.kv.list("kept-fork:")).toEqual([
+      "kept-fork:thr_kept_then_gone",
+    ]);
+
+    activeForks = [];
+    await harness.runSchedule("empty-fork-cleanup");
+    expect(await bb.storage.kv.list("kept-fork:")).toEqual([]);
+  });
+
+  it("handles out-of-range and non-finite createdAt values safely", async () => {
+    const outOfRangeOld = makeThreadResponse({
+      id: "thr_ancient",
+      originKind: "fork",
+      originPluginId: PLUGIN_ID,
+      visibility: "hidden",
+      createdAt: -1e20,
+    });
+    const badTimestamp = makeThreadResponse({
+      id: "thr_nan",
+      originKind: "fork",
+      originPluginId: PLUGIN_ID,
+      visibility: "hidden",
+      createdAt: Number.NaN,
+    });
+    const archive = vi.fn(async (_args: { threadId: string }) => ({
+      ok: true,
+    }));
+    const { harness } = await loadPlugin({
+      list: async () => [outOfRangeOld, badTimestamp],
+      timeline: async () => timelineResult([]),
+      archive,
+      queuedMessages: { list: async () => [] },
+    });
+
+    await harness.runSchedule("empty-fork-cleanup");
+
+    expect(archive.mock.calls.map(([args]) => args)).toEqual([
+      { threadId: "thr_ancient" },
+    ]);
+  });
+
+  it("keeps an old fork when its latest timeline page omits older history (hasOlderRows)", async () => {
+    const now = Date.now();
+    const longTurnFork = makeThreadResponse({
+      id: "thr_long_turn",
+      originKind: "fork",
+      originPluginId: PLUGIN_ID,
+      visibility: "hidden",
+      createdAt: now - EMPTY_FORK_MAX_AGE_MS - 60_000,
+    });
+    const timeline = vi.fn(async () => ({
+      rows: [conversationRow("assistant tail after 1500 rows", "assistant")],
+      timelinePage: { hasOlderRows: true, olderCursor: null },
+    }));
+    const archive = vi.fn(async (_args: { threadId: string }) => ({
+      ok: true,
+    }));
+    const { bb, harness } = await loadPlugin({
+      list: async () => [longTurnFork],
+      timeline,
+      archive,
+      queuedMessages: { list: async () => [] },
+    });
+
+    await harness.runSchedule("empty-fork-cleanup");
+    await harness.runSchedule("empty-fork-cleanup");
+
+    expect(archive).not.toHaveBeenCalled();
+    expect(timeline).toHaveBeenCalledTimes(1);
+    expect(await bb.storage.kv.list("kept-fork:")).toEqual([
+      "kept-fork:thr_long_turn",
+    ]);
+  });
+
+  it("keeps an old fork whose context was cleared (contextBoundarySeq set)", async () => {
+    const now = Date.now();
+    const clearedFork = makeThreadResponse({
+      id: "thr_cleared",
+      originKind: "fork",
+      originPluginId: PLUGIN_ID,
+      visibility: "hidden",
+      createdAt: now - EMPTY_FORK_MAX_AGE_MS - 60_000,
+    });
+    const timeline = vi.fn(async () => ({
+      rows: [{ kind: "system", text: "Context cleared" }],
+      contextBoundarySeq: 2,
+      timelinePage: { hasOlderRows: false, olderCursor: null },
+    }));
+    const archive = vi.fn(async (_args: { threadId: string }) => ({
+      ok: true,
+    }));
+    const { bb, harness } = await loadPlugin({
+      list: async () => [clearedFork],
+      timeline,
+      archive,
+      queuedMessages: { list: async () => [] },
+    });
+
+    await harness.runSchedule("empty-fork-cleanup");
+
+    expect(archive).not.toHaveBeenCalled();
+    expect(await bb.storage.kv.list("kept-fork:")).toEqual([
+      "kept-fork:thr_cleared",
+    ]);
+  });
+
+  it("pages past a full page of foreign forks and continues past a 100-fork bulk-restore shift", async () => {
+    const now = Date.now();
+    const old = now - EMPTY_FORK_MAX_AGE_MS - 60_000;
+    const keptPage = Array.from(
+      { length: EMPTY_FORK_SWEEP_PAGE_SIZE },
+      (_unused, index) =>
+        makeThreadResponse({
+          id: `thr_kept_${index}`,
+          originKind: "fork",
+          originPluginId: PLUGIN_ID,
+          visibility: "hidden",
+          createdAt: old,
+        }),
+    );
+    const ownFork = makeThreadResponse({
+      id: "thr_after_shift_empty",
+      originKind: "fork",
+      originPluginId: PLUGIN_ID,
+      visibility: "hidden",
+      createdAt: old,
+    });
+    const timeline = vi.fn(async ({ threadId }: { threadId: string }) =>
+      threadId.startsWith("thr_kept_")
+        ? timelineResult([turnRow([conversationRow("used", "user")])])
+        : timelineResult([]),
+    );
+    const archive = vi.fn(async (_args: { threadId: string }) => ({
+      ok: true,
+    }));
+    // Offset 0 returns keptPage; a simulated bulk restore shifts keptPage to offset 100
+    // and pushes ownFork to offset 200. Cleanup must advance to offset 200 without re-reading keptPage.
+    const list = vi.fn(async ({ offset }: { offset?: number }) => {
+      if (offset === 0 || offset === EMPTY_FORK_SWEEP_PAGE_SIZE) {
+        return keptPage;
+      }
+      return offset === EMPTY_FORK_SWEEP_PAGE_SIZE * 2 ? [ownFork] : [];
+    });
+    const { harness } = await loadPlugin({
+      list,
+      timeline,
+      archive,
+      queuedMessages: { list: async () => [] },
+    });
+
+    await harness.runSchedule("empty-fork-cleanup");
+
+    expect(list.mock.calls.map(([args]) => args.offset)).toEqual([
+      0,
+      EMPTY_FORK_SWEEP_PAGE_SIZE,
+      EMPTY_FORK_SWEEP_PAGE_SIZE * 2,
+    ]);
+    expect(timeline).toHaveBeenCalledTimes(EMPTY_FORK_SWEEP_PAGE_SIZE + 1);
+    expect(archive.mock.calls.map(([args]) => args)).toEqual([
+      { threadId: "thr_after_shift_empty" },
+    ]);
+  });
+
+  it("handles sparse arrays and deeply nested turn rows iteratively", () => {
+    const sparse = Array<SideChatTimelineRowLike>(2);
+    expect(timelineRowsContainUserMessage(sparse)).toBe(false);
+    expect(timelineRowsContainUserMessage([turnRow(sparse)])).toBe(false);
+
+    let node: SideChatTimelineRowLike = conversationRow("deep", "user");
+    for (let i = 0; i < 15_000; i += 1) {
+      node = turnRow([node]);
+    }
+    expect(timelineRowsContainUserMessage([node])).toBe(true);
+  });
 });

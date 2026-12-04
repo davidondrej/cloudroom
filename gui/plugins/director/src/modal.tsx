@@ -6,8 +6,9 @@ import { experimental_ProviderModelPicker as AgentPicker, useRoomNavigate } from
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Switch } from "@cloudroom/shared-ui/switch";
+import { Textarea } from "@cloudroom/shared-ui/textarea";
 import { DirectorLearningsView, FULLSCREEN_DIALOG, lessonsCount } from "./learnings-view.js";
-import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, MaxThreads, Meter, Minutes, Prompt, Tile, USAGE_GUARDS, WeakModel, taught, timeLeft, usageGuardHint, useSettings, type Config } from "./parts.js";
+import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, MaxThreads, Meter, Tile, USAGE_GUARDS, WeakModel, taught, timeLeft, usageGuardHint, useSettings, type Config } from "./parts.js";
 import { RECENT_MS } from "./pick.js";
 
 type Settings = ReturnType<typeof useSettings>;
@@ -39,16 +40,59 @@ function Quiet({ onClick, disabled, children }: { onClick(): void; disabled?: bo
   );
 }
 
+/** Presets plus Custom. A custom time is a filled chip like a preset, so it reads as selected; click it to retype (David, 2026-12-04). */
 function Interval({ config, save }: Ready) {
+  const preset = INTERVALS.some(([, minutes]) => minutes === config.minutes);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const shown = editing ? draft : String(config.minutes);
+  const commit = () => {
+    setEditing(false);
+    const typed = Math.round(Number(draft));
+    if (draft.trim() === "" || Number.isNaN(typed)) return;
+    const minutes = Math.min(1440, Math.max(1, typed));
+    if (minutes !== config.minutes) save({ minutes });
+  };
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {INTERVALS.map(([label, minutes]) => (
-        <Chip key={minutes} on={config.minutes === minutes} onClick={() => save({ minutes })}>
+        <Chip key={minutes} on={!editing && config.minutes === minutes} onClick={() => save({ minutes })}>
           {label}
         </Chip>
       ))}
-      <Minutes key={config.minutes} value={config.minutes} className={`!h-7 !w-16 rounded-full text-center text-[13px] ${QUIET_INPUT}`} onSave={(minutes) => save({ minutes })} />
-      <span className="text-xs text-subtle-foreground">min</span>
+      {editing || !preset ? (
+        <label className={`flex h-7 cursor-text items-center gap-1 rounded-full bg-foreground px-3 text-[13px] text-background transition-shadow ${editing ? "ring-2 ring-foreground/30" : ""}`}>
+          <input
+            autoFocus={editing}
+            inputMode="numeric"
+            aria-label="Minutes between pings"
+            value={shown}
+            style={{ width: `${Math.max(2, shown.length)}ch` }}
+            className="bg-transparent text-center tabular-nums outline-none"
+            onFocus={(event) => {
+              if (!editing) setDraft(String(config.minutes));
+              setEditing(true);
+              event.target.select();
+            }}
+            onChange={(event) => setDraft(event.target.value.replace(/\D/g, "").slice(0, 4))}
+            onBlur={commit}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") event.currentTarget.blur();
+            }}
+          />
+          <span>min</span>
+        </label>
+      ) : (
+        <Chip
+          on={false}
+          onClick={() => {
+            setDraft("");
+            setEditing(true);
+          }}
+        >
+          Custom
+        </Chip>
+      )}
     </div>
   );
 }
@@ -174,12 +218,108 @@ const Agent = ({ view, config, save, switching }: Ready) =>
     </>
   );
 
-const Role = (props: Ready) => (
-  <Prompt key={props.config.role} value={props.config.role} fallback={props.view.defaults.role} rows={16} max={4096} className={`resize-none rounded-xl ${QUIET_INPUT}`} reset="secondary" onSave={(role) => props.save({ role })} />
-);
-const PingMessage = (props: Ready) => (
-  <Prompt key={props.config.prompt} value={props.config.prompt} fallback={props.view.defaults.prompt} rows={3} max={2000} className={`resize-none rounded-xl ${QUIET_INPUT}`} reset="secondary" onSave={(prompt) => props.save({ prompt })} />
-);
+type PromptField = "role" | "prompt";
+const PROMPT_FIELDS: Record<PromptField, { label: string; hint: string; max: number; height: string; rows: number }> = {
+  role: { label: "Role", hint: "The Director's standing instructions. Edits apply on the next ping.", max: 4096, height: "h-[104px]", rows: 4 },
+  prompt: { label: "Ping message", hint: "What each ping asks. Stopped threads in your focus are added below it.", max: 2000, height: "h-[64px]", rows: 2 },
+};
+
+/** Compact prompt box with a top-right corner expand button so all settings fit without scrolling (David, 2026-12-04, design 2 of 4). */
+function CompactPrompt({ field, value, fallback, onSave, onExpand }: { field: PromptField; value: string; fallback: string; onSave(next: string): void; onExpand(): void }) {
+  const { label, max, height, rows } = PROMPT_FIELDS[field];
+  const [draft, setDraft] = useState(value);
+  const commit = (next: string) => {
+    const text = next.trim() || fallback;
+    setDraft(text);
+    if (text !== value) onSave(text);
+  };
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className={LABEL}>{label}</span>
+        {value !== fallback ? (
+          <button type="button" onClick={() => commit(fallback)} className={LINK}>
+            Reset
+          </button>
+        ) : null}
+      </div>
+      <div className="relative">
+        <Textarea
+          rows={rows}
+          maxLength={max}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={() => commit(draft)}
+          className={`resize-none rounded-xl pr-10 font-mono text-xs leading-relaxed ${QUIET_INPUT} ${height}`}
+        />
+        <button
+          type="button"
+          aria-label={`Expand ${label}`}
+          title={`Expand ${label}`}
+          onClick={() => {
+            commit(draft);
+            onExpand();
+          }}
+          className="absolute right-2 top-2 flex size-7 cursor-pointer items-center justify-center rounded-lg bg-composer/80 text-muted-foreground backdrop-blur-sm transition-colors hover:bg-state-active hover:text-foreground"
+        >
+          <Icon name="Maximize2" className="size-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Full-pane prompt editor taking over the right side of the modal while keeping the left rail visible. */
+function ExpandedPrompt({ field, value, fallback, onSave, onCollapse }: { field: PromptField; value: string; fallback: string; onSave(next: string): void; onCollapse(): void }) {
+  const { label, hint, max } = PROMPT_FIELDS[field];
+  const [draft, setDraft] = useState(value);
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => setDraft(value), [value]);
+  useEffect(() => {
+    ref.current?.focus();
+  }, []);
+  const commit = (next: string) => {
+    const text = next.trim() || fallback;
+    setDraft(text);
+    if (text !== value) onSave(text);
+  };
+  return (
+    <div className="flex min-h-0 flex-1 flex-col px-8 pb-6 pt-7 max-md:px-4 max-md:pt-4">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="text-[15px] font-semibold text-foreground">{label}</h3>
+          <p className="mt-0.5 text-xs text-muted-foreground">{hint}</p>
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="font-mono text-[11px] tabular-nums text-subtle-foreground">
+            {draft.length.toLocaleString()} / {max.toLocaleString()}
+          </span>
+          {draft.trim() !== fallback.trim() ? <Quiet onClick={() => commit(fallback)}>Reset to default</Quiet> : null}
+          <button
+            type="button"
+            aria-label={`Collapse ${label}`}
+            onClick={() => {
+              commit(draft);
+              onCollapse();
+            }}
+            className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg bg-state-hover px-2.5 text-[13px] font-medium text-foreground transition-colors hover:bg-state-active"
+          >
+            <Icon name="Minimize2" className="size-3.5" />
+            <span>Collapse</span>
+          </button>
+        </div>
+      </div>
+      <Textarea
+        ref={ref}
+        maxLength={max}
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => commit(draft)}
+        className={`mt-4 min-h-[240px] flex-1 resize-none rounded-xl p-4 font-mono text-[13px] leading-relaxed md:min-h-0 ${QUIET_INPUT}`}
+      />
+    </div>
+  );
+}
 
 function AutoCompact({ view, config, save }: Ready) {
   const supported = view.supportsAutoCompact;
@@ -355,6 +495,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
   const settings = useSettings();
   const navigate = useRoomNavigate();
   const [viewMode, setViewMode] = useState<"settings" | "learnings">("settings");
+  const [expandedPrompt, setExpandedPrompt] = useState<PromptField | null>(null);
   const cancelInlineRef = useRef<(() => void) | null>(null);
   const [, tick] = useState(0);
   // Keeps the countdown fresh while the modal is open.
@@ -384,6 +525,12 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
           if (cancelInlineRef.current) event.preventDefault();
         }}
         onEscapeKeyDown={(event) => {
+          if (expandedPrompt !== null) {
+            event.preventDefault();
+            if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+            setExpandedPrompt(null);
+            return;
+          }
           if (!expanded) return;
           event.preventDefault();
           if (cancelInlineRef.current) cancelInlineRef.current();
@@ -392,7 +539,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
         className={`flex transition-[max-width,height,max-height] ${SLIDE} ${
           expanded
             ? FULLSCREEN_DIALOG
-            : "max-w-[min(1280px,calc(100vw-2rem))] max-md:flex-col md:max-h-[calc(100dvh-max(4rem,14dvh))] md:overflow-hidden max-md:pb-[max(1rem,env(safe-area-inset-bottom))]"
+            : "max-w-[min(1280px,calc(100vw-2rem))] max-md:flex-col md:h-[min(680px,calc(100dvh-max(4rem,14dvh)))] md:max-h-[calc(100dvh-max(4rem,14dvh))] md:overflow-hidden max-md:pb-[max(1rem,env(safe-area-inset-bottom))]"
         } ${SURFACE}`}
       >
         {expanded ? (
@@ -431,7 +578,11 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                 {config.learning && view.learned !== null ? (
                   <button
                     type="button"
-                    onClick={() => setViewMode("learnings")}
+                    onClick={() => {
+                      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+                      setExpandedPrompt(null);
+                      setViewMode("learnings");
+                    }}
                     className="mt-4 flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg bg-state-hover px-3 py-2 text-[13px] font-medium text-foreground transition-colors hover:bg-state-active"
                   >
                     <span>Manage learnings</span>
@@ -447,37 +598,48 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                 <Actions {...props} />
               </div>
             </div>
-            <div className="flex min-w-0 flex-1 flex-col md:min-h-0">
-              <div
-                className={`grid grid-cols-1 content-start gap-x-11 gap-y-7 px-9 pb-6 pt-8 max-md:px-4 max-md:pt-2 md:min-h-0 md:flex-1 md:overflow-y-auto md:[mask-image:linear-gradient(to_bottom,transparent,black_16px,black_calc(100%-24px),transparent)] lg:grid-cols-2 ${faint(config.ping)}`}
-              >
-                <div className="space-y-7">
-                  {section(
-                    "Ping every",
-                    <>
-                      <Interval {...props} />
-                      <div className="mt-2.5 flex items-center gap-2 text-[13px] text-muted-foreground">
-                        <span>Unblock up to</span>
-                        <MaxThreads value={config.maxThreads} onSave={(maxThreads) => props.save({ maxThreads })} />
-                        <span>{config.maxThreads === 1 ? "thread" : "threads"}</span>
-                      </div>
-                    </>,
-                  )}
-                  {section("Agent", <Agent {...props} />)}
-                  <Where {...props} />
-                  {section("Look", <Look {...props} />)}
+            {expandedPrompt !== null ? (
+              <ExpandedPrompt
+                key={expandedPrompt}
+                field={expandedPrompt}
+                value={expandedPrompt === "role" ? config.role : config.prompt}
+                fallback={expandedPrompt === "role" ? view.defaults.role : view.defaults.prompt}
+                onSave={(text) => props.save(expandedPrompt === "role" ? { role: text } : { prompt: text })}
+                onCollapse={() => setExpandedPrompt(null)}
+              />
+            ) : (
+              <div className="flex min-w-0 flex-1 flex-col md:min-h-0">
+                <div
+                  className={`grid grid-cols-1 content-start gap-x-11 gap-y-6 px-9 pb-4 pt-7 max-md:px-4 max-md:pt-2 md:min-h-0 md:flex-1 md:overflow-y-auto lg:grid-cols-2 ${faint(config.ping)}`}
+                >
+                  <div className="space-y-6">
+                    {section(
+                      "Ping every",
+                      <>
+                        <Interval {...props} />
+                        <div className="mt-2.5 flex items-center gap-2 text-[13px] text-muted-foreground">
+                          <span>Unblock up to</span>
+                          <MaxThreads value={config.maxThreads} onSave={(maxThreads) => props.save({ maxThreads })} />
+                          <span>{config.maxThreads === 1 ? "thread" : "threads"}</span>
+                        </div>
+                      </>,
+                    )}
+                    {section("Agent", <Agent {...props} />)}
+                    <Where {...props} />
+                    {section("Look", <Look {...props} />)}
+                  </div>
+                  <div className="space-y-5">
+                    <CompactPrompt key={config.role} field="role" value={config.role} fallback={view.defaults.role} onSave={(role) => props.save({ role })} onExpand={() => setExpandedPrompt("role")} />
+                    <CompactPrompt key={config.prompt} field="prompt" value={config.prompt} fallback={view.defaults.prompt} onSave={(prompt) => props.save({ prompt })} onExpand={() => setExpandedPrompt("prompt")} />
+                    <AutoCompact {...props} />
+                    {section("Limit guard", <UsageGuard {...props} />)}
+                  </div>
                 </div>
-                <div className="space-y-7">
-                  {section("Role", <Role {...props} />)}
-                  {section("Ping message", <PingMessage {...props} />)}
-                  <AutoCompact {...props} />
-                  {section("Limit guard", <UsageGuard {...props} />)}
+                <div className="flex shrink-0 justify-end px-9 pb-5 max-md:px-4 max-md:pb-0">
+                  <Quiet onClick={onClose}>Done</Quiet>
                 </div>
               </div>
-              <div className="flex shrink-0 justify-end px-9 pb-6 max-md:px-4 max-md:pb-0">
-                <Quiet onClick={onClose}>Done</Quiet>
-              </div>
-            </div>
+            )}
           </>
         )}
       </DialogContent>

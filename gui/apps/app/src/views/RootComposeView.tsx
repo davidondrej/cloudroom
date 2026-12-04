@@ -5,6 +5,7 @@ import {
   useState,
   type CSSProperties,
 } from "react";
+import { useStore } from "jotai";
 import { useLocation, useNavigate } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { useProjectSuggestions } from "@/hooks/queries/cloudroom-queries";
@@ -31,6 +32,8 @@ import { ProviderCliVersionBanner } from "@/components/promptbox/banner/Provider
 import { DesktopUpdateCard } from "@/components/layout/DesktopUpdateBanner";
 import {
   FIRST_AGENT_COUNTDOWN_SECONDS,
+  claimFirstAgentSubmit,
+  reportFirstAgentStep,
   useFirstAgentCountdown,
 } from "@/hooks/useFirstAgent";
 import {
@@ -533,6 +536,7 @@ export function RootComposeView() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const createThread = useCreateThread();
+  const jotaiStore = useStore();
   const pinIfRequested = useNewThreadPinCommand(createThread.isPending);
   const [rootComposeSectionId, setRootComposeSectionId] = useState<
     string | null
@@ -581,8 +585,18 @@ export function RootComposeView() {
         : fields;
       // The Pinned header's "New thread" pins the thread instead of filing it in a section.
       const pinNewThread = rootComposeSectionId === "pinned";
-      const createRequest =
-        forkSeed === null
+      // Send pressed during the first agent's count-off: an untouched prompt still starts the first agent.
+      const firstText =
+        request.input.length === 1 && request.input[0]?.type === "text"
+          ? request.input[0].text
+          : "";
+      const firstAgent =
+        forkSeed === null && sendAt === undefined
+          ? claimFirstAgentSubmit(jotaiStore, firstText)
+          : null;
+      const createRequest = firstAgent
+        ? firstAgent.request
+        : forkSeed === null
           ? {
               ...requestFields,
               ...(rootComposeSectionId && !pinNewThread
@@ -629,6 +643,9 @@ export function RootComposeView() {
                 ...(sendAt === undefined ? {} : { sendAt }),
               },
         );
+        if (firstAgent) {
+          reportFirstAgentStep("done", firstAgent.inCloud ? "cloud" : "local");
+        }
         await pinIfRequested(thread.id, pinNewThread, thread.pinnedAt !== null);
         setLastCreatedThreadId(thread.id);
         setForkSeed(null);
@@ -657,6 +674,7 @@ export function RootComposeView() {
         // The composer comes back, with the prompt still in it. A thread that
         // was made keeps this screen up until its own replaces it.
         setStartingThread(null);
+        if (firstAgent) reportFirstAgentStep("skipped", "failed");
         throw error;
       }
     },
@@ -664,6 +682,7 @@ export function RootComposeView() {
       createThread,
       forkSeed,
       isCompactViewport,
+      jotaiStore,
       latestVisit,
       location.key,
       queryClient,
@@ -1918,9 +1937,13 @@ function RootComposeSurface({
     },
     [promptDraft],
   );
+  const getFirstAgentPromptText = useCallback(
+    () => promptDraft.getCurrent().text,
+    [promptDraft],
+  );
   const firstAgent = useFirstAgentCountdown({
-    isComposerSubmitting: isSubmitting,
     promptText: promptDraft.text,
+    getPromptText: getFirstAgentPromptText,
     setPromptText: setFirstAgentPromptText,
     clearPromptIfUnchanged: clearFirstAgentPromptIfUnchanged,
   });

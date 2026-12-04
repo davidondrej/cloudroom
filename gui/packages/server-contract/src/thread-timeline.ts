@@ -193,6 +193,8 @@ export const timelineNonOperationSystemRowSchema =
     planLimit: z.boolean().optional(),
     /** The provider refused the work (say OpenAI's cybersecurity filter); it gets the same card to continue elsewhere. */
     refusal: z.boolean().optional(),
+    /** Google had no capacity for the model (Antigravity's 503 retries); not a stop. */
+    outage: z.boolean().optional(),
     /** The thread then moved to another agent: `from` hit the limit, `to` took over at `at` (ms), right away with `resend`. */
     planLimitSwitch: z
       .object({

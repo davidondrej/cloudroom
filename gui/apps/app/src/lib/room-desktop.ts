@@ -7,7 +7,7 @@ import type {
 // Elements that read --room-desktop-zoom carry `room-zoom`. The zoom value is set
 // only on them, so a zoom step restyles a few chrome rows, not the whole page.
 export const MACOS_COLLAPSED_TOP_LEFT_RESERVE_CLASS =
-  "room-zoom pl-[calc(206px/var(--room-desktop-zoom,1)-1rem)]";
+  "room-zoom pl-[calc((206px+var(--room-back-chip-w,0px))/var(--room-desktop-zoom,1)-1rem)]";
 export const MACOS_SIDEBAR_MIN_WIDTH =
   "calc(206px / var(--room-desktop-zoom, 1))";
 export const MACOS_UNZOOMED_CHROME_CLASS =
@@ -15,7 +15,7 @@ export const MACOS_UNZOOMED_CHROME_CLASS =
 
 export const BROWSER_SIDEBAR_TRIGGER_INSET_CLASS = "pl-[12px]";
 export const BROWSER_COLLAPSED_HEADER_RESERVE_CLASS =
-  "pl-[32px] max-md:pointer-coarse:pl-[40px]";
+  "pl-[calc(32px+var(--room-back-chip-w,0px))] max-md:pointer-coarse:pl-[40px]";
 export const MACOS_WINDOW_DRAG_CLASS =
   "select-none [app-region:drag] [-webkit-app-region:drag]";
 export const MACOS_APP_REGION_NO_DRAG_CLASS =

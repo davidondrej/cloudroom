@@ -3539,6 +3539,21 @@ describe("acp bridge", () => {
     });
   });
 
+  it("fails an Antigravity turn whose reply is Google's account check, as a plain error", async () => {
+    const { providerThreadId } = await startThread({ dialectId: "antigravity" });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "reply:\n⚠ Verification Required\n", mentions: [] }],
+      }),
+    );
+
+    expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
+    expect(agentMessageTexts().join("")).not.toContain("Verification");
+    const error = threadEventsOfType("provider/error").at(-1);
+    expect(error).toMatchObject({ detail: "Verification Required" });
+    expect(error).not.toHaveProperty("errorInfo");
+  });
+
   it.each([{ providerId: "acp-omp" }, { providerId: undefined }])(
     "fails an omp turn whose whole reply is its relayed 429, blocked until its retry-after if the provider is known (#3217): %o",
     async ({ providerId }) => {

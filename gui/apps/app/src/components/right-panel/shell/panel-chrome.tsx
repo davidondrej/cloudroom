@@ -4,7 +4,7 @@ import type {
   RefObject,
 } from "react";
 import { useAtomValue } from "jotai";
-import { PanelResizeHandle } from "react-resizable-panels";
+import { PanelResizeHandle } from "@cloudroom/shared-ui/lib/resizable-panels";
 import { Button } from "@cloudroom/shared-ui/button";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
 import {

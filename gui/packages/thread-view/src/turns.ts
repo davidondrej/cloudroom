@@ -19,6 +19,8 @@ import {
   ANTIGRAVITY_QUOTA_USED_UP,
   PROVIDER_AUTH_FAILED_TITLE,
   isPlanLimitReply,
+  OUTAGE_TITLE,
+  splitNoCapacityReply,
 } from "./messages.js";
 import { assertNever, getFirstStringField, messageId } from "./utils.js";
 
@@ -550,16 +552,12 @@ const isAuthFailureRow = (row: TimelineRow | undefined): boolean =>
 
 const QUOTA_REPLY_TITLE = "Plan limit reached";
 
+/** Antigravity's quota and "no capacity" replies become cards. A busy turn retries dozens of times: only its latest outage shows. */
 function convertPlanLimitReplies(rows: TimelineRow[]): TimelineRow[] {
   let changed = false;
-  const next = rows.map((row): TimelineRow => {
-    if (
-      row.kind === "conversation" &&
-      row.role === "assistant" &&
-      isPlanLimitReply(row.text)
-    ) {
-      changed = true;
-      return {
+  const next = rows.flatMap((row): TimelineRow[] => {
+    if (row.kind === "conversation" && row.role === "assistant") {
+      const base = {
         id: row.id,
         threadId: row.threadId,
         turnId: row.turnId,
@@ -567,19 +565,45 @@ function convertPlanLimitReplies(rows: TimelineRow[]): TimelineRow[] {
         sourceSeqEnd: row.sourceSeqEnd,
         startedAt: row.startedAt,
         createdAt: row.createdAt,
-        kind: "system",
-        systemKind: "error",
-        title: QUOTA_REPLY_TITLE,
-        detail: row.text.replace(/^\s*⚠?\s*/u, "").trim(),
-        status: "error",
-        planLimit: true,
+        kind: "system" as const,
+        systemKind: "error" as const,
       };
+      if (isPlanLimitReply(row.text)) {
+        changed = true;
+        return [
+          {
+            ...base,
+            title: QUOTA_REPLY_TITLE,
+            detail: row.text.replace(/^\s*⚠?\s*/u, "").trim(),
+            status: "error",
+            planLimit: true,
+          },
+        ];
+      }
+      // Google's account check, from a thread whose bridge or Core doesn't fail the turn on it.
+      if (/^\s*⚠?\s*Verification Required\s*$/u.test(row.text)) {
+        changed = true;
+        return [{ ...base, title: "Verification Required", detail: null, status: "error" }];
+      }
+      const noCapacity = splitNoCapacityReply(row.text);
+      if (noCapacity) {
+        changed = true;
+        const outage: TimelineRow = {
+          ...base,
+          id: noCapacity.rest ? `${row.id}:outage` : row.id,
+          title: OUTAGE_TITLE,
+          detail: `${noCapacity.model} is out of capacity.`,
+          status: null,
+          outage: true,
+        };
+        return noCapacity.rest ? [outage, { ...row, text: noCapacity.rest }] : [outage];
+      }
     }
     if (row.kind === "turn" && row.children) {
       const children = convertPlanLimitReplies(row.children);
       if (children !== row.children) {
         changed = true;
-        return { ...row, children };
+        return [{ ...row, children }];
       }
     } else if (
       row.kind === "work" &&
@@ -589,13 +613,19 @@ function convertPlanLimitReplies(rows: TimelineRow[]): TimelineRow[] {
       const childRows = convertPlanLimitReplies(row.childRows);
       if (childRows !== row.childRows) {
         changed = true;
-        return { ...row, childRows };
+        return [{ ...row, childRows }];
       }
     }
-    return row;
+    return [row];
   });
-  return changed ? next : rows;
+  if (!changed) return rows;
+  const latestOutage = new Map<string | null, string>();
+  for (const row of next) if (isOutageRow(row)) latestOutage.set(row.turnId, row.id);
+  return next.filter((row) => !isOutageRow(row) || latestOutage.get(row.turnId) === row.id);
 }
+
+const isOutageRow = (row: TimelineRow): boolean =>
+  row.kind === "system" && row.systemKind === "error" && row.outage === true;
 
 function collectEchoDropRowIds(rows: readonly TimelineRow[]): string[] {
   const ids: string[] = [];

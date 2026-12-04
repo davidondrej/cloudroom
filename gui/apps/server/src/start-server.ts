@@ -39,6 +39,7 @@ import {
   createProviderUsageReader,
 } from "./services/providers/provider-registry.js";
 import { installFirstResponseTelemetry } from "./services/system/first-response-telemetry.js";
+import { installAgentHoursTelemetry } from "./services/system/agent-hours-telemetry.js";
 import { installSkillTelemetry } from "./services/system/skill-telemetry.js";
 import { installTokenTelemetry } from "./services/system/token-telemetry.js";
 import { startOrgPlugin } from "./services/cloudroom/org-plugin.js";
@@ -270,6 +271,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const stopPlanLimitTelemetry = installPlanLimitTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
   const stopTokenTelemetry = installTokenTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
   const stopSkillTelemetry = installSkillTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
+  const stopAgentHoursTelemetry = installAgentHoursTelemetry({ db, telemetry, dataDir: runtimeConfig.dataDir, logger });
 
   const sweepDeps = {
     config: runtimeConfig,
@@ -382,6 +384,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       stopPlanLimitTelemetry();
       stopTokenTelemetry();
       stopSkillTelemetry();
+      stopAgentHoursTelemetry();
       stopTitleRecheck();
       stopThreadPurpose();
       stopProjectSummaries();

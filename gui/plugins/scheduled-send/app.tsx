@@ -1,26 +1,8 @@
-// room-plugin-scheduled-send frontend — "Send later…" in the composer's + menu.
-//
-// The plugin owns the *time*, and nothing else. `useComposer()`'s
-// `submit({ sendAt })` runs the composer's own submit pipeline
-// with the draft that is on screen, so the request is byte-for-byte the one
-// Enter would have produced — attachments, @-mentions, and in the new-thread
-// composer the provider, model, reasoning level, service tier, permission mode
-// and environment the user picked. That is why this plugin has no backend: a
-// plugin-side `threads.send`/`threads.spawn` cannot see those selections and
-// would silently schedule a different message than the one being composed.
-//
-// Everything after the schedule — the queued card above the composer, the
-// countdown, Send now, Delete — is core's queue UI, which this plugin never
-// duplicates.
-//
-// The + menu row cannot render a form (rows are host-rendered), so the row
-// opens the same responsive shared-ui dialog the other builtin plugins use. A
-// module-level store connects the two — they are separate components mounted
-// by the host, and both identify the composer they belong to by scope.
+// Send later composer plugin: schedules the current draft via composer.submit({ sendAt }).
 import {
-  useCallback,
   useEffect,
   useId,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -63,163 +45,199 @@ import {
   type ScheduleTimeParse,
 } from "./schedule-time.js";
 
-/** Identifies one composer instance, so the picker opens where it was asked for. */
-export function composerScopeKey(scope: PluginComposerScope): string {
-  switch (scope.kind) {
-    case "thread":
-      return `thread:${scope.threadId}`;
-    case "queued-message":
-      return `queued-message:${scope.queuedMessageId}`;
-    case "side-chat":
-      return `side-chat:${scope.tabId}`;
-    case "new-thread":
-      return `new-thread:${scope.projectId ?? ""}`;
-  }
-}
+const CUSTOM_OPTION = "custom";
+const CLOCK_TICK_MS = 30_000;
+const FALLBACK_ERROR = "Could not schedule this message. Try again.";
+
+type ScheduleOption = SchedulePresetId | typeof CUSTOM_OPTION;
+type SessionEdits = {
+  session: number;
+  option?: ScheduleOption;
+  custom?: CustomScheduleFields;
+  error?: string | null;
+  now?: number;
+};
 
 const listeners = new Set<() => void>();
-let openScopeKey: string | null = null;
+let store = { scopeKey: null as string | null, session: 0, openedAt: 0 };
 
-function notify(): void {
+const getStore = () => store;
+const subscribeStore = (listener: () => void) => {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+};
+function updateStore(next: typeof store): void {
+  store = next;
   for (const listener of listeners) listener();
 }
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
+export function composerScopeKey(scope: PluginComposerScope): string {
+  switch (scope.kind) {
+    case "thread":
+      return JSON.stringify([scope.kind, scope.threadId]);
+    case "queued-message":
+      return JSON.stringify([
+        scope.kind,
+        scope.threadId,
+        scope.queuedMessageId,
+      ]);
+    case "side-chat":
+      return JSON.stringify([
+        scope.kind,
+        scope.projectId,
+        scope.parentThreadId,
+        scope.tabId,
+      ]);
+    case "new-thread":
+      return JSON.stringify([scope.kind, scope.projectId]);
+  }
 }
 
 export function openSendLater(view: PluginComposerApi): boolean {
-  if (view.isEmpty) return false;
-  openScopeKey = composerScopeKey(view.scope);
-  notify();
+  if (view.isEmpty || view.isSubmitting) return false;
+  const scopeKey = composerScopeKey(view.scope);
+  if (store.scopeKey === scopeKey) return true;
+  updateStore({ scopeKey, session: store.session + 1, openedAt: Date.now() });
   return true;
 }
 
-function closeSendLater(): void {
-  openScopeKey = null;
-  notify();
+function closeSendLater(scopeKey: string, session?: number): void {
+  if (store.scopeKey !== scopeKey) return;
+  if (session !== undefined && store.session !== session) return;
+  updateStore({ ...store, scopeKey: null });
 }
 
-/** Test seam: the store outlives a single render, so suites reset it. */
 export function resetSendLaterState(): void {
-  openScopeKey = null;
-  notify();
+  if (store.scopeKey !== null) updateStore({ ...store, scopeKey: null });
 }
 
-function useSendLaterOpen(scopeKey: string): boolean {
-  const snapshot = useCallback(() => openScopeKey === scopeKey, [scopeKey]);
-  return useSyncExternalStore(subscribe, snapshot, snapshot);
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-const CUSTOM_SCHEDULE_OPTION_ID = "custom";
-type ScheduleOptionId = SchedulePresetId | typeof CUSTOM_SCHEDULE_OPTION_ID;
-
-function isScheduleOptionId(value: string): value is ScheduleOptionId {
-  return value === CUSTOM_SCHEDULE_OPTION_ID || isSchedulePresetId(value);
-}
-
-function resolveScheduleOption(
-  optionId: ScheduleOptionId,
+function resolveOption(
+  option: ScheduleOption,
   custom: CustomScheduleFields,
   now: number,
 ): ScheduleTimeParse {
-  if (optionId === CUSTOM_SCHEDULE_OPTION_ID) {
-    return parseCustomScheduleTime(custom, now);
-  }
-  const preset = listSchedulePresets(now).find(
-    (candidate) => candidate.id === optionId,
-  );
-  return preset === undefined
-    ? { ok: false, message: "That option has passed. Choose another time." }
-    : { ok: true, at: preset.at };
+  if (option === CUSTOM_OPTION) return parseCustomScheduleTime(custom, now);
+  const preset = listSchedulePresets(now).find((item) => item.id === option);
+  return preset
+    ? { ok: true, at: preset.at }
+    : { ok: false, message: "That option has passed. Choose another time." };
+}
+
+function submitErrorMessage(error: unknown): string {
+  const text =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return text.trim() || FALLBACK_ERROR;
 }
 
 function SendLaterPicker() {
   const composer = useComposer();
+  const fieldId = useId();
   const scopeKey = composerScopeKey(composer.scope);
-  const isOpen = useSendLaterOpen(scopeKey);
-  const whenId = useId();
-  const customDateId = useId();
-  const customTimeId = useId();
-  const [selectedOption, setSelectedOption] = useState<ScheduleOptionId>(
-    DEFAULT_SCHEDULE_PRESET_ID,
+  const {
+    scopeKey: openScopeKey,
+    session,
+    openedAt,
+  } = useSyncExternalStore(subscribeStore, getStore, getStore);
+  const isOpen = openScopeKey === scopeKey;
+
+  const [mountedOpenAt] = useState(() =>
+    store.scopeKey === scopeKey ? Date.now() : 0,
   );
-  const [custom, setCustom] = useState<CustomScheduleFields>(() =>
-    defaultCustomSchedule(Date.now()),
-  );
-  const [error, setError] = useState<string | null>(null);
+  const [edits, setEdits] = useState<SessionEdits | null>(null);
   const [busy, setBusy] = useState(false);
-  // Presets and the preview are relative to a clock that has to keep moving: a
-  // picker left open for ten minutes must not schedule "in 1 hour" from when it
-  // was opened.
-  const [now, setNow] = useState(() => Date.now());
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (!isOpen) return;
-    const openedAt = Date.now();
-    setNow(openedAt);
-    setSelectedOption(DEFAULT_SCHEDULE_PRESET_ID);
-    setCustom(defaultCustomSchedule(openedAt));
-    setError(null);
-    const interval = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(interval);
-  }, [isOpen]);
+    const timer = setInterval(
+      () =>
+        setEdits((prev) => ({
+          ...(prev?.session === session ? prev : { session }),
+          now: Date.now(),
+        })),
+      CLOCK_TICK_MS,
+    );
+    return () => clearInterval(timer);
+  }, [isOpen, session]);
 
-  // The draft can leave from under the picker — the user sends it normally in
-  // another pane, or clears it. There is nothing left to schedule, so stop
-  // offering to.
   useEffect(() => {
-    if (isOpen && composer.isEmpty) closeSendLater();
-  }, [isOpen, composer.isEmpty]);
+    if (isOpen && composer.isEmpty) closeSendLater(scopeKey, session);
+  }, [composer.isEmpty, isOpen, scopeKey, session]);
 
-  async function schedule(at: number): Promise<void> {
-    // The picker's clock ticks every 30s and a preset can be that stale, so
-    // re-check against the real one rather than submitting a time that has
-    // just passed (which the server dispatches inline, no wait taken — an
-    // instant send nobody asked for).
-    if (at <= Date.now()) {
-      setError("That time has just passed. Pick another.");
+  const active = edits?.session === session ? edits : null;
+  const baseNow = Math.max(openedAt, mountedOpenAt);
+  const now = active?.now ?? baseNow;
+  const option = active?.option ?? DEFAULT_SCHEDULE_PRESET_ID;
+  const custom = active?.custom ?? defaultCustomSchedule(baseNow);
+  const submitError = active?.error ?? null;
+
+  const presets = listSchedulePresets(now);
+  const preview = resolveOption(option, custom, now);
+  const visibleError = preview.ok ? submitError : preview.message;
+  const selectValue =
+    option === CUSTOM_OPTION || presets.some((p) => p.id === option)
+      ? option
+      : "";
+
+  const patch = (target: number, next: Omit<SessionEdits, "session">) =>
+    setEdits((prev) => ({
+      ...(prev?.session === target ? prev : { session: target }),
+      ...next,
+    }));
+
+  const setCustomField = (field: keyof CustomScheduleFields, value: string) =>
+    setEdits((prev) => {
+      const base = prev?.session === session ? prev : { session };
+      return {
+        ...base,
+        custom: {
+          ...(base.custom ?? defaultCustomSchedule(baseNow)),
+          [field]: value,
+        },
+        error: null,
+      };
+    });
+
+  async function handleSubmit(): Promise<void> {
+    if (submittingRef.current || composer.isSubmitting) return;
+
+    const submitSession = session;
+    const submitNow = Date.now();
+    const resolved = resolveOption(option, custom, submitNow);
+    if (!resolved.ok) {
+      patch(submitSession, { now: submitNow, error: null });
       return;
     }
+
+    submittingRef.current = true;
     setBusy(true);
-    setError(null);
+    patch(submitSession, { error: null });
+
     try {
-      await composer.submit({ sendAt: at });
-      closeSendLater();
-      toast.success(`Sending ${formatScheduleTime(at, Date.now())}`);
-    } catch (scheduleError: unknown) {
-      // The host restores the draft on failure, so the message is never lost;
-      // the reason belongs here, where the user is looking.
-      setError(errorMessage(scheduleError));
+      await composer.submit({ sendAt: resolved.at });
+      closeSendLater(scopeKey, submitSession);
+      toast.success(`Sending ${formatScheduleTime(resolved.at, Date.now())}`);
+    } catch (error: unknown) {
+      if (store.scopeKey === scopeKey && store.session === submitSession) {
+        patch(submitSession, {
+          now: Date.now(),
+          error: submitErrorMessage(error),
+        });
+      }
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   }
 
-  function submitSelection(): void {
-    const resolved = resolveScheduleOption(selectedOption, custom, Date.now());
-    if (!resolved.ok) {
-      setError(resolved.message);
-      return;
-    }
-    void schedule(resolved.at);
-  }
-
-  const presets = listSchedulePresets(now);
-  const preview = resolveScheduleOption(selectedOption, custom, now);
-  const visibleError = error ?? (preview.ok ? null : preview.message);
-
   return (
     <Dialog
-      onOpenChange={(next) => {
-        if (!next && !busy) closeSendLater();
+      onOpenChange={(open) => {
+        if (!open && !submittingRef.current) closeSendLater(scopeKey, session);
       }}
       open={isOpen}
     >
@@ -234,24 +252,25 @@ function SendLaterPicker() {
         </DialogHeader>
         <form
           className="flex flex-col gap-4 text-sm"
+          noValidate
           onSubmit={(event) => {
             event.preventDefault();
-            submitSelection();
+            void handleSubmit();
           }}
         >
           <div className="flex flex-col gap-2">
-            <Label htmlFor={whenId}>When</Label>
+            <Label htmlFor={`${fieldId}-when`}>When</Label>
             <Select
               disabled={busy}
               onValueChange={(value) => {
-                if (!isScheduleOptionId(value)) return;
-                setSelectedOption(value);
-                setError(null);
+                if (value === CUSTOM_OPTION || isSchedulePresetId(value)) {
+                  patch(session, { option: value, error: null });
+                }
               }}
-              value={selectedOption}
+              value={selectValue}
             >
-              <SelectTrigger aria-label="When to send" id={whenId}>
-                <SelectValue />
+              <SelectTrigger aria-label="When to send" id={`${fieldId}-when`}>
+                <SelectValue placeholder="Choose a time" />
               </SelectTrigger>
               <SelectContent>
                 {presets.map((preset) => (
@@ -259,53 +278,41 @@ function SendLaterPicker() {
                     {preset.label}
                   </SelectItem>
                 ))}
-                <SelectItem value={CUSTOM_SCHEDULE_OPTION_ID}>
+                <SelectItem value={CUSTOM_OPTION}>
                   Custom date and time
                 </SelectItem>
               </SelectContent>
             </Select>
           </div>
 
-          {selectedOption === CUSTOM_SCHEDULE_OPTION_ID ? (
+          {option === CUSTOM_OPTION && (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-2">
-                <Label htmlFor={customDateId}>Date</Label>
+                <Label htmlFor={`${fieldId}-date`}>Date</Label>
                 <Input
                   disabled={busy}
-                  id={customDateId}
+                  id={`${fieldId}-date`}
                   max={formatDateInputValue(now + MAX_SCHEDULE_AHEAD_MS)}
                   min={formatDateInputValue(now)}
-                  onChange={(event) => {
-                    setCustom((current) => ({
-                      ...current,
-                      date: event.target.value,
-                    }));
-                    setError(null);
-                  }}
+                  onChange={(e) => setCustomField("date", e.target.value)}
                   type="date"
                   value={custom.date}
                 />
               </div>
               <div className="flex flex-col gap-2">
-                <Label htmlFor={customTimeId}>Time</Label>
+                <Label htmlFor={`${fieldId}-time`}>Time</Label>
                 <Input
                   disabled={busy}
-                  id={customTimeId}
-                  onChange={(event) => {
-                    setCustom((current) => ({
-                      ...current,
-                      time: event.target.value,
-                    }));
-                    setError(null);
-                  }}
+                  id={`${fieldId}-time`}
+                  onChange={(e) => setCustomField("time", e.target.value)}
                   type="time"
                   value={custom.time}
                 />
               </div>
             </div>
-          ) : null}
+          )}
 
-          {preview.ok ? (
+          {preview.ok && (
             <div
               aria-live="polite"
               className="rounded-md bg-muted/50 px-3 py-2"
@@ -317,9 +324,9 @@ function SendLaterPicker() {
                 {formatScheduleTimeZone(preview.at)}
               </p>
             </div>
-          ) : null}
+          )}
 
-          {visibleError === null ? null : (
+          {visibleError !== null && (
             <p className="text-destructive" role="alert">
               {visibleError}
             </p>
@@ -328,13 +335,16 @@ function SendLaterPicker() {
           <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
             <Button
               disabled={busy}
-              onClick={() => closeSendLater()}
+              onClick={() => closeSendLater(scopeKey, session)}
               type="button"
               variant="outline"
             >
               Cancel
             </Button>
-            <Button disabled={busy || !preview.ok} type="submit">
+            <Button
+              disabled={busy || composer.isSubmitting || !preview.ok}
+              type="submit"
+            >
               {busy ? "Scheduling…" : "Schedule send"}
             </Button>
           </div>
@@ -347,11 +357,6 @@ function SendLaterPicker() {
 export default definePluginApp((app) => {
   app.composer.customize({
     id: "send-later",
-    // Both composers that own a dispatchable submission. A queued-message
-    // editor saves an edit rather than dispatching anything, and a side chat's
-    // send belongs to its child thread, so neither can be scheduled — the host
-    // reports that through `submit`, but there is no point
-    // offering the row there.
     scopes: ["thread", "new-thread"],
     plusMenu: [
       {
@@ -361,6 +366,7 @@ export default definePluginApp((app) => {
         description: "Schedule the current draft to send at a time you pick.",
         disabled: (composer) => composer.isEmpty || composer.isSubmitting,
         run: ({ composer }) => {
+          if (composer.isSubmitting) return;
           if (!openSendLater(composer)) {
             toast.error("Nothing to schedule", {
               description: "Type a message first, then choose Send later.",
@@ -369,9 +375,6 @@ export default definePluginApp((app) => {
         },
       },
     ],
-    // A mount point, not a visible banner: the picker itself is the host's
-    // portalled dialog, so `bare` chrome keeps an empty card out of the
-    // composer stack.
     banners: [{ id: "send-later", chrome: "bare", component: SendLaterPicker }],
   });
 });

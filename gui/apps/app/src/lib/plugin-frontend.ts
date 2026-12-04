@@ -19,7 +19,7 @@ import * as vaul from "vaul";
 import * as pierreDiffs from "@pierre/diffs";
 import * as clsx from "clsx";
 import * as tailwindMerge from "tailwind-merge";
-import * as classVarianceAuthority from "class-variance-authority";
+import * as classVarianceAuthority from "@cloudroom/shared-ui/lib/cva";
 import * as sharedUiIcon from "@cloudroom/shared-ui/icon";
 import * as browserDimming from "@/hooks/useBrowserDimmingModal";
 import { createDebouncedCallbackScheduler } from "@cloudroom/domain";

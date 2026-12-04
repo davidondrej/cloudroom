@@ -1,4 +1,5 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import type { RoomDesktopInfo } from "@cloudroom/desktop-contract";
 import type { ProviderCliInstallAction } from "@cloudroom/host-daemon-contract";
 import { SettingsStoryFixtures } from "../../../.ladle/settings-story-fixtures";
 import {
@@ -84,4 +85,40 @@ export function ProviderUpdateAvailable() {
 
 export function ProviderUpdateDownloading() {
   return <ActiveProviderUpdate />;
+}
+
+const READY_DESKTOP_INFO: RoomDesktopInfo = {
+  platform: "macos",
+  version: "v183",
+  latestVersion: "v184",
+  pendingVersion: "184.0.0",
+  updateAvailable: true,
+  updateDownloaded: true,
+  downloadState: "downloaded",
+  autoUpdateEnabled: true,
+  lastCheckedAt: null,
+};
+
+function DesktopUpdateStage() {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    window.roomDesktop = {
+      ...READY_DESKTOP_INFO,
+      getInfo: async () => READY_DESKTOP_INFO,
+      checkForUpdates: async () => READY_DESKTOP_INFO,
+      installUpdate: async () => {},
+      onChange: () => () => {},
+    } as unknown as NonNullable<typeof window.roomDesktop>;
+    const frame = window.requestAnimationFrame(() => setReady(true));
+    return () => {
+      window.cancelAnimationFrame(frame);
+      delete window.roomDesktop;
+    };
+  }, []);
+
+  return <div className="pt-52">{ready ? <BadgeStage /> : null}</div>;
+}
+
+export function CloudroomUpdateReady() {
+  return <DesktopUpdateStage />;
 }

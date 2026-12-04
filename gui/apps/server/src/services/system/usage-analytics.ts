@@ -31,7 +31,7 @@ const dateOf = (range: Range, day: number) =>
   new Date(range.start + range.offset + day * DAY_MS).toISOString().slice(0, 10);
 
 /** Hours agents spent in turns per day, Local and Cloud. A turn past midnight is split between its days. */
-function agentHours(db: DbQueryConnection, range: Range) {
+export function agentHours(db: DbQueryConnection, range: Range) {
   const rows = db.all<{ thread: string; turn: string | null; type: string; at: number; target: string }>(sql`
     SELECT e.thread_id AS thread, e.turn_id AS turn, e.type AS type, e.created_at AS at, t.execution_target AS target
     FROM threads AS t

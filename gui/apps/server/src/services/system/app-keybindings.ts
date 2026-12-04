@@ -167,7 +167,16 @@ export const DEFAULT_APP_KEYBINDINGS: AppDefaultKeybindings = [
     { mod: true },
     { all: ["mainSurface"], none: ["modalOpen", "terminalFocus"] },
   ),
-  binding("app.back", "Escape", {}, mainWithoutModal),
+  // Esc while typing stays with the field, so a draft is never lost.
+  binding(
+    "app.back",
+    "Escape",
+    {},
+    {
+      ...mainWithoutModal,
+      none: ["modalOpen", "editableFocus"],
+    },
+  ),
   binding("history.back", "[", { mod: true }, historyWithoutModal),
   binding("history.forward", "]", { mod: true }, historyWithoutModal),
   binding("settings.open", ",", { mod: true }, mainWithoutModal),

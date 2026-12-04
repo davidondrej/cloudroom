@@ -65,18 +65,30 @@ const WORKSPACE_SCOPES = new Set([
   rootPkg(SHARED_UI_ICON_SPECIFIER),
 ]);
 
+// Runtime-shimmed npm specifiers now implemented locally in the host workspace.
+// Kept in RUNTIME_SLOT_BY_SPECIFIER and SHIMMED_TYPE_PACKAGES (pinned to the
+// exact upstream API version our host port implements) so prebuilt plugins,
+// fresh scaffolds importing "class-variance-authority", and `room-cli plugin types`
+// all keep working without Cloudroom depending on the npm package.
+export const LOCAL_SHIM_VERSIONS = Object.freeze({
+  "class-variance-authority": "0.7.1",
+});
+
 export const RUNTIME_SHIM_NPM_SPECIFIERS = Object.freeze(
   Object.keys(RUNTIME_SLOT_BY_SPECIFIER).filter(
-    (s) => !WORKSPACE_SCOPES.has(rootPkg(s)),
+    (s) => !WORKSPACE_SCOPES.has(rootPkg(s)) && !(s in LOCAL_SHIM_VERSIONS),
   ),
 );
 
 export const SHIMMED_TYPE_PACKAGES = Object.freeze(
   [
     ...new Set(
-      RUNTIME_SHIM_NPM_SPECIFIERS.map(rootPkg).filter(
-        (pkg) => pkg !== "react" && pkg !== "react-dom",
-      ),
+      Object.keys(RUNTIME_SLOT_BY_SPECIFIER)
+        .map(rootPkg)
+        .filter(
+          (pkg) =>
+            !WORKSPACE_SCOPES.has(pkg) && pkg !== "react" && pkg !== "react-dom",
+        ),
     ),
   ].sort(),
 );

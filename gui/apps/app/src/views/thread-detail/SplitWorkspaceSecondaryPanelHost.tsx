@@ -13,7 +13,7 @@ import {
   PanelGroup,
   PanelResizeHandle,
   type ImperativePanelGroupHandle,
-} from "react-resizable-panels";
+} from "@cloudroom/shared-ui/lib/resizable-panels";
 import { Button } from "@cloudroom/shared-ui/button";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import { Icon } from "@cloudroom/shared-ui/icon";

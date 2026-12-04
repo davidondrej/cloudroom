@@ -22,7 +22,7 @@ function OrgPanel() {
   const rpc = useRpc<typeof orgRpcContract>();
   const navigate = useRoomNavigate();
   const [view, setView] = useOrg();
-  const [tab, setTab] = useState<"settings" | "threads">("settings");
+  const [tab, setTab] = useState<"settings" | "environment" | "threads">("settings");
   const [threads, setThreads] = useState<SharedThread[] | null>(null);
   const [open, setOpen] = useState<SharedThread | null>(null);
   const [messages, setMessages] = useState<OrgMessage[] | null>(null);
@@ -34,7 +34,7 @@ function OrgPanel() {
     void rpc.call("list", {}).then(({ threads: list }) => setThreads(list), (failure) => setProblem(errorText(failure)));
   }, [rpc]);
   useEffect(() => { if (org) loadList(); }, [org?.name, loadList]);
-  const pick = (next: "settings" | "threads") => { setTab(next); setOpen(null); setProblem(null); if (next === "threads") loadList(); };
+  const pick = (next: "settings" | "environment" | "threads") => { setTab(next); setOpen(null); setProblem(null); if (next === "threads") loadList(); };
   const show = (thread: SharedThread) => {
     setOpen(thread); setMessages(null); setProblem(null);
     void rpc.call("view", { owner: thread.owner, thread: thread.thread }).then(({ messages: list }) => setMessages(list), (failure) => setProblem(errorText(failure)));
@@ -53,7 +53,7 @@ function OrgPanel() {
     setBusy(true);
     try { setView(await rpc.call("invite", { orgId, accept })); } catch (failure) { setProblem(errorText(failure)); } finally { setBusy(false); }
   };
-  const tabs = [["settings", "Settings", "Settings"], ["threads", "Threads", "MessageSquare"]] as const;
+  const tabs = [["settings", "Settings", "Settings"], ["environment", "Environment", "Cloud"], ["threads", "Threads", "MessageSquare"]] as const;
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
@@ -88,7 +88,7 @@ function OrgPanel() {
               {!view.state.invites.length && <p className="text-xs text-muted-foreground">You're not in an organization. Ask your team's admin to invite you.</p>}
             </>
           )}
-          {org && tab === "settings" && <SettingsTab />}
+          {org && tab !== "threads" && <SettingsTab pane={tab} />}
           {org && tab === "threads" && !open && (
             <>
               {threads === null && !problem && <p className="text-xs text-muted-foreground">Loading…</p>}

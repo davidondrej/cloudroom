@@ -4,6 +4,7 @@ import {
   getSessionById,
   listActiveBackgroundTaskCountsByThreadIds,
   listLatestThreadStateEventRowsByThreadIds,
+  listLatestTurnSenderThreadIds,
   listLatestSessionsForHosts,
   listOpenTurnInputAcceptedRowsByThreadIds,
   listStoredClientTurnRequestRowsByKeys,
@@ -97,6 +98,7 @@ interface BuildThreadStatusChangeMetadataByThreadIdArgs {
 
 interface ToThreadStatusChangeMetadataArgs {
   activity: ThreadActivityState;
+  lastSenderThreadId: string | null;
   runtime: ThreadRuntimeState;
   thread: Thread;
 }
@@ -275,6 +277,9 @@ export function buildThreadStatusChangeMetadata(
       environmentHostId: resolveThreadEnvironmentHostId(deps, thread),
       status: thread.status,
     }),
+    lastSenderThreadId:
+      listLatestTurnSenderThreadIds(deps.db, [thread.id]).get(thread.id) ??
+      null,
     thread,
   });
 }
@@ -297,11 +302,16 @@ export function buildThreadStatusChangeMetadataByThreadId(
   const latestSession = hostConnected
     ? null
     : getLatestSessionForHost(deps.db, { hostId: args.environmentHostId });
+  const lastSenderByThreadId = listLatestTurnSenderThreadIds(
+    deps.db,
+    args.threads.map((thread) => thread.id),
+  );
   return new Map(
     args.threads.map((thread) => [
       thread.id,
       toThreadStatusChangeMetadata({
         activity: activityByThreadId.get(thread.id) ?? EMPTY_THREAD_ACTIVITY,
+        lastSenderThreadId: lastSenderByThreadId.get(thread.id) ?? null,
         runtime: resolveThreadRuntimeStateFromLatestSession({
           environmentHostId: args.environmentHostId,
           hostConnected,
@@ -325,6 +335,7 @@ function toThreadStatusChangeMetadata(
       activity: args.activity,
       latestAttentionAt: args.thread.latestAttentionAt,
       updatedAt: args.thread.updatedAt,
+      lastSenderThreadId: args.lastSenderThreadId,
     },
   };
 }
@@ -587,6 +598,10 @@ export function toThreadListEntryResponses(
     deps.db,
     args.threads.map((thread) => thread.id),
   );
+  const lastSenderByThreadId = listLatestTurnSenderThreadIds(
+    deps.db,
+    args.threads.map((thread) => thread.id),
+  );
   const sharedSandbox = sharedSandboxChildren(
     deps.db,
     args.threads.flatMap((thread) => thread.parentThreadId && thread.executionTarget === "cloud" ? [thread.id] : []),
@@ -605,7 +620,8 @@ export function toThreadListEntryResponses(
       now: args.now,
       thread,
     });
-    return { ...response, ...transferProgressByThreadId.get(thread.id), ...(sharedSandbox.has(thread.id) ? { sharedSandbox: true as const } : {}) };
+    const lastSenderThreadId = lastSenderByThreadId.get(thread.id);
+    return { ...response, ...transferProgressByThreadId.get(thread.id), ...(sharedSandbox.has(thread.id) ? { sharedSandbox: true as const } : {}), ...(lastSenderThreadId ? { lastSenderThreadId } : {}) };
   });
 }
 

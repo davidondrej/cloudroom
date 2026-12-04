@@ -33,7 +33,11 @@ import {
   serverListenerUrl,
   type AppContext,
 } from "../src/context.js";
-import { createJoinEnv, resolveBundledCliLaunch } from "../src/host.js";
+import {
+  createJoinEnv,
+  resolveBundledCliLaunch,
+  runRoomCli,
+} from "../src/host.js";
 import {
   daemonLogSize,
   noteDaemonExit,
@@ -1150,6 +1154,51 @@ describe("bb-app launcher", () => {
         platform: "linux",
       }),
     ).toEqual({ command: "/opt/cloudroom/host-daemon/dist/room-cli", args: ["status"] });
+  });
+
+  it("gives the bundled CLI a thread's own server URL over the join URL in config.json (#3417)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "room-cli-server-url-"));
+    try {
+      const entry = pathToFileURL(join(root, "dist", "room-cli.js")).href;
+      const { daemonBundleDir, daemonEntry } = resolveContext(entry, {}, root);
+      const seen = join(root, "seen");
+      for (const artifact of [
+        daemonEntry,
+        join(daemonBundleDir, "room-cli-chunks", "chunk.js"),
+        ...[
+          "room-provider-bridge-worker",
+          "room-parcel-watcher-child",
+          "room-plugin-host-worker",
+        ].map((name) => join(daemonBundleDir, `${name}.mjs`)),
+      ]) {
+        mkdirSync(dirname(artifact), { recursive: true });
+        writeFileSync(artifact, "");
+      }
+      writeFileSync(
+        join(daemonBundleDir, "room-cli"),
+        `#!/bin/sh\necho "$ROOM_SERVER_URL" >> '${seen}'\n`,
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(root, "config.json"),
+        JSON.stringify({ serverUrl: "https://joined.example.test" }),
+      );
+
+      await runRoomCli(
+        ["status"],
+        { ROOM_DATA_DIR: root, ROOM_SERVER_URL: "http://127.0.0.1:43123" },
+        entry,
+      );
+      // Outside a thread, the join URL still applies.
+      await runRoomCli(["status"], { ROOM_DATA_DIR: root }, entry);
+
+      expect(readFileSync(seen, "utf8")).toBe(
+        "http://127.0.0.1:43123\nhttps://joined.example.test\n",
+      );
+    } finally {
+      process.exitCode = undefined;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("limits npm package metadata to documented runtimes", () => {

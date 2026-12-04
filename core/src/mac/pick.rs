@@ -235,7 +235,7 @@ pub(super) async fn choose(m: &Manager, peer: Peer, run: &super::Run) -> Result<
     let Some(session) = peer
         .1
         .and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)))
-        .filter(|s| mac.pick.streams.lock().unwrap().contains_key(s))
+        .filter(|s| !m.unattended_loop(s) && mac.pick.streams.lock().unwrap().contains_key(s))
     else {
         return unasked();
     };

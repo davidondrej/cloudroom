@@ -247,8 +247,8 @@ vi.mock("@/hooks/queries/system-queries", () => ({
   }),
 }));
 
-vi.mock("react-resizable-panels", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("react-resizable-panels")>()),
+vi.mock("@cloudroom/shared-ui/lib/resizable-panels", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@cloudroom/shared-ui/lib/resizable-panels")>()),
   Panel: ({ children }: { children?: ReactNode }) => (
     <div data-testid="panel-placeholder">{children}</div>
   ),

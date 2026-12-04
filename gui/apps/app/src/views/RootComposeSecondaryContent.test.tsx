@@ -62,7 +62,7 @@ vi.mock("jotai", async (importOriginal) => ({
   useAtomValue: () => 40,
 }));
 
-vi.mock("react-resizable-panels", async () => {
+vi.mock("@cloudroom/shared-ui/lib/resizable-panels", async () => {
   const React = await import("react");
 
   const PanelGroup = React.forwardRef<PanelGroupHandle, PanelGroupProps>(

@@ -1306,4 +1306,26 @@
   .cloud-icon-sidebar path {
     stroke-width: var(--cloud-icon-sidebar-stroke, 1.9);
   }
+  /* Sidebar hairlines (nav divider, Archived line): neutral gray that fades
+   * out at the outer ends. The Archived line's halves fade away from the label. */
+  .room-sidebar-hairline,
+  .room-sidebar-hairline-start,
+  .room-sidebar-hairline-end {
+    --room-hairline: color-mix(in oklch, var(--ink) 11%, transparent);
+    height: 1px;
+  }
+  .room-sidebar-hairline {
+    background: linear-gradient(
+      90deg,
+      transparent,
+      var(--room-hairline) 18% 82%,
+      transparent
+    );
+  }
+  .room-sidebar-hairline-start {
+    background: linear-gradient(90deg, transparent, var(--room-hairline) 60%);
+  }
+  .room-sidebar-hairline-end {
+    background: linear-gradient(90deg, var(--room-hairline) 40%, transparent);
+  }
 }

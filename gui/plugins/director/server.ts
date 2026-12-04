@@ -9,7 +9,7 @@ import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } fr
 import { focusThreads, pruneSeen } from "./src/pick.js";
 import { DEFAULT_PING, DEFAULT_ROLE, INTRO, WELCOME_ONLY, WELCOME_THEN, pingText, roleChange, titleOf, welcome } from "./src/prompt.js";
 import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, buildScanDigest, parseScanProposal, scanPrompt, scansMapSchema, type ScanRecord } from "./src/scan.js";
-import { GUARDED_PROVIDERS, formatGuardPause, providerLabel, readBlockedProviders, usageGuardModeSchema, type UsageGuardMap } from "./src/usage-guard.js";
+import { GUARDED_PROVIDERS, formatGuardPause, readBlockedProviders, usageGuardModeSchema, type UsageGuardMap } from "./src/usage-guard.js";
 
 /** The app refetches when this fires. */
 export const CHANGED = "changed";
@@ -1122,7 +1122,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
             }).unseen.find((row) => row.providerId && blocked[row.providerId]);
             const entry = skipped?.providerId ? blocked[skipped.providerId] : undefined;
             if (skipped?.providerId && entry) {
-              emptyText = `Skipped · ${providerLabel(skipped.providerId)} at ${entry.percent}% (${entry.cap}% cap)`;
+              emptyText = formatGuardPause(skipped.providerId, entry, "Skipped");
             }
           }
           return done(emptyText, { seen }, cloudMode, false, blocked);

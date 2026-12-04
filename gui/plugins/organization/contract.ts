@@ -39,6 +39,8 @@ export const settingsSchema = z.object({
     members: z.array(z.object({ email: z.string(), role, joined: z.boolean() })),
     // The invite link, for admins (ADR 20261118-120824). A website from before it sends neither.
     inviteLink: z.string().nullable().default(null), seats: z.number().nullable().default(null),
+    // The shared Cloud environment (docs/scopes/org-cloud-environment.md): names only, never a key's value.
+    environment: z.object({ keys: z.array(z.string()), mcp: z.array(z.object({ name: z.string(), url: z.string() })), repos: z.array(z.string()), setup: z.string() }).default({ keys: [], mcp: [], repos: [], setup: "" }),
   }).nullable(),
 });
 export type OrgSettings = z.infer<typeof settingsSchema>;

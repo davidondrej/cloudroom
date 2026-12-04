@@ -691,7 +691,7 @@ export function AppSidebar({
       <div
         aria-hidden="true"
         className={cn(
-          "mx-2 my-2 shrink-0 border-t border-sidebar-border/25",
+          "room-sidebar-hairline mx-2 my-2 shrink-0",
           isCompactCustomizeModeActive && "hidden",
         )}
         data-testid="app-sidebar-navigation-divider"

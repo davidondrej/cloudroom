@@ -20,7 +20,8 @@ const rootComposeProjectIdStorage = createTabScopedStorage<string>(
   { persistInitialValue: true },
 );
 
-const rootComposeProjectIdAtom = atomWithStorage<string>(
+/** Exported for code that reads the choice at one moment, not at render (the first agent). */
+export const rootComposeProjectIdAtom = atomWithStorage<string>(
   ROOT_COMPOSE_PROJECT_ID_STORAGE_KEY,
   PERSONAL_PROJECT_ID,
   rootComposeProjectIdStorage,

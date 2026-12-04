@@ -34,7 +34,6 @@
     "@earendil-works/pi-ai": "0.84.0",
     "@cloudroom/plugin-sdk": "workspace:*",
     "@hono/node-server": "^2.1.3",
-    "@opentelemetry/api": "1.9.1",
     "better-auth": "^1.7.25",
     "better-sqlite3": "13.0.3",
     "cron-parser": "^5.5.0",

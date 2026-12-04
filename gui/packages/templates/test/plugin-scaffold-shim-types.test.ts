@@ -13,12 +13,20 @@ import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { scaffoldPlugin } from "../src/plugin-scaffold.js";
-import { PLUGIN_SHIMMED_TYPE_DEPENDENCIES } from "../src/generated/plugin-starter-files.generated.js";
+import {
+  PLUGIN_LOCAL_SHIM_VERSIONS,
+  PLUGIN_SHIMMED_TYPE_DEPENDENCIES,
+} from "../src/generated/plugin-starter-files.generated.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = resolve(import.meta.dirname, "..", "..", "..");
 const appRoot = join(repoRoot, "apps", "app");
 const pluginSdkRoot = join(repoRoot, "packages", "plugin-sdk");
+const sharedUiRoot = join(repoRoot, "packages", "shared-ui");
+
+const LOCAL_SHIM_TYPE_SOURCES: Readonly<Record<string, string>> = {
+  "class-variance-authority": join(sharedUiRoot, "src", "lib", "cva.ts"),
+};
 
 function workspacePackageRoot(name: string): string {
   for (const base of [appRoot, repoRoot, pluginSdkRoot]) {
@@ -48,6 +56,46 @@ async function installDeclaredDependencies(targetDir: string): Promise<void> {
         process.execPath,
         [join(pluginSdkRoot, "scripts", "pack-cloudroom-sdk.mjs"), "--stage", target],
         { cwd: pluginSdkRoot },
+      );
+      continue;
+    }
+    const localShimSource = LOCAL_SHIM_TYPE_SOURCES[name];
+    if (localShimSource !== undefined) {
+      await mkdir(target, { recursive: true });
+      const tsc = join(workspacePackageRoot("typescript"), "lib", "tsc.js");
+      await execFileAsync(
+        process.execPath,
+        [
+          tsc,
+          "--ignoreConfig",
+          localShimSource,
+          "--declaration",
+          "--emitDeclarationOnly",
+          "--outDir",
+          target,
+          "--moduleResolution",
+          "bundler",
+          "--module",
+          "esnext",
+          "--target",
+          "es2022",
+          "--strict",
+          "--skipLibCheck",
+        ],
+        { cwd: sharedUiRoot },
+      );
+      const dtsFile = `./${localShimSource.split(/[\\/]/).pop()!.replace(/\.tsx?$/, ".d.ts")}`;
+      await writeFile(
+        join(target, "package.json"),
+        JSON.stringify({
+          name,
+          version: PLUGIN_LOCAL_SHIM_VERSIONS[name] ?? "0.0.0",
+          types: dtsFile,
+          exports: {
+            ".": { types: dtsFile },
+            "./types": { types: dtsFile },
+          },
+        }),
       );
       continue;
     }
@@ -90,6 +138,11 @@ const SHIMMED_SPECIFIERS = [
 
 it("pins every shimmed type package to the exact version the host runs (#906)", () => {
   for (const [name, pin] of Object.entries(PLUGIN_SHIMMED_TYPE_DEPENDENCIES)) {
+    const localVersion = PLUGIN_LOCAL_SHIM_VERSIONS[name];
+    if (localVersion !== undefined) {
+      expect(pin, name).toBe(localVersion);
+      continue;
+    }
     const installed = JSON.parse(
       readFileSync(join(workspacePackageRoot(name), "package.json"), "utf8"),
     ).version;
@@ -123,7 +176,7 @@ describe("scaffold typechecks the runtime-shimmed imports (#2072)", () => {
     expect(firstImport).toBeGreaterThan(-1);
     await writeFile(
       appPath,
-      `${app.slice(0, firstImport + 1)}import { toast } from "sonner";\ntoast.success("hi");\n${app.slice(firstImport + 1)}`,
+      `${app.slice(0, firstImport + 1)}import { toast } from "sonner";\nimport { cva, type VariantProps } from "class-variance-authority";\nconst sampleCva = cva("base", { variants: { tone: { ok: "text-green" } } });\ntype SampleProps = VariantProps<typeof sampleCva>;\nconst _sample: SampleProps = { tone: "ok" };\nvoid _sample;\ntoast.success("hi");\n${app.slice(firstImport + 1)}`,
     );
     const lines = SHIMMED_SPECIFIERS.map(
       (specifier, i) => `import * as m${i} from "${specifier}";`,

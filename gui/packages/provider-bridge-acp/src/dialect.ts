@@ -3,6 +3,8 @@ import type { DeltaItemShape } from "@cloudroom/provider-bridge-protocol";
 import { basename } from "node:path";
 import { z } from "zod";
 import {
+  ANTIGRAVITY_VERIFY_NOTICE,
+  antigravityVerifyError,
   moveAntigravitySession,
   prepareAntigravityLaunch,
 } from "./antigravity.js";
@@ -105,6 +107,8 @@ export interface AcpDialect {
   limitNotices?: readonly string[];
   // When set, a held notice fails only if it is this whole error; `resetsInMs` is when the limit lifts, if it says.
   limitError?(reply: string): { resetsInMs: number | null } | undefined;
+  // A held notice that is no limit: the turn fails with this error instead. `pid` is the agent's.
+  noticeError?(notice: string, pid: number | undefined): string | undefined;
   // False once a held reply can no longer become a limit notice, so it streams as it comes.
   mayBeLimitNotice?(reply: string): boolean;
   // A clearer error when the agent fails to start; `command` is the launched executable.
@@ -630,7 +634,9 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   unlistedModelConfigId: "model",
   // agy reports its quota as a plain reply ("⚠ Individual quota reached. … Resets in 24m24s."), not an error, so
   // the Accounts plugin never saw the limit and its switch kept offering spent accounts.
-  limitNotices: ["Individual quota reached", "Third-party quota reached"],
+  limitNotices: ["Individual quota reached", "Third-party quota reached", ANTIGRAVITY_VERIFY_NOTICE],
+  noticeError: (notice, pid) =>
+    notice.startsWith(ANTIGRAVITY_VERIFY_NOTICE) ? antigravityVerifyError(pid) : undefined,
 };
 
 // Agent Zero runs on its own server and reaches the thread's folder only through its `a0` bridge's host tools, which

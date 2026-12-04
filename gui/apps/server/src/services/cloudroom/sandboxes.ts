@@ -1186,6 +1186,16 @@ export class SandboxDirectory {
       })).default([]),
     }).parse(value);
   }
+
+  /** Settings → Account standing bar & Leaderboard tab. */
+  leaderboard(range: "day" | "week" | "month"): Promise<unknown> {
+    return this.call({ action: "get", range }, "leaderboard");
+  }
+
+  /** Toggles whether this account's verified GitHub handle appears publicly on the Leaderboard. */
+  setLeaderboardVisibility(isPublic: boolean): Promise<unknown> {
+    return this.call({ action: "visibility", public: isPublic }, "leaderboard");
+  }
   popups(body: Record<string, string>): Promise<unknown> {
     return this.call(body, "popups");
   }

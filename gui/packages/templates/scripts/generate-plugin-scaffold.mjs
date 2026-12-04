@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  LOCAL_SHIM_VERSIONS,
   RUNTIME_SLOT_BY_SPECIFIER,
   SHIMMED_TYPE_PACKAGES,
 } from "../../plugin-build/src/runtime-shims.mjs";
@@ -60,7 +61,7 @@ files.sort((a, b) => (a.target < b.target ? -1 : a.target > b.target ? 1 : 0));
 function resolveVersions(names, pinExact) {
   return Object.fromEntries(
     [...names].sort().map((pkg) => {
-      const range = appPkg.dependencies?.[pkg];
+      const range = appPkg.dependencies?.[pkg] ?? LOCAL_SHIM_VERSIONS[pkg];
       if (!range)
         throw new Error(
           `starter dep "${pkg}" missing from apps/app dependencies`,
@@ -98,6 +99,8 @@ export const PLUGIN_STARTER_FILES: readonly PluginStarterFile[] = ${JSON.stringi
 export const PLUGIN_STARTER_DEPENDENCIES: Readonly<Record<string, string>> = ${JSON.stringify(resolveVersions(bundledDeps, false), null, 2)};
 
 export const PLUGIN_SHIMMED_TYPE_DEPENDENCIES: Readonly<Record<string, string>> = ${JSON.stringify(resolveVersions(typeOnlyDeps, true), null, 2)};
+
+export const PLUGIN_LOCAL_SHIM_VERSIONS: Readonly<Record<string, string>> = ${JSON.stringify(LOCAL_SHIM_VERSIONS, null, 2)};
 `;
 
 await writeGeneratedFile(outPath, out);

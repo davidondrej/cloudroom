@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { disableGlobalCursorStyles } from "react-resizable-panels";
+import { disableGlobalCursorStyles } from "@cloudroom/shared-ui/lib/resizable-panels";
 import { matchPath, Navigate, useLocation } from "react-router";
 import "@cloudroom/shared-ui/icon-extended";
 import {

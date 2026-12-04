@@ -415,6 +415,21 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     try { return context.json(await cloudroom(deps).sandboxes.referrals("create")); }
     catch (error) { referralsRouteError(error); }
   });
+  const leaderboardRouteError = (error: unknown): never => {
+    if (!(error instanceof CloudroomError)) throw error;
+    throw new ApiError((error.status ?? 503) as ConstructorParameters<typeof ApiError>[0], error.code ?? "leaderboard_request", error.message);
+  };
+  app.get("/api/v1/cloudroom/account/leaderboard", async (context) => {
+    const raw = context.req.query("range");
+    const range = raw === "week" || raw === "month" ? raw : "day";
+    try { return context.json(await cloudroom(deps).sandboxes.leaderboard(range)); }
+    catch (error) { leaderboardRouteError(error); }
+  });
+  app.post("/api/v1/cloudroom/account/leaderboard/visibility", async (context) => {
+    const body = z.object({ public: z.boolean() }).strict().parse(await context.req.json());
+    try { return context.json(await cloudroom(deps).sandboxes.setLeaderboardVisibility(body.public)); }
+    catch (error) { leaderboardRouteError(error); }
+  });
   app.post("/api/v1/cloudroom/account/more-usage", async (context) => {
     z.object({}).strict().parse(await context.req.json());
     return context.json(await cloudroom(deps).sandboxes.requestMoreUsage().catch((error: unknown) => {

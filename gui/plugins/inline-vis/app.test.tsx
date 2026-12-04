@@ -445,4 +445,271 @@ describe("InlineVisDirective", () => {
     expect(alert.textContent).toMatch(/Preview file not found: missing\.html/);
     expect(slot.container.querySelector("iframe")).toBeNull();
   });
+
+  it("ignores non-http(s) links and non-positive or non-finite frame heights", async () => {
+    const slot = renderSlot(
+      app.messageDirectives[0]!,
+      {
+        attributes: { file: "safety.html" },
+        source: '::inline-vis{file="safety.html"}',
+        message,
+        openWorkspaceFile: null,
+      },
+      {
+        rpc: {
+          preparePreview: () => ({
+            kind: "html",
+            file: "safety.html",
+            source: "workspace",
+            content: "<p>Safe</p>",
+          }),
+        },
+        openUrl: () => true,
+      },
+    );
+
+    const iframe = await findFrame(slot.container);
+    const box = iframe.parentElement!;
+    iframe.tabIndex = 0;
+    iframe.focus();
+
+    postFromFrame(iframe, {
+      type: "inline-vis:open",
+      url: "javascript:alert(1)",
+    });
+    postFromFrame(iframe, {
+      type: "inline-vis:open",
+      url: "file:///etc/passwd",
+    });
+    expect(slot.navigateCalls).toEqual([]);
+
+    postFromFrame(iframe, { type: "inline-vis:size", height: 0 });
+    postFromFrame(iframe, { type: "inline-vis:size", height: -40 });
+    postFromFrame(iframe, { type: "inline-vis:size", height: Number.NaN });
+    expect(box.style.height).toBe("224px");
+
+    postFromFrame(iframe, { type: "inline-vis:size", height: 10 });
+    await waitFor(() => expect(box.style.height).toBe("24px"));
+  });
+
+  it("posts updated theme CSS when the document class changes", async () => {
+    const slot = renderSlot(
+      app.messageDirectives[0]!,
+      {
+        attributes: { file: "themed.html" },
+        source: '::inline-vis{file="themed.html"}',
+        message,
+        openWorkspaceFile: null,
+      },
+      {
+        rpc: {
+          preparePreview: () => ({
+            kind: "html",
+            file: "themed.html",
+            source: "workspace",
+            content: "<p>Themed</p>",
+          }),
+        },
+      },
+    );
+
+    const iframe = await findFrame(slot.container);
+    const postMessage = vi.spyOn(iframe.contentWindow!, "postMessage");
+
+    act(() => {
+      document.documentElement.classList.toggle("dark");
+    });
+
+    await waitFor(() => {
+      expect(postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: "inline-vis:theme",
+          css: expect.stringContaining(":root{color-scheme:"),
+        }),
+        "*",
+      );
+    });
+    document.documentElement.classList.remove("dark");
+  });
+
+  it("immediately enters loading and resets frame height when switching files", async () => {
+    type HtmlPreviewResult = {
+      kind: "html";
+      file: string;
+      source: "workspace";
+      content: string;
+    };
+    let resolveSecond = (_result: HtmlPreviewResult) => {};
+    const secondPreview = new Promise<HtmlPreviewResult>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const Directive = app.messageDirectives[0]!.component;
+
+    const slot = renderSlot(
+      app.messageDirectives[0]!,
+      {
+        attributes: { file: "first.html" },
+        source: '::inline-vis{file="first.html"}',
+        message,
+        openWorkspaceFile: null,
+      },
+      {
+        rpc: {
+          preparePreview: (input) => {
+            const req = input as { file: string };
+            if (req.file === "first.html") {
+              return {
+                kind: "html",
+                file: "first.html",
+                source: "workspace",
+                content: "<p>First</p>",
+              };
+            }
+            return secondPreview;
+          },
+        },
+      },
+    );
+
+    const firstFrame = await findFrame(slot.container);
+    postFromFrame(firstFrame, { type: "inline-vis:size", height: 610 });
+    await waitFor(() =>
+      expect(firstFrame.parentElement!.style.height).toBe("610px"),
+    );
+
+    slot.rerender(
+      <Directive
+        attributes={{ file: "second.html" }}
+        source='::inline-vis{file="second.html"}'
+        message={message}
+        openWorkspaceFile={null}
+      />,
+    );
+
+    expect(slot.container.querySelector("iframe")).toBeNull();
+    expect(
+      slot.getByRole("status", { name: "Loading visualization second.html" }),
+    ).toBeTruthy();
+
+    resolveSecond({
+      kind: "html",
+      file: "second.html",
+      source: "workspace",
+      content: "<p>Second</p>",
+    });
+
+    const secondFrame = await findFrame(slot.container);
+    expect(secondFrame.getAttribute("srcdoc")).toContain("<p>Second</p>");
+    expect(secondFrame.parentElement!.style.height).toBe("224px");
+  });
+
+  it("enforces exact 120–2000 whole-number height boundaries", async () => {
+    for (const invalid of ["119", "2001", "480.5", "-200"]) {
+      const slot = renderSlot(
+        app.messageDirectives[0]!,
+        {
+          attributes: { file: "bounds.html", height: invalid },
+          source: `::inline-vis{file="bounds.html" height="${invalid}"}`,
+          message,
+          openWorkspaceFile: null,
+        },
+        { rpc: {} },
+      );
+      expect((await slot.findByRole("alert")).textContent).toMatch(
+        /whole number from 120 to 2000 pixels/i,
+      );
+      expect(slot.rpcCalls).toEqual([]);
+      cleanup();
+    }
+
+    const slot = renderSlot(
+      app.messageDirectives[0]!,
+      {
+        attributes: { file: "bounds.md", height: "2000" },
+        source: '::inline-vis{file="bounds.md" height="2000"}',
+        message,
+        openWorkspaceFile: null,
+      },
+      {
+        rpc: {
+          preparePreview: () => ({
+            kind: "markdown",
+            file: "bounds.md",
+            source: "workspace",
+            content: "# Tall",
+          }),
+        },
+      },
+    );
+    const markdown = await slot.findByTestId("bb-markdown");
+    expect(markdown.parentElement?.style.height).toBe("2000px");
+  });
+
+  it("intercepts empty-href clicks in the frame script instead of navigating the iframe", async () => {
+    const slot = renderSlot(
+      app.messageDirectives[0]!,
+      {
+        attributes: { file: "empty-link.html" },
+        source: '::inline-vis{file="empty-link.html"}',
+        message,
+        openWorkspaceFile: null,
+      },
+      {
+        rpc: {
+          preparePreview: () => ({
+            kind: "html",
+            file: "empty-link.html",
+            source: "workspace",
+            content: '<a href="">Self</a>',
+          }),
+        },
+      },
+    );
+
+    const iframe = await findFrame(slot.container);
+    const srcDoc = iframe.getAttribute("srcdoc")!;
+    const scriptMatch = srcDoc.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).toBeTruthy();
+
+    const posted: unknown[] = [];
+    const listeners = new Map<string, EventListener>();
+    const fakeDocument = document.implementation.createHTMLDocument("frame");
+    const base = fakeDocument.createElement("base");
+    base.href =
+      "http://localhost:3000/api/v1/threads/thr_1/worktree/files/empty-link.html";
+    fakeDocument.head.appendChild(base);
+    const anchor = fakeDocument.createElement("a");
+    anchor.setAttribute("href", "");
+    fakeDocument.body.appendChild(anchor);
+
+    const runBridge = new Function(
+      "document",
+      "parent",
+      "addEventListener",
+      "ResizeObserver",
+      "Element",
+      scriptMatch![1]!,
+    );
+    runBridge(
+      fakeDocument,
+      { postMessage: (msg: unknown) => posted.push(msg) },
+      (type: string, fn: EventListener) => listeners.set(type, fn),
+      class {
+        observe() {}
+      },
+      fakeDocument.defaultView?.Element ?? Element,
+    );
+
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    Object.defineProperty(click, "target", { value: anchor });
+    listeners.get("click")!(click);
+
+    expect(click.defaultPrevented).toBe(true);
+    expect(posted).toEqual([
+      {
+        type: "inline-vis:open",
+        url: "http://localhost:3000/api/v1/threads/thr_1/worktree/files/empty-link.html",
+      },
+    ]);
+  });
 });

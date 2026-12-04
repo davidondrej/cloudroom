@@ -181,3 +181,63 @@ describe("ThreadRow computer-use indicator", () => {
     expect(row.querySelector(".bb-sidebar-computer-use-laptop")).not.toBeNull();
   });
 });
+
+describe("ThreadRow unread dot sender", () => {
+  it("marks the unread dot with the thread that sent the latest message", () => {
+    const { row } = renderRow({
+      thread: makeThread({
+        status: "idle",
+        runtime: { displayStatus: "idle" },
+        lastReadAt: 50,
+        latestAttentionAt: 200,
+        lastSenderThreadId: "thr_director",
+      }),
+    });
+
+    const dot = row.querySelector('[aria-label="Unread thread succeeded"]');
+    expect(dot?.getAttribute("data-last-sender-thread-id")).toBe(
+      "thr_director",
+    );
+  });
+
+  it("leaves the dot unmarked when a person sent the latest message", () => {
+    const { row } = renderRow({
+      thread: makeThread({
+        status: "idle",
+        runtime: { displayStatus: "idle" },
+        lastReadAt: 50,
+        latestAttentionAt: 200,
+        lastSenderThreadId: null,
+      }),
+    });
+
+    const dot = row.querySelector('[aria-label="Unread thread succeeded"]');
+    expect(dot).not.toBeNull();
+    expect(dot?.hasAttribute("data-last-sender-thread-id")).toBe(false);
+  });
+});
+
+describe("ThreadRow parent mark", () => {
+  it("marks a child row with its parent, so the Director can draw its mark there", () => {
+    setComputerUseActiveForTest([{ threadId: "thr_cu", appName: "Brave" }]);
+
+    const { row } = renderRow({
+      thread: makeThread({ parentThreadId: "thr_director" }),
+    });
+
+    const marked = row.querySelector('[data-parent-thread-id="thr_director"]');
+    expect(marked).not.toBeNull();
+    // A click on the mark falls through to the row link, so it still opens the thread.
+    expect(marked?.classList.contains("pointer-events-none")).toBe(true);
+    // The thread's own icon stays inside the mark, still its own button.
+    expect(
+      marked?.contains(screen.getByRole("img", { name: "Using Brave" })),
+    ).toBe(true);
+  });
+
+  it("leaves a top-level row unmarked", () => {
+    const { row } = renderRow();
+
+    expect(row.querySelector("[data-parent-thread-id]")).toBeNull();
+  });
+});

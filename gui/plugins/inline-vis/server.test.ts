@@ -42,7 +42,14 @@ describe("requireRelativePreviewFile", () => {
     expect(requireRelativePreviewFile("charts/out.HTML")).toBe(
       "charts/out.HTML",
     );
+    expect(requireRelativePreviewFile("  ./charts\\out.htm  ")).toBe(
+      "charts/out.htm",
+    );
     expect(requireRelativePreviewFile("notes.md")).toBe("notes.md");
+    expect(requireRelativePreviewFile("..notes.md")).toBe("..notes.md");
+    expect(requireRelativePreviewFile("..hidden/chart.html")).toBe(
+      "..hidden/chart.html",
+    );
     expect(requireRelativePreviewFile("docs/summary.MARKDOWN")).toBe(
       "docs/summary.MARKDOWN",
     );
@@ -52,6 +59,15 @@ describe("requireRelativePreviewFile", () => {
     expect(() => requireRelativePreviewFile("/etc/passwd.html")).toThrow(
       /source-relative/,
     );
+    expect(() => requireRelativePreviewFile("\\etc\\passwd.html")).toThrow(
+      /source-relative/,
+    );
+    expect(() =>
+      requireRelativePreviewFile(String.raw`\\host\share\demo.html`),
+    ).toThrow(/source-relative/);
+    expect(() => requireRelativePreviewFile("C:demo.html")).toThrow(
+      /source-relative/,
+    );
     expect(() => requireRelativePreviewFile("../secret.html")).toThrow(
       /traversal|escape/,
     );
@@ -59,6 +75,11 @@ describe("requireRelativePreviewFile", () => {
     expect(() => requireRelativePreviewFile("charts/../secret.html")).toThrow(
       /traversal/,
     );
+    expect(() => requireRelativePreviewFile("demo\0.html")).toThrow(
+      /null bytes/,
+    );
+    expect(() => requireRelativePreviewFile("demo.html/")).toThrow(/\.html/);
+    expect(() => requireRelativePreviewFile(".")).toThrow(/escape/);
     expect(() => requireRelativePreviewFile("demo.txt")).toThrow(/\.html/);
     expect(() => requireRelativePreviewFile("notes.mdx")).toThrow(/\.md/);
     expect(() => requireRelativePreviewFile("")).toThrow(/non-empty/);
@@ -88,9 +109,9 @@ describe("resolveContainedPreviewPath", () => {
   });
 
   it("rejects resolved paths outside the root", () => {
-    expect(() =>
-      resolveContainedPreviewPath(ROOT, "../outside.html"),
-    ).toThrow(/escape/);
+    expect(() => resolveContainedPreviewPath(ROOT, "../outside.html")).toThrow(
+      /escape/,
+    );
     expect(() =>
       resolveContainedPreviewPath(
         String.raw`C:\Users\fixture\project`,
@@ -101,6 +122,13 @@ describe("resolveContainedPreviewPath", () => {
       resolveContainedPreviewPath(
         String.raw`\\fixture-host\bb-data\thread-storage\thr_test`,
         String.raw`..\outside.html`,
+      ),
+    ).toThrow(/escape/);
+    expect(() => resolveContainedPreviewPath(ROOT, ".")).toThrow(/escape/);
+    expect(() =>
+      resolveContainedPreviewPath(
+        String.raw`C:\Users\fixture\project`,
+        String.raw`D:\outside.html`,
       ),
     ).toThrow(/escape/);
   });
@@ -327,21 +355,49 @@ describe("preparePreview rpc", () => {
   });
 
   it("requires a live environment path and hostId", async () => {
-    const { harness } = await load({
+    const missingPathHost = await load({
       threads: {
         get: () => threadWithEnv({ path: null }),
       },
-      files: { read: () => ({ content: "<p>x</p>", contentEncoding: "utf8" }) },
+      files: {
+        read: () => ({ content: "<p>x</p>", contentEncoding: "utf8" }),
+      },
     });
     await expect(
-      harness.callRpc("preparePreview", {
+      missingPathHost.harness.callRpc("preparePreview", {
         threadId: "thr_1",
         file: "demo.html",
       }),
     ).rejects.toThrow(/no workspace path/);
+
+    const missingEnvHost = await load({
+      threads: { get: () => ({ id: "thr_1" }) },
+      files: {
+        read: () => ({ content: "<p>x</p>", contentEncoding: "utf8" }),
+      },
+    });
+    await expect(
+      missingEnvHost.harness.callRpc("preparePreview", {
+        threadId: "thr_1",
+        file: "demo.html",
+      }),
+    ).rejects.toThrow(/Thread environment was not returned/);
+
+    const missingHostIdHost = await load({
+      threads: { get: () => threadWithEnv({ hostId: "" }) },
+      files: {
+        read: () => ({ content: "<p>x</p>", contentEncoding: "utf8" }),
+      },
+    });
+    await expect(
+      missingHostIdHost.harness.callRpc("preparePreview", {
+        threadId: "thr_1",
+        file: "demo.html",
+      }),
+    ).rejects.toThrow(/no hostId/);
   });
 
-  it("reads through bb.sdk.files with hostId + rootPath confinement", async () => {
+  it("reads through room.sdk.files with hostId + rootPath confinement", async () => {
     const { harness } = await load({
       threads: {
         get: (args) => {
@@ -504,5 +560,20 @@ describe("preparePreview rpc", () => {
         file: "big.html",
       }),
     ).rejects.toThrow(/too large/);
+
+    const serverErrorHost = await load({
+      threads: { get: () => threadWithEnv() },
+      files: {
+        read: () => {
+          throw Object.assign(new Error("permission denied"), { status: 403 });
+        },
+      },
+    });
+    await expect(
+      serverErrorHost.harness.callRpc("preparePreview", {
+        threadId: "thr_1",
+        file: "secret.html",
+      }),
+    ).rejects.toThrow(/permission denied/);
   });
 });

@@ -9,6 +9,7 @@ export interface UsageGuardEntry {
   cap: number;
   resetsAt: number | null;
   updatedAt: number;
+  switchAccount?: boolean;
 }
 export type UsageGuardMap = Record<string, UsageGuardEntry>;
 export interface GuardWindow {
@@ -28,7 +29,9 @@ export const GUARDED_PROVIDERS = ["claude-code", "codex", "acp-antigravity"] as 
 const GUARDED_SET = new Set<string>(GUARDED_PROVIDERS);
 const PROVIDER_LABELS: Record<string, string> = { "claude-code": "Claude", codex: "Codex", "acp-antigravity": "Antigravity" };
 const USAGE_MAX_AGE_MS = 15 * 60_000;
+const FALLBACK_CACHE_MS = 10 * 60_000;
 const RPC_TIMEOUT_MS = 5_000;
+const fallbackCache = new Map<string, { at: number; value: { plan: string | null; windows: GuardWindow[] } | null }>();
 
 const accountsListSchema = z.array(
   z.object({
@@ -65,8 +68,10 @@ const usageSnapshotSchema = z.object({
 });
 
 export const providerLabel = (providerId: string): string => PROVIDER_LABELS[providerId] ?? providerId;
-export const formatGuardPause = (providerId: string, entry: UsageGuardEntry): string =>
-  `Paused · ${providerLabel(providerId)} at ${entry.percent}% (${entry.cap}% cap)`;
+export const formatGuardPause = (providerId: string, entry: UsageGuardEntry, verb: "Paused" | "Skipped" = "Paused"): string =>
+  entry.switchAccount
+    ? `${verb} · ${providerLabel(providerId)} at 100% — switch accounts`
+    : `${verb} · ${providerLabel(providerId)} at ${entry.percent}% (${entry.cap}% cap)`;
 
 /** High-tier ($100–$200) plans cap at 90%; $20, Free, Team/Business, and unknown plans cap at 80%. */
 export function capForPlan(providerId: string, plan: string | null | undefined, mode: UsageGuardMode): number | null {
@@ -75,7 +80,7 @@ export function capForPlan(providerId: string, plan: string | null | undefined, 
   if (mode === "90") return 90;
   const p = plan?.trim() ?? "";
   if (providerId === "claude-code" && /\b(max|ultra)\b|max_(5|20)x/iu.test(p)) return 90;
-  if (providerId === "codex" && /^pro\b/iu.test(p)) return 90;
+  if (providerId === "codex" && /\bpro\b|prolite/iu.test(p)) return 90;
   if (providerId === "acp-antigravity" && /\bultra\b/iu.test(p)) return 90;
   return 80;
 }
@@ -85,7 +90,7 @@ function peakUsage(account: GuardAccount, cap: number, now: number): { percent: 
   let resetsAt: number | null = null;
   const note = (used: number, reset: number | null) => {
     if (used > percent) percent = used;
-    if (used >= cap && reset !== null && reset > now && (resetsAt === null || reset < resetsAt)) resetsAt = reset;
+    if (used >= cap && reset !== null && reset > now && (resetsAt === null || reset > resetsAt)) resetsAt = reset;
   };
   if (account.limitedUntil !== null && account.limitedUntil > now) note(100, account.limitedUntil);
   for (const w of account.windows) {
@@ -94,7 +99,7 @@ function peakUsage(account: GuardAccount, cap: number, now: number): { percent: 
   return { percent, resetsAt };
 }
 
-/** Blocks autonomous work at/above cap unless another authenticated account on the same harness has headroom. */
+/** Blocks autonomous work at/above cap unless a 2nd authenticated account has headroom (still pauses at 100% to prompt a switch). */
 export function evaluateProviderGuard(
   providerId: string,
   accounts: readonly GuardAccount[],
@@ -112,8 +117,15 @@ export function evaluateProviderGuard(
     const otherCap = capForPlan(providerId, other.plan, mode) ?? cap;
     return peakUsage(other, otherCap, now).percent < otherCap;
   });
-  if (hasBackup) return null;
-  return { percent: Math.min(100, Math.round(peak.percent)), cap, resetsAt: peak.resetsAt, updatedAt: now };
+  if (hasBackup && peak.percent < 100) return null;
+  const resetsAt = hasBackup ? peakUsage(active, 100, now).resetsAt : peak.resetsAt;
+  return {
+    percent: Math.min(100, Math.round(peak.percent)),
+    cap,
+    resetsAt,
+    updatedAt: now,
+    ...(hasBackup ? { switchAccount: true } : {}),
+  };
 }
 
 const parseIsoMs = (v: string | null | undefined): number | null => {
@@ -148,13 +160,25 @@ async function readNativeUsage(room: RoomPluginApi, needed: readonly string[]) {
   } catch {}
   await Promise.all(
     needed.map(async (providerId) => {
-      const usage = (await room.sdk.system.usageLimits({ providerId }).catch(() => null))?.[providerId];
-      if (usage?.status === "ok") {
-        out.set(providerId, {
-          plan: usage.planLabel ?? null,
-          windows: usage.windows.map((w) => ({ usedPercent: w.usedPercent, resetsAt: parseIsoMs(w.resetsAt) })),
-        });
+      const now = Date.now();
+      const cached = fallbackCache.get(providerId);
+      if (cached && now - cached.at < FALLBACK_CACHE_MS) {
+        if (cached.value) out.set(providerId, cached.value);
+        return;
       }
+      const usage = await Promise.race([
+        room.sdk.system.usageLimits({ providerId }).then((r) => r?.[providerId] ?? null, () => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), RPC_TIMEOUT_MS)),
+      ]);
+      const value =
+        usage?.status === "ok"
+          ? {
+              plan: usage.planLabel ?? null,
+              windows: usage.windows.map((w) => ({ usedPercent: w.usedPercent, resetsAt: parseIsoMs(w.resetsAt) })),
+            }
+          : null;
+      fallbackCache.set(providerId, { at: now, value });
+      if (value) out.set(providerId, value);
     }),
   );
   return out;

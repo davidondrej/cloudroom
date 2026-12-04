@@ -326,9 +326,12 @@ function ComposerLogin({ account, state }: { account: string; state: "checking" 
 export function AntigravityCloudDialog({
   mode,
   onClose,
+  onConnected,
 }: {
   mode: AntigravityCloudDialogMode | null;
   onClose: () => void;
+  /** Cloud is on the new login. */
+  onConnected?: () => void;
 }) {
   const account = useCloudroomAccount().data?.account?.id;
   if (!account || mode === null) return null;
@@ -338,6 +341,7 @@ export function AntigravityCloudDialog({
       account={account}
       initialMode={mode}
       onClose={onClose}
+      onConnected={onConnected}
     />
   );
 }
@@ -346,10 +350,12 @@ function AntigravityCloudDialogBody({
   account,
   initialMode,
   onClose,
+  onConnected,
 }: {
   account: string;
   initialMode: AntigravityCloudDialogMode;
   onClose: () => void;
+  onConnected?: (() => void) | undefined;
 }) {
   const titleId = useId();
   const descriptionId = useId();
@@ -369,7 +375,10 @@ function AntigravityCloudDialogBody({
   } = useAntigravityCloudFlow(account, {
     initialMode: initialMode === "key" ? "key" : null,
     keepKeyOnError: true,
-    onConnected: onClose,
+    onConnected: () => {
+      onConnected?.();
+      onClose();
+    },
   });
 
   useEffect(() => {
@@ -523,5 +532,18 @@ function AntigravityCloudDialogBody({
         )}
       </div>
     </PersistentResponsiveDrawerShell>
+  );
+}
+
+/** Cloud keeps its own Google login for Antigravity, so a Cloud thread's cards switch it here, not in the account menu. */
+export function SwitchAntigravityCloudButton() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button type="button" size="sm" variant="outline" onClick={() => setOpen(true)}>
+        Switch Cloud account
+      </Button>
+      <AntigravityCloudDialog mode={open ? "google" : null} onClose={() => setOpen(false)} />
+    </>
   );
 }

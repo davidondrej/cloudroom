@@ -495,5 +495,7 @@ export const threadListEntrySchema = threadWithRuntimeSchema.extend({
   environmentProviderId: z.string().nullable(),
   environmentIsWorktree: z.boolean().nullable(),
   environmentWorkspaceDisplayKind: environmentWorkspaceDisplayKindSchema,
+  /** The thread that sent the latest turn's message (the Director, another agent), when one did. */
+  lastSenderThreadId: z.string().nullable().optional(),
 });
 export type ThreadListEntry = z.infer<typeof threadListEntrySchema>;

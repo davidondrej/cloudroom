@@ -118,6 +118,33 @@ pub(super) fn quota_error(reply: &str) -> Option<String> {
     ))
 }
 
+/// Google blocked the account until its owner passes a check. agy's whole reply is "⚠ Verification Required", and
+/// Google's link is only in agy's own log. The turn's error is the notice and that link: the app shows its card for it.
+pub(super) fn verify_error(reply: &str, home: &Path) -> Option<String> {
+    const NOTICE: &str = "Verification Required";
+    if reply.trim().trim_start_matches('⚠').trim() != NOTICE {
+        return None;
+    }
+    // Each `agy acp` run has its own log, named by start time: this turn's is among the newest.
+    let mut logs: Vec<_> = std::fs::read_dir(home.join("log"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("acp-server-"))
+        })
+        .collect();
+    logs.sort();
+    let link = logs.iter().rev().take(5).find_map(|log| {
+        let text = std::fs::read_to_string(log).ok()?;
+        let link = &text[text.rfind("https://accounts.google.com/")?..];
+        let end = link.find(|c: char| c == '"' || c == '\\' || c.is_whitespace())?;
+        Some(format!("{NOTICE}\n{}", &link[..end]))
+    });
+    Some(link.unwrap_or_else(|| NOTICE.into()))
+}
+
 /// Real `agy acp` compaction ends silently (`end_turn`, no text). A quota notice or an empty-chat reply means nothing
 /// was compacted.
 pub(super) fn compaction_rejected(reply: &str) -> bool {
@@ -532,6 +559,11 @@ mod tests {
             &format!(" reached. {upgrade} Resets in 1h24m24s.\n"),
         ]);
         assert_eq!((status.as_str(), limit), ("failed", Value::Null));
+        let verify = turn(&["\n⚠ Verification Required\n"]);
+        assert_eq!(
+            (verify.0.as_str(), verify.1.as_str()),
+            ("failed", "Verification Required")
+        );
         assert!(
             error.starts_with(super::QUOTA_USED_UP) && !error.contains(crate::runtime::PLAN_LIMIT)
         );

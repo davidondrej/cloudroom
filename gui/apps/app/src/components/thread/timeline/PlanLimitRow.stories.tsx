@@ -29,6 +29,7 @@ import { StoryCard, StoryRow } from "../../../../.ladle/story-card";
 import claudeLogo from "../../../../../../plugins/provider-claude-code/icons/claude-code.svg?url";
 import codexLogo from "../../../../../../plugins/provider-codex/icons/codex.svg?url";
 import cursorLogo from "../../../../../../plugins/provider-acp/icons/cursor.svg?url";
+import antigravityLogo from "../../../../../../plugins/provider-acp/icons/antigravity.svg?url";
 
 export default {
   title: "thread/timeline/rows/Plan limit",
@@ -56,6 +57,11 @@ const providers = [
     id: "acp-cursor",
     displayName: "Cursor",
     logoUrl: cursorLogo,
+  }),
+  makeProviderInfo({
+    id: "acp-antigravity",
+    displayName: "Antigravity",
+    logoUrl: antigravityLogo,
   }),
 ];
 
@@ -191,7 +197,9 @@ function seededClient(
   withAccounts: boolean,
   refusal = false,
   withCloudroomAgent = false,
+  cloudAgy = false,
 ): QueryClient {
+  const self = cloudAgy ? "acp-antigravity" : refusal ? "codex" : "claude-code";
   const listed = withCloudroomAgent ? [...providers, cloudroomAgent] : providers;
   const client = new QueryClient({
     defaultOptions: {
@@ -200,7 +208,7 @@ function seededClient(
   });
   client.setQueryData(hostsQueryKey(), []);
   client.setQueryData(
-    ["plan-limit-accounts", refusal ? "codex" : "claude-code"],
+    ["plan-limit-accounts", self],
     withAccounts ? accounts : [],
   );
   client.setQueryData(systemConfigQueryKey(), makeSystemConfig());
@@ -209,10 +217,18 @@ function seededClient(
     makeThreadResponse({
       id: THREAD_ID,
       status: "error",
-      providerId: refusal ? "codex" : "claude-code",
+      providerId: self,
       environmentId: null,
+      ...(cloudAgy ? { executionTarget: "cloud" as const } : {}),
     }),
   );
+  if (cloudAgy) {
+    client.setQueryData(["cloudroom-account"], { account: { id: "account" } });
+    client.setQueryData(["cloudroom-thread", THREAD_ID], {
+      model: "gemini-4-neon",
+      reasoning: "high",
+    });
+  }
   client.setQueryData<ResolvedThreadExecutionOptions>(
     threadDefaultExecutionOptionsQueryKey(THREAD_ID),
     {
@@ -227,6 +243,7 @@ function seededClient(
     "claude-code": refusal ? othersUsedPercent : 100,
     codex: refusal ? 20 : othersUsedPercent,
     "acp-cursor": othersUsedPercent,
+    "acp-antigravity": 100,
   };
   for (const provider of listed) {
     client.setQueryData<SystemExecutionOptionsResponse>(
@@ -258,14 +275,22 @@ function Preview({
   withAccounts = false,
   refusal = false,
   withCloudroomAgent = false,
+  cloudAgy = false,
 }: {
   othersUsedPercent: number;
   withAccounts?: boolean;
   refusal?: boolean;
   withCloudroomAgent?: boolean;
+  cloudAgy?: boolean;
 }) {
   const [client] = useState(() =>
-    seededClient(othersUsedPercent, withAccounts, refusal, withCloudroomAgent),
+    seededClient(
+      othersUsedPercent,
+      withAccounts,
+      refusal,
+      withCloudroomAgent,
+      cloudAgy,
+    ),
   );
   return (
     <QueryClientProvider client={client}>
@@ -312,6 +337,12 @@ export function States() {
         hint="Codex refused (OpenAI's filter): continue on another agent; no account switch, every account has the filter"
       >
         <Preview othersUsedPercent={36} refusal withAccounts />
+      </StoryRow>
+      <StoryRow
+        label="Antigravity in Cloud"
+        hint="Switch account opens Cloud's Google sign-in; the computer's accounts list without a check"
+      >
+        <Preview othersUsedPercent={36} withAccounts cloudAgy />
       </StoryRow>
       <StoryRow
         label="Cloudroom Agent on"

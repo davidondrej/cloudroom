@@ -403,18 +403,31 @@ function Byline({ threadId, icon, color }: { threadId: string; icon: string; col
     const svg = glyph.current?.querySelector("svg");
     // An emoji icon goes in the text; an svg icon is drawn in the Director's color.
     const ink = color || getComputedStyle(document.documentElement).getPropertyValue("--primary").trim() || "currentColor";
-    const image = svg ? `url("data:image/svg+xml,${encodeURIComponent(svg.outerHTML.replace(/^<svg(?![^>]*xmlns=)/, '<svg xmlns="http://www.w3.org/2000/svg"').replaceAll("currentColor", ink))}") left center / 15px 15px no-repeat` : "none";
+    const source = svg?.outerHTML.replace(/^<svg(?![^>]*xmlns=)/, '<svg xmlns="http://www.w3.org/2000/svg"').replaceAll("currentColor", ink) ?? "";
+    const url = (markup: string) => `url("data:image/svg+xml,${encodeURIComponent(markup)}")`;
+    const image = svg ? `${url(source)} left center / 15px 15px no-repeat` : "none";
     const label = svg ? "Director" : `${glyph.current?.textContent ?? ""}  Director`;
     const tint = color || "var(--primary)";
     const name = `color-mix(in oklab,${tint} 80%,var(--foreground))`;
     const glow = (share: number) => `color-mix(in oklab,${tint} ${share}%,transparent)`;
     // The app marks a message the Director sent with `data-plugin-sender`, in any thread.
     const sent = '[data-plugin-sender="director"]';
+    // The app marks a row's unread dot with the thread that sent its latest message, `data-last-sender-thread-id`.
+    const answered = `[data-last-sender-thread-id="${threadId}"]`;
+    // The app marks a sidebar row with its parent thread, `data-parent-thread-id`.
+    const started = `[data-parent-thread-id="${threadId}"]`;
     setCss(
       `[data-thread-view="${threadId}"] [data-message-column]:not(:has([data-user-message-bubble]))::before{content:${JSON.stringify(label)};display:flex;align-items:center;height:18px;margin-bottom:6px;padding-left:${svg ? 21 : 0}px;font-size:12.5px;font-weight:600;color:${name};background:${image}}` +
         `${sent}{background-image:linear-gradient(90deg,${glow(30)} 0%,${glow(10)} 55%,transparent 100%)}` +
         `${sent} [data-plugin-sender-name]{color:${name};padding-left:${svg ? 21 : 0}px;background:${image}}` +
-        (svg ? "" : `${sent} [data-plugin-sender-name]::before{content:${JSON.stringify(`${glyph.current?.textContent ?? ""}  `)}}`),
+        (svg ? "" : `${sent} [data-plugin-sender-name]::before{content:${JSON.stringify(`${glyph.current?.textContent ?? ""}  `)}}`) +
+        // A thread whose latest message it sent: its unread dot takes the Director's color (David, 2026-12-03).
+        `${answered}{background:${tint}}` +
+        // A thread it started: its icon beside the thread's own, sharing one soft tile like the loop mark (David, 2026-12-03, option B of 5).
+        // At 12px the strokes are thicker, as heavy as the loop mark's.
+        `${started}{margin-right:3px}` +
+        `${started}::before{content:"";position:absolute;inset:-3px;z-index:-1;border-radius:5px;background:color-mix(in oklab,var(--foreground) 12%,transparent);pointer-events:none}` +
+        `${started}::after{${svg ? `content:"";width:12px;height:12px;background:${url(source.replaceAll('stroke-width="1.5"', 'stroke-width="2"'))} center / 12px 12px no-repeat` : `content:${JSON.stringify(glyph.current?.textContent ?? "")};font-size:10px;line-height:12px`};flex-shrink:0;pointer-events:none}`,
     );
   }, [threadId, icon, color]);
   return (

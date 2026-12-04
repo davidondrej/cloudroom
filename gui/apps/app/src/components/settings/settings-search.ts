@@ -227,6 +227,9 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Prompts", "analytics prompts hours of the week streak busiest hour punch card"],
     ["Skills", "analytics stats usage most used least used skill runs ridgeline"],
   ]),
+  ...entries("leaderboard", undefined, [
+    ["Leaderboard", "rank ranking builders top standing streak agent hours anonymous public"],
+  ]),
   ...entries("referrals", undefined, [
     ["Refer a friend, earn 40% for life", "affiliate partner program referral link earn 40% payouts dub commissions"],
     ["Auto-credit Monthly Wrapped", "referral affiliate wrapped share x link"],
@@ -504,6 +507,12 @@ export function useRevealSettingsTarget(rootId: string): string | undefined {
     if (typeof target !== "string" || !root) return;
     let revealed: HTMLElement | null = null;
     let clearTimer: ReturnType<typeof setTimeout> | undefined;
+    let resizeObserver: ResizeObserver | undefined;
+    let userScrolled = false;
+    const stopRescroll = () => {
+      userScrolled = true;
+      resizeObserver?.disconnect();
+    };
     const reveal = () => {
       const element = findSettingsTarget(root, target);
       if (!element) return false;
@@ -517,12 +526,24 @@ export function useRevealSettingsTarget(rootId: string): string | undefined {
       element.scrollIntoView({ block: "center", behavior: "smooth" });
       element.classList.add(...HIGHLIGHT_CLASSES);
       revealed = element;
-      clearTimer = setTimeout(
-        () => element.classList.remove(...HIGHLIGHT_CLASSES),
-        2000,
-      );
+      if (typeof ResizeObserver !== "undefined") {
+        let lastHeight = root.scrollHeight;
+        resizeObserver = new ResizeObserver(() => {
+          if (userScrolled || root.scrollHeight === lastHeight) return;
+          lastHeight = root.scrollHeight;
+          element.scrollIntoView({ block: "center", behavior: "auto" });
+        });
+        resizeObserver.observe(root);
+      }
+      clearTimer = setTimeout(() => {
+        element.classList.remove(...HIGHLIGHT_CLASSES);
+        resizeObserver?.disconnect();
+      }, 2000);
       return true;
     };
+    window.addEventListener("wheel", stopRescroll, { passive: true, once: true });
+    window.addEventListener("touchstart", stopRescroll, { passive: true, once: true });
+    window.addEventListener("keydown", stopRescroll, { passive: true, once: true });
     const observer = new MutationObserver(() => {
       if (reveal()) observer.disconnect();
     });
@@ -530,6 +551,10 @@ export function useRevealSettingsTarget(rootId: string): string | undefined {
     const stopTimer = setTimeout(() => observer.disconnect(), 5000);
     return () => {
       observer.disconnect();
+      resizeObserver?.disconnect();
+      window.removeEventListener("wheel", stopRescroll);
+      window.removeEventListener("touchstart", stopRescroll);
+      window.removeEventListener("keydown", stopRescroll);
       clearTimeout(stopTimer);
       clearTimeout(clearTimer);
       revealed?.classList.remove(...HIGHLIGHT_CLASSES);

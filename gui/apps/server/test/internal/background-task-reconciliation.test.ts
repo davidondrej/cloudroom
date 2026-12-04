@@ -828,9 +828,13 @@ describe("active thread disconnect reconciliation triggers", () => {
       });
       const sqls = prepare.mock.calls.map(([sql]) => String(sql));
       prepare.mockRestore();
-      // It reads the latest request once.
+      // It reads the latest request once. Each status update also looks up who sent it (one indexed read).
       expect(
-        sqls.filter((sql) => sql.includes("client/turn/requested")),
+        sqls.filter(
+          (sql) =>
+            sql.includes("client/turn/requested") &&
+            !sql.includes("$.senderThreadId"),
+        ),
       ).toHaveLength(1);
       expect(getThread(harness.deps.db, thread.id)?.status).toBe("idle");
 

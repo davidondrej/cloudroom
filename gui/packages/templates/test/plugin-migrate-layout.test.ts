@@ -765,4 +765,54 @@ describe("setPluginSdkPin", () => {
       clsx: PLUGIN_SHIMMED_TYPE_DEPENDENCIES.clsx,
     });
   });
+
+  it("still pins and checks host-emulated shims such as class-variance-authority", async () => {
+    await writeFile(
+      join(rootDir, "package.json"),
+      `${JSON.stringify(
+        {
+          name: "bb-plugin-cva-stale",
+          bb: { server: "./server.ts", app: "./app.tsx" },
+          dependencies: { "class-variance-authority": "0.7.0" },
+          devDependencies: {
+            "@cloudroom-dev/plugin-sdk": SDK_VERSION,
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+
+    const check = await setPluginSdkPin({
+      rootDir,
+      sdkVersion: SDK_VERSION,
+      app: true,
+      dryRun: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "class-variance-authority",
+      from: "0.7.0",
+      to: "0.7.1",
+      movedFromDependencies: true,
+    });
+
+    const applied = await setPluginSdkPin({
+      rootDir,
+      sdkVersion: SDK_VERSION,
+      app: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "class-variance-authority",
+      from: "0.7.0",
+      to: "0.7.1",
+      movedFromDependencies: true,
+    });
+    const manifest = await readJson(join(rootDir, "package.json"));
+    expect(manifest.dependencies).toBeUndefined();
+    expect(
+      (manifest.devDependencies as Record<string, string>)[
+        "class-variance-authority"
+      ],
+    ).toBe("0.7.1");
+  });
 });

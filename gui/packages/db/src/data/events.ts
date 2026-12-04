@@ -1112,6 +1112,43 @@ export function getHighWaterMarks(
   return result;
 }
 
+/** The thread that sent each thread's latest turn request (a Director or other agent message), for those that have one. */
+export function listLatestTurnSenderThreadIds(
+  db: DbQueryConnection,
+  threadIds: readonly string[],
+): Map<string, string> {
+  const rows = queryInSqliteVariableBatches({
+    dedupeKey: (threadId) => threadId,
+    fixedVariableCount: 0,
+    queryBatch: (ids) =>
+      db.all<{ threadId: string; sender: unknown }>(sql`
+        WITH requested(thread_id) AS (
+          VALUES ${sql.join(
+            ids.map((id) => sql`(${id})`),
+            sql`, `,
+          )}
+        )
+        SELECT thread_id AS threadId, (
+          SELECT json_extract(data, '$.senderThreadId') FROM events
+          WHERE events.thread_id = requested.thread_id
+            AND events.type = 'client/turn/requested'
+          ORDER BY sequence DESC
+          LIMIT 1
+        ) AS sender
+        FROM requested
+      `),
+    values: threadIds,
+    variableCountPerValue: 1,
+  });
+  return new Map(
+    rows.flatMap((row) =>
+      typeof row.sender === "string" && row.sender !== ""
+        ? [[row.threadId, row.sender]]
+        : [],
+    ),
+  );
+}
+
 // No index covers (thread_id, created_at), so read the newest times within this many sequence numbers of the end.
 const LATEST_EVENT_TIME_WINDOW = 200;
 

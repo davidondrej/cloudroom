@@ -35,6 +35,7 @@ import {
   listContextWindowUsageRows,
   listEvents,
   listLatestThreadStateEventRowsByThreadIds,
+  listLatestTurnSenderThreadIds,
   listStoredConversationOutlineEventRows,
   listTimelineSegmentAnchorsDescending,
   listOpenTurnInputAcceptedRowsByThreadIds,
@@ -302,6 +303,33 @@ function createContextWindowUsageData(
 }
 
 describe("events", () => {
+  it("lists who sent each thread's latest turn request", () => {
+    const { db, project, thread: answered } = setup();
+    const told = createThread(db, noopNotifier, { projectId: project.id, providerId: "codex" });
+    const quiet = createThread(db, noopNotifier, { projectId: project.id, providerId: "codex" });
+    const request = (threadId: string, sequence: number, senderThreadId: string | null) => ({
+      threadId,
+      sequence,
+      type: "client/turn/requested" as const,
+      ...threadEventFields,
+      data: JSON.stringify({ senderThreadId }),
+    });
+    insertEvents(db, noopNotifier, [
+      // The Director spoke last here.
+      request(told.id, 1, null),
+      request(told.id, 2, "thr_director"),
+      // Here the person answered after it.
+      request(answered.id, 1, "thr_director"),
+      request(answered.id, 2, null),
+      { threadId: quiet.id, sequence: 1, type: "system/error", ...threadEventFields, data: "{}" },
+    ]);
+
+    expect(
+      listLatestTurnSenderThreadIds(db, [told.id, answered.id, quiet.id]),
+    ).toEqual(new Map([[told.id, "thr_director"]]));
+    db.$client.close();
+  });
+
   it("preserves reported cache counts through daemon append and stored event decoding", () => {
     const { db, thread } = setup();
     const scope = turnScope("turn-cache-test");

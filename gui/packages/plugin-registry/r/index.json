@@ -70,6 +70,10 @@
       "type": "registry:ui"
     },
     {
+      "name": "cva",
+      "type": "registry:lib"
+    },
+    {
       "name": "dialog",
       "type": "registry:ui"
     },
@@ -168,6 +172,10 @@
     {
       "name": "resizable",
       "type": "registry:ui"
+    },
+    {
+      "name": "resizable-panels",
+      "type": "registry:lib"
     },
     {
       "name": "responsive-overlay",

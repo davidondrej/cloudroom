@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { atom, useAtom, useSetAtom } from "jotai";
+import { atom, useAtom, useSetAtom, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
@@ -9,7 +9,10 @@ import {
   reasoningLevelSchema,
   type ReasoningLevel,
 } from "@cloudroom/domain";
-import { PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID } from "@cloudroom/client-core";
+import {
+  PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
+  type AppCreateThreadRequest,
+} from "@cloudroom/client-core";
 import type { SidebarBootstrapResponse } from "@cloudroom/server-contract";
 import { useCreateThread } from "@/hooks/mutations/thread-runtime-mutations";
 import {
@@ -27,7 +30,7 @@ import {
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import { antigravityCloudModels, antigravityLogin } from "@/lib/antigravity-cloud";
 import { fetchWithAppSurface } from "@/lib/app-surface";
-import { useRootComposeProjectId } from "@/lib/root-compose-selection";
+import { rootComposeProjectIdAtom } from "@/lib/root-compose-selection";
 import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
 import { sdk } from "@/lib/sdk";
 
@@ -244,7 +247,7 @@ export function useStartFirstAgent() {
   const queryClient = useQueryClient();
   const { localHostId } = useHostDaemon();
   const defaultProviderId = useSystemConfig().data?.generalSettings.defaultProviderId ?? null;
-  const [rootComposeProjectId] = useRootComposeProjectId();
+  const store = useStore();
   const navigate = useNavigate();
 
   return useCallback(
@@ -279,7 +282,22 @@ export function useStartFirstAgent() {
               : providerId === "acp-antigravity"
                 ? cloud?.selfHosted === true || agyStatus?.connected === true
                 : true;
+        // Local first: the prompt asks about "my projects and work on this device", and only an agent on this
+        // computer can always read it (a Cloud agent can't on Windows). Cloud is for when it isn't ready here.
+        const localIsReady =
+          localHostId !== null &&
+          (await sdk.system
+            .providerStates({ hostId: localHostId })
+            .then((states) =>
+              states.providers.some(
+                (provider) =>
+                  provider.providerId === providerId &&
+                  provider.status === "ready",
+              ),
+            )
+            .catch(() => false));
         let inCloud =
+          !localIsReady &&
           cloud?.ready === true &&
           cloud.cloudQueue === null &&
           cloud.cloudCapacity === null &&
@@ -288,15 +306,6 @@ export function useStartFirstAgent() {
           cloudCanRunHarness(providerId) &&
           cloudAuthOk &&
           !(cloudCatalogKnown(cloud) && !cloudHarness(cloud, providerId));
-
-        const localReady = async () =>
-          localHostId !== null &&
-          (await sdk.system.providerStates({ hostId: localHostId }))
-            .providers.some(
-              (provider) =>
-                provider.providerId === providerId &&
-                provider.status === "ready",
-            );
 
         let candidates = await resolveCandidates(queryClient, {
           providerId,
@@ -307,7 +316,7 @@ export function useStartFirstAgent() {
         });
         let picked = selectFirstAgentModel(providerId, candidates);
 
-        // Cloud requires a concrete model ID; if Cloud can't supply one, fall back to Local when ready.
+        // Cloud requires a concrete model ID; without one there is nowhere to run it (blocked, below).
         if (inCloud && !picked.model) {
           inCloud = false;
           candidates = await resolveCandidates(queryClient, {
@@ -320,13 +329,15 @@ export function useStartFirstAgent() {
           picked = selectFirstAgentModel(providerId, candidates);
         }
 
-        if (!inCloud && !(await localReady())) {
+        if (!inCloud && !localIsReady) {
           return reportFirstAgentStep("skipped", "blocked");
         }
 
         const sidebar = queryClient.getQueryData<SidebarBootstrapResponse>(
           sidebarNavigationQueryKey(),
         );
+        // Read now, not at render: setup picks the project and closes in the same tick.
+        const rootComposeProjectId = store.get(rootComposeProjectIdAtom);
         const matchedProject =
           rootComposeProjectId !== PERSONAL_PROJECT_ID
             ? sidebar?.projects.find(
@@ -353,32 +364,89 @@ export function useStartFirstAgent() {
       localHostId,
       navigate,
       queryClient,
-      rootComposeProjectId,
       setGroup,
       setLaunch,
+      store,
     ],
   );
 }
 
+/** The first agent's thread: always `origin: "setup"`, with the model and place picked when setup closed. */
+export function firstAgentThreadRequest(
+  launch: FirstAgentLaunch,
+): AppCreateThreadRequest {
+  const inCloud = launch.inCloud || launch.localHostId === null;
+  const environment =
+    inCloud || launch.localHostId === null
+      ? { type: "project-default" as const }
+      : launch.projectId === PERSONAL_PROJECT_ID
+        ? {
+            type: "host" as const,
+            hostId: launch.localHostId,
+            workspace: { type: "personal" as const },
+          }
+        : {
+            type: "provider" as const,
+            environmentProviderId: PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
+            machine: { type: "existing" as const, hostId: launch.localHostId },
+            inputs: null,
+          };
+  return {
+    origin: "setup",
+    projectId: launch.projectId,
+    providerId: launch.providerId,
+    ...(launch.model ? { model: launch.model } : {}),
+    ...(launch.reasoningLevel ? { reasoningLevel: launch.reasoningLevel } : {}),
+    input: [{ type: "text", text: FIRST_AGENT_PROMPT, mentions: [] }],
+    ...(inCloud
+      ? {
+          executionTarget: "cloud" as const,
+          requestId: launch.id,
+          permissionMode: "full" as const,
+          environment,
+        }
+      : { environment }),
+  };
+}
+
+/** The user pressed Send during the count-off. An untouched prompt is still the first agent: it returns that request,
+ *  so the prompt Cloudroom wrote never counts as one the user typed. An edited prompt is the user's own: null. */
+export function claimFirstAgentSubmit(
+  store: ReturnType<typeof useStore>,
+  submittedText: string,
+): { request: AppCreateThreadRequest; inCloud: boolean } | null {
+  const launch = store.get(firstAgentLaunchAtom);
+  if (launch === null) return null;
+  store.set(firstAgentLaunchAtom, null);
+  if (submittedText.trim() !== FIRST_AGENT_PROMPT) {
+    reportFirstAgentStep("skipped", "cancelled");
+    return null;
+  }
+  return { request: firstAgentThreadRequest(launch), inCloud: launch.inCloud };
+}
+
 /** Runs the short count-off on the new-thread screen and sends the prepared first-agent thread. */
 export function useFirstAgentCountdown({
-  isComposerSubmitting,
   promptText,
+  getPromptText,
   setPromptText,
   clearPromptIfUnchanged,
 }: {
-  isComposerSubmitting: boolean;
   promptText: string;
+  /** The box's text right now: `promptText` can lag an edit by a moment. */
+  getPromptText: () => string;
   setPromptText: (text: string) => void;
   clearPromptIfUnchanged: (expectedText: string) => void;
 }) {
   const [launch, setLaunch] = useAtom(firstAgentLaunchAtom);
+  const store = useStore();
   const [sending, setSending] = useState(false);
   const { mutateAsync: createThread } = useCreateThread();
   const navigate = useNavigate();
   const filledLaunchIdRef = useRef<string | null>(null);
   const sawFilledRef = useRef(false);
   const settledLaunchIdRef = useRef<string | null>(null);
+  const mountedRef = useRef(false);
 
   // Fill the composer with the first prompt once when a new count-off begins (never clobbering typed text).
   useEffect(() => {
@@ -402,13 +470,6 @@ export function useFirstAgentCountdown({
     }
   }, [launch, promptText, setLaunch, setPromptText]);
 
-  // If the user submits the composer themselves, yield cleanly without sending twice.
-  useEffect(() => {
-    if (!launch || !isComposerSubmitting || sending) return;
-    settledLaunchIdRef.current = launch.id;
-    setLaunch(null);
-  }, [isComposerSubmitting, launch, sending, setLaunch]);
-
   // If the user edits or clears the prefilled prompt, cancel the timer and keep their edits.
   useEffect(() => {
     if (!launch || sending) return;
@@ -426,51 +487,28 @@ export function useFirstAgentCountdown({
 
   const cancel = useCallback(() => {
     if (!launch || sending || settledLaunchIdRef.current === launch.id) return;
+    // Already settled somewhere else: the user pressed Send (claimFirstAgentSubmit).
+    if (store.get(firstAgentLaunchAtom)?.id !== launch.id) return;
     settledLaunchIdRef.current = launch.id;
     clearPromptIfUnchanged(FIRST_AGENT_PROMPT);
     setLaunch(null);
     reportFirstAgentStep("skipped", "cancelled");
-  }, [clearPromptIfUnchanged, launch, sending, setLaunch]);
+  }, [clearPromptIfUnchanged, launch, sending, setLaunch, store]);
 
   const sendNow = useCallback(() => {
     if (!launch || sending || settledLaunchIdRef.current === launch.id) return;
+    if (store.get(firstAgentLaunchAtom)?.id !== launch.id) return;
+    // An edit made a moment ago may not have reached `promptText` yet: never send over it.
+    if (getPromptText() !== FIRST_AGENT_PROMPT) return cancel();
     settledLaunchIdRef.current = launch.id;
     setSending(true);
     void (async () => {
-      const environment =
-        launch.inCloud || launch.localHostId === null
-          ? { type: "project-default" as const }
-          : launch.projectId === PERSONAL_PROJECT_ID
-            ? {
-                type: "host" as const,
-                hostId: launch.localHostId,
-                workspace: { type: "personal" as const },
-              }
-            : {
-                type: "provider" as const,
-                environmentProviderId: PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
-                machine: { type: "existing" as const, hostId: launch.localHostId },
-                inputs: null,
-              };
-      const thread = await createThread({
-        origin: "setup",
-        projectId: launch.projectId,
-        providerId: launch.providerId,
-        ...(launch.model ? { model: launch.model } : {}),
-        ...(launch.reasoningLevel ? { reasoningLevel: launch.reasoningLevel } : {}),
-        input: [{ type: "text", text: FIRST_AGENT_PROMPT, mentions: [] }],
-        ...(launch.inCloud || launch.localHostId === null
-          ? {
-              executionTarget: "cloud" as const,
-              requestId: launch.id,
-              permissionMode: "full" as const,
-              environment,
-            }
-          : { environment }),
-      });
+      const thread = await createThread(firstAgentThreadRequest(launch));
       clearPromptIfUnchanged(FIRST_AGENT_PROMPT);
       setLaunch(null);
       reportFirstAgentStep("done", launch.inCloud ? "cloud" : "local");
+      // Whoever left this screen meanwhile stays where they went; the thread is in the sidebar.
+      if (!mountedRef.current) return;
       void navigate(
         getThreadRoutePath({ projectId: thread.projectId, threadId: thread.id }),
       );
@@ -479,7 +517,17 @@ export function useFirstAgentCountdown({
       setLaunch(null);
       reportFirstAgentStep("skipped", "failed");
     });
-  }, [clearPromptIfUnchanged, createThread, launch, navigate, sending, setLaunch]);
+  }, [
+    cancel,
+    clearPromptIfUnchanged,
+    createThread,
+    getPromptText,
+    launch,
+    navigate,
+    sending,
+    setLaunch,
+    store,
+  ]);
 
   // Escape cancels the countdown cleanly.
   useEffect(() => {
@@ -495,9 +543,11 @@ export function useFirstAgentCountdown({
 
   // The count-off: one timer, then the prompt sends itself. The ring on the send button is CSS, timed to match.
   const sendNowRef = useRef(sendNow);
+  const cancelRef = useRef(cancel);
   useEffect(() => {
     sendNowRef.current = sendNow;
-  }, [sendNow]);
+    cancelRef.current = cancel;
+  }, [cancel, sendNow]);
   const launchId = launch?.id;
   useEffect(() => {
     if (launchId === undefined) return;
@@ -507,6 +557,18 @@ export function useFirstAgentCountdown({
     );
     return () => window.clearTimeout(timer);
   }, [launchId]);
+
+  // Leaving the new-thread screen ends the count-off, so it can't start again (and send) on a later visit.
+  // Checked a tick later: in development React unmounts and remounts once, which is not leaving.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.setTimeout(() => {
+        if (!mountedRef.current) cancelRef.current();
+      }, 0);
+    };
+  }, []);
 
   return { launch, sending };
 }

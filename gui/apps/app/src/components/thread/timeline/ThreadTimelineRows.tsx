@@ -82,6 +82,7 @@ import type { MessageProseSelection } from "./SelectableMessageProse.js";
 import { TimelineReasoningDetail } from "./TimelineReasoningDetail.js";
 import { ComputerUseChapterRow } from "./ComputerUseChapterRow.js";
 import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
+import { GoogleVerifyRow, isGoogleVerifyRow } from "./GoogleVerifyRow.js";
 import {
   MissingProviderCliRow,
   missingProviderCli,
@@ -92,6 +93,7 @@ import {
   PlanLimitRow,
   PlanLimitSwitchedRow,
 } from "./PlanLimitRow.js";
+import { OutageRow } from "./OutageRow.js";
 import { isBackgroundCommandTaskType } from "@cloudroom/domain";
 import { BackgroundCommandBubble } from "./BackgroundCommandBubble.js";
 import { LoopRunMarker, loopRun } from "./LoopRunMarker.js";
@@ -1672,6 +1674,16 @@ function TimelineRowView({
   ) {
     return <BackgroundCommandBubble row={row} />;
   }
+  if (errorRow?.outage) {
+    return (
+      <OutageRow
+        threadId={row.threadId}
+        title={errorRow.title}
+        detail={errorRow.detail}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
   const cloudLogin = cloudLoginRowProvider(row);
   if (cloudLogin) {
     return (
@@ -1713,6 +1725,15 @@ function TimelineRowView({
         rowAt={row.createdAt}
         refusal={errorRow.refusal}
         detail={errorRow.detail ?? (errorRow.refusal ? null : errorRow.title)}
+        className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
+      />
+    );
+  }
+  if (isGoogleVerifyRow(row)) {
+    return (
+      <GoogleVerifyRow
+        row={row}
+        latest={row.id === latestAuthFailureRowId}
         className={timelineRowHorizontalPaddingClassName(horizontalPadding)}
       />
     );

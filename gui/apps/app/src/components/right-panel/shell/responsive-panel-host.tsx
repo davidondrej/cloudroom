@@ -14,7 +14,7 @@ import {
   Panel,
   PanelGroup,
   type ImperativePanelGroupHandle,
-} from "react-resizable-panels";
+} from "@cloudroom/shared-ui/lib/resizable-panels";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { useResponsiveDrawerRealization } from "@cloudroom/shared-ui/responsive-overlay";

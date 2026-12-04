@@ -1,5 +1,5 @@
 import { GripVertical } from "../../components/ui/lucide-icons";
-import * as ResizablePrimitive from "react-resizable-panels";
+import * as ResizablePrimitive from "../../lib/resizable-panels";
 
 import { cn } from "../../lib/utils";
 

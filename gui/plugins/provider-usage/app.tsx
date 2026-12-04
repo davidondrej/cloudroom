@@ -629,7 +629,7 @@ const ACCOUNT_AGENTS = new Set([
   "acp-antigravity",
 ]);
 
-/** A quiet grey "+" at the end of an agent's row: opens the Accounts page on that agent. */
+/** A quiet grey "+" at the end of an agent's row that pops on hover: opens the Accounts page on that agent. */
 function AddAccountButton({
   providerId,
   name,
@@ -644,9 +644,9 @@ function AddAccountButton({
       href={`/settings/plugins/accounts?agent=${encodeURIComponent(providerId)}`}
       title={label}
       aria-label={label}
-      className="flex size-[18px] shrink-0 items-center justify-center rounded-[4px] bg-sidebar-accent text-muted-foreground no-underline hover:text-sidebar-foreground"
+      className="group flex size-[18px] shrink-0 items-center justify-center rounded-[4px] bg-sidebar-accent text-muted-foreground no-underline transition-colors duration-150 hover:bg-foreground/15 hover:text-sidebar-foreground"
     >
-      <Icon name="Plus" aria-hidden="true" className="size-3" />
+      <Icon name="Plus" aria-hidden="true" className="size-3 transition-transform duration-[350ms] ease-[cubic-bezier(0.34,1.9,0.64,1)] group-hover:scale-125 motion-reduce:transition-none" />
     </UrlLink>
   );
 }

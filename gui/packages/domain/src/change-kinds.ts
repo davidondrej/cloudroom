@@ -204,6 +204,8 @@ export const threadStatusChangeMetadataSchema = z
     activity: threadActivityStateSchema,
     latestAttentionAt: z.number(),
     updatedAt: z.number(),
+    /** The thread that sent the latest turn's message, or null for a person. Missing from older servers. */
+    lastSenderThreadId: z.string().nullable().optional(),
   })
   .strict();
 export type ThreadStatusChangeMetadata = z.infer<

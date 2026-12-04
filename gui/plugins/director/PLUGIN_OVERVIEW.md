@@ -4,6 +4,8 @@ The Director keeps your other agents moving. It is a normal thread that wakes on
 
 - A **Director** row at the top of the sidebar, above Pinned. It opens the Director's thread. Hover it for three dots that open its settings.
 - A message the Director sent shows in that thread as one row in its color, with its icon and name. Click the name to open the Director.
+- When the Director sent the latest message in a thread, that thread's unread dot is in the Director's color, not gray.
+- A thread the Director started shows the Director's icon, in its color, beside the thread's own icon in the sidebar, like the loop mark.
 - A quiet **Agent / Logs** switch in the Director's header to view a persistent structured log of every thread the Director checked, unblocked, retried, or left for you—and why (`room-cli director logs`).
 - An automatic ping you turn on yourself, once an hour by default. Each ping wakes the Director with stopped threads in your focus so it picks up to 5 to act on (configurable, 1–20; 1 at a time while learning).
 - No model turn when nothing in focus has changed.

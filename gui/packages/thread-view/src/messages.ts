@@ -68,6 +68,33 @@ export function isPlanLimitReply(text: string): boolean {
   return /^\s*⚠?\s*(?:Individual|Third-party) quota reached\b/u.test(text);
 }
 
+export const OUTAGE_TITLE = "Google is having an outage";
+/** One line per retry: "⚠ API error (attempt 1): UNAVAILABLE (code 503): No capacity available for model gemini-4-neon-xhigh on the server". */
+const NO_CAPACITY_LINE_RE =
+  /^\s*⚠?\s*API error \(attempt \d+\): UNAVAILABLE \(code 503\): No capacity available for model (\S+) on the server\s*$/u;
+
+/** Antigravity's CLI prints Google's "no capacity" retries as reply text. Returns the model's name and the reply without them. */
+export function splitNoCapacityReply(
+  text: string,
+): { model: string; rest: string } | null {
+  let model: string | null = null;
+  const rest: string[] = [];
+  for (const line of text.split("\n")) {
+    const id = NO_CAPACITY_LINE_RE.exec(line)?.[1];
+    if (id) model = id;
+    else rest.push(line);
+  }
+  if (model === null) return null;
+  // "gemini-4-neon-xhigh" → "Gemini 4 Neon", "claude-sonnet-5-5" → "Claude Sonnet 5.5".
+  const words: string[] = [];
+  for (const part of model.replace(/-(?:minimal|low|medium|high|xhigh|max)$/u, "").split("-")) {
+    const prev = words.at(-1);
+    if (/^\d+$/u.test(part) && prev && /^[\d.]+$/u.test(prev)) words[words.length - 1] = `${prev}.${part}`;
+    else words.push(capitalize(part));
+  }
+  return { model: words.join(" "), rest: rest.join("\n").trim() };
+}
+
 const CORE_PLAN_LIMIT = "plan limit (not Cloudroom's).";
 /** How Core's error for Antigravity's quota notice starts (core/src/runtime/antigravity.rs `QUOTA_USED_UP`, #2598). */
 export const ANTIGRAVITY_QUOTA_USED_UP =

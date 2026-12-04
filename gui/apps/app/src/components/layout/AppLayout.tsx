@@ -135,7 +135,7 @@ import { wsManager } from "@/lib/ws";
 import { isPhoneRelay } from "@/cloud/cloud-mode";
 import { appToast } from "@/components/ui/app-toast";
 import { splitLayoutAtom } from "@/lib/split-layout/atoms";
-import { findPaneByThread } from "@/lib/split-layout";
+import { countPanes, findPaneByThread } from "@/lib/split-layout";
 import { applyThreadOpenToLayout } from "@/views/thread-detail/splitThreadNavigation";
 import { useAppSettingsRouteMemory } from "@/hooks/useAppSettingsRouteMemory";
 import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
@@ -266,7 +266,7 @@ function TopBanners({
 }
 
 // Plugins and Skills sit outside the main view, like Settings.
-const ADDON_ROUTE_PATTERN = /^\/(plugins|skills)(?=[/?#]|$)/;
+const ADDON_ROUTE_PATTERN = /^\/(plugins|skills)(?=[/?#]|$)/i;
 
 // With the sidebar closed, Settings, Plugins, and Skills keep a one-click way back to the main view.
 function BackToAppChip({ to, className }: { to: string; className: string }) {
@@ -277,7 +277,7 @@ function BackToAppChip({ to, className }: { to: string; className: string }) {
       data-testid="back-to-app-chip"
       aria-keyshortcuts={shortcut?.ariaKeyshortcuts}
       className={cn(
-        "group inline-flex h-9 items-center gap-2 rounded-full bg-primary pr-4 pl-3 text-[13px] font-semibold whitespace-nowrap text-primary-foreground shadow-[0_6px_20px_rgba(0,0,0,0.45)] transition-[filter] hover:brightness-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+        "group inline-flex h-9 items-center gap-2 rounded-full bg-primary pr-4 pl-3 text-[13px] font-semibold whitespace-nowrap text-primary-foreground shadow-[0_6px_20px_rgba(0,0,0,0.45)] transition-[filter] select-none hover:brightness-110 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background focus-visible:outline-none",
         MACOS_APP_REGION_NO_DRAG_CLASS,
         className,
       )}
@@ -285,7 +285,10 @@ function BackToAppChip({ to, className }: { to: string; className: string }) {
       <Icon name="ArrowLeft" className="size-4" />
       <span>Back to app</span>
       {shortcut ? (
-        <span className="-ml-2 max-w-0 overflow-hidden opacity-0 transition-[max-width,margin,opacity] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)] group-hover:ml-0 group-hover:max-w-12 group-hover:opacity-100 group-focus-visible:ml-0 group-focus-visible:max-w-12 group-focus-visible:opacity-100 motion-reduce:transition-none">
+        <span
+          aria-hidden="true"
+          className="-ml-2 max-w-0 overflow-hidden opacity-0 transition-[max-width,margin,opacity] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)] group-hover:ml-0 group-hover:max-w-40 group-hover:opacity-100 group-focus-visible:ml-0 group-focus-visible:max-w-40 group-focus-visible:opacity-100 motion-reduce:transition-none"
+        >
           <span className="block rounded-full bg-black/15 px-1.5 py-0.5 text-[10px] leading-none">
             {shortcut.label === "Escape" ? "Esc" : shortcut.label}
           </span>
@@ -297,12 +300,14 @@ function BackToAppChip({ to, className }: { to: string; className: string }) {
 
 interface SidebarTriggerOverlayProps {
   backToAppRoutePath: string | null;
+  chipInTopBar: boolean;
   reserveMacosTrafficLights: boolean;
   usesDesktopChrome: boolean;
 }
 
 function SidebarTriggerOverlay({
   backToAppRoutePath,
+  chipInTopBar,
   reserveMacosTrafficLights,
   usesDesktopChrome,
 }: SidebarTriggerOverlayProps) {
@@ -310,6 +315,14 @@ function SidebarTriggerOverlay({
   const isSidebarShowing = useIsSidebarShowing();
   const showBackChip =
     backToAppRoutePath !== null && !isSidebarShowing && !isCompactViewport;
+  // In the top bar the chip sits right of the controls; otherwise it sits under them.
+  const backChip = (gutterClass: string) =>
+    showBackChip ? (
+      <BackToAppChip
+        to={backToAppRoutePath}
+        className={chipInTopBar ? "absolute left-full ml-2" : gutterClass}
+      />
+    ) : null;
   const closeOnMobile = useCloseMobileSidebar();
   const shortcut = useAppCommandShortcut("sidebar.toggle");
   // While the floating card shows, the toggle rides its top row: move with the card's 8px inset.
@@ -359,13 +372,8 @@ function SidebarTriggerOverlay({
             shortcut={shortcut}
             className="absolute left-full ml-1"
           />
+          {backChip("absolute top-full left-0 mt-[15px]")}
         </div>
-        {showBackChip ? (
-          <BackToAppChip
-            to={backToAppRoutePath}
-            className="absolute top-[calc(var(--room-app-chrome-row-height)+10px)] left-[7px]"
-          />
-        ) : null}
       </div>
     );
   }
@@ -393,12 +401,7 @@ function SidebarTriggerOverlay({
             MACOS_CHROME_CONTROL_AXIS_CLASS,
           )}
         />
-        {showBackChip ? (
-          <BackToAppChip
-            to={backToAppRoutePath}
-            className="absolute top-full left-[12px] mt-2.5"
-          />
-        ) : null}
+        {backChip("absolute top-full left-[12px] mt-2.5")}
       </div>
     );
   }
@@ -422,12 +425,7 @@ function SidebarTriggerOverlay({
         shortcut={shortcut}
         className="absolute left-full ml-1"
       />
-      {showBackChip ? (
-        <BackToAppChip
-          to={backToAppRoutePath}
-          className="absolute top-full left-[12px] mt-2.5"
-        />
-      ) : null}
+      {backChip("absolute top-full left-[12px] mt-2.5")}
     </div>
   );
 }
@@ -676,24 +674,36 @@ export function AppLayout({ children }: AppLayoutProps) {
   const navPanelChrome = usePluginNavPanelChrome();
   const isGlobalSettingsView =
     matchPath(`${SETTINGS_ROUTE_PATH}/*`, location.pathname) !== null;
-  const isAddonPage = ADDON_ROUTE_PATTERN.test(location.pathname);
-  // The last thread or home page, so "Back to app" never lands on another Plugin or Skills page.
-  const [lastMainRoutePath, setLastMainRoutePath] = useState(
-    getRootComposeRoutePath,
-  );
-  const isMainPage = !isGlobalSettingsView && !isAddonPage;
-  if (isMainPage && lastMainRoutePath !== appRoutePath) {
-    setLastMainRoutePath(appRoutePath);
-  }
-  const backToAppRoutePath = isMainPage
-    ? null
-    : isGlobalSettingsView && !ADDON_ROUTE_PATTERN.test(appRoutePath)
-      ? appRoutePath
-      : lastMainRoutePath;
   const pluginPanelMatch = matchPath(
     PLUGIN_PANEL_ROUTE_PATH,
     location.pathname,
   );
+  // The last thread or home page, so "Back to app" never lands on a Plugin, Skills, or redirect page.
+  const [lastMainRoutePath, setLastMainRoutePath] = useState(
+    getRootComposeRoutePath,
+  );
+  if ((isRootView || isThreadView) && lastMainRoutePath !== appRoutePath) {
+    setLastMainRoutePath(appRoutePath);
+  }
+  const splitLayout = useAtomValue(splitLayoutAtom);
+  // A plugin pane inside a split is part of the main view.
+  const isSplitPluginPane =
+    pluginPanelMatch !== null &&
+    splitLayout !== null &&
+    countPanes(splitLayout.root) > 1;
+  const isAddonPage =
+    ADDON_ROUTE_PATTERN.test(location.pathname) && !isSplitPluginPane;
+  const backToAppRoutePath =
+    !isGlobalSettingsView && !isAddonPage
+      ? null
+      : isGlobalSettingsView && !ADDON_ROUTE_PATTERN.test(appRoutePath)
+        ? appRoutePath
+        : lastMainRoutePath;
+  // Full-width plugin pages put the chip in the top bar, so it never covers page content.
+  const backChipInTopBar =
+    backToAppRoutePath !== null &&
+    pluginPanelMatch !== null &&
+    !isCompactViewport;
   const pluginPanelEntry = pluginPanelMatch
     ? navPanelChrome.find(
         (candidate) =>
@@ -999,7 +1009,11 @@ export function AppLayout({ children }: AppLayoutProps) {
                 <div
                   ref={contentShellRef}
                   data-testid="app-layout-content-shell"
-                  className="relative flex h-full min-h-0 min-w-0 w-full flex-col pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[var(--room-safe-area-bottom,env(safe-area-inset-bottom))] pl-[env(safe-area-inset-left)]"
+                  className={cn(
+                    "relative flex h-full min-h-0 min-w-0 w-full flex-col pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pb-[var(--room-safe-area-bottom,env(safe-area-inset-bottom))] pl-[env(safe-area-inset-left)]",
+                    // Page headers read this to leave room for the chip.
+                    backChipInTopBar && "[--room-back-chip-w:136px]",
+                  )}
                 >
                   {showHeader ? (
                     <AppHeader
@@ -1040,6 +1054,7 @@ export function AppLayout({ children }: AppLayoutProps) {
               </SidebarInset>
               <SidebarTriggerOverlay
                 backToAppRoutePath={backToAppRoutePath}
+                chipInTopBar={backChipInTopBar}
                 reserveMacosTrafficLights={reserveMacosTrafficLights}
                 usesDesktopChrome={usesDesktopChrome}
               />

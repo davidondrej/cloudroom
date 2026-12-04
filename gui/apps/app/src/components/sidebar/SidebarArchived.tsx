@@ -12,8 +12,6 @@ import { getThreadRoutePath } from "@/lib/route-paths";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { showSidebarArchivedAtom } from "./sidebarCollapsedAtoms";
 
-const LINE_CLASS = "h-px min-w-0 flex-1 bg-sidebar-border/25";
-
 function age(timestamp: number): string {
   const minutes = Math.max(1, Math.floor((Date.now() - timestamp) / 60_000));
   if (minutes < 60) return `${minutes}m`;
@@ -82,7 +80,10 @@ export function SidebarArchived({
         }}
         className="group/archived -my-1 flex h-5 w-full shrink-0 cursor-pointer items-center gap-2 rounded-sm outline-none ring-sidebar-ring focus-visible:ring-2"
       >
-        <span aria-hidden="true" className={LINE_CLASS} />
+        <span
+          aria-hidden="true"
+          className="room-sidebar-hairline-start min-w-0 flex-1"
+        />
         <span
           className={cn(
             "text-[11px] leading-none transition-colors",
@@ -93,7 +94,10 @@ export function SidebarArchived({
         >
           Archived
         </span>
-        <span aria-hidden="true" className={LINE_CLASS} />
+        <span
+          aria-hidden="true"
+          className="room-sidebar-hairline-end min-w-0 flex-1"
+        />
       </button>
       {/* 40% of the window, less when it is short: the footer shrinks this list before the threads above it. */}
       <div

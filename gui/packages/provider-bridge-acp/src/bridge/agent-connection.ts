@@ -51,6 +51,7 @@ export interface AcpAgentConnection {
   /** `tree` also ends the agent's descendants on Windows, where SIGTERM reaches only the root. */
   kill(options?: { tree?: boolean; descendants?: boolean }): Promise<void>;
   readonly exited: boolean;
+  readonly pid?: number | undefined;
 }
 
 export class AcpAgentExitedError extends Error {
@@ -338,6 +339,7 @@ export function createAcpAgentConnection(
   });
 
   return {
+    pid: child.pid,
     get exited() {
       return stopping || exited;
     },

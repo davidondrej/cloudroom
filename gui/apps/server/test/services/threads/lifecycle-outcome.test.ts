@@ -207,6 +207,7 @@ describe("applyLoggedThreadLifecycleEvent", () => {
           activity: NO_ACTIVITY,
           latestAttentionAt: row?.latestAttentionAt,
           updatedAt: row?.updatedAt,
+          lastSenderThreadId: null,
         },
       },
       changes: ["status-changed"],

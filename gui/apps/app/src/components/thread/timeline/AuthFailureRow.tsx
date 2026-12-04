@@ -27,6 +27,7 @@ import {
   usePlanLimitAccounts,
   type PlanLimitAccount,
 } from "./plan-limit-accounts";
+import { isGoogleVerifyRow } from "./GoogleVerifyRow";
 import { MenuRow, SplitButton } from "./PlanLimitRow";
 
 /** The latest auth-failure error row at the tail of a stopped thread. */
@@ -63,7 +64,7 @@ export function findLatestAuthFailureRowId(
       candidates = last.children;
       continue;
     }
-    return last && isAuthFailureRow(last) ? last.id : null;
+    return last && (isAuthFailureRow(last) || isGoogleVerifyRow(last)) ? last.id : null;
   }
 }
 

@@ -899,6 +899,34 @@ impl Manager {
         }
     }
 
+    /// Whether `session_id` is running an unattended loop turn, or belongs to a loop session that has never
+    /// received an interactive app prompt.
+    pub(crate) fn unattended_loop(&self, session_id: &str) -> bool {
+        let local = self.local.lock().unwrap();
+        let mut current = Some(session_id);
+        for _ in 0..8 {
+            let Some(id) = current else { return false };
+            let Some(session) = local.sessions.get(id) else {
+                return false;
+            };
+            if session
+                .current_request
+                .as_deref()
+                .is_some_and(tokens::loop_run)
+            {
+                return true;
+            }
+            if session.current_request.as_deref().is_some_and(user_request) {
+                return false;
+            }
+            if id.starts_with("cr_auto_") && session.last_app_prompt.is_none() {
+                return true;
+            }
+            current = session.parent_session.as_deref();
+        }
+        false
+    }
+
     /// Teleport to Local holds session `id` for `request` (#237): until `release`, a close, or FREEZE_MS without a
     /// renewal, every other client's change gets MOVING. The same request renews it; another is refused.
     pub fn freeze(&self, id: &str, request: &str, release: bool) -> Result<Value> {

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { useAtomValue, useSetAtom } from "jotai";
-import type { ImperativePanelHandle } from "react-resizable-panels";
+import type { ImperativePanelHandle } from "@cloudroom/shared-ui/lib/resizable-panels";
 import {
   secondaryPanelWidthPercentAtom,
   threadSecondaryPanelResizingAtom,

@@ -189,6 +189,14 @@ describe("public registry HTML parsing", () => {
     });
   });
 
+  it("stays fast when no SKILL.md follows repeated summary markers", () => {
+    const html = "Summary</div>".repeat(64_000);
+    const started = performance.now();
+
+    expect(parsePublicDetail(html)).toEqual({ topic: null, summary: null });
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it("converts the rendered SKILL.md preview into markdown", () => {
     const html = [
       "<span>SKILL.md</span></div>",

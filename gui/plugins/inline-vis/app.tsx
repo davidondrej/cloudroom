@@ -13,76 +13,34 @@ import {
   useRoomNavigate,
   useRpc,
   type PluginMessageDirectiveProps,
-  type MarkdownProps,
+  type StandardSchemaV1InferOutput,
 } from "@cloudroom/plugin-sdk/app";
 import type { inlineVisRpcContract } from "./server.js";
 
-type PreviewSource = "workspace" | "thread-storage";
-
-const PREVIEW_SOURCE_CONFIG = {
-  workspace: { route: "worktree/files", opensWorkspace: true },
-  "thread-storage": {
-    route: "thread-storage/files",
-    opensWorkspace: false,
-  },
-} as const satisfies Record<
-  PreviewSource,
-  { route: string; opensWorkspace: boolean }
+type PreviewData = StandardSchemaV1InferOutput<
+  typeof inlineVisRpcContract.preparePreview.output
 >;
-
-type LoadState =
-  | { status: "missing-file" }
-  | { status: "invalid-height"; message: string }
-  | { status: "loading"; file: string }
-  | {
-      status: "ready";
-      kind: "html";
-      file: string;
-      source: PreviewSource;
-      content: string;
-    }
-  | {
-      status: "ready";
-      kind: "markdown";
-      file: string;
-      source: PreviewSource;
-      content: string;
-      document: NonNullable<MarkdownProps["experimental_document"]>;
-    }
-  | { status: "error"; file: string; message: string };
+type PreviewSource = PreviewData["source"];
+type PreviewState =
+  | { status: "loading" }
+  | { status: "ready"; preview: PreviewData }
+  | { status: "error"; message: string };
+type ParsedHeight =
+  | { ok: true; px: number; capped: boolean }
+  | { ok: false; error: string };
 
 const DEFAULT_HEIGHT_PX = 224;
 const MIN_HEIGHT_PX = 120;
 const MAX_HEIGHT_PX = 2_000;
 const MIN_FRAME_HEIGHT_PX = 24;
+const MAX_CACHED_HEIGHTS = 200;
 
-const THEME_TOKENS = [
-  "background",
-  "foreground",
-  "card",
-  "muted",
-  "muted-foreground",
-  "subtle-foreground",
-  "border",
-  "primary",
-  "primary-foreground",
-  "accent",
-  "ring",
-  "success",
-  "success-foreground",
-  "warning",
-  "warning-text",
-  "destructive",
-  "destructive-text",
-  "attention",
-  "surface-recessed",
-  "surface-raised",
-  "surface-selected",
-  "surface-destructive",
-  "surface-attention",
-  "radius",
-  "font-mono",
-];
+const THEME_TOKENS = (
+  "background foreground card muted muted-foreground subtle-foreground border " +
+  "primary primary-foreground accent ring success success-foreground warning " +
+  "warning-text destructive destructive-text attention surface-recessed " +
+  "surface-raised surface-selected surface-destructive surface-attention radius font-mono"
+).split(" ");
 
 const CHART_COLORS = {
   dark: [
@@ -101,7 +59,7 @@ const CHART_COLORS = {
     "oklch(0.55 0.1 190)",
     "oklch(0.55 0.18 15)",
   ],
-};
+} as const;
 
 const FRAME_BASE_CSS =
   "html{background:transparent;color:var(--foreground);font-family:var(--font-sans);font-size:var(--font-size);line-height:var(--line-height);-webkit-font-smoothing:antialiased;scrollbar-width:none}" +
@@ -112,12 +70,13 @@ const FRAME_SCRIPT = `(() => {
   let height = 0;
   addEventListener("message", (event) => {
     const data = event.data;
-    if (event.source === parent && data?.type === "inline-vis:theme" && typeof data.css === "string") theme.textContent = data.css;
+    if (event.source === parent && data?.type === "inline-vis:theme" && typeof data.css === "string" && theme) theme.textContent = data.css;
   });
   addEventListener("click", (event) => {
     const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
     if (!link || event.defaultPrevented) return;
     const href = link.getAttribute("href");
+    if (href === null) return;
     if (href.startsWith("#")) {
       event.preventDefault();
       document.getElementById(href.slice(1))?.scrollIntoView();
@@ -132,7 +91,7 @@ const FRAME_SCRIPT = `(() => {
   const report = () => {
     const root = document.documentElement;
     const next = Math.ceil(root.scrollHeight > root.clientHeight ? root.scrollHeight : root.getBoundingClientRect().height);
-    if (next === height) return;
+    if (next <= 0 || next === height) return;
     height = next;
     parent.postMessage({ type: "inline-vis:size", height }, "*");
   };
@@ -142,8 +101,13 @@ const FRAME_SCRIPT = `(() => {
 
 const measuredHeights = new Map<string, number>();
 
-function encodePathSegments(file: string): string {
-  return file.split("/").map(encodeURIComponent).join("/");
+function rememberHeight(key: string, height: number): void {
+  measuredHeights.delete(key);
+  measuredHeights.set(key, height);
+  if (measuredHeights.size > MAX_CACHED_HEIGHTS) {
+    const oldest = measuredHeights.keys().next().value;
+    if (oldest !== undefined) measuredHeights.delete(oldest);
+  }
 }
 
 function buildPreviewUrl(
@@ -151,28 +115,49 @@ function buildPreviewUrl(
   file: string,
   source: PreviewSource,
 ): string {
-  const route = PREVIEW_SOURCE_CONFIG[source].route;
-  return `/api/v1/threads/${encodeURIComponent(threadId)}/${route}/${encodePathSegments(file)}`;
+  const route =
+    source === "workspace" ? "worktree/files" : "thread-storage/files";
+  const encodedFile = file.split("/").map(encodeURIComponent).join("/");
+  return `/api/v1/threads/${encodeURIComponent(threadId)}/${route}/${encodedFile}`;
 }
 
-function parsePreviewHeight(value: string | undefined): number | null {
-  const normalized = value?.trim() ?? "";
-  if (normalized.length === 0) return DEFAULT_HEIGHT_PX;
-  if (!/^\d+$/.test(normalized)) return null;
-  const height = Number(normalized);
-  return Number.isSafeInteger(height) &&
-    height >= MIN_HEIGHT_PX &&
-    height <= MAX_HEIGHT_PX
-    ? height
-    : null;
+function parseDirectiveHeight(raw: string | undefined): ParsedHeight {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return { ok: true, px: DEFAULT_HEIGHT_PX, capped: false };
+  if (/^\d+$/.test(trimmed)) {
+    const px = Number(trimmed);
+    if (
+      Number.isSafeInteger(px) &&
+      px >= MIN_HEIGHT_PX &&
+      px <= MAX_HEIGHT_PX
+    ) {
+      return { ok: true, px, capped: true };
+    }
+  }
+  return {
+    ok: false,
+    error: `inline-vis height must be a whole number from ${MIN_HEIGHT_PX} to ${MAX_HEIGHT_PX} pixels.`,
+  };
 }
 
-function isHtmlFile(file: string): boolean {
-  return /\.html?$/i.test(file);
+function frameHeight(contentHeight: number, maxHeight: number | null): number {
+  return Math.min(
+    maxHeight ?? MAX_HEIGHT_PX,
+    Math.max(MIN_FRAME_HEIGHT_PX, Math.ceil(contentHeight)),
+  );
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
+function isHttpUrl(raw: string): boolean {
+  try {
+    const { protocol } = new URL(raw);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeCssValue(raw: string): string {
+  return raw.trim().replace(/[;{}<>]/g, "");
 }
 
 function frameThemeCss(element: Element): string {
@@ -181,10 +166,7 @@ function frameThemeCss(element: Element): string {
     ? "dark"
     : "light";
   const value = (name: string) =>
-    style
-      .getPropertyValue(name)
-      .trim()
-      .replace(/[;{}<>]/g, "");
+    sanitizeCssValue(style.getPropertyValue(name));
   const sans = value("--font-sans").replace(/,?\s*sans-serif$/, "");
   const variables = [
     ...THEME_TOKENS.map((name) => `--${name}:${value(`--${name}`)}`),
@@ -192,8 +174,8 @@ function frameThemeCss(element: Element): string {
       (color, index) => `--chart-${index + 1}:${color}`,
     ),
     `--font-sans:${sans ? `${sans}, ` : ""}-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif`,
-    `--font-size:${style.fontSize}`,
-    `--line-height:${style.lineHeight}`,
+    `--font-size:${sanitizeCssValue(style.fontSize)}`,
+    `--line-height:${sanitizeCssValue(style.lineHeight)}`,
   ];
   return `:root{color-scheme:${scheme};${variables.join(";")}}${FRAME_BASE_CSS}`;
 }
@@ -203,28 +185,74 @@ function buildFrameDocument(
   baseUrl: string,
   themeCss: string,
 ): string {
-  const base = baseUrl.replace(/"/g, "%22");
+  const base = baseUrl.replaceAll('"', "%22");
   return `<!doctype html><base href="${base}"><style id="inline-vis-theme">${themeCss}</style><script>${FRAME_SCRIPT}</script>${html}`;
 }
 
-function PreviewCard({
-  file,
-  action,
+function usePreview(
+  threadId: string,
+  file: string,
+  sourceAttr: string | undefined,
+  enabled: boolean,
+): PreviewState {
+  const rpc = useRpc<typeof inlineVisRpcContract>();
+  const requestKey = `${threadId}\0${sourceAttr === undefined ? "" : `=${sourceAttr}`}\0${file}`;
+  const [settled, setSettled] = useState<
+    ({ key: string } & Exclude<PreviewState, { status: "loading" }>) | null
+  >(null);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const preview = await rpc.call("preparePreview", {
+          threadId,
+          file,
+          ...(sourceAttr === undefined ? {} : { source: sourceAttr }),
+        });
+        if (!cancelled) {
+          setSettled({ key: requestKey, status: "ready", preview });
+        }
+      } catch (error: unknown) {
+        if (!cancelled) {
+          setSettled({
+            key: requestKey,
+            status: "error",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, file, requestKey, rpc, sourceAttr, threadId]);
+
+  return settled?.key === requestKey ? settled : { status: "loading" };
+}
+
+function DirectiveNotice({
+  tone = "muted",
+  title,
   children,
 }: {
-  file: string;
-  action: ReactNode;
+  tone?: "muted" | "error";
+  title: string;
   children: ReactNode;
 }) {
+  const toneClasses =
+    tone === "error"
+      ? "border-destructive/40 bg-destructive/10 text-destructive"
+      : "border-border bg-muted text-muted-foreground";
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-border bg-background">
-      <div className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-xs text-muted-foreground">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="shrink-0 font-semibold">inline-vis</span>
-          <span className="truncate opacity-70">{file}</span>
-        </div>
-        {action}
-      </div>
+    <div
+      role="alert"
+      title={title}
+      className={`my-2 rounded-md border px-3 py-2 text-sm ${toneClasses}`}
+    >
       {children}
     </div>
   );
@@ -252,10 +280,26 @@ function OpenInSidebarButton({
   );
 }
 
-function frameHeight(contentHeight: number, maxHeight: number | null) {
-  return Math.min(
-    maxHeight ?? MAX_HEIGHT_PX,
-    Math.max(MIN_FRAME_HEIGHT_PX, Math.ceil(contentHeight)),
+function PreviewCard({
+  file,
+  action,
+  children,
+}: {
+  file: string;
+  action: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="my-2 overflow-hidden rounded-lg border border-border bg-background">
+      <div className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-xs text-muted-foreground">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="shrink-0 font-semibold">inline-vis</span>
+          <span className="truncate opacity-70">{file}</span>
+        </div>
+        {action}
+      </div>
+      {children}
+    </div>
   );
 }
 
@@ -280,14 +324,16 @@ function HtmlFrame({
   const boxRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
   const [srcDoc, setSrcDoc] = useState<string | null>(null);
-  const [contentHeight, setContentHeight] = useState(initialHeight);
+  const [contentHeight, setContentHeight] = useState<number | null>(null);
 
   useLayoutEffect(() => {
+    const box = boxRef.current;
+    if (!box) return;
     setSrcDoc(
       buildFrameDocument(
         content,
         new URL(url, window.location.href).href,
-        frameThemeCss(boxRef.current!),
+        frameThemeCss(box),
       ),
     );
   }, [content, url]);
@@ -297,23 +343,28 @@ function HtmlFrame({
       const frame = frameRef.current;
       if (!frame || event.source !== frame.contentWindow) return;
       const data: unknown = event.data;
-      if (!isRecord(data)) return;
+      if (typeof data !== "object" || data === null) return;
+      const msg = data as Record<string, unknown>;
+
       if (
-        data.type === "inline-vis:size" &&
-        typeof data.height === "number" &&
-        Number.isFinite(data.height)
+        msg.type === "inline-vis:size" &&
+        typeof msg.height === "number" &&
+        Number.isFinite(msg.height) &&
+        msg.height > 0
       ) {
-        measuredHeights.set(heightKey, data.height);
-        setContentHeight(data.height);
+        rememberHeight(heightKey, msg.height);
+        setContentHeight(msg.height);
       } else if (
-        data.type === "inline-vis:open" &&
-        typeof data.url === "string" &&
+        msg.type === "inline-vis:open" &&
+        typeof msg.url === "string" &&
+        isHttpUrl(msg.url) &&
         document.activeElement === frame &&
         navigator.userActivation?.isActive !== false
       ) {
-        navigate.openUrl(data.url);
+        navigate.openUrl(msg.url);
       }
     };
+
     const themeObserver = new MutationObserver(() => {
       const box = boxRef.current;
       if (!box) return;
@@ -322,6 +373,7 @@ function HtmlFrame({
         "*",
       );
     });
+
     window.addEventListener("message", onMessage);
     themeObserver.observe(document.documentElement, {
       attributes: true,
@@ -337,9 +389,11 @@ function HtmlFrame({
     <div
       ref={boxRef}
       className="group relative my-4"
-      style={{ height: frameHeight(contentHeight, maxHeight) }}
+      style={{
+        height: frameHeight(contentHeight ?? initialHeight, maxHeight),
+      }}
     >
-      {srcDoc === null ? null : (
+      {srcDoc !== null && (
         <iframe
           ref={frameRef}
           title={`inline-vis: ${file}`}
@@ -348,7 +402,7 @@ function HtmlFrame({
           className="block size-full border-0 bg-transparent"
         />
       )}
-      {onOpenInSidebar === null ? null : (
+      {onOpenInSidebar && (
         <OpenInSidebarButton
           file={file}
           onOpen={onOpenInSidebar}
@@ -365,148 +419,89 @@ function InlineVisDirective({
   message,
   openWorkspaceFile,
 }: PluginMessageDirectiveProps) {
-  const rpc = useRpc<typeof inlineVisRpcContract>();
-  const fileAttr = attributes.file?.trim() ?? "";
+  const file = attributes.file?.trim() ?? "";
   const sourceAttr = attributes.source;
-  const heightAttr = attributes.height;
-  const previewHeight = parsePreviewHeight(heightAttr);
-  const heightError =
-    previewHeight === null
-      ? `inline-vis height must be a whole number from ${MIN_HEIGHT_PX} to ${MAX_HEIGHT_PX} pixels.`
-      : null;
-  const html = isHtmlFile(fileAttr);
-  const maxHeight = heightAttr?.trim() ? previewHeight : null;
-  const heightKey = `${message.threadId}:${sourceAttr ?? "workspace"}:${fileAttr}`;
-  const initialHeight =
-    measuredHeights.get(heightKey) ?? previewHeight ?? DEFAULT_HEIGHT_PX;
-  const [state, setState] = useState<LoadState>(() =>
-    heightError
-      ? { status: "invalid-height", message: heightError }
-      : fileAttr
-        ? { status: "loading", file: fileAttr }
-        : { status: "missing-file" },
+  const height = parseDirectiveHeight(attributes.height);
+  const previewState = usePreview(
+    message.threadId,
+    file,
+    sourceAttr,
+    height.ok && file.length > 0,
   );
 
-  useEffect(() => {
-    if (heightError) {
-      setState({ status: "invalid-height", message: heightError });
-      return;
-    }
-    if (!fileAttr) {
-      setState({ status: "missing-file" });
-      return;
-    }
-    let cancelled = false;
-    setState({ status: "loading", file: fileAttr });
-
-    void (async () => {
-      try {
-        const result = await rpc.call("preparePreview", {
-          threadId: message.threadId,
-          file: fileAttr,
-          ...(sourceAttr === undefined ? {} : { source: sourceAttr }),
-        });
-        if (cancelled) return;
-        setState({ status: "ready", ...result });
-      } catch (error) {
-        if (cancelled) return;
-        setState({
-          status: "error",
-          file: fileAttr,
-          message: error instanceof Error ? error.message : String(error),
-        });
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [fileAttr, heightError, message.threadId, rpc, sourceAttr]);
-
-  if (state.status === "missing-file") {
+  if (!height.ok) {
+    return <DirectiveNotice title={source}>{height.error}</DirectiveNotice>;
+  }
+  if (!file) {
     return (
-      <div
-        role="alert"
-        className="my-2 rounded-md border border-border bg-muted px-3 py-2 text-sm text-muted-foreground"
-        title={source}
-      >
+      <DirectiveNotice title={source}>
         inline-vis requires a file attribute, e.g.{" "}
         <code>::inline-vis{'{file="demo.html"}'}</code>
-      </div>
+      </DirectiveNotice>
     );
   }
 
-  if (state.status === "invalid-height") {
-    return (
-      <div
-        role="alert"
-        className="my-2 rounded-md border border-border bg-muted px-3 py-2 text-sm text-muted-foreground"
-        title={source}
-      >
-        {state.message}
-      </div>
-    );
-  }
+  const maxHeight = height.capped ? height.px : null;
+  const normalizedSource = sourceAttr?.trim() || "workspace";
+  const heightKey = `${message.threadId}:${normalizedSource}:${file}`;
+  const initialHeight = measuredHeights.get(heightKey) ?? height.px;
 
-  if (state.status === "loading") {
-    const skeleton = (
+  if (previewState.status === "loading") {
+    const htmlPending = /\.html?$/i.test(file);
+    const loader = (
       <div
         role="status"
         aria-busy="true"
-        aria-label={`Loading visualization ${state.file}`}
+        aria-label={`Loading visualization ${file}`}
         style={{
-          height: html
+          height: htmlPending
             ? frameHeight(initialHeight, maxHeight)
-            : (previewHeight ?? DEFAULT_HEIGHT_PX),
+            : height.px,
         }}
-        className={html ? "my-4 w-full" : "w-full p-3"}
+        className={htmlPending ? "my-4 w-full" : "w-full p-3"}
       >
         <Skeleton className="size-full" />
       </div>
     );
-    return html ? (
-      skeleton
+    return htmlPending ? (
+      loader
     ) : (
       <PreviewCard
-        file={state.file}
+        file={file}
         action={
-          openWorkspaceFile === null ? null : (
+          openWorkspaceFile && normalizedSource !== "thread-storage" ? (
             <span aria-hidden className="size-5 shrink-0" />
-          )
+          ) : null
         }
       >
-        {skeleton}
+        {loader}
       </PreviewCard>
     );
   }
 
-  if (state.status === "error") {
+  if (previewState.status === "error") {
     return (
-      <div
-        role="alert"
-        className="my-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-        title={source}
-      >
-        Failed to load {state.file}: {state.message}
-      </div>
+      <DirectiveNotice tone="error" title={source}>
+        Failed to load {file}: {previewState.message}
+      </DirectiveNotice>
     );
   }
 
-  const readyFile = state.file;
+  const { preview } = previewState;
   const openInSidebar =
-    !PREVIEW_SOURCE_CONFIG[state.source].opensWorkspace ||
-    openWorkspaceFile === null
-      ? null
-      : () => {
-          openWorkspaceFile(readyFile);
-        };
+    preview.source === "workspace" && openWorkspaceFile
+      ? () => {
+          openWorkspaceFile(preview.file);
+        }
+      : null;
 
-  if (state.kind === "html") {
+  if (preview.kind === "html") {
     return (
       <HtmlFrame
-        url={buildPreviewUrl(message.threadId, state.file, state.source)}
-        file={state.file}
-        content={state.content}
+        key={heightKey}
+        url={buildPreviewUrl(message.threadId, preview.file, preview.source)}
+        file={preview.file}
+        content={preview.content}
         heightKey={heightKey}
         initialHeight={initialHeight}
         maxHeight={maxHeight}
@@ -517,20 +512,17 @@ function InlineVisDirective({
 
   return (
     <PreviewCard
-      file={state.file}
+      file={preview.file}
       action={
-        openInSidebar === null ? null : (
-          <OpenInSidebarButton file={state.file} onOpen={openInSidebar} />
+        openInSidebar && (
+          <OpenInSidebarButton file={preview.file} onOpen={openInSidebar} />
         )
       }
     >
-      <div
-        style={{ height: previewHeight ?? DEFAULT_HEIGHT_PX }}
-        className="overflow-auto p-3"
-      >
+      <div style={{ height: height.px }} className="overflow-auto p-3">
         <Markdown
-          content={state.content}
-          experimental_document={state.document}
+          content={preview.content}
+          experimental_document={preview.document}
         />
       </div>
     </PreviewCard>

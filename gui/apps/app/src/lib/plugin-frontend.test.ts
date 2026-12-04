@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import * as react from "react";
 import * as jsxRuntime from "react/jsx-runtime";
 import clsx from "clsx";
+import { cva, cx } from "@cloudroom/shared-ui/lib/cva";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   createPluginFrontendPageLifecycle,
@@ -181,6 +182,9 @@ describe("installPluginRuntime", () => {
       "vaul",
     ]);
     expect((runtime.clsx as { default: unknown }).default).toBe(clsx);
+    expect(
+      runtime.classVarianceAuthority as { cva: unknown; cx: unknown },
+    ).toMatchObject({ cva, cx });
     expect((runtime.sharedUiIcon as { Icon: unknown }).Icon).toBe(Icon);
     expect((runtime.react as { useState: unknown }).useState).toBe(
       react.useState,

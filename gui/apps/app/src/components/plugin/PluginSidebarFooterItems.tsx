@@ -147,8 +147,9 @@ export function usePluginSidebarFooterDisclosure() {
       event.preventDefault();
       dismiss();
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    // Capture runs before app shortcuts, so Esc closes the card instead of running "Back to app".
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [activeItem, dismiss]);
 
   return {

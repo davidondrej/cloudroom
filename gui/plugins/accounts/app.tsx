@@ -5,6 +5,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type CSSProperties,
   type MouseEvent,
 } from "react";
 import {
@@ -754,12 +755,19 @@ function AccountsSection({
   hideWhenEmpty = false,
   note,
   onPresence,
+  style,
+  lifted,
+  onGrab,
 }: {
   provider: Provider;
   name: string;
   hideWhenEmpty?: boolean;
   note?: string | undefined;
   onPresence?: ((present: boolean) => void) | undefined;
+  // Dragging the grip next to the name moves the section: where it is drawn, whether it is the one held, and the grab.
+  style: CSSProperties | undefined;
+  lifted: boolean;
+  onGrab: (y: number) => void;
 }) {
   const rpc = useRpc<typeof accountsRpcContract>();
   const sdk = useSdk();
@@ -880,18 +888,43 @@ function AccountsSection({
     resetsAt: null,
   }));
   return (
-    <section ref={section} className="space-y-2">
+    <section
+      ref={section}
+      data-provider={provider}
+      style={style}
+      className={cn(
+        "space-y-2",
+        // The held section floats on its own card, so nothing shows through it.
+        lifted &&
+          "relative z-10 rounded-md bg-card shadow-[0_0_0_10px_var(--card),0_0_0_11px_var(--border),0_12px_32px_rgb(0_0_0/0.35)]",
+      )}
+    >
       <div className="flex items-center gap-2 pl-0.5">
-        <ProviderIcon
-          providerKind="agent"
-          provider={
-            providers.find((info) => info.id === provider) ?? { id: provider }
-          }
-          fallback="Bot"
-          className="size-4 shrink-0"
-          aria-hidden
-        />
-        <h2 className="flex-1 text-sm font-semibold text-foreground">{name}</h2>
+        <div className="group/harness mr-auto flex items-center gap-2">
+          <ProviderIcon
+            providerKind="agent"
+            provider={
+              providers.find((info) => info.id === provider) ?? { id: provider }
+            }
+            fallback="Bot"
+            className="size-4 shrink-0"
+            aria-hidden
+          />
+          <h2 className="text-sm font-semibold text-foreground">{name}</h2>
+          <span
+            title="Drag to reorder"
+            onPointerDown={(event) => {
+              event.preventDefault();
+              onGrab(event.clientY);
+            }}
+            className={cn(
+              "grid size-5 cursor-grab touch-none place-items-center rounded text-muted-foreground hover:bg-accent hover:text-foreground active:cursor-grabbing",
+              lifted ? "opacity-100" : "opacity-0 group-hover/harness:opacity-100",
+            )}
+          >
+            <Icon name="DragDropVertical" className="size-4" />
+          </span>
+        </div>
         <p
           role="status"
           className="hidden min-w-0 items-center gap-1.5 truncate text-xs text-muted-foreground sm:flex"
@@ -1087,6 +1120,8 @@ const AGENTS: readonly {
   { provider: "acp-antigravity", name: "Antigravity", hideWhenEmpty: true },
 ];
 
+const ORDER_KEY = "cloudroom.accounts-order";
+
 /** Settings → Agents → Accounts: every agent's accounts on one page. All threads use the one picked. */
 function AccountsPage() {
   // Draws the page again every minute, so the countdowns move and passed resets clear. It loads nothing.
@@ -1097,6 +1132,62 @@ function AccountsPage() {
   }, []);
   const [privacy, setPrivacy] = usePrivacyMode();
   const [hasAntigravity, setHasAntigravity] = useState(false);
+  // The user's own order of the harnesses, kept in the app's storage like Privacy mode.
+  const [order, setOrder] = useState<string[]>(() => {
+    try {
+      return window.localStorage.getItem(ORDER_KEY)?.split(",") ?? [];
+    } catch {
+      return [];
+    }
+  });
+  // A harness that was never dragged, or was hidden at the time, comes after the rest, in its usual order.
+  const rank = (provider: string) => order.indexOf(provider) + 1 || AGENTS.length + 1;
+  const list = useRef<HTMLDivElement>(null);
+  // The section being held, and how far each one is drawn from its place: the held one follows the pointer, and the
+  // ones it passed step aside.
+  const [drag, setDrag] = useState<{ id: string; dropped: boolean; offsets: Record<string, number> } | null>(null);
+  const grab = (id: string, startY: number) => {
+    const sections = [...list.current!.children] as HTMLElement[];
+    const ids = sections.map((section) => section.dataset.provider!);
+    const from = ids.indexOf(id);
+    const held = sections[from]!;
+    const middles = sections.map((section) => section.offsetTop + section.offsetHeight / 2);
+    // A passed section steps aside by the held one's height plus the gap between sections (space-y-6).
+    const step = held.offsetHeight + 24;
+    // Measured from the list, so the held section stays under the pointer when the page scrolls.
+    const top = () => list.current!.getBoundingClientRect().top;
+    const start = startY - top();
+    let to = from;
+    // The held section is drawn `dy` from its place; the ones between its old and new place step aside.
+    const place = (dy: number, dropped = false) => {
+      const aside = (index: number) => (index >= to && index < from ? step : index <= to && index > from ? -step : 0);
+      const offsets = ids.map((other, index) => [other, index === from ? dy : aside(index)]);
+      setDrag({ id, dropped, offsets: Object.fromEntries(offsets) });
+    };
+    const move = (event: PointerEvent) => {
+      const dy = event.clientY - top() - start;
+      // It lands below every section whose middle its own middle has passed.
+      to = middles.filter((middle, index) => index !== from && middle < middles[from]! + dy).length;
+      place(dy);
+    };
+    const drop = () => {
+      window.removeEventListener("pointermove", move);
+      // It slides into its new place, then the order is saved.
+      const target = sections[to]!;
+      place(target.offsetTop - held.offsetTop + (to > from ? target.offsetHeight - held.offsetHeight : 0), true);
+      window.setTimeout(() => {
+        ids.splice(to, 0, ...ids.splice(from, 1));
+        setOrder(ids);
+        setDrag(null);
+        try {
+          window.localStorage.setItem(ORDER_KEY, ids.join(","));
+        } catch {}
+      }, 200);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", drop, { once: true });
+    place(0);
+  };
   return (
     <div className="space-y-2">
       {/* Hides emails here and in the usage box, for recordings. */}
@@ -1104,11 +1195,21 @@ function AccountsPage() {
         Privacy mode
         <Switch checked={privacy} onCheckedChange={setPrivacy} />
       </label>
-      <div className="space-y-6">
-        {AGENTS.map((agent) => (
+      <div ref={list} className="space-y-6">
+        {[...AGENTS].sort((a, b) => rank(a.provider) - rank(b.provider)).map((agent) => (
           <AccountsSection
             key={agent.provider}
             {...agent}
+            style={
+              drag
+                ? {
+                    transform: `translateY(${drag.offsets[agent.provider] ?? 0}px)`,
+                    transition: drag.id === agent.provider && !drag.dropped ? undefined : "transform 200ms",
+                  }
+                : undefined
+            }
+            lifted={drag?.id === agent.provider}
+            onGrab={(y) => grab(agent.provider, y)}
             onPresence={
               agent.provider === "acp-antigravity"
                 ? setHasAntigravity

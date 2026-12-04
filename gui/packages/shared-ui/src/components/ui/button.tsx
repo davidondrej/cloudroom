@@ -1,6 +1,6 @@
 import * as React from "react";
 import { Slot } from "./slot";
-import { cva, type VariantProps } from "class-variance-authority";
+import { cva, type VariantProps } from "../../lib/cva";
 
 import { cn } from "../../lib/utils";
 import { CONTROL_HOVER_TRANSITION, CONTROL_PRESS_FEEDBACK } from "./motion.js";

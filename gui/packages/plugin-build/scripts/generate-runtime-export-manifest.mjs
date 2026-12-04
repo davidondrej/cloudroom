@@ -27,6 +27,14 @@ const WORKSPACE_SLOTS = {
     "src",
     "app.ts",
   ),
+  "class-variance-authority": path.join(
+    guiRoot,
+    "packages",
+    "shared-ui",
+    "src",
+    "lib",
+    "cva.ts",
+  ),
   "@cloudroom/shared-ui/question-form-host": path.join(
     guiRoot,
     "packages",

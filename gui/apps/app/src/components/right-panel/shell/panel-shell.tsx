@@ -12,7 +12,7 @@ import {
   type TransitionEvent,
 } from "react";
 import { useAtomValue } from "jotai";
-import { Panel, type ImperativePanelHandle } from "react-resizable-panels";
+import { Panel, type ImperativePanelHandle } from "@cloudroom/shared-ui/lib/resizable-panels";
 import type { DiffFileEntry } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";

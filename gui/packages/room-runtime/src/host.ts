@@ -215,18 +215,34 @@ async function refusesConnection(serverUrl: string): Promise<boolean> {
 }
 
 /** The `room-cli` bin of an installed package: finds this machine's server, then runs the bundled CLI. */
-export async function runRoomCli(cliArgs: string[] = process.argv.slice(2)): Promise<void> {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("BB_")));
+export async function runRoomCli(
+  cliArgs: string[] = process.argv.slice(2),
+  processEnv: NodeJS.ProcessEnv = process.env,
+  entrypointUrl: string = import.meta.url,
+): Promise<void> {
+  const env = Object.fromEntries(
+    Object.entries(processEnv).filter(([key]) => !key.startsWith("BB_")),
+  );
   const proxyUrl = env.ROOM_SERVER_URL === undefined && env.ROOM_DATA_DIR === undefined ? installedMachineProxyUrl() : null;
   // The installer's plain-HTTP opt-in must reach `machine enroll` (#2194).
-  if (process.env.ROOM_ALLOW_INSECURE_SERVER_URL === "1") env.ROOM_ALLOW_INSECURE_SERVER_URL = "1";
+  if (processEnv.ROOM_ALLOW_INSECURE_SERVER_URL === "1")
+    env.ROOM_ALLOW_INSECURE_SERVER_URL = "1";
   if (env.ROOM_DATA_DIR !== undefined) env.ROOM_DATA_DIR = env.ROOM_DATA_DIR;
   if (env.ROOM_HOST_DAEMON_PORT !== undefined) env.ROOM_HOST_DAEMON_PORT = env.ROOM_HOST_DAEMON_PORT;
-  if (env.ROOM_SERVER_URL !== undefined) env.ROOM_SERVER_URL = env.ROOM_SERVER_URL;
-  const runtime = await resolveRuntime({ entrypointUrl: import.meta.url, env, homeDir: homedir(), options: {}, mode: "remote" });
+  // A thread's own server, its machine's agent proxy, beats the join URL saved in config.json: that URL answers only
+  // with the machine's key, which the CLI never sends (#3417). resolveRuntime keeps config.json first for the daemon.
+  const ownServerUrl = toOptionalString(env.ROOM_SERVER_URL);
+  const runtime = await resolveRuntime({
+    entrypointUrl,
+    env,
+    homeDir: homedir(),
+    options: {},
+    mode: "remote",
+  });
   const { context } = runtime;
   assertArtifacts(context, "host");
-  let serverUrl = runtime.env.ROOM_SERVER_URL ?? context.serverUrl;
+  let serverUrl =
+    ownServerUrl ?? runtime.env.ROOM_SERVER_URL ?? context.serverUrl;
   if (proxyUrl !== null && (await refusesConnection(serverUrl))) serverUrl = proxyUrl;
   // ROOM_CLI can lead back here, e.g. through ~/.local/bin/room-cli, so follow it at most once (#1929).
   const override =

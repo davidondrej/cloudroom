@@ -1050,7 +1050,11 @@ impl Adapter for Protocol {
                 let quota = (self.flavor.harness == "antigravity"
                     && stop == Some("end_turn")
                     && self.outputs == 1)
-                    .then(|| super::antigravity::quota_error(&state.last_text))
+                    .then(|| {
+                        super::antigravity::quota_error(&state.last_text).or_else(|| {
+                            super::antigravity::verify_error(&state.last_text, &self.home)
+                        })
+                    })
                     .flatten();
                 let status = match stop {
                     _ if (silent && self.flavor.empty_turn.is_some()) || quota.is_some() => {

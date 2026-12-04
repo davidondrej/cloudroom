@@ -175,9 +175,15 @@ export function parsePublicDetail(
   html: string,
 ): Pick<RegistrySkill, "topic" | "summary"> {
   const topic = html.match(/href="\/topic\/[^"]+">([^<]+)</u)?.[1] ?? null;
-  const summarySection = html.match(
-    /Summary<\/div>(?<summary>[\s\S]*?)SKILL\.md/u,
-  )?.groups?.summary;
+  const summaryMarker = "Summary</div>";
+  const summaryStart = html.indexOf(summaryMarker);
+  const contentsStart = summaryStart + summaryMarker.length;
+  const summaryEnd =
+    summaryStart < 0 ? -1 : html.indexOf("SKILL.md", contentsStart);
+  const summarySection =
+    summaryStart < 0 || summaryEnd < 0
+      ? undefined
+      : html.slice(contentsStart, summaryEnd);
   const summary =
     summarySection === undefined
       ? null

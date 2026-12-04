@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 186
+
+Clear Antigravity error cards (2026-12-04)
+
+### Changes
+
+- Antigravity errors now explain themselves: a Google outage card when Google is out of capacity, and a "Google paused this account" card with a link to verify it.
+- When Antigravity hits its limit in a Cloud thread, the card now offers Switch account.
+- Drag agents by their grip to reorder them on the Accounts page.
+- The Director's Role and Ping message fields are compact, and open full-size in one click.
+- Security fixes.
+
 ## 185
 
 Pinned threads come first (2026-12-03)

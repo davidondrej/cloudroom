@@ -61,6 +61,19 @@ describe("parsePanelParams", () => {
     });
     expect(parsePanelParams(null)).toBeNull();
     expect(parsePanelParams({ threadId: "thr_fork" })).toBeNull();
+    expect(
+      parsePanelParams({ threadId: "   ", sourceThreadId: "thr_src" }),
+    ).toBeNull();
+    expect(
+      parsePanelParams({ threadId: "thr_fork", sourceThreadId: "   " }),
+    ).toBeNull();
+    expect(
+      parsePanelParams({ threadId: " thr_fork ", sourceThreadId: " thr_src " }),
+    ).toEqual({
+      threadId: "thr_fork",
+      sourceThreadId: "thr_src",
+      sourceMessageText: "",
+    });
   });
 });
 
@@ -179,6 +192,99 @@ describe("reply-in-side-chat message action", () => {
       }),
     );
   });
+
+  it("does not collide single-flight keys containing pipe delimiters", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let counter = 0;
+    const fetchMock = vi.fn(async () => {
+      counter += 1;
+      const id = `thr_fork_${counter}`;
+      await gate;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { threadId: id } }),
+      } as unknown as Response;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const openPanel = vi.fn(() => true);
+
+    const first = app.messageActions[0]!.run({
+      threadId: "a|b",
+      message: {
+        id: "msg_1",
+        threadId: "a|b",
+        role: "assistant",
+        text: "c",
+        sourceSeqEnd: 1,
+        experimental_messageSeq: 1,
+      },
+      openPanel,
+      composer: null,
+    });
+    const second = app.messageActions[0]!.run({
+      threadId: "a",
+      message: {
+        id: "msg_2",
+        threadId: "a",
+        role: "assistant",
+        text: "b|c",
+        sourceSeqEnd: 2,
+        experimental_messageSeq: 2,
+      },
+      openPanel,
+      composer: null,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    release();
+    await Promise.all([first, second]);
+  });
+
+  it("rejects failed or malformed createSideChat responses and allows retry", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: async () => ({ ok: false, error: "backend unavailable" }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { threadId: "   " } }),
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { threadId: "thr_recovered" } }),
+      } as unknown as Response);
+    vi.stubGlobal("fetch", fetchMock);
+    const openPanel = vi.fn(() => true);
+
+    await expect(
+      app.threadPanelActions[0]!.run!({ threadId: "thr_src", openPanel }),
+    ).rejects.toThrow("backend unavailable");
+    expect(openPanel).not.toHaveBeenCalled();
+
+    await expect(
+      app.threadPanelActions[0]!.run!({ threadId: "thr_src", openPanel }),
+    ).rejects.toThrow("unexpected createSideChat response");
+    expect(openPanel).not.toHaveBeenCalled();
+
+    await app.threadPanelActions[0]!.run!({ threadId: "thr_src", openPanel });
+    expect(openPanel).toHaveBeenCalledWith({
+      title: "Side chat",
+      params: {
+        threadId: "thr_recovered",
+        sourceThreadId: "thr_src",
+        sourceMessageText: "",
+      },
+    });
+  });
 });
 
 describe("SideChatPanel", () => {
@@ -244,5 +350,119 @@ describe("SideChatPanel", () => {
     expect(slot.getByRole("alert").textContent).toContain(
       "missing its thread reference",
     );
+  });
+
+  it("omits leadingContent when there is no quoted source message", () => {
+    const slot = renderSlot(
+      app.threadPanelActions[0]!,
+      {
+        threadId: "thr_src",
+        params: {
+          threadId: "thr_fork",
+          sourceThreadId: "thr_src",
+          sourceMessageText: "   ",
+        },
+      },
+      { rpc: {} },
+    );
+    expect(slot.queryByTestId("bb-thread-chat-leading-content")).toBeNull();
+  });
+
+  it("toggles overflowing ReplyingTo on click and keyboard, ignores links, and resets across tab switches", async () => {
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "scrollHeight", "get")
+      .mockReturnValue(200);
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockReturnValue(80);
+    try {
+      const slot = renderSlot(
+        app.threadPanelActions[0]!,
+        { threadId: "thr_src", params },
+        { rpc: {} },
+      );
+
+      const toggle = slot.getByRole("button", { name: /anchor/i });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(toggle.getAttribute("title")).toBe("Show full message");
+
+      // Clicking links or buttons (e.g. Copy code) inside the quoted markdown does not toggle expansion.
+      const link = document.createElement("a");
+      link.href = "https://cloudroom.dev";
+      link.addEventListener("click", (event) => event.preventDefault());
+      toggle.appendChild(link);
+      fireEvent.click(link);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      link.remove();
+
+      const copyButton = document.createElement("button");
+      copyButton.type = "button";
+      copyButton.setAttribute("aria-label", "Copy code");
+      toggle.appendChild(copyButton);
+      fireEvent.click(copyButton);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      copyButton.remove();
+
+      const inlineCode = document.createElement("code");
+      inlineCode.textContent = "pnpm test";
+      const paragraph = document.createElement("p");
+      paragraph.appendChild(inlineCode);
+      toggle.appendChild(paragraph);
+      fireEvent.click(inlineCode);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      paragraph.remove();
+
+      const image = document.createElement("img");
+      image.src = "https://cloudroom.dev/preview.png";
+      toggle.appendChild(image);
+      fireEvent.click(image);
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      image.remove();
+
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(toggle.getAttribute("title")).toBe("Collapse");
+
+      fireEvent.keyDown(toggle, { key: "Enter" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+      fireEvent.keyDown(toggle, { key: " " });
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+
+      // Switching to another side-chat tab resets expansion state.
+      const Component = app.threadPanelActions[0]!.component;
+      slot.rerender(
+        <Component
+          threadId="thr_src"
+          params={{
+            threadId: "thr_fork_2",
+            sourceThreadId: "thr_src",
+            sourceMessageText: "second anchor",
+          }}
+        />,
+      );
+      const nextToggle = slot.getByRole("button", { name: /second anchor/i });
+      expect(nextToggle.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      scrollHeightSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+    }
+  });
+
+  it("handles send-to-main RPC failures without throwing", async () => {
+    const sendToMain = vi.fn(async () => {
+      throw new Error("queue rejected");
+    });
+    const slot = renderSlot(
+      app.threadPanelActions[0]!,
+      { threadId: "thr_src", params },
+      { rpc: { sendToMain } },
+    );
+
+    fireEvent.click(slot.getByTestId("bb-thread-chat-action-send-to-main"));
+
+    await waitFor(() => {
+      expect(sendToMain).toHaveBeenCalledTimes(1);
+    });
   });
 });

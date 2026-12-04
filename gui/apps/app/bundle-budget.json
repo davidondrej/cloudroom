@@ -67,7 +67,6 @@
     "prosemirror-model",
     "prosemirror-state",
     "prosemirror-view",
-    "react-resizable-panels",
     "shiki"
   ],
   "onDemandPackages": {
