@@ -156,6 +156,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Cloud icon", "electric lime crisp white monochrome color sidebar composer"],
     ["Fade inactive splits", "dim split panes"],
     [
+      "Animation frame rate",
+      "fps throttle spinner cpu battery performance 20fps 12fps low",
+    ],
+    [
       "Slow animations when unfocused",
       "spinner loader throttle lag blur background cpu performance",
     ],

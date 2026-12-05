@@ -55,6 +55,10 @@ import { useHostDaemon, useLocalHostDaemonAccess } from "@/hooks/useHostDaemon";
 import { useOpenAtLoginSetting } from "@/hooks/useDesktopUpdateInfo";
 import { useAppThemePreview } from "@/hooks/useAppThemePreview";
 import { useBrandMark } from "@/hooks/useBrandMark";
+import {
+  ANIMATION_FRAME_RATE_OPTIONS,
+  useAnimationFrameRate,
+} from "@/hooks/useAnimationFrameRate";
 import { useSlowBackgroundAnimations } from "@/hooks/useSlowBackgroundAnimations";
 import {
   useCloudIconStyle,
@@ -551,6 +555,53 @@ function BrandMarkSetting() {
   );
 }
 
+function AnimationFrameRateSetting() {
+  const [frameRate, setFrameRate] = useAnimationFrameRate();
+  const activeLabel =
+    ANIMATION_FRAME_RATE_OPTIONS.find((option) => option.value === frameRate)
+      ?.label ?? "Native (60+ fps)";
+  return (
+    <SettingsWithControl
+      label="Animation frame rate"
+      description="Cap continuous spinners and pulses to reduce renderer and GPU CPU usage. UI transitions stay at native refresh rate."
+    >
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="outline"
+            size="sm"
+            className={SETTINGS_DROPDOWN_TRIGGER_CLASS}
+            aria-label="Animation frame rate"
+          >
+            {activeLabel}
+            <Icon name="ChevronDown" className="size-3.5 text-muted-foreground" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="end"
+          className={SETTINGS_DROPDOWN_CONTENT_CLASS}
+        >
+          {ANIMATION_FRAME_RATE_OPTIONS.map((option) => (
+            <DropdownMenuItem
+              key={option.value}
+              onSelect={() => setFrameRate(option.value)}
+            >
+              {option.label}
+              <Icon
+                name="Check"
+                className={cn(
+                  "ml-auto size-3.5",
+                  frameRate !== option.value && "opacity-0",
+                )}
+              />
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </SettingsWithControl>
+  );
+}
+
 function SlowBackgroundAnimationsSetting() {
   const [slowBackgroundAnimations, setSlowBackgroundAnimations] =
     useSlowBackgroundAnimations();
@@ -1024,6 +1075,7 @@ export function AppearanceSettingsSection({
         />
         <CloudIconSetting />
         <SplitDimmingSetting />
+        <AnimationFrameRateSetting />
         <SlowBackgroundAnimationsSetting />
         <SidebarFooterSettings />
         <LoopMarkSetting />
