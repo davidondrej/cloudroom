@@ -669,6 +669,8 @@ export function PersistentResponsiveDrawerShell({
         data-state={open ? "open" : "closed"}
         className={cn("fixed inset-0 z-50 bg-black/40", backdropClassName)}
         style={{
+          backdropFilter: open ? undefined : "none",
+          WebkitBackdropFilter: open ? undefined : "none",
           opacity: open ? 1 : 0,
           pointerEvents: open ? "auto" : "none",
           visibility: open ? "visible" : "hidden",

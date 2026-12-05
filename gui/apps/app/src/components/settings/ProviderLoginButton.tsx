@@ -98,9 +98,9 @@ export function useProviderLogin(hostId: string | null, onDone: () => void) {
         onDone();
       }}
     />
-  ) : (
+  ) : session ? (
     <PersistentResponsiveDrawerShell
-      open={session !== null}
+      open
       onOpenChange={(open) => {
         if (!open) close();
       }}
@@ -118,32 +118,30 @@ export function useProviderLogin(hostId: string | null, onDone: () => void) {
           </p>
         </div>
         <div className="h-80 overflow-hidden rounded-md border border-border bg-sidebar">
-          {session ? (
-            <ThreadTerminalView
-              autoFocus
-              isPanelOpen
-              session={session}
-              onSessionChange={(next) => {
-                setSession(next);
-                // The exit arrives twice (session update, then exit message).
-                if (next.status !== "exited" || terminalId.current === null) return;
-                if (next.exitCode === 0) {
-                  appToast.success(`Logged in to ${displayName}`);
-                  close();
-                  return;
-                }
-                copyLoginsToCloud();
-                onDone();
-              }}
-            />
-          ) : null}
+          <ThreadTerminalView
+            autoFocus
+            isPanelOpen
+            session={session}
+            onSessionChange={(next) => {
+              setSession(next);
+              // The exit arrives twice (session update, then exit message).
+              if (next.status !== "exited" || terminalId.current === null) return;
+              if (next.exitCode === 0) {
+                appToast.success(`Logged in to ${displayName}`);
+                close();
+                return;
+              }
+              copyLoginsToCloud();
+              onDone();
+            }}
+          />
         </div>
         <Button className="w-full" onClick={close}>
           Done
         </Button>
       </div>
     </PersistentResponsiveDrawerShell>
-  );
+  ) : null;
   return { start, starting, drawer };
 }
 
