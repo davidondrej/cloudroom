@@ -155,6 +155,8 @@ export function usePromptDocument(
 }
 
 function scrollCaretIntoView(editor: Editor, container: HTMLElement): void {
+  // An empty composer already sits at scrollTop 0; skip forcing layout.
+  if (editor.isEmpty && container.scrollTop === 0) return;
   const box = container.getBoundingClientRect();
   if (box.height <= 0) return;
   let caret: { top: number; bottom: number };
@@ -174,9 +176,10 @@ function scrollCaretIntoView(editor: Editor, container: HTMLElement): void {
 
 export function focusEditorAtEnd(editor: Editor): void {
   const { state, view } = editor;
-  view.dispatch(
-    state.tr.setSelection(TextSelection.atEnd(state.doc)).scrollIntoView(),
-  );
+  const endSelection = TextSelection.atEnd(state.doc);
+  if (!state.selection.eq(endSelection)) {
+    view.dispatch(state.tr.setSelection(endSelection));
+  }
   view.focus();
 }
 
@@ -496,9 +499,15 @@ export function usePromptEditor(
   // The attributes above are set once, at creation. These three follow the props.
   useLayoutEffect(() => {
     if (!editor) return;
-    editor.view.dom.setAttribute("aria-label", placeholder);
-    editor.view.dom.setAttribute("data-placeholder", placeholder);
-    editor.view.dom.setAttribute("enterkeyhint", enterKeyHint);
+    const dom = editor.view.dom;
+    const changed =
+      dom.getAttribute("aria-label") !== placeholder ||
+      dom.getAttribute("data-placeholder") !== placeholder ||
+      dom.getAttribute("enterkeyhint") !== enterKeyHint;
+    if (!changed) return;
+    dom.setAttribute("aria-label", placeholder);
+    dom.setAttribute("data-placeholder", placeholder);
+    dom.setAttribute("enterkeyhint", enterKeyHint);
     editor.view.dispatch(editor.state.tr);
   }, [editor, enterKeyHint, placeholder]);
 
@@ -558,15 +567,38 @@ export function usePromptEditor(
       return;
     }
     if (avoidSoftKeyboard) return;
+    const focusedBeforeSchedule = editor.view.dom.contains(
+      document.activeElement,
+    );
     const focusNow = () => {
-      if (!editor.isDestroyed) focusAtEnd(editor);
+      if (editor.isDestroyed) return;
+      // Do not clobber a selection or focus that arrived after scheduling
+      // (e.g. an explicit focusEnd() call or user click inside the editor).
+      if (
+        !focusedBeforeSchedule &&
+        editor.view.dom.contains(document.activeElement)
+      ) {
+        return;
+      }
+      focusAtEnd(editor);
     };
     if (typeof window.requestAnimationFrame !== "function") {
       focusNow();
       return;
     }
-    const frame = window.requestAnimationFrame(focusNow);
-    return () => window.cancelAnimationFrame(frame);
+    // Defer focus past the first paint so element.focus() runs against an
+    // already laid-out thread instead of forcing a duplicate pre-paint layout.
+    let timer: number | null = null;
+    const frame = window.requestAnimationFrame(() => {
+      timer = window.setTimeout(() => {
+        timer = null;
+        focusNow();
+      }, 0);
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [autoFocus, avoidSoftKeyboard, editor, focusAtEnd, focusScopeKey]);
 
   const focus = useCallback(() => {

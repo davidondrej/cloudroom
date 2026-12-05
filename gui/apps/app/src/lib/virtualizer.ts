@@ -270,6 +270,9 @@ class Virtualizer<
   private intendedScrollOffset: number | null = null;
   private rafId: number | null = null;
   private itemObserver: ResizeObserver | null = null;
+  private pendingMeasureNodes: Set<TItemElement> | null = null;
+  private pendingMeasureMicrotaskScheduled = false;
+  batchRefMeasurements = false;
 
   constructor(options: VirtualizerOptions<TScrollElement, TItemElement>) {
     this.setOptions(options);
@@ -316,6 +319,7 @@ class Virtualizer<
   private getItemObserver() {
     if (!this.itemObserver && this.targetWindow?.ResizeObserver) {
       this.itemObserver = new this.targetWindow.ResizeObserver((entries) => {
+        const measured: Array<{ index: number; size: number }> = [];
         for (const entry of entries) {
           const node = entry.target as TItemElement;
           const index = this.indexFromElement(node);
@@ -330,11 +334,12 @@ class Virtualizer<
             }
             continue;
           }
-          this.resizeItem(
+          measured.push({
             index,
-            this.options.measureElement(node, entry, this),
-          );
+            size: this.options.measureElement(node, entry, this),
+          });
         }
+        this.applyMeasuredBatch(measured);
       });
     }
     return this.itemObserver;
@@ -345,6 +350,7 @@ class Virtualizer<
     this.unsubs = [];
     this.itemObserver?.disconnect();
     this.itemObserver = null;
+    this.pendingMeasureNodes?.clear();
     if (this.rafId != null && this.targetWindow) {
       this.targetWindow.cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -696,15 +702,52 @@ class Virtualizer<
     // While the user scrolls, the resize observer measures asynchronously.
     // Idle or during scrollToIndex, measure now so the target is current.
     if (!this.isScrolling || this.scrollState) {
-      this.resizeItem(
-        index,
-        this.options.measureElement(node, undefined, this),
-      );
+      if (this.batchRefMeasurements) {
+        (this.pendingMeasureNodes ??= new Set()).add(node);
+        if (!this.pendingMeasureMicrotaskScheduled) {
+          this.pendingMeasureMicrotaskScheduled = true;
+          queueMicrotask(() => {
+            this.pendingMeasureMicrotaskScheduled = false;
+            this.flushPendingMeasurements();
+          });
+        }
+      } else {
+        this.resizeItem(
+          index,
+          this.options.measureElement(node, undefined, this),
+        );
+      }
     }
   };
 
-  private resizeItem(index: number, size: number) {
-    if (index < 0 || index >= this.options.count) return;
+  // Reads all newly attached item heights in a single read pass before writing
+  // container/item styles once, preventing read->write layout thrashing across
+  // sibling ref callbacks in the same commit.
+  flushPendingMeasurements = () => {
+    const pending = this.pendingMeasureNodes;
+    if (!pending || pending.size === 0) return;
+    const nodes = Array.from(pending);
+    pending.clear();
+    const measured: Array<{ index: number; size: number }> = [];
+    for (const node of nodes) {
+      if (!node.isConnected) continue;
+      const index = this.indexFromElement(node);
+      measured.push({
+        index,
+        size: this.options.measureElement(node, undefined, this),
+      });
+    }
+    this.applyMeasuredBatch(measured);
+  };
+
+  private applyItemResize(
+    index: number,
+    size: number,
+    scrollBoundary: number,
+  ): { changed: boolean; scrollDelta: number } {
+    if (index < 0 || index >= this.options.count) {
+      return { changed: false, scrollDelta: 0 };
+    }
     let key: Key;
     let itemStart: number;
     let cachedSize: number;
@@ -714,24 +757,50 @@ class Virtualizer<
       cachedSize = this.flat[index * 2 + 1];
     } else {
       const item = this.measurementsCache[index];
-      if (!item) return;
+      if (!item) return { changed: false, scrollDelta: 0 };
       ({ key, start: itemStart, size: cachedSize } = item);
     }
     const delta = size - (this.itemSizeCache.get(key) ?? cachedSize);
-    if (delta === 0) return;
+    if (delta === 0) return { changed: false, scrollDelta: 0 };
     // A resize above the viewport would move what the user sees, so the
     // scroll position follows it: always on an item's first measurement, and
     // not while scrolling up, where it makes items jump.
     const shouldAdjustScroll =
-      itemStart < this.getScrollOffset() + this.scrollAdjustments &&
+      itemStart < scrollBoundary &&
       (!this.itemSizeCache.has(key) || this.scrollDirection !== "backward");
     if (this.pendingMin === null || index < this.pendingMin) {
       this.pendingMin = index;
     }
     this.itemSizeCache.set(key, size);
     this.itemSizeCacheVersion++;
-    if (shouldAdjustScroll) this.applyScrollAdjustment(delta);
-    this.notify(false);
+    return { changed: true, scrollDelta: shouldAdjustScroll ? delta : 0 };
+  }
+
+  private applyMeasuredBatch(
+    measured: readonly { index: number; size: number }[],
+  ) {
+    if (measured.length === 0) return;
+    const scrollBoundary = this.getScrollOffset() + this.scrollAdjustments;
+    let totalScrollDelta = 0;
+    let anyChanged = false;
+    for (const { index, size } of measured) {
+      const result = this.applyItemResize(index, size, scrollBoundary);
+      if (result.changed) anyChanged = true;
+      totalScrollDelta += result.scrollDelta;
+    }
+    if (totalScrollDelta !== 0) this.applyScrollAdjustment(totalScrollDelta);
+    if (anyChanged) this.notify(false);
+  }
+
+  private resizeItem(index: number, size: number) {
+    const scrollBoundary = this.getScrollOffset() + this.scrollAdjustments;
+    const { changed, scrollDelta } = this.applyItemResize(
+      index,
+      size,
+      scrollBoundary,
+    );
+    if (scrollDelta !== 0) this.applyScrollAdjustment(scrollDelta);
+    if (changed) this.notify(false);
   }
 
   private getMaxScrollOffset() {
@@ -935,6 +1004,7 @@ export function useVirtualizer<
     const virtualizer = new Virtualizer<TScrollElement, TItemElement>(
       resolvedOptions,
     );
+    virtualizer.batchRefMeasurements = true;
     return Object.assign(virtualizer, {
       containerRef: (node: HTMLElement | null) => {
         const state = directRef.current;
@@ -952,9 +1022,12 @@ export function useVirtualizer<
 
   useIsomorphicLayoutEffect(() => instance._didMount(), [instance]);
   useIsomorphicLayoutEffect(() => instance._willUpdate());
-  // Items mounted in this commit are in elementsCache now: place them before
-  // paint, not at the top until the next change.
-  useIsomorphicLayoutEffect(() => applyDirectStyles(instance));
+  // Items mounted in this commit are in elementsCache now: flush their
+  // batched measurements in one read pass, then place them before paint.
+  useIsomorphicLayoutEffect(() => {
+    instance.flushPendingMeasurements();
+    applyDirectStyles(instance);
+  });
 
   return instance;
 }

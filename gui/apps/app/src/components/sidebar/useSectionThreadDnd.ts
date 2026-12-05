@@ -948,6 +948,7 @@ export function useSectionThreadDnd({
   const activeIdRef = useRef<string | null>(null);
   const armedNestThreadIdRef = useRef<string | null>(null);
   const initialThreadRowRectsRef = useRef(new Map<string, ClientRect>());
+  const pointerDownSidebarRef = useRef<HTMLElement | null>(null);
   const latestRowCollisionRef = useRef<RetainedNestTarget | null>(null);
   const retainedNestTargetRef = useRef<RetainedNestTarget | null>(null);
   const coarsePointerRef = useRef(false);
@@ -1153,6 +1154,7 @@ export function useSectionThreadDnd({
     clearNestCandidate();
     armedNestThreadIdRef.current = null;
     initialThreadRowRectsRef.current.clear();
+    pointerDownSidebarRef.current = null;
     latestRowCollisionRef.current = null;
     retainedNestTargetRef.current = null;
     activeIdRef.current = null;
@@ -1169,12 +1171,9 @@ export function useSectionThreadDnd({
     [clearDropDwell, clearNestCandidate, stopProjectionInputTracking],
   );
 
-  const captureInitialThreadRowRects = useCallback(
-    (event: ReactPointerEvent<HTMLElement>) => {
-      const sidebar = event.currentTarget.closest<HTMLElement>(
-        '[data-sidebar="sidebar"]',
-      );
-      if (!sidebar) {
+  const captureSidebarThreadRowRects = useCallback(
+    (sidebar: HTMLElement | null) => {
+      if (!sidebar || !sidebar.isConnected) {
         initialThreadRowRectsRef.current.clear();
         return;
       }
@@ -1194,6 +1193,18 @@ export function useSectionThreadDnd({
     [],
   );
 
+  // Defer measuring sidebar rows until an actual drag starts so plain
+  // thread-switch clicks never force layout across every sidebar row.
+  const captureInitialThreadRowRects = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      initialThreadRowRectsRef.current.clear();
+      pointerDownSidebarRef.current = event.currentTarget.closest<HTMLElement>(
+        '[data-sidebar="sidebar"]',
+      );
+    },
+    [],
+  );
+
   const handleDragStart = useCallback(
     (event: DragStartEvent) => {
       const activeId =
@@ -1202,6 +1213,12 @@ export function useSectionThreadDnd({
         ? (lookup.threadByItemId.get(activeId) ?? null)
         : null;
       draggingThreadRef.current = thread !== null;
+      if (thread !== null) {
+        captureSidebarThreadRowRects(
+          pointerDownSidebarRef.current ??
+            document.querySelector<HTMLElement>('[data-sidebar="sidebar"]'),
+        );
+      }
       setPendingDropDecision(null);
       activeIdRef.current = thread ? activeId : null;
       armedNestThreadIdRef.current = null;
@@ -1220,7 +1237,13 @@ export function useSectionThreadDnd({
       setReorderTarget(null);
       setReadyNestCandidate(null);
     },
-    [clearDropDwell, clearNestCandidate, lookup, startProjectionInputTracking],
+    [
+      captureSidebarThreadRowRects,
+      clearDropDwell,
+      clearNestCandidate,
+      lookup,
+      startProjectionInputTracking,
+    ],
   );
 
   const projectedNestParentId =

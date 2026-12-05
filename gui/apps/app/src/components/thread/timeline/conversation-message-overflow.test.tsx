@@ -3,7 +3,10 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useRef } from "react";
-import { useOverflowMeasurement } from "./conversation-message-overflow";
+import {
+  useHiddenLineCount,
+  useOverflowMeasurement,
+} from "./conversation-message-overflow";
 
 afterEach(() => {
   cleanup();
@@ -89,5 +92,51 @@ describe("useOverflowMeasurement", () => {
     expect(clientWidth).toHaveBeenCalledOnce();
     expect(first.dataset.measurement).toBe("overflowing");
     expect(second.dataset.measurement).toBe("fits");
+  });
+
+  it("defers useHiddenLineCount measurement until ResizeObserver delivers", () => {
+    let observerCallback: ResizeObserverCallback | null = null;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          observerCallback = callback;
+        }
+        observe = vi.fn();
+        unobserve = vi.fn();
+        disconnect = vi.fn();
+      },
+    );
+    const scrollHeight = vi
+      .spyOn(HTMLElement.prototype, "scrollHeight", "get")
+      .mockReturnValue(600);
+    vi.spyOn(window, "getComputedStyle").mockReturnValue({
+      lineHeight: "20px",
+    } as CSSStyleDeclaration);
+
+    function HiddenLinesProbe() {
+      const ref = useRef<HTMLDivElement>(null);
+      const hidden = useHiddenLineCount({
+        elementRef: ref,
+        enabled: true,
+        measurementKey: "body",
+        scale: 1,
+        visibleLines: 20,
+      });
+      return <div ref={ref} data-testid="hidden" data-lines={hidden ?? ""} />;
+    }
+
+    render(<HiddenLinesProbe />);
+    const el = screen.getByTestId("hidden");
+    expect(scrollHeight).not.toHaveBeenCalled();
+    expect(el.dataset.lines).toBe("");
+
+    act(() => {
+      observerCallback?.(
+        [{ target: el } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+    });
+    expect(el.dataset.lines).toBe("10");
   });
 });
