@@ -86,7 +86,64 @@ const INSTALL_FILES = new Map([
 ]);
 /** The only Mac headers a download keeps, so no Mac can answer it with a web page or a cookie for cloudroom.run. */
 const INSTALL_HEADERS = new Set(["cache-control", "content-encoding", "content-length", "etag", "vary", "x-room-artifact-sha256", "x-bb-artifact-sha256"]);
-const MAC_ONLY_CONNECT_RPCS = new Set(["relayCredential", "revokeMachine", "remoteAccess", "runSetupJob", "setupJobStatus", "macs", "listSessions", "revokeSession", "signOutPhones"]);
+const MACHINE_ALLOWED_CONNECT_RPCS = new Set(["status", "listShares", "expose", "unexpose"]);
+const MACHINE_ALLOWED_DIRECTOR_RPCS = new Set(["get", "logs"]);
+const MACHINE_ALLOWED_CLI_PLUGINS = new Set(["connect"]);
+const MACHINE_ALLOWED_INTERNAL_GET = new Set(["/internal/ws", "/internal/session/project-attachment-content"]);
+const MACHINE_ALLOWED_INTERNAL_POST = new Set([
+  "/internal/hosts/enroll",
+  "/internal/session/open",
+  "/internal/session/events",
+  "/internal/session/tool-call",
+  "/internal/session/interactive-request",
+  "/internal/session/interactive-request/interrupt",
+  "/internal/session/thread-memory-limit",
+]);
+const MACHINE_ALLOWED_API_GET = new Set([
+  "/api/v1/system/config",
+  "/api/v1/system/version",
+  "/api/v1/system/attention",
+  "/api/v1/system/providers",
+  "/api/v1/system/execution-options",
+  "/api/v1/hosts",
+  "/api/v1/projects",
+  "/api/v1/environments",
+  "/api/v1/plugins",
+  "/api/v1/plugins/contributions",
+  "/api/v1/threads",
+  "/api/v1/threads/count",
+  "/api/v1/threads/running",
+  "/api/v1/threads/search",
+]);
+const MACHINE_ALLOWED_THREAD_GET_SUFFIXES = new Set([
+  "child-summary",
+  "default-execution-options",
+  "timeline",
+  "timeline/turn-summary-details",
+  "context",
+  "conversation-outline",
+  "output",
+  "events",
+  "events/wait",
+  "queued-messages",
+  "interactions",
+  "plugin-metadata",
+]);
+const MACHINE_ALLOWED_THREAD_POST_SUFFIXES = new Set([
+  "send",
+  "stop",
+  "retry",
+  "compact",
+  "context/clear",
+  "plan/cancel",
+  "goal",
+  "goal/clear",
+  "queued-messages",
+  "archive-all",
+  "unarchive",
+  "read",
+  "unread",
+]);
 /** Phones never run Mac-to-Mac host setup jobs; only the desktop app's Mac-to-Mac session calls them. */
 const PHONE_REFUSED_CONNECT_RPCS = new Set(["runSetupJob", "setupJobStatus"]);
 const SESSION_ID = /^[a-f0-9-]{16,64}$/;
@@ -325,16 +382,105 @@ function decodedPath(pathname: string): string | null {
   }
 }
 
-/** Remote hosts may run threads but not change which machines this Mac trusts, read its relay key, or reach its other Macs. */
-function isHostManagement(method: string, pathname: string): boolean {
-  if (method === "POST" && (pathname === "/internal/hosts/enroll-key" || pathname === "/api/v1/hosts/join-codes")) {
-    return true;
+/** Decodes and normalizes a machine-authenticated path, failing closed on trailing slashes, encoded slashes, dot segments, or double slashes. */
+function canonicalMachinePath(rawPathname: string): string | null {
+  if (
+    !rawPathname.startsWith("/") ||
+    (rawPathname.length > 1 && rawPathname.endsWith("/")) ||
+    /\\|\0|%2f|%5c|%00/iu.test(rawPathname)
+  ) {
+    return null;
   }
-  if (method === "PUT" && pathname === "/api/v1/settings/general") return true;
-  const connectRpc = /^\/api\/v1\/plugins\/connect\/rpc\/([^/]+)$/u.exec(pathname)?.[1];
-  if (method === "POST" && connectRpc !== undefined && MAC_ONLY_CONNECT_RPCS.has(connectRpc)) return true;
-  if (method === "PATCH" && /^\/api\/v1\/hosts\/[^/]+\/permission-ceiling$/u.test(pathname)) return true;
-  return (method === "PATCH" || method === "DELETE") && /^\/api\/v1\/hosts\/[^/]+$/u.test(pathname);
+  if (rawPathname === "/") return "/";
+  const decodedSegments: string[] = [];
+  for (const segment of rawPathname.slice(1).split("/")) {
+    if (segment === "") return null;
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return null;
+    }
+    if (decoded === "" || decoded === "." || decoded === ".." || /[/\\\0]/u.test(decoded)) return null;
+    decodedSegments.push(decoded);
+  }
+  return `/${decodedSegments.join("/")}`;
+}
+
+/** Fail-closed allowlist of daemon and remote-thread routes a Connect machine credential may reach. */
+function isMachineAllowedRoute(rawMethod: string, rawPathname: string): boolean {
+  const path = canonicalMachinePath(rawPathname);
+  if (path === null) return false;
+  const method = rawMethod.toUpperCase();
+
+  if (path.startsWith("/internal/")) {
+    if (method === "GET") {
+      return (
+        MACHINE_ALLOWED_INTERNAL_GET.has(path) ||
+        /^\/internal\/skills\/tree\/[^/]+$/u.test(path) ||
+        /^\/internal\/plugins\/[^/]+\/host\/[^/]+$/u.test(path) ||
+        /^\/internal\/provider-bridges\/[^/]+$/u.test(path)
+      );
+    }
+    return method === "POST" && MACHINE_ALLOWED_INTERNAL_POST.has(path);
+  }
+
+  if (!path.startsWith("/api/v1/")) return false;
+
+  if (method === "GET") {
+    if (
+      MACHINE_ALLOWED_API_GET.has(path) ||
+      /^\/api\/v1\/(?:hosts|projects|environments|threads)\/[^/]+$/u.test(path) ||
+      /^\/api\/v1\/projects\/[^/]+\/default-execution-options$/u.test(path) ||
+      /^\/api\/v1\/threads\/[^/]+\/interactions\/[^/]+$/u.test(path)
+    ) {
+      return true;
+    }
+    const threadSub = /^\/api\/v1\/threads\/[^/]+\/(.+)$/u.exec(path)?.[1];
+    return threadSub !== undefined && MACHINE_ALLOWED_THREAD_GET_SUFFIXES.has(threadSub);
+  }
+
+  if (method === "POST") {
+    if (
+      path === "/api/v1/threads" ||
+      path === "/api/v1/threads/fork" ||
+      path === "/api/v1/threads/resolve-mentions" ||
+      /^\/api\/v1\/projects\/[^/]+\/attachments$/u.test(path)
+    ) {
+      return true;
+    }
+    const pluginRpc = /^\/api\/v1\/plugins\/([^/]+)\/rpc\/([^/]+)$/u.exec(path);
+    if (pluginRpc) {
+      const [, pluginId, rpcMethod] = pluginRpc;
+      if (pluginId === "connect") return MACHINE_ALLOWED_CONNECT_RPCS.has(rpcMethod!);
+      if (pluginId === "director") return MACHINE_ALLOWED_DIRECTOR_RPCS.has(rpcMethod!);
+      return false;
+    }
+    const pluginCli = /^\/api\/v1\/plugins\/([^/]+)\/cli$/u.exec(path)?.[1];
+    if (pluginCli !== undefined) return MACHINE_ALLOWED_CLI_PLUGINS.has(pluginCli);
+    if (
+      /^\/api\/v1\/threads\/[^/]+\/queued-messages\/[^/]+\/send$/u.test(path) ||
+      /^\/api\/v1\/threads\/[^/]+\/interactions\/[^/]+\/(?:respond|resolve|cancel)$/u.test(path)
+    ) {
+      return true;
+    }
+    const threadSub = /^\/api\/v1\/threads\/[^/]+\/(.+)$/u.exec(path)?.[1];
+    return threadSub !== undefined && MACHINE_ALLOWED_THREAD_POST_SUFFIXES.has(threadSub);
+  }
+
+  if (method === "PATCH") {
+    return (
+      /^\/api\/v1\/threads\/[^/]+$/u.test(path) ||
+      /^\/api\/v1\/threads\/[^/]+\/plugin-metadata$/u.test(path) ||
+      /^\/api\/v1\/threads\/[^/]+\/queued-messages\/[^/]+(?:\/order)?$/u.test(path)
+    );
+  }
+
+  if (method === "DELETE") {
+    return /^\/api\/v1\/threads\/[^/]+\/queued-messages\/[^/]+$/u.test(path);
+  }
+
+  return false;
 }
 
 /** Phones never set up another Mac to run threads; only the desktop app's Mac-to-Mac session does. */
@@ -833,14 +979,12 @@ async function visitor(
       request.headers.get(LEGACY_MACHINE_CREDENTIAL_HEADER);
     if (presented !== null) {
       const machine = await machineByCredential(env.DB, presented);
-      const path = decodedPath(url.pathname);
-      const machinePath =
-        path !== null && (path.startsWith("/internal") || path === "/api/v1" || path.startsWith("/api/v1/"));
-      if (!machine || machine.ownerServerId !== server.id || !machinePath) {
+      if (!machine || machine.ownerServerId !== server.id) {
         return text("Machine not authorized\n", 403);
       }
-      if (isHostManagement(request.method, path)) {
-        return text("Remote hosts cannot manage machines\n", 403);
+      // Same body as a bad key: older host daemons fall back to the apex only on this exact text.
+      if (!isMachineAllowedRoute(request.method, url.pathname)) {
+        return text("Machine not authorized\n", 403);
       }
       const response = await callMac(stub, requestForTunnelDo(request, null, machine.id));
       if (response.status !== 503 || response.headers.get(TUNNEL_OFFLINE_HEADER) !== "1") return response;

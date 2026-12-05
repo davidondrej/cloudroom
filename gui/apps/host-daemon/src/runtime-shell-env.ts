@@ -371,8 +371,12 @@ function parseUserShellEnv(stdout: string): Record<string, string> | null {
 // login shell (API keys, tool config) reaches provider processes, the same as
 // when the user runs those CLIs in their terminal.
 const NON_PROVIDER_SHELL_ENV_KEYS = new Set([
-  // The AppImage runtime's own name; zsh would run every command under it (#1640).
+  // The AppImage runtime's own launcher vars: zsh would run every command
+  // under ARGV0 (#1640), and AppImage-aware apps read APPIMAGE as theirs (#3584).
   "ARGV0",
+  "APPIMAGE",
+  "APPDIR",
+  "OWD",
   "NODE_ENV",
   "NODE_OPTIONS",
   "OLDPWD",
@@ -831,5 +835,12 @@ export function prepareRuntimeShellEnv(
     options.platform,
   );
   if (python !== undefined) shellEnv.ROOM_PYTHON = python;
+  if (!shellEnv.ROOM_BUNDLED_PI_CLI) {
+    const bundledPi = resolve(
+      options.bbExecutableDirectory,
+      "../../server/dist/assets/pi/dist/bundle/cli.js",
+    );
+    if (existsSync(bundledPi)) shellEnv.ROOM_BUNDLED_PI_CLI = bundledPi;
+  }
   return shellEnv;
 }

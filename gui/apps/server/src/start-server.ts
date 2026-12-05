@@ -12,6 +12,7 @@ import { moveLegacyUserSkills, resolveUserSkillsRootPath } from "@cloudroom/conf
 import { toOptionalString } from "@cloudroom/config/strings";
 import { createLogger } from "@cloudroom/logger";
 import { getAppSettings } from "@cloudroom/db";
+import { ensureManagedLlamaRunning, stopManagedLlamaServer } from "@cloudroom/process-utils/local-models";
 import { initDb } from "./db.js";
 import { createApp } from "./server.js";
 import { PendingInteractionLifecycle } from "./services/interactions/pending-interactions.js";
@@ -357,6 +358,9 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     if (Date.now() >= nextProviderCheck) {
       nextProviderCheck = Date.now() + PROVIDER_AUTO_UPDATE_INTERVAL_MS;
       void runProviderAutoUpdates(sweepDeps);
+  if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
+    void ensureManagedLlamaRunning().catch(() => {});
+  }
     }
   }, 10_000);
   sweepInterval.unref();
@@ -366,6 +370,9 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     }
   });
   void runProviderAutoUpdates(sweepDeps);
+  if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
+    void ensureManagedLlamaRunning().catch(() => {});
+  }
 
   let shutdownPromise: Promise<void> | null = null;
   const runShutdown = (): Promise<void> => {
@@ -391,6 +398,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       stopProjectSummaries();
       clearInterval(sweepInterval);
       stopProviderReconnectChecks();
+      await stopManagedLlamaServer().catch(() => {});
       pluginCatalogService.stopPeriodicRefresh();
       await pluginService.stopPeriodicUpdateChecks();
       await pluginService.stop().catch((error: unknown) => {

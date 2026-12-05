@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { Socket } from "node:net";
@@ -14,6 +15,10 @@ const HELLO = 2;
 const PING = 3;
 /** Core's largest frame (MAX_FRAME in core/src/runtime/terminal.rs). A longer one is a broken sandbox. */
 const MAX_FRAME = 1024 * 1024;
+/** Keeps input messages under Cloudflare Workers' 1 MiB WebSocket limit and Core's MAX_FRAME. */
+const INPUT_CHUNK = 64 * 1024;
+const MAX_WS_PAYLOAD = MAX_FRAME + 64 * 1024;
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const INPUT = 0;
 const RESIZE = 1;
 const PING_INTERVAL_MS = 25_000;
@@ -101,26 +106,67 @@ function refusal(status: number, body: string): CloudTerminalError {
   );
 }
 
+const wsAccept = (key: string) =>
+  createHash("sha1")
+    .update(key + WS_GUID)
+    .digest("base64");
+
+function wsEncode(opcode: number, data: Buffer): Buffer {
+  const len = data.byteLength;
+  const headLen = len <= 125 ? 2 : len <= 65535 ? 4 : 10;
+  const out = Buffer.allocUnsafe(headLen + 4 + len);
+  out[0] = 0x80 | opcode;
+  if (len <= 125) {
+    out[1] = 0x80 | len;
+  } else if (len <= 65535) {
+    out[1] = 0x80 | 126;
+    out.writeUInt16BE(len, 2);
+  } else {
+    out[1] = 0x80 | 127;
+    out.writeBigUInt64BE(BigInt(len), 2);
+  }
+  const mask = randomBytes(4);
+  mask.copy(out, headLen);
+  for (let i = 0; i < len; i++) {
+    out[headLen + 4 + i] = data[i]! ^ mask[i & 3]!;
+  }
+  return out;
+}
+
 function connect(
   args: OpenCloudPtyArgs,
   query: Record<string, string>,
-): Promise<{ head: Buffer; socket: Socket }> {
+): Promise<{ head: Buffer; socket: Socket; websocket: boolean }> {
   const url = terminalUrl(args, query);
   const send = url.protocol === "https:" ? httpsRequest : httpRequest;
+  const key = randomBytes(16).toString("base64");
   return new Promise((resolve, reject) => {
     const request = send(url, {
       headers: {
         ...headers(args.target),
         Connection: "Upgrade",
         Upgrade: "websocket",
+        "Sec-WebSocket-Key": key,
+        "Sec-WebSocket-Version": "13",
       },
       method: "GET",
       timeout: CONNECT_TIMEOUT_MS,
     });
-    request.on("upgrade", (_response, socket, head) => {
+    request.on("upgrade", (response, socket, head) => {
+      const accept = response.headers["sec-websocket-accept"];
+      if (accept !== undefined && accept !== wsAccept(key)) {
+        socket.destroy();
+        reject(
+          new CloudTerminalError(
+            "The cloud sandbox sent an invalid WebSocket handshake",
+            null,
+          ),
+        );
+        return;
+      }
       socket.setNoDelay(true);
       socket.setTimeout(0);
-      resolve({ head, socket });
+      resolve({ head, socket, websocket: accept !== undefined });
     });
     request.on("response", (response) => {
       let body = "";
@@ -192,11 +238,14 @@ function resizeFrame(cols: number, rows: number): Buffer {
 
 class Connection {
   private buffer = Buffer.alloc(0);
+  private wsBuffer = Buffer.alloc(0);
+  private wsInMessage = false;
   private lastHeard = Date.now();
   private readonly ping: ReturnType<typeof setInterval>;
 
   constructor(
     readonly socket: Socket,
+    private readonly websocket: boolean,
     private readonly onFrame: (kind: number, data: Buffer) => void,
     onClose: () => void,
   ) {
@@ -216,7 +265,9 @@ class Connection {
   }
 
   send(data: Buffer): void {
-    if (!this.socket.destroyed) this.socket.write(data);
+    if (!this.socket.destroyed) {
+      this.socket.write(this.websocket ? wsEncode(0x2, data) : data);
+    }
   }
 
   close(): void {
@@ -225,6 +276,61 @@ class Connection {
   }
 
   receive(chunk: Buffer): void {
+    if (this.websocket) this.receiveWs(chunk);
+    else this.receiveFrames(chunk);
+  }
+
+  private receiveWs(chunk: Buffer): void {
+    this.wsBuffer = Buffer.concat([this.wsBuffer, chunk]);
+    while (this.wsBuffer.byteLength >= 2) {
+      const b0 = this.wsBuffer[0]!;
+      const b1 = this.wsBuffer[1]!;
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      if ((b0 & 0x70) !== 0 || (b1 & 0x80) !== 0) {
+        this.socket.destroy();
+        return;
+      }
+      const len7 = b1 & 0x7f;
+      const headLen = len7 <= 125 ? 2 : len7 === 126 ? 4 : 10;
+      if (this.wsBuffer.byteLength < headLen) return;
+      const len =
+        len7 <= 125
+          ? len7
+          : len7 === 126
+            ? this.wsBuffer.readUInt16BE(2)
+            : Number(
+                this.wsBuffer.readBigUInt64BE(2) > BigInt(MAX_WS_PAYLOAD)
+                  ? MAX_WS_PAYLOAD + 1
+                  : this.wsBuffer.readBigUInt64BE(2),
+              );
+      if (len > MAX_WS_PAYLOAD || (opcode >= 0x8 && (!fin || len > 125))) {
+        this.socket.destroy();
+        return;
+      }
+      if (this.wsBuffer.byteLength < headLen + len) return;
+      const payload = this.wsBuffer.subarray(headLen, headLen + len);
+      this.wsBuffer = this.wsBuffer.subarray(headLen + len);
+      this.lastHeard = Date.now();
+      if (opcode === 0x2 && !this.wsInMessage) {
+        this.wsInMessage = !fin;
+        if (payload.byteLength > 0) this.receiveFrames(payload);
+      } else if (opcode === 0x0 && this.wsInMessage) {
+        this.wsInMessage = !fin;
+        if (payload.byteLength > 0) this.receiveFrames(payload);
+      } else if (opcode === 0x9) {
+        if (!this.socket.destroyed) this.socket.write(wsEncode(0x0a, payload));
+      } else if (opcode === 0x0a) {
+        continue;
+      } else {
+        this.socket.destroy();
+        return;
+      }
+      if (this.socket.destroyed) return;
+    }
+  }
+
+  private receiveFrames(chunk: Buffer): void {
     this.lastHeard = Date.now();
     this.buffer = Buffer.concat([this.buffer, chunk]);
     while (this.buffer.byteLength >= 5) {
@@ -240,6 +346,7 @@ class Connection {
       const data = this.buffer.subarray(5, 5 + length);
       this.buffer = this.buffer.subarray(5 + length);
       this.onFrame(kind, data);
+      if (this.socket.destroyed) return;
     }
   }
 }
@@ -277,7 +384,7 @@ export async function openCloudPty(args: OpenCloudPtyArgs): Promise<CloudPty> {
   };
 
   const attach = async (since: number, opening: boolean): Promise<Hello> => {
-    const { head, socket } = await connect(args, {
+    const { head, socket, websocket } = await connect(args, {
       cols: String(size.cols),
       rows: String(size.rows),
       since: String(since),
@@ -288,6 +395,7 @@ export async function openCloudPty(args: OpenCloudPtyArgs): Promise<CloudPty> {
       let hello: Hello | null = null;
       const current: Connection = new Connection(
         socket,
+        websocket,
         (kind, data) => {
           if (kind === HELLO) {
             hello = JSON.parse(data.toString("utf8")) as Hello;
@@ -386,8 +494,11 @@ export async function openCloudPty(args: OpenCloudPtyArgs): Promise<CloudPty> {
     },
     write: (data) => {
       const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : data;
-      if (connection === null) pendingInput.push(bytes);
-      else connection.send(frame(INPUT, bytes));
+      for (let offset = 0; offset < bytes.byteLength; offset += INPUT_CHUNK) {
+        const chunk = bytes.subarray(offset, offset + INPUT_CHUNK);
+        if (connection === null) pendingInput.push(chunk);
+        else connection.send(frame(INPUT, chunk));
+      }
     },
   };
   return { cwd: hello.cwd, pty, shell: hello.shell };

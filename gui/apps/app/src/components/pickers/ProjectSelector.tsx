@@ -80,6 +80,7 @@ export interface ProjectSelectorSuggestions {
 
 export interface ProjectSelectorCreateProjectConfig {
   onCreate: () => void;
+  onOpen?: () => void;
   disabled?: boolean;
   isCreating?: boolean;
   suggestions?: ProjectSelectorSuggestions;
@@ -239,6 +240,7 @@ export function ProjectSelector({
     isLoading || selected || fallback ? "Folder" : "FolderPlus";
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
+    if (nextOpen) createProject?.onOpen?.();
     setChosen({ query: "", value: NO_HIGHLIGHT_VALUE });
     if (!nextOpen) {
       setSearchQuery("");

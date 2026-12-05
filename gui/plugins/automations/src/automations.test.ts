@@ -1769,6 +1769,65 @@ describe("automation service", () => {
     expect(listAutomationsForProject(db, "proj_missing")).toHaveLength(0);
   });
 
+  it("returns the waiting wake when the same one is asked for again (#3497)", async () => {
+    const db = createTestDb();
+    const service = createAutomationService({
+      bb: createAutomationServiceRoom(),
+      db,
+      pluginDataDir: "/tmp",
+      serverUrl: "",
+    });
+    const runAt = Date.now() + 3_600_000;
+    const wake = (
+      change: {
+        name?: string;
+        prompt?: string;
+        runAt?: number;
+        thread?: string;
+        priority?: number;
+      } = {},
+    ) =>
+      service.create({
+        projectId: "proj_test",
+        name: change.name ?? "Wake: retry after the plan limit",
+        enabled: true,
+        trigger: { triggerType: "once", runAt: change.runAt ?? runAt },
+        execution: {
+          mode: "agent",
+          prompt: change.prompt ?? "Continue.",
+          providerId: "codex",
+          model: "gpt-5",
+          reasoningLevel: "medium",
+          permissionMode: "full",
+          environment: { type: "project-default" },
+          targetThreadId: change.thread ?? "thr_me",
+        },
+        origin: "app",
+        createdByThreadId: "thr_me",
+        ...(change.priority === undefined ? {} : { priority: change.priority }),
+      });
+    const first = await wake();
+    expect((await wake()).id).toBe(first.id);
+    // Another time, name, prompt, thread or saved setting is another wake, and so is the same one once it ran.
+    for (const change of [
+      { runAt: runAt + 1 },
+      { name: "Wake: other" },
+      { prompt: "Other." },
+      { thread: "thr_b" },
+      { priority: 1 },
+    ]) {
+      expect((await wake(change)).id).not.toBe(first.id);
+    }
+    setAutomationEnabled(db, {
+      projectId: "proj_test",
+      automationId: first.id,
+      enabled: false,
+      nextRunAt: null,
+    });
+    expect((await wake()).id).not.toBe(first.id);
+    expect(listAutomationsForProject(db, "proj_test")).toHaveLength(7);
+  });
+
   it("rejects a Personal project loop in a folder thread creation would reject", async () => {
     const db = createTestDb();
     const room = createAutomationServiceRoom();
@@ -2096,7 +2155,11 @@ it("loop list --json pages with --limit and --offset when it is too big for one 
   let cli: PluginCliRegistration | undefined;
   const service = createAutomationService({ bb: { ...room, sdk }, db: createTestDb(), pluginDataDir: "/tmp", serverUrl: "" });
   registerAutomationCli({ bb: { sdk, cli: { register: (r) => void (cli = r) } }, service });
-  for (let i = 0; i < 240; i++) await cli!.run(["wake", "5m", "字".repeat(4500)], { threadId: "thr_me" });
+  // Each prompt differs: the same wake asked for twice is kept once (#3497).
+  for (let i = 0; i < 240; i++)
+    await cli!.run(["wake", "5m", `${"字".repeat(4500)}${i}`], {
+      threadId: "thr_me",
+    });
   const list = async (...extra: string[]) => {
     const result = await cli!.run(["list", "--project", "proj_test", "--json", ...extra], {});
     return { exitCode: result.exitCode, body: JSON.parse(result.stdout ?? "") };

@@ -169,6 +169,12 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "provider-cloudroom-agent",
     defaultEnabled: false,
   },
+  // On by default (David, 2026-12-05, docs/scopes/uncensored.md); gated by paid/$10+ credits and one-time confirmation.
+  {
+    name: "provider-uncensored",
+    pluginId: "provider-uncensored",
+    defaultEnabled: true,
+  },
   {
     name: "provider-usage",
     pluginId: "provider-usage",

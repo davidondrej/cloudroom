@@ -24,6 +24,7 @@ const MODELS_MS = 10 * 60_000;
 /** How long learning mode waits for the user's answer before moving on. */
 const ANSWER_WAIT_MS = 24 * 60 * 60_000;
 
+/** Full Director settings. Keep fields free of `.default(...)`: `directorRpc.save` uses `.partial()`, and Zod 4 still applies inner defaults to omitted keys. */
 export const configSchema = z.object({
   ping: z.boolean(),
   minutes: z.number().int().min(1).max(24 * 60),
@@ -47,7 +48,7 @@ export const configSchema = z.object({
   /** Learn from the user's corrections, and ask before acting until the Director is taught. Lessons are saved with the Cloudroom account. */
   learning: z.boolean(),
   /** Graduated out of dry-run mode early while keeping saved lessons and learning from corrections (ADR 20261202-131532). */
-  autonomous: z.boolean().default(false),
+  autonomous: z.boolean(),
   /** Explicit Learning/Autonomous override (unlocked past 30; ADR 20261205-123329). Undefined falls back to legacy `autonomous || reviewed >= goal`. */
   mode: z.enum(["learning", "autonomous"]).optional(),
   /** Automatically compact the Director's thread once context usage reaches `autoCompactPercent`. */
@@ -55,7 +56,7 @@ export const configSchema = z.object({
   /** Context usage percentage (30–95) that triggers automatic compaction of the Director's thread. */
   autoCompactPercent: z.number().int().min(30).max(95),
   /** Pause autonomous work near subscription limits when no 2nd authenticated account has headroom ("auto" = 80% on $20/unknown plans, 90% on $100+ plans). */
-  usageGuard: usageGuardModeSchema.default("auto"),
+  usageGuard: usageGuardModeSchema,
   /** An app icon name, or an emoji. */
   icon: z.string().min(1).max(16),
   /** A CSS color; empty uses the app's accent. */
@@ -84,6 +85,20 @@ export const DEFAULTS: Config = {
   icon: "Rank",
   color: "#a78bfa",
 };
+
+/** Merge valid fields from a stored or synced object onto `base` so one invalid or future field never wipes the rest. */
+function mergeConfig(base: Config, raw: unknown): Config {
+  const out: Record<string, unknown> = { ...base };
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    for (const [key, field] of Object.entries(configSchema.shape)) {
+      if (!(key in rec)) continue;
+      const parsed = field.safeParse(rec[key]);
+      if (parsed.success) out[key] = parsed.data;
+    }
+  }
+  return configSchema.catch(base).parse(out);
+}
 
 const compactStateSchema = z.object({
   threadId: z.string(),
@@ -248,7 +263,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     }
     await kv.set("look", 2);
   }
-  let config = configSchema.catch(DEFAULTS).parse({ ...DEFAULTS, ...stored });
+  let config = mergeConfig(DEFAULTS, stored);
   let state: State = stateSchema
     .catch({ threadId: null, role: null, spawnRole: null, seen: {}, nextAt: Date.now() + FIRST_PING_MS, last: null, subject: null, spentTurn: null, fallbackThreadId: null, migratingFromThreadId: null, migrateRetryAt: 0, scanPending: null, compact: null, pendingAgentSync: false, offeredMilestones: [], modeDismissed: [], synced: null })
     .parse(await kv.get<unknown>("state"));
@@ -314,15 +329,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     }
     // Pull newer config saved from another computer.
     if (remote.config && typeof remote.configUpdatedAt === "number" && remote.configUpdatedAt > configUpdatedAt) {
-      const merged: Record<string, unknown> = { ...DEFAULTS, ...config, ...remote.config };
-      if (!("mode" in remote.config)) delete merged.mode;
-      const parsedConfig = configSchema.safeParse(merged);
-      if (parsedConfig.success) {
-        config = parsedConfig.data;
-        needsAgent = false;
-        await saveConfig(remote.configUpdatedAt);
-        await kv.set("agentSet", true);
-      }
+      const base: Config = { ...config };
+      if (!("mode" in remote.config)) delete base.mode;
+      config = mergeConfig(base, remote.config);
+      needsAgent = false;
+      await saveConfig(remote.configUpdatedAt);
+      await kv.set("agentSet", true);
     }
     // Merge newer runtime state (e.g. pings fired by website cron while this computer was off).
     const statePatch: Partial<State> = {};
@@ -932,7 +944,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       ]);
       const hidden = new Set(sys?.generalSettings.hiddenProviderIds ?? []);
       const ready = (states?.providers ?? [])
-        .filter((p) => p.status === "ready" && !hidden.has(p.providerId) && p.providerId !== "cloudroom-agent")
+        .filter((p) => p.status === "ready" && !hidden.has(p.providerId) && p.providerId !== "cloudroom-agent" && p.providerId !== "uncensored")
         .map((p) => p.providerId);
       if (ready.length === 0) return;
       const catalogs = new Map<string, readonly Listed[]>();

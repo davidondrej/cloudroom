@@ -1,0 +1,38 @@
+{
+  "name": "room-plugin-provider-uncensored",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Unrestricted, zero-false-refusal coding & research models on private zero-data-retention hosts, paid with Cloud Credits.",
+  "engines": {
+    "room": ">=0.0"
+  },
+  "room": {
+    "name": "Uncensored",
+    "description": "Unrestricted coding & research models on private zero-data-retention hosts, paid with Cloud Credits.",
+    "branding": {
+      "icon": "./icons/uncensored.svg",
+      "experimental_icons": {
+        "uncensored": "./icons/uncensored.svg"
+      }
+    },
+    "server": "./server.ts",
+    "host": "./src/host.ts"
+  },
+  "keywords": [
+    "room-plugin"
+  ],
+  "scripts": {
+    "typecheck": "bun check",
+    "prepare:bundled": "room-plugin-build prepare-bundled"
+  },
+  "dependencies": {
+    "@cloudroom/plugin-sdk": "workspace:*",
+    "room-plugin-provider-pi": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudroom/plugin-build": "workspace:*",
+    "@types/node": "^22.0.0",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
+  }
+}

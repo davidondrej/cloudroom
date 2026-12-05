@@ -830,10 +830,12 @@ export function buildCodexConfig(
     config["features.multi_agent"] = false;
     config["features.multi_agent_v2.max_concurrent_threads_per_session"] = 1;
   }
-  Object.assign(config, buildPrivateDataDenyConfig(args.options?.envVars));
   config["memories.use_memories"] = args.options?.memoryEnabled ?? true;
   config["memories.generate_memories"] = args.options?.memoryEnabled ?? true;
   if (args.options?.permissionScope === "workspace") {
+    // Workspace only: Full access runs commands unsandboxed, and with the
+    // profile on, Codex still runs bwrap to read AGENTS.md (#3622).
+    Object.assign(config, buildPrivateDataDenyConfig(args.options.envVars));
     const writableRoots = combineWorkspaceWriteRoots(
       args.gitWritableRoots,
       args.additionalWorkspaceWriteRoots,

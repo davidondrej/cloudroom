@@ -66,8 +66,6 @@ const STALE: &str = "Mac not responding: the paired Mac is connected but didn't 
 const LOST: &str = "The Mac app restarted while this command was running, so its output is lost. It may have finished: check its effects before running it again.";
 /// Core keeps jobs in memory, so a Core restart (update, crash, sandbox wake) forgets them (#1952).
 const RESTARTED: &str = "Cloudroom restarted in this sandbox after this command started, so its result is lost. It may have run, fully or in part: check its effects before running it again.";
-/// Windows hides the app's computer use (docs/scopes/windows.md), so its `room-cli` only says "unknown command" (#2783).
-const NO_WINDOWS_COMPUTER_USE: &str = "Computer use unavailable: the user's computer runs Windows, where Cloudroom has no desktop control. room-cli mac run, pull, and push still work there. Continue without it; tell the user only if the task needs their own apps.";
 /// The helper connection changed while this command waited for it to confirm the command.
 const RECONNECTED: &str = "Mac unavailable: the connection to the Mac restarted while this command was starting. Run it again.";
 /// How long room-cli waits for a read Core answers from what it knows (`status`): under Codex's 10 s command
@@ -95,10 +93,10 @@ pub struct Run {
     /// A `push`: the helper builds its own unpack from this and ignores `command` (#222).
     #[serde(default)]
     copy: Option<Copy>,
-    /// A `mac computer-use` call, refused at once when the paired computer runs Windows (#2783)
-    /// unless `browser_setup` is set (`status` or `setup --browser`, which work on Windows).
+    /// A `mac computer-use` call (macOS, Linux, and Windows).
     #[serde(default)]
     computer_use: bool,
+    /// `mac computer-use status` or `setup --browser` (distinguished for computer-pick labels).
     #[serde(default)]
     browser_setup: bool,
 }
@@ -798,14 +796,6 @@ async fn local_run(
     let Some((generation, device, boot, fetch, events)) = attach(mac, picked).await else {
         return Err(refused(&m, started));
     };
-    // After attach, so a Windows helper still connecting is caught and an offline one gets the usual refusal (#2783).
-    let os = mac.os.lock().unwrap().clone();
-    if run.computer_use
-        && !run.browser_setup
-        && os.is_some_and(|(d, os)| d == device && os == "windows")
-    {
-        return Err(conflict(NO_WINDOWS_COMPUTER_USE));
-    }
     let id = mac.job_id();
     {
         let mut jobs = mac.jobs.lock().unwrap();
@@ -1278,7 +1268,6 @@ room-cli mac push VM_PATH [MAC_PATH]
 room-cli mac result JOB
 room-cli mac status
 room-cli mac computer-use status | setup --browser | tools [TOOL] | call TOOL ['JSON'] [--purpose WHY]
-(desktop control: macOS and Linux only; status and setup --browser also work on Windows.)
 Runs on the user's paired Mac as the user, in their home folder by default.
 Flags go before COMMAND: room-cli mac run --cwd DIR 'COMMAND'. Later words,
 flags included, go to COMMAND. DIR is relative to their home folder, or absolute.
@@ -1419,12 +1408,29 @@ async fn computer_use(socket: &str, args: &[String]) -> io::Result<i32> {
             stdout =
                 format!("{}\n", json!({"error": "no_thread", "message": NO_OWNER})).into_bytes();
         }
+        // An older app without the computer-use command replies "unknown command" on stdout/stderr.
+        let stderr = value["stderr"].as_str().and_then(unhex).unwrap_or_default();
+        if value["code"].as_i64().is_some_and(|c| c != 0)
+            && (String::from_utf8_lossy(&stdout)
+                .to_ascii_lowercase()
+                .contains("unknown command")
+                || String::from_utf8_lossy(&stderr)
+                    .to_ascii_lowercase()
+                    .contains("unknown command"))
+        {
+            stdout = format!(
+                "{}\n",
+                json!({"error": "unsupported", "message": OLD_APP_CU})
+            )
+            .into_bytes();
+        }
         value["stdout"] = hex(&stdout).into();
     }
     print_result(value).await
 }
 
 const NO_OWNER: &str = "This shared child has no thread of its own, and the Cloudroom app on the user's computer is too old to use its parent's. Ask the user to update Cloudroom on that computer, or to finish browser setup there in Settings > Plugins > Computer Use (Browser control), then retry.";
+const OLD_APP_CU: &str = "The Cloudroom app on the user's computer is too old for Computer Use. Ask the user to update Cloudroom on that computer, then retry.";
 
 /// Drops what came before `mark`, and saves the screenshots the app sends Cloud threads inline (`NAME_png_b64`) here,
 /// as `NAME_file` paths like a Local thread gets: the agent can't read the user's computer's files.

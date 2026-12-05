@@ -40,6 +40,7 @@ import {
 import { getLeadingAgentOnlyInput, resolveDeferredFirstTurnContext } from "../threads/deferred-first-turn-context.js";
 import { buildSuggestedBranchName } from "../threads/thread-create-helpers.js";
 import { getLastThreadOutput } from "../threads/thread-data.js";
+import { threadBusyMessage } from "../threads/thread-context-mutation-guard.js";
 import { loadFailedTurn } from "../threads/turn-failed.js";
 import { isRepeatedChildReport, rememberChildReport, type ChildTurnReport } from "../threads/child-thread-notifications.js";
 import { appendClientTurnEvent, getLastExecutionOptions } from "../threads/thread-events.js";
@@ -371,6 +372,8 @@ export class CloudHostBridge {
   getLastExecutionOptions(threadId: string) { return getLastExecutionOptions(this.deps, threadId); }
   leadingAgentOnlyInput(content: PromptInput[]) { return getLeadingAgentOnlyInput(content); }
   deferredFirstTurnContext(thread: Thread) { return resolveDeferredFirstTurnContext(this.deps.db, thread); }
+  /** Why sends wait while a change that named itself, such as a project move, holds the thread. */
+  busyMessage(threadId: string) { return threadBusyMessage(threadId); }
 
   copyForkHistory(fork: Thread, sourceThreadId: string, endSequence: number): void {
     copyForkSourceHistory(this.deps, { fork, history: { kind: "thread", sourceThreadId, endSequence } });

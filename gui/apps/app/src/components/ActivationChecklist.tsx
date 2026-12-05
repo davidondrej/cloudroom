@@ -4,6 +4,10 @@ import { useAtom, useAtomValue } from "jotai";
 import { matchPath, useLocation, useNavigate } from "react-router";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import {
+  ScanPlanConfirmDialog,
+  type CheapScanPlan,
+} from "@cloudroom/shared-ui/scan-plan-confirm-dialog";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -58,7 +62,7 @@ function useActivation() {
 type ScanKind = "workflow" | "cyber";
 type ScanAgent = { id: string; name: string; sessions: number; days: number[] };
 /** Per kind: the last scan's thread on this computer (if it still exists), and whether one ever started here. */
-type ScanState = Record<ScanKind, { thread: string | null; used: boolean }>;
+type ScanState = Record<ScanKind, { thread: string | null; used: boolean }> & { cheapPlan?: CheapScanPlan | null };
 const CELL_OFF = "color-mix(in srgb, currentColor 7%, transparent)";
 const BLUE = "#4F9BFF", GREEN = "#34D399", YELLOW = "#F6C945", ORANGE = "#F5873A", RED = "#EF4444";
 /** A fixed scatter, so each square keeps its color between renders. */
@@ -143,6 +147,7 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
   const data = useActivation();
   const { wanted, plan, agents, state, failed } = useScansShown(data);
   const [starting, setStarting] = useState<ScanKind | null>(null);
+  const [confirming, setConfirming] = useState<ScanKind | null>(null);
   const free = plan === "free";
   const shown = wanted && agents !== undefined && state !== undefined;
   // The Workflow scan reads past chats, so with none on this computer only the Cyber scan shows.
@@ -152,7 +157,11 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
   useUpgradePromptViewed(shown && kinds.some(upgrade) ? "one_click_scan" : null);
   if (!shown) return data === undefined || (wanted && !failed) || data.started <= SCANS_WINDOW_THREADS ? null : fallback;
   const open = (threadId: string) => void navigate(getThreadRoutePath({ projectId: PERSONAL_PROJECT_ID, threadId }));
-  const start = (kind: ScanKind) => {
+  const start = (kind: ScanKind, confirmed = false) => {
+    if (!confirmed && state.cheapPlan) {
+      setConfirming(kind);
+      return;
+    }
     setStarting(kind);
     callPluginRpc(fetch, SCANS_PLUGIN, "scans_start", { kind, source: "new_thread" }).then(
       (result) => {
@@ -193,6 +202,17 @@ export function OneClickScans({ fallback }: { fallback?: ReactNode }) {
         </ScanDoor>
       </div>
       <p className="mt-3 text-center text-xs text-muted-foreground/70">{free && kinds.some((kind) => !state[kind].used) ? "Your first scan of each kind is free." : "Read only. Each scan ends with loops made for you."}</p>
+      <ScanPlanConfirmDialog
+        open={confirming !== null}
+        kind={confirming ?? "workflow"}
+        plan={state.cheapPlan ?? null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen) setConfirming(null);
+        }}
+        onConfirm={() => {
+          if (confirming) start(confirming, true);
+        }}
+      />
     </section>
   );
 }

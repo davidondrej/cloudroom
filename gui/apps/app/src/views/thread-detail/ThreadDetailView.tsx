@@ -56,7 +56,12 @@ import type {
 import type { WorkspaceOpenTarget } from "@cloudroom/host-daemon-contract";
 import { appToast } from "@/components/ui/app-toast";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { useThreadOpenTiming, watchPanelOpen } from "@/lib/perf";
+import {
+  setPerfUiState,
+  useSlowRenderSpan,
+  useThreadOpenTiming,
+  watchPanelOpen,
+} from "@/lib/perf";
 import type {
   ThreadSecondaryPanel as ThreadSecondaryPanelTab,
 } from "@/components/right-panel/store/tab-model";
@@ -556,6 +561,7 @@ function RoutedThreadDetailView() {
 }
 
 export function ThreadDetailView(props: ThreadDetailViewProps) {
+  useSlowRenderSpan("thread_detail");
   if (props.surface === "pane") {
     return <ThreadDetailViewInternal {...props} />;
   }
@@ -2246,6 +2252,13 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     thread !== undefined && !isThreadTimelinePending,
     isPaneVisible,
   );
+  const perfPanelKind = isSecondaryPanelOpen
+    ? (openFixedSecondaryTab?.kind ?? "open")
+    : "none";
+  useEffect(() => {
+    if (!isPaneVisible) return;
+    setPerfUiState({ panel: perfPanelKind });
+  }, [isPaneVisible, perfPanelKind]);
   useThreadReadTracking({
     active: isPaneVisible,
     markThreadRead,

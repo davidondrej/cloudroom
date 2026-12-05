@@ -23,6 +23,11 @@ const STREAM_DELTA_DEBOUNCE_MS = 250;
 const POST_RETRY_DELAY_MS = 5_000;
 const POST_RETRY_MAX_DELAY_MS = 60_000;
 
+// One POST carries at most this much. A backlog after a long disconnect goes in pieces: as one body it passed
+// V8's string limit, so every retry stalled the daemon and failed again (#3528).
+const MAX_BATCH_EVENTS = 1_000;
+const MAX_BATCH_CHARS = 4 * 1024 * 1024;
+
 const QUEUE_DEPTH_WARN_THRESHOLD = 512;
 const QUEUE_DEPTH_WARN_MIN_AGE_MS = 5_000;
 const QUEUE_AGE_WARN_THRESHOLD_MS = 30_000;
@@ -111,12 +116,26 @@ function shouldFlushThreadEventImmediately(event: ThreadEvent): boolean {
   return isWaitingForApprovalItemEvent(event);
 }
 
+// A batch that can never go: the server refused it, it is too large for the server or relay (413), or too large
+// to serialize at all (#3528). It is split until the one event at fault is dropped.
 function isPermanentPostRejection(error: Error): boolean {
+  if (error instanceof RangeError) {
+    return true;
+  }
   return (
     error instanceof ServerResponseError &&
     !error.retryable &&
-    error.code === "invalid_request"
+    (error.code === "invalid_request" || error.status === 413)
   );
+}
+
+function serializedLength(event: ThreadEvent): number {
+  try {
+    return JSON.stringify(event).length;
+  } catch {
+    // Too large to serialize: it goes alone, and its post fails for good.
+    return Infinity;
+  }
 }
 
 function summarizeRejectedEvents(
@@ -263,11 +282,28 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
     return batch.length;
   }
 
+  // How many of the first queued events fit in one POST. Always at least one, so an oversized event goes alone.
+  function nextBatchLength(): number {
+    let chars = 0;
+    for (const [index, { event }] of queue.entries()) {
+      if (index === MAX_BATCH_EVENTS) {
+        return index;
+      }
+      chars += serializedLength(event);
+      if (index > 0 && chars > MAX_BATCH_CHARS) {
+        return index;
+      }
+    }
+    return queue.length;
+  }
+
   async function drainQueue(): Promise<void> {
     leftWaiting = false;
     waitingDueAtMs = Infinity;
     while (queue.length > 0 && !disposed && options.isSessionOpen()) {
-      const batch = queue.slice();
+      const batch = queue.slice(0, nextBatchLength());
+      // Events this POST had no room for were due with it, so they go next, not after a wait.
+      const leftBehind = batch.length < queue.length;
       postingCount = batch.length;
       waitingDueAtMs = Infinity;
       let delivered = 0;
@@ -302,7 +338,12 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       postRetryDelayMs = POST_RETRY_DELAY_MS;
       // Events that arrived during the POST wait as long as they would have without it. Sent at once, they made
       // a busy daemon post back to back, and every POST is one more disk write on the server (#1248).
-      if (queue.length > 0 && !flushAll && waitingDueAtMs > now()) {
+      if (
+        !leftBehind &&
+        queue.length > 0 &&
+        !flushAll &&
+        waitingDueAtMs > now()
+      ) {
         leftWaiting = true;
         return;
       }

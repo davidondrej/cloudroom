@@ -84,6 +84,14 @@ room-cli computer-use setup [--screen-recording | --browser]   # macOS permissio
 - Menus: `invoke_menu` beats keyboard shortcuts.
 - Several windows: pick the highest `z_index` from `list_windows`.
 
+## Windows
+
+- No macOS permissions are needed; `launch_app` takes `name`, `aumid` (UWP apps like Calculator/Notepad), `path`, `launch_path`, or `urls`.
+- Prefer `element_token` over pixel `(x, y)` on UWP/WinUI apps (raw background clicks can no-op there).
+- If background input returns `background_unavailable`, retry only that action with `"delivery_mode":"foreground"`.
+- Never launch or focus GUI apps with `Start-Process`, `cmd /c start`, or `explorer.exe` — they steal focus.
+- Elevated (admin/UAC) apps cannot be driven by a standard-user driver (`background_uipi_blocked`); ask the user instead of retrying.
+
 ## The user's browser
 
 - Prefer `browser-harness` for Chromium browsers. If macOS Full Disk Access or remote debugging is off, run `room-cli computer-use setup --browser` to guide the user with an inline card instead of falling back to focus-stealing clicks.
@@ -92,7 +100,7 @@ room-cli computer-use setup [--screen-recording | --browser]   # macOS permissio
 - Every click, key, and address bar change hits the active tab.
 - Work only in tabs you opened, unless the user points you to one.
 - Yours means a blank tab you opened, or a page you loaded in it.
-- Open a tab with `hotkey` `cmd+t` (`ctrl+t` on Linux), with `pid` and `window_id`.
+- Open a tab with `hotkey` `cmd+t` (`ctrl+t` on Linux and Windows), with `pid` and `window_id`.
 - Before every action, read the active tab's title and address bar.
 - Put that check and the action in the same command.
 - Abort the command if the tab isn't yours.

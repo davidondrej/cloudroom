@@ -1393,8 +1393,8 @@ A --webhook loop, Local or Cloud, runs when its secret URL gets a POST: create p
 the requests that arrived as data. Cloud runs start within seconds; this Mac checks for Local ones about once a minute,
 and they wait while it is off. A Local webhook loop made here starts paused: a person turns it on in Loops.
 A URL takes up to 64 KB a request, but a Cloud run reads only up to its first 16 KB, less with a long prompt: send bigger reports as a link or in parts.
-room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--priority 1-4] [--secrets <KEY,.env|none|all>]
-room-cli loop create --cloud --project <id> --name <name> --cron <expr> --timezone <tz> --script-file <path> --jev <questions.json> (--act-file <path> | --act <inline>) [--secrets ...]
+room-cli loop create --cloud --project <id> --name <name> --prompt <text> (--cron <expr> --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--new-thread | --same-thread] [--script <inline> | --script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--priority 1-4] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
+room-cli loop create --cloud --project <id> --name <name> --cron <expr> --timezone <tz> --script-file <path> --jev <questions.json> (--act-file <path> | --act <inline>) [--secrets ...] [--allow-mac | --no-allow-mac]
 A Jev loop runs no agent (paid plans; a few Cloud Credits per thousand items). Its script prints items, one per line,
 JSON objects best. Jev, a fast decision model, answers the --jev questions for each item: {"id": {"type": "noul" |
 "choice" | "score", "instructions": "...", "criteria": ...}}. The --act script then gets a JSON file path as $1:
@@ -1403,14 +1403,14 @@ and acts in code; each line it prints is saved as an action of the run. Up to 50
 both scripts safe to run twice: print only items not yet handled. loop update takes --jev, --act and --act-file too.
 --secrets picks the only API keys (Settings → Cloud environment) a fresh-thread Cloud loop's runs and script get, plus
 .env for the project's .env files: pick just what it needs, like --secrets SENTRY_TOKEN,.env, or none. Without it, all.
-Any picked list, even .env or none, blocks room-cli mac in its runs: a job that needs the Mac keeps all
-(no --secrets here; update --secrets all fixes only later runs). A Cloud thread with picked keys can't widen a loop.
+Mac access (room-cli mac) is separate: pass --allow-mac or --no-allow-mac (defaults to off when secrets are picked, on
+when all). Changing --secrets does not change Mac access. A Cloud thread without Mac access can't enable it on a loop.
 A Cloud loop belongs to its project: it saves the project's GitHub repo, .env files and agent, and needs no thread.
 Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts one Cloud thread.
 room-cli loop list --cloud [--thread <cloudThreadId>]   All Cloud loops, in every project
 room-cli loop show|pause|resume|run|hook <cloudLoopId>
 room-cli loop runs <cloudLoopId> [--limit <count>]   What each run did, from its loop report
-room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--secrets <KEY,.env|none|all>]
+room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
   (--target-thread, --environment, and --new-environment are Local only: a Cloud loop can't move)
 room-cli loop delete <cloudLoopId> --yes
 `;
@@ -1470,13 +1470,14 @@ function printCloudAutomation(a: CloudAutomation): string {
   const one = (agent: NonNullable<CloudAutomation["agent"]>) => `${agent.provider} · ${agent.model ?? "default model"}${agent.reasoning ? ` · ${agent.reasoning}` : ""}`;
   const agent = a.agents?.length ? `\n  Agents (take turns, next: run ${a.runs % a.agents.length + 1}): ${a.agents.map(one).join("  ⇄  ")}` : a.jev_action ? "" : a.agent ? `\n  Agent: ${one(a.agent)}` : "";
   const secrets = a.new_thread && a.secrets !== undefined ? `\n  Secrets: ${a.secrets === null ? "all API keys and .env files" : a.secrets.join(", ") || "none"}` : "";
+  const mac = a.new_thread && typeof a.allow_mac === "boolean" ? `\n  Mac access: ${a.environment_id ? "off (named environment)" : a.allow_mac ? "allowed" : "off"}` : "";
   const env = a.environment_id ? `\n  Environment: ${a.environment_id}` : "";
   const controls = [
     ...(a.if_changed ? [`if-changed: ${a.if_changed === true ? "default branch" : a.if_changed}`] : []),
     ...(a.backoff ? [`backoff: up to ${formatDurationShort(a.backoff.max_ms)}${a.backoff.streak ? ` (streak ${a.backoff.streak})` : ""}`] : []),
   ];
   const controlLine = controls.length ? `\n  Controls: ${controls.join(" · ")}` : "";
-  return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${env}${controlLine}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
+  return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${mac}${env}${controlLine}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
 }
 
 async function projectCloudAutomations(room: Pick<RoomPluginApi, "sdk">, projectId: string, strict = false): Promise<CloudAutomation[]> {
@@ -1584,6 +1585,13 @@ function cloudSecrets(args: ParsedArgs): { secrets?: string[] | null } {
   return { secrets: value === "all" ? null : value === "none" ? [] : value.split(",").map((name) => name.trim()).filter(Boolean) };
 }
 
+/** Whether a fresh-thread cloud loop's runs may use `room-cli mac` (--allow-mac / --no-allow-mac), decoupled from --secrets. */
+function cloudAllowMac(args: ParsedArgs): { allow_mac?: boolean } {
+  const allow = boolFlag(args, "allow-mac"), deny = boolFlag(args, "no-allow-mac");
+  if (allow && deny) throw new Error("Use --allow-mac or --no-allow-mac, not both.");
+  return allow ? { allow_mac: true } : deny ? { allow_mac: false } : {};
+}
+
 /** Optional named Cloud environment override for a Cloud loop (--env <envId|auto>). */
 function cloudEnv(args: ParsedArgs): { environment_id?: string | null } {
   const value = flag(args, "env");
@@ -1655,7 +1663,7 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     if (!schedule) throw new Error("Provide exactly one trigger flag: --cron, --at, --in, or --webhook.");
     const jev = await cloudJev(room, args, ctx, true);
     return one({ action: "create", ...(thread ? { thread } : { project }), name: requireFlag(args, "name"), prompt: jev.prompt ?? requireFlag(args, "prompt"), ...(jev.jev_action === undefined ? {} : { jev_action: jev.jev_action }), ...schedule, enabled: !boolFlag(args, "disabled"),
-      ...(boolFlag(args, "new-thread") ? { new_thread: true } : boolFlag(args, "same-thread") ? { new_thread: false } : {}), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudEnv(args), ...cloudControls(args) }, "created");
+      ...(boolFlag(args, "new-thread") ? { new_thread: true } : boolFlag(args, "same-thread") ? { new_thread: false } : {}), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudAllowMac(args), ...cloudEnv(args), ...cloudControls(args) }, "created");
   }
   if (args.command === "update") {
     // A Cloud loop can't move to another thread or environment (#2361): refuse before any request, never claim it moved.
@@ -1664,7 +1672,7 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     // Nor can it switch between re-prompting a thread and fresh threads (#3392): refuse, never report success.
     const mode = ["same-thread", "new-thread"].find((name) => args.flags.has(name));
     if (mode) throw new Error(`--${mode} works only with create: a Cloud loop's thread mode can't change after it's made. "room-cli loop create --cloud ... --${mode}" makes a new loop with that mode.`);
-    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudEnv(args), ...cloudControls(args) };
+    const fields = { ...(flag(args, "name") ? { name: flag(args, "name") } : {}), ...(flag(args, "prompt") ? { prompt: flag(args, "prompt") } : {}), ...await cloudJev(room, args, ctx, false), ...cloudSchedule(args), ...await cloudScript(room, args, ctx), ...cloudAgent(args), ...parsePriority(args), ...cloudSecrets(args), ...cloudAllowMac(args), ...cloudEnv(args), ...cloudControls(args) };
     return one({ action: "update", id: requireId(), ...fields }, "updated");
   }
   if (args.command === "pause" || args.command === "resume") return one({ action: "update", id: requireId(), enabled: args.command === "resume" }, args.command === "pause" ? "paused" : "resumed");

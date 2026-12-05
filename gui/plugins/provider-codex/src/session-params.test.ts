@@ -982,6 +982,19 @@ describe("private data deny profile", () => {
     });
   });
 
+  it("adds nothing in Full access, so Codex never runs bwrap to start it (#3622)", () => {
+    expect(
+      usesPrivateDataDenyProfile(
+        buildCodexConfig({
+          threadId: "bb-thread-1",
+          additionalWorkspaceWriteRoots: [],
+          gitWritableRoots: [],
+          options: { ...FULL_OPTIONS, envVars },
+        }),
+      ),
+    ).toBe(false);
+  });
+
   it("adds nothing on Windows or without a data folder", () => {
     expect(buildPrivateDataDenyConfig(envVars, "win32")).toEqual({});
     expect(buildPrivateDataDenyConfig({}, "darwin")).toEqual({});

@@ -721,6 +721,81 @@ it("a message that meets a failed park has it finished, then gets its folder bac
     expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
   }));
 
+it("never finishes a failed park under a running turn, and finishes it once the turn ends (#3623)", () =>
+  withWorktree(async ({ h, tree, provider, project, environment, thread }) => {
+    lastUsed(h, thread, environment);
+    // A park saved the work and began removing the folder, then failed.
+    await saveWorktreeWork(
+      tree,
+      join(h.config.dataDir, "worktree-notes", environment.id),
+      "x",
+    );
+    writeFileSync(
+      `${join(h.config.dataDir, "worktree-notes", environment.id)}.removing`,
+      git(tree, "rev-parse", "HEAD"),
+    );
+    h.db
+      .update(environments)
+      .set({ teardownStatus: "failed", retireAt: Date.now() - 1 })
+      .where(eq(environments.id, environment.id))
+      .run();
+    // A turn runs there and changes files.
+    h.db
+      .update(threads)
+      .set({ status: "active" })
+      .where(eq(threads.id, thread.id))
+      .run();
+    writeFileSync(join(tree, "turn.txt"), "mid-turn");
+    await sweepProviderLifecycles(h.deps);
+    expect(provider.removed).toEqual([]);
+    expect(git(tree, "status", "--porcelain")).toBe("?? turn.txt\n");
+    expect(getEnvironment(h.db, environment.id)?.teardownStatus).toBe("failed");
+
+    // The turn ended: the next message has the park finished, then gets its folder back.
+    h.db
+      .update(threads)
+      .set({ status: "idle" })
+      .where(eq(threads.id, thread.id))
+      .run();
+    // A thread archived during its setup stays starting: it doesn't hold the park.
+    const archived = seedThread(h.deps, {
+      projectId: project.id,
+      environmentId: environment.id,
+      status: "starting",
+    });
+    h.db
+      .update(threads)
+      .set({ archivedAt: Date.now() })
+      .where(eq(threads.id, archived.id))
+      .run();
+    const restoring = restoreParkedWorktree(h.deps, thread.id, environment.id);
+    await sweepProviderLifecycles(h.deps);
+    await restoring;
+    expect(provider.removed).toEqual([tree]);
+    expect(readFileSync(join(tree, "turn.txt"), "utf8")).toBe("mid-turn");
+    expect(getEnvironment(h.db, environment.id)).toMatchObject({
+      teardownStatus: null,
+      parkedAt: null,
+    });
+  }));
+
+it("deletes the worktree of a thread archived during its setup, left starting (#3623)", () =>
+  withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
+    archive();
+    h.db
+      .update(threads)
+      .set({ status: "starting" })
+      .where(eq(threads.id, thread.id))
+      .run();
+    const deleted = await h.app.request(
+      `/api/v1/environments/${environment.id}`,
+      { method: "DELETE" },
+    );
+    expect(deleted.status).toBe(200);
+    await sweepProviderLifecycles(h.deps);
+    expect(provider.removed).toEqual([tree]);
+  }));
+
 it("refuses a message, busy or not, to an open thread whose worktree lost its Git checkout, and keeps the folder (#2876)", () =>
   withWorktree(async ({ h, tree, host, session, environment, thread }) => {
     seedThreadRuntimeState(h.deps, {

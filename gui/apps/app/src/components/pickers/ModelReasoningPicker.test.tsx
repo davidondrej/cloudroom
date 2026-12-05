@@ -469,10 +469,7 @@ describe("ModelReasoningPicker", () => {
     it("runs the provider's login on the machine that checks its models", () => {
       openEmptyPiPicker();
 
-      expect(screen.getByText("Connect Pi in 2 steps")).not.toBeNull();
-      expect(
-        screen.getByText("pi", { selector: "code" }).parentElement?.textContent,
-      ).toBe("Run pi, type /login, and pick a provider.");
+      expect(screen.getByText("Download a local model")).not.toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Sign in to Pi" }));
 
       expect(providerLogin.hostId).toBe("host_pi");

@@ -658,7 +658,7 @@ impl Observability {
                                     route.as_str(),
                                     "/v1/sync" | "/v1/previews/device" | "/v1/previews/report"
                                 )))
-                            && (200..400).contains(status)
+                            && ((200..400).contains(status) || *status == 499)
                             // `mac status` checks the Mac with a job Core never keeps, so its confirm gets 404 (#608).
                             || (*method == "POST" && route == "/v1/mac/results/{id}" && *status == 404))
                         && *duration_ms < SLOW_API_MS

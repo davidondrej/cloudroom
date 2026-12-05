@@ -682,8 +682,12 @@ export class CloudroomClient {
     return result;
   }
 
-  capabilities(signal?: AbortSignal, options?: { models?: boolean }) {
-    return this.#json(options?.models === false ? "/v1/capabilities?models=false" : "/v1/capabilities", undefined, signal);
+  capabilities(signal?: AbortSignal, options?: { models?: boolean; harness?: string }) {
+    const query = new URLSearchParams();
+    if (options?.models === false) query.set("models", "false");
+    if (options?.harness) query.set("harness", options.harness);
+    const suffix = query.size ? `?${query}` : "";
+    return this.#json(`/v1/capabilities${suffix}`, undefined, signal);
   }
 
   async workspace(id: string, signal?: AbortSignal): Promise<Workspace | null> {

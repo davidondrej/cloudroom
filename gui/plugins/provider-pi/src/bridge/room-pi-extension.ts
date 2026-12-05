@@ -169,6 +169,33 @@ function buildParameters(inputSchema) {
 // ---- the extension ----
 
 export default function bbExtension(pi) {
+  const rawLocalProviders = process.env.ROOM_PI_LOCAL_PROVIDERS;
+  if (rawLocalProviders && typeof pi.registerProvider === "function") {
+    try {
+      const providers = JSON.parse(rawLocalProviders);
+      if (Array.isArray(providers)) {
+        for (const provider of providers) {
+          if (provider && typeof provider.id === "string" && typeof provider.baseUrl === "string" && Array.isArray(provider.models) && provider.models.length > 0) {
+            pi.registerProvider(provider.id, {
+              baseUrl: provider.baseUrl,
+              apiKey: provider.apiKey || "local",
+              api: "openai-completions",
+              compat: {
+                supportsStore: false,
+                supportsDeveloperRole: false,
+                supportsReasoningEffort: false,
+                supportsStrictMode: false,
+                maxTokensField: "max_tokens",
+              },
+              models: provider.models,
+            });
+          }
+        }
+      }
+    } catch {
+      // Malformed local provider env: ignore rather than failing Pi startup.
+    }
+  }
   const toolsFile = process.env.PI_BB_TOOLS_FILE;
   const config = toolsFile ? JSON.parse(readFileSync(toolsFile, "utf8")) : { tools: [], commandGuardEnabled: true };
   const tools = config.tools;

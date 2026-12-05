@@ -1,5 +1,5 @@
 import { EnvironmentProviderIcon } from "@/components/plugin/EnvironmentProviderIcon";
-import { useMemo, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { Host, ProjectSource } from "@cloudroom/domain";
 import type { SystemEnvironmentProvider } from "@cloudroom/server-contract";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
@@ -15,7 +15,11 @@ import {
   CommandList,
   CommandSeparator,
 } from "@cloudroom/shared-ui/command";
-import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/popover";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@cloudroom/shared-ui/popover";
 import { FLOATING_DRAWER_CLASS_NAME } from "@cloudroom/shared-ui/responsive-overlay";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
@@ -31,8 +35,6 @@ import {
   cloudroomEnvironmentPresentation,
 } from "@/lib/cloudroom-environment-label";
 import { REUSE_ENVIRONMENT_ICON_NAME } from "@/lib/environment-workspace-display";
-import { formatRelativeTime } from "@/lib/relative-time";
-import { formatHostUpdateStatus } from "@/lib/host-update-status";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   OPTION_BASE_CLASS_NAME,
@@ -43,13 +45,18 @@ import {
 import {
   encodeProviderValue,
   parseEnvironmentValue,
+  type ParsedEnvironmentValue,
 } from "./environment-picker-value";
 import { selectHosts } from "@/hooks/queries/host-queries";
 import { providerInputsControlRequired } from "./environment-provider-inputs";
-import { MACHINE_BADGE_CLASS_NAME, orderLocalHostFirst } from "./MachinePicker";
+import {
+  formatHostSecondaryMeta,
+  MACHINE_BADGE_CLASS_NAME,
+  orderLocalHostFirst,
+  searchMachineHosts,
+} from "./MachinePicker";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import { MachineIcon } from "@/components/machines/MachineLabel";
-import { searchMachineHosts } from "./machine-picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
 
 interface SelectedEnvironment {
@@ -62,11 +69,10 @@ interface SelectedEnvironment {
 const MACHINE_CONTEXTUAL_MENU_MIN_OPTIONS = 3;
 const MACHINE_TARGET_CONTENT_CLASS_NAME =
   "grid min-w-0 flex-1 grid-cols-[0.375rem_0.875rem_minmax(0,1fr)] gap-x-2 max-md:pointer-coarse:grid-cols-[0.5rem_1.25rem_minmax(0,1fr)]";
-
-// Mobile sheet: same floating drawer and padding as the Model and Effort pickers.
 const COMPACT_SHEET_PADDING_CLASS_NAME =
   "px-3.5 pt-0 pb-[max(1.5rem,env(safe-area-inset-bottom))]";
-const COMPACT_SEPARATOR_CLASS_NAME = "mx-4 my-2 shrink-0";
+const DISABLED_NOTICE_CLASS_NAME =
+  "whitespace-normal break-words text-xs text-muted-foreground";
 
 export interface EnvironmentPickerMachines {
   hosts: readonly Host[];
@@ -93,7 +99,12 @@ export interface EnvironmentPickerUIProps {
     unavailableReason: string | null;
     note?: string;
     onSelect: () => void;
-    vps?: { selected: boolean; busy: boolean; description: string; onSelect: () => void };
+    vps?: {
+      selected: boolean;
+      busy: boolean;
+      description: string;
+      onSelect: () => void;
+    };
     onAddMachine?: () => void;
   };
   onRequestMachineSetup?: (host: Host) => void;
@@ -118,6 +129,17 @@ export const PROVIDER_INPUTS_CONTROL_MISSING_REASON =
 
 const NO_INPUTS_CONTROL_PROVIDER_IDS: ReadonlySet<string> = new Set();
 
+interface SelectionScope {
+  value: string;
+  selectedProviderHostId: string | null;
+  providersByHostId: EnvironmentPickerUIProps["providersByHostId"];
+  inputsControlProviderIds: ReadonlySet<string>;
+  compact: boolean;
+  onSelectProvider:
+    | ((provider: SystemEnvironmentProvider, hostId: string | null) => void)
+    | undefined;
+}
+
 function machineOptionLabel(
   providerId: string,
   projectless: boolean,
@@ -140,64 +162,158 @@ function providerValueSelected(
   return value === encodeProviderValue(provider.id);
 }
 
-function providerDisabledReason(
+function resolveProviderMeta(
   provider: SystemEnvironmentProvider,
   inputsControlProviderIds: ReadonlySet<string>,
-): string | null {
-  if (provider.availability?.status === "unavailable") {
-    return provider.availability.message;
-  }
-  if (
-    !inputsControlProviderIds.has(provider.id) &&
-    providerInputsControlRequired(provider)
-  ) {
-    return PROVIDER_INPUTS_CONTROL_MISSING_REASON;
-  }
-  return null;
-}
-
-function providerDescription(
-  provider: SystemEnvironmentProvider,
-  inputsControlProviderIds: ReadonlySet<string>,
-): string | undefined {
-  if (provider.availability?.status === "setup-required") {
-    return provider.availability.message;
-  }
-  return (
-    providerDisabledReason(provider, inputsControlProviderIds) ?? undefined
-  );
+  showDescription = true,
+) {
+  const disabledReason =
+    provider.availability?.status === "unavailable"
+      ? provider.availability.message
+      : !inputsControlProviderIds.has(provider.id) &&
+          providerInputsControlRequired(provider)
+        ? PROVIDER_INPUTS_CONTROL_MISSING_REASON
+        : null;
+  return {
+    disabled: disabledReason !== null,
+    description: !showDescription
+      ? undefined
+      : provider.availability?.status === "setup-required"
+        ? provider.availability.message
+        : (disabledReason ?? undefined),
+  };
 }
 
 function scopedProviders(
   providers: readonly SystemEnvironmentProvider[],
-  providersByHostId: EnvironmentPickerUIProps["providersByHostId"],
   hostId: string | null,
-  selection: { value: string; selectedProviderHostId: string | null },
+  scope: SelectionScope,
 ): readonly SystemEnvironmentProvider[] {
-  const hostProviders =
-    hostId === null || providersByHostId === undefined
-      ? providers
-      : mergeHostProviders(providers, providersByHostId.get(hostId) ?? []);
+  let hostProviders = providers;
+  if (hostId !== null && scope.providersByHostId !== undefined) {
+    const resolvedById = new Map(
+      (scope.providersByHostId.get(hostId) ?? []).map((p) => [p.id, p]),
+    );
+    hostProviders = providers.flatMap((p) => {
+      const resolved = resolvedById.get(p.id);
+      return resolved === undefined ? [] : [resolved];
+    });
+  }
   return hostProviders.filter(
     (provider) =>
       provider.availability?.status !== "unavailable" ||
-      (providerValueSelected(selection.value, provider) &&
-        selection.selectedProviderHostId === hostId),
+      (providerValueSelected(scope.value, provider) &&
+        scope.selectedProviderHostId === hostId),
   );
 }
 
-function mergeHostProviders(
-  providers: readonly SystemEnvironmentProvider[],
-  resolved: readonly SystemEnvironmentProvider[],
-): readonly SystemEnvironmentProvider[] {
-  const hostProviders = new Map(
-    resolved.map((provider) => [provider.id, provider]),
-  );
-  return providers.flatMap((provider) => {
-    const hostProvider = hostProviders.get(provider.id);
-    return hostProvider === undefined ? [] : [hostProvider];
-  });
+function resolveSelectedEnvironment(args: {
+  cloud: EnvironmentPickerUIProps["cloud"];
+  projectless: boolean;
+  parsed: ParsedEnvironmentValue;
+  selectedProvider: SystemEnvironmentProvider | undefined;
+  selectedMachineName: string | null;
+  selectedProviderHostId: string | null;
+  localDaemonHostId: string | null;
+  availableHost: Host | null;
+  hostUnavailableReason: string | null;
+}): SelectedEnvironment {
+  const {
+    cloud,
+    projectless,
+    parsed,
+    selectedProvider,
+    selectedMachineName,
+    selectedProviderHostId,
+    localDaemonHostId,
+    availableHost,
+    hostUnavailableReason,
+  } = args;
+
+  if (cloud?.selected) {
+    return {
+      modeLabel: CLOUDROOM_CLOUD_PRIMARY,
+      compactModeLabel: CLOUDROOM_CLOUD_PRIMARY,
+      icon: "Cloud",
+      usePlaceIcon: true,
+    };
+  }
+  if (cloud?.vps?.selected) {
+    return {
+      modeLabel: "VPS",
+      compactModeLabel: "VPS",
+      icon: "Server",
+      usePlaceIcon: true,
+    };
+  }
+  if (cloud && selectedProvider) {
+    if (
+      selectedMachineName !== null &&
+      selectedProviderHostId !== localDaemonHostId
+    ) {
+      return {
+        modeLabel:
+          selectedProvider.id === "git-worktree"
+            ? `${selectedMachineName} · Worktree`
+            : selectedMachineName,
+        compactModeLabel: selectedMachineName,
+        icon: "Laptop",
+        usePlaceIcon: true,
+      };
+    }
+    const presentation = localPresentation(selectedProvider.id, projectless);
+    if (presentation !== null) {
+      return {
+        modeLabel: presentation.label,
+        compactModeLabel: presentation.label,
+        icon: presentation.icon,
+        usePlaceIcon: true,
+      };
+    }
+    return {
+      modeLabel: `Local · ${selectedProvider.displayName}`,
+      compactModeLabel: selectedProvider.displayName,
+      icon: "Laptop",
+      usePlaceIcon: true,
+    };
+  }
+  if (
+    selectedProvider !== undefined &&
+    (selectedProvider.machineProviderId || hostUnavailableReason === null)
+  ) {
+    const showsHost =
+      !selectedProvider.machineProviderId && selectedMachineName !== null;
+    return {
+      modeLabel: showsHost
+        ? `${selectedMachineName} · ${selectedProvider.displayName}`
+        : selectedProvider.displayName,
+      compactModeLabel: selectedProvider.displayName,
+      icon: pluginIconName(selectedProvider.icon),
+    };
+  }
+  if (hostUnavailableReason !== null) {
+    return {
+      modeLabel: selectedMachineName
+        ? `${selectedMachineName} · ${hostUnavailableReason}`
+        : hostUnavailableReason,
+      compactModeLabel: availableHost ? "Offline" : "No host",
+      icon: "AlertTriangle",
+    };
+  }
+  if (parsed?.type === "reuse") {
+    return {
+      modeLabel: "Reuse",
+      compactModeLabel: "Reuse",
+      icon: REUSE_ENVIRONMENT_ICON_NAME,
+    };
+  }
+  return {
+    modeLabel: "Environment",
+    compactModeLabel: "Env",
+    icon: "Laptop",
+  };
 }
+
 export function EnvironmentPickerUI({
   value,
   sources,
@@ -228,187 +344,439 @@ export function EnvironmentPickerUI({
   );
   const [searchQuery, setSearchQuery] = useState("");
   const [previewHostId, setPreviewHostId] = useState<string | null>(null);
+  const [openedAt, setOpenedAt] = useState<number | null>(null);
   const commandRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useResetPickerScroll<HTMLDivElement>(searchQuery);
   const isCompactViewport = useIsCompactViewport();
-  const availableMachines = useMemo(
-    () =>
-      machines === null || machines === undefined
-        ? null
-        : {
-            ...machines,
-            hosts: selectHosts(machines.hosts, "persistent"),
-          },
-    [machines],
-  );
+
+  const localDaemonHostId = machines?.localDaemonHostId ?? null;
+  const primaryHostId = machines?.primaryHostId ?? null;
+  const orderedHosts = machines
+    ? orderLocalHostFirst(
+        selectHosts(machines.hosts, "persistent"),
+        localDaemonHostId,
+      )
+    : [];
+  const hasMultipleMachines = orderedHosts.length > 1;
   const availableHost = host?.type === "ephemeral" ? null : host;
   const hostId = availableHost?.id ?? null;
-  const hasMultipleMachines = (availableMachines?.hosts.length ?? 0) > 1;
   const showSearch =
     cloud === undefined &&
     multiMachinePickerEnabled &&
-    hasMultipleMachines &&
-    (availableMachines?.hosts.length ?? 0) >=
-      MACHINE_CONTEXTUAL_MENU_MIN_OPTIONS;
-  const environmentProviders = useMemo(
-    () =>
-      providers.filter(
-        (provider) =>
-          !provider.machineProviderId &&
-          provider.requires.projectless === projectless,
-      ),
-    [projectless, providers],
-  );
-  const isMachineMenu = hasMultipleMachines;
-  const hostConnected = availableHost?.status === "connected";
+    orderedHosts.length >= MACHINE_CONTEXTUAL_MENU_MIN_OPTIONS;
   const hostUnavailableReason = !availableHost
     ? "No host connected"
-    : !hostConnected
+    : availableHost.status !== "connected"
       ? "Host is offline"
       : null;
-  const parsed = useMemo(() => parseEnvironmentValue(value), [value]);
 
-  const selectedMachineName = useMemo(() => {
-    if (!hasMultipleMachines || !availableMachines) return null;
-    const machineHostId =
-      parsed?.type === "provider" ? selectedProviderHostId : null;
-    if (machineHostId === null) return null;
-    return (
-      availableMachines.hosts.find(
-        (machineHost) => machineHost.id === machineHostId,
-      )?.name ?? null
-    );
-  }, [hasMultipleMachines, parsed, availableMachines, selectedProviderHostId]);
+  const parsed = parseEnvironmentValue(value);
+  const selectedProvider =
+    parsed?.type === "provider"
+      ? providers.find((p) => p.id === parsed.environmentProviderId)
+      : undefined;
+  const selectedMachineName =
+    hasMultipleMachines &&
+    parsed?.type === "provider" &&
+    selectedProviderHostId !== null
+      ? (orderedHosts.find((item) => item.id === selectedProviderHostId)
+          ?.name ?? null)
+      : null;
 
-  const selectedProvider = useMemo(
-    () =>
-      parsed?.type === "provider"
-        ? providers.find(
-            (provider) => provider.id === parsed.environmentProviderId,
-          )
-        : undefined,
-    [providers, parsed],
+  const environmentProviders = providers.filter(
+    (p) => !p.machineProviderId && p.requires.projectless === projectless,
   );
   const hostlessProviders = providers.filter(
-    (provider) =>
-      provider.machineProviderId &&
-      provider.requires.projectless === projectless,
+    (p) =>
+      Boolean(p.machineProviderId) && p.requires.projectless === projectless,
   );
-  const cloudLabel = CLOUDROOM_CLOUD_PRIMARY;
-  const selected = useMemo((): SelectedEnvironment => {
-    if (cloud?.selected) {
-      return {
-        modeLabel: cloudLabel,
-        compactModeLabel: cloudLabel,
-        icon: "Cloud",
-        usePlaceIcon: true,
-      };
-    }
-    if (cloud?.vps?.selected) {
-      return { modeLabel: "VPS", compactModeLabel: "VPS", icon: "Server", usePlaceIcon: true };
-    }
-    if (
-      cloud &&
-      selectedProvider &&
-      selectedMachineName !== null &&
-      selectedProviderHostId !== availableMachines?.localDaemonHostId
-    ) {
-      const label =
-        selectedProvider.id === "git-worktree"
-          ? `${selectedMachineName} · Worktree`
-          : selectedMachineName;
-      return {
-        modeLabel: label,
-        compactModeLabel: selectedMachineName,
-        icon: "Laptop",
-        usePlaceIcon: true,
-      };
-    }
-    if (cloud && selectedProvider) {
-      const presentation = localPresentation(selectedProvider.id, projectless);
-      if (presentation !== null) {
-        return {
-          modeLabel: presentation.label,
-          compactModeLabel: presentation.label,
-          icon: presentation.icon,
-          usePlaceIcon: true,
-        };
-      }
-      return {
-        modeLabel: `Local · ${selectedProvider.displayName}`,
-        compactModeLabel: selectedProvider.displayName,
-        icon: "Laptop",
-        usePlaceIcon: true,
-      };
-    }
-    if (
-      selectedProvider !== undefined &&
-      (selectedProvider.machineProviderId || hostUnavailableReason === null)
-    ) {
-      const showsHost =
-        !selectedProvider.machineProviderId && selectedMachineName !== null;
-      return {
-        modeLabel: showsHost
-          ? `${selectedMachineName} · ${selectedProvider.displayName}`
-          : selectedProvider.displayName,
-        compactModeLabel: selectedProvider.displayName,
-        icon: pluginIconName(selectedProvider.icon),
-      };
-    }
-    if (hostUnavailableReason !== null) {
-      return {
-        modeLabel: selectedMachineName
-          ? `${selectedMachineName} · ${hostUnavailableReason}`
-          : hostUnavailableReason,
-        compactModeLabel: availableHost ? "Offline" : "No host",
-        icon: "AlertTriangle" as const,
-      };
-    }
-    if (parsed?.type === "reuse") {
-      return {
-        modeLabel: "Reuse",
-        compactModeLabel: "Reuse",
-        icon: REUSE_ENVIRONMENT_ICON_NAME,
-      };
-    }
-    return {
-      modeLabel: "Environment",
-      compactModeLabel: "Env",
-      icon: "Laptop" as const,
-    };
-  }, [
+  const selected = resolveSelectedEnvironment({
     cloud,
-    cloudLabel,
     projectless,
     parsed,
-    availableMachines,
-    selectedProviderHostId,
-    hostUnavailableReason,
-    availableHost,
-    selectedMachineName,
     selectedProvider,
-  ]);
+    selectedMachineName,
+    selectedProviderHostId,
+    localDaemonHostId,
+    availableHost,
+    hostUnavailableReason,
+  });
+
   const pickerOpen = open ?? uncontrolledOpen;
+  const closeMenu = () => {
+    setUncontrolledOpen(false);
+    onOpenChange?.(false);
+    setSearchQuery("");
+    setPreviewHostId(null);
+    setOpenedAt(null);
+  };
   const handleOpenChange = (nextOpen: boolean) => {
-    setUncontrolledOpen(nextOpen);
-    onOpenChange?.(nextOpen);
-    if (!nextOpen) {
-      setSearchQuery("");
-      setPreviewHostId(null);
-    }
+    if (!nextOpen) return closeMenu();
+    setUncontrolledOpen(true);
+    onOpenChange?.(true);
+    setSearchQuery("");
+    setPreviewHostId(null);
+    setOpenedAt(Date.now());
   };
-  const selectProvider = (
+
+  const selectProvider = onSelectProvider
+    ? (provider: SystemEnvironmentProvider, providerHostId: string | null) => {
+        onSelectProvider(provider, providerHostId);
+        closeMenu();
+      }
+    : undefined;
+  const requestMachineSetup = onRequestMachineSetup
+    ? (machineHost: Host) => {
+        onRequestMachineSetup(machineHost);
+        closeMenu();
+      }
+    : undefined;
+
+  const scope: SelectionScope = {
+    value: cloud?.selected || cloud?.vps?.selected ? "" : value,
+    selectedProviderHostId,
+    providersByHostId,
+    inputsControlProviderIds,
+    compact: isCompactViewport,
+    onSelectProvider: selectProvider,
+  };
+  const separator = (
+    <CommandSeparator
+      className={isCompactViewport ? "mx-4 my-2 shrink-0" : "mx-0 shrink-0"}
+    />
+  );
+
+  const renderProviderRow = (
     provider: SystemEnvironmentProvider,
-    providerHostId: string | null,
+    targetHostId: string | null,
+    isSelected: boolean,
+    alignIconWithMachine = false,
   ) => {
-    onSelectProvider?.(provider, providerHostId);
-    handleOpenChange(false);
+    const meta = resolveProviderMeta(provider, inputsControlProviderIds);
+    return (
+      <EnvironmentMenuItem
+        key={provider.id}
+        value={`provider:${targetHostId ?? "any"}:${provider.id}`}
+        provider={provider}
+        label={provider.displayName}
+        description={meta.description}
+        icon={pluginIconName(provider.icon)}
+        selected={isSelected}
+        disabled={meta.disabled}
+        alignIconWithMachine={alignIconWithMachine}
+        compact={isCompactViewport}
+        onSelect={() => selectProvider?.(provider, targetHostId)}
+      />
+    );
   };
-  const requestMachineSetup = (machineHost: Host) => {
-    onRequestMachineSetup?.(machineHost);
-    handleOpenChange(false);
-  };
+
+  let menuContent;
+  if (cloud) {
+    const cloudMachineProviders = environmentProviders.filter(
+      (p) => machineOptionLabel(p.id, projectless) !== null,
+    );
+    menuContent = (
+      <>
+        {hasMultipleMachines ? (
+          orderedHosts.map((machineHost) => (
+            <MachineSection
+              key={machineHost.id}
+              host={machineHost}
+              isThisMachine={machineHost.id === localDaemonHostId}
+              source={
+                findLocalPathProjectSourceForHost(sources, machineHost.id) ??
+                null
+              }
+              openedAt={openedAt}
+              providers={cloudMachineProviders}
+              providerLabel={(p) =>
+                machineOptionLabel(p.id, projectless) ?? p.displayName
+              }
+              scope={scope}
+              onRequestMachineSetup={requestMachineSetup}
+            />
+          ))
+        ) : (
+          <CommandGroup>
+            {hostUnavailableReason !== null ? (
+              <CommandItem
+                value="host-unavailable"
+                disabled
+                className={DISABLED_NOTICE_CLASS_NAME}
+              >
+                {hostUnavailableReason}
+              </CommandItem>
+            ) : selectProvider !== undefined && hostId !== null ? (
+              scopedProviders(environmentProviders, hostId, { ...scope, value })
+                .flatMap((provider) => {
+                  const presentation = localPresentation(
+                    provider.id,
+                    projectless,
+                  );
+                  return presentation === null
+                    ? []
+                    : [{ provider, presentation }];
+                })
+                .sort(
+                  (left, right) =>
+                    Number(left.provider.id !== "project-checkout") -
+                    Number(right.provider.id !== "project-checkout"),
+                )
+                .map(({ provider, presentation }) => {
+                  const meta = resolveProviderMeta(
+                    provider,
+                    inputsControlProviderIds,
+                  );
+                  return (
+                    <EnvironmentMenuItem
+                      key={provider.id}
+                      value={`provider:${hostId}:${provider.id}`}
+                      label={presentation.label}
+                      description={meta.description}
+                      icon={presentation.icon}
+                      selected={
+                        providerValueSelected(scope.value, provider) &&
+                        selectedProviderHostId === hostId
+                      }
+                      disabled={meta.disabled}
+                      compact={isCompactViewport}
+                      onSelect={() => selectProvider(provider, hostId)}
+                    />
+                  );
+                })
+            ) : null}
+          </CommandGroup>
+        )}
+        {separator}
+        <CommandGroup>
+          <EnvironmentMenuItem
+            value="cloud:primary-checkout"
+            label={CLOUDROOM_CLOUD_PRIMARY}
+            icon="Cloud"
+            selected={cloud.selected}
+            description={cloud.unavailableReason ?? cloud.note}
+            disabled={cloud.unavailableReason !== null}
+            compact={isCompactViewport}
+            onSelect={() => {
+              cloud.onSelect();
+              closeMenu();
+            }}
+          />
+          {cloud.vps ? (
+            <EnvironmentMenuItem
+              value="cloud:vps"
+              label="VPS"
+              icon="Server"
+              selected={cloud.vps.selected}
+              description={cloud.vps.description}
+              compact={isCompactViewport}
+              onSelect={() => {
+                cloud.vps?.onSelect();
+                closeMenu();
+              }}
+            />
+          ) : null}
+          {cloud.onAddMachine ? (
+            <EnvironmentMenuItem
+              value="cloud:add-machine"
+              label="Add machine"
+              icon="Plus"
+              selected={false}
+              muted
+              compact={isCompactViewport}
+              onSelect={() => {
+                closeMenu();
+                cloud.onAddMachine?.();
+              }}
+            />
+          ) : null}
+        </CommandGroup>
+      </>
+    );
+  } else if (hasMultipleMachines && showSearch) {
+    const filteredHosts = searchMachineHosts(orderedHosts, searchQuery);
+    const selectedHostId =
+      parsed?.type === "provider" ? selectedProviderHostId : hostId;
+    const hasSelectedHostless = hostlessProviders.some((p) =>
+      providerValueSelected(scope.value, p),
+    );
+    const activeHost =
+      orderedHosts.find((item) => item.id === previewHostId) ??
+      orderedHosts.find((item) => item.id === selectedHostId) ??
+      (hasSelectedHostless
+        ? undefined
+        : (orderedHosts.find((item) => item.id === localDaemonHostId) ??
+          orderedHosts.find((item) => item.id === primaryHostId) ??
+          orderedHosts[0]));
+
+    menuContent = (
+      <>
+        <div
+          ref={listRef}
+          data-machine-picker-list=""
+          className="max-h-48 min-h-0 flex-1 overflow-y-auto overscroll-contain"
+        >
+          <CommandGroup heading="Machines">
+            {filteredHosts.map((machineHost) => {
+              const active = machineHost.id === activeHost?.id;
+              return (
+                <CommandItem
+                  key={machineHost.id}
+                  value={`machine:${machineHost.id}`}
+                  aria-label={machineHost.name}
+                  aria-current={active ? "true" : undefined}
+                  onSelect={() => {
+                    setPreviewHostId(machineHost.id);
+                    onSelectHost?.(machineHost.id);
+                  }}
+                  className={cn(
+                    "flex items-center gap-3 py-[0.3125rem] text-xs max-md:py-2",
+                    LIST_HOVER_TRANSITION,
+                    active && "font-medium text-foreground",
+                  )}
+                >
+                  <span
+                    data-machine-target-content=""
+                    className={cn(
+                      MACHINE_TARGET_CONTENT_CLASS_NAME,
+                      "items-center",
+                    )}
+                  >
+                    <MachineStatusDot
+                      connected={machineHost.status === "connected"}
+                      className={COARSE_POINTER_DOT_SIZE_CLASS}
+                    />
+                    <span
+                      data-machine-target-icon=""
+                      className={COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS}
+                    >
+                      <MachineIcon host={machineHost} className="!size-full" />
+                    </span>
+                    <span className="min-w-0 truncate text-xs">
+                      {machineHost.name}
+                    </span>
+                  </span>
+                  {machineHost.id === localDaemonHostId ? (
+                    <span className={MACHINE_BADGE_CLASS_NAME}>
+                      this machine
+                    </span>
+                  ) : null}
+                  <Icon
+                    name="Check"
+                    className={cn(
+                      COARSE_POINTER_ICON_SIZE_CLASS,
+                      "shrink-0",
+                      active ? "opacity-100" : "opacity-0",
+                    )}
+                  />
+                </CommandItem>
+              );
+            })}
+            {filteredHosts.length === 0 ? (
+              <div className="px-2 py-[0.3125rem] text-xs text-muted-foreground max-md:py-2">
+                No machines found
+              </div>
+            ) : null}
+            {selectProvider
+              ? hostlessProviders.map((provider) =>
+                  renderProviderRow(
+                    provider,
+                    null,
+                    activeHost === undefined &&
+                      providerValueSelected(scope.value, provider),
+                    true,
+                  ),
+                )
+              : null}
+          </CommandGroup>
+        </div>
+        {activeHost ? (
+          <>
+            {separator}
+            <div className="shrink-0">
+              <MachineSection
+                host={activeHost}
+                isThisMachine={activeHost.id === localDaemonHostId}
+                source={
+                  findLocalPathProjectSourceForHost(sources, activeHost.id) ??
+                  null
+                }
+                openedAt={openedAt}
+                providers={environmentProviders}
+                contextual
+                scope={scope}
+                onRequestMachineSetup={requestMachineSetup}
+              />
+            </div>
+          </>
+        ) : null}
+      </>
+    );
+  } else {
+    const hostlessSection =
+      selectProvider !== undefined && hostlessProviders.length > 0 ? (
+        <>
+          {environmentProviders.length > 0 ? separator : null}
+          <CommandGroup className="shrink-0">
+            {hostlessProviders.map((provider) =>
+              renderProviderRow(
+                provider,
+                null,
+                providerValueSelected(scope.value, provider),
+              ),
+            )}
+          </CommandGroup>
+        </>
+      ) : null;
+
+    menuContent = hasMultipleMachines ? (
+      <>
+        {orderedHosts.map((machineHost) => (
+          <MachineSection
+            key={machineHost.id}
+            host={machineHost}
+            isThisMachine={machineHost.id === localDaemonHostId}
+            source={
+              findLocalPathProjectSourceForHost(sources, machineHost.id) ?? null
+            }
+            openedAt={openedAt}
+            providers={environmentProviders}
+            scope={scope}
+            onRequestMachineSetup={requestMachineSetup}
+          />
+        ))}
+        {hostlessSection}
+      </>
+    ) : (
+      <>
+        <CommandGroup
+          heading={isLocal ? undefined : (availableHost?.name ?? undefined)}
+        >
+          {hostUnavailableReason !== null ? (
+            <CommandItem
+              value="host-unavailable"
+              disabled
+              className={DISABLED_NOTICE_CLASS_NAME}
+            >
+              {hostUnavailableReason}
+            </CommandItem>
+          ) : selectProvider !== undefined && hostId !== null ? (
+            scopedProviders(environmentProviders, hostId, scope).map(
+              (provider) =>
+                renderProviderRow(
+                  provider,
+                  hostId,
+                  providerValueSelected(scope.value, provider) &&
+                    selectedProviderHostId === hostId,
+                ),
+            )
+          ) : null}
+        </CommandGroup>
+        {hostlessSection}
+      </>
+    );
+  }
 
   return (
     <Popover open={pickerOpen} onOpenChange={handleOpenChange} modal={modal}>
@@ -531,218 +899,7 @@ export function EnvironmentPickerUI({
                 showSearch && "flex flex-col overflow-hidden",
               )}
             >
-              {cloud ? (
-                <>
-                  {isMachineMenu && availableMachines ? (
-                    <MachineGroupedEnvironmentOptions
-                      machines={availableMachines}
-                      sources={sources}
-                      value={cloud.selected || cloud.vps?.selected ? "" : value}
-                      onRequestMachineSetup={
-                        onRequestMachineSetup ? requestMachineSetup : undefined
-                      }
-                      environmentProviders={environmentProviders.filter(
-                        (provider) =>
-                          machineOptionLabel(provider.id, projectless) !== null,
-                      )}
-                      providerLabel={(provider) =>
-                        machineOptionLabel(provider.id, projectless) ??
-                        provider.displayName
-                      }
-                      providersByHostId={providersByHostId}
-                      selectedProviderHostId={selectedProviderHostId}
-                      inputsControlProviderIds={inputsControlProviderIds}
-                      onSelectProvider={
-                        onSelectProvider ? selectProvider : undefined
-                      }
-                    />
-                  ) : (
-                    <CommandGroup>
-                      {hostUnavailableReason !== null ? (
-                        <CommandItem
-                          value="host-unavailable"
-                          disabled
-                          className="whitespace-normal break-words text-xs text-muted-foreground"
-                        >
-                          {hostUnavailableReason}
-                        </CommandItem>
-                      ) : onSelectProvider !== undefined && hostId !== null ? (
-                        scopedProviders(
-                          environmentProviders,
-                          providersByHostId,
-                          hostId,
-                          { value, selectedProviderHostId },
-                        )
-                          .flatMap((provider) => {
-                            const presentation = localPresentation(
-                              provider.id,
-                              projectless,
-                            );
-                            return presentation === null
-                              ? []
-                              : [{ provider, presentation }];
-                          })
-                          .sort(
-                            (left, right) =>
-                              Number(left.provider.id !== "project-checkout") -
-                              Number(right.provider.id !== "project-checkout"),
-                          )
-                          .map(({ provider, presentation }) => {
-                            const disabledReason = providerDisabledReason(
-                              provider,
-                              inputsControlProviderIds,
-                            );
-                            return (
-                              <EnvironmentMenuItem
-                                key={provider.id}
-                                value={`provider:${hostId}:${provider.id}`}
-                                label={presentation.label}
-                                description={providerDescription(
-                                  provider,
-                                  inputsControlProviderIds,
-                                )}
-                                icon={presentation.icon}
-                                selected={
-                                  !cloud.selected &&
-                                  !cloud.vps?.selected &&
-                                  providerValueSelected(value, provider) &&
-                                  selectedProviderHostId === hostId
-                                }
-                                disabled={disabledReason !== null}
-                                onSelect={() => selectProvider(provider, hostId)}
-                              />
-                            );
-                          })
-                      ) : null}
-                    </CommandGroup>
-                  )}
-                  <EnvironmentSeparator />
-                  <CommandGroup>
-                    <EnvironmentMenuItem
-                      value="cloud:primary-checkout"
-                      label={cloudLabel}
-                      icon="Cloud"
-                      selected={cloud.selected}
-                      description={cloud.unavailableReason ?? cloud.note}
-                      disabled={cloud.unavailableReason !== null}
-                      onSelect={() => {
-                        cloud.onSelect();
-                        handleOpenChange(false);
-                      }}
-                    />
-                    {cloud.vps ? (
-                      <EnvironmentMenuItem
-                        value="cloud:vps"
-                        label="VPS"
-                        icon="Server"
-                        selected={cloud.vps.selected}
-                        description={cloud.vps.description}
-                        onSelect={() => {
-                          cloud.vps?.onSelect();
-                          handleOpenChange(false);
-                        }}
-                      />
-                    ) : null}
-                    {cloud.onAddMachine ? (
-                      <EnvironmentMenuItem
-                        value="cloud:add-machine"
-                        label="Add machine"
-                        icon="Plus"
-                        selected={false}
-                        muted
-                        onSelect={() => {
-                          handleOpenChange(false);
-                          cloud.onAddMachine?.();
-                        }}
-                      />
-                    ) : null}
-                  </CommandGroup>
-                </>
-              ) : isMachineMenu && availableMachines ? (
-                showSearch ? (
-                  <MachineContextualEnvironmentOptions
-                    machines={availableMachines}
-                    sources={sources}
-                    selectedHostId={
-                      parsed?.type === "provider"
-                        ? selectedProviderHostId
-                        : hostId
-                    }
-                    previewHostId={previewHostId}
-                    value={value}
-                    searchQuery={searchQuery}
-                    environmentProviders={environmentProviders}
-                    hostlessProviders={hostlessProviders}
-                    providersByHostId={providersByHostId}
-                    selectedProviderHostId={selectedProviderHostId}
-                    inputsControlProviderIds={inputsControlProviderIds}
-                    onPreviewHostChange={setPreviewHostId}
-                    onSelectHost={onSelectHost}
-                    onRequestMachineSetup={
-                      onRequestMachineSetup ? requestMachineSetup : undefined
-                    }
-                    onSelectProvider={
-                      onSelectProvider ? selectProvider : undefined
-                    }
-                  />
-                ) : (
-                  <>
-                    <MachineGroupedEnvironmentOptions
-                      machines={availableMachines}
-                      sources={sources}
-                      value={value}
-                      onRequestMachineSetup={
-                        onRequestMachineSetup ? requestMachineSetup : undefined
-                      }
-                      environmentProviders={environmentProviders}
-                      providersByHostId={providersByHostId}
-                      selectedProviderHostId={selectedProviderHostId}
-                      inputsControlProviderIds={inputsControlProviderIds}
-                      onSelectProvider={
-                        onSelectProvider ? selectProvider : undefined
-                      }
-                    />
-                    <HostlessEnvironmentOptions
-                      providers={hostlessProviders}
-                      value={value}
-                      inputsControlProviderIds={inputsControlProviderIds}
-                      onSelectProvider={
-                        onSelectProvider ? selectProvider : undefined
-                      }
-                      separated={environmentProviders.length > 0}
-                    />
-                  </>
-                )
-              ) : (
-                <>
-                  <EnvironmentOptionsSection
-                    hostId={hostId}
-                    hostName={isLocal ? null : (availableHost?.name ?? null)}
-                    hostUnavailableReason={hostUnavailableReason}
-                    value={value}
-                    environmentProviders={scopedProviders(
-                      environmentProviders,
-                      providersByHostId,
-                      hostId,
-                      { value, selectedProviderHostId },
-                    )}
-                    selectedProviderHostId={selectedProviderHostId}
-                    inputsControlProviderIds={inputsControlProviderIds}
-                    onSelectProvider={
-                      onSelectProvider ? selectProvider : undefined
-                    }
-                  />
-                  <HostlessEnvironmentOptions
-                    providers={hostlessProviders}
-                    value={value}
-                    inputsControlProviderIds={inputsControlProviderIds}
-                    onSelectProvider={
-                      onSelectProvider ? selectProvider : undefined
-                    }
-                    separated={environmentProviders.length > 0}
-                  />
-                </>
-              )}
+              {menuContent}
             </CommandList>
           </Command>
         )}
@@ -751,419 +908,33 @@ export function EnvironmentPickerUI({
   );
 }
 
-interface HostlessEnvironmentOptionsProps {
-  providers: readonly SystemEnvironmentProvider[];
-  value: string;
-  inputsControlProviderIds: ReadonlySet<string>;
-  onSelectProvider:
-    | ((provider: SystemEnvironmentProvider, hostId: string | null) => void)
-    | undefined;
-  separated: boolean;
-  heading?: string;
-}
-
-function HostlessEnvironmentOptions({
-  providers,
-  value,
-  inputsControlProviderIds,
-  onSelectProvider,
-  separated,
-  heading,
-}: HostlessEnvironmentOptionsProps) {
-  if (onSelectProvider === undefined || providers.length === 0) return null;
-
-  return (
-    <>
-      {separated ? <EnvironmentSeparator /> : null}
-      <CommandGroup heading={heading} className="shrink-0">
-        {providers.map((provider) => (
-          <EnvironmentMenuItem
-            key={provider.id}
-            value={`provider:any:${provider.id}`}
-            label={provider.displayName}
-            description={providerDescription(
-              provider,
-              inputsControlProviderIds,
-            )}
-            icon={pluginIconName(provider.icon)}
-            provider={provider}
-            selected={providerValueSelected(value, provider)}
-            disabled={
-              providerDisabledReason(provider, inputsControlProviderIds) !==
-              null
-            }
-            onSelect={() => onSelectProvider(provider, null)}
-          />
-        ))}
-      </CommandGroup>
-    </>
-  );
-}
-
-interface EnvironmentOptionsSectionProps {
-  hostId: string | null;
-  hostName: string | null;
-  hostUnavailableReason: string | null;
-  value: string;
-  environmentProviders: readonly SystemEnvironmentProvider[];
-  selectedProviderHostId: string | null;
-  inputsControlProviderIds: ReadonlySet<string>;
-  onSelectProvider:
-    | ((provider: SystemEnvironmentProvider, hostId: string | null) => void)
-    | undefined;
-}
-
-function EnvironmentOptionsSection({
-  hostId,
-  hostName,
-  hostUnavailableReason,
-  value,
-  environmentProviders,
-  selectedProviderHostId,
-  inputsControlProviderIds,
-  onSelectProvider,
-}: EnvironmentOptionsSectionProps) {
-  return (
-    <CommandGroup heading={hostName ?? undefined}>
-      {hostUnavailableReason !== null ? (
-        <CommandItem
-          value="host-unavailable"
-          disabled
-          className="whitespace-normal break-words text-xs text-muted-foreground"
-        >
-          {hostUnavailableReason}
-        </CommandItem>
-      ) : onSelectProvider !== undefined && hostId !== null ? (
-        environmentProviders.map((provider) => {
-          const disabledReason = providerDisabledReason(
-            provider,
-            inputsControlProviderIds,
-          );
-          return (
-            <EnvironmentMenuItem
-              key={provider.id}
-              value={`provider:${hostId}:${provider.id}`}
-              label={provider.displayName}
-              description={providerDescription(
-                provider,
-                inputsControlProviderIds,
-              )}
-              icon={pluginIconName(provider.icon)}
-              provider={provider}
-              selected={
-                providerValueSelected(value, provider) &&
-                selectedProviderHostId === hostId
-              }
-              disabled={disabledReason !== null}
-              onSelect={() => onSelectProvider(provider, hostId)}
-            />
-          );
-        })
-      ) : null}
-    </CommandGroup>
-  );
-}
-
-interface MachineGroupedEnvironmentOptionsProps {
-  machines: EnvironmentPickerMachines;
-  sources: readonly ProjectSource[];
-  value: string;
-  onRequestMachineSetup: ((host: Host) => void) | undefined;
-  environmentProviders: readonly SystemEnvironmentProvider[];
-  providersByHostId?: EnvironmentPickerUIProps["providersByHostId"];
-  selectedProviderHostId: string | null;
-  inputsControlProviderIds: ReadonlySet<string>;
-  providerLabel?: (provider: SystemEnvironmentProvider) => string;
-  onSelectProvider:
-    | ((provider: SystemEnvironmentProvider, hostId: string | null) => void)
-    | undefined;
-}
-
-function MachineGroupedEnvironmentOptions({
-  machines,
-  sources,
-  value,
-  onRequestMachineSetup,
-  environmentProviders,
-  providersByHostId,
-  selectedProviderHostId,
-  inputsControlProviderIds,
-  providerLabel,
-  onSelectProvider,
-}: MachineGroupedEnvironmentOptionsProps) {
-  const now = Date.now();
-  const orderedHosts = useMemo(
-    () => orderLocalHostFirst(machines.hosts, machines.localDaemonHostId),
-    [machines.hosts, machines.localDaemonHostId],
-  );
-  return (
-    <>
-      {orderedHosts.map((machineHost) => (
-        <MachineSection
-          key={machineHost.id}
-          host={machineHost}
-          isThisMachine={machineHost.id === machines.localDaemonHostId}
-          source={
-            findLocalPathProjectSourceForHost(sources, machineHost.id) ?? null
-          }
-          now={now}
-          value={value}
-          onRequestMachineSetup={onRequestMachineSetup}
-          environmentProviders={scopedProviders(
-            environmentProviders,
-            providersByHostId,
-            machineHost.id,
-            { value, selectedProviderHostId },
-          )}
-          selectedProviderHostId={selectedProviderHostId}
-          inputsControlProviderIds={inputsControlProviderIds}
-          providerLabel={providerLabel}
-          onSelectProvider={onSelectProvider}
-        />
-      ))}
-    </>
-  );
-}
-
-interface MachineContextualEnvironmentOptionsProps extends MachineGroupedEnvironmentOptionsProps {
-  hostlessProviders: readonly SystemEnvironmentProvider[];
-  selectedHostId: string | null;
-  previewHostId: string | null;
-  searchQuery: string;
-  onPreviewHostChange: (hostId: string) => void;
-  onSelectHost: ((hostId: string) => void) | undefined;
-}
-
-function MachineContextualEnvironmentOptions({
-  machines,
-  sources,
-  selectedHostId,
-  previewHostId,
-  value,
-  searchQuery,
-  environmentProviders,
-  hostlessProviders,
-  providersByHostId,
-  selectedProviderHostId,
-  inputsControlProviderIds,
-  onPreviewHostChange,
-  onSelectHost,
-  onRequestMachineSetup,
-  onSelectProvider,
-}: MachineContextualEnvironmentOptionsProps) {
-  const machineListRef = useResetPickerScroll<HTMLDivElement>(searchQuery);
-  const now = Date.now();
-  const orderedHosts = useMemo(
-    () =>
-      [...machines.hosts].sort(
-        (left, right) =>
-          Number(left.id !== machines.localDaemonHostId) -
-          Number(right.id !== machines.localDaemonHostId),
-      ),
-    [machines.hosts, machines.localDaemonHostId],
-  );
-  const filteredHosts = useMemo(
-    () => searchMachineHosts(orderedHosts, searchQuery),
-    [orderedHosts, searchQuery],
-  );
-  const selectedHostlessProvider = hostlessProviders.find((provider) =>
-    providerValueSelected(value, provider),
-  );
-  const activeHost =
-    orderedHosts.find((machineHost) => machineHost.id === previewHostId) ??
-    orderedHosts.find((machineHost) => machineHost.id === selectedHostId) ??
-    (selectedHostlessProvider === undefined
-      ? (orderedHosts.find(
-          (machineHost) => machineHost.id === machines.localDaemonHostId,
-        ) ??
-        orderedHosts.find(
-          (machineHost) => machineHost.id === machines.primaryHostId,
-        ) ??
-        orderedHosts[0])
-      : undefined);
-
-  return (
-    <>
-      <div
-        ref={machineListRef}
-        data-machine-picker-list=""
-        className="max-h-48 min-h-0 flex-1 overflow-y-auto overscroll-contain"
-      >
-        <CommandGroup heading="Machines">
-          {filteredHosts.map((machineHost) => (
-            <MachineChoiceItem
-              key={machineHost.id}
-              host={machineHost}
-              isThisMachine={machineHost.id === machines.localDaemonHostId}
-              active={machineHost.id === activeHost?.id}
-              onSelect={() => {
-                onPreviewHostChange(machineHost.id);
-                onSelectHost?.(machineHost.id);
-              }}
-            />
-          ))}
-          {filteredHosts.length === 0 ? (
-            <div className="px-2 py-[0.3125rem] text-xs text-muted-foreground max-md:py-2">
-              No machines found
-            </div>
-          ) : null}
-          {onSelectProvider
-            ? hostlessProviders.map((provider) => (
-                <EnvironmentMenuItem
-                  key={provider.id}
-                  value={`provider:any:${provider.id}`}
-                  label={provider.displayName}
-                  description={providerDescription(
-                    provider,
-                    inputsControlProviderIds,
-                  )}
-                  icon={pluginIconName(provider.icon)}
-                  provider={provider}
-                  alignIconWithMachine
-                  selected={
-                    activeHost === undefined &&
-                    providerValueSelected(value, provider)
-                  }
-                  disabled={
-                    providerDisabledReason(
-                      provider,
-                      inputsControlProviderIds,
-                    ) !== null
-                  }
-                  onSelect={() => onSelectProvider(provider, null)}
-                />
-              ))
-            : null}
-        </CommandGroup>
-      </div>
-      {activeHost ? (
-        <>
-          <EnvironmentSeparator />
-          <div className="shrink-0">
-            <MachineSection
-              host={activeHost}
-              isThisMachine={activeHost.id === machines.localDaemonHostId}
-              source={
-                findLocalPathProjectSourceForHost(sources, activeHost.id) ??
-                null
-              }
-              now={now}
-              value={value}
-              contextual
-              onRequestMachineSetup={onRequestMachineSetup}
-              environmentProviders={scopedProviders(
-                environmentProviders,
-                providersByHostId,
-                activeHost.id,
-                { value, selectedProviderHostId },
-              )}
-              selectedProviderHostId={selectedProviderHostId}
-              inputsControlProviderIds={inputsControlProviderIds}
-              onSelectProvider={onSelectProvider}
-            />
-          </div>
-        </>
-      ) : null}
-    </>
-  );
-}
-
-interface MachineChoiceItemProps {
-  host: Host;
-  isThisMachine: boolean;
-  active: boolean;
-  onSelect: () => void;
-}
-
-function MachineChoiceItem({
-  host,
-  isThisMachine,
-  active,
-  onSelect,
-}: MachineChoiceItemProps) {
-  return (
-    <CommandItem
-      value={`machine:${host.id}`}
-      aria-label={host.name}
-      aria-current={active ? "true" : undefined}
-      onSelect={onSelect}
-      className={cn(
-        "flex items-center gap-3 py-[0.3125rem] text-xs max-md:py-2",
-        LIST_HOVER_TRANSITION,
-        active && "font-medium text-foreground",
-      )}
-    >
-      <span
-        data-machine-target-content=""
-        className={cn(MACHINE_TARGET_CONTENT_CLASS_NAME, "items-center")}
-      >
-        <MachineStatusDot
-          connected={host.status === "connected"}
-          className={COARSE_POINTER_DOT_SIZE_CLASS}
-        />
-        <span
-          data-machine-target-icon=""
-          className={COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS}
-        >
-          <MachineIcon host={host} className="!size-full" />
-        </span>
-        <span className="min-w-0 truncate text-xs">{host.name}</span>
-      </span>
-      {isThisMachine ? (
-        <span className={MACHINE_BADGE_CLASS_NAME}>this machine</span>
-      ) : null}
-      <Icon
-        name="Check"
-        className={cn(
-          COARSE_POINTER_ICON_SIZE_CLASS,
-          "shrink-0",
-          active ? "opacity-100" : "opacity-0",
-        )}
-      />
-    </CommandItem>
-  );
-}
-
-interface MachineSectionProps {
-  host: Host;
-  isThisMachine: boolean;
-  source: ProjectSource | null;
-  now: number;
-  value: string;
-  onRequestMachineSetup: ((host: Host) => void) | undefined;
-  environmentProviders: readonly SystemEnvironmentProvider[];
-  selectedProviderHostId: string | null;
-  inputsControlProviderIds: ReadonlySet<string>;
-  providerLabel?: (provider: SystemEnvironmentProvider) => string;
-  contextual?: boolean;
-  onSelectProvider:
-    | ((provider: SystemEnvironmentProvider, hostId: string | null) => void)
-    | undefined;
-}
-
 function MachineSection({
   host,
   isThisMachine,
   source,
-  now,
-  value,
-  onRequestMachineSetup,
-  environmentProviders,
-  selectedProviderHostId,
-  inputsControlProviderIds,
+  openedAt,
+  providers,
   providerLabel,
   contextual = false,
-  onSelectProvider,
-}: MachineSectionProps) {
+  scope,
+  onRequestMachineSetup,
+}: {
+  host: Host;
+  isThisMachine: boolean;
+  source: ProjectSource | null;
+  openedAt: number | null;
+  providers: readonly SystemEnvironmentProvider[];
+  providerLabel?: (provider: SystemEnvironmentProvider) => string;
+  contextual?: boolean;
+  scope: SelectionScope;
+  onRequestMachineSetup: ((host: Host) => void) | undefined;
+}) {
+  const [mountedAt] = useState(() => Date.now());
   const connected = host.status === "connected";
-  const hostProviders = environmentProviders;
   const selectable = connected && host.lifecycle.phase === "active";
-  const updateStatus = formatHostUpdateStatus(host);
-  const statusLabel =
-    updateStatus ??
-    (!connected && host.lastSeenAt !== null
-      ? `last seen ${formatRelativeTime({ timestamp: host.lastSeenAt, now })}`
-      : null);
+  const meta = formatHostSecondaryMeta(host, openedAt ?? mountedAt);
+  const hostProviders = scopedProviders(providers, host.id, scope);
+
   return (
     <CommandGroup
       heading={
@@ -1175,43 +946,41 @@ function MachineSection({
           {!contextual && isThisMachine ? (
             <span className={MACHINE_BADGE_CLASS_NAME}>this machine</span>
           ) : null}
-          {statusLabel ? (
+          {meta ? (
             <span
               className={cn(
                 "ml-auto shrink-0 pl-2 text-2xs",
-                updateStatus && "text-warning-foreground",
+                meta.isWarning && "text-warning-foreground",
               )}
             >
-              {statusLabel}
+              {meta.label}
             </span>
           ) : null}
         </span>
       }
     >
-      {onSelectProvider !== undefined
+      {scope.onSelectProvider !== undefined
         ? hostProviders.map((provider) => {
-            const disabledReason = providerDisabledReason(
+            const providerMeta = resolveProviderMeta(
               provider,
-              inputsControlProviderIds,
+              scope.inputsControlProviderIds,
+              connected,
             );
             return (
               <EnvironmentMenuItem
                 key={provider.id}
                 value={`provider:${host.id}:${provider.id}`}
-                label={providerLabel?.(provider) ?? provider.displayName}
-                description={
-                  connected
-                    ? providerDescription(provider, inputsControlProviderIds)
-                    : undefined
-                }
-                icon={pluginIconName(provider.icon)}
                 provider={provider}
+                label={providerLabel?.(provider) ?? provider.displayName}
+                description={providerMeta.description}
+                icon={pluginIconName(provider.icon)}
                 selected={
-                  providerValueSelected(value, provider) &&
-                  selectedProviderHostId === host.id
+                  providerValueSelected(scope.value, provider) &&
+                  scope.selectedProviderHostId === host.id
                 }
-                disabled={!selectable || disabledReason !== null}
-                onSelect={() => onSelectProvider(provider, host.id)}
+                disabled={!selectable || providerMeta.disabled}
+                compact={scope.compact}
+                onSelect={() => scope.onSelectProvider?.(provider, host.id)}
               />
             );
           })
@@ -1222,44 +991,20 @@ function MachineSection({
           label={`Set up on ${host.name}…`}
           icon="Plus"
           selected={false}
+          compact={scope.compact}
           onSelect={() => onRequestMachineSetup(host)}
         />
       ) : source === null && hostProviders.length === 0 ? (
         <CommandItem
           value={`not-set-up:${host.id}`}
           disabled
-          className="whitespace-normal break-words text-xs text-muted-foreground"
+          className={DISABLED_NOTICE_CLASS_NAME}
         >
           Not set up for this project
         </CommandItem>
       ) : null}
     </CommandGroup>
   );
-}
-
-function EnvironmentSeparator() {
-  const isCompactViewport = useIsCompactViewport();
-  return (
-    <CommandSeparator
-      className={
-        isCompactViewport ? COMPACT_SEPARATOR_CLASS_NAME : "mx-0 shrink-0"
-      }
-    />
-  );
-}
-
-interface EnvironmentMenuItemProps {
-  value: string;
-  provider?: SystemEnvironmentProvider;
-  label: string;
-  description?: string;
-  icon: IconName;
-  selected: boolean;
-  onSelect: () => void;
-  disabled?: boolean;
-  alignIconWithMachine?: boolean;
-  /** Grey action row (e.g. "Add machine"); brightens on hover. */
-  muted?: boolean;
 }
 
 function EnvironmentMenuItem({
@@ -1273,9 +1018,21 @@ function EnvironmentMenuItem({
   disabled,
   alignIconWithMachine = false,
   muted = false,
-}: EnvironmentMenuItemProps) {
-  const isCompactViewport = useIsCompactViewport();
-  const iconSizeClassName = isCompactViewport
+  compact,
+}: {
+  value: string;
+  provider?: SystemEnvironmentProvider;
+  label: string;
+  description?: string;
+  icon: IconName;
+  selected: boolean;
+  onSelect: () => void;
+  disabled?: boolean;
+  alignIconWithMachine?: boolean;
+  muted?: boolean;
+  compact: boolean;
+}) {
+  const iconSizeClass = compact
     ? "shrink-0"
     : COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS;
   const menuIcon =
@@ -1284,7 +1041,7 @@ function EnvironmentMenuItem({
         name={icon}
         className={cn(
           !alignIconWithMachine && "mt-px max-md:pointer-coarse:mt-0",
-          alignIconWithMachine ? "!size-full" : iconSizeClassName,
+          alignIconWithMachine ? "!size-full" : iconSizeClass,
           icon === "Cloud"
             ? "cloud-icon"
             : !alignIconWithMachine && "text-muted-foreground",
@@ -1296,31 +1053,26 @@ function EnvironmentMenuItem({
         className={cn(
           !alignIconWithMachine &&
             "mt-px text-muted-foreground max-md:pointer-coarse:mt-0",
-          alignIconWithMachine
-            ? "!size-full !min-h-0 !min-w-0"
-            : iconSizeClassName,
+          alignIconWithMachine ? "!size-full !min-h-0 !min-w-0" : iconSizeClass,
         )}
       />
     );
+
   return (
     <CommandItem
       value={value}
       disabled={disabled}
       aria-current={selected ? "true" : undefined}
       onSelect={() => {
-        if (disabled) return;
-        onSelect();
+        if (!disabled) onSelect();
       }}
       className={cn(
         "flex items-start justify-between gap-3 whitespace-normal",
-        isCompactViewport
+        compact
           ? "min-h-[54px] items-center rounded-[18px] px-4 py-2.5 [&>[data-icon-root]]:!size-5"
           : "py-[0.3125rem] text-xs max-md:py-2",
-        isCompactViewport &&
-          !alignIconWithMachine &&
-          "[&_[data-icon-root]]:!size-[22px]",
-        // Touch has no keyboard cursor: only the chosen row is highlighted.
-        isCompactViewport &&
+        compact && !alignIconWithMachine && "[&_[data-icon-root]]:!size-[22px]",
+        compact &&
           (selected
             ? "bg-composer font-medium shadow-message data-[selected=true]:bg-composer"
             : "data-[selected=true]:bg-transparent"),
@@ -1334,26 +1086,26 @@ function EnvironmentMenuItem({
           alignIconWithMachine
             ? MACHINE_TARGET_CONTENT_CLASS_NAME
             : "flex min-w-0 flex-1 gap-2",
-          isCompactViewport ? "items-center gap-3.5" : "items-start",
+          compact ? "items-center gap-3.5" : "items-start",
         )}
       >
         {alignIconWithMachine ? (
-          <span
-            aria-hidden
-            data-machine-status-spacer=""
-            className={COARSE_POINTER_DOT_SIZE_CLASS}
-          />
-        ) : null}
-        {alignIconWithMachine ? (
-          <span
-            data-machine-target-icon=""
-            className={cn(
-              "mt-px text-muted-foreground max-md:pointer-coarse:mt-0",
-              COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
-            )}
-          >
-            {menuIcon}
-          </span>
+          <>
+            <span
+              aria-hidden
+              data-machine-status-spacer=""
+              className={COARSE_POINTER_DOT_SIZE_CLASS}
+            />
+            <span
+              data-machine-target-icon=""
+              className={cn(
+                "mt-px text-muted-foreground max-md:pointer-coarse:mt-0",
+                COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
+              )}
+            >
+              {menuIcon}
+            </span>
+          </>
         ) : (
           menuIcon
         )}
@@ -1361,7 +1113,7 @@ function EnvironmentMenuItem({
           <span
             className={cn(
               "whitespace-normal break-words",
-              isCompactViewport ? "text-[17px] leading-snug" : "text-xs",
+              compact ? "text-[17px] leading-snug" : "text-xs",
             )}
           >
             {label}
@@ -1370,7 +1122,7 @@ function EnvironmentMenuItem({
             <span
               className={cn(
                 "mt-0.5 whitespace-normal break-words leading-snug text-muted-foreground",
-                isCompactViewport ? "text-sm font-normal" : "text-xs",
+                compact ? "text-sm font-normal" : "text-xs",
               )}
             >
               {description}

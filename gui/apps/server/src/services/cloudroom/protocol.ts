@@ -633,7 +633,16 @@ export function resolveSwitchTarget(capabilities: Capabilities, providerId: Clou
   return { ...resolved, reasoning };
 }
 
-/** Loads storage + capabilities (skipping Core's 6-harness model probes when cached) and validates the switch target. */
+function asSwitchCapabilitiesError(error: unknown): never {
+  if (error instanceof ApiError) throw error;
+  if (error instanceof DOMException && error.name === "AbortError") {
+    throw new ApiError(504, "timeout", "Cloud took too long to respond. Try switching again.", { retryable: true });
+  }
+  const code = telemetryErrorCode(error);
+  throw new ApiError(503, code === "unknown" ? "cloudroom_unavailable" : code, publicError(error), { retryable: true });
+}
+
+/** Loads storage + capabilities (skipping Core's model probes when cached, or probing only the target harness) and validates the switch target. */
 export async function loadSwitchCapabilities(
   client: CloudroomClient,
   getStorage: () => Promise<Storage | null>,
@@ -641,15 +650,16 @@ export async function loadSwitchCapabilities(
   target: { providerId: CloudProvider; model: string; reasoningLevel: ReasoningLevel | null; currentReasoning: string },
   hooks: { onStep?: (step: string) => void; onFallback?: () => void },
 ) {
+  const harness = CLOUD_HARNESSES[target.providerId];
   const canSkip = hasCachedSwitchModels(known, target.providerId, target.model);
   const storagePromise = getStorage();
-  const rawCapsPromise = client.capabilities(undefined, canSkip ? { models: false } : undefined);
+  const rawCapsPromise = client.capabilities(undefined, canSkip ? { models: false } : { harness });
   void rawCapsPromise.catch(() => {});
-  const [storage, rawCaps] = await Promise.all([storagePromise, rawCapsPromise]);
+  const [storage, rawCaps] = await Promise.all([storagePromise, rawCapsPromise]).catch(asSwitchCapabilitiesError);
   const block = storageMessage(storage);
   if (block) throw new ApiError(503, "storage_blocked", block, { retryable: true });
   const live = capabilitiesSchema.parse(rawCaps);
-  let capabilities = canSkip && known ? mergeKnownHarnessModels(live, known) : live;
+  let capabilities = known ? mergeKnownHarnessModels(live, known) : live;
   hooks.onStep?.("validate");
   try {
     return { capabilities, ...resolveSwitchTarget(capabilities, target.providerId, target.model, target.reasoningLevel, target.currentReasoning), usedFallback: false };
@@ -657,7 +667,8 @@ export async function loadSwitchCapabilities(
     if (!canSkip || !(error instanceof ApiError) || !["invalid_model", "invalid_reasoning_effort"].includes(error.body.code)) throw error;
     hooks.onFallback?.();
     hooks.onStep?.("capabilities");
-    capabilities = capabilitiesSchema.parse(await client.capabilities());
+    const fallbackLive = capabilitiesSchema.parse(await client.capabilities(undefined, { harness }).catch(asSwitchCapabilitiesError));
+    capabilities = known ? mergeKnownHarnessModels(fallbackLive, known) : fallbackLive;
     hooks.onStep?.("validate");
     return { capabilities, ...resolveSwitchTarget(capabilities, target.providerId, target.model, target.reasoningLevel, target.currentReasoning), usedFallback: true };
   }

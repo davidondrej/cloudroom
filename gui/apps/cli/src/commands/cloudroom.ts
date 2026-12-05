@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { promisify } from "node:util";
 import { Command } from "commander";
-import type { AutoDeleteDays, CloudEnvironmentChange } from "@cloudroom/sdk";
+import type { AutoDeleteDays, CloudEnvironmentChange, CloudVps } from "@cloudroom/sdk";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
 import { resolveContextThreadId } from "../context-env.js";
@@ -516,6 +516,62 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
     const workspace = await createCliRoomSdk(getUrl()).cloudroom.threadWorkspace(threadId);
     if (!outputJson(options, workspace)) console.log(workspace ? `${workspace.path}\n${workspace.branch ?? workspace.head ?? "No Git repository"}` : "Cloud session is not ready.");
   }));
+  registerVpsCommands(group, getUrl);
+}
+
+function parseOnOff(flag: string, value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "on" || normalized === "true") return true;
+  if (normalized === "off" || normalized === "false") return false;
+  throw new Error(`${flag} must be on or off.`);
+}
+
+const VPS_WAIT_POLL_MS = 5_000;
+
+function registerVpsCommands(group: Command, getUrl: () => string): void {
+  const vps = group.command("vps").description("Connect and manage your own VPS for Cloud threads");
+  vps.command("status").description("Show your VPS connection, health, and settings")
+    .option("--wait", "Wait until the VPS connects and reports healthy")
+    .option("--timeout <seconds>", "Stop waiting after this many seconds (with --wait)", "600")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions & { wait?: boolean; timeout: string }) => {
+      const timeoutSeconds = Number(options.timeout);
+      if (!(timeoutSeconds > 0)) throw new Error("--timeout must be a positive number of seconds.");
+      const read = () => createCliRoomSdk(getUrl(), VPS_HINT_TIMEOUT_MS).cloudroom.vps();
+      const deadline = Date.now() + timeoutSeconds * 1000;
+      let status = await read();
+      while (options.wait && (!status.connected || status.health === null) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, VPS_WAIT_POLL_MS));
+        status = await read().catch(() => status);
+      }
+      if (!outputJson(options, status)) {
+        console.log(!status.connected ? "No VPS connected." : `${vpsDiskLine(status)}\nDefault for Cloud: ${status.useForCloud ? "on" : "off"} · Cloud fallback: ${status.fallback ? "on" : "off"}`);
+      }
+      if (options.wait && (!status.connected || status.health === null)) process.exitCode = 1;
+    }));
+  vps.command("code").description("Create a one-time command to connect your VPS (needs approval in the app)")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions) => {
+      const result = await createCliRoomSdk(getUrl()).cloudroom.vpsAction({ action: "code" }) as { code: string; expiresAt: number; command: string };
+      if (!outputJson(options, result)) console.log(`${result.command}\nRun this on your VPS (Ubuntu/Debian, x86_64), then run: room-cli cloud vps status --wait`);
+    }));
+  vps.command("settings").description("Change VPS settings (needs approval in the app)")
+    .option("--default <on|off>", "Start new Cloud threads on your VPS by default")
+    .option("--fallback <on|off>", "Use Cloudroom Cloud when your VPS is busy or offline")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions & { default?: string; fallback?: string }) => {
+      const useForCloud = options.default === undefined ? undefined : parseOnOff("--default", options.default);
+      const fallback = options.fallback === undefined ? undefined : parseOnOff("--fallback", options.fallback);
+      if (useForCloud === undefined && fallback === undefined) throw new Error("Pass --default on|off and/or --fallback on|off.");
+      const result = await createCliRoomSdk(getUrl()).cloudroom.vpsAction({ action: "settings", ...(useForCloud !== undefined ? { useForCloud } : {}), ...(fallback !== undefined ? { fallback } : {}) }) as CloudVps;
+      if (!outputJson(options, result)) console.log(`Saved. Default for Cloud: ${result.useForCloud ? "on" : "off"} · Cloud fallback: ${result.fallback ? "on" : "off"}.`);
+    }));
+  vps.command("disconnect").description("Disconnect your VPS from this account (needs approval in the app)")
+    .option("--json", "Print JSON")
+    .action(action(async (options: JsonOutputOptions) => {
+      const result = await createCliRoomSdk(getUrl()).cloudroom.vpsAction({ action: "disconnect" });
+      if (!outputJson(options, result)) console.log("VPS disconnected. To remove Cloudroom from the server too, run the install command with uninstall.");
+    }));
 }
 
 const TELEPORT_DONE = ["complete", "cancelled", "error"];

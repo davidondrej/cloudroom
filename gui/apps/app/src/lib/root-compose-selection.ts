@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import { atom, useAtom, useSetAtom } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
@@ -30,12 +31,37 @@ export const rootComposeProjectIdAtom = atomWithStorage<string>(
 
 const rootComposeReuseEnvironmentAtom = atom<string | null>(null);
 
+export interface RootComposeIntent {
+  seq: number;
+  sectionId: string | null;
+  focusPrompt: boolean;
+}
+
+let nextRootComposeIntentSeq = 0;
+
+export const rootComposeIntentAtom = atom<RootComposeIntent | null>(null);
+
 export function useRootComposeProjectId() {
   return useAtom(rootComposeProjectIdAtom);
 }
 
 export function useSetRootComposeProjectId() {
   return useSetAtom(rootComposeProjectIdAtom);
+}
+
+export function useSetRootComposeIntent() {
+  const setIntent = useSetAtom(rootComposeIntentAtom);
+  return useCallback(
+    (options?: { sectionId?: string | null; focusPrompt?: boolean }) => {
+      const sectionId = options?.sectionId?.trim() || null;
+      setIntent({
+        seq: ++nextRootComposeIntentSeq,
+        sectionId,
+        focusPrompt: options?.focusPrompt ?? true,
+      });
+    },
+    [setIntent],
+  );
 }
 
 export function useRootComposeReuseEnvironment() {

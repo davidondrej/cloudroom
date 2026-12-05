@@ -309,6 +309,74 @@ describe("room-cli machine command output", () => {
     expect(JSON.parse(json!)).toMatchObject({ storage: null, vps });
   });
 
+  it("room-cli cloud vps handles code, settings, disconnect, and status --wait", async () => {
+    const cloud: CommandRegistrar = (program) =>
+      registerCloudCommands(program, () => "http://server");
+    const bodies: unknown[] = [];
+    vi.mocked(globalThis.fetch).mockImplementation(async (_url, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      bodies.push(body);
+      if (body?.action === "code") {
+        return Response.json({
+          code: "ABCD-EFGH",
+          expiresAt: 1,
+          command: "curl -fsSL https://www.cloudroom.dev/vps | sudo sh -s ABCD-EFGH",
+        });
+      }
+      if (body?.action === "settings") {
+        return Response.json({
+          connected: true,
+          name: "srv1",
+          useForCloud: body.useForCloud,
+          fallback: body.fallback,
+          busy: null,
+          health: null,
+        });
+      }
+      return Response.json({ ok: true });
+    });
+
+    await runCommand(["cloud", "vps", "code"], cloud);
+    await runCommand(["cloud", "vps", "settings", "--default", "on", "--fallback", "off"], cloud);
+    await runCommand(["cloud", "vps", "disconnect"], cloud);
+
+    expect(bodies).toEqual([
+      { action: "code" },
+      { action: "settings", useForCloud: true, fallback: false },
+      { action: "disconnect" },
+    ]);
+    const outputs = collectLogPayloads(vi.mocked(console.log));
+    expect(outputs[0]).toContain("sudo sh -s ABCD-EFGH");
+    expect(outputs[1]).toBe("Saved. Default for Cloud: on · Cloud fallback: off.");
+    expect(outputs[2]).toContain("VPS disconnected.");
+
+    // `status --wait` survives a transient poll error and exits once healthy.
+    vi.useFakeTimers();
+    try {
+      let poll = 0;
+      vi.mocked(globalThis.fetch).mockImplementation(async () => {
+        poll += 1;
+        if (poll === 1) return Response.json({ connected: false, name: null, useForCloud: true, fallback: true, busy: null, health: null });
+        if (poll === 2) throw new Error("temporary network error");
+        return Response.json({
+          connected: true,
+          name: "srv1",
+          useForCloud: true,
+          fallback: true,
+          busy: null,
+          health: { cpu: 0.1, memory: { used: 1, total: 2 }, disk: { used: 10 * 1024 ** 3, total: 100 * 1024 ** 3 }, running: 0 },
+        });
+      });
+      const waitRun = runCommand(["cloud", "vps", "status", "--wait", "--json"], cloud);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await waitRun;
+      const last = collectLogPayloads(vi.mocked(console.log)).at(-1);
+      expect(JSON.parse(last!)).toMatchObject({ connected: true, name: "srv1" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("room-cli machine retry-update resolves the machine and requests a retry", async () => {
     const retryUpdate = vi.fn(async () => ({ ok: true as const }));
     stubServerApi({

@@ -242,3 +242,38 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
     }
   },
 );
+
+// #3606: antivirus or a cleanup tool can remove an executable and leave .ready, so every run raised FileNotFoundError.
+// Runs main() on any OS with the lock, install, patch and the call faked.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "reinstalls when .ready remains but an executable is gone",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const driver = [
+      "import importlib.util, sys",
+      "spec = importlib.util.spec_from_file_location('launcher', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "m.lock, m.unlock, m.patch = (lambda: None), (lambda held: None), (lambda pkg: None)",
+      "m.install = lambda: print('install', end=' ')",
+      "scripts = m.VENV / 'Scripts'",
+      "m.subprocess.call = lambda argv, env: print(argv[0] == str(scripts / 'browser-harness.exe'), end=' ') or 0",
+      "scripts.mkdir(parents=True); (m.VENV / '.ready').touch()",
+      "for gone in [None, 'browser-harness.exe', 'python.exe']:",
+      "    for name in ['browser-harness.exe', 'python.exe']: (scripts / name).touch()",
+      "    if gone: (scripts / gone).unlink()",
+      "    print(m.main(['--doctor']))",
+    ];
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", driver.join("\n"), join(bin, "browser-harness.py")],
+      { encoding: "utf8" },
+    );
+    expect(run.stdout.trim().split(/\r?\n/)).toEqual([
+      "True 0",
+      "install True 0",
+      "install True 0",
+    ]);
+  },
+);

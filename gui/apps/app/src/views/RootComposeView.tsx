@@ -5,7 +5,7 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import { useStore } from "jotai";
+import { useAtom, useStore } from "jotai";
 import { useLocation, useNavigate } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { useProjectSuggestions } from "@/hooks/queries/cloudroom-queries";
@@ -144,7 +144,9 @@ import {
   normalizeExperimentalFileOpenOptions,
   toFilePreviewLineRange,
 } from "@/lib/live-file-navigation";
+import { useNewThreadOpenTiming } from "@/lib/perf";
 import {
+  rootComposeIntentAtom,
   useRootComposeProjectId,
   useSetRootComposeProjectId,
 } from "@/lib/root-compose-selection";
@@ -405,11 +407,20 @@ function readForkThreadCreateSeedFromLocationState(
   };
 }
 
+function readExecutionTargetFromLocationState(
+  state: unknown,
+): "local" | "cloud" | null {
+  const target = (state as { executionTarget?: unknown } | null)
+    ?.executionTarget;
+  return target === "local" || target === "cloud" ? target : null;
+}
+
 export function hasSingleUseRootComposeTargetState(state: unknown): boolean {
   return (
     readRootComposeSectionTargetFromLocationState(state) !== null ||
     readReuseEnvironmentIdFromLocationState(state) !== null ||
-    readForkThreadCreateSeedFromLocationState(state) !== null
+    readForkThreadCreateSeedFromLocationState(state) !== null ||
+    readExecutionTargetFromLocationState(state) !== null
   );
 }
 
@@ -530,6 +541,8 @@ function ProjectsLoadError() {
 }
 
 export function RootComposeView() {
+  const isHidden = useOptionalPaneContext()?.isHidden ?? false;
+  useNewThreadOpenTiming(!isHidden);
   const [rootComposeProjectId, setRootComposeProjectId] =
     useRootComposeProjectId();
   const location = useLocation();
@@ -540,12 +553,12 @@ export function RootComposeView() {
   const pinIfRequested = useNewThreadPinCommand(createThread.isPending);
   const [rootComposeSectionId, setRootComposeSectionId] = useState<
     string | null
-  >(() => readSectionIdFromLocationState(location.state));
+  >(() => (isHidden ? null : readSectionIdFromLocationState(location.state)));
   const [lastCreatedThreadId, setLastCreatedThreadId] = useState<string | null>(
     null,
   );
-  const [startedComposing, setStartedComposing] = useState(() =>
-    shouldStartComposingFromLocationState(location.state),
+  const [startedComposing, setStartedComposing] = useState(
+    () => !isHidden && shouldStartComposingFromLocationState(location.state),
   );
   const [navigateToThreadAfterCreate] =
     useNavigateToThreadAfterCreatePreference();
@@ -557,14 +570,21 @@ export function RootComposeView() {
   >(null);
   const latestVisit = useCommittedRef(location.key);
   const [forkSeed, setForkSeed] = useState<ForkThreadCreateSeed | null>(() =>
-    readForkThreadCreateSeedFromLocationState(location.state),
+    isHidden ? null : readForkThreadCreateSeedFromLocationState(location.state),
   );
   // Set by a link that needs one machine, whatever the project last used.
-  const [startOn] = useState<"local" | "cloud" | null>(() => {
-    const target = (location.state as { executionTarget?: unknown } | null)
-      ?.executionTarget;
-    return target === "local" || target === "cloud" ? target : null;
-  });
+  const [startOn, setStartOn] = useState<"local" | "cloud" | null>(() =>
+    isHidden ? null : readExecutionTargetFromLocationState(location.state),
+  );
+  const [prevIsHidden, setPrevIsHidden] = useState(isHidden);
+  if (prevIsHidden !== isHidden) {
+    setPrevIsHidden(isHidden);
+    if (isHidden) {
+      setRootComposeSectionId(null);
+      setForkSeed(null);
+      setStartOn(null);
+    }
+  }
 
   const handleProjectChange = useCallback(
     (projectId: string) => {
@@ -744,6 +764,7 @@ export function RootComposeView() {
             setForkSeed={setForkSeed}
             setRootComposeProjectId={setRootComposeProjectId}
             setRootComposeSectionId={setRootComposeSectionId}
+            setStartOn={setStartOn}
             setStartedComposing={setStartedComposing}
             startedComposing={startedComposing}
           />
@@ -761,6 +782,7 @@ interface RootComposeSurfaceProps {
   setForkSeed: (seed: ForkThreadCreateSeed | null) => void;
   setRootComposeProjectId: (projectId: string) => void;
   setRootComposeSectionId: (sectionId: string | null) => void;
+  setStartOn: (target: "local" | "cloud" | null) => void;
   setStartedComposing: (started: boolean) => void;
   startedComposing: boolean;
 }
@@ -773,16 +795,26 @@ function RootComposeSurface({
   setForkSeed,
   setRootComposeProjectId,
   setRootComposeSectionId,
+  setStartOn,
   setStartedComposing,
   startedComposing,
 }: RootComposeSurfaceProps) {
   const paneContext = useOptionalPaneContext();
   const isFocusedPane = paneContext?.isFocused ?? true;
+  const isHidden = paneContext?.isHidden ?? false;
   const location = useLocation();
   const navigate = useNavigate();
   const isPointerCoarse = usePointerCoarse();
   const quickCreateProject = useQuickCreateProjectController();
-  const projectSuggestions = useProjectSuggestions();
+  const [projectPickerOpened, setProjectPickerOpened] = useState(false);
+  const handleProjectPickerOpen = useCallback(
+    () => setProjectPickerOpened(true),
+    [],
+  );
+  const projectSuggestions = useProjectSuggestions(projectPickerOpened);
+  const [rootComposeIntent, setRootComposeIntent] = useAtom(
+    rootComposeIntentAtom,
+  );
   const {
     projectId,
     isProjectless,
@@ -846,6 +878,29 @@ function RootComposeSurface({
   const restorePromptDraftIfEmpty = promptDraft.restoreIfEmpty;
 
   useEffect(() => {
+    if (isHidden || !isFocusedPane || rootComposeIntent === null) return;
+    setRootComposeSectionId(rootComposeIntent.sectionId);
+    setForkSeed(null);
+    setStartOn(null);
+    if (rootComposeIntent.focusPrompt) {
+      setStartedComposing(true);
+      if (!isPointerCoarse) focusPromptBox();
+    }
+    setRootComposeIntent(null);
+  }, [
+    focusPromptBox,
+    isFocusedPane,
+    isHidden,
+    isPointerCoarse,
+    rootComposeIntent,
+    setForkSeed,
+    setRootComposeIntent,
+    setRootComposeSectionId,
+    setStartOn,
+    setStartedComposing,
+  ]);
+  useEffect(() => {
+    if (isHidden) return;
     const initialPrompt = readInitialPromptFromSearch(location.search);
     if (initialPrompt === null) return;
     setStartedComposing(true);
@@ -855,6 +910,7 @@ function RootComposeSurface({
       { replace: true, state: location.state },
     );
   }, [
+    isHidden,
     location.search,
     location.state,
     navigate,
@@ -862,6 +918,7 @@ function RootComposeSurface({
     setStartedComposing,
   ]);
   useEffect(() => {
+    if (isHidden) return;
     const sectionTarget = readRootComposeSectionTargetFromLocationState(
       location.state,
     );
@@ -871,6 +928,7 @@ function RootComposeSurface({
     const nextForkSeed = readForkThreadCreateSeedFromLocationState(
       location.state,
     );
+    const nextStartOn = readExecutionTargetFromLocationState(location.state);
     if (!hasSingleUseRootComposeTargetState(location.state)) return;
     if (shouldStartComposingFromLocationState(location.state)) {
       setStartedComposing(true);
@@ -880,6 +938,7 @@ function RootComposeSurface({
     } else if (sectionTarget?.kind === "clear") {
       setRootComposeSectionId(null);
     }
+    setStartOn(nextStartOn);
     if (reuseEnvironmentId !== null) {
       seedEnvironmentSelectionValue(encodeReuseValue(reuseEnvironmentId));
     }
@@ -901,6 +960,7 @@ function RootComposeSurface({
       state: null,
     });
   }, [
+    isHidden,
     location.search,
     location.state,
     navigate,
@@ -910,9 +970,11 @@ function RootComposeSurface({
     setProviderModelReasoning,
     setRootComposeProjectId,
     setRootComposeSectionId,
+    setStartOn,
     setStartedComposing,
   ]);
   useEffect(() => {
+    if (isHidden) return;
     const initialPrompt = readInitialPromptFromLocationState(location.state);
     if (initialPrompt === null) return;
     const nextDraft = { text: initialPrompt, mentions: [], attachments: [] };
@@ -921,16 +983,23 @@ function RootComposeSurface({
     } else {
       restorePromptDraftIfEmpty(nextDraft);
     }
-    // Carry a section target along, or the next pass reads focusPrompt alone as "clear the section".
-    const state = location.state as { sectionId?: unknown };
+    // Carry a section or machine target along, or the next pass reads focusPrompt alone as a clear.
+    const state = location.state as {
+      executionTarget?: unknown;
+      sectionId?: unknown;
+    };
     navigate(getRootComposeRoutePath() + location.search, {
       replace: true,
       state: {
         focusPrompt: true,
         ...("sectionId" in state ? { sectionId: state.sectionId } : {}),
+        ...("executionTarget" in state
+          ? { executionTarget: state.executionTarget }
+          : {}),
       },
     });
   }, [
+    isHidden,
     location.search,
     location.state,
     navigate,
@@ -943,10 +1012,10 @@ function RootComposeSurface({
     "focusPrompt" in location.state &&
     location.state.focusPrompt === true;
   useEffect(() => {
-    if (!shouldFocusPrompt || isPointerCoarse) return;
+    if (isHidden || !shouldFocusPrompt || isPointerCoarse) return;
     const handle = window.requestAnimationFrame(focusPromptBox);
     return () => window.cancelAnimationFrame(handle);
-  }, [focusPromptBox, isPointerCoarse, location.key, shouldFocusPrompt]);
+  }, [focusPromptBox, isHidden, isPointerCoarse, location.key, shouldFocusPrompt]);
 
   const mobileRecentThreads = useMemo(
     () => buildMobileRecentThreads({ sidebarNavigation }),
@@ -1786,6 +1855,7 @@ function RootComposeSurface({
     [openWorkspaceFile],
   );
   const showPinnedToggle =
+    !isHidden &&
     (paneContext?.secondaryPanelHost ?? null) === null &&
     (!isSecondaryPanelOpen || isCompactViewport);
   const rootPanelToggle = showPinnedToggle ? (
@@ -1802,12 +1872,13 @@ function RootComposeSurface({
   ) : null;
   const isForkDraft = forkSeed !== null;
   useEffect(() => {
-    if (!startedComposing) return;
+    if (isHidden || !startedComposing) return;
     if (isProviderCliVersionBlocked) return;
     if (isPointerCoarse) return;
     const handle = window.requestAnimationFrame(focusPromptBox);
     return () => window.cancelAnimationFrame(handle);
   }, [
+    isHidden,
     isProviderCliVersionBlocked,
     isPointerCoarse,
     focusPromptBox,
@@ -1915,7 +1986,7 @@ function RootComposeSurface({
 
   const machineSetupDialog = (
     <ProjectMachineSetupDialog
-      target={machineSetupTarget}
+      target={isHidden ? null : machineSetupTarget}
       onOpenChange={(open) => {
         if (!open) setMachineSetupTarget(null);
       }}
@@ -1954,7 +2025,7 @@ function RootComposeSurface({
 
   const renderedPromptBox = renderPromptBox({
     id: "root-compose-prompt",
-    autoFocus: !isProviderCliVersionBlocked,
+    autoFocus: !isHidden && !isProviderCliVersionBlocked,
     allowSoftKeyboardAutoFocus: isCompactViewport,
     banner: promptBanner ?? <DesktopUpdateCard attached={false} />,
     header: promptHeader,
@@ -1967,6 +2038,7 @@ function RootComposeSurface({
     allowNoProject: true,
     createProject: {
       onCreate: quickCreateProject.openCreateDialog,
+      onOpen: handleProjectPickerOpen,
       disabled:
         !quickCreateProject.isAvailable || quickCreateProject.isCreating,
       isCreating: quickCreateProject.isCreating,

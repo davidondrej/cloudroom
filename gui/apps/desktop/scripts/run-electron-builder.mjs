@@ -13,7 +13,7 @@ import {
   stampRequested,
 } from "./cloudroom-version.mjs";
 
-import { prepareCore, prepareRuntimes } from "./prepare-runtimes.mjs";
+import { prepareCore, preparePi, prepareRuntimes } from "./prepare-runtimes.mjs";
 import { unregisterBundle } from "./macos-bundle.mjs";
 import notarizeHook from "./notarize.cjs";
 
@@ -376,8 +376,13 @@ async function main() {
     logSigningPlan(signingPlan);
   }
   if (!prepackaged) {
-    // Linux bundles only Core; macOS and Windows also bundle Python (and macOS Git).
-    await (electronBuilderArgs.includes("--linux") ? prepareCore() : prepareRuntimes());
+    // Linux bundles Core + Pi; macOS and Windows also bundle Python (and macOS Git).
+    if (electronBuilderArgs.includes("--linux")) {
+      await prepareCore();
+      await preparePi();
+    } else {
+      await prepareRuntimes();
+    }
   }
   await mkdir(dirname(generatedConfigPath), { recursive: true });
   await writeGeneratedConfig(config);

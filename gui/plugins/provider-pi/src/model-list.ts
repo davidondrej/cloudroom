@@ -4,6 +4,7 @@ import {
   MAX_REASONING_EFFORT,
   MEDIUM_REASONING_EFFORT,
   XHIGH_REASONING_EFFORT,
+  experimental_isLocalProviderId as isLocalProviderId,
   type AvailableModel,
   type ModelReasoningEffort,
 } from "@cloudroom/plugin-sdk/provider-bridge";
@@ -61,6 +62,7 @@ function buildPiAvailableModel(model: PiCatalogModel): AvailableModel {
     supportedReasoningEfforts,
     defaultReasoningEffort,
     isDefault: false,
+    ...(isLocalProviderId(model.provider) ? { localOnly: true } : {}),
   };
 }
 
@@ -125,8 +127,24 @@ function getPiReasoningEfforts(model: PiCatalogModel): ModelReasoningEffort[] {
 }
 
 function describePiModel(model: PiCatalogModel): string {
-  // Cloudroom Agent's one model (plugins/provider-cloudroom-agent) runs on this bridge but isn't "via Pi" to the user.
+  // Cloudroom Agent and Uncensored run on this bridge but aren't "via Pi" to the user.
   if (model.provider === "cloudroom") return "A mix of frontier models";
+  if (model.provider === "uncensored") {
+    return model.input.includes("image")
+      ? "Uncensored coding & reasoning (private ZDR, vision)"
+      : "Private TEE enclave on Venice (private ZDR)";
+  }
+  if (isLocalProviderId(model.provider)) {
+    const label =
+      model.provider === "llamacpp"
+        ? "llama.cpp"
+        : model.provider === "lmstudio"
+          ? "LM Studio"
+          : model.provider === "ollama"
+            ? "Ollama"
+            : model.provider;
+    return `Local model via ${label}`;
+  }
   const capabilities: string[] = [];
   capabilities.push(model.reasoning ? "reasoning" : "non-reasoning");
   if (model.input.includes("image")) {

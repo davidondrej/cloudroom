@@ -1646,6 +1646,18 @@ function createOnSdkMessage(
       threadId: args.threadIdRef.current,
       message,
     });
+    // A running tool's progress shows nothing, but an empty batch keeps the
+    // runtime's silence watchdog quiet. A subagent's API retry is no progress (#3600).
+    if (
+      message.type === "tool_progress" &&
+      message.subagent_retry === undefined
+    ) {
+      send({
+        jsonrpc: "2.0",
+        method: THREAD_DELTA_NOTIFICATION_METHOD,
+        params: { threadId: args.threadIdRef.current, deltas: [] },
+      });
+    }
     if (
       message.type === "result" ||
       (message.type === "system" && message.subtype === "compact_boundary")

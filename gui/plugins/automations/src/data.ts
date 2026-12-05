@@ -1859,6 +1859,44 @@ export function countWaitingWakes(db: Db, threadId: string): number {
   return row.waiting;
 }
 
+/** The same wake still waiting: a one-time loop that is on, for the same thread, with everything `createAutomation`
+ *  would store for `input` the same (#3497). */
+export function findWaitingWake(
+  db: Db,
+  input: CreateAutomationInput,
+): AutomationRow | null {
+  const { trigger, execution } = input;
+  if (
+    !input.enabled ||
+    trigger.triggerType !== "once" ||
+    execution.mode !== "agent" ||
+    execution.targetThreadId === undefined
+  ) {
+    return null;
+  }
+  return optionalAutomationRow(
+    stmt(
+      db,
+      `SELECT ${AUTOMATION_COLUMNS} FROM automations
+        WHERE target_thread_id = @threadId AND project_id = @projectId AND name = @name
+          AND enabled = 1 AND trigger_type = 'once' AND trigger_config = @triggerConfig
+          AND run_mode = @runMode AND execution = @execution AND script_source IS NULL
+          AND priority = @priority AND origin = @origin AND created_by_thread_id IS @createdByThreadId
+        LIMIT 1`,
+    ).get({
+      threadId: execution.targetThreadId,
+      projectId: input.projectId,
+      name: input.name,
+      triggerConfig: serializeTrigger(trigger),
+      runMode: input.runMode,
+      execution: splitExecutionForStorage(execution).executionJson,
+      priority: input.priority ?? DEFAULT_LOOP_PRIORITY,
+      origin: input.origin,
+      createdByThreadId: input.createdByThreadId,
+    }),
+  );
+}
+
 /** One-time loops whose run succeeded before `before`: timers and reminders that did their job (#3004). */
 const FINISHED_ONCE = `trigger_type = 'once' AND enabled = 0
   AND last_run_status = 'succeeded' AND last_run_at < @before

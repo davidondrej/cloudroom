@@ -70,6 +70,11 @@ import {
   switchThreadHarness,
   type HarnessSwitchResend,
 } from "../../services/threads/thread-harness-switch.js";
+import {
+  assertMachineThreadAllowed,
+  assertMachineThreadCreateAllowed,
+  assertMachineThreadForkAllowed,
+} from "../../machine-access-guard.js";
 
 function parseThreadIncludes(query: ThreadGetQuery): Set<ThreadIncludeOption> {
   const includes = new Set<ThreadIncludeOption>();
@@ -378,6 +383,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   });
 
   post(routes.create, async (context, payload) => {
+    assertMachineThreadCreateAllowed(deps, context, payload);
     if (payload.sectionId) {
       requireThreadSection(deps, payload.sectionId);
     }
@@ -399,6 +405,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   });
 
   post(routes.fork, async (context, payload) => {
+    assertMachineThreadForkAllowed(deps, context, payload);
     const thread = await createThreadForkFromRequest(deps, payload);
     return context.json(toThreadResponseFromThread(deps, { thread }), 201);
   });
@@ -449,6 +456,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       payload.parentThreadId &&
       payload.parentThreadId !== thread.parentThreadId
     ) {
+      assertMachineThreadAllowed(deps, context, payload.parentThreadId);
       assertValidParentThread(deps, {
         childThreadId: thread.id,
         parentThreadId: payload.parentThreadId,

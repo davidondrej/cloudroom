@@ -8,6 +8,7 @@ import {
   createManualRun,
   decodeAutomationRow,
   deleteAutomation,
+  findWaitingWake,
   getAutomation,
   getAutomationForProject,
   getAutomationRun,
@@ -697,7 +698,7 @@ export function createAutomationService(args: {
       const webhook = payload.trigger.triggerType === "webhook";
       const enabled =
         payload.enabled && !(webhook && payload.origin === "agent");
-      const created = createAutomation(db, {
+      const input = {
         id: automationId,
         projectId: payload.projectId,
         name: payload.name,
@@ -715,7 +716,12 @@ export function createAutomationService(args: {
           enabled,
           now,
         }),
-      });
+      };
+      // The same wake asked for again (a second click, a remounted card) returns the waiting one:
+      // two would re-prompt the thread back to back (#3497).
+      const waiting = findWaitingWake(db, input);
+      if (waiting) return toAutomationResponse(waiting);
+      const created = createAutomation(db, input);
       // Its URL is shown only now. A loop that can't get one isn't kept.
       let url: string | undefined;
       if (webhook) {

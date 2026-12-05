@@ -78,21 +78,31 @@ function RegistrySkillActions({
   );
 }
 
-// David's own skills, pinned above the skills.sh list (David, 2026-11-11).
+// David's most-used public skills, pinned above the skills.sh list (David, 2026-12-05).
 export const FEATURED_SKILLS_REPOSITORY = "davidondrej/skills";
 export const FEATURED_SKILLS: readonly {
   id: string;
   icon: BuiltinIconName;
   category: RegistrySkillTag;
 }[] = [
-  { id: "davidondrej/skills/designs", icon: "Palette", category: "Design" },
-  { id: "davidondrej/skills/deepapi", icon: "Globe", category: "Research" },
-  { id: "davidondrej/skills/4x4", icon: "GridView", category: "Research" },
   {
-    id: "davidondrej/skills/total-review",
+    id: "davidondrej/skills/self-archive",
+    icon: "Archive",
+    category: "Coding",
+  },
+  { id: "davidondrej/skills/rename", icon: "Edit", category: "Coding" },
+  {
+    id: "davidondrej/skills/gpt-review",
     icon: "SecurityCheck",
     category: "Review",
   },
+  {
+    id: "davidondrej/skills/gemini-review",
+    icon: "Eye",
+    category: "Review",
+  },
+  { id: "davidondrej/skills/state", icon: "Target", category: "Coding" },
+  { id: "davidondrej/skills/designs", icon: "Palette", category: "Design" },
 ];
 
 function RegistryOwnerAvatar({
@@ -215,7 +225,7 @@ function FeaturedSkillCard({
 const TRENDING_GRID_CLASS =
   "grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))]";
 const FEATURED_GRID_CLASS =
-  "grid-cols-[repeat(auto-fill,minmax(min(100%,13rem),1fr))]";
+  "grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))]";
 
 const EMPTY_IDS: ReadonlySet<string> = new Set();
 

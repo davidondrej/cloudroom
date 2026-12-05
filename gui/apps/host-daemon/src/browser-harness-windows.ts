@@ -583,10 +583,12 @@ def main(args):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stdout.write(GUIDE if args[0] == "skill" else VERSION + "\n" if args[0] == "--version" else HELP + "\n")
         return 0
+    exe = VENV / SCRIPTS / ("browser-harness" + EXE)
     # Under the lock, so parallel first runs install once and never patch the same file at the same time.
     held = lock()
     try:
-        if not (VENV / ".ready").is_file():
+        # .ready stays when antivirus or a cleanup tool removes an executable, so reinstall then too (#3606).
+        if not all(p.is_file() for p in (VENV / ".ready", exe, VENV / SCRIPTS / ("python" + EXE))):
             install()
         patch(VENV.joinpath(*SITE, "browser_harness"))
     except Exception as e:
@@ -594,7 +596,6 @@ def main(args):
         return 1
     finally:
         unlock(held)
-    exe = str(VENV / SCRIPTS / ("browser-harness" + EXE))
     # UTF-8 mode, so Git Bash heredocs and output keep non-English text instead of the console code page.
     env = dict(os.environ, BH_TELEMETRY="0", BH_UPDATE_CHECK="0")
     env.setdefault("BROWSER_USE_OFFLINE", "1")
@@ -627,7 +628,7 @@ def main(args):
                 except OSError:
                     pass
     try:
-        return subprocess.call([exe, *args], env=env)
+        return subprocess.call([str(exe), *args], env=env)
     except KeyboardInterrupt:
         return 130
 

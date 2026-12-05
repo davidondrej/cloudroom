@@ -47,6 +47,11 @@ async function withThreadContextMutationGuard<T>(
   }
 }
 
+/** Why sends wait, while a change that named itself holds the thread; Cloud sends say it too. */
+export function threadBusyMessage(threadId: string): string | undefined {
+  return busyMessageByThreadId.get(threadId);
+}
+
 export async function withThreadSendGuard<T>(
   threadId: string,
   work: () => Promise<T>,

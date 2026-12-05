@@ -127,6 +127,40 @@ it("rebuilds the session when the DeepAPI key in the thread env goes away", asyn
   expect(JSON.stringify(sessions[1])).not.toContain("dk_account");
 }, 30_000);
 
+// Full access starts without the credential deny profile, so Codex runs no
+// bwrap at thread start (#3622). Switching to Workspace must rebuild onto it.
+it("rebuilds onto the deny profile when Full access switches to Workspace", async () => {
+  const envVars = { ROOM_DATA_DIR: workspaceDir };
+  harness.sendRequest(1, "thread/start", {
+    threadId: THREAD_ID,
+    cwd: workspaceDir,
+    instructionMode: "append",
+    options: { ...FULL_ACCESS_SESSION_OPTIONS, envVars },
+  });
+  const { providerThreadId } = z
+    .object({ providerThreadId: z.string() })
+    .parse((await harness.waitForResponse(1)).result);
+  harness.sendRequest(2, "turn/start", {
+    threadId: THREAD_ID,
+    providerThreadId,
+    clientRequestId: "creq_denyswtch2",
+    input: [{ type: "text", text: "say hello", mentions: [] }],
+    options: { ...autoAskSessionOptions, envVars },
+  });
+  expect((await harness.waitForResponse(2)).error).toBeUndefined();
+  const [started, resumed] = recordedRequests().filter((request) =>
+    ["thread/start", "thread/resume"].includes(request.method),
+  );
+  expect(started?.params).toMatchObject({ sandbox: "danger-full-access" });
+  expect(started?.params.config).not.toHaveProperty("default_permissions");
+  expect(resumed?.method).toBe("thread/resume");
+  if (process.platform === "win32") return;
+  expect(resumed?.params).not.toHaveProperty("sandbox");
+  expect(resumed?.params.config).toMatchObject({
+    default_permissions: "cloudroom",
+  });
+}, 30_000);
+
 it("keeps an auto-reviewed session when only escalation intent changes", async () => {
   harness.sendRequest(1, "thread/start", {
     threadId: THREAD_ID,

@@ -3,7 +3,7 @@ import type {
   HostDaemonOnlineRpcRequestMessage,
 } from "@cloudroom/host-daemon-contract";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAppSettings, setAppSettings, setExperiments } from "@cloudroom/db";
@@ -1347,6 +1347,36 @@ describe("public project skills route", () => {
       expect(
         listed.skills.find((skill) => skill.name === "manual-skill"),
       ).toMatchObject({ scope: "room-user", registrySkillId: null });
+    });
+  });
+
+  it("lists a user skill too big to run, so it can still be edited or deleted", async () => {
+    await withTestHarness(async (harness) => {
+      const skillDirectory = join(harness.deps.config.dataDir, "skills", "big");
+      await mkdir(skillDirectory, { recursive: true });
+      await writeFile(
+        join(skillDirectory, "SKILL.md"),
+        "---\nname: big\ndescription: Big skill.\n---\n",
+      );
+      await writeFile(join(skillDirectory, "data.csv"), "");
+      await truncate(join(skillDirectory, "data.csv"), 11 * 1024 * 1024);
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-big-skill",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/big-skill-project",
+      });
+      registerSkillRpc(harness, { hostId: host.id, sessionId: session.id });
+
+      const response = await harness.app.request(
+        `/api/v1/projects/${project.id}/skills?environmentId=`,
+      );
+
+      const listed = skillListResponseSchema.parse(await readJson(response));
+      expect(listed.skills.find((skill) => skill.name === "big")).toMatchObject(
+        { scope: "room-user", manageable: true },
+      );
     });
   });
 

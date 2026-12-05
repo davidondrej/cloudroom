@@ -270,13 +270,16 @@ const PUBLIC_MODEL_VENDORS = new Set([
   "kilo", "kilo-auto", "cline", "openclaw", "agent-zero", "stepfun", "bytedance", "bytedance-seed",
   "xiaomi", "ai21", "nousresearch", "nous", "allenai", "inflection", "inception", "arcee-ai",
   "featherless", "chutes", "nebius", "novita", "deepinfra", "baseten", "replicate", "cloudflare",
-  "synthetic", "venice",
+  "synthetic", "venice", "uncensored",
 ]);
 const PUBLIC_MODEL_SENTINELS = new Set(["auto", "default", "best", "unknown", "opusplan"]);
-/** Cloudroom Agent's one model (plugins/provider-cloudroom-agent/server.ts), raw and as `modelName` shows it in `token_usage`. */
+/** Built-in models that don't match PUBLIC_MODEL_FAMILY, raw and as `modelName` shows them in `token_usage`. */
 const BUILTIN_MODELS = new Set([
   "cloudroom/cloudroom-agent",
   "Cloudroom Agent",
+  "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
+  "e2ee-deepseek-v4-1-flash-1017-abliterated",
+  "DeepSeek V4.1 Flash Abliterated (TEE)",
 ]);
 const KILO_AUTO_MODES = new Set(["free", "frontier", "balanced", "efficient"]);
 const PUBLIC_MODEL_SUFFIX = /:(?:free|thinking|beta|exacto|nitro|floor|online|extended|high|medium|low|max|fast)$/i;

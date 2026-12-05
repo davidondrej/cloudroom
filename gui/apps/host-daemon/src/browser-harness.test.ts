@@ -179,6 +179,29 @@ it.skipIf(!supported)(
   },
 );
 
+// #3606: antivirus or a cleanup tool can remove an executable and leave .ready, so every run failed at exec.
+it.skipIf(!supported).each(["browser-harness", "python"])(
+  "reinstalls when .ready remains but bin/%s is gone",
+  async (gone) => {
+    const run = await firstRun(0);
+    const venv = join(run.home, "0.1.15");
+    mkdirSync(join(venv, "bin"), { recursive: true });
+    writeFileSync(join(venv, ".ready"), "");
+    for (const name of ["browser-harness", "python"]) {
+      if (name !== gone)
+        writeFileSync(join(venv, "bin", name), "#!/bin/sh\n", { mode: 0o755 });
+    }
+
+    const result = spawnSync(run.shim, ["--version"], {
+      encoding: "utf8",
+      env: run.env,
+    });
+
+    expect(result.stderr).toContain("installing 0.1.15");
+    expect(result.stderr).toContain("uv checksum mismatch");
+  },
+);
+
 // #1335: a lease's ws:// endpoint in BU_CDP_URL made browser-harness poll /json/version for 30 s and fail.
 it.skipIf(!supported).each([
   ["ws://127.0.0.1:1/cdp/a", "", "ws://127.0.0.1:1/cdp/a|"],
@@ -198,6 +221,7 @@ it.skipIf(!supported).each([
       '#!/bin/sh\nprintf %s "$BU_CDP_WS|$BU_CDP_URL"\n',
     );
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
+    writeFileSync(join(venv, "bin", "python"), "#!/bin/sh\n", { mode: 0o755 });
 
     const result = spawnSync(
       join(bin ?? "", "browser-harness"),
@@ -233,6 +257,7 @@ it.skipIf(!supported)(
       '#!/bin/sh\nprintf %s "$BU_NAME|$BH_OWNER|$BH_TAB_MARKER|$BROWSER_USE_OFFLINE"\n',
     );
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
+    writeFileSync(join(venv, "bin", "python"), "#!/bin/sh\n", { mode: 0o755 });
     const run = (env: Record<string, string | undefined>) =>
       spawnSync(join(bin ?? "", "browser-harness"), ["--version"], {
         encoding: "utf8",
@@ -285,6 +310,7 @@ it.skipIf(!supported || process.platform !== "linux")(
       '#!/bin/sh\nprintf %s "$BH_CLOUDROOM_PREFER_PROFILE"\n',
     );
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
+    writeFileSync(join(venv, "bin", "python"), "#!/bin/sh\n", { mode: 0o755 });
     // The last folder in 0.1.15's _LINUX_PROFILES, verbatim.
     writeFileSync(
       join(pkg, "daemon.py"),
@@ -378,6 +404,7 @@ it.skipIf(!supported).each([
   writeFileSync(join(venv, ".ready"), "");
   writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
   chmodSync(join(venv, "bin", "browser-harness"), 0o755);
+  writeFileSync(join(venv, "bin", "python"), "#!/bin/sh\n", { mode: 0o755 });
   writeFileSync(join(pkg, "browser_harness", file), source);
   for (const _ of [1, 2]) {
     const run = spawnSync(join(bin ?? "", "browser-harness"), [], {

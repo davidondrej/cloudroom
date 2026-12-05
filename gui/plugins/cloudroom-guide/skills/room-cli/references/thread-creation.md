@@ -110,6 +110,10 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   `health.disk` is the whole VPS's disk, shared by all its threads. Over 95% CPU,
   85% memory or 90% disk, `busy` names the limit and new threads start in Cloud,
   or fail while `fallback` is false.
+  Connect or manage your VPS with `room-cli cloud vps code|status|settings|disconnect`
+  (writes open a one-click approval popup in the app; give the command a 10+ minute
+  tool timeout while waiting for approval, and use `status --wait` after running the
+  install command on the VPS).
 - Each machine carries a permission limit (`maxPermissionMode`, default
   `full`): the highest permission mode a thread on that machine may run with.
   The server resolves any higher request down to it, and refuses a provider

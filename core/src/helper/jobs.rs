@@ -145,7 +145,8 @@ pub(super) const READ_ONLY_OLD_KEYS: &str = r##"(regex #"/bb-app\.[^/]+/access\.
 const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with title \"Cloudroom\" buttons {\"Allow\", \"Allow for this sandbox\", \"Deny\"} default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300\nreturn button returned of result\nend run";
 
 const OFF: &str = "Mac access is off.";
-const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, the user can give it all secrets in its Secrets row. That applies from its next run.";
+const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
+const NO_MAC: &str = "Mac access is turned off for this Cloud loop. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
 const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
 const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
 const BAD_COPY: &str = "This copy has a name or place the Mac cannot use, so nothing was copied.";
@@ -154,15 +155,18 @@ const UNCONTAINED: &str =
 
 type Key = (String, String);
 
-/// Why the website's row keeps a sandbox off the Mac, or None (`Jobs::limited`). The Mac holds every key, Default's
-/// GitHub login and every project's `.env` files, so only a row it found with every key (no list, ADR 0342) in the
-/// Default environment (a null `environment`, ADR 20261201-163000) allows. The website also gives a named environment an
-/// empty list, which older helpers refuse; the environment's own reason comes first here. An answer without both
-/// fields, as from an older website, is unconfirmed.
+/// Why the website's row keeps a sandbox off the Mac, or None (`Jobs::limited`). A named Cloud environment
+/// (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
+/// decides independently of `secrets`; older websites without `allow_mac` fall back to `secrets == null` (ADR 0342).
 pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
     let (Some(secrets), Some(environment)) = (answer.get("secrets"), answer.get("environment"))
     else {
         return Err(Error::value("Unconfirmed sandbox scope"));
+    };
+    let allow_mac = match answer.get("allow_mac") {
+        None => None,
+        Some(Value::Bool(v)) => Some(*v),
+        Some(_) => return Err(Error::value("Unconfirmed sandbox scope")),
     };
     if answer["found"] != json!(true)
         || !(secrets.is_null() || secrets.is_array())
@@ -172,6 +176,8 @@ pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
     }
     Ok(if !environment.is_null() {
         Some(ENVIRONMENT)
+    } else if let Some(allowed) = allow_mac {
+        (!allowed).then_some(NO_MAC)
     } else if !secrets.is_null() {
         Some(LIMITED)
     } else {

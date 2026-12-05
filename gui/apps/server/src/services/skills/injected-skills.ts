@@ -2,7 +2,13 @@ import type { Dirent } from "node:fs";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import type { HostDaemonInjectedSkillSource } from "@cloudroom/host-daemon-contract";
+import {
+  isSkippedSkillTreeEntry,
+  SKILL_TREE_MAX_BYTES,
+  SKILL_TREE_MAX_DEPTH,
+  SKILL_TREE_MAX_FILES,
+  type HostDaemonInjectedSkillSource,
+} from "@cloudroom/host-daemon-contract";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import type { ServerLogger } from "../../types.js";
@@ -94,6 +100,8 @@ export interface ResolvedSkillCatalogEntry {
 
 interface ResolveServerOwnedSkillCatalogEntriesArgs {
   builtinSkillsRootPath: string | null;
+  // False for the Skills page: it lists a skill even if it is too big to run.
+  includeTreeHash?: boolean;
   userSkillsRootPath: string;
   logger: ServerLogger;
   skillTreeRegistry: SkillTreeRegistry;
@@ -234,38 +242,72 @@ interface SkillTreeFile {
   stat: fs.Stats;
 }
 
-function walkSkillTreeFiles(
+// The whole tree if the host daemon accepts it, else the tree without
+// dependency and cache folders. Throws if that is rejected too, naming the
+// folder and its real size (#3652). The daemon applies the same rule.
+function walkSkillTreeFiles(rootPath: string): SkillTreeFile[] {
+  try {
+    return walkSkillTreeFilesWithin(rootPath, false);
+  } catch {
+    return walkSkillTreeFilesWithin(rootPath, true);
+  }
+}
+
+function walkSkillTreeFilesWithin(
   rootPath: string,
-  currentPath = rootPath,
+  skipDependencies: boolean,
 ): SkillTreeFile[] {
   const files: SkillTreeFile[] = [];
-  for (const entry of fs
-    .readdirSync(currentPath, { withFileTypes: true })
-    .sort(sortDirentsByName)) {
-    if (
-      currentPath === rootPath &&
-      entry.name === REGISTRY_SKILL_PROVENANCE_FILE_NAME
-    ) {
-      continue;
+  let totalBytes = 0;
+  const visit = (currentPath: string, depth: number): void => {
+    if (depth > SKILL_TREE_MAX_DEPTH) {
+      throw new Error(
+        `Skill tree exceeds max depth ${SKILL_TREE_MAX_DEPTH}: ${currentPath}`,
+      );
     }
-    const entryPath = path.join(currentPath, entry.name);
-    const stat = fs.lstatSync(entryPath);
-    if (stat.isSymbolicLink()) {
-      throw new Error(`Skill tree contains a symlink: ${entryPath}`);
+    for (const entry of fs
+      .readdirSync(currentPath, { withFileTypes: true })
+      .sort(sortDirentsByName)) {
+      if (
+        (currentPath === rootPath &&
+          entry.name === REGISTRY_SKILL_PROVENANCE_FILE_NAME) ||
+        isSkippedSkillTreeEntry(entry.name, entry.isFile(), skipDependencies)
+      ) {
+        continue;
+      }
+      const entryPath = path.join(currentPath, entry.name);
+      const stat = fs.lstatSync(entryPath);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Skill tree contains a symlink: ${entryPath}`);
+      }
+      if (stat.isDirectory()) {
+        visit(entryPath, depth + 1);
+        continue;
+      }
+      if (!stat.isFile()) {
+        throw new Error(`Skill tree entry is not a regular file: ${entryPath}`);
+      }
+      totalBytes += stat.size;
+      files.push({
+        entryPath,
+        path: normalizeRelativePath(path.relative(rootPath, entryPath)),
+        stat,
+      });
+      // Stop at the limit, so a huge node_modules isn't walked to the end
+      // on every turn (#3652).
+      if (files.length > SKILL_TREE_MAX_FILES) {
+        throw new Error(
+          `Skill tree has over ${SKILL_TREE_MAX_FILES} files, over the file limit: ${rootPath}`,
+        );
+      }
+      if (totalBytes > SKILL_TREE_MAX_BYTES) {
+        throw new Error(
+          `Skill tree has at least ${totalBytes} bytes, over the ${SKILL_TREE_MAX_BYTES} byte limit: ${rootPath}`,
+        );
+      }
     }
-    if (stat.isDirectory()) {
-      files.push(...walkSkillTreeFiles(rootPath, entryPath));
-      continue;
-    }
-    if (!stat.isFile()) {
-      throw new Error(`Skill tree entry is not a regular file: ${entryPath}`);
-    }
-    files.push({
-      entryPath,
-      path: normalizeRelativePath(path.relative(rootPath, entryPath)),
-      stat,
-    });
-  }
+  };
+  visit(rootPath, 0);
   return files;
 }
 
@@ -655,6 +697,10 @@ function readSkillsRoot(
 export function resolveServerOwnedSkillCatalogEntries(
   args: ResolveServerOwnedSkillCatalogEntriesArgs,
 ): ResolvedSkillCatalogEntry[] {
+  const treeHashOption =
+    args.includeTreeHash !== undefined
+      ? { includeTreeHash: args.includeTreeHash }
+      : {};
   const builtin = (
     args.builtinSkillsRootPath === null
       ? []
@@ -663,6 +709,7 @@ export function resolveServerOwnedSkillCatalogEntries(
           skillTreeRegistry: args.skillTreeRegistry,
           skillsRootPath: args.builtinSkillsRootPath,
           sourceType: "builtin",
+          ...treeHashOption,
         })
   ).map((runtimeSource) => ({
     provenance: { kind: "builtin" } as const,
@@ -673,6 +720,7 @@ export function resolveServerOwnedSkillCatalogEntries(
     skillTreeRegistry: args.skillTreeRegistry,
     skillsRootPath: args.userSkillsRootPath,
     sourceType: "data-dir",
+    ...treeHashOption,
   }).map((runtimeSource) => ({
     provenance: { kind: "user" } as const,
     runtimeSource,

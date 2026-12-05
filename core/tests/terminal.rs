@@ -127,3 +127,74 @@ async fn shell_gets_the_agents_claude_and_codex_logins() {
     terminals.close("term_logins");
     let _ = fs::remove_dir_all(&dir);
 }
+
+async fn write_ws(app: &mut DuplexStream, fin: bool, opcode: u8, payload: &[u8]) {
+    let mask = [0x37, 0xfa, 0x21, 0x3d];
+    app.write_u8((u8::from(fin) << 7) | opcode).await.unwrap();
+    app.write_u8(0x80 | payload.len() as u8).await.unwrap();
+    app.write_all(&mask).await.unwrap();
+    let masked: Vec<u8> = payload
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ mask[i & 3])
+        .collect();
+    app.write_all(&masked).await.unwrap();
+}
+
+async fn read_ws(app: &mut DuplexStream) -> (u8, Vec<u8>) {
+    let mut head = [0u8; 2];
+    app.read_exact(&mut head).await.unwrap();
+    let len = match head[1] & 0x7f {
+        n @ 0..=125 => usize::from(n),
+        126 => usize::from(app.read_u16().await.unwrap()),
+        _ => app.read_u64().await.unwrap() as usize,
+    };
+    let mut payload = vec![0u8; len];
+    app.read_exact(&mut payload).await.unwrap();
+    (head[0] & 0x0f, payload)
+}
+
+#[tokio::test]
+async fn websocket_terminal_speaks_rfc6455_frames_and_replies_to_pings() {
+    let dir = std::env::temp_dir().join(format!("cloudroom-terminal-ws-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let terminals = runtime::terminal::Terminals::default();
+    let terminal = terminals
+        .open(&config(&dir), "term_ws", dir.clone(), 100, 30, None)
+        .unwrap();
+    let (mut app, core) = tokio::io::duplex(1 << 20);
+    tokio::spawn(Arc::clone(&terminal).serve_websocket(core, 0));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        assert_eq!(read_ws(&mut app).await.0, 0x2);
+        let resize = [1, 0, 0, 0, 4, 0, 110, 0, 35];
+        write_ws(&mut app, false, 0x2, &resize[..4]).await;
+        write_ws(&mut app, true, 0x9, b"hb").await;
+        write_ws(&mut app, true, 0x0, &resize[4..]).await;
+        let cmd = b"stty size; exit 9\n";
+        let mut input = vec![0];
+        input.extend_from_slice(&(cmd.len() as u32).to_be_bytes());
+        input.extend_from_slice(cmd);
+        write_ws(&mut app, true, 0x2, &input).await;
+
+        let (mut pong, mut output) = (false, Vec::new());
+        let exit_code = loop {
+            match read_ws(&mut app).await {
+                (0xA, payload) => pong = payload == b"hb",
+                (0x2, p) if p[0] == 0 => output.extend_from_slice(&p[5..]),
+                (0x2, p) if p[0] == 1 => {
+                    break serde_json::from_slice::<serde_json::Value>(&p[5..]).unwrap()["code"]
+                        .as_i64();
+                }
+                _ => {}
+            }
+        };
+        assert!(pong);
+        assert!(String::from_utf8_lossy(&output).contains("35 110"));
+        assert_eq!(exit_code, Some(9));
+    })
+    .await
+    .unwrap();
+    terminals.close("term_ws");
+    let _ = fs::remove_dir_all(&dir);
+}

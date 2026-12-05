@@ -64,6 +64,7 @@
         "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc"]
       },
       { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/cloudroom-core" },
+      { "from": ".bundled-runtimes/pi", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi" },
       { "from": ".bundled-runtimes/git", "to": "git" }
     ],
     "target": [
@@ -83,7 +84,8 @@
     "icon": "assets/icon.png",
     "syncDesktopName": true,
     "extraResources": [
-      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/cloudroom-core" }
+      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/cloudroom-core" },
+      { "from": ".bundled-runtimes/pi", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi" }
     ],
     "target": [{ "target": "AppImage", "arch": ["x64"] }]
   },
@@ -96,7 +98,8 @@
         "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/python",
         "filter": ["**/*", "!**/__pycache__/**", "!**/*.pyc", "!{include,tcl}/**"]
       },
-      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/cloudroom-core" }
+      { "from": ".bundled-runtimes/cloudroom-core", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/cloudroom-core" },
+      { "from": ".bundled-runtimes/pi", "to": "app.asar.unpacked/node_modules/room-runtime/server/dist/assets/pi" }
     ],
     "target": [{ "target": "nsis", "arch": ["x64"] }]
   },

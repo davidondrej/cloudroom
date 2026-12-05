@@ -37,6 +37,10 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud commit-signing [on|off|rotate]`
 - `room-cli cloud auto-delete [30|90|180|365|never]`
 - `room-cli cloud thread-access [off|read|full]`
+- `room-cli cloud vps status [--wait] [--timeout SECONDS]`
+- `room-cli cloud vps code`
+- `room-cli cloud vps settings [--default on|off] [--fallback on|off]`
+- `room-cli cloud vps disconnect`
 
 `sign-in --project ID` prints the browser link for connecting the account's existing VM. `--website-url http://127.0.0.1:PORT` is for local website development. All commands accept `--json`. Logout removes this app's VM credentials, not remote jobs or local history. Existing cloud bindings block switching to another account/core. `retry-start` retries a rejected launch with its saved prompt and original request ID; it never reruns an existing cloud session.
 
@@ -356,6 +360,15 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli skill install`
 - `room-cli skill cli-skills-status`
 - `room-cli skill install-cli-skills`
+
+## setup
+
+- `room-cli setup`
+- `room-cli setup share [--status|--rotate|--stop] [--json]`
+- `room-cli setup export [-o FILE] [--json]`
+- `room-cli setup apply <url-or-file> [--dry-run] [--json]`
+
+`setup share` uploads a secret-free snapshot of settings, theme, instructions, snippets, plugins, skills, and Cloud environment (no logins or API key values) and returns a 30-day `cloudroom.dev/setup/<code>` link. `setup apply` fetches that link or a local file, asks for one approval click in the Cloudroom app, applies the setup, and prints a checklist of personal logins and API keys to finish.
 
 ## guide
 

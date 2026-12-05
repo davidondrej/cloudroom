@@ -47,7 +47,9 @@ import { installTimeInApp } from "./lib/time-in-app";
 import "./app.css";
 
 installForeignDomMutationGuard();
-installPerfMonitor();
+installPerfMonitor({
+  getQueryCount: () => appQueryClient.getQueryCache().getAll().length,
+});
 installNewThreadKeyboardPrimer();
 installTimeInApp();
 

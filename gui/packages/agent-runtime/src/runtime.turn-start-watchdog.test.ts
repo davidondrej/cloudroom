@@ -147,6 +147,12 @@ describe("turn-start watchdog", () => {
   it.each([
     { prompt: "hold_turn", warnings: 1, says: "has sent nothing" },
     { prompt: "bg_task hold_turn", warnings: 0, says: "" },
+    // Claude's Read, WebFetch, or compaction is a real wait too (#3600).
+    { prompt: "web_fetch hold_turn", warnings: 0, says: "" },
+    // A running tool's heartbeat is progress (#3600).
+    { prompt: "heartbeat_turn", warnings: 0, says: "" },
+    // Compaction waits on the model service, which can stall; Pi never closes it (#3600).
+    { prompt: "compaction hold_turn", warnings: 1, says: "has sent nothing" },
     // Transport retries are not progress (#1853).
     {
       prompt: "retry_turn",

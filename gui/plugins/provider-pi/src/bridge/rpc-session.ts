@@ -9,6 +9,7 @@ import {
   buildPiChildEnv,
   type PiRpcChildExitInfo,
 } from "./rpc-child.js";
+import { buildPiLocalProvidersEnv } from "./local-providers.js";
 
 export interface PiRpcSessionOptions {
   commandGuardEnabled?: boolean;
@@ -267,10 +268,14 @@ export class PiRpcSession {
     this.ready = createDeferred();
     let constructing = true;
     const onExtensionUiRequest = this.options.onExtensionUiRequest;
+    const localProvidersEnv = await buildPiLocalProvidersEnv();
     const child = new PiRpcChild({
       cwd: this.options.cwd,
       env: buildPiChildEnv({
         ...(this.options.shellEnvOverrides ?? {}),
+        ...(localProvidersEnv
+          ? { ROOM_PI_LOCAL_PROVIDERS: localProvidersEnv }
+          : {}),
         PI_BB_TOOLS_FILE: toolsFilePath,
       }),
       args,

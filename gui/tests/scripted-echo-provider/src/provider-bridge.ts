@@ -246,6 +246,9 @@ interface TurnPlan {
   toolTurnResolved: boolean;
   holdTurn: boolean;
   retryTurn: boolean;
+  heartbeatTurn: boolean;
+  webFetch: boolean;
+  compaction: boolean;
   failure: { text: string; beforeTurn: boolean } | null;
   recoverKind: ProviderRecoveryHint["kind"] | null;
   recoverNowKind: ProviderRecoveryHint["kind"] | null;
@@ -302,6 +305,9 @@ function parseTurnPlan(inputText: string): TurnPlan {
     toolTurnResolved: unresolvedToolMatch === null,
     holdTurn: holdMatch !== null,
     retryTurn: /(?:^|\s)retry_turn(?:\s|$)/u.test(inputText),
+    heartbeatTurn: /(?:^|\s)heartbeat_turn(?:\s|$)/u.test(inputText),
+    webFetch: /(?:^|\s)web_fetch(?:\s|$)/u.test(inputText),
+    compaction: /(?:^|\s)compaction(?:\s|$)/u.test(inputText),
     failure:
       failureText === undefined
         ? null
@@ -583,6 +589,18 @@ function beginTurn(args: {
   if (plan.settleBackgroundTasks) {
     settleBackgroundTasks(session);
   }
+  if (plan.webFetch || plan.compaction) {
+    emitDeltas(session.threadId, [
+      {
+        kind: "item.open",
+        key: { providerItemId: `open-${session.turnCount}` },
+        item: plan.webFetch
+          ? { type: "webFetch", url: "https://example.test", pattern: null }
+          : { type: "compaction" },
+        providerTurnId,
+      },
+    ]);
+  }
   // The job ends on its own later, after its turn has finished.
   const settleIn = /(?:^|\s)bg_task_done_in:(\d+)(?:\s|$)/u.exec(
     promptText(args.input),
@@ -592,6 +610,14 @@ function beginTurn(args: {
 
   if (plan.holdTurn) {
     emitRecoveryHint(session.threadId, plan.recoverKind);
+    return;
+  }
+  if (plan.heartbeatTurn) {
+    // A running tool's heartbeat: an empty batch, like Claude's tool_progress (#3600).
+    session.activeTurn.timer = setInterval(
+      () => emitDeltas(session.threadId, []),
+      20,
+    );
     return;
   }
   if (plan.retryTurn) {

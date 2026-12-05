@@ -5,7 +5,12 @@ import {
   toProviderExternalThreadName,
   withoutHtmlPages,
 } from "@cloudroom/domain";
-import type { DynamicTool, InstructionMode, ThreadEvent } from "@cloudroom/domain";
+import type {
+  DynamicTool,
+  InstructionMode,
+  ThreadEvent,
+  ThreadEventItemType,
+} from "@cloudroom/domain";
 import type { AdapterCommand } from "./provider-adapter.js";
 import {
   BRIDGE_JSON_RPC_ERRORS,
@@ -14,6 +19,7 @@ import {
   providerInstallationRunResultSchema,
   providerInstallationStatusSchema,
   providerUsageResultSchema,
+  THREAD_DELTA_NOTIFICATION_METHOD,
   ThreadEventGrammar,
   threadIdentityResultSchema,
 } from "@cloudroom/provider-bridge-protocol";
@@ -219,6 +225,25 @@ interface ThreadRuntimeConfig {
   sessionRestorable: boolean;
 }
 
+/**
+ * Local tools that work without streaming, so an open one is a real wait
+ * (#977, #3600). Background work tracks delegations and tasks. Compaction waits
+ * on the model service, which can stall, and Pi never closes it.
+ */
+const SILENT_WORK_ITEM_TYPES: ReadonlySet<ThreadEventItemType> = new Set([
+  "commandExecution",
+  "toolCall",
+  "fileChange",
+  "fileRead",
+  "search",
+  "webSearch",
+  "webFetch",
+  "imageView",
+  "imageGeneration",
+]);
+/** A `thread/delta` with no deltas: the bridge's heartbeat (#3600). */
+const heartbeatParamsSchema = z.object({ deltas: z.tuple([]) });
+
 interface RuntimeParsedMessageArgs {
   parsed: JsonRpcObject;
   proc: ProviderProcess;
@@ -337,7 +362,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     options.turnStartWatchdog?.thresholdMs ?? 120_000;
   const turnStartStopAfterMs =
     options.turnStartWatchdog?.stopAfterMs ?? 10 * 60_000;
-  /** Open turns: when the provider last made progress, its retries since, and its running commands and tool calls (#977, #1853). */
+  /** Open turns: when the provider last made progress, its retries since, and its running tools (#977, #1853, #3600). */
   const openTurnActivity = new Map<
     string,
     {
@@ -410,6 +435,7 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       clearThreadRuntimeConfig(threadId);
       turnState.clearThread(threadId);
       backgroundWorkState.clearThread(threadId);
+      openTurnActivity.delete(threadId);
       threadEventGrammar.clearThread(threadId);
     },
     onStderr: options.onStderr,
@@ -985,12 +1011,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       entry.lastRetry = providerErrorReason(event);
       return;
     }
-    entry.lastEventMs = Date.now();
-    entry.warned = false;
-    entry.retries = 0;
+    markTurnProgress(entry);
     if (
       event.type === "item/started" &&
-      (event.item.type === "commandExecution" || event.item.type === "toolCall")
+      SILENT_WORK_ITEM_TYPES.has(event.item.type)
     ) {
       entry.runningItemIds.add(event.item.id);
     } else if (event.type === "item/completed") {
@@ -998,11 +1022,21 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
     }
   }
 
+  function markTurnProgress(entry: {
+    lastEventMs: number;
+    warned: boolean;
+    retries: number;
+  }): void {
+    entry.lastEventMs = Date.now();
+    entry.warned = false;
+    entry.retries = 0;
+  }
+
   /**
    * Warns once per silence period when an open turn has sent nothing but
-   * retries for the threshold (#977, #1853). Running commands, tool calls,
-   * pending requests, and background work are real waits, so they restart the
-   * clock. The turn is never ended here: a slow provider may still answer.
+   * retries for the threshold (#977, #1853). Running tools, pending requests,
+   * and background work are real waits, so they restart the clock. The turn
+   * is never ended here: a slow provider may still answer.
    */
   function warnSilentTurns(nowMs: number): void {
     for (const [threadId, entry] of openTurnActivity) {
@@ -1513,6 +1547,19 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       sourceThreadId !== undefined &&
       suppressedThreadEventIds.has(sourceThreadId)
     ) {
+      return;
+    }
+    // An empty batch is the bridge's heartbeat: a tool still runs (#3600).
+    if (
+      args.parsed.method === THREAD_DELTA_NOTIFICATION_METHOD &&
+      sourceThreadId !== undefined &&
+      args.proc.identity.threadIds.has(sourceThreadId) &&
+      heartbeatParamsSchema.safeParse(args.parsed.params).success
+    ) {
+      const entry = openTurnActivity.get(sourceThreadId);
+      if (entry !== undefined) {
+        markTurnProgress(entry);
+      }
       return;
     }
     const recoveryHint = args.proc.adapter.decodeRecoveryHint?.(args.parsed);

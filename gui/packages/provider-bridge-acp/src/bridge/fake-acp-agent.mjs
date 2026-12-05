@@ -29,8 +29,13 @@
  *                              current model id and an empty list (Hermes)
  * - FAKE_ACP_DEFAULT_MODEL   → stdout for `<args> config get model`,
  *                              Hermes' own command for its default model
+ * - FAKE_ACP_HANG_DEFAULT_MODEL=1
+ *                            → never finish `<args> config get model`
  * - FAKE_ACP_THOUGHT_LEVEL_CONFIG=1
  *                            → advertise per-model effort configOptions
+ * - FAKE_ACP_GLOBAL_EFFORT=<level>
+ *                            → advertise Hermes' reasoning_effort select, the
+ *                              same for every model, set to this level
  * - FAKE_ACP_INITIAL_FAST    → set the initial Fast mode value
  * - FAKE_ACP_UNMAPPED_REASONING_CONFIG=1
  *                            → advertise unmapped thought_level values
@@ -39,6 +44,8 @@
  *                              advertising a thought_level config option
  * - FAKE_ACP_SET_CONFIG_MODEL_ERROR=1
  *                            → fail session/set_config_option for model values
+ * - FAKE_ACP_HANG_SET_CONFIG=1
+ *                            → never answer session/set_config_option
  * - FAKE_ACP_NO_SET_MODEL=1  → answer session/set_model with "Method not found"
  * - FAKE_ACP_MODEL_REJECTS=<n>
  *                            → answer the first n model requests with agy's
@@ -147,6 +154,10 @@ const ignoreCancel = process.env.FAKE_ACP_IGNORE_CANCEL === "1";
 // list command from the launch spec's agent binary plus `modelCli.listArgs`,
 // so a list command can only ever be this binary.
 if (process.argv.slice(-3).join(" ") === "config get model") {
+  if (process.env.FAKE_ACP_HANG_DEFAULT_MODEL === "1") {
+    setInterval(() => {}, 60_000);
+    await new Promise(() => {});
+  }
   process.stdout.write(`${process.env.FAKE_ACP_DEFAULT_MODEL ?? ""}\n`);
   process.exit(0);
 }
@@ -228,6 +239,25 @@ function messageChunk(text) {
 }
 
 function effortOptionForModel(model) {
+  if (process.env.FAKE_ACP_GLOBAL_EFFORT) {
+    return {
+      id: "reasoning_effort",
+      name: "Reasoning effort",
+      category: "thought_level",
+      type: "select",
+      currentValue: process.env.FAKE_ACP_GLOBAL_EFFORT,
+      options: [
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+      ].map((value) => ({ value })),
+    };
+  }
   if (unmappedReasoningConfig) {
     return {
       id: "effort",
@@ -971,6 +1001,9 @@ async function handleMessage(message) {
       return;
     }
     case "session/set_config_option": {
+      if (process.env.FAKE_ACP_HANG_SET_CONFIG === "1") {
+        return;
+      }
       const configId = message.params?.configId;
       const value = message.params?.value;
       if (configId === "model") {

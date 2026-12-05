@@ -39,6 +39,12 @@ import {
 } from "../services/plugins/plugin-rpc-caller.js";
 import { getGateAuthKind } from "../request-context.js";
 import {
+  assertMachineConnectRpcAllowed,
+  MACHINE_ALLOWED_PLUGIN_CLI_SUBCOMMANDS,
+  MACHINE_ALLOWED_PLUGIN_RPCS,
+  scopeMachineConnectCliArgs,
+} from "../machine-access-guard.js";
+import {
   createAppAssetCompressionCache,
   type AppAssetCompressionCache,
 } from "../services/plugins/app-asset-compression-cache.js";
@@ -58,7 +64,9 @@ import {
 } from "@cloudroom/server-contract";
 
 interface PluginRoutesDeps {
-  config: Pick<ServerRuntimeConfig, "serverPort" | "appUrl" | "devAppPort">;
+  config: Pick<ServerRuntimeConfig, "serverPort" | "appUrl" | "devAppPort"> & {
+    dataDir?: string;
+  };
   db: import("@cloudroom/db").DbConnection;
 }
 
@@ -453,11 +461,14 @@ export function registerPluginRoutes(
   });
 
   app.post("/plugins/:id/cli", async (context) => {
+    const pluginId = context.req.param("id");
+    const isMachine = getGateAuthKind(context) === "machine";
     if (
-      getGateAuthKind(context) === "machine" &&
-      BUNDLED_PLUGINS.some(
-        (plugin) => plugin.pluginId === context.req.param("id") && plugin.refuseMachineCli,
-      )
+      isMachine &&
+      (!Object.hasOwn(MACHINE_ALLOWED_PLUGIN_CLI_SUBCOMMANDS, pluginId) ||
+        BUNDLED_PLUGINS.some(
+          (plugin) => plugin.pluginId === pluginId && plugin.refuseMachineCli,
+        ))
     ) {
       return context.json({ ok: false, error: "This plugin command requires the account owner." }, 403);
     }
@@ -483,13 +494,14 @@ export function registerPluginRoutes(
     }
     const subcommand = argv[0];
     if (
-      getGateAuthKind(context) === "machine" &&
+      isMachine &&
       subcommand !== undefined &&
-      BUNDLED_PLUGINS.some(
-        (plugin) =>
-          plugin.pluginId === context.req.param("id") &&
-          plugin.refuseMachineCliSubcommands?.includes(subcommand),
-      )
+      (!MACHINE_ALLOWED_PLUGIN_CLI_SUBCOMMANDS[pluginId]?.has(subcommand) ||
+        BUNDLED_PLUGINS.some(
+          (plugin) =>
+            plugin.pluginId === pluginId &&
+            plugin.refuseMachineCliSubcommands?.includes(subcommand),
+        ))
     ) {
       return context.json(
         { ok: false, error: "This plugin command requires the account owner." },
@@ -506,9 +518,18 @@ export function registerPluginRoutes(
     if (typeof body?.threadId === "string") ctx.threadId = body.threadId;
     if (typeof body?.projectId === "string") ctx.projectId = body.projectId;
     ctx.signal = context.req.raw.signal;
+    let effectiveArgv = argv;
+    if (isMachine && pluginId === "connect") {
+      effectiveArgv = scopeMachineConnectCliArgs(
+        deps,
+        context,
+        argv,
+        ctx.threadId,
+      );
+    }
     const result = await plugins.runCliCommand(
-      context.req.param("id"),
-      argv,
+      pluginId,
+      effectiveArgv,
       ctx,
     );
     return context.json(result);
@@ -911,6 +932,13 @@ export function registerPluginRoutes(
       (bundled?.refuseMachineRpcsExcept !== undefined &&
       !bundled.refuseMachineRpcsExcept.includes(method)
         ? "machine"
+        : undefined) ??
+      (gate === "machine" &&
+      !(
+        Object.hasOwn(MACHINE_ALLOWED_PLUGIN_RPCS, id) &&
+        MACHINE_ALLOWED_PLUGIN_RPCS[id]!.has(method)
+      )
+        ? "machine"
         : undefined);
     if (
       gate !== null &&
@@ -943,6 +971,9 @@ export function registerPluginRoutes(
           400,
         );
       }
+    }
+    if (gate === "machine" && id === "connect") {
+      assertMachineConnectRpcAllowed(deps, context, method, input);
     }
     const callerResolution = plugins.resolveRpcCaller(
       context.req.header(PLUGIN_RPC_CALLER_HEADER) ??

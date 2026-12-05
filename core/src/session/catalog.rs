@@ -15,6 +15,8 @@ const CATALOG_FAILURE_TTL: Duration = Duration::from_secs(3 * 60);
 const CATALOG_REFRESH_TTL: Duration = Duration::from_secs(60);
 /// Successful catalog probes slower than this are recorded as diagnostics so hanging CLIs stand out.
 const SLOW_CATALOG_PROBE_MS: u64 = 5_000;
+/// Cap `/v1/capabilities` probing below the app's 30 s HTTP timeout so slow CLIs never fail the whole request.
+const CAPABILITIES_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What starting Claude with an exact model its catalog omits found for that model (#1059).
 #[derive(Clone)]
@@ -371,6 +373,29 @@ impl Manager {
             }
         }
         let probe_started = Instant::now();
+        struct ProbeGuard<'a> {
+            observability: &'a Observability,
+            harness: runtime::Kind,
+            started: Instant,
+            done: bool,
+        }
+        impl Drop for ProbeGuard<'_> {
+            fn drop(&mut self) {
+                if !self.done {
+                    self.observability.record(Signal::CatalogProbe {
+                        harness: self.harness,
+                        outcome: "cancelled",
+                        duration_ms: elapsed_ms(self.started),
+                    });
+                }
+            }
+        }
+        let mut probe_guard = ProbeGuard {
+            observability: &self.observability,
+            harness: kind,
+            started: probe_started,
+            done: false,
+        };
         let (result, exit) = match kind {
             runtime::Kind::Cursor => (
                 runtime::cursor_models::list(&self.config, &self.storage).await,
@@ -389,6 +414,7 @@ impl Manager {
             ),
             _ => runtime::models(&self.config, kind).await,
         };
+        probe_guard.done = true;
         let duration_ms = elapsed_ms(probe_started);
         let crashed = matches!(
             exit,
@@ -495,20 +521,35 @@ impl Manager {
         Err(Error::Conflict(failure))
     }
 
-    pub async fn capabilities(self: &Arc<Self>, include_models: bool) -> Value {
+    /// `only_harness`: `None` probes all harnesses, `Some(Some(k))` probes only `k`, `Some(None)` probes none.
+    pub async fn capabilities(
+        self: &Arc<Self>,
+        include_models: bool,
+        only_harness: Option<Option<runtime::Kind>>,
+    ) -> Value {
+        let wants_models = |kind: runtime::Kind| {
+            include_models
+                && match only_harness {
+                    None => true,
+                    Some(Some(only)) => only == kind,
+                    Some(None) => false,
+                }
+        };
         let mut catalogs = std::collections::BTreeMap::new();
-        if include_models && !self.storage.blocks() {
+        if include_models && !matches!(only_harness, Some(None)) && !self.storage.blocks() {
             let mut probes = tokio::task::JoinSet::new();
             for &kind in self.config.harnesses.keys() {
-                if matches!(
-                    kind,
-                    runtime::Kind::Codex
-                        | runtime::Kind::Claude
-                        | runtime::Kind::Cursor
-                        | runtime::Kind::OpenCode
-                        | runtime::Kind::Hermes
-                        | runtime::Kind::Antigravity
-                ) {
+                if wants_models(kind)
+                    && matches!(
+                        kind,
+                        runtime::Kind::Codex
+                            | runtime::Kind::Claude
+                            | runtime::Kind::Cursor
+                            | runtime::Kind::OpenCode
+                            | runtime::Kind::Hermes
+                            | runtime::Kind::Antigravity
+                    )
+                {
                     let manager = Arc::clone(self);
                     probes.spawn(async move {
                         // A saved Antigravity list needs no permit: its CLI check has its own 4s limit, so
@@ -533,10 +574,18 @@ impl Manager {
                     });
                 }
             }
-            while let Some(result) = probes.join_next().await {
-                if let Ok((kind, models)) = result {
-                    catalogs.insert(kind, models);
+            if tokio::time::timeout(CAPABILITIES_PROBE_TIMEOUT, async {
+                while let Some(result) = probes.join_next().await {
+                    if let Ok((kind, models)) = result {
+                        catalogs.insert(kind, models);
+                    }
                 }
+            })
+            .await
+            .is_err()
+            {
+                // Let slow probes finish in the background to warm the cache and clean up cleanly.
+                probes.detach_all();
             }
         }
         let mut harnesses = Vec::new();
@@ -544,7 +593,7 @@ impl Manager {
             let mut harness = json!({"id":kind,"model":profile.model,"provider":profile.provider});
             match kind {
                 runtime::Kind::Codex | runtime::Kind::Claude => {
-                    if include_models {
+                    if wants_models(*kind) {
                         harness["models"] = catalogs.remove(kind).unwrap_or(Value::Null);
                     }
                     harness["steer"] = json!(true);
@@ -602,7 +651,7 @@ impl Manager {
                         harness["set_model"] = json!(true);
                         harness["idle_set_model"] = json!(true);
                     }
-                    if include_models
+                    if wants_models(*kind)
                         && matches!(
                             *kind,
                             runtime::Kind::Cursor

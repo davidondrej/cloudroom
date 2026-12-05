@@ -264,6 +264,52 @@ describe("PluginSettingsForm", () => {
     });
   });
 
+  it("shows select option labels and saves the option value", async () => {
+    const view = {
+      ok: true,
+      schema: {
+        mode: {
+          type: "select",
+          label: "Mode",
+          options: ["fast", "slow", "constructor"],
+          experimental_optionLabels: { fast: "Fast", slow: "Slow and careful" },
+        },
+      },
+      values: { mode: "fast" },
+    };
+    const requests: RecordedRequest[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        requests.push({ url, init });
+        return jsonOk(view);
+      }),
+    );
+
+    const { wrapper } = createQueryClientTestHarness();
+    render(<PluginSettingsForm pluginId="demo" />, { wrapper });
+
+    const trigger = await screen.findByRole("button", { name: "Mode" });
+    expect(trigger.textContent).toBe("Fast");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    await screen.findByRole("menuitem", { name: "Slow and careful" });
+    expect(
+      screen.getAllByRole("menuitem").map((item) => item.textContent),
+    ).toEqual(["Fast", "Slow and careful", "constructor"]);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Slow and careful" }));
+    const put = await vi.waitFor(() => {
+      const request = requests.find(
+        (candidate) => candidate.init?.method === "PUT",
+      );
+      expect(request).toBeDefined();
+      return request;
+    });
+    expect(JSON.parse(String(put?.init?.body))).toEqual({
+      values: { mode: "slow" },
+    });
+  });
+
   it("preserves text typed while an older save is pending", async () => {
     const first = deferred<Response>();
     const second = deferred<Response>();

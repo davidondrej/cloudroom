@@ -53,6 +53,16 @@ export const permissionKindSchema = z.enum([
   "fullDiskAccess",
 ]);
 
+export const driverDiagSchema = z
+  .object({
+    startMs: z.number().int().nonnegative().optional(),
+    crashExitCode: z.number().int().nullable().optional(),
+    crashWhen: z.enum(["startup", "running"]).optional(),
+    crashUptimeMs: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+export type DriverDiag = z.infer<typeof driverDiagSchema>;
+
 export const hostContract = defineRpcContract({
   status: {
     input: z.object({ includeBrowser: z.boolean().optional() }).strict(),
@@ -60,7 +70,10 @@ export const hostContract = defineRpcContract({
   },
   prepare: {
     input: z.object({}).strict(),
-    output: hostStatusSchema.extend({ installMs: z.number().nullable() }),
+    output: hostStatusSchema.extend({
+      installMs: z.number().nullable(),
+      downloadVia: z.enum(["fetch", "curl"]).optional(),
+    }),
   },
   call: {
     input: z
@@ -81,6 +94,7 @@ export const hostContract = defineRpcContract({
         stdout: z.string(),
         stderr: z.string(),
         driverExits: z.number().int(),
+        diag: driverDiagSchema.optional(),
       })
       .strict(),
   },

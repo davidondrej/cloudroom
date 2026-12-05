@@ -159,6 +159,24 @@ async fn gateway_ready(home: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Stops a temporary Hermes gateway if its caller is cancelled before cleanup runs.
+struct IdleGatewayGuard(bool);
+
+impl Drop for IdleGatewayGuard {
+    fn drop(&mut self) {
+        if self.0
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(async {
+                let _starting = STARTING.lock().await;
+                if !has_sessions() {
+                    stop().await;
+                }
+            });
+        }
+    }
+}
+
 /// Starts Hermes's shared v0.23+ gateway in its own cgroup when needed (no-op on v0.21 sandboxes).
 /// Restarts it when the Cloud environment changed, unless another Hermes turn is running.
 async fn ensure(
@@ -213,17 +231,21 @@ async fn ensure(
         config: config.clone(),
         storage: storage.clone(),
     });
+    let mut cancel_guard = IdleGatewayGuard(true);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         if gateway_pid().is_none() {
+            cancel_guard.0 = false;
             return Err(io::Error::other(
                 "Hermes's gateway stopped while starting; its log is in ~/.hermes/logs/gateway.log",
             ));
         }
         if gateway_ready(&profile.home).await {
+            cancel_guard.0 = false;
             return Ok(true);
         }
         if tokio::time::Instant::now() > deadline {
+            cancel_guard.0 = false;
             let old = GATEWAY
                 .lock()
                 .unwrap()
@@ -597,6 +619,7 @@ pub(crate) async fn list_models(
         Ok(started) => started,
         Err(error) => return (Err(error), None),
     };
+    let mut gateway_guard = IdleGatewayGuard(started_gateway);
     let (handle, mut events) = match Handle::spawn_inner(
         config,
         Kind::Hermes,
@@ -608,15 +631,22 @@ pub(crate) async fn list_models(
     ) {
         Ok(spawned) => spawned,
         Err(error) => {
-            if started_gateway {
+            if gateway_guard.0 {
                 let _starting = STARTING.lock().await;
                 if !has_sessions() {
                     stop().await;
                 }
+                gateway_guard.0 = false;
             }
             return (Err(error), None);
         }
     };
+    struct ShutdownGuard<'a>(&'a Handle);
+    impl Drop for ShutdownGuard<'_> {
+        fn drop(&mut self) {
+            self.0.request_shutdown();
+        }
+    }
     let drain = tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             if matches!(event, Event::Exited { .. }) {
@@ -625,30 +655,33 @@ pub(crate) async fn list_models(
         }
         None
     });
-    let result = tokio::time::timeout(Duration::from_secs(25), async {
-        cursor::initialize(&handle, "Hermes").await?;
-        let session = handle
-            .call(
-                "session/new",
-                json!({"cwd": handle.repository, "mcpServers": []}),
-            )
-            .await?;
-        let models = parse_session_models(&session);
-        if models.is_empty() {
-            return Err(io::Error::other("Hermes returned no models"));
-        }
-        Ok(models)
-    })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Hermes model discovery timed out"))
-    .and_then(|result| result);
-    handle.request_shutdown();
+    let result = {
+        let _shutdown = ShutdownGuard(&handle);
+        tokio::time::timeout(Duration::from_secs(25), async {
+            cursor::initialize(&handle, "Hermes").await?;
+            let session = handle
+                .call(
+                    "session/new",
+                    json!({"cwd": handle.repository, "mcpServers": []}),
+                )
+                .await?;
+            let models = parse_session_models(&session);
+            if models.is_empty() {
+                return Err(io::Error::other("Hermes returned no models"));
+            }
+            Ok(models)
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Hermes model discovery timed out"))
+        .and_then(|result| result)
+    };
     let exit = drain.await.ok().flatten();
-    if started_gateway {
+    if gateway_guard.0 {
         let _starting = STARTING.lock().await;
         if !has_sessions() {
             stop().await;
         }
+        gateway_guard.0 = false;
     }
     (result, exit)
 }

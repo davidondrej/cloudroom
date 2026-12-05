@@ -118,6 +118,12 @@ new-thread picker; `thread spawn --machine vps` is not supported yet.
 85% memory or 90% disk, `busy` names the limit and new threads start in Cloud,
 or fail while `fallback` is false.
 
+Connect or manage your VPS from the CLI (each change asks for a click in the app; use a 10+ minute tool timeout while waiting):
+- `room-cli cloud vps code [--json]` — create the one-time install command to run on your VPS
+- `room-cli cloud vps status [--wait] [--timeout 600] [--json]` — check status or wait until online
+- `room-cli cloud vps settings [--default on|off] [--fallback on|off] [--json]`
+- `room-cli cloud vps disconnect [--json]`
+
 Each machine has a permission limit: the highest permission mode any thread on
 that machine can run with. The default is Full Access. A thread that asks for
 more resolves down to the limit, and a provider that supports no mode under the

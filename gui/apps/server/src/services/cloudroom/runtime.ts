@@ -461,7 +461,7 @@ export class CloudRuntime implements SyncHost {
    *  Null for threads without a sandbox, like a VM's. */
   async macLimit(threadId: string): Promise<"keys" | "environment" | "unchecked" | null> {
     const reach = await this.sandboxReach(threadId).catch(() => undefined);
-    return !reach ? "unchecked" : reach.environment ? "environment" : reach.keys ? "keys" : null;
+    return !reach ? "unchecked" : reach.environment ? "environment" : (reach.allowMac === false || reach.keys) ? "keys" : null;
   }
 
   /** The only keys the sandbox a thread runs in may take from this computer (`loopSecrets`: a Cloud loop's pick, ADR
@@ -476,9 +476,9 @@ export class CloudRuntime implements SyncHost {
   /** `keyList`, with the Cloud environment of the sandbox a thread runs in (null: Default, ADR 20261201-163000), from
    *  the same answer: undefined unless the website found its row. A thread without a sandbox, like a VM's, has every
    *  key and is in Default. */
-  async sandboxReach(threadId: string, saved?: Binding): Promise<{ keys: string[] | null; environment: string | null } | undefined> {
+  async sandboxReach(threadId: string, saved?: Binding): Promise<{ keys: string[] | null; environment: string | null; allowMac: boolean } | undefined> {
     const sandbox = sandboxThread((binding(this.host.db, threadId) ?? saved)?.coreUrl ?? "");
-    return sandbox ? this.sandboxes.sandboxReach(sandbox) : { keys: null, environment: null };
+    return sandbox ? this.sandboxes.sandboxReach(sandbox) : { keys: null, environment: null, allowMac: true };
   }
 
   /** Capture the signed-in account once; check the entire family before changing any thread. */
@@ -560,7 +560,7 @@ export class CloudRuntime implements SyncHost {
     return storage;
   }
 
-  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean }): Promise<Capabilities> {
+  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean; harness?: string }): Promise<Capabilities> {
     const message = storageMessage(storage === undefined ? await this.storage(client) : storage);
     if (message) throw new ApiError(503, "storage_blocked", message, { retryable: true });
     return capabilitiesSchema.parse(await client.capabilities(undefined, options));

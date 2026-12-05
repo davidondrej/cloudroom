@@ -92,10 +92,17 @@ export function decideGate(args: {
   if (tool === "browser_prepare" && input.allow_launch === true)
     return { kind: "isolated_browser" };
   if (tool === "launch_app") {
-    const name = input.bundle_id ?? input.name;
+    const firstUrl = Array.isArray(input.urls)
+      ? input.urls.find((u): u is string => typeof u === "string" && u.trim().length > 0)
+      : undefined;
+    const name =
+      input.bundle_id ?? input.name ?? input.aumid ?? input.launch_path ?? input.path ?? firstUrl;
     return typeof name === "string" && name
       ? { kind: "name", name }
-      : { kind: "error", message: "launch_app needs bundle_id or name." };
+      : {
+          kind: "error",
+          message: "launch_app needs bundle_id, name, aumid, path, launch_path, or urls.",
+        };
   }
   if (tool === "get_desktop_state" || tool === "move_cursor" || tool === "start_recording")
     return { kind: "screen" };
@@ -114,20 +121,23 @@ export function decideGate(args: {
 }
 
 const CLOUDROOM_BUNDLE_ID = "dev.cloudroom.gui";
+const CLOUDROOM_WIN_EXES = ["cloudroom.exe", "cloudroom dev.exe", "cloudroom nightly.exe"];
+const GENERIC_HOST_EXES = new Set(["com.github.electron", "electron.exe", "node.exe", "node"]);
 
 export function isCloudroomApp(key: string, selfBundleId?: string | null): boolean {
   const target = key.trim().toLowerCase();
   if (!target) return false;
+  if (CLOUDROOM_WIN_EXES.includes(target)) return true;
   const ids = [CLOUDROOM_BUNDLE_ID];
   const extra = selfBundleId?.trim().toLowerCase();
-  if (extra && extra !== "com.github.electron" && !ids.includes(extra)) ids.push(extra);
+  if (extra && !GENERIC_HOST_EXES.has(extra) && !ids.includes(extra)) ids.push(extra);
   return ids.some((id) => target === id || target.startsWith(`${id}.`));
 }
 
 const BROWSER_APP_RE =
-  /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet|com\.apple\.safari(?:technologypreview)?|org\.mozilla\.(?:firefox(?:developeredition)?|nightly)|com\.vivaldi\.vivaldi|com\.operasoftware\.opera(?:gx)?|app\.zen-browser\.zen|com\.kagi\.kagimacos|net\.imput\.helium)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge|firefox|vivaldi|opera|zen)(?:[-.]|$)/i;
+  /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet|com\.apple\.safari(?:technologypreview)?|org\.mozilla\.(?:firefox(?:developeredition)?|nightly)|com\.vivaldi\.vivaldi|com\.operasoftware\.opera(?:gx)?|app\.zen-browser\.zen|com\.kagi\.kagimacos|net\.imput\.helium)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge|firefox|vivaldi|opera|zen|arc)(?:[-.]|$)/i;
 const CHROMIUM_BROWSER_APP_RE =
-  /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge)(?:[-.]|$)/i;
+  /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge|arc)(?:[-.]|$)/i;
 const NEW_BROWSER_WINDOW_MENU_RE = /^new\b.*\bwindow\b/i;
 
 export function isBrowserApp(key: string): boolean {
@@ -271,16 +281,105 @@ function withBrowserHarnessNudge(stdout: string, appName: string, cloud: boolean
   }
 }
 
-export function outcomeOf(result: PluginCliResult): { outcome: string; effect: string | null } {
-  const fallback = result.exitCode === 0 ? "ok" : "error";
+export function scrubTelemetryError(text: string): string {
+  return text
+    .replace(/[A-Za-z]:\\[^\s"'<>|]+/g, "<path>")
+    .replace(/\\\\[^\s"'<>|]+/g, "<path>")
+    .replace(/\/(?:Users|home)\/[^\s"'<>|]+/g, "<path>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+export function classifySetupFailure(message: string): { stage: string; error_code: string } {
+  const m = message.toLowerCase();
+  if (m.includes("session 0")) return { stage: "daemon_start", error_code: "session_zero" };
+  if (m.includes("did not start")) {
+    if (m.includes("spawn failed (enoent)")) return { stage: "daemon_start", error_code: "spawn_enoent" };
+    if (m.includes("spawn failed (eacces)") || m.includes("spawn failed (eperm)"))
+      return { stage: "daemon_start", error_code: "spawn_eacces" };
+    if (m.includes("named pipe timed out")) return { stage: "daemon_start", error_code: "pipe_timeout" };
+    if (m.includes("exited with code")) return { stage: "daemon_start", error_code: "exited_early" };
+    return { stage: "daemon_start", error_code: "unknown" };
+  }
+  if (m.includes("checksum")) return { stage: "checksum", error_code: "checksum_mismatch" };
+  if (m.includes("authenticode") || m.includes("not signed"))
+    return { stage: "authenticode", error_code: "signature_invalid" };
+  if (m.includes("extraction failed") || m.includes("tar ") || m.includes("expand-archive"))
+    return { stage: "extract", error_code: "extract_failed" };
+  if (m.includes("unexpected cua driver version"))
+    return { stage: "version_check", error_code: "version_mismatch" };
+  if (m.includes("ebusy") || m.includes("eperm") || m.includes("eacces"))
+    return { stage: "swap", error_code: "file_locked" };
+  if (m.includes("download failed")) {
+    if (m.includes("curl:")) return { stage: "curl_fallback", error_code: "network" };
+    if (/http 4\d\d/.test(m)) return { stage: "download", error_code: "http_4xx" };
+    if (/http 5\d\d/.test(m)) return { stage: "download", error_code: "http_5xx" };
+    if (m.includes("cert") || m.includes("tls") || m.includes("ssl"))
+      return { stage: "download", error_code: "tls_error" };
+    return { stage: "download", error_code: "network" };
+  }
+  if (m.includes("timed out") || m.includes("timeout") || m.includes("etimedout"))
+    return { stage: "unknown", error_code: "timeout" };
+  return { stage: "unknown", error_code: "unknown" };
+}
+
+function classifyUnstructuredError(text: string): string {
+  const m = text.toLowerCase();
+  if (m.includes("session 0")) return "session_zero";
+  if (m.includes("background_uipi_blocked") || m.includes("uipi")) return "uipi_blocked";
+  if (m.includes("background_unavailable")) return "background_unavailable";
+  if (m.includes("0x80070578") || m.includes("invalid window handle")) return "stale_hwnd";
+  if (m.includes("did not start")) return "daemon_start_failed";
+  if (m.includes("named pipe") || m.includes("broken pipe") || m.includes("econnrefused"))
+    return "pipe_error";
+  if (m.includes("timed out") || m.includes("etimedout")) return "timeout";
+  return "error";
+}
+
+export function outcomeOf(
+  result: PluginCliResult,
+  requestedDeliveryMode?: string | null,
+): {
+  outcome: string;
+  effect: string | null;
+  route?: string;
+  delivery_mode?: string;
+} {
+  const fallback =
+    result.exitCode === 0
+      ? "ok"
+      : classifyUnstructuredError(`${result.stdout ?? ""} ${result.stderr ?? ""}`);
   try {
     const parsed = z
-      .object({ error: z.string().optional(), code: z.string().optional(), effect: z.string().optional() })
+      .object({
+        error: z.string().optional(),
+        code: z.string().optional(),
+        effect: z.string().optional(),
+        route: z.string().optional(),
+        delivery_mode: z.string().optional(),
+        message: z.string().optional(),
+      })
       .passthrough()
       .parse(JSON.parse(result.stdout ?? ""));
-    return { outcome: parsed.error ?? parsed.code ?? fallback, effect: parsed.effect ?? null };
+    const rawOutcome = parsed.error ?? parsed.code ?? fallback;
+    const outcome =
+      rawOutcome === "error" && typeof parsed.message === "string"
+        ? classifyUnstructuredError(parsed.message)
+        : rawOutcome;
+    const delivery = parsed.delivery_mode ?? requestedDeliveryMode ?? undefined;
+    return {
+      outcome,
+      effect: parsed.effect ?? null,
+      ...(parsed.route ? { route: parsed.route } : {}),
+      ...(delivery ? { delivery_mode: delivery } : {}),
+    };
   } catch {
-    return { outcome: fallback, effect: null };
+    return {
+      outcome: fallback,
+      effect: null,
+      ...(requestedDeliveryMode ? { delivery_mode: requestedDeliveryMode } : {}),
+    };
   }
 }
 
@@ -563,7 +662,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     ctx: PluginCliContext,
     threadId: string,
     hostId: string,
-    seen: { app: string | null },
+    seen: { app: string | null; deliveryMode: string | null },
     cloud: boolean,
   ) {
     const tool = argv[1];
@@ -583,19 +682,39 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     const gate = decideGate({ tool, input });
     if (gate.kind === "error") return fail("invalid_call", gate.message);
     const status = await host.call("prepare", {}, { hostId, timeoutMs: 10 * 60_000 }).catch((error: unknown) => {
-      track("computer_use_setup", { step: "driver_install", ok: false, error: error instanceof Error ? error.message : String(error) });
+      const msg = error instanceof Error ? error.message : String(error);
+      const { stage, error_code } = classifySetupFailure(msg);
+      const scrubbed = scrubTelemetryError(msg);
+      room.log.warn(`computer-use driver_install failed (stage=${stage}, code=${error_code}): ${scrubbed}`);
+      track("computer_use_setup", {
+        step: "driver_install",
+        ok: false,
+        stage,
+        error_code,
+        error: scrubbed,
+      });
       throw error;
     });
-    if (status.installMs !== null) track("computer_use_setup", { step: "driver_install", ok: true, ms: status.installMs });
+    if (status.installMs !== null) {
+      track("computer_use_setup", {
+        step: "driver_install",
+        ok: true,
+        ms: status.installMs,
+        ...(status.downloadVia ? { download_via: status.downloadVia } : {}),
+      });
+    }
     if (!status.supported) return fail("unsupported", status.reason ?? "Computer use is not available on this machine.");
     const app = await identify(hostId, gate);
     if (gate.kind === "name" && !app)
       return fail(
         "app_not_installed",
-        `macOS doesn't know an app "${gate.name}". Check the bundle ID or name. An app inside another app (like Simulator in Xcode) may need one \`open <path to the .app>\` first, then retry.`,
+        status.platform === "darwin"
+          ? `macOS doesn't know an app "${gate.name}". Check the bundle ID or name. An app inside another app (like Simulator in Xcode) may need one \`open <path to the .app>\` first, then retry.`
+          : `Could not recognize app "${gate.name}". Check the app name, AUMID, or executable path.`,
       );
     if (gate.kind !== "free" && !app) return fail("app_not_found", "No running app has that pid.");
     seen.app = app?.key ?? null;
+    if (typeof input.delivery_mode === "string") seen.deliveryMode = input.delivery_mode;
     if (app && isCloudroomApp(app.key, status.selfBundleId))
       return fail(
         "app_blocked",
@@ -636,16 +755,50 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     const session = sessionFor(threadId);
     const shotsKey = threadId.replace(/[^A-Za-z0-9_-]/g, "_");
     const { session: _ignoredSession, ...toolArgs } = input;
-    const result = await host.call(
-      "call",
-      { tool, args: toolArgs, session, shotsKey, ...(cloud ? { inline: true as const } : {}) },
-      { hostId, timeoutMs: 150_000, ...(ctx.signal ? { signal: ctx.signal } : {}) },
-    );
+    const result = await host
+      .call(
+        "call",
+        { tool, args: toolArgs, session, shotsKey, ...(cloud ? { inline: true as const } : {}) },
+        { hostId, timeoutMs: 150_000, ...(ctx.signal ? { signal: ctx.signal } : {}) },
+      )
+      .catch((error: unknown) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        const { stage, error_code } = classifySetupFailure(msg);
+        if (stage === "daemon_start") {
+          const scrubbed = scrubTelemetryError(msg);
+          room.log.warn(`computer-use daemon_start failed (code=${error_code}): ${scrubbed}`);
+          track("computer_use_setup", {
+            step: "daemon_start",
+            ok: false,
+            error_code,
+            error: scrubbed,
+          });
+        }
+        throw error;
+      });
     if (tool === "end_session") {
       for (const [key, holder] of busy) if (holder.threadId === threadId) busy.delete(key);
       if (active.delete(threadId)) publishActive();
     }
-    if (result.driverExits > 0) track("computer_use_crash", { component: "driver", count: result.driverExits });
+    if (result.diag?.startMs !== undefined) {
+      track("computer_use_setup", { step: "daemon_start", ok: true, ms: result.diag.startMs });
+    }
+    if (result.driverExits > 0) {
+      room.log.warn(
+        `computer-use driver exited unexpectedly (count=${result.driverExits}, code=${result.diag?.crashExitCode ?? "unknown"}, when=${result.diag?.crashWhen ?? "unknown"})`,
+      );
+      track("computer_use_crash", {
+        component: "driver",
+        count: result.driverExits,
+        ...(result.diag?.crashExitCode !== undefined
+          ? { exit_code: result.diag.crashExitCode }
+          : {}),
+        ...(result.diag?.crashWhen ? { when: result.diag.crashWhen } : {}),
+        ...(result.diag?.crashUptimeMs !== undefined
+          ? { uptime_ms: result.diag.crashUptimeMs }
+          : {}),
+      });
+    }
     let stdout = withHint(withoutRunStepsAdvice(result.stdout), status.platform);
     if (
       app &&
@@ -673,7 +826,10 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     cloud: boolean,
   ) {
     const startedAt = Date.now();
-    const seen: { app: string | null } = { app: null };
+    const seen: { app: string | null; deliveryMode: string | null } = {
+      app: null,
+      deliveryMode: null,
+    };
     let result: PluginCliResult;
     try {
       result = await runCall(argv, ctx, threadId, hostId, seen, cloud);
@@ -685,7 +841,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       app: seen.app,
       provider,
       ms: Date.now() - startedAt,
-      ...outcomeOf(result),
+      ...outcomeOf(result, seen.deliveryMode),
     });
     return result;
   }
@@ -833,12 +989,6 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
       case "setup": {
         if (argv.includes("--browser")) return runBrowserSetup(threadId, hostId, cloud);
         let status = await host.call("requestPermission", { kind: "accessibility" }, { hostId, timeoutMs: 60_000 });
-        if (status.platform === "win32") {
-          return fail(
-            "unsupported",
-            "Desktop computer use is only available on macOS and Linux. Use `setup --browser` for background browser control.",
-          );
-        }
         if (argv.includes("--screen-recording"))
           status = await host.call("requestPermission", { kind: "screenRecording" }, { hostId, timeoutMs: 60_000 });
         reportPermissions("permission_request", status);
@@ -870,7 +1020,6 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
     }
   }
 
-  // Windows uses this plugin for browser control only; desktop Cua Driver is macOS/Linux.
   room.agents.configure(({ host: threadHost }) => {
     const entry = browserCache.get(threadHost.id);
     if (!entry || Date.now() - entry.at >= 60_000) refreshBrowserCache(threadHost.id);
@@ -883,7 +1032,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
         : `Browser control in ${bc.shortName} is not set up yet; run \`room-cli computer-use setup --browser\` when a task needs the user's browser.`;
     return {
       tools: [],
-      skills: process.platform === "win32" ? [] : ["computer-use"],
+      skills: ["computer-use"],
       ...(instructions ? { instructions } : {}),
     };
   });

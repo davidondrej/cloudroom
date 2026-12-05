@@ -1,0 +1,1283 @@
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createWriteStream, existsSync, readdirSync, statSync } from "node:fs";
+import { chmod, mkdir, readFile, readdir, realpath, rename, rm, statfs, writeFile } from "node:fs/promises";
+import { homedir, totalmem } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+export type LocalEngineId = "ollama" | "lmstudio" | "llamacpp" | "vllm" | "mlx";
+export type DownloadableLocalEngineId = "ollama" | "lmstudio" | "llamacpp";
+
+export interface LocalEngineStatus {
+  id: LocalEngineId;
+  name: string;
+  baseUrl: string;
+  running: boolean;
+  installed: boolean;
+  modelCount: number;
+}
+
+export interface DetectedLocalModel {
+  id: string;
+  name: string;
+  engine: LocalEngineId;
+  baseUrl: string;
+  apiKey: string;
+  contextWindow: number;
+  maxTokens: number;
+  reasoning: boolean;
+  vision: boolean;
+  tools: boolean;
+}
+
+export interface StarterLocalModel {
+  id: string;
+  displayName: string;
+  description: string;
+  minRamGb: number;
+  sizeGb: number;
+  contextWindow: number;
+  reasoning?: boolean;
+  vision?: boolean;
+  uncensored?: boolean;
+  ollamaTag: string;
+  lmstudioId?: string;
+  hfRepo: string;
+  ggufFile: string;
+  recommended?: boolean;
+}
+
+export interface LocalInferenceState {
+  totalRamGb: number;
+  engines: LocalEngineStatus[];
+  models: DetectedLocalModel[];
+  preferredDownloadEngine: DownloadableLocalEngineId;
+}
+
+export interface LocalModelDownloadProgress {
+  stage: "starting_engine" | "downloading";
+  percent: number | null;
+  detail: string;
+}
+
+const LOCAL_PROVIDER_IDS = new Set([
+  "ollama",
+  "custom:ollama",
+  "lmstudio",
+  "custom:lmstudio",
+  "lm-studio",
+  "llamacpp",
+  "custom:llamacpp",
+  "llama.cpp",
+  "vllm",
+  "custom:vllm",
+  "mlx",
+  "custom:mlx",
+  "localai",
+  "local",
+]);
+
+const STARTER_CATALOG_URL = "https://www.cloudroom.dev/local-models.json";
+const STARTER_CATALOG_CACHE_MS = 10 * 60_000;
+const LLAMACPP_PORT = 9931;
+const MANAGED_LLAMACPP_CTX = 32768;
+const LLAMACPP_RELEASE = "b13019";
+const HERMES_LOCAL_START = "  # cloudroom-local-start";
+const HERMES_LOCAL_END = "  # cloudroom-local-end";
+
+const SAFE_ID_RE = /^[A-Za-z0-9._-]+$/u;
+const SAFE_GGUF_RE = /^[A-Za-z0-9._-]+\.gguf$/iu;
+const SAFE_HF_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u;
+const SAFE_OLLAMA_TAG_RE = /^[A-Za-z0-9._:/-]+$/u;
+
+const LLAMACPP_ASSETS: Readonly<Record<string, { file: string; sha256: string }>> = {
+  "darwin-arm64": {
+    file: `llama-${LLAMACPP_RELEASE}-bin-macos-arm64.tar.gz`,
+    sha256: "0e976435f32abaf81d92b5ca9854aa99e00c07f0309f127bc5334360bb5ce7b7",
+  },
+  "darwin-x64": {
+    file: `llama-${LLAMACPP_RELEASE}-bin-macos-x64.tar.gz`,
+    sha256: "d57884ca04aaefe1e4bea7afc60bb650ca7f5ab659ee488ef079f3bb5fcddddb",
+  },
+  "linux-arm64": {
+    file: `llama-${LLAMACPP_RELEASE}-bin-ubuntu-arm64.tar.gz`,
+    sha256: "51a22f12517650b32455a0a5bdb32caa1eb105a3d2f6349cb0096463133b0547",
+  },
+  "linux-x64": {
+    file: `llama-${LLAMACPP_RELEASE}-bin-ubuntu-x64.tar.gz`,
+    sha256: "f9f088c9ec75e5a6efbd601edaabba8007d047ceba416d02200c9d02c5812c16",
+  },
+  "win32-x64-vulkan": {
+    file: `llama-${LLAMACPP_RELEASE}-bin-win-vulkan-x64.zip`,
+    sha256: "3acafdd9467e7f0e5bac41274ea1da85245a3e5535c728d406988f75d3f2daef",
+  },
+  "win32-x64-cpu": {
+    file: `llama-${LLAMACPP_RELEASE}-bin-win-cpu-x64.zip`,
+    sha256: "f28f04c9b7f127ac0ab0c2cb2cc0fc602fc8bd395a3876192c81bacc98fbc6f4",
+  },
+};
+
+export const FALLBACK_STARTER_LOCAL_MODELS: readonly StarterLocalModel[] = [
+  {
+    id: "qwen3-4b",
+    displayName: "Qwen3 4B",
+    description: "Fast lightweight coding & reasoning (8 GB+ RAM)",
+    minRamGb: 8,
+    sizeGb: 2.5,
+    contextWindow: 32768,
+    reasoning: true,
+    ollamaTag: "qwen3:4b",
+    hfRepo: "Qwen/Qwen3-4B-GGUF",
+    ggufFile: "Qwen3-4B-Q4_K_M.gguf",
+  },
+  {
+    id: "qwen3-8b",
+    displayName: "Qwen3 8B",
+    description: "Balanced local coding & agent work (16 GB+ RAM)",
+    minRamGb: 12,
+    sizeGb: 5.0,
+    contextWindow: 32768,
+    reasoning: true,
+    ollamaTag: "qwen3:8b",
+    hfRepo: "Qwen/Qwen3-8B-GGUF",
+    ggufFile: "Qwen3-8B-Q4_K_M.gguf",
+  },
+  {
+    id: "llama-3.1-8b-abliterated",
+    displayName: "Llama 3.1 8B Uncensored",
+    description: "Fast uncensored local model (16 GB+ RAM)",
+    minRamGb: 12,
+    sizeGb: 4.9,
+    contextWindow: 32768,
+    uncensored: true,
+    ollamaTag: "hf.co/mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF:Q4_K_M",
+    hfRepo: "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF",
+    ggufFile: "meta-llama-3.1-8b-instruct-abliterated.Q4_K_M.gguf",
+  },
+  {
+    id: "qwen3-14b",
+    displayName: "Qwen3 14B",
+    description: "Strong local coding & tool calling (24 GB+ RAM)",
+    minRamGb: 16,
+    sizeGb: 9.0,
+    contextWindow: 32768,
+    reasoning: true,
+    ollamaTag: "qwen3:14b",
+    hfRepo: "Qwen/Qwen3-14B-GGUF",
+    ggufFile: "Qwen3-14B-Q4_K_M.gguf",
+  },
+  {
+    id: "dolphin-mistral-24b-venice",
+    displayName: "Dolphin Mistral 24B Uncensored",
+    description: "Uncensored Venice-edition 24B model (32 GB+ RAM)",
+    minRamGb: 24,
+    sizeGb: 14.3,
+    contextWindow: 32768,
+    uncensored: true,
+    ollamaTag:
+      "hf.co/bartowski/cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-GGUF:Q4_K_M",
+    hfRepo:
+      "bartowski/cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-GGUF",
+    ggufFile:
+      "cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-Q4_K_M.gguf",
+  },
+  {
+    id: "qwen3-coder-30b",
+    displayName: "Qwen3 Coder 30B (MoE)",
+    description: "Fast MoE coding model, 3B active params (32 GB+ RAM)",
+    minRamGb: 28,
+    sizeGb: 18.6,
+    contextWindow: 65536,
+    reasoning: false,
+    ollamaTag: "qwen3-coder:30b",
+    hfRepo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+    ggufFile: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+  },
+];
+
+export function isLocalProviderId(providerId: string | null | undefined): boolean {
+  if (!providerId) return false;
+  const normalized = providerId.trim().toLowerCase();
+  if (LOCAL_PROVIDER_IDS.has(normalized)) return true;
+  const head = normalized.split(/[:/]/u)[0] ?? "";
+  return LOCAL_PROVIDER_IDS.has(head);
+}
+
+export function isLocalBaseUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url.includes("://") ? url : `http://${url}`);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host.startsWith("127.") ||
+      host.endsWith(".localhost")
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isEmbeddingModelName(id: string): boolean {
+  return /(?:^|[-_/:])(embed|embedding|bge|e5|rerank|minilm|mxbai-embed|nomic-embed|snowflake-arctic-embed)/iu.test(
+    id,
+  );
+}
+
+function cleanDisplayName(id: string): string {
+  const trimmed = id.replace(/\.gguf$/iu, "").replace(/^hf\.co\/[^/]+\//iu, "");
+  return trimmed.split("/").pop() || trimmed;
+}
+
+function findOnPath(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  const rawPath = env.PATH ?? env.Path ?? "";
+  const extraDirs =
+    process.platform === "darwin"
+      ? ["/opt/homebrew/bin", "/usr/local/bin", join(homedir(), ".local/bin")]
+      : process.platform === "linux"
+        ? ["/usr/local/bin", join(homedir(), ".local/bin")]
+        : [];
+  const dirs = [...rawPath.split(delimiter), ...extraDirs];
+  const exts =
+    process.platform === "win32"
+      ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";").filter(Boolean)
+      : [""];
+  for (const dir of dirs) {
+    const cleaned = dir.trim().replace(/^"(.*)"$/u, "$1");
+    if (!cleaned) continue;
+    for (const ext of exts) {
+      const candidate = join(cleaned, `${command}${ext}`);
+      try {
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {}
+    }
+  }
+  return null;
+}
+
+function localModelsRoot(): string {
+  return process.env.ROOM_LOCAL_MODELS_DIR?.trim() || join(homedir(), ".cloudroom", "local-models");
+}
+
+function managedLlamaBinDir(): string {
+  return join(localModelsRoot(), "bin");
+}
+
+function managedLlamaModelsDir(): string {
+  return join(localModelsRoot(), "models");
+}
+
+function managedLlamaPidFile(): string {
+  return join(localModelsRoot(), "llama-server.pid");
+}
+
+function findLlamaServerBinary(): string | null {
+  const exe = process.platform === "win32" ? "llama-server.exe" : "llama-server";
+  const managed = findFileRecursive(managedLlamaBinDir(), exe, 3);
+  if (managed) return managed;
+  return findOnPath("llama-server");
+}
+
+function findFileRecursive(dir: string, targetName: string, depth: number): string | null {
+  if (depth < 0 || !existsSync(dir)) return null;
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isFile() && entry.name.toLowerCase() === targetName.toLowerCase()) return full;
+      if (entry.isDirectory()) {
+        const nested = findFileRecursive(full, targetName, depth - 1);
+        if (nested) return nested;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+function ollamaOrigin(): string {
+  const raw = process.env.OLLAMA_HOST?.trim();
+  if (!raw) return "http://127.0.0.1:11434";
+  const withScheme = /^https?:\/\//iu.test(raw) ? raw : `http://${raw}`;
+  return withScheme.replace(/\/+$/u, "");
+}
+
+async function fetchJson<T>(
+  url: string,
+  options: { method?: string; body?: unknown; timeoutMs: number },
+): Promise<T | null> {
+  try {
+    const response = await fetch(url, {
+      method: options.method ?? "GET",
+      ...(options.body !== undefined
+        ? {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(options.body),
+          }
+        : {}),
+      signal: AbortSignal.timeout(options.timeoutMs),
+    });
+    if (!response.ok) return null;
+    return (await response.json()) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function probeOllama(timeoutMs: number): Promise<{
+  running: boolean;
+  baseUrl: string;
+  models: DetectedLocalModel[];
+}> {
+  const origin = ollamaOrigin();
+  const baseUrl = `${origin}/v1`;
+  const tags = await fetchJson<{ models?: Array<{ name?: string; model?: string }> }>(
+    `${origin}/api/tags`,
+    { timeoutMs },
+  );
+  if (!tags || !Array.isArray(tags.models)) {
+    return { running: false, baseUrl, models: [] };
+  }
+  const names = tags.models
+    .map((m) => (typeof m.name === "string" ? m.name : typeof m.model === "string" ? m.model : ""))
+    .filter((name) => name.length > 0 && !isEmbeddingModelName(name))
+    .slice(0, 24);
+
+  const ps = await fetchJson<{ models?: Array<{ name?: string; model?: string; context_length?: number }> }>(
+    `${origin}/api/ps`,
+    { timeoutMs },
+  );
+  const liveCtxByName = new Map<string, number>();
+  for (const m of ps?.models ?? []) {
+    const key = m.name ?? m.model;
+    if (key && typeof m.context_length === "number" && m.context_length >= 2048) {
+      liveCtxByName.set(key, m.context_length);
+    }
+  }
+  const configuredOllamaCtx = Number(process.env.OLLAMA_CONTEXT_LENGTH);
+  const defaultOllamaCap =
+    Number.isFinite(configuredOllamaCtx) && configuredOllamaCtx >= 2048
+      ? Math.min(configuredOllamaCtx, 262144)
+      : MANAGED_LLAMACPP_CTX;
+
+  const inspected = await Promise.all(
+    names.map(async (name): Promise<DetectedLocalModel | null> => {
+      const info = await fetchJson<{
+        capabilities?: string[];
+        model_info?: Record<string, unknown>;
+      }>(`${origin}/api/show`, {
+        method: "POST",
+        body: { name },
+        timeoutMs: Math.max(timeoutMs, 450),
+      });
+      const caps = Array.isArray(info?.capabilities)
+        ? info.capabilities.map((c) => c.toLowerCase())
+        : [];
+      if (caps.includes("embedding") && !caps.includes("completion")) return null;
+      let trainedCtx = defaultOllamaCap;
+      if (info?.model_info && typeof info.model_info === "object") {
+        for (const [k, v] of Object.entries(info.model_info)) {
+          if (k.endsWith(".context_length") && typeof v === "number" && v >= 2048) {
+            trainedCtx = v;
+            break;
+          }
+        }
+      }
+      const contextWindow = liveCtxByName.get(name) ?? Math.min(trainedCtx, defaultOllamaCap);
+      return {
+        id: name,
+        name: cleanDisplayName(name),
+        engine: "ollama",
+        baseUrl,
+        apiKey: "ollama",
+        contextWindow,
+        maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
+        reasoning: caps.includes("thinking") || /r1|qwq|qwen3|reasoning/iu.test(name),
+        vision: caps.includes("vision"),
+        tools: caps.length === 0 || caps.includes("tools"),
+      };
+    }),
+  );
+  return {
+    running: true,
+    baseUrl,
+    models: inspected.filter((m): m is DetectedLocalModel => m !== null),
+  };
+}
+
+async function probeLmStudio(timeoutMs: number): Promise<{
+  running: boolean;
+  baseUrl: string;
+  models: DetectedLocalModel[];
+}> {
+  const origin = "http://127.0.0.1:1234";
+  const baseUrl = `${origin}/v1`;
+  interface LmStudioEntry {
+    key?: string;
+    id?: string;
+    display_name?: string;
+    type?: string;
+    max_context_length?: number;
+    capabilities?: { vision?: boolean; trained_for_tool_use?: boolean };
+  }
+  const native = await fetchJson<{
+    models?: LmStudioEntry[];
+    data?: LmStudioEntry[];
+  }>(`${origin}/api/v1/models`, { timeoutMs });
+
+  const entries = native?.models ?? native?.data;
+  if (Array.isArray(entries)) {
+    const models: DetectedLocalModel[] = [];
+    for (const item of entries) {
+      const id = item.key ?? item.id ?? "";
+      if (!id || item.type === "embedding" || item.type === "embeddings" || isEmbeddingModelName(id)) {
+        continue;
+      }
+      const contextWindow =
+        typeof item.max_context_length === "number" && item.max_context_length >= 2048
+          ? Math.min(item.max_context_length, 262144)
+          : 32768;
+      const caps = item.capabilities;
+      models.push({
+        id,
+        name: item.display_name || cleanDisplayName(id),
+        engine: "lmstudio",
+        baseUrl,
+        apiKey: "lm-studio",
+        contextWindow,
+        maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
+        reasoning: /r1|qwq|qwen3|think/iu.test(id),
+        vision: Boolean(caps?.vision),
+        tools: caps?.trained_for_tool_use ?? true,
+      });
+    }
+    return { running: true, baseUrl, models };
+  }
+
+  const openai = await fetchJson<{ data?: Array<{ id?: string }> }>(`${baseUrl}/models`, { timeoutMs });
+  if (!openai || !Array.isArray(openai.data)) {
+    return { running: false, baseUrl, models: [] };
+  }
+  const models: DetectedLocalModel[] = openai.data
+    .map((item) => item.id ?? "")
+    .filter((id) => id.length > 0 && !isEmbeddingModelName(id))
+    .map((id) => ({
+      id,
+      name: cleanDisplayName(id),
+      engine: "lmstudio",
+      baseUrl,
+      apiKey: "lm-studio",
+      contextWindow: 32768,
+      maxTokens: 8192,
+      reasoning: /r1|qwq|qwen3|think/iu.test(id),
+      vision: false,
+      tools: true,
+    }));
+  return { running: true, baseUrl, models };
+}
+
+async function probeOpenAiLocal(
+  origin: string,
+  engine: LocalEngineId,
+  apiKey: string,
+  timeoutMs: number,
+): Promise<{ running: boolean; baseUrl: string; models: DetectedLocalModel[] }> {
+  const baseUrl = `${origin}/v1`;
+  const payload = await fetchJson<{
+    data?: Array<{ id?: string; owned_by?: string; meta?: { n_ctx_train?: number } }>;
+  }>(`${baseUrl}/models`, { timeoutMs });
+  if (!payload || !Array.isArray(payload.data)) {
+    return { running: false, baseUrl, models: [] };
+  }
+  const models: DetectedLocalModel[] = [];
+  for (const item of payload.data) {
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id || isEmbeddingModelName(id)) continue;
+    const detectedEngine: LocalEngineId =
+      engine === "vllm" && typeof item.owned_by === "string" && /mlx/iu.test(item.owned_by)
+        ? "mlx"
+        : engine;
+    const rawCtx = item.meta?.n_ctx_train;
+    const isManagedLlama = origin === `http://127.0.0.1:${LLAMACPP_PORT}`;
+    const trainedCtx =
+      typeof rawCtx === "number" && rawCtx >= 2048 ? Math.min(rawCtx, 262144) : MANAGED_LLAMACPP_CTX;
+    const contextWindow = isManagedLlama
+      ? Math.min(trainedCtx, MANAGED_LLAMACPP_CTX)
+      : trainedCtx;
+    models.push({
+      id,
+      name: cleanDisplayName(id),
+      engine: detectedEngine,
+      baseUrl,
+      apiKey,
+      contextWindow,
+      maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
+      reasoning: /r1|qwq|qwen3|think/iu.test(id),
+      vision: /vl|vision/iu.test(id),
+      tools: true,
+    });
+  }
+  return { running: true, baseUrl, models };
+}
+
+export async function detectLocalInference(options?: {
+  timeoutMs?: number;
+  autoStartManaged?: boolean;
+}): Promise<LocalInferenceState> {
+  const timeoutMs = options?.timeoutMs ?? 450;
+  let [ollama, lmstudio, llamaManaged, llama8080, vllm8000] = await Promise.all([
+    probeOllama(timeoutMs),
+    probeLmStudio(timeoutMs),
+    probeOpenAiLocal(`http://127.0.0.1:${LLAMACPP_PORT}`, "llamacpp", "llamacpp", timeoutMs),
+    probeOpenAiLocal("http://127.0.0.1:8080", "llamacpp", "llamacpp", timeoutMs),
+    probeOpenAiLocal("http://127.0.0.1:8000", "vllm", "local", timeoutMs),
+  ]);
+  if (
+    options?.autoStartManaged &&
+    !llamaManaged.running &&
+    hasManagedGgufFiles() &&
+    findLlamaServerBinary() !== null
+  ) {
+    const started = await ensureManagedLlamaRunning().catch(() => false);
+    if (started) {
+      llamaManaged = await probeOpenAiLocal(
+        `http://127.0.0.1:${LLAMACPP_PORT}`,
+        "llamacpp",
+        "llamacpp",
+        Math.max(timeoutMs, 1_000),
+      );
+    }
+  }
+
+  const ollamaCli = findOnPath("ollama");
+  const ollamaInstalled =
+    ollama.running ||
+    ollamaCli !== null ||
+    existsSync("/Applications/Ollama.app") ||
+    existsSync(join(homedir(), ".ollama", "models"));
+  const lmsCli = findOnPath("lms");
+  const lmStudioInstalled =
+    lmstudio.running ||
+    lmsCli !== null ||
+    existsSync("/Applications/LM Studio.app") ||
+    existsSync(join(homedir(), ".lmstudio", "models"));
+  const llamaInstalled =
+    llamaManaged.running ||
+    llama8080.running ||
+    findLlamaServerBinary() !== null ||
+    hasManagedGgufFiles();
+
+  const llamaRunning = llamaManaged.running || llama8080.running;
+  const llamaBaseUrl = llamaManaged.running
+    ? llamaManaged.baseUrl
+    : llama8080.running
+      ? llama8080.baseUrl
+      : `http://127.0.0.1:${LLAMACPP_PORT}/v1`;
+  const llamaModels = [...llamaManaged.models];
+  const seenLlama = new Set(llamaModels.map((m) => m.id));
+  for (const m of llama8080.models) {
+    if (!seenLlama.has(m.id)) llamaModels.push(m);
+  }
+
+  const engines: LocalEngineStatus[] = [
+    {
+      id: "ollama",
+      name: "Ollama",
+      baseUrl: ollama.baseUrl,
+      running: ollama.running,
+      installed: ollamaInstalled,
+      modelCount: ollama.models.length,
+    },
+    {
+      id: "lmstudio",
+      name: "LM Studio",
+      baseUrl: lmstudio.baseUrl,
+      running: lmstudio.running,
+      installed: lmStudioInstalled,
+      modelCount: lmstudio.models.length,
+    },
+    {
+      id: "llamacpp",
+      name: "llama.cpp",
+      baseUrl: llamaBaseUrl,
+      running: llamaRunning,
+      installed: llamaInstalled,
+      modelCount: llamaModels.length,
+    },
+  ];
+  if (vllm8000.running) {
+    const isMlx = vllm8000.models.some((m) => m.engine === "mlx");
+    engines.push({
+      id: isMlx ? "mlx" : "vllm",
+      name: isMlx ? "MLX" : "vLLM",
+      baseUrl: vllm8000.baseUrl,
+      running: true,
+      installed: true,
+      modelCount: vllm8000.models.length,
+    });
+  }
+
+  const models = [
+    ...ollama.models,
+    ...lmstudio.models,
+    ...llamaModels,
+    ...vllm8000.models,
+  ];
+  const preferredDownloadEngine: DownloadableLocalEngineId =
+    ollama.running || ollamaCli !== null
+      ? "ollama"
+      : lmsCli !== null
+        ? "lmstudio"
+        : "llamacpp";
+
+  return {
+    totalRamGb: Math.max(4, Math.round(totalmem() / 1024 ** 3)),
+    engines,
+    models,
+    preferredDownloadEngine,
+  };
+}
+
+function hasManagedGgufFiles(): boolean {
+  const dir = managedLlamaModelsDir();
+  if (!existsSync(dir)) return false;
+  try {
+    return readdirSync(dir).some((name) => name.toLowerCase().endsWith(".gguf"));
+  } catch {
+    return false;
+  }
+}
+
+let cachedCatalog: { fetchedAt: number; models: StarterLocalModel[] } | null = null;
+
+export function isValidStarterLocalModel(entry: unknown): entry is StarterLocalModel {
+  if (typeof entry !== "object" || entry === null) return false;
+  const m = entry as Partial<StarterLocalModel>;
+  return (
+    typeof m.id === "string" &&
+    SAFE_ID_RE.test(m.id) &&
+    typeof m.displayName === "string" &&
+    m.displayName.trim().length > 0 &&
+    typeof m.description === "string" &&
+    typeof m.minRamGb === "number" &&
+    Number.isFinite(m.minRamGb) &&
+    m.minRamGb > 0 &&
+    typeof m.sizeGb === "number" &&
+    Number.isFinite(m.sizeGb) &&
+    m.sizeGb > 0 &&
+    typeof m.contextWindow === "number" &&
+    Number.isFinite(m.contextWindow) &&
+    m.contextWindow >= 2048 &&
+    typeof m.ollamaTag === "string" &&
+    SAFE_OLLAMA_TAG_RE.test(m.ollamaTag) &&
+    typeof m.hfRepo === "string" &&
+    SAFE_HF_REPO_RE.test(m.hfRepo) &&
+    typeof m.ggufFile === "string" &&
+    SAFE_GGUF_RE.test(m.ggufFile)
+  );
+}
+
+export async function fetchStarterLocalModels(
+  totalRamGb = Math.max(4, Math.round(totalmem() / 1024 ** 3)),
+): Promise<StarterLocalModel[]> {
+  let raw = cachedCatalog && Date.now() - cachedCatalog.fetchedAt < STARTER_CATALOG_CACHE_MS
+    ? cachedCatalog.models
+    : null;
+  if (!raw) {
+    const remote = await fetchJson<unknown>(STARTER_CATALOG_URL, { timeoutMs: 2_500 });
+    if (Array.isArray(remote)) {
+      const valid = remote.filter(isValidStarterLocalModel);
+      if (valid.length > 0) {
+        raw = valid;
+        cachedCatalog = { fetchedAt: Date.now(), models: valid };
+      }
+    }
+  }
+  const list = (raw ?? [...FALLBACK_STARTER_LOCAL_MODELS]).map((item) => ({
+    ...item,
+    recommended: item.minRamGb <= totalRamGb,
+  }));
+  const fitting = list.filter((m) => m.recommended);
+  if (fitting.length > 0) return fitting.slice(-5);
+  return list.length > 0 ? [list[0]!] : [];
+}
+
+async function waitForUrlOk(url: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) return false;
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(800) });
+      if (res.ok) return true;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 350));
+  }
+  return false;
+}
+
+export async function startLocalEngine(
+  engine: DownloadableLocalEngineId,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (engine === "ollama") {
+    const origin = ollamaOrigin();
+    if (await waitForUrlOk(`${origin}/api/tags`, 500, signal)) return true;
+    const bin = findOnPath("ollama");
+    if (bin) {
+      const child = spawn(bin, ["serve"], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+        env: {
+          ...process.env,
+          OLLAMA_CONTEXT_LENGTH: process.env.OLLAMA_CONTEXT_LENGTH || String(MANAGED_LLAMACPP_CTX),
+        },
+      });
+      child.unref();
+    } else if (process.platform === "darwin" && existsSync("/Applications/Ollama.app")) {
+      const child = spawn("open", ["-a", "Ollama"], { detached: true, stdio: "ignore" });
+      child.unref();
+    } else {
+      throw new Error("Ollama is not installed.");
+    }
+    return waitForUrlOk(`${origin}/api/tags`, 10_000, signal);
+  }
+  if (engine === "lmstudio") {
+    if (await waitForUrlOk("http://127.0.0.1:1234/v1/models", 500, signal)) return true;
+    const lms = findOnPath("lms");
+    if (!lms) throw new Error("LM Studio CLI (lms) is not installed.");
+    await execFileAsync(lms, ["server", "start"], { timeout: 15_000, windowsHide: true });
+    return waitForUrlOk("http://127.0.0.1:1234/v1/models", 8_000, signal);
+  }
+  return startManagedLlamaServer(signal);
+}
+
+let managedLlamaStartInFlight: Promise<boolean> | null = null;
+
+export function ensureManagedLlamaRunning(signal?: AbortSignal): Promise<boolean> {
+  if (!hasManagedGgufFiles() || findLlamaServerBinary() === null) {
+    return Promise.resolve(false);
+  }
+  if (!managedLlamaStartInFlight) {
+    managedLlamaStartInFlight = startManagedLlamaServer(signal).finally(() => {
+      managedLlamaStartInFlight = null;
+    });
+  }
+  return managedLlamaStartInFlight;
+}
+
+export async function stopManagedLlamaServer(): Promise<void> {
+  const pidPath = managedLlamaPidFile();
+  const raw = await readFile(pidPath, "utf8").catch(() => "");
+  const pid = Number.parseInt(raw.trim(), 10);
+  await rm(pidPath, { force: true }).catch(() => {});
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {}
+}
+
+async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
+  const modelsUrl = `http://127.0.0.1:${LLAMACPP_PORT}/v1/models`;
+  if (await waitForUrlOk(modelsUrl, 500, signal)) return true;
+  const bin = findLlamaServerBinary();
+  if (!bin) throw new Error("llama-server is not installed.");
+  const modelsDir = managedLlamaModelsDir();
+  await mkdir(modelsDir, { recursive: true });
+  const spawnRouter = async (args: string[]) => {
+    const child = spawn(bin, args, {
+      cwd: dirname(bin),
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+    if (child.pid) {
+      await writeFile(managedLlamaPidFile(), `${child.pid}\n`).catch(() => {});
+    }
+    return child;
+  };
+  await spawnRouter([
+    "--models-dir",
+    modelsDir,
+    "--host",
+    "127.0.0.1",
+    "--port",
+    String(LLAMACPP_PORT),
+    "--ctx-size",
+    String(MANAGED_LLAMACPP_CTX),
+    "--jinja",
+  ]);
+  if (await waitForUrlOk(modelsUrl, 10_000, signal)) return true;
+  // Fallback for older user-installed llama-server binaries without router mode.
+  const ggufs = (await readdir(modelsDir).catch(() => [])).filter((f) =>
+    f.toLowerCase().endsWith(".gguf"),
+  );
+  if (ggufs[0]) {
+    await spawnRouter([
+      "-m",
+      join(modelsDir, ggufs[0]),
+      "--host",
+      "127.0.0.1",
+      "--port",
+      String(LLAMACPP_PORT),
+      "--ctx-size",
+      String(MANAGED_LLAMACPP_CTX),
+      "--jinja",
+    ]);
+    return waitForUrlOk(modelsUrl, 10_000, signal);
+  }
+  return false;
+}
+
+function llamaAssetCandidates(): Array<{ url: string; sha256: string; file: string }> {
+  const base = `https://github.com/ggml-org/llama.cpp/releases/download/${LLAMACPP_RELEASE}`;
+  const pick = (key: string) => {
+    const entry = LLAMACPP_ASSETS[key];
+    if (!entry) throw new Error(`Unsupported platform for automatic llama.cpp install: ${process.platform}/${process.arch}`);
+    return { ...entry, url: `${base}/${entry.file}` };
+  };
+  if (process.platform === "darwin") {
+    return [pick(process.arch === "arm64" ? "darwin-arm64" : "darwin-x64")];
+  }
+  if (process.platform === "linux") {
+    if (process.arch === "arm64") return [pick("linux-arm64")];
+    if (process.arch === "x64") return [pick("linux-x64")];
+    throw new Error(`Unsupported Linux arch for automatic llama.cpp install: ${process.arch}`);
+  }
+  if (process.platform === "win32" && process.arch === "x64") {
+    return [pick("win32-x64-vulkan"), pick("win32-x64-cpu")];
+  }
+  throw new Error(`Unsupported platform for automatic llama.cpp install: ${process.platform}/${process.arch}`);
+}
+
+export async function assertFreeDiskSpace(dirPath: string, requiredBytes: number): Promise<void> {
+  await mkdir(dirPath, { recursive: true });
+  const stats = await statfs(dirPath).catch(() => null);
+  if (!stats) return;
+  const availableBytes = Number(stats.bavail) * Number(stats.bsize);
+  if (Number.isFinite(availableBytes) && availableBytes < requiredBytes) {
+    const needGb = (requiredBytes / 1e9).toFixed(1);
+    const haveGb = (availableBytes / 1e9).toFixed(1);
+    throw new Error(`Not enough free disk space (need ~${needGb} GB, only ${haveGb} GB free).`);
+  }
+}
+
+export async function streamToFile(
+  url: string,
+  destPath: string,
+  options: {
+    onPercent?: (percent: number | null) => void;
+    signal?: AbortSignal;
+    expectedSha256?: string;
+  } = {},
+): Promise<void> {
+  const partPath = `${destPath}.part`;
+  await mkdir(dirname(destPath), { recursive: true });
+  const response = await fetch(url, {
+    redirect: "follow",
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  if (!response.ok || !response.body) {
+    throw new Error(`Download failed (HTTP ${response.status})`);
+  }
+  const total = Number(response.headers.get("content-length") ?? 0);
+  const hash = options.expectedSha256 ? createHash("sha256") : null;
+  let received = 0;
+  let lastReport = 0;
+  const meter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      hash?.update(chunk);
+      received += chunk.byteLength;
+      const now = Date.now();
+      if (options.onPercent && now - lastReport >= 150) {
+        lastReport = now;
+        options.onPercent(total > 0 ? Math.min(99, Math.round((received / total) * 100)) : null);
+      }
+      callback(null, chunk);
+    },
+  });
+  try {
+    await pipeline(
+      Readable.fromWeb(response.body as never),
+      meter,
+      createWriteStream(partPath),
+      ...(options.signal ? [{ signal: options.signal }] : []),
+    );
+    if (options.expectedSha256) {
+      const actual = hash!.digest("hex");
+      if (actual !== options.expectedSha256) {
+        throw new Error(`Download checksum mismatch (expected ${options.expectedSha256.slice(0, 12)}, got ${actual.slice(0, 12)}).`);
+      }
+    }
+    await rename(partPath, destPath);
+    options.onPercent?.(100);
+  } catch (error) {
+    await rm(partPath, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+async function installLlamaAsset(
+  asset: { url: string; sha256: string; file: string },
+  onProgress: (p: LocalModelDownloadProgress) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  const binDir = managedLlamaBinDir();
+  await assertFreeDiskSpace(localModelsRoot(), 250_000_000);
+  const archive = join(localModelsRoot(), asset.file.endsWith(".zip") ? "llama.zip" : "llama.tar.gz");
+  onProgress({ stage: "starting_engine", percent: 0, detail: "Downloading llama.cpp runtime…" });
+  await streamToFile(asset.url, archive, {
+    expectedSha256: asset.sha256,
+    onPercent: (percent) =>
+      onProgress({ stage: "starting_engine", percent, detail: "Downloading llama.cpp runtime…" }),
+    ...(signal ? { signal } : {}),
+  });
+  await rm(binDir, { recursive: true, force: true });
+  await mkdir(binDir, { recursive: true });
+  const tar =
+    process.platform === "win32"
+      ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe")
+      : "/usr/bin/tar";
+  await execFileAsync(tar, ["-xf", archive, "-C", binDir], { timeout: 60_000, windowsHide: true });
+  await rm(archive, { force: true }).catch(() => {});
+  const bin = findLlamaServerBinary();
+  if (!bin) throw new Error("llama-server binary not found after extraction.");
+  if (process.platform !== "win32") await chmod(bin, 0o755).catch(() => {});
+  return bin;
+}
+
+async function ensureManagedLlamaBinary(
+  onProgress: (p: LocalModelDownloadProgress) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  const existing = findLlamaServerBinary();
+  if (existing) return existing;
+  const candidates = llamaAssetCandidates();
+  return installLlamaAsset(candidates[0]!, onProgress, signal);
+}
+
+export async function downloadLocalModel(
+  model: StarterLocalModel,
+  options: {
+    engine?: DownloadableLocalEngineId;
+    signal?: AbortSignal;
+    onProgress?: (progress: LocalModelDownloadProgress) => void;
+  } = {},
+): Promise<{ engine: DownloadableLocalEngineId; modelId: string }> {
+  const report = options.onProgress ?? (() => {});
+  const detected = await detectLocalInference();
+  const engine = options.engine ?? detected.preferredDownloadEngine;
+
+  if (engine === "ollama") {
+    report({ stage: "starting_engine", percent: null, detail: "Starting Ollama…" });
+    const started = await startLocalEngine("ollama", options.signal);
+    if (!started) throw new Error("Could not start Ollama.");
+    const origin = ollamaOrigin();
+    report({ stage: "downloading", percent: 0, detail: `Pulling ${model.ollamaTag}…` });
+    const res = await fetch(`${origin}/api/pull`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: model.ollamaTag, stream: true }),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    if (!res.ok || !res.body) throw new Error(`Ollama pull failed (HTTP ${res.status})`);
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for await (const chunk of Readable.fromWeb(res.body as never)) {
+      buffer += decoder.decode(chunk as Uint8Array, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const evt = JSON.parse(line) as {
+          status?: string;
+          completed?: number;
+          total?: number;
+          error?: string;
+        };
+        if (evt.error) throw new Error(evt.error);
+        const percent =
+          typeof evt.completed === "number" && typeof evt.total === "number" && evt.total > 0
+            ? Math.min(99, Math.round((evt.completed / evt.total) * 100))
+            : null;
+        report({
+          stage: "downloading",
+          percent,
+          detail: evt.status ? `${model.displayName}: ${evt.status}` : `Pulling ${model.displayName}…`,
+        });
+      }
+    }
+    report({ stage: "downloading", percent: 100, detail: `${model.displayName} ready` });
+    return { engine: "ollama", modelId: model.ollamaTag };
+  }
+
+  if (engine === "lmstudio") {
+    const lms = findOnPath("lms");
+    if (!lms) throw new Error("LM Studio CLI (lms) is not installed.");
+    report({ stage: "starting_engine", percent: null, detail: "Starting LM Studio…" });
+    await startLocalEngine("lmstudio", options.signal);
+    report({ stage: "downloading", percent: null, detail: `Downloading ${model.displayName}…` });
+    const target = model.lmstudioId ?? model.hfRepo;
+    await execFileAsync(lms, ["get", target, "--yes"], {
+      timeout: 30 * 60_000,
+      ...(options.signal ? { signal: options.signal } : {}),
+      windowsHide: true,
+    });
+    report({ stage: "downloading", percent: 100, detail: `${model.displayName} ready` });
+    return { engine: "lmstudio", modelId: target };
+  }
+
+  // Default zero-dependency path: llama.cpp binary + direct Hugging Face GGUF stream.
+  if (!isValidStarterLocalModel(model)) {
+    throw new Error("Invalid starter model metadata.");
+  }
+  await ensureManagedLlamaBinary(report, options.signal);
+  const modelsDir = managedLlamaModelsDir();
+  await mkdir(modelsDir, { recursive: true });
+  const destGguf = join(modelsDir, model.ggufFile);
+  if (!existsSync(destGguf)) {
+    await assertFreeDiskSpace(modelsDir, Math.round(model.sizeGb * 1.1 * 1e9) + 500_000_000);
+    const url = `https://huggingface.co/${model.hfRepo}/resolve/main/${encodeURIComponent(model.ggufFile)}`;
+    report({ stage: "downloading", percent: 0, detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…` });
+    await streamToFile(url, destGguf, {
+      onPercent: (percent) =>
+        report({
+          stage: "downloading",
+          percent,
+          detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…`,
+        }),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+  }
+  report({ stage: "starting_engine", percent: 100, detail: "Starting local model server…" });
+  let started = await startManagedLlamaServer(options.signal);
+  // Windows Vulkan fallback to CPU build when GPU driver lacks Vulkan support.
+  if (!started && process.platform === "win32") {
+    const fallback = llamaAssetCandidates()[1];
+    if (fallback) {
+      await installLlamaAsset(fallback, report, options.signal);
+      started = await startManagedLlamaServer(options.signal);
+    }
+  }
+  if (!started) throw new Error("Could not start local llama.cpp server.");
+  const after = await probeOpenAiLocal(`http://127.0.0.1:${LLAMACPP_PORT}`, "llamacpp", "llamacpp", 1_500);
+  const matched = after.models.find((m) =>
+    m.id.toLowerCase().includes(model.ggufFile.replace(/\.gguf$/iu, "").toLowerCase()),
+  );
+  return { engine: "llamacpp", modelId: matched?.id ?? model.ggufFile };
+}
+
+// ---- Hermes ~/.hermes/config.yaml local provider sync & Cloud stripping ----
+
+function yamlScalar(value: string): string {
+  return /^[a-zA-Z0-9._:/-]+$/u.test(value) ? value : JSON.stringify(value);
+}
+
+function buildManagedHermesEntries(
+  detection: LocalInferenceState,
+  existingKeys: ReadonlySet<string>,
+): string {
+  const byEngine = new Map<LocalEngineId, DetectedLocalModel[]>();
+  for (const model of detection.models) {
+    const list = byEngine.get(model.engine) ?? [];
+    list.push(model);
+    byEngine.set(model.engine, list);
+  }
+  const lines: string[] = [];
+  for (const [engine, models] of byEngine) {
+    if (models.length === 0 || existingKeys.has(engine)) continue;
+    const first = models[0]!;
+    lines.push(`  ${engine}:`);
+    lines.push(`    name: ${engine}`);
+    lines.push(`    base_url: ${yamlScalar(first.baseUrl)}`);
+    lines.push(`    api_key: ${yamlScalar(first.apiKey)}`);
+    lines.push(`    discover_models: true`);
+    lines.push(`    models:`);
+    for (const m of models.slice(0, 50)) {
+      lines.push(`      - ${yamlScalar(m.id)}`);
+    }
+  }
+  if (lines.length === 0) return "";
+  return [HERMES_LOCAL_START, ...lines, HERMES_LOCAL_END].join("\n");
+}
+
+function removeManagedBlock(yaml: string): string {
+  const lines = yaml.split(/\r?\n/u);
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of lines) {
+    if (line.trim() === HERMES_LOCAL_START.trim()) {
+      skipping = true;
+      continue;
+    }
+    if (skipping) {
+      if (line.trim() === HERMES_LOCAL_END.trim()) skipping = false;
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n");
+}
+
+function findExistingProviderKeys(yaml: string): Set<string> {
+  const keys = new Set<string>();
+  const lines = yaml.split(/\r?\n/u);
+  let inProviders = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0) {
+      inProviders = /^providers\s*:/u.test(trimmed);
+      continue;
+    }
+    if (inProviders && indent === 2) {
+      const m = trimmed.match(/^([a-zA-Z0-9_.-]+)\s*:/u);
+      if (m?.[1]) keys.add(m[1].toLowerCase());
+    }
+  }
+  return keys;
+}
+
+/**
+ * Keeps detected local engines visible in Hermes ACP (`explicit_only=True`) by maintaining a
+ * delimited block under `providers:` in `~/.hermes/config.yaml`. Never overwrites cloud `model:`
+ * settings or user-configured entries.
+ */
+export async function syncHermesLocalProvidersConfig(
+  detection: LocalInferenceState,
+  configPath = join(homedir(), ".hermes", "config.yaml"),
+): Promise<boolean> {
+  const dir = dirname(configPath);
+  if (!existsSync(dir)) {
+    if (detection.models.length === 0) return false;
+    await mkdir(dir, { recursive: true });
+  }
+  const targetPath = existsSync(configPath)
+    ? await realpath(configPath).catch(() => configPath)
+    : configPath;
+  const existing = existsSync(targetPath)
+    ? await readFile(targetPath, "utf8").catch(() => "")
+    : "";
+  const cleaned = removeManagedBlock(existing);
+  const userKeys = findExistingProviderKeys(cleaned);
+  const block = buildManagedHermesEntries(detection, userKeys);
+
+  let next: string;
+  if (!block) {
+    next = cleaned.replace(/(?:^|\n)providers\s*:\s*(?=\n[^\s]|\n*$)/u, "\n").trimEnd();
+    if (next) next += "\n";
+  } else {
+    const lines = cleaned.split(/\r?\n/u);
+    const providersIdx = lines.findIndex((line) => /^providers\s*:\s*(\{\s*\})?\s*(#.*)?$/u.test(line));
+    if (providersIdx !== -1) {
+      if (/\{\s*\}/u.test(lines[providersIdx]!)) {
+        lines[providersIdx] = "providers:";
+      }
+      let insertAt = providersIdx + 1;
+      while (insertAt < lines.length) {
+        const line = lines[insertAt]!;
+        if (line.trim().length === 0 || /^\s/u.test(line)) {
+          insertAt += 1;
+        } else {
+          break;
+        }
+      }
+      while (insertAt > providersIdx + 1 && lines[insertAt - 1]!.trim().length === 0) {
+        insertAt -= 1;
+      }
+      lines.splice(insertAt, 0, block);
+      next = lines.join("\n");
+    } else {
+      const prefix = cleaned.trimEnd();
+      next = `${prefix ? `${prefix}\n\n` : ""}providers:\n${block}\n`;
+    }
+  }
+
+  if (next === existing) return false;
+  const tmp = `${targetPath}.cloudroom.tmp`;
+  await writeFile(tmp, next, { mode: 0o600 });
+  await rename(tmp, targetPath);
+  return true;
+}
+
+/**
+ * Strips Cloudroom's local-model provider blocks and any localhost/local-only provider entries
+ * before copying `~/.hermes/config.yaml` to Cloud sandboxes so Core preflight never breaks.
+ */
+export function stripLocalHermesConfigYaml(yaml: string): string {
+  const withoutManaged = removeManagedBlock(yaml);
+  const lines = withoutManaged.split(/\r?\n/u);
+  const out: string[] = [];
+  let section: "root" | "providers" | "model" = "root";
+  let skipProviderBlock = false;
+  let bufferedProviderLines: string[] = [];
+  let bufferedProviderHasLocalUrl = false;
+
+  const flushProviderBuffer = () => {
+    if (bufferedProviderLines.length > 0 && !bufferedProviderHasLocalUrl) {
+      out.push(...bufferedProviderLines);
+    }
+    bufferedProviderLines = [];
+    bufferedProviderHasLocalUrl = false;
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const indent = line.length - line.trimStart().length;
+    if (indent === 0 && trimmed.length > 0 && !trimmed.startsWith("#")) {
+      flushProviderBuffer();
+      skipProviderBlock = false;
+      if (/^providers\s*:/u.test(trimmed)) section = "providers";
+      else if (/^model\s*:/u.test(trimmed)) section = "model";
+      else section = "root";
+      out.push(line);
+      continue;
+    }
+
+    if (section === "providers") {
+      if (indent === 2 && !trimmed.startsWith("#") && trimmed.includes(":")) {
+        flushProviderBuffer();
+        const key = trimmed.split(":")[0]?.trim().replace(/^['"]|['"]$/gu, "") ?? "";
+        skipProviderBlock = isLocalProviderId(key);
+        if (!skipProviderBlock) bufferedProviderLines.push(line);
+        continue;
+      }
+      if (skipProviderBlock) continue;
+      if (bufferedProviderLines.length > 0) {
+        if (/^base_url\s*:/iu.test(trimmed)) {
+          const val = trimmed.slice(trimmed.indexOf(":") + 1).trim().replace(/^['"]|['"]$/gu, "");
+          if (isLocalBaseUrl(val)) bufferedProviderHasLocalUrl = true;
+        }
+        bufferedProviderLines.push(line);
+        continue;
+      }
+    }
+
+    if (section === "model" && indent > 0 && !trimmed.startsWith("#")) {
+      if (/^provider\s*:/iu.test(trimmed)) {
+        const val = trimmed.slice(trimmed.indexOf(":") + 1).trim().replace(/^['"]|['"]$/gu, "");
+        if (isLocalProviderId(val)) continue;
+      }
+      if (/^base_url\s*:/iu.test(trimmed)) {
+        const val = trimmed.slice(trimmed.indexOf(":") + 1).trim().replace(/^['"]|['"]$/gu, "");
+        if (isLocalBaseUrl(val)) continue;
+      }
+    }
+
+    out.push(line);
+  }
+  flushProviderBuffer();
+  return out.join("\n").replace(/\n{3,}/gu, "\n\n").trimEnd() + "\n";
+}
+
+export function resolveLocalModelsDir(): string {
+  return resolve(localModelsRoot());
+}

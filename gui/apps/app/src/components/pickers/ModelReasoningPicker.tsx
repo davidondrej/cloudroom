@@ -75,6 +75,11 @@ import {
 } from "@cloudroom/shared-ui/option-display";
 import { type PickerOption } from "./OptionPicker";
 import { ModelPickerHarnessStrip, useEdgeFade } from "./ModelPickerHarnessStrip";
+import {
+  UncensoredGateDialog,
+  checkUncensoredGate,
+  type UncensoredGateState,
+} from "./UncensoredGateDialog";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import {
   MissingModelsNote,
@@ -82,6 +87,7 @@ import {
   restartProviderModels,
   useRoutedHostId,
 } from "./ModelUnavailable";
+import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
 import type { ModelPickerOption } from "./model-picker-option";
 import { searchPickerOptions } from "./picker-search";
@@ -639,9 +645,11 @@ export function ModelReasoningPicker({
       ? speedTiers.find((tier) => tier.id === activeTier)
       : undefined;
 
+  const [showLocalInstaller, setShowLocalInstaller] = useState(false);
   const resetBrowseState = useCallback(() => {
     setPreviewProviderId(null);
     setShowMoreModels(false);
+    setShowLocalInstaller(false);
     setSearchQuery("");
     setActiveIndex(-1);
   }, []);
@@ -694,16 +702,40 @@ export function ModelReasoningPicker({
     ],
   );
 
-  const handleProviderSelect = useCallback(
-    (providerId: string) => {
+  const [uncensoredGate, setUncensoredGate] = useState<UncensoredGateState | null>(null);
+  const uncensoredReqRef = useRef(0);
+  const uncensoredReadyRef = useRef(false);
+  const applyProviderSelect = useCallback(
+    (providerId: string, forcePreview = false) => {
       onSelectedProviderChange?.(providerId);
       const nextPreviewProviderId =
-        open && providerId !== selectedProviderId ? providerId : null;
+        (open || forcePreview) && providerId !== selectedProviderId ? providerId : null;
       setPreviewProviderId(nextPreviewProviderId);
+      setShowLocalInstaller(false);
       setSearchQuery("");
       setActiveIndex(-1);
     },
     [onSelectedProviderChange, open, selectedProviderId],
+  );
+  const handleProviderSelect = useCallback(
+    (providerId: string) => {
+      const reqId = ++uncensoredReqRef.current;
+      if (providerId !== "uncensored") {
+        applyProviderSelect(providerId);
+        return;
+      }
+      void checkUncensoredGate().then((result) => {
+        if (uncensoredReqRef.current !== reqId) return;
+        if (result === "ready") {
+          uncensoredReadyRef.current = true;
+          applyProviderSelect(providerId);
+        } else {
+          setOpen(false);
+          setUncensoredGate(result);
+        }
+      });
+    },
+    [applyProviderSelect],
   );
 
   const handleReasoningSelect = useCallback(
@@ -796,10 +828,14 @@ export function ModelReasoningPicker({
     (index, { target }) => {
       if (lockModelSelection || !ownsCycleChord(target)) return false;
       if (canSwitchProviders && onSelectedProviderChange !== undefined) {
+        const cycleOptions =
+          uncensoredReadyRef.current || selectedProviderId === "uncensored"
+            ? providerOptions
+            : providerOptions.filter((option) => option.value !== "uncensored");
         const next =
           index === 0
-            ? nextCycleValue(providerOptions, selectedProviderId)
-            : previousCycleValue(providerOptions, selectedProviderId);
+            ? nextCycleValue(cycleOptions, selectedProviderId)
+            : previousCycleValue(cycleOptions, selectedProviderId);
         if (next !== null) {
           handleProviderSelect(next);
         }
@@ -1087,6 +1123,18 @@ export function ModelReasoningPicker({
     >
       {modelPart}
       {providerLogin.drawer}
+      <UncensoredGateDialog
+        gate={uncensoredGate}
+        inRouter={inRouter}
+        onClose={() => setUncensoredGate(null)}
+        onGateChange={setUncensoredGate}
+        onConfirmed={() => {
+          uncensoredReadyRef.current = true;
+          setUncensoredGate(null);
+          setOpen(true);
+          applyProviderSelect("uncensored", true);
+        }}
+      />
       {showEffortControl ? (
         <>
           <span aria-hidden className="h-4 w-px shrink-0 bg-foreground/10" />
@@ -1249,6 +1297,36 @@ export function ModelReasoningPicker({
                         label="Loading models"
                         rowDataAttribute="data-model-loading-row"
                       />
+                    ) : showLocalInstaller ||
+                      (activeProviderId === "acp-hermes-agent" &&
+                        !isSearching &&
+                        activeModelOptions.length === 1 &&
+                        activeMoreModelOptions.length === 0 &&
+                        activeModelOptions[0]?.value === "acp-default" &&
+                        activeModelOptions[0]?.label === "Agent default") ? (
+                      <LocalModelInstaller
+                        providerId={activeProviderId}
+                        providerLabel={activeProviderLabel}
+                        {...(providerRouting ? { routing: providerRouting } : {})}
+                        onDownloaded={(modelId) => {
+                          setShowLocalInstaller(false);
+                          handleModelSelect(modelId);
+                        }}
+                        {...(showLocalInstaller
+                          ? { onBack: () => setShowLocalInstaller(false) }
+                          : activeProvider?.signInCommand
+                            ? {
+                                onSignIn: () => {
+                                  setOpen(false);
+                                  loginProviderId.current = activeProviderId;
+                                  providerLogin.start(
+                                    activeProvider.signInCommand!,
+                                    activeProviderLabel,
+                                  );
+                                },
+                              }
+                            : {})}
+                      />
                     ) : hasActiveModelOptions ? (
                       <>
                         {navRows.map((row, index) => {
@@ -1334,10 +1412,33 @@ export function ModelReasoningPicker({
                         {...(activeProvider?.signInHint === undefined
                           ? {}
                           : { signInHint: activeProvider.signInHint })}
+                        onDownloaded={(modelId) => handleModelSelect(modelId)}
                       />
                     )}
                   </div>
                 )}
+
+                {!lockModelSelection &&
+                !activeModelIsLoading &&
+                hasActiveModelOptions &&
+                !showLocalInstaller &&
+                isLocalCapableProvider(activeProviderId) &&
+                !(
+                  activeProviderId === "acp-hermes-agent" &&
+                  activeModelOptions.length === 1 &&
+                  activeMoreModelOptions.length === 0 &&
+                  activeModelOptions[0]?.value === "acp-default" &&
+                  activeModelOptions[0]?.label === "Agent default"
+                ) ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowLocalInstaller(true)}
+                    className="flex shrink-0 items-center gap-1.5 border-t border-foreground/[0.07] px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground"
+                  >
+                    <Icon name="Download" className="size-3.5 shrink-0" aria-hidden />
+                    <span>Download local model…</span>
+                  </button>
+                ) : null}
 
                 {lockModelSelection || activeModelIsLoading ? null : (
                   <MissingModelsNote

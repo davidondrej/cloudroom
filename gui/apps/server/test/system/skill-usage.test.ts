@@ -144,8 +144,9 @@ function setup() {
       },
       NOW - 200 * DAY,
     );
+    return threadId;
   };
-  return { db, writeHistory };
+  return { db, insert, writeHistory };
 }
 
 describe("skill usage", () => {
@@ -209,12 +210,12 @@ describe("skill usage", () => {
     expect(usage.skills[0]!.daily.slice(-2)).toEqual([1, 1]);
   });
 
-  it("counts Local and Cloud shapes once, and ignores forks, retries, and bad values", () => {
+  it("counts Local and Cloud shapes once, and ignores forks, retries, and bad values", async () => {
     const { db, writeHistory } = setup();
     writeHistory();
     writeHistory(); // A fork: same events, ids, and times in a second thread.
 
-    const usage = readSkillUsage({ db }, { days: "90" }, NOW);
+    const usage = await readSkillUsage({ db }, { days: "90" }, NOW);
     expect(usage.days).toBe(90);
     expect(usage.skills.map(({ name, total }) => [name, total])).toEqual([
       ["code-review", 1],
@@ -223,5 +224,47 @@ describe("skill usage", () => {
       ["release", 1],
       ["simplify", 1],
     ]);
+  });
+
+  it("reads every slice, even where over a thousand items share one ms", async () => {
+    const { db, insert, writeHistory } = setup();
+    const threadId = writeHistory();
+    for (let index = 0; index < 1_500; index += 1) {
+      insert(
+        threadId,
+        "item/completed",
+        `turn_bulk_${index}`,
+        {
+          item: {
+            type: "commandExecution",
+            id: `bulk_${index}`,
+            command: "cat /x/skills/bulk/SKILL.md",
+          },
+        },
+        NOW - 2 * DAY,
+      );
+    }
+
+    const usage = await readSkillUsage({ db }, { days: "90" }, NOW);
+    expect(usage.skills.map(({ name, total }) => [name, total])).toEqual([
+      ["bulk", 1_500],
+      ["code-review", 1],
+      ["dataviz", 1],
+      ["designs", 1],
+      ["release", 1],
+      ["simplify", 1],
+    ]);
+  });
+
+  it("shares one read between requests, and never keeps a failed one", async () => {
+    const { db, writeHistory } = setup();
+    writeHistory();
+    db.run(sql`ALTER TABLE events RENAME TO events_away`);
+    await expect(readSkillUsage({ db }, { days: "30" }, NOW)).rejects.toThrow();
+    db.run(sql`ALTER TABLE events_away RENAME TO events`);
+
+    const first = readSkillUsage({ db }, { days: "30" }, NOW);
+    expect(readSkillUsage({ db }, { days: "30" }, NOW)).toBe(first);
+    expect((await first).skills).toHaveLength(5);
   });
 });

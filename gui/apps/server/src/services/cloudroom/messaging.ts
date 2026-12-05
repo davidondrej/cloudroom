@@ -371,7 +371,7 @@ export class CloudMessaging {
 
   async send(thread: Thread, payload: SendMessageRequest): Promise<SendMessageResponse> {
     const entry = this.rt.state(thread.id);
-    if (entry.switching) throw new ApiError(409, "thread_busy", "This thread is switching agents. Send again in a moment.");
+    if (entry.switching) throw new ApiError(409, "thread_busy", this.rt.host.busyMessage(thread.id) ?? "This thread is switching agents. Send again in a moment.");
     entry.activeSends += 1;
     try { return await this.sendNow(thread, payload); }
     finally { entry.activeSends = Math.max(0, entry.activeSends - 1); }

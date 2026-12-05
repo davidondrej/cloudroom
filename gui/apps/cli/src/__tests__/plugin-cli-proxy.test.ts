@@ -273,6 +273,50 @@ describe("fetchPluginCliContributions retries", () => {
     }
   });
 
+  it("retries a gateway's 502/503/504, waiting up to 5 s of its Retry-After (#3506)", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
+      .mockResolvedValueOnce(
+        new Response("busy", { status: 503, headers: { "retry-after": "60" } }),
+      )
+      .mockResolvedValueOnce(okResponse());
+    vi.stubGlobal("fetch", fetchMock);
+    const { slept, sleep } = recordingSleep();
+
+    await expect(
+      fetchPluginCliContributions("http://localhost", 2000, { sleep }),
+    ).resolves.toEqual({ outcome: "ok", contributions: [] });
+    expect(slept).toEqual([150, 5000]);
+  });
+
+  it("reports the gateway status once every try failed, and never retries an offline computer", async () => {
+    const busy = vi.fn(async () => new Response("busy", { status: 503 }));
+    vi.stubGlobal("fetch", busy);
+    await expect(
+      fetchPluginCliContributions("http://localhost", 2000, recordingSleep()),
+    ).resolves.toEqual({
+      outcome: "invalid",
+      detail: "did not return the plugin command list (HTTP 503)",
+    });
+    expect(busy).toHaveBeenCalledTimes(3);
+
+    const offline = vi.fn(
+      async () =>
+        new Response("offline", {
+          status: 503,
+          headers: { "x-room-tunnel-offline": "1" },
+        }),
+    );
+    vi.stubGlobal("fetch", offline);
+    await fetchPluginCliContributions(
+      "http://localhost",
+      2000,
+      recordingSleep(),
+    );
+    expect(offline).toHaveBeenCalledTimes(1);
+  });
+
   it("retries a dropped socket", async () => {
     const fetchMock = vi
       .fn()
@@ -505,11 +549,92 @@ describe("runPluginCliCommand", () => {
   });
 
   it("says a wake may already exist when a gateway loses its answer (#3414)", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response("<html>504</html>", { status: 504 })));
+    const fetchMock = vi.fn(
+      async (_url: unknown) =>
+        new Response("<html>504</html>", { status: 504 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
     let err = "";
-    const sink = new Writable({ write: (chunk, _enc, cb) => ((err += chunk.toString()), cb()) });
-    expect(await runPluginCliCommand("http://x", "automations", ["wake", "5m", "hi"], { stdout: sink, stderr: sink })).toBe(1);
-    expect(err).toContain("may already exist. Check room-cli loop list --project <id> for this thread's project");
+    const sink = new Writable({
+      write: (chunk, _enc, cb) => ((err += chunk.toString()), cb()),
+    });
+    expect(
+      await runPluginCliCommand(
+        "http://x",
+        "automations",
+        ["wake", "5m", "hi"],
+        { stdout: sink, stderr: sink },
+      ),
+    ).toBe(1);
+    expect(err).toContain(
+      "may already exist. Check room-cli loop list --project <id> for this thread's project",
+    );
+    // A wake is never sent twice, so a lost answer can't create a second one (#3506).
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/cli")),
+    ).toHaveLength(1);
+  });
+
+  it("asks a read-only command again after a dropped socket or a gateway's 504 (#3506)", async () => {
+    const answers = [
+      () =>
+        Promise.reject(
+          new TypeError("fetch failed", {
+            cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+          }),
+        ),
+      () => Promise.resolve(new Response("<html>504</html>", { status: 504 })),
+      () => Promise.resolve(Response.json({ exitCode: 0, stdout: "loops\n" })),
+    ];
+    const fetchMock = vi.fn(async (url: unknown) =>
+      String(url).endsWith("/cli")
+        ? answers.shift()!()
+        : new Response("{}", { status: 404 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    let out = "";
+    const sink = new Writable({
+      write: (chunk, _enc, cb) => ((out += chunk.toString()), cb()),
+    });
+    expect(
+      await runPluginCliCommand(
+        "http://x",
+        "automations",
+        ["list", "--project", "p"],
+        { stdout: sink, stderr: sink },
+      ),
+    ).toBe(0);
+    expect(out).toBe("loops\n");
+    expect(answers).toHaveLength(0);
+  });
+
+  it("never retries Connect's own deadline 504: the list still runs on the computer (#3506)", async () => {
+    const fetchMock = vi.fn(
+      async (_url: unknown) =>
+        new Response("cloudroom: timed out waiting for the tunnel client\n", {
+          status: 504,
+          headers: { "x-cloudroom-tunnel-error": "1" },
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    let err = "";
+    const sink = new Writable({
+      write: (chunk, _enc, cb) => ((err += chunk.toString()), cb()),
+    });
+    expect(
+      await runPluginCliCommand(
+        "http://x",
+        "automations",
+        ["list", "--project", "p"],
+        { stdout: sink, stderr: sink },
+      ),
+    ).toBe(1);
+    expect(err).toBe(
+      "Unexpected response from the plugin CLI endpoint (HTTP 504)\n",
+    );
+    expect(
+      fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/cli")),
+    ).toHaveLength(1);
   });
 
   it("waits for output larger than 64 KiB to flush before returning", async () => {

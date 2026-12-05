@@ -2,6 +2,7 @@ export const DRIVER = {
   version: "0.73.0",
   releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.73.0",
   macTeamId: "YCK386LBJ7",
+  windowsPublisher: "Cua AI, Inc.",
   assets: {
     darwin: {
       file: "cua-driver-rs-0.73.0-darwin-universal-binary.tar.gz",
@@ -15,6 +16,14 @@ export const DRIVER = {
       file: "cua-driver-rs-0.73.0-linux-arm64-binary.tar.gz",
       sha256: "ba4a77b75989ded2fd88aecdd67edcc76f3adbae3aa385b7624dc2b1f69a083b",
     },
+    "win32-x64": {
+      file: "cua-driver-rs-0.73.0-windows-x86_64-binary.zip",
+      sha256: "39302a75c925a7ac842d9b9941f23415d50b8a3151d6d8f69997300902d41b37",
+    },
+    "win32-arm64": {
+      file: "cua-driver-rs-0.73.0-windows-arm64-binary.zip",
+      sha256: "42adb4c6538de72ad2fdde7110f1a7cf7d15736783912908e51b823b862d373b",
+    },
   },
 } as const;
 
@@ -22,6 +31,8 @@ export function assetFor(platform: string, arch: string) {
   if (platform === "darwin") return DRIVER.assets.darwin;
   if (platform === "linux" && arch === "x64") return DRIVER.assets["linux-x64"];
   if (platform === "linux" && arch === "arm64") return DRIVER.assets["linux-arm64"];
+  if (platform === "win32" && arch === "x64") return DRIVER.assets["win32-x64"];
+  if (platform === "win32" && arch === "arm64") return DRIVER.assets["win32-arm64"];
   return null;
 }
 

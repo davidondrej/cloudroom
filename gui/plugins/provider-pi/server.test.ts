@@ -16,7 +16,13 @@ function registeredDeclaration() {
 describe("the pi plugin's environment passthrough", () => {
   it("declares the bridge command override variables so a host-set value reaches the bridge", () => {
     expect(registeredDeclaration().env).toEqual({
-      passthrough: ["ROOM_PI_BRIDGE_COMMAND", "ROOM_PI_BRIDGE_ARGS"],
+      passthrough: [
+        "ROOM_PI_BRIDGE_COMMAND",
+        "ROOM_PI_BRIDGE_ARGS",
+        "ROOM_BUNDLED_PI_CLI",
+        "BB_PI_BRIDGE_COMMAND",
+        "BB_PI_BRIDGE_ARGS",
+      ],
     });
   });
 });

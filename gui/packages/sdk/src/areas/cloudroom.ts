@@ -216,6 +216,80 @@ export type ThreadAccessLevel = "off" | "read" | "full";
 /** The user's own VPS for Cloud threads (ADR 0319). `health` is live, null while the VPS is offline; `busy` names what
  *  is over its limit, when new threads would go to Cloud instead. `critical`: memory or disk so full that its threads
  *  may break, so the app offers to move them to Cloud. */
+export type CloudroomUncensoredStatus = {
+  eligible: boolean;
+  accepted: boolean;
+  acceptedAt: string | null;
+  minPaidCredits: number;
+  creditsPerUsd: number;
+  token?: string;
+  expiresAt?: number;
+  baseUrl?: string;
+  models?: ({ id: string; name?: string } & Record<string, unknown>)[];
+};
+
+export type LocalEngineId = "ollama" | "lmstudio" | "llamacpp" | "vllm" | "mlx";
+export type DownloadableLocalEngineId = "ollama" | "lmstudio" | "llamacpp";
+
+export interface LocalEngineStatus {
+  id: LocalEngineId;
+  name: string;
+  baseUrl: string;
+  running: boolean;
+  installed: boolean;
+  modelCount: number;
+}
+
+export interface DetectedLocalModel {
+  id: string;
+  name: string;
+  engine: LocalEngineId;
+  baseUrl: string;
+  apiKey: string;
+  contextWindow: number;
+  maxTokens: number;
+  reasoning: boolean;
+  vision: boolean;
+  tools: boolean;
+}
+
+export interface StarterLocalModel {
+  id: string;
+  displayName: string;
+  description: string;
+  minRamGb: number;
+  sizeGb: number;
+  contextWindow: number;
+  reasoning?: boolean;
+  vision?: boolean;
+  uncensored?: boolean;
+  ollamaTag: string;
+  lmstudioId?: string;
+  hfRepo: string;
+  ggufFile: string;
+  recommended?: boolean;
+}
+
+export interface LocalModelDownloadSnapshot {
+  status: "idle" | "starting_engine" | "downloading" | "done" | "error";
+  modelId: string | null;
+  modelName: string | null;
+  engine: LocalEngineId | null;
+  percent: number | null;
+  detail: string | null;
+  error: string | null;
+  completedModelId: string | null;
+}
+
+export interface LocalModelsSnapshot {
+  totalRamGb: number;
+  engines: LocalEngineStatus[];
+  models: DetectedLocalModel[];
+  preferredDownloadEngine: DownloadableLocalEngineId;
+  starterModels: StarterLocalModel[];
+  download: LocalModelDownloadSnapshot;
+}
+
 export type CloudVps = {
   connected: boolean; name: string | null; useForCloud: boolean; fallback: boolean; busy: string | null;
   /** The live health check's answer; `connected` only means paired. Null when not paired, absent from older websites (#2025). */
@@ -264,6 +338,8 @@ export interface CloudAutomation {
   /** The API keys a fresh-thread loop's runs get, and `.env` for the project's .env files (ADR 0342); null for all of
    *  them. Missing until the website's 0103 update. */
   secrets?: string[] | null;
+  /** Whether a fresh-thread Cloud loop's runs and script sandbox may use `room-cli mac`, decoupled from `secrets`. */
+  allow_mac?: boolean | null;
   /** A Jev loop's action script (docs/scopes/loops.md, Jev loops): it runs no agent, its `prompt` holds Jev's questions
    *  as JSON, and its `agent` is the provider `jev`. Missing from ordinary loops and older websites. */
   jev_action?: string | null;
@@ -288,7 +364,7 @@ export interface CloudLoopRun {
   actions: string[] | null;
 }
 /** `harness` is Core's harness name or the app's provider ID; only fresh-thread loops pick an agent. */
-export type CloudAutomationFields = { name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null };
+export type CloudAutomationFields = { name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; allow_mac?: boolean; jev_action?: string; environment_id?: string | null; if_changed?: string | boolean | null; backoff?: boolean | number | null; max_interval?: string | number | null };
 /** Webhook events the website holds for one Local webhook loop on this Mac (ADR 0262). Ack the batch once its run starts. */
 export interface CloudHookBatch {
   local: string;
@@ -471,6 +547,18 @@ export interface CloudroomArea {
   gpu(input: { argv: string[]; thread?: string }): Promise<unknown>;
   /** Cloudroom Agent (docs/scopes/cloudroom-agent.md): a token from `/api/desktop/inference` that can only buy inference. */
   inference(): Promise<unknown>;
+  /** Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time confirmation, and scoped token from `/api/desktop/uncensored`. */
+  uncensored(input?: { action?: "status" | "accept" | "refresh" }): Promise<CloudroomUncensoredStatus>;
+  /** Local inference engines, installed models, RAM-matched starter catalog, and active download state. */
+  localModels(signal?: AbortSignal): Promise<LocalModelsSnapshot>;
+  /** Starts downloading a starter model (via Ollama, LM Studio, or managed llama.cpp). */
+  downloadLocalModel(input: { modelId: string; engine?: DownloadableLocalEngineId }): Promise<LocalModelDownloadSnapshot>;
+  /** Cancels any active local model download. */
+  cancelLocalModelDownload(): Promise<LocalModelDownloadSnapshot>;
+  /** Clears a finished or failed download state back to idle. */
+  ackLocalModelDownload(): Promise<LocalModelDownloadSnapshot>;
+  /** Starts an installed local inference engine (Ollama, LM Studio, or llama.cpp). */
+  startLocalEngine(engine: DownloadableLocalEngineId): Promise<LocalModelsSnapshot>;
   setAutoDelete(days: AutoDeleteDays): Promise<AutoDeleteSetting>;
   threadAccess(signal?: AbortSignal): Promise<{ level: ThreadAccessLevel }>;
   setThreadAccess(level: ThreadAccessLevel): Promise<{ level: ThreadAccessLevel }>;
@@ -558,6 +646,55 @@ export interface CloudroomArea {
   connectAccount(): Promise<{ accountId: string | null; blocked?: string }>;
   /** Registers this Mac with Cloudroom Connect on cloudroom.run and returns its tunnel credential. */
   connectRegister(): Promise<CloudroomConnectRegistration>;
+  /** Exports a secret-free JSON snapshot of this Cloudroom setup. */
+  setupExport(): Promise<Record<string, unknown>>;
+  /** Creates, updates, checks, or revokes this account's hosted setup share link. */
+  setupShare(input: { action: "save" | "get" | "stop"; rotate?: boolean }): Promise<{ share: SetupShareLink | null }>;
+  /** Summarizes what applying a setup bundle would change, without modifying anything. */
+  setupPreview(input: { bundle: Record<string, unknown>; author?: string | null; source?: string }): Promise<SetupApplySummary>;
+  /** Applies a setup bundle after one human-click approval in the Cloudroom app. */
+  setupApply(input: { bundle: Record<string, unknown>; author?: string | null; source?: string }): Promise<SetupApplyResult>;
+}
+
+export interface SetupShareLink {
+  url: string;
+  token: string;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface SetupApplySummary {
+  author: string | null;
+  source: string | null;
+  settingsCount: number;
+  uiPreferencesCount: number;
+  keybindingsCount: number;
+  theme: string | null;
+  hasInstructions: boolean;
+  snippetsCount: number;
+  marketplaces: string[];
+  bundledPlugins: string[];
+  thirdPartyPlugins: { id: string; detail: string }[];
+  registrySkills: string[];
+  customSkills: string[];
+  cloudSetupLines: number;
+  cloudRepos: string[];
+  cloudMcp: string[];
+  threadAccess: string | null;
+  requiredEnvVars: string[];
+  providers: string[];
+}
+
+export interface SetupApplyResult {
+  applied: string[];
+  skipped: string[];
+  errors: string[];
+  checklist: {
+    providers: string[];
+    envVars: string[];
+    mcp: string[];
+    notes: string[];
+  };
 }
 
 export interface ThreadShare {
@@ -664,6 +801,12 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     director: (input) => transport.readJson(request("/director", input)),
     gpu: (input) => transport.readJson(request("/gpu", input)),
     inference: () => transport.readJson(request("/inference", {})),
+    uncensored: (input = {}) => transport.readJson(request("/uncensored", input)) as Promise<CloudroomUncensoredStatus>,
+    localModels: (signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models`, { signal })) as Promise<LocalModelsSnapshot>,
+    downloadLocalModel: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "download", ...input }) })) as Promise<LocalModelDownloadSnapshot>,
+    cancelLocalModelDownload: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "cancel" }) })) as Promise<LocalModelDownloadSnapshot>,
+    ackLocalModelDownload: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "ack" }) })) as Promise<LocalModelDownloadSnapshot>,
+    startLocalEngine: (engine) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start", engine }) })) as Promise<LocalModelsSnapshot>,
     setAutoDelete: (days) => transport.readJson(request("/auto-delete", { days })) as Promise<AutoDeleteSetting>,
     threadAccess: (signal) => transport.readJson(request("/thread-access", undefined, signal)) as Promise<{ level: ThreadAccessLevel }>,
     setThreadAccess: (level) => transport.readJson(request("/thread-access", { level })) as Promise<{ level: ThreadAccessLevel }>,
@@ -708,5 +851,9 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     retryStart: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/retry-start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     retryHermes: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/retry-hermes`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     clearDisk: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/clear-disk`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<{ freedBytes: number }>,
+    setupExport: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/export`)) as Promise<Record<string, unknown>>,
+    setupShare: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<{ share: SetupShareLink | null }>,
+    setupPreview: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/preview`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<SetupApplySummary>,
+    setupApply: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/apply`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<SetupApplyResult>,
   };
 }

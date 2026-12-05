@@ -99,9 +99,9 @@ function Meter({ label, usedPercent, resetsAt, checkedAt }: Limit) {
       title={old ? (checkedAt ? `Last checked ${span(Date.now() - checkedAt)} ago` : "Last known usage") : undefined}
     >
       <span>{windowLabel(label)}</span>
-      <span className="h-[3px] overflow-hidden rounded-full bg-border">
+      <span className="h-[3px] overflow-hidden rounded-full bg-foreground/[0.12]">
         <span
-          className={cn("block h-full", hot ? "bg-warning-text" : "bg-muted-foreground")}
+          className={cn("block h-full rounded-full", hot ? "bg-warning-text" : "bg-muted-foreground")}
           style={{ width: `${Math.min(100, used)}%` }}
         />
       </span>
@@ -240,8 +240,8 @@ function AccountRow({
       }}
       onClick={pick}
       className={cn(
-        "group/account flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5 pl-3.5 pr-2 text-sm transition-colors",
-        pickable && "cursor-pointer hover:bg-surface-recessed",
+        "group/account flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5 pl-3.5 pr-2 text-sm transition-colors duration-200",
+        pickable && "cursor-pointer hover:bg-foreground/[0.055]",
       )}
     >
       <button
@@ -260,12 +260,17 @@ function AccountRow({
         ) : (
           <span
             className={cn(
-              "grid size-4 place-items-center rounded-full border-[1.5px] transition-colors",
+              "grid size-4 place-items-center rounded-full border-[1.5px] transition-colors duration-200",
               marked ? "border-foreground" : "border-subtle-foreground/60",
               pickable && "group-hover/account:border-foreground",
             )}
           >
-            {marked ? <span className="size-2 rounded-full bg-foreground" /> : null}
+            {marked ? (
+              <span className="size-2 rounded-full bg-foreground" />
+            ) : pickable ? (
+              // On hover a faint dot previews the pick.
+              <span className="size-1.5 scale-0 rounded-full bg-foreground/35 opacity-0 transition duration-200 ease-out group-hover/account:scale-100 group-hover/account:opacity-100" />
+            ) : null}
           </span>
         )}
       </button>
@@ -385,7 +390,7 @@ function AccountRow({
           <Button
             variant="ghost"
             size="icon"
-            className="size-7 shrink-0 text-muted-foreground"
+            className="size-7 shrink-0 text-muted-foreground opacity-50 transition-opacity duration-200 focus-visible:opacity-100 group-hover/account:opacity-100 data-[state=open]:opacity-100"
             aria-label="Account actions"
           >
             <Icon name="MoreHorizontal" />
@@ -670,7 +675,7 @@ function CodeRow({ rpc, mac, close }: { rpc: Rpc; mac?: boolean; close: () => vo
       cancelled = true;
       if (started) void rpc.call("antigravity.cancel", { sessionId: started });
     };
-  }, [rpc, attempt]);
+  }, [rpc, mac, attempt]);
   const retry = () => {
     setSession(null);
     setCode("");
@@ -730,9 +735,9 @@ function CodeRow({ rpc, mac, close }: { rpc: Rpc; mac?: boolean; close: () => vo
           <span className="text-destructive-text">{error}</span>
         ) : session ? (
           <>
-            Sign in with another Google account, then paste the code here.{" "}
-            <strong className="font-semibold text-foreground">Local threads</strong> switch to it when an account
-            hits its limit.{" "}
+            {mac
+              ? `Approve this ${COMPUTER}'s Google account for Cloud, then paste the code here.`
+              : "Sign in with another Google account, then paste the code here."}{" "}
             <button
               type="button"
               onClick={() => navigate.openUrl(session.url)}
@@ -753,8 +758,6 @@ function AccountsSection({
   provider,
   name,
   hideWhenEmpty = false,
-  note,
-  onPresence,
   style,
   lifted,
   onGrab,
@@ -762,8 +765,6 @@ function AccountsSection({
   provider: Provider;
   name: string;
   hideWhenEmpty?: boolean;
-  note?: string | undefined;
-  onPresence?: ((present: boolean) => void) | undefined;
   // Dragging the grip next to the name moves the section: where it is drawn, whether it is the one held, and the grab.
   style: CSSProperties | undefined;
   lifted: boolean;
@@ -791,14 +792,12 @@ function AccountsSection({
       .then(
         (list) => {
           setAccounts(list);
-          onPresence?.(list.length > 0);
         },
         (cause: unknown) => {
           setError(errorText(cause));
-          onPresence?.(false);
         },
       );
-  }, [provider, rpc, onPresence]);
+  }, [provider, rpc]);
   useEffect(load, [load]);
   useRealtime(ACCOUNTS_CHANGED, load);
   useEffect(() => {
@@ -955,19 +954,19 @@ function AccountsSection({
         <div
           role="radiogroup"
           aria-label={`${name} accounts`}
-          className="relative overflow-hidden rounded-lg border border-border"
+          className="relative overflow-hidden rounded-xl bg-foreground/[0.04]"
         >
           {highlight ? (
             <div
               aria-hidden
-              className="pointer-events-none absolute inset-x-0 top-0 border-l-[3px] border-foreground bg-accent transition-[transform,height] duration-300 ease-out motion-reduce:transition-none"
+              className="pointer-events-none absolute inset-x-0 top-0 bg-foreground/[0.08] transition-[transform,height] duration-300 ease-out motion-reduce:transition-none"
               style={{
                 transform: `translateY(${highlight.top}px)`,
                 height: highlight.height,
               }}
             />
           ) : null}
-          <div ref={rows} className="relative divide-y divide-border">
+          <div ref={rows} className="relative divide-y divide-foreground/[0.07]">
             {accounts.map((account, index) => (
               <AccountRow
                 key={account.id}
@@ -1021,7 +1020,7 @@ function AccountsSection({
         </div>
       ) : null}
       {adding ? (
-        <div className="rounded-lg border border-dashed border-border px-3.5">
+        <div className="rounded-xl border border-dashed border-foreground/15 px-3.5">
           {provider === "acp-cursor" ? (
             <KeyRow
               rpc={rpc}
@@ -1052,9 +1051,6 @@ function AccountsSection({
             />
           )}
         </div>
-      ) : null}
-      {note ? (
-        <p className="text-xs text-subtle-foreground">{note}</p>
       ) : null}
       {error ? <p className="text-xs text-destructive-text">{error}</p> : null}
       <Dialog
@@ -1132,7 +1128,6 @@ function AccountsPage() {
     return () => window.clearInterval(timer);
   }, []);
   const [privacy, setPrivacy] = usePrivacyMode();
-  const [hasAntigravity, setHasAntigravity] = useState(false);
   // The user's own order of the harnesses, kept in the app's storage like Privacy mode.
   const [order, setOrder] = useState<string[]>(() => {
     try {
@@ -1211,18 +1206,6 @@ function AccountsPage() {
             }
             lifted={drag?.id === agent.provider}
             onGrab={(y) => grab(agent.provider, y)}
-            onPresence={
-              agent.provider === "acp-antigravity"
-                ? setHasAntigravity
-                : undefined
-            }
-            note={
-              agent.provider === "acp-antigravity"
-                ? "Added Antigravity accounts run Local threads; Cloud keeps its own Antigravity login. Grok signs in with your X subscription, so there's nothing to add for it."
-                : agent.provider === "acp-cursor" && !hasAntigravity
-                  ? "Grok signs in with your X subscription. One login covers it, so there's nothing to add here."
-                  : undefined
-            }
           />
         ))}
       </div>

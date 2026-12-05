@@ -327,6 +327,7 @@ describe("builtin plugin reconciliation", () => {
       ["provider-codex", "./icons/codex.svg"],
       ["provider-pi", "./icons/pi.svg"],
       ["provider-cloudroom-agent", "Cloud"],
+      ["provider-uncensored", "./icons/uncensored.svg"],
       ["provider-retry", "ArrowReloadHorizontal"],
       ["internet-watch", "WifiOff"],
       ["provider-usage", "ChartColumn"],

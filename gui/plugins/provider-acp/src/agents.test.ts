@@ -266,8 +266,8 @@ describe("acpProviderDeclaration", () => {
       acpInstaller: {
         scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",
         powershellUrl: "https://hermes-agent.nousresearch.com/install.ps1",
-        args: ["--non-interactive"],
-        powershellArgs: ["-NonInteractive"],
+        args: ["--non-interactive", "--skip-browser", "--skip-computer-use"],
+        powershellArgs: ["-NonInteractive", "-SkipBrowser", "-SkipComputerUse"],
       },
     });
     expect(

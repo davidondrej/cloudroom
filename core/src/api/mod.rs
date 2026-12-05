@@ -498,7 +498,34 @@ async fn observe(
         .map(|p| p.as_str())
         .unwrap_or("unmatched")
         .to_owned();
+    struct ObserveGuard {
+        diagnostics: Observability,
+        method: &'static str,
+        route: String,
+        started: Instant,
+        done: bool,
+    }
+    impl Drop for ObserveGuard {
+        fn drop(&mut self) {
+            if !self.done {
+                self.diagnostics.record(Signal::Api {
+                    method: self.method,
+                    route: std::mem::take(&mut self.route),
+                    status: 499,
+                    duration_ms: elapsed_ms(self.started),
+                });
+            }
+        }
+    }
+    let mut guard = ObserveGuard {
+        diagnostics: diagnostics.clone(),
+        method,
+        route,
+        started,
+        done: false,
+    };
     let mut response = next.run(request).await;
+    guard.done = true;
     // The hosting gateway retains idle upstream sockets. Keep SSE streams and upgraded tunnels, not completed requests.
     if matches!(version, Version::HTTP_10 | Version::HTTP_11)
         && response.status() != StatusCode::SWITCHING_PROTOCOLS
@@ -513,7 +540,7 @@ async fn observe(
     }
     let id = diagnostics.record(Signal::Api {
         method,
-        route,
+        route: std::mem::take(&mut guard.route),
         status: response.status().as_u16(),
         duration_ms: elapsed_ms(started),
     });
@@ -868,6 +895,7 @@ async fn ready(State(manager): State<Arc<Manager>>) -> impl IntoResponse {
 struct CapabilitiesQuery {
     #[serde(default = "default_true")]
     models: bool,
+    harness: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -878,7 +906,8 @@ async fn capabilities(
     State(manager): State<Arc<Manager>>,
     Query(query): Query<CapabilitiesQuery>,
 ) -> Json<Value> {
-    Json(manager.capabilities(query.models).await)
+    let filter = query.harness.as_deref().map(crate::runtime::Kind::named);
+    Json(manager.capabilities(query.models, filter).await)
 }
 
 #[derive(Deserialize)]

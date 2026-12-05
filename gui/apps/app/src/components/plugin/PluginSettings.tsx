@@ -170,14 +170,17 @@ function PluginSettingField({
         : typeof storedValue === "string"
           ? storedValue
           : "";
+    const labels = descriptor.experimental_optionLabels ?? {};
+    const optionLabel = (option: string) =>
+      Object.hasOwn(labels, option) ? labels[option] : option;
     return (
       <SettingOptionPicker
         ariaDescribedBy={ariaDescribedBy}
         ariaInvalid={ariaInvalid}
         ariaLabel={descriptor.label}
-        valueLabel={value.length > 0 ? value : "Select…"}
+        valueLabel={value.length > 0 ? optionLabel(value) : "Select…"}
         options={descriptor.options.map((option) => ({
-          label: option,
+          label: optionLabel(option),
           value: option,
         }))}
         onSelect={onChange}

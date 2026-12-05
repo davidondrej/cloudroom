@@ -17,6 +17,7 @@ import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { warmDirectorThreadAtom } from "@/lib/split-layout/atoms";
 import { isDocumentVisible } from "@/lib/document-visibility";
+import { useSlowRenderSpan } from "@/lib/perf";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { setSidebarCards } from "@cloudroom/shared-ui/lib/sidebar-cards";
@@ -53,6 +54,7 @@ import {
   useSidebarPreload,
 } from "@/hooks/useCloudThreadWake";
 import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
+import { useSetRootComposeIntent } from "@/lib/root-compose-selection";
 import { usePaneContentSplitDrag } from "./usePaneContentSplitDrag";
 import { MacAccessChip } from "./MacAccessChip";
 import { SidebarArchived } from "./SidebarArchived";
@@ -413,6 +415,7 @@ export function AppSidebar({
   settingsRoutePath,
   mobileHosted,
 }: AppSidebarProps) {
+  useSlowRenderSpan("sidebar");
   const quickCreateProject = useQuickCreateProjectController();
   const threadListReplacement = useThreadListReplacement();
   const { projectId: activeProjectId, threadId: activeThreadId } =
@@ -458,12 +461,12 @@ export function AppSidebar({
   const settingsShortcut = useAppCommandShortcut("settings.open");
   const pluginSidebarFooter = usePluginSidebarFooterDisclosure();
 
+  const setRootComposeIntent = useSetRootComposeIntent();
   const handleNewChat = useCallback(() => {
     closeOnMobile();
-    void navigate(getRootComposeRoutePath(), {
-      state: { focusPrompt: true },
-    });
-  }, [closeOnMobile, navigate]);
+    setRootComposeIntent();
+    void navigate(getRootComposeRoutePath());
+  }, [closeOnMobile, navigate, setRootComposeIntent]);
 
   const showThreadShortcuts = useCallback(() => {
     const targets = getSidebarThreadShortcutTargets(sidebarRef.current);

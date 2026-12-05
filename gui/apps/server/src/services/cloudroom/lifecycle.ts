@@ -166,7 +166,7 @@ export class CloudLifecycle {
     if (!saved.sessionId) return;
     try {
       const client = await this.rt.client(saved, false);
-      if (feature(await this.rt.capabilities(client), "cloud_threads")) await client.archiveSession(saved.sessionId, randomUUID(), archived);
+      if (feature(await this.rt.capabilities(client, undefined, { models: false }), "cloud_threads")) await client.archiveSession(saved.sessionId, randomUUID(), archived);
     } catch (error) {
       if (!(error instanceof SandboxAsleep)) this.rt.host.warn("A shared child's archive could not be saved in Cloud", error, { threadId: saved.threadId });
     }
@@ -437,7 +437,7 @@ export class CloudLifecycle {
       throw new ApiError(409, "cloudroom_update", "This Cloud thread's sandbox runs an older Cloudroom version. Side chats for this agent work after its next restart.");
     }
     const client = await this.rt.client(saved);
-    const capabilities = await this.rt.capabilities(client);
+    const capabilities = await this.rt.capabilities(client, undefined, { models: false });
     if (!capabilities.side_chat) throw new ApiError(409, "cloudroom_update", "This Cloud thread's sandbox runs an older Cloudroom version. Side chats work after its next restart.");
     const { end_sequence, before, through, last_turn_id } = await cloudForkPoint(this.rt.host.deps, source, request.sourceSeqEnd);
     const startRequestId = randomUUID();

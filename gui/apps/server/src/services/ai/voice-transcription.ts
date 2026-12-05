@@ -320,21 +320,39 @@ function isPrimaryUnconfigured(error: unknown): boolean {
   );
 }
 
-/** Surface weekly-cap and plan errors from the website instead of hiding them behind a Codex login error (ADR 20261201-000830). */
+/** The backup's real failure instead of a Codex login error (ADR 20261201-000830, #3604): the website's own 4xx
+ *  message (limits, plan, no speech, sign-in), and a retryable error for its 5xx, network failures and timeouts. */
 function userFacingBackupError(error: unknown): ApiError | null {
-  if (
-    error instanceof CloudroomError &&
-    (error.status === 403 || error.status === 429) &&
-    error.code !== "r2_upload_failed" &&
-    error.message.trim().length > 0
-  ) {
-    return new ApiError(
-      error.status,
-      error.code ?? (error.status === 429 ? "rate_limited" : "forbidden"),
-      error.message,
-      false,
-    );
+  if (error instanceof CloudroomError) {
+    // A 401 here means this computer's Cloudroom login is broken, and a 401 answer over the relay would ask the
+    // viewer to sign in to the remote Mac instead: keep the main model's error (#3604).
+    if (error.status === 401) return null;
+    if (
+      error.status !== null &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.code !== "r2_upload_failed" &&
+      error.message.trim().length > 0
+    ) {
+      return new ApiError(
+        error.status as 400,
+        error.code ??
+          (error.status === 429
+            ? "rate_limited"
+            : error.status === 403
+              ? "forbidden"
+              : "invalid_request"),
+        error.message,
+        false,
+      );
+    }
+    return buildTranscriptionUnavailableError();
   }
+  // The backup's own fetch timeouts (AbortSignal.timeout) and network failures ("fetch failed").
+  if (error instanceof DOMException && error.name === "TimeoutError") {
+    return buildTranscriptionTimeoutError();
+  }
+  if (error instanceof TypeError) return buildTranscriptionUnavailableError();
   return null;
 }
 

@@ -307,6 +307,9 @@ function readFailedMessages(storageKey: string | null): FailedPromptMessage[] {
   const cached = failedMessagesCache.get(storageKey);
   if (cached && !deniedFailedMessageScans.has(storageKey)) return cached;
   const prefix = failedMessageKey(storageKey, "");
+  const legacyKey = legacyThreadDraftKeys.get(storageKey);
+  if (legacyKey)
+    adoptLegacyFailedMessages(failedMessageKey(legacyKey, ""), prefix);
   const byKey = new Map([...unsavedFailedMessages].filter(([key]) => key.startsWith(prefix)));
   try {
     for (let index = 0; index < window.localStorage.length; index += 1) {
@@ -331,6 +334,20 @@ function readFailedMessages(storageKey: string | null): FailedPromptMessage[] {
   const result = messages.length > 0 ? messages : NO_FAILED_MESSAGES;
   failedMessagesCache.set(storageKey, result);
   return result;
+}
+
+function adoptLegacyFailedMessages(legacyPrefix: string, prefix: string): void {
+  const keys: string[] = [];
+  try {
+    for (let index = 0; index < window.localStorage.length; index += 1) {
+      const key = window.localStorage.key(index);
+      if (key?.startsWith(legacyPrefix)) keys.push(key);
+    }
+  } catch {
+    return;
+  }
+  for (const key of keys)
+    adoptLegacyValue(key, prefix + key.slice(legacyPrefix.length));
 }
 
 /** Saves (or with no message, removes) one failed message. False: storage full, kept in memory only. */
@@ -449,6 +466,24 @@ function addQuoteToPromptDraft(
   });
 }
 
+// Thread drafts were keyed by project too before #3547. Each thread's key in its current project
+// moves to the thread-only key, with its failed messages (see readFailedMessages).
+const legacyThreadDraftKeys = new Map<string, string>();
+// Old keys already checked in this window, so renders don't read storage again.
+const checkedLegacyDraftKeys = new Set<string>();
+
+/** Moves an old key's value to an empty new key. Never overwrites, so an unmoved value is never lost. */
+function adoptLegacyValue(legacyKey: string, key: string): void {
+  if (typeof window === "undefined" || pendingPromptDraftStorageKeys.has(key))
+    return;
+  try {
+    const value = window.localStorage.getItem(legacyKey);
+    if (value === null || window.localStorage.getItem(key) !== null) return;
+    window.localStorage.setItem(key, value);
+    window.localStorage.removeItem(legacyKey);
+  } catch {} // Storage denied or full: the old key stays and moves on a later read.
+}
+
 function getPromptDraftStorageKey(scope: PromptDraftScope): string {
   if (scope.kind === "automation-edit") {
     const normalizedAutomationId = normalizeStorageSegment(scope.automationId);
@@ -461,9 +496,16 @@ function getPromptDraftStorageKey(scope: PromptDraftScope): string {
     const normalizedKey = normalizeStorageSegment(scope.key);
     return `${PROMPT_DRAFT_STORAGE_PREFIX}-plugin-draft-${normalizedKey}-${PROMPT_DRAFT_STORAGE_VERSION}`;
   }
-  const normalizedProjectId = normalizeStorageSegment(scope.projectId);
+  // Thread IDs are global, so a project move keeps the draft (#3547).
   const normalizedThreadId = normalizeStorageSegment(scope.threadId);
-  return `${PROMPT_DRAFT_STORAGE_PREFIX}-${normalizedProjectId}-${normalizedThreadId}-${PROMPT_DRAFT_STORAGE_VERSION}`;
+  const storageKey = `${PROMPT_DRAFT_STORAGE_PREFIX}-thread-${normalizedThreadId}-${PROMPT_DRAFT_STORAGE_VERSION}`;
+  const legacyKey = `${PROMPT_DRAFT_STORAGE_PREFIX}-${normalizeStorageSegment(scope.projectId)}-${normalizedThreadId}-${PROMPT_DRAFT_STORAGE_VERSION}`;
+  legacyThreadDraftKeys.set(storageKey, legacyKey);
+  if (!checkedLegacyDraftKeys.has(legacyKey)) {
+    checkedLegacyDraftKeys.add(legacyKey);
+    adoptLegacyValue(legacyKey, storageKey);
+  }
+  return storageKey;
 }
 
 export function getPromptDraftAccessor(scope: PromptDraftScope): {

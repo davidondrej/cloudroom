@@ -5,7 +5,7 @@ import {
 } from "@cloudroom/config/caller-proof";
 import { createLocalCallerAuth } from "./local-caller-auth.js";
 import { randomUUID } from "node:crypto";
-import { accessSync, appendFileSync, constants as fsConstants, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { accessSync, appendFileSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { arch, homedir, release, type as osType } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -168,7 +168,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { isSessionEnding, saveCrash, startCrashReports, watchWindowCrashes } from "./desktop-crash-report.js";
+import { isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -2634,6 +2634,10 @@ async function startOwnedRuntime(
     return null;
   }
   await shellPathReady;
+  const bundledPiCandidate = app.isPackaged
+    ? join(process.resourcesPath, "app.asar.unpacked", "node_modules", "room-runtime", "server", "dist", "assets", "pi", "dist", "bundle", "cli.js")
+    : join(app.getAppPath(), ".bundled-runtimes", "pi", "dist", "bundle", "cli.js");
+  const bundledPiCli = existsSync(bundledPiCandidate) ? bundledPiCandidate : undefined;
   const roomProcess = startRoomAppProcess({
     bridgePath: args.bridgePath,
     cwd: homedir(),
@@ -2644,6 +2648,7 @@ async function startOwnedRuntime(
       [HUMAN_CLICK_PUBLIC_KEY_ENV]: humanClickSigner.publicKey,
       ROOM_DESKTOP_VERSION: process.env.ROOM_DESKTOP_VERSION,
       ROOM_DESKTOP_UPDATE_NEEDS_PASSWORD: appUpdateNeedsPassword() ? "1" : undefined,
+      ...(bundledPiCli ? { ROOM_BUNDLED_PI_CLI: bundledPiCli } : {}),
     },
     logLineLimit: PROCESS_LOG_LINE_LIMIT,
     runtime: resolveRoomAppProcessRuntime({
@@ -3615,12 +3620,13 @@ async function runDesktopApp(): Promise<void> {
     getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
     () => quitting,
   );
+  startProcessMetricsLog(writeDesktopLog);
   const browserWindowCreator: DesktopBrowserWindowCreator = {
     create(options) {
       const window = new BrowserWindow(options);
       // Install before the factory loads the first URL, so no window is ever unguarded.
       installAppWindowNavigationGuard(window.webContents);
-      watchWindowCrashes(window);
+      watchWindowCrashes(window, writeDesktopLog);
       reloadWhenRendererGone(window, {
         // Windows shutdown and sign-out skip before-quit.
         isQuitting: () => quitting || isSessionEnding(),

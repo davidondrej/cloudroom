@@ -418,6 +418,73 @@ describe("injected skill staging", () => {
     ]);
   });
 
+  it("keeps a path skill's small dependencies, drops them only from a too-big tree, and names an oversized fetched skill", async () => {
+    const dataDir = await makeTempDir();
+    const sourceRoot = await makeTempDir();
+    const smallRoot = await writeSkill({ rootPath: sourceRoot, name: "small" });
+    const bigRoot = await writeSkill({
+      rootPath: sourceRoot,
+      name: "big-deps",
+    });
+    for (const root of [smallRoot, bigRoot]) {
+      for (const dir of ["node_modules/pkg", ".git", "__pycache__"]) {
+        await mkdir(path.join(root, dir), { recursive: true });
+        await writeFile(path.join(root, dir, "file"), "x");
+      }
+    }
+    // Sparse: over the byte limit without writing 10 MB.
+    await writeFile(path.join(bigRoot, "node_modules/pkg/big.bin"), "");
+    await fs.truncate(
+      path.join(bigRoot, "node_modules/pkg/big.bin"),
+      10 * 1024 * 1024,
+    );
+    const staged = await stageInjectedSkillSources({
+      dataDir,
+      injectedSkillSources: [
+        createDataDirSource({
+          dataDir,
+          skillRootPath: smallRoot,
+          skillName: "small",
+        }),
+        createDataDirSource({
+          dataDir,
+          skillRootPath: bigRoot,
+          skillName: "big-deps",
+        }),
+      ],
+    });
+    const stagedNames = (name: string) =>
+      readdir(path.join(requireSkillRoot(staged.skillRoots).path, name)).then(
+        (names) => names.sort(),
+      );
+    await expect(stagedNames("small")).resolves.toEqual([
+      "SKILL.md",
+      "__pycache__",
+      "node_modules",
+      "references",
+    ]);
+    await expect(stagedNames("big-deps")).resolves.toEqual([
+      "SKILL.md",
+      "references",
+    ]);
+
+    const payload = createTreePayload("too-many");
+    const entries = Array.from({ length: 1_001 }, (_, index) => ({
+      path: `f${index}`,
+      mode: 0o644,
+      contentBase64: "",
+    }));
+    await expect(
+      stageInjectedSkillSources({
+        dataDir,
+        fetchSkillTree: async () => ({ ...payload, entries }),
+        injectedSkillSources: [createTreeSource("too-many", payload.treeHash)],
+      }),
+    ).rejects.toThrow(
+      "Skill too-many has 1001 files, over the 1000 file limit",
+    );
+  });
+
   it("rejects fetched tree content that does not match its declared hash", async () => {
     const dataDir = await makeTempDir();
     const payload = createTreePayload("tampered-tree");

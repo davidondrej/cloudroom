@@ -217,7 +217,7 @@ async function readNumbers(deps: AppDeps, period: string, range: Range, end: num
   const timed = minutes.reduce((sum, value) => sum + value, 0);
 
   const runs = new Map<string, number>(), seen = new Set<string>();
-  for (const row of readSkillUseRows(deps.db, range.start, end)) {
+  for (const row of await readSkillUseRows(deps.db, range.start, end)) {
     const name = skillNameFromUse(row);
     if (!name || seen.has(`${row.key}\n${name}`)) continue;
     seen.add(`${row.key}\n${name}`);

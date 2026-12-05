@@ -31,6 +31,7 @@ import {
 import { sdk } from "@/lib/sdk";
 import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
 import { formatModelLoadErrorText } from "./model-load-error-message";
+import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
 
 function shortReason(error: SystemExecutionOptionsModelLoadError | null) {
   if (error?.code === "missing_executable") return "Not installed";
@@ -94,7 +95,10 @@ export function useProviderCliFix(
   return {
     // A CLI found on disk that can't run is broken, not missing.
     broken: issue.status.executablePath !== null,
-    installing: runningJobKey === jobKey || queuedJobKeys.has(jobKey),
+    installing:
+      runningJobKey === jobKey ||
+      queuedJobKeys.has(jobKey) ||
+      issue.status.autoUpdateState === "updating",
     install: () => startInstall({ hostId, issue }),
   };
 }
@@ -140,6 +144,7 @@ export function ModelUnavailable({
   signInCommand,
   signInHint,
   onSignIn,
+  onDownloaded,
 }: {
   providerId: string;
   providerLabel: string;
@@ -152,6 +157,8 @@ export function ModelUnavailable({
   signInHint?: string;
   /** Runs `signInCommand` on the machine this route checks models on. */
   onSignIn?: () => void;
+  /** Called with the new model ID right after a local starter model finishes downloading. */
+  onDownloaded?: (modelId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const identity = {
@@ -241,6 +248,24 @@ export function ModelUnavailable({
     setSignInOpened(true);
     onSignIn?.();
   };
+
+  if (
+    isLocalCapableProvider(providerId) &&
+    !signInOpened &&
+    error?.code !== "missing_executable" &&
+    !cliFix &&
+    (needsSignIn || (!failed && !error))
+  ) {
+    return (
+      <LocalModelInstaller
+        providerId={providerId}
+        providerLabel={providerLabel}
+        {...(routing ? { routing } : {})}
+        {...(onDownloaded ? { onDownloaded } : {})}
+        {...(onSignIn ? { onSignIn: startSignIn } : {})}
+      />
+    );
+  }
 
   if (needsSignIn) {
     // A CLI that reports auth_required only needs its own login; an empty

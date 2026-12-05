@@ -193,7 +193,12 @@ export async function probePiVersion(): Promise<PiVersionProbe> {
     ({ stdout } = await execPortableFile(
       launch.command,
       [...launch.args, "--version"],
-      { timeoutMs: VERSION_PROBE_TIMEOUT_MS },
+      {
+        timeoutMs: VERSION_PROBE_TIMEOUT_MS,
+        ...(launch.envOverrides
+          ? { env: { ...process.env, ...launch.envOverrides } }
+          : {}),
+      },
     ));
   } catch (error) {
     return {
@@ -228,19 +233,28 @@ export async function getPiProviderInstallationStatus(): Promise<ProviderInstall
   const launch = resolvePiLaunch(process.env);
   const [resolvedExecutable, probe, latestVersion, npmGlobal] =
     await Promise.all([
-      resolveExecutablePath(launch.command),
+      launch.bundled
+        ? Promise.resolve(launch.args[0] ?? launch.command)
+        : resolveExecutablePath(launch.command),
       probePiVersion(),
-      piLatestVersion(),
-      probeNpmGlobalPackage(PI_NPM_PACKAGE),
+      launch.bundled ? Promise.resolve(null) : piLatestVersion(),
+      launch.bundled
+        ? Promise.resolve({ npmBin: null, npmGlobalPackageVersion: null })
+        : probeNpmGlobalPackage(PI_NPM_PACKAGE),
     ]);
   const currentVersion = probe.version;
-  const installed = resolvedExecutable !== null || currentVersion !== null;
-  const installSource = npmGlobalInstallSource({
-    installed,
-    executablePath: resolvedExecutable,
-    npmBin: npmGlobal.npmBin,
-  });
+  const installed = launch.bundled
+    ? currentVersion !== null
+    : resolvedExecutable !== null || currentVersion !== null;
+  const installSource = launch.bundled
+    ? "external"
+    : npmGlobalInstallSource({
+        installed,
+        executablePath: resolvedExecutable,
+        npmBin: npmGlobal.npmBin,
+      });
   const needsUpdate =
+    !launch.bundled &&
     installed &&
     currentVersion !== null &&
     latestVersion !== null &&
@@ -249,11 +263,13 @@ export async function getPiProviderInstallationStatus(): Promise<ProviderInstall
     installed &&
     currentVersion !== null &&
     compareVersions(currentVersion, PI_MINIMUM_SUPPORTED_VERSION) < 0;
-  const actionKind = !installed
-    ? "install"
-    : needsUpdate || versionUnsupported
-      ? "update"
-      : null;
+  const actionKind = launch.bundled
+    ? null
+    : !installed
+      ? "install"
+      : needsUpdate || versionUnsupported
+        ? "update"
+        : null;
   const installAction: ProviderInstallationStatus["installAction"] =
     actionKind === null
       ? null
@@ -353,7 +369,7 @@ const INSTALL_GUIDANCE = `Install ${PI_NPM_PACKAGE} ${PI_MINIMUM_SUPPORTED_VERSI
 
 async function probePiInstallGate(): Promise<PiInstallGate> {
   const launch = resolvePiLaunch(process.env);
-  if ((await resolveExecutablePath(launch.command)) === null) {
+  if (!launch.bundled && (await resolveExecutablePath(launch.command)) === null) {
     return {
       ok: false,
       status: "not_installed",

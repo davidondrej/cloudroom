@@ -202,7 +202,8 @@ worktree it made and removes the ones nothing is using:
   with a teardown script or with more than 200 MB of its own ignored files.
   Not on Windows, which can't see what runs in a folder. The thread shows
   "Parked"; its next message, a terminal, a fork or a Teleport brings the
-  folder back.
+  folder back. A park that failed partway is retried, but never while a turn
+  runs in the folder (#3623).
 - Deleting the last thread removes the worktree for good. The branch stays.
 - Worktrees on other machines ("Run threads here") are removed 3 days after
   their last thread is archived, without saving first.

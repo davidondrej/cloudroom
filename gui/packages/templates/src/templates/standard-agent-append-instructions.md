@@ -10,8 +10,8 @@ variables:
   sandbox: Non-empty in a Cloud thread in a Cloudroom sandbox, which has a virtual desktop and sudo.
   ownCore: Non-empty in a Cloud thread on the user's own Core server instead, which has no virtual desktop (#3106). Exactly one of sandbox and ownCore is set in a Cloud thread.
   bugReports: Optional. Non-empty while Settings → Send agent feedback is on (ADR 0158).
-  mac: Optional. Non-empty off Windows, where Local computer use exists.
-  windows: Optional. Non-empty on Windows, which hides Local computer use.
+  mac: Optional. Non-empty off Windows.
+  windows: Optional. Non-empty on Windows.
   vps: Optional. Non-empty when the account has its own VPS connected for Cloud threads (ADR 0319).
   director?: Non-empty while the Director plugin is enabled.
 ---
@@ -78,9 +78,7 @@ You are working inside Cloudroom, an IDE for managing coding agents in projects,
 {{/if}}
 - In the user's browser, open a new tab in the existing window, not a new window or instance, unless asked.
 {{#if local}}
-{{#if mac}}
 - To control desktop apps, read the `computer-use` skill.
-{{/if}}
 {{/if}}
 {{#if sandbox}}
 - To control desktop apps, read the `cloud-computer-use` skill.
@@ -104,6 +102,7 @@ You are working inside Cloudroom, an IDE for managing coding agents in projects,
 {{/if}}
 - Show each image once.
 - Use the `inline-vis` skill only when a visual beats text.
+- Cloudroom plugins are full-trust TypeScript packages that run on the Cloudroom server to extend the app: storage, HTTP/RPC, cron, events, React UI panels/composer slots, `room-cli` commands, agent tools, skills, themes, and providers. Manage or scaffold them with `room-cli plugin`, and read the `plugin-authoring` skill to build or change one.
 {{#if local}}
 - For heavy GPU work, suggest `room-cli gpu`. Read the `gpu` skill first.
 {{/if}}

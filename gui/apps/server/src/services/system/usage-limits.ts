@@ -4,21 +4,25 @@ import type {
   ProviderUsageResponse,
 } from "@cloudroom/host-daemon-contract";
 import type { SystemUsageLimitsQuery } from "@cloudroom/server-contract";
+import { z } from "zod";
 import type { AppDeps } from "../../types.js";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { cloudClaudeLoginEnvironment } from "../hosts/host-environment.js";
 import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
 import {
   assertUsableHostId,
+  readPrimaryHostIdFromDataDir,
   requirePrimaryHostId,
 } from "../hosts/primary-host.js";
 import { resolvePluginProviderEnvHealth } from "../plugins/plugin-agent-contributions.js";
+import type { PluginService } from "../plugins/plugin-service.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 
 export async function getProviderUsageLimits(
   deps: AppDeps,
   query: SystemUsageLimitsQuery,
+  plugins?: PluginService,
 ): Promise<ProviderUsageResponse> {
   const hostId = query.hostId ?? requirePrimaryHostId(deps);
   assertUsableHostId(deps, { hostId });
@@ -38,6 +42,14 @@ export async function getProviderUsageLimits(
       if (!provider.maintenance.usage) return null;
       const bridgeLaunch = resolveBridgeLaunchForProviderId(deps, provider.id);
       if (bridgeLaunch === null) return null;
+      const saved =
+        provider.id === "claude-code" &&
+        plugins !== undefined &&
+        hostId ===
+          readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir })
+          ? await savedClaudeAccountUsage(plugins).catch(() => null)
+          : null;
+      if (saved !== null) return [provider.id, saved];
       try {
         const result = await callHostRetryableOnlineRpc(deps, {
           hostId,
@@ -90,6 +102,90 @@ export async function getProviderUsageLimits(
   return Object.fromEntries(
     entries.filter((entry): entry is [string, ProviderUsage] => entry !== null),
   );
+}
+
+const savedAccountsSchema = z.array(
+  z.object({
+    id: z.string(),
+    email: z.string().nullable(),
+    plan: z.string().nullable(),
+    inUse: z.boolean(),
+    limitedUntil: z.number().nullable(),
+    error: z.string().nullable(),
+    credits: z.object({ detail: z.string().nullable() }).nullable(),
+    windows: z.array(
+      z.object({
+        label: z.string(),
+        usedPercent: z.number(),
+        resetsAt: z.number().nullable(),
+        model: z.string().nullish(),
+      }),
+    ),
+    // A Local turn on it would fail at once. `signedOut` alone can be a rejected one-year token whose full login works.
+    localSignedOut: z.boolean(),
+  }),
+);
+
+/** A saved Claude account in use (Accounts plugin) runs this computer's Claude turns, so its usage wins over the CLI's
+ *  own login (#3558). Reads the plugin's cached usage: no extra /api/oauth/usage call. Other machines stay on their own
+ *  login here, since the usage box reads it through this route as that machine's row. Same mapping as provider-usage. */
+async function savedClaudeAccountUsage(
+  plugins: PluginService,
+): Promise<ProviderUsage | null> {
+  const plugin = plugins
+    .list()
+    .find((entry) => entry.source === "builtin:accounts");
+  const handler = plugin
+    ? plugins.getRpcHandler(plugin.id, "accounts.list")
+    : null;
+  if (!plugin || handler?.outcome !== "found") return null;
+  const result = await plugins.invokeRpcHandler(
+    plugin.id,
+    "accounts.list",
+    handler.value,
+    { provider: "claude-code" },
+    { kind: "client" },
+  );
+  const accounts = result.ok
+    ? savedAccountsSchema.safeParse(result.result)
+    : null;
+  const account = accounts?.success
+    ? accounts.data.find((entry) => entry.inUse && entry.id !== "local")
+    : undefined;
+  if (account === undefined) return null;
+  if (account.localSignedOut) return { status: "expired" };
+  const known = {
+    accountEmail: account.email,
+    planLabel: account.plan || null,
+  };
+  const windows = account.windows.map((window) => ({
+    label: window.label,
+    usedPercent: window.usedPercent,
+    resetsAt:
+      window.resetsAt === null ? null : new Date(window.resetsAt).toISOString(),
+    ...(window.model ? { model: window.model } : {}),
+  }));
+  // A rejection none of the read windows shows yet still means the limit is hit.
+  if (
+    account.limitedUntil !== null &&
+    account.limitedUntil > Date.now() &&
+    !windows.some((window) => Math.round(window.usedPercent) >= 100)
+  )
+    windows.push({
+      label: "Limit hit",
+      usedPercent: 100,
+      resetsAt: new Date(account.limitedUntil).toISOString(),
+    });
+  if (!windows.length && account.error)
+    return { status: "error", message: account.error, ...known };
+  return {
+    status: "ok",
+    ...known,
+    windows,
+    credits: account.credits
+      ? { detail: account.credits.detail || null }
+      : null,
+  };
 }
 
 const LIMITS = "anthropic-ratelimit-unified";

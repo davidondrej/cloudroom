@@ -30,6 +30,7 @@ import { z } from "zod";
 import { hostContract, type AppIdentity, type HostStatus } from "./contract.js";
 import { inspectBrowserControl, openBrowserInspectPage } from "./browser-control.js";
 import { DRIVER, SESSION_TOOLS, assetFor, withoutFilteredSince } from "./driver.js";
+import { createWindowsHostEntry } from "./host-windows.js";
 
 const run = promisify(execFile);
 const IDLE_STOP_MS = 2 * 60_000;
@@ -1263,4 +1264,6 @@ export function createHostEntry() {
   });
 }
 
-export default createHostEntry();
+export default process.platform === "win32"
+  ? createWindowsHostEntry({ saveImages, pruneOldVersions })
+  : createHostEntry();

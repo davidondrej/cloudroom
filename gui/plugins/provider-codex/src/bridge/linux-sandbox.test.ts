@@ -17,4 +17,18 @@ describe("codexLinuxThreadStartError", () => {
       codexLinuxThreadStartError("error creating thread: model not found"),
     ).toBeNull();
   });
+
+  it.each([
+    "bwrap: No permissions to create new namespace, likely because the kernel does not allow non-privileged user namespaces.",
+    "bwrap: Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)",
+  ])(
+    "matches bwrap's own wording when user namespaces are off (#3622): %s",
+    (bwrap) => {
+      const guidance = codexLinuxThreadStartError(
+        `error creating thread: failed to load AGENTS.md instructions for environment \`local\`: fs sandbox helper failed with status exit status: 1: ${bwrap}`,
+      );
+      expect(guidance).toContain("switch this thread to Full access");
+      expect(guidance).toContain(bwrap);
+    },
+  );
 });

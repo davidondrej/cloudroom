@@ -45,7 +45,10 @@ import {
   getRootComposeRoutePath,
   getThreadRoutePath,
 } from "@/lib/route-paths";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import {
+  useSetRootComposeIntent,
+  useSetRootComposeProjectId,
+} from "@/lib/root-compose-selection";
 import { requestSidebarProjectRevealAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
 import { pluginListQueryOptions } from "@/hooks/queries/plugin-settings-queries";
 import {
@@ -114,6 +117,7 @@ export interface CommandPaletteProps {
 export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
   const navigate = useNavigate();
   const setRootComposeProjectId = useSetRootComposeProjectId();
+  const setRootComposeIntent = useSetRootComposeIntent();
   const requestSidebarProjectReveal = useSetAtom(
     requestSidebarProjectRevealAtom,
   );
@@ -352,10 +356,9 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
           // Open the composer directly. The legacy /projects/:id route
           // redirects and flashes a loading frame first.
           setRootComposeProjectId(item.projectId);
+          setRootComposeIntent();
           requestSidebarProjectReveal(item.projectId);
-          void navigate(getRootComposeRoutePath(), {
-            state: { focusPrompt: true },
-          });
+          void navigate(getRootComposeRoutePath());
           return;
         }
         void navigate(
@@ -375,7 +378,12 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
       };
       setOpen(false);
     },
-    [navigate, requestSidebarProjectReveal, setRootComposeProjectId],
+    [
+      navigate,
+      requestSidebarProjectReveal,
+      setRootComposeIntent,
+      setRootComposeProjectId,
+    ],
   );
 
   const handleAfterCloseAutoFocus = useCallback(() => {

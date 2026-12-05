@@ -14,10 +14,11 @@ afterEach(() => {
 });
 
 describe("CloudRestoreNotice", () => {
-  it("shows immediately on click when restoring and steps Load files -> Start agent -> Ready without typing", () => {
+  it("shows immediately on click when restoring and steps Wake cloud -> Load files -> Start agent -> Ready without typing", () => {
     const { rerender } = render(
       <CloudRestoreNotice restore={running(48)} awake={false} waking={false} agentStarting={false} waitingForSend={false} />,
     );
+    expect(screen.getByRole("status").textContent).toContain("Wake cloud");
     expect(screen.getByRole("status").textContent).toContain("48%");
     rerender(
       <CloudRestoreNotice restore={null} awake={true} waking={false} agentStarting={true} waitingForSend={false} />,
@@ -31,21 +32,22 @@ describe("CloudRestoreNotice", () => {
     expect(screen.queryByRole("status")).toBeNull();
   });
 
-  it("stays hidden on fast warm wakes (< 3s) and shows after 3s on slow click wakes", () => {
+  it("stays hidden on fast warm wakes (< 3s) and shows Wake cloud after 3s on slow click wakes", () => {
     const { rerender } = render(
       <CloudRestoreNotice restore={null} awake={false} waking={true} agentStarting={false} waitingForSend={false} />,
     );
     act(() => { vi.advanceTimersByTime(2_900); });
     expect(screen.queryByRole("status")).toBeNull();
     act(() => { vi.advanceTimersByTime(100); });
-    expect(screen.getByRole("status").textContent).toContain("Load files");
+    expect(screen.getByRole("status").textContent).toContain("Wake cloud");
+    expect(document.querySelector(".animate-shine")?.textContent).toBe("Wake cloud");
     rerender(
       <CloudRestoreNotice restore={null} awake={true} waking={false} agentStarting={false} waitingForSend={false} />,
     );
     expect(screen.getByRole("status").textContent).toContain("Ready");
   });
 
-  it("steps Load files -> Start agent -> Ready (1.2s) for a sent message", () => {
+  it("steps Wake cloud -> Load files -> Start agent -> Ready (1.2s) for a sent message", () => {
     const { rerender } = render(
       <CloudRestoreNotice restore={queued(3)} awake={false} waking={false} agentStarting={true} waitingForSend={true} />,
     );
@@ -55,13 +57,14 @@ describe("CloudRestoreNotice", () => {
       <CloudRestoreNotice restore={running(64)} awake={false} waking={false} agentStarting={true} waitingForSend={true} />,
     );
     expect(screen.getByRole("status").textContent).toContain("64%");
-    expect((document.querySelector(".bg-primary") as HTMLElement | null)?.style.width).toBe("64%");
+    expect(document.querySelector(".animate-shine")?.textContent).toBe("Load files");
+    expect(document.querySelector(".bg-primary")).toBeNull();
 
-    // Sandbox wakes while prompt is still being delivered -> Step 2 (Start agent).
+    // Sandbox wakes while prompt is still being delivered -> Step 3 (Start agent).
     rerender(
       <CloudRestoreNotice restore={null} awake={true} waking={false} agentStarting={true} waitingForSend={true} />,
     );
-    expect(screen.getByRole("status").textContent).toContain("Start agent");
+    expect(document.querySelector(".animate-shine")?.textContent).toBe("Start agent");
     expect(screen.getByRole("status").textContent).not.toContain("64%");
 
     // Prompt accepted -> Ready flash for 1.2s, then gone.

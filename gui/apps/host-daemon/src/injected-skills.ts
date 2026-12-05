@@ -5,8 +5,14 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveUserSkillsRootPath } from "@cloudroom/config/skill-storage-paths";
 import type { AgentRuntimeSkillRoot } from "@cloudroom/agent-runtime";
-import type { HostDaemonInjectedSkillSource } from "@cloudroom/host-daemon-contract";
-import type { HostDaemonSkillTree } from "@cloudroom/host-daemon-contract";
+import {
+  isSkippedSkillTreeEntry,
+  SKILL_TREE_MAX_BYTES as MAX_STAGED_SKILL_BYTES,
+  SKILL_TREE_MAX_DEPTH as MAX_STAGED_SKILL_DEPTH,
+  SKILL_TREE_MAX_FILES as MAX_STAGED_SKILL_FILES,
+  type HostDaemonInjectedSkillSource,
+  type HostDaemonSkillTree,
+} from "@cloudroom/host-daemon-contract";
 import { isPathWithinDirectory } from "@cloudroom/process-utils";
 import { SKILL_FILE_NAME } from "./command-discovery.js";
 import { isFsErrorWithCode } from "./fs-errors.js";
@@ -27,9 +33,6 @@ const PUBLISH_RENAME_ATTEMPTS = 5;
 const PUBLISH_RENAME_RETRY_DELAY_MS = 50;
 const STALE_TEMP_STAGING_DIR_AGE_MS = 60 * 60 * 1000;
 const SKILL_NAME_PATTERN = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u;
-const MAX_STAGED_SKILL_FILES = 1_000;
-const MAX_STAGED_SKILL_BYTES = 10 * 1024 * 1024;
-const MAX_STAGED_SKILL_DEPTH = 24;
 export const EMPTY_SKILL_CATALOG_HASH = createHash("sha256")
   .update("room-global-skills-v1-empty")
   .digest("hex");
@@ -106,6 +109,7 @@ interface WalkSkillTreeArgs {
   depth: number;
   readFiles: boolean;
   rootPath: string;
+  skipDependencies: boolean;
   state: SkillTreeCollectionState;
 }
 
@@ -288,6 +292,11 @@ async function walkSkillTree(args: WalkSkillTreeArgs): Promise<void> {
   ).sort(sortDirentsByName);
 
   for (const entry of entries) {
+    if (
+      isSkippedSkillTreeEntry(entry.name, entry.isFile(), args.skipDependencies)
+    ) {
+      continue;
+    }
     const sourcePath = path.join(args.currentPath, entry.name);
     if (!isPathWithinDirectory(args.rootPath, sourcePath)) {
       throw new Error(`Skill tree entry escapes source root: ${sourcePath}`);
@@ -302,11 +311,9 @@ async function walkSkillTree(args: WalkSkillTreeArgs): Promise<void> {
     if (entryStat.isDirectory()) {
       args.state.directories.push({ relativePath });
       await walkSkillTree({
+        ...args,
         currentPath: sourcePath,
         depth: args.depth + 1,
-        readFiles: args.readFiles,
-        rootPath: args.rootPath,
-        state: args.state,
       });
       continue;
     }
@@ -367,22 +374,27 @@ async function collectSkillDirectory(
     );
   }
 
-  const state: SkillTreeCollectionState = {
-    changedAtMs: 0,
-    directories: [],
-    fileStats: [],
-    files: [],
-    totalBytes: 0,
+  // The whole tree if it fits, else the tree without dependency and cache
+  // folders, the same rule as the server's walkSkillTreeFiles (#3652).
+  const walk = async (skipDependencies: boolean) => {
+    const state: SkillTreeCollectionState = {
+      changedAtMs: 0,
+      directories: [],
+      fileStats: [],
+      files: [],
+      totalBytes: 0,
+    };
+    await walkSkillTree({
+      currentPath: args.sourceRootPath,
+      depth: 0,
+      readFiles: args.readFiles ?? true,
+      rootPath: args.sourceRootPath,
+      skipDependencies,
+      state,
+    });
+    return state;
   };
-  await walkSkillTree({
-    currentPath: args.sourceRootPath,
-    depth: 0,
-    readFiles: args.readFiles ?? true,
-    rootPath: args.sourceRootPath,
-    state,
-  });
-
-  return state;
+  return walk(false).catch(() => walk(true));
 }
 
 async function collectSkillTree(
@@ -725,7 +737,15 @@ function decodeTreeEntryContent(
   return bytes;
 }
 
-function validatedTreeEntries(tree: HostDaemonSkillTree): CollectedSkillFile[] {
+function validatedTreeEntries(
+  tree: HostDaemonSkillTree,
+  name: string,
+): CollectedSkillFile[] {
+  if (tree.entries.length > MAX_STAGED_SKILL_FILES) {
+    throw new Error(
+      `Skill ${name} has ${tree.entries.length} files, over the ${MAX_STAGED_SKILL_FILES} file limit`,
+    );
+  }
   const files: CollectedSkillFile[] = [];
   const paths = new Set<string>();
   let totalBytes = 0;
@@ -745,14 +765,9 @@ function validatedTreeEntries(tree: HostDaemonSkillTree): CollectedSkillFile[] {
     paths.add(entry.path);
     const bytes = decodeTreeEntryContent(entry.contentBase64, entry.path);
     totalBytes += bytes.length;
-    if (files.length + 1 > MAX_STAGED_SKILL_FILES) {
-      throw new Error(
-        `Skill tree exceeds max file count ${MAX_STAGED_SKILL_FILES}`,
-      );
-    }
     if (totalBytes > MAX_STAGED_SKILL_BYTES) {
       throw new Error(
-        `Skill tree exceeds max byte count ${MAX_STAGED_SKILL_BYTES}`,
+        `Skill ${name} has at least ${totalBytes} bytes, over the ${MAX_STAGED_SKILL_BYTES} byte limit`,
       );
     }
     files.push({ bytes, mode: entry.mode, relativePath: entry.path });
@@ -872,6 +887,7 @@ async function gcSkillStore(dataDir: string): Promise<void> {
 
 async function writeFetchedTreeToStore(args: {
   dataDir: string;
+  name: string;
   tree: HostDaemonSkillTree;
   treeHash: string;
 }): Promise<string> {
@@ -880,7 +896,7 @@ async function writeFetchedTreeToStore(args: {
       `Fetched skill tree hash mismatch: expected ${args.treeHash}, received ${args.tree.treeHash}`,
     );
   }
-  const files = validatedTreeEntries(args.tree);
+  const files = validatedTreeEntries(args.tree, args.name);
   const actualHash = hashStoredTreeFiles(files);
   if (actualHash !== args.treeHash) {
     throw new Error(
@@ -927,6 +943,7 @@ async function writeFetchedTreeToStore(args: {
 export async function ensureStoredSkillTree(args: {
   dataDir: string;
   fetchSkillTree: FetchSkillTree;
+  name: string;
   treeHash: string;
 }): Promise<string> {
   const key = `${args.dataDir}\0${args.treeHash}`;
@@ -949,6 +966,7 @@ export async function ensureStoredSkillTree(args: {
     }
     return writeFetchedTreeToStore({
       dataDir: args.dataDir,
+      name: args.name,
       tree: await args.fetchSkillTree(args.treeHash),
       treeHash: args.treeHash,
     });
@@ -1005,6 +1023,7 @@ export async function stageInjectedSkillSources(
           const sourceRootPath = await ensureStoredSkillTree({
             dataDir: args.dataDir,
             fetchSkillTree: args.fetchSkillTree,
+            name: source.name,
             treeHash: source.treeHash,
           });
           const skillFilePath = path.resolve(sourceRootPath, source.entryPath);

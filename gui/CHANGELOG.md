@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 189
+
+Pi and Hermes run local models (2026-12-05)
+
+### Changes
+
+- Pi and Hermes can run models on your own computer, with one-click downloads, and Pi now comes built in.
+- A new Uncensored agent joins the agent picker.
+- New thread opens almost instantly, and switching agents in a Cloud thread no longer times out.
+- The Director keeps its Learning or Autonomous mode when you change its model or ping timer.
+- Security fixes.
+
 ## 188
 
 Clear Cloud chats in place (2026-12-05)

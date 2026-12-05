@@ -880,6 +880,38 @@ export const hostDaemonSkillTreeSchema = z
   .strict();
 export type HostDaemonSkillTree = z.infer<typeof hostDaemonSkillTreeSchema>;
 
+// The host daemon stages a skill tree only within these limits. The server
+// skips a bigger skill with a warning, so it can't fail every turn (#3652).
+export const SKILL_TREE_MAX_FILES = 1_000;
+export const SKILL_TREE_MAX_BYTES = 10 * 1024 * 1024;
+export const SKILL_TREE_MAX_DEPTH = 24;
+// Version-control folders never go into a skill tree (#723). Dependency and
+// cache folders (as Cloud's config.tgz skips them, sandboxes.ts) are left out
+// only when the whole tree is rejected, so a skill's own small node_modules
+// still works (#3652).
+const SKIPPED_SKILL_TREE_DEPENDENCY_DIRS = new Set([
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".tox",
+  ".next",
+  ".turbo",
+]);
+export const isSkippedSkillTreeEntry = (
+  name: string,
+  isFile: boolean,
+  skipDependencies: boolean,
+) =>
+  name === ".git" ||
+  (!isFile && (name === ".hg" || name === ".svn")) ||
+  (skipDependencies &&
+    (name === "node_modules" ||
+      name === ".DS_Store" ||
+      (!isFile && SKIPPED_SKILL_TREE_DEPENDENCY_DIRS.has(name))));
+
 export type HostDaemonInternalSchema = {
   "/skills/tree/:hash": {
     $get: Endpoint<Record<never, never>, HostDaemonSkillTree, 200>;

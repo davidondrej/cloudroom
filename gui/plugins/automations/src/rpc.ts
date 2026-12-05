@@ -27,6 +27,7 @@ import type { TrackScan } from "./rpc-types.js";
 import { cloudLoopUsage, localLoopUsage, templateUsage } from "./usage.js";
 import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsInputSchema, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
 import { agentSessions, agentSessionsSchema } from "./agent-sessions.js";
+import { cheapScanPlanSchema, readCheapScanPlan } from "./scan-plan.js";
 import {
   forgetCloud,
   loopThreads,
@@ -197,7 +198,13 @@ export const automationRpcContract = defineRpcContract({
   },
   scans_state: {
     input: z.null(),
-    output: z.object({ workflow: scanStateSchema, cyber: scanStateSchema }).strict(),
+    output: z
+      .object({
+        workflow: scanStateSchema,
+        cyber: scanStateSchema,
+        cheapPlan: cheapScanPlanSchema.nullable().optional(),
+      })
+      .strict(),
   },
   scans_card: {
     input: z.null(),
@@ -209,7 +216,8 @@ export const automationRpcContract = defineRpcContract({
   plan_loops_event: { input: planLoopsEventInputSchema, output: z.null() },
 });
 
-type Sdk = Pick<RoomPluginApi["sdk"], "cloudroom" | "system" | "threads">;
+type Sdk = Pick<RoomPluginApi["sdk"], "cloudroom" | "system" | "threads"> &
+  Partial<Pick<RoomPluginApi["sdk"], "plugins">>;
 type Cloud = Sdk["cloudroom"];
 type CloudAutomation = NonNullable<
   Awaited<ReturnType<Cloud["automations"]>>["automation"]
@@ -411,9 +419,10 @@ export function createRpcHandlers(
     },
     async scans_state() {
       const none = { thread: null, running: false, used: false };
-      if (!sdk || !scans) return { workflow: none, cyber: none };
+      if (!sdk || !scans) return { workflow: none, cyber: none, cheapPlan: null };
       const [workflow, cyber] = await Promise.all([scanState(sdk, scans.kv, "workflow"), scanState(sdk, scans.kv, "cyber")]);
-      return { workflow, cyber };
+      const cheapPlan = workflow.running && cyber.running ? null : await readCheapScanPlan(sdk).catch(() => null);
+      return { workflow, cyber, cheapPlan };
     },
     async scans_start(input: z.output<typeof scanStartInputSchema>) {
       if (!sdk) throw new Error("Scans are unavailable.");

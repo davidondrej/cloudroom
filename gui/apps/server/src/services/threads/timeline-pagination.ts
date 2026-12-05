@@ -57,6 +57,7 @@ function isTimelineSegmentAnchorRow(
 function buildTimelineLogicalSegment(
   anchorRow: TimelineRow | null,
   rows: TimelineRow[],
+  anchorSeq: number | null = null,
 ): TimelineLogicalSegment {
   const cursorRow = anchorRow ?? rows[0];
   if (!cursorRow) {
@@ -65,22 +66,80 @@ function buildTimelineLogicalSegment(
 
   return {
     cursor: {
-      anchorSeq: cursorRow.sourceSeqStart,
+      anchorSeq: anchorSeq ?? cursorRow.sourceSeqStart,
       anchorId: cursorRow.id,
     },
     rows,
   };
 }
 
+/**
+ * An agent-only prompt (harness-switch resend) can start the window in SQL but
+ * renders no row. Its turn's first row stands in for it, so rows from before
+ * the window can't swallow the page (#3624).
+ */
+function findHiddenWindowAnchorRow(
+  rows: readonly TimelineRow[],
+  contextBoundarySeq: number | null,
+  windowStartSeq: number,
+): TimelineRow | undefined {
+  if (
+    rows.some(
+      (row) =>
+        row.sourceSeqStart === windowStartSeq &&
+        isTimelineSegmentAnchorRow(row, contextBoundarySeq),
+    )
+  ) {
+    return undefined;
+  }
+  // Prefer a turn that began after the prompt; an earlier turn's late rows stay with it.
+  // Thread-level rows (no turn id) belong to no earlier turn and must stay on this page.
+  const earlierTurnIds = new Set<string | null>(
+    rows.flatMap((row) =>
+      row.sourceSeqStart < windowStartSeq && row.turnId !== null
+        ? [row.turnId]
+        : [],
+    ),
+  );
+  const row =
+    rows.find(
+      (row) =>
+        row.sourceSeqStart >= windowStartSeq && !earlierTurnIds.has(row.turnId),
+    ) ?? rows.find((row) => row.sourceSeqStart >= windowStartSeq);
+  return row && !isTimelineSegmentAnchorRow(row, contextBoundarySeq)
+    ? row
+    : undefined;
+}
+
 function buildTimelineLogicalSegments(
   rows: readonly TimelineRow[],
   contextBoundarySeq: number | null,
+  hiddenAnchorSeq: number | null,
 ): TimelineLogicalSegment[] {
+  const hiddenAnchorRow =
+    hiddenAnchorSeq === null
+      ? undefined
+      : findHiddenWindowAnchorRow(rows, contextBoundarySeq, hiddenAnchorSeq);
   const segments: TimelineLogicalSegment[] = [];
   let currentRows: TimelineRow[] = [];
   let anchorRow: TimelineRow | null = null;
+  const pushSegment = (): void => {
+    segments.push(
+      buildTimelineLogicalSegment(
+        anchorRow,
+        currentRows,
+        anchorRow === hiddenAnchorRow ? hiddenAnchorSeq : null,
+      ),
+    );
+  };
 
   for (const row of rows) {
+    if (row === hiddenAnchorRow) {
+      if (currentRows.length > 0) pushSegment();
+      currentRows = [row];
+      anchorRow = row;
+      continue;
+    }
     if (isTimelineSegmentAnchorRow(row, contextBoundarySeq)) {
       if (
         anchorRow === null &&
@@ -94,7 +153,7 @@ function buildTimelineLogicalSegments(
       }
       const currentAnchorRow = anchorRow ?? currentRows[0];
       if (currentAnchorRow?.sourceSeqStart !== row.sourceSeqStart) {
-        segments.push(buildTimelineLogicalSegment(anchorRow, currentRows));
+        pushSegment();
         currentRows = [row];
         anchorRow = row;
         continue;
@@ -104,9 +163,7 @@ function buildTimelineLogicalSegments(
     currentRows.push(row);
   }
 
-  if (currentRows.length > 0) {
-    segments.push(buildTimelineLogicalSegment(anchorRow, currentRows));
-  }
+  if (currentRows.length > 0) pushSegment();
 
   return segments;
 }
@@ -130,6 +187,7 @@ export function paginateTimelineRows(
   const logicalSegments = buildTimelineLogicalSegments(
     rows,
     contextBoundarySeq,
+    knownHasOlderSegments === true ? args.ownedSequenceStart : null,
   );
   const returnedSegments = new Set<TimelineLogicalSegment>();
   const olderRowsSourceSeqEnd = (
@@ -153,10 +211,17 @@ export function paginateTimelineRows(
   );
   const selectedSegments = segments.slice(-page.segmentLimit);
   if (selectedSegments.length === 0) {
+    const hasOlderRows =
+      knownHasOlderSegments ?? segments.length > selectedSegments.length;
     return {
-      hasOlderRows:
-        knownHasOlderSegments ?? segments.length > selectedSegments.length,
-      olderCursor: null,
+      hasOlderRows,
+      // A hidden prompt whose turn has no rows yet: page back from it.
+      olderCursor: hasOlderRows
+        ? {
+            anchorSeq: args.ownedSequenceStart,
+            anchorId: `seq:${args.ownedSequenceStart}`,
+          }
+        : null,
       olderRowsSourceSeqEnd: olderRowsSourceSeqEnd(null),
       returnedSegmentCount: 0,
       rows: [],

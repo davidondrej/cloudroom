@@ -181,15 +181,17 @@ describe("public provider installation routes", () => {
         "claude-code",
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
       ]);
       expect(Object.values(body).map((status) => status.displayName)).toEqual([
         "Claude Code",
         "Codex",
         "Antigravity",
-        "Cursor",
         "Pi",
+        "Hermes Agent",
+        "Cursor",
       ]);
       expect(
         responder.requests
@@ -204,7 +206,6 @@ describe("public provider installation routes", () => {
         "acp-omp",
         "acp-grok",
         "acp-fx",
-        "acp-hermes-agent",
         "acp-openclaw",
         "acp-droid",
         "acp-kilo",
@@ -227,8 +228,9 @@ describe("public provider installation routes", () => {
         "claude-code",
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
       ]);
     });
   });
@@ -269,14 +271,16 @@ describe("public provider installation routes", () => {
       expect(Object.keys(body)).toEqual([
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
       ]);
       expect(Object.values(body).map((status) => status.displayName)).toEqual([
         "Codex",
         "Antigravity",
-        "Cursor",
         "Pi",
+        "Hermes Agent",
+        "Cursor",
       ]);
       expect(warn).toHaveBeenCalledWith(
         {

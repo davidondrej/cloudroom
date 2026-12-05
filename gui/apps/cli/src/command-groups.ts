@@ -53,6 +53,7 @@ export const CORE_COMMAND_GROUPS: readonly CommandGroup[] = [
   lazyGroup("skill", () => import("./commands/skill.js"), (m, p, d) => m.registerSkillCommands(p, d.getUrl, d.getContext)),
   lazyGroup("guide", () => import("./commands/guide.js"), (m, p) => m.registerGuideCommand(p)),
   lazyGroup("voice", () => import("./commands/voice.js"), (m, p, d) => m.registerVoiceCommands(p, d.getUrl)),
+  lazyGroup("setup", () => import("./commands/setup.js"), (m, p, d) => m.registerSetupCommands(p, d.getUrl)),
 ];
 
 export function selectCommandGroups(cmd: string | undefined): readonly CommandGroup[] {

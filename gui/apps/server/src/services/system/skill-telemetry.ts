@@ -18,11 +18,11 @@ const FILE = "cloudroom-skill-telemetry.json";
 type SkillUsage = Extract<TelemetryEvent, { name: "skill_usage" }>["properties"];
 
 /** Skill runs and agents started on each UTC day from `from` up to `to` (both UTC midnights). Empty days are left out. */
-export function skillUseByDay(db: DbQueryConnection, from: number, to: number): SkillUsage[] {
+export async function skillUseByDay(db: DbQueryConnection, from: number, to: number): Promise<SkillUsage[]> {
   const days = Math.round((to - from) / DAY_MS);
   if (days <= 0) return [];
   const runs = new Array<number>(days).fill(0), threads = new Array<number>(days).fill(0);
-  for (const skill of buildSkillUsage(readSkillUseRows(db, from, to), { days, now: to - 1, utcOffsetMinutes: 0 }).skills) {
+  for (const skill of buildSkillUsage(await readSkillUseRows(db, from, to), { days, now: to - 1, utcOffsetMinutes: 0 }).skills) {
     skill.daily.forEach((count, day) => { runs[day]! += count; });
   }
   const started = db.all<{ day: number; threads: number }>(sql`
@@ -57,7 +57,7 @@ export function installSkillTelemetry(deps: { db: DbQueryConnection; telemetry: 
       if (from >= today) return;
       // A few days at a time, so the first send's 30 days never hold the server up.
       for (let start = from; start < today; start += CHUNK_DAYS * DAY_MS) {
-        for (const properties of skillUseByDay(deps.db, start, Math.min(start + CHUNK_DAYS * DAY_MS, today))) deps.telemetry.capture({ name: "skill_usage", properties });
+        for (const properties of await skillUseByDay(deps.db, start, Math.min(start + CHUNK_DAYS * DAY_MS, today))) deps.telemetry.capture({ name: "skill_usage", properties });
         await new Promise((resolve) => setImmediate(resolve));
       }
       await writeFile(file, JSON.stringify({ next: today }), { mode: 0o600 });

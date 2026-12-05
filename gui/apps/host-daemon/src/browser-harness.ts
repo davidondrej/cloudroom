@@ -26,8 +26,10 @@ venv="$home/$version"
 export BH_TELEMETRY=0 BH_UPDATE_CHECK=0 BROWSER_USE_OFFLINE BH_TAB_MARKER
 
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# .ready stays when antivirus or a cleanup tool removes an executable (or the Python it links to), so reinstall then too (#3606).
+ready() { [ -f "$venv/.ready" ] && [ -x "$venv/bin/browser-harness" ] && [ -x "$venv/bin/python" ]; }
 
-if [ ! -f "$venv/.ready" ]; then
+if ! ready; then
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin sum=e0b1d4743ce64c55d9f0f4a444afa6b81125680070ee04e853fcd0f6c1ebf8f1 ;;
     Darwin-x86_64) target=x86_64-apple-darwin sum=7be2dcd316122f4b3e5a0a7889f6248266c14425374e105ff7dc9779184603a6 ;;
@@ -44,7 +46,7 @@ if [ ! -f "$venv/.ready" ]; then
   tmp=$(mktemp -d "$home/install.XXXXXX")
   trap 'rm -rf "$tmp"; rmdir "$home/install.lock" 2>/dev/null' EXIT
   trap 'exit 1' HUP INT TERM
-  if [ ! -f "$venv/.ready" ]; then
+  if ! ready; then
     echo "browser-harness: installing $version (first use only)..." >&2
     curl -fsSL --proto '=https' "https://github.com/astral-sh/uv/releases/download/$uv_version/uv-$target.tar.gz" -o "$tmp/uv.tgz"
     [ "$(sha256 "$tmp/uv.tgz")" = "$sum" ] || { echo 'browser-harness: uv checksum mismatch' >&2; exit 1; }

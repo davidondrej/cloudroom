@@ -334,6 +334,59 @@ describe("injected skill source discovery", () => {
     });
   });
 
+  it("keeps small dependencies, drops them only from a too-big tree, and skips a skill still too big", async () => {
+    const skillsRoot = await makeTempDir();
+    // Sparse files: the walk only stats them, so the test stays fast.
+    const writeFiles = async (root: string, files: Record<string, number>) => {
+      for (const [file, size] of Object.entries(files)) {
+        await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+        await writeFile(path.join(root, file), "x");
+        fs.truncateSync(path.join(root, file), size);
+      }
+    };
+    const smallRoot = await writeSkill({ rootPath: skillsRoot, name: "small" });
+    await writeFiles(smallRoot, {
+      "scripts/run.js": 1,
+      "scripts/node_modules/pkg/index.js": 1,
+      "scripts/__pycache__/run.pyc": 1,
+      ".git/HEAD": 1,
+    });
+    const bigDepsRoot = await writeSkill({
+      rootPath: skillsRoot,
+      name: "deps",
+    });
+    await writeFiles(bigDepsRoot, {
+      "scripts/run.js": 1,
+      "scripts/node_modules/pkg/big.bin": 10 * 1024 * 1024,
+    });
+    const bigRoot = await writeSkill({ rootPath: skillsRoot, name: "big" });
+    await writeFiles(bigRoot, { "data.bin": 10 * 1024 * 1024 });
+    const { logger, warnings } = createCapturingLogger();
+    const paths = (root: string) =>
+      readSkillTreeManifest(root).entries.map((entry) => entry.path);
+
+    expect(paths(smallRoot)).toEqual([
+      "SKILL.md",
+      "scripts/__pycache__/run.pyc",
+      "scripts/node_modules/pkg/index.js",
+      "scripts/run.js",
+    ]);
+    expect(paths(bigDepsRoot)).toEqual(["SKILL.md", "scripts/run.js"]);
+    expect(
+      resolveInjectedSkillSources(logger, {
+        userSkillsRootPath: skillsRoot,
+      }).map((source) => source.name),
+    ).toEqual(["deps", "small"]);
+    expect(warnings[0]?.context).toMatchObject({
+      candidatePath: bigRoot,
+      reason: expect.stringMatching(
+        new RegExp(
+          `^Skill tree has at least 1048\\d{4} bytes, over the 10485760 byte limit: ${bigRoot.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&")}$`,
+        ),
+      ),
+    });
+  });
+
   it("adds inherited skills as lower-priority user skills", async () => {
     const dataDir = await makeTempDir();
     const inheritedSkillsRootPath = path.join(dataDir, "inherited-skills");

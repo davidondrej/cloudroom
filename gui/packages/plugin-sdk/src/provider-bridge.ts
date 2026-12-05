@@ -469,6 +469,17 @@ export {
 export type { ClaudeTaskToolOutput } from "./claude-task-tools.js";
 
 export {
+  detectLocalInference as experimental_detectLocalInference,
+  isLocalProviderId as experimental_isLocalProviderId,
+  syncHermesLocalProvidersConfig as experimental_syncHermesLocalProvidersConfig,
+} from "@cloudroom/process-utils/local-models";
+export type {
+  DetectedLocalModel as ExperimentalDetectedLocalModel,
+  LocalEngineId as ExperimentalLocalEngineId,
+  LocalInferenceState as ExperimentalLocalInferenceState,
+} from "@cloudroom/process-utils/local-models";
+
+export {
   contextSnapshotSchema,
   type ContextSnapshot,
   type ContextCategory,

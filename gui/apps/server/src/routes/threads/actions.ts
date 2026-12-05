@@ -38,6 +38,7 @@ import {
 } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import { getGateAuthKind } from "../../request-context.js";
 import {
   emitPluginMessageCancelled,
   emitPluginThreadUnarchived,
@@ -57,7 +58,10 @@ import {
   requirePublicThread,
 } from "../../services/lib/entity-lookup.js";
 import { parseSafeRelativeRoutePath } from "../relative-route-path.js";
-import { validatePromptAttachmentReferences } from "../../services/projects/attachments.js";
+import {
+  adoptMovedThreadAttachments,
+  validatePromptAttachmentReferences,
+} from "../../services/projects/attachments.js";
 import {
   createQueuedMessageForThread,
   drainedQueuedMessageStatus,
@@ -275,10 +279,22 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
   post(routes.send, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     if (isStandaloneBuiltinTeleportCommand(payload.input)) {
+      if (getGateAuthKind(context) === "machine") {
+        throw new ApiError(
+          403,
+          "machine_host_scope_forbidden",
+          "Remote hosts cannot teleport threads",
+        );
+      }
       if (isCloudThread(thread)) await teleportToLocal(deps, thread.id);
       else await teleports(deps).begin(thread.id);
       return context.json({ ok: true, delivery: "sent" } as const);
     }
+    await adoptMovedThreadAttachments(deps, {
+      threadId: thread.id,
+      projectId: thread.projectId,
+      input: payload.input,
+    });
     return context.json(
       await acceptThreadSendRequest(deps, { payload, thread }),
     );
@@ -320,6 +336,11 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.createQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    await adoptMovedThreadAttachments(deps, {
+      threadId: thread.id,
+      projectId: thread.projectId,
+      input: payload.input,
+    });
     const queuedMessage = await createQueuedMessageForThread(deps, {
       payload,
       thread,
@@ -374,6 +395,11 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   patch(routes.updateQueuedMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    await adoptMovedThreadAttachments(deps, {
+      threadId: thread.id,
+      projectId: thread.projectId,
+      input: payload.input,
+    });
     if (isCloudThread(thread)) {
       return context.json(await cloudroom(deps).editQueued(thread, context.req.param("queuedMessageId"), payload));
     }

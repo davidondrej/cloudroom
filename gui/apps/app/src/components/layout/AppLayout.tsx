@@ -138,7 +138,10 @@ import { splitLayoutAtom } from "@/lib/split-layout/atoms";
 import { countPanes, findPaneByThread } from "@/lib/split-layout";
 import { applyThreadOpenToLayout } from "@/views/thread-detail/splitThreadNavigation";
 import { useAppSettingsRouteMemory } from "@/hooks/useAppSettingsRouteMemory";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import {
+  useSetRootComposeIntent,
+  useSetRootComposeProjectId,
+} from "@/lib/root-compose-selection";
 import { BackToAppCommandHandler } from "./BackToAppCommandHandler";
 
 const SIDEBAR_WIDTH_KEY = "room.sidebar.width";
@@ -587,6 +590,7 @@ export function AppLayout({ children }: AppLayoutProps) {
   const navigate = useNavigate();
   const { appRoutePath, settingsRoutePath } = useAppSettingsRouteMemory();
   const setRootComposeProjectId = useSetRootComposeProjectId();
+  const setRootComposeIntent = useSetRootComposeIntent();
   useEffect(
     () =>
       wsManager.onThreadOpen((signal) => {
@@ -645,9 +649,8 @@ export function AppLayout({ children }: AppLayoutProps) {
     if (projectId !== undefined) {
       setRootComposeProjectId(projectId);
     }
-    void navigate(getRootComposeRoutePath(), {
-      state: { focusPrompt: true },
-    });
+    setRootComposeIntent();
+    void navigate(getRootComposeRoutePath());
     return true;
   });
   useAppCommandHandler("settings.open", () => {

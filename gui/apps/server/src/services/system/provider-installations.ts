@@ -238,10 +238,13 @@ export async function runProviderCliInstall(
       // A queued automatic install must respect opt-out and machine suspension.
       if (args.automatic) {
         const host = getNonDestroyedHost(deps.db, args.hostId);
-        if (
+        const settings = getAppSettings(deps.db);
+        const blocked =
           host?.phase !== "active" ||
-          !getAppSettings(deps.db).providerAutoUpdate.includes(args.provider)
-        ) {
+          (args.actionKind === "install"
+            ? settings.hiddenProviderIds.includes(args.provider)
+            : !settings.providerAutoUpdate.includes(args.provider));
+        if (blocked) {
           return { events: [] };
         }
       }

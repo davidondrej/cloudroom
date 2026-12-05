@@ -24,7 +24,7 @@ function uniqueScope() {
   return {
     kind: "thread" as const,
     projectId: `proj-quote-test-${scopeCounter}`,
-    threadId: "thr-1",
+    threadId: `thr-${scopeCounter}`,
   };
 }
 
@@ -237,7 +237,7 @@ describe("usePromptDraftStorage", () => {
 
     const getItem = vi.spyOn(Storage.prototype, "getItem");
     const presenceReads = () =>
-      getItem.mock.calls.filter(([key]) => String(key).includes(projectId))
+      getItem.mock.calls.filter(([key]) => String(key).includes("thr-batch-"))
         .length;
     rerender();
     expect(presenceReads()).toBe(0);
@@ -304,8 +304,70 @@ describe("usePromptDraftStorage", () => {
     );
 
     expect(result.current.storageKey).toBe(
-      "room.promptbox.contents-proj_prompt-thr_followup-3",
+      "room.promptbox.contents-thread-thr_followup-3",
     );
+  });
+
+  it("keeps a thread's draft and failed messages through a project move, adopting the old project key (#3547)", () => {
+    const legacy = "room.promptbox.contents-proj_a-thr_moved-3";
+    const key = "room.promptbox.contents-thread-thr_moved-3";
+    window.localStorage.setItem(legacy, storedDraft("before upgrade"));
+    window.localStorage.setItem(
+      `room.failed-messages:${legacy}:1`,
+      JSON.stringify({ text: "failed", attachments: [], uncertain: true }),
+    );
+    const { result, rerender } = renderHook(
+      ({ projectId }) => {
+        const draft = usePromptDraftStorage({
+          kind: "thread",
+          projectId,
+          threadId: "thr_moved",
+        });
+        return { draft, failed: useFailedPromptMessages(draft.storageKey) };
+      },
+      { initialProps: { projectId: "proj_a" } },
+    );
+    const getItem = vi.spyOn(Storage.prototype, "getItem");
+    rerender({ projectId: "proj_b" });
+    rerender({ projectId: "proj_b" });
+    // Each old key is checked once per session, not on every render.
+    expect(
+      getItem.mock.calls.filter(
+        ([item]) => item === "room.promptbox.contents-proj_b-thr_moved-3",
+      ),
+    ).toHaveLength(1);
+    getItem.mockRestore();
+    expect(result.current.draft.text).toBe("before upgrade");
+    expect(result.current.failed.message?.draft.text).toBe("failed");
+    expect(Object.keys(window.localStorage).sort()).toEqual([
+      `room.failed-messages:${key}:1`,
+      key,
+    ]);
+  });
+
+  it("never lets an old project key overwrite a thread's draft, even one still being typed", () => {
+    const legacy = "room.promptbox.contents-proj_b-thr_typing-3";
+    const { result, rerender } = renderHook(
+      ({ projectId }) =>
+        usePromptDraftStorage({
+          kind: "thread",
+          projectId,
+          threadId: "thr_typing",
+        }),
+      { initialProps: { projectId: "proj_a" } },
+    );
+    act(() => result.current.setTextAndMentions("typing", [])); // Not saved yet.
+    window.localStorage.setItem(legacy, storedDraft("older app"));
+    rerender({ projectId: "proj_b" });
+    act(() => void window.dispatchEvent(new Event("pagehide")));
+    const saved = "room.promptbox.contents-proj_c-thr_typing-3";
+    window.localStorage.setItem(saved, storedDraft("older app"));
+    rerender({ projectId: "proj_c" }); // Now the draft is saved.
+    expect(window.localStorage.getItem(result.current.storageKey)).toBe(
+      storedDraft("typing"),
+    );
+    expect(window.localStorage.getItem(legacy)).toBe(storedDraft("older app"));
+    expect(window.localStorage.getItem(saved)).toBe(storedDraft("older app"));
   });
 
   it("keeps automation edit drafts scoped to the automation", () => {

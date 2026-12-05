@@ -131,14 +131,14 @@ describe("@cloudroom/templates", () => {
     expect(cloud).not.toContain("awake for 2 hours, then stop");
   });
 
-  it("offers Mac access everywhere and Local computer use only off Windows", () => {
+  it("offers Mac access and Local computer use on every platform", () => {
     expect(systemPrompt("cloud")).toContain("room-cli mac pull");
     expect(systemPrompt("local")).toContain("read the `computer-use` skill");
     expect(systemPrompt("local") + systemPrompt("cloud")).not.toMatch(/\bMac\b(?! access)|laptop/u);
     // #958: Windows Cloud threads reach the user's computer through Git Bash, like a Mac.
     expect(systemPrompt("cloud", true)).toContain("room-cli mac pull");
     expect(systemPrompt("local", true) + systemPrompt("cloud", true)).not.toContain("run it on the user's computer");
-    expect(systemPrompt("local", true)).not.toContain("read the `computer-use` skill");
+    expect(systemPrompt("local", true)).toContain("read the `computer-use` skill");
     expect(systemPrompt("local", true) + systemPrompt("cloud", true)).not.toContain("Windows computer");
   });
 

@@ -22,8 +22,12 @@ import {
 } from "react-router";
 import { useStore } from "jotai";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { isRoutePath, resolveRouteHref } from "@/lib/route-paths";
-import { markThreadNavigation } from "@/lib/perf";
+import {
+  APP_ROOT_ROUTE_PATH,
+  isRoutePath,
+  resolveRouteHref,
+} from "@/lib/route-paths";
+import { markNewThreadNavigation, markThreadNavigation } from "@/lib/perf";
 import { getDesktopBrowserApi } from "@/lib/room-desktop";
 import { openPaneContentInSplit } from "@/lib/split-layout/openPaneContentInSplit";
 import { paneContentForPathname } from "@/views/thread-detail/splitThreadNavigation";
@@ -84,10 +88,10 @@ function canHandleAnchorClick(
 }
 
 /**
- * BrowserRouter that commits thread route switches at default priority so
- * preloaded thread views are not starved by sync external-store ticks, while
- * non-thread routes stay in a transition so lazy chunks keep the current view
- * instead of flashing a Suspense fallback.
+ * BrowserRouter that commits thread and root compose route switches at default
+ * priority so already-loaded workspace views are not starved by sync
+ * external-store ticks, while lazy routes stay in a transition so chunks keep
+ * the current view instead of flashing a Suspense fallback.
  */
 export function AppBrowserRouter({ children }: { children: ReactNode }) {
   const [history] = useState(() => createBrowserHistory({ v5Compat: true }));
@@ -101,9 +105,14 @@ export function AppBrowserRouter({ children }: { children: ReactNode }) {
       history.listen(({ action, location }) => {
         const next = { action, location };
         const threadId = threadIdForPathname(location.pathname);
+        const isRootCompose = location.pathname === APP_ROOT_ROUTE_PATH;
         markThreadNavigation(threadId);
-        if (threadId !== null) setRoute(next);
-        else startTransition(() => setRoute(next));
+        if (isRootCompose) markNewThreadNavigation();
+        if (threadId !== null || isRootCompose) {
+          setRoute(next);
+        } else {
+          startTransition(() => setRoute(next));
+        }
       }),
     [history],
   );

@@ -3,6 +3,7 @@ import {
   reasoningLevelValues,
 } from "@cloudroom/domain";
 import type { AvailableModel, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
+import { isLocalProviderId } from "@cloudroom/process-utils/local-models";
 import type { AcpConfigOption, AcpSessionModels } from "../wire.js";
 
 interface RawAgentModel {
@@ -286,6 +287,17 @@ function sessionModelDisplayName(
     : name;
 }
 
+function sessionModelRouteProvider(
+  model: NonNullable<AcpSessionModels["availableModels"]>[number],
+): string | undefined {
+  const descMatch = model.description?.match(/^Provider:\s*([^\s,;|]+)/u);
+  if (descMatch?.[1]) return descMatch[1];
+  const parts = model.modelId.split(":");
+  if (parts[0] === "custom" && parts[1]) return parts[1];
+  if (parts.length >= 2 && isLocalProviderId(parts[0])) return parts[0];
+  return undefined;
+}
+
 export function buildModelCatalogFromSessionModels(
   sessionModels: AcpSessionModels | undefined,
 ): AvailableModel[] {
@@ -299,14 +311,19 @@ export function buildModelCatalogFromSessionModels(
       currentModelId !== undefined
         ? model.modelId === currentModelId
         : index === 0;
+    const routeProviderId = sessionModelRouteProvider(model);
+    const localOnly =
+      isLocalProviderId(routeProviderId) || isLocalProviderId(model.modelId);
     return {
       id: model.modelId,
       model: model.modelId,
       displayName: sessionModelDisplayName(model),
+      ...(routeProviderId ? { routeProviderId } : {}),
       description: model.description ?? "",
       supportedReasoningEfforts: ACP_NATIVE_REASONING_EFFORTS,
       defaultReasoningEffort: "medium",
       isDefault,
+      ...(localOnly ? { localOnly: true } : {}),
     };
   });
   return models.some((model) => model.isDefault)

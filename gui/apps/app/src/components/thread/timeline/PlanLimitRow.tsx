@@ -6,7 +6,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import type { TimelineNonOperationSystemRow } from "@cloudroom/server-contract";
 import { ANTIGRAVITY_QUOTA_USED_UP } from "@cloudroom/thread-view";
@@ -68,6 +68,14 @@ const CARD_VIEW_MS = 24 * 60 * 60_000;
 const SETUP_CHECK_MS = 30_000;
 /** A switch whose new agent never got going (say its message is still queued) stops showing as in progress. */
 const SWITCH_STALE_MS = 3 * 60_000;
+/** "Retry at" wakes the thread a minute after the reset. */
+const RETRY_NAME = "Wake: retry after the plan limit";
+const RETRY_DELAY_MS = 60_000;
+const retryKey = (threadId: string, projectId: string | undefined) => [
+  RETRY_NAME,
+  threadId,
+  projectId,
+];
 
 /** A plan limit stopped the last turn: switch to another account of the same agent, or continue on another agent (ADR 0211 switch, then resend).
  *  A refusal (say OpenAI's cybersecurity filter) gets the same card without the account switch: every account has the
@@ -146,6 +154,12 @@ export function PlanLimitRow({
   const retry = useMutation({
     meta: { errorMessage: "Couldn't schedule the retry." },
     mutationFn: scheduleRetry,
+    // The saved wake is the card's state: no reread of the project's loops.
+    onSuccess: async (runAt, args) => {
+      const queryKey = retryKey(threadId, args.projectId);
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData(queryKey, runAt - RETRY_DELAY_MS);
+    },
   });
   // After a new Cloud sign-in, the turn the limit stopped runs again.
   const resume = useMutation({
@@ -216,6 +230,11 @@ export function PlanLimitRow({
   };
   const shown =
     !!thread && stopped && !switching && !switched;
+  const waitingRetry = useWaitingRetry(
+    thread?.projectId,
+    threadId,
+    shown && !refusal,
+  );
   const provider = thread?.providerId ?? "";
   const execution =
     thread?.executionTarget === "cloud" ? "cloud_sandbox" : "local";
@@ -296,7 +315,10 @@ export function PlanLimitRow({
   const listed = accounts.others;
   const vendor = thread.providerId === "codex" ? "OpenAI" : name;
   const SelfIcon = self?.icon;
-  const retryAt = refusal || !selfResetsAt ? null : Date.parse(selfResetsAt);
+  const retryAt = refusal
+    ? null
+    : (waitingRetry ?? (selfResetsAt ? Date.parse(selfResetsAt) : null));
+  const retryScheduled = waitingRetry !== null;
   const settingUp = setup === "running" || installing;
   const setupFailed = setup === "failed" && !installing && !cloudroomAgent;
   // Setup keeps the button while the agent is neither missing nor listed yet.
@@ -415,7 +437,7 @@ export function PlanLimitRow({
               type="button"
               size="sm"
               variant="ghost"
-              disabled={retry.isPending || retry.isSuccess}
+              disabled={retry.isPending || retryScheduled}
               onClick={() =>
                 retry.mutate({
                   projectId: thread.projectId,
@@ -429,11 +451,11 @@ export function PlanLimitRow({
               }
             >
               <Icon
-                name={retry.isSuccess ? "Check" : "Clock"}
+                name={retryScheduled ? "Check" : "Clock"}
                 className="size-3.5"
                 aria-hidden
               />
-              {retry.isSuccess ? "Retries" : "Retry"} at {clockTime(retryAt)}
+              {retryScheduled ? "Retries" : "Retry"} at {clockTime(retryAt)}
             </Button>
           ) : null}
           {setupFailed ? (
@@ -485,24 +507,69 @@ async function scheduleRetry(args: {
   reasoningLevel: string | null;
   permissionMode: string | null;
   runAt: number;
-}): Promise<void> {
-  await callPluginRpc(fetch, "automations", "automations_create", {
-    projectId: args.projectId,
-    name: "Wake: retry after the plan limit",
-    trigger: { triggerType: "once", runAt: Math.max(args.runAt, Date.now()) + 60_000 },
-    execution: {
-      mode: "agent",
-      prompt: "The plan limit has reset. Continue where you left off.",
-      providerId: args.providerId,
-      model: args.model,
-      ...(args.reasoningLevel ? { reasoningLevel: args.reasoningLevel } : {}),
-      permissionMode: args.permissionMode ?? "full",
-      environment: { type: "project-default" },
-      targetThreadId: args.threadId,
+}): Promise<number> {
+  const runAt = Math.max(args.runAt, Date.now()) + RETRY_DELAY_MS;
+  const wake = (await callPluginRpc(
+    fetch,
+    "automations",
+    "automations_create",
+    {
+      projectId: args.projectId,
+      name: RETRY_NAME,
+      trigger: { triggerType: "once", runAt },
+      execution: {
+        mode: "agent",
+        prompt: "The plan limit has reset. Continue where you left off.",
+        providerId: args.providerId,
+        model: args.model,
+        ...(args.reasoningLevel ? { reasoningLevel: args.reasoningLevel } : {}),
+        permissionMode: args.permissionMode ?? "full",
+        environment: { type: "project-default" },
+        targetThreadId: args.threadId,
+      },
+      origin: "app",
+      createdByThreadId: args.threadId,
     },
-    origin: "app",
-    createdByThreadId: args.threadId,
+  )) as { trigger?: { runAt?: number } } | null;
+  // A wake still waiting for this thread comes back as is (#3497).
+  return wake?.trigger?.runAt ?? runAt;
+}
+
+/** The reset time of this thread's "Retry at" wake that hasn't run yet, so the card keeps "Retries at" when it
+ *  mounts again (#3497). A one-time loop turns off when it runs. */
+function useWaitingRetry(
+  projectId: string | undefined,
+  threadId: string,
+  enabled: boolean,
+): number | null {
+  const { data } = useQuery({
+    queryKey: retryKey(threadId, projectId),
+    enabled: enabled && projectId !== undefined,
+    queryFn: async () => {
+      const loops = (await callPluginRpc(
+        fetch,
+        "automations",
+        "automations_list",
+        { projectId },
+      )) as {
+        name: string;
+        enabled?: boolean;
+        trigger?: { triggerType: string; runAt?: number };
+        execution?: { targetThreadId?: string };
+      }[];
+      const wake = loops.find(
+        (loop) =>
+          loop.name === RETRY_NAME &&
+          loop.enabled === true &&
+          loop.trigger?.triggerType === "once" &&
+          loop.execution?.targetThreadId === threadId,
+      );
+      return wake?.trigger?.runAt === undefined
+        ? null
+        : wake.trigger.runAt - RETRY_DELAY_MS;
+    },
   });
+  return data ?? null;
 }
 
 function clockTime(at: number): string {

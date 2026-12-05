@@ -99,6 +99,7 @@ export async function installGlobalSkills(
     const sourceRootPath = await ensureStoredSkillTree({
       dataDir: options.dataDir,
       fetchSkillTree,
+      name: skill.name,
       treeHash: skill.treeHash,
     });
     const skillFilePath = path.resolve(sourceRootPath, skill.entryPath);

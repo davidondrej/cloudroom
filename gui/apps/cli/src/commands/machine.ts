@@ -167,7 +167,7 @@ async function resolveNativeOrVps(
   if (!vps?.connected) {
     if (explicitlyVps) {
       throw new Error(
-        "No VPS is connected to this account. Connect one in Settings.",
+        "No VPS is connected to this account. Run `room-cli cloud vps code` or connect one in Settings.",
       );
     }
     return { hostId: resolveMachineId(hosts, needle) };

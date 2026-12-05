@@ -361,6 +361,92 @@ describe("event sink", () => {
       }
     }).not.toThrow();
   });
+
+  it("posts a backlog in pieces of at most 1,000 events, back to back (#3528)", async () => {
+    vi.useFakeTimers();
+    try {
+      const postEvents = acceptingPostEvents();
+      const sink = createEventSink({
+        isSessionOpen: () => true,
+        logger: createLogger(),
+        postEvents,
+      });
+      for (let index = 0; index < 1_500; index += 1) {
+        sink.emit({ threadId: "thr_1", event: systemErrorEvent("thr_1") });
+      }
+      // No flush() call: the timer's drain sends the rest without waiting for a new event.
+      await vi.advanceTimersByTimeAsync(0);
+      expect(postEvents.mock.calls.map(([events]) => events.length)).toEqual([
+        1_000, 500,
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a POST under 4 MiB and sends a larger event alone (#3528)", async () => {
+    const postEvents = acceptingPostEvents();
+    const sink = createEventSink({
+      isSessionOpen: () => true,
+      logger: createLogger(),
+      postEvents,
+    });
+    const large = {
+      ...systemErrorEvent("thr_1"),
+      message: "x".repeat(5 * 1024 * 1024),
+    };
+    sink.emit({ threadId: "thr_1", event: systemErrorEvent("thr_1") });
+    sink.emit({ threadId: "thr_1", event: large });
+    sink.emit({ threadId: "thr_1", event: systemErrorEvent("thr_1") });
+    await sink.flush();
+
+    expect(postEvents.mock.calls.map(([events]) => events.length)).toEqual([
+      1, 1, 1,
+    ]);
+    expect(postEvents.mock.calls[1]?.[0][0]?.event).toBe(large);
+  });
+
+  it.each([
+    ["too large to serialize", new RangeError("Invalid string length")],
+    [
+      "refused as too large",
+      new ServerResponseError({
+        action: "post events",
+        bodyMessage: null,
+        code: null,
+        retryable: false,
+        status: 413,
+        statusText: "Payload Too Large",
+      }),
+    ],
+  ])("drops one event %s and delivers the rest (#3528)", async (_, error) => {
+    const logger = createLogger();
+    const delivered: string[] = [];
+    const postEvents = vi.fn<CreateEventSinkOptions["postEvents"]>(
+      async (events) => {
+        if (events.some((event) => event.threadId === "thr_huge")) {
+          throw error;
+        }
+        delivered.push(...events.map((event) => event.threadId));
+        return { acceptedEvents: [], rejectedEvents: [] };
+      },
+    );
+    const sink = createEventSink({
+      isSessionOpen: () => true,
+      logger,
+      postEvents,
+    });
+    for (const threadId of ["thr_1", "thr_huge", "thr_2"]) {
+      sink.emit({ threadId, event: systemErrorEvent(threadId) });
+    }
+    await sink.flush();
+
+    expect(delivered).toEqual(["thr_1", "thr_2"]);
+    expect(logger.error).toHaveBeenCalledTimes(1);
+    postEvents.mockClear();
+    await sink.flush();
+    expect(postEvents).not.toHaveBeenCalled();
+  });
 });
 
 function messageDelta(threadId: string, delta: string, itemId = "msg_1") {

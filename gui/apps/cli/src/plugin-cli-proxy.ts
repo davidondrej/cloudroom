@@ -46,6 +46,33 @@ const CMD_ALIAS: Readonly<Record<string, string>> = {
   loop: "automation",
 };
 
+// Bundled subcommands that only read, so a lost answer can be asked for again. Anything else may have run (#3414, #3506).
+const READ_ONLY_SUBCOMMANDS: Readonly<Record<string, ReadonlySet<string>>> = {
+  automations: new Set(["list", "show", "runs", "templates"]),
+  "custom-instructions": new Set(["get", "list"]),
+  tasks: new Set(["list", "show", "status"]),
+};
+
+const RETRY_AFTER_MAX_MS = 5_000;
+
+/** A proxy or relay's 502/503/504 lost the answer for a moment, so another try can help (#3506). Connect's marked 503
+ *  means the computer is offline, and its marked 504 that its deadline passed while the request still runs there, so
+ *  another try would only stack a second slow run. Returns the pause before the next try (Retry-After seconds up to
+ *  5 s), or null for any other answer. */
+function gatewayRetryPause(res: Response, attempt: number): number | null {
+  if (
+    ![502, 503, 504].includes(res.status) ||
+    res.headers.get("x-room-tunnel-offline") === "1" ||
+    (res.status === 504 && res.headers.get("x-cloudroom-tunnel-error") === "1")
+  )
+    return null;
+  const after = Number(res.headers.get("retry-after") ?? Number.NaN) * 1000;
+  return Math.max(
+    RETRY_PAUSE_MS[attempt]!,
+    Number.isFinite(after) ? Math.min(after, RETRY_AFTER_MAX_MS) : 0,
+  );
+}
+
 type DiscoveryOutcome =
   | { outcome: "ok"; contributions: PluginCliContributionEntry[] }
   | { outcome: "unreachable"; cause: unknown; attempts: number; lastTimeoutMs: number }
@@ -153,6 +180,13 @@ export async function fetchPluginCliContributions(
         signal: AbortSignal.timeout(win),
       });
       if (!res.ok) {
+        const retryIn =
+          i < windows.length - 1 ? gatewayRetryPause(res, i) : null;
+        if (retryIn !== null) {
+          await res.body?.cancel().catch(() => {});
+          await wait(retryIn);
+          continue;
+        }
         const body = (await res.json().catch(() => null)) as { error?: unknown; code?: unknown; message?: unknown } | null;
         const codeTag = typeof body?.code === "string" ? ` ${body.code}` : "";
         const msg = typeof body?.message === "string" ? body.message : body?.error;
@@ -369,17 +403,37 @@ export async function runPluginCliCommand(
   proxyAgent ??= new Agent({ headersTimeout: PLUGIN_CLI_HEADERS_TIMEOUT_MS });
   const threadId = resolveContextThreadId();
   const projectId = resolveContextProjectId();
-  const res = await cliFetch(`${baseUrl}/api/v1/plugins/${encodeURIComponent(pluginId)}/cli`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      argv: finalArgv,
-      cwd: process.cwd(),
-      ...(threadId ? { threadId } : {}),
-      ...(projectId ? { projectId } : {}),
-    }),
-    dispatcher: proxyAgent,
-  });
+  const send = () =>
+    cliFetch(`${baseUrl}/api/v1/plugins/${encodeURIComponent(pluginId)}/cli`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        argv: finalArgv,
+        cwd: process.cwd(),
+        ...(threadId ? { threadId } : {}),
+        ...(projectId ? { projectId } : {}),
+      }),
+      dispatcher: proxyAgent,
+    });
+  // A read-only command whose answer was lost in transit asks again, like discovery does. Others run once (#3506).
+  const readOnly =
+    Object.hasOwn(READ_ONLY_SUBCOMMANDS, pluginId) &&
+    READ_ONLY_SUBCOMMANDS[pluginId]!.has(finalArgv[0] ?? "");
+  let res: Response;
+  for (let attempt = 0; ; attempt += 1) {
+    const last = !readOnly || attempt === RETRY_PAUSE_MS.length;
+    try {
+      res = await send();
+    } catch (err) {
+      if (last || !inspectNetworkError(err).retryable) throw err;
+      await pause(RETRY_PAUSE_MS[attempt]!);
+      continue;
+    }
+    const retryIn = last ? null : gatewayRetryPause(res, attempt);
+    if (retryIn === null) break;
+    await res.body?.cancel().catch(() => {});
+    await pause(retryIn);
+  }
 
   const payload = (await res.json().catch(() => null)) as {
     exitCode?: unknown;

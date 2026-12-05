@@ -15,6 +15,7 @@ import {
 
 export const PI_BRIDGE_COMMAND_ENV = "ROOM_PI_BRIDGE_COMMAND";
 export const PI_BRIDGE_ARGS_ENV = "ROOM_PI_BRIDGE_ARGS";
+export const PI_BUNDLED_CLI_ENV = "ROOM_BUNDLED_PI_CLI";
 
 export const PI_CHANNEL_RECORDING_KEY = "bbChannel";
 
@@ -67,12 +68,57 @@ interface PendingRequest {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
+function hasExecutableOnPath(
+  command: string,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const rawPath = env.PATH ?? env.Path ?? "";
+  if (!rawPath) return false;
+  const exts =
+    process.platform === "win32"
+      ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+          .split(";")
+          .filter(Boolean)
+          .map((e) => e.toLowerCase())
+      : [""];
+  for (const dir of rawPath.split(path.delimiter)) {
+    const cleaned = dir.trim().replace(/^"(.*)"$/u, "$1");
+    if (!cleaned) continue;
+    for (const ext of exts) {
+      const candidate = path.join(cleaned, `${command}${ext}`);
+      try {
+        if (statSync(candidate).isFile()) return true;
+      } catch {}
+    }
+  }
+  return false;
+}
+
 export function resolvePiLaunch(env: NodeJS.ProcessEnv): {
   command: string;
   args: string[];
+  bundled?: boolean;
+  envOverrides?: Record<string, string>;
 } {
   const command = env[PI_BRIDGE_COMMAND_ENV];
   if (!command) {
+    const bundledCli = env[PI_BUNDLED_CLI_ENV]?.trim();
+    if (
+      bundledCli &&
+      !hasExecutableOnPath("pi", env) &&
+      existsSync(bundledCli)
+    ) {
+      const needsElectronNode =
+        Boolean(process.versions.electron) || env.ELECTRON_RUN_AS_NODE === "1";
+      return {
+        command: process.execPath,
+        args: [bundledCli],
+        bundled: true,
+        ...(needsElectronNode
+          ? { envOverrides: { ELECTRON_RUN_AS_NODE: "1" } }
+          : {}),
+      };
+    }
     return { command: "pi", args: [] };
   }
   const rawArgs = env[PI_BRIDGE_ARGS_ENV];
@@ -199,9 +245,14 @@ export class PiRpcChild {
       resolveSettledExit = resolve;
     });
     const launch = resolvePiLaunch(process.env);
+    const launchEnv = launch.envOverrides
+      ? { ...args.env, ...launch.envOverrides }
+      : args.env;
     const managed =
-      process.platform === "win32" && !process.env[PI_BRIDGE_COMMAND_ENV]
-        ? resolveManagedWindowsPi(args.cwd, args.env)
+      process.platform === "win32" &&
+      !process.env[PI_BRIDGE_COMMAND_ENV] &&
+      !launch.bundled
+        ? resolveManagedWindowsPi(args.cwd, launchEnv)
         : null;
     this.child =
       process.platform === "win32"
@@ -209,13 +260,13 @@ export class PiRpcChild {
             command: managed?.command ?? launch.command,
             args: [...(managed?.args ?? launch.args), ...args.args],
             cwd: args.cwd,
-            env: managed?.env ?? args.env,
+            env: managed?.env ?? launchEnv,
             stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
             windowsHide: true,
           })
         : spawn(launch.command, [...launch.args, ...args.args], {
             cwd: args.cwd,
-            env: args.env,
+            env: launchEnv,
             stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
           });
     experimental_recordProviderChildIo(this.child, {

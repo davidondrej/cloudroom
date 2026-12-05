@@ -1,4 +1,5 @@
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpus } from "node:os";
 import { join } from "node:path";
 import { app, type BrowserWindow } from "electron";
 
@@ -25,12 +26,12 @@ export const isSessionEnding = () => sessionEnded;
 let startedAt = 0;
 // Set once quitting: no more writes, but each clear still retries the delete.
 let stopped = false;
-const unresponsiveWindows = new Set<number>();
+const unresponsiveSince = new Map<number, number>();
 
 // Through a temp file, so a kill mid-write (likely while frozen) can't leave bad JSON.
 const writeRunningFile = () => {
   if (runningFile && target && !stopped) try {
-    writeFileSync(`${runningFile}.tmp`, JSON.stringify({ version: target.version, at: startedAt, unresponsive: unresponsiveWindows.size > 0 }), { mode: 0o600 });
+    writeFileSync(`${runningFile}.tmp`, JSON.stringify({ version: target.version, at: startedAt, unresponsive: unresponsiveSince.size > 0 }), { mode: 0o600 });
     renameSync(`${runningFile}.tmp`, runningFile);
   } catch {}
 };
@@ -60,22 +61,94 @@ export function startCrashReports(dataDir: string, version: string, isQuitting: 
 }
 
 /** App windows only (main.ts's window factory), not the log viewer or dialogs. */
-export function watchWindowCrashes(window: BrowserWindow): void {
+export function watchWindowCrashes(window: BrowserWindow, log?: (message: string) => void): void {
   // A frozen window. The main process fires these, so a frozen main process itself stays "unknown".
   const id = window.id;
-  const responsive = () => { if (unresponsiveWindows.delete(id)) writeRunningFile(); };
+  const clearUnresponsive = (recovered: boolean) => {
+    const since = unresponsiveSince.get(id);
+    if (since === undefined) return;
+    unresponsiveSince.delete(id);
+    writeRunningFile();
+    if (recovered) log?.(`[desktop-perf] window responsive after ${Date.now() - since}ms (id=${id})`);
+  };
   window.webContents.on("render-process-gone", (_event, details) => {
-    responsive();
+    clearUnresponsive(false);
     if (details.reason !== "clean-exit") saveCrash({ what: "window", reason: details.reason, exit_code: details.exitCode });
   });
-  window.on("unresponsive", () => { unresponsiveWindows.add(id); writeRunningFile(); });
-  window.on("responsive", responsive);
-  window.on("closed", responsive);
+  window.on("unresponsive", () => {
+    if (!unresponsiveSince.has(id)) {
+      unresponsiveSince.set(id, Date.now());
+      writeRunningFile();
+      log?.(`[desktop-perf] window unresponsive (id=${id})`);
+    }
+  });
+  window.on("responsive", () => clearUnresponsive(true));
+  window.on("closed", () => clearUnresponsive(false));
   window.on("session-end", () => { sessionEnded = true; });
   window.on("query-session-end", () => {
     sessionEnding = true;
     clearRunningFile();
   });
+}
+
+const METRICS_INTERVAL_MS = 30_000;
+const BASELINE_EVERY_SAMPLES = 10;
+const RENDERER_CPU_SPIKE = 35;
+const GPU_CPU_SPIKE = 25;
+const RENDERER_MB_SPIKE = 800;
+
+function readHostCpuTimes() {
+  let idle = 0;
+  let total = 0;
+  for (const { times } of cpus()) {
+    idle += times.idle;
+    total += times.idle + times.user + times.nice + times.sys + times.irq;
+  }
+  return { idle, total };
+}
+
+/** Samples Electron process CPU/RAM every 30s; logs spikes immediately and a baseline every 5 min. */
+export function startProcessMetricsLog(log: (message: string) => void): () => void {
+  let lastCpu = readHostCpuTimes();
+  let ticks = 0;
+  // Prime Chromium's per-process CPU counters so the first interval reads real usage.
+  try { app.getAppMetrics(); } catch {}
+  const timer = setInterval(() => {
+    ticks += 1;
+    const nowCpu = readHostCpuTimes();
+    const hostCpuPct = nowCpu.total > lastCpu.total
+      ? Math.round((1 - (nowCpu.idle - lastCpu.idle) / (nowCpu.total - lastCpu.total)) * 100)
+      : 0;
+    lastCpu = nowCpu;
+    let rendererCpu = 0, rendererMb = 0, rendererCount = 0;
+    let gpuCpu = 0, gpuMb = 0;
+    let browserCpu = 0, browserMb = 0;
+    for (const m of app.getAppMetrics()) {
+      const cpu = m.cpu.percentCPUUsage;
+      const mb = m.memory.workingSetSize / 1024;
+      if (m.type === "Tab") {
+        rendererCount += 1;
+        rendererCpu = Math.max(rendererCpu, cpu);
+        rendererMb = Math.max(rendererMb, mb);
+      } else if (m.type === "GPU") {
+        gpuCpu += cpu;
+        gpuMb += mb;
+      } else if (m.type === "Browser") {
+        browserCpu += cpu;
+        browserMb += mb;
+      }
+    }
+    const spike = rendererCpu >= RENDERER_CPU_SPIKE || gpuCpu >= GPU_CPU_SPIKE || rendererMb >= RENDERER_MB_SPIKE;
+    if (!spike && ticks % BASELINE_EVERY_SAMPLES !== 0) return;
+    log(
+      `[desktop-perf] ${spike ? "spike" : "baseline"} hostCpu=${hostCpuPct}% ` +
+      `renderer=${Math.round(rendererCpu)}%/${Math.round(rendererMb)}MB(${rendererCount}) ` +
+      `gpu=${Math.round(gpuCpu)}%/${Math.round(gpuMb)}MB ` +
+      `browser=${Math.round(browserCpu)}%/${Math.round(browserMb)}MB`,
+    );
+  }, METRICS_INTERVAL_MS);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 export function saveCrash(crash: Crash): void {

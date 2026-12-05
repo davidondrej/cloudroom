@@ -206,7 +206,7 @@ export function useCloudroomSignIn() {
 
 export const cloudroomConnectionQuery = { queryKey: ["cloudroom-connection"], queryFn: async ({ signal }: { signal: AbortSignal }) => cloudroomStatusSchema.parse(await (await fetchWithAppSurface("/api/v1/cloudroom", { signal })).json()) };
 export function useCloudroomConnection(enabled = true) {
-  return useQuery({ ...cloudroomConnectionQuery, enabled, refetchInterval: 10000 });
+  return useQuery({ ...cloudroomConnectionQuery, enabled, staleTime: 10_000, refetchInterval: 10_000 });
 }
 /** The Cloud status right now, for code that asks at one moment instead of watching. Always fresh: a copy up to 10
  *  seconds old could miss a region block or the cloud queue. */
@@ -250,6 +250,7 @@ export function useDesktopUpdate(enabled = true, refetchInterval = 15_000) {
   return useQuery({
     queryKey: ["cloudroom-desktop-update"],
     enabled,
+    staleTime: refetchInterval,
     refetchInterval: enabled ? refetchInterval : false,
     queryFn: async ({ signal }) => {
       const update = desktopUpdateSchema.parse(await (await fetchWithAppSurface("/api/v1/cloudroom/desktop-update", { signal })).json());
@@ -448,12 +449,12 @@ const suggestionKey = (repo: RepoSuggestion) => repo.source === "mac" ? repo.pat
 
 /** Repos on this Mac and GitHub that are not projects yet, newest first. Adding one makes it a project and picks it for the next thread.
  *  Mac repos come from a fast scan with no network calls, so they show while GitHub answers. */
-export function useProjectSuggestions(): ProjectSelectorSuggestions | undefined {
+export function useProjectSuggestions(enabled = true): ProjectSelectorSuggestions | undefined {
   const client = useQueryClient();
   const { hostId } = usePathPickerHost();
   const setProjectId = useSetRootComposeProjectId();
-  const mac = useQuery({ queryKey: ["cloudroom-repo-suggestions", "mac"], queryFn: ({ signal }) => sdk.cloudroom.macRepoSuggestions(signal), retry: false, staleTime: 60_000 });
-  const query = useQuery({ queryKey: ["cloudroom-repo-suggestions", "all"], queryFn: ({ signal }) => sdk.cloudroom.repoSuggestions(signal), retry: false, staleTime: 60_000 });
+  const mac = useQuery({ queryKey: ["cloudroom-repo-suggestions", "mac"], queryFn: ({ signal }) => sdk.cloudroom.macRepoSuggestions(signal), enabled, retry: false, staleTime: 60_000 });
+  const query = useQuery({ queryKey: ["cloudroom-repo-suggestions", "all"], queryFn: ({ signal }) => sdk.cloudroom.repoSuggestions(signal), enabled, retry: false, staleTime: 60_000 });
   const add = useMutation({
     mutationFn: async ({ hostId, repo }: { hostId: string; repo: RepoSuggestion }) => repo.source === "mac"
       ? (await sdk.projects.create({ name: deriveProjectNameFromPath(repo.path), source: { type: "local_path", hostId, path: repo.path } })).id

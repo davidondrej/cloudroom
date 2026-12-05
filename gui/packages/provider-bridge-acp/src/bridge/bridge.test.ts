@@ -1110,7 +1110,118 @@ describe("acp bridge", () => {
     });
   });
 
-  it("times out hung ACP-native discovery, kills the child, and falls back to the synthetic model", async () => {
+  it.each([
+    {
+      source: "the agent's one reasoning select",
+      globalEffort: "high",
+      levels: ["none", "low", "medium", "high", "xhigh", "max", "ultra"],
+      defaultLevel: "high",
+    },
+    {
+      source: "the static levels without one",
+      globalEffort: "",
+      levels: ["none", "low", "medium", "high"],
+      defaultLevel: "medium",
+    },
+  ])(
+    "gives every model $source, without per-model probes, when the agent declares static levels (#3605)",
+    async ({ globalEffort, levels, defaultLevel }) => {
+      const requestLog = join(workspaceDir, "static-reasoning-requests.jsonl");
+      const modelListId = sendModelList({
+        envVars: {
+          FAKE_ACP_GLOBAL_EFFORT: globalEffort,
+          FAKE_ACP_MODEL_CONFIG: "1",
+          FAKE_ACP_THOUGHT_LEVEL_CONFIG: "1",
+          FAKE_ACP_REQUEST_LOG: requestLog,
+        },
+        nativeReasoning: {
+          configId: "reasoning_effort",
+          supportedLevels: ["none", "low", "medium", "high"],
+          defaultLevel: "medium",
+        },
+      });
+
+      const result = (await waitForResponse(modelListId)).result as {
+        models: {
+          supportedReasoningEfforts: { reasoningEffort: string }[];
+          defaultReasoningEffort: string;
+        }[];
+      };
+      expect(loggedAcpRequests(requestLog).map((r) => r.method)).not.toContain(
+        "session/set_config_option",
+      );
+      expect(
+        result.models.map((model) => [
+          model.supportedReasoningEfforts.map(
+            (effort) => effort.reasoningEffort,
+          ),
+          model.defaultReasoningEffort,
+        ]),
+      ).toEqual([
+        [levels, defaultLevel],
+        [levels, defaultLevel],
+      ]);
+    },
+  );
+
+  it.each<
+    AgentLaunchArgs & {
+      step: string;
+      envVars: Record<string, string>;
+      modelId: string | null;
+    }
+  >([
+    {
+      step: "per-model reasoning probe",
+      envVars: {
+        FAKE_ACP_MODEL_CONFIG: "1",
+        FAKE_ACP_THOUGHT_LEVEL_CONFIG: "1",
+        FAKE_ACP_HANG_SET_CONFIG: "1",
+      },
+      modelId: "fake/default",
+    },
+    {
+      step: "Hermes default-model lookup",
+      dialectId: "hermes",
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH, "acp"] },
+      envVars: { FAKE_ACP_HANG_DEFAULT_MODEL: "1" },
+      // The deadline runs out in the lookup: a timeout, not an "Agent default" list.
+      modelId: null,
+    },
+  ])(
+    "gives the $step only what is left of the model-list budget (#3605)",
+    async ({ envVars, modelId, ...launch }) => {
+      const readyFile = join(workspaceDir, "budget-agent-ready.txt");
+      vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+      vi.setSystemTime(1_000_000);
+      const started = performance.now();
+      const modelListId = sendModelList({
+        ...launch,
+        envVars: {
+          ...envVars,
+          FAKE_ACP_SESSION_NEW_DELAY_MS: "1000",
+          FAKE_ACP_READY_FILE: readyFile,
+        },
+      });
+      await waitForFileWithRealTimer(readyFile);
+      // session/new answers 29 s into the 29.5 s budget: the hung step gets 0.5 s, not its own 5 s.
+      vi.setSystemTime(1_029_000);
+
+      const response = await waitForResponse(modelListId);
+      expect(performance.now() - started).toBeLessThan(4_000);
+      if (modelId === null) {
+        expect(response.error).toMatchObject({
+          data: { reason: "command_timeout" },
+        });
+      } else {
+        expect(
+          (response.result as { models: { id: string }[] }).models[0]?.id,
+        ).toBe(modelId);
+      }
+    },
+  );
+
+  it("fails hung ACP-native discovery as a timeout before the server's 30 s and kills the child (#3605)", async () => {
     const signalFile = join(workspaceDir, "discovery-agent-signal.txt");
     const readyFile = join(workspaceDir, "discovery-agent-ready.txt");
     let modelListId: number;
@@ -1125,14 +1236,17 @@ describe("acp bridge", () => {
         },
       });
       await waitForFileWithRealTimer(readyFile);
-      await vi.advanceTimersByTimeAsync(30_000);
+      // Still in the server's window at 27 s, where Hermes' slow starts land.
+      await vi.advanceTimersByTimeAsync(27_000);
+      expect(findResponse(modelListId)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(2_500);
     } finally {
       vi.useRealTimers();
     }
 
-    expect((await waitForResponse(modelListId!)).result).toMatchObject({
-      models: [{ id: "acp-default", isDefault: true }],
-      selectedOnlyModels: [],
+    // The server's code, so the picker shows "Timed out" with Retry instead of a fake default model.
+    expect((await waitForResponse(modelListId!)).error).toMatchObject({
+      data: { reason: "command_timeout" },
     });
     await waitFor(
       () => (existsSync(signalFile) ? true : undefined),

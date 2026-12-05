@@ -33,6 +33,8 @@ export const availableModelSchema = z.object({
   isDefault: z.boolean(),
   /** Speeds this model offers beside the standard one. Missing: not known. */
   serviceTiers: z.array(serviceTierSchema).optional(),
+  /** True when this model runs on a local inference server (Ollama, LM Studio, llama.cpp, vLLM, MLX). */
+  localOnly: z.boolean().optional(),
 });
 export type AvailableModel = z.infer<typeof availableModelSchema>;
 

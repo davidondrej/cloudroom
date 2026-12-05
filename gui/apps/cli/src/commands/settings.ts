@@ -1,4 +1,5 @@
 import { Command } from "commander";
+import { z } from "zod";
 import {
   appSettingsSchema,
   appShortcutSchema,
@@ -338,21 +339,99 @@ export function registerSettingsCommands(
 
   registerKeyboardSubcommands(settings, getUrl);
 
+  const trajectorySchema = z.object({
+    observedAt: z.number(),
+    series: z.array(
+      z.object({
+        id: z.string(),
+        providerId: z.string(),
+        displayName: z.string(),
+        accountLabel: z.nullable(z.string()),
+        windowLabel: z.string(),
+        bucket: z.enum(["5h", "24h", "7d"]),
+        usedPct: z.number(),
+        elapsedPct: z.number(),
+        paceRatio: z.number(),
+        burnPctPerHour: z.number(),
+        projectedAtReset: z.number(),
+        hitElapsedPct: z.number(),
+        hitsInMs: z.nullable(z.number()),
+        resetsAt: z.string(),
+        resetsInMs: z.number(),
+        points: z.array(z.tuple([z.number(), z.number()])),
+      }),
+    ),
+  });
+  const formatSpan = (ms: number): string => {
+    const mins = Math.max(0, Math.round(ms / 60_000));
+    if (mins === 0) return "now";
+    if (mins < 60) return `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    if (hrs < 48) return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+    const days = Math.floor(hrs / 24);
+    const remHrs = hrs % 24;
+    return remHrs > 0 ? `${days}d ${remHrs}h` : `${days}d`;
+  };
+
   settings
     .command("usage")
-    .description("Show provider usage limits")
+    .description("Show provider usage limits (add --trajectory for burn pace & ETA)")
     .option(
       "--machine <id-or-name>",
       "Machine whose provider usage should be shown",
     )
     .option("--host <id-or-name>", "Alias for --machine")
+    .option("--trajectory", "Show plan burn rate and projected time to 100%")
+    .option("--force", "Refresh provider usage before computing trajectory (use with --trajectory)")
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
         async (
-          opts: JsonOutputOptions & { host?: string; machine?: string },
+          opts: JsonOutputOptions & {
+            host?: string;
+            machine?: string;
+            trajectory?: boolean;
+            force?: boolean;
+          },
         ) => {
           const url = getUrl();
+          if (opts.trajectory) {
+            const data = await createCliRoomSdk(url).plugins.callRpc({
+              pluginId: "provider-usage",
+              method: "getTrajectory",
+              input: { force: Boolean(opts.force) },
+              outputSchema: trajectorySchema,
+            });
+            if (outputJson(opts, data)) return;
+            if (data.series.length === 0) {
+              console.log("No active plan limits tracked yet.");
+              return;
+            }
+            const head = ["Plan", "Win", "Used", "Pace", "Forecast", "Resets"];
+            const rows = data.series.map((s) => {
+              const early = s.elapsedPct < 5 && s.usedPct < 100;
+              return [
+                s.accountLabel ? `${s.displayName} (${s.accountLabel})` : s.displayName,
+                s.bucket,
+                `${Math.round(s.usedPct)}%`,
+                early ? "—" : `${s.paceRatio.toFixed(1)}x`,
+                early
+                  ? "too early"
+                  : s.hitsInMs !== null
+                    ? s.hitsInMs === 0
+                      ? "at 100% now"
+                      : `hits 100% in ${formatSpan(s.hitsInMs)}`
+                    : `~${s.projectedAtReset}% at reset`,
+                `in ${formatSpan(s.resetsInMs)}`,
+              ];
+            });
+            printBorderlessTable(
+              { head, colWidths: columnWidths(rows, head.map((h) => h.length)), trimTrailingWhitespace: true },
+              rows,
+            );
+            return;
+          }
           const target = resolveMachineTargetOption(opts);
           const hostId =
             target !== undefined

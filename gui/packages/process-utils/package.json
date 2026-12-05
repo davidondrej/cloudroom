@@ -22,6 +22,11 @@
       "source": "./src/socket-type-of-service.ts",
       "types": "./src/socket-type-of-service.ts",
       "default": "./src/socket-type-of-service.ts"
+    },
+    "./local-models": {
+      "source": "./src/local-models.ts",
+      "types": "./src/local-models.ts",
+      "default": "./src/local-models.ts"
     }
   },
   "types": "./src/index.ts",

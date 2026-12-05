@@ -1,8 +1,11 @@
 import type { Hono } from "hono";
 import { z } from "zod";
 import { browserRequestProblem } from "../browser-request-guard.js";
+import { resolveRequestAppSurface } from "../request-context.js";
 import type { AppDeps } from "../types.js";
 import { reportAppReady } from "../services/cloudroom/setup-telemetry.js";
+
+const boundedInt = (max: number) => z.number().int().nonnegative().max(max);
 
 const uiPerfBatchSchema = z
   .object({
@@ -13,13 +16,26 @@ const uiPerfBatchSchema = z
             metric: z.enum([
               "app_ready",
               "thread_open",
+              "new_thread_open",
               "ui_freeze",
+              "ui_health",
               "panel_toggle_noop",
               "top_right_window_drag",
             ]),
-            ms: z.number().int().nonnegative().max(3_600_000),
+            ms: boundedInt(3_600_000),
             threadId: z.string().max(64).optional(),
-            detail: z.string().max(300).optional(),
+            fromThreadId: z.string().max(64).optional(),
+            detail: z.string().max(600).optional(),
+            heapMb: boundedInt(65_536).optional(),
+            domNodes: boundedInt(5_000_000).optional(),
+            queries: boundedInt(1_000_000).optional(),
+            panes: boundedInt(64).optional(),
+            kept: boundedInt(64).optional(),
+            panel: z.string().max(48).optional(),
+            wsMsgs: boundedInt(1_000_000).optional(),
+            uptimeMin: boundedInt(1_000_000).optional(),
+            freezeCount: boundedInt(100_000).optional(),
+            maxFreezeMs: boundedInt(3_600_000).optional(),
           })
           .strict(),
       )
@@ -40,8 +56,9 @@ export function registerUiPerfRoutes(app: Hono, deps: AppDeps): void {
     );
     if (!batch.success)
       return context.json({ message: "Invalid perf batch" }, 400);
+    const surface = resolveRequestAppSurface(context);
     for (const entry of batch.data.entries) {
-      deps.logger.info(entry, "UI perf");
+      deps.logger.info({ ...entry, surface }, "UI perf");
       if (entry.metric === "app_ready") reportAppReady();
     }
     return context.body(null, 204);

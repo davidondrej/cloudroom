@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { Host } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -32,14 +32,42 @@ import {
   OPTION_MUTED_CLASS_NAME,
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
 } from "@cloudroom/shared-ui/option-display";
-import {
-  MACHINE_SEARCH_MIN_OPTIONS,
-  searchMachineHosts,
-} from "./machine-picker-search";
+import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
 
 export const MACHINE_BADGE_CLASS_NAME =
   "shrink-0 rounded-sm border border-border bg-muted/40 px-1.5 py-0.5 text-2xs leading-none text-subtle-foreground";
+
+export const MACHINE_SEARCH_MIN_OPTIONS = 5;
+
+export function searchMachineHosts(
+  hosts: readonly Host[],
+  query: string,
+): readonly Host[] {
+  return searchPickerOptions({
+    options: hosts,
+    query,
+    getLabel: (host) => host.name,
+    getAliases: (host) => [host.id],
+  });
+}
+
+export function formatHostSecondaryMeta(
+  host: Host,
+  now: number,
+): { label: string; isWarning: boolean } | null {
+  const updateStatus = formatHostUpdateStatus(host);
+  if (updateStatus !== null) {
+    return { label: updateStatus, isWarning: true };
+  }
+  if (host.status !== "connected" && host.lastSeenAt !== null) {
+    return {
+      label: `last seen ${formatRelativeTime({ timestamp: host.lastSeenAt, now })}`,
+      isWarning: false,
+    };
+  }
+  return null;
+}
 
 export function orderLocalHostFirst(
   hosts: readonly Host[],
@@ -81,34 +109,32 @@ export function MachinePickerUI({
 }: MachinePickerUIProps) {
   const [open, setOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [openedAt, setOpenedAt] = useState(() => Date.now());
   const commandRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const listRef = useResetPickerScroll<HTMLDivElement>(searchQuery);
-  const availableHosts = useMemo(() => selectHosts(hosts, "all"), [hosts]);
-  const selectedHost = useMemo(
-    () =>
-      availableHosts.find((host) => host.id === selectedHostId) ??
-      selectPrimaryHost(availableHosts, primaryHostId),
-    [availableHosts, primaryHostId, selectedHostId],
-  );
-  const orderedHosts = useMemo(
-    () => orderLocalHostFirst(availableHosts, localDaemonHostId),
-    [availableHosts, localDaemonHostId],
-  );
+  const availableHosts = selectHosts(hosts, "all");
+  const selectedHost =
+    availableHosts.find((host) => host.id === selectedHostId) ??
+    selectPrimaryHost(availableHosts, primaryHostId);
+  const orderedHosts = orderLocalHostFirst(availableHosts, localDaemonHostId);
   const showSearch =
     multiMachinePickerEnabled &&
     availableHosts.length > MACHINE_SEARCH_MIN_OPTIONS;
-  const filteredHosts = useMemo(
-    () =>
-      showSearch ? searchMachineHosts(orderedHosts, searchQuery) : orderedHosts,
-    [orderedHosts, searchQuery, showSearch],
-  );
-  const now = Date.now();
+  const filteredHosts = showSearch
+    ? searchMachineHosts(orderedHosts, searchQuery)
+    : orderedHosts;
+  const closeMenu = () => {
+    setOpen(false);
+    setSearchQuery("");
+  };
   const handleOpenChange = (nextOpen: boolean) => {
-    setOpen(nextOpen);
     if (!nextOpen) {
-      setSearchQuery("");
+      closeMenu();
+      return;
     }
+    setOpenedAt(Date.now());
+    setOpen(true);
   };
 
   return (
@@ -185,6 +211,7 @@ export function MachinePickerUI({
             <CommandGroup>
               {filteredHosts.map((host) => {
                 const connected = host.status === "connected";
+                const secondaryMeta = formatHostSecondaryMeta(host, openedAt);
                 return (
                   <CommandItem
                     key={host.id}
@@ -196,7 +223,7 @@ export function MachinePickerUI({
                     onSelect={() => {
                       if (!connected) return;
                       onChange(host.id);
-                      handleOpenChange(false);
+                      closeMenu();
                     }}
                     className={cn(
                       "flex items-center justify-between gap-3 py-[0.3125rem] text-xs max-md:py-2",
@@ -220,17 +247,16 @@ export function MachinePickerUI({
                         </span>
                       ) : null}
                     </span>
-                    {formatHostUpdateStatus(host) !== null ? (
-                      <span className="shrink-0 text-2xs text-warning-foreground">
-                        {formatHostUpdateStatus(host)}
-                      </span>
-                    ) : !connected && host.lastSeenAt !== null ? (
-                      <span className="shrink-0 text-2xs text-muted-foreground">
-                        last seen{" "}
-                        {formatRelativeTime({
-                          timestamp: host.lastSeenAt,
-                          now,
-                        })}
+                    {secondaryMeta !== null ? (
+                      <span
+                        className={cn(
+                          "shrink-0 text-2xs",
+                          secondaryMeta.isWarning
+                            ? "text-warning-foreground"
+                            : "text-muted-foreground",
+                        )}
+                      >
+                        {secondaryMeta.label}
                       </span>
                     ) : null}
                     <Icon

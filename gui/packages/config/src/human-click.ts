@@ -29,10 +29,12 @@ const ACTIONS = [
   ["decline", /^\/api\/v1\/human-clicks\/[^/]+\/decline$/u],
   ["mac-access", /^\/api\/v1\/cloudroom\/account\/mac-access$/u],
   ["thread-access", /^\/api\/v1\/cloudroom\/account\/thread-access$/u],
+  ["cloud-vps", /^\/api\/v1\/cloudroom\/account\/vps$/u],
   [
     "interaction-respond",
     /^\/api\/v1\/threads\/[^/]+\/interactions\/[^/]+\/respond$/u,
   ],
+  ["setup-apply", /^\/api\/v1\/cloudroom\/setup\/apply$/u],
 ] as const;
 
 export type HumanClickAction = (typeof ACTIONS)[number][0];

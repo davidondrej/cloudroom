@@ -26,6 +26,16 @@ describe("plugin contracts", () => {
     ).toBe(false);
   });
 
+  it("accepts select option labels from the plugin SDK", () => {
+    const descriptor = {
+      type: "select",
+      label: "Mode",
+      options: ["fast", "slow"],
+      experimental_optionLabels: { fast: "Fast (default)" },
+    };
+    expect(pluginSettingDescriptorSchema.parse(descriptor)).toEqual(descriptor);
+  });
+
   it("accepts catalog install coordinates without marketplace nesting", () => {
     expect(
       pluginCatalogInstallRequestSchema.parse({

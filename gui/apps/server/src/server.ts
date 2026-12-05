@@ -76,6 +76,7 @@ import {
   getGateAuthKind,
   resolveRequestAppSurface,
 } from "./request-context.js";
+import { enforceMachineAccessGuard } from "./machine-access-guard.js";
 import { notePhoneUse } from "./services/cloudroom/activation.js";
 import { startWindowsSetupToken } from "./services/cloudroom/claude-token.js";
 import { runEventLoopWork } from "./services/system/event-loop-work.js";
@@ -462,6 +463,7 @@ export function createApp(
   app.use("*", async (context, next) => {
     captureTrustedRemoteAddress(context);
     captureCallerTrust(context, deps.callerProofs);
+    enforceMachineAccessGuard(deps, context);
     if (getGateAuthKind(context) === "session") void notePhoneUse(deps).catch(() => {});
     return runWithTelemetryAppSurface(resolveRequestAppSurface(context), next);
   });
@@ -785,7 +787,7 @@ export function createApp(
   registerPluginCatalogRoutes(publicApi, pluginCatalogService);
   registerPluginRoutes(publicApi, deps, pluginService, upgradeWebSocket);
   registerSkillsRegistryRoutes(publicApi, deps);
-  installCloudroomRoutes(app, deps, pluginService);
+  installCloudroomRoutes(app, deps, pluginService, pluginCatalogService);
   registerUiPerfRoutes(app, deps);
   app.route("/api/v1", publicApi);
   app.use("/api/v1/*", () => {

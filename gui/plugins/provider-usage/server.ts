@@ -13,6 +13,14 @@ import {
 } from "./usage-schema.js";
 
 import {
+  buildTrajectory,
+  parseTrajectoryHistory,
+  recordMachinesTrajectory,
+  recordMeasurementTrajectory,
+  trajectoryResponseSchema,
+  type TrajectoryHistory,
+} from "./trajectory.js";
+import {
   usageListMethod,
   usageFetchMethod,
   usageMeasurementSchema,
@@ -25,6 +33,7 @@ import {
 } from "./usage-source-contract.js";
 
 const SAVED_MEASUREMENTS_KEY = "measurements:v1";
+const SAVED_TRAJECTORY_KEY = "trajectory:v1";
 const CLAUDE_PROVIDER_ID = "claude-code";
 const ANTIGRAVITY_PROVIDER_ID = "acp-antigravity";
 // Claude /api/oauth/usage throttles hard per token; poll on a randomized 15–45 min cadence.
@@ -95,6 +104,10 @@ export const providerUsageRpcContract = defineRpcContract({
   },
   // The Accounts plugin calls this after a switch or a usage read: the box can't hear its signal (#2261).
   accountsChanged: { input: z.strictObject({}), output: z.null() },
+  getTrajectory: {
+    input: z.strictObject({ force: z.optional(z.boolean()) }),
+    output: trajectoryResponseSchema,
+  },
 });
 
 type UsageRequest = z.infer<typeof providerUsageRpcContract.getUsage.input>;
@@ -336,12 +349,20 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
   const hasActiveAddedClaude = (bySource: Map<string, AccountListEntry[]>) =>
     hasActiveAddedAccount(bySource, CLAUDE_PROVIDER_ID);
 
+  const newestCheckedAt = (
+    account: z.infer<typeof accountViewsSchema>[number],
+  ): number =>
+    account.windows.reduce(
+      (max, window) => Math.max(max, window.checkedAt ?? 0),
+      0,
+    );
+
   const applyAccounts = (
     machines: UsageMachine[],
     providers: Provider[],
     bySource: Map<string, AccountListEntry[]>,
     skipLocalClaude: boolean,
-    observedAtByProviderId: ReadonlyMap<string, number>,
+    observedAtByProviderId: Map<string, number>,
   ): void => {
     for (const entries of bySource.values())
       for (const { providerId, accounts } of entries) {
@@ -355,31 +376,32 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
             !mac.email ||
             !measuredEmail ||
             mac.email.trim().toLowerCase() === measuredEmail.trim().toLowerCase();
-          const macNewest = mac.windows.reduce(
-            (max, window) => Math.max(max, window.checkedAt ?? 0),
-            0,
-          );
+          const macNewest = newestCheckedAt(mac);
           const nativeObservedAt = observedAtByProviderId.get(entry.id) ?? 0;
           const preferNative =
             skipLocalClaude ||
             (entry.usage?.status === "ok" &&
               nativeObservedAt > 0 &&
               nativeObservedAt >= macNewest);
+          const mergeMac =
+            providerId === CLAUDE_PROVIDER_ID &&
+            Boolean(mac.email) &&
+            (mac.inUse || Boolean(mac.limitedUntil));
+          if (mergeMac && !preferNative && macNewest > 0) {
+            observedAtByProviderId.set(entry.id, macNewest);
+          }
           return {
             ...entry,
             // Main's label: this merge can show the local login's quota, so no service name here (#2029).
             accountLabel: (sameLogin ? mac.name : null) ?? (entry.id.startsWith("accounts:") ? entry.accountLabel : null),
-            usage:
-              providerId === CLAUDE_PROVIDER_ID &&
-              mac.email &&
-              (mac.inUse || mac.limitedUntil)
-                ? accountUsage(
-                    preferNative
-                      ? { ...mac, windows: [], credits: null }
-                      : mac,
-                    entry.usage,
-                  )
-                : entry.usage,
+            usage: mergeMac
+              ? accountUsage(
+                  preferNative
+                    ? { ...mac, windows: [], credits: null }
+                    : mac,
+                  entry.usage,
+                )
+              : entry.usage,
           };
         };
         if (!accounts.some((account) => account.id !== "local")) {
@@ -437,10 +459,13 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
                       }),
                     ]
                   : [];
+              const id = `accounts:${account.id}`;
+              const checkedAt = newestCheckedAt(account);
+              if (checkedAt > 0) observedAtByProviderId.set(id, checkedAt);
               return [
                 {
                   ...base,
-                  id: `accounts:${account.id}`,
+                  id,
                   accountLabel: account.name ?? account.email,
                   accountId: account.id,
                   inUse: account.inUse,
@@ -494,6 +519,15 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
   let hydrated: Promise<void> | null = null;
   let lastSavedJson = "";
   let persistChain: Promise<void> = Promise.resolve();
+  const trajectoryHistory: TrajectoryHistory = {};
+  const persistTrajectory = (): void => {
+    const kv = room.storage?.kv;
+    if (!kv || disposed) return;
+    const copy = structuredClone(trajectoryHistory);
+    persistChain = persistChain
+      .then(() => kv.set(SAVED_TRAJECTORY_KEY, copy))
+      .catch(() => {});
+  };
   const buildSavedSnapshot = (): Record<string, UsageMeasurement> => {
     const saved: Record<string, UsageMeasurement> = {};
     for (const [key, entry] of measurements) {
@@ -504,9 +538,13 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
   const hydrateMeasurements = (): Promise<void> => {
     if (hydrated !== null) return hydrated;
     hydrated = (async () => {
-      const raw: unknown = await room.storage?.kv
-        ?.get(SAVED_MEASUREMENTS_KEY)
-        .catch(() => undefined);
+      const [raw, rawTrajectory] = await Promise.all([
+        room.storage?.kv?.get(SAVED_MEASUREMENTS_KEY).catch(() => undefined),
+        room.storage?.kv?.get(SAVED_TRAJECTORY_KEY).catch(() => undefined),
+      ]);
+      for (const [key, trail] of Object.entries(parseTrajectoryHistory(rawTrajectory))) {
+        if (!(key in trajectoryHistory)) trajectoryHistory[key] = trail;
+      }
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return;
       for (const [key, item] of Object.entries(raw)) {
         if (measurements.has(key)) continue;
@@ -561,9 +599,24 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
         const value = normalizeUsageMeasurement(raw);
         if (value.usage.status === "error")
           throw new Error("Usage could not be refreshed.");
+        const observedAt = value.observedAt ?? Date.now();
         measurements.set(key, { value, loadedAt: Date.now() });
         failures.delete(key);
         persistMeasurements();
+        const meta = resourceMeta.get(key);
+        if (
+          meta &&
+          value.usage.status === "ok" &&
+          (!meta.hostId || meta.hostId === primaryHostId) &&
+          recordMeasurementTrajectory(
+            trajectoryHistory,
+            meta.providerId,
+            value.usage.windows,
+            observedAt,
+          )
+        ) {
+          persistTrajectory();
+        }
         return value;
       })
       .finally(() => pending.delete(key));
@@ -990,6 +1043,9 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
           (providerOrder.get(a.providerId) ?? Number.MAX_SAFE_INTEGER) -
           (providerOrder.get(b.providerId) ?? Number.MAX_SAFE_INTEGER),
       );
+    if (recordMachinesTrajectory(trajectoryHistory, machines, observedAtByProviderId)) {
+      persistTrajectory();
+    }
     return { machines };
   };
   room.rpc.register(providerUsageRpcContract, {
@@ -997,6 +1053,18 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
     accountsChanged: () => {
       room.realtime?.publish(USAGE_UPDATED_EVENT, {});
       return null;
+    },
+    getTrajectory: async (input) => {
+      const hostId = input.force
+        ? (primaryHostId ?? (await room.sdk.system.config().catch(() => null))?.primaryHostId ?? null)
+        : null;
+      const snapshot = await readUsage({
+        force: input.force ?? false,
+        machineIds: hostId ? [hostId] : null,
+        providerId: null,
+        maxAgeMs: 5 * 60_000,
+      });
+      return buildTrajectory(trajectoryHistory, snapshot.machines);
     },
   });
   const markDirty = (

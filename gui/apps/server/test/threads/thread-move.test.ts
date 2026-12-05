@@ -1,6 +1,8 @@
 import { once } from "node:events";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import {
   cloudroomThreads,
@@ -17,8 +19,10 @@ import {
   threadScope,
   type PromptInput,
 } from "@cloudroom/domain";
+import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { describe, expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import type { CloudRuntime } from "../../src/services/cloudroom/runtime.js";
 import { setMacAccess } from "../../src/services/cloudroom/previews.js";
 import { validatePromptAttachmentReferences } from "../../src/services/projects/attachments.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
@@ -110,6 +114,27 @@ function move(harness: TestAppHarness, threadId: string, projectId: string) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ projectId }),
   });
+}
+
+const MOVING =
+  "This thread is moving to another project. Send again in a moment.";
+
+async function sendText(harness: TestAppHarness, threadId: string) {
+  const response = await harness.app.request(
+    `/api/v1/threads/${threadId}/send`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        input: [{ type: "text", text: "Mid-move" }],
+        mode: "auto",
+      }),
+    },
+  );
+  return {
+    status: response.status,
+    body: (await response.json()) as { message?: string },
+  };
 }
 
 function seedCloudThread(harness: TestAppHarness, status: "idle" | "active") {
@@ -258,6 +283,82 @@ describe("thread move", () => {
       await releaseOldRuntime(harness, thread.id);
       await ready;
       expect(getThread(harness.db, thread.id)?.projectId).toBe(to.id);
+    });
+  });
+
+  it("brings a kept draft's attachment from the old project when it is queued after the move (#3547)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread, to } = seedTwoProjects(harness, "idle");
+      const attachments = join(harness.config.dataDir, "attachments");
+      mkdirSync(join(attachments, thread.projectId), { recursive: true });
+      writeFileSync(join(attachments, thread.projectId, "draft-1.png"), "png");
+
+      const pending = move(harness, thread.id, to.id);
+      await releaseOldRuntime(harness, thread.id);
+      expect((await pending).status).toBe(200);
+
+      const response = await harness.app.request(
+        `/api/v1/threads/${thread.id}/queued-messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            input: [{ type: "localImage", path: "draft-1.png" }],
+            hardQueue: true,
+          }),
+        },
+      );
+      expect(response.status).toBe(201);
+      expect(
+        readFileSync(join(attachments, to.id, "draft-1.png"), "utf8"),
+      ).toBe("png");
+    });
+  });
+
+  it("tells a Local send during a move that the thread is moving (#3547)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread, to } = seedTwoProjects(harness, "idle");
+      const pending = move(harness, thread.id, to.id);
+      const stop = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.stop" && command.threadId === thread.id,
+      );
+
+      expect(await sendText(harness, thread.id)).toMatchObject({
+        status: 409,
+        body: { message: MOVING },
+      });
+      await reportQueuedCommandSuccess(harness, stop, {
+        providerCheckpointId: null,
+      });
+      expect((await pending).status).toBe(200);
+    });
+  });
+
+  it("tells a Cloud send during a move that the thread is moving, not switching agents (#3547)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread, to, moveProject } = seedCloudThread(harness, "idle");
+      const entry = (
+        cloudroom(harness.deps) as unknown as { rt: CloudRuntime }
+      ).rt.state(thread.id);
+      const switching = createDeferredPromise<void>();
+      const release = createDeferredPromise<void>();
+      moveProject.mockImplementation(async () => {
+        entry.switching = true; // As the real move's session restart does.
+        switching.resolve();
+        await release.promise.finally(() => (entry.switching = false));
+        return null;
+      });
+      const pending = move(harness, thread.id, to.id);
+      await switching.promise;
+
+      expect(await sendText(harness, thread.id)).toMatchObject({
+        status: 409,
+        body: { message: MOVING },
+      });
+      release.resolve();
+      expect((await pending).status).toBe(200);
     });
   });
 

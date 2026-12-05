@@ -543,13 +543,6 @@ function ComputerUseSettings() {
   }, [rpc]);
   if (!settings) return <p className="text-sm text-muted-foreground">{error ?? "Loading…"}</p>;
   const status = settings.status;
-  if (status?.platform === "win32") {
-    return (
-      <p className="text-sm text-muted-foreground">
-        Desktop app control is available on macOS and Linux. Background browser control works on Windows below.
-      </p>
-    );
-  }
   return (
     <div className="space-y-5">
       <p className="text-sm text-muted-foreground">

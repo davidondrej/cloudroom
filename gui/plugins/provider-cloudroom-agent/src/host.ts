@@ -90,6 +90,7 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
     // Pi and the bridge both read their home from here.
     process.env.PI_CODING_AGENT_DIR = dir;
     process.env.PI_SKIP_VERSION_CHECK = "1";
+    process.env.ROOM_PI_DISABLE_LOCAL_MODELS = "1";
     written = readText(join(dir, "models.json")) ?? "";
     try {
       // "wx": another bridge may have written a real token meanwhile.

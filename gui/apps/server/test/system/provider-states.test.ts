@@ -32,7 +32,6 @@ const INSTALLED_ONLY_PROVIDER_IDS = new Set([
   "acp-omp",
   "acp-grok",
   "acp-fx",
-  "acp-hermes-agent",
   "acp-openclaw",
   "acp-devin",
   "acp-droid",
@@ -72,8 +71,9 @@ describe("getProviderStates", () => {
         "claude-code",
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
       ]);
       expect(result.providers).toEqual(
         expect.arrayContaining([
@@ -188,8 +188,9 @@ describe("getProviderStates", () => {
         "claude-code",
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
         "acp-opencode",
       ]);
       expect(result.providers[0]).toMatchObject({
@@ -344,7 +345,7 @@ describe("getProviderStates", () => {
         INSTALLED_ONLY_PROVIDER_IDS.size,
       );
       expect(healthCwds.filter((cwd) => cwd !== undefined)).toEqual(
-        Array(5).fill(environment.path),
+        Array(6).fill(environment.path),
       );
     });
   });

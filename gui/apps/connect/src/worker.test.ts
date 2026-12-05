@@ -707,6 +707,112 @@ describe("Cloudroom Connect relay", () => {
     }
   });
 
+  it("enforces a fail-closed allowlist for remote host machine credentials", async () => {
+    const added = await fetchRelay(`https://${BASE}/api/machines`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${credential}`, "content-type": "application/json" },
+      body: JSON.stringify({ name: "Linux dev box" }),
+    });
+    expect(added.status).toBe(200);
+    const machine = (await added.json()) as { machineId: string; credential: string };
+    try {
+      const call = (method: string, path: string) =>
+        fetchRelay(`https://${handle}.${BASE}${path}`, {
+          method,
+          headers: {
+            [MACHINE_CREDENTIAL_HEADER]: machine.credential,
+            ...(method === "GET" ? {} : { "content-type": "application/json" }),
+          },
+          ...(method === "GET" ? {} : { body: "{}" }),
+        });
+
+      const seenBeforeBlocked = seen.length;
+      const blocked: ReadonlyArray<[string, string]> = [
+        ["POST", "/api/v1/terminals"],
+        ["GET", "/api/v1/terminals"],
+        ["POST", "/api/v1/files/read"],
+        ["POST", "/api/v1/files/write"],
+        ["POST", "/api/v1/desktop-browsers/import-cookies"],
+        ["POST", "/api/v1/desktop-browsers/connection"],
+        ["GET", "/api/v1/hosts/host_primary/directory"],
+        ["POST", "/api/v1/hosts/host_primary/provider-clis/install"],
+        ["POST", "/api/v1/plugins/connect/token"],
+        ["PUT", "/api/v1/plugins/safe-mode"],
+        ["POST", "/api/v1/plugins/connect/enable"],
+        ["POST", "/api/v1/plugins/connect/disable"],
+        ["DELETE", "/api/v1/plugins/third-party"],
+        ["POST", "/api/v1/plugins/reload"],
+        ["PUT", "/api/v1/plugins/connect/settings"],
+        ["POST", "/api/v1/plugins/computer-use/rpc/screenshot"],
+        ["POST", "/api/v1/plugins/computer-use/cli"],
+        ["POST", "/api/v1/plugins/automations/cli"],
+        ["POST", "/api/v1/plugins/gpu/cli"],
+        ["POST", "/api/v1/plugins/connect/rpc/remoteInstructions"],
+        ["GET", "/api/v1/cloudroom"],
+        ["POST", "/api/v1/cloudroom/account/logout"],
+        ["GET", "/api/v1/threads/thr_1/host-files/content"],
+        ["GET", "/api/v1/threads/thr_1/files/raw"],
+        // Trailing-slash and traversal bypasses of denylisted/blocked routes:
+        ["POST", "/api/v1/hosts/join-codes/"],
+        ["PUT", "/api/v1/settings/general/"],
+        ["POST", "/api/v1/plugins/connect/rpc/relayCredential/"],
+        ["POST", "/internal/hosts/enroll-key/"],
+        ["GET", "/internal/voice-audio/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],
+        ["POST", "/api/v1/threads/thr_1/%2e%2e/terminals"],
+        ["GET", "/api/v1/unknown-future-endpoint"],
+        ["POST", "/api/connect/machine-label"],
+      ];
+      for (const [method, path] of blocked) {
+        const res = await call(method, path);
+        expect(res.status, `${method} ${path}`).toBe(403);
+        // Older host daemons fall back to the relay apex only on this exact body.
+        expect(await res.text(), `${method} ${path}`).toBe("Machine not authorized\n");
+      }
+      expect(seen.length).toBe(seenBeforeBlocked);
+
+      const allowed: ReadonlyArray<[string, string]> = [
+        ["POST", "/internal/hosts/enroll"],
+        ["POST", "/internal/session/open"],
+        ["POST", "/internal/session/events"],
+        ["GET", "/internal/skills/tree/abc123"],
+        ["GET", "/api/v1/system/config"],
+        ["GET", "/api/v1/hosts"],
+        ["GET", "/api/v1/projects/proj_1/default-execution-options"],
+        ["POST", "/api/v1/projects/proj_1/attachments"],
+        ["GET", "/api/v1/threads"],
+        ["GET", "/api/v1/threads/thr_1/default-execution-options"],
+        ["POST", "/api/v1/threads"],
+        ["POST", "/api/v1/threads/fork"],
+        ["POST", "/api/v1/plugins/connect/rpc/status"],
+        ["POST", "/api/v1/plugins/connect/rpc/expose"],
+        ["POST", "/api/v1/plugins/connect/cli"],
+        ["POST", "/api/v1/plugins/director/rpc/get"],
+        ["POST", "/api/v1/threads/thr_1/interactions/int_1/resolve"],
+      ];
+      for (const [method, path] of allowed) {
+        const res = await call(method, path);
+        expect(res.status, `${method} ${path}`).toBe(200);
+        expect(seen.at(-1)!.headers[GATE_AUTH_HEADER]).toBe("machine");
+        expect(seen.at(-1)!.headers[GATE_MACHINE_ID_HEADER]).toBe(machine.machineId);
+      }
+
+      // Signed-in owner phone sessions keep access to owner-Mac routes.
+      const cookie = await signInPhone();
+      const phoneTerminal = await fetchRelay(`https://${handle}.${BASE}/api/v1/terminals`, {
+        method: "POST",
+        headers: { cookie, "content-type": "application/json" },
+        body: "{}",
+      });
+      expect(phoneTerminal.status).toBe(200);
+      expect(seen.at(-1)!.headers[GATE_AUTH_HEADER]).toBe("session");
+    } finally {
+      await fetchRelay(`https://${BASE}/api/machines/${machine.machineId}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${credential}` },
+      });
+    }
+  });
+
   it("never edge-caches API responses or port shares, even with public Cache-Control", async () => {
     const app = `https://app.${BASE}`;
     const appCookie = cookieFrom(await fetchRelay(`${app}/__signin`, {

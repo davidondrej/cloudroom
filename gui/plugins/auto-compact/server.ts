@@ -322,7 +322,7 @@ export function createAutoCompactPlugin(options: { idleDelayMs?: number } = {}) 
         ]);
         const hidden = new Set(sys?.generalSettings.hiddenProviderIds ?? []);
         const providers = (exec?.providers ?? [])
-          .filter((p) => p.id !== "cloudroom-agent" && !hidden.has(p.id))
+          .filter((p) => p.id !== "cloudroom-agent" && p.id !== "uncensored" && !hidden.has(p.id))
           .map((p) => ({ id: p.id, displayName: p.displayName, supportsCompact: p.capabilities.supportsManualCompaction === true }));
         return { config, providers };
       },

@@ -9,6 +9,7 @@ import {
   resolveVoiceTranscriptionEnabled,
   transcribeVoiceInput,
 } from "../../src/services/ai/voice-transcription.js";
+import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import {
   registerFakeAiService,
@@ -358,6 +359,80 @@ describe("voice transcription", () => {
     } finally {
       backup.mockRestore();
       vi.unstubAllGlobals();
+      await harness.cleanup();
+    }
+  });
+
+  it("shows the backup's real error, not the Codex login one, when Codex is not set up (#3604)", async () => {
+    const harness = await createServiceTranscriptionHarness(() => ({
+      ok: false,
+      code: "auth_required",
+      message:
+        "Codex auth file not found at ~/.codex/auth.json. Run codex login on this host.",
+    }));
+    const backup = vi.spyOn(SandboxDirectory.prototype, "transcribe");
+    const cases: [
+      unknown,
+      { status: number; code: string; message?: string; retryable: boolean },
+    ][] = [
+      [
+        new CloudroomError(
+          "No speech detected in the recording.",
+          422,
+          "empty_transcript",
+        ),
+        {
+          status: 422,
+          code: "empty_transcript",
+          message: "No speech detected in the recording.",
+          retryable: false,
+        },
+      ],
+      [
+        new CloudroomError("Invalid recording.", 400, null),
+        { status: 400, code: "invalid_request", retryable: false },
+      ],
+      [
+        new CloudroomError("Desktop authentication required.", 401, null),
+        { status: 502, code: "ai_service_auth_required", retryable: false },
+      ],
+      [
+        new CloudroomError(
+          "Backup transcription failed (HTTP 500).",
+          502,
+          null,
+        ),
+        { status: 503, code: "transcription_unavailable", retryable: true },
+      ],
+      [
+        new CloudroomError(
+          "Backup audio upload failed (HTTP 403).",
+          403,
+          "r2_upload_failed",
+        ),
+        { status: 503, code: "transcription_unavailable", retryable: true },
+      ],
+      [
+        new TypeError("fetch failed"),
+        { status: 503, code: "transcription_unavailable", retryable: true },
+      ],
+      [
+        new DOMException(
+          "The operation was aborted due to timeout",
+          "TimeoutError",
+        ),
+        { status: 504, code: "transcription_timeout", retryable: true },
+      ],
+    ];
+    try {
+      for (const [error, { status, ...body }] of cases) {
+        backup.mockRejectedValueOnce(error);
+        await expect(
+          transcribeVoiceInput(harness.deps, { file: voiceFile() }),
+        ).rejects.toMatchObject({ status, body });
+      }
+    } finally {
+      backup.mockRestore();
       await harness.cleanup();
     }
   });

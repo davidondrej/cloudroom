@@ -914,6 +914,9 @@
     "room-plugin-provider-cloudroom-agent#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
     },
+    "room-plugin-provider-uncensored#typecheck": {
+      "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"]
+    },
     "room-plugin-provider-usage#typecheck": {
       "dependsOn": ["@cloudroom/plugin-sdk#build:types", "topo"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/apps/app/.ladle/**"]

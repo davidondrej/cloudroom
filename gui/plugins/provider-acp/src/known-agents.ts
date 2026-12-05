@@ -281,10 +281,9 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     installer: {
       scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",
       powershellUrl: "https://hermes-agent.nousresearch.com/install.ps1",
-      args: ["--non-interactive"],
-      powershellArgs: ["-NonInteractive"],
+      args: ["--non-interactive", "--skip-browser", "--skip-computer-use"],
+      powershellArgs: ["-NonInteractive", "-SkipBrowser", "-SkipComputerUse"],
     },
-    visibility: "installed",
     dialect: "hermes",
     fork: "tip",
     reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],

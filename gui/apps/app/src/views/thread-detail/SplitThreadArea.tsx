@@ -118,6 +118,7 @@ import {
 } from "@/components/ui/context-selection";
 import { PaneMaximizeButton } from "./PaneMaximizeButton";
 import { wsManager } from "@/lib/ws";
+import { setPerfUiState, useSlowRenderSpan } from "@/lib/perf";
 
 const LazyPluginPanelRightPanelHost = lazy(() =>
   import("@/components/plugin/PluginPanelRightPanelHost").then(
@@ -243,6 +244,8 @@ function usePreservedSplitScrollPositions(maximizedPaneId: string | null) {
 }
 
 const SINGLE_PANE_KEEP_ALIVE_LIMIT = 4;
+const SINGLE_PANE_NEW_THREAD_CONTENT: PaneContent = { kind: "new-thread" };
+const NEW_THREAD_PREWARM_DELAY_MS = 800;
 
 interface KeptSinglePaneThread {
   projectId: string;
@@ -342,6 +345,7 @@ function updateKeptSinglePaneThreads(
 }
 
 export function SplitThreadArea(props: SplitThreadAreaProps = {}) {
+  useSlowRenderSpan("split_area");
   return (
     <ThreadDetailWorkerPoolProvider>
       <SplitThreadAreaContent {...props} />
@@ -403,12 +407,38 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
       : reconcileLayoutForContent(storedLayout, currentContent);
   }, [currentContent, reconciledContent, routeThread, storedLayout]);
   const panes = layout === null ? [] : listPanes(layout.root);
-  const singlePaneActiveThread =
+  const isSinglePane =
     splitWorkspaceActive &&
     layout !== null &&
     currentContent !== null &&
-    panes.length === 1 &&
-    panes[0]?.content.kind === "thread"
+    panes.length === 1;
+  const isSinglePaneNewThread =
+    isSinglePane && panes[0]?.content.kind === "new-thread";
+  const [warmNewThread, setWarmNewThread] = useState(isSinglePaneNewThread);
+  if (isSinglePaneNewThread && !warmNewThread) {
+    setWarmNewThread(true);
+  } else if (!isSinglePane && warmNewThread) {
+    setWarmNewThread(false);
+  }
+  useEffect(() => {
+    if (!isSinglePane || warmNewThread) return;
+    let idleId: number | null = null;
+    const timerId = window.setTimeout(() => {
+      if (typeof window.requestIdleCallback === "function") {
+        idleId = window.requestIdleCallback(() => setWarmNewThread(true));
+      } else {
+        setWarmNewThread(true);
+      }
+    }, NEW_THREAD_PREWARM_DELAY_MS);
+    return () => {
+      window.clearTimeout(timerId);
+      if (idleId !== null && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+    };
+  }, [isSinglePane, warmNewThread]);
+  const singlePaneActiveThread =
+    isSinglePane && panes[0]?.content.kind === "thread"
       ? panes[0].content
       : null;
   const clearKeptPool = !splitWorkspaceActive || panes.length > 1;
@@ -434,6 +464,9 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
   if (nextKeptEntries !== keptPool.entries) {
     setKeptPool({ seq: keptPool.seq + 1, entries: nextKeptEntries });
   }
+  useEffect(() => {
+    setPerfUiState({ panes: panes.length, kept: nextKeptEntries.length });
+  }, [panes.length, nextKeptEntries.length]);
   const evictKeptThread = useCallback(
     (staleThreadId: string) => {
       setWarmDirectorThread((current) =>
@@ -748,10 +781,11 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
   if (panes.length === 1 && firstPane !== undefined) {
     const activeThreadId =
       firstPane.content.kind === "thread" ? firstPane.content.threadId : null;
+    const isNewThreadActive = firstPane.content.kind === "new-thread";
     return (
       <>
         {commandHandlers}
-        {firstPane.content.kind !== "thread" ? (
+        {firstPane.content.kind === "plugin-panel" ? (
           <WorkspacePaneContent
             content={firstPane.content}
             paneId={firstPane.paneId}
@@ -768,6 +802,26 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
             ownsWindowTopLeft
             onNavigateInPane={navigateInPane}
           />
+        ) : null}
+        {warmNewThread || isNewThreadActive ? (
+          <Activity mode={isNewThreadActive ? "visible" : "hidden"}>
+            <WorkspacePaneContent
+              content={SINGLE_PANE_NEW_THREAD_CONTENT}
+              paneId={firstPane.paneId}
+              isFocused={isNewThreadActive}
+              isHidden={!isNewThreadActive}
+              isSplitPane={false}
+              secondaryPanelRegistry={null}
+              reservesWindowPanelToggle={false}
+              onRequestClose={null}
+              isMaximized={false}
+              onToggleMaximize={null}
+              isBoundedPane={false}
+              isTopRow={isNewThreadActive}
+              ownsWindowTopLeft={isNewThreadActive}
+              onNavigateInPane={navigateInPane}
+            />
+          </Activity>
         ) : null}
         {nextKeptEntries.map((entry) => {
           const isActive = entry.threadId === activeThreadId;

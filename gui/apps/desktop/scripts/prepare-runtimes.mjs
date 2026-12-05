@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readFileSync } from "node:fs";
 import { cp, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -9,6 +9,10 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../.bundled-runtimes/", import.meta.url));
+const PI_VERSION = "1.8.0";
+const PI_TARBALL_URL = `https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-${PI_VERSION}.tgz`;
+const PI_TARBALL_SHA512 = "0ZsEDc+/Gl/ag6TNpPGecIWfC0DGsaVJonAT/8erGfBbSBwd8y/MQHZ+27uKT6SdWRsNjORQgcOz+dBILLep5g==";
+const PI_RUNTIME_DEPS = ["jiti", "typebox", "undici", "@silvia-odwyer/photon-node"];
 const gitCommit = "03b41523c576f26ad34085378717a0c1b287470f";
 const pythonRelease = "https://github.com/astral-sh/python-build-standalone/releases/download/20260510/";
 const archives = [
@@ -97,10 +101,69 @@ export async function prepareCore() {
   execFileSync(binary, ["--version"], { stdio: "inherit" });
 }
 
+/** Bundled Pi CLI (`@earendil-works/pi-coding-agent`), pure JS/WASM for macOS, Linux, and Windows. */
+export async function preparePi() {
+  const target = join(root, "pi");
+  const targetPkg = join(target, "package.json");
+  const cli = join(target, "dist/bundle/cli.js");
+  if (existsSync(targetPkg) && existsSync(cli)) {
+    try {
+      if (JSON.parse(readFileSync(targetPkg, "utf8")).version === PI_VERSION) return;
+    } catch {}
+  }
+  const staging = join(root, "pi-staging");
+  await mkdir(root, { recursive: true });
+  await rm(staging, { recursive: true, force: true });
+  await rm(target, { recursive: true, force: true });
+  await mkdir(staging, { recursive: true });
+  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+  const tarball = join(root, `pi-${PI_VERSION}.tgz`);
+  if (!existsSync(tarball)) {
+    const res = await fetch(PI_TARBALL_URL, { signal: AbortSignal.timeout(120_000) });
+    if (!res.ok || !res.body) throw new Error(`Pi tarball download failed: HTTP ${res.status}`);
+    await pipeline(Readable.fromWeb(res.body), createWriteStream(tarball + ".tmp"));
+    const hash = createHash("sha512");
+    for await (const chunk of createReadStream(tarball + ".tmp")) hash.update(chunk);
+    if (hash.digest("base64") !== PI_TARBALL_SHA512) {
+      await rm(tarball + ".tmp", { force: true });
+      throw new Error("Pi tarball checksum mismatch");
+    }
+    await rename(tarball + ".tmp", tarball);
+  }
+  execFileSync(
+    npm,
+    ["install", "--prefix", staging, tarball, "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
+    { stdio: "inherit", shell: process.platform === "win32" },
+  );
+  const pkgRoot = join(staging, "node_modules/@earendil-works/pi-coding-agent");
+  await mkdir(join(target, "dist"), { recursive: true });
+  await cp(join(pkgRoot, "dist/bundle"), join(target, "dist/bundle"), { recursive: true });
+  await cp(join(pkgRoot, "package.json"), targetPkg);
+  if (existsSync(join(pkgRoot, "LICENSE"))) await cp(join(pkgRoot, "LICENSE"), join(target, "LICENSE"));
+  for (const dep of PI_RUNTIME_DEPS) {
+    const from = existsSync(join(pkgRoot, "node_modules", dep))
+      ? join(pkgRoot, "node_modules", dep)
+      : join(staging, "node_modules", dep);
+    if (!existsSync(from)) continue;
+    await mkdir(join(target, "node_modules", dep, ".."), { recursive: true });
+    await cp(from, join(target, "node_modules", dep), { recursive: true });
+  }
+  await rm(staging, { recursive: true, force: true });
+  execFileSync(process.execPath, [cli, "--version"], { stdio: "inherit" });
+  const rpcOut = execFileSync(
+    process.execPath,
+    [cli, "--mode", "rpc", "--no-session", "--no-extensions"],
+    { input: '{"type":"get_available_models","id":"smoke"}\n', encoding: "utf8", timeout: 15_000 },
+  );
+  if (!rpcOut.includes('"id":"smoke"')) throw new Error("Bundled Pi RPC smoke check failed");
+  console.log(`Bundled Pi ${PI_VERSION} (tarball checksum and RPC verified).`);
+}
+
 export async function prepareRuntimes() {
   if (process.platform === "win32" && process.arch === "x64") {
     await prepareWindowsPython();
-    return prepareCore();
+    await prepareCore();
+    return preparePi();
   }
   if (process.platform !== "darwin" || process.arch !== "arm64") {
     throw new Error("Bundled runtimes require an Apple Silicon macOS build host.");
@@ -135,7 +198,8 @@ export async function prepareRuntimes() {
   execFileSync(join(root, "python/bin/python3"), ["-I", "-B", "-c", pythonCheck], { stdio: "inherit" });
   execFileSync(join(git, "bin/git"), ["--version"], { stdio: "inherit" });
   await prepareCore();
-  console.log("Bundled Python 3.12.13 and Git 2.56.1: checksums verified; licenses and Git sources included.");
+  await preparePi();
+  console.log("Bundled Python 3.12.13, Git 2.56.1, and Pi: checksums verified; licenses and Git sources included.");
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) await prepareRuntimes();

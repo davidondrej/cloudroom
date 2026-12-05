@@ -46,7 +46,6 @@ const INSTALLED_ONLY_PROVIDER_IDS = [
   "acp-omp",
   "acp-grok",
   "acp-fx",
-  "acp-hermes-agent",
   "acp-openclaw",
   "acp-devin",
   "acp-droid",
@@ -623,8 +622,9 @@ describe("resolveSystemExecutionOptions", () => {
         "claude-code",
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
       ]);
       expect(response.modelLoadError).toEqual({
         providerId: "codex",
@@ -1326,7 +1326,7 @@ describe("resolveSystemExecutionOptions", () => {
         registry.markRegistrationsSettled();
 
         expect((await providersPromise).map((provider) => provider.id)).toEqual(
-          ["claude-code", "codex", "acp-antigravity", "acp-cursor", "pi"],
+          ["claude-code", "codex", "acp-antigravity", "pi", "acp-hermes-agent", "acp-cursor"],
         );
       },
     );

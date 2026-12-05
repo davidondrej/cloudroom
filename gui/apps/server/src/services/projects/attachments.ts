@@ -10,7 +10,7 @@ import {
   resolve,
   win32,
 } from "node:path";
-import { and, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, or } from "drizzle-orm";
 import {
   cloudroomCommands,
   events,
@@ -146,6 +146,59 @@ export async function validatePromptAttachmentReferences(
       args.projectId,
       input.path,
     );
+  }
+}
+
+/**
+ * A draft kept through a project move still names files uploaded to an earlier project (#3547).
+ * Copies each missing one from the newest project this thread moved out of that has it.
+ */
+export async function adoptMovedThreadAttachments(
+  deps: { config: { dataDir: string }; db: DbQueryConnection },
+  args: { threadId: string; projectId: string; input: readonly PromptInput[] },
+): Promise<void> {
+  const dir = projectAttachmentDir(deps.config.dataDir, args.projectId);
+  const missing: string[] = [];
+  for (const input of args.input) {
+    if (!shouldValidateProjectAttachmentReference(input)) continue;
+    const fileStat = await stat(resolveAttachmentPath(dir, input.path)).catch(
+      () => null,
+    );
+    if (!fileStat?.isFile()) missing.push(input.path);
+  }
+  if (missing.length === 0) return;
+  const earlierProjects = new Set<string>();
+  for (const row of deps.db
+    .select({ data: events.data })
+    .from(events)
+    .where(
+      and(eq(events.threadId, args.threadId), eq(events.type, "system/operation")),
+    )
+    .orderBy(desc(events.sequence))
+    .all()) {
+    const metadata = (safeParseJson(row.data) as {
+      metadata?: { fromProject?: unknown; toProject?: unknown };
+    } | null)?.metadata;
+    if (
+      typeof metadata?.fromProject === "string" &&
+      typeof metadata.toProject === "string" &&
+      metadata.fromProject !== args.projectId
+    )
+      earlierProjects.add(metadata.fromProject);
+  }
+  for (const path of new Set(missing)) {
+    for (const projectId of earlierProjects) {
+      const copied = await copyProjectAttachments(
+        deps.config.dataDir,
+        projectId,
+        args.projectId,
+        [path],
+      ).then(
+        () => true,
+        () => false,
+      );
+      if (copied) break;
+    }
   }
 }
 

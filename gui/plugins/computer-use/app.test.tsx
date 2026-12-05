@@ -222,3 +222,33 @@ it("names the fallback port instead of claiming the logged-in tabs", async () =>
     slot.getByRole("button", { name: "Open System Settings" }),
   ).toBeTruthy();
 });
+
+it("shows Windows driver status and allowed threads without macOS permission rows", async () => {
+  const slot = renderSlot(
+    app.settingsSections[0]!,
+    {},
+    {
+      rpc: {
+        getSettings: async () => ({
+          hostId: "win",
+          status: {
+            platform: "win32",
+            supported: true,
+            reason: null,
+            version: "0.73.0",
+            installed: false,
+            running: false,
+            permissions: { accessibility: null, screenRecording: null },
+          },
+          error: null,
+          grantedThreads: [{ threadId: "thr_w1", title: "Windows QA" }],
+        }),
+      },
+    },
+  );
+  await waitFor(() =>
+    expect(slot.getByText(/Cua Driver 0\.73\.0 · downloads on first use/)).toBeTruthy(),
+  );
+  expect(slot.getByText("Windows QA")).toBeTruthy();
+  expect(slot.queryByRole("button", { name: "Grant" })).toBeNull();
+});

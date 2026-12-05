@@ -24,12 +24,14 @@ import {
   type PluginCatalogResolvedSource,
 } from "@cloudroom/server-contract";
 import type { Context, Hono } from "hono";
+import { z } from "zod";
 import { ApiError } from "./errors.js";
 import { getGateAuthKind } from "./request-context.js";
 import type { PluginCatalogService } from "./services/plugin-catalog/plugin-catalog-service.js";
 import type { PluginService } from "./services/plugins/plugin-service.js";
 import { packageRefForSource } from "./services/skills/registry-parse.js";
 import { resolveRegistrySkillById } from "./services/skills/registry-proxy.js";
+import { describeSetupApply, MAX_SETUP_BUNDLE_BYTES } from "./services/cloudroom/setup-bundle.js";
 import type { ServerAppDeps } from "./types.js";
 
 const HUMAN_CLICK_CONTEXT_KEY = "cloudroomHumanClick";
@@ -65,12 +67,24 @@ interface Row {
 /** What a kept request would do, worked out here: the app prints it as is. */
 interface Described {
   title: string;
-  verb: "Install" | "Update" | "Teleport";
+  verb: "Install" | "Update" | "Teleport" | "Apply" | "Allow" | "Save" | "Disconnect";
   rows: Row[];
   /** The checked request a click runs, never the asker's raw path or body. */
   path: string;
   body: unknown;
 }
+
+const cloudVpsActionSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("code") }).strict(),
+  z.object({ action: z.literal("disconnect") }).strict(),
+  z
+    .object({
+      action: z.literal("settings"),
+      useForCloud: z.boolean().optional(),
+      fallback: z.boolean().optional(),
+    })
+    .strict(),
+]);
 
 interface ClickRequest extends Described {
   id: string;
@@ -160,7 +174,58 @@ async function describe(
   path: string,
   body: unknown,
   { catalog, plugins }: HumanClickServices,
+  currentVpsName: () => Promise<string | null>,
 ): Promise<Described> {
+  if (action === "setup-apply") {
+    return describeSetupApply(body, { catalog, plugins });
+  }
+  if (action === "cloud-vps") {
+    const input = cloudVpsActionSchema.safeParse(body);
+    if (!input.success) throw new Error("expected a valid VPS action");
+    const data = input.data;
+    const target = "/api/v1/cloudroom/account/vps";
+    if (data.action === "code") {
+      return {
+        title: "Connect a VPS?",
+        verb: "Allow",
+        rows: rows([["replaces", await currentVpsName()]]),
+        path: target,
+        body: data,
+      };
+    }
+    if (data.action === "disconnect") {
+      return {
+        title: "Disconnect your VPS?",
+        verb: "Disconnect",
+        rows: [],
+        path: target,
+        body: data,
+      };
+    }
+    if (data.useForCloud === undefined && data.fallback === undefined) {
+      throw new Error("expected useForCloud or fallback");
+    }
+    return {
+      title: "Update VPS settings?",
+      verb: "Save",
+      rows: rows([
+        [
+          "default for Cloud",
+          data.useForCloud === undefined
+            ? null
+            : data.useForCloud
+              ? "on"
+              : "off",
+        ],
+        [
+          "Cloud fallback",
+          data.fallback === undefined ? null : data.fallback ? "on" : "off",
+        ],
+      ]),
+      path: target,
+      body: data,
+    };
+  }
   if (action === "plugin-update") {
     const id = pluginIdSchema.safeParse(path.split("/")[4]);
     const plugin = id.success
@@ -401,10 +466,11 @@ export function installHumanClick(
       !verifier.enabled ||
       approved.has(context.req.raw) ||
       verifier.verify(header, method, path) ||
-      // A signed-in phone may change Mac or Thread access or answer an app-only card (GPU), nothing else.
+      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, or answer an app-only card (GPU), nothing else.
       // The relay runs in this process; a machine on the relay is not a person.
       ((action === "mac-access" ||
         action === "thread-access" ||
+        action === "cloud-vps" ||
         action === "interaction-respond") &&
         getGateAuthKind(context) === "session" &&
         deps.callerProofs.isInternal(context.req.header(CALLER_TOKEN_HEADER)));
@@ -423,11 +489,13 @@ export function installHumanClick(
     if (action === "approve" || action === "decline") {
       return refuse(ANSWER_MESSAGE);
     }
-    if (Number(context.req.header("content-length") ?? 0) > MAX_BODY_LENGTH) {
+    const bodyLimit =
+      action === "setup-apply" ? MAX_SETUP_BUNDLE_BYTES + 32_768 : MAX_BODY_LENGTH;
+    if (Number(context.req.header("content-length") ?? 0) > bodyLimit) {
       return refuse("The request is too large.", { status: 413 });
     }
     const text = await context.req.text();
-    if (text.length > MAX_BODY_LENGTH) {
+    if (text.length > bodyLimit) {
       return refuse("The request is too large.", { status: 413 });
     }
     // Describing a catalog install downloads its release to check it, so requests still being described count too.
@@ -440,16 +508,56 @@ export function installHumanClick(
       );
     };
     if (waitingCount() >= MAX_WAITING) return refuse(TOO_MANY_MESSAGE);
+    const currentVpsName = async (): Promise<string | null> => {
+      try {
+        const res = await dispatch(
+          new Request(
+            new URL("/api/v1/cloudroom/account/vps", context.req.url),
+            { headers: { [CALLER_TOKEN_HEADER]: ownToken } },
+          ),
+        );
+        if (!res.ok) return null;
+        const vps = (await res.json()) as {
+          connected?: unknown;
+          name?: unknown;
+        };
+        if (vps.connected !== true) return null;
+        return typeof vps.name === "string" && vps.name.length > 0
+          ? vps.name
+          : "current VPS";
+      } catch {
+        return null;
+      }
+    };
     let described: Described;
     describing += 1;
     try {
-      described = await describe(action, path, JSON.parse(text), services);
+      described = await describe(
+        action,
+        path,
+        JSON.parse(text),
+        services,
+        currentVpsName,
+      );
     } catch (error) {
       return refuse(error instanceof Error ? error.message : String(error), {
         status: 422,
       });
     } finally {
       describing -= 1;
+    }
+    if (action === "cloud-vps") {
+      sweep();
+      const bodyKey = JSON.stringify(described.body);
+      const duplicate = [...requests.values()].find(
+        (existing) =>
+          existing.status === "waiting" &&
+          existing.action === "cloud-vps" &&
+          JSON.stringify(existing.body) === bodyKey,
+      );
+      if (duplicate !== undefined) {
+        return refuse(ASK_MESSAGE, { requestId: duplicate.id });
+      }
     }
     if (waitingCount() >= MAX_WAITING) return refuse(TOO_MANY_MESSAGE);
     const thread = getThread(

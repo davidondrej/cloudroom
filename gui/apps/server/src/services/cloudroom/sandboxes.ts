@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
 import { cursorAuthFile, execPortableFile, findCliExecutable, hermesHome, killPortableProcess, readCursorAuth, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
+import { stripLocalHermesConfigYaml } from "@cloudroom/process-utils/local-models";
 import { rawThreadIdSchema, reasoningLevelSchema, COMPUTER, type ThreadCreateOrigin } from "@cloudroom/domain";
 import { z } from "zod";
 import { threadCreditMinutesSchema } from "./thread-credits.js";
@@ -151,7 +152,7 @@ export type PlanUsage = { plan: string; credits: number | null; creditsLimit: nu
 export type CreditBurn = { credits: number; subagents: number; programs?: string[] };
 const burningSchema = z.array(z.object({ thread: z.string(), credits: z.number(), hot: z.boolean(), subagents: z.number(), burst: z.boolean().optional(), programs: z.array(z.string()).optional() })).catch([]);
 /** The website's `secrets` answer for a thread's sandbox (web/app/api/desktop/sandboxes/route.ts). */
-const secretsAnswerSchema = z.object({ secrets: z.array(z.string()).nullable(), keys: z.array(z.string()).nullable().optional(), found: z.boolean().optional(), environment: z.string().nullable().optional() });
+const secretsAnswerSchema = z.object({ secrets: z.array(z.string()).nullable(), keys: z.array(z.string()).nullable().optional(), allow_mac: z.boolean().optional(), found: z.boolean().optional(), environment: z.string().nullable().optional() });
 /** The switch in Settings → General → DeepAPI (ADR 20261115-235507). */
 export type DeepapiState = { enabled: boolean };
 const USAGE_LIMIT = "cloud_usage_limit";
@@ -503,7 +504,11 @@ export const HERMES_CONFIG_KEY = /^[ \t]*api_key[ \t]*:[ \t]*["']?[^\s"'#]/m;
 async function macHermesLogin(): Promise<string | null> {
   const home = hermesHome();
   const read = (file: string) => readFile(join(home, file), "utf8").catch(() => "");
-  const [auth, env, config] = await Promise.all([read("auth.json"), read(".env").then(withoutComments), read("config.yaml").then(withoutComments)]);
+  const [auth, env, config] = await Promise.all([
+    read("auth.json"),
+    read(".env").then(withoutComments),
+    read("config.yaml").then((raw) => withoutComments(stripLocalHermesConfigYaml(raw))),
+  ]);
   const login = Object.fromEntries(Object.entries({ auth, env, config }).filter(([, value]) => value.trim()));
   return auth.trim() || env.trim() || HERMES_CONFIG_KEY.test(config) ? JSON.stringify(login) : null;
 }
@@ -1312,6 +1317,11 @@ export class SandboxDirectory {
     return this.call(body, "shares");
   }
 
+  /** Setup bundle share links (`room-cli setup share`): save, get, or stop one. */
+  async setupShare(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "setup-share");
+  }
+
   /** `known`: the view is the website's answer, so it says whether the thread runs on the VPS. */
   private remember(view: View, known = true): View {
     this.views.set(view.thread, { ...view, at: Date.now() });
@@ -1584,9 +1594,10 @@ export class SandboxDirectory {
    *  20261201-163000), from the same answer: undefined unless the website says it found the row and names its
    *  environment, which an older website doesn't. A named environment's `secrets` is always empty, so `keys`, its row's
    *  real list, decides its Thread access when the website sends it. */
-  async sandboxReach(thread: string): Promise<{ keys: string[] | null; environment: string | null } | undefined> {
-    const { secrets, keys, found, environment } = secretsAnswerSchema.parse(await this.call({ action: "secrets", thread }));
-    return found === true && environment !== undefined ? { keys: keys === undefined ? secrets : keys, environment } : undefined;
+  async sandboxReach(thread: string): Promise<{ keys: string[] | null; environment: string | null; allowMac: boolean } | undefined> {
+    const { secrets, keys, allow_mac, found, environment } = secretsAnswerSchema.parse(await this.call({ action: "secrets", thread }));
+    const resolvedKeys = keys === undefined ? secrets : keys;
+    return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null) } : undefined;
   }
   /** Whether this run last saw the sandbox awake, without asking the website. */
   isAwake(thread: string): boolean { return this.views.get(thread)?.state === "awake" || this.awake.has(thread); }
@@ -2111,6 +2122,38 @@ export class SandboxDirectory {
       const value = !refused && old?.expiresAt && old.expiresAt > now ? old : null;
       const delay = Math.min(saved?.delay ? saved.delay * 2 : AGENT_GRANT_RETRY_MS, AGENT_GRANT_RETRY_MAX_MS);
       this.agentGrant = { key, value, until: now + delay, delay, error };
+      if (value) return value;
+      throw error;
+    }
+  }
+
+  private uncensoredGrant: { key: string; value: unknown; until: number; delay: number; error: unknown } | null = null;
+  /** Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token. Cached in
+   *  memory for 24h per sign-in so background polling stays off the database; `accept` and `refresh` bypass the cache. */
+  async uncensored(action: "status" | "accept" | "refresh" = "status"): Promise<unknown> {
+    const account = await this.account();
+    if (!account) {
+      this.uncensoredGrant = null;
+      throw new CloudroomError("Sign in to Cloudroom to use Uncensored.", 401);
+    }
+    const key = `${account.website} ${account.userId} ${account.token}`, now = Date.now();
+    const saved = this.uncensoredGrant?.key === key ? this.uncensoredGrant : null;
+    if (action === "status" && saved && now < saved.until) {
+      if (saved.value) return saved.value;
+      throw saved.error;
+    }
+    try {
+      const body = action === "accept" ? { action: "accept" } : {};
+      const value = await this.call(body, "uncensored", { account, signal: this.session.signal });
+      this.uncensoredGrant = { key, value, until: now + AGENT_GRANT_RENEW_MS, delay: 0, error: null };
+      return value;
+    } catch (error) {
+      if (action !== "status") throw error;
+      const refused = error instanceof CloudroomError && (error.status === 401 || error.status === 403);
+      const old = saved?.value as { expiresAt?: number } | null | undefined;
+      const value = !refused && old?.expiresAt && old.expiresAt > now ? old : null;
+      const delay = Math.min(saved?.delay ? saved.delay * 2 : AGENT_GRANT_RETRY_MS, AGENT_GRANT_RETRY_MAX_MS);
+      this.uncensoredGrant = { key, value, until: now + delay, delay, error };
       if (value) return value;
       throw error;
     }

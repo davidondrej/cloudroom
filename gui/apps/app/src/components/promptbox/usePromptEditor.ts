@@ -15,6 +15,7 @@ import {
 import { flushSync } from "react-dom";
 import { flushPromptDraftNotifies } from "@/hooks/usePromptDraftStorage";
 import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
+import { recordSlowWork } from "@/lib/perf";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { blurPromptEditor } from "./ComposerEditorSlot";
 import { removeEmptyBlockquotes } from "./editor/prompt-editor-blockquote";
@@ -522,6 +523,7 @@ export function usePromptEditor(
     // draft it was first mounted with, so it always takes the current draft.
     if (sameEditor && arePromptEditorValuesEqual(doc.agreed.current, next))
       return;
+    const startedAt = performance.now();
     doc.silently(() => {
       // A new editor's first sync is not an edit: Undo must not bring back its stale start.
       editor
@@ -535,6 +537,7 @@ export function usePromptEditor(
     });
     latest.current.onValueReplaced(editor);
     doc.reveal();
+    recordSlowWork("composer_sync", startedAt);
   }, [doc, editor, latest, mentions, richText, text]);
 
   const lastFocusEndKey = useRef(focusEndKey);
@@ -559,7 +562,10 @@ export function usePromptEditor(
     }
     if (avoidSoftKeyboard) return;
     const focusNow = () => {
-      if (!editor.isDestroyed) focusAtEnd(editor);
+      if (editor.isDestroyed) return;
+      const startedAt = performance.now();
+      focusAtEnd(editor);
+      recordSlowWork("composer_focus", startedAt);
     };
     if (typeof window.requestAnimationFrame !== "function") {
       focusNow();

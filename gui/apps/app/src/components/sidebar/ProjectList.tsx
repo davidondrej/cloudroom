@@ -62,7 +62,10 @@ import { getRootComposeRoutePath } from "@/lib/route-paths";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
 import { RoomHttpError } from "@cloudroom/sdk/browser";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import {
+  useSetRootComposeIntent,
+  useSetRootComposeProjectId,
+} from "@/lib/root-compose-selection";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Button } from "@cloudroom/shared-ui/button";
 import { AppCommandShortcutPill } from "@/components/commands/AppCommandShortcutHint";
@@ -1449,6 +1452,7 @@ function ProjectListComponent({
 }: ProjectListProps) {
   const navigate = useNavigate();
   const setRootComposeProjectId = useSetRootComposeProjectId();
+  const setRootComposeIntent = useSetRootComposeIntent();
   const sidebarNavigationQuery = useSidebarNavigation();
   const sidebarNavigation = sidebarNavigationQuery.data;
   const sections = sidebarNavigation?.sections ?? EMPTY_SECTION_DEFINITIONS;
@@ -1521,14 +1525,10 @@ function ProjectListComponent({
   const openRootCompose = useCallback(
     (sectionId?: string) => {
       onProjectSelect?.();
-      navigate(getRootComposeRoutePath(), {
-        state: {
-          focusPrompt: true,
-          ...(sectionId ? { sectionId } : {}),
-        },
-      });
+      setRootComposeIntent({ sectionId: sectionId ?? null });
+      navigate(getRootComposeRoutePath());
     },
-    [navigate, onProjectSelect],
+    [navigate, onProjectSelect, setRootComposeIntent],
   );
   const handleCreateProjectThread = useCallback(
     (projectId: string) => {

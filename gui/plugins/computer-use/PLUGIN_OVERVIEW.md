@@ -12,4 +12,4 @@ The plugin downloads a pinned, verified [Cua Driver](https://github.com/trycua/c
 
 ## Requirements
 
-macOS 14 or later, or a Linux machine with a desktop session.
+macOS 14 or later, Windows 11, or a Linux machine with a desktop session.

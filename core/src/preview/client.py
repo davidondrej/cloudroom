@@ -1488,22 +1488,26 @@ def as_copy(job):
 
 
 def sandbox_scope(answer):
-    """Why the website's row keeps a sandbox off the Mac, or '' (MacJobs.limited). The Mac holds every key, Default's
-    GitHub login and every project's `.env` files, so only a row it found with every key (no list, ADR 0342) in the
-    Default environment (a null `environment`, ADR 20261201-163000) allows. The website also gives a named environment an
-    empty list, which older helpers refuse; the environment's own reason comes first here. An answer without both
-    fields, as from an older website, is unconfirmed (ValueError, KeyError or TypeError)."""
+    """Why the website's row keeps a sandbox off the Mac, or '' (MacJobs.limited). A named Cloud environment
+    (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
+    decides independently of `secrets`; older websites without `allow_mac` fall back to `secrets is None` (ADR 0342)."""
     secrets, environment = answer['secrets'], answer['environment']
+    has_allow_mac = 'allow_mac' in answer
+    allow_mac = answer.get('allow_mac')
     if answer.get('found') is not True or secrets is not None and not isinstance(secrets, list) \
-            or environment is not None and not (isinstance(environment, str) and environment):
+            or environment is not None and not (isinstance(environment, str) and environment) \
+            or has_allow_mac and not isinstance(allow_mac, bool):
         raise ValueError('Unconfirmed sandbox scope')
     if environment is not None:
         return ("This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so "
                 "it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a "
                 'Cloud thread in the Default environment.')
+    if has_allow_mac:
+        return '' if allow_mac else ("Mac access is turned off for this Cloud loop. Do not retry. "
+                                     'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
     if secrets is not None:
         return ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
-                'If the loop needs the Mac, the user can give it all secrets in its Secrets row. That applies from its next run.')
+                'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
     return ''
 
 

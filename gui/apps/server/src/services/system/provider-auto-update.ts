@@ -1,14 +1,21 @@
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { getAppSettings } from "@cloudroom/db";
 import type {
   ProviderCliStatus,
   ProviderCliStatusResponse,
 } from "@cloudroom/host-daemon-contract";
 import type { WorkSessionDeps } from "../../types.js";
+import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { listPublicHostsWithStatus } from "../lib/entity-lookup.js";
 import {
   getProviderInstallations,
   runProviderCliInstall,
 } from "./provider-installations.js";
+
+const HERMES_PROVIDER_ID = "acp-hermes-agent";
+const HERMES_AUTO_INSTALL_MARKER = "hermes-auto-install-done";
 
 export const PROVIDER_AUTO_UPDATE_INTERVAL_MS = 2 * 60_000;
 // A status read can make the host run npm lookups and `claude doctor` (#3070),
@@ -31,13 +38,19 @@ const workers = new WeakMap<
     checking: Set<string>;
     /** When each host and provider last answered; pruned after RECHECK_MS. */
     checkedAt: Map<string, number>;
+    hermesInstallChecked: boolean;
   }
 >();
 
 function workerFor(deps: WorkSessionDeps) {
   let worker = workers.get(deps.db);
   if (!worker) {
-    worker = { attempts: new Map(), checking: new Set(), checkedAt: new Map() };
+    worker = {
+      attempts: new Map(),
+      checking: new Set(),
+      checkedAt: new Map(),
+      hermesInstallChecked: false,
+    };
     workers.set(deps.db, worker);
   }
   return worker;
@@ -101,6 +114,11 @@ export function observeProviderUpdates(
   statuses: ProviderCliStatusResponse,
 ) {
   const { attempts, checkedAt } = workerFor(deps);
+  const hermesStatus = statuses[HERMES_PROVIDER_ID];
+  const hermesAttempt = attempts.get(`${hostId}:${HERMES_PROVIDER_ID}`);
+  if (hermesStatus && !hermesStatus.installed && hermesAttempt?.state === "updating") {
+    hermesStatus.autoUpdateState = "updating";
+  }
   for (const provider of getAppSettings(deps.db).providerAutoUpdate) {
     const status = statuses[provider];
     const key = `${hostId}:${provider}`;
@@ -162,10 +180,83 @@ export function forgetProviderChecks(
   }
 }
 
+/** One-time background install of Hermes Agent on this computer (never reinstalls if removed/hidden). */
+async function ensureHermesAutoInstall(
+  deps: WorkSessionDeps,
+  onlyHostId?: string,
+): Promise<void> {
+  if (
+    process.env.VITEST ||
+    process.env.NODE_ENV === "test" ||
+    process.env.ROOM_DISABLE_AUTO_INSTALL === "1"
+  ) {
+    return;
+  }
+  const worker = workerFor(deps);
+  if (worker.hermesInstallChecked) return;
+  const markerPath = join(deps.config.dataDir, HERMES_AUTO_INSTALL_MARKER);
+  if (existsSync(markerPath)) {
+    worker.hermesInstallChecked = true;
+    return;
+  }
+  if (getAppSettings(deps.db).hiddenProviderIds.includes(HERMES_PROVIDER_ID)) {
+    worker.hermesInstallChecked = true;
+    return;
+  }
+  const primaryHostId = readPrimaryHostIdFromDataDir({
+    dataDir: deps.config.dataDir,
+  });
+  if (!primaryHostId || (onlyHostId && onlyHostId !== primaryHostId)) return;
+  const host = listPublicHostsWithStatus(deps).find(
+    (entry) =>
+      entry.id === primaryHostId &&
+      entry.type === "persistent" &&
+      entry.status === "connected" &&
+      entry.lifecycle.phase === "active",
+  );
+  if (!host) return;
+  worker.hermesInstallChecked = true;
+  const key = `${primaryHostId}:${HERMES_PROVIDER_ID}`;
+  try {
+    const statuses = await getProviderInstallations(deps, {
+      hostId: primaryHostId,
+      providerIds: [HERMES_PROVIDER_ID],
+    });
+    const status = statuses[HERMES_PROVIDER_ID];
+    if (status?.installed) {
+      await writeFile(markerPath, "installed\n").catch(() => {});
+      return;
+    }
+    if (status?.installAction?.kind !== "install") return;
+    worker.attempts.set(key, {
+      target: null,
+      failures: 0,
+      state: "updating",
+      retryAt: 0,
+    });
+    deps.hub.notifyHost(primaryHostId, ["provider-cli-status-changed"]);
+    const events = await runProviderCliInstall(deps, {
+      hostId: primaryHostId,
+      provider: HERMES_PROVIDER_ID,
+      actionKind: "install",
+      automatic: true,
+    });
+    if (events.some((event) => event.type === "completed" && event.success)) {
+      await writeFile(markerPath, "installed\n").catch(() => {});
+    }
+  } catch (err) {
+    deps.logger.warn({ err, hostId: primaryHostId }, "Hermes background install failed");
+  } finally {
+    worker.attempts.delete(key);
+    deps.hub.notifyHost(primaryHostId, ["provider-cli-status-changed"]);
+  }
+}
+
 export async function runProviderAutoUpdates(
   deps: WorkSessionDeps,
   onlyHostId?: string,
 ): Promise<void> {
+  void ensureHermesAutoInstall(deps, onlyHostId);
   const { attempts, checking, checkedAt } = workerFor(deps);
   for (const [key, at] of checkedAt) {
     if (Date.now() - at >= PROVIDER_AUTO_UPDATE_RECHECK_MS)

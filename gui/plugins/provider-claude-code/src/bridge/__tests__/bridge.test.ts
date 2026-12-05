@@ -829,6 +829,61 @@ describe("bridge", () => {
     }
   });
 
+  it("sends a running tool's progress as an empty delta batch, never a subagent retry (#3600)", async () => {
+    const bridge = createBridgeJsonRpcTestHarness(handleLine);
+    const queries: ControlledClaudeQuery[] = [];
+    queryMock.mockImplementation(() => {
+      const query = createControlledClaudeQuery();
+      queries.push(query);
+      return query;
+    });
+    const threadId = "thread-tool-heartbeat";
+    try {
+      await startBridgeThread({ bridge, threadId });
+      const progress = {
+        type: "tool_progress",
+        tool_use_id: "toolu_1-heartbeat-0",
+        tool_name: "Bash",
+        parent_tool_use_id: "toolu_1",
+        elapsed_time_seconds: 30,
+        heartbeat: true,
+        uuid: "00000000-0000-4000-8000-000000000002",
+        session_id: threadId,
+      } as const;
+      queries[0].emit(progress);
+      queries[0].emit({
+        ...progress,
+        subagent_retry: {
+          agent_id: "agent-1",
+          attempt: 1,
+          max_retries: 10,
+          retry_delay_ms: 1_000,
+          error_status: 529,
+          error_category: "overloaded",
+        },
+      });
+      await bridge.flushWork();
+      expect(
+        bridge.messages.filter(
+          (message) =>
+            message.method === "thread/delta" &&
+            isRecord(message.params) &&
+            Array.isArray(message.params.deltas) &&
+            message.params.deltas.length === 0,
+        ),
+      ).toEqual([
+        {
+          jsonrpc: "2.0",
+          method: "thread/delta",
+          params: { threadId, deltas: [] },
+        },
+      ]);
+    } finally {
+      await stopBridgeThread({ bridge, queries, threadId });
+      bridge.restore();
+    }
+  });
+
   it("forks a Claude session through the requested provider checkpoint", async () => {
     const bridge = createBridgeJsonRpcTestHarness(handleLine);
     const queries: ControlledClaudeQuery[] = [];

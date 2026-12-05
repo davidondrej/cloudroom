@@ -32,6 +32,7 @@
     "room-plugin-provider-acp": "workspace:*",
     "room-plugin-provider-claude-code": "workspace:*",
     "room-plugin-provider-cloudroom-agent": "workspace:*",
+    "room-plugin-provider-uncensored": "workspace:*",
     "room-plugin-provider-codex": "workspace:*",
     "room-plugin-provider-pi": "workspace:*",
     "room-plugin-provider-retry": "workspace:*",

@@ -4,11 +4,6 @@ import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { appToast } from "@/components/ui/app-toast";
-import {
-  PROMPT_STACK_CARD_ROW_HEIGHT,
-  PROMPT_STACK_INLAY_SEGMENT_CLASS,
-  PromptStackCard,
-} from "@/components/promptbox/banner/PromptStackCard";
 import { useCloudroomAccount, type CloudDisk, type CloudRestore } from "@/hooks/queries/cloudroom-queries";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { sdk } from "@/lib/sdk";
@@ -145,24 +140,18 @@ const READY_FLASH_MS = 1_200;
 
 type RestorePhase = "waking" | "loading" | "starting" | "ready";
 
+const RESTORE_STEPS = ["Wake cloud", "Load files", "Start agent"] as const;
+
 function RestoreSpinner() {
   return (
-    <svg viewBox="0 0 16 16" aria-hidden className="size-3.5 shrink-0 animate-spin">
-      <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" className="stroke-border" />
-      <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2" strokeLinecap="round" strokeDasharray="11 40" className="stroke-primary" />
+    <svg viewBox="0 0 16 16" aria-hidden className="size-2.5 shrink-0 animate-spin">
+      <circle cx="8" cy="8" r="5.8" fill="none" strokeWidth="1.6" className="stroke-foreground/12" />
+      <circle cx="8" cy="8" r="5.8" fill="none" strokeWidth="1.6" strokeLinecap="round" strokeDasharray="10 38" className="stroke-muted-foreground/85" />
     </svg>
   );
 }
 
-function RestoreCheck() {
-  return (
-    <span className="grid size-3.5 shrink-0 place-items-center rounded-full bg-primary text-primary-foreground">
-      <Icon name="Check" aria-hidden className="size-2.5" />
-    </span>
-  );
-}
-
-/** Right-aligned 2-step progress card (Load files -> Start agent) while a sleeping Cloud sandbox wakes (ADR 20261205-095438). */
+/** Right-aligned borderless neutral-gray 3-step trail (Wake cloud -> Load files -> Start agent) while a sleeping Cloud sandbox wakes (ADR 20261205-095438). */
 export function CloudRestoreNotice({
   restore,
   awake,
@@ -214,48 +203,68 @@ export function CloudRestoreNotice({
 
   if (!nextPhase) return null;
 
-  const step1Done = nextPhase === "starting" || nextPhase === "ready";
-  const step2Done = nextPhase === "ready";
-  const detail = !step1Done && restore
+  const stepIndex = nextPhase === "waking" ? 0 : nextPhase === "loading" ? 1 : nextPhase === "starting" ? 2 : 3;
+  const ready = stepIndex === 3;
+  const detail = stepIndex === 1 && restore
     ? restore.state === "queued"
       ? (restore.queuePos && restore.queuePos > 1 ? `#${restore.queuePos} in queue` : "Queued")
       : restore.pct > 0 ? `${restore.pct}%` : null
     : null;
-  const barPct = step2Done
-    ? 100
-    : step1Done
-      ? 99
-      : restore && restore.pct > 0
-        ? Math.max(4, Math.min(99, restore.pct))
-        : null;
 
   return (
-    <PromptStackCard
-      ariaLabel="Workspace restore progress"
-      className="ml-auto mr-3 w-fit max-w-[calc(100%-1.5rem)] overflow-hidden sm:mr-4"
-      style={{ minHeight: PROMPT_STACK_CARD_ROW_HEIGHT }}
+    <div
+      role="status"
+      aria-label="Workspace restore progress"
+      className="ml-auto mr-3 flex min-h-6 w-fit max-w-[calc(100%-1.5rem)] items-center px-1.5 text-[11px] leading-none sm:mr-4"
     >
-      <div role="status" className="p-0.5 text-xs">
-        <ol className={cn("flex min-w-0 items-center gap-1.5", PROMPT_STACK_INLAY_SEGMENT_CLASS)}>
-          <li className={cn("flex shrink-0 items-center gap-1.5 transition-colors duration-300", step1Done ? "text-muted-foreground" : "text-foreground")}>
-            {step1Done ? <RestoreCheck /> : <RestoreSpinner />}
-            <span className={cn(!step1Done && "font-medium")}>Load files</span>
-            {detail && <span className="tabular-nums text-muted-foreground">{detail}</span>}
-          </li>
-          <li aria-hidden className="flex items-center">
-            <span className={cn("h-px w-4 transition-colors duration-300", step1Done ? "bg-primary/65" : "bg-border")} />
-          </li>
-          <li className={cn("flex shrink-0 items-center gap-1.5 transition-colors duration-300", step1Done ? "text-foreground" : "text-muted-foreground/50")}>
-            {step2Done ? <RestoreCheck /> : step1Done ? <RestoreSpinner /> : <span aria-hidden className="mx-0.5 size-2.5 rounded-full border border-current" />}
-            <span className={cn(step1Done && "font-medium")}>{step2Done ? "Ready" : "Start agent"}</span>
-          </li>
-        </ol>
-      </div>
-      <div className="h-0.5 overflow-hidden bg-border">
-        {barPct !== null
-          ? <div className="h-full bg-primary transition-[width] duration-500" style={{ width: `${barPct}%` }} />
-          : <div className="h-full w-1/3 animate-indeterminate-progress bg-gradient-to-r from-transparent via-primary to-transparent" />}
-      </div>
-    </PromptStackCard>
+      <ol className="flex min-w-0 items-center gap-1.5">
+        {RESTORE_STEPS.map((label, idx) => {
+          const done = stepIndex > idx;
+          const active = stepIndex === idx;
+          const displayLabel = idx === 2 && ready ? "Ready" : label;
+          return (
+            <li key={label} className="flex shrink-0 items-center gap-1.5">
+              {idx > 0 && (
+                <Icon
+                  name="ChevronRight"
+                  aria-hidden
+                  className={cn(
+                    "size-2.5 shrink-0 transition-colors duration-300",
+                    stepIndex >= idx ? "text-muted-foreground/35" : "text-muted-foreground/20",
+                  )}
+                />
+              )}
+              <span className="flex items-center gap-1">
+                {done ? (
+                  <Icon
+                    name="Check"
+                    aria-hidden
+                    className={cn(
+                      "size-2.5 shrink-0 transition-colors duration-300",
+                      idx === 2 && ready ? "text-muted-foreground/85" : "text-muted-foreground/45",
+                    )}
+                  />
+                ) : active ? (
+                  <RestoreSpinner />
+                ) : null}
+                <span
+                  className={cn(
+                    "transition-colors duration-300",
+                    active && "animate-shine",
+                    done && (idx === 2 && ready ? "text-foreground/75" : "text-muted-foreground/45"),
+                    !done && !active && "text-muted-foreground/30",
+                  )}
+                >
+                  {displayLabel}
+                </span>
+                {idx === 1 && active && detail && (
+                  <span className="tabular-nums text-subtle-foreground/70">{detail}</span>
+                )}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
   );
 }

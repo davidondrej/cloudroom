@@ -21,6 +21,7 @@ import {
   isDocumentVisible,
   subscribeToDocumentVisibility,
 } from "./document-visibility";
+import { notePerfWsMessage, recordSlowWork } from "./perf";
 
 type ChangeCallback = (message: ChangedMessage) => void;
 type ThreadOpenCallback = (signal: ThreadOpenSignal) => void;
@@ -286,6 +287,9 @@ export class WebSocketManager {
       return;
     }
 
+    notePerfWsMessage();
+    const startedAt = performance.now();
+
     const threadOpen = threadOpenSignalLenientSchema.safeParse(parsed);
     if (threadOpen.success) {
       if (threadOpen.data.file !== null) {
@@ -297,6 +301,7 @@ export class WebSocketManager {
       for (const cb of this.threadOpenCallbacks) {
         cb(threadOpen.data);
       }
+      recordSlowWork("ws:thread_open", startedAt);
       return;
     }
 
@@ -306,6 +311,7 @@ export class WebSocketManager {
       for (const cb of this.threadPaneActionCallbacks) {
         cb(threadPaneAction.data);
       }
+      recordSlowWork("ws:pane_action", startedAt);
       return;
     }
 
@@ -314,6 +320,7 @@ export class WebSocketManager {
       for (const cb of this.pluginSignalCallbacks) {
         cb(pluginSignal.data);
       }
+      recordSlowWork(`ws:plugin:${pluginSignal.data.pluginId}`, startedAt);
       return;
     }
 
@@ -322,6 +329,10 @@ export class WebSocketManager {
       for (const cb of this.callbacks) {
         cb(msg.data);
       }
+      recordSlowWork(
+        `ws:${msg.data.entity}:${msg.data.changes.join(",")}`,
+        startedAt,
+      );
     } else {
       console.error("Ignored invalid realtime message", msg.error);
     }

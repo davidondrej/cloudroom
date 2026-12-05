@@ -837,7 +837,6 @@ export function NewThreadComposer({
     machine: EnvironmentMachineSelection;
   } | null>(null);
   if (activeComposerSeedSignature !== composerSeedSignature) {
-    const projectChanged = activeProjectId !== projectId;
     setActiveComposerSeedSignature(composerSeedSignature);
     setActiveProjectId(projectId);
     setBranchSeedOverridden(false);
@@ -845,7 +844,7 @@ export function NewThreadComposer({
     setPickedEnvironment(null);
     if (seed?.executionTarget) setExecutionTarget(seed.executionTarget);
     else if (seed?.environment !== undefined) setExecutionTarget("local");
-    else if (projectChanged && selectionScope === "new-thread") {
+    else if (selectionScope === "new-thread") {
       setExecutionTarget(startingExecutionTarget(true, projectId));
     }
     setCloudPicked(seed?.executionTarget === "cloud");
@@ -1100,9 +1099,14 @@ export function NewThreadComposer({
     supportsUltraFast,
     clearReuseEnvironment,
   } = creationOptions;
+  const isLocalOnlyModel =
+    activeModel?.localOnly === true ||
+    /^(?:custom:)?(?:ollama|lmstudio|lm-studio|llamacpp|llama\.cpp|vllm|mlx|localai|local)(?:[:/]|$)/iu.test(
+      activeModel?.routeProviderId ?? selectedModel ?? "",
+    );
   const executionTarget = macIsOff()
     ? "cloud"
-    : cloudLocked
+    : cloudLocked || isLocalOnlyModel
       ? "local"
       : agentExecutionTarget(storedExecutionTarget, cloudPicked, selectedProviderId);
   useEffect(() => {
@@ -1323,12 +1327,13 @@ export function NewThreadComposer({
         ) ?? false
     );
   const selectCloudTarget = useCallback(() => {
+    if (isLocalOnlyModel) return;
     if (cloudLocked) return showCloudSignIn();
     snapshotDraftBeforeOptionChange();
     setExecutionTarget("cloud");
     setCloudPicked(true);
     setUserPickedEnvironment({ target: "cloud" });
-  }, [cloudLocked, setUserPickedEnvironment, snapshotDraftBeforeOptionChange]);
+  }, [cloudLocked, isLocalOnlyModel, setUserPickedEnvironment, snapshotDraftBeforeOptionChange]);
   const handleSelectProvider = useCallback(
     (provider: SystemEnvironmentProvider, hostId: string | null) => {
       if (selectionScope === "new-thread" && executionTarget === "cloud") reportCloudChoice("picked_local", cloudChoiceReason);
@@ -2167,9 +2172,10 @@ export function NewThreadComposer({
             environment: {
               cloud: {
                 selected: executionTarget === "cloud" && !landsOnVps,
-                unavailableReason: null,
+                unavailableReason: isLocalOnlyModel ? "Local models run on this computer" : null,
                 ...(cloudLocked ? { note: CLOUD_LOCKED_REASON } : {}),
                 onSelect: () => {
+                  if (isLocalOnlyModel) return;
                   selectCloudTarget();
                   if (!cloudLocked) {
                     if (vpsConnected) pickCloudTarget("cloud");
@@ -2193,7 +2199,7 @@ export function NewThreadComposer({
                   : {}),
                 onAddMachine: () => navigate(getSettingsRoutePath("machines")),
               },
-              ...(executionTarget === "local" && !cloudLocked && !environmentLocked && cloudCanRunHarness(selectedProviderId)
+              ...(executionTarget === "local" && !cloudLocked && !isLocalOnlyModel && !environmentLocked && cloudCanRunHarness(selectedProviderId)
                 ? { hint: <TryCloudHint draftLength={promptDraft.text.trim().length} github={cloudBranchPickerShown} onUseCloud={selectCloudTarget} /> }
                 : {}),
               value: effectiveEnvironmentValue,
@@ -2406,6 +2412,7 @@ export function NewThreadComposer({
       executionTarget,
       selectCloudTarget,
       cloudLocked,
+      isLocalOnlyModel,
       activeModel,
       composerError,
       currentDraft,

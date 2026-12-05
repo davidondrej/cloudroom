@@ -97,7 +97,8 @@ export interface ProviderRegistryService {
 // The default harness order starts with these, when installed; every other harness follows in install order
 // (ADR 20261126-220000).
 const CLOUDROOM_AGENT_ID = "cloudroom-agent";
-const LEADING_PROVIDER_IDS = ["claude-code", "codex", "acp-antigravity", CLOUDROOM_AGENT_ID, "acp-cursor"];
+const UNCENSORED_ID = "uncensored";
+const LEADING_PROVIDER_IDS = ["claude-code", "codex", "acp-antigravity", CLOUDROOM_AGENT_ID, UNCENSORED_ID, "pi", "acp-hermes-agent", "acp-cursor"];
 function leadingIndex(id: string): number {
   const index = LEADING_PROVIDER_IDS.indexOf(id);
   return index === -1 ? LEADING_PROVIDER_IDS.length : index;

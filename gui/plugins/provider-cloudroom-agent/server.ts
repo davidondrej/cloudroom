@@ -51,7 +51,7 @@ export default function plugin(room: RoomPluginApi): void {
     },
     experimental_modelDiscoveryRestart: true,
     maintenance: { health: true, usage: false, installation: true },
-    env: { passthrough: ["ROOM_PI_BRIDGE_COMMAND", "ROOM_PI_BRIDGE_ARGS"] },
+    env: { passthrough: ["ROOM_PI_BRIDGE_COMMAND", "ROOM_PI_BRIDGE_ARGS", "ROOM_BUNDLED_PI_CLI"] },
     // The same on every folder of a computer: Cloudroom Agent has one model, and no project can add more.
     models: {
       scope: "host",

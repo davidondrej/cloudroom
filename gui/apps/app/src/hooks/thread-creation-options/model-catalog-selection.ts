@@ -56,6 +56,7 @@ function toModelPickerOption(
     ...(model.routeProviderId
       ? { routeProviderId: model.routeProviderId }
       : {}),
+    ...(model.localOnly ? { localOnly: true } : {}),
   };
 }
 

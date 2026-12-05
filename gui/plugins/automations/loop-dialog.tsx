@@ -213,6 +213,7 @@ export type LoopDialogChanges = {
   /** Two or more agents that take turns, one per run; a single one is `agent`. */
   agents?: ExperimentalProviderModelPickerValue[];
   secrets?: string[];
+  allowMac?: boolean;
   /** A Jev loop's questions and scripts, saved together; on an agent's loop, they turn it into a Jev loop. */
   jev?: JevLoopFields;
 };
@@ -237,6 +238,8 @@ export type LoopDialogLoop = {
   runsOn: string;
   /** A fresh-thread Cloud loop's picked API keys and `.env` (null: all of them, ADR 0342), or what other loops get. */
   secrets: { picked: string[] | null } | { fixed: string };
+  /** Whether a Cloud loop's runs may use `room-cli mac`, decoupled from `secrets` (omitted on Local loops). */
+  macAccess?: { allowed: boolean } | { fixed: string };
   usageKey?: { automationId: string } | { cloudId: string };
   /** Optional git change gate (--if-changed) and backoff (--backoff), shown only when enabled. */
   ifChanged?: string | true | null;
@@ -624,6 +627,10 @@ export function LoopDialog({
   const [secrets, setSecrets] = useDraft(
     "picked" in loop.secrets ? loop.secrets.picked : null,
     sameSecrets,
+  );
+  const [allowMac, setAllowMac] = useDraft(
+    loop.macAccess && "allowed" in loop.macAccess ? loop.macAccess.allowed : false,
+    Object.is,
   );
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [savedPrompt, setSavedPrompt] = useState<string | null>(null);
@@ -1068,6 +1075,43 @@ export function LoopDialog({
                   />
                 )}
               </SettingRow>
+              {loop.macAccess ? (
+                <SettingRow label="Mac access">
+                  {"fixed" in loop.macAccess ? (
+                    <ReadOnlyValue>
+                      <Icon
+                        name="Laptop"
+                        className="size-3.5 shrink-0"
+                        aria-hidden
+                      />
+                      <span className="truncate">{loop.macAccess.fixed}</span>
+                    </ReadOnlyValue>
+                  ) : (
+                    <label className="flex h-8 cursor-pointer items-center gap-2.5 px-2 text-sm">
+                      <Switch
+                        checked={allowMac}
+                        aria-label="Allow Mac access"
+                        onCheckedChange={(checked) => {
+                          const previous = allowMac;
+                          setAllowMac(checked);
+                          apply({ allowMac: checked }, () =>
+                            setAllowMac(previous),
+                          );
+                        }}
+                      />
+                      <span
+                        className={
+                          allowMac
+                            ? "text-foreground"
+                            : "text-muted-foreground"
+                        }
+                      >
+                        {allowMac ? "Allowed" : "Off"}
+                      </span>
+                    </label>
+                  )}
+                </SettingRow>
+              ) : null}
               {loop.ifChanged ? (
                 <SettingRow label="Only if changed">
                   <ReadOnlyValue>
@@ -1270,6 +1314,16 @@ export function CloudLoopDialog({
       secrets: automation.new_thread
         ? { picked: automation.secrets ?? null }
         : { fixed: "Same as its thread" },
+      macAccess: automation.new_thread
+        ? automation.environment_id
+          ? { fixed: "Off (named environment)" }
+          : {
+              allowed:
+                typeof automation.allow_mac === "boolean"
+                  ? automation.allow_mac
+                  : automation.secrets == null,
+            }
+        : { fixed: "Same as its thread" },
       // A Jev loop uses no agent's weekly limit.
       ...(automation.jev_action ? {} : { usageKey: { cloudId: automation.id } }),
       ...(automation.if_changed ? { ifChanged: automation.if_changed } : {}),
@@ -1315,6 +1369,8 @@ export function CloudLoopDialog({
         if (changes.cron !== undefined) cloudChanges.cron = changes.cron;
         if (changes.secrets !== undefined)
           cloudChanges.secrets = changes.secrets;
+        if (changes.allowMac !== undefined)
+          cloudChanges.allow_mac = changes.allowMac;
         if (changes.agents !== undefined)
           cloudChanges.agents = changes.agents.map((agent) => ({
             harness: agent.providerId,

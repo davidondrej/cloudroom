@@ -13,6 +13,7 @@ import {
   PiRpcChildExitedError,
   buildPiChildEnv,
 } from "./rpc-child.js";
+import { buildPiLocalProvidersEnv } from "./local-providers.js";
 
 const EXTENDED_THINKING_LEVELS = [
   "off",
@@ -149,6 +150,7 @@ async function spawnCatalog(
     ready: Promise<Record<string, unknown>>;
     modelsPath: string;
     modelsStamp: string | null;
+    localProvidersEnv: string | undefined;
     getModelScope():
       | { scopedModelIds: string[]; defaultModelId?: string }
       | undefined;
@@ -162,8 +164,12 @@ async function spawnCatalog(
     }
     active.child.kill();
   };
-  const spawnGeneration = (): CatalogChildGeneration => {
-    const env = buildPiChildEnv({});
+  const spawnGeneration = (
+    localProvidersEnv: string | undefined,
+  ): CatalogChildGeneration => {
+    const env = buildPiChildEnv(
+      localProvidersEnv ? { ROOM_PI_LOCAL_PROVIDERS: localProvidersEnv } : {},
+    );
     const modelsPath = piModelsFilePath(cwd, env);
     const modelsStamp = fileStamp(modelsPath);
     let modelScope:
@@ -237,6 +243,7 @@ async function spawnCatalog(
       ready,
       modelsPath,
       modelsStamp,
+      localProvidersEnv,
       getModelScope: () => modelScope,
     };
     ready.catch((error: unknown) => {
@@ -246,18 +253,23 @@ async function spawnCatalog(
     });
     return spawned;
   };
-  const activeGeneration = (): CatalogChildGeneration => {
+  const activeGeneration = (
+    localProvidersEnv: string | undefined,
+  ): CatalogChildGeneration => {
     if (closed) {
       throw new Error("Pi model catalog is closed");
     }
     if (generation !== null && !generation.child.exited) {
       const stamp = fileStamp(generation.modelsPath);
-      if (stamp !== null && stamp !== generation.modelsStamp) {
+      if (
+        (stamp !== null && stamp !== generation.modelsStamp) ||
+        generation.localProvidersEnv !== localProvidersEnv
+      ) {
         retire(generation);
       }
     }
     if (generation === null || generation.child.exited) {
-      generation = spawnGeneration();
+      generation = spawnGeneration(localProvidersEnv);
     }
     return generation;
   };
@@ -293,7 +305,8 @@ async function spawnCatalog(
     run: (active: CatalogChildGeneration) => Promise<T>,
     retryOwnExit: boolean,
   ): Promise<{ active: CatalogChildGeneration; value: T }> => {
-    let active = activeGeneration();
+    const localProvidersEnv = await buildPiLocalProvidersEnv();
+    let active = activeGeneration(localProvidersEnv);
     for (let attempt = 0; ; attempt += 1) {
       try {
         return { active, value: await run(active) };
@@ -305,7 +318,7 @@ async function spawnCatalog(
         ) {
           throw error;
         }
-        active = activeGeneration();
+        active = activeGeneration(localProvidersEnv);
       }
     }
   };

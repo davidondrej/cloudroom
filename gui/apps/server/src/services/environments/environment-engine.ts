@@ -33,7 +33,7 @@ import {
   runEnvironmentHook,
   ENVIRONMENT_HOOK_TIMEOUT_MS,
 } from "./environment-hooks.js";
-import { eq, and, isNull, or, sql } from "drizzle-orm";
+import { eq, and, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   releaseFinishedEnvironmentPreparationOwners,
@@ -411,6 +411,32 @@ async function worktreeInUse(
   if (hasTeardownScript(deps, row)) return true;
   if (row.path === null || !existsSync(row.path)) return false;
   return (await listProcessesWithCwdUnder({ directory: row.path })).length > 0;
+}
+
+/**
+ * A thread starts, runs or stops a turn in the folder: removing it would cut
+ * the turn off (#3623). A pending thread never ran, and an archived one stays
+ * "starting" when archived during setup, so only open ones count as starting.
+ * Processes left after a turn don't count: they would keep the park from ever
+ * finishing.
+ */
+function turnRunsIn(deps: Pick<Deps, "db">, environmentId: string): boolean {
+  return (
+    deps.db
+      .select({ id: threads.id })
+      .from(threads)
+      .where(
+        and(
+          eq(threads.environmentId, environmentId),
+          isNull(threads.deletedAt),
+          or(
+            inArray(threads.status, ["active", "stopping"]),
+            and(eq(threads.status, "starting"), isNull(threads.archivedAt)),
+          ),
+        ),
+      )
+      .get() !== undefined
+  );
 }
 
 async function invokeCreate(
@@ -817,7 +843,9 @@ async function runRemove(
     const live =
       quiet === undefined
         ? environmentHasLiveThreads(deps.db, environmentId)
-        : quiet !== "finish" && (await worktreeInUse(deps, row, quiet));
+        : quiet === "finish"
+          ? turnRunsIn(deps, environmentId)
+          : await worktreeInUse(deps, row, quiet);
     const other =
       live || !row.providerOwnsPath || row.path === null
         ? null
@@ -830,6 +858,16 @@ async function runRemove(
     if (reason === null) return false;
     deps.logger.warn({ environmentId, reason }, "Environment removal refused");
     explicitRemovals.delete(environmentId);
+    // Part of the folder may be gone, so it isn't handed back: the sweep
+    // finishes the park once the turn ends (#3623).
+    if (live && quiet === "finish") {
+      writeEnvironment(deps, environmentId, {
+        teardownStatus: "failed",
+        teardownMessage: reason,
+        retireAt: Date.now() + REMOVE_RETRY_MS,
+      });
+      return true;
+    }
     const recheckAt = live ? null : Date.now() + WORK_RECHECK_MS;
     if (recheckAt !== null) deferredRemovals.set(environmentId, recheckAt);
     // Before `keep` hands the folder back, so nothing runs in it meanwhile.

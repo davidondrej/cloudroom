@@ -159,6 +159,7 @@ function skillId(identitySeed: string, logicalPath: string): string {
 function listServerOwnedSkills(deps: AppDeps): SkillSummary[] {
   return resolveServerOwnedSkillCatalogEntries({
     builtinSkillsRootPath: null,
+    includeTreeHash: false,
     userSkillsRootPath: deps.config.userSkillsRootPath,
     logger: deps.logger,
     skillTreeRegistry: deps.skillTreeRegistry,

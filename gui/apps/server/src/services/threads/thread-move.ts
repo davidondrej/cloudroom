@@ -74,6 +74,9 @@ const AGENT_MOVE_LIMITED = {
     "The agent asked to move this thread to another project. Cloudroom couldn't confirm this sandbox's API keys, so it didn't move it. Move it from the thread menu.",
 };
 
+const MOVE_BUSY =
+  "This thread is moving to another project. Send again in a moment.";
+
 const pendingMoves = new Map<
   string,
   { projectId: string; requestedBy: MoveRequester }
@@ -131,12 +134,22 @@ export async function moveThreadToProject(
     return { thread, moved: false, previousPath: null };
   }
   pendingMoves.delete(thread.id);
-  const previousPath = await withThreadContextClearGuard(thread.id, () =>
-    local
-      ? moveLocalThread(deps, thread, project, local)
-      : cloudroom(deps).moveProject(thread, project.id, (seeded) =>
-          moveRecord(deps, thread, project, null, thread.environmentId, seeded),
-        ),
+  const previousPath = await withThreadContextClearGuard(
+    thread.id,
+    () =>
+      local
+        ? moveLocalThread(deps, thread, project, local)
+        : cloudroom(deps).moveProject(thread, project.id, (seeded) =>
+            moveRecord(
+              deps,
+              thread,
+              project,
+              null,
+              thread.environmentId,
+              seeded,
+            ),
+          ),
+    MOVE_BUSY,
   );
   return {
     thread: getThread(deps.db, thread.id) ?? thread,

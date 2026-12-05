@@ -60,7 +60,7 @@ export function AccountOverview({ email: real, onSignOut }: { email: string; onS
           : <ActionRow icon="Zap" title="Upgrade to Pro" detail="55,000 Cloud Credits every month" external onClick={openBilling} />}
         <ActionRow icon="Plus" title="Buy credits" detail="From $10 · $1 = 1,000 credits" external onClick={openBilling} />
         <ActionRow icon="FileText" title="Invoices" detail="Receipts for every payment" external onClick={openBilling} />
-        {callEligible && <ActionRow icon="Calendar" title="Book a 1:1 call" detail="30 min with our team · +20,000 credits ($20) if you show up" external onClick={() => openUrlInExternalBrowser(CALL_URL)} />}
+        {callEligible && <ActionRow icon="Calendar" title="Book a 1:1 call" detail="+20,000 credits if you show up" external onClick={() => openUrlInExternalBrowser(CALL_URL)} />}
         <ActionRow icon="LogOut" title="Sign out" detail="Cloud agents keep running" onClick={onSignOut} />
       </div>
     </div>
@@ -82,17 +82,16 @@ function MembershipCard({ email, plan, login, usage }: { email: string; plan: st
   // Plan credits left plus extra credits (packs, ADR 0317), like /billing.
   const extra = Math.max(0, usage?.extraCredits ?? 0);
   const refill = refillDate(usage?.resetsAt);
-  return <div className="relative flex min-h-64 flex-col overflow-hidden rounded-2xl bg-primary p-6 text-primary-foreground shadow-[0_24px_60px_-28px_var(--primary)]">
+  return <div className="relative flex flex-col overflow-hidden rounded-2xl bg-primary p-5 text-primary-foreground shadow-[0_24px_60px_-28px_var(--primary)]">
     <div aria-hidden className="pointer-events-none absolute inset-0 bg-[radial-gradient(120%_90%_at_100%_0%,rgb(255_255_255/0.32),transparent_55%),repeating-linear-gradient(115deg,rgb(0_0_0/0.035)_0_2px,transparent_2px_9px)]" />
     <div className="relative flex items-center gap-2">
-      <RoomLogo className="size-7 rounded-md" />
+      <RoomLogo className="size-6 rounded-md" />
       <span className="text-xs font-bold tracking-[0.22em]">CLOUDROOM</span>
       <span className="ml-auto rounded-full bg-primary-foreground px-2.5 py-1 text-2xs font-bold tracking-[0.14em] text-primary">MEMBER</span>
     </div>
-    {plan && <p className="relative mt-5 text-5xl leading-none font-extrabold tracking-tight">{plan.charAt(0).toUpperCase() + plan.slice(1)}</p>}
-    <p className="relative mt-3 truncate text-sm font-semibold">{email}</p>
-    {login && <p className="relative mt-0.5 truncate text-xs opacity-70">@{login}</p>}
-    {usage && left !== null && <div className="relative mt-auto pt-5">
+    {plan && <p className="relative mt-3 text-4xl leading-none font-extrabold tracking-tight">{plan.charAt(0).toUpperCase() + plan.slice(1)}</p>}
+    <p className="relative mt-2.5 truncate text-sm font-semibold">{email}{login && <span className="ml-2 text-xs font-normal opacity-70">@{login}</span>}</p>
+    {usage && left !== null && <div className="relative mt-auto pt-4">
       <p className="flex justify-between gap-3 text-xs font-semibold tabular-nums">
         <span>{count(left + extra)} Cloud Credits left</span>
         {/* With extra credits the line below has no room for the refill date, so it goes here. */}
@@ -121,11 +120,11 @@ function SeeUsage() {
 }
 
 function ActionRow({ icon, title, detail, external, onClick }: { icon: IconName; title: string; detail: string; external?: boolean; onClick: () => void }) {
-  return <button type="button" aria-label={title} onClick={onClick} className={cn(SETTINGS_CARD_ROW_CLASS, "w-full flex-1 text-left hover:bg-state-hover")}>
-    <span className={cn(TILE_CLASS, "text-muted-foreground")}><Icon name={icon} className="size-4" aria-hidden /></span>
-    <span className="min-w-0 flex-1">
+  return <button type="button" aria-label={title} onClick={onClick} className="flex w-full flex-1 items-center gap-3 px-4 py-2 text-left text-sm hover:bg-state-hover">
+    <span className="grid size-7 shrink-0 place-items-center rounded-md bg-foreground/8 text-muted-foreground"><Icon name={icon} className="size-3.5" aria-hidden /></span>
+    <span className="min-w-0 flex-1 leading-tight">
       <span className="block text-foreground">{title}</span>
-      <span className="block text-xs text-subtle-foreground/75">{detail}</span>
+      <span className="block truncate text-xs text-subtle-foreground/75">{detail}</span>
     </span>
     <Icon name={external ? "ExternalLink" : "ChevronRight"} className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
   </button>;

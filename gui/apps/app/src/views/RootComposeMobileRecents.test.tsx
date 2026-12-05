@@ -400,7 +400,7 @@ describe("mobile recents hierarchy interaction", () => {
 
   it("renders a child-only draft state on a collapsed parent", () => {
     window.localStorage.setItem(
-      "room.promptbox.contents-proj_mobile-thr_child-3",
+      "room.promptbox.contents-thread-thr_child-3",
       JSON.stringify({ text: "Continue child work", attachments: [] }),
     );
     render(
@@ -727,7 +727,7 @@ describe("RootComposeMobileRecents", () => {
 
   it("keeps the mobile working draft state ahead of runtime activity", () => {
     window.localStorage.setItem(
-      "room.promptbox.contents-proj_mobile-thr_mobile-3",
+      "room.promptbox.contents-thread-thr_mobile-3",
       JSON.stringify({ text: "Keep editing", attachments: [] }),
     );
 
@@ -752,7 +752,7 @@ describe("RootComposeMobileRecents", () => {
 
   it("includes only the resolved unread-success indicator in the link label", () => {
     window.localStorage.setItem(
-      "room.promptbox.contents-proj_mobile-thr_mobile-3",
+      "room.promptbox.contents-thread-thr_mobile-3",
       JSON.stringify({ text: "Keep editing", attachments: [] }),
     );
 

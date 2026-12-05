@@ -21,6 +21,7 @@ const SKILL_INSTALL = "/api/v1/skills-registry/install";
 const SKILL_ID = "github.com/owner/repo/review";
 const MAC_ACCESS = "/api/v1/cloudroom/account/mac-access";
 const THREAD_ACCESS = "/api/v1/cloudroom/account/thread-access";
+const CLOUD_VPS = "/api/v1/cloudroom/account/vps";
 const SOURCE = "npm:some-plugin@1.0.0";
 // What the phone relay sends: it runs in the server, so the harness's own token is on every request.
 const PHONE = { "x-bb-gate-auth": "session" };
@@ -669,5 +670,71 @@ describe("human clicks (ADR 0260)", () => {
       outcome: "submitted",
       value: { approve: true },
     });
+  });
+
+  it("gates and dedupes VPS changes, warns when replacing, and allows desktop and phone sessions", async () => {
+    const { app, harness, post, signed, signer } = await start();
+    const vps = vi
+      .spyOn(cloudroom(harness.deps).sandboxes, "vps")
+      .mockImplementation(async (body) => {
+        if (body.action === "status") {
+          return {
+            connected: true,
+            name: "srv1",
+            useForCloud: true,
+            fallback: true,
+            busy: null,
+            health: null,
+          };
+        }
+        if (body.action === "code") {
+          return {
+            code: "ABCD-EFGH",
+            expiresAt: 1,
+            command: "curl -fsSL https://www.cloudroom.dev/vps | sudo sh -s ABCD-EFGH",
+          };
+        }
+        return { ok: true };
+      });
+
+    // Bad payload is refused with 422 before queuing.
+    expect((await post(CLOUD_VPS, {}, { action: "settings" })).status).toBe(422);
+
+    // Unsigned ask queues one popup with the replaced VPS name, and retries reuse its ID.
+    const first = await post(CLOUD_VPS, {}, { action: "code" });
+    const second = await post(CLOUD_VPS, {}, { action: "code" });
+    const firstBody = (await first.json()) as { code: string; requestId: string };
+    const secondBody = (await second.json()) as { requestId: string };
+    expect(first.status).toBe(403);
+    expect(firstBody.code).toBe(HUMAN_CLICK_REQUIRED_CODE);
+    expect(secondBody.requestId).toBe(firstBody.requestId);
+
+    const waiting = (await (await app.request("/api/v1/human-clicks")).json()) as {
+      requests: Array<{ id: string; title: string; verb: string; rows: Array<{ label: string; value: string }> }>;
+    };
+    expect(waiting.requests).toHaveLength(1);
+    expect(waiting.requests[0]).toMatchObject({
+      id: firstBody.requestId,
+      title: "Connect a VPS?",
+      verb: "Allow",
+      rows: [{ label: "replaces", value: "srv1" }],
+    });
+
+    // Approving replays the request and returns the pairing command.
+    const approved = await signed(`/api/v1/human-clicks/${firstBody.requestId}/approve`);
+    expect(approved.status).toBe(200);
+    expect((await approved.json()) as { response: { status: number; body: { code: string } } }).toMatchObject({
+      response: { status: 200, body: { code: "ABCD-EFGH" } },
+    });
+
+    // Signed desktop clicks and signed-in phone sessions run directly.
+    const click = signer.sign("POST", CLOUD_VPS) ?? "";
+    expect(
+      (await post(CLOUD_VPS, { [HUMAN_CLICK_HEADER]: click }, { action: "disconnect" })).status,
+    ).toBe(200);
+    expect(
+      (await post(CLOUD_VPS, PHONE, { action: "code" })).status,
+    ).toBe(200);
+    expect(vps).toHaveBeenCalledWith({ action: "disconnect" });
   });
 });

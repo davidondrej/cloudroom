@@ -1,5 +1,9 @@
 # APIs To Audit
 
+## Local inference detection (`@cloudroom/plugin-sdk/provider-bridge`)
+
+`experimental_detectLocalInference`, `experimental_isLocalProviderId`, and `experimental_syncHermesLocalProvidersConfig` let provider bridges (such as Pi and ACP/Hermes) probe localhost inference servers (Ollama, LM Studio, llama.cpp, vLLM, MLX) and expose local models without mutating user cloud configs. Audit engine timeouts, custom base URL configuration, and cross-plugin contract before stabilizing.
+
 ## Target for custom instructions
 
 `bb.agents.contributeInstructions` can receive `ctx.experimental_execution` with the resolved `providerId` and `model` for a user message. It is absent for callers without a resolved target.

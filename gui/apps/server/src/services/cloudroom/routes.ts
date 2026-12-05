@@ -2,6 +2,7 @@ import { COMPUTER } from "@cloudroom/domain";
 import type { Hono, MiddlewareHandler } from "hono";
 import type { AppDeps } from "../../types.js";
 import type { PluginService } from "../plugins/plugin-service.js";
+import type { PluginCatalogService } from "../plugin-catalog/plugin-catalog-service.js";
 import { ApiError } from "../../errors.js";
 import { assertHumanClick, isHumanClick } from "../../human-click.js";
 import { HUMAN_CLICK_REQUIRED_CODE } from "@cloudroom/config/human-click";
@@ -57,6 +58,8 @@ import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
 import { threadCredits } from "./thread-credits.js";
 import { continueShare, setShareAutoUpdate, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
+import { ackLocalModelDownload, cancelLocalModelDownload, getLocalModelsSnapshot, startDetectedLocalEngine, startLocalModelDownload } from "./local-models.js";
+import { applySetupBundle, exportSetupBundle, setupApplyBodySchema, shareSetupBundle, summarizeSetupBundle } from "./setup-bundle.js";
 import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
@@ -83,7 +86,7 @@ function gitlabRouteError(error: unknown): never {
   throw new ApiError(status as ConstructorParameters<typeof ApiError>[0], error.code ?? "gitlab_request", error.message);
 }
 
-export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: PluginService): void {
+export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: PluginService, catalog?: PluginCatalogService): void {
   cloudroom(deps).teleportRecovery = () => teleports(deps).recover();
   cloudroom(deps).archiveRequest = (threadId, liveThreadIds, websiteHasIt) => {
     const thread = getThread(deps.db, threadId);
@@ -243,6 +246,21 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       format: z.enum(["markdown", "json"]),
     }).strict().parse(await context.req.json());
     return context.json(await exportChats(deps, input));
+  });
+  app.get("/api/v1/cloudroom/setup/export", async (context) => {
+    return context.json(await exportSetupBundle(deps, plugins, catalog));
+  });
+  app.post("/api/v1/cloudroom/setup/share", async (context) => {
+    const input = z.object({ action: z.enum(["save", "get", "stop"]), rotate: z.boolean().optional() }).strict().parse(await context.req.json());
+    return context.json({ share: await shareSetupBundle(deps, plugins, catalog, input.action, { rotate: input.rotate }) });
+  });
+  app.post("/api/v1/cloudroom/setup/preview", async (context) => {
+    const parsed = setupApplyBodySchema.parse(await context.req.json());
+    return context.json(summarizeSetupBundle(parsed.bundle, { author: parsed.author, source: parsed.source }));
+  });
+  app.post("/api/v1/cloudroom/setup/apply", async (context) => {
+    assertHumanClick(context);
+    return context.json(await applySetupBundle(deps, plugins, catalog, await context.req.json()));
   });
   app.post("/api/v1/cloudroom/account/project", async (context) => {
     const input = z.object({ projectId: z.string().min(1) }).strict().parse(await context.req.json());
@@ -602,6 +620,15 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       throw new ApiError(status === 401 || status === 403 ? status : 503, "cloud_inference", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
+  // Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token.
+  app.post("/api/v1/cloudroom/account/uncensored", async (context) => {
+    const parsed = z.object({ action: z.enum(["status", "accept", "refresh"]).optional() }).strict().safeParse(await context.req.json().catch(() => ({})));
+    const action = parsed.success ? (parsed.data.action ?? "status") : "status";
+    return context.json(await cloudroom(deps).sandboxes.uncensored(action).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 401 || status === 403 ? status : 503, "cloud_uncensored", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
+  });
   // Import from this Mac: the list shows names only, and values go straight to the website.
   app.get("/api/v1/cloudroom/account/environment/mac", async (context) => context.json({ names: Object.keys(await macVariables()).sort() }));
   app.post("/api/v1/cloudroom/account/environment/mac", async (context) => {
@@ -870,6 +897,19 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   app.get("/api/v1/cloudroom/mac/agents", async context => {
     const [agents, warnings] = await Promise.all([macSignedInAgents(), macAgentWarnings()]);
     return context.json({ agents, installed: macInstalledAgents(), warnings });
+  });
+  app.get("/api/v1/cloudroom/local-models", async context => context.json(await getLocalModelsSnapshot(deps)));
+  app.post("/api/v1/cloudroom/local-models/download", async context => {
+    const body = z.union([
+      z.object({ action: z.literal("download"), modelId: z.string().min(1), engine: z.enum(["ollama", "lmstudio", "llamacpp"]).optional() }).strict(),
+      z.object({ action: z.literal("cancel") }).strict(),
+      z.object({ action: z.literal("ack") }).strict(),
+      z.object({ action: z.literal("start"), engine: z.enum(["ollama", "lmstudio", "llamacpp"]) }).strict(),
+    ]).parse(await context.req.json());
+    if (body.action === "cancel") return context.json(cancelLocalModelDownload(deps));
+    if (body.action === "ack") return context.json(ackLocalModelDownload(deps));
+    if (body.action === "start") return context.json(await startDetectedLocalEngine(deps, body.engine));
+    return context.json(await startLocalModelDownload(deps, { modelId: body.modelId, ...(body.engine ? { engine: body.engine } : {}) }), 202);
   });
   app.post("/api/v1/cloudroom/mac/logins", async context => { await cloudroom(deps).copyLoginsNow(); return context.json({ ok: true }); });
   app.post("/api/v1/cloudroom/mac/hermes-login", async context => {

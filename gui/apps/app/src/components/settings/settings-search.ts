@@ -226,6 +226,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Tokens", "analytics tokens written read cache usage threads wave"],
     ["Prompts", "analytics prompts hours of the week streak busiest hour punch card"],
     ["Skills", "analytics stats usage most used least used skill runs ridgeline"],
+    ["Trajectory", "analytics trajectory pace burn rate plan limits claude antigravity codex reset forecast"],
   ]),
   ...entries("leaderboard", undefined, [
     ["Leaderboard", "rank ranking builders top standing streak agent hours anonymous public"],

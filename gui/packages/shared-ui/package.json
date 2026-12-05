@@ -189,6 +189,11 @@
       "types": "./src/components/ui/responsive-overlay.tsx",
       "default": "./src/components/ui/responsive-overlay.tsx"
     },
+    "./scan-plan-confirm-dialog": {
+      "source": "./src/components/ui/scan-plan-confirm-dialog.tsx",
+      "types": "./src/components/ui/scan-plan-confirm-dialog.tsx",
+      "default": "./src/components/ui/scan-plan-confirm-dialog.tsx"
+    },
     "./select": {
       "source": "./src/components/ui/select.tsx",
       "types": "./src/components/ui/select.tsx",

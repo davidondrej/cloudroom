@@ -16,6 +16,9 @@
       ],
       "@cloudroom/plugin-sdk/app": [
         "../../packages/plugin-sdk/bundled-types/room-plugin-sdk-app.d.ts"
+      ],
+      "@cloudroom/plugin-sdk/testing": [
+        "../../packages/plugin-sdk/bundled-types/room-plugin-sdk-testing.d.ts"
       ]
     }
   },

@@ -3,6 +3,7 @@ import {
   replaceMachineEnvironment,
 } from "../services/machines/environment-settings.js";
 import { getGateAuthKind } from "../request-context.js";
+import { scopeMachineSystemLookupQuery } from "../machine-access-guard.js";
 import { serverAccessStatus } from "../services/machines/server-access.js";
 import { readSkillUsage } from "../services/system/skill-usage.js";
 import { readUsageAnalytics } from "../services/system/usage-analytics.js";
@@ -406,8 +407,8 @@ export function registerSystemRoutes(
     return context.json({ ok: true });
   });
 
-  get(routes.skillUsage, (context, query) =>
-    context.json(readSkillUsage(deps, query)),
+  get(routes.skillUsage, async (context, query) =>
+    context.json(await readSkillUsage(deps, query)),
   );
   get(routes.usageAnalytics, async (context, query) =>
     context.json(await readUsageAnalytics(deps, query)),
@@ -604,7 +605,12 @@ export function registerSystemRoutes(
   });
 
   get(routes.providers, async (context, query) =>
-    context.json(await listSystemProviderInfos(deps, query)),
+    context.json(
+      await listSystemProviderInfos(
+        deps,
+        scopeMachineSystemLookupQuery(deps, context, query),
+      ),
+    ),
   );
 
   get(routes.installableProviders, async (context, query) =>
@@ -654,11 +660,16 @@ export function registerSystemRoutes(
   );
 
   get(routes.usageLimits, async (context, query) =>
-    context.json(await getProviderUsageLimits(deps, query)),
+    context.json(await getProviderUsageLimits(deps, query, pluginService)),
   );
 
   get(routes.executionOptions, async (context, query) =>
-    context.json(await resolveSystemExecutionOptions(deps, query)),
+    context.json(
+      await resolveSystemExecutionOptions(
+        deps,
+        scopeMachineSystemLookupQuery(deps, context, query),
+      ),
+    ),
   );
 
   post(routes.restartModelDiscovery, async (context, body) =>
