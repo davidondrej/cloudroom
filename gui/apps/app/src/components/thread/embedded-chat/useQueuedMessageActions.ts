@@ -96,7 +96,7 @@ export function useQueuedMessageActions({
 
       setProcessingQueuedMessage({ id: messageId, action: "send" });
       try {
-        await sendQueuedMessage.mutateAsync({
+        const result = await sendQueuedMessage.mutateAsync({
           id: threadId,
           mode,
           queuedMessageId: messageId,
@@ -104,6 +104,7 @@ export function useQueuedMessageActions({
         onSendSuccess?.();
         if (
           mode === "steer" ||
+          result?.delivery === "queued" ||
           sendProcessingPersistence === "clear-on-settle"
         ) {
           setProcessingQueuedMessage((current) =>

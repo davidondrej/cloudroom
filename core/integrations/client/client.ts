@@ -821,6 +821,11 @@ export class CloudroomClient {
     return this.#command(`${sessionPath(sessionId)}/compact`, "compact", { request_id: id, ...(then ? { then } : {}) }, sessionId);
   }
 
+  /** Resets the harness's conversation in place while keeping the Core session, workspace, and loops. */
+  clearContext(sessionId: string, id: string) {
+    return this.#command(`${sessionPath(sessionId)}/clear`, "clear", { request_id: id }, sessionId);
+  }
+
   /** The user's goal control: pause or resume (`status`), replace the `objective`, or `clear`. */
   goal(sessionId: string, id: string, goal: { status?: "active" | "paused"; objective?: string; clear?: boolean }) {
     return this.#command(`${sessionPath(sessionId)}/goal`, "goal", { request_id: id, ...goal }, sessionId);
@@ -946,6 +951,11 @@ export class CloudroomClient {
 
   sleep(sessionId: string, id: string, signal?: AbortSignal) {
     return this.#command(`${sessionPath(sessionId)}/sleep`, "sleep", { request_id: id }, sessionId, {}, signal);
+  }
+
+  /** Pre-warms a sleeping session in Core before the user sends a message (older Cores 404). */
+  async wakeSession(sessionId: string, signal?: AbortSignal): Promise<boolean> {
+    return (await this.#json(`${sessionPath(sessionId)}/wake`, {}, signal)).waking === true;
   }
 
   /** Makes a child session top-level, so its parent hears no more about it. */

@@ -321,7 +321,10 @@ describe("migratePluginToPackageLayout", () => {
         name: "bb-plugin-runtime-pin",
         engines: { roomPluginSdk: `>=${SDK_VERSION}` },
         bb: { server: "./server.ts" },
-        dependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION, zod: "^4.3.6" },
+        dependencies: {
+          "@cloudroom-dev/plugin-sdk": SDK_VERSION,
+          zod: "^4.3.6",
+        },
         devDependencies: { "@cloudroom-dev/plugin-sdk": "0.2.0" },
       },
       tsconfig: { compilerOptions: { strict: true }, include: ["server.ts"] },
@@ -766,14 +769,20 @@ describe("setPluginSdkPin", () => {
     });
   });
 
-  it("still pins and checks host-emulated shims such as class-variance-authority", async () => {
+  it("still pins and checks host-emulated shims such as class-variance-authority, @radix-ui/react-alert-dialog, sonner, tailwind-merge, and vaul", async () => {
     await writeFile(
       join(rootDir, "package.json"),
       `${JSON.stringify(
         {
           name: "bb-plugin-cva-stale",
           bb: { server: "./server.ts", app: "./app.tsx" },
-          dependencies: { "class-variance-authority": "0.7.0" },
+          dependencies: {
+            "class-variance-authority": "0.7.0",
+            "@radix-ui/react-alert-dialog": "1.1.0",
+            sonner: "1.5.0",
+            "tailwind-merge": "3.0.0",
+            vaul: "1.0.0",
+          },
           devDependencies: {
             "@cloudroom-dev/plugin-sdk": SDK_VERSION,
           },
@@ -795,6 +804,30 @@ describe("setPluginSdkPin", () => {
       to: "0.7.1",
       movedFromDependencies: true,
     });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "@radix-ui/react-alert-dialog",
+      from: "1.1.0",
+      to: "1.1.19",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "sonner",
+      from: "1.5.0",
+      to: "1.7.4",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "tailwind-merge",
+      from: "3.0.0",
+      to: "3.4.0",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "vaul",
+      from: "1.0.0",
+      to: "1.1.2",
+      movedFromDependencies: true,
+    });
 
     const applied = await setPluginSdkPin({
       rootDir,
@@ -807,6 +840,30 @@ describe("setPluginSdkPin", () => {
       to: "0.7.1",
       movedFromDependencies: true,
     });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "@radix-ui/react-alert-dialog",
+      from: "1.1.0",
+      to: "1.1.19",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "sonner",
+      from: "1.5.0",
+      to: "1.7.4",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "tailwind-merge",
+      from: "3.0.0",
+      to: "3.4.0",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "vaul",
+      from: "1.0.0",
+      to: "1.1.2",
+      movedFromDependencies: true,
+    });
     const manifest = await readJson(join(rootDir, "package.json"));
     expect(manifest.dependencies).toBeUndefined();
     expect(
@@ -814,5 +871,19 @@ describe("setPluginSdkPin", () => {
         "class-variance-authority"
       ],
     ).toBe("0.7.1");
+    expect(
+      (manifest.devDependencies as Record<string, string>)[
+        "@radix-ui/react-alert-dialog"
+      ],
+    ).toBe("1.1.19");
+    expect((manifest.devDependencies as Record<string, string>).sonner).toBe(
+      "1.7.4",
+    );
+    expect(
+      (manifest.devDependencies as Record<string, string>)["tailwind-merge"],
+    ).toBe("3.4.0");
+    expect((manifest.devDependencies as Record<string, string>).vaul).toBe(
+      "1.1.2",
+    );
   });
 });

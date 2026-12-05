@@ -1,5 +1,6 @@
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import {
+  createStandaloneBuiltinClearCommandInput,
   createStandaloneBuiltinCompactCommandInput,
   isStandaloneBuiltinClearCommand,
   type Thread,
@@ -26,13 +27,14 @@ export async function acceptThreadSendRequest(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: AcceptThreadSendRequestArgs,
 ): Promise<SendMessageResponse> {
-  // A bare `/compact` from the CLI, a paste, or the queue has no command chip; compact as the chip would (#913).
+  // A bare `/compact` or `/clear` from the CLI, a paste, or the queue has no command chip; run as the chip would (#913).
   const [only, ...rest] = args.payload.input;
+  const bareText =
+    only?.type === "text" && rest.length === 0 && only.mentions.length === 0
+      ? only.text.trim()
+      : null;
   if (
-    only?.type === "text" &&
-    rest.length === 0 &&
-    only.mentions.length === 0 &&
-    only.text.trim() === "/compact" &&
+    bareText === "/compact" &&
     deps.providerRegistry.supportsManualCompaction(args.thread.providerId)
   ) {
     args = {
@@ -40,6 +42,14 @@ export async function acceptThreadSendRequest(
       payload: {
         ...args.payload,
         input: createStandaloneBuiltinCompactCommandInput(),
+      },
+    };
+  } else if (bareText === "/clear") {
+    args = {
+      ...args,
+      payload: {
+        ...args.payload,
+        input: createStandaloneBuiltinClearCommandInput(),
       },
     };
   }
@@ -58,7 +68,18 @@ export async function acceptThreadSendRequest(
     const sentAt = Date.now();
     const response = await cloudroom(deps).send(args.thread, args.payload);
     if (!args.payload.senderThreadId && args.payload.input.length > 0) {
-      captureUserMessageSentTelemetry(deps, { execution: cloudExecution(deps, args.thread.id), isChildThread: args.thread.parentThreadId !== null, messageSource: "thread_send", providerId: args.thread.providerId, sentAt, threadId: args.thread.id });
+      captureUserMessageSentTelemetry(deps, {
+        execution: cloudExecution(deps, args.thread.id),
+        isChildThread: args.thread.parentThreadId !== null,
+        messageSource: "thread_send",
+        model: args.payload.model,
+        permissionMode: args.payload.permissionMode,
+        providerId: args.thread.providerId,
+        reasoningLevel: args.payload.reasoningLevel,
+        sentAt,
+        serviceTier: args.payload.serviceTier,
+        threadId: args.thread.id,
+      });
     }
     return response;
   }

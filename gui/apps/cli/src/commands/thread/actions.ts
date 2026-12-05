@@ -261,8 +261,6 @@ export function describeQueueWait(row: {
       return "waiting for the current turn to finish";
     case "stopping":
       return "sending once the thread finishes stopping";
-    case "turn-starting":
-      return "waiting for the current turn to start";
     case "provisioning":
       return "waiting for the workspace";
     case "host-offline":

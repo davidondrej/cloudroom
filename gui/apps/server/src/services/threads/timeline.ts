@@ -417,8 +417,9 @@ function tryReadSteerClientTurnRequestedRequestId(
 
   switch (event.target.kind) {
     case "auto":
-    case "steer":
       return event.target.expectedTurnId === null ? null : event.requestId;
+    case "steer":
+      return event.requestId;
     case "new-turn":
     case "thread-start":
       return null;

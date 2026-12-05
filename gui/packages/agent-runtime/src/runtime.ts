@@ -1366,6 +1366,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
   function emitResolvedProviderEnvironment(args: {
     droppedContributions: DroppedThreadEnvironmentContribution[];
     entries: ResolvedThreadEnvironmentEntry[];
+    envVars: Readonly<Record<string, string>>;
+    providerId: string;
     providerThreadId: string;
     threadId: string;
   }): void {
@@ -1385,6 +1387,20 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
         summary: `Dropped environment variable "${contribution.name}" from plugin "${contribution.plugin}".`,
         details:
           "ROOM_SERVER_URL is unavailable, so its serverPath contribution was not applied.",
+        scope: { kind: "thread" },
+      });
+    }
+    const warning = options.sessionWarning?.({
+      providerId: args.providerId,
+      env: args.envVars,
+    });
+    if (warning) {
+      options.onEvent({
+        type: "provider/warning",
+        threadId: args.threadId,
+        providerThreadId: args.providerThreadId,
+        category: "config",
+        summary: warning,
         scope: { kind: "thread" },
       });
     }
@@ -1860,6 +1876,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             emitResolvedProviderEnvironment({
               droppedContributions: resolvedEnvironment.droppedContributions,
               entries: resolvedEnvironment.entries,
+              envVars: resolvedEnvironment.envVars,
+              providerId,
               providerThreadId: resolved,
               threadId,
             });
@@ -2143,6 +2161,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             emitResolvedProviderEnvironment({
               droppedContributions: resolvedEnvironment.droppedContributions,
               entries: resolvedEnvironment.entries,
+              envVars: resolvedEnvironment.envVars,
+              providerId,
               providerThreadId: adapterCommand.providerThreadId,
               threadId,
             });
@@ -2175,6 +2195,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
             emitResolvedProviderEnvironment({
               droppedContributions: resolvedEnvironment.droppedContributions,
               entries: resolvedEnvironment.entries,
+              envVars: resolvedEnvironment.envVars,
+              providerId,
               providerThreadId: resolved,
               threadId,
             });
@@ -2288,6 +2310,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
               emitResolvedProviderEnvironment({
                 droppedContributions: resolvedEnvironment.droppedContributions,
                 entries: resolvedEnvironment.entries,
+                envVars: resolvedEnvironment.envVars,
+                providerId: currentConfig.providerId,
                 providerThreadId,
                 threadId,
               });
@@ -2404,6 +2428,8 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
               emitResolvedProviderEnvironment({
                 droppedContributions: resolvedEnvironment.droppedContributions,
                 entries: resolvedEnvironment.entries,
+                envVars: resolvedEnvironment.envVars,
+                providerId: currentConfig.providerId,
                 providerThreadId,
                 threadId,
               });

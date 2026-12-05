@@ -463,7 +463,6 @@ export {
   listThreadIdsWithHostOfflineQueueWaits,
   releaseQueuedMessageClaim,
   requeueClaimedQueuedThreadMessage,
-  resetQueuedThreadMessageTurnStartWaits,
   setQueuedThreadMessageFailureReason,
   setQueuedThreadMessageWaitingOn,
   releaseStaleQueuedMessageClaims,

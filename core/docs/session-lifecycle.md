@@ -24,7 +24,7 @@ Service shutdown signals all harnesses before waiting. Session recording and bes
 
 - After 30 minutes without activity, Core stops the session's harness process and marks it `sleeping`: 10 minutes while other harnesses are loaded in the same Core, 30 seconds for a shared child. History stays on disk. A stop always ends `sleeping`, never `process_lost`: if the harness's last tools outlive the cleanup grace, the next launch or a close ends them first (F#2015). A running turn, queued work, busy child sessions, pending interrupts, or new background processes in its workload keep it awake. Unprotected local runs cannot see background processes.
 - `POST /v1/sessions/{id}/sleep` (same body as close) asks for sleep now. It applies once a running turn or interrupt settles. The GUI sends Stop, then Sleep, on Archive. A sleep still pending at a restart completes: the restart stopped the agent.
-- The next prompt, Teleport update, or `resume` of a paused queue resumes the same native conversation, then delivers the work. Compact or rewind on a sleeping session wakes it and returns 409; retry once it is idle.
+- The next prompt, Teleport update, `resume` of a paused queue, or `POST /v1/sessions/{id}/wake` (pre-warm on click, without unpausing `queue_paused`) resumes the same native conversation, then delivers any queued work. Compact or rewind on a sleeping session wakes it and returns 409; retry once it is idle.
 - Restart relaunches only sessions with queued work or activity in the last 30 minutes. Other resumable sessions stay or become `sleeping`, so a reboot does not refill memory.
 
 ## Queued prompts and restart

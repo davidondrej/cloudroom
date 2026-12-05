@@ -22,6 +22,7 @@ import type {
 } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
+import { loadSenderThreadsById } from "./sender-threads.js";
 
 interface StoredQueuedThreadMessageRow {
   claimedAt: number | null;
@@ -87,6 +88,17 @@ export function parseStoredQueuedThreadMessageWaitingOn(
       "internal_error",
       `Stored queued message ${row.id} for thread ${row.threadId} has a malformed wait`,
     );
+  }
+
+  // Legacy rows created before `turn-starting` was removed behave as ordinary
+  // turn-end waits so existing databases never fail to read.
+  if (
+    typeof waitingOn === "object" &&
+    waitingOn !== null &&
+    "kind" in waitingOn &&
+    waitingOn.kind === "turn-starting"
+  ) {
+    return { kind: "thread-busy" };
   }
 
   const parsed = queuedMessageWaitingOnSchema.safeParse(waitingOn);
@@ -163,25 +175,48 @@ export function toThreadQueuedMessage(
   });
 }
 
+export function attachQueuedMessageSenderTitles(
+  db: DbQueryConnection,
+  messages: ThreadQueuedMessage[],
+): ThreadQueuedMessage[] {
+  const senderIds = messages
+    .map((message) => message.senderThreadId)
+    .filter((id): id is string => id !== null);
+  if (senderIds.length === 0) return messages;
+  const sendersById = loadSenderThreadsById(db, senderIds);
+  return messages.map((message) =>
+    message.senderThreadId === null
+      ? message
+      : {
+          ...message,
+          senderThreadTitle:
+            sendersById.get(message.senderThreadId)?.title ?? null,
+        },
+  );
+}
+
 export function toListedThreadQueuedMessages(
   db: DbQueryConnection,
   rows: QueuedThreadMessageRow[],
 ): ThreadQueuedMessage[] {
   const pausedThreads = new Map<string, boolean>();
-  return rows.map((row) => {
-    let paused = pausedThreads.get(row.threadId);
-    if (paused === undefined) {
-      paused = isThreadQueueAutoSendPaused(db, row.threadId);
-      pausedThreads.set(row.threadId, paused);
-    }
-    return {
-      ...toThreadQueuedMessage(row),
-      pausedByStop:
-        paused &&
-        row.failureReason === null &&
-        isOrdinaryTurnEndQueuedMessage(row),
-    };
-  });
+  return attachQueuedMessageSenderTitles(
+    db,
+    rows.map((row) => {
+      let paused = pausedThreads.get(row.threadId);
+      if (paused === undefined) {
+        paused = isThreadQueueAutoSendPaused(db, row.threadId);
+        pausedThreads.set(row.threadId, paused);
+      }
+      return {
+        ...toThreadQueuedMessage(row),
+        pausedByStop:
+          paused &&
+          row.failureReason === null &&
+          isOrdinaryTurnEndQueuedMessage(row),
+      };
+    }),
+  );
 }
 
 /**

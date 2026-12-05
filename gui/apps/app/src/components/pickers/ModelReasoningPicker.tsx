@@ -239,6 +239,8 @@ interface ModelReasoningPickerProps {
   modal?: boolean;
   align?: "start" | "center" | "end";
   disabled?: boolean;
+  /** True while the thread is switching to another harness or starting a new Cloud session. */
+  switching?: boolean;
   lockModelSelection?: boolean;
   /**
    * An existing thread's picker: every model pick, on any provider tab, reports the provider too.
@@ -289,6 +291,7 @@ export function ModelReasoningPicker({
   modal = true,
   align = "start",
   disabled,
+  switching = false,
   lockModelSelection = false,
   onSelectModel,
   extraChoice,
@@ -439,13 +442,20 @@ export function ModelReasoningPicker({
   const { base: triggerModelBase, tag: triggerModelTag } =
     splitModelLabelTag(triggerModelLabel);
 
+  const effectiveDisabled = Boolean(disabled || switching);
   const selectedReasoningOption = reasoningOptions.find(
     (r) => r.value === reasoningValue,
   );
   const reasoningLabel = selectedReasoningOption?.label ?? "Effort";
   const showEffortControl =
-    hasSelectedModel && !modelIsLoading && reasoningOptions.length > 0;
-  if (effortOpen && (!showEffortControl || disabled)) {
+    !switching &&
+    hasSelectedModel &&
+    !modelIsLoading &&
+    reasoningOptions.length > 0;
+  if (open && effectiveDisabled) {
+    setOpen(false);
+  }
+  if (effortOpen && (!showEffortControl || effectiveDisabled)) {
     setEffortOpen(false);
   }
 
@@ -719,7 +729,7 @@ export function ModelReasoningPicker({
         triggerRef.current?.closest("[data-split-pane-id]") ?? null;
       const caretPane = caretComposer?.closest("[data-split-pane-id]") ?? null;
       return {
-        disabled: disabled ?? false,
+        disabled: effectiveDisabled,
         isFocusedPane,
         isSplitPane,
         isPrimaryComposer:
@@ -736,12 +746,12 @@ export function ModelReasoningPicker({
           caretComposer === null && isEditableKeyboardTarget(target),
       };
     },
-    [disabled, isFocusedPane, isSplitPane],
+    [effectiveDisabled, isFocusedPane, isSplitPane],
   );
   const anyMenuOpen = open || effortOpen;
   useAppCommandContext(
     "modelPickerOpen",
-    commandShortcutsEnabled && anyMenuOpen && !disabled,
+    commandShortcutsEnabled && anyMenuOpen && !effectiveDisabled,
   );
   const ownsCycleChord = (target: EventTarget | null): boolean =>
     commandShortcutsEnabled &&
@@ -835,7 +845,7 @@ export function ModelReasoningPicker({
       event.ctrlKey ||
       event.metaKey ||
       event.shiftKey ||
-      disabled ||
+      effectiveDisabled ||
       !showEffortControl ||
       isPreviewing ||
       (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
@@ -913,10 +923,12 @@ export function ModelReasoningPicker({
     : selectedModelLoadFailed
       ? selectedModelLoadErrorText
       : triggerModelLabel;
-  const triggerTitle = [
-    `${selectedProviderLabel}: ${triggerTitleModelLabel}`,
-    selectedSpeedTier ? ` (${selectedSpeedTier.label} mode)` : "",
-  ].join("");
+  const triggerTitle = switching
+    ? `Switching to ${selectedProviderLabel}: ${triggerTitleModelLabel}…`
+    : [
+        `${selectedProviderLabel}: ${triggerTitleModelLabel}`,
+        selectedSpeedTier ? ` (${selectedSpeedTier.label} mode)` : "",
+      ].join("");
   const halfClassName = cn(
     OPTION_BASE_CLASS_NAME,
     OPTION_INTERACTIVE_CLASS_NAME,
@@ -924,19 +936,19 @@ export function ModelReasoningPicker({
     "h-full rounded-none px-2 first:rounded-l-lg last:rounded-r-lg",
     muted && OPTION_MUTED_CLASS_NAME,
     muted && "font-normal",
-    disabled && "cursor-default disabled:opacity-100",
+    effectiveDisabled && "cursor-default disabled:opacity-100",
   );
   const chevronColorClassName = muted
     ? "text-subtle-foreground/75"
     : "text-muted-foreground";
-  const chevron = disabled ? null : (
+  const chevron = effectiveDisabled ? null : (
     <Icon
       name="ChevronDown"
       className={cn("size-3.5 shrink-0", chevronColorClassName)}
     />
   );
   const showReasoningStepper =
-    !disabled && !isPreviewing && reasoningOptions.length > 1;
+    !effectiveDisabled && !isPreviewing && reasoningOptions.length > 1;
   // Every level shares one grid cell so the label keeps the widest level's
   // width and the step buttons stay put between clicks.
   const reasoningLabels = showReasoningStepper
@@ -949,17 +961,36 @@ export function ModelReasoningPicker({
       variant="ghost"
       size="sm"
       aria-label={
-        toggleShortcut
-          ? `Provider and model (${toggleShortcut.label})`
-          : "Provider and model"
+        switching
+          ? hasSelectedModel
+            ? `Switching to ${triggerModelBase}`
+            : "Switching agent"
+          : toggleShortcut
+            ? `Provider and model (${toggleShortcut.label})`
+            : "Provider and model"
       }
+      aria-busy={switching || undefined}
+      data-switching={switching ? "true" : undefined}
       aria-keyshortcuts={toggleShortcut?.ariaKeyshortcuts}
-      disabled={disabled}
+      disabled={effectiveDisabled}
       onKeyDown={handleReasoningArrowKeyDown}
       className={cn(halfClassName, "min-w-0 shrink")}
     >
       <span className={OPTION_TRIGGER_CONTENT_CLASS_NAME} title={triggerTitle}>
-        {modelIsLoading ? (
+        {switching ? (
+          <>
+            <Icon
+              name="Spinner"
+              className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+              aria-hidden
+            />
+            <span className="min-w-0 truncate animate-shine text-subtle-foreground">
+              {hasSelectedModel
+                ? `Switching to ${triggerModelBase}…`
+                : "Switching agent…"}
+            </span>
+          </>
+        ) : modelIsLoading ? (
           <>
             {TriggerIcon ? (
               <TriggerIcon className="size-4 shrink-0" />
@@ -990,7 +1021,7 @@ export function ModelReasoningPicker({
         ) : TriggerIcon ? (
           <TriggerIcon className="size-4 shrink-0" />
         ) : null}
-        {modelIsLoading ? null : (
+        {switching || modelIsLoading ? null : (
           <>
             <span
               className={cn(
@@ -1010,7 +1041,7 @@ export function ModelReasoningPicker({
       </span>
       {showEffortControl ? null : chevron}
       <AppCommandShortcutHint
-        shortcut={disabled ? null : toggleShortcut}
+        shortcut={effectiveDisabled ? null : toggleShortcut}
         className="ml-1"
       />
     </Button>
@@ -1023,7 +1054,7 @@ export function ModelReasoningPicker({
       size="sm"
       aria-label={`Reasoning effort: ${reasoningLabel}`}
       aria-keyshortcuts={reasoningShortcut?.ariaKeyshortcuts}
-      disabled={disabled}
+      disabled={effectiveDisabled}
       onKeyDown={handleReasoningArrowKeyDown}
       className={cn(halfClassName, "min-w-0 shrink-[0.001] rounded-r-lg")}
     >
@@ -1059,7 +1090,7 @@ export function ModelReasoningPicker({
       {showEffortControl ? (
         <>
           <span aria-hidden className="h-4 w-px shrink-0 bg-foreground/10" />
-          {disabled ? (
+          {effectiveDisabled ? (
             effortTrigger
           ) : (
             <ReasoningEffortMenu
@@ -1090,7 +1121,7 @@ export function ModelReasoningPicker({
     </div>
   );
 
-  if (disabled) {
+  if (effectiveDisabled) {
     return renderSplit(trigger);
   }
 

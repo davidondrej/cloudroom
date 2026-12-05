@@ -476,6 +476,47 @@ describe("createAgentRuntime lifecycle", () => {
       await runtime.shutdown();
     });
 
+    it("shows the host's session warning for the session's provider and env", async () => {
+      const events: ThreadEvent[] = [];
+      const sessionWarning = vi.fn(() => "Update Git");
+      const runtime = createScriptedEchoRuntime({
+        runtime: {
+          workspacePath: tmpDir,
+          env: createScriptedEchoRequestRecord().env,
+          shellEnv: { PATH: "/usr/bin" },
+          sessionWarning,
+          onEvent: (event) => events.push(event),
+        },
+      });
+      try {
+        await runtime.startThread({
+          environmentId: "env-1",
+          threadId: "t1",
+          projectId: "p1",
+          providerId: "fake",
+          contributedEnv: [],
+          options: fullRuntimeOptions,
+        });
+        expect(sessionWarning).toHaveBeenCalledWith({
+          providerId: "fake",
+          env: expect.objectContaining({
+            PATH: "/usr/bin",
+            ROOM_THREAD_ID: "t1",
+          }),
+        });
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: "provider/warning",
+            threadId: "t1",
+            category: "config",
+            summary: "Update Git",
+          }),
+        );
+      } finally {
+        await runtime.shutdown();
+      }
+    });
+
     it("does not configure provider skills unless skill roots are supplied", async () => {
       const record = createScriptedEchoRequestRecord();
       const runtime = createScriptedEchoRuntime({

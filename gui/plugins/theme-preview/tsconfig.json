@@ -20,6 +20,7 @@
       "@cloudroom/plugin-sdk/testing/app": [
         "../../packages/plugin-sdk/bundled-types/room-plugin-sdk-testing-app.d.ts"
       ],
+      "sonner": ["../../packages/shared-ui/src/lib/sonner.tsx"],
       "@/*": ["./*"]
     }
   },

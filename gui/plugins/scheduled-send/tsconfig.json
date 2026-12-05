@@ -8,7 +8,10 @@
     "lib": ["ES2022", "DOM"],
     "noEmit": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["node"],
+    "paths": {
+      "sonner": ["../../packages/shared-ui/src/lib/sonner.tsx"]
+    }
   },
   "include": [
     "schedule-time.ts",

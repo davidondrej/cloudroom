@@ -15,9 +15,11 @@ import {
   cloudPromptLimit,
   cloudStep,
   coreModel,
+  drainCloudSession,
   feature,
   folderWorkspace,
   harnessProfile,
+  loadSwitchCapabilities,
   promptPayload,
   publicError,
   reasoningLevels,
@@ -26,13 +28,14 @@ import {
   startFailure,
   takesNoEffort,
   validateReasoning,
+  waitQuietSession,
   WEBSITE_CHILD,
   WORKING,
   type Capabilities,
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread } from "./sandboxes.js";
-import { binding, command, commands, coreInUse, projectCopyProgress, saveBinding, saveCommandState, saveStatus, statusOf, teleportBlocked, type Binding, type Command } from "./store.js";
+import { binding, command, commands, coreInUse, projectCopyProgress, saveBinding, saveCommandState, saveStatus, teleportBlocked, type Binding, type Command } from "./store.js";
 import { importCodexLogin } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
 
@@ -360,7 +363,7 @@ export class CloudLifecycle {
           ...payload, ...workspace, fork, ...keys,
           command_guard_enabled: this.rt.host.getAppSettings().commandGuardEnabled,
           strip_ai_co_authors: this.rt.host.getAppSettings().stripAiCoAuthorsEnabled,
-          system_prompt: this.rt.host.buildSystemPrompt(created.id, created.projectId, this.rt.sandboxes.vpsConnected, projectNote),
+          system_prompt: this.rt.host.buildSystemPrompt(created.id, created.projectId, this.rt.sandboxes.vpsConnected, projectNote, false, tx),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(this.children.isHeldStart(startRequestId) ? { awaiting_core: true } : {}),
         })),
@@ -503,6 +506,7 @@ export class CloudLifecycle {
     await this.restartSession(thread, { ...target, refusal: "Agents started by another agent keep their agent." }, prepare, (tx, started) => {
       this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId });
       saveBinding(tx, thread.id, { ...started, model: target.model, cursor: 0, nativeId: null, turnId: null, error: null });
+      if (thread.status === "error") saveStatus(tx, thread.id, "idle");
       this.rt.host.setExecutionOverride({ threadId: thread.id, modelOverride: null, reasoningLevelOverride: reasoningLevelSchema.safeParse(started.reasoning).data ?? null }, tx);
     }, onStep);
   }
@@ -584,28 +588,33 @@ export class CloudLifecycle {
     onStep?.("validate");
     if (entry.switching || entry.activeSends > 0) throw new ApiError(409, "thread_busy", "Wait until the message is sent, then switch.");
     entry.switching = true;
+    let quietAbort = new AbortController();
     try {
       const saved = binding(this.rt.host.db, thread.id);
       if (!saved?.sessionId) throw new ApiError(409, "cloudroom_not_started", "Wait for the cloud agent to start, then switch.");
       await this.rt.requireOwnThread(saved);
       if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Wait for Teleport to finish, then switch.");
       if (!isCloudProvider(target.providerId)) throw new ApiError(400, "cloudroom_unsupported", "This agent can't run in Cloud.");
-      const oldSession = saved.sessionId;
+      const oldSession = saved.sessionId, sandbox = sandboxThread(saved.coreUrl);
+      if (this.rt.host.findRunningChild(thread.id)) throw new ApiError(409, "thread_busy", "Wait until this thread's child agents finish, then switch.");
       onStep?.("dependents");
-      const resumeLoops = await this.requireNoSessionDependents(thread.id, saved);
+      const dependentsPromise = this.requireNoSessionDependents(saved, sandbox);
+      const clientPromise = !sandbox || this.rt.sandboxes.isAwake(sandbox) ? this.rt.client(saved) : null;
+      void clientPromise?.catch(() => {});
+      const resumeLoops = await dependentsPromise;
       onStep?.("client");
-      const client = await this.rt.client(saved);
+      const client = await (clientPromise ?? this.rt.client(saved));
       onStep?.("capabilities");
-      const capabilities = await this.rt.capabilities(client);
-      onStep?.("validate");
-      if (!harnessProfile(capabilities, target.providerId)) throw new ApiError(400, "cloudroom_unsupported", `${HARNESS_NAMES[target.providerId]} isn't set up in Cloud yet.`);
-      const { model, provider } = coreModel(target.providerId, target.model, capabilities);
-      const current = this.hooks.currentReasoning(thread.id, saved);
-      const levels = reasoningLevels(target.providerId, model, capabilities) as ReasoningLevel[] | undefined;
-      const reasoning = target.reasoningLevel ?? (levels?.length ? reconcileReasoningLevel(current as ReasoningLevel, levels) : current);
-      validateReasoning(target.providerId, model, reasoning, capabilities);
+      const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
+      this.hooks.follow(saved, client);
+      let quietPromise = waitQuietSession(this.rt.host.db, client, saved, quietAbort.signal);
+      void quietPromise.catch(() => {});
+      const { capabilities, model, provider, reasoning, usedFallback } = await loadSwitchCapabilities(client, () => this.rt.storage(client), known,
+        { providerId: target.providerId, model: target.model, reasoningLevel: target.reasoningLevel, currentReasoning: this.hooks.currentReasoning(thread.id, saved) },
+        { onStep, onFallback: () => quietAbort.abort() });
+      if (usedFallback) { quietAbort = new AbortController(); quietPromise = waitQuietSession(this.rt.host.db, client, saved, quietAbort.signal); }
       onStep?.("quiet");
-      const before = await this.quietSession(client, saved);
+      const before = await quietPromise;
       const start = Object.values(before.receipts).find((receipt) => receipt.command === "start");
       // An older thread's start receipt lacks its folder; Core's startup repair saved it on the session (#2934).
       const folder = folderWorkspace(start?.workspace ?? before.workspace, capabilities);
@@ -613,9 +622,9 @@ export class CloudLifecycle {
       const startInput = z.object({ parent_session: z.string().nullish(), parent_thread: z.string().nullish(), command_guard_enabled: z.boolean().nullish(), strip_ai_co_authors: z.boolean().nullish(), system_prompt: z.string().nullish() }).passthrough().parse(start.input);
       if (startInput.parent_session) throw new ApiError(409, "cloudroom_switch", target.refusal);
       const workspace = target.workspace ?? folder;
-      if (target.providerId === "codex" && capabilities.codex_auth_import && !sandboxThread(saved.coreUrl)) await importCodexLogin(this.rt.host.deps);
-      if (target.providerId === "pi") await this.hooks.copyPiSetup(client, Boolean(sandboxThread(saved.coreUrl)));
-      const sharedSandbox = Boolean(sandboxThread(saved.coreUrl) && sandboxThread(saved.coreUrl) !== thread.id);
+      if (target.providerId === "codex" && capabilities.codex_auth_import && !sandbox) await importCodexLogin(this.rt.host.deps);
+      if (target.providerId === "pi") await this.hooks.copyPiSetup(client, Boolean(sandbox));
+      const sharedSandbox = Boolean(sandbox && sandbox !== thread.id);
       continues.value = !sharedSandbox && feature(capabilities, "cloud_threads");
       const record = await prepare(!continues.value);
       // A child the website started stays one, so its Core alone reports its turns, as before the switch (#1579).
@@ -639,6 +648,7 @@ export class CloudLifecycle {
           throw new ApiError(error instanceof CloudroomError && error.status === 409 ? 409 : 503, "cloudroom_switch", `${HARNESS_NAMES[target.providerId as CloudProvider]} couldn't take over in Cloud, so this thread wasn't changed. ${publicError(error)}`);
         });
         if (started.pending) throw new ApiError(409, "cloudroom_switch_pending", "The switch is still finishing in Cloud. This thread shows the new agent once it's done.");
+        await drainCloudSession(this.rt.host.db, client, thread.id, oldSession);
         // Core saved the new agent on the website, so the change goes nowhere from here.
         this.rt.quietly(thread.id, () => saveSwitch(started.session_id));
         continues.done = true;
@@ -674,6 +684,7 @@ export class CloudLifecycle {
       void client.close(oldSession, randomUUID()).catch((error: unknown) => this.rt.host.warn("The previous Cloud session could not be closed", error, { threadId: thread.id }));
       for (const id of resumeLoops) void this.rt.sandboxes.automations({ action: "delete", id }).catch((error: unknown) => this.rt.host.warn("The old session's resume loop could not be deleted", error, { threadId: thread.id }));
     } finally {
+      quietAbort.abort();
       entry.switching = false;
       if (continues.done) {
         this.rt.notify(thread.id);
@@ -689,9 +700,7 @@ export class CloudLifecycle {
    * Running child agents and Cloud automations stay tied to the old session, which a switch closes.
    * Core's own "Resume after … plan limit" loops don't block; their ids come back to delete after the switch.
    */
-  private async requireNoSessionDependents(threadId: string, saved: Binding): Promise<string[]> {
-    if (this.rt.host.findRunningChild(threadId)) throw new ApiError(409, "thread_busy", "Wait until this thread's child agents finish, then switch.");
-    const sandbox = sandboxThread(saved.coreUrl);
+  private async requireNoSessionDependents(saved: Binding, sandbox: string | null): Promise<string[]> {
     if (!sandbox) return [];
     const listed = z.object({
       automations: z.array(z.object({ id: z.string().catch(""), name: z.string().catch(""), session_id: z.string().nullable(), enabled: z.boolean() }).passthrough()),
@@ -701,20 +710,6 @@ export class CloudLifecycle {
     const resume = own.filter((automation) => automation.id && /^Resume after (Claude |Codex |Cursor )?plan limit · /.test(automation.name));
     if (own.length > resume.length) throw new ApiError(409, "cloudroom_switch", "This thread has a Cloud loop. Pause or delete it, then switch.");
     return resume.map((automation) => automation.id);
-  }
-
-  /** The old session must be idle, with nothing queued, and fully shown here, so the new agent's history is complete. */
-  private async quietSession(client: CloudroomClient, saved: Binding) {
-    this.hooks.follow(saved, client);
-    for (let attempt = 0; ; attempt++) {
-      const session = await client.session(saved.sessionId!);
-      const caughtUp = (binding(this.rt.host.db, saved.threadId)?.cursor ?? 0) >= session.last_sequence && !["pending", "starting"].includes(statusOf(session.state) ?? "");
-      const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(this.rt.host.db, saved.threadId).some((c) => c.state === "sending");
-      if (busy) throw new ApiError(409, "thread_busy", "Wait until the agent and its queued messages finish, then switch.");
-      if (caughtUp) return session;
-      if (attempt >= 20) throw new ApiError(503, "cloudroom_switch", "This thread is still syncing with the cloud. Try again in a moment.");
-      await new Promise((resolve) => setTimeout(resolve, 250));
-    }
   }
 }
 

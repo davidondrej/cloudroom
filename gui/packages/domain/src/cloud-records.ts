@@ -69,19 +69,22 @@ export function cloudBackgroundCommandEnd(base: CloudEventBase, id: string, comm
   } };
 }
 
-/** A Claude background command starting (`task_started`) or ending (`task_notification`), from Claude's own frame at
- *  time `at`. The chat shows it as a bubble: Claude starts a turn by itself when it ends. `started` gives a command that
- *  started and has not ended yet, else null, so an agent's or workflow's task, or a repeat, shows nothing. */
+/** A background command starting or ending — Claude's `system` frame (`task_started` / `task_notification`) or Core's
+ *  `background_task` record (ACP commands surviving `end_turn`). `started` returns an open command or null. */
 export function cloudBackgroundCommandEvent(frame: Data, base: CloudEventBase, started: (id: string) => CloudBackgroundCommand | null, at: number | null): Data | null {
-  if (frame.type !== "system" || typeof frame.task_id !== "string") return null;
-  const id = `task:${frame.task_id}`;
-  if (frame.subtype === "task_started" && frame.task_type === LOCAL_BASH_TASK_TYPE) {
+  const claude = frame.type === "system";
+  const rawId = text(claude ? frame.task_id : frame.id);
+  if (!rawId) return null;
+  const id = `task:${rawId}`;
+  if (claude ? frame.subtype === "task_started" && frame.task_type === LOCAL_BASH_TASK_TYPE : frame.status === "running") {
+    if (!claude && started(id) !== null) return null;
     return { ...base, type: "item/backgroundTask/progress", item: {
-      type: "backgroundTask", id, familyId: frame.task_id, taskType: LOCAL_BASH_TASK_TYPE, description: text(frame.description),
+      type: "backgroundTask", id, familyId: rawId, taskType: LOCAL_BASH_TASK_TYPE,
+      description: text(frame.description) || (claude ? "" : "background command"),
       status: "pending", taskStatus: "running", skipTranscript: false,
     } };
   }
-  const command = frame.subtype === "task_notification" ? started(id) : null;
+  const command = !claude || frame.subtype === "task_notification" ? started(id) : null;
   if (command === null) return null;
   const status = frame.status === "completed" || frame.status === "failed" ? frame.status : "stopped";
   return cloudBackgroundCommandEnd(base, id, command, status, at, { durationMs: plain(frame.usage)?.duration_ms, summary: frame.summary });

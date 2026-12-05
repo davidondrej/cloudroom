@@ -7,8 +7,8 @@ import type { TelemetryEvent, TelemetryService } from "./telemetry.js";
 import { agentHours } from "./usage-analytics.js";
 
 // Daily Local and Cloud agent turn durations for the Settings → Account leaderboard.
-// Backfills 30 days on first run; hourly afterwards, sending only days whose totals grew.
-const HOUR_MS = 3_600_000, DAY_MS = 86_400_000, BACKFILL_DAYS = 30, RECENT_DAYS = 2, FIRST_SEND_MS = 2 * 60_000;
+// Backfills 30 days on first acknowledged send; hourly afterwards revisits the last 7 days so late Cloud history catches up.
+const HOUR_MS = 3_600_000, DAY_MS = 86_400_000, BACKFILL_DAYS = 30, RECENT_DAYS = 7, FIRST_SEND_MS = 2 * 60_000;
 const FILE = "cloudroom-agent-hours-telemetry.json";
 
 type AgentHoursProps = Extract<TelemetryEvent, { name: "agent_hours" }>["properties"];
@@ -44,7 +44,7 @@ export function installAgentHoursTelemetry(deps: { db: DbQueryConnection; teleme
   const file = join(deps.dataDir, FILE);
   let sending = false;
   const send = async () => {
-    if (sending) return;
+    if (sending || !deps.telemetry.isEnabled()) return;
     sending = true;
     try {
       const todayUtc = Math.floor(Date.now() / DAY_MS) * DAY_MS;
@@ -54,15 +54,19 @@ export function installAgentHoursTelemetry(deps: { db: DbQueryConnection; teleme
       const cutoff = new Date(todayUtc - (BACKFILL_DAYS + 5) * DAY_MS).toISOString().slice(0, 10);
       for (const day of Object.keys(sent)) if (day < cutoff) delete sent[day];
 
-      let changed = saved === null;
+      let queued = 0;
       for (const properties of agentHoursByDay(deps.db, todayUtc, days)) {
         const sig = `${properties.local_s}:${properties.cloud_s}`;
         if (sent[properties.day] === sig) continue;
         deps.telemetry.capture({ name: "agent_hours", properties });
         sent[properties.day] = sig;
-        changed = true;
+        queued += 1;
       }
-      if (changed) await writeFile(file, JSON.stringify({ sent }), { mode: 0o600 });
+      if (queued === 0 && saved !== null) return;
+      // Only persist the checkpoint once the batch is actually delivered (never drop unsent days on failure or opt-out).
+      if (queued > 0) await deps.telemetry.flush();
+      if (!deps.telemetry.isEnabled() || deps.telemetry.pendingCount() > 0) return;
+      await writeFile(file, JSON.stringify({ sent }), { mode: 0o600 });
     } catch (error) {
       deps.logger.debug({ err: error }, "Agent hours telemetry failed");
     } finally {

@@ -17,6 +17,27 @@ const execGit = promisify(execFile);
 const SAVE_MESSAGE =
   "Cloudroom: save unfinished work before removing the worktree";
 const NOTES = "private";
+const AS_CLOUDROOM = [
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "user.name=Cloudroom",
+  "-c",
+  "user.email=cloudroom@localhost",
+];
+// Git operations a plain `git commit` finishes: a merge keeps all its parents,
+// a cherry-pick its author, a merge's autostash is reapplied, and the
+// operation's state is cleared.
+const UNDER_WAY = [
+  "MERGE_HEAD",
+  "SQUASH_MSG",
+  "MERGE_AUTOSTASH",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "rebase-merge",
+  "rebase-apply",
+  "sequencer",
+];
 const STATUS = [
   "status",
   "--porcelain",
@@ -136,8 +157,18 @@ export async function saveWorktreeWork(
   onMassDeletion?: (deletedFiles: number) => void,
   mustKeepIgnored = false,
 ): Promise<string | null> {
-  let committed = false;
+  let saved: { branch: string; commit: string; parent: string } | null = null;
   try {
+    // Another checkout can take the folder over meanwhile, so each step first
+    // checks it still has this branch at this commit, and the save moves
+    // only this branch, only from this commit (#3442).
+    const checked = await checkedOut(folder);
+    const [tip, ref] = checked.split("\n");
+    let branch = ref.startsWith("refs/heads/") ? ref.slice(11) : "";
+    const still = async (expected: string) => {
+      if ((await checkedOut(folder)) !== expected)
+        throw new Error("Checked out elsewhere");
+    };
     // Refuse to park a partial clone or sparse checkout whose HEAD or index
     // objects are missing locally, before touching notes, HEAD, or the index (#2189).
     await git(folder, CHECK_OBJECTS);
@@ -153,42 +184,119 @@ export async function saveWorktreeWork(
     }
     // Copies first: if one fails, nothing was committed yet.
     await backUpNotes(folder, notesDir, own);
-    let branch = (await git(folder, ["branch", "--show-current"])).trim();
     // A branch another worktree also has checked out would move under that
     // worktree too, so the work goes to the unique branch instead (#2415).
     const holders = (await git(folder, ["worktree", "list", "--porcelain"]))
       .split("\n")
-      .filter((line) => line === `branch refs/heads/${branch}`).length;
+      .filter((line) => line === `branch ${ref}`).length;
     if (branch === "" || holders > 1) {
       branch = detachedBranch;
-      await git(folder, ["branch", "-f", branch, "HEAD"]);
+      await git(folder, ["branch", "-f", branch, tip]);
+      await still(checked);
       await git(folder, ["symbolic-ref", "HEAD", `refs/heads/${branch}`]);
     }
+    const on = `${tip}\nrefs/heads/${branch}`;
     if (status !== "") {
+      const busy = (
+        await git(folder, [
+          "rev-parse",
+          ...UNDER_WAY.flatMap((name) => ["--git-path", name]),
+        ])
+      )
+        .split("\n")
+        .some((file) => file !== "" && existsSync(path.resolve(folder, file)));
+      await still(on);
       await git(folder, ["add", "-A"]);
-      await git(folder, [
-        "-c",
-        "commit.gpgsign=false",
-        "-c",
-        "user.name=Cloudroom",
-        "-c",
-        "user.email=cloudroom@localhost",
-        "commit",
-        "--no-verify",
-        "-q",
-        "-m",
-        SAVE_MESSAGE,
-      ]);
-      committed = true;
+      // `git commit` finishes an operation under way, as it always did.
+      if (busy) {
+        await still(on);
+        await git(folder, [
+          ...AS_CLOUDROOM,
+          "commit",
+          "--no-verify",
+          "-q",
+          "-m",
+          SAVE_MESSAGE,
+        ]);
+        const [commit, parent] = (
+          await git(folder, ["rev-parse", "HEAD", "HEAD^"])
+        ).split("\n");
+        saved = { branch, commit, parent };
+      } else {
+        const tree = (await git(folder, ["write-tree"])).trim();
+        await still(on);
+        const commit = (
+          await git(folder, [
+            ...AS_CLOUDROOM,
+            "commit-tree",
+            tree,
+            "-p",
+            tip,
+            "-m",
+            SAVE_MESSAGE,
+          ])
+        ).trim();
+        await git(folder, [
+          "update-ref",
+          "-m",
+          `commit: ${SAVE_MESSAGE}`,
+          `refs/heads/${branch}`,
+          commit,
+          tip,
+        ]);
+        saved = { branch, commit, parent: tip };
+      }
     }
+    await still(`${saved?.commit ?? tip}\nrefs/heads/${branch}`);
     if ((await git(folder, STATUS)) !== "") throw new Error("Still changing");
     return branch;
   } catch {
     // The folder stays, so only this save's commit is undone. Earlier copies
     // may belong to a cut-off removal, so they stay too.
-    if (committed)
-      await git(folder, ["reset", "-q", "HEAD~1"]).catch(() => undefined);
+    if (saved !== null)
+      await uncommit(folder, saved.branch, saved.commit, saved.parent).catch(
+        () => undefined,
+      );
     return null;
+  }
+}
+
+/** HEAD's commit, then its branch ref, or `HEAD` when detached. */
+async function checkedOut(folder: string): Promise<string> {
+  return (
+    await git(folder, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
+  ).trim();
+}
+
+/**
+ * Undoes the save `commit` like `reset HEAD~1`, only while the folder still
+ * has `branch` checked out at it. A folder checked out elsewhere since keeps
+ * its branch and index, and the save keeps its work. If Git fails, the save
+ * stays whole, as a failed `reset` leaves it (#3442).
+ */
+async function uncommit(
+  folder: string,
+  branch: string,
+  commit: string,
+  parent: string,
+): Promise<void> {
+  const ref = `refs/heads/${branch}`;
+  if ((await checkedOut(folder)) !== `${commit}\n${ref}`) return;
+  await git(folder, [
+    "update-ref",
+    "-m",
+    "reset: moving to HEAD~1",
+    ref,
+    parent,
+    commit,
+  ]);
+  try {
+    if ((await checkedOut(folder)) !== `${parent}\n${ref}`)
+      throw new Error("Checked out elsewhere");
+    await git(folder, ["reset", "-q"]);
+  } catch (error) {
+    await git(folder, ["update-ref", ref, commit, parent]);
+    throw error;
   }
 }
 
@@ -196,13 +304,26 @@ export async function saveWorktreeWork(
  * Undoes `saveWorktreeWork` in a whole folder that stays: its work is
  * uncommitted again and the copies are deleted. Nothing is copied back over
  * the folder. Never for a half-removed folder: its copies are the only ones.
+ * Only a save on `branch`, the one it returned, is undone (#3442).
  */
 export async function undoWorktreeSave(
   folder: string,
   notesDir: string,
+  branch: string | null,
 ): Promise<void> {
-  if ((await git(folder, ["log", "-1", "--format=%s"])).trim() === SAVE_MESSAGE)
-    await git(folder, ["reset", "-q", "HEAD~1"]);
+  if (branch !== null) {
+    const [subject, commit, parents] = (
+      await git(folder, [
+        "log",
+        "-1",
+        "--format=%s%n%H%n%P",
+        `refs/heads/${branch}`,
+        "--",
+      ])
+    ).split("\n");
+    if (subject === SAVE_MESSAGE)
+      await uncommit(folder, branch, commit, parents.split(" ")[0]);
+  }
   for (const dir of [notesDir, ownIgnoredDir(notesDir)])
     await rm(dir, { recursive: true, force: true });
 }

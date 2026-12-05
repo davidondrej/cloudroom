@@ -1694,6 +1694,8 @@ export type PluginInstructionContext = {
   projectId: string;
   /** Resolved target for user instructions on this message. */
   experimental_execution?: { providerId: string; model: string | null };
+  /** The thread's metadata stored under this plugin's id, as a deep-frozen snapshot. */
+  pluginMetadata?: { readonly [key: string]: ReadonlyJsonValue };
 };
 
 export interface PluginAgents {

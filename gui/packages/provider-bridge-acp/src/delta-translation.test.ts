@@ -2761,7 +2761,7 @@ describe("acp delta translation (dialects)", () => {
       )[0],
     ).toMatchObject({
       type: "item/started",
-      item: { type: "toolCall", tool: "AskUserQuestion", server: "bb" },
+      item: { type: "toolCall", tool: "AskUserQuestion", server: "room" },
     });
   });
 });
@@ -2819,7 +2819,7 @@ describe("acp delta translation (bb-injected tools)", () => {
     );
     expect(completed).toMatchObject({
       type: "toolCall",
-      server: "bb",
+      server: "room",
       tool: "ask_user_question",
       status: "completed",
       presentation: ASK_PRESENTATION,
@@ -2843,7 +2843,7 @@ describe("acp delta translation (bb-injected tools)", () => {
     );
     expect(first[0]).toMatchObject({
       type: "toolCall",
-      server: "bb",
+      server: "room",
       tool: "room_workflow_run",
       presentation: {
         label: {
@@ -2866,7 +2866,7 @@ describe("acp delta translation (bb-injected tools)", () => {
     );
     expect(second[0]).toMatchObject({
       type: "toolCall",
-      server: "bb",
+      server: "room",
       tool: "not_configured",
     });
   });
@@ -2894,7 +2894,7 @@ describe("acp delta translation (bb-injected tools)", () => {
     );
     expect(named).toMatchObject({
       type: "item/started",
-      item: { type: "toolCall", server: "bb", tool: "ask_user_question" },
+      item: { type: "toolCall", server: "room", tool: "ask_user_question" },
     });
 
     translator.noteInjectedToolCall(THREAD_ID, "room_workflow_run");

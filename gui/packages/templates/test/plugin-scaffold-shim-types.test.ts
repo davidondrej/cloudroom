@@ -25,7 +25,16 @@ const pluginSdkRoot = join(repoRoot, "packages", "plugin-sdk");
 const sharedUiRoot = join(repoRoot, "packages", "shared-ui");
 
 const LOCAL_SHIM_TYPE_SOURCES: Readonly<Record<string, string>> = {
+  "@radix-ui/react-alert-dialog": join(
+    sharedUiRoot,
+    "src",
+    "lib",
+    "alert-dialog-primitive.tsx",
+  ),
   "class-variance-authority": join(sharedUiRoot, "src", "lib", "cva.ts"),
+  sonner: join(sharedUiRoot, "src", "lib", "sonner.tsx"),
+  "tailwind-merge": join(sharedUiRoot, "src", "lib", "tailwind-merge.ts"),
+  vaul: join(sharedUiRoot, "src", "lib", "vaul.tsx"),
 };
 
 function workspacePackageRoot(name: string): string {
@@ -54,7 +63,11 @@ async function installDeclaredDependencies(targetDir: string): Promise<void> {
     if (name === "@cloudroom-dev/plugin-sdk") {
       await execFileAsync(
         process.execPath,
-        [join(pluginSdkRoot, "scripts", "pack-cloudroom-sdk.mjs"), "--stage", target],
+        [
+          join(pluginSdkRoot, "scripts", "pack-cloudroom-sdk.mjs"),
+          "--stage",
+          target,
+        ],
         { cwd: pluginSdkRoot },
       );
       continue;
@@ -73,6 +86,8 @@ async function installDeclaredDependencies(targetDir: string): Promise<void> {
           "--emitDeclarationOnly",
           "--outDir",
           target,
+          "--jsx",
+          "react-jsx",
           "--moduleResolution",
           "bundler",
           "--module",
@@ -84,7 +99,10 @@ async function installDeclaredDependencies(targetDir: string): Promise<void> {
         ],
         { cwd: sharedUiRoot },
       );
-      const dtsFile = `./${localShimSource.split(/[\\/]/).pop()!.replace(/\.tsx?$/, ".d.ts")}`;
+      const dtsFile = `./${localShimSource
+        .split(/[\\/]/)
+        .pop()!
+        .replace(/\.tsx?$/, ".d.ts")}`;
       await writeFile(
         join(target, "package.json"),
         JSON.stringify({
@@ -176,7 +194,7 @@ describe("scaffold typechecks the runtime-shimmed imports (#2072)", () => {
     expect(firstImport).toBeGreaterThan(-1);
     await writeFile(
       appPath,
-      `${app.slice(0, firstImport + 1)}import { toast } from "sonner";\nimport { cva, type VariantProps } from "class-variance-authority";\nconst sampleCva = cva("base", { variants: { tone: { ok: "text-green" } } });\ntype SampleProps = VariantProps<typeof sampleCva>;\nconst _sample: SampleProps = { tone: "ok" };\nvoid _sample;\ntoast.success("hi");\n${app.slice(firstImport + 1)}`,
+      `${app.slice(0, firstImport + 1)}import { toast } from "sonner";\nimport { cva, type VariantProps } from "class-variance-authority";\nimport { twMerge, twJoin, extendTailwindMerge, validators, type ClassNameValue, type ConfigExtension } from "tailwind-merge";\nimport { AlertDialog, AlertDialogContent, AlertDialogCancel, createAlertDialogScope, type AlertDialogProps } from "@radix-ui/react-alert-dialog";\nimport { Drawer, type DialogProps as VaulDialogProps } from "vaul";\nconst sampleCva = cva("base", { variants: { tone: { ok: "text-green" } } });\ntype SampleProps = VariantProps<typeof sampleCva>;\nconst _sample: SampleProps = { tone: "ok" };\nconst _twVal: ClassNameValue = ["px-2", false, "px-4"];\nconst _twExt: ConfigExtension<"custom", "brand"> = { extend: { classGroups: { custom: ["x"] } } };\nconst _merged: string = twMerge(twJoin(_twVal));\nconst _alertProps: AlertDialogProps = { defaultOpen: false };\nconst _vaulProps: VaulDialogProps = { defaultOpen: false, direction: "bottom" };\nvoid [_sample, _twExt, _merged, extendTailwindMerge, validators, _alertProps, _vaulProps, AlertDialog, AlertDialogContent, AlertDialogCancel, createAlertDialogScope, Drawer];\ntoast.success("hi");\n${app.slice(firstImport + 1)}`,
     );
     const lines = SHIMMED_SPECIFIERS.map(
       (specifier, i) => `import * as m${i} from "${specifier}";`,

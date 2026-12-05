@@ -17,6 +17,7 @@
       "@cloudroom/plugin-sdk/app": [
         "../../packages/plugin-sdk/bundled-types/room-plugin-sdk-app.d.ts"
       ],
+      "sonner": ["../../packages/shared-ui/src/lib/sonner.tsx"],
       "@/*": ["./*"]
     }
   },

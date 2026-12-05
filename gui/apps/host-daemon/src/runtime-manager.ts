@@ -206,6 +206,7 @@ export interface RuntimeManagerOptions {
   shellEnv?: AgentRuntimeOptions["shellEnv"];
   /** Filtered vars from the user's login shell, such as provider API keys. */
   providerUserEnv?: () => Record<string, string>;
+  sessionWarning?: AgentRuntimeOptions["sessionWarning"];
   applyMachineEnvironment?: (
     shell: NonNullable<AgentRuntimeOptions["shellEnv"]>,
   ) => NonNullable<AgentRuntimeOptions["shellEnv"]>;
@@ -1309,6 +1310,7 @@ export class RuntimeManager {
       shellEnv,
       threadStorageRootPath: this.options.threadStorageRootPath ?? undefined,
       bridgeBundleDir: this.options.bridgeBundleDir,
+      sessionWarning: this.options.sessionWarning,
       onEvent: (event) => {
         this.options.onEvent?.({
           environmentId: args.environmentId,

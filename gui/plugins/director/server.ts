@@ -3,11 +3,11 @@ import { PERSONAL_PROJECT_ID, reasoningLevelSchema, serviceTierSchema } from "@c
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { canRunDirectorInCloud, configForCloud, mergeScans, remoteDirectorSchema, type CloudStatusLike, type RemoteDirector } from "./src/cloud.js";
-import { DEFAULT_GOAL, KEEP_LEARNING, LEARNING_MODE, askFirst, learnedSchema, lessonsFor, lessonsText, milestoneHint, nextMilestone, type Learned } from "./src/learn.js";
+import { DEFAULT_GOAL, formatLearnings, isAutonomous, learnedSchema, milestoneHint, nextMilestone, type Learned } from "./src/learn.js";
 import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { focusThreads, pruneSeen } from "./src/pick.js";
-import { DEFAULT_PING, DEFAULT_ROLE, INTRO, WELCOME_ONLY, WELCOME_THEN, pingText, roleChange, titleOf, welcome } from "./src/prompt.js";
+import { DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, WELCOME_ONLY, WELCOME_THEN, buildPing, roleChange, syncedStateSchema, titleOf, welcome } from "./src/prompt.js";
 import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, buildScanDigest, parseScanProposal, scanPrompt, scansMapSchema, type ScanRecord } from "./src/scan.js";
 import { GUARDED_PROVIDERS, formatGuardPause, readBlockedProviders, usageGuardModeSchema, type UsageGuardMap } from "./src/usage-guard.js";
 
@@ -48,6 +48,8 @@ export const configSchema = z.object({
   learning: z.boolean(),
   /** Graduated out of dry-run mode early while keeping saved lessons and learning from corrections (ADR 20261202-131532). */
   autonomous: z.boolean().default(false),
+  /** Explicit Learning/Autonomous override (unlocked past 30; ADR 20261205-123329). Undefined falls back to legacy `autonomous || reviewed >= goal`. */
+  mode: z.enum(["learning", "autonomous"]).optional(),
   /** Automatically compact the Director's thread once context usage reaches `autoCompactPercent`. */
   autoCompact: z.boolean(),
   /** Context usage percentage (30–95) that triggers automatic compaction of the Director's thread. */
@@ -123,6 +125,8 @@ const stateSchema = z.object({
   offeredMilestones: z.array(z.number().int().positive()).max(10).default([]),
   /** Keys of early-graduation inline cards dismissed by clicking "Keep asking". */
   modeDismissed: z.array(z.string().max(32)).max(20).default([]),
+  /** Snapshot of what was last sent into the Director thread, so unchanged pings send 1 sentence (ADR 20261205-092719). */
+  synced: syncedStateSchema.nullable().catch(null).default(null),
 });
 type State = z.infer<typeof stateSchema>;
 /** The website's answer, kept so a ping needs no network. It belongs to one account. */
@@ -246,7 +250,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   }
   let config = configSchema.catch(DEFAULTS).parse({ ...DEFAULTS, ...stored });
   let state: State = stateSchema
-    .catch({ threadId: null, role: null, spawnRole: null, seen: {}, nextAt: Date.now() + FIRST_PING_MS, last: null, subject: null, spentTurn: null, fallbackThreadId: null, migratingFromThreadId: null, migrateRetryAt: 0, scanPending: null, compact: null, pendingAgentSync: false, offeredMilestones: [], modeDismissed: [] })
+    .catch({ threadId: null, role: null, spawnRole: null, seen: {}, nextAt: Date.now() + FIRST_PING_MS, last: null, subject: null, spentTurn: null, fallbackThreadId: null, migratingFromThreadId: null, migrateRetryAt: 0, scanPending: null, compact: null, pendingAgentSync: false, offeredMilestones: [], modeDismissed: [], synced: null })
     .parse(await kv.get<unknown>("state"));
   let scans: Record<string, ScanRecord> = scansMapSchema.catch({}).parse((await kv.get<unknown>("scans")) ?? {});
   let cloudMigratedAccount = z.string().nullable().catch(null).parse((await kv.get<unknown>("cloudMigratedAccount")) ?? null);
@@ -310,7 +314,9 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     }
     // Pull newer config saved from another computer.
     if (remote.config && typeof remote.configUpdatedAt === "number" && remote.configUpdatedAt > configUpdatedAt) {
-      const parsedConfig = configSchema.safeParse({ ...DEFAULTS, ...config, ...remote.config });
+      const merged: Record<string, unknown> = { ...DEFAULTS, ...config, ...remote.config };
+      if (!("mode" in remote.config)) delete merged.mode;
+      const parsedConfig = configSchema.safeParse(merged);
       if (parsedConfig.success) {
         config = parsedConfig.data;
         needsAgent = false;
@@ -320,8 +326,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     }
     // Merge newer runtime state (e.g. pings fired by website cron while this computer was off).
     const statePatch: Partial<State> = {};
-    if (remote.state?.last && (!state.last || remote.state.last.at > state.last.at)) {
+    const remoteLastNewer = Boolean(remote.state?.last && (!state.last || remote.state.last.at > state.last.at));
+    if (remoteLastNewer && remote.state?.last) {
       statePatch.last = remote.state.last;
+      if (remote.state.synced !== undefined) statePatch.synced = remote.state.synced;
     }
     if (remote.state?.subject && (!state.subject || remote.state.subject.at > state.subject.at || (remote.state.subject.at === state.subject.at && remote.state.subject.threadId === state.subject.threadId && remote.state.subject.open !== state.subject.open))) {
       statePatch.subject = remote.state.subject;
@@ -360,6 +368,8 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         statePatch.threadId = adopted.id;
         statePatch.fallbackThreadId = null;
         statePatch.migratingFromThreadId = null;
+        const remoteSynced = remote.state?.synced;
+        statePatch.synced = remoteSynced?.threadId === adopted.id ? remoteSynced : null;
       }
     }
     if (Object.keys(statePatch).length > 0) await setState(statePatch);
@@ -458,19 +468,16 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     return keep(await room.sdk.cloudroom.director({ action: "teach", event: "seed", lessons }), owner);
   }
 
-  /** The learning part of the Director's instructions: the dry run until this account's meter is full (or graduated early),
-   *  then "save my corrections". Nothing with learning off or nobody signed in. Another account's copy counts as untaught. */
-  function learningRules(): string {
-    if (!config.learning || signedIn === null) return "";
-    const mine = saved?.account === signedIn ? saved : null;
-    return config.autonomous || (mine !== null && mine.reviewed >= mine.goal) ? KEEP_LEARNING : LEARNING_MODE;
-  }
-  // Only the Director's own thread gets the role and the learning rules.
-  room.agents.configure(({ pluginMetadata }) => ({
-    tools: [],
-    skills: [],
-    ...(pluginMetadata.role === "director" ? { instructions: config.role + learningRules() } : {}),
-  }));
+  // Only the Director's own thread gets the role. Kept static so mode/focus changes never bust prompt caching (ADR 20261205-092719).
+  // Append static learning command syntax to custom roles so edited roles keep learning-mode rules intact.
+  const roleInstructions = () => {
+    if (config.role === DEFAULT_ROLE || config.role.includes("room-cli director learn")) return config.role;
+    const roomForRole = Math.max(0, 4096 - LEARNING_COMMANDS.length - 2);
+    return `${config.role.slice(0, roomForRole)}\n\n${LEARNING_COMMANDS}`;
+  };
+  room.agents.contributeInstructions(({ pluginMetadata }) =>
+    pluginMetadata?.role === "director" ? roleInstructions() : null,
+  );
   // Know the account and its meter before the first Director turn.
   void learned();
 
@@ -540,7 +547,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       }
       throw error;
     }
-    // After a harness switch, the new harness's first turn runs `room.agents.configure` with the current role
+    // After a harness switch, the new harness's first turn reads `room.agents.contributeInstructions` with the current role
     // and starts a fresh native session, so reset role tracking and auto-compact's checked turn marker.
     const statePatch: Partial<State> = {
       pendingAgentSync: false,
@@ -548,6 +555,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         ? {
             role: targetRole,
             spawnRole: targetRole,
+            synced: null,
             compact: {
               threadId: live.id,
               attentionAt: live.latestAttentionAt,
@@ -586,6 +594,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       await setState({
         role: config.role,
         spawnRole: config.role,
+        synced: null,
         compact: {
           threadId: live.id,
           attentionAt: live.latestAttentionAt,
@@ -598,7 +607,13 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     } else {
       room.realtime.publish(CHANGED, { at: Date.now() });
     }
-    void pushToCloud({ config: cloudConfig(), configUpdatedAt, pingEnabled: config.ping, nextPingAt: state.nextAt });
+    void pushToCloud({
+      config: cloudConfig(),
+      configUpdatedAt,
+      pingEnabled: config.ping,
+      nextPingAt: state.nextAt,
+      ...(providerChanged ? { state: { synced: null } } : {}),
+    });
   }
 
   /** Flush a queued agent switch onto `live`, returning the refreshed thread. Call inside `inTurn`. */
@@ -606,6 +621,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     if (live === null || (!state.pendingAgentSync && live.providerId === config.agent.providerId)) return { live, deferred: false };
     const { deferred, statePatch } = await syncThreadAgent(live, config.agent, config.role);
     if (Object.keys(statePatch).length > 0) await setState(statePatch);
+    if (statePatch.synced === null) void pushToCloud({ state: { synced: null } });
     return { live: (deferred ? live : ((await director().catch(() => null)) ?? live)) as T, deferred };
   }
 
@@ -614,8 +630,11 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   let cloudFailedUntil = 0;
   /** A failed migration waits a day: pings are hourly, so the 10-minute cooldown alone retried on every one. */
   const MIGRATE_RETRY_MS = 24 * 60 * 60_000;
-  /** The last text sent to the Cloud Director. If that turn fails before the agent does anything, Local gets it. */
-  let cloudSent: { threadId: string; text: string; at: number } | null = null;
+  type MessagePayload = string | ((targetThreadId: string, hadError?: boolean) => string);
+  const resolvePayload = (payload: MessagePayload, targetThreadId: string, hadError = false) =>
+    typeof payload === "function" ? payload(targetThreadId, hadError) : payload;
+  /** The last text (or builder) sent to the Cloud Director. If that turn fails before the agent starts, Local gets it. */
+  let cloudSent: { threadId: string; text: MessagePayload; at: number } | null = null;
   const cloudAvailable = (status: CloudStatusLike | null) =>
     Date.now() >= cloudFailedUntil && canRunDirectorInCloud(status, config.agent.providerId);
 
@@ -664,12 +683,13 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** Spawn a fresh Director thread on `target` (`"cloud"` or `"local"`). Call inside `inTurn`. */
   async function spawnDirector(
     target: "cloud" | "local",
-    text: string,
+    payload: MessagePayload,
     options: { fallback?: boolean; migratingFrom?: string | null } = {},
   ) {
     const { role } = config;
     const fallback = options.fallback === true;
     const migratingFrom = options.migratingFrom ?? null;
+    const text = resolvePayload(payload, "", false);
     const spawned = await room.sdk.threads.spawn({
       projectId: PERSONAL_PROJECT_ID,
       executionTarget: target,
@@ -683,7 +703,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       pluginMetadata: { role: "director" },
       prompt: text,
     });
-    if (target === "cloud") cloudSent = { threadId: spawned.id, text, at: Date.now() };
+    if (target === "cloud") cloudSent = { threadId: spawned.id, text: payload, at: Date.now() };
     await setState({
       ...(fallback
         ? { fallbackThreadId: spawned.id }
@@ -695,6 +715,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       role,
       spawnRole: role,
       subject: null,
+      synced: null,
       pendingAgentSync: false,
       compact: { threadId: spawned.id, attentionAt: spawned.latestAttentionAt, pending: false, wasRead: false, failures: 0, failedAttentionAt: null },
     });
@@ -710,7 +731,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         configUpdatedAt: configUpdatedAt || Date.now(),
         pingEnabled: config.ping,
         nextPingAt: state.nextAt,
-        state: { role, spawnRole: role, subject: null },
+        state: { role, spawnRole: role, subject: null, synced: null },
       });
       // Another Mac won the CAS race and already created the account's Cloud Director: drop our duplicate and adopt the winner.
       if (pushed?.threadIdConflict && pushed.threadId && pushed.threadId !== spawned.id) {
@@ -728,7 +749,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   }
 
   /** Silently send via a Local fallback thread when Cloud is temporarily unavailable (David, 2026-12-01). */
-  async function sendLocalFallback(text: string): Promise<string> {
+  async function sendLocalFallback(payload: MessagePayload): Promise<string> {
     const { role } = config;
     const { model, reasoningLevel, serviceTier } = config.agent;
     const fallbackId = state.fallbackThreadId;
@@ -736,19 +757,20 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       ? await room.sdk.threads.get({ threadId: fallbackId }).catch(() => null)
       : null;
     if (existing !== null && existing.archivedAt === null && existing.deletedAt === null && existing.executionTarget !== "cloud") {
+      const text = resolvePayload(payload, existing.id, existing.status === "error");
       const input = state.role === role ? text : roleChange(role) + text;
       await room.sdk.threads.send({ threadId: existing.id, mode: "auto", model, reasoningLevel, serviceTier, input: [{ type: "text", text: input, mentions: [] }] });
       if (state.role !== role) await setState({ role });
       else room.realtime.publish(CHANGED, { at: Date.now() });
       return existing.id;
     }
-    const spawned = await spawnDirector("local", text, { fallback: true });
+    const spawned = await spawnDirector("local", payload, { fallback: true });
     return spawned.id;
   }
 
   /** Send to the Director's thread, starting it first if there is none. Defaults to Cloud with silent Local
    *  fallback whenever Cloud is unavailable (ADRs 20261130-213144, 20261201-155723). Call inside `inTurn`. */
-  async function say(text: string): Promise<string> {
+  async function say(payload: MessagePayload): Promise<string> {
     await ensureAgent(true);
     if (needsAgent) throw new Error("Sign in to an agent harness first (Settings → Agents).");
     await migrateLocalToCloud();
@@ -761,14 +783,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       if (live.executionTarget !== "cloud" && cloudOk && remoteSnapshot?.threadId === null && Date.now() >= state.migrateRetryAt) {
         await learned();
         try {
-          return (await spawnDirector("cloud", text, { fallback: false, migratingFrom: live.id })).id;
+          return (await spawnDirector("cloud", payload, { fallback: false, migratingFrom: live.id })).id;
         } catch (error) {
           cloudFailedUntil = Date.now() + CLOUD_FALLBACK_COOLDOWN_MS;
           room.log.info(`Cloud Director migration spawn failed, staying Local: ${message(error)}`);
         }
       }
       if (live.executionTarget === "cloud" && !cloudOk) {
-        return sendLocalFallback(text);
+        return sendLocalFallback(payload);
       }
       if (state.pendingAgentSync || live.providerId !== config.agent.providerId) {
         const synced = await flushPendingAgentSync(live);
@@ -776,11 +798,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         live = synced.live;
       }
       const { model, reasoningLevel, serviceTier } = config.agent;
+      const text = resolvePayload(payload, live.id, live.status === "error");
       const input = state.role === role ? text : roleChange(role) + text;
       try {
         const at = Date.now();
         await room.sdk.threads.send({ threadId: live.id, mode: "auto", model, reasoningLevel, serviceTier, input: [{ type: "text", text: input, mentions: [] }] });
-        if (live.executionTarget === "cloud") cloudSent = { threadId: live.id, text, at };
+        if (live.executionTarget === "cloud") cloudSent = { threadId: live.id, text: payload, at };
         if (state.role !== role) await setState({ role });
         else room.realtime.publish(CHANGED, { at: Date.now() });
         return live.id;
@@ -788,7 +811,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         if (live.executionTarget === "cloud") {
           cloudFailedUntil = Date.now() + CLOUD_FALLBACK_COOLDOWN_MS;
           room.log.info(`Cloud Director send failed, falling back to Local: ${message(error)}`);
-          return sendLocalFallback(text);
+          return sendLocalFallback(payload);
         }
         throw error;
       }
@@ -801,17 +824,17 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     await learned();
     // Another Mac already owns the Cloud Director, just waiting for cloud-sync to adopt it here: never spawn a second.
     if (remoteSnapshot?.threadId) {
-      return sendLocalFallback(text);
+      return sendLocalFallback(payload);
     }
     if (cloudOk) {
       try {
-        return (await spawnDirector("cloud", text, { fallback: false })).id;
+        return (await spawnDirector("cloud", payload, { fallback: false })).id;
       } catch (error) {
         cloudFailedUntil = Date.now() + CLOUD_FALLBACK_COOLDOWN_MS;
         room.log.info(`Cloud Director spawn failed, falling back to Local: ${message(error)}`);
       }
     }
-    return (await spawnDirector("local", text, { fallback: false })).id;
+    return (await spawnDirector("local", payload, { fallback: false })).id;
   }
 
   /** Harnesses known not to support manual compaction (from executionOptions or a 409). */
@@ -835,6 +858,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       }
       await setState({
         ...(compacted && editedRole ? { role: null } : {}),
+        ...(compacted ? { synced: null } : {}),
         compact: {
           threadId: live.id,
           attentionAt: live.latestAttentionAt,
@@ -844,6 +868,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           failedAttentionAt: compacted ? null : prev.failedAttentionAt,
         },
       });
+      if (compacted) void pushToCloud({ state: { synced: null } });
       return null;
     }
     if (!config.autoCompact || unsupportedCompact.has(live.providerId)) return null;
@@ -884,7 +909,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** It proposed something and waits for the user's answer, for a day at most. A new Director thread never saw the
    *  proposal, and a failed turn may never have shown it, so neither waits — unless the error came from our own compaction. */
   const waiting = (known: Learned | null, live: { id: string; status: string; latestAttentionAt: number } | null) => {
-    if (known === null || config.autonomous || known.reviewed >= known.goal || live === null || state.subject?.open !== true || Date.now() - state.subject.at > ANSWER_WAIT_MS) return false;
+    if (isAutonomous(config, known) || live === null || state.subject?.open !== true || Date.now() - state.subject.at > ANSWER_WAIT_MS) return false;
     if (live.status !== "error") return true;
     return state.compact?.threadId === live.id && state.compact.failedAttentionAt === live.latestAttentionAt;
   };
@@ -1017,6 +1042,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
             ...(change.seen !== undefined ? { seen: change.seen } : {}),
             ...(change.subject !== undefined ? { subject: change.subject } : {}),
             ...(change.scanPending !== undefined ? { scanPending: change.scanPending } : {}),
+            ...(change.synced !== undefined ? { synced: change.synced } : {}),
             ...(usageGuard !== undefined ? { usageGuard } : {}),
             role: config.role,
             last: { at: now, text },
@@ -1076,7 +1102,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           return;
         }
         // Until the user answers a proposal, it asks about nothing else.
-        const known = await learned(), teaching = known !== null && !config.autonomous && known.reviewed < known.goal;
+        const known = await learned(), teaching = !isAutonomous(config, known);
         if (waiting(known, live)) {
           const waitText = state.subject?.threadId ? `Waiting for your answer on "${state.subject.title}"` : "Waiting for your answer";
           return done(waitText, {}, cloudMode);
@@ -1133,40 +1159,69 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const targets = candidates.map((row) => ({
           row,
           project: projectById.get(row.projectId) ?? "a project",
-          lastSeenAt: seen[row.id] ?? null,
         }));
         const limit = teaching ? 1 : config.maxThreads;
-        const lessons =
-          known === null
-            ? ""
-            : lessonsText(lessonsFor(known.lessons, targets.map(({ row, project }) => ({ id: row.id, project })))) +
-              (teaching ? askFirst(known.reviewed + 1, known.goal) : KEEP_LEARNING);
+        const mode: "learning" | "auto" | "off" = known === null ? "off" : teaching ? "learning" : "auto";
+        const pingCandidates = targets.map(({ row, project }) => ({
+          id: row.id,
+          title: titleOf(row),
+          project,
+          target: (row.executionTarget === "cloud" ? "Cloud" : "Local") as "Cloud" | "Local",
+          pinned: row.pinnedAt != null,
+          failed: row.status === "error",
+          stoppedAt: row.latestAttentionAt,
+        }));
         const intro = await welcomeText(live?.id ?? null);
-        const sent = await say((intro === null ? "" : intro + WELCOME_THEN) + pingText(config.prompt, focusLabel, targets, { now, limit, teaching }) + lessons);
+        let built: ReturnType<typeof buildPing> | null = null;
+        const sent = await say((destId, hadError) => {
+          built = buildPing({
+            threadId: destId,
+            now,
+            mode,
+            turn: (known?.reviewed ?? 0) + 1,
+            goal: known?.goal ?? DEFAULT_GOAL,
+            focusLabel,
+            limit,
+            prompt: config.prompt,
+            lessons: known?.lessons ?? [],
+            candidates: pingCandidates,
+            prev: hadError ? null : state.synced,
+            forceDeep: force && unseen.length === 0,
+          });
+          return (intro === null ? "" : intro + WELCOME_THEN) + built.text;
+        });
         if (intro !== null) await markWelcomed(sent);
-        const first = targets[0]!;
+        const res: ReturnType<typeof buildPing> = built!;
+        const singleTarget = res.listedIds.length === 1 ? targets.find((t) => t.row.id === res.listedIds[0]) ?? null : null;
         const subject = !teaching
           ? null
-          : targets.length === 1
-            ? { threadId: first.row.id, title: titleOf(first.row), project: first.project, at: now, open: true }
+          : singleTarget !== null
+            ? { threadId: singleTarget.row.id, title: titleOf(singleTarget.row), project: singleTarget.project, at: now, open: true }
             : { threadId: "", title: focusLabel, project: "", at: now, open: true };
         // The turn this ping starts can't count an answer: the user has not answered yet. It is sent, so a failed read still records it.
         const spentTurn = live?.latestAttentionAt ?? (await currentTurn().catch(() => null));
-        // In learning mode, mark threads seen only when answered/skipped so unreviewed focus threads remain eligible.
-        // In autonomous mode, mark presented focus threads checked at `now` so unchanged threads skip future wakes.
-        const nextSeen = teaching
-          ? seen
-          : pruneSeen({ ...seen, ...Object.fromEntries(candidates.map((row) => [row.id, Math.max(row.latestAttentionAt, now)])) }, now);
+        const nextSeen = res.markSeen
+          ? pruneSeen({ ...seen, ...Object.fromEntries(candidates.map((row) => [row.id, Math.max(row.latestAttentionAt, now)])) }, now)
+          : seen;
         const summary =
-          targets.length === 1
-            ? `${teaching ? "Asked you about" : "Checked"} "${titleOf(first.row)}"`
+          singleTarget !== null
+            ? `${teaching ? "Asked you about" : "Checked"} "${titleOf(singleTarget.row)}"`
             : teaching
               ? `Woke Director to pick from ${targets.length} threads`
-              : `Woke Director with ${targets.length} focus threads`;
+              : res.isDeep
+                ? `Fresh sweep (${targets.length} focus threads)`
+                : "Light ping (reusing recent check)";
         // Already sent: a failed read only skips the Cloud check, never fails the ping.
         const afterSend = await director().catch(() => null);
         const sentToCloud = afterSend !== null && afterSend.id === sent && afterSend.executionTarget === "cloud";
-        return done(summary, { subject, spentTurn, seen: nextSeen, scanPending: null }, cloudMode || sentToCloud, sentToCloud, blocked);
+        const nextSynced = { ...res.nextSynced, threadId: sent };
+        return done(
+          summary,
+          { subject, spentTurn, seen: nextSeen, scanPending: null, synced: nextSynced },
+          cloudMode || sentToCloud,
+          sentToCloud,
+          blocked,
+        );
       });
     } catch (error) {
       room.log.warn(`Director ping failed: ${message(error)}`);
@@ -1230,7 +1285,13 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const { agent: patchAgent, ...restPatch } = patch;
         const pickedAgent = !ignoreFallback && patchAgent !== undefined;
         const effectivePatch = ignoreFallback ? restPatch : patch;
-        const next = configSchema.parse({ ...config, ...effectivePatch });
+        const syncedMode: Partial<Config> =
+          effectivePatch.mode !== undefined
+            ? { autonomous: effectivePatch.mode === "autonomous" }
+            : effectivePatch.autonomous !== undefined
+              ? { mode: effectivePatch.autonomous ? "autonomous" : "learning" }
+              : {};
+        const next = configSchema.parse({ ...config, ...effectivePatch, ...syncedMode });
         const agentCoreChanged = pickedAgent && !sameAgentCore(config.agent, next.agent);
         let agentStatePatch: Partial<State> = {};
         if (agentCoreChanged || (pickedAgent && fromCli)) {
@@ -1250,17 +1311,21 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         const resetFailures = compactChanged && state.compact && state.compact.failures > 0
           ? { compact: { ...state.compact, failures: 0, failedAttentionAt: null } }
           : {};
-        const closeWaiting = next.autonomous && state.subject?.open
+        const closeWaiting = (next.mode === "autonomous" || next.autonomous) && state.subject?.open
           ? { subject: { ...state.subject, open: false } }
           : {};
         const nextAt = turnedOn ? Date.now() + FIRST_PING_MS : Math.min(state.nextAt, sooner);
         await setState({ ...resetFailures, ...closeWaiting, ...agentStatePatch, nextAt });
+        const cloudStatePatch = {
+          ...(closeWaiting.subject ? { subject: closeWaiting.subject } : {}),
+          ...(agentStatePatch.synced === null ? { synced: null } : {}),
+        };
         void pushToCloud({
           config: cloudConfig(),
           configUpdatedAt,
           pingEnabled: config.ping,
           nextPingAt: nextAt,
-          ...(closeWaiting.subject ? { state: { subject: closeWaiting.subject } } : {}),
+          ...(Object.keys(cloudStatePatch).length > 0 ? { state: cloudStatePatch } : {}),
         });
         // Turning auto-compact on or lowering the threshold compacts right away if the Director is already over it.
         if (tighterCompact) runInTurn(async () => maybeAutoCompact(await director(), { force: true }));
@@ -1297,6 +1362,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       if (result === null) throw new Error("Need at least 5 past threads to scan.");
       return result;
     });
+  /** Auto-graduate once when crossing from < goal to >= goal; never overrides a later manual switch back to Learning. */
+  async function maybeAutoGraduate(before: Learned | null, after: Learned): Promise<boolean> {
+    if (before === null || before.reviewed >= before.goal || after.reviewed < after.goal || isAutonomous(config, before)) return false;
+    config = { ...config, mode: "autonomous", autonomous: true };
+    await saveConfig();
+    room.realtime.publish(CHANGED, { at: Date.now() });
+    return true;
+  }
   const saveScan = (id: string, keptIds: readonly string[]) =>
     inTurn(async () => {
       const record = scans[id];
@@ -1305,6 +1378,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const picked = new Set(keptIds);
       const chosen = record.items.filter((item) => picked.has(item.id));
       if (chosen.length === 0) throw new Error("Pick at least one learning to save.");
+      const before = await learned();
       // Try syncing saved scan state directly through the website when signed in; fall back to local seed.
       const owner = config.learning ? await account() : null;
       if (owner !== null) {
@@ -1313,6 +1387,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           .then((ans) => keep(ans, owner))
           .catch(() => null);
         if (synced !== null) {
+          if (await maybeAutoGraduate(before, synced)) void pushToCloud({ config: cloudConfig(), configUpdatedAt });
           await saveScans({
             ...scans,
             [id]: {
@@ -1328,6 +1403,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       const updated = await teachSeed(
         chosen.map((item) => ({ scope: item.scope, target: item.target, words: item.lesson, meaning: item.observation })),
       );
+      if (await maybeAutoGraduate(before, updated)) void pushToCloud({ config: cloudConfig(), configUpdatedAt });
       await saveScans({
         ...scans,
         [id]: {
@@ -1436,11 +1512,12 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       spentTurn: null,
       scanPending: null,
       compact: null,
+      synced: null,
       pendingAgentSync: false,
     });
     await pushToCloud({
       threadId: null,
-      state: { role: null, spawnRole: null, subject: null, spentTurn: null, scanPending: null },
+      state: { role: null, spawnRole: null, subject: null, spentTurn: null, scanPending: null, synced: null },
     });
   }
   const fresh = () => inTurn(clearThread);
@@ -1452,8 +1529,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       await markWelcomed(threadId);
       return { threadId };
     });
-  const count = (lessons: unknown[]) => `${lessons.length} lesson${lessons.length === 1 ? "" : "s"}`;
-  const taught = (known: Learned) => `${Math.min(known.reviewed, known.goal)} of ${known.goal} turns taught`;
   /** The thread an answer is about: the one named with --thread, checked to exist, or else the one a waiting ping named.
    *  Its project is looked up, never taken from the caller. */
   async function about(id: string | undefined): Promise<{ id: string; title: string; project: string | null; attentionAt?: number } | null> {
@@ -1506,17 +1581,17 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     const unrelated =
       step === "correct" && named === undefined && flag(args, "scope") === "general";
     const thread = unrelated ? null : await about(named);
-    const before = await learned(), full = config.autonomous || (before !== null && before.reviewed >= before.goal);
-    const turn = fromDirector && !unrelated && !full ? await currentTurn() : null;
+    const before = await learned(), autonomous = isAutonomous(config, before);
+    const turn = fromDirector && !unrelated && !autonomous ? await currentTurn() : null;
     const counts =
-      !unrelated && !full && (!fromDirector || (turn !== null && turn !== state.spentTurn));
+      !unrelated && !autonomous && (!fromDirector || (turn !== null && turn !== state.spentTurn));
     const checkMilestone = (known: Learned) => {
-      if (!counts || config.autonomous) return { milestone: null as number | null, note: "" };
+      if (!counts || autonomous) return { milestone: null as number | null, note: "" };
       const milestone = nextMilestone(known.reviewed, known.goal, state.offeredMilestones);
       return milestone === null ? { milestone: null, note: "" } : { milestone, note: milestoneHint(known.reviewed, known.goal) };
     };
     // Answering a waiting ping's proposal closes it; record the thread as seen so it isn't repeated while learning.
-    const close = async (milestone: number | null) => {
+    const close = async (milestone: number | null, graduated: boolean) => {
       const now = Date.now();
       const answered = !unrelated && subject?.open && (!subject.threadId || thread?.id === subject.threadId)
         ? { subject: { ...subject, open: false } }
@@ -1531,23 +1606,26 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         ...(counts && turn !== null ? { spentTurn: turn } : {}),
         ...(nextOffered !== null ? { offeredMilestones: nextOffered } : {}),
       });
-      if (Object.keys(answered).length > 0 || Object.keys(nextSeen).length > 0 || nextOffered !== null) {
+      const statePatch = {
+        ...answered,
+        ...nextSeen,
+        ...(nextOffered !== null ? { offeredMilestones: nextOffered } : {}),
+      };
+      if (graduated || Object.keys(statePatch).length > 0) {
         void pushToCloud({
-          state: {
-            ...answered,
-            ...nextSeen,
-            ...(nextOffered !== null ? { offeredMilestones: nextOffered } : {}),
-          },
+          ...(graduated ? { config: cloudConfig(), configUpdatedAt } : {}),
+          ...(Object.keys(statePatch).length > 0 ? { state: statePatch } : {}),
         });
       }
     };
     if (step === "approve") {
-      if (full) return `Nothing to count: ${before ? (config.autonomous ? `acting on its own (${taught(before)})` : taught(before)) : "acting on its own"}.`;
+      if (autonomous) return `Nothing to count: acting on its own${before ? ` (${formatLearnings(config, before)})` : ""}.`;
       if (!counts) throw new Error("Only one answer counts per turn, and none before the user answers. Wait for the user's answer.");
       const known = await teach("approved");
+      const graduated = await maybeAutoGraduate(before, known);
       const { milestone, note } = checkMilestone(known);
-      await close(milestone);
-      return `Counted: ${taught(known)}.${note}`;
+      await close(milestone, graduated);
+      return `Counted: ${formatLearnings(config, known)}.${note}`;
     }
     const scope = flag(args, "scope") ?? "thread", words = flag(args, "words");
     if (scope !== "general" && scope !== "project" && scope !== "thread") throw new Error("--scope is thread, project or general.");
@@ -1555,18 +1633,20 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     const target = scope === "general" ? null : scope === "project" ? thread?.project : thread?.id;
     if (target === undefined) throw new Error("Name the thread this is about: --thread <id>. Or use --scope general.");
     if (target === null && scope !== "general") throw new Error(`Thread ${thread?.id} has no project. Use --scope thread.`);
-    // Past the count, or after full: the lesson is saved, no turn is counted.
+    // In autonomous mode (or unrelated general rule), save the lesson without counting a dry-run turn.
     const known = await teach(counts ? "corrected" : "lesson", { scope, target, words, meaning: flag(args, "meaning") ?? "" });
+    const graduated = await maybeAutoGraduate(before, known);
     const { milestone, note } = checkMilestone(known);
-    await close(milestone);
+    await close(milestone, graduated);
     const place = scope === "general" ? "for every thread" : scope === "project" ? `for project "${target}"` : `for thread "${thread?.title}"`;
-    return `Saved ${place}${unrelated ? ", not as an answer" : ""}. ${count(known.lessons)}, ${taught(known)}.${note}`;
+    return `Saved ${place}${unrelated ? ", not as an answer" : ""}. ${formatLearnings(config, known)}.${note}`;
   }
 
-  const currentLogMode = (): LogMode =>
-    config.learning && signedIn !== null && !config.autonomous && (saved?.account !== signedIn || saved.reviewed < saved.goal)
-      ? "dry_run"
-      : "autonomous";
+  const currentLogMode = (): LogMode => {
+    if (!config.learning || signedIn === null) return "autonomous";
+    const mine = saved?.account === signedIn ? saved : { reviewed: 0, goal: DEFAULT_GOAL };
+    return isAutonomous(config, mine) ? "autonomous" : "dry_run";
+  };
 
   /** Sync past Director threads once, then incrementally ingest the active Director thread(s). */
   async function ensureLogsSynced(): Promise<void> {
@@ -1720,10 +1800,10 @@ Settings:
         await ensureAgent(true);
         const { config: settings, threadId, nextAt, last, learned: known } = await view();
         if (argv.includes("--json")) return { exitCode: 0, stdout: `${JSON.stringify({ ...settings, threadId, nextAt, last, learned: known }, null, 2)}\n` };
-        const { agent, role, prompt, ...plain } = settings;
+        const { agent, role, prompt, mode: _, ...plain } = settings;
         const lines = Object.entries({ ...plain, threads: plain.maxThreads, provider: agent.providerId, model: agent.model, effort: agent.reasoningLevel, tier: agent.serviceTier ?? "default", pinned: plain.pinnedOnly, projects: plain.projectIds?.join(",") ?? "all", loops: plain.watchLoops, compact: plain.autoCompact ? `${plain.autoCompactPercent}%` : "off", guard: plain.usageGuard }).filter(([name]) => name !== "maxThreads" && name !== "pinnedOnly" && name !== "projectIds" && name !== "watchLoops" && name !== "autoCompact" && name !== "autoCompactPercent" && name !== "usageGuard");
-        const actingAlone = !settings.learning || settings.autonomous || (known !== null && known.reviewed >= known.goal);
-        const text = [...lines.map(([name, value]) => `${name}: ${typeof value === "boolean" ? (value ? "on" : "off") : value || "default"}`), `role: ${role === DEFAULT_ROLE ? "default" : "custom"}`, `prompt: ${prompt === DEFAULT_PING ? "default" : prompt}`, `thread: ${threadId ?? "none"}`, `last ping: ${last?.text ?? "none"}`, `taught: ${known ? `${Math.min(known.reviewed, known.goal)} of ${known.goal} turns (${actingAlone ? "acting on its own" : "asking first"}), ${count(known.lessons)}` : settings.learning ? "sign in to Cloudroom to teach it" : "off"}`];
+        const actingAlone = isAutonomous(settings, known);
+        const text = [...lines.map(([name, value]) => `${name}: ${typeof value === "boolean" ? (value ? "on" : "off") : value || "default"}`), `role: ${role === DEFAULT_ROLE ? "default" : "custom"}`, `prompt: ${prompt === DEFAULT_PING ? "default" : prompt}`, `thread: ${threadId ?? "none"}`, `last ping: ${last?.text ?? "none"}`, `taught: ${known ? `${formatLearnings(settings, known)} (${actingAlone ? "acting on its own" : "asking first"})` : settings.learning ? "sign in to Cloudroom to teach it" : "off"}`];
         return { exitCode: 0, stdout: `${text.join("\n")}\n` };
       };
       if (command === "--help" || command === "-h" || command === "help") return { exitCode: 0, stdout: USAGE };
@@ -1733,7 +1813,7 @@ Settings:
         if (argv.includes("--json")) return { exitCode: 0, stdout: `${JSON.stringify(known, null, 2)}\n` };
         if (known === null) return { exitCode: 0, stdout: config.learning ? "Sign in to Cloudroom to teach the Director.\n" : "Learning is off.\n" };
         const lines = known.lessons.map((lesson) => `${lesson.id}  ${lesson.disabled ? "[off] " : ""}${lesson.scope}${lesson.target ? ` ${lesson.target}` : ""}  "${lesson.words}"`);
-        return { exitCode: 0, stdout: `${taught(known)}, ${known.approved} right first time\n${lines.join("\n") || "No lessons yet."}\n` };
+        return { exitCode: 0, stdout: `${formatLearnings(config, known)}\n${lines.join("\n") || "No lessons yet."}\n` };
       }
       if (command === "logs") {
         await ensureLogsSynced();

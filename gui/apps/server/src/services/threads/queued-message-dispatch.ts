@@ -383,29 +383,16 @@ async function runTurnStartedDispatch(
   deps: QueueDispatchDeps,
   threadId: string,
 ): Promise<void> {
-  const turnStartingRows = listQueuedThreadMessagesWaitingOnKind(deps.db, {
-    kind: "turn-starting",
-    threadId,
-  });
-  const provisioningRows = listQueuedThreadMessagesWaitingOnKind(deps.db, {
+  const rows = listQueuedThreadMessagesWaitingOnKind(deps.db, {
     kind: "provisioning",
     threadId,
   });
-  for (const row of provisioningRows) {
+  for (const row of rows) {
     clearQueuedMessageWait(deps, {
       queuedMessageId: row.id,
       threadId,
     });
   }
-  const rows = [...turnStartingRows, ...provisioningRows].sort(
-    (left, right) => {
-      if (left.sortKey !== right.sortKey) {
-        return left.sortKey < right.sortKey ? -1 : 1;
-      }
-      if (left.id === right.id) return 0;
-      return left.id < right.id ? -1 : 1;
-    },
-  );
   for (const row of rows) {
     await attemptAutomaticQueuedMessage(deps, row, {
       now: Date.now(),

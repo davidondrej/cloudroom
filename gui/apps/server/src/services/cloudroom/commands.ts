@@ -174,7 +174,7 @@ class CloudroomService {
   runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal) { return this.rt.runOnVm(input, threadId, signal); }
   threadWorkspace(threadId: string, signal?: AbortSignal) { return this.rt.threadWorkspace(threadId, signal); }
   runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal) { return this.rt.runInCheckout(threadId, script, stdin, signal); }
-  wakeAhead(threadId: string, trigger: SandboxWakeTrigger) { return this.rt.wakeAhead(threadId, trigger); }
+  wakeAhead(threadId: string, trigger: SandboxWakeTrigger, warmAgent?: boolean) { return this.rt.wakeAhead(threadId, trigger, warmAgent); }
   preload(threadIds: string[]) { return this.rt.preload(threadIds); }
 
   // Account & logins
@@ -247,6 +247,7 @@ class CloudroomService {
   reorderQueued(thread: Thread, request: { queuedMessageId: string; previousQueuedMessageId: string | null; nextQueuedMessageId: string | null }) { return this.queueEngine.reorderQueued(thread, request); }
   sendQueued(thread: Thread, queuedMessageId: string) { return this.queueEngine.sendQueued(thread, queuedMessageId); }
   compact(thread: Thread, then?: string) { return this.messaging.compact(thread, then); }
+  clearContext(thread: Thread) { return this.messaging.clearContext(thread); }
   goal(thread: Thread, goal: { status?: "active" | "paused"; objective?: string; clear?: boolean }) { return this.messaging.goal(thread, goal); }
   editMessage(thread: Thread, payload: EditMessageRequest) { return this.messaging.editMessage(thread, payload); }
   retryStart(threadId: string) { return this.messaging.retryStart(threadId); }

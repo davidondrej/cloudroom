@@ -80,6 +80,14 @@ export default defineConfig({
         __dirname,
         "./plugin-sdk-app.ts",
       ),
+      sonner: path.resolve(
+        __dirname,
+        "../../../packages/shared-ui/src/lib/sonner.tsx",
+      ),
+      "tailwind-merge": path.resolve(
+        __dirname,
+        "../../../packages/shared-ui/src/lib/tailwind-merge.ts",
+      ),
       "@": path.resolve(__dirname, "../src"),
     },
   },

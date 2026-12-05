@@ -14,6 +14,7 @@ import {
 import type { PromptMentionResource } from "@cloudroom/domain";
 import type { Transaction } from "@tiptap/pm/state";
 import type { Editor } from "@tiptap/react";
+import { recordFeatureUse } from "@/lib/feature-usage";
 import { appToast } from "@/components/ui/app-toast";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -116,6 +117,7 @@ export function usePromptTypeahead({
   promptActions,
   hidden,
   scopeKey,
+  telemetryExecution = "local",
   ...commandSources
 }: CommandSources & {
   editor: PromptDocument;
@@ -124,6 +126,7 @@ export function usePromptTypeahead({
   promptActions: readonly PromptBoxAction[] | undefined;
   /** Voice input covers the editor, so no menu shows. */
   hidden: boolean;
+  telemetryExecution?: import("@/lib/feature-usage").FeatureUsageExecution;
 }) {
   const [active, setActive] = useState<ActiveTrigger | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -412,10 +415,12 @@ export function usePromptTypeahead({
   const apply = (item: TypeaheadSuggestion) => {
     switch (item.kind) {
       case "location":
+        recordFeatureUse("slash_location", telemetryExecution);
         return runOwnCommand(
           locationCommands?.find(({ name }) => name === item.name)?.onSelect,
         );
       case "fast-mode":
+        recordFeatureUse("slash_fast", telemetryExecution);
         return runOwnCommand(
           item.name === "ultrafast"
             ? fastMode?.ultra?.onToggle
@@ -424,6 +429,7 @@ export function usePromptTypeahead({
       case "model-shortcut": {
         const shortcut = modelShortcuts?.find(({ name }) => name === item.name);
         if (!shortcut || pendingPick.current) return;
+        recordFeatureUse("slash_model", telemetryExecution);
         // Remove the typed text first, like every other own command. Enter waits for the switch.
         return runOwnCommand(() => {
           const saved = shortcut.onSelect();
@@ -443,14 +449,26 @@ export function usePromptTypeahead({
         });
       }
       case "reasoning":
+        recordFeatureUse("slash_reasoning", telemetryExecution);
         return runOwnCommand(
           reasoning?.options.some(({ value }) => value === item.name)
             ? () => reasoning.onChange(item.name)
             : undefined,
         );
       case "command":
+        recordFeatureUse("slash_skill", telemetryExecution);
         return applyCommand(item);
       default:
+        recordFeatureUse(
+          item.kind === "thread"
+            ? "mention_thread"
+            : item.kind === "plugin"
+              ? item.pluginId === "snippets"
+                ? "snippet"
+                : "mention_plugin"
+              : "mention_file",
+          telemetryExecution,
+        );
         return applyMention(item);
     }
   };

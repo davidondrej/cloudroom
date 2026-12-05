@@ -67,6 +67,7 @@ export interface ExecutionControlsProps {
   // Switches provider and model in one step; used by /opus and /astra.
   selectModel?: (selection: { providerId: string; model: string }) => void | Promise<void>;
   disabled?: boolean;
+  switching?: boolean;
   lockModelSelection?: boolean;
 }
 
@@ -78,6 +79,7 @@ export const ExecutionControls = memo(function ExecutionControls({
   reasoning,
   onSelectModel,
   disabled,
+  switching,
   lockModelSelection,
 }: ExecutionControlsProps) {
   const handleServiceTierChange = serviceTier?.onChange ?? (() => {});
@@ -125,6 +127,7 @@ export const ExecutionControls = memo(function ExecutionControls({
           fastModeLabel={serviceTier?.fastLabel}
           muted
           disabled={disabled}
+          switching={switching}
           lockModelSelection={lockModelSelection}
           onSelectModel={onSelectModel}
         />

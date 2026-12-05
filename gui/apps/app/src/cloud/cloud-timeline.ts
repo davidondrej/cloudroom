@@ -1,6 +1,7 @@
 import {
   CLOUD_AGENT_GONE_STATES,
   PROMPT_HISTORY_ENTRY_LIMIT,
+  THREAD_CONTEXT_CLEAR_OPERATION,
   cloudBackgroundCommandEnd,
   cloudBackgroundCommandEvent,
   type CloudBackgroundCommand,
@@ -169,6 +170,22 @@ export class CloudThreadEvents {
     if (record.kind === "secret_request" || record.kind === "gpu_request") {
       return [];
     }
+    if (record.kind === "context_cleared") {
+      const out = this.closePiReply();
+      this.state = "idle";
+      this.turnId = null;
+      const reqId = text(object(record.data).request_id);
+      out.push({
+        type: "system/operation",
+        scope: threadScope(),
+        threadId: this.threadId,
+        operation: THREAD_CONTEXT_CLEAR_OPERATION,
+        operationId: reqId || `context-clear:${record.sequence}`,
+        status: "completed",
+        message: "Earlier chat is hidden from the active timeline. Durable history and workspace are unchanged.",
+      });
+      return out;
+    }
     const data = object(record.data);
     const piText = record.kind === "text_delta" && !data.item_id;
     const out: unknown[] =
@@ -299,8 +316,8 @@ export class CloudThreadEvents {
     const native = object(record.native);
     if (typeof native.method === "string")
       return this.codexFrame(native.method, object(native.params));
-    if (data.type === "system") {
-      const task = cloudBackgroundCommandEvent(native, this.commandBase(), (id) => this.commands.get(id) ?? null, record.timestamp_ms);
+    if (data.type === "system" || record.kind === "background_task") {
+      const task = cloudBackgroundCommandEvent(record.kind === "background_task" ? data : native, this.commandBase(), (id) => this.commands.get(id) ?? null, record.timestamp_ms);
       if (task) {
         const item = object(task.item);
         if (task.type === "item/backgroundTask/progress") this.commands.set(text(item.id), { description: text(item.description), startedAt: record.timestamp_ms });
@@ -378,13 +395,21 @@ export function cloudTimeline(
   threadName: string,
   completedTurnDisplay: CompletedTurnDisplay,
 ) {
+  let clearIndex = -1;
+  for (let i = feed.events.length - 1; i >= 0; i--) {
+    const event = feed.events[i]!.event;
+    if (event.type === "system/operation" && event.operation === THREAD_CONTEXT_CLEAR_OPERATION && event.status === "completed") {
+      clearIndex = i;
+      break;
+    }
+  }
   return buildThreadTimelineFromEvents({
     acceptedClientRequestContext: {
       acceptedClientRequestEvents: [],
       rejectedClientRequestEvents: [],
     },
     contextWindowEvents: [],
-    events: feed.events,
+    events: clearIndex >= 0 ? feed.events.slice(clearIndex) : feed.events,
     options: {
       completedTurnDisplay,
       includeDiagnosticOperations: false,

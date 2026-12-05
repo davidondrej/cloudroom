@@ -67,7 +67,7 @@ room-cli thread spawn --project PROJECT --machine cloud --provider codex \
   with a typed reason. `--json` reports `delivery: "queued"` plus
   the complete `queuedMessage` row, so a script can inspect its `id`,
   `waitingOn`, and `sendAt` without guessing. `queuedMessage.waitingOn.kind` is
-  one of `time`, `thread-busy`, `turn-starting`, `provisioning`, `host-offline`,
+  one of `time`, `thread-busy`, `provisioning`, `host-offline`,
   `interaction`, or `plugin` (which also carries `pluginId` and a human reason).
 - Inspect and act on queued dispatches with `room-cli thread queue list [<thread-id>]
 [--wait-holder plugin:<plugin-id>]`, `room-cli thread queue send <thread-id>
@@ -124,9 +124,6 @@ hostId, providerId, projectId, parentThreadId, groupBy, archivedOnly })`.
 - From a Cloud thread, every `tell` answer has a `request_id`. After an unclear
   answer or a failed tell, repeat the exact command with `--request-id ID`: it is
   delivered once, and a repeat answers with the first message's state.
-- Input sent while a turn is starting stays queued with
-  `waitingOn.kind: "turn-starting"`. The `turn/started` event wakes it and
-  steers it into that turn. Do not resend it.
 - If the target thread is awaiting user interaction (an open question or
   approval), `room-cli thread tell` cannot interrupt it. The message joins the
   thread's queue with `waitingOn.kind: "interaction"` and dispatches once the
@@ -254,6 +251,19 @@ For review or fix pipelines, get the environment ID from
 `room-cli thread update <id> --parent-thread <parent-id>` makes an existing thread a child; the parent then gets its turn updates. Clearing a thread's parent with `room-cli thread update --clear-parent-thread` inherits the former parent's section unless the update explicitly supplies a section. Unarchiving a child under an archived parent also releases it to top-level, unless `room-cli thread unarchive --keep-parent` keeps the link; under an open parent it stays a child. Children released by environment archiving also inherit their former parent's section.
 
 Archiving a Local thread, 10 seconds later once Undo has passed, frees its idle agent session and stops what it left running outside the app: processes carrying its `ROOM_THREAD_ID`, such as a `nohup` dev server. Apps it opened are left alone. Cloud archive stops the whole sandbox.
+
+### Linux host-daemon restarts
+
+- The Linux machine installer runs the host daemon as a systemd service.
+- `cat /proc/self/cgroup` shows `cloudroom-host-daemon-….service` (older installs: `bb-host-daemon-….service`) when you run inside it.
+- Then a daemon restart ends every process in that service: self-update, reinstall, or `systemctl restart`.
+- That includes thread terminals and jobs started with `nohup`, `setsid`, or `&`.
+- Make multi-hour downloads resumable: `curl -L -C - -o FILE URL` or `wget -c URL`.
+- Start them detached so they survive a restart: `nohup setsid -f systemd-run --user --scope -- COMMAND </dev/null >LOG 2>&1; sleep 1`, with no trailing `&`.
+- Drop `--user` when the daemon runs as root.
+- Without `nohup`, `setsid -f`, the redirects, or `sleep 1`, the call can hang or the job can still die.
+- After a second, read LOG in a separate command. A started job's LOG begins with `Running scope as unit`.
+- Archive stops them before a restart; after a restart on a Connect machine, stop the unit named in LOG with `systemctl --user stop run-….scope` (drop `--user` as root).
 
 ## Moving, parents, and worktrees
 

@@ -1,4 +1,8 @@
-import { providerRawEventSchema } from "@cloudroom/domain";
+import {
+  LOCAL_BASH_TASK_TYPE,
+  backgroundTaskItemStatus,
+  providerRawEventSchema,
+} from "@cloudroom/domain";
 import type { ProviderRawEvent } from "@cloudroom/domain";
 import {
   COMPACTION_PRESENTATION,
@@ -207,12 +211,42 @@ interface AcpOpenToolCall {
   delegation?: AcpDelegationReport;
 }
 
+const BACKGROUND_COMMAND_PRESENTATION = {
+  label: {
+    pending: "Running background command",
+    completed: "Background command finished",
+  },
+  icon: { glyph: "Terminal" },
+  title: "background command",
+};
+
+function backgroundCommandDelta(
+  toolCallId: string,
+  taskStatus: "running" | "completed" | "failed" | "stopped",
+  open: boolean,
+): ThreadDelta {
+  const key = { providerItemId: `${toolCallId}:background` };
+  const item = {
+    type: "backgroundTask" as const,
+    familyId: toolCallId,
+    taskType: LOCAL_BASH_TASK_TYPE,
+    description: "background command",
+    status: backgroundTaskItemStatus(taskStatus),
+    taskStatus,
+    skipTranscript: false,
+  };
+  return open
+    ? { kind: "item.open", key, item, presentation: BACKGROUND_COMMAND_PRESENTATION }
+    : { kind: "item.close", key, status: item.status, item, presentation: BACKGROUND_COMMAND_PRESENTATION };
+}
+
 export function createAcpDeltaTranslator(
   options: AcpDeltaTranslatorOptions = {},
 ) {
   const dialect = options.dialect ?? GENERIC_ACP_DIALECT;
   const pathOptions = { cwd: options.cwd };
   const mergedToolCalls = new Map<string, AcpOpenToolCall>();
+  const backgroundCommands = new Map<string, string>();
 
   let injectedToolsByName = new Map<string, AcpInjectedTool>();
   const injectedToolBindings = new Map<string, AcpInjectedTool>();
@@ -790,6 +824,13 @@ export function createAcpDeltaTranslator(
         }
         const event = withDialectIdentity(parsed.data);
         const key = callKey(context, event.toolCallId);
+        const backgroundId = backgroundCommands.get(key);
+        if (backgroundId !== undefined) {
+          if (!isTerminalAcpStatus(event.status)) return [];
+          backgroundCommands.delete(key);
+          const taskStatus = event.status === "completed" ? "completed" : event.status === "cancelled" ? "stopped" : "failed";
+          return [backgroundCommandDelta(backgroundId, taskStatus, false)];
+        }
         const open = mergedToolCalls.get(key);
         const merged = withClientFileWrites(
           mergeAcpToolCallEvents(open?.event, event),
@@ -925,6 +966,20 @@ export function createAcpDeltaTranslator(
         : "failed";
   }
 
+  function closeBackgroundCommands(
+    threadId: string | undefined,
+    taskStatus: "failed" | "stopped",
+  ): ThreadDelta[] {
+    const prefix = `${threadId ?? ""} `;
+    const deltas: ThreadDelta[] = [];
+    for (const [key, toolCallId] of [...backgroundCommands.entries()]) {
+      if (!key.startsWith(prefix)) continue;
+      backgroundCommands.delete(key);
+      deltas.push(backgroundCommandDelta(toolCallId, taskStatus, false));
+    }
+    return deltas;
+  }
+
   function translateTurnCompleted(
     stopReason: AcpStopReason,
     context: AcpDeltaTranslationContext | undefined,
@@ -933,8 +988,19 @@ export function createAcpDeltaTranslator(
     const turnError = turnErrors.get(context?.threadId ?? "");
     turnErrors.delete(context?.threadId ?? "");
     messageSoFar.delete(context?.threadId ?? "");
+    const backgroundOpens: ThreadDelta[] = [];
+    if (dialect.id === "antigravity" && stopReason === "end_turn") {
+      for (const [key, open] of threadCallEntries(context)) {
+        const raw = open.event.rawInput && typeof open.event.rawInput === "object" ? (open.event.rawInput as Record<string, unknown>) : null;
+        const isCmd = open.openedType === "command" || open.event.kind === "execute" || typeof raw?.["CommandLine"] === "string";
+        if (!isCmd || raw?.["IsDaemon"] === true || backgroundCommands.has(key)) continue;
+        backgroundCommands.set(key, open.event.toolCallId);
+        backgroundOpens.push(backgroundCommandDelta(open.event.toolCallId, "running", true));
+      }
+    }
     return [
       ...flushOpenTurnWork(context, itemStatusForTurnStatus(status)),
+      ...backgroundOpens,
       {
         kind: "turn.boundary",
         status,
@@ -1240,6 +1306,7 @@ export function createAcpDeltaTranslator(
   }
 
   return {
+    closeBackgroundCommands,
     configureInjectedTools,
     getInjectedToolBinding,
     noteDelegationReport,

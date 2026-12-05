@@ -315,7 +315,9 @@ function Row() {
                 ) : opening ? (
                   <span className="font-mono text-[11px] tabular-nums" style={{ color: ink }}>…</span>
                 ) : learning.asking ? (
-                  <span className="font-mono text-[11px] tabular-nums" style={{ color: ink }}>{learning.done}/{learning.goal}</span>
+                  <span className="font-mono text-[11px] tabular-nums" style={{ color: ink }}>
+                    {learning.showProgress ? `${learning.count}/${learning.goal}` : learning.count}
+                  </span>
                 ) : null}
               </span>
             </button>
@@ -416,6 +418,9 @@ function Byline({ threadId, icon, color }: { threadId: string; icon: string; col
     const answered = `[data-last-sender-thread-id="${threadId}"]`;
     // The app marks a sidebar row with its parent thread, `data-parent-thread-id`.
     const started = `[data-parent-thread-id="${threadId}"]`;
+    // The app marks thread mentions and @-menu labels with the thread id, so the Director keeps its own icon and tint when tagged in chat (David, 2026-12-05, option 1 of 4).
+    const mentionIcon = `[data-thread-mention-icon="${threadId}"]`;
+    const mentionLabel = `[data-thread-mention-label="${threadId}"]`;
     setCss(
       `[data-thread-view="${threadId}"] [data-message-column]:not(:has([data-user-message-bubble]))::before{content:${JSON.stringify(label)};display:flex;align-items:center;height:18px;margin-bottom:6px;padding-left:${svg ? 21 : 0}px;font-size:12.5px;font-weight:600;color:${name};background:${image}}` +
         `${sent}{background-image:linear-gradient(90deg,${glow(30)} 0%,${glow(10)} 55%,transparent 100%)}` +
@@ -427,7 +432,10 @@ function Byline({ threadId, icon, color }: { threadId: string; icon: string; col
         // At 12px the strokes are thicker, as heavy as the loop mark's.
         `${started}{margin-right:3px}` +
         `${started}::before{content:"";position:absolute;inset:-3px;z-index:-1;border-radius:5px;background:color-mix(in oklab,var(--foreground) 12%,transparent);pointer-events:none}` +
-        `${started}::after{${svg ? `content:"";width:12px;height:12px;background:${url(source.replaceAll('stroke-width="1.5"', 'stroke-width="2"'))} center / 12px 12px no-repeat` : `content:${JSON.stringify(glyph.current?.textContent ?? "")};font-size:10px;line-height:12px`};flex-shrink:0;pointer-events:none}`,
+        `${started}::after{${svg ? `content:"";width:12px;height:12px;background:${url(source.replaceAll('stroke-width="1.5"', 'stroke-width="2"'))} center / 12px 12px no-repeat` : `content:${JSON.stringify(glyph.current?.textContent ?? "")};font-size:10px;line-height:12px`};flex-shrink:0;pointer-events:none}` +
+        `${mentionIcon}>*{display:none}` +
+        `${mentionIcon}::before{${svg ? `content:"";width:14px;height:14px;background:${url(source.replaceAll('stroke-width="1.5"', 'stroke-width="1.65"'))} center / 14px 14px no-repeat` : `content:${JSON.stringify(glyph.current?.textContent ?? "")};font-size:12px;line-height:14px`};flex-shrink:0}` +
+        `${mentionLabel}{color:${name};font-weight:500}`,
     );
   }, [threadId, icon, color]);
   return (
@@ -574,7 +582,7 @@ function Settings() {
             Scan threads
           </Button>
         </div>
-        <Meter view={view} onSkip={() => run("skip")} onAskFirst={() => save({ autonomous: false })} />
+        <Meter view={view} onSkip={() => run("skip")} onAskFirst={() => save({ mode: "learning", autonomous: false })} />
         {config.learning && view.learned !== null ? (
           <div className="mt-3">
             <Button size="sm" variant="outline" onClick={() => setLearningsOpen(true)}>

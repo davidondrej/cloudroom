@@ -331,13 +331,33 @@ function hugeiconsBundleAlias(): { find: RegExp; replacement: string }[] {
   }
 }
 
+function localShimAliases(): { find: RegExp; replacement: string }[] {
+  return [
+    {
+      find: /^sonner$/,
+      replacement: fileURLToPath(
+        new URL("./packages/shared-ui/src/lib/sonner.tsx", import.meta.url),
+      ),
+    },
+    {
+      find: /^tailwind-merge$/,
+      replacement: fileURLToPath(
+        new URL(
+          "./packages/shared-ui/src/lib/tailwind-merge.ts",
+          import.meta.url,
+        ),
+      ),
+    },
+  ];
+}
+
 export function defineWorkspaceTestConfig(
   config: ViteUserConfig,
 ): ViteUserConfig {
   return mergeConfig(
     {
       resolve: {
-        alias: hugeiconsBundleAlias(),
+        alias: [...hugeiconsBundleAlias(), ...localShimAliases()],
         conditions: ["source"],
       },
       test: {

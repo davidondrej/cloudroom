@@ -45,6 +45,7 @@ import {
   filterPluginRows,
   groupPluginRows,
   isAlwaysEnabledRow,
+  isCloudroomRow,
   pluginListFilter,
   pluginListRows,
   pluginRowHasUpdate,
@@ -65,7 +66,7 @@ import {
 const BY_CLOUDROOM = new Set(["provider-cloudroom-agent"]);
 /** Our own plugins with a solid lime icon chip, like the agent's logo (Snippets: scissors, David 2026-11-26). */
 const LIME_CHIP = new Set(["snippets"]);
-import { PluginsFeatured } from "./PluginsFeatured";
+import { FEATURED_PLUGIN_IDS, PluginsFeatured } from "./PluginsFeatured";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
 
 // As wide as the Skills page: the Featured cards need the room.
@@ -86,8 +87,10 @@ const EMPTY_MESSAGES: Record<PluginListFilter, string> = {
   all: "No plugins match this search.",
   installed: "No installed plugins match this search.",
   updates: "All plugins are up to date.",
-  cloudroom: "No Cloudroom plugins match this search.",
 };
+
+/** `?section=third-party` keeps the third-party list open, so going back to the page finds it as it was left. */
+const THIRD_PARTY_SECTION = "third-party";
 
 export function BrowsePluginsTab({
   actions,
@@ -108,7 +111,7 @@ export function BrowsePluginsTab({
   } = usePluginSearchQuery();
   const filter = pluginListFilter(searchParams.get("view"));
   const category = searchParams.get("category");
-  // The front page: our own plugins on top, then every plugin by popularity.
+  // The front page: Cloudroom's own plugins on top, everyone else's folded shut below.
   const front = filter === "all" && deferredQuery === "";
   const catalogQuery = usePluginCatalogSearch("", { enabled: true });
   const listQuery = usePluginList({ enabled: true });
@@ -143,6 +146,17 @@ export function BrowsePluginsTab({
     () => filterPluginRows(alwaysEnabledRows, filter, deferredQuery),
     [alwaysEnabledRows, deferredQuery, filter],
   );
+  const { cloudroomRows, thirdPartyGroups } = useMemo(() => {
+    const cloudroom: PluginListRow[] = [];
+    const thirdParty: PluginListRow[] = [];
+    for (const row of browsableRows) {
+      (isCloudroomRow(row) ? cloudroom : thirdParty).push(row);
+    }
+    return {
+      cloudroomRows: cloudroom,
+      thirdPartyGroups: groupPluginRows(thirdParty),
+    };
+  }, [browsableRows]);
 
   const handleOpenPlugin: OpenPlugin = (pluginId, trigger, marketplace) => {
     onOpenPlugin(pluginId, trigger, marketplace, flushQuery());
@@ -167,13 +181,26 @@ export function BrowsePluginsTab({
     content = null;
   } else if (front) {
     content = (
-      <PopularPlugins
-        groups={groups}
-        category={category}
-        onCategoryChange={(next) => setParam("category", next)}
-        onInstall={onInstall}
-        onOpenPlugin={handleOpenPlugin}
-      />
+      <>
+        <CloudroomPlugins
+          rows={cloudroomRows}
+          onInstall={onInstall}
+          onOpenPlugin={handleOpenPlugin}
+        />
+        {thirdPartyGroups.length > 0 ? (
+          <ThirdPartyPlugins
+            groups={thirdPartyGroups}
+            open={searchParams.get("section") === THIRD_PARTY_SECTION}
+            onOpenChange={(open) =>
+              setParam("section", open ? THIRD_PARTY_SECTION : null)
+            }
+            category={category}
+            onCategoryChange={(next) => setParam("category", next)}
+            onInstall={onInstall}
+            onOpenPlugin={handleOpenPlugin}
+          />
+        ) : null}
+      </>
     );
   } else {
     content = (
@@ -225,29 +252,6 @@ export function BrowsePluginsTab({
           <p className="px-3 text-xs text-warning-text" role="status">
             The plugin catalog is not available. Showing installed plugins.
           </p>
-        ) : null}
-        {front ? (
-          <PluginsFeatured
-            rows={browsableRows}
-            onInstall={onInstall}
-            onOpenPlugin={handleOpenPlugin}
-            onSeeAll={() => setParam("view", "cloudroom")}
-          />
-        ) : null}
-        {filter === "cloudroom" ? (
-          <div className="flex items-center justify-between px-1">
-            <h2 className="text-sm font-medium text-foreground">
-              Made by Cloudroom
-            </h2>
-            <button
-              type="button"
-              onClick={() => setParam("view", null)}
-              className="flex items-center gap-0.5 rounded-sm text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              <Icon name="ChevronLeft" className="size-3.5" aria-hidden />
-              All plugins
-            </button>
-          </div>
         ) : null}
         {content}
         {builtInRows.length > 0 ? (
@@ -521,15 +525,101 @@ function CategoryPill({
   );
 }
 
-/** Every plugin, most installed first. A category pill narrows the list to that category. */
-function PopularPlugins({
+/** The header of a section that stays folded until clicked: its name, how many plugins it holds, and a short note. */
+function FoldButton({
+  label,
+  count,
+  note,
+  open,
+  onToggle,
+}: {
+  label: string;
+  count: number;
+  note: string;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      onClick={onToggle}
+      className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+    >
+      <span className="flex items-center gap-1.5 font-medium">
+        <Icon
+          name="ChevronRight"
+          className={cn("size-3.5 transition-transform", open && "rotate-90")}
+          aria-hidden
+        />
+        {label}
+        <span className="font-normal text-subtle-foreground">{count}</span>
+      </span>
+      <span className="text-subtle-foreground">{note}</span>
+    </button>
+  );
+}
+
+/** The top of the front page: every plugin Cloudroom builds. The featured ones are cards, the rest a list. */
+function CloudroomPlugins({
+  rows,
+  onInstall,
+  onOpenPlugin,
+}: {
+  rows: readonly PluginListRow[];
+  onInstall: (initial: AddPluginInitial) => void;
+  onOpenPlugin: OpenPlugin;
+}) {
+  const [setUpdateTargetId, updateDialog] = useUpdateDialog(rows);
+  if (rows.length === 0) return null;
+  return (
+    <section aria-label="Cloudroom plugins" className="@container space-y-2">
+      <div className="px-1">
+        <h2 className="text-sm font-medium text-foreground">
+          Cloudroom plugins{" "}
+          <span className="font-normal text-subtle-foreground">
+            {rows.length}
+          </span>
+        </h2>
+        <p className="text-xs text-muted-foreground">Built for Cloudroom.</p>
+      </div>
+      <PluginsFeatured
+        rows={rows}
+        onInstall={onInstall}
+        onOpenPlugin={onOpenPlugin}
+      />
+      <div className="grid grid-cols-1 gap-x-4 gap-y-0.5 @3xl:grid-cols-2">
+        {rows
+          .filter((row) => !FEATURED_PLUGIN_IDS.has(row.pluginId))
+          .map((row) => (
+            <PluginRow
+              key={row.key}
+              row={row}
+              onInstall={onInstall}
+              onOpenPlugin={onOpenPlugin}
+              onUpdate={setUpdateTargetId}
+            />
+          ))}
+      </div>
+      {updateDialog}
+    </section>
+  );
+}
+
+/** Everyone else's plugins, folded shut under Cloudroom's: fewer of them are sure to work here. Open, they are
+ *  ranked most installed first, and a category pill narrows the list to that category. */
+function ThirdPartyPlugins({
   groups,
+  open,
+  onOpenChange,
   category,
   onCategoryChange,
   onInstall,
   onOpenPlugin,
 }: {
   groups: readonly PluginListGroup[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   category: string | null;
   onCategoryChange: (category: string | null) => void;
   onInstall: (initial: AddPluginInitial) => void;
@@ -549,52 +639,63 @@ function PopularPlugins({
   });
   const [setUpdateTargetId, updateDialog] = useUpdateDialog(rows);
   return (
-    <section aria-label="Most popular" className="@container">
-      <h2 className="px-1 pb-2 text-sm font-medium text-foreground">
-        Most popular
-      </h2>
-      <div className="relative pb-3">
-        <div
-          role="group"
-          aria-label="Plugin categories"
-          className="-my-1 -ml-1 flex gap-1.5 overflow-x-auto py-1 pr-16 pl-1 [scrollbar-width:none]"
-        >
-          <CategoryPill
-            label="All"
-            selected={selectedGroup === undefined}
-            onSelect={() => onCategoryChange(null)}
-          />
-          {groups.map((group) => (
-            <CategoryPill
-              key={group.key}
-              label={group.label}
-              count={group.rows.length}
-              selected={group === selectedGroup}
-              onSelect={() => onCategoryChange(group.key)}
-            />
-          ))}
-        </div>
-        <div className="pointer-events-none absolute inset-y-0 right-0 w-16 bg-gradient-to-l from-background to-transparent" />
-      </div>
-      <div
-        className="grid grid-cols-1 gap-x-4 gap-y-0.5 @3xl:grid-cols-2"
-        data-testid="plugin-list"
-      >
-        {visible.items.map((row, index) => (
-          <PluginRow
-            key={row.key}
-            row={row}
-            rank={index + 1}
-            onInstall={onInstall}
-            onOpenPlugin={onOpenPlugin}
-            onUpdate={setUpdateTargetId}
-          />
-        ))}
-      </div>
-      <ResourceInfiniteScrollSentinel
-        hasMore={visible.hasMore}
-        onLoadMore={visible.loadMore}
+    <section
+      aria-label="Third-party compatible"
+      className="@container border-t border-border/60 pt-4"
+    >
+      <FoldButton
+        label="Third-party compatible"
+        count={groups.reduce((sum, group) => sum + group.rows.length, 0)}
+        note="Not tested with Cloudroom"
+        open={open}
+        onToggle={() => onOpenChange(!open)}
       />
+      {open ? (
+        <>
+          <div className="relative mt-3 pb-3">
+            <div
+              role="group"
+              aria-label="Plugin categories"
+              className="-my-1 -ml-1 flex gap-1.5 overflow-x-auto py-1 pr-16 pl-1 [scrollbar-width:none]"
+            >
+              <CategoryPill
+                label="All"
+                selected={selectedGroup === undefined}
+                onSelect={() => onCategoryChange(null)}
+              />
+              {groups.map((group) => (
+                <CategoryPill
+                  key={group.key}
+                  label={group.label}
+                  count={group.rows.length}
+                  selected={group === selectedGroup}
+                  onSelect={() => onCategoryChange(group.key)}
+                />
+              ))}
+            </div>
+            <div className="pointer-events-none absolute inset-y-0 right-0 w-16 bg-gradient-to-l from-background to-transparent" />
+          </div>
+          <div
+            className="grid grid-cols-1 gap-x-4 gap-y-0.5 @3xl:grid-cols-2"
+            data-testid="plugin-list"
+          >
+            {visible.items.map((row, index) => (
+              <PluginRow
+                key={row.key}
+                row={row}
+                rank={index + 1}
+                onInstall={onInstall}
+                onOpenPlugin={onOpenPlugin}
+                onUpdate={setUpdateTargetId}
+              />
+            ))}
+          </div>
+          <ResourceInfiniteScrollSentinel
+            hasMore={visible.hasMore}
+            onLoadMore={visible.loadMore}
+          />
+        </>
+      ) : null}
       {updateDialog}
     </section>
   );
@@ -774,25 +875,13 @@ function BuiltInPluginsSection({
       aria-label="Built into Cloudroom"
       className="@container border-t border-border/60 pt-4"
     >
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setExpanded((current) => !current)}
-        className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-      >
-        <span className="flex items-center gap-1.5 font-medium">
-          <Icon
-            name="ChevronRight"
-            className={cn("size-3.5 transition-transform", open && "rotate-90")}
-            aria-hidden
-          />
-          Built into Cloudroom
-          <span className="font-normal text-subtle-foreground">
-            {rows.length}
-          </span>
-        </span>
-        <span className="text-subtle-foreground">Always on</span>
-      </button>
+      <FoldButton
+        label="Built into Cloudroom"
+        count={rows.length}
+        note="Always on"
+        open={open}
+        onToggle={() => setExpanded((current) => !current)}
+      />
       {open ? (
         <div
           className="mt-2 grid grid-cols-1 gap-x-4 gap-y-0.5 @3xl:grid-cols-2"

@@ -4,6 +4,28 @@ import { z } from "zod";
 export const DEFAULT_GOAL = 30;
 /** Counts at which the Director offers early graduation in chat (highest first). */
 export const GRADUATE_MILESTONES = [20, 10] as const;
+export type DirectorModeSetting = "learning" | "autonomous";
+
+/** Effective autonomy: honors explicit `mode` when set; falls back to `autonomous || reviewed >= goal` for pre-mode configs (ADR 20261205-123329). */
+export function isAutonomous(
+  config: { learning?: boolean; autonomous?: boolean; mode?: DirectorModeSetting },
+  learned: { reviewed: number; goal: number } | null,
+): boolean {
+  if (config.learning === false || learned === null) return true;
+  if (config.mode !== undefined) return config.mode === "autonomous";
+  return config.autonomous === true || learned.reviewed >= learned.goal;
+}
+
+/** Formats the learning meter: "12 of 30 learnings" while graduating in Learning mode, or uncapped "47 learnings" once autonomous or past 30. */
+export function formatLearnings(
+  config: { learning?: boolean; autonomous?: boolean; mode?: DirectorModeSetting },
+  learned: { reviewed: number; goal: number; lessons: readonly unknown[] },
+): string {
+  const showProgress = !isAutonomous(config, learned) && learned.reviewed < learned.goal && learned.lessons.length < learned.goal;
+  if (showProgress) return `${learned.reviewed} of ${learned.goal} learnings`;
+  const count = learned.lessons.length;
+  return `${count} learning${count === 1 ? "" : "s"}`;
+}
 
 /** One thing the user taught the Director: their exact words, kept apart from the Director's reading of them. */
 export const lessonSchema = z.object({
@@ -31,57 +53,53 @@ export const learnedSchema = z.object({
 });
 export type Learned = z.infer<typeof learnedSchema>;
 
-/** The active lessons that may apply to these threads: general ones, their projects', and their own. Newest first, at most 20. */
-export function lessonsFor(lessons: readonly Lesson[], threads: readonly { id: string; project: string }[]): Lesson[] {
-  const fits = (lesson: Lesson) =>
-    !lesson.disabled &&
-    (lesson.scope === "general" ||
-      threads.some((thread) => lesson.target === (lesson.scope === "project" ? thread.project : thread.id)));
-  return lessons.filter(fits).slice(-20).reverse();
+/** Fast deterministic base36 hash (FNV-1a 32-bit) for cache-friendly delta checks across desktop and Cloud cron. */
+export function shortHash(text: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(36);
 }
 
-const place = (lesson: Lesson) =>
-  lesson.scope === "general"
-    ? "always"
-    : lesson.scope === "project"
-      ? `project ${lesson.target}`
-      : lesson.target
-        ? `@thread:${lesson.target}`
-        : "this thread";
+const place = (l: Lesson) =>
+  l.scope === "general" ? "always" : l.scope === "project" ? `project ${l.target}` : l.target ? `@thread:${l.target}` : "this thread";
 
-/** The part of a ping that carries the user's earlier corrections. */
-export function lessonsText(lessons: readonly Lesson[]): string {
-  if (lessons.length === 0) return "";
-  const lines = lessons.map(
-    (lesson) => `- (${place(lesson)}) "${lesson.words}"${lesson.meaning && lesson.meaning !== lesson.words ? ` You took it as: ${lesson.meaning}` : ""}`,
-  );
-  return `\n\nWhat I taught you earlier, in my exact words. These are precedents, not permission: check that each one still fits this case.\n${lines.join("\n")}`;
+const formatLesson = (l: Lesson) =>
+  `[${l.id}] (${place(l)}) "${l.words}"${l.meaning && l.meaning !== l.words ? ` You took it as: ${l.meaning}` : ""}`;
+
+const lessonHash = (l: Lesson) => shortHash(`${l.scope}\0${l.target ?? ""}\0${l.words}\0${l.meaning}`);
+
+/** Map of active lesson IDs to short content hashes. */
+export function lessonHashesOf(lessons: readonly Lesson[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const l of lessons) {
+    if (!l.disabled) out[l.id] = lessonHash(l);
+  }
+  return out;
 }
 
-const CORRECT =
-  '`room-cli director learn correct --thread <id> --scope thread|project|general --words "<my exact words>" --meaning "<what you take from them, in one sentence>"`. `--thread` is the thread it is about; leave it out only for a general rule that does not answer your proposal. Use the smallest scope that fits; when unsure, thread';
-
-const ANSWERS = `When I answer:
-- I approve: do it, then run \`room-cli director learn approve --thread <id>\` with the thread your proposal was about.
-- I correct you: do what I said instead, then run ${CORRECT}.
-- I say skip: run \`room-cli director learn skip --thread <id>\`.`;
-
-/** Learning mode: the Director picks one focus thread, proposes, and waits for the user's answer. */
-export const askFirst = (turn: number, goal: number) =>
-  `\n\nLearning mode, turn ${turn} of ${goal}. Pick ONE thread from your focus list above (prefer a situation your lessons do not cover yet; avoid repeating threads you recently covered). Do not message, retry or change it yet. Reply here with @thread:<id>, what you saw, and the exact message you would send, or why you would leave it. Then stop and wait for my answer. If none need a proposal, run \`room-cli director learn skip\` and say so briefly.
-${ANSWERS}`;
-
-/** Added to the Director's instructions while it learns, so plain chat is the same dry run as a ping. */
-export const LEARNING_MODE = `\n\nLearning mode is on until you graduate (at 30 turns, or earlier if the user switches you to autonomous mode — check \`room-cli director status\` if unsure). It is a dry run, in plain chat too: before you message, retry or change another thread, say what you would do and why, then stop and wait for my answer. Every answer teaches you something, so record it.
-Aim for variety over easy approvals.
-Pick threads your lessons do not cover yet.
-Seek unfamiliar or borderline cases.
-Make a real best guess on gray areas instead of defaulting to "leave it".
-If the user asks you to stop dry runs or start acting on your own early, do not change settings yourself — reply briefly and include \`::director-mode{}\` on its own line (not in backticks) so they can confirm with one click.
-${ANSWERS}`;
-
-/** After learning mode (or early graduation) the Director acts alone, and still remembers corrections. */
-export const KEEP_LEARNING = `\n\nAutonomous mode is on: act on your own without asking first (ignore any earlier learning-mode dry-run instructions). If I correct you here later, run ${CORRECT}.`;
+/**
+ * Cache-friendly lessons block (ADRs 20261205-092719, 20261205-123329):
+ * - On turn 1 / post-compaction / periodic baseline (`prev === null`): sends all active lessons once, newest first.
+ * - On later turns: sends only added (+), edited (~), or removed/paused (-) lessons by ID (empty string when unchanged).
+ */
+export function lessonsDelta(lessons: readonly Lesson[], prev: Readonly<Record<string, string>> | null): string {
+  const active = lessons.filter((l) => !l.disabled);
+  if (prev === null) {
+    if (active.length === 0) return "";
+    const shown = [...active].reverse();
+    return `Lessons (precedents, not permission):\n${shown.map((l) => `- ${formatLesson(l)}`).join("\n")}`;
+  }
+  const current = lessonHashesOf(active);
+  const lines: string[] = [];
+  for (const l of active) {
+    if (!(l.id in prev)) lines.push(`+ ${formatLesson(l)}`);
+    else if (prev[l.id] !== current[l.id]) lines.push(`~ ${formatLesson(l)} (replaces earlier [${l.id}])`);
+  }
+  for (const id of Object.keys(prev)) {
+    if (!(id in current)) lines.push(`- Remove [${id}] (no longer applies)`);
+  }
+  return lines.length === 0 ? "" : `Lesson updates:\n${lines.join("\n")}`;
+}
 
 /** Highest milestone (10 or 20) reached by `reviewed` if not yet offered, or null. */
 export function nextMilestone(reviewed: number, goal: number, offered: readonly number[]): number | null {

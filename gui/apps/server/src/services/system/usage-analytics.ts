@@ -32,25 +32,30 @@ const dateOf = (range: Range, day: number) =>
 
 /** Hours agents spent in turns per day, Local and Cloud. A turn past midnight is split between its days. */
 export function agentHours(db: DbQueryConnection, range: Range) {
-  const rows = db.all<{ thread: string; turn: string | null; type: string; at: number; target: string }>(sql`
-    SELECT e.thread_id AS thread, e.turn_id AS turn, e.type AS type, e.created_at AS at, t.execution_target AS target
+  const rows = db.all<{ thread: string; turn: string; startedAt: number; completedAt: number; target: string }>(sql`
+    SELECT c.thread_id AS thread, c.turn_id AS turn, MAX(s.created_at) AS startedAt, MAX(c.created_at) AS completedAt, t.execution_target AS target
     FROM threads AS t
-      CROSS JOIN events AS e ON e.thread_id = t.id AND e.type IN ('turn/started', 'turn/completed')
-    WHERE t.updated_at >= ${range.start} AND e.parent_tool_call_id IS NULL
+      CROSS JOIN events AS c INDEXED BY events_thread_type_sequence_idx
+        ON c.thread_id = t.id AND c.type = 'turn/completed'
+      INNER JOIN events AS s INDEXED BY events_thread_turn_type_item_sequence_idx
+        ON s.thread_id = c.thread_id AND s.turn_id = c.turn_id AND s.type = 'turn/started'
+    WHERE t.updated_at >= ${range.start}
+      AND c.created_at >= ${range.start}
+      AND c.turn_id IS NOT NULL
+      AND c.parent_tool_call_id IS NULL
+      AND s.parent_tool_call_id IS NULL
+    GROUP BY c.thread_id, c.turn_id
   `);
-  const started = new Map<string, number>();
-  for (const row of rows) if (row.type === "turn/started") started.set(`${row.thread}\n${row.turn}`, row.at);
   const local = zeros(range.days), cloud = zeros(range.days), seen = new Set<string>();
   for (const row of rows) {
-    const from = started.get(`${row.thread}\n${row.turn}`);
-    // Turns still running are left out. Forks copy their parent's turns: same turn id, same start.
-    if (row.type !== "turn/completed" || row.turn === null || from === undefined || seen.has(`${row.turn}\n${from}`)) continue;
-    seen.add(`${row.turn}\n${from}`);
+    // Forks copy their parent's turns: same turn id, same start.
+    if (seen.has(`${row.turn}\n${row.startedAt}`)) continue;
+    seen.add(`${row.turn}\n${row.startedAt}`);
     const daily = row.target === "cloud" ? cloud : local;
-    for (let day = Math.max(0, Math.floor((from - range.start) / DAY_MS)); day < range.days; day += 1) {
+    for (let day = Math.max(0, Math.floor((row.startedAt - range.start) / DAY_MS)); day < range.days; day += 1) {
       const dayStart = range.start + day * DAY_MS;
-      if (dayStart >= row.at) break;
-      daily[day]! += Math.max(0, Math.min(row.at, dayStart + DAY_MS) - Math.max(from, dayStart)) / 3_600_000;
+      if (dayStart >= row.completedAt) break;
+      daily[day]! += Math.max(0, Math.min(row.completedAt, dayStart + DAY_MS) - Math.max(row.startedAt, dayStart)) / 3_600_000;
     }
   }
   return { local: round(local), cloud: round(cloud) };

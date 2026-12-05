@@ -19,7 +19,7 @@ import {
   type DbQueryConnection,
   type DbTransaction,
 } from "@cloudroom/db";
-import { THREAD_HARNESS_SWITCH_OPERATION, type EnvironmentChangeKind, type PromptInput, type ReasoningLevel, type Thread, type ThreadChangeKind, type ThreadEventTurnStatus, type ThreadEventType } from "@cloudroom/domain";
+import { THREAD_CONTEXT_CLEAR_OPERATION, THREAD_HARNESS_SWITCH_OPERATION, type EnvironmentChangeKind, type PromptInput, type ReasoningLevel, type Thread, type ThreadChangeKind, type ThreadEventTurnStatus, type ThreadEventType } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { failureIssue } from "./thread-access.js";
@@ -233,11 +233,11 @@ export class CloudHostBridge {
       .where(and(
         eq(events.threadId, threadId),
         eq(events.type, "system/operation"),
-        sql`json_extract(${events.data}, '$.operation') = ${THREAD_HARNESS_SWITCH_OPERATION}`,
+        sql`json_extract(${events.data}, '$.operation') IN (${THREAD_HARNESS_SWITCH_OPERATION}, ${THREAD_CONTEXT_CLEAR_OPERATION})`,
         sql`json_extract(${events.data}, '$.status') = 'completed'`,
       ))
       .orderBy(desc(events.sequence)).limit(1).get()?.sequence ?? 0;
-    if (row.sequence < switched) throw new ApiError(409, "invalid_request", "Messages before a harness switch cannot be edited");
+    if (row.sequence < switched) throw new ApiError(409, "invalid_request", "Messages before a context clear or harness switch cannot be edited");
     const requestId = JSON.parse(row.data).requestId;
     if (typeof requestId !== "string") throw new ApiError(409, "invalid_request", "The selected message is not an editable user turn");
     const checkpoints = this.deps.db.select({ data: events.data }).from(events)
@@ -257,6 +257,15 @@ export class CloudHostBridge {
       if (accepted?.turnId) return accepted.turnId;
     }
     throw new ApiError(409, "invalid_request", "A native rewind checkpoint is not available for this message");
+  }
+
+  hasContextClear(threadId: string, operationId: string): boolean {
+    return Boolean(this.deps.db.select({ id: events.id }).from(events).where(and(
+      eq(events.threadId, threadId),
+      eq(events.type, "system/operation"),
+      sql`json_extract(${events.data}, '$.operation') = ${THREAD_CONTEXT_CLEAR_OPERATION}`,
+      sql`json_extract(${events.data}, '$.operationId') = ${operationId}`,
+    )).limit(1).get());
   }
 
   quietly<T>(threadId: string | null, apply: () => T): T {
@@ -318,10 +327,10 @@ export class CloudHostBridge {
     else cloudTurnsElsewhere.delete(threadId);
   }
 
-  buildSystemPrompt(threadId: string, projectId: string, vps: boolean, projectNote?: string, ownCore = false): string | undefined {
+  buildSystemPrompt(threadId: string, projectId: string, vps: boolean, projectNote?: string, ownCore = false, db: DbQueryConnection = this.deps.db): string | undefined {
     return [
       cloudroomSystemPrompt(this.deps.db, "cloud", { vps, ownCore }),
-      cloudPluginInstructions({ threadId, projectId }),
+      cloudPluginInstructions(db, { threadId, projectId }),
       projectNote,
     ].filter(Boolean).join("\n\n") || undefined;
   }

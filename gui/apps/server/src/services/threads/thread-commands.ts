@@ -100,7 +100,7 @@ interface PreparedTurnSubmitCommandBuildArgs {
   permissionEscalation: PermissionEscalation;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
-  providerThreadId: string;
+  providerThreadId: string | null;
   runtimeContext: ResolvedThreadRuntimeCommandConfig;
   target: TurnSubmitTarget;
   threadId: string;
@@ -385,10 +385,12 @@ export async function prepareTurnSubmitCommandPayload(
   args: PrepareTurnSubmitCommandPayloadArgs,
 ): Promise<PreparedTurnSubmitCommandPayload> {
   await deps.providerRegistry.whenRegistrationsSettled();
-  const providerThreadId = requireProviderThreadId(
-    args.providerThreadId ?? getLastProviderThreadId(deps, args.thread.id),
-    args.thread.id,
-  );
+  const resolvedProviderThreadId =
+    args.providerThreadId ?? getLastProviderThreadId(deps, args.thread.id);
+  const providerThreadId =
+    args.target.mode === "start"
+      ? requireProviderThreadId(resolvedProviderThreadId, args.thread.id)
+      : resolvedProviderThreadId;
   const runtimeContext = await resolveThreadRuntimeCommandConfig(deps, {
     thread: args.thread,
     environment: args.environment,

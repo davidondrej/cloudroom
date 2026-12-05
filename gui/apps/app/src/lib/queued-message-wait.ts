@@ -30,7 +30,6 @@ export function isQueuedMessageSendNowAllowed(
     case "provisioning":
     case "host-offline":
     case "interaction":
-    case "turn-starting":
       return false;
     case "stopping":
       return false;
@@ -65,7 +64,6 @@ export function queuedMessageWaitIcon(args: {
     case "thread-busy":
       return null;
     case "stopping":
-    case "turn-starting":
       return "TimeSchedule";
     case "time":
       return "TimeSchedule";
@@ -129,8 +127,6 @@ export function describeQueuedMessageWait(
   switch (args.waitingOn.kind) {
     case "thread-busy":
       return null;
-    case "turn-starting":
-      return "Waiting for turn to start";
     case "stopping":
       return "Sending when the thread stops";
     case "time":

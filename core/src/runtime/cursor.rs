@@ -12,7 +12,8 @@ use tokio::process::Command;
 const PLAIN_CHAT: &str = "Ask the user questions in plain chat. Do not use structured question or plan-approval tools. Never infer the user's answer or approval.";
 
 /// A turn the agent started itself closes after this long without an update: ACP has no "done" signal for one.
-const QUIET: Duration = Duration::from_secs(30);
+/// High-effort models (like Gemini 4 Neon Extra High) can think silently for over a minute before emitting output.
+const QUIET: Duration = Duration::from_secs(120);
 /// A command still running holds it open, for at most this long without an update.
 const HELD: Duration = Duration::from_secs(600);
 /// Output this soon after a prompt ended is that prompt's leftover, not new work.
@@ -470,6 +471,7 @@ pub(super) struct Protocol {
     responses: Vec<Value>,
     closing: bool,
     tools: BTreeMap<String, Value>,
+    background: HashSet<String>,
     terminal: Option<Event>,
     message: u64,
     text: String,
@@ -499,6 +501,7 @@ impl Protocol {
             responses: Vec::new(),
             closing: false,
             tools: BTreeMap::new(),
+            background: HashSet::new(),
             terminal: None,
             message: 0,
             text: String::new(),
@@ -560,6 +563,60 @@ impl Protocol {
         }
         self.message += 1;
     }
+    fn promote_background(&mut self, keep: bool, events: &mut Vec<Event>) {
+        let tools = std::mem::take(&mut self.tools);
+        if !keep || self.flavor.harness != "antigravity" {
+            return;
+        }
+        let mut promoted = false;
+        for (id, tool) in tools {
+            let is_cmd = tool["kind"] == "execute" || tool["rawInput"]["CommandLine"].is_string();
+            if !is_cmd
+                || tool["rawInput"]["IsDaemon"] == true
+                || !self.background.insert(id.clone())
+            {
+                continue;
+            }
+            events.push(self.record(
+                "background_task",
+                json!({"harness":self.flavor.harness,"id":id,"status":"running"}),
+            ));
+            promoted = true;
+        }
+        if promoted {
+            events.push(Event::Background {
+                bash: true,
+                tasks: Vec::new(),
+                closing: self.closing,
+            });
+        }
+    }
+    fn finish_background(&mut self, update: &Value, events: &mut Vec<Event>) {
+        let Some(id) = update["toolCallId"]
+            .as_str()
+            .filter(|id| self.background.contains(*id))
+        else {
+            return;
+        };
+        let status = match update["status"].as_str() {
+            Some("completed") => "completed",
+            Some("cancelled") => "stopped",
+            Some("failed") => "failed",
+            _ => return,
+        };
+        self.background.remove(id);
+        events.push(self.record(
+            "background_task",
+            json!({"harness":self.flavor.harness,"id":id,"status":status}),
+        ));
+        if self.background.is_empty() {
+            events.push(Event::Background {
+                bash: false,
+                tasks: Vec::new(),
+                closing: self.closing,
+            });
+        }
+    }
     fn tick_at(&mut self, state: &mut Progress, now: Instant) -> Vec<Event> {
         let Some(wake) = &self.wake else {
             return Vec::new();
@@ -568,16 +625,14 @@ impl Protocol {
         if !wake.stopped && (quiet < QUIET || !wake.running.is_empty() && quiet < HELD) {
             return Vec::new();
         }
-        let status = if wake.stopped {
-            "interrupted"
-        } else {
-            "completed"
-        };
+        let stopped = wake.stopped;
+        let status = if stopped { "interrupted" } else { "completed" };
         self.wake = None;
         // What a stopped agent sends as it winds down is that turn's leftover.
         self.ended = Some(now);
         let mut events = Vec::new();
         self.finish_message(state, &mut events);
+        self.promote_background(!stopped, &mut events);
         events.extend(state.started());
         events.extend(state.finished(status, None));
         events
@@ -650,6 +705,7 @@ impl Adapter for Protocol {
             self.prompt = Some(id);
             self.replied = false;
             self.outputs = 0;
+            self.tools.clear();
             // Drop any unfinished wake fragments so the replacing prompt starts clean.
             if self.wake.take().is_some() {
                 self.text.clear();
@@ -834,6 +890,12 @@ impl Adapter for Protocol {
                 }
             }
         }
+        if value["method"] == "session/update"
+            && self.opening.is_none()
+            && value["params"]["sessionId"].as_str() == state.native.as_deref()
+        {
+            self.finish_background(&value["params"]["update"], &mut events);
+        }
         if value["method"] == "session/update" && (self.prompt.is_some() || self.wake.is_some()) {
             if value["params"]["sessionId"].as_str() != state.native.as_deref() {
                 return Err(io::Error::other(format!(
@@ -915,6 +977,9 @@ impl Adapter for Protocol {
                         update["status"].as_str(),
                         Some("completed" | "failed" | "cancelled")
                     );
+                    if complete {
+                        self.tools.remove(id);
+                    }
                     events.push(self.record(
                         if complete {
                             "item_completed"
@@ -1105,6 +1170,7 @@ impl Adapter for Protocol {
                         }
                     }
                 });
+                self.promote_background(status == "completed", &mut events);
                 if let Some(request) = state.request.clone() {
                     events.extend(state.started());
                     state.finished = true;

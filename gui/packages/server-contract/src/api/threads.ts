@@ -1262,6 +1262,7 @@ export const threadConversationOutlineResponseSchema = z
   .object({
     items: z.array(threadConversationOutlineItemSchema),
     maxSeq: z.number().int().nonnegative(),
+    senderTitles: z.record(z.string(), z.string()).optional(),
   })
   .strict();
 export type ThreadConversationOutlineResponse = z.infer<

@@ -2409,13 +2409,6 @@ export function AutomationOverviewView({
             entries={entries}
             cloudRows={cloudRows}
             templates={templates}
-            renderAgent={(agent) => (
-              <AutomationAgentLine
-                agents={[agent]}
-                providers={providers}
-                compact
-              />
-            )}
           />
         </ResourceCollectionViewport>
       ) : emptyOverview && templates ? (

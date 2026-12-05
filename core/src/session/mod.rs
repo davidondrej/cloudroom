@@ -110,6 +110,15 @@ pub struct ChildStart {
     pub done: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Refused only for now (HTTP 429: a Cloud cap or Cloud Credits): a same-ID spawn asks the website again (#2908).
+    #[serde(default)]
+    pub again: bool,
+    /// How often a same-ID spawn reopened it, so each try's refusal is a notice of its own (#2908).
+    #[serde(default)]
+    pub reopened: u32,
+    /// Its refusal is still what the parent last heard of its child, so a reopen undoes that (#2908).
+    #[serde(default)]
+    pub shown: bool,
     #[serde(default)]
     pub at_ms: u64,
     /// Its parent heard that it hasn't started after 10 minutes (ADR 20261128-121637).
@@ -146,6 +155,12 @@ pub struct Session {
     crash: Option<String>,
     #[serde(skip)]
     has_dispatched: bool,
+    /// Set by `POST /v1/sessions/{id}/clear`; the next wake starts a fresh native harness session.
+    #[serde(skip)]
+    fresh_context: bool,
+    /// Its first prompt: before any turn ran, Stop ends it and a reorder keeps it first (#2628).
+    #[serde(skip)]
+    first_prompt: Option<String>,
     pub last_sequence: u64,
     pub receipts: BTreeMap<String, Receipt>,
     // Ordered prompts accepted while busy, delivered one turn at a time.
@@ -438,8 +453,7 @@ impl Session {
     }
 
     fn can_resume(&self) -> bool {
-        self.native_id.is_some()
-            && self.native_path.is_some()
+        ((self.native_id.is_some() && self.native_path.is_some()) || self.fresh_context)
             && self.close_request.is_none()
             && !matches!(
                 self.state,
@@ -465,6 +479,19 @@ impl Session {
             .values()
             .find(|r| r.command == "start" && r.state == "accepted")
             .map(|r| r.request_id.clone())
+    }
+
+    /// Its first prompt, still queued while its agent starts (or waits for the setup script) before any turn ran.
+    fn unstarted_first(&self) -> Option<String> {
+        let starting = matches!(
+            self.state,
+            SessionState::Pending | SessionState::WaitingForFiles | SessionState::Starting
+        );
+        (self.queue.first())
+            .filter(|first| {
+                starting && !self.has_dispatched && self.first_prompt.as_ref() == Some(*first)
+            })
+            .cloned()
     }
 
     /// The start of an agent that failed before it existed: no native conversation, no turn, no process. Starting it
@@ -640,11 +667,12 @@ impl Manager {
             // A wake that a crash cut off runs once more while messages wait for it, so a queued tell isn't lost
             // (#1927). It claims the one recovery: a wake that keeps crashing Core fails them, as before. Never for an
             // archived thread or a pending close: those fail them, as before.
+            let has_resume = session.native_path.is_some() || session.fresh_context;
             let retry = session.state == SessionState::Resuming
                 && !session.archived
                 && session.close_request.is_none()
-                && session.has_dispatched
-                && session.native_path.is_some()
+                && (session.has_dispatched || session.fresh_context)
+                && has_resume
                 && !session.recovery_attempted
                 && !session.queue.is_empty();
             let eligible = session.can_resume()
@@ -652,7 +680,7 @@ impl Manager {
                 || session.startup_error.as_deref() == Some("startup_timeout")
                 || (session.state == SessionState::Resuming
                     && !session.has_dispatched
-                    && session.native_path.is_some());
+                    && has_resume);
             // A turn the restart cut off ends now, after the others, as `finish_receipt` does: its parent's report
             // keeps that order, and a later completion settles it (F#6649).
             let mut ended = (session.receipts.values())
@@ -673,9 +701,8 @@ impl Manager {
                 }
                 let queued =
                     receipt.command == "prompt" && session.queue.contains(&receipt.request_id);
-                // A sleep still waiting (an Accounts switch's, held by background jobs) is done: the restart stopped
-                // the agent. Never an error on an idle thread (#1985).
-                let slept = receipt.command == "sleep";
+                // A sleep or clear still waiting is done: the restart stopped the agent. Never an error on an idle thread (#1985).
+                let slept = matches!(receipt.command.as_str(), "sleep" | "clear");
                 if !eligible || !queued {
                     let prior_state = receipt.state.clone();
                     let was_cancelled = session
@@ -1075,6 +1102,14 @@ impl Manager {
             (
                 "unavailable",
                 "This session is closed or has saved history only",
+            )
+        } else if session.fresh_context
+            && session.workspace.is_some()
+            && self.config.harnesses.contains_key(&session.harness)
+        {
+            (
+                "ready",
+                "Context was cleared; the next turn starts a fresh conversation",
             )
         } else if let Some(saved) = session.resume()
             && let Some(profile) = self.config.harnesses.get(&session.harness)
@@ -1745,7 +1780,7 @@ impl Manager {
                     return Err(Error::Conflict("request_id already has different content"));
                 }
                 None if Instant::now() > deadline => return Err(Error::Conflict(SWITCHING)),
-                None => tokio::time::sleep(Duration::from_millis(250)).await,
+                None => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         }
     }
@@ -1783,7 +1818,7 @@ impl Manager {
                     "the new agent didn't start within a minute, so this thread wasn't changed",
                 ),
                 _ => {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
             };
@@ -2026,7 +2061,8 @@ impl Manager {
         // `turn_starts` records where each started prompt begins in `entries` (even image-only turns with no text).
         let mut entries: Vec<(&str, String, String)> = Vec::new();
         let mut turn_starts: Vec<(String, usize)> = Vec::new();
-        let (mut after, mut active, mut item) = (0, String::new(), String::new());
+        let (mut after, mut active, mut item, mut cleared) =
+            (0, String::new(), String::new(), false);
         let (mut started, mut checkpoints) = (
             std::collections::HashSet::new(),
             std::collections::HashMap::new(),
@@ -2105,6 +2141,15 @@ impl Manager {
                             turn_starts.retain(|(_, start)| *start <= at);
                         }
                     }
+                    "context_cleared" => {
+                        entries.clear();
+                        turn_starts.clear();
+                        started.clear();
+                        checkpoints.clear();
+                        active.clear();
+                        item.clear();
+                        cleared = true;
+                    }
                     "text_delta" => {
                         let Some(delta) = r.data["delta"].as_str() else {
                             continue;
@@ -2145,7 +2190,9 @@ impl Manager {
         }
         // The earlier history's own messages, so the bounds below apply to each, not to the whole file.
         // From Core's own copy (prompt::save_history), never the file in the agent's folder.
-        let before: Vec<String> = earlier
+        let before: Vec<String> = (!cleared)
+            .then_some(earlier)
+            .flatten()
             .and_then(|_| prompt::saved_history(&self.config.state_dir, from))
             .map(|text| {
                 text.trim_start_matches("# Conversation so far")
@@ -2202,6 +2249,8 @@ impl Manager {
     }
 
     async fn launch(self: Arc<Self>, id: String, request: String) {
+        // Before taking a startup slot: other agents and model lists start meanwhile.
+        self.wait_for_setup(&id).await;
         let started = Instant::now();
         let Ok(_startup) = self.startups.acquire().await else {
             return;
@@ -2546,6 +2595,7 @@ impl Manager {
                     | "reorder"
                     | "steer"
                     | "compact"
+                    | "clear"
                     | "goal"
                     | "rewind"
                     | "attach"
@@ -2594,6 +2644,7 @@ impl Manager {
             ) && !retry_lost
                 && retry_start.is_none()
                 && !(command == "model" && session.state != SessionState::Closed)
+                && !(command == "clear" && session.state != SessionState::Closed)
             {
                 return Err(Error::Conflict(GONE));
             }
@@ -2700,6 +2751,36 @@ impl Manager {
                 // Asked for in a loop run that must not spend extra credits, its follow-up stays guarded (ADR 0292).
                 if session.current_request.is_some() && session.guarded_turn {
                     input["plan_only"] = json!(true);
+                }
+            }
+            if command == "clear" {
+                if session.compacting {
+                    return Err(Error::Conflict(
+                        "wait for compaction before clearing context",
+                    ));
+                }
+                if !session.queue.is_empty() {
+                    return Err(Error::Conflict(
+                        "send or remove queued messages before clearing context",
+                    ));
+                }
+                if session.current_request.is_some()
+                    || !matches!(
+                        session.state,
+                        SessionState::Idle
+                            | SessionState::Failed
+                            | SessionState::ProcessLost
+                            | SessionState::Sleeping
+                    )
+                {
+                    return Err(Error::Conflict(
+                        "context can only be cleared when the thread is idle or failed",
+                    ));
+                }
+                if session.workspace.is_none() {
+                    return Err(Error::Conflict(
+                        "wait for the cloud agent to start before clearing context",
+                    ));
                 }
             }
             if command == "goal" && (!session.ready || handle.is_none()) {
@@ -2845,6 +2926,11 @@ impl Manager {
                     Next::Resume
                 }
                 "stop" if target.is_none() || handle.is_none() => {
+                    // Before its agent started (or while it waits for the setup script), Stop ends the first prompt
+                    // as it ends a first turn: apps hide that prompt from the queue (#2628). Later ones stay, paused.
+                    if let Some(first) = local.sessions[id].unstarted_first() {
+                        local.finish_receipt(id, &first, "interrupted")?;
+                    }
                     local.finish_receipt(id, &request, "completed")?;
                     Next::None
                 }
@@ -2866,6 +2952,25 @@ impl Manager {
                     local.append(id, "state", json!({"state":SessionState::Running}), None)?;
                     Next::Compact(handle.expect("validated compact harness"), request.clone())
                 }
+                "clear" => {
+                    prompt::clear_session_note(&self.config.state_dir, id);
+                    prompt::set_ended_tasks(&self.config.state_dir, id, None);
+                    local.append(id, "context_cleared", json!({"request_id":request}), None)?;
+                    if handle.is_some() {
+                        self.release(&mut local, id);
+                    } else {
+                        if local.sessions[id].state != SessionState::Sleeping {
+                            local.append(
+                                id,
+                                "state",
+                                json!({"state":SessionState::Sleeping}),
+                                None,
+                            )?;
+                        }
+                        local.finish_receipt(id, &request, "completed")?;
+                    }
+                    Next::None
+                }
                 "goal" => Next::Goal(
                     handle.expect("validated goal harness"),
                     input,
@@ -2882,6 +2987,8 @@ impl Manager {
                     local.append(id, "state", data, None)?;
                     local.fail_pending(id)?;
                     prompt::set_ended_tasks(&self.config.state_dir, id, None);
+                    // Its next prompt never comes, so its note goes (#2628).
+                    prompt::clear_session_note(&self.config.state_dir, id);
                     // Tools a sleeping agent's stop left running end before it closes, like a live agent's (F#2015).
                     let leftover = (local.sessions.get_mut(id)).and_then(|s| s.leftover.take());
                     match (handle, leftover) {
@@ -3736,46 +3843,60 @@ impl Manager {
                 if session.close_request.is_some() || self.is_stopping() {
                     return Ok(());
                 }
-                let native = session
-                    .native_id
-                    .clone()
-                    .ok_or_else(|| io::Error::other("missing native identity"))?;
                 let kind = session.harness;
-                let mut saved = session
-                    .resume()
-                    .ok_or_else(|| io::Error::other("missing native resume state"))?;
                 let profile = self
                     .config
                     .harnesses
                     .get(&kind)
                     .ok_or_else(|| io::Error::other("harness not configured"))?;
-                // An agent that never ran a turn has no saved chat: Codex writes it on the first turn. One that slept
-                // before then (a switch or project move, then 30 idle minutes) starts again fresh, losing nothing;
-                // its first prompt still carries the switch's history note.
-                let fresh = !session.has_dispatched
-                    && runtime::check_resume_history(
-                        kind,
-                        profile,
-                        &saved,
-                        self.config.storage.as_ref(),
-                    )
-                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
-                let reasoning = saved.reasoning.clone();
+                let (native, mut saved, fresh, reasoning) = if session.fresh_context {
+                    (String::new(), None, true, session.reasoning.clone())
+                } else {
+                    let native = session
+                        .native_id
+                        .clone()
+                        .ok_or_else(|| io::Error::other("missing native identity"))?;
+                    let saved = session
+                        .resume()
+                        .ok_or_else(|| io::Error::other("missing native resume state"))?;
+                    // An agent that never ran a turn has no saved chat: Codex writes it on the first turn. One that slept
+                    // before then (a switch or project move, then 30 idle minutes) starts again fresh, losing nothing;
+                    // its first prompt still carries the switch's history note.
+                    let fresh = !session.has_dispatched
+                        && runtime::check_resume_history(
+                            kind,
+                            profile,
+                            &saved,
+                            self.config.storage.as_ref(),
+                        )
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+                    let reasoning = saved.reasoning.clone();
+                    (native, Some(saved), fresh, reasoning)
+                };
                 let mut config = self.config.clone();
                 if fresh {
                     let profile = config.harnesses.get_mut(&kind).expect("checked harness");
-                    if let Some(model) = &saved.model {
+                    if let Some(model) = saved
+                        .as_ref()
+                        .and_then(|s| s.model.as_ref())
+                        .or(session.model.as_ref())
+                    {
                         profile.model = model.clone();
                     }
-                    if let Some(provider) = &saved.provider {
+                    if let Some(provider) = saved
+                        .as_ref()
+                        .and_then(|s| s.provider.as_ref())
+                        .or(session.provider.as_ref())
+                    {
                         profile.provider = Some(provider.clone());
                     }
                 } else {
+                    let saved = saved.as_mut().expect("checked resume state");
                     // Capture any final orphan writes after ownership reconciliation.
                     runtime::recover_records(
                         profile,
                         kind,
-                        &saved,
+                        saved,
                         self.config.storage.as_ref(),
                         |event| {
                             if let runtime::Event::Record { kind, data, native } = event {
@@ -3784,8 +3905,8 @@ impl Manager {
                             Ok(())
                         },
                     )?;
+                    saved.cursor = local.sessions[&id].native_cursor.clone();
                 }
-                saved.cursor = local.sessions[&id].native_cursor.clone();
                 config.repository = local.sessions[&id]
                     .workspace
                     .as_ref()
@@ -3795,7 +3916,7 @@ impl Manager {
                 let (handle, events) = runtime::Handle::spawn_guarded(
                     &config,
                     kind,
-                    (!fresh).then_some(saved),
+                    (!fresh).then_some(saved).flatten(),
                     local.sessions[&id].command_guard_enabled(),
                     local.sessions[&id].strip_ai_co_authors(),
                     crate::workspace::repo_sync::RepoSync::prompt(
@@ -3934,6 +4055,12 @@ impl Manager {
                 if local.sessions[id].harness == runtime::Kind::Claude {
                     self.claude_auth.request(accepted, &self.observability);
                     local.sessions.get_mut(id).unwrap().login_rejected = !accepted;
+                    // A process still on a login the user has replaced must not hold the new one.
+                    let old_login = (local.sessions[id].handle.as_ref())
+                        .is_some_and(|h| h.login_changed(&self.config));
+                    if !accepted && !old_login {
+                        self.report_rejected_login();
+                    }
                 }
             }
             runtime::Event::ChildRequest(child) => {
@@ -4219,7 +4346,9 @@ impl Manager {
                 let started = session.ready || session.releasing;
                 match session.ended_tasks_note(cleaned_up) {
                     Some(note)
-                        if session.close_request.is_none() && session.rewind_request.is_none() =>
+                        if session.close_request.is_none()
+                            && session.rewind_request.is_none()
+                            && !session.fresh_context =>
                     {
                         prompt::set_ended_tasks(&self.config.state_dir, id, Some(&note));
                     }
@@ -4250,8 +4379,8 @@ impl Manager {
                 }
                 session.releasing = false;
                 let restoring = session.state == SessionState::Resuming
-                    && session.native_id.is_some()
-                    && session.native_path.is_some();
+                    && ((session.native_id.is_some() && session.native_path.is_some())
+                        || session.fresh_context);
                 let resumable = cleaned_up
                     && ((session.ready && session.can_resume())
                         || (self.is_stopping() && restoring));

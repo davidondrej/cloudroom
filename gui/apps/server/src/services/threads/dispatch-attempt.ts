@@ -69,7 +69,7 @@ import {
 } from "./queue-waits.js";
 import { applyLoggedThreadLifecycleEventInTransaction } from "./lifecycle-outcome.js";
 import { buildExecutionOptions } from "./thread-commands.js";
-import { getActiveTurnId, isManualCompactionActive } from "./thread-events.js";
+import { isManualCompactionActive } from "./thread-events.js";
 import { requireThreadCommandEnvironment } from "./thread-command-environment.js";
 import { assertWorktreeCheckout } from "../environments/environment-engine.js";
 import {
@@ -90,7 +90,6 @@ import {
 } from "./thread-runtime-display.js";
 import { toThreadQueuedMessage } from "./thread-queued-messages.js";
 import { isPreStartThreadStatus } from "./thread-status.js";
-import { queueInputForStartingTurn } from "./thread-turn-starting.js";
 import {
   ensureThreadIsWritable,
   resolveMessageSenderThreadId,
@@ -660,25 +659,6 @@ async function runDispatchAttempt(
     ) {
       continued.reattemptThread = currentThread;
       return;
-    }
-    if (
-      currentThread.status === "active" &&
-      resolveDispatchAttemptKind(currentThread, payload.mode) === "join-turn" &&
-      getActiveTurnId(deps, thread.id) === null
-    ) {
-      const outcome = queueInputForStartingTurn(deps, {
-        claimed,
-        input: queuedMessage,
-        threadId: thread.id,
-      });
-      if (outcome.kind === "queued" || outcome.kind === "dispatched") {
-        continued.outcome = outcome;
-        return;
-      }
-      if (outcome.kind === "retry") {
-        continued.reattemptThread = outcome.thread;
-        return;
-      }
     }
     if (!firstDispatch && isPreStartThreadStatus(thread.status)) {
       continued.outcome = waitOn({ kind: "provisioning" }, null);

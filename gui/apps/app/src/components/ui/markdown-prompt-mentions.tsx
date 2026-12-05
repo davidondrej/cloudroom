@@ -1,97 +1,19 @@
 import { normalizePromptTextMentions } from "@cloudroom/client-core";
 import type { ComponentType } from "react";
-import type { Nodes, Parent, PhrasingContent, Text } from "mdast";
-import { visit } from "./markdown-visit.js";
+import type { Nodes, Parent, PhrasingContent } from "mdast";
 import type { PromptTextMention } from "@cloudroom/domain";
 import { PromptMentionPill } from "@/components/thread/timeline/ConversationMessageMentions.js";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import type { TimelineTitleLinkResolver } from "@/components/thread/timeline/TimelineTitleView.js";
-import { replaceTextMatches } from "./markdown-text-matches.js";
 
-const SENTINEL_OPEN = String.fromCharCode(0xe000);
-const SENTINEL_CLOSE = String.fromCharCode(0xe001);
-const PROMPT_MENTION_PATTERN = new RegExp(
-  `${SENTINEL_OPEN}(\\d+)${SENTINEL_CLOSE}`,
-  "gu",
-);
-
-const PROMPT_MENTION_HAST_NAME = "room-prompt-mention";
-const PROMPT_MENTION_INDEX_PROPERTY = "dataMentionIndex";
-
-function promptMentionSentinel(index: number): string {
-  return `${SENTINEL_OPEN}${index}${SENTINEL_CLOSE}`;
-}
+const SENTINEL_OPEN = "\uE000";
+const SENTINEL_CLOSE = "\uE001";
+const SENTINEL_RE = /\uE000(\d+)\uE001/gu;
+const NON_NEGATIVE_INT_RE = /^\d+$/u;
 
 export interface IndexedPromptMention {
   resource: PromptTextMention["resource"];
   serializedText: string;
-}
-
-interface SubstitutePromptMentionsResult {
-  content: string;
-  mentions: IndexedPromptMention[];
-}
-
-export function substitutePromptMentions(
-  text: string,
-  mentions: readonly PromptTextMention[],
-): SubstitutePromptMentionsResult {
-  const normalized = normalizePromptTextMentions(mentions, text.length);
-  if (normalized.length === 0) {
-    return { content: text, mentions: [] };
-  }
-
-  const indexed: IndexedPromptMention[] = [];
-  let content = "";
-  let cursor = 0;
-  for (const mention of normalized) {
-    if (mention.start < cursor) {
-      continue;
-    }
-    content += text.slice(cursor, mention.start);
-    content += promptMentionSentinel(indexed.length);
-    indexed.push({
-      resource: mention.resource,
-      serializedText: text.slice(mention.start, mention.end),
-    });
-    cursor = mention.end;
-  }
-  content += text.slice(cursor);
-  return { content, mentions: indexed };
-}
-
-function promptMentionNode(index: number): Text {
-  return {
-    type: "text",
-    value: "",
-    data: {
-      hName: PROMPT_MENTION_HAST_NAME,
-      hProperties: { [PROMPT_MENTION_INDEX_PROPERTY]: index },
-    },
-  };
-}
-
-function splitTextNodeOnMentions(node: Text): PhrasingContent[] {
-  return replaceTextMatches(node, PROMPT_MENTION_PATTERN, (match) => {
-    const index = match[1] === undefined ? Number.NaN : Number(match[1]);
-    return Number.isInteger(index) ? promptMentionNode(index) : null;
-  });
-}
-
-export function remarkPromptMentions() {
-  return (tree: Nodes): void => {
-    visit(tree, "text", (node: Text, index, parent: Parent | undefined) => {
-      if (parent === undefined || index === undefined) {
-        return;
-      }
-      const replacements = splitTextNodeOnMentions(node);
-      if (replacements.length === 1 && replacements[0] === node) {
-        return;
-      }
-      parent.children.splice(index, 1, ...replacements);
-      return index + replacements.length;
-    });
-  };
 }
 
 export interface MarkdownPromptMentions {
@@ -100,15 +22,15 @@ export interface MarkdownPromptMentions {
   resolveMentionLink?: PromptMentionLinkResolver;
 }
 
-interface BuildPromptMentionComponentArgs {
-  mentions: readonly IndexedPromptMention[];
-  resolveLinkHref?: TimelineTitleLinkResolver;
-  resolveMentionLink?: PromptMentionLinkResolver;
-}
-
 export interface PromptMentionElementProps {
   "data-mention-index"?: string;
 }
+
+export type PromptMentionViewProps = PromptMentionElementProps & {
+  mentions: readonly IndexedPromptMention[];
+  resolveLinkHref?: TimelineTitleLinkResolver;
+  resolveMentionLink?: PromptMentionLinkResolver;
+};
 
 declare module "react" {
   namespace JSX {
@@ -118,21 +40,96 @@ declare module "react" {
   }
 }
 
-function resolveThreadMentionHref(
-  resource: PromptTextMention["resource"],
-  resolveLinkHref: TimelineTitleLinkResolver | undefined,
-): string | undefined {
-  if (resource.kind !== "thread" || !resolveLinkHref) {
-    return undefined;
+export function substitutePromptMentions(
+  text: string,
+  mentions: readonly PromptTextMention[],
+): { content: string; mentions: IndexedPromptMention[] } {
+  const ordered = normalizePromptTextMentions(mentions, text.length);
+  if (ordered.length === 0) return { content: text, mentions: [] };
+
+  const indexed: IndexedPromptMention[] = [];
+  let content = "";
+  let cursor = 0;
+  for (const mention of ordered) {
+    if (mention.start < cursor) continue;
+    content += `${text.slice(cursor, mention.start)}${SENTINEL_OPEN}${indexed.length}${SENTINEL_CLOSE}`;
+    indexed.push({
+      resource: mention.resource,
+      serializedText: text.slice(mention.start, mention.end),
+    });
+    cursor = mention.end;
   }
-  return (
-    resolveLinkHref({ kind: "thread", threadId: resource.threadId }) ??
-    undefined
-  );
+  return { content: content + text.slice(cursor), mentions: indexed };
 }
 
-export type PromptMentionViewProps = PromptMentionElementProps &
-  BuildPromptMentionComponentArgs;
+function splitSentinelText(value: string): PhrasingContent[] | null {
+  const parts: PhrasingContent[] = [];
+  let cursor = 0;
+  for (const match of value.matchAll(SENTINEL_RE)) {
+    const index = Number(match[1]);
+    if (!Number.isSafeInteger(index)) continue;
+    const start = match.index;
+    if (start > cursor) {
+      parts.push({ type: "text", value: value.slice(cursor, start) });
+    }
+    parts.push({
+      type: "text",
+      value: "",
+      data: {
+        hName: "room-prompt-mention",
+        hProperties: { dataMentionIndex: index },
+      },
+    });
+    cursor = start + match[0].length;
+  }
+  if (parts.length === 0) return null;
+  if (cursor < value.length) {
+    parts.push({ type: "text", value: value.slice(cursor) });
+  }
+  return parts;
+}
+
+function rewritePromptMentions(parent: Parent): void {
+  const children = parent.children;
+  let next: Parent["children"] | null = null;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i]!;
+    if (
+      child.type === "text" &&
+      child.data?.hName === undefined &&
+      child.value.includes(SENTINEL_OPEN)
+    ) {
+      const parts = splitSentinelText(child.value);
+      if (parts !== null) {
+        next ??= children.slice(0, i);
+        next.push(...(parts as Parent["children"]));
+        continue;
+      }
+    } else if ("children" in child && Array.isArray(child.children)) {
+      rewritePromptMentions(child as Parent);
+    }
+    if (next !== null) next.push(child);
+  }
+  if (next !== null) parent.children = next;
+}
+
+export function remarkPromptMentions() {
+  return (tree: Nodes): void => {
+    if ("children" in tree && Array.isArray(tree.children)) {
+      rewritePromptMentions(tree as Parent);
+    }
+  };
+}
+
+function parseMentionIndex(raw: unknown): number | null {
+  const value =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && NON_NEGATIVE_INT_RE.test(raw)
+        ? Number(raw)
+        : -1;
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
 
 export function PromptMentionView({
   mentions,
@@ -140,39 +137,31 @@ export function PromptMentionView({
   resolveMentionLink,
   ...props
 }: PromptMentionViewProps) {
-  const rawIndex = props["data-mention-index"];
-  if (rawIndex === undefined) {
-    return null;
-  }
-  const mention = mentions[Number(rawIndex)];
-  if (mention === undefined) {
-    return null;
-  }
+  const index = parseMentionIndex(props["data-mention-index"]);
+  const mention = index === null ? undefined : mentions[index];
+  if (mention === undefined) return null;
+  const { resource, serializedText } = mention;
   return (
     <PromptMentionPill
-      resource={mention.resource}
+      resource={resource}
       resolveMentionLink={resolveMentionLink}
-      serializedText={mention.serializedText}
-      linkHref={resolveThreadMentionHref(mention.resource, resolveLinkHref)}
+      serializedText={serializedText}
+      linkHref={
+        resource.kind === "thread"
+          ? (resolveLinkHref?.({
+              kind: "thread",
+              threadId: resource.threadId,
+            }) ?? undefined)
+          : undefined
+      }
     />
   );
 }
 
-export function buildPromptMentionComponent({
-  mentions,
-  resolveLinkHref,
-  resolveMentionLink,
-}: BuildPromptMentionComponentArgs): ComponentType<PromptMentionElementProps> {
-  function PromptMentionElement(props: PromptMentionElementProps) {
-    return (
-      <PromptMentionView
-        {...props}
-        mentions={mentions}
-        resolveLinkHref={resolveLinkHref}
-        resolveMentionLink={resolveMentionLink}
-      />
-    );
-  }
-
-  return PromptMentionElement;
+export function buildPromptMentionComponent(
+  args: Omit<PromptMentionViewProps, keyof PromptMentionElementProps>,
+): ComponentType<PromptMentionElementProps> {
+  return function PromptMentionElement(props: PromptMentionElementProps) {
+    return <PromptMentionView {...props} {...args} />;
+  };
 }

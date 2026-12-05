@@ -6,6 +6,7 @@
    Without this, utility classes used only by moved components — row-height,
    overlay, icon sizing — get purged from the app's CSS. */
 @source "../../../../../packages/shared-ui/src";
+@source not "../../../../../packages/shared-ui/src/lib/tailwind-merge.ts";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -25,6 +26,8 @@
   --color-card-foreground: var(--card-foreground);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
+  --color-menu-surface: var(--menu-surface);
+  --color-menu-border: var(--menu-border);
   --color-composer: var(--composer);
   --color-primary: var(--primary);
   --color-primary-text: var(--primary-text);
@@ -102,6 +105,7 @@
   --shadow-2xl: var(--shadow-2xl);
   --shadow-lift: var(--shadow-lift);
   --shadow-message: var(--shadow-message);
+  --shadow-menu: var(--shadow-menu);
 }
 
 /*
@@ -570,6 +574,14 @@
   --card-foreground: var(--ink);
   --popover: var(--canvas);
   --popover-foreground: var(--ink);
+  /* Dropdown and right-click menus are the exception: a lifted sheet, one step
+   * lighter than what they float over, with a neutral (never lime) hairline. */
+  --menu-surface: color-mix(in oklab, white 55%, var(--canvas));
+  --menu-border: color-mix(in oklab, var(--ink) 10%, transparent);
+  --shadow-menu:
+    inset 0px 1px 0px 0px hsl(0 0% 100% / 0.7),
+    0px 14px 34px -10px hsl(0 0% 20% / 0.25),
+    0px 3px 8px -2px hsl(0 0% 20% / 0.12);
   /* The chat input is the one surface lifted off the light-gray page. */
   --composer: oklch(1 0 0);
   --primary: #bfff00;
@@ -660,6 +672,8 @@
    * so it composites over card and page alike. */
   --surface-attention: color-mix(in oklab, var(--attention) 14%, transparent);
   --surface-selected: color-mix(in oklab, var(--primary) 16%, transparent);
+  /* Chat input text selection: system blue, not lime (lime muddies to olive). */
+  --text-selection: rgb(0 122 255 / 0.22);
   --surface-selected-border: color-mix(
     in oklab,
     var(--primary) 35%,
@@ -824,6 +838,13 @@
   --card-foreground: var(--ink);
   --popover: var(--canvas);
   --popover-foreground: var(--ink);
+  /* Menus lift above the sidebar they open over (see the light block). */
+  --menu-surface: color-mix(in oklab, var(--ink) 8.5%, var(--canvas));
+  --menu-border: color-mix(in oklab, var(--ink) 7%, transparent);
+  --shadow-menu:
+    inset 0px 1px 0px 0px hsl(0 0% 100% / 0.06),
+    0px 14px 34px -10px hsl(0 0% 0% / 0.7),
+    0px 3px 8px -2px hsl(0 0% 0% / 0.45);
   /* The chat input lifts to a lighter gray than the page. */
   --composer: color-mix(in oklch, var(--ink) 12%, var(--canvas));
   --primary: #bfff00;
@@ -896,6 +917,7 @@
   );
   --surface-attention: color-mix(in oklab, var(--attention) 12%, transparent);
   --surface-selected: color-mix(in oklab, var(--primary) 12%, transparent);
+  --text-selection: rgb(10 132 255 / 0.42);
   --surface-selected-border: color-mix(
     in oklab,
     var(--primary) 35%,

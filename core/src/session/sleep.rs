@@ -15,6 +15,8 @@ const CHECK_EVERY: Duration = Duration::from_secs(5);
 /// suites and builds, and half the website's 2-hour cap on background work. A lost clearing list costs at most this;
 /// a longer job that the process count also misses then sleeps as before.
 const BASH_TRUST_MS: u64 = 60 * 60 * 1000;
+/// How long after the user's setup script began a sandbox's first agent still waits for it (#2628).
+const SETUP_WAIT: Duration = Duration::from_secs(600);
 
 pub(super) fn tasks_note(tasks: &[String], stopped: bool) -> Option<String> {
     if tasks.is_empty() {
@@ -284,6 +286,18 @@ impl Manager {
             .and_then(|id| local.sessions.get(id))
             .is_some_and(Session::busy);
         local.resume_browser(in_turn);
+    }
+
+    /// The website archives the sandbox, and stops it even while an agent waits to start: that agent's first prompt
+    /// ends as a Stop ends it, so a restore never runs it (#2628). Its other prompts stay, as when a turn is cut off.
+    pub fn archive_unstarted(&self) {
+        let mut local = self.local.lock().unwrap();
+        let ids: Vec<_> = (local.sessions.values())
+            .filter_map(|s| Some((s.session_id.clone(), s.unstarted_first()?)))
+            .collect();
+        for (id, first) in ids {
+            let _ = local.finish_receipt(&id, &first, "interrupted");
+        }
     }
 
     /// Before a sandbox stops, refuse new work, but only when nothing is running.
@@ -589,7 +603,7 @@ impl Manager {
         let pending: Vec<_> = local.sessions[id]
             .receipts
             .values()
-            .filter(|r| r.command == "sleep" && r.state == "accepted")
+            .filter(|r| matches!(r.command.as_str(), "sleep" | "clear") && r.state == "accepted")
             .map(|r| r.request_id.clone())
             .collect();
         for request in pending {
@@ -606,6 +620,105 @@ impl Manager {
             self.schedule_resume(local, id, false)?;
         }
         Ok(())
+    }
+
+    /// Pre-warms a sleeping session when a user opens its thread, without unpausing `queue_paused`.
+    pub fn wake_session(self: &Arc<Self>, id: &str) -> Result<bool> {
+        let mut local = self.local.lock().unwrap();
+        let s = local.sessions.get(id).ok_or(Error::NotFound)?;
+        if self.is_stopping()
+            || local.draining
+            || self.storage.blocks()
+            || s.state != SessionState::Sleeping
+            || s.handle.is_some()
+            || !s.can_resume()
+            || self.recovery_check(s)["status"] != "ready"
+        {
+            return Ok(false);
+        }
+        self.schedule_resume(&mut local, id, false)?;
+        Ok(true)
+    }
+
+    /// A sandbox's first agent starts once the user's setup script ran, so it gets the tools, logins and MCP servers
+    /// that installed (#2628). Meanwhile its folder exists and the thread waits as while it starts: prompts queue, a
+    /// Goal is answered `session_waking` and tried again, and a Stop (which ends the first prompt) or close ends the
+    /// wait. It waits at most until 10 minutes after the script began. A failed setup, or one still running, leaves a
+    /// note for this thread's next prompt. Later agents, side chats, subagents sharing the sandbox, forks and Teleport
+    /// imports (which resume) start at once, and so does Antigravity: the app fails its start when it isn't ready
+    /// within 2 minutes (gui delivery.ts).
+    pub(super) async fn wait_for_setup(&self, id: &str) {
+        let path = match self.config.storage {
+            Some(_) => "/var/lib/cloudroom-setup/status".into(),
+            // Unprotected tests keep it in their state folder, as they keep `/code` (workspace/mod.rs).
+            None => self.config.state_dir.join("setup-status"),
+        };
+        let read = || std::fs::read_to_string(&path).unwrap_or_default();
+        // A side chat or a subagent in this sandbox starts at once, and its agent doesn't end the thread's wait.
+        let shares = |s: &Session| {
+            s.parent_session.is_some()
+                || (s.receipts.values())
+                    .any(|r| r.command == "start" && r.input["fork"].is_object())
+        };
+        let workspace = {
+            let local = self.local.lock().unwrap();
+            let s = &local.sessions[id];
+            if s.harness == runtime::Kind::Antigravity
+                || shares(s)
+                || (local.sessions.values()).any(|s| !shares(s) && s.native_id.is_some())
+            {
+                return;
+            }
+            s.workspace.clone()
+        };
+        let mut status = read();
+        if status.starts_with("running") {
+            // The app checks the folder meanwhile. A failure here fails the start below, which says why.
+            if let Some(workspace) = &workspace {
+                let _ = self.workspaces.ensure_directory(workspace).await;
+            }
+            let began = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let left = began.and_then(|b| (b + SETUP_WAIT).elapsed().err());
+            let until = Instant::now()
+                + left
+                    .map_or(Duration::ZERO, |l| l.duration())
+                    .min(SETUP_WAIT);
+            loop {
+                {
+                    let local = self.local.lock().unwrap();
+                    let s = &local.sessions[id];
+                    if self.is_stopping() || s.close_request.is_some() {
+                        return;
+                    }
+                    if s.queue_paused {
+                        break;
+                    }
+                }
+                // Rewriting it (`echo >`, `ln -sfn`) briefly leaves none: only a written status ends the wait.
+                let now = read();
+                if !now.is_empty() {
+                    status = now;
+                }
+                if !status.starts_with("running") || Instant::now() >= until {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        let note = if status.starts_with("running") {
+            "You started before the user's setup script finished. Check `/var/lib/cloudroom-setup/status` before you rely on what it installs.".to_owned()
+        } else if status.starts_with("failed") {
+            let status = status.lines().next().unwrap_or_default().trim();
+            format!(
+                "The user's setup script {status}. Read `/var/lib/cloudroom-setup/setup.log` and tell the user."
+            )
+        } else {
+            return;
+        };
+        let note = format!(
+            "<cloudroom_custom_instructions>\n[Cloudroom] {note}\n</cloudroom_custom_instructions>"
+        );
+        prompt::append_session_note(&self.config.state_dir, id, &note);
     }
 }
 

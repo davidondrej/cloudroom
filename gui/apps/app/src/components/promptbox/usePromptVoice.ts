@@ -5,6 +5,7 @@ import {
   getPromptDraftAccessor,
   type PromptDraftScope,
 } from "@/hooks/usePromptDraftStorage";
+import { recordFeatureUse, type FeatureUsageExecution } from "@/lib/feature-usage";
 import { transcribeVoiceInput } from "@/lib/api";
 import type { PromptBoxHandle, PromptVoiceConfig } from "./PromptBoxInternal";
 
@@ -93,6 +94,7 @@ function replaceInDraft(
 export function usePromptVoice(
   promptBoxRef: RefObject<PromptBoxHandle | null>,
   target?: PromptVoiceTarget,
+  telemetryExecution: FeatureUsageExecution = "local",
 ): PromptVoiceConfig {
   const draftKey = target
     ? getPromptDraftAccessor(target.draftScope).storageKey
@@ -109,6 +111,7 @@ export function usePromptVoice(
       }: { submit: boolean; shown: boolean; replace?: string },
     ) => {
       const promptBox = promptBoxRef.current;
+      recordFeatureUse("voice", telemetryExecution);
       // A redo of kept audio swaps out its old text while the user hasn't changed it, else adds it at the end,
       // never at the cursor, where it would replace text the user left selected (#2896).
       // With no stored draft (a queued-message edit), it goes at the end of the live editor.
@@ -132,7 +135,7 @@ export function usePromptVoice(
       if (!redo) appendToDraft(target.draftScope, text);
       void reportBackgroundDelivery(target, submit);
     },
-    [promptBoxRef, target],
+    [promptBoxRef, target, telemetryExecution],
   );
 
   const getPromptContext = useCallback(

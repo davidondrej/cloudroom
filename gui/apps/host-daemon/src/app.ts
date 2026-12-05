@@ -125,6 +125,7 @@ interface CreateHostDaemonAppOptions {
     NonNullable<AgentRuntimeOptions["shellEnv"]>
   >;
   providerUserEnv?: RuntimeManagerOptions["providerUserEnv"];
+  sessionWarning?: RuntimeManagerOptions["sessionWarning"];
   nowMs?: () => number;
   hostWatcher?: HostWatcher;
   fetchFn?: FetchFn;
@@ -534,6 +535,7 @@ export async function createHostDaemonApp(
     logger: options.logger,
     shellEnv: options.runtimeShellEnv,
     providerUserEnv: options.providerUserEnv,
+    sessionWarning: options.sessionWarning,
     applyMachineEnvironment: (shell) =>
       machineEnvironment.shellEnvironment(shell),
     onEvent: ({ environmentId, event }) => {

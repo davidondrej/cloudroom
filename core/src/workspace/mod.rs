@@ -227,7 +227,7 @@ impl Workspaces {
         command
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .args(["-c", include_str!("../sync/files.py")])
+            .args(["-I", "-c", include_str!("../sync/files.py")])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -250,8 +250,9 @@ impl Workspaces {
             .await?;
         input.write_all(b"\n").await?;
         drop(input);
+        // 20 s absorbs transient host disk-I/O stalls (e.g. Metal restores) while staying inside the app's 30 s start wait.
         let output =
-            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+            tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
                 .await??;
         file_result(output)?;
         Ok(())

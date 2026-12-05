@@ -4,10 +4,14 @@ import type { ReactNode } from "react";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryRouter } from "react-router";
-import type { PromptMentionResource, PromptTextMention } from "@cloudroom/domain";
+import type {
+  PromptMentionResource,
+  PromptTextMention,
+} from "@cloudroom/domain";
 import type { TimelineTitleLink } from "@cloudroom/thread-view";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
 import { MarkdownPreview } from "@/components/ui/markdown-preview";
+import { PromptMentionView } from "@/components/ui/markdown-prompt-mentions";
 import { setPreferredTheme } from "@/hooks/useTheme";
 
 function markdownTree(node: ReactNode) {
@@ -132,5 +136,20 @@ describe("MarkdownPreview prompt mentions", () => {
     );
 
     expect(container.querySelector("br")).not.toBeNull();
+  });
+
+  it("ignores empty or non-integer prompt mention indices", () => {
+    const mentions = [
+      { resource: THREAD_RESOURCE, serializedText: "@thread:thr_child" },
+    ];
+    renderMarkdown(
+      <>
+        <PromptMentionView data-mention-index="" mentions={mentions} />
+        <PromptMentionView data-mention-index="-1" mentions={mentions} />
+        <PromptMentionView data-mention-index="0.5" mentions={mentions} />
+      </>,
+    );
+
+    expect(screen.queryByText("Rebuild comments")).toBeNull();
   });
 });

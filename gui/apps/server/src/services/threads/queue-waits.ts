@@ -294,8 +294,7 @@ export function requeueRefusedTurnRequest(
     request.execution.permissionMode,
   ).data;
   const isFreshSteer =
-    (request.target.kind === "auto" || request.target.kind === "steer") &&
-    request.target.expectedTurnId !== null &&
+    (request.target.kind === "steer" || request.target.kind === "auto") &&
     request.retryOfRequestId === undefined;
   if (
     request.input.length === 0 ||
@@ -321,7 +320,7 @@ export function requeueRefusedTurnRequest(
     reasoningLevel: request.execution.reasoningLevel,
     permissionMode,
     serviceTier: request.execution.serviceTier,
-    waitingOn: args.waitingOn ?? { kind: "turn-starting" },
+    waitingOn: args.waitingOn ?? { kind: "thread-busy" },
     sendAt: null,
     // Ahead of what queued since, so it keeps its order (#1584).
     queuedAt: row.createdAt,

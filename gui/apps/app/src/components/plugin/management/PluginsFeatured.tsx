@@ -1,4 +1,3 @@
-import { Icon } from "@cloudroom/shared-ui/icon";
 import { ResourceInstallControl } from "@cloudroom/shared-ui/resource-list";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import {
@@ -6,17 +5,14 @@ import {
   type AddPluginInitial,
 } from "./AddPluginDialog";
 import { usePluginEnabledToggle } from "./InstalledPluginsTab";
-import {
-  OFFICIAL_MARKETPLACE,
-  type PluginListRow,
-} from "./plugin-browse-discovery";
+import type { PluginListRow } from "./plugin-browse-discovery";
 
 import type { OpenPlugin } from "./BrowsePluginsTab";
 type Actions = {
   onInstall: (initial: AddPluginInitial) => void;
   onOpenPlugin: OpenPlugin;
 };
-type Glyph = "cloud" | "snippets" | "merge" | "target";
+type Glyph = "cloud" | "snippets" | "team" | "target";
 
 /* The cards look like two-ink prints on cream paper (David's pick, 2026-11-26, docs/scopes/plugins.md). The paper
  * and inks are fixed colors on purpose: a print keeps its colors in every app theme. Text, toggles and the Install
@@ -59,12 +55,13 @@ const DIRECTOR_ORBIT_GRADIENT =
   "conic-gradient(from var(--director-orbit-angle), transparent 0deg, transparent 240deg, rgba(167,139,250,0.4) 295deg, #8b5cf6 324deg, #a78bfa 342deg, #f5f3ff 356deg, transparent 360deg)";
 
 /** The optional plugins we build ourselves, shown as cards on top of the Plugins page. `inks` are the first and second
- *  ink of the card's picture. */
+ *  ink of the card's picture; `label` replaces its N° number. */
 const OURS: {
   id: string;
   text: string;
   glyph: Glyph;
   inks: [string, string];
+  label?: string;
 }[] = [
   {
     id: "director",
@@ -84,11 +81,13 @@ const OURS: {
     glyph: "cloud",
     inks: [BLUE, PINK],
   },
+  // Replaces RepoSync, to show Cloudroom works for teams (David's pick, 2026-12-05).
   {
-    id: "repo-sync",
-    text: "Cloud work lands on main.",
-    glyph: "merge",
-    inks: [PINK, TEAL],
+    id: "organization",
+    text: "Bring your teammates in.",
+    glyph: "team",
+    inks: [BLUE, YELLOW],
+    label: "TEAM PLAN",
   },
 ];
 
@@ -137,17 +136,24 @@ function Drawing({
           <path d="M33 66L64 10M67 66L36 10" {...line} strokeWidth={9} />
         </>
       );
-    case "merge":
+    case "team":
+      // An avatar pile: two people and a "+" seat.
       return (
         <>
-          <path
-            d="M30 26V74M70 32C70 56 30 46 30 66"
-            {...line}
-            strokeWidth={10}
-          />
-          <circle cx={30} cy={18} r={8} {...shape} />
-          <circle cx={30} cy={82} r={8} {...shape} />
-          <circle cx={70} cy={24} r={8} {...shape} />
+          {[18, 44].map((cx) => (
+            <g key={cx}>
+              <circle cx={cx} cy={60} r={17} fill={ink} stroke={knockout} strokeWidth={5} />
+              <circle cx={cx} cy={55} r={5.5} fill={knockout} />
+              <path
+                d={`M${cx - 10} 71Q${cx} 60 ${cx + 10} 71`}
+                {...line}
+                stroke={knockout}
+                strokeWidth={5}
+              />
+            </g>
+          ))}
+          <circle cx={70} cy={60} r={17} fill={ink} stroke={knockout} strokeWidth={5} />
+          <path d="M70 51V69M61 60H79" {...line} stroke={knockout} strokeWidth={5.5} />
         </>
       );
     case "target":
@@ -188,15 +194,17 @@ const INK_BLOOM_CSS = `@property --bloom {
 const PAPER_GRAIN = `url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.95' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 0.2  0 0 0 0 0.15  0 0 0 0 0.1  0 0 0 0.5 0'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>")`;
 
 /** The print behind a card's text: halftone dots in the second ink, the drawing in both inks with the second pass a
- *  little off register (multiply makes the overlap the dark third tone), its number, and paper grain on top. */
+ *  little off register (multiply makes the overlap the dark third tone), its number or label, and paper grain on top. */
 function Print({
   glyph,
   inks: [first, second],
   number,
+  label,
 }: {
   glyph: Glyph;
   inks: [string, string];
   number: number;
+  label?: string;
 }) {
   return (
     <div aria-hidden className="pointer-events-none absolute inset-0">
@@ -228,7 +236,7 @@ function Print({
         className="absolute right-3 top-3 font-mono text-[9px] font-bold tracking-[0.18em]"
         style={{ color: first }}
       >
-        N°{String(number).padStart(2, "0")}
+        {label ?? `N°${String(number).padStart(2, "0")}`}
       </span>
       <div
         className="absolute inset-0 opacity-70 mix-blend-multiply"
@@ -276,44 +284,30 @@ function Control({
   );
 }
 
-/** "Featured": a card per plugin of ours that this app knows. A card opens the plugin's details; its control
- *  installs it or turns it on. Null when none is known (an unreachable catalog and none installed). */
+/** The plugins with a card, so the list under the cards can leave them out. */
+export const FEATURED_PLUGIN_IDS: ReadonlySet<string> = new Set(
+  OURS.map((spec) => spec.id),
+);
+
+/** The cards on top of "Cloudroom plugins": one per featured plugin that this app knows. A card opens the plugin's
+ *  details; its control installs it or turns it on. Null when none is known. */
 export function PluginsFeatured({
   rows,
   onInstall,
   onOpenPlugin,
-  onSeeAll,
-}: { rows: readonly PluginListRow[]; onSeeAll: () => void } & Actions) {
+}: { rows: readonly PluginListRow[] } & Actions) {
   const ours = OURS.flatMap((spec, index) => {
     const row = rows.find((candidate) => candidate.pluginId === spec.id);
     return row ? [{ ...spec, row, number: index + 1 }] : [];
   });
   if (ours.length === 0) return null;
-  const official = rows.filter(
-    (row) => row.entry?.marketplace === OFFICIAL_MARKETPLACE,
-  ).length;
   const hasDirector = ours.some(({ row }) => row.pluginId === "director");
   return (
-    <section aria-label="Featured" className="@container">
+    <div className="@container">
       <style>{INK_BLOOM_CSS}</style>
       {hasDirector ? <style>{DIRECTOR_ORBIT_CSS}</style> : null}
-      <div className="flex items-center justify-between px-1 pb-2">
-        <h2 className="text-sm font-medium text-foreground">
-          Featured
-        </h2>
-        {official > ours.length ? (
-          <button
-            type="button"
-            onClick={onSeeAll}
-            className="flex items-center gap-0.5 rounded-sm text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            See all {official}
-            <Icon name="ChevronRight" className="size-3.5" aria-hidden />
-          </button>
-        ) : null}
-      </div>
       <div className="grid grid-cols-2 gap-2.5 @3xl:grid-cols-4">
-        {ours.map(({ row, text, glyph, inks, number }) => {
+        {ours.map(({ row, text, glyph, inks, number, label }) => {
           const isDirector = row.pluginId === "director";
           const card = (
             <div
@@ -326,7 +320,7 @@ export function PluginsFeatured({
               }`}
               style={{ background: PAPER }}
             >
-              <Print glyph={glyph} inks={inks} number={number} />
+              <Print glyph={glyph} inks={inks} number={number} label={label} />
               <button
                 type="button"
                 aria-label={`Open ${row.title} details`}
@@ -385,6 +379,6 @@ export function PluginsFeatured({
           );
         })}
       </div>
-    </section>
+    </div>
   );
 }

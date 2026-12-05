@@ -93,6 +93,7 @@ pub fn router(manager: Arc<Manager>, token: String) -> Router {
         .route("/v1/sessions/{id}/model", post(model))
         .route("/v1/sessions/{id}/steer", post(steer))
         .route("/v1/sessions/{id}/compact", post(compact))
+        .route("/v1/sessions/{id}/clear", post(clear))
         .route("/v1/sessions/{id}/goal", post(goal))
         .route("/v1/sessions/{id}/rewind", post(rewind))
         .route(
@@ -107,6 +108,7 @@ pub fn router(manager: Arc<Manager>, token: String) -> Router {
         .route("/v1/sessions/{id}/sleep", post(sleep))
         .route("/v1/sessions/{id}/detach", post(detach))
         .route("/v1/sessions/{id}/resume", post(resume))
+        .route("/v1/sessions/{id}/wake", post(wake_session))
         .route("/v1/sessions/{id}/close", post(close))
         .route("/v1/sessions/{id}/events", get(events))
         .route("/v1/sessions/{id}/stream", get(stream))
@@ -300,9 +302,22 @@ async fn pi_key(
 struct Drain {
     hold: bool,
 }
+/// `?archive=true`: the website archives the sandbox next. A query, since older Cores refuse unknown body fields.
+#[derive(Deserialize)]
+struct DrainQuery {
+    #[serde(default)]
+    archive: bool,
+}
 /// Sandbox hosts call this before stopping the machine (see session::sleep).
-async fn drain(State(manager): State<Arc<Manager>>, Json(input): Json<Drain>) -> Json<Value> {
+async fn drain(
+    State(manager): State<Arc<Manager>>,
+    Query(query): Query<DrainQuery>,
+    Json(input): Json<Drain>,
+) -> Json<Value> {
     let started = std::time::Instant::now();
+    if query.archive && input.hold {
+        manager.archive_unstarted();
+    }
     let mut answer = manager.drain(input.hold);
     // A report held until its child is quiet (#217) was just sent instead: once it is out, this same call drains, so
     // it never keeps the sandbox awake. Not out within a few seconds, it refuses the drain, as a due report does.
@@ -613,9 +628,9 @@ impl IntoResponse for session::Error {
             session::MOVING => "moving",
             session::SWITCHING => "switching",
             "service is draining" => "service_draining",
-            "this thread was asleep and is waking up; try again in a few seconds" => {
-                "session_waking"
-            }
+            // A Goal set while the agent starts (or waits for the setup script, #2628) is tried again, never lost.
+            "this thread was asleep and is waking up; try again in a few seconds"
+            | "the agent is starting; try again in a few seconds" => "session_waking",
             e if e.starts_with("model catalog unavailable") => "model_catalog_unavailable",
             e if e.starts_with("connect Codex before starting cloud work") => "codex_auth_required",
             "connect Claude Code before starting cloud work" => "claude_auth_required",
@@ -1006,6 +1021,16 @@ async fn sleep(
     key(&body.request_id)?;
     let receipt = manager.command(&id, body.request_id, "sleep", json!({}))?;
     Ok(accepted(&manager, &id, receipt))
+}
+
+async fn wake_session(
+    State(manager): State<Arc<Manager>>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<Value>)> {
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"waking": manager.wake_session(&id)?})),
+    ))
 }
 
 async fn detach(
@@ -1551,6 +1576,16 @@ async fn compact(
         ));
     }
     let receipt = manager.compact_then(&id, body.request_id, body.then.as_deref())?;
+    Ok(accepted(&manager, &id, receipt))
+}
+
+async fn clear(
+    State(manager): State<Arc<Manager>>,
+    Path(id): Path<String>,
+    Json(body): Json<RequestId>,
+) -> Result<impl IntoResponse> {
+    key(&body.request_id)?;
+    let receipt = manager.command(&id, body.request_id, "clear", json!({}))?;
     Ok(accepted(&manager, &id, receipt))
 }
 

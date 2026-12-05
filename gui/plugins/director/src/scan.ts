@@ -15,6 +15,10 @@ const CANDIDATE_LIMIT = 40;
 const DIGEST_CHAR_BUDGET = 22_000;
 const MESSAGE_CHAR_LIMIT = 280;
 const EVENT_BATCH_SIZE = 8;
+/** The website keeps at most 100 learnings per account (docs/database/20261126-210606-director-lessons.sql). */
+const MAX_SAVED_LESSONS = 100;
+/** One short line per saved learning, so all 100 fit in the scan prompt (8,300 characters at most). */
+const SAVED_WORDS_CHAR_LIMIT = 80;
 
 export const scanItemSchema = z.object({
   id: z.string().min(1).max(16),
@@ -53,7 +57,9 @@ const cleanMessage = (raw: string): string =>
     .replace(/\s+/g, " ")
     .trim();
 
-const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`);
+/** Cuts to `max` characters. Never leaves half an emoji: Cloud rejects a prompt with a lone surrogate. */
+const clip = (text: string, max: number) =>
+  text.length <= max ? text : `${text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…`;
 
 function extractUserMessages(events: readonly { type: string; data: Record<string, unknown> }[]): string[] {
   const out: string[] = [];
@@ -157,7 +163,7 @@ export function scanPrompt(
 ): string {
   const existing =
     options.existingLessons.length > 0
-      ? `\nAlready saved (skip duplicates):\n${options.existingLessons.slice(-20).map((l) => `- ${l.words}`).join("\n")}\n`
+      ? `\nAlready saved (skip duplicates):\n${options.existingLessons.slice(-MAX_SAVED_LESSONS).map((l) => `- ${clip(l.words.replace(/\s+/g, " ").trim(), SAVED_WORDS_CHAR_LIMIT)}`).join("\n")}\n`
       : "";
   const intro = options.firstOpen
     ? `Start your reply with 1 short plain-English sentence introducing yourself (you're their Director, you unblock stopped threads, and for the first ${options.goal ?? DEFAULT_GOAL} turns you ask before acting — and you just scanned ${digest.scannedThreads} recent threads so you don't start from zero).`

@@ -1651,6 +1651,85 @@ for line in sys.stdin:
         self.prompt("second", "again")
         self.wait(lambda: self.status()["receipts"]["second"]["state"] == "completed", "the fresh agent resumes")
 
+    def setup_agent(self, key):
+        # #2628: a new agent and its first prompt; returns that prompt's state and the text each turn got.
+        api, sid = self.service.request, "cr_" + key
+        api("POST", "/v1/sessions", {"request_id": key, "harness": "codex", "model": "fixture"}, 202)
+        api("POST", f"/v1/sessions/{sid}/prompts", {"request_id": key + "_first", "text": "hello"}, 202)
+        sent = lambda: self.service.session(sid)["receipts"][key + "_first"]["state"]
+        rollout = lambda: Path(self.service.session(sid)["native_path"]).read_text().splitlines()
+        return sent, lambda: [json.loads(line)["text"] for line in rollout() if '"fixture": "turn"' in line]
+
+    def test_a_sandboxs_first_agent_starts_once_its_setup_script_ran(self):
+        status = self.state / "setup-status"; status.write_text("running (try 1 of 3)\n")
+        self.start(); api = self.service.request
+        sent, turns = self.setup_agent("wait"); time.sleep(1.5)
+        # Not started, but its folder is there, and a Goal is tried again as while it wakes.
+        self.assertEqual((self.service.session("cr_wait")["state"], sent()), ("pending", "accepted"))
+        api("GET", "/v1/sessions/cr_wait/workspace")
+        self.assertEqual(api("POST", "/v1/sessions/cr_wait/goal", {"request_id": "goal", "objective": "x"}, 409)["code"], "session_waking")
+        # Reordering the follow-ups the app shows keeps the first prompt, which it hides, first.
+        for key in ["one", "two"]: api("POST", "/v1/sessions/cr_wait/prompts", {"request_id": key, "text": key}, 202)
+        api("POST", "/v1/sessions/cr_wait/reorder", {"request_id": "reorder", "order": ["two", "one"]}, 202)
+        self.assertEqual(self.service.session("cr_wait")["queue"], ["wait_first", "two", "one"])
+        # A side chat opened meanwhile starts at once, and the thread still waits.
+        api("POST", "/v1/sessions", {"request_id": "side", "harness": "codex", "fork": {"session": "cr_wait", "fresh": True}}, 202)
+        self.wait(lambda: self.service.session("cr_side")["state"] == "idle", "side chat at once")
+        self.assertEqual(self.service.session("cr_wait")["state"], "pending")
+        status.write_text("failed: exit code 1 (try 1 of 3; runs again on next wake)\n")
+        self.wait(lambda: self.service.session("cr_wait")["receipts"]["one"]["state"] == "completed", "prompts after setup")
+        [text, *rest] = turns()
+        self.assertEqual(rest, ["two", "one"])
+        self.assertIn("setup script failed: exit code 1 (try 1 of 3; runs again on next wake). Read", text)
+        # A later agent in this sandbox never waits.
+        status.write_text("running (try 2 of 3)\n"); sent, turns = self.setup_agent("later")
+        self.wait(lambda: sent() == "completed", "a later agent at once"); self.assertEqual(turns(), ["hello"])
+
+    def test_a_stop_or_close_ends_the_setup_wait_and_a_stop_its_first_prompt(self):
+        (self.state / "setup-status").write_text("running (try 1 of 3)\n")
+        self.start(); api = self.service.request
+        self.setup_agent("closed"); api("POST", "/v1/sessions/cr_closed/close", {"request_id": "close"}, 202)
+        self.wait(lambda: self.service.session("cr_closed")["state"] == "closed", "closed while waiting")
+        sent, turns = self.setup_agent("stopped"); time.sleep(1.5)
+        api("POST", "/v1/sessions/cr_stopped/prompts", {"request_id": "one", "text": "one"}, 202)
+        # The Stop ends the first prompt, as it ends a first turn; a second one while the agent starts ends nothing.
+        for key in ["stop", "stop2"]: api("POST", "/v1/sessions/cr_stopped/stop", {"request_id": key}, 202)
+        self.wait(lambda: self.service.session("cr_stopped")["state"] == "idle", "started by the Stop")
+        self.assertEqual((sent(), self.service.session("cr_stopped")["queue"]), ("interrupted", ["one"]))
+        self.assertTrue(api("POST", "/v1/drain", {"hold": True})["drained"]); api("POST", "/v1/drain", {"hold": False})
+        self.assertFalse([r for r in self.service.records("cr_closed") if r["kind"] == "harness"])
+        # The app's next message goes first, before the follow-up the Stop held, then the switch.
+        api("POST", "/v1/sessions/cr_stopped/prompts", {"request_id": "next", "text": "do Y instead"}, 202)
+        api("POST", "/v1/sessions/cr_stopped/reorder", {"request_id": "reorder", "order": ["next"]}, 202)
+        api("POST", "/v1/sessions/cr_stopped/resume", {"request_id": "resume"}, 202)
+        self.wait(lambda: self.service.session("cr_stopped")["receipts"]["one"]["state"] == "completed", "the next message")
+        [text, held] = turns()
+        self.assertTrue(text.endswith("do Y instead") and "You started before the user's setup script finished." in text, text)
+        self.assertEqual(held, "one")
+        api("POST", "/v1/sessions", {"request_id": "switched", "continue_from": "cr_stopped", "harness": "codex"}, 202)
+
+    def test_an_archive_during_the_setup_wait_ends_the_first_prompt_for_good(self):
+        status = self.state / "setup-status"; status.write_text("running (try 1 of 3)\n")
+        self.start(); sent, turns = self.setup_agent("archived"); time.sleep(1.5)
+        # The website archives the sandbox and stops it, waiting or not. Later messages stay, as when a turn is cut off.
+        self.service.request("POST", "/v1/sessions/cr_archived/prompts", {"request_id": "later", "text": "later"}, 202)
+        self.service.request("POST", "/v1/drain?archive=true", {"hold": True})
+        self.assertEqual((sent(), self.service.session("cr_archived")["queue"]), ("interrupted", ["later"]))
+        # Restored and woken, it never runs that first prompt (a plain restart does: the test below).
+        self.service.stop(); status.write_text("succeeded\n"); self.start()
+        self.service.request("POST", "/v1/sessions/cr_archived/prompts", {"request_id": "next", "text": "next"}, 202)
+        self.wait(lambda: self.service.session("cr_archived")["receipts"]["next"]["state"] == "completed", "a message after the restore")
+        self.assertEqual(turns(), ["later", "next"])
+
+    def test_the_setup_wait_outlasts_a_restart_until_10_minutes_after_the_script_began(self):
+        status = self.state / "setup-status"; status.write_text("running (try 1 of 3)\n")
+        self.start(); sent, turns = self.setup_agent("limit"); time.sleep(1.5)
+        # Restarted 4 s before its limit: the start waits again, never fails, then goes with a note.
+        self.service.stop(); began = time.time() - 596; os.utime(status, (began, began)); self.start(); time.sleep(1)
+        self.assertEqual(sent(), "accepted")
+        self.wait(lambda: sent() == "completed", "first prompt after the limit")
+        self.assertIn("You started before the user's setup script finished.", turns()[0])
+
     def test_repeated_crash_does_not_loop(self):
         self.seed(); self.start(); self.ready()
         self.prompt("first", "crash")

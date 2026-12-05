@@ -1501,6 +1501,106 @@ describe("PluginDetail runtime health", () => {
       expect(invalidate).toHaveBeenCalledWith({ queryKey: ["plugin-list"] });
     });
   });
+
+  it("scopes pending reload state to the plugin being reloaded", async () => {
+    let resolveReload: ((response: Response) => void) | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveReload = resolve;
+          }),
+      ),
+    );
+    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
+    const first: PluginListItem = {
+      ...GITHUB_PLUGIN,
+      id: "alpha",
+      status: "error",
+    };
+    const { rerender } = render(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetailBanners plugin={first} />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => {
+      expect(
+        screen
+          .getByRole("button", { name: "Reloading…" })
+          .hasAttribute("disabled"),
+      ).toBe(true);
+    });
+
+    const second: PluginListItem = {
+      ...GITHUB_PLUGIN,
+      id: "beta",
+      status: "error",
+    };
+    rerender(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetailBanners plugin={second} />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+    const betaReload = screen.getByRole("button", { name: "Reload" });
+    expect(betaReload.hasAttribute("disabled")).toBe(false);
+
+    resolveReload?.(
+      new Response(JSON.stringify({ ok: true, plugins: [] }), {
+        headers: { "content-type": "application/json" },
+      }),
+    );
+  });
+
+  it("normalizes padded needs-configuration detail and ignores whitespace-only detail", () => {
+    renderRuntimeStatus("needs-configuration", {
+      statusDetail: "  add an API key  ",
+      hasSettings: true,
+    });
+    expect(screen.getByRole("alert").textContent).toContain("Add an API key.");
+
+    cleanup();
+    renderRuntimeStatus("needs-configuration", {
+      statusDetail: "   ",
+      hasSettings: true,
+    });
+    expect(screen.getByRole("alert").textContent).toContain(
+      "Required settings are incomplete.",
+    );
+  });
+
+  it("shows Install date unavailable when a non-builtin plugin has no update management", () => {
+    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
+    render(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetail
+            plugin={{
+              ...GITHUB_PLUGIN,
+              source: "path:/plugins/local-only",
+              provenance: "builtin",
+            }}
+            pending={false}
+            openSourceDisabled
+            onEdit={() => {}}
+            onOpenSource={() => {}}
+            onDelete={() => {}}
+            catalogEntries={[]}
+            onOpenPlugin={() => undefined}
+          />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByText("Install date unavailable")).toBeTruthy();
+    expect(screen.queryByText("Loading…")).toBeNull();
+  });
 });
 
 describe("PluginDetail capability inventory", () => {
@@ -1802,6 +1902,183 @@ describe("PluginDetail capability inventory", () => {
     for (const label of ["Document", "Markdown", "::docs"]) {
       expect(screen.getByText(label)).toBeTruthy();
     }
+  });
+
+  it("lists all app-surface slot categories in order, ignores non-plus-menu labels, and resets expanded descriptions across plugins", () => {
+    const EmptySlot = () => null;
+    setPluginSlotRegistrations(
+      "surface-demo",
+      makePluginRegistrationSet({
+        appOverlays: [{ id: "overlay-one", component: EmptySlot }],
+        experimentalSidebarNavigations: [
+          { id: "alt-nav", title: "Alt nav", component: EmptySlot },
+        ],
+        sourceCodeRenderers: [
+          { id: "code-v", title: "Code viewer", component: EmptySlot },
+        ],
+        diffRenderers: [
+          { id: "diff-v", title: "Diff viewer", component: EmptySlot },
+        ],
+        newThreadPanelActions: [
+          { id: "new-panel", title: "New thread helper", component: EmptySlot },
+        ],
+        pendingInteractions: [{ id: "ask-card", component: EmptySlot }],
+        sidebarFooterActions: [
+          { id: "footer-act", title: "Quick act", icon: "Zap", run: () => {} },
+        ],
+        experimentalSidebarFooterItems: [
+          {
+            kind: "disclosure",
+            id: "footer-disc",
+            label: "Status drawer",
+            icon: "Info",
+            component: EmptySlot,
+            runtime: {
+              subscribe: () => () => {},
+              getSnapshot: () => ({ command: null, alert: null }),
+              acknowledgeCommand: () => {},
+            },
+          },
+        ],
+        messageActions: [{ id: "msg-act", title: "Quote", run: () => {} }],
+        projectActions: [
+          {
+            id: "proj-act",
+            title: "Sync repo",
+            icon: "RefreshCw",
+            component: EmptySlot,
+          },
+        ],
+        browserToolbarActions: [
+          { id: "browser-act", title: "Capture", component: EmptySlot },
+        ],
+        composerCustomizations: [
+          {
+            id: "comp",
+            actions: [
+              Object.assign(
+                { id: "custom-act", component: EmptySlot },
+                { label: 42 },
+              ),
+            ],
+            banners: [{ id: "warn-banner", component: EmptySlot }],
+            plusMenu: [
+              {
+                id: "insert-tpl",
+                label: "Insert template",
+                run: () => {},
+              },
+            ],
+            richText: {
+              effects: [
+                {
+                  id: "slash-effect",
+                  match: () => [],
+                  className: "text-accent",
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    );
+
+    const longDetail = "Detailed capability explanation ".repeat(10).trim();
+    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
+    const firstPlugin: PluginListItem = {
+      ...GITHUB_PLUGIN,
+      id: "surface-demo",
+      name: "Surface demo",
+      capabilities: [
+        {
+          kind: "agent-tool",
+          id: "shared",
+          label: "shared",
+          detail: longDetail,
+        },
+      ],
+    };
+    const { rerender } = render(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetail
+            plugin={firstPlugin}
+            pending={false}
+            openSourceDisabled
+            onEdit={() => {}}
+            onOpenSource={() => {}}
+            onDelete={() => {}}
+            catalogEntries={[]}
+            onOpenPlugin={() => undefined}
+          />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+
+    for (const text of [
+      "overlay-one",
+      "Renders app-wide floating interface content.",
+      "Alt nav",
+      "Can replace the sidebar navigation controls; configured in Appearance.",
+      "Code viewer",
+      "Replaces how source code is displayed everywhere in the app.",
+      "Diff viewer",
+      "Replaces how diffs are displayed everywhere in the app.",
+      "New thread helper",
+      "Adds an action that opens a panel beside the New thread screen.",
+      "ask-card",
+      "Renders a custom interaction inside a thread.",
+      "Quick act",
+      "Adds an action to the app sidebar footer.",
+      "Status drawer",
+      "Adds content revealed from the app sidebar footer.",
+      "Quote",
+      "Adds an action to messages in threads.",
+      "Sync repo",
+      "Adds an action to project menus.",
+      "Capture",
+      "Adds an action to Browser tab toolbars.",
+      "custom-act",
+      "Adds an action beside the thread composer.",
+      "warn-banner",
+      "Shows information above the thread composer.",
+      "Insert template",
+      "Adds an item to the composer\u2019s add menu.",
+      "slash-effect",
+      "Adds rich-text behavior while composing a message.",
+    ]) {
+      expect(screen.getByText(text)).toBeTruthy();
+    }
+    expect(
+      screen.getByRole("link", { name: "Alt nav" }).getAttribute("href"),
+    ).toBe("/settings/appearance");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show full description" }),
+    );
+    expect(screen.getByRole("button", { name: "Show less" })).toBeTruthy();
+
+    rerender(
+      <MemoryRouter>
+        <QueryClientWrapper>
+          <PluginDetail
+            plugin={{ ...firstPlugin, id: "other-plugin", name: "Other" }}
+            pending={false}
+            openSourceDisabled
+            onEdit={() => {}}
+            onOpenSource={() => {}}
+            onDelete={() => {}}
+            catalogEntries={[]}
+            onOpenPlugin={() => undefined}
+          />
+        </QueryClientWrapper>
+      </MemoryRouter>,
+    );
+
+    const toggleAfterSwitch = screen.getByRole("button", {
+      name: "Show full description",
+    });
+    expect(toggleAfterSwitch.getAttribute("aria-expanded")).toBe("false");
   });
 });
 

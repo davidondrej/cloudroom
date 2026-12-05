@@ -1,216 +1,142 @@
 import { matchPath } from "react-router";
 import {
-  getPluginsRoutePath,
-  getRegistrySkillsRoutePath,
-  getSkillsRoutePath,
-  PLUGIN_DETAIL_ROUTE_PATH,
-  REGISTRY_SKILLS_ROUTE_PATH,
-  REGISTRY_SKILL_DETAIL_ROUTE_PATH,
-  SKILL_DETAIL_ROUTE_PATH,
-  SETTINGS_PLUGINS_ROUTE_PATH,
   AUTOMATIONS_BROWSE_ROUTE_PATH,
   AUTOMATIONS_ROUTE_PATH,
   AUTOMATION_DETAIL_ROUTE_PATH,
   AUTOMATION_EDIT_ROUTE_PATH,
+  PLUGIN_DETAIL_ROUTE_PATH,
+  REGISTRY_SKILLS_ROUTE_PATH,
+  REGISTRY_SKILL_DETAIL_ROUTE_PATH,
+  SETTINGS_PLUGINS_ROUTE_PATH,
+  SKILL_DETAIL_ROUTE_PATH,
+  getPluginsRoutePath,
+  getRegistrySkillsRoutePath,
+  getSkillsRoutePath,
   isPluginsRoutePath,
   isSkillsRoutePath,
 } from "@/lib/route-paths";
 
-export type ToolsSectionId = "skills" | "plugins";
-
 export const TOOLS_PAGE_BAND_CLASSES = "mx-auto w-full max-w-5xl px-4 md:px-5";
 
-interface ToolsSectionDefinition {
-  id: ToolsSectionId;
-  label: string;
-  to: string;
-}
-
-const TOOLS_SECTIONS = {
-  skills: {
-    id: "skills",
-    label: "Skills",
-    to: getSkillsRoutePath(),
-  },
-  plugins: {
-    id: "plugins",
-    label: "Plugins",
-    to: getPluginsRoutePath(),
-  },
-} satisfies Record<ToolsSectionId, ToolsSectionDefinition>;
-
-const TOOLS_OWNED_COLLECTION_LABEL = {
-  skills: "My skills",
-  plugins: "Installed",
-} as const satisfies Record<ToolsSectionId, string>;
-
-const TOOLS_OWNED_COLLECTION_VIEW = {
-  skills: "library",
-  plugins: "installed",
-} as const satisfies Record<ToolsSectionId, string>;
-
-export function getToolsOwnedCollectionRoutePath(id: ToolsSectionId): string {
-  return id === "plugins"
-    ? SETTINGS_PLUGINS_ROUTE_PATH
-    : `${TOOLS_SECTIONS[id].to}?view=${TOOLS_OWNED_COLLECTION_VIEW[id]}`;
-}
-
-interface ToolsBreadcrumbSegment {
+interface Breadcrumb {
   label: string;
   to?: string;
 }
 
-function resolvePluginCreateBreadcrumbs(
-  pathname: string,
-  search: string,
-): ToolsBreadcrumbSegment[] | null {
-  if (
-    pathname !== TOOLS_SECTIONS.plugins.to ||
-    new URLSearchParams(search).get("view") !== "create"
-  ) {
-    return null;
+type WorkspaceHeaderMeta =
+  | { kind: "section-title"; title: string }
+  | { kind: "breadcrumbs"; breadcrumbs: Breadcrumb[] };
+
+const PLUGINS_ROOT = getPluginsRoutePath();
+const SKILLS_ROOT = getSkillsRoutePath();
+const SKILLS_LIBRARY_PATH = `${SKILLS_ROOT}?view=library`;
+
+const LOOP_INDEX_PATHS = new Set<string>([
+  AUTOMATIONS_ROUTE_PATH,
+  AUTOMATIONS_BROWSE_ROUTE_PATH,
+  `${AUTOMATIONS_ROUTE_PATH}/review`,
+]);
+
+function leafLabelFromParam(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  let text = raw;
+  try {
+    text = decodeURIComponent(raw);
+  } catch {
+    // Keep raw segment if percent-encoding is invalid.
   }
-  return [
-    { label: "Plugins", to: getPluginsRoutePath() },
-    { label: "Create a plugin" },
-  ];
+  return text.split("/").filter(Boolean).at(-1) ?? fallback;
+}
+
+export function getToolsOwnedCollectionRoutePath(
+  id: "skills" | "plugins",
+): string {
+  return id === "plugins" ? SETTINGS_PLUGINS_ROUTE_PATH : SKILLS_LIBRARY_PATH;
 }
 
 export function resolveAutomationBreadcrumbs(
   pathname: string,
   resourceLabel?: string | null,
-): ToolsBreadcrumbSegment[] | null {
-  if (
-    pathname === AUTOMATIONS_ROUTE_PATH ||
-    pathname === AUTOMATIONS_BROWSE_ROUTE_PATH ||
-    pathname === `${AUTOMATIONS_ROUTE_PATH}/review`
-  ) {
-    return [{ label: "Loops" }];
-  }
-  for (const pattern of [
-    AUTOMATION_DETAIL_ROUTE_PATH,
-    AUTOMATION_EDIT_ROUTE_PATH,
-  ]) {
-    const match = matchPath(pattern, pathname);
-    if (!match) continue;
-    return [
-      { label: "Loops", to: AUTOMATIONS_ROUTE_PATH },
-      {
-        label:
-          resourceLabel ??
-          routeResourceLabel(match.params.automationId, "Loop"),
-      },
-    ];
-  }
-  return null;
+): Breadcrumb[] | null {
+  if (LOOP_INDEX_PATHS.has(pathname)) return [{ label: "Loops" }];
+  const match =
+    matchPath(AUTOMATION_DETAIL_ROUTE_PATH, pathname) ??
+    matchPath(AUTOMATION_EDIT_ROUTE_PATH, pathname);
+  if (!match) return null;
+  return [
+    { label: "Loops", to: AUTOMATIONS_ROUTE_PATH },
+    {
+      label:
+        resourceLabel ?? leafLabelFromParam(match.params.automationId, "Loop"),
+    },
+  ];
 }
-
-function belongsToRoute(pathname: string, route: string): boolean {
-  return pathname === route || pathname.startsWith(`${route}/`);
-}
-
-export function resolveToolsSection(pathname: string): ToolsSectionId {
-  if (belongsToRoute(pathname, TOOLS_SECTIONS.plugins.to)) return "plugins";
-  return "skills";
-}
-
-function routeResourceLabel(value: string | undefined, fallback: string) {
-  if (!value) return fallback;
-  let decoded = value;
-  try {
-    decoded = decodeURIComponent(value);
-  } catch {}
-  const segments = decoded.split("/").filter(Boolean);
-  return segments.at(-1) ?? fallback;
-}
-
-function sectionCrumb(id: ToolsSectionId): ToolsBreadcrumbSegment {
-  const section = TOOLS_SECTIONS[id];
-  return { label: section.label, to: section.to };
-}
-
-function collectionCrumb(
-  id: ToolsSectionId,
-  label: string = TOOLS_OWNED_COLLECTION_LABEL[id],
-  to = getToolsOwnedCollectionRoutePath(id),
-): ToolsBreadcrumbSegment {
-  return { label, to };
-}
-
-const DETAIL_ROUTES = [
-  {
-    pattern: REGISTRY_SKILL_DETAIL_ROUTE_PATH,
-    section: "skills",
-    collection: collectionCrumb(
-      "skills",
-      "Browse",
-      getRegistrySkillsRoutePath(),
-    ),
-    param: "registrySkillId",
-    fallback: "Skill",
-  },
-  {
-    pattern: SKILL_DETAIL_ROUTE_PATH,
-    section: "skills",
-    collection: collectionCrumb("skills"),
-    param: "skillId",
-    fallback: "Skill",
-  },
-  {
-    pattern: PLUGIN_DETAIL_ROUTE_PATH,
-    section: "plugins",
-    collection: collectionCrumb("plugins"),
-    param: "pluginId",
-    fallback: "Plugin",
-  },
-] as const;
 
 export function resolveToolsBreadcrumbs(
   pathname: string,
   search = "",
   resourceLabel?: string | null,
-): ToolsBreadcrumbSegment[] | null {
+): Breadcrumb[] | null {
   const view = new URLSearchParams(search).get("view");
-  const pluginCreateBreadcrumbs = resolvePluginCreateBreadcrumbs(
-    pathname,
-    search,
-  );
-  if (pluginCreateBreadcrumbs !== null) {
-    return pluginCreateBreadcrumbs;
+
+  if (pathname === PLUGINS_ROOT) {
+    const tab =
+      view === "create"
+        ? "Create a plugin"
+        : view === "installed"
+          ? "Installed"
+          : "Browse";
+    return [{ label: "Plugins", to: PLUGINS_ROOT }, { label: tab }];
+  }
+  if (pathname === SKILLS_ROOT) {
+    return [
+      { label: "Skills", to: SKILLS_ROOT },
+      { label: view === "library" ? "My skills" : "Browse" },
+    ];
   }
   if (pathname === REGISTRY_SKILLS_ROUTE_PATH) {
-    return [sectionCrumb("skills"), { label: "Browse" }];
+    return [{ label: "Skills", to: SKILLS_ROOT }, { label: "Browse" }];
   }
 
-  for (const section of [TOOLS_SECTIONS.plugins, TOOLS_SECTIONS.skills]) {
-    if (pathname === section.to) {
-      return [
-        sectionCrumb(section.id),
-        {
-          label:
-            view === TOOLS_OWNED_COLLECTION_VIEW[section.id]
-              ? TOOLS_OWNED_COLLECTION_LABEL[section.id]
-              : "Browse",
-        },
-      ];
-    }
-  }
-
-  for (const detail of DETAIL_ROUTES) {
-    const match = matchPath(detail.pattern, pathname);
-    if (!match) continue;
-    const collection =
-      detail.section === "plugins" &&
-      view !== TOOLS_OWNED_COLLECTION_VIEW.plugins
-        ? collectionCrumb("plugins", "Browse", getPluginsRoutePath())
-        : detail.collection;
+  const registryMatch = matchPath(REGISTRY_SKILL_DETAIL_ROUTE_PATH, pathname);
+  if (registryMatch) {
     return [
-      sectionCrumb(detail.section),
-      collection,
+      { label: "Skills", to: SKILLS_ROOT },
+      { label: "Browse", to: getRegistrySkillsRoutePath() },
       {
         label:
           resourceLabel ??
-          routeResourceLabel(match.params[detail.param], detail.fallback),
+          leafLabelFromParam(registryMatch.params.registrySkillId, "Skill"),
+      },
+    ];
+  }
+
+  const skillMatch = matchPath(SKILL_DETAIL_ROUTE_PATH, pathname);
+  if (skillMatch) {
+    return [
+      { label: "Skills", to: SKILLS_ROOT },
+      { label: "My skills", to: SKILLS_LIBRARY_PATH },
+      {
+        label:
+          resourceLabel ??
+          leafLabelFromParam(skillMatch.params.skillId, "Skill"),
+      },
+    ];
+  }
+
+  const pluginMatch = matchPath(PLUGIN_DETAIL_ROUTE_PATH, pathname);
+  if (pluginMatch) {
+    const parent: Breadcrumb =
+      view === "installed"
+        ? { label: "Installed", to: SETTINGS_PLUGINS_ROUTE_PATH }
+        : { label: "Browse", to: PLUGINS_ROOT };
+    return [
+      { label: "Plugins", to: PLUGINS_ROOT },
+      parent,
+      {
+        label:
+          resourceLabel ??
+          leafLabelFromParam(pluginMatch.params.pluginId, "Plugin"),
       },
     ];
   }
@@ -218,28 +144,30 @@ export function resolveToolsBreadcrumbs(
   return null;
 }
 
-type ResourceWorkspaceHeaderMeta =
-  | { kind: "section-title"; title: string }
-  | { kind: "breadcrumbs"; breadcrumbs: ToolsBreadcrumbSegment[] };
-
 export function resolvePluginsWorkspaceHeaderMeta(
   pathname: string,
   search = "",
-): ResourceWorkspaceHeaderMeta | null {
+): WorkspaceHeaderMeta | null {
   if (!isPluginsRoutePath(pathname)) return null;
-  const pluginCreateBreadcrumbs = resolvePluginCreateBreadcrumbs(
-    pathname,
-    search,
-  );
-  if (pluginCreateBreadcrumbs !== null) {
-    return { kind: "breadcrumbs", breadcrumbs: pluginCreateBreadcrumbs };
+  if (
+    pathname === PLUGINS_ROOT &&
+    new URLSearchParams(search).get("view") === "create"
+  ) {
+    return {
+      kind: "breadcrumbs",
+      breadcrumbs: [
+        { label: "Plugins", to: PLUGINS_ROOT },
+        { label: "Create a plugin" },
+      ],
+    };
   }
   return { kind: "section-title", title: "Plugins" };
 }
 
 export function resolveSkillsWorkspaceHeaderMeta(
   pathname: string,
-): ResourceWorkspaceHeaderMeta | null {
-  if (!isSkillsRoutePath(pathname)) return null;
-  return { kind: "section-title", title: "Skills" };
+): WorkspaceHeaderMeta | null {
+  return isSkillsRoutePath(pathname)
+    ? { kind: "section-title", title: "Skills" }
+    : null;
 }

@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 188
+
+Clear Cloud chats in place (2026-12-05)
+
+### Changes
+
+- Type /clear in a Cloud thread to start a fresh session in place, with any agent.
+- Clicking a Cloud thread starts waking it right away, with live restore progress if it takes a moment.
+- Switching agents mid-thread is faster, shows a loader, and no longer makes the sidebar or chat jump.
+- Loop templates get colored category chips, and Encryption watch and Post-quantum audit now lead the list.
+- Security fixes.
+
 ## 187
 
 Sign back in from the chat (2026-12-04)
@@ -16,7 +28,7 @@ Sign back in from the chat (2026-12-04)
 
 ## 186
 
-Clear Antigravity error cards (2026-12-04)
+Smarter Antigravity, sortable agents (2026-12-04)
 
 ### Changes
 

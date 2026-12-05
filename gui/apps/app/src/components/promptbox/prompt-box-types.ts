@@ -16,6 +16,7 @@ import { appToast } from "@/components/ui/app-toast";
 import type { ComposerView } from "@cloudroom/plugin-sdk";
 import type { ComponentType, ReactNode, Ref } from "react";
 import type { VoiceUnsupportedReason } from "@/hooks/voice-input-support";
+import type { FeatureUsageExecution } from "@/lib/feature-usage";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
 import type { ComposerEditorLayout } from "./ComposerEditorSlot";
 import type { PromptMentionLinkResolver } from "./editor/prompt-mention-link";
@@ -218,6 +219,7 @@ export interface PromptBoxProps {
   voice?: PromptVoiceConfig;
   promptBoxRef?: Ref<PromptBoxHandle>;
   focusEndKey?: string | number;
+  telemetryExecution?: FeatureUsageExecution;
 }
 
 /** The `/fast` and `/ultrafast` commands, for providers that have those tiers. */

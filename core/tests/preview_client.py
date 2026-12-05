@@ -171,15 +171,24 @@ class Json(BaseHTTPRequestHandler):
 
 
 class ControlTests(unittest.TestCase):
-    def test_control_requests_reach_the_website_and_core(self):
-        # Every website and core call goes through control(); nothing else in the helper may take its name.
+    def control_url(self):
         server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Json)
         threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
         self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
-        url = f'http://127.0.0.1:{server.server_address[1]}/api/desktop/sandboxes'
+        return f'http://127.0.0.1:{server.server_address[1]}'
+
+    def test_control_requests_reach_the_website_and_core(self):
+        # Every website and core call goes through control(); nothing else in the helper may take its name.
+        url = self.control_url() + '/api/desktop/sandboxes'
         self.assertEqual(preview.control(url, {'action': 'awake'}, 'POST', {}), {'echo': {'action': 'awake'}})
         with self.assertRaises(OSError):  # A cut-off answer is a network failure, retried (#2059).
             preview.control(url, {'cut': True}, 'POST', {})
+
+    def test_deep_json_is_a_bad_response_not_a_helper_crash(self):
+        # Deeply nested JSON (fuzzed: 993 arrays) raises RecursionError, not ValueError; how deep depends on the stack.
+        fake = mock.Mock(dumps=json.dumps, loads=mock.Mock(side_effect=RecursionError))
+        with mock.patch.object(preview, 'json', fake), self.assertRaisesRegex(ValueError, 'too deeply nested'):
+            preview.control(self.control_url() + '/api/desktop/sandboxes', {'action': 'awake'}, 'POST', {})
 
     def test_malformed_sandbox_entries_do_not_crash_the_helper(self):
         account = str(uuid.uuid4())

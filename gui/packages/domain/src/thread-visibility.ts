@@ -5,6 +5,7 @@ export const threadVisibilitySchema = z.enum(threadVisibilityValues);
 export type ThreadVisibility = z.infer<typeof threadVisibilitySchema>;
 
 export const DIRECTOR_PLUGIN_ID = "director";
+export const SIDE_CHAT_PLUGIN_ID = "side-chat";
 
 /** Hidden threads that stay taggable in `@` mentions like any normal thread. */
 export function isMentionableHiddenThread(thread: {

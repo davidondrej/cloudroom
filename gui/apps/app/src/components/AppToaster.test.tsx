@@ -9,7 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { toast } from "sonner";
+import { toast } from "@cloudroom/shared-ui/lib/sonner";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { AppToaster } from "./AppToaster";
 import { ArchivedThreadToastDescription } from "./thread/ArchivedThreadToastDescription";

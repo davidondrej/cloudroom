@@ -3,6 +3,7 @@ import type { PermissionMode } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { LIST_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { recordFeatureUse, type FeatureUsageExecution } from "@/lib/feature-usage";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { OptionPicker, type PickerOption } from "./OptionPicker";
 
@@ -58,6 +59,7 @@ export interface PermissionModePickerProps {
   disabled?: boolean;
   showChevronWhenDisabled?: boolean;
   showWhenSingleOption?: boolean;
+  telemetryExecution?: FeatureUsageExecution;
 }
 
 export function PermissionModePicker({
@@ -74,6 +76,7 @@ export function PermissionModePicker({
   disabled,
   showChevronWhenDisabled,
   showWhenSingleOption = false,
+  telemetryExecution = "app",
 }: PermissionModePickerProps) {
   const compactOptions = useMemo(
     () => addPermissionModePresentation(options),
@@ -91,7 +94,10 @@ export function PermissionModePicker({
       label="Permission mode"
       value={value}
       options={compactOptions}
-      onChange={onChange}
+      onChange={(next) => {
+        if (next !== value) recordFeatureUse("permission_switch", telemetryExecution);
+        onChange(next);
+      }}
       className={cn(LIST_HOVER_TRANSITION, className)}
       caretClassName="text-subtle-foreground/75"
       contentClassName="w-64 p-1.5"

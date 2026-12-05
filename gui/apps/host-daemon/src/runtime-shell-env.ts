@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
-import { existsSync, constants as fsConstants } from "node:fs";
+import { existsSync, constants as fsConstants, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
-import { basename, delimiter, resolve, win32 } from "node:path";
+import { basename, delimiter, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentRuntimeOptions } from "@cloudroom/agent-runtime";
 import { assignIfDefined } from "@cloudroom/config/objects";
 import {
   bundledWindowsPython,
+  findCliOnPath,
   resolvePortableCommand,
 } from "@cloudroom/process-utils";
 
@@ -667,6 +668,97 @@ export function createUserShellEnvResolver(
     );
     if (shellEnv !== null) previousEnv = shellEnv;
     return shellEnv;
+  };
+}
+
+/** Git's version on a login shell's PATH, or null with no usable Git. Throws when Git can't be asked. */
+async function loginShellGitVersion(
+  path: string,
+  spawnUserShellEnv: SpawnUserShellEnv,
+  platform: NodeJS.Platform,
+): Promise<string | null> {
+  const run = async (command: string, args: string[]) => {
+    const result = await spawnUserShellEnv({
+      command,
+      args,
+      env: { ...process.env, PATH: path },
+      timeoutMs: USER_SHELL_ENV_TIMEOUT_MS,
+    });
+    if (result.error !== undefined || result.signal !== null)
+      throw result.error ?? new Error(`${command} was killed`);
+    return result.status === 0 ? result.stdout.trim() : null;
+  };
+  let git = findCliOnPath("git", { PATH: path });
+  if (git === null) return null;
+  // macOS's /usr/bin/git is a stub that asks to install the developer tools when
+  // they're missing, so run the real one or none.
+  if (platform === "darwin" && realpathSync(git) === "/usr/bin/git") {
+    const developer = await run("xcode-select", ["-p"]);
+    git = developer ? join(developer, "usr", "bin", "git") : null;
+    if (git === null || !existsSync(git)) return null;
+  }
+  const version = await run(git, ["--version"]);
+  if (version === null) throw new Error(`${git} --version failed`);
+  return /^git version (\d+\.\d+\.\d+)/u.exec(version)?.[1] ?? null;
+}
+
+const STRIP_AI_CO_AUTHORS_HOOK = "hook.cloudroom-strip-ai-co-authors.command";
+
+/**
+ * Git older than 2.54 ignores `hook.<name>.command`, so "Remove AI co-authors"
+ * can't clean agents' commits there (#3480). Claude Code is told by its own
+ * setting instead, so only other agents get the notice: once per daemon run,
+ * with Git checked once per login-shell PATH. A failed check is retried.
+ */
+export function createOldGitNotice(
+  options: Pick<
+    ResolveUserShellEnvOptions,
+    "platform" | "spawnUserShellEnv"
+  > = {},
+) {
+  let checkedPath: string | undefined;
+  let oldVersion: string | null = null;
+  let shown = false;
+  return {
+    check: async (path: string | undefined): Promise<void> => {
+      if (!path || path === checkedPath) return;
+      checkedPath = path;
+      oldVersion = null;
+      try {
+        const version = await loginShellGitVersion(
+          path,
+          options.spawnUserShellEnv ?? defaultSpawnUserShellEnv,
+          options.platform ?? process.platform,
+        );
+        const [major = 0, minor = 0] = (version ?? "").split(".").map(Number);
+        if (
+          checkedPath === path &&
+          version &&
+          (major < 2 || (major === 2 && minor < 54))
+        )
+          oldVersion = version;
+      } catch {
+        if (checkedPath === path) checkedPath = undefined;
+      }
+    },
+    sessionWarning: (args: {
+      providerId: string;
+      env: Readonly<Record<string, string>>;
+    }): string | null => {
+      if (
+        shown ||
+        oldVersion === null ||
+        args.providerId === "claude-code" ||
+        !Object.entries(args.env).some(
+          ([name, value]) =>
+            name.startsWith("GIT_CONFIG_KEY_") &&
+            value === STRIP_AI_CO_AUTHORS_HOOK,
+        )
+      )
+        return null;
+      shown = true;
+      return `Remove AI co-authors needs Git 2.54 or newer, and this computer's Git is ${oldVersion}, so this agent's commits can keep AI Co-authored-by lines. Update Git (on a Mac: brew install git), or turn the setting off in Settings → Defaults.`;
+    },
   };
 }
 

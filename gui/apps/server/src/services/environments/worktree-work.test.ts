@@ -219,6 +219,133 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
       expect(git(repo, "status", "--porcelain")).toBe("");
     }));
 
+  it.skipIf(process.platform === "win32").each([
+    ["before staging", "add", false],
+    ["before the commit lands", "update-ref", true],
+  ])(
+    "never commits onto a branch the folder switched to %s (#3442)",
+    (_name, step, kept) =>
+      withRepo(async (base, repo) => {
+        const tree = path.join(base, "tree");
+        git(repo, "worktree", "add", "-q", "-b", "saved", tree);
+        git(repo, "branch", "feature");
+        writeFileSync(path.join(tree, "draft.txt"), "draft");
+        const tip = git(repo, "rev-parse", "saved");
+        // A `git` that switches the folder to `feature` right before `step`.
+        const bin = path.join(base, "bin");
+        mkdirSync(bin);
+        const run = `PATH='${process.env.PATH}' git`;
+        writeFileSync(
+          path.join(bin, "git"),
+          `#!/bin/sh\nfor a; do [ "$a" = ${step} ] && [ ! -e '${bin}/raced' ] && : > '${bin}/raced' && ${run} -C '${tree}' checkout -q feature; done\n${run} "$@"\n`,
+        );
+        chmodSync(path.join(bin, "git"), 0o755);
+        const PATH = process.env.PATH;
+        process.env.PATH = `${bin}${path.delimiter}${PATH}`;
+        try {
+          expect(
+            await saveWorktreeWork(
+              tree,
+              path.join(base, "notes"),
+              "cloudroom/saved-env",
+            ),
+          ).toBeNull();
+        } finally {
+          process.env.PATH = PATH;
+        }
+
+        expect(existsSync(path.join(bin, "raced"))).toBe(true);
+        expect(git(tree, "branch", "--show-current")).toBe("feature\n");
+        expect(git(repo, "rev-parse", "feature")).toBe(tip);
+        // A save that landed first keeps its work on its own branch.
+        expect(git(repo, "rev-parse", kept ? "saved~1" : "saved")).toBe(tip);
+        if (kept) expect(git(repo, "show", "saved:draft.txt")).toBe("draft");
+      }),
+  );
+
+  it("undoes a save only on its own branch (#3442)", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      const notes = path.join(base, "notes");
+      git(repo, "worktree", "add", "-q", "-b", "saved", tree);
+      writeFileSync(path.join(tree, "draft.txt"), "draft");
+      const branch = await saveWorktreeWork(tree, notes, "cloudroom/saved-env");
+      const save = git(repo, "rev-parse", "saved");
+      // Another checkout takes the folder, on a new branch from the save.
+      git(tree, "checkout", "-q", "-b", "feature");
+
+      await undoWorktreeSave(tree, notes, branch);
+
+      expect(git(repo, "rev-parse", "feature")).toBe(save);
+      expect(git(repo, "rev-parse", "saved")).toBe(save);
+      expect(git(tree, "status", "--porcelain")).toBe("");
+    }));
+
+  it("saves a resolved merge with both parents, and undoes it (#3442)", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      const notes = path.join(base, "notes");
+      git(repo, "worktree", "add", "-q", "-b", "saved", tree);
+      const tip = git(repo, "rev-parse", "saved");
+      writeFileSync(path.join(repo, "m.txt"), "merged");
+      git(repo, "add", "m.txt");
+      git(
+        repo,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "m",
+      );
+      const incoming = git(repo, "rev-parse", "HEAD");
+      git(tree, "merge", "-q", "--no-commit", "--no-ff", incoming.trim());
+      writeFileSync(path.join(tree, "draft.txt"), "draft");
+
+      expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env")).toBe(
+        "saved",
+      );
+      expect(git(repo, "rev-parse", "saved^1", "saved^2")).toBe(tip + incoming);
+      expect(() =>
+        git(tree, "rev-parse", "-q", "--verify", "MERGE_HEAD"),
+      ).toThrow();
+
+      await undoWorktreeSave(tree, notes, "saved");
+      expect(git(repo, "rev-parse", "saved")).toBe(tip);
+      expect(git(tree, "status", "--porcelain").split("\n").sort()).toEqual([
+        "",
+        "?? draft.txt",
+        "?? m.txt",
+      ]);
+    }));
+
+  it("reapplies a conflicted squash merge's autostash, not drops it (#3442)", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      const as = ["-c", "user.name=t", "-c", "user.email=t@t"];
+      git(repo, "worktree", "add", "-q", "-b", "saved", tree);
+      writeFileSync(path.join(repo, "f.txt"), "theirs");
+      git(repo, "add", "f.txt");
+      git(repo, ...as, "commit", "-qm", "theirs");
+      const incoming = git(repo, "rev-parse", "HEAD").trim();
+      writeFileSync(path.join(tree, "f.txt"), "ours");
+      git(tree, "add", "f.txt");
+      git(tree, ...as, "commit", "-qm", "ours");
+      const tip = git(repo, "rev-parse", "saved");
+      writeFileSync(path.join(tree, "draft.txt"), "draft");
+      git(tree, "add", "draft.txt");
+      const merge = ["-c", "merge.autoStash=true", "merge", "--squash"];
+      expect(() => git(tree, ...as, ...merge, incoming)).toThrow();
+      expect(existsSync(path.join(tree, "draft.txt"))).toBe(false);
+
+      expect(
+        await saveWorktreeWork(tree, path.join(base, "notes"), "cloudroom/x"),
+      ).toBeNull();
+      expect(git(repo, "rev-parse", "saved")).toBe(tip);
+      expect(readFileSync(path.join(tree, "draft.txt"), "utf8")).toBe("draft");
+    }));
+
   it.each([
     ["files the cut-off removal deleted", "room/task", "old", (tree: string) => rmSync(path.join(tree, "draft.txt"))],
     ["work made after the mark", null, "old", (tree: string) => writeFileSync(path.join(tree, "late.txt"), "late")],
@@ -494,7 +621,9 @@ describe("partial clones and sparse checkouts (#2189)", () => {
       );
       git(repo, "config", "remote.origin.uploadpack", launcher);
 
-      await expect(undoWorktreeSave(tree, notes)).rejects.toThrow();
+      await expect(
+        undoWorktreeSave(tree, notes, "room/task"),
+      ).rejects.toThrow();
       expect(existsSync(marker)).toBe(false);
       await expect(restoreWorktreeWork(tree, notes)).rejects.toThrow();
       expect(existsSync(marker)).toBe(false);

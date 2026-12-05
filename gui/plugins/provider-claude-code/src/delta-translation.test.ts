@@ -2171,4 +2171,27 @@ describe("claude network failure classification (delta path)", () => {
       }),
     ]);
   });
+
+  it("opens a turn on input acceptance and ignores recovered task-notification results until provider output arrives", () => {
+    const harness = createClaudeDeltaHarness();
+    const opened = harness.translator.acceptInput(THREAD_ID, "req_open_1", {
+      openTurn: true,
+    });
+    expect(opened.map((e) => e.kind)).toEqual(["turn.open", "input.accepted"]);
+
+    // A recovered background task-notification result before real provider output
+    // must not close the newly opened human turn.
+    const staleResult = harness.translate(
+      sdkMessage({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        num_turns: 0,
+        result: "",
+        origin: { kind: "task-notification" },
+      }),
+      { threadId: THREAD_ID },
+    );
+    expect(staleResult).toEqual([]);
+  });
 });

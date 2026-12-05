@@ -374,6 +374,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     }
     shutdownPromise = (async () => {
       // The last events get as long as shutdown takes, and at most 1.5 s.
+      telemetry.flushFeatureUsage();
       const sendEvents = () => Promise.race([telemetry.flush(), new Promise((resolve) => setTimeout(resolve, 1_500))]);
       let lastEvents = sendEvents();
       providerModelCatalogPrewarm.stop();

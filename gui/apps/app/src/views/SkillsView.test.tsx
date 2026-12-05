@@ -23,9 +23,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import { sdk } from "@/lib/sdk";
-import {
-  type RegistrySkill,
-} from "@/lib/skills-registry";
+import { type RegistrySkill } from "@/lib/skills-registry";
 import { SkillDetailView } from "../components/tools/SkillDetailView";
 import {
   RegistrySkillDetailView,
@@ -1005,7 +1003,9 @@ describe("SkillsLibrary registry detail lifecycle", () => {
           ),
         ).toBe(true);
       });
-      expect(await screen.findByLabelText("Useful skill is added")).toBeTruthy();
+      expect(
+        await screen.findByLabelText("Useful skill is added"),
+      ).toBeTruthy();
     },
   );
 
@@ -1538,6 +1538,62 @@ describe("RegistrySkillDetailView add action", () => {
     expect(
       screen.queryByRole("button", { name: "Add Useful skill to Cloudroom" }),
     ).toBeNull();
+  });
+
+  it("resets the selected file to SKILL.md when switching away and returning to a skill", () => {
+    const first = makeRegistrySkill({
+      id: "owner/repo/first",
+      skillId: "first",
+      name: "First",
+    });
+    const second = makeRegistrySkill({
+      id: "owner/repo/second",
+      skillId: "second",
+      name: "Second",
+    });
+    const firstDetail = {
+      id: first.id,
+      source: first.source,
+      skillId: first.skillId,
+      hash: null,
+      files: [
+        { path: "SKILL.md", contents: "# First main" },
+        { path: "reference.md", contents: "# First ref" },
+      ],
+    };
+    const secondDetail = {
+      id: second.id,
+      source: second.source,
+      skillId: second.skillId,
+      hash: null,
+      files: [
+        { path: "SKILL.md", contents: "# Second main" },
+        { path: "reference.md", contents: "# Second ref" },
+      ],
+    };
+    const renderProps = (skill: typeof first, detail: typeof firstDetail) => (
+      <RegistrySkillDetailView
+        skill={skill}
+        detail={detail}
+        localSkill={null}
+        localPath={null}
+        onRetry={() => {}}
+        onAdd={() => {}}
+        onEditLocalSkill={() => {}}
+      />
+    );
+    const view = renderDom(renderProps(first, firstDetail));
+
+    fireEvent.click(screen.getByRole("button", { name: "reference.md" }));
+    expect(screen.getByText("First ref")).toBeTruthy();
+
+    view.rerender(renderProps(second, secondDetail));
+    expect(screen.getByText("Second main")).toBeTruthy();
+    expect(screen.queryByText("Second ref")).toBeNull();
+
+    view.rerender(renderProps(first, firstDetail));
+    expect(screen.getByText("First main")).toBeTruthy();
+    expect(screen.queryByText("First ref")).toBeNull();
   });
 });
 

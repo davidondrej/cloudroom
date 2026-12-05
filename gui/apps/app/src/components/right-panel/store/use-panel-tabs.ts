@@ -14,6 +14,8 @@ import type {
   ThreadStorageFileTabState,
   WorkspaceFileTabState,
 } from "@cloudroom/client-core";
+import { cloudGitThreadId } from "@cloudroom/domain";
+import { panelFeatureKey, recordFeatureUse } from "@/lib/feature-usage";
 import { usePluginSlots } from "@/lib/plugin-slots";
 import { useFileOpenerPreferenceValue } from "@/lib/file-opener-preference";
 import {
@@ -541,19 +543,35 @@ export function useThreadFileTabs({
     (
       request: OpenSecondaryPanelTabRequest,
       options?: { viewer?: FileOpenerOverride },
-    ) =>
-      openWithMode(
+    ) => {
+      const key = panelFeatureKey(request.kind);
+      if (key) {
+        const execution = resolvedEnvId && cloudGitThreadId(resolvedEnvId) !== null ? "cloud_sandbox" : resolvedEnvId ? "local" : "app";
+        recordFeatureUse(key, execution);
+      }
+      return openWithMode(
         request,
         request.kind === "browser" ? "replace-new-tab" : "open",
         options?.viewer,
-      ),
-    [openWithMode],
+      );
+    },
+    [openWithMode, resolvedEnvId],
   );
 
   const activateTab = useCallback(
     (tabId: string) =>
-      updateState((cur) => activateSecondaryPanelTabInState(cur, tabId)),
-    [updateState],
+      updateState((cur) => {
+        if (cur.secondary.activeTabId !== tabId) {
+          const tab = cur.secondary.tabs.find((t) => t.id === tabId);
+          const key = tab ? panelFeatureKey(tab.kind) : null;
+          if (key) {
+            const execution = resolvedEnvId && cloudGitThreadId(resolvedEnvId) !== null ? "cloud_sandbox" : resolvedEnvId ? "local" : "app";
+            recordFeatureUse(key, execution);
+          }
+        }
+        return activateSecondaryPanelTabInState(cur, tabId);
+      }),
+    [resolvedEnvId, updateState],
   );
 
   const closeTab = useCallback(

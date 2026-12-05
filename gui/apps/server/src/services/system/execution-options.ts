@@ -237,6 +237,41 @@ export async function listSystemProviderInfosForHost(
     .map((registration) => registration.info);
 }
 
+/** Validation for one named provider only needs its host and registry info, not every installed plugin's health probe. */
+function resolveSingleProviderValidationPlan(
+  deps: LoggedWorkSessionDeps,
+  query: ListSystemProviderInfosRequest,
+): ResolveSystemProviderInfosPlanResult {
+  try {
+    const hostId = resolveSystemLookupHostId(deps, query);
+    requireConnectedHostSession(deps, hostId);
+    return {
+      hostId,
+      hostLookupError: null,
+      providersPromise: Promise.resolve(
+        includeRequestedRegisteredProvider(deps, [], query.providerId),
+      ),
+    };
+  } catch (error) {
+    if (!canOmitProviderDiscoveryForError(error)) {
+      throw error;
+    }
+    if (!isSuspendedHostUnavailableError(error)) {
+      deps.logger.warn(
+        expectedFallbackErrorLogFields(error),
+        "Failed to resolve host for provider discovery",
+      );
+    }
+    return {
+      hostId: null,
+      hostLookupError: error,
+      providersPromise: Promise.resolve(
+        includeRequestedRegisteredProvider(deps, [], query.providerId),
+      ),
+    };
+  }
+}
+
 function resolveSystemProviderInfosPlan(
   deps: LoggedWorkSessionDeps,
   query: ListSystemProviderInfosRequest = {},
@@ -479,8 +514,12 @@ async function resolveExecutionOptions(
     query.environmentId === undefined
       ? undefined
       : (requireEnvironment(deps.db, query.environmentId).path ?? undefined);
+  const skipInstalledProviderProbes =
+    access.kind === "validation" && query.providerId !== undefined;
   const { hostId, hostLookupError, providersPromise } =
-    resolveSystemProviderInfosPlan(deps, query);
+    skipInstalledProviderProbes
+      ? resolveSingleProviderValidationPlan(deps, query)
+      : resolveSystemProviderInfosPlan(deps, query);
   // A project's new thread lists where thread create checks its model (#1236).
   const cwd =
     environmentCwd ??

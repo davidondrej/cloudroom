@@ -71,7 +71,7 @@ import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggesti
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { readWrapped } from "../system/wrapped.js";
 import { forgetCloudAccountSwitch, noteCloudAccountSwitch } from "./account-switches.js";
-import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
+import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
 
 const SAFE_SETTINGS_SEARCH = /^(?=.{2,40}$)\p{L}+(?: \p{L}+){0,3}$/u;
 // A Cloud loop run's request (auto_<loop>_<due>), the website's name for the run that starts its thread.
@@ -391,6 +391,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       sentCloudChoices.add(key);
       deps.telemetry.capture({ name: "cloud_choice", properties: parsed.data });
     }
+    return context.json({ ok: true });
+  });
+  const featureUsageSchema = z.object({
+    execution: z.enum(FEATURE_USAGE_EXECUTIONS),
+    counts: z.partialRecord(z.enum(FEATURE_USAGE_KEYS), z.number().int().min(1).max(10_000)),
+  }).strict();
+  app.post("/api/v1/cloudroom/feature-usage", async (context) => {
+    const parsed = featureUsageSchema.safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, "invalid_feature_usage", "Invalid feature usage.");
+    deps.telemetry.recordFeatureUsage(parsed.data.execution, parsed.data.counts);
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/bug-reports", async (context) => {
@@ -1026,7 +1036,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   app.post("/api/v1/cloudroom/threads/:id/wake", async (context) => {
     const { reason } = await context.req.json<{ reason?: unknown }>().catch(() => ({ reason: undefined }));
-    void cloudroom(deps).wakeAhead(context.req.param("id"), reason === "view" ? "thread_view" : "thread_typing").catch(() => {});
+    void cloudroom(deps).wakeAhead(context.req.param("id"), reason === "typing" ? "thread_typing" : "thread_view", reason !== "hover").catch(() => {});
     return context.json({ ok: true }, 202);
   });
   app.post("/api/v1/cloudroom/preload", async (context) => {
@@ -1081,7 +1091,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (["/tabs", "/read", "/unread", "/pin", "/unpin", "/pin-order"].includes(path)) return next();
     if (context.req.method === "POST" && ["/archive-all", "/unarchive"].includes(path)) return next();
     if (context.req.method === "DELETE" && path === "") return next();
-    if (context.req.method === "POST" && ["/send", "/queued-messages", "/stop", "/compact", "/edit-message", "/move", "/host-files/exist"].includes(path)) return next();
+    if (context.req.method === "POST" && ["/send", "/queued-messages", "/stop", "/compact", "/context/clear", "/edit-message", "/move", "/host-files/exist"].includes(path)) return next();
     if (context.req.method === "PATCH" && /^\/queued-messages\/[^/]+(\/order)?$/.test(path)) return next();
     if (context.req.method === "DELETE" && /^\/queued-messages\/[^/]+$/.test(path)) return next();
     if (context.req.method === "POST" && /^\/interactions\/[^/]+\/(respond|cancel)$/.test(path)) return next();

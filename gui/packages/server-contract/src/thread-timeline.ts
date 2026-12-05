@@ -112,11 +112,20 @@ const timelineConversationRowBaseSchema = timelineRowBaseSchema.extend({
   attachments: timelineConversationAttachmentsSchema.nullable(),
 });
 
+export const timelineSenderThreadSchema = z.object({
+  projectId: z.string(),
+  title: z.string().nullable(),
+  pluginId: z.string().nullable(),
+  isSideChat: z.boolean(),
+});
+export type TimelineSenderThread = z.infer<typeof timelineSenderThreadSchema>;
+
 export const timelineUserConversationRowSchema =
   timelineConversationRowBaseSchema.extend({
     role: z.literal("user"),
     initiator: threadTurnInitiatorSchema,
     senderThreadId: z.string().nullable(),
+    sender: timelineSenderThreadSchema.optional(),
     systemMessageKind: systemMessageKindSchema,
     systemMessageSubject: systemMessageSubjectSchema.nullable(),
     turnRequest: timelineConversationTurnRequestSchema,

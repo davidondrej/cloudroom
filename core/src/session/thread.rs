@@ -671,7 +671,8 @@ async fn own_child(
             .and_then(|s| s.child_starts.get(&key).cloned())
     };
     let mut changed = m.subscribe();
-    if known().is_none() {
+    // A start refused only for now goes to the website again (#2908).
+    if known().is_none_or(|s| s.again) {
         let title = input.title.as_ref().map(|t| t.trim().to_owned());
         // With no effort given, the website picks medium or the parent's level; a Claude model without effort gets
         // none, and a level its own row lacks is refused before the website starts a sandbox (#1059).
@@ -2831,5 +2832,108 @@ mod tests {
             Err(TeleportArgError::Message(m)) if m.contains("teleport only itself")
         ));
         assert_eq!(missing_value(&["teleport", "--self", "--to"]), Some("--to"));
+    }
+
+    // #2908: a spawn refused for a Cloud cap isn't final: after the reset, the same request ID asks the website again and
+    // starts the child, also while the worker that refused it still finishes. A retry while that start is in flight
+    // joins it, and one after it started gets its ID.
+    #[tokio::test]
+    async fn a_capped_spawn_starts_on_a_same_id_retry_after_the_reset() {
+        use super::{SpawnBody, own_child, relay};
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::{sync::Arc, time::Duration};
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", site.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let child = move |Json(body): Json<serde_json::Value>| {
+            // Each try of the start of "n2908" is capped.
+            let n = match body["request_id"] == "r2908" {
+                true => seen.fetch_add(1, SeqCst),
+                false => 0,
+            };
+            async move {
+                if n == 0 {
+                    let capped = json!({"error":"You started 5 new Cloud threads in the last hour.","code":"cloud_thread_limit"});
+                    return (StatusCode::TOO_MANY_REQUESTS, Json(capped));
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                (StatusCode::OK, Json(json!({"id":"thr_kid","started":true})))
+            }
+        };
+        let routes = Router::new().route("/child", post(child));
+        tokio::spawn(async move { axum::serve(site, routes).await });
+        let dir = std::env::temp_dir().join(format!("cloudroom-2908-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: Some(url),
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let m = super::Manager::open(config).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        m.note("p2908", "receipt", start).unwrap();
+        m.watch_child_starts(&m.local.lock().unwrap());
+        let spawn = |key: &str| {
+            let input: SpawnBody = serde_json::from_value(json!({"prompt":"go"})).unwrap();
+            own_child(&m, "p2908", key.into(), None, input)
+        };
+        let refused = spawn("r2908").await.unwrap_err().1.0["error"].to_string();
+        assert!(refused.contains("in the last hour"));
+        // As if the worker that refused it still finished when the same ID came back.
+        relay::DRIVING.lock().unwrap().insert("p2908/r2908".into());
+        let (first, second, ()) = tokio::join!(
+            spawn("r2908"),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                spawn("r2908").await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                relay::stop_driving(&m, "p2908", "r2908", true);
+            }
+        );
+        assert_eq!(first.unwrap().0["id"], "thr_kid");
+        assert_eq!(second.unwrap().0["id"], "thr_kid");
+        assert_eq!(spawn("r2908").await.unwrap().0["id"], "thr_kid");
+        assert_eq!(hits.load(SeqCst), 2);
+        // A named child's spawn doesn't wait, so its parent hears of each refusal, the reopened try's too.
+        let start = json!({"request_id":"n2908","body":{"prompt":"go"}});
+        m.note("p2908", "child_start", start).unwrap();
+        let named = json!({"request_id":"n2908","child":"thr_named"});
+        m.note("p2908", "child_start_state", named).unwrap();
+        let told = |id: &'static str| {
+            let m = &m;
+            async move {
+                for _ in 0..100 {
+                    if m.receipt("p2908", id).is_some() {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                false
+            }
+        };
+        assert!(told("start_n2908").await);
+        let shown = |m: &super::Manager| {
+            m.local.lock().unwrap().sessions["p2908"].child_starts["n2908"].shown
+        };
+        assert!(shown(&m), "a reopen may undo its refusal");
+        assert_eq!(spawn("n2908").await.unwrap().0["id"], "thr_named");
+        assert!(told("start_n2908_1").await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

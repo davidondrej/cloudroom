@@ -67,10 +67,10 @@ const check = (only: AccountRequest, account: SandboxAccount | null) => {
   if (account?.userId !== only.account.userId || account.website !== only.account.website) throw new CloudroomError(ACCOUNT_CHANGED);
 };
 export type SandboxConnection = { url: string; token: string };
-export type SandboxTrigger = "app_launch" | "app_activity" | "composer" | "thread_typing" | "thread_view" | "teleport_local";
-/** Why a sleeping thread wakes before any work is sent: the user opened it or started typing (ADR 0176), or its work
- *  leaves Cloud (`teleport_local`: Teleport to Local, Copy to Mac, Fork to Local), which may pass the credit limit once a day. */
-export type SandboxWakeTrigger = Extract<SandboxTrigger, "thread_typing" | "thread_view" | "teleport_local">;
+export type SandboxTrigger = "app_launch" | "app_activity" | "composer" | "thread_typing" | "thread_view" | "restore_retry" | "teleport_local";
+/** Why a sleeping thread wakes before any work is sent: the user opened it or started typing (ADR 0176), a background
+ *  restore retry (`restore_retry`), or work leaving Cloud (`teleport_local`). */
+export type SandboxWakeTrigger = Extract<SandboxTrigger, "thread_typing" | "thread_view" | "restore_retry" | "teleport_local">;
 type FirstWake = { target?: "vps" | "cloud"; launch?: ThreadCreateOrigin; launcher?: string; harness?: string; environment_id?: string | null };
 /** Logins the website keeps for every sandbox of an account (ADR 0145). */
 export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "opencode" | "mcp" | "hermes" | "devin" | "kimi" | "antigravity" | "openclaw" | "agent-zero";
@@ -1041,7 +1041,7 @@ const AGENT_GRANT_RENEW_MS = 86_400_000, AGENT_GRANT_RETRY_MS = 5_000, AGENT_GRA
 
 /** Each cloud thread's own sandbox, managed by the website (docs/scopes/sandboxes.md). Lookups never wake it. */
 export class SandboxDirectory {
-  private readonly views = new Map<string, View>();
+  private readonly views = new Map<string, View & { at?: number }>();
   /** A new thread's first-wake hints: its VPS-or-Cloud pick (ADR 0319), how it was started (`launch`: app, cli,
    *  sdk or plugin), and the agent thread whose `room-cli` call started it (`launcher`), which the website saves on
    *  the start's events. */
@@ -1058,6 +1058,8 @@ export class SandboxDirectory {
   // then 5 s, doubling to 5 minutes. Delivery retries every tick otherwise.
   private readonly backoff = new Map<string, { until: number; delay: number; tries: number; refusal: CloudroomError | null }>();
   private readonly restoreProgress = new Map<string, CloudRestoreProgress>();
+  private readonly restoreRetries = new Map<string, { timer?: ReturnType<typeof setTimeout>; until: number }>();
+  private timerEpoch = 0;
   private readonly preloads = new Map<string, Promise<void>>();
   private readonly preloaded = new Map<string, number>();
   private readonly preloadQueue: { thread: string; project: SandboxProject }[] = [];
@@ -1312,7 +1314,7 @@ export class SandboxDirectory {
 
   /** `known`: the view is the website's answer, so it says whether the thread runs on the VPS. */
   private remember(view: View, known = true): View {
-    this.views.set(view.thread, view);
+    this.views.set(view.thread, { ...view, at: Date.now() });
     if (known) {
       this.placed.set(view.thread, view.vps === true);
       this.forgotten.delete(view.thread);
@@ -1347,11 +1349,15 @@ export class SandboxDirectory {
     if (!this.awakeCheck) {
       const checkedSeq = this.forgetSeq;
       const checked = [...this.forgotten.keys()];
+      const startedAt = Date.now();
       const check: Promise<void> = this.call({ action: "awake" }).then(value => awakeSchema.parse(value)).then(listed => {
         if (this.awakeCheck !== check) return;
         const before = this.awake.size;
         const now = Date.now();
         this.awake = new Map(listed.sandboxes.map(({ thread, origin, token }) => [thread, { origin, token }]));
+        for (const [thread, view] of this.views) {
+          if (view.state === "awake" && !this.awake.has(thread) && !this.wakes.has(thread) && !this.preloads.has(thread) && (view.at ?? 0) < startedAt) this.views.delete(thread);
+        }
         this.recheckedAt = new Map(listed.sandboxes.map(({ thread }) => [thread, now]));
         for (const [thread, seq] of this.forgotten) if (seq <= checkedSeq) this.forgotten.delete(thread);
         if (this.refused && (this.awake.has(this.refused.thread) || (this.refused.code === CONCURRENT_LIMIT && this.awake.size < before))) this.refused = null;
@@ -1436,7 +1442,7 @@ export class SandboxDirectory {
         this.wakeHarnesses.set(thread, harnesses);
         const hints = this.firstWake.get(thread), from = this.keySource(thread);
         fresh = hints !== undefined;
-        return this.call({ action: "wake", ...place, ...hints, ...(from ? { from } : {}), ...(parent ? { parent } : {}), harnesses, ...(this.backoff.has(thread) && !exit ? { trigger: "retry" } : trigger ? { trigger } : {}) });
+        return this.call({ action: "wake", ...place, ...hints, ...(from ? { from } : {}), ...(parent ? { parent } : {}), harnesses, ...(trigger === "restore_retry" ? { trigger } : this.backoff.has(thread) && !exit ? { trigger: "retry" } : trigger ? { trigger } : {}) });
       }).then(value => this.remember(viewSchema.parse(value))).then(view => {
         this.firstWake.delete(thread);
         // A new thread used one of Free's threads this month: count it now, not at the next usage check (#2645).
@@ -1445,6 +1451,7 @@ export class SandboxDirectory {
         this.woke(view.thread);
         this.backoff.delete(thread);
         this.restoreProgress.delete(thread);
+        this.clearRestoreRetry(thread);
         this.capped.delete(thread);
         if (this.refused?.thread === thread) this.refused = null;
         if (this.limit?.on) this.limit = { on: false, at: Date.now() };
@@ -1461,6 +1468,7 @@ export class SandboxDirectory {
         // Restores already wait ~45 s server-side before returning 409/429 (or do a one-shot transition on try 1), so
         // retry after 2.5 s instead of sitting idle up to 15 s. Keep exponential backoff if fast responses repeat.
         const restoring = error instanceof CloudroomError && error.code === "sandbox_restoring";
+        if (!restoring && !(error instanceof CloudroomConnectionError)) this.clearRestoreRetry(thread);
         const fastRestoring = restoring && (tries === 1 || Date.now() - startedAt >= 5_000);
         // A server back from a restart takes it within a minute, not up to 5.
         const wait = error instanceof CloudroomError && WAIT_CODES.has(error.code ?? "");
@@ -1582,6 +1590,8 @@ export class SandboxDirectory {
   }
   /** Whether this run last saw the sandbox awake, without asking the website. */
   isAwake(thread: string): boolean { return this.views.get(thread)?.state === "awake" || this.awake.has(thread); }
+  /** Whether a wake or preload request for this sandbox is currently in flight. */
+  isWaking(thread: string): boolean { return !this.isAwake(thread) && (this.wakes.has(thread) || this.preloads.has(thread)); }
   hasAwakeIssue(): boolean { return this.awakeIssue !== null; }
   isForgotten(thread: string): boolean { return this.forgotten.has(thread); }
 
@@ -1728,6 +1738,7 @@ export class SandboxDirectory {
     this.awakeCheck = null;
     this.backoff.clear();
     this.restoreProgress.clear();
+    this.stopTimers();
     this.pausedAnswers = 0;
     this.uploaded.clear();
     this.mode = null;
@@ -1765,6 +1776,7 @@ export class SandboxDirectory {
     this.awake.delete(thread);
     this.forgotten.delete(thread);
     this.recheckedAt.delete(thread);
+    this.clearRestoreRetry(thread);
   }
   /** What the website says the thread's sandbox is doing. Never wakes it; the answer isn't kept. */
   async state(thread: string): Promise<View["state"]> { return viewSchema.parse(await this.call({ action: "lookup", thread })).state; }
@@ -1793,6 +1805,7 @@ export class SandboxDirectory {
     await this.call({ action: "from_copy", thread });
     this.backoff.delete(thread);
     this.restoreProgress.delete(thread);
+    this.clearRestoreRetry(thread);
   }
   /** Moves a VPS thread to Cloud: the website copies it off the VPS, and its next wake starts it in Cloud. Looks it up
    *  every 5 s (a lookup never wakes) until it lands in Cloud or the copy fails, for up to 35 minutes. */
@@ -1801,6 +1814,7 @@ export class SandboxDirectory {
     this.awake.delete(thread);
     this.backoff.delete(thread);
     this.restoreProgress.delete(thread);
+    this.clearRestoreRetry(thread);
     if (!view.vps) { this.moves.delete(thread); return; }
     this.moves.set(thread, "moving");
     const until = Date.now() + 35 * 60_000;
@@ -1814,12 +1828,42 @@ export class SandboxDirectory {
     });
     setTimeout(check, 5_000).unref();
   }
+  stopTimers(): void {
+    this.timerEpoch++;
+    for (const r of this.restoreRetries.values()) if (r.timer) clearTimeout(r.timer);
+    this.restoreRetries.clear();
+  }
+  private clearRestoreRetry(thread: string): void {
+    const r = this.restoreRetries.get(thread);
+    if (r?.timer) clearTimeout(r.timer);
+    this.restoreRetries.delete(thread);
+  }
+  /** Schedules one bounded background wake retry after `sandbox_restoring` (5 m cap) so switching tabs still finishes waking. */
+  continueRestore(thread: string, retry: () => void): void {
+    const waiting = this.backoff.get(thread);
+    if (this.session.signal.aborted || this.isAwake(thread) || waiting?.refusal?.code !== "sandbox_restoring") return;
+    const now = Date.now(), existing = this.restoreRetries.get(thread);
+    if (existing?.timer) return;
+    const until = existing?.until ?? now + 5 * 60_000;
+    if (now >= until) { this.restoreRetries.delete(thread); return; }
+    const session = this.session.signal, epoch = this.timerEpoch;
+    const delay = Math.min(Math.max(waiting.until - now, 250) + 100, Math.max(250, until - now));
+    const slot: { timer?: ReturnType<typeof setTimeout>; until: number } = { until };
+    slot.timer = setTimeout(() => {
+      slot.timer = undefined;
+      if (session.aborted || epoch !== this.timerEpoch || this.isAwake(thread) || this.wakes.has(thread)) return;
+      if (this.backoff.get(thread)?.refusal?.code === "sandbox_restoring") retry();
+    }, delay);
+    slot.timer.unref();
+    this.restoreRetries.set(thread, slot);
+  }
   coolingDown(thread: string | null): boolean { return Boolean(thread && (this.backoff.get(thread)?.until ?? 0) > Date.now()); }
   private pruneStaleRestore(thread: string): void {
     const waiting = this.backoff.get(thread);
     if (waiting?.refusal?.code === "sandbox_restoring" && !this.wakes.has(thread) && Date.now() > waiting.until + 90_000) {
       this.backoff.delete(thread);
       this.restoreProgress.delete(thread);
+      this.clearRestoreRetry(thread);
     }
   }
   /** The website's words for a wake that waits on its server ("The server running this thread is restarting…") or that

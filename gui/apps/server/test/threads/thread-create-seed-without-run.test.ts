@@ -104,7 +104,9 @@ describe("thread creation telemetry", () => {
           execution: "local",
           is_child_thread: false,
           message_source: "thread_create",
+          model: "test-provider-default",
           provider: "codex",
+          reasoning_level: "medium",
         },
       });
     });

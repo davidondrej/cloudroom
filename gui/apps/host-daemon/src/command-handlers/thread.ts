@@ -248,7 +248,8 @@ async function resumeThreadRuntimeIfMissing(
   if (entry.runtime.hasThread(command.threadId)) {
     return false;
   }
-  if (!resumeContext.providerThreadId) {
+  const providerThreadId = resumeContext.providerThreadId;
+  if (!providerThreadId) {
     throw new CommandDispatchError(
       "unknown_thread_runtime",
       `No provider thread id available for thread ${command.threadId}`,
@@ -264,7 +265,7 @@ async function resumeThreadRuntimeIfMissing(
       environmentId: command.environmentId,
       threadId: command.threadId,
       projectId: resumeContext.projectId,
-      providerThreadId: resumeContext.providerThreadId,
+      providerThreadId,
       providerId: resumeContext.providerId,
       contributedEnv: resumeContext.contributedEnv,
       options: command.options,
@@ -614,7 +615,7 @@ async function startOrJoinSubmittedTurn(
     // failing the submit, which marked the parent "failed" (feedback #308).
     const activeTurnId =
       entry.runtime.getActiveTurnId(command.threadId) ??
-      (await resolveLiveSubmittedTurnTarget(command, entry));
+      (await resolveLiveSubmittedTurnTarget(command, entry, options));
     if (activeTurnId === null) {
       return await runSubmittedTurn(command, entry, options);
     }
@@ -648,7 +649,11 @@ async function steerSubmittedTurn(
     if (attempt === TURN_SUBMIT_STEER_ATTEMPTS - 1) {
       break;
     }
-    const liveTurnId = await resolveLiveSubmittedTurnTarget(command, entry);
+    const liveTurnId = await resolveLiveSubmittedTurnTarget(
+      command,
+      entry,
+      options,
+    );
     if (liveTurnId === null) {
       return runSubmittedTurn(command, entry, options);
     }
@@ -667,6 +672,7 @@ async function steerSubmittedTurn(
 async function resolveLiveSubmittedTurnTarget(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  options: CommandDispatchOptions,
 ): Promise<string | null> {
   const activeTurnId = entry.runtime.getActiveTurnId(command.threadId);
   if (activeTurnId !== null) {
@@ -689,7 +695,31 @@ async function resolveLiveSubmittedTurnTarget(
     return refreshedTurnId;
   }
   if (entry.runtime.getLiveThreadIds().includes(command.threadId)) {
-    throw new Error(
+    const providerThreadId =
+      command.resumeContext.providerThreadId ??
+      entry.runtime.getProviderSession(command.threadId)?.providerThreadId ??
+      null;
+    if (
+      command.target.mode === "steer" &&
+      (providerThreadId !== null ||
+        entry.runtime.stopsUnopenedTurns?.(command.threadId))
+    ) {
+      await entry.runtime.stopThread({
+        threadId: command.threadId,
+        keepSession: true,
+      });
+      await resumeBeforeTurn({
+        command: {
+          ...command,
+          resumeContext: { ...command.resumeContext, providerThreadId },
+        },
+        entry,
+        options,
+      });
+      return null;
+    }
+    throw new CommandDispatchError(
+      "turn_busy",
       `Refusing to start a competing turn while ${command.threadId} is still starting`,
     );
   }
@@ -699,6 +729,7 @@ async function resolveLiveSubmittedTurnTarget(
 async function resolveSubmittedTurnTarget(
   command: TurnSubmitCommand,
   entry: RuntimeEntry,
+  options: CommandDispatchOptions,
 ): Promise<string | null> {
   if (command.target.mode === "start") {
     return null;
@@ -710,7 +741,7 @@ async function resolveSubmittedTurnTarget(
     return command.target.expectedTurnId;
   }
   return (
-    (await resolveLiveSubmittedTurnTarget(command, entry)) ??
+    (await resolveLiveSubmittedTurnTarget(command, entry, options)) ??
     command.target.expectedTurnId
   );
 }
@@ -720,6 +751,18 @@ export async function submitTurn(
   entry: RuntimeEntry,
   options: CommandDispatchOptions,
 ): Promise<HostDaemonCommandResult<"turn.submit">> {
+  const assertNotStoppedBeforeSend = () => {
+    if (
+      command.target.mode !== "start" &&
+      options.isThreadEnded?.(command.threadId)
+    ) {
+      throw new CommandDispatchError(
+        "stopped_before_send",
+        "Stopped before message was sent.",
+      );
+    }
+  };
+  assertNotStoppedBeforeSend();
   const staged = await stageThreadCommandInput({
     command,
     fetchProjectAttachment: options.fetchProjectAttachment,
@@ -744,7 +787,9 @@ export async function submitTurn(
     const resolvedTurnId = await resolveSubmittedTurnTarget(
       stagedCommand,
       entry,
+      options,
     );
+    assertNotStoppedBeforeSend();
     switch (command.target.mode) {
       case "start":
         return await startOrJoinSubmittedTurn(stagedCommand, entry, options);

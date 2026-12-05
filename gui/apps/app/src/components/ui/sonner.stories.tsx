@@ -5,7 +5,7 @@ import { pluginNotificationDescription } from "../plugin/PluginNotificationDescr
 import { Button } from "@cloudroom/shared-ui/button";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import { useState, type ReactNode } from "react";
-import { toast as sonnerToast } from "sonner";
+import { toast as sonnerToast } from "@cloudroom/shared-ui/lib/sonner";
 
 export default {
   title: "Toasts",

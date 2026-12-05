@@ -162,39 +162,38 @@ function RestoreCheck() {
   );
 }
 
-/** Right-aligned 2-step progress card (Load files -> Start agent) while a sleeping Cloud sandbox wakes.
- *  Background restore still runs on click (ADR 20261202-175706); this card stays hidden while just reading. */
+/** Right-aligned 2-step progress card (Load files -> Start agent) while a sleeping Cloud sandbox wakes (ADR 20261205-095438). */
 export function CloudRestoreNotice({
   restore,
   awake,
-  engaged,
-  pendingDelivery,
+  waking = false,
+  agentStarting = false,
   waitingForSend,
 }: {
   restore: CloudRestore | null;
   awake: boolean;
-  engaged: boolean;
-  pendingDelivery: boolean;
+  waking?: boolean;
+  agentStarting?: boolean;
   waitingForSend: boolean;
 }) {
   const [waitingSlow, setWaitingSlow] = useState(false);
   const [startingTimedOut, setStartingTimedOut] = useState(false);
   const [phase, setPhase] = useState<RestorePhase | null>(null);
 
-  const nextPhase: RestorePhase | null = restore && !awake && (engaged || phase !== null)
+  const nextPhase: RestorePhase | null = restore && !awake
     ? "loading"
     : !phase
       ? (waitingSlow && !awake ? "waking" : null)
       : phase === "ready"
         ? "ready"
         : awake
-          ? (pendingDelivery ? (startingTimedOut ? null : "starting") : "ready")
+          ? (agentStarting ? (startingTimedOut ? null : "starting") : "ready")
           : phase === "waking" && waitingSlow
             ? "waking"
             : null;
   if (nextPhase !== phase) setPhase(nextPhase);
 
-  const waitGraceActive = waitingForSend && !awake && !restore && nextPhase !== "loading" && nextPhase !== "starting";
+  const waitGraceActive = (waking || waitingForSend) && !awake && !restore && nextPhase !== "loading" && nextPhase !== "starting";
   useEffect(() => {
     if (!waitGraceActive) return;
     const timer = window.setTimeout(() => setWaitingSlow(true), WAKE_GRACE_MS);

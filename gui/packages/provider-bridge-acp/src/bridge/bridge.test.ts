@@ -3991,7 +3991,7 @@ describe("acp bridge", () => {
       await vi.advanceTimersByTimeAsync(2_000);
       await wake(chunk("woke again"));
       await settle(() => count("turn/started") === 3);
-      await vi.advanceTimersByTimeAsync(29_000);
+      await vi.advanceTimersByTimeAsync(119_000);
       expect(turns()).toEqual([3, 2]);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(turns()).toEqual([3, 3]);
@@ -4002,20 +4002,20 @@ describe("acp bridge", () => {
       await vi.advanceTimersByTimeAsync(2_000);
       await wake(call("tool_call", "cmd-1", "in_progress"));
       await settle(() => count("turn/started") === 2);
-      await vi.advanceTimersByTimeAsync(120_000);
+      await vi.advanceTimersByTimeAsync(180_000);
       expect(turns()).toEqual([2, 1]);
 
       const closed = count("item/completed");
       await wake(call("tool_call_update", "cmd-1", "completed"));
       await settle(() => count("item/completed") > closed);
-      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(120_000);
       expect(turns()).toEqual([2, 2]);
 
       await wake(call("tool_call", "cmd-2", "in_progress"));
       await settle(() => count("turn/started") === 3);
       await vi.advanceTimersByTimeAsync(599_000);
       expect(turns()).toEqual([3, 2]);
-      await vi.advanceTimersByTimeAsync(31_000);
+      await vi.advanceTimersByTimeAsync(1_000);
       expect(turns()).toEqual([3, 3]);
     });
 

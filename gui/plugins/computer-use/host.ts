@@ -442,7 +442,7 @@ function parseDriverJson(stdout: string): unknown {
   );
 }
 
-async function saveImages(stdout: string, shotsDir: string) {
+export async function saveImages(stdout: string, shotsDir: string) {
   if (!stdout.includes("_b64")) return stdout;
   let parsed: unknown;
   try {
@@ -458,8 +458,12 @@ async function saveImages(stdout: string, shotsDir: string) {
     for (const [key, entry] of Object.entries(value)) {
       const match = /^(.*)_(png|jpeg|jpg)_b64$/.exec(key);
       if (match && typeof entry === "string") {
-        const file = join(shotsDir, `${match[1]}-${randomUUID().slice(0, 8)}.${match[2] === "png" ? "png" : "jpg"}`);
-        writes.push({ file, data: Buffer.from(entry, "base64") });
+        const data = Buffer.from(entry, "base64");
+        // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+        const jpeg = data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+        const ext = jpeg ? "jpg" : match[2] === "png" ? "png" : "jpg";
+        const file = join(shotsDir, `${match[1]}-${randomUUID().slice(0, 8)}.${ext}`);
+        writes.push({ file, data });
         out[`${match[1]}_file`] = file;
       } else out[key] = visit(entry);
     }

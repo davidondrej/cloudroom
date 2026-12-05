@@ -121,7 +121,7 @@ Use `room-cli --help`, `room-cli GROUP --help`, or `room-cli guide CHAPTER` for 
 
 - [Command index](references/command-index.md): all core command paths.
 - [Thread creation](references/thread-creation.md): projects, machines, Local launches and forks.
-- [Thread operation](references/thread-operation.md): inspection, messaging, queues, files, terminals.
+- [Thread operation](references/thread-operation.md): inspection, messaging, queues, files, terminals, jobs that must survive a Linux daemon restart.
 - [Failure recovery](references/failure-recovery.md): failed/stopped Local threads and provider controls.
 - [Configuration](references/configuration.md) and [app settings](references/app-settings.md): settings and environment setup.
 - [Plugins](references/plugins.md): plugin management; each plugin owns its command instructions.

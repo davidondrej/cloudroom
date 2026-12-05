@@ -21,6 +21,7 @@ import {
   reconcileBringToFront,
   noteSheetWindow,
   reconcileSheetPress,
+  saveImages,
   type SheetWindow,
   unsupportedGnomeHint,
   workingXauthority,
@@ -994,7 +995,7 @@ describe("thread-level approval", () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.71.1",
+    version: "0.73.0",
     installed: true,
     running: true,
     permissions: { accessibility: true, screenRecording: true },
@@ -1171,6 +1172,23 @@ describe("thread-level approval", () => {
     expect((await nextCall).exitCode).toBe(0);
     expect(await fake.bb.storage.kv.get("thread-granted/thr_active")).toBe(true);
   });
+});
+
+it("saveImages names a screenshot by its bytes, not its key", async () => {
+  // Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+  const dir = await mkdtemp(join(tmpdir(), "cua-shots-"));
+  try {
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString("base64");
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+    const out = JSON.parse(
+      await saveImages(JSON.stringify({ screenshot_png_b64: jpeg, nested: { shot_png_b64: png } }), dir),
+    );
+    expect(out.screenshot_file).toMatch(/\.jpg$/);
+    expect(out.nested.shot_file).toMatch(/\.png$/);
+    expect((await readdir(dir)).length).toBe(2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 it("pruneOldVersions removes sibling driver versions and keeps the active one and staging dirs", async () => {

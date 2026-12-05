@@ -974,11 +974,14 @@ function emitCanonicalTurnInputAccepted(
   threadSession: ThreadSession,
   acceptance: CanonicalTurnAcceptance,
   threadId: string,
+  openTurn: boolean,
 ): void {
   threadSession.contextUsageCollector.invalidate();
   sendThreadDeltas(
     threadId,
-    threadSession.translator.acceptInput(threadId, acceptance.clientRequestId),
+    threadSession.translator.acceptInput(threadId, acceptance.clientRequestId, {
+      openTurn,
+    }),
   );
 }
 
@@ -2852,7 +2855,12 @@ async function runTurnInput(
         );
       });
     }
-    emitCanonicalTurnInputAccepted(threadSession, acceptance, params.threadId);
+    emitCanonicalTurnInputAccepted(
+      threadSession,
+      acceptance,
+      params.threadId,
+      intent === "new-turn",
+    );
     threadSession.attachment.permissionEscalation = params.permissionEscalation;
     sendResult(id, { threadId: params.threadId });
   } catch (error) {

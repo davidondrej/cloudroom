@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import type { PluginMessageDirectiveProps } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { DEFAULT_GOAL } from "./learn.js";
+import { DEFAULT_GOAL, isAutonomous } from "./learn.js";
 import { Glyph, message, useDirector } from "./parts.js";
 import type { ScanItem } from "./scan.js";
 
@@ -95,7 +95,9 @@ export function DirectorScanCard({ attributes }: PluginMessageDirectiveProps) {
   const learned = view.learned;
   const goal = scan.savedMeter?.goal ?? learned?.goal ?? DEFAULT_GOAL;
   const currentReviewed = learned?.reviewed ?? 0;
-  const projected = Math.min(goal, currentReviewed + keptCount);
+  const currentLessons = learned?.lessons.length ?? 0;
+  const showProgress = learned !== null && !isAutonomous(view.config, learned) && currentReviewed < goal && currentLessons < goal;
+  const projected = showProgress ? Math.min(goal, currentReviewed + keptCount) : currentLessons + keptCount;
 
   return (
     <div
@@ -174,11 +176,11 @@ export function DirectorScanCard({ attributes }: PluginMessageDirectiveProps) {
           {saved ? (
             <span>
               Saved <strong className="font-medium text-foreground">{keptCount}</strong> learning{keptCount === 1 ? "" : "s"}
-              {scan.savedMeter ? (
+              {scan.savedMeter && scan.savedMeter.reviewed < scan.savedMeter.goal ? (
                 <>
                   {" "}· Director is at{" "}
                   <strong className="font-medium text-foreground tabular-nums">
-                    {Math.min(scan.savedMeter.reviewed, scan.savedMeter.goal)} / {scan.savedMeter.goal}
+                    {scan.savedMeter.reviewed} / {scan.savedMeter.goal}
                   </strong>
                 </>
               ) : null}
@@ -190,7 +192,7 @@ export function DirectorScanCard({ attributes }: PluginMessageDirectiveProps) {
                 <>
                   {" "}·{" "}
                   <strong className="font-medium text-foreground tabular-nums">
-                    {projected} / {goal}
+                    {showProgress ? `${projected} / ${goal}` : `${projected} learning${projected === 1 ? "" : "s"}`}
                   </strong>{" "}
                   on save
                 </>

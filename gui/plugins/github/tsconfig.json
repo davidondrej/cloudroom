@@ -10,6 +10,7 @@
     "skipLibCheck": true,
     "types": ["node"],
     "paths": {
+      "sonner": ["../../packages/shared-ui/src/lib/sonner.tsx"],
       "@/*": ["./*"]
     }
   },

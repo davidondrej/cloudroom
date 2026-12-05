@@ -223,7 +223,7 @@ describe("thread runtime stop", () => {
     });
   });
 
-  it("keeps a startup-parked message paused after a manual stop until explicitly sent", async () => {
+  it("keeps a queued message paused after a manual stop until explicitly sent", async () => {
     await withTestHarness(async (harness) => {
       const { session, thread } = seedThreadFixture(harness, {
         thread: { status: "active", visibility: "hidden" },
@@ -234,8 +234,8 @@ describe("thread runtime stop", () => {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            input: [{ type: "text", text: "Park while the turn starts" }],
-            mode: "steer",
+            input: [{ type: "text", text: "Queue while the turn runs" }],
+            mode: "queue-if-active",
             model: "gpt-5",
             permissionMode: "full",
             reasoningLevel: "medium",
@@ -246,7 +246,7 @@ describe("thread runtime stop", () => {
       expect(queueResponse.status).toBe(200);
       await expect(readJson(queueResponse)).resolves.toMatchObject({
         delivery: "queued",
-        queuedMessage: { waitingOn: { kind: "turn-starting" } },
+        queuedMessage: { waitingOn: { kind: "thread-busy" } },
       });
       expect(listQueuedThreadMessages(harness.db, thread.id)).toHaveLength(1);
 

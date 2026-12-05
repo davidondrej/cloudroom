@@ -1079,15 +1079,25 @@ export async function createWorktree(
   }
 
   // Files at the path without a checkout may have been written after a park
-  // (#3333): they are moved aside, never deleted.
+  // (#3333): they are moved aside, never deleted. Git checks out into an empty
+  // folder, so one Windows still holds open (EBUSY) is kept (#3483).
   const names = await fs.readdir(args.targetPath).catch(() => null);
-  if (names?.length === 0) await fs.rmdir(args.targetPath);
+  let held = false;
+  if (names?.length === 0)
+    held = await fs.rmdir(args.targetPath).then(
+      () => false,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EBUSY") throw error;
+        return true;
+      },
+    );
   else if (names !== null && !names.includes(".git")) {
     const aside = `${args.targetPath}.orphaned-${Date.now()}`;
     await fs.rename(args.targetPath, aside);
     console.warn(`Moved files left at ${args.targetPath} to ${aside}`);
   }
-  await removeCreateTarget(args);
+  if (held) await removeCompletionMarker(args.completionPath);
+  else await removeCreateTarget(args);
 
   throwIfProvisionAborted(args.signal);
   switch (
@@ -1172,8 +1182,11 @@ export async function createWorktree(
   });
   let worktreeCreated = false;
   try {
+    // `git worktree move` would put a spare inside a held folder.
     const result =
-      (startPoint === undefined ? null : await args.claimSpare?.(startPoint)) ??
+      (startPoint === undefined || held
+        ? null
+        : await args.claimSpare?.(startPoint)) ??
       (await addWorktree(gitArgs, args));
     emitGitOutput(args.onProgress, "git-worktree", result);
     emitStep({
@@ -1201,7 +1214,9 @@ export async function createWorktree(
         metadata: { durationMs: Date.now() - worktreeStartedAt },
       });
     }
-    await removeCreateTarget(args);
+    // A held folder was there before: what is in it now stays, and Git's
+    // error is the one reported (#3483).
+    if (!held) await removeCreateTarget(args);
     throw error;
   }
 }

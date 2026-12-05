@@ -6,7 +6,9 @@ import {
   encodeClientTurnRequestIdNumber,
   promptInputSchema,
   reasoningLevelSchema,
+  reconcileReasoningLevel,
   type PromptInput,
+  type ReasoningLevel,
   type Thread,
 } from "@cloudroom/domain";
 import type { SendMessageRequest } from "@cloudroom/server-contract";
@@ -15,7 +17,7 @@ import { CloudroomConnectionError, CloudroomError, type CloudroomClient, type Se
 import { CLOUD_HARNESSES, HARNESS_NAMES, isAcpProvider, isCloudProvider, type CloudProvider, type StartStep } from "./events.js";
 import { cloudPausedError, type SandboxAccount } from "./sandboxes.js";
 import { hedge } from "./hedge.js";
-import { commands, isDead, type Binding, type Command } from "./store.js";
+import { binding, commands, isDead, statusOf, type Binding, type Command } from "./store.js";
 
 export const HOSTED_WEBSITE = "https://www.cloudroom.dev";
 export const ROOT_WORKSPACE = "root";
@@ -156,6 +158,7 @@ export const capabilitiesSchema = z.object({
   upload_parts: z.boolean().default(false),
   compact: z.boolean().default(false),
   compact_after_turn: z.boolean().default(false),
+  clear_context: z.boolean().default(false),
   auto_compact_window: z.boolean().default(false),
   goal: z.boolean().default(false),
   usage: z.boolean().default(false),
@@ -597,4 +600,95 @@ export async function startFailure(client: CloudroomClient, sessionId: string, r
   }
   if (requireReady) throw new CloudroomError("Antigravity is still starting.", 409, "session_waking");
   return null;
+}
+
+/** True when cached capabilities already cover the target harness/model so a switch can skip Core's live model probes. */
+export function hasCachedSwitchModels(known: Capabilities | null, providerId: CloudProvider, targetModel: string): boolean {
+  const profile = known ? harnessProfile(known, providerId) : undefined;
+  if (!profile) return false;
+  if (profile.models === undefined) return true;
+  if (profile.models === null) return providerId === "acp-opencode" || providerId === "acp-antigravity";
+  if (providerId === "claude-code" || providerId === "acp-antigravity") return true;
+  const resolved = providerId === "pi"
+    ? targetModel.slice(targetModel.indexOf("/") + 1)
+    : (isAcpProvider(providerId) && targetModel === "acp-default" ? "default" : targetModel);
+  return profile.models.some((item) => item.model === resolved);
+}
+
+/** Fills missing `models` lists on live `models=false` capabilities from cache without overwriting any live capability flags. */
+export function mergeKnownHarnessModels(live: Capabilities, known: Capabilities): Capabilities {
+  return {
+    ...live,
+    harnesses: live.harnesses.map((h) => h.models !== undefined ? h : { ...h, ...(known.harnesses.find((k) => k.id === h.id)?.models !== undefined ? { models: known.harnesses.find((k) => k.id === h.id)!.models } : {}) }),
+  };
+}
+
+/** Validates and resolves a harness switch's target model, provider, and reasoning effort against `capabilities`. */
+export function resolveSwitchTarget(capabilities: Capabilities, providerId: CloudProvider, targetModel: string, targetReasoning: ReasoningLevel | null, currentReasoning: string) {
+  if (!harnessProfile(capabilities, providerId)) throw new ApiError(400, "cloudroom_unsupported", `${HARNESS_NAMES[providerId]} isn't set up in Cloud yet.`);
+  const resolved = coreModel(providerId, targetModel, capabilities);
+  const levels = reasoningLevels(providerId, resolved.model, capabilities) as ReasoningLevel[] | undefined;
+  const reasoning = targetReasoning ?? (levels?.length ? reconcileReasoningLevel(currentReasoning as ReasoningLevel, levels) : currentReasoning);
+  validateReasoning(providerId, resolved.model, reasoning, capabilities);
+  return { ...resolved, reasoning };
+}
+
+/** Loads storage + capabilities (skipping Core's 6-harness model probes when cached) and validates the switch target. */
+export async function loadSwitchCapabilities(
+  client: CloudroomClient,
+  getStorage: () => Promise<Storage | null>,
+  known: Capabilities | null,
+  target: { providerId: CloudProvider; model: string; reasoningLevel: ReasoningLevel | null; currentReasoning: string },
+  hooks: { onStep?: (step: string) => void; onFallback?: () => void },
+) {
+  const canSkip = hasCachedSwitchModels(known, target.providerId, target.model);
+  const storagePromise = getStorage();
+  const rawCapsPromise = client.capabilities(undefined, canSkip ? { models: false } : undefined);
+  void rawCapsPromise.catch(() => {});
+  const [storage, rawCaps] = await Promise.all([storagePromise, rawCapsPromise]);
+  const block = storageMessage(storage);
+  if (block) throw new ApiError(503, "storage_blocked", block, { retryable: true });
+  const live = capabilitiesSchema.parse(rawCaps);
+  let capabilities = canSkip && known ? mergeKnownHarnessModels(live, known) : live;
+  hooks.onStep?.("validate");
+  try {
+    return { capabilities, ...resolveSwitchTarget(capabilities, target.providerId, target.model, target.reasoningLevel, target.currentReasoning), usedFallback: false };
+  } catch (error) {
+    if (!canSkip || !(error instanceof ApiError) || !["invalid_model", "invalid_reasoning_effort"].includes(error.body.code)) throw error;
+    hooks.onFallback?.();
+    hooks.onStep?.("capabilities");
+    capabilities = capabilitiesSchema.parse(await client.capabilities());
+    hooks.onStep?.("validate");
+    return { capabilities, ...resolveSwitchTarget(capabilities, target.providerId, target.model, target.reasoningLevel, target.currentReasoning), usedFallback: true };
+  }
+}
+
+/** Waits up to 5 s (wall clock) until the old session is idle, empty-queued, and caught up locally, cancelling on `signal`. */
+export async function waitQuietSession(db: DbQueryConnection, client: CloudroomClient, saved: Binding, signal: AbortSignal) {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    signal.throwIfAborted();
+    const session = await client.session(saved.sessionId!, signal);
+    const caughtUp = (binding(db, saved.threadId)?.cursor ?? 0) >= session.last_sequence && !["pending", "starting"].includes(statusOf(session.state) ?? "");
+    const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(db, saved.threadId).some((c) => c.state === "sending");
+    if (busy) throw new ApiError(409, "thread_busy", "Wait until the agent and its queued messages finish, then switch.");
+    if (caughtUp) return session;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new ApiError(503, "cloudroom_switch", "This thread is still syncing with the cloud. Try again in a moment.");
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, Math.min(50, remaining));
+      const onAbort = () => { clearTimeout(timer); resolve(); };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+}
+
+/** Lets an already-connected stream deliver any final records on `oldSession` before detaching (bounded 2 s). */
+export async function drainCloudSession(db: DbQueryConnection, client: CloudroomClient, threadId: string, oldSession: string) {
+  const final = await client.session(oldSession).catch(() => null);
+  if (!final) return;
+  const deadline = Date.now() + 2_000;
+  while ((binding(db, threadId)?.cursor ?? 0) < final.last_sequence && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }

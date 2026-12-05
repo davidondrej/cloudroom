@@ -95,6 +95,9 @@ describe("SettingsSidebarContent navigation", () => {
       "Plugins",
     ]);
     expect(
+      screen.getByRole("link", { name: "Agents" }).getAttribute("href"),
+    ).toBe("/settings/plugins/accounts");
+    expect(
       screen.getByRole("link", { name: "Prompts" }).getAttribute("href"),
     ).toBe("/settings/plugins/custom-instructions");
   });

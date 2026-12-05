@@ -1,6 +1,10 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { HUMAN_CLICK_THREAD_HEADER } from "@cloudroom/config/human-click";
-import { refreshProviderRetirement, restoreParkedWorktree } from "../../services/environments/environment-engine.js";
+import {
+  parkEmptiedWorktree,
+  refreshProviderRetirement,
+  restoreParkedWorktree,
+} from "../../services/environments/environment-engine.js";
 import {
   createEventId,
   deleteQueuedThreadMessage,
@@ -38,7 +42,11 @@ import {
   emitPluginMessageCancelled,
   emitPluginThreadUnarchived,
 } from "../../services/plugins/plugin-thread-events.js";
-import { toThreadQueuedMessage } from "../../services/threads/thread-queued-messages.js";
+import {
+  attachQueuedMessageSenderTitles,
+  toListedThreadQueuedMessages,
+  toThreadQueuedMessage,
+} from "../../services/threads/thread-queued-messages.js";
 import {
   cancelRetriesForExplicitStop,
   retryFailedTurn,
@@ -104,7 +112,7 @@ import {
 } from "../../services/threads/thread-runtime-display.js";
 import { archiveThreadAndChildren, listThreadsArchivedWith, listThreadWithDescendants } from "../../services/threads/thread-archive.js";
 import { unarchiveThreadKeepingOpenParent } from "../../services/threads/thread-ownership.js";
-import { cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
+import { cloudExecution, cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
 import { teleports } from "../../services/cloudroom/teleport.js";
 import { binding } from "../../services/cloudroom/store.js";
 import { teleportToLocal } from "../../services/cloudroom/teleport-local.js";
@@ -119,12 +127,13 @@ import {
 } from "../../services/hosts/live-command.js";
 
 function toQueuedMessageOrderResponse(
+  db: AppDeps["db"],
   result: ReorderQueuedThreadMessageResult,
 ): ThreadQueuedMessage[] {
   switch (result.kind) {
     case "reordered":
     case "unchanged":
-      return result.queuedMessages.map(toThreadQueuedMessage);
+      return toListedThreadQueuedMessages(db, result.queuedMessages);
     case "not_found":
       throw new ApiError(404, "invalid_request", "Queued message not found");
     case "claimed":
@@ -277,8 +286,11 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.editMessage, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const execution = isCloudThread(thread) ? cloudExecution(deps, thread.id) : "local";
     if (isCloudThread(thread)) {
-      return context.json(await cloudroom(deps).editMessage(thread, payload));
+      const result = await cloudroom(deps).editMessage(thread, payload);
+      deps.telemetry.recordFeatureUsage(execution, { thread_rewind: 1 });
+      return context.json(result);
     }
     const environment = await requireThreadCommandEnvironment(deps, {
       thread,
@@ -288,6 +300,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
       payload,
       thread,
     });
+    deps.telemetry.recordFeatureUsage(execution, { thread_rewind: 1 });
     return context.json(result);
   });
 
@@ -311,7 +324,10 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
       payload,
       thread,
     });
-    return context.json(queuedMessage, 201);
+    return context.json(
+      attachQueuedMessageSenderTitles(deps.db, [queuedMessage])[0]!,
+      201,
+    );
   });
 
   post(routes.sendQueuedMessage, async (context, payload) => {
@@ -343,6 +359,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     ensureThreadQueueIsWritable(thread);
     return context.json(
       toQueuedMessageOrderResponse(
+        deps.db,
         reorderQueuedThreadMessage({
           db: deps.db,
           notifier: deps.hub,
@@ -389,7 +406,11 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
         "Queued message changed since editing began",
       );
     }
-    return context.json(toThreadQueuedMessage(result.queuedMessage));
+    return context.json(
+      attachQueuedMessageSenderTitles(deps.db, [
+        toThreadQueuedMessage(result.queuedMessage),
+      ])[0]!,
+    );
   });
 
   del(routes.deleteQueuedMessage, async (context) => {
@@ -447,6 +468,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
         ? { endProcesses: true }
         : { keepSession: true },
     );
+    deps.telemetry.recordFeatureUsage(isCloudThread(thread) ? cloudExecution(deps, thread.id) : "local", { thread_stop: 1 });
     return context.json({ ok: true, cancelledRetries });
   });
 
@@ -458,6 +480,10 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.clearContext, async (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    if (isCloudThread(thread)) {
+      await cloudroom(deps).clearContext(thread);
+      return context.json({ ok: true });
+    }
     const environment = await requireThreadCommandEnvironment(deps, { thread });
     await clearThreadContext(deps, { environment, thread });
     return context.json({ ok: true });
@@ -687,16 +713,25 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     return context.json({ ok: true, ...result });
   });
 
-  /** Waits, only reading, while a Local worktree is being removed. Returns why the thread can't come back yet, or null. */
+  /** Waits while a Local worktree is being removed. Returns why the thread can't come back yet, or null. */
   async function worktreeRemovalBlock(
     thread: ReturnType<typeof requirePublicThread>,
     deadline: number,
   ): Promise<string | null> {
     const environmentId = thread.environmentId;
     if (isCloudThread(thread) || environmentId === null) return null;
-    const status = () => getEnvironment(deps.db, environmentId)?.teardownStatus;
-    while (status() === "running" && Date.now() < deadline) await sleep(250);
-    const final = status();
+    const read = () => getEnvironment(deps.db, environmentId);
+    let row = read();
+    while (row?.teardownStatus === "running" && Date.now() < deadline) {
+      await sleep(250);
+      row = read();
+    }
+    let final = row?.teardownStatus;
+    // A removal that failed with only the empty folder left parks now (#3483).
+    if (row?.teardownStatus === "failed")
+      final = (await parkEmptiedWorktree(deps, row))
+        ? null
+        : read()?.teardownStatus;
     if (final === "running")
       return "This thread's worktree is still being removed. Try again in a moment.";
     // A failed removal may have deleted the folder already; its retry parks it.

@@ -58,7 +58,6 @@ import {
 } from "./thread-queued-messages.js";
 import { buildExecutionOptions } from "./thread-commands.js";
 import {
-  getActiveTurnId,
   getLastProviderThreadId,
   isManualCompactionActive,
 } from "./thread-events.js";
@@ -129,7 +128,6 @@ export function createAutomaticQueuedMessageEligibility(
   deps: Pick<AppDeps, "db" | "hub">,
   args: { now: number; thread: Thread },
 ): QueuedThreadMessageEligibility {
-  const activeTurnId = getActiveTurnId(deps, args.thread.id);
   const stopInFlight = hasLiveThreadStopInFlight(args.thread.id);
   let retryQueued: boolean | undefined;
   let releaseSpent: boolean | undefined;
@@ -181,12 +179,6 @@ export function createAutomaticQueuedMessageEligibility(
           (args.thread.status === "idle" ||
             args.thread.status === "pending" ||
             failedAndReleasable)
-        );
-      case "turn-starting":
-        return (
-          (!stopInFlight &&
-            (args.thread.status === "idle" || failedAndReleasable)) ||
-          (args.thread.status === "active" && activeTurnId !== null)
         );
       case "host-offline": {
         const environment =
@@ -250,7 +242,18 @@ export async function createQueuedMessageForThread(
     const sentAt = Date.now();
     const queued = await cloudroom(deps).queueMessage(thread, { ...payload, mode: "queue-if-active" });
     if (!payload.senderThreadId && payload.input.length > 0) {
-      captureUserMessageSentTelemetry(deps, { execution: cloudExecution(deps, thread.id), isChildThread: thread.parentThreadId !== null, messageSource: "queued_message", providerId: thread.providerId, sentAt, threadId: thread.id });
+      captureUserMessageSentTelemetry(deps, {
+        execution: cloudExecution(deps, thread.id),
+        isChildThread: thread.parentThreadId !== null,
+        messageSource: "queued_message",
+        model: payload.model,
+        permissionMode: payload.permissionMode,
+        providerId: thread.providerId,
+        reasoningLevel: payload.reasoningLevel,
+        sentAt,
+        serviceTier: payload.serviceTier,
+        threadId: thread.id,
+      });
     }
     return queued;
   }
@@ -312,7 +315,11 @@ export async function createQueuedMessageForThread(
     captureUserMessageSentTelemetry(deps, {
       isChildThread: thread.parentThreadId !== null,
       messageSource: "queued_message",
+      model: execution.model,
+      permissionMode: execution.permissionMode,
       providerId: thread.providerId,
+      reasoningLevel: execution.reasoningLevel,
+      serviceTier: execution.serviceTier,
       threadId: thread.id,
     });
   }
@@ -558,10 +565,13 @@ async function sendClaimedQueuedMessageForThread(
   }
   const queuedMessage = toThreadQueuedMessage(args.queuedMessage);
   // A concurrent send must not turn an automatic new turn into a steer.
+  // An explicit Send now on an active thread steers immediately.
   const mode =
     args.mode === "auto" && !args.sendNow && args.thread.status !== "active"
       ? "queue-if-active"
-      : args.mode;
+      : args.mode === "auto" && args.sendNow && args.thread.status === "active"
+        ? "steer-if-active"
+        : args.mode;
   const outcome = await attemptDispatch(deps, {
     thread: args.thread,
     payload: sendQueuedMessagePayload(
@@ -601,10 +611,9 @@ async function sendClaimedQueuedMessageForThread(
     // The row is back on the queue with its new reason; say so rather than
     // returning a success the caller would read as "it went".
     //
-    // `stopping` is the one core wait Send-now does clear, because pressing it
-    // is what clears it: the row leaves the manual-stop pause behind and
-    // dispatches when the stop lands. Refusing would leave the user no way to
-    // express that intent until the stop finished.
+    // `stopping` is the core wait Send-now accepts, because pressing it
+    // records that intent: leaving the manual-stop pause to run once the stop
+    // lands.
     throw new ApiError(
       409,
       "queued_message_still_waiting",
@@ -623,8 +632,6 @@ export function describeCoreWait(waitingOn: QueuedMessageWaitingOn | null): stri
       return `the "${waitingOn.hostName}" host is not ready`;
     case "interaction":
       return "the thread is waiting for you to answer a pending interaction";
-    case "turn-starting":
-      return "the current turn is still starting";
     case "stopping":
       return "the thread is still stopping";
     case "repeated-message":
@@ -694,9 +701,9 @@ export async function sendQueuedMessage(
     const wait = parseStoredQueuedThreadMessageWaitingOn(queuedMessage)?.kind;
     if (
       isQueuedMessageAutoSendPausedError(error) &&
-      (wait === "host-offline" || wait === "turn-starting")
+      wait === "host-offline"
     ) {
-      // The host is back, or the turn started, and Stop holds the report now:
+      // The host is back, and Stop holds the report now:
       // it waits on the thread, not on what already happened (#917, #2253).
       setQueuedThreadMessageWaitingOn(deps.db, deps.hub, {
         id: queuedMessage.id,
@@ -912,7 +919,7 @@ export async function sendNextQueuedMessageIfPresent(
     throw error;
   }
   if (nextQueuedMessage.systemNotice !== null && thread.status !== "active") {
-    joinNoticesToStartingTurn(deps, nextQueuedMessage);
+    await joinNoticesToStartedTurn(deps, nextQueuedMessage);
   }
   return true;
 }
@@ -927,32 +934,20 @@ export function isNoticeWakeStatus(status: Thread["status"]): boolean {
 
 /** Waits a fresh notice's wake may clear; others belong to their own drain. */
 function isNoticeWakeWait(kind: string | undefined): boolean {
-  return (
-    kind === undefined ||
-    kind === "thread-busy" ||
-    kind === "turn-starting" ||
-    kind === "stopping"
-  );
+  return kind === undefined || kind === "thread-busy" || kind === "stopping";
 }
 
 /**
- * A notice that started a turn takes the notices queued right behind it, up
- * to the next other message, into that turn in order, as an answered
- * interaction does (#851, #2253). Each waits for the turn to start. Skipped
- * if a later row already waits on that start: it may be this notice, parked
- * behind them by a racing start (#1341). Skipped too once a turn started,
- * such as one another send started while this notice prepared: no start is
- * left to wait for, so they wait for its end.
+ * A notice that started a turn immediately takes consecutive notices queued
+ * right behind it, up to the next other message, into that turn in order
+ * (#851, #2253). The host-daemon's per-thread lane serializes them behind the
+ * turn start.
  */
-function joinNoticesToStartingTurn(
-  deps: Pick<AppDeps, "db" | "hub">,
+async function joinNoticesToStartedTurn(
+  deps: LoggedPendingInteractionWorkSessionDeps,
   sent: QueuedThreadMessageRow,
-): void {
-  if (
-    getThread(deps.db, sent.threadId)?.status !== "active" ||
-    getActiveTurnId(deps, sent.threadId) !== null
-  )
-    return;
+): Promise<void> {
+  if (getThread(deps.db, sent.threadId)?.status !== "active") return;
   const wait = (row: QueuedThreadMessageRow) =>
     parseStoredQueuedThreadMessageWaitingOn(row)?.kind;
   const rows = listQueuedThreadMessages(deps.db, sent.threadId).filter(
@@ -963,26 +958,53 @@ function joinNoticesToStartingTurn(
     .slice(0, end === -1 ? rows.length : end)
     .filter((row) => {
       const kind = wait(row);
-      return (
-        row.failureReason === null &&
-        (kind === undefined || kind === "thread-busy" || kind === "stopping")
-      );
+      return row.failureReason === null && isNoticeWakeWait(kind);
     });
-  const first = joining[0];
-  if (
-    first === undefined ||
-    rows.some(
-      (row) => wait(row) === "turn-starting" && row.sortKey > first.sortKey,
-    )
-  )
-    return;
   for (const row of joining) {
-    setQueuedThreadMessageWaitingOn(deps.db, deps.hub, {
-      id: row.id,
-      threadId: row.threadId,
-      waitingOn: { kind: "turn-starting" },
-      sendAt: null,
-    });
+    const currentThread = getThread(deps.db, sent.threadId);
+    if (currentThread?.status !== "active") return;
+    if (getQueuedThreadMessage(deps.db, row.id) === null) continue;
+    try {
+      await sendQueuedMessage(deps, {
+        claimPolicy: {
+          kind: "automatic",
+          isEligible: (candidate) =>
+            candidate.id === row.id &&
+            candidate.systemNotice !== null &&
+            candidate.failureReason === null &&
+            isNoticeWakeWait(
+              parseStoredQueuedThreadMessageWaitingOn(candidate)?.kind,
+            ) &&
+            !hasLiveThreadStopInFlight(sent.threadId),
+        },
+        mode: "auto",
+        queuedMessageId: row.id,
+        threadId: row.threadId,
+      });
+    } catch (error) {
+      if (isQueuedMessageNotDeliveredError(error)) {
+        return;
+      }
+      if (!isCommandTimeoutError(error)) {
+        recordQueuedMessageDrainFailure(deps, {
+          error,
+          row,
+          thread: currentThread,
+        });
+      }
+      deps.logger.warn(
+        {
+          queuedMessageId: row.id,
+          threadId: row.threadId,
+          ...runtimeErrorLogFields(deps.config, error),
+        },
+        "Queued notice join dispatch failed",
+      );
+      return;
+    }
+    if (getQueuedThreadMessage(deps.db, row.id) !== null) {
+      return;
+    }
   }
 }
 

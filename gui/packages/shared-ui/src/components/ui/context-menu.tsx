@@ -13,11 +13,9 @@ import {
 import { LIST_HOVER_TRANSITION } from "./motion.js";
 
 const SURFACE_CLASS =
-  "z-[70] min-w-28 origin-(--radix-context-menu-content-transform-origin) overflow-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95";
-const SLIDE_CLASS =
-  "data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2";
-const ROW_CLASS = `relative flex cursor-default select-none items-center rounded-sm py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 ${LIST_HOVER_TRANSITION} ${MENU_ITEM_LAST_HOVERED_CLASS}`;
-const SUBTRIGGER_CLASS = `flex cursor-default select-none items-center gap-2 rounded-sm px-2 py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0 ${LIST_HOVER_TRANSITION} ${MENU_ITEM_LAST_HOVERED_CLASS}`;
+  "z-[70] min-w-28 origin-(--radix-context-menu-content-transform-origin) overflow-hidden rounded-xl border border-menu-border bg-menu-surface p-[5px] text-popover-foreground shadow-menu";
+const ROW_CLASS = `relative flex cursor-default select-none items-center rounded-[7px] py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[disabled]:pointer-events-none data-[disabled]:opacity-50 ${LIST_HOVER_TRANSITION} ${MENU_ITEM_LAST_HOVERED_CLASS}`;
+const SUBTRIGGER_CLASS = `flex cursor-default select-none items-center gap-2 rounded-[7px] px-2 py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0 ${LIST_HOVER_TRANSITION} ${MENU_ITEM_LAST_HOVERED_CLASS}`;
 
 const ContextMenu = ContextMenuPrimitive.Root;
 const ContextMenuTrigger = ContextMenuPrimitive.Trigger;
@@ -77,7 +75,7 @@ const ContextMenuSubContent = React.forwardRef<
     <ContextMenuPrimitive.SubContent
       ref={ref}
       {...scopeProps}
-      className={cn(SURFACE_CLASS, SLIDE_CLASS, className)}
+      className={cn(SURFACE_CLASS, className)}
       {...props}
     />
   );
@@ -213,7 +211,7 @@ const ContextMenuSeparator = React.forwardRef<
   return (
     <ContextMenuPrimitive.Separator
       ref={ref}
-      className={cn("-mx-1 my-1 h-px bg-muted", className)}
+      className={cn("mx-2 my-1 h-px bg-foreground/[0.09]", className)}
       {...props}
     />
   );

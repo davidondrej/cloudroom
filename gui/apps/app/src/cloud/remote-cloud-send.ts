@@ -1,13 +1,14 @@
-import { isStandaloneBuiltinCompactCommand, type PromptInput } from "@cloudroom/domain";
+import { isStandaloneBuiltinClearCommand, isStandaloneBuiltinCompactCommand, type PromptInput } from "@cloudroom/domain";
 import { RoomHttpError, RoomRequestTimeoutError } from "@cloudroom/sdk/browser";
 import { sendMessageResponseSchema, type SendMessageResponse } from "@cloudroom/server-contract";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { OtherMacUnavailableError, onMacConnectionChange, otherMacLostAt, relayConnectionError } from "./mac-connection";
 
-// The server executes a bare /compact or its command chip separately from the message ledger.
+// The server executes a bare /compact or /clear (or its command chip) separately from the message ledger.
 export function canRecoverCloudSend(input: readonly PromptInput[]): boolean {
   const only = input.length === 1 ? input[0] : undefined;
-  return !(only?.type === "text" && only.text.trim() === "/compact") && !isStandaloneBuiltinCompactCommand(input);
+  const bare = only?.type === "text" ? only.text.trim() : null;
+  return bare !== "/compact" && bare !== "/clear" && !isStandaloneBuiltinCompactCommand(input) && !isStandaloneBuiltinClearCommand(input);
 }
 
 function lostReply(error: unknown): boolean {

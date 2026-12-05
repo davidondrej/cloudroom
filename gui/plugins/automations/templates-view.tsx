@@ -1,5 +1,5 @@
 import { COMPUTER } from "@cloudroom/domain/computer-name";
-import { useId, useMemo, useState, type ReactNode } from "react";
+import { useId, useMemo, useState } from "react";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Checkbox } from "@cloudroom/shared-ui/checkbox";
@@ -10,10 +10,7 @@ import {
   PopoverTrigger,
 } from "@cloudroom/shared-ui/popover";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import type {
-  AutomationAgentSummary,
-  AutomationsOverviewResponse,
-} from "./src/rpc-types.js";
+import type { AutomationsOverviewResponse } from "./src/rpc-types.js";
 import type { TemplateUsage } from "./src/usage.js";
 import type { CloudAutomation } from "./cloud-view.js";
 import { cronCadence } from "./lib/format-schedule.js";
@@ -473,7 +470,6 @@ function TemplateCard({
   projects,
   usage,
   freePlan,
-  renderAgent,
   onAdd,
   onAddProject,
 }: {
@@ -483,11 +479,11 @@ function TemplateCard({
   projects: readonly TemplateProject[] | null;
   usage: TemplateUsage[string] | undefined;
   freePlan?: boolean;
-  renderAgent: (agent: AutomationAgentSummary) => ReactNode;
   onAdd: LoopTemplatesState["onAdd"];
   onAddProject: () => void;
 }) {
   const on = repos.length > 0;
+  const category = TEMPLATE_CATEGORIES.find((c) => c.id === template.category);
   const action = templateAction(template);
   const dot = (
     <span aria-hidden className="text-muted-foreground/40">
@@ -505,22 +501,26 @@ function TemplateCard({
       )}
     >
       <LoopMark on={on} />
-      <div className="relative flex items-start gap-2 pt-3.5 pl-4.5 @[19rem]:pr-22">
-        <Icon
-          name={template.icon}
-          className={cn(
-            "mt-0.5 size-4 shrink-0",
-            on ? "text-primary-text" : "text-muted-foreground",
-          )}
-          aria-hidden
-        />
-        <h3 className="text-lg leading-snug font-semibold text-foreground dark:text-white">
+      <div className="relative pt-4 pl-4.5 @[19rem]:pr-[10.5rem]">
+        {category ? (
+          <span
+            className="mb-2 inline-flex h-5 items-center px-1.5 text-xs font-medium"
+            style={{
+              color: category.color,
+              background: `color-mix(in oklab, ${category.color} 14%, transparent)`,
+            }}
+          >
+            {category.label}
+          </span>
+        ) : null}
+        <h3 className="text-xl leading-snug font-semibold text-foreground dark:text-white">
           {template.name}
         </h3>
+        {/* One sentence only: the card stays short and easy to scan. */}
+        <p className="mt-1 text-[0.95rem] leading-snug text-muted-foreground">
+          {template.description.split(/(?<=\.)\s/u)[0]}
+        </p>
       </div>
-      <p className="relative mt-1 pr-4 pl-4.5 text-sm leading-snug text-muted-foreground @[19rem]:pr-[11rem]">
-        {template.description}
-      </p>
       <div className="relative mt-auto flex flex-col gap-1.5 pt-2.5 pr-24 pb-3.5 pl-4.5 text-sm text-muted-foreground @[19rem]:pr-[10.5rem]">
         {/* The schedule and what it costs share a line: the schedule drives the usage. */}
         <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
@@ -553,13 +553,6 @@ function TemplateCard({
               <span className="font-medium text-primary-text">{action}</span>
             </>
           ) : null}
-        </span>
-        <span className="flex min-w-0 items-center gap-1.5">
-          {renderAgent({
-            providerId: template.providerId,
-            model: template.model,
-            reasoningLevel: template.reasoningLevel,
-          })}
         </span>
         {on ? (
           <span className="flex flex-wrap gap-1">
@@ -660,12 +653,10 @@ export function LoopTemplatesView({
   entries,
   cloudRows,
   templates,
-  renderAgent,
 }: {
   entries: readonly OverviewEntry[] | null;
   cloudRows: readonly CloudAutomation[];
   templates: LoopTemplatesState;
-  renderAgent: (agent: AutomationAgentSummary) => ReactNode;
 }) {
   const [category, setCategory] = useState<TemplateCategory | "all">("all");
   // Where each template runs: Local and Cloud loops that kept its name, per project.
@@ -741,7 +732,6 @@ export function LoopTemplatesView({
                       projects={templates.projects}
                       usage={templates.usage?.[template.id]}
                       freePlan={templates.freePlan}
-                      renderAgent={renderAgent}
                       onAdd={templates.onAdd}
                       onAddProject={templates.onAddProject}
                     />

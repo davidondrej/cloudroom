@@ -8,7 +8,6 @@ import type {
 import { useScrollOverflowState } from "@/components/thread/timeline/useScrollOverflowState";
 import { useBottomAnchoredScroll } from "@/components/ui/bottom-anchored-scroll-body.js";
 import { useThreadConversationOutline } from "@/hooks/queries/thread-queries";
-import { useSenderThreadMetadataById } from "@/hooks/useSenderThreadMetadataById";
 import { PromptMentionIcon } from "@/components/promptbox/mentions/PromptMentionIcon";
 import { PROMPT_MENTION_PILL_CLASS } from "@/components/promptbox/mentions/prompt-mention-display";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -229,10 +228,10 @@ function TocThreadMention({
 
 function TocItemPreview({
   item,
-  senderThreadMetadataById,
+  senderTitlesById,
 }: {
   item: TocItem;
-  senderThreadMetadataById: ReadonlyMap<string, { title: string | null }>;
+  senderTitlesById: ReadonlyMap<string, string>;
 }) {
   const source = parseAgentMessageEnvelope(item.label);
   if (source === null) {
@@ -244,9 +243,7 @@ function TocItemPreview({
     <span className="flex min-w-0 items-start gap-1">
       <TocThreadMention
         threadId={source.senderThreadId}
-        threadTitle={
-          senderThreadMetadataById.get(source.senderThreadId)?.title ?? null
-        }
+        threadTitle={senderTitlesById.get(source.senderThreadId) ?? null}
       />
       <span className="line-clamp-2 min-w-0">{body || "Message"}</span>
     </span>
@@ -509,7 +506,26 @@ export function ThreadTableOfContents({
     (outlineQuery.data?.maxSeq ?? -1) < contextBoundarySeq
       ? undefined
       : outlineQuery.data?.items;
-  const senderThreadMetadataById = useSenderThreadMetadataById();
+  const outlineSenderTitles = outlineQuery.data?.senderTitles;
+  const senderTitlesById = useMemo(() => {
+    const byId = new Map<string, string>();
+    if (outlineSenderTitles) {
+      for (const [id, title] of Object.entries(outlineSenderTitles)) {
+        byId.set(id, title);
+      }
+    }
+    for (const row of timelineRows) {
+      if (
+        row.kind === "conversation" &&
+        row.role === "user" &&
+        row.senderThreadId !== null &&
+        row.sender?.title
+      ) {
+        byId.set(row.senderThreadId, row.sender.title);
+      }
+    }
+    return byId;
+  }, [outlineSenderTitles, timelineRows]);
   const { agentItems, userItems } = useConversationTocItems({
     outlineItems,
     timelineRows,
@@ -779,9 +795,7 @@ export function ThreadTableOfContents({
                               >
                                 <TocItemPreview
                                   item={item}
-                                  senderThreadMetadataById={
-                                    senderThreadMetadataById
-                                  }
+                                  senderTitlesById={senderTitlesById}
                                 />
                               </span>
                             </button>

@@ -27,6 +27,14 @@ const WORKSPACE_SLOTS = {
     "src",
     "app.ts",
   ),
+  "@radix-ui/react-alert-dialog": path.join(
+    guiRoot,
+    "packages",
+    "shared-ui",
+    "src",
+    "lib",
+    "alert-dialog-primitive.tsx",
+  ),
   "class-variance-authority": path.join(
     guiRoot,
     "packages",
@@ -35,6 +43,23 @@ const WORKSPACE_SLOTS = {
     "lib",
     "cva.ts",
   ),
+  sonner: path.join(
+    guiRoot,
+    "packages",
+    "shared-ui",
+    "src",
+    "lib",
+    "sonner.tsx",
+  ),
+  "tailwind-merge": path.join(
+    guiRoot,
+    "packages",
+    "shared-ui",
+    "src",
+    "lib",
+    "tailwind-merge.ts",
+  ),
+  vaul: path.join(guiRoot, "packages", "shared-ui", "src", "lib", "vaul.tsx"),
   "@cloudroom/shared-ui/question-form-host": path.join(
     guiRoot,
     "packages",

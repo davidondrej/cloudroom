@@ -8,7 +8,9 @@ import { handoffSchema, messageSchema, pageSchema, sharesRpcContract, STATE_CHAN
 const RETRY_MS = 5 * 60_000, MIN_POLL_MS = 30_000, FOCUS_POLL_MS = 10 * 60_000, ARCHIVE_TRIES = 10;
 const EFFORT = z.enum(["low", "medium", "high", "xhigh", "max"]);
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const repoKey = (url: string | null | undefined) => url?.trim().match(/github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i)?.[1]?.toLowerCase() ?? null;
+// GitHub must be the remote's host. Mirrors and local paths can contain the same owner/repo.
+const GITHUB_REMOTE = /^(?:(?:https?|git|ssh|git\+ssh|ssh\+git):\/\/(?:[^/?#\\@\s]+@)?(?:www\.)?github\.com(?::\d+)?\/|(?:[\w.-]+@)?github\.com:)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/i;
+const repoKey = (url: string | null | undefined) => url?.trim().match(GITHUB_REMOTE)?.[1]?.toLowerCase() ?? null;
 
 function takeoverInput(handoff: z.infer<typeof handoffSchema>) {
   const contain = (text: string) => text.replace(/<\s*(\/?)\s*previous_thread/giu, "&lt;$1previous_thread");

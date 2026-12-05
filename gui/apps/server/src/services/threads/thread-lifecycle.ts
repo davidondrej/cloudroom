@@ -1105,9 +1105,15 @@ export function settleTurnSubmitCommandResult(
   args: SettleTurnSubmitCommandResultArgs,
 ): CommandResultSideEffectsResult {
   if (!args.report.ok) {
-    // A steer that raced into a compact turn must wait for compaction instead
-    // of failing the active compaction turn or dropping the message.
-    if (CANNOT_STEER_COMPACT_TURN_ERROR.test(args.report.errorMessage)) {
+    const stoppedSteer =
+      args.report.errorCode === "stopped_before_send" &&
+      args.command.target.mode !== "start";
+    const requeueBusy =
+      args.report.errorCode === "turn_busy" ||
+      CANNOT_STEER_COMPACT_TURN_ERROR.test(args.report.errorMessage);
+    // Requeue steers/autos that hit a compact turn, a still-starting turn, or a
+    // Stop before send, instead of failing the thread or dropping the message.
+    if (requeueBusy || stoppedSteer) {
       const thread = getThread(args.deps.db, args.command.threadId);
       if (
         !thread ||
@@ -1123,7 +1129,7 @@ export function settleTurnSubmitCommandResult(
         scope: threadScope(),
         data: {
           requestId: args.command.requestId,
-          reason: "turn_busy",
+          reason: stoppedSteer ? "stopped_before_send" : "turn_busy",
           message: args.report.errorMessage,
         },
       });
@@ -1140,10 +1146,12 @@ export function settleTurnSubmitCommandResult(
         {
           run: (deps) => {
             if (queued !== null) emitPluginMessageQueued(queued);
-            requestQueuedMessageDispatch(deps, {
-              kind: "thread-ready",
-              threadId: thread.id,
-            });
+            if (!stoppedSteer) {
+              requestQueuedMessageDispatch(deps, {
+                kind: "thread-ready",
+                threadId: thread.id,
+              });
+            }
           },
         },
       ];

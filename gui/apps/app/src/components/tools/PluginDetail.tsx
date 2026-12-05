@@ -34,20 +34,21 @@ import {
   PluginMarketplaceListingSections,
   PluginMoreFromAuthorSection,
 } from "@/components/plugin/management/PluginMarketplaceListing";
-import { pluginRuntimeStatusPresentation } from "@/components/plugin/management/plugin-status";
+import {
+  pluginRuntimeStatusPresentation,
+  type PluginRuntimeStatusPresentation,
+} from "@/components/plugin/management/plugin-status";
 import { PluginAuthorLink } from "@/components/plugin/management/PluginAuthorLink";
 import { pluginImprovedByCloudroom } from "@/components/plugin/management/plugin-marketplace-author";
 import {
+  DetailBanner,
+  DetailFieldRow,
+  DetailTable,
   PluginHealthBanner,
   PluginIncludes,
   PluginSchedules,
   PluginServices,
 } from "@/components/tools/PluginCapabilities";
-import {
-  PluginDetailFieldRow,
-  PluginDetailTable,
-} from "@/components/tools/plugin-detail-table";
-import { PluginBannerBar } from "@/components/tools/plugin-detail-banner";
 import {
   usePluginSource,
   type PluginCatalogSearchEntry,
@@ -154,7 +155,7 @@ export function CatalogPluginDetailBanner({
 }) {
   if (entry.incompatibleReason === null) return null;
   return (
-    <PluginBannerBar
+    <DetailBanner
       tone="warning"
       icon="AlertTriangle"
       title="Update Cloudroom to install this plugin"
@@ -166,18 +167,24 @@ export function CatalogPluginDetailBanner({
 function pluginHealthBannerState(
   plugin: PluginListItem,
   frontendDiagnostic: PluginFrontendDiagnostic | undefined,
-): { plugin: PluginListItem } | null {
+): {
+  plugin: PluginListItem;
+  runtimeStatus: PluginRuntimeStatusPresentation;
+} | null {
   if (!plugin.enabled) return null;
-  if (pluginRuntimeStatusPresentation(plugin) !== null) return { plugin };
+  const runtimeStatus = pluginRuntimeStatusPresentation(plugin);
+  if (runtimeStatus !== null) return { plugin, runtimeStatus };
 
   if (pluginFrontendDiagnosticRequiresFailureBanner(frontendDiagnostic)) {
-    return {
-      plugin: {
-        ...plugin,
-        status: "error",
-        statusDetail: null,
-      },
+    const failedPlugin: PluginListItem = {
+      ...plugin,
+      status: "error",
+      statusDetail: null,
     };
+    const failedStatus = pluginRuntimeStatusPresentation(failedPlugin);
+    return failedStatus === null
+      ? null
+      : { plugin: failedPlugin, runtimeStatus: failedStatus };
   }
   return null;
 }
@@ -215,11 +222,11 @@ export function PluginDetailBanners({ plugin }: { plugin: PluginListItem }) {
       {banner === null ? null : (
         <PluginHealthBanner
           plugin={banner.plugin}
-          runtimeStatus={pluginRuntimeStatusPresentation(banner.plugin)}
+          runtimeStatus={banner.runtimeStatus}
         />
       )}
       {shortcutWarnings.length === 0 ? null : (
-        <PluginBannerBar
+        <DetailBanner
           tone="warning"
           icon="AlertTriangle"
           title={
@@ -269,7 +276,7 @@ export function PluginDetail({
     ? "Updates with Cloudroom"
     : installedAt !== null
       ? formatAbsoluteDate(installedAt)
-      : sourceQuery.isPending
+      : hasUpdateManagement && sourceQuery.isPending
         ? "Loading…"
         : "Install date unavailable";
   const hasReleaseControl =
@@ -305,12 +312,11 @@ export function PluginDetail({
       icon: "Trash2" as const,
       tone: "destructive" as const,
       disabled: pending || plugin.provenance === "builtin",
-      disabledReason:
-        plugin.alwaysEnabled
-          ? "Built into Cloudroom; always on."
-          : plugin.provenance === "builtin"
-            ? "Included with Cloudroom; disable this plugin instead."
-            : undefined,
+      disabledReason: plugin.alwaysEnabled
+        ? "Built into Cloudroom; always on."
+        : plugin.provenance === "builtin"
+          ? "Included with Cloudroom; disable this plugin instead."
+          : undefined,
       onSelect: () => onDelete(plugin),
     },
   ];
@@ -329,42 +335,39 @@ export function PluginDetail({
           ) : undefined
         }
       >
-        <PluginDetailTable>
-          <PluginDetailFieldRow
-            label={updatesWithRoom ? "Delivery" : "Installed"}
-            labelClassName="font-medium"
-          >
+        <DetailTable>
+          <DetailFieldRow label={updatesWithRoom ? "Delivery" : "Installed"}>
             {installedValue}
-          </PluginDetailFieldRow>
-          <PluginDetailFieldRow label="Version" labelClassName="font-medium">
+          </DetailFieldRow>
+          <DetailFieldRow label="Version">
             <span className="font-mono text-xs">{plugin.version}</span>
-          </PluginDetailFieldRow>
+          </DetailFieldRow>
           {hasReleaseUpdate ? (
-            <PluginDetailFieldRow label="Update" stackOnNarrow>
+            <DetailFieldRow label="Update" stackOnNarrow>
               <PluginDetailReleaseStatus plugin={plugin} />
-            </PluginDetailFieldRow>
+            </DetailFieldRow>
           ) : null}
           {plugin.publisherLabel !== null ? (
-            <PluginDetailFieldRow label="Publisher" labelClassName="font-medium">
+            <DetailFieldRow label="Publisher">
               {plugin.publisherLabel}
-            </PluginDetailFieldRow>
+            </DetailFieldRow>
           ) : null}
           {catalogEntry !== undefined &&
           catalogEntry.author !== null &&
           !pluginImprovedByCloudroom(catalogEntry) ? (
-            <PluginDetailFieldRow label="Author" labelClassName="font-medium">
+            <DetailFieldRow label="Author">
               <PluginAuthorLink
                 entry={catalogEntry}
                 className="rounded-sm underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 {catalogEntry.author.name}
               </PluginAuthorLink>
-            </PluginDetailFieldRow>
+            </DetailFieldRow>
           ) : null}
-          <PluginDetailFieldRow label="Location" labelClassName="font-medium">
+          <DetailFieldRow label="Location">
             <PluginPath path={plugin.rootDir} />
-          </PluginDetailFieldRow>
-        </PluginDetailTable>
+          </DetailFieldRow>
+        </DetailTable>
       </ResourceDetailReleaseSection>
       <PluginIncludes plugin={plugin} />
       {plugin.services.length > 0 ? (

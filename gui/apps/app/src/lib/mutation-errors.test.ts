@@ -54,7 +54,7 @@ const mutationToastState = vi.hoisted(() => {
   };
 });
 
-vi.mock("sonner", () => ({
+vi.mock("@cloudroom/shared-ui/lib/sonner", () => ({
   toast: {
     custom: mutationToastState.custom,
     dismiss: mutationToastState.dismiss,

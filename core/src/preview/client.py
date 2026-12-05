@@ -314,6 +314,8 @@ def control(url, body, method, headers, timeout=5):
                 raise http.client.IncompleteRead(raw, response.length)
             try:
                 return json.loads(raw)
+            except RecursionError:
+                raise ValueError('Preview response JSON is too deeply nested') from None
             except ValueError:
                 if response.length is None and not response.chunked:  # No framing: maybe cut off, even in its headers.
                     raise http.client.IncompleteRead(raw) from None

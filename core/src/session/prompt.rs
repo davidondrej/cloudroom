@@ -216,6 +216,14 @@ pub fn add_session_note(state_dir: &Path, session: &str, note: &str) {
     let _ = fs::create_dir_all(path.parent().unwrap()).and_then(|_| fs::write(&path, note));
 }
 
+/// Adds `note` after any note still waiting for the session's next prompt, once: the setup's (#2628) beside a switch's.
+pub fn append_session_note(state_dir: &Path, session: &str, note: &str) {
+    let waiting = fs::read_to_string(session_note(state_dir, session)).unwrap_or_default();
+    if !waiting.contains(note) {
+        add_session_note(state_dir, session, format!("{waiting}\n\n{note}").trim());
+    }
+}
+
 pub fn clear_session_note(state_dir: &Path, session: &str) {
     let _ = fs::remove_file(session_note(state_dir, session));
 }

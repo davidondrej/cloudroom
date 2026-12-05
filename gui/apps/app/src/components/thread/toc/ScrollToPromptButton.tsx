@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { TimelineRow } from "@cloudroom/server-contract";
 import { splitMessageContextSegments } from "@cloudroom/client-core";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { loopRun } from "@/components/thread/timeline/LoopRunMarker";
 import {
   getTopVisibleTimelineRow,
@@ -15,11 +14,14 @@ interface Prompt {
   label: string;
 }
 
-const SHOW_AFTER_UP_PX = 24;
+const SHOW_AFTER_UP_PX = 8;
 const HIDE_AFTER_DOWN_PX = 4;
 const NOISE_PX = 2;
 const BOTTOM_PX = 4;
 const MOUNT_WAIT_FRAMES = 10;
+const MIN_SCROLL_MS = 80;
+const MAX_SCROLL_MS = 160;
+const SCROLL_PX_PER_MS = 8;
 
 /** Prompts the user typed (not system, agent, or loop messages), in timeline order. */
 function buildPrompts(rows: readonly TimelineRow[]): Prompt[] {
@@ -93,49 +95,78 @@ function findHiddenPrompt(
     : prompt;
 }
 
-function isRealized(row: HTMLElement | null): row is HTMLElement {
-  return row !== null && row.dataset.timelineWindowedRealized !== "false";
-}
+/** Scrolls `rowId` to the top of `scroll` at constant speed; returns a cancel function. */
+function scrollToRowLinear(
+  scroll: HTMLElement,
+  rowId: string,
+  onDone: () => void,
+): () => void {
+  const abort = new AbortController();
+  let frame = 0;
+  let waits = 0;
+  let prev = 0;
+  let end = 0;
 
-function nextFrame() {
-  return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-}
+  const finish = () => {
+    if (abort.signal.aborted) return;
+    abort.abort();
+    cancelAnimationFrame(frame);
+    onDone();
+  };
+  for (const type of ["wheel", "touchstart", "pointerdown"] as const) {
+    scroll.addEventListener(type, finish, {
+      passive: true,
+      signal: abort.signal,
+    });
+  }
 
-/** Resolves once the element stops scrolling (no `scrollend` in older Safari). */
-function waitForScrollIdle(element: HTMLElement): Promise<void> {
-  return new Promise((resolve) => {
-    let idle = window.setTimeout(done, 150);
-    const max = window.setTimeout(done, 1500);
-    function onScroll() {
-      window.clearTimeout(idle);
-      idle = window.setTimeout(done, 150);
+  const tick = () => {
+    if (abort.signal.aborted) return;
+    const row = findRow(scroll, rowId);
+    if (!row) {
+      if (end > 0 || ++waits >= MOUNT_WAIT_FRAMES) return finish();
+      frame = requestAnimationFrame(tick);
+      return;
     }
-    function done() {
-      window.clearTimeout(idle);
-      window.clearTimeout(max);
-      element.removeEventListener("scroll", onScroll);
-      resolve();
+    const remaining =
+      row.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+    if (end === 0) {
+      const reduceMotion =
+        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ??
+        false;
+      if (reduceMotion || Math.abs(remaining) <= 1) {
+        scroll.scrollTop += remaining;
+        return finish();
+      }
+      prev = performance.now();
+      end =
+        prev +
+        Math.min(
+          MAX_SCROLL_MS,
+          Math.max(MIN_SCROLL_MS, Math.abs(remaining) / SCROLL_PX_PER_MS),
+        );
+      frame = requestAnimationFrame(tick);
+      return;
     }
-    element.addEventListener("scroll", onScroll, { passive: true });
-  });
-}
+    const now = performance.now();
+    const prevLeft = end - prev;
+    const dt = Math.max(0, now - prev);
+    prev = now;
+    if (now >= end || prevLeft <= 0 || Math.abs(remaining) <= 1) {
+      scroll.scrollTop += remaining;
+      return finish();
+    }
+    const delta = remaining * Math.min(1, dt / prevLeft);
+    const before = scroll.scrollTop;
+    scroll.scrollTop += delta;
+    if (Math.abs(scroll.scrollTop - before) < 0.5 && Math.abs(delta) >= 1) {
+      return finish();
+    }
+    frame = requestAnimationFrame(tick);
+  };
 
-function flash(element: Element) {
-  element.animate?.(
-    [
-      {
-        outlineStyle: "solid",
-        outlineWidth: "2px",
-        outlineColor: "color-mix(in oklab, var(--primary) 70%, transparent)",
-      },
-      {
-        outlineStyle: "solid",
-        outlineWidth: "2px",
-        outlineColor: "transparent",
-      },
-    ],
-    { duration: 1200, easing: "ease-out" },
-  );
+  tick();
+  return finish;
 }
 
 // Once the user scrolls up, shows the prompt behind the reply they are
@@ -154,16 +185,15 @@ export function ScrollToPromptButton({
   useEffect(() => {
     promptsRef.current = prompts;
   }, [prompts]);
-  const [shown, setShown] = useState<Prompt | null>(null);
-  const [visible, setVisible] = useState(false);
+  const [promptId, setPromptId] = useState<string | null>(null);
   // Scroll tracking shared by the listener and the click handler.
   const trackRef = useRef({
     up: false,
     upPx: 0,
-    jumping: false,
     top: 0,
     row: null as HTMLElement | null,
     rowTop: 0,
+    cancel: null as (() => void) | null,
   });
 
   useEffect(() => {
@@ -185,7 +215,7 @@ export function ScrollToPromptButton({
       track.top = scroll.scrollTop;
       track.row = row;
       track.rowTop = rowTop;
-      if (track.jumping) return;
+      if (track.cancel) return;
       const atBottom =
         scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <=
         BOTTOM_PX;
@@ -202,53 +232,38 @@ export function ScrollToPromptButton({
         track.up && row
           ? findHiddenPrompt(scroll, row, promptsRef.current)
           : null;
-      if (prompt) {
-        setShown((current) => (current?.id === prompt.id ? current : prompt));
-      }
-      setVisible(prompt !== null);
+      setPromptId(prompt?.id ?? null);
     };
     scroll.addEventListener("scroll", onScroll, { passive: true });
-    return () => scroll.removeEventListener("scroll", onScroll);
+    return () => {
+      track.cancel?.();
+      scroll.removeEventListener("scroll", onScroll);
+    };
   }, [getScrollElement]);
 
-  if (!bottomAnchor || prompts.length === 0) return null;
+  const activePrompt = promptId
+    ? (prompts.find((prompt) => prompt.id === promptId) ?? null)
+    : null;
 
-  const jump = async () => {
+  if (!bottomAnchor || !activePrompt) return null;
+
+  const jump = () => {
     const scroll = getScrollElement?.();
-    if (!scroll || !shown) return;
+    if (!scroll) return;
     const track = trackRef.current;
-    track.jumping = true;
+    track.cancel?.();
     track.up = false;
     track.upPx = 0;
-    setVisible(false);
-    try {
-      onNavigateToRow?.(shown.id);
-      // Windowing mounts and realizes the row a few frames after navigation.
-      let row = findRow(scroll, shown.id);
-      for (let i = 0; i < MOUNT_WAIT_FRAMES && !isRealized(row); i++) {
-        await nextFrame();
-        row = findRow(scroll, shown.id);
-      }
-      if (!row) return;
-      const reduceMotion =
-        window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ??
-        false;
-      bottomAnchor.scrollElementIntoView({
-        element: row,
-        options: { block: "start", behavior: reduceMotion ? "auto" : "smooth" },
-      });
-      await waitForScrollIdle(scroll);
-      // Rows above may have changed height while windowing realized them.
-      row = findRow(scroll, shown.id) ?? row;
-      const offset =
-        row.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
-      if (Math.abs(offset) > 2) scroll.scrollTop += offset;
-      flash(row.querySelector("[data-user-message-bubble]") ?? row);
-    } finally {
+    setPromptId(null);
+    onNavigateToRow?.(activePrompt.id);
+    let done = false;
+    const cancel = scrollToRowLinear(scroll, activePrompt.id, () => {
+      done = true;
+      track.cancel = null;
       track.top = scroll.scrollTop;
       track.row = null;
-      track.jumping = false;
-    }
+    });
+    if (!done) track.cancel = cancel;
   };
 
   return (
@@ -257,30 +272,12 @@ export function ScrollToPromptButton({
       <div className="mx-auto flex w-full max-w-[760px] justify-end px-4 pt-3">
         <button
           type="button"
-          onClick={() => void jump()}
-          tabIndex={visible ? 0 : -1}
-          aria-hidden={!visible}
-          aria-label={
-            shown ? `Scroll to your message: ${shown.label}` : undefined
-          }
-          className={cn(
-            "group relative isolate flex h-8 min-w-0 max-w-96 cursor-pointer items-center gap-1.5 rounded-full bg-[color-mix(in_oklab,var(--foreground)_8%,var(--background))] pr-3.5 pl-2.5 text-[13px] text-foreground/80 shadow-message transition-[translate,opacity,visibility,scale,color] duration-200 hover:text-primary-foreground active:scale-95 motion-reduce:transition-none",
-            "before:absolute before:inset-0 before:-z-10 before:scale-x-50 before:rounded-full before:bg-primary before:opacity-0 before:transition-[scale,opacity] before:duration-300 before:ease-[cubic-bezier(.34,1.56,.64,1)] hover:before:scale-x-100 hover:before:opacity-100 motion-reduce:before:transition-none",
-            visible
-              ? "pointer-events-auto translate-y-0 scale-100 opacity-100"
-              : "pointer-events-none invisible -translate-y-2 scale-95 opacity-0",
-          )}
+          onClick={jump}
+          aria-label={`Scroll to your message: ${activePrompt.label}`}
+          className="pointer-events-auto flex h-8 min-w-0 max-w-96 cursor-pointer items-center gap-1.5 rounded-full bg-[color-mix(in_oklab,var(--foreground)_8%,var(--background))] pr-3.5 pl-2.5 text-[13px] text-foreground/80 shadow-message transition-colors duration-100 hover:bg-primary hover:text-primary-foreground active:scale-95 motion-reduce:transition-none"
         >
-          <Icon
-            name="ArrowUp"
-            className="size-3.5 shrink-0 transition-[translate] duration-300 group-hover:-translate-y-0.5 motion-reduce:transition-none"
-          />
-          <span
-            key={shown?.id}
-            className="truncate animate-in fade-in-0 slide-in-from-bottom-1 duration-200 motion-reduce:animate-none"
-          >
-            {shown?.label}
-          </span>
+          <Icon name="ArrowUp" className="size-3.5 shrink-0" />
+          <span className="truncate">{activePrompt.label}</span>
         </button>
       </div>
     </div>

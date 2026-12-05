@@ -569,9 +569,99 @@ describe("dispatchCommand", () => {
           threadStorageRootPath: "/tmp/bb-thread-storage",
         },
       ),
-    ).rejects.toThrow(
-      "Refusing to start a competing turn while thread-1 is still starting",
+    ).rejects.toMatchObject({
+      code: "turn_busy",
+      message:
+        "Refusing to start a competing turn while thread-1 is still starting",
+    });
+    expect(runtime.runTurn).not.toHaveBeenCalled();
+  });
+
+  it("aborts a queued steer with stopped_before_send when the thread ended before dispatch", async () => {
+    const runtime = createRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: () => runtime,
+      provisionWorkspace: async () => createWorkspace(),
+    });
+    await manager.ensureEnvironment({
+      environmentId: "env-1",
+      workspacePath: WORKSPACE_PATH,
+    });
+    runtime.setIdle("thread-1");
+
+    await expect(
+      dispatchCommand(
+        createTurnSubmitCommand({ mode: "steer", expectedTurnId: null }),
+        {
+          dataDir: "/tmp/bb-data",
+          logger: silentLogger,
+          eventSink: { emit: vi.fn(), flush: vi.fn(async () => undefined) },
+          fetchProjectAttachment: async () => {
+            throw new Error("Unexpected project attachment fetch");
+          },
+          isThreadEnded: () => true,
+          ...unexpectedProviderMaintenance,
+          runtimeManager: manager,
+          threadStorageRootPath: "/tmp/bb-thread-storage",
+        },
+      ),
+    ).rejects.toMatchObject({ code: "stopped_before_send" });
+    expect(runtime.runTurn).not.toHaveBeenCalled();
+    expect(runtime.steerTurn).not.toHaveBeenCalled();
+  });
+
+  it("interrupts a hung starting turn on steer when a provider session exists, and returns turn_busy without one", async () => {
+    const runtime = createRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: () => runtime,
+      provisionWorkspace: async () => createWorkspace(),
+    });
+    await manager.ensureEnvironment({
+      environmentId: "env-1",
+      workspacePath: WORKSPACE_PATH,
+    });
+    runtime.setIdle("thread-1");
+    vi.mocked(runtime.getLiveThreadIds).mockReturnValue(["thread-1"]);
+    vi.mocked(runtime.waitForActiveTurn).mockResolvedValue(null);
+
+    const command = createTurnSubmitCommand({
+      mode: "steer",
+      expectedTurnId: null,
+    });
+    const baseOpts = {
+      dataDir: "/tmp/bb-data",
+      logger: silentLogger,
+      eventSink: { emit: vi.fn(), flush: vi.fn(async () => undefined) },
+      fetchProjectAttachment: async () => {
+        throw new Error("Unexpected project attachment fetch");
+      },
+      fetchPluginHostArtifact: fetchDispatchTestArtifact,
+      ...unexpectedProviderMaintenance,
+      runtimeManager: manager,
+      threadStorageRootPath: "/tmp/bb-thread-storage",
+    };
+
+    const steered = await dispatchCommand(
+      { ...command, resumeContext: { ...command.resumeContext, providerThreadId: null } },
+      baseOpts,
     );
+    expect(steered).toEqual({ appliedAs: "new-turn" });
+    expect(runtime.stopThread).toHaveBeenCalledWith({
+      threadId: "thread-1",
+      keepSession: true,
+    });
+    expect(runtime.runTurn).toHaveBeenCalledOnce();
+
+    vi.mocked(runtime.stopThread).mockClear();
+    vi.mocked(runtime.runTurn).mockClear();
+    runtime.getProviderSession = () => null;
+    await expect(
+      dispatchCommand(
+        { ...command, resumeContext: { ...command.resumeContext, providerThreadId: null } },
+        baseOpts,
+      ),
+    ).rejects.toMatchObject({ code: "turn_busy" });
+    expect(runtime.stopThread).not.toHaveBeenCalled();
     expect(runtime.runTurn).not.toHaveBeenCalled();
     expect(runtime.steerTurn).not.toHaveBeenCalled();
   });

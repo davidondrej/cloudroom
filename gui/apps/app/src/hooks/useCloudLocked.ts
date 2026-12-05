@@ -6,7 +6,7 @@ import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 export const CLOUD_LOCKED_REASON = "Sign in to use Cloud.";
 
 export function useCloudLocked(): boolean {
-  const status = useCloudroomAccount();
+  const status = useCloudroomAccount(true, Infinity);
   return status.isSuccess && !status.data.account && !status.data.selfHosted;
 }
 

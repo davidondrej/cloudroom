@@ -11,6 +11,7 @@ import { atomWithStorage } from "jotai/utils";
 import { atomFamily } from "@/lib/atom-family";
 import type { TerminalCreateTarget } from "@cloudroom/server-contract";
 import type { SyncStorage } from "@/lib/browser-storage";
+import { panelFeatureKey, recordFeatureUse } from "@/lib/feature-usage";
 import { hasThreadId } from "@/lib/thread-id";
 import { useThreadTabs } from "@/hooks/queries/thread-tabs-query";
 import {
@@ -309,6 +310,7 @@ export function useSetFixedSecondaryPanelTab(
   const updateState = useUpdateFixedPanelTabsState(panelStateId, syncThreadId);
   return useCallback(
     (panel) => {
+      let opened = false;
       updateState((cur) => {
         const target = panelTabForKind(panel);
         const tabs = cur.secondary.tabs.some((t) => t.id === target.id)
@@ -320,11 +322,16 @@ export function useSetFixedSecondaryPanelTab(
           cur.secondary.isOpen
         )
           return cur;
+        opened = true;
         return {
           ...cur,
           secondary: { tabs, activeTabId: target.id, isOpen: true },
         };
       });
+      if (opened) {
+        const key = panelFeatureKey(panel);
+        if (key) recordFeatureUse(key, "app");
+      }
     },
     [updateState],
   );
@@ -400,6 +407,9 @@ export function useSetFixedRightTerminalActiveTerminal(
           terminalId,
           target,
         }).id;
+        if (cur.secondary.activeTabId !== activeTabId || !cur.secondary.isOpen) {
+          recordFeatureUse("panel_terminal", "app");
+        }
         return setSecondaryPanelTabsInState({
           state: cur,
           tabs,

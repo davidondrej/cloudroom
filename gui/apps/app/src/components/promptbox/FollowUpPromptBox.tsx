@@ -50,6 +50,7 @@ import {
   usePromptVoice,
   type PromptVoiceTarget,
 } from "@/components/promptbox/usePromptVoice";
+import type { FeatureUsageExecution } from "@/lib/feature-usage";
 import { PermissionModePicker } from "@/components/pickers/PermissionModePicker";
 import {
   ExecutionControls,
@@ -184,6 +185,7 @@ export interface FollowUpPromptBoxProps {
   isPrimaryComposer?: boolean;
   showScrollToBottomButton?: boolean;
   pendingInteraction?: ReactNode;
+  telemetryExecution?: FeatureUsageExecution;
 }
 
 type FollowUpPromptBoxWithComposerProps = Omit<
@@ -260,6 +262,7 @@ function FollowUpPromptBoxWithComposer({
   isPrimaryComposer = true,
   showScrollToBottomButton = true,
   pendingInteraction = null,
+  telemetryExecution = "local",
 }: FollowUpPromptBoxWithComposerProps) {
   const submitMode = composer.submitMode;
   const hasPendingInteraction =
@@ -301,7 +304,7 @@ function FollowUpPromptBoxWithComposer({
   const attachFiles = useCallback((files: File[]) => {
     promptBoxRef.current?.attachFiles(files);
   }, []);
-  const voice = usePromptVoice(promptBoxRef, composer.voiceTarget);
+  const voice = usePromptVoice(promptBoxRef, composer.voiceTarget, telemetryExecution);
   const isCompactViewport = useIsCompactViewport();
   const isPointerCoarse = usePointerCoarse();
   const composerInteractionRef = useRef<HTMLDivElement>(null);
@@ -659,6 +662,7 @@ function FollowUpPromptBoxWithComposer({
         options={permission.options}
         onChange={permission.onChange}
         supported={permission.supported}
+        telemetryExecution={telemetryExecution}
         disabled={permissionPickerDisabled}
         showChevronWhenDisabled={permissionPickerDisabledByPlanMode}
         displayOverride={permissionDisplayOverride}
@@ -673,6 +677,7 @@ function FollowUpPromptBoxWithComposer({
       permissionDisplayOverride,
       permissionPickerDisabledByPlanMode,
       permissionPickerDisabled,
+      telemetryExecution,
     ],
   );
   const footerStart = useMemo(
@@ -802,6 +807,7 @@ function FollowUpPromptBoxWithComposer({
         editorLayout="thread"
         onCollapse={isCompactViewport ? undefined : collapseWidePromptBox}
         footerStart={footerStart}
+        telemetryExecution={telemetryExecution}
       />
       {!isPromptBoxCompact && !permissionInToolbar ? (
         <div

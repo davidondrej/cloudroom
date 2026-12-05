@@ -247,7 +247,7 @@ function CompactPrompt({ field, value, fallback, onSave, onExpand }: { field: Pr
       <div className="flex items-center justify-between gap-2">
         <span className={LABEL}>{label}</span>
         {value !== fallback ? (
-          <button type="button" onClick={() => commit(fallback)} className={LINK}>
+          <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => commit(fallback)} className={LINK}>
             Reset
           </button>
         ) : null}
@@ -265,6 +265,7 @@ function CompactPrompt({ field, value, fallback, onSave, onExpand }: { field: Pr
           type="button"
           aria-label={`Expand ${label}`}
           title={`Expand ${label}`}
+          onMouseDown={(event) => event.preventDefault()}
           onClick={() => {
             commit(draft);
             onExpand();
@@ -461,14 +462,13 @@ function Status({ config, save, view }: Ready) {
   );
 }
 
-/** Learning (it asks before it acts) or Autonomous (it acts alone): one pill, one side pressed (David, 2026-12-03). */
+/** Learning (it asks before it acts) or Autonomous (it acts alone): one pill, unlocked anytime when signed in (ADR 20261205-123329). */
 function Mode({ view, save }: Ready) {
-  const { asking, done, goal } = taught(view);
-  // Learning needs an account, and it ends for good once every turn is taught.
-  const locked = view.learned === null || done >= goal;
+  const { asking } = taught(view);
+  const locked = view.learned === null;
   const pick = (auto: boolean) => {
     if (auto !== asking) return;
-    save(auto ? { autonomous: true } : { learning: true, autonomous: false });
+    save(auto ? { mode: "autonomous", autonomous: true } : { learning: true, mode: "learning", autonomous: false });
   };
   return (
     <div role="radiogroup" aria-label="Director mode" className="relative grid h-9 grid-cols-2 rounded-full bg-state-hover p-1 text-[13px] font-medium">
@@ -499,6 +499,51 @@ const section = (label: string, control: ReactNode) => (
     <div>{control}</div>
   </div>
 );
+
+/** Shows a bottom fade and clickable "More" pill only when the settings pane actually overflows (David, 2026-12-05). */
+function ScrollablePane({ className, children }: { className: string; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ top: false, bottom: false });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const sync = () => {
+      const top = el.scrollTop > 8;
+      const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 16;
+      setEdges((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }));
+    };
+    sync();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(sync);
+    observer?.observe(el);
+    if (el.firstElementChild) observer?.observe(el.firstElementChild);
+    el.addEventListener("scroll", sync, { passive: true });
+    return () => {
+      observer?.disconnect();
+      el.removeEventListener("scroll", sync);
+    };
+  }, []);
+  return (
+    <div className="relative flex flex-col md:min-h-0 md:flex-1">
+      <div ref={ref} className="md:min-h-0 md:flex-1 md:overflow-y-auto">
+        <div className={className}>{children}</div>
+      </div>
+      {edges.top ? <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-6 bg-gradient-to-b from-composer to-transparent" /> : null}
+      {edges.bottom ? (
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 flex h-14 items-end justify-center bg-gradient-to-t from-composer via-composer/85 to-transparent pb-1.5">
+          <button
+            type="button"
+            aria-label="Scroll to more settings"
+            onClick={() => ref.current?.scrollBy({ top: 220, behavior: "smooth" })}
+            className="pointer-events-auto inline-flex h-6 cursor-pointer items-center gap-1 rounded-full bg-state-active px-2.5 text-[11px] font-medium text-muted-foreground shadow-sm transition-colors hover:text-foreground"
+          >
+            <Icon name="ArrowDown" className="size-3" />
+            <span>More</span>
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 export function DirectorModal({ onClose }: { onClose(): void }) {
   const settings = useSettings();
@@ -618,8 +663,8 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
               />
             ) : (
               <div className="flex min-w-0 flex-1 flex-col md:min-h-0">
-                <div
-                  className={`grid grid-cols-1 content-start gap-x-11 gap-y-6 px-9 pb-4 pt-7 max-md:px-4 max-md:pt-2 md:min-h-0 md:flex-1 md:overflow-y-auto lg:grid-cols-2 ${faint(config.ping)}`}
+                <ScrollablePane
+                  className={`grid grid-cols-1 content-start gap-x-11 gap-y-6 px-9 pb-3 pt-6 max-md:px-4 max-md:pt-2 lg:grid-cols-2 ${faint(config.ping)}`}
                 >
                   <div className="space-y-6">
                     {section(
@@ -642,7 +687,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                     <AutoCompact {...props} />
                     {section("Limit guard", <UsageGuard {...props} />)}
                   </div>
-                </div>
+                </ScrollablePane>
                 <div className="flex shrink-0 justify-end px-9 pb-5 max-md:px-4 max-md:pb-0">
                   <Quiet onClick={onClose}>Done</Quiet>
                 </div>

@@ -8,7 +8,8 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "sonner": ["../../packages/shared-ui/src/lib/sonner.tsx"]
     },
     "rootDir": "../..",
     // Pin auto-included global type packages (like the sibling apps do):

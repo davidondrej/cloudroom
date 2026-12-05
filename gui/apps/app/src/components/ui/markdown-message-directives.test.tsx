@@ -17,7 +17,9 @@ import { MarkdownPreview } from "./markdown-preview";
 import {
   buildMessageDirectiveRegistry,
   MESSAGE_DIRECTIVE_MOUNT_LIMIT,
+  MessageDirectiveMountsContext,
   MessageDirectiveRegistryProvider,
+  MessageDirectiveView,
 } from "./markdown-message-directives";
 import {
   resetAllCrashedPluginSlotsForTest,
@@ -388,6 +390,46 @@ describe("MarkdownPreview message directives", () => {
     expect(screen.getByTestId("stateful-vis")).toBeTruthy();
     expect(screen.getByText("Later streamed prose.")).toBeTruthy();
     expect(mountCount).toBe(1);
+  });
+
+  it("ignores empty or non-integer directive indices instead of mounting index 0", () => {
+    const inlineSlot = slot({
+      id: "inline-vis",
+      pluginId: "demo",
+      component: InlineVis,
+    });
+    const mounts = [
+      {
+        attributes: { file: "zero.html" },
+        index: 0,
+        slot: inlineSlot,
+        source: '::inline-vis{file="zero.html"}',
+      },
+    ];
+    render(
+      <MessageDirectiveMountsContext.Provider value={mounts}>
+        <MessageDirectiveView
+          data-directive-index=""
+          message={MESSAGE}
+          openWorkspaceFile={null}
+          openThreadPanel={null}
+        />
+        <MessageDirectiveView
+          data-directive-index="-1"
+          message={MESSAGE}
+          openWorkspaceFile={null}
+          openThreadPanel={null}
+        />
+        <MessageDirectiveView
+          data-directive-index="0.5"
+          message={MESSAGE}
+          openWorkspaceFile={null}
+          openThreadPanel={null}
+        />
+      </MessageDirectiveMountsContext.Provider>,
+    );
+
+    expect(screen.queryByTestId("inline-vis")).toBeNull();
   });
 });
 

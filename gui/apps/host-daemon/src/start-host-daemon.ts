@@ -23,6 +23,7 @@ import { loadHostIdentity, persistHostId } from "./identity.js";
 import { acquireDaemonLock } from "./lock.js";
 import { resolveHostDaemonLocalApiConfig } from "./local-api-config.js";
 import {
+  createOldGitNotice,
   createUserShellEnvResolver,
   prepareRuntimeShellEnv,
   providerEnvFromUserShell,
@@ -168,6 +169,7 @@ export async function startHostDaemon(
       logger.warn({ error }, "Could not write the browser-harness shim"),
     );
     const resolveUserShellEnv = createUserShellEnvResolver();
+    const oldGitNotice = createOldGitNotice();
     let powershellExecutionPolicy: string | null = null;
     void resolvePowerShellExecutionPolicyDefault().then(
       (policy) => {
@@ -181,6 +183,7 @@ export async function startHostDaemon(
       if (userShellEnv !== null) {
         providerUserEnv = providerEnvFromUserShell(userShellEnv);
       }
+      void oldGitNotice.check(userShellEnv?.PATH);
       const deepapiDir = join(homedir(), ".deepapi");
       const basePath = userShellEnv?.PATH ?? process.env.PATH ?? "";
       const inheritedPath = basePath.split(delimiter).includes(deepapiDir)
@@ -224,6 +227,7 @@ export async function startHostDaemon(
       runtimeShellEnvResolvedAtMs,
       resolveRuntimeShellEnv,
       providerUserEnv: () => providerUserEnv,
+      sessionWarning: oldGitNotice.sessionWarning,
       hostWatcher,
       closeMachineAuthProxy: machineAuthProxy?.close,
       exitProcess: (code) => process.exit(code),

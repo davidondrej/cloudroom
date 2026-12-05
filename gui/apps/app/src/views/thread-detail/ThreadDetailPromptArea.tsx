@@ -527,9 +527,16 @@ export function ThreadDetailPromptArea({
   });
   const isExecutionUpdatePending =
     useIsMutating({ mutationKey: ["thread-update", thread.id] }) > 0;
+  const isCloudSessionModelSwitchPending =
+    isCloud &&
+    Boolean(cloudState.data?.sessionId) &&
+    pendingSwitch?.model !== undefined &&
+    pendingSwitch.model !== cloudState.data?.model &&
+    !cloudHarness(cloudConnection.data, thread.providerId)?.idle_set_model;
   const isHarnessSwitchPending =
-    pendingSwitch?.providerId !== undefined &&
-    pendingSwitch.providerId !== thread.providerId;
+    (pendingSwitch?.providerId !== undefined &&
+      pendingSwitch.providerId !== thread.providerId) ||
+    isCloudSessionModelSwitchPending;
   const pendingCloudReasoning = setCloudReasoning.isPending ? setCloudReasoning.variables : undefined;
   const cloudReasoning =
     pendingCloudReasoning !== undefined &&
@@ -1557,7 +1564,7 @@ export function ThreadDetailPromptArea({
   const handleInlineComposerSubmit = useCallback(() => {
     void handleSaveInlineQueuedMessage();
   }, [handleSaveInlineQueuedMessage]);
-  const wakeCloudThread = useCloudThreadWake(thread.id, isCloud && isPaneVisible, Boolean(cloudState.data?.waiting));
+  const wakeCloudThread = useCloudThreadWake(thread.id, isCloud && isPaneVisible, Boolean((cloudState.data?.waiting || cloudState.data?.restore) && !cloudState.data?.waking));
   const setBottomComposerText = promptDraft.setTextAndMentions;
   const handleBottomComposerMessageChange = useCallback<FollowUpComposerProps["onChangeMessage"]>(
     (text, mentions) => {
@@ -1736,6 +1743,7 @@ export function ThreadDetailPromptArea({
   const bottomExecutionConfig = useMemo(
     () => ({
       disabled: isHarnessSwitchPending,
+      switching: isHarnessSwitchPending,
       providerRouting:
         thread.environmentId === null
           ? executionOptionsRouting
@@ -2449,6 +2457,7 @@ export function ThreadDetailPromptArea({
   const cloudErrorLink = cloudError ? splitUpgradeLink(plainError(cloudError)) : null;
   const cloudStateFresh = !cloudState.isStale || cloudState.isFetchedAfterMount;
   const cloudAwake = cloudState.data ? cloudState.data.awake : true;
+  const cloudWaking = Boolean(cloudState.data?.sessionId && cloudState.data.waking && !cloudAwake);
   const cloudPendingDelivery = (cloudState.data?.pendingDelivery ?? 0) > 0;
   const cloudWaitingForSend = Boolean(
     cloudState.data?.sessionId &&
@@ -2469,8 +2478,8 @@ export function ThreadDetailPromptArea({
         key={thread.id}
         restore={cloudRestore}
         awake={cloudAwake}
-        engaged={hasPromptDraftInput || cloudWaitingForSend}
-        pendingDelivery={cloudPendingDelivery}
+        waking={cloudWaking}
+        agentStarting={cloudPendingDelivery || Boolean(cloudState.data?.agentWaking)}
         waitingForSend={cloudWaitingForSend}
       />
     ) : null;
@@ -2561,6 +2570,7 @@ export function ThreadDetailPromptArea({
       permission={isCloud ? { ...bottomPermissionConfig, value: "full", supported: false } : bottomPermissionConfig}
       typeahead={typeaheadConfig}
       promptActions={promptActions}
+      telemetryExecution={isCloud ? "cloud_sandbox" : "local"}
     />
   );
 

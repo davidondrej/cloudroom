@@ -96,6 +96,12 @@ export interface AgentRuntimeOptions {
   /** One line worth a host log, such as Windows blocking a bridge launch. */
   onWarning?: (message: string) => void;
 
+  /** A configuration warning for a new session, such as Git too old for Cloudroom's commit hook (#3480). */
+  sessionWarning?: (args: {
+    providerId: string;
+    env: Readonly<Record<string, string>>;
+  }) => string | null;
+
   onProcessExit?: (info: AgentRuntimeProcessExitInfo) => void;
 
   onProviderRecovery?: (hint: AgentRuntimeProviderRecoveryHint) => void;

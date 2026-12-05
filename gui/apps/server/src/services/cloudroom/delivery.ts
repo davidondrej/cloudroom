@@ -158,7 +158,9 @@ export class CloudDelivery {
 
   deliver(threadId: string): Promise<void> {
     const entry = this.rt.state(threadId);
-    if (entry.delivery) return entry.delivery.then(() => this.deliver(threadId));
+    // A delivery already under way may fail on its own command (a Goal Core turns away while waking): this caller's
+    // own work (a Stop) still goes out after it, never failing with that error (#2628).
+    if (entry.delivery) return entry.delivery.catch(() => {}).then(() => this.deliver(threadId));
     const work = this.deliverPending(threadId).finally(() => {
       const current = this.rt.peek(threadId);
       if (current?.delivery === work) current.delivery = undefined;
@@ -380,6 +382,8 @@ export class CloudDelivery {
             throw new CloudroomError(antigravitySignInRequired, 409, "antigravity_auth_required");
           if (failure.includes("Antigravity no longer offers the selected model"))
             void this.rt.sandboxes.antigravityLogin({ action: "refresh", rejectedModel: true }).catch(() => {});
+          if (/\btimed out\b/i.test(failure))
+            throw new CloudroomError("start timed out; retrying", 503, "cloudroom_start_timed_out");
           throw new ApiError(400, "cloudroom_start_failed", failure);
         }
       }
@@ -606,6 +610,7 @@ export class CloudDelivery {
       return hedge((signal) => client.steer(sessionId, pending.id, parsed.target_request_id, text, signal));
     }
     if (pending.command === "compact") return client.compact(sessionId, pending.id, z.object({ then: z.string().optional() }).parse(JSON.parse(pending.input)).then);
+    if (pending.command === "clear") return client.clearContext(sessionId, pending.id);
     if (pending.command === "goal") return client.goal(sessionId, pending.id, JSON.parse(pending.input));
     if (pending.command === "rewind") {
       const parsed = z.object({ before: z.string(), last_turn_id: z.string().optional(), customInstructions: z.string().default(""), replacement: z.object({ request_id: z.string(), text: z.string(), content: z.unknown().optional(), attachments: z.array(z.object({ name: z.string(), kind: z.enum(["image", "file"]), localPath: z.string().optional(), path: z.string().optional(), id: z.string().optional() })).optional(), reasoning: z.string().optional(), service_tier: z.string().optional() }) }).parse(JSON.parse(pending.input));

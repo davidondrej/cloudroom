@@ -2,6 +2,7 @@
 // typing `/` or `@` and pressing arrows never re-renders PromptBoxInternal or parent composers.
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import type { FeatureUsageExecution } from "@/lib/feature-usage";
 import { useCommandSuggestions } from "@/hooks/useCommandSuggestions";
 import { usePromptMentions } from "@/hooks/usePromptMentions";
 import { MentionMenu } from "./mentions/MentionMenu";
@@ -28,6 +29,7 @@ export interface ComposerTypeaheadIslandProps extends CommandSources {
   hidden: boolean;
   mentionMenuPlacement: "top" | "bottom";
   isPointerCoarse: boolean;
+  telemetryExecution?: FeatureUsageExecution;
 }
 
 interface InnerIslandProps extends Omit<ComposerTypeaheadIslandProps, "typeahead"> {
@@ -47,6 +49,7 @@ function TypeaheadMenuIsland({
   fastMode,
   modelShortcuts,
   locationCommands,
+  telemetryExecution,
 }: InnerIslandProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const promptTypeahead = usePromptTypeahead({
@@ -55,6 +58,7 @@ function TypeaheadMenuIsland({
     typeahead,
     promptActions,
     hidden,
+    telemetryExecution,
     reasoning,
     fastMode,
     modelShortcuts,

@@ -109,8 +109,8 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroup[] = [
     id: "agents",
     label: "Agents",
     members: [
-      section("providers"),
       plugin("accounts", "Accounts"),
+      section("providers"),
       section("defaults"),
       section("limits"),
     ],

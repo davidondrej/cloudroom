@@ -45,6 +45,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
   let state: "new" | "awake" | "asleep" | "archived" = "new";
   let refusal: string | null = null;
   let coreDown: "502" | "storage" | null = null;
+  let goalWaking = false;
   let sandboxThread = "";
   let coreUrl = "";
   const coreServer = createServer(async (req, res) => {
@@ -58,6 +59,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(`id: 1\nevent: record\ndata: ${JSON.stringify({ sequence: 1, session_id: "cr_one", kind: "state", data: { state: "running" } })}\n\n`); return; }
     const input = await body(req);
     if (req.url === "/v1/sessions") return json({ session_id: "cr_one", receipt: { request_id: input.request_id, command: "start", input, state: "accepted" }, saving: {} }, 202);
+    if (req.url === "/v1/sessions/cr_one/goal" && goalWaking) return json({ error: "the agent is starting; try again in a few seconds", code: "session_waking" }, 409);
     if (req.url?.startsWith("/v1/sessions/cr_one/prompts")) prompts.push(input.request_id);
     if (req.url?.startsWith("/v1/sessions/cr_one/prompts")) return json({ session_id: "cr_one", receipt: { request_id: input.request_id, command: "prompt", input, state: "accepted" }, saving: {} }, 202);
     const control = req.url?.match(/^\/v1\/sessions\/cr_one\/(stop|resume|reorder)$/)?.[1];
@@ -128,8 +130,8 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     await waitFor(() => core.some(call => call.path.startsWith("/v1/sessions/cr_one/prompts")), "prompt delivery");
     // Cloud threads and messages count in anonymous usage, tagged with where they run.
     expect(capture).toHaveBeenCalledWith({ name: "thread_created", properties: { execution: "cloud_sandbox", is_child_thread: false, provider: "codex" } });
-    expect(capture).toHaveBeenCalledWith({ name: "user_message_sent", properties: { execution: "cloud_sandbox", is_child_thread: false, message_source: "thread_create", provider: "codex" } });
-    expect(capture).toHaveBeenCalledWith({ name: "user_message_sent", properties: { execution: "cloud_sandbox", is_child_thread: false, message_source: "thread_send", provider: "codex" } });
+    expect(capture).toHaveBeenCalledWith({ name: "user_message_sent", properties: expect.objectContaining({ execution: "cloud_sandbox", is_child_thread: false, message_source: "thread_create", provider: "codex", started_by: "script" }) });
+    expect(capture).toHaveBeenCalledWith({ name: "user_message_sent", properties: expect.objectContaining({ execution: "cloud_sandbox", is_child_thread: false, message_source: "thread_send", provider: "codex", started_by: "script" }) });
 
     // Out of credits, the website refuses every wake. Stop still works without one (#553).
     await waitFor(() => getThread(harness.deps.db, thread.id)?.status === "active", "running follow-up");
@@ -225,6 +227,24 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     // This Core can't scope a stop to its turn, so the ones held while unreachable never go out.
     expect(harness.deps.db.select().from(cloudroomCommands).all().filter(item => item.command === "stop" && JSON.parse(item.input).guarded).map(item => item.state)).toEqual(["cancelled", "cancelled", "cancelled"]);
     expect(paths.filter(path => /\/(rewind|goal)$/.test(path))).toEqual([]);
+
+    // A Goal Core turns away while its agent starts (here waiting for the setup script) never holds a Stop back, and
+    // never goes out after it (#2628).
+    goalWaking = true;
+    const goals = () => core.filter(call => call.path === "/v1/sessions/cr_one/goal").length;
+    harness.deps.db.insert(cloudroomCommands).values({ id: "goal-waking", threadId: thread.id, command: "goal", input: JSON.stringify({ objective: "Ship it" }), createdAt: Date.now() }).run();
+    await waitFor(() => goals() > 0, "goal turned away");
+    const stopsAt = core.filter(call => call.path === "/v1/sessions/cr_one/stop").length;
+    const stoppedGoal = await request(`/threads/${thread.id}/stop`, {});
+    expect(stoppedGoal.status, await stoppedGoal.clone().text()).toBe(200);
+    expect([commandState("goal-waking"), core.filter(call => call.path === "/v1/sessions/cr_one/stop").length]).toEqual(["cancelled", stopsAt + 1]);
+    const goalTries = goals();
+    // Commands go out in order, so a message sent next reaches Core only if the Goal never goes out again.
+    const afterGoal = await request(`/threads/${thread.id}/send`, { requestId: "after-goal-stop", mode: "auto", input: [{ type: "text", text: "Go on", mentions: [] }] });
+    expect(afterGoal.status, await afterGoal.clone().text()).toBeLessThan(300);
+    await waitFor(() => prompts.some(id => id.endsWith("_after-goal-stop")), "message after the stopped Goal");
+    expect(goals()).toBe(goalTries);
+    goalWaking = false;
 
     // Archive goes to the website, which stops the sandbox even mid-task, so the thread stops showing as running.
     saveStatus(harness.deps.db, thread.id, "active");

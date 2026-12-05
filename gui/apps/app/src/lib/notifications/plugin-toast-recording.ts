@@ -1,4 +1,4 @@
-import type { ExternalToast } from "sonner";
+import type { ExternalToast } from "@cloudroom/shared-ui/lib/sonner";
 import type { ReactNode } from "react";
 import { recordNotification } from "./notification-store";
 import type { AppToastTone } from "@/components/ui/app-toast";

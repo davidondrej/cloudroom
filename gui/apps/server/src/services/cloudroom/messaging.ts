@@ -5,12 +5,12 @@ import { cloudroomCommands, cloudroomThreads, type DbQueryConnection } from "@cl
 import {
   cloudLoginProvider,
   defaultReasoningLevel,
+  isStandaloneBuiltinClearCommand,
   isStandaloneBuiltinCompactCommand,
   PERSONAL_PROJECT_ID,
   promptInputSchema,
   reasoningLevelSchema,
   reconcileReasoningLevel,
-  serviceTierSchema,
   type ReasoningLevel,
   type Thread,
 } from "@cloudroom/domain";
@@ -53,10 +53,12 @@ import {
 import { captureModelSwitch } from "./setup-telemetry.js";
 import type { CloudQueue } from "./queue.js";
 import { retryHermes } from "./hermes-retry.js";
+import { clearContext, compact, setGoal, type CloudGoal } from "./session-controls.js";
 import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, SANDBOX_PREFIX, SandboxAsleep, sandboxThread, startRefused } from "./sandboxes.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
-import { binding, command, commands, effectivePrompt, queuedPrompts, saveBinding, saveCommandState, saveStatus, teleportBlocked, unstartedTurn, type Command } from "./store.js";
+import { cloudThreadStatus } from "./thread-status.js";
+import { binding, command, commands, queuedPrompts, saveBinding, saveCommandState, saveStatus, teleportBlocked, unstartedTurn, type Command } from "./store.js";
 
 export interface MessagingHooks {
   start: () => void;
@@ -87,51 +89,7 @@ export class CloudMessaging {
     return { key_source: sandbox, ...(keys && !keys.includes(".env") ? { no_env: true as const } : {}) };
   }
 
-  threadStatus(threadId: string) {
-    const saved = binding(this.rt.host.db, threadId);
-    if (!saved) return null;
-    const allCommands = commands(this.rt.host.db, threadId);
-    const prompts: Command[] = [];
-    let transfer: Command | undefined;
-    let pendingDelivery = 0;
-    for (const item of allCommands) {
-      if (item.state === "sending") pendingDelivery++;
-      if (item.command === "prompt" && !JSON.parse(item.input).teleport_handoff) prompts.push(item);
-      else if (transfer === undefined && item.command === "teleport") transfer = item;
-    }
-    const latestPrompt = prompts.at(-1);
-    const reasoning = this.queue.currentReasoning(threadId, saved, prompts);
-    const input = latestPrompt ? effectivePrompt(this.rt.host.db, threadId, latestPrompt.id, false, allCommands) : transfer ? JSON.parse(transfer.input).manifest ?? {} : {};
-    const serviceTier = serviceTierSchema.catch("default").parse(input.service_tier);
-    const initial = prompts.find((item) => item.id === `first_${threadId}`);
-    const firstCommand = initial ?? allCommands.find((item) => item.id === `first_${threadId}`);
-    const entry = this.rt.peek(threadId);
-    const issues = Object.values(entry?.connectionIssues ?? {});
-    const sandbox = sandboxThread(saved.coreUrl);
-    return {
-      authRequired: !saved.sessionId && authRequiredMessages.has(saved.error ?? ""),
-      starting: !saved.queuePaused && Boolean(initial && ["sending", "accepted"].includes(initial.state)),
-      sessionId: saved.sessionId,
-      paused: saved.queuePaused,
-      failedStart: !saved.sessionId && firstCommand?.state === "failed",
-      model: saved.model,
-      reasoning,
-      serviceTier,
-      error: saved.error ?? issues.find((issue) => !issue.reconnecting)?.message ?? null,
-      reconnecting: issues.some((issue) => issue.reconnecting),
-      usageLimit: Boolean(sandbox) && (this.rt.sandboxes.usageLimited() || this.rt.sandboxes.agentLimited(sandbox ?? "")),
-      launchCap: !this.rt.sandboxes.usageLimited() && this.rt.sandboxes.agentLimited(sandbox ?? ""),
-      disk: entry?.disk ?? null,
-      awake: !sandbox || this.rt.sandboxes.isAwake(sandbox ?? ""),
-      vps: this.rt.sandboxes.onVps(sandbox ?? ""),
-      move: this.rt.sandboxes.moveState(sandbox ?? ""),
-      waiting: this.rt.sandboxes.waitNotice(sandbox ?? ""),
-      restore: this.rt.sandboxes.restoreState(sandbox ?? ""),
-      fromCopy: this.rt.sandboxes.copyChoice(sandbox ?? ""),
-      outOfMemory: Boolean(entry?.outOfMemory),
-      pendingDelivery,
-    };
-  }
+  threadStatus(threadId: string) { return cloudThreadStatus(this.rt, this.queue, threadId); }
 
   async create(request: CreateThreadRequest, awaitingCore = false, fork?: { sourceThreadId: string; endSequence: number }): Promise<Thread> {
     if (request.originKind === "fork" && request.sourceThreadId && !fork) return this.lifecycle.createFork(request, request.sourceThreadId);
@@ -220,7 +178,7 @@ export class CloudMessaging {
           ...payload, ...workspace, provider: remoteModel?.provider,
           command_guard_enabled: this.rt.host.getAppSettings().commandGuardEnabled,
           strip_ai_co_authors: this.rt.host.getAppSettings().stripAiCoAuthorsEnabled,
-          system_prompt: this.rt.host.buildSystemPrompt(made.id, made.projectId, this.rt.sandboxes.vpsConnected, projectNote, !sandbox),
+          system_prompt: this.rt.host.buildSystemPrompt(made.id, made.projectId, this.rt.sandboxes.vpsConnected, projectNote, !sandbox, tx),
           ...(request.serviceTier && request.serviceTier !== "default" ? { service_tier: request.serviceTier } : {}),
           ...(request.baseBranch ? { base_branch: request.baseBranch } : {}),
           ...(codeFrom ? { code_from: codeFrom } : {}), ...keys,
@@ -430,6 +388,7 @@ export class CloudMessaging {
     if (thread.archivedAt || thread.deletedAt) throw new ApiError(409, "thread_not_writable", "Thread is archived or deleted");
     if (payload.sendAt || payload.pluginSubmission) throw new ApiError(409, "cloudroom_unsupported", "Cloud follow-ups use the core queue. Scheduling is not enabled.");
     if (isStandaloneBuiltinCompactCommand(payload.input)) { await this.compact(thread); return { ok: true, delivery: "sent" }; }
+    if (isStandaloneBuiltinClearCommand(payload.input)) { await this.clearContext(thread); return { ok: true, delivery: "sent" }; }
     if (payload.model && payload.model !== saved.model) {
       throw new ApiError(409, "cloudroom_launch_settings", `This Cloud thread now runs ${saved.model}. Send again with that model, or to use ${payload.model}, switch first in the model picker or with \`room-cli thread update ${thread.id} --model ${payload.model}\`.`);
     }
@@ -550,6 +509,10 @@ export class CloudMessaging {
       if (error instanceof ApiError) throw error;
       throw new ApiError(503, error instanceof CloudroomError ? error.code ?? "cloudroom_unavailable" : "cloudroom_unavailable", publicError(error));
     }
+    // A Goal Core turns away while its agent starts or wakes goes out first, again and again, holding this Stop back for
+    // up to 10 minutes (#2628). Like work a held Stop cancels, an unsent one that would run the agent goes.
+    if (action === "stop") for (const item of commands(this.rt.host.db, threadId))
+      if (item.command === "goal" && item.state === "sending" && startsWork(item)) saveCommandState(this.rt.host.db, threadId, item.id, "cancelled");
     const id = randomUUID();
     this.queue.enqueue(threadId, id, action, {});
     await this.hooks.deliver(threadId).catch((error: unknown) => {
@@ -561,33 +524,9 @@ export class CloudMessaging {
   }
 
   /** A newer Core (`compact_after_turn`) compacts a busy thread once its turn ends, then sends `then`, saying how it went. */
-  async compact(thread: Thread, then?: string) {
-    if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Compaction is disabled until Teleport finishes.");
-    const saved = binding(this.rt.host.db, thread.id);
-    if (!saved?.sessionId) throw new ApiError(409, "cloudroom_missing_binding", "Cloud session is unavailable");
-    await this.rt.requireOwnThread(saved);
-    if (!["idle", "error", "active"].includes(thread.status)) throw new ApiError(409, "invalid_request", `Context can't be compacted while the thread is ${thread.status}.`);
-    const capabilities = await this.rt.capabilities(await this.rt.client(saved));
-    if (!feature(capabilities, "compact") || harnessProfile(capabilities, thread.providerId)?.compact === false) throw new ApiError(409, "cloudroom_unsupported", "Cloud compaction is not enabled for this harness.");
-    if (!feature(capabilities, "compact_after_turn")) {
-      if (thread.status === "active") throw new ApiError(409, "cloudroom_update", "Update the cloud core to compact a thread while it works. Until then, compact it once it is idle.");
-      if (then) throw new ApiError(409, "cloudroom_update", "Update the cloud core to send a follow-up after compaction, or use --no-then.");
-    }
-    this.queue.enqueue(thread.id, randomUUID(), "compact", then ? { then } : {});
-    await this.hooks.deliverWhenAwake(thread.id);
-  }
-
-  /** Goal controls work the same as Local (ADR 0137): pause, resume, replace the objective, or clear. */
-  async goal(thread: Thread, goal: { status?: "active" | "paused"; objective?: string; clear?: boolean }) {
-    const saved = binding(this.rt.host.db, thread.id);
-    if (!saved?.sessionId) throw new ApiError(409, "cloudroom_missing_binding", "Cloud session is unavailable");
-    const capabilities = await this.rt.capabilities(await this.rt.client(saved));
-    if (!feature(capabilities, "goal") || harnessProfile(capabilities, thread.providerId)?.goal !== true) {
-      throw new ApiError(409, "cloudroom_unsupported", `Cloud Goal controls need a Codex thread and an updated cloud core (this thread runs ${thread.providerId}).`);
-    }
-    this.queue.enqueue(thread.id, randomUUID(), "goal", goal);
-    await this.hooks.deliverWhenAwake(thread.id);
-  }
+  compact(thread: Thread, then?: string) { return compact(this.rt, this.queue, (id) => this.hooks.deliverWhenAwake(id), thread, then); }
+  clearContext(thread: Thread) { return clearContext(this.rt, this.queue, (id) => this.hooks.deliverWhenAwake(id), thread); }
+  goal(thread: Thread, goal: CloudGoal) { return setGoal(this.rt, this.queue, (id) => this.hooks.deliverWhenAwake(id), thread, goal); }
 
   async editMessage(thread: Thread, payload: EditMessageRequest): Promise<EditMessageResponse> {
     let saved = binding(this.rt.host.db, thread.id);
@@ -645,12 +584,14 @@ export class CloudMessaging {
     if (!saved || !thread || thread.archivedAt || thread.deletedAt || saved.sessionId || first !== "failed") {
       throw new ApiError(409, "cloudroom_retry", "Only a rejected cloud start can be retried here.");
     }
-    const client = await this.rt.client(saved);
-    const capabilities = await this.rt.capabilities(client);
     const harness = thread.providerId;
     if (!isCloudProvider(harness)) throw new ApiError(400, "cloudroom_harness", "Unsupported cloud harness.");
-    validateReasoning(harness, coreModel(harness, saved.model, capabilities).model, saved.reasoning, capabilities);
-    if (harness === "codex" && sandboxThread(saved.coreUrl) && authRequiredMessages.has(saved.error ?? "")) {
+    await this.rt.requireOwnThread(saved);
+    const sandbox = sandboxThread(saved.coreUrl);
+    const check = (caps: Capabilities) => validateReasoning(harness, coreModel(harness, saved.model, caps).model, saved.reasoning, caps);
+    const known = sandbox ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
+    if (known && harnessProfile(known, harness)) { try { check(known); } catch (e) { if (!(e instanceof ApiError)) throw e; check(await this.rt.liveCapabilities(saved)); } } else check(await this.rt.liveCapabilities(saved));
+    if (harness === "codex" && sandbox && authRequiredMessages.has(saved.error ?? "")) {
       await this.rt.sandboxes.refreshCodex(threadId).catch((error) => this.rt.host.warn("Cloud Codex login could not be refreshed before the retry", error, { threadId }));
     }
     // A retry can start from the sign-in resume and a click at once; only the first one past the awaits sends.

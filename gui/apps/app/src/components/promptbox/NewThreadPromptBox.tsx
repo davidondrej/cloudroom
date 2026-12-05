@@ -270,7 +270,8 @@ export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
     () => voiceDraftScope && { draftScope: voiceDraftScope },
     [voiceDraftScope],
   );
-  const voice = usePromptVoice(promptBoxRef, voiceTarget);
+  const telemetryExecution = modeConfig.environment.cloud?.selected ? "cloud_sandbox" : "local";
+  const voice = usePromptVoice(promptBoxRef, voiceTarget, telemetryExecution);
   const attachmentCount = attachments.items?.length ?? 0;
   const [composerLayout, setComposerLayout] =
     useState<ComposerView["layout"]>("expanded");
@@ -488,6 +489,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
         placeholderHint={placeholderHint}
         header={modeConfig.header}
         footerStart={<ExecutionControls {...execution} />}
+        telemetryExecution={modeConfig.environment.cloud?.selected ? "cloud_sandbox" : "local"}
       />
       <OverlayCloseFocusContext.Provider value={focusPrompt}>
         <div className="mt-1 flex select-none items-center justify-between gap-2 px-3.5">
@@ -526,6 +528,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
               options={modeConfig.permission.options}
               onChange={modeConfig.permission.onChange}
               supported={modeConfig.permission.supported}
+              telemetryExecution={modeConfig.environment.cloud?.selected ? "cloud_sandbox" : "local"}
               disabled={permissionPickerDisabledByPlanMode}
               showChevronWhenDisabled={permissionPickerDisabledByPlanMode}
               displayOverride={

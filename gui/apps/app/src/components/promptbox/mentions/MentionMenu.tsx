@@ -250,6 +250,7 @@ interface SuggestionRowProps {
   isSelected: boolean;
   icon: ReactNode;
   primary: string;
+  primaryThreadId?: string;
   trailing: ReactNode;
   title: string;
   onSelectIndex: (index: number) => void;
@@ -260,6 +261,7 @@ function SuggestionRow({
   isSelected,
   icon,
   primary,
+  primaryThreadId,
   trailing,
   title,
   onSelectIndex,
@@ -280,7 +282,12 @@ function SuggestionRow({
     >
       <div className="flex min-w-0 items-center gap-1.5">
         {icon}
-        <span className="truncate text-foreground">{primary}</span>
+        <span
+          data-thread-mention-label={primaryThreadId}
+          className="truncate text-foreground"
+        >
+          {primary}
+        </span>
         {trailing}
       </div>
     </button>
@@ -409,6 +416,7 @@ function MentionResults({
                     item.kind === "thread" ? (
                       <ThreadLocationIcon
                         isCloud={item.executionTarget === "cloud"}
+                        threadId={item.threadId}
                         className={cn(
                           ROW_ICON_CLASS,
                           item.executionTarget !== "cloud" && "opacity-50",
@@ -422,6 +430,9 @@ function MentionResults({
                     )
                   }
                   primary={primary}
+                  primaryThreadId={
+                    item.kind === "thread" ? item.threadId : undefined
+                  }
                   trailing={
                     item.kind === "thread" ? (
                       <ThreadSuggestionTrailing item={item} now={now} />

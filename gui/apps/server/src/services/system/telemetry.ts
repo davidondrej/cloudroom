@@ -12,7 +12,7 @@ import { modelName } from "./usage-analytics.js";
 
 export const TELEMETRY_ID_FILE_NAME = "telemetry-id";
 /** Events wait in memory and reach our own server through the website in batches (ADR 20261102-201050). */
-const BATCH_SIZE = 100, MAX_QUEUED = 1_000, FIRST_FLUSH_MS = 10_000, FLUSH_MS = 60_000;
+const BATCH_SIZE = 100, MAX_QUEUED = 1_000, FIRST_FLUSH_MS = 10_000, FLUSH_MS = 60_000, FEATURE_FLUSH_MS = 60 * 60_000;
 
 const telemetryAppSurfaceStorage = new AsyncLocalStorage<RequestAppSurface>();
 
@@ -78,6 +78,11 @@ export type TelemetryEvent =
         is_child_thread: boolean;
         message_source: "queued_message" | "thread_create" | "thread_send";
         provider: string;
+        model?: string | null;
+        reasoning_level?: string | null;
+        service_tier?: string | null;
+        permission_mode?: string | null;
+        started_by?: "person" | "script" | "agent" | "system";
         /** A message the user typed in the first agent's thread (services/system/first-agent.ts). */
         first_agent?: true;
       };
@@ -204,6 +209,8 @@ export type TelemetryEvent =
   /** The "save as skill" card on a thread that repeats a job (docs/scopes/skill-suggestions.md). */
   | { name: "skill_suggestion"; properties: { action: "shown" | "accepted" | "dismissed" } }
   | { name: "cloud_choice"; properties: { action: (typeof CLOUD_CHOICE_ACTIONS)[number]; reason: (typeof CLOUD_CHOICE_REASONS)[number] | null } }
+  /** Hourly counts of composer & IDE feature use per execution target; numbers only, never text or names. */
+  | { name: "feature_usage"; properties: { execution: FeatureUsageExecution } & Partial<Record<FeatureUsageKey, number>> }
   /** A Local message the queue failed or dropped (services/threads/queue-drain-failure.ts). */
   | { name: "queue_delivery"; properties: { outcome: "failed" | "dropped"; message: string; waiting_on: string | null; thread_status: string | null; error: string | null; detail: string | null } };
 
@@ -228,6 +235,15 @@ export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "scan", "
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];
+export const FEATURE_USAGE_KEYS = [
+  "slash_skill", "slash_fast", "slash_reasoning", "slash_model", "slash_location",
+  "mention_file", "mention_thread", "mention_plugin", "snippet", "voice", "attachment",
+  "cmd_k", "panel_diff", "panel_files", "panel_terminal", "panel_preview",
+  "thread_fork", "thread_rewind", "thread_stop", "permission_switch",
+] as const;
+export type FeatureUsageKey = (typeof FEATURE_USAGE_KEYS)[number];
+export const FEATURE_USAGE_EXECUTIONS = ["local", "cloud_sandbox", "cloud_vm", "app"] as const;
+export type FeatureUsageExecution = (typeof FEATURE_USAGE_EXECUTIONS)[number];
 const PLANS = ["free", "pro", "super", "ultra"];
 
 export type PluginTelemetryProperties = Record<string, TelemetryValue>;
@@ -360,7 +376,11 @@ function sanitizeTelemetryProperties(
 export interface TelemetryService {
   capture(event: TelemetryEvent): void;
   capturePlugin(pluginId: string, name: string, properties: PluginTelemetryProperties): void;
+  recordFeatureUsage(execution: FeatureUsageExecution, counts: Partial<Record<FeatureUsageKey, number>>): void;
+  flushFeatureUsage(): void;
   flush(): Promise<void>;
+  isEnabled(): boolean;
+  pendingCount(): number;
   setEnabled(enabled: boolean): void;
   setPlanSource(source: () => string | null): void;
   setPrivacyFilter(filter: TelemetryPrivacyFilter): void;
@@ -381,7 +401,11 @@ interface CreateTelemetryServiceArgs {
 const noopTelemetryService: TelemetryService = {
   capture: () => {},
   capturePlugin: () => {},
+  recordFeatureUsage: () => {},
+  flushFeatureUsage: () => {},
   flush: () => Promise.resolve(),
+  isEnabled: () => false,
+  pendingCount: () => 0,
   setEnabled: () => {},
   setPlanSource: () => {},
   setPrivacyFilter: () => {},
@@ -425,6 +449,7 @@ export async function createTelemetryService(
   let privacyFilter: TelemetryPrivacyFilter | null = null;
   let targetSource: (() => Promise<TelemetryTarget>) | null = null;
   const queue: { id: string; name: string; at: string; properties: object }[] = [];
+  const featureCounts = new Map<FeatureUsageExecution, Partial<Record<FeatureUsageKey, number>>>();
   let flushing: Promise<void> | null = null;
   let optOuts = 0;
   const sendBatches = async (): Promise<void> => {
@@ -477,13 +502,36 @@ export async function createTelemetryService(
     queue.push({ id: randomUUID(), name, at: timestamp, properties });
     if (queue.length >= BATCH_SIZE) void flush();
   };
+  const flushFeatureUsage = (): void => {
+    if (featureCounts.size === 0) return;
+    const pending = [...featureCounts.entries()];
+    featureCounts.clear();
+    for (const [execution, counts] of pending) send("feature_usage", { execution, ...counts });
+  };
+  setInterval(flushFeatureUsage, FEATURE_FLUSH_MS).unref();
   return {
     flush,
+    flushFeatureUsage,
+    recordFeatureUsage(execution, counts): void {
+      if (!telemetryEnabled) return;
+      const bucket = featureCounts.get(execution) ?? {};
+      let added = false;
+      for (const [key, value] of Object.entries(counts) as [FeatureUsageKey, number | undefined][]) {
+        if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+          bucket[key] = (bucket[key] ?? 0) + Math.min(value, 10_000);
+          added = true;
+        }
+      }
+      if (added) featureCounts.set(execution, bucket);
+    },
+    isEnabled: () => telemetryEnabled,
+    pendingCount: () => queue.length,
     setEnabled(enabled: boolean): void {
       telemetryEnabled = enabled;
       if (!enabled) {
         optOuts += 1;
         queue.length = 0;
+        featureCounts.clear();
       }
     },
     setPlanSource(source): void {

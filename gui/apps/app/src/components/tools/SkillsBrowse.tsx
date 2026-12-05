@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import type { SkillSummary } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { ResourceInfiniteScrollSentinel } from "@cloudroom/shared-ui/resource-pagination";
@@ -88,7 +88,11 @@ export const FEATURED_SKILLS: readonly {
   { id: "davidondrej/skills/designs", icon: "Palette", category: "Design" },
   { id: "davidondrej/skills/deepapi", icon: "Globe", category: "Research" },
   { id: "davidondrej/skills/4x4", icon: "GridView", category: "Research" },
-  { id: "davidondrej/skills/total-review", icon: "SecurityCheck", category: "Review" },
+  {
+    id: "davidondrej/skills/total-review",
+    icon: "SecurityCheck",
+    category: "Review",
+  },
 ];
 
 function RegistryOwnerAvatar({
@@ -124,39 +128,6 @@ function RegistryOwnerAvatar({
 
 const SKILLS_SH_LINK_CLASS =
   "rounded-sm underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
-
-function RegistrySkillSocialProof({
-  skill,
-  installsKnown,
-}: {
-  skill: RegistrySkill;
-  installsKnown: boolean;
-}) {
-  const installs = formatInstallCount(skill.installs);
-  const stars = skill.stars !== null ? formatInstallCount(skill.stars) : null;
-  return (
-    <span className="inline-flex flex-nowrap items-center gap-1.5 text-[11px] leading-none">
-      {stars !== null ? (
-        <ResourceCardStat
-          icon="Star"
-          iconClassName="fill-attention/20 text-attention"
-          accessibleLabel={`${stars} stars`}
-        >
-          {stars}
-        </ResourceCardStat>
-      ) : null}
-      {installsKnown ? (
-        <ResourceCardStat
-          icon="Download"
-          iconClassName="text-success"
-          accessibleLabel={`${installs} installs`}
-        >
-          {installs}
-        </ResourceCardStat>
-      ) : null}
-    </span>
-  );
-}
 
 function SlashCommandTitle({
   name,
@@ -241,8 +212,16 @@ function FeaturedSkillCard({
   );
 }
 
-function RegistrySkillSourceItem({
+const TRENDING_GRID_CLASS =
+  "grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))]";
+const FEATURED_GRID_CLASS =
+  "grid-cols-[repeat(auto-fill,minmax(min(100%,13rem),1fr))]";
+
+const EMPTY_IDS: ReadonlySet<string> = new Set();
+
+function renderRegistrySkillCard({
   skill,
+  pending,
   installsKnown,
   added,
   adding,
@@ -250,22 +229,48 @@ function RegistrySkillSourceItem({
   onSelect,
 }: {
   skill: RegistrySkill;
+  pending: boolean;
   installsKnown: boolean;
   added: boolean;
   adding: boolean;
   onAdd: (skill: RegistrySkill) => void;
   onSelect: (skill: RegistrySkill) => void;
 }) {
-  const category = inferRegistrySkillCategory(skill);
+  if (pending) {
+    return (
+      <div
+        key={skill.id}
+        role="status"
+        aria-label={`Loading ${skill.name}`}
+        className="grid min-h-28 w-full grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_1fr_auto] gap-2 rounded-lg border border-border bg-card p-3"
+      >
+        <span className="sr-only">Loading {skill.name}</span>
+        <span className="flex min-w-0 items-center gap-3 self-center">
+          <Skeleton className="size-8 shrink-0 rounded-md" />
+          <Skeleton className="h-3.5 w-32 max-w-full" />
+        </span>
+        <Skeleton className="h-7 w-16 rounded-md" />
+        <span className="col-span-2 row-start-2 space-y-1.5 self-center">
+          <Skeleton className="h-3 w-full" />
+          <Skeleton className="h-3 w-4/5" />
+        </span>
+        <Skeleton className="h-3 w-28 max-w-full self-end" />
+        <Skeleton className="h-3 w-20 self-end justify-self-end" />
+      </div>
+    );
+  }
+  const stars = skill.stars !== null ? formatInstallCount(skill.stars) : null;
+  const installs = installsKnown ? formatInstallCount(skill.installs) : null;
   return (
     <ResourceBrowseCard
+      key={skill.id}
       leading={<RegistryOwnerAvatar source={skill.source} />}
       leadingClassName="size-8"
       title={<SlashCommandTitle name={skill.name} />}
       byline={
         <span className="inline-flex min-w-0 items-center gap-1.5">
           <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10.5px] font-medium text-muted-foreground">
-            {category}
+            {inferRegistrySkillCategory(skill)}
           </span>
           <span className="min-w-0 truncate">
             {formatRegistrySource(skill.source)}
@@ -284,41 +289,30 @@ function RegistrySkillSourceItem({
         />
       }
       footerMeta={
-        <RegistrySkillSocialProof skill={skill} installsKnown={installsKnown} />
+        <span className="inline-flex flex-nowrap items-center gap-1.5 text-[11px] leading-none">
+          {stars !== null ? (
+            <ResourceCardStat
+              icon="Star"
+              iconClassName="fill-attention/20 text-attention"
+              accessibleLabel={`${stars} stars`}
+            >
+              {stars}
+            </ResourceCardStat>
+          ) : null}
+          {installs !== null ? (
+            <ResourceCardStat
+              icon="Download"
+              iconClassName="text-success"
+              accessibleLabel={`${installs} installs`}
+            >
+              {installs}
+            </ResourceCardStat>
+          ) : null}
+        </span>
       }
     />
   );
 }
-
-function RegistrySkillSourceItemSkeleton({ skillName }: { skillName: string }) {
-  return (
-    <div
-      role="status"
-      aria-label={`Loading ${skillName}`}
-      className="grid min-h-28 w-full grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_1fr_auto] gap-2 rounded-lg border border-border bg-card p-3"
-    >
-      <span className="sr-only">Loading {skillName}</span>
-      <span className="flex min-w-0 items-center gap-3 self-center">
-        <Skeleton className="size-8 shrink-0 rounded-md" />
-        <Skeleton className="h-3.5 w-32 max-w-full" />
-      </span>
-      <Skeleton className="h-7 w-16 rounded-md" />
-      <span className="col-span-2 row-start-2 space-y-1.5 self-center">
-        <Skeleton className="h-3 w-full" />
-        <Skeleton className="h-3 w-4/5" />
-      </span>
-      <Skeleton className="h-3 w-28 max-w-full self-end" />
-      <Skeleton className="h-3 w-20 self-end justify-self-end" />
-    </div>
-  );
-}
-
-const TRENDING_GRID_CLASS =
-  "grid-cols-[repeat(auto-fill,minmax(min(100%,17rem),1fr))]";
-const FEATURED_GRID_CLASS =
-  "grid-cols-[repeat(auto-fill,minmax(min(100%,13rem),1fr))]";
-
-const EMPTY_IDS: ReadonlySet<string> = new Set();
 
 export function RegistrySkillsBrowsePage({
   skills,
@@ -585,22 +579,15 @@ export function RegistrySkillsBrowsePage({
           >
             <ResourceBrowseGrid className={TRENDING_GRID_CLASS}>
               {visibleSkills.map((skill) =>
-                pendingSkillIds.has(skill.id) ? (
-                  <RegistrySkillSourceItemSkeleton
-                    key={skill.id}
-                    skillName={skill.name}
-                  />
-                ) : (
-                  <RegistrySkillSourceItem
-                    key={skill.id}
-                    skill={skill}
-                    installsKnown={!unknownInstallSkillIds.has(skill.id)}
-                    added={addedSkillIds.has(skill.id)}
-                    adding={addingSkillIds.has(skill.id)}
-                    onAdd={onAdd}
-                    onSelect={onSelect}
-                  />
-                ),
+                renderRegistrySkillCard({
+                  skill,
+                  pending: pendingSkillIds.has(skill.id),
+                  installsKnown: !unknownInstallSkillIds.has(skill.id),
+                  added: addedSkillIds.has(skill.id),
+                  adding: addingSkillIds.has(skill.id),
+                  onAdd,
+                  onSelect,
+                }),
               )}
             </ResourceBrowseGrid>
             {hasError ? (
@@ -624,17 +611,7 @@ export function RegistrySkillsBrowsePage({
   );
 }
 
-export function RegistrySkillDetailView({
-  skill,
-  detail,
-  localSkill,
-  localPath,
-  added = false,
-  adding = false,
-  onRetry,
-  onAdd,
-  onEditLocalSkill,
-}: {
+interface RegistrySkillDetailViewProps {
   skill: RegistrySkill;
   detail: RegistrySkillDetail;
   localSkill: SkillSummary | null;
@@ -644,9 +621,24 @@ export function RegistrySkillDetailView({
   onRetry: () => void;
   onAdd: (skill: RegistrySkill) => void;
   onEditLocalSkill: (skill: SkillSummary) => void;
-}) {
+}
+
+export function RegistrySkillDetailView(props: RegistrySkillDetailViewProps) {
+  return <RegistrySkillDetailContent key={props.skill.id} {...props} />;
+}
+
+function RegistrySkillDetailContent({
+  skill,
+  detail,
+  localSkill,
+  localPath,
+  added = false,
+  adding = false,
+  onRetry,
+  onAdd,
+  onEditLocalSkill,
+}: RegistrySkillDetailViewProps) {
   const [selectedPath, setSelectedPath] = useState("SKILL.md");
-  useEffect(() => setSelectedPath("SKILL.md"), [skill.id]);
   const { canOpenPreferredFileTarget, openPathInPreferredFileTarget } =
     useLocalOpenTargets({ enabled: localPath !== null });
   const files = detail?.files ?? [];

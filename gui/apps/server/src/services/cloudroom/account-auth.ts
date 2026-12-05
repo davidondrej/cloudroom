@@ -342,9 +342,11 @@ export class CloudAccountAuth {
     const counts: Partial<Record<CloudLoginProvider, number>> = {};
     for (const loop of listed.data.automations) {
       const paused = !loop.enabled && /^Paused after \d+ failed runs\./.test(loop.last_error ?? "");
+      // A loop the website skips while its agent's login is rejected ("Skipped: Claude Code disconnected in Cloud.") counts too.
+      const skipped = loop.enabled && (loop.last_error ?? "").startsWith("Skipped: ");
       // Like the sidebar's paused label: pauses older than a week stay quiet.
       const recent = now - Date.parse(loop.last_run_at ?? loop.created_at) < 7 * 86_400_000;
-      const provider = paused && recent ? cloudLoginProvider((loop.last_error ?? "").replace(/^Paused after \d+ failed runs\.\s*(?:Last error: |The last run failed: )?/, "")) : null;
+      const provider = (paused || skipped) && recent ? cloudLoginProvider((loop.last_error ?? "").replace(/^(?:Skipped: |Paused after \d+ failed runs\.\s*(?:Last error: |The last run failed: )?)/, "")) : null;
       if (provider) counts[provider] = (counts[provider] ?? 0) + 1;
     }
     if (this.loopLogins.at === now) this.loopLogins = { at: now, counts };

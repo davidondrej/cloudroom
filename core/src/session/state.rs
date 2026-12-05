@@ -117,6 +117,10 @@ struct Saved<S = Session> {
 struct Derived {
     failure: Option<String>,
     has_dispatched: bool,
+    #[serde(default)]
+    fresh_context: bool,
+    #[serde(default)]
+    first_prompt: Option<String>,
     last_activity: Option<u64>,
     last_prompt_state: Option<String>,
     last_prompt_error: Option<String>,
@@ -156,6 +160,8 @@ impl Derived {
         Self {
             failure: s.failure.clone(),
             has_dispatched: s.has_dispatched,
+            fresh_context: s.fresh_context,
+            first_prompt: s.first_prompt.clone(),
             last_activity: s.last_activity,
             last_prompt_state: s.last_prompt_state.clone(),
             last_prompt_error: s.last_prompt_error.clone(),
@@ -182,6 +188,8 @@ impl Derived {
     fn restore(self, s: &mut Session) {
         s.failure = self.failure;
         s.has_dispatched = self.has_dispatched;
+        s.fresh_context = self.fresh_context;
+        s.first_prompt = self.first_prompt;
         s.last_activity = self.last_activity;
         s.last_prompt_state = self.last_prompt_state;
         s.last_prompt_error = self.last_prompt_error;
@@ -612,10 +620,15 @@ impl Local {
                     && let Some(order) = receipt.input["order"].as_array()
                 {
                     // Listed requests go first in the new order. Anything queued since, or
-                    // missing from a stale list, keeps its place after them.
-                    let mut queue: Vec<String> = order
-                        .iter()
-                        .filter_map(Value::as_str)
+                    // missing from a stale list, keeps its place after them. Before any turn ran, the first prompt
+                    // stays first unless listed: apps hide it from the queue they reorder (#2628).
+                    let pinned = (session.queue.first()).filter(|first| {
+                        !session.has_dispatched
+                            && session.first_prompt.as_ref() == Some(*first)
+                            && !order.contains(&json!(first))
+                    });
+                    let mut queue: Vec<String> = (pinned.into_iter().map(String::as_str))
+                        .chain(order.iter().filter_map(Value::as_str))
                         .filter(|id| session.queue.iter().any(|queued| queued == id))
                         .map(str::to_owned)
                         .collect();
@@ -665,6 +678,7 @@ impl Local {
                     session.native_offset = 0;
                 }
                 session.native_id = Some(id.into());
+                session.fresh_context = false;
                 if let Some(capabilities) = record.data.get("capabilities") {
                     session.capabilities = capabilities.clone();
                 }
@@ -776,6 +790,7 @@ impl Local {
             "rewind" => {
                 if let Some(id) = record.data["id"].as_str() {
                     session.native_id = Some(id.into());
+                    session.fresh_context = false;
                 }
                 if let Some(path) = record.data["path"].as_str() {
                     session.native_path = Some(path.into());
@@ -803,6 +818,22 @@ impl Local {
             "rewind_failed" => {
                 session.rewind_request = None;
                 session.state = SessionState::Idle;
+            }
+            "context_cleared" => {
+                session.fresh_context = true;
+                session.native_id = None;
+                session.native_path = None;
+                session.native_cursor = Value::Null;
+                session.native_offset = 0;
+                session.checkpoint = None;
+                session.has_dispatched = false;
+                session.queue_paused = false;
+                session.agent_paused = false;
+                session.failure = None;
+                session.startup_error = None;
+                session.startup_reason = None;
+                session.recovery_attempted = false;
+                session.tokens_restored = true;
             }
             "archive" => {
                 session.archived = true;
@@ -869,24 +900,43 @@ impl Local {
                         }
                         None => session.late_reports.remove(child),
                     };
+                    // Its start's refusal, or anything the parent heard of the child since (#2908).
+                    for (request, start) in session.child_starts.iter_mut() {
+                        if start.child.as_deref() == Some(child) {
+                            start.shown = record.data["refused"].as_str() == Some(request.as_str());
+                        }
+                    }
                 }
             }
             "child_start" => {
                 if let Some(request) = record.data["request_id"].as_str() {
                     let at_ms = record.timestamp_ms.unwrap_or_default();
+                    // A start refused only for now goes to the website again, as the same start; a child it named
+                    // shows as starting again (#2908). Any other start stays as it is.
+                    let again = (session.child_starts.get(request).filter(|s| s.again))
+                        .map(|s| (s.child.clone(), s.shown, s.reopened + 1));
                     // Settled starts are forgotten after an hour: the website still finds the same child by request ID.
                     session.child_starts.retain(|_, start| {
                         (!start.done && start.error.is_none())
                             || at_ms.saturating_sub(start.at_ms) < 3_600_000
                     });
-                    session
-                        .child_starts
-                        .entry(request.to_owned())
-                        .or_insert_with(|| super::ChildStart {
+                    if again.is_some() || !session.child_starts.contains_key(request) {
+                        let (child, refused, reopened) = again.unwrap_or_default();
+                        // Only its refusal: a report the child sent since stays.
+                        let shown = (child.as_ref().filter(|_| refused))
+                            .and_then(|c| session.child_states.get_mut(c));
+                        if let Some(shown) = shown.filter(|s| *s == "error") {
+                            *shown = "starting".into();
+                        }
+                        let start = super::ChildStart {
                             body: record.data["body"].clone(),
+                            child,
                             at_ms,
+                            reopened,
                             ..Default::default()
-                        });
+                        };
+                        session.child_starts.insert(request.to_owned(), start);
+                    }
                 }
             }
             "child_start_state" => {
@@ -902,6 +952,7 @@ impl Local {
                     start.slow |= record.data["slow"] == true;
                     if let Some(error) = record.data["error"].as_str() {
                         start.error = Some(error.to_owned());
+                        start.again = record.data["again"] == true;
                     }
                     if let Some(warning) = record.data["burn_warning"].as_str() {
                         start.burn_warning = Some(warning.to_owned());
@@ -973,6 +1024,15 @@ impl Local {
                 session.storage_paused = false;
             }
             _ => {}
+        }
+        // A session's first prompt, kept once, even after a Stop ends it (#2628). One with a conversation (a seeded,
+        // imported or resumed session) has no first prompt to pin.
+        if !session.has_dispatched
+            && !session.fresh_context
+            && session.native_id.is_none()
+            && session.first_prompt.is_none()
+        {
+            session.first_prompt = session.queue.first().cloned();
         }
         self.sequences
             .entry(record.session_id.clone())
@@ -1052,6 +1112,37 @@ mod tests {
                 "child_start_state",
                 json!({"request_id":"r1","child":"thr_one","done":true}),
             ),
+            // #2908: a start refused only for now, after it named its child, and one refused for good.
+            ("child_start", json!({"request_id":"r3","body":{}})),
+            (
+                "child_start_state",
+                json!({"request_id":"r3","child":"thr_3"}),
+            ),
+            (
+                "child_state",
+                json!({"child":"thr_3","state":"error","refused":"r3"}),
+            ),
+            (
+                "child_start_state",
+                json!({"request_id":"r3","error":"capped","again":true}),
+            ),
+            ("child_start", json!({"request_id":"r4","body":{}})),
+            ("child_start_state", json!({"request_id":"r4","error":"no"})),
+            // One like r3 whose child then reported a failed turn: it really ran.
+            ("child_start", json!({"request_id":"r5","body":{}})),
+            (
+                "child_start_state",
+                json!({"request_id":"r5","child":"thr_5"}),
+            ),
+            (
+                "child_state",
+                json!({"child":"thr_5","state":"error","refused":"r5"}),
+            ),
+            (
+                "child_start_state",
+                json!({"request_id":"r5","error":"capped","again":true}),
+            ),
+            ("child_state", json!({"child":"thr_5","state":"error"})),
         ] {
             local.append("a", kind, data, None).unwrap();
         }
@@ -1061,6 +1152,19 @@ mod tests {
         // A settled start keeps who it started, not its request; an unsettled one keeps its request to repeat.
         assert!(a.child_starts["r1"].body.is_null() && a.started.contains("thr_one"));
         assert_eq!(a.child_starts["r2"].body["prompt"], "two");
+        // A same-ID spawn starts the one refused for now over, as the same child; the other stays refused.
+        for request in ["r3", "r4", "r5"] {
+            let again = json!({"request_id":request,"body":{"prompt":"again"}});
+            local.append("a", "child_start", again, None).unwrap();
+        }
+        let a = &local.sessions["a"];
+        let (r3, r4) = (&a.child_starts["r3"], &a.child_starts["r4"]);
+        assert!(r3.error.is_none() && r3.body["prompt"] == "again");
+        assert_eq!((r3.child.as_deref(), r3.reopened), (Some("thr_3"), 1));
+        assert_eq!(a.child_states["thr_3"], "starting");
+        // r5 starts over too, but its child's own report stays.
+        assert!(a.child_starts["r5"].error.is_none() && a.child_states["thr_5"] == "error");
+        assert!(r4.error.is_some() && r4.body.is_null());
         local
             .append("a", "archive", json!({"archived":true}), None)
             .unwrap();

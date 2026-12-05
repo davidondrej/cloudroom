@@ -24,6 +24,7 @@ import type {
   TimelineRowBase,
   TimelineRowStatus,
   TimelineSearchWorkRow,
+  TimelineSenderThread,
   TimelineSystemOperationKind,
   TimelineSystemRow,
   TimelineToolWorkRow,
@@ -57,6 +58,7 @@ interface ConversationRowArgs extends RowBaseOverrideArgs {
   id?: string;
   initiator?: ThreadTurnInitiator;
   role?: TimelineConversationRow["role"];
+  sender?: TimelineSenderThread;
   senderThreadId?: string | null;
   seq?: number;
   sourceSeqEnd?: number;
@@ -450,6 +452,7 @@ export function conversationRow({
   id = DEFAULT_CONVERSATION_ID,
   initiator,
   role = "assistant",
+  sender,
   senderThreadId,
   seq,
   sourceSeqEnd,
@@ -488,6 +491,7 @@ export function conversationRow({
           : resolvedInitiator === "agent"
             ? "thr_sender"
             : null,
+      ...(sender ? { sender } : {}),
       systemMessageKind,
       systemMessageSubject,
       turnRequest: turnRequest ?? {

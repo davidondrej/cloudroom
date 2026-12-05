@@ -59,6 +59,7 @@ export class CloudStream {
           const history = state.history?.session === session ? state.history : until >= 0 ? { session, from: current.cursor } : undefined;
           if (history && until >= (history.until ?? -1)) this.rt.threadStates.set(threadId, { ...state, history: { ...history, until } });
           const eventTypes = page.records.length ? projectShown(this.rt.host.db, threadId, page.records).types : [];
+          if (page.records.some((record) => record.kind === "rewind" || record.kind === "context_cleared")) this.rt.host.notifyThread(threadId, ["history-rewritten"]);
           if (eventTypes.length) this.rt.notify(threadId, [...new Set(eventTypes)], false);
           // An archive's catch-up is the child's last read, and no stream follows to act on it: its tells to its parent
           // go now. The read starts past the saved cursor, so none was sent before.
@@ -340,8 +341,8 @@ export class CloudStream {
     const liveStatus = statusOf(snapshot.state);
     if (liveStatus !== "active" && liveStatus !== "starting" && liveStatus !== "stopping") return;
     const waiting = !current.queuePaused && Boolean(unstartedTurn(this.rt.host.db, threadId));
-    // A wake restarts an idle thread's agent (`resuming`) with nothing to run: keep it idle, as events.ts does.
-    if (snapshot.state === "resuming" && !waiting) return;
+    // A wake or harness switch starts an idle thread's agent with nothing to run: keep it idle, as events.ts does.
+    if ((snapshot.state === "resuming" || snapshot.state === "starting") && !waiting) return;
     const next = waiting && liveStatus !== "stopping" ? "active" : liveStatus;
     saveStatus(this.rt.host.db, threadId, next);
     this.rt.notify(threadId);
@@ -468,16 +469,17 @@ export class CloudStream {
     if (record.kind === "computer_pick") this.rt.computerPicks.follow(client, saved.threadId, record);
     if (record.kind === "gpu_request" && fresh && acts(record)) this.rt.gpuApprovals.follow(saved.threadId, record);
     this.rt.setConnectionIssue(saved.threadId, "replay");
-    if (record.kind === "rewind") this.rt.host.notifyThread(saved.threadId, ["history-rewritten"]);
+    if (record.kind === "rewind" || record.kind === "context_cleared") this.rt.host.notifyThread(saved.threadId, ["history-rewritten"]);
     if (record.kind === "storage_recovered") this.rt.state(saved.threadId).disk = undefined;
     // The agent died for lack of memory (Core sets this); its next turn clears it.
     if (record.kind === "state") {
       const data = record.data as { state?: unknown; out_of_memory?: unknown };
       if (data.out_of_memory === true) this.rt.state(saved.threadId).outOfMemory = true;
       else if (data.state === "running") this.rt.state(saved.threadId).outOfMemory = false;
+      this.rt.state(saved.threadId).agentWaking = data.state === "resuming";
     }
     if (record.kind === "storage_warning" || record.kind === "storage_pause") this.noteDisk(saved.threadId, client, record.data);
-    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "storage_warning", "storage_pause", "storage_recovered"].includes(record.kind));
+    this.rt.notify(saved.threadId, eventTypes, ["state", "receipt", "native_identity", "background_task", "context_cleared", "storage_warning", "storage_pause", "storage_recovered"].includes(record.kind));
     return nextHandled;
   }
 

@@ -1,0 +1,55 @@
+import { serviceTierSchema } from "@cloudroom/domain";
+import { authRequiredMessages } from "./client.js";
+import type { CloudQueue } from "./queue.js";
+import type { CloudRuntime } from "./runtime.js";
+import { sandboxThread } from "./sandboxes.js";
+import { binding, commands, effectivePrompt, type Command } from "./store.js";
+
+/** A Cloud thread's live status for the app: start, sleep, wake, move, restore, limits, and delivery. */
+export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId: string) {
+  const saved = binding(rt.host.db, threadId);
+  if (!saved) return null;
+  const allCommands = commands(rt.host.db, threadId);
+  const prompts: Command[] = [];
+  let transfer: Command | undefined;
+  let pendingDelivery = 0;
+  for (const item of allCommands) {
+    if (item.state === "sending") pendingDelivery++;
+    if (item.command === "prompt" && !JSON.parse(item.input).teleport_handoff) prompts.push(item);
+    else if (transfer === undefined && item.command === "teleport") transfer = item;
+  }
+  const latestPrompt = prompts.at(-1);
+  const reasoning = queue.currentReasoning(threadId, saved, prompts);
+  const input = latestPrompt ? effectivePrompt(rt.host.db, threadId, latestPrompt.id, false, allCommands) : transfer ? JSON.parse(transfer.input).manifest ?? {} : {};
+  const serviceTier = serviceTierSchema.catch("default").parse(input.service_tier);
+  const initial = prompts.find((item) => item.id === `first_${threadId}`);
+  const firstCommand = initial ?? allCommands.find((item) => item.id === `first_${threadId}`);
+  const entry = rt.peek(threadId);
+  const issues = Object.values(entry?.connectionIssues ?? {});
+  const sandbox = sandboxThread(saved.coreUrl);
+  return {
+    authRequired: !saved.sessionId && authRequiredMessages.has(saved.error ?? ""),
+    starting: !saved.queuePaused && Boolean(initial && ["sending", "accepted"].includes(initial.state)),
+    sessionId: saved.sessionId,
+    paused: saved.queuePaused,
+    failedStart: !saved.sessionId && firstCommand?.state === "failed",
+    model: saved.model,
+    reasoning,
+    serviceTier,
+    error: saved.error ?? issues.find((issue) => !issue.reconnecting)?.message ?? null,
+    reconnecting: issues.some((issue) => issue.reconnecting),
+    usageLimit: Boolean(sandbox) && (rt.sandboxes.usageLimited() || rt.sandboxes.agentLimited(sandbox ?? "")),
+    launchCap: !rt.sandboxes.usageLimited() && rt.sandboxes.agentLimited(sandbox ?? ""),
+    disk: entry?.disk ?? null,
+    awake: !sandbox || rt.sandboxes.isAwake(sandbox ?? ""),
+    waking: Boolean(sandbox) && rt.sandboxes.isWaking(sandbox ?? ""),
+    agentWaking: Boolean(entry?.agentWaking),
+    vps: rt.sandboxes.onVps(sandbox ?? ""),
+    move: rt.sandboxes.moveState(sandbox ?? ""),
+    waiting: rt.sandboxes.waitNotice(sandbox ?? ""),
+    restore: rt.sandboxes.restoreState(sandbox ?? ""),
+    fromCopy: rt.sandboxes.copyChoice(sandbox ?? ""),
+    outOfMemory: Boolean(entry?.outOfMemory),
+    pendingDelivery,
+  };
+}

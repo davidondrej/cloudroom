@@ -363,8 +363,8 @@ function promptMode(data: Record<string, unknown>): LogMode | null {
     }
   }
   if (!text) return null;
-  if (/\bLearning mode,\s*turn\s+\d+\s+of\s+\d+/i.test(text)) return "dry_run";
-  if (/\bAutonomous mode is on:/i.test(text)) return "autonomous";
+  if (/\b(?:Learning mode,\s*turn\s+\d+\s+of\s+\d+|Mode:\s*learning\b)/i.test(text)) return "dry_run";
+  if (/\b(?:Autonomous mode is on:|Mode:\s*autonomous\b)/i.test(text)) return "autonomous";
   return null;
 }
 

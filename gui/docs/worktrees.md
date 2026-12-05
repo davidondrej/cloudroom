@@ -185,7 +185,9 @@ worktree it made and removes the ones nothing is using:
   is told its folder was rebuilt.
   Unarchiving while the folder is still being removed waits for that
   (up to 20 s), then rebuilds it. If the removal failed, unarchive waits
-  for its retry a minute later.
+  for its retry a minute later, unless only the empty folder is left
+  (Windows can hold one open): then the thread comes back at once and the
+  rebuild checks out into that folder.
   Unarchive returns before the rebuild ends. The environment's lifecycle
   reads `restoring` until the folder is back and `active` once it is usable.
   A failed rebuild stays `parked` with its `restoreError`; the next message

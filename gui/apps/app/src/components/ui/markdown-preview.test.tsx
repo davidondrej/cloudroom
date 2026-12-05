@@ -15,6 +15,7 @@ import {
   MarkdownLocalFileContextMenuContext,
   type MarkdownLinkRouting,
 } from "./markdown-link-routing";
+import { buildMessageDirectiveRegistry } from "./markdown-message-directives";
 
 const workspaceLinkRouting = {
   localFile: {
@@ -481,5 +482,194 @@ describe("MarkdownPreview", () => {
     expect(
       container.querySelector('a[href="https://example.com"]')?.textContent,
     ).toBe("This should remain a link");
+  });
+
+  it("does not leak hast node attributes onto rendered anchor elements", () => {
+    render(<MarkdownPreview content="Read [docs](https://example.com)." />);
+
+    const link = screen.getByRole("link", { name: "docs" });
+    expect(link.hasAttribute("node")).toBe(false);
+  });
+
+  it("resolves case-insensitive prefers-color-scheme <source> media and omits <source> in alt-text mode", () => {
+    const html =
+      '<picture><source media="(prefers-color-scheme: DARK)" srcset="dark.png" /><source media="(prefers-color-scheme: LIGHT)" srcset="light.png" /><img src="fallback.png" alt="Diagram" /></picture>';
+    const { container, rerender } = render(
+      <MarkdownPreview allowHtml content={html} />,
+    );
+
+    const sources = Array.from(container.querySelectorAll("source"));
+    expect(sources).toHaveLength(2);
+    expect(sources.map((s) => s.getAttribute("media"))).toEqual([
+      "not all",
+      "all",
+    ]);
+
+    rerender(
+      <MarkdownPreview allowHtml content={html} imagePolicy="alt-text" />,
+    );
+    expect(container.querySelectorAll("source")).toHaveLength(0);
+    expect(
+      container.querySelector("[data-markdown-image-fallback]")?.textContent,
+    ).toBe("[Image: Diagram]");
+  });
+
+  it("renders CRLF YAML frontmatter as key/value rows above the body", () => {
+    const { container } = render(
+      <MarkdownPreview
+        content={"---\r\ntitle: Spec\r\n- item\r\n---\r\n\r\nBody text."}
+      />,
+    );
+
+    expect(container.textContent).toContain("title");
+    expect(container.textContent).toContain("Spec");
+    expect(container.textContent).toContain("- item");
+    expect(container.querySelector("p")?.textContent).toBe("Body text.");
+    expect(container.querySelector("hr")).toBeNull();
+  });
+
+  it("expands a table into a dialog titled by the preceding heading", () => {
+    render(
+      <MarkdownPreview
+        content={
+          "## Benchmarks\n\n| Name | Score |\n| --- | --- |\n| A | 10 |\n| B | 20 |"
+        }
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand table" }));
+    const dialog = screen.getByRole("dialog", { name: "Benchmarks" });
+    expect(dialog.textContent).toContain("2 rows · 2 columns");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("re-renders when localImage.cacheKey changes with the same resolveSrc reference", () => {
+    let prefix = "/v1";
+    const resolveSrc = vi.fn(
+      ({ path }: { path: string }) => `${prefix}${path}`,
+    );
+    const makeRouting = (cacheKey: string): MarkdownLinkRouting => ({
+      localImage: {
+        absolutePaths: { kind: "trusted-host" },
+        cacheKey,
+        resolveSrc,
+      },
+    });
+    const { container, rerender } = render(
+      <MarkdownPreview
+        content="![chart](/workspace/chart.png)"
+        linkRouting={makeRouting("thr_a")}
+      />,
+    );
+    expect(container.querySelector("img")?.getAttribute("src")).toBe(
+      "/v1/workspace/chart.png",
+    );
+
+    prefix = "/v2";
+    rerender(
+      <MarkdownPreview
+        content="![chart](/workspace/chart.png)"
+        linkRouting={makeRouting("thr_b")}
+      />,
+    );
+    expect(container.querySelector("img")?.getAttribute("src")).toBe(
+      "/v2/workspace/chart.png",
+    );
+  });
+
+  it("re-evaluates uncacheable custom urlTransform and unkeyed localImage resolvers on rerender", () => {
+    let base = "/a";
+    const urlTransform = (url: string) => `${base}${url}`;
+    const view = render(
+      <MarkdownPreview
+        className="first"
+        content="[docs](/docs.md)"
+        urlTransform={urlTransform}
+      />,
+    );
+    expect(
+      screen.getByRole("link", { name: "docs" }).getAttribute("href"),
+    ).toBe("/a/docs.md");
+
+    base = "/b";
+    view.rerender(
+      <MarkdownPreview
+        className="second"
+        content="[docs](/docs.md)"
+        urlTransform={urlTransform}
+      />,
+    );
+    expect(
+      screen.getByRole("link", { name: "docs" }).getAttribute("href"),
+    ).toBe("/b/docs.md");
+
+    let imgPrefix = "/img-a";
+    const resolveSrc = ({ path }: { path: string }) => `${imgPrefix}${path}`;
+    const unkeyedRouting: MarkdownLinkRouting = {
+      localImage: {
+        absolutePaths: { kind: "trusted-host" },
+        resolveSrc,
+      },
+    };
+    const imageView = render(
+      <MarkdownPreview
+        className="first"
+        content="![plot](/workspace/plot.png)"
+        linkRouting={unkeyedRouting}
+      />,
+    );
+    expect(imageView.container.querySelector("img")?.getAttribute("src")).toBe(
+      "/img-a/workspace/plot.png",
+    );
+
+    imgPrefix = "/img-b";
+    imageView.rerender(
+      <MarkdownPreview
+        className="second"
+        content="![plot](/workspace/plot.png)"
+        linkRouting={unkeyedRouting}
+      />,
+    );
+    expect(imageView.container.querySelector("img")?.getAttribute("src")).toBe(
+      "/img-b/workspace/plot.png",
+    );
+  });
+
+  it("keeps an expanded table open when toggling messageDirectives on an uncached preview", () => {
+    const content = "## Metrics\n\n| Key | Val |\n| --- | --- |\n| a | 1 |";
+    const urlTransform = (url: string) => url;
+    const messageDirectives = {
+      registry: buildMessageDirectiveRegistry([]),
+      message: {
+        id: "msg_1",
+        threadId: "thr_1",
+        turnId: "turn_1",
+        projectId: null,
+      },
+      openWorkspaceFile: null,
+      openThreadPanel: null,
+    };
+
+    const view = render(
+      <MarkdownPreview content={content} urlTransform={urlTransform} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Expand table" }));
+    expect(screen.getByRole("dialog", { name: "Metrics" })).not.toBeNull();
+
+    view.rerender(
+      <MarkdownPreview
+        content={content}
+        messageDirectives={messageDirectives}
+        urlTransform={urlTransform}
+      />,
+    );
+    expect(screen.getByRole("dialog", { name: "Metrics" })).not.toBeNull();
+
+    view.rerender(
+      <MarkdownPreview content={content} urlTransform={urlTransform} />,
+    );
+    expect(screen.getByRole("dialog", { name: "Metrics" })).not.toBeNull();
   });
 });

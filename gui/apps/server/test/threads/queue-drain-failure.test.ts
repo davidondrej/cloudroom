@@ -163,7 +163,7 @@ describe("host-connected queue dispatch", () => {
         permissionMode: "auto",
         serviceTier: "default",
         senderThreadId: null,
-        waitingOn: { kind: "turn-starting" },
+        waitingOn: { kind: "provisioning" },
         sendAt: null,
         payload: { kind: "inline" },
         systemNotice: { kind: "unlabeled", subject: null },
@@ -284,7 +284,7 @@ describe("recordQueuedMessageDrainFailure", () => {
         const row = seedQueuedMessage(harness.deps, {
           content: textInput("Wait for the turn"),
           threadId: thread.id,
-          waitingOn: { kind: "turn-starting" },
+          waitingOn: { kind: "provisioning" },
         });
         noteDispatchRequeued(thread.id);
 

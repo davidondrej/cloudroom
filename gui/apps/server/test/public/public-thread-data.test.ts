@@ -19,6 +19,7 @@ import {
   threads,
 } from "@cloudroom/db";
 import {
+  DIRECTOR_PLUGIN_ID,
   encodeClientTurnRequestIdNumber,
   threadQueuedMessageSchema,
   threadScope,
@@ -2728,12 +2729,13 @@ describe("public thread data routes", () => {
       });
       expect(capture).toHaveBeenCalledWith({
         name: "user_message_sent",
-        properties: {
+        properties: expect.objectContaining({
           execution: "local",
           is_child_thread: false,
           message_source: "queued_message",
           provider: "codex",
-        },
+          started_by: "script",
+        }),
       });
       const queuedMessageBeforeUpdate = getQueuedThreadMessage(
         harness.db,
@@ -5150,6 +5152,162 @@ describe("public thread data routes", () => {
         code: "invalid_request",
         message: "Invalid event type",
       });
+    });
+  });
+
+  it("hydrates archived Director sender metadata and skips deleted senders across timeline, outline, and queue routes", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, project, thread } = seedThreadFixture(harness);
+      const director = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        title: "Director",
+        visibility: "hidden",
+        originPluginId: DIRECTOR_PLUGIN_ID,
+      });
+      const deletedSender = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        title: "Deleted agent",
+      });
+      harness.db
+        .update(threads)
+        .set({ archivedAt: 1000 })
+        .where(eq(threads.id, director.id))
+        .run();
+      harness.db
+        .update(threads)
+        .set({ deletedAt: 1000 })
+        .where(eq(threads.id, deletedSender.id))
+        .run();
+
+      const seedSenderRequest = (
+        sequence: number,
+        senderThreadId: string,
+        body: string,
+      ) =>
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          sequence,
+          type: "client/turn/requested",
+          scope: threadScope(),
+          data: {
+            direction: "outbound",
+            requestId: encodeClientTurnRequestIdNumber({ value: sequence }),
+            input: textInput(`[message from thread:${senderThreadId}] ${body}`),
+            target: { kind: "new-turn" },
+            execution: {
+              model: "gpt-5",
+              reasoningLevel: "medium",
+              permissionMode: "full",
+              serviceTier: "default",
+              source: "client/turn/requested",
+            },
+            initiator: "agent",
+            senderThreadId,
+            request: { method: "turn/start", params: {} },
+            source: "tell",
+          },
+        });
+      seedSenderRequest(1, director.id, "Ship the fix.");
+      seedSenderRequest(2, deletedSender.id, "Old ping.");
+
+      const timeline = threadTimelineResponseSchema.parse(
+        await readJson(
+          await harness.app.request(`/api/v1/threads/${thread.id}/timeline`),
+        ),
+      );
+      const directorRow = timeline.rows.find(
+        (r) =>
+          r.kind === "conversation" &&
+          r.role === "user" &&
+          r.senderThreadId === director.id,
+      );
+      const deletedRow = timeline.rows.find(
+        (r) =>
+          r.kind === "conversation" &&
+          r.role === "user" &&
+          r.senderThreadId === deletedSender.id,
+      );
+      expect(directorRow).toMatchObject({
+        sender: {
+          projectId: project.id,
+          title: "Director",
+          pluginId: DIRECTOR_PLUGIN_ID,
+          isSideChat: false,
+        },
+      });
+      expect(
+        deletedRow?.kind === "conversation" && deletedRow.role === "user"
+          ? deletedRow.sender
+          : "missing",
+      ).toBeUndefined();
+
+      const outline = threadConversationOutlineResponseSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/threads/${thread.id}/conversation-outline`,
+          ),
+        ),
+      );
+      expect(outline.senderTitles).toEqual({ [director.id]: "Director" });
+
+      const queuedA = seedQueuedMessage(harness.deps, {
+        threadId: thread.id,
+        senderThreadId: director.id,
+        content: textInput("Queued from Director"),
+      });
+      const queuedB = seedQueuedMessage(harness.deps, {
+        threadId: thread.id,
+        content: textInput("Queued from user"),
+      });
+      const listed = threadQueuedMessageListResponseSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/threads/${thread.id}/queued-messages`,
+          ),
+        ),
+      );
+      expect(
+        listed.find((m) => m.id === queuedA.id)?.senderThreadTitle,
+      ).toBe("Director");
+
+      const updated = threadQueuedMessageSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/threads/${thread.id}/queued-messages/${queuedA.id}`,
+            {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                input: textInput("Edited queued message"),
+                expectedUpdatedAt: queuedA.updatedAt,
+              }),
+            },
+          ),
+        ),
+      );
+      expect(updated.senderThreadTitle).toBe("Director");
+
+      const reordered = threadQueuedMessageListResponseSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/threads/${thread.id}/queued-messages/${queuedB.id}/order`,
+            {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                previousQueuedMessageId: null,
+                nextQueuedMessageId: queuedA.id,
+              }),
+            },
+          ),
+        ),
+      );
+      expect(
+        reordered.find((m) => m.id === queuedA.id)?.senderThreadTitle,
+      ).toBe("Director");
     });
   });
 });

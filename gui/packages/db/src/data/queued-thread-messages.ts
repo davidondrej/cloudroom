@@ -171,7 +171,7 @@ export type ReleaseQueuedMessageClaimArgs =
  * who stopped a thread did not thereby ask for whatever was lined up behind
  * it. That includes child notices: Stop sticks until the user acts (#821).
  */
-const ORDINARY_TURN_END_WAIT_KINDS = ["thread-busy", "turn-starting"] as const;
+const ORDINARY_TURN_END_WAIT_KINDS = ["thread-busy"] as const;
 
 /**
  * Every wait an idle thread clears by being idle. `stopping` joins the
@@ -469,8 +469,7 @@ export function hasQueuedThreadMessages(
  * Whether a system notice still waits in the thread's queue for a turn to
  * end, so a fresh one joining the running turn would pass it (#2253). A
  * notice on another wait (an interaction, the host) is released in order
- * with a fresh one, which queues on the same wait. `orTurnStart` also counts
- * one waiting for a turn to start: with no turn running, it waits too.
+ * with a fresh one, which queues on the same wait.
  * Claimed rows count, as in {@link hasQueuedRetryOfTurnRequest}: a drain
  * still preparing one hasn't sent it yet. A held repeat of a tell (#2671)
  * doesn't: the parent already has its words.
@@ -478,7 +477,6 @@ export function hasQueuedThreadMessages(
 export function hasQueuedThreadNoticeWaitingForTurnEnd(
   db: DbQueryConnection,
   threadId: string,
-  orTurnStart: boolean,
 ): boolean {
   return (
     db
@@ -494,9 +492,7 @@ export function hasQueuedThreadNoticeWaitingForTurnEnd(
             isNull(queuedThreadMessages.waitingOn),
             inArray(
               sql<string>`json_extract(${queuedThreadMessages.waitingOn}, '$.kind')`,
-              orTurnStart
-                ? ["thread-busy", "stopping", "turn-starting"]
-                : ["thread-busy", "stopping"],
+              ["thread-busy", "stopping"],
             ),
           ),
         ),
@@ -1212,35 +1208,6 @@ export function setQueuedThreadMessageWaitingOn(
     notifier.notifyThread(args.threadId, ["queue-changed"]);
   }
   return updated;
-}
-
-/**
- * Live rows waiting for the thread's turn to start wait for a turn end
- * instead, as a Stop or failure means that start isn't coming (#821, #2253).
- * Whether any changed.
- */
-export function resetQueuedThreadMessageTurnStartWaits(
-  db: DbQueryConnection,
-  threadId: string,
-): boolean {
-  return (
-    db
-      .update(queuedThreadMessages)
-      .set({
-        waitingOn: JSON.stringify({ kind: "thread-busy" }),
-        sendAt: null,
-        updatedAt: Date.now(),
-      })
-      .where(
-        and(
-          eq(queuedThreadMessages.threadId, threadId),
-          sql`json_extract(${queuedThreadMessages.waitingOn}, '$.kind') = 'turn-starting'`,
-          automaticallyDrainableQueuedThreadMessage(),
-        ),
-      )
-      .returning({ id: queuedThreadMessages.id })
-      .all().length > 0
-  );
 }
 
 export interface SetQueuedThreadMessageFailureReasonArgs {

@@ -32,6 +32,7 @@ import { scaffoldPlugin } from "../src/plugin-scaffold.js";
 
 const execFileAsync = promisify(execFile);
 const pluginSdkRoot = resolve(process.cwd(), "../plugin-sdk");
+const sharedUiRoot = resolve(process.cwd(), "../shared-ui");
 const dependencyRequire = createRequire(join(pluginSdkRoot, "package.json"));
 
 const EXTERNAL_DEPENDENCIES = [
@@ -49,8 +50,6 @@ const EXTERNAL_DEPENDENCIES = [
   "jsdom",
   "react",
   "react-dom",
-  "tailwind-merge",
-  "vaul",
   "vitest",
   "zod",
 ] as const;
@@ -245,13 +244,58 @@ async function linkExternalDependencies(targetDir: string): Promise<void> {
     await rm(target, { recursive: true, force: true });
     await symlink(packageRoot(name), target, "dir");
   }
+  const twMergeTarget = join(targetDir, "node_modules", "tailwind-merge");
+  await rm(twMergeTarget, { recursive: true, force: true });
+  await mkdir(twMergeTarget, { recursive: true });
+  const tsc = join(packageRoot("typescript"), "lib", "tsc.js");
+  await execFileAsync(
+    process.execPath,
+    [
+      tsc,
+      "--ignoreConfig",
+      join(sharedUiRoot, "src", "lib", "tailwind-merge.ts"),
+      "--declaration",
+      "--outDir",
+      twMergeTarget,
+      "--moduleResolution",
+      "bundler",
+      "--module",
+      "esnext",
+      "--target",
+      "es2022",
+      "--strict",
+      "--skipLibCheck",
+    ],
+    { cwd: sharedUiRoot },
+  );
+  await writeFile(
+    join(twMergeTarget, "package.json"),
+    JSON.stringify({
+      name: "tailwind-merge",
+      version: "3.4.0",
+      type: "module",
+      main: "./tailwind-merge.js",
+      types: "./tailwind-merge.d.ts",
+      exports: {
+        ".": {
+          types: "./tailwind-merge.d.ts",
+          import: "./tailwind-merge.js",
+          default: "./tailwind-merge.js",
+        },
+      },
+    }),
+  );
 }
 
 async function packPluginSdk(packDir: string): Promise<string> {
   await mkdir(packDir, { recursive: true });
   await execFileAsync(
     process.execPath,
-    [join(pluginSdkRoot, "scripts", "pack-cloudroom-sdk.mjs"), "--pack", packDir],
+    [
+      join(pluginSdkRoot, "scripts", "pack-cloudroom-sdk.mjs"),
+      "--pack",
+      packDir,
+    ],
     {
       cwd: pluginSdkRoot,
     },

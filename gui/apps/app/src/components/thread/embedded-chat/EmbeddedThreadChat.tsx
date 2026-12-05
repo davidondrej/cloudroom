@@ -351,9 +351,16 @@ function EmbeddedThreadChatWithComposer({
     .filter((entry) => typeof entry.variables?.model === "string")
     .at(-1);
   const pendingSwitch = pendingSwitchEntry?.variables;
+  const isCloudSessionModelSwitchPending =
+    isCloud &&
+    Boolean(cloudState.data?.sessionId) &&
+    pendingSwitch?.model !== undefined &&
+    pendingSwitch.model !== cloudState.data?.model &&
+    !cloudHarness(cloudConnection.data, threadProviderId)?.idle_set_model;
   const isHarnessSwitchPending =
-    pendingSwitch?.providerId !== undefined &&
-    pendingSwitch.providerId !== threadProviderId;
+    (pendingSwitch?.providerId !== undefined &&
+      pendingSwitch.providerId !== threadProviderId) ||
+    isCloudSessionModelSwitchPending;
   const pendingCloudReasoning = setCloudReasoning.isPending
     ? setCloudReasoning.variables
     : undefined;
@@ -1191,6 +1198,7 @@ function EmbeddedThreadChatWithComposer({
     () => ({
       providerRouting: executionOptionsRouting,
       disabled: isHarnessSwitchPending,
+      switching: isHarnessSwitchPending,
       onSelectModel: handleSelectModel,
       selectModel: ({
         providerId: shortcutProviderId,

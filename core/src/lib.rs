@@ -76,6 +76,7 @@ pub const FEATURES: &[&str] = &[
     "compact",
     // `thread compact` waits for a running turn to end, then queues its follow-up.
     "compact_after_turn",
+    "clear_context",
     "auto_compact_window",
     "goal",
     "usage",

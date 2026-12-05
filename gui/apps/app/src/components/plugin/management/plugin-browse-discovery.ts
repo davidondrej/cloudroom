@@ -5,16 +5,13 @@ import {
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
 
-/** "cloudroom" is the "See all" of the Featured cards; it has no button in the filter toggle. */
-export type PluginListFilter = "all" | "installed" | "updates" | "cloudroom";
+export type PluginListFilter = "all" | "installed" | "updates";
 
 /** The catalog of the plugins Cloudroom builds itself. */
 export const OFFICIAL_MARKETPLACE = "room-official";
 
 export function pluginListFilter(value: string | null): PluginListFilter {
-  return value === "installed" || value === "updates" || value === "cloudroom"
-    ? value
-    : "all";
+  return value === "installed" || value === "updates" ? value : "all";
 }
 
 export interface PluginListRow {
@@ -129,6 +126,14 @@ export function pluginRowHasUpdate(row: PluginListRow): boolean {
   return row.plugin?.updateState.availableVersion != null;
 }
 
+/** A plugin Cloudroom builds itself: listed in our own catalog, or bundled with the app (the catalog can be down). */
+export function isCloudroomRow(row: PluginListRow): boolean {
+  return (
+    row.entry?.marketplace === OFFICIAL_MARKETPLACE ||
+    row.plugin?.provenance === "builtin"
+  );
+}
+
 export function isAlwaysEnabledRow(row: PluginListRow): boolean {
   return row.plugin?.alwaysEnabled === true;
 }
@@ -143,12 +148,6 @@ export function filterPluginRows(
   return rows.filter((row) => {
     if (filter === "installed" && !row.installed) return false;
     if (filter === "updates" && !pluginRowHasUpdate(row)) return false;
-    if (
-      filter === "cloudroom" &&
-      row.entry?.marketplace !== OFFICIAL_MARKETPLACE
-    ) {
-      return false;
-    }
     if (tokens.length === 0) return true;
     return tokens.every((token) => row.searchText.includes(token));
   });

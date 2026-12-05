@@ -480,6 +480,31 @@ impl Manager {
         }
     }
 
+    /// Claude rejected the saved login: the website skips the account's Claude loops until a new login lands or a day
+    /// passes (web/lib/automations.ts `held`). Sent like a plan limit, so a newer login drops it unsent and a clear
+    /// (`claude_switched`, a working turn) ends it. Once per `REPORT_AGAIN_MS`.
+    pub(super) fn report_rejected_login(&self) {
+        let (harness, now) = ("claude-code", now_ms());
+        let login = self.login_of(harness);
+        let mut plan = self.plan.lock().unwrap();
+        let recent = plan
+            .sent
+            .get(harness)
+            .is_some_and(|&(_, until, at)| until != 0 && now.saturating_sub(at) < REPORT_AGAIN_MS);
+        if recent || self.history.api.is_none() {
+            return;
+        }
+        plan.generation += 1;
+        let report = (
+            plan.generation,
+            json!({"harness":harness,"login":true,"at":now}),
+            login,
+        );
+        plan.reports.insert(harness.to_owned(), report);
+        plan.sent.insert(harness.to_owned(), (false, now, now));
+        plan.save(&self.config.state_dir);
+    }
+
     /// The harness is on its plan again (a reset, an upgrade) or another login is in use (`switch`): its credits hold
     /// ends here and, through a `clear` report, on the website. Without a switch, only if this Core held or reported
     /// that harness, so healthy sandboxes add no traffic.

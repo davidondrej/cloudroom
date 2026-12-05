@@ -52,7 +52,6 @@ import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   startLiveHostCommand,
 } from "../hosts/live-command.js";
-import { queueInputForStartingTurn } from "./thread-turn-starting.js";
 import {
   ThreadCompactionInProgressError,
   ThreadContextClearInProgressError,
@@ -122,12 +121,8 @@ function throwIfBehindQueuedNotice(
   tx: DbQueryConnection,
   args: { fresh?: boolean },
   threadId: string,
-  orTurnStart = true,
 ): void {
-  if (
-    args.fresh &&
-    hasQueuedThreadNoticeWaitingForTurnEnd(tx, threadId, orTurnStart)
-  )
+  if (args.fresh && hasQueuedThreadNoticeWaitingForTurnEnd(tx, threadId))
     throw new NoticeBehindQueuedError();
 }
 
@@ -359,37 +354,6 @@ async function queueActiveParentSystemMessage(
   args: QueueReadyParentSystemMessageArgs,
 ): Promise<boolean> {
   const expectedSteerTurnId = getActiveTurnId(deps, args.thread.id);
-  if (expectedSteerTurnId === null) {
-    throwIfStale(args, true);
-    // Synchronous, like the write below, so nothing queues in between. One
-    // waiting for this same start may go first: this one waits behind it.
-    throwIfBehindQueuedNotice(deps.db, args, args.thread.id, false);
-    const outcome = queueInputForStartingTurn(deps, {
-      claimed: null,
-      input: {
-        input: args.input,
-        execution: args.execution,
-        payload: { kind: "inline" },
-        senderThreadId: null,
-        systemNotice: {
-          kind: args.systemMessageKind,
-          subject: args.systemMessageSubject,
-          childReport: args.childReport,
-          interactionId: args.interactionId,
-        },
-      },
-      threadId: args.thread.id,
-    });
-    if (outcome.kind === "queued") return true;
-    if (outcome.kind === "dispatched") return false;
-    if (outcome.kind === "retry") {
-      return queueParentSystemMessageForChangedThread(
-        deps,
-        args,
-        outcome.thread,
-      );
-    }
-  }
   await ensureHostSessionReadyForWork(deps, {
     hostId: args.environment.hostId,
   });
@@ -611,14 +575,10 @@ export async function queueParentSystemMessage(
   // A Stop, a plan limit, or a failed login holds the notice (#917, #1723, #2019).
   // So does an older notice still queued for a turn end, such as one a Stop
   // held: this one waits behind it, not in the running turn and not on an
-  // interaction that would release it first (#2253). One waiting for a turn
-  // to start counts too, unless that turn is still starting: this one then
-  // waits for the same start, behind it.
+  // interaction that would release it first (#2253).
   let behind = hasQueuedThreadNoticeWaitingForTurnEnd(
     deps.db,
     parentThread.id,
-    parentThread.status !== "active" ||
-      getActiveTurnId(deps, parentThread.id) !== null,
   );
   let compacting = isManualCompactionActive(deps, parentThread);
   let held = behind || compacting;

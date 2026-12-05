@@ -1360,8 +1360,8 @@ describe("PluginHostManager", () => {
           : 1;
         writeFileSync(${JSON.stringify(markerPath)}, String(bootCount));
         ${options.helper ? helper : ""}
-        process.stderr.write("importing\\n");
-        ${options.helper ? 'process.stderr.write("last words");' : ""}
+        // One write, so a kill right after "importing" can't drop "last words".
+        process.stderr.write(${options.helper ? '"importing\\nlast words"' : '"importing\\n"'});
         if (bootCount === 1) await new Promise((resolve) => setTimeout(resolve, 10_000));
         const anySchema = { "~standard": { validate(value) { return { value }; } } };
         export default {

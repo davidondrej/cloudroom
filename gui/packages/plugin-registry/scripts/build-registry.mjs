@@ -12,8 +12,23 @@ const pkgRoot = path.resolve(
 const sharedSrc = path.resolve(pkgRoot, "..", "shared-ui", "src");
 const outDir = path.join(pkgRoot, "r");
 const RUNTIME_EXTERNALS = new Set(["react", "react-dom"]);
+// Host-implemented modules that plugins receive through globalThis.__roomPluginRuntime
+// rather than vendoring inline. Keep emitted registry items importing the shimmed package
+// specifier so older and newer Cloudroom hosts share the single runtime slot.
+const HOST_SHIMMED_LOCAL_MODULES = {
+  "lib/tailwind-merge.ts": "tailwind-merge",
+};
 const IMPORT_RE =
   /(?:^|\n)\s*(?:import|export)[^;]*?from\s+["']([^"']+)["']|(?:^|\n)\s*import\s+["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/g;
+
+function rewriteImportSpecifier(source, fromSpec, toSpec) {
+  const escaped = fromSpec.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(
+    `((?:from\\s+|import\\s+|import\\(\\s*))(["'])${escaped}\\2`,
+    "g",
+  );
+  return source.replace(re, `$1$2${toSpec}$2`);
+}
 
 const kebabItemName = (rel) =>
   path
@@ -104,7 +119,7 @@ while (pending.length > 0) {
   }
   byName.set(itemName, rel);
 
-  const content = await readFile(path.join(sharedSrc, rel), "utf8");
+  let content = await readFile(path.join(sharedSrc, rel), "utf8");
   const deps = new Set();
   const regDeps = new Set();
   for (const spec of collectSpecifiers(content)) {
@@ -113,8 +128,14 @@ while (pending.length > 0) {
       const pkg = packageRootOf(spec);
       if (!RUNTIME_EXTERNALS.has(pkg)) deps.add(pkg);
     } else if (local !== rel) {
-      regDeps.add(kebabItemName(local));
-      pending.push(local);
+      const shimmedSpec = HOST_SHIMMED_LOCAL_MODULES[local];
+      if (shimmedSpec !== undefined) {
+        content = rewriteImportSpecifier(content, spec, shimmedSpec);
+        deps.add(packageRootOf(shimmedSpec));
+      } else {
+        regDeps.add(kebabItemName(local));
+        pending.push(local);
+      }
     }
   }
   graph.set(rel, { content, deps, regDeps });

@@ -1459,12 +1459,15 @@ fn shots_to_files(value: &mut Value, id: &str, count: &mut usize) -> io::Result<
                     && let Some(data) = map.get(&key).and_then(Value::as_str)
                 {
                     *count += 1;
+                    let bytes = crate::fs::unbase64(data);
+                    // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+                    let jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
                     let file = format!(
                         "{SHOTS}/{name}-{id}-{count}.{}",
-                        if kind == "png" { "png" } else { "jpg" }
+                        if kind == "png" && !jpeg { "png" } else { "jpg" }
                     );
                     fs::create_dir_all(SHOTS)?;
-                    fs::write(&file, crate::fs::unbase64(data))?;
+                    fs::write(&file, bytes)?;
                     map.remove(&key);
                     map.insert(format!("{name}_file"), file.into());
                 } else if let Some(entry) = map.get_mut(&key) {
@@ -1507,6 +1510,23 @@ async fn print_result(value: Value) -> io::Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_shot_is_named_by_its_bytes_not_its_key() {
+        // Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+        let id = format!("test-{}", std::process::id());
+        let mut value = serde_json::json!({ "screenshot_png_b64": "/9j/4A==", "nested": { "shot_png_b64": "iVBORw==" } });
+        let mut count = 0;
+        super::shots_to_files(&mut value, &id, &mut count).unwrap();
+        let (jpeg, png) = (
+            value["screenshot_file"].as_str().unwrap(),
+            value["nested"]["shot_file"].as_str().unwrap(),
+        );
+        assert!(jpeg.ends_with(".jpg"), "{jpeg}");
+        assert!(png.ends_with(".png"), "{png}");
+        assert_eq!(std::fs::read(jpeg).unwrap(), [0xff, 0xd8, 0xff, 0xe0]);
+        let _ = (std::fs::remove_file(jpeg), std::fs::remove_file(png));
+    }
+
     #[test]
     fn agent_socket_routes_do_not_collide() {
         // A duplicate method and path panics when Core opens the socket, which would stop Core in every sandbox.

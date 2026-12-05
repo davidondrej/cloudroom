@@ -87,6 +87,7 @@ export interface ThreadState {
   /** Threads whose cloud disk is full or low, from Core's storage records. The composer shows one live card for it. */
   disk?: DiskState;
   outOfMemory?: boolean;
+  agentWaking?: boolean;
   /** Failed tries to mark a new thread's files status, so a lasting failure fails its start (#816). */
   prepTries: number;
   /** When Core began refusing a thread's start with a retryable 409, until another outcome (#865). */
@@ -271,15 +272,18 @@ export class CloudRuntime implements SyncHost {
     s.streamClient = undefined;
     s.streamError = undefined;
     s.connectionIssues = undefined;
+    s.agentWaking = undefined;
   }
 
   clearAllStreamsAndIssues(): void {
+    this.sandboxes.stopTimers();
     for (const s of this.threads.values()) {
       s.stream?.abort();
       s.stream = undefined;
       s.streamClient = undefined;
       s.connectionIssues = undefined;
       s.sleptAtCheck = undefined;
+      s.agentWaking = undefined;
     }
   }
 
@@ -693,12 +697,31 @@ export class CloudRuntime implements SyncHost {
     })();
   }
 
-  /** Wakes a sleeping cloud thread before work is sent, when the user opens it or starts typing (ADR 0176). */
-  async wakeAhead(threadId: string, trigger: SandboxWakeTrigger): Promise<void> {
-    const saved = binding(this.host.db, threadId);
-    const thread = this.host.getThread(threadId);
-    if (!saved?.sessionId || !sandboxThread(saved.coreUrl) || !thread || thread.archivedAt || thread.deletedAt) return;
-    await this.client(saved, true, trigger);
+  /** Wakes a sleeping cloud thread and optionally its agent on click or typing (ADR 0176, 20261205-095438). */
+  async wakeAhead(threadId: string, trigger: SandboxWakeTrigger, warmAgent = trigger !== "teleport_local"): Promise<void> {
+    const saved = binding(this.host.db, threadId), thread = this.host.getThread(threadId);
+    const sandbox = saved ? sandboxThread(saved.coreUrl) : null;
+    if (!saved?.sessionId || !sandbox || !thread || thread.archivedAt || thread.deletedAt) return;
+    const wasAwake = this.sandboxes.isAwake(sandbox);
+    const wake = () => this.client(saved, true, trigger).catch((error: unknown) => {
+      if (!this.stopped && trigger !== "teleport_local" && error instanceof CloudroomError && error.code === "sandbox_restoring") {
+        this.sandboxes.continueRestore(sandbox, () => {
+          if (!this.stopped) void this.wakeAhead(threadId, this.host.watching(threadId) ? "thread_view" : "restore_retry", warmAgent).catch(() => {});
+        });
+      }
+      throw error;
+    });
+    let client = await wake();
+    if (wasAwake && !await client.health(AbortSignal.timeout(5_000)).then(() => true, (e: unknown) => !staleSandboxAddress(e))) {
+      this.sandboxes.forget(sandbox);
+      client = await wake();
+    }
+    if (!warmAgent) return;
+    this.state(threadId).agentWaking = true;
+    if (!await client.wakeSession(saved.sessionId, AbortSignal.timeout(5_000)).catch(() => false)) {
+      const current = this.peek(threadId);
+      if (current) current.agentWaking = false;
+    }
   }
 
   async preload(threadIds: string[]): Promise<void> {

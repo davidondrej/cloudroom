@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { learnedSchema } from "./learn.js";
+import { syncedStateSchema } from "./prompt.js";
 import { scansMapSchema, type ScanRecord } from "./scan.js";
 
 /** Harnesses that can run inside a Cloud sandbox (mirrors `CLOUD_HARNESSES` in server/cloudroom/events.ts). */
@@ -49,6 +50,7 @@ const remoteStateSchema = z.object({
   scans: scansMapSchema.optional(),
   welcomed: z.string().nullable().optional(),
   offeredMilestones: z.array(z.number().int().positive()).optional(),
+  synced: syncedStateSchema.nullable().catch(null).optional(),
 }).passthrough();
 
 /** Extended `/api/desktop/director` answer (backwards-compatible with pre-migration responses). */

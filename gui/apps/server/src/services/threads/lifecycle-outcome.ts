@@ -1,6 +1,5 @@
 import {
   applyThreadLifecycleEventInTransaction,
-  resetQueuedThreadMessageTurnStartWaits,
   type ApplyThreadLifecycleEventArgs,
   type ApplyThreadLifecycleEventOutcome,
   type DbConnection,
@@ -90,24 +89,6 @@ interface ApplyLoggedThreadLifecycleEventTransactionDeps {
   logger: ServerLogger;
 }
 
-/**
- * A Stop or failure means the turn start queued rows wait on isn't coming, so
- * they wait for a turn end again, in the transition's own transaction: Send
- * now works, and a resume sends them after its turn, not into it (#821,
- * #2253). A row a drain holds is reset by that drain's catch.
- */
-function resetTurnStartWaits(
-  db: DbTransaction,
-  outcome: ApplyThreadLifecycleEventOutcome,
-): boolean {
-  return (
-    outcome.applied &&
-    (outcome.thread.status === "stopping" ||
-      outcome.thread.status === "error") &&
-    resetQueuedThreadMessageTurnStartWaits(db, outcome.thread.id)
-  );
-}
-
 function logUnappliedThreadLifecycleEvent(
   logger: ServerLogger,
   args: ApplyThreadLifecycleEventArgs,
@@ -131,19 +112,14 @@ export function applyLoggedThreadLifecycleEvent(
   deps: ApplyLoggedThreadLifecycleEventDeps,
   args: ApplyThreadLifecycleEventArgs,
 ): ApplyThreadLifecycleEventOutcome {
-  let queueChanged = false;
   const outcome = deps.db.transaction(
-    (tx) => {
-      const applied = applyThreadLifecycleEventInTransaction(tx, args);
-      queueChanged = resetTurnStartWaits(tx, applied);
-      return applied;
-    },
+    (tx) => applyThreadLifecycleEventInTransaction(tx, args),
     { behavior: "immediate" },
   );
   if (outcome.applied) {
     deps.hub.notifyThread(
       args.threadId,
-      queueChanged ? ["status-changed", "queue-changed"] : ["status-changed"],
+      ["status-changed"],
       buildThreadStatusChangeMetadata(deps, outcome.thread),
     );
   }
@@ -159,8 +135,6 @@ export function applyLoggedThreadLifecycleEventInTransaction(
   args: ApplyThreadLifecycleEventArgs,
 ): ApplyThreadLifecycleEventOutcome {
   const outcome = applyThreadLifecycleEventInTransaction(deps.db, args);
-  if (resetTurnStartWaits(deps.db, outcome))
-    deps.hub?.notifyThread(args.threadId, ["queue-changed"]);
   logUnappliedThreadLifecycleEvent(deps.logger, args, outcome);
   forgetReportedFailure(args, outcome);
   emitPluginThreadLifecycleOutcome(outcome);

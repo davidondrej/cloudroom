@@ -149,38 +149,53 @@ afterEach(() => {
 });
 
 describe("BrowsePluginsTab", () => {
-  it("ranks plugins by installs, narrowed by a category pill", async () => {
+  it("lists Cloudroom plugins first and folds third-party ones, ranked by installs", async () => {
+    const thirdParty = (
+      entry: PluginCatalogSearchEntry,
+    ): PluginCatalogSearchEntry => ({
+      ...entry,
+      marketplace: "bb-community",
+      official: false,
+    });
     renderBrowse({
       data: {
         entries: [
           TASKS_ENTRY,
-          { ...SECURITY_ENTRY, installed: true },
-          MEMORY_ENTRY,
+          thirdParty({ ...SECURITY_ENTRY, installed: true }),
+          thirdParty(MEMORY_ENTRY),
         ],
         collections: [],
       },
       plugins: [makeInstalledPlugin({ id: "security", name: "Security" })],
     });
 
-    expect(
-      await screen.findByRole("switch", { name: "Disable Security" }),
-    ).toBeTruthy();
-    expect(groupLabels()).toEqual(["Most popular"]);
     const titles = () =>
       screen
         .getAllByRole("button", { name: /^Open .* details$/u })
         .map((button) => button.textContent);
-    expect(titles()).toEqual(["Memory", "Security", "Tasks"]);
+    await screen.findByRole("button", { name: "Open Tasks details" });
+    expect(groupLabels()).toEqual(["Cloudroom plugins 1"]);
+    expect(titles()).toEqual(["Tasks"]);
+
+    const fold = screen.getByRole("button", {
+      name: /^Third-party compatible/u,
+    });
+    expect(fold.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(fold);
+    expect(screen.getByTestId("location-search").textContent).toBe(
+      "?section=third-party",
+    );
+    expect(titles()).toEqual(["Tasks", "Memory", "Security"]);
     expect(screen.getByRole("button", { name: "Install Memory" })).toBeTruthy();
     expect(
-      screen.queryByRole("button", { name: "Install Security" }),
-    ).toBeNull();
+      screen.getByRole("switch", { name: "Disable Security" }),
+    ).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Security, 1 plugin" }));
     expect(screen.getByTestId("location-search").textContent).toBe(
-      "?category=security",
+      "?section=third-party&category=security",
     );
-    expect(titles()).toEqual(["Security"]);
+    expect(titles()).toEqual(["Tasks", "Security"]);
   });
 
   it("filters by search, Installed, and Updates through the URL", async () => {

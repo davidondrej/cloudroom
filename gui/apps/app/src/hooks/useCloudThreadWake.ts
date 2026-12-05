@@ -11,9 +11,10 @@ import { SIDEBAR_CONTENT_SELECTOR } from "@/components/ui/sidebar";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { isDocumentVisible, subscribeToDocumentVisibility, useDocumentVisibilityRevision } from "@/lib/document-visibility";
 
-export type CloudWakeReason = "view" | "typing";
+export type CloudWakeReason = "view" | "typing" | "hover";
 
 const WAKE_INTERVAL_MS = 60_000;
+const VIEW_WAKE_INTERVAL_MS = 5_000;
 const RETRY_INTERVAL_MS = 2_500;
 const HOVER_WAKE_DELAY_MS = 200;
 const PRELOAD_SETTLE_MS = 2_000;
@@ -24,10 +25,11 @@ const lastWakeAt = new Map<string, number>();
 export function requestCloudThreadWake(
   threadId: string,
   reason: CloudWakeReason,
-  minInterval = WAKE_INTERVAL_MS,
+  minInterval = reason === "view" ? VIEW_WAKE_INTERVAL_MS : WAKE_INTERVAL_MS,
 ): void {
-  if (!isDocumentVisible() || Date.now() - (lastWakeAt.get(threadId) ?? 0) < minInterval) return;
-  lastWakeAt.set(threadId, Date.now());
+  const key = reason === "hover" ? `hover:${threadId}` : threadId;
+  if (!isDocumentVisible() || Date.now() - (lastWakeAt.get(key) ?? 0) < minInterval) return;
+  lastWakeAt.set(key, Date.now());
   void fetchWithAppSurface(`/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/wake`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason }),
   }).catch(() => {});
@@ -36,7 +38,7 @@ export function requestCloudThreadWake(
 /** `retry`: the website holds this thread's wake while its server restarts or restores, so the open thread asks the
  *  local backend every 2.5 s (the backend's per-thread backoff still gates website calls) and continues once ready. */
 export function useCloudThreadWake(threadId: string, isCloud: boolean, retry = false): (reason: CloudWakeReason) => void {
-  const wake = useCallback((reason: CloudWakeReason, minInterval = WAKE_INTERVAL_MS) => {
+  const wake = useCallback((reason: CloudWakeReason, minInterval?: number) => {
     if (!isCloud) return;
     requestCloudThreadWake(threadId, reason, minInterval);
   }, [isCloud, threadId]);
@@ -71,7 +73,7 @@ export function useCloudThreadRowWake(threadId: string, enabled: boolean, skipHo
         if (!enabled || skipHover || event.pointerType === "touch") return;
         timerRef.current = window.setTimeout(() => {
           timerRef.current = null;
-          requestCloudThreadWake(threadId, "view");
+          requestCloudThreadWake(threadId, "hover");
         }, HOVER_WAKE_DELAY_MS);
       },
       onPointerLeave: cancel,

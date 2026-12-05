@@ -12,6 +12,12 @@
     // and like apps/app: extensionless relative imports, bundler resolution.
     "module": "ESNext",
     "moduleResolution": "bundler",
+    "paths": {
+      "@radix-ui/react-alert-dialog": ["./src/lib/alert-dialog-primitive.tsx"],
+      "sonner": ["./src/lib/sonner.tsx"],
+      "tailwind-merge": ["./src/lib/tailwind-merge.ts"],
+      "vaul": ["./src/lib/vaul.tsx"]
+    },
     "types": ["node", "react"]
   },
   "include": ["src"]

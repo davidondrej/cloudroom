@@ -44,7 +44,9 @@ import { resolveDeprecatedWorkspaceProvisionType } from "../environments/environ
 import {
   cloudroomSystemPrompt,
   CUSTOM_INSTRUCTIONS_PLUGIN_ID,
+  EMPTY_PLUGIN_METADATA,
   pluginInstructionMaxChars,
+  pluginInstructionMetadata,
 } from "./custom-instructions.js";
 
 // Claude Code's native question tool and the ask-user-question plugin tool
@@ -317,13 +319,21 @@ async function readThreadRuntimeCommandConfig(
       );
     }
   }
-  for (const contribution of listPluginInstructionContributions()) {
-    if (contribution.pluginId === CUSTOM_INSTRUCTIONS_PLUGIN_ID) continue;
+  const instructionContributions = listPluginInstructionContributions().filter(
+    ({ pluginId }) => pluginId !== CUSTOM_INSTRUCTIONS_PLUGIN_ID,
+  );
+  const instructionMetadata = pluginInstructionMetadata(
+    deps.db,
+    args.thread.id,
+    instructionContributions.map(({ pluginId }) => pluginId),
+  );
+  for (const contribution of instructionContributions) {
     let text: string | null;
     try {
       text = contribution.provider({
         threadId: args.thread.id,
         projectId: args.thread.projectId,
+        pluginMetadata: instructionMetadata.get(contribution.pluginId) ?? EMPTY_PLUGIN_METADATA,
       });
     } catch (error) {
       deps.logger.warn(

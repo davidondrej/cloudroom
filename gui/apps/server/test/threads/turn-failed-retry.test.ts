@@ -505,7 +505,7 @@ describe("the turn.failed announcement", () => {
         modelOverride: "gpt-5-mini",
       });
       await sweep();
-      expect(turnRequests(harness, thread.id)).toHaveLength(2);
+      expect(turnRequests(harness, thread.id)).toHaveLength(3);
 
       // That turn, a child report's, hits the limit too, which spends the
       // thread's one release (#225): only a fresh report wakes it now, with
@@ -525,26 +525,30 @@ describe("the turn.failed announcement", () => {
         });
       // While the plan limit holds, a fresh report wakes nothing (#1723).
       await detach("child 3 detached");
-      expect(turnRequests(harness, thread.id)).toHaveLength(2);
+      expect(turnRequests(harness, thread.id)).toHaveLength(3);
       setThreadExecutionOverride(harness.db, {
         threadId: thread.id,
         modelOverride: "gpt-5-nano",
       });
       await sweep();
-      expect(turnRequests(harness, thread.id)).toHaveLength(2);
+      expect(turnRequests(harness, thread.id)).toHaveLength(3);
       await detach("child 4 detached");
       // The wake runs after the thread's dispatch in flight, if any.
       await vi.waitFor(() =>
-        expect(turnRequests(harness, thread.id)).toHaveLength(3),
+        expect(turnRequests(harness, thread.id)).toHaveLength(5),
       );
       expect(
         turnRequests(harness, thread.id).map(
           (event) => turnRequestData(event).input[0]?.text,
         ),
-      ).toEqual(["Do the thing", "child 1 detached", "child 2 detached"]);
-      expect(
-        queuedRows(harness, thread.id).map((row) => row.waitingOn),
-      ).toEqual([{ kind: "turn-starting" }, { kind: "turn-starting" }]);
+      ).toEqual([
+        "Do the thing",
+        "child 1 detached",
+        "child 2 detached",
+        "child 3 detached",
+        "child 4 detached",
+      ]);
+      expect(queuedRows(harness, thread.id)).toEqual([]);
     });
   });
 

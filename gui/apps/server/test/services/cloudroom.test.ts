@@ -2273,11 +2273,12 @@ it("tells a Local parent why its Cloud child's turn failed", async () => {
     await new Promise((resolve) => setTimeout(resolve, 2_100));
     const notice = harness.db.select().from(events).where(eq(events.threadId, parent.id)).all().find((row) => row.type === "client/turn/requested" && row.data.includes('"initiator":"system"'));
     expect(notice?.data).toContain(`failed.\\n\\nError: ${error}`);
-    // A start Core refuses for good, say at a Codex usage limit, too; it waits behind the first notice.
+    // A start Core refuses for good, say at a Codex usage limit, too; it goes at once, never waiting for a turn to start.
     const refused = "Your Codex usage limit is reached. Sign in with another ChatGPT account to keep working, or wait for it to reset.";
     service.messaging.failStart(child.id, refused);
     await new Promise((resolve) => setTimeout(resolve, 2_100));
-    expect(listQueuedThreadMessages(harness.db, parent.id)[0]?.content).toContain(`failed.\\n\\nError: ${refused}`);
+    const notices = harness.db.select().from(events).where(eq(events.threadId, parent.id)).all().filter((row) => row.type === "client/turn/requested" && row.data.includes('"initiator":"system"'));
+    expect(notices.map((row) => row.data).join("\n")).toContain(`failed.\\n\\nError: ${refused}`);
   } finally { await harness.cleanup(); }
 });
 

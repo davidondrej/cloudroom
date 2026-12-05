@@ -1,14 +1,17 @@
 import {
+  deepFreezePluginMetadata,
   DIRECTOR_PLUGIN_ID,
   isStandaloneBuiltinClearCommand,
   isStandaloneBuiltinCompactCommand,
   isStandaloneBuiltinContextCommand,
   isStandaloneBuiltinTeleportCommand,
+  parsePersistedPluginMetadata,
+  type JsonObject,
   type PromptInput,
 } from "@cloudroom/domain";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { getAppSettings, getInstalledPlugin, latestContextResetSequence, threadCustomInstructions as sent, type DbConnection, type DbQueryConnection } from "@cloudroom/db";
+import { getAppSettings, getInstalledPlugin, latestContextResetSequence, listThreadPluginMetadataRows, threadCustomInstructions as sent, type DbConnection, type DbQueryConnection } from "@cloudroom/db";
 import { renderTemplate } from "@cloudroom/templates";
 import { ApiError } from "../../errors.js";
 import { listPluginInstructionContributions } from "../plugins/plugin-agent-contributions.js";
@@ -44,17 +47,35 @@ export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud",
 }
 type Input = { input: PromptInput[]; inputGroups?: PromptInput[][] };
 
+export const EMPTY_PLUGIN_METADATA = deepFreezePluginMetadata({});
+
+/** Frozen per-plugin metadata snapshots for one thread, keyed by plugin ID. */
+export function pluginInstructionMetadata(
+  db: DbQueryConnection,
+  threadId: string,
+  pluginIds: readonly string[],
+): ReadonlyMap<string, JsonObject> {
+  const byPlugin = new Map<string, JsonObject>();
+  if (pluginIds.length === 0) return byPlugin;
+  for (const row of listThreadPluginMetadataRows(db, threadId, pluginIds)) {
+    const parsed = parsePersistedPluginMetadata(row.metadataJson);
+    byPlugin.set(row.pluginId, parsed ? deepFreezePluginMetadata(parsed) : EMPTY_PLUGIN_METADATA);
+  }
+  return byPlugin;
+}
+
 /** Plugins whose instructions also reach Cloud threads, in their system prompt. Local threads get every plugin's
  *  (thread-runtime-config.ts); others, like Connect's remote-viewing hint, only fit Local threads. */
-const CLOUD_INSTRUCTION_PLUGINS = new Set(["organization"]);
-export function cloudPluginInstructions(context: Context): string | undefined {
-  const sections = listPluginInstructionContributions()
-    .filter(({ pluginId }) => CLOUD_INSTRUCTION_PLUGINS.has(pluginId))
-    .flatMap(({ pluginId, provider }) => {
-      let text: string | null = null;
-      try { text = provider(context); } catch { return []; }
-      return text?.trim() ? [`The following instructions come from the Cloudroom plugin "${pluginId}":\n${text.slice(0, pluginInstructionMaxChars(pluginId))}`] : [];
-    });
+const CLOUD_INSTRUCTION_PLUGINS = new Set(["organization", DIRECTOR_PLUGIN_ID]);
+export function cloudPluginInstructions(db: DbQueryConnection, context: Context): string | undefined {
+  const contributions = listPluginInstructionContributions()
+    .filter(({ pluginId }) => CLOUD_INSTRUCTION_PLUGINS.has(pluginId));
+  const metadataByPlugin = pluginInstructionMetadata(db, context.threadId, contributions.map(({ pluginId }) => pluginId));
+  const sections = contributions.flatMap(({ pluginId, provider }) => {
+    let text: string | null = null;
+    try { text = provider({ ...context, pluginMetadata: metadataByPlugin.get(pluginId) ?? EMPTY_PLUGIN_METADATA }); } catch { return []; }
+    return text?.trim() ? [`The following instructions come from the Cloudroom plugin "${pluginId}":\n${text.slice(0, pluginInstructionMaxChars(pluginId))}`] : [];
+  });
   return sections.length ? sections.join("\n\n") : undefined;
 }
 

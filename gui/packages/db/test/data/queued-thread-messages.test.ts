@@ -117,7 +117,7 @@ describe("queued thread messages", () => {
     expect(listQueuedThreadMessages(db, thread.id)).toHaveLength(2);
   });
 
-  it("lists an idle thread waiting for its turn to start", () => {
+  it("lists an idle thread with a queued message waiting on thread-busy", () => {
     const { db, project } = setup();
     const thread = createThread(db, noopNotifier, {
       projectId: project.id,
@@ -131,7 +131,7 @@ describe("queued thread messages", () => {
       reasoningLevel: "medium",
       permissionMode: "full",
       serviceTier: "default",
-      waitingOn: { kind: "turn-starting" },
+      waitingOn: { kind: "thread-busy" },
       sendAt: null,
       payload: { kind: "inline" },
       systemNotice: null,
@@ -549,7 +549,7 @@ describe("queued thread messages", () => {
         reasoningLevel: "medium",
         permissionMode: "full",
         serviceTier: "default",
-        waitingOn: { kind: "turn-starting" },
+        waitingOn: { kind: "thread-busy" },
         sendAt: null,
         payload: { kind: "inline" },
         systemNotice: null,

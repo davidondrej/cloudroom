@@ -3,7 +3,7 @@ import {
   ActionMenuSeparator,
 } from "@/components/ui/action-menu-items";
 import type { Thread } from "@cloudroom/domain";
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -44,6 +44,7 @@ import { useTeleportLocal, useTeleportThread } from "@/hooks/queries/cloudroom-q
 import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
 import { appToast } from "@/components/ui/app-toast";
 import { useSidebarProjects } from "@/hooks/queries/sidebar-navigation-query";
+import { SIDEBAR_CONTENT_SELECTOR } from "@/components/ui/sidebar";
 
 interface ThreadActionsMenuBaseProps {
   thread: Thread;
@@ -660,8 +661,27 @@ function ThreadActionsDesktopContextMenu({
   onOpenInSplit,
   onOpenChange,
 }: ThreadActionsContextMenuProps) {
+  const [open, setOpen] = useState(false);
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      setOpen(nextOpen);
+      onOpenChange?.(nextOpen);
+    },
+    [onOpenChange],
+  );
+  useEffect(() => {
+    if (!open) return;
+    const closeOnSidebarScroll = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest(SIDEBAR_CONTENT_SELECTOR)) {
+        handleOpenChange(false);
+      }
+    };
+    window.addEventListener("scroll", closeOnSidebarScroll, { capture: true, passive: true });
+    return () => window.removeEventListener("scroll", closeOnSidebarScroll, { capture: true });
+  }, [open, handleOpenChange]);
+
   return (
-    <ContextMenu onOpenChange={onOpenChange}>
+    <ContextMenu open={open} onOpenChange={handleOpenChange} modal={false}>
       <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
       <ContextMenuContent aria-label="Thread actions">
         <ThreadActionsMenuItems

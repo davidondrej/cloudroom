@@ -15,7 +15,6 @@ import {
 import ReactMarkdown from "react-markdown";
 import type { Components, Options } from "react-markdown";
 import remarkGfm from "@/components/ui/markdown-gfm";
-import { useSenderThreadMetadataById } from "@/hooks/useSenderThreadMetadataById";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { usePluginDisplayName } from "@/lib/plugin-logos";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
@@ -1383,7 +1382,6 @@ export function QueuedMessagesList({
   onEdit,
   onDelete,
 }: QueuedMessagesListProps) {
-  const senderThreadMetadataById = useSenderThreadMetadataById();
   const processingLabel =
     processingAction === "edit" ? "Editing…" : "Sending…";
   const sensors = useSensors(
@@ -1837,9 +1835,7 @@ export function QueuedMessagesList({
             queuedMessage.initiator === "system"
               ? "System"
               : queuedMessage.initiator === "agent"
-                ? (senderThreadMetadataById.get(
-                    queuedMessage.senderThreadId ?? "",
-                  )?.title ??
+                ? (queuedMessage.senderThreadTitle ??
                   queuedMessage.senderThreadId ??
                   "Agent")
                 : null

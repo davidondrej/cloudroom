@@ -85,7 +85,7 @@ import {
   worktreeRebuiltNote,
   worktreeRebuiltNoteSent,
 } from "../environments/environment-engine.js";
-import type { TelemetryEvent } from "../system/telemetry.js";
+import { currentAppSurface, type TelemetryEvent } from "../system/telemetry.js";
 
 type SendThreadMessageMode = SendMessageRequest["mode"];
 type TextPromptInput = Extract<PromptInput, { type: "text" }>;
@@ -412,8 +412,13 @@ export function captureUserMessageSentTelemetry(
     execution?: UserMessageSentProperties["execution"];
     isChildThread: boolean;
     messageSource: UserMessageSentProperties["message_source"];
+    model?: string | null | undefined;
+    permissionMode?: string | null | undefined;
     providerId: string;
+    reasoningLevel?: string | null | undefined;
     sentAt?: number;
+    serviceTier?: string | null | undefined;
+    startedBy?: UserMessageSentProperties["started_by"];
     threadId: string;
   },
 ): void {
@@ -427,6 +432,8 @@ export function captureUserMessageSentTelemetry(
     messageSource: args.messageSource,
     provider: args.providerId,
   }, args.sentAt);
+  const surface = currentAppSurface();
+  const startedBy = args.startedBy ?? (surface === "api" ? "script" : surface ? "person" : undefined);
   deps.telemetry.capture({
     name: "user_message_sent",
     properties: {
@@ -434,6 +441,11 @@ export function captureUserMessageSentTelemetry(
       is_child_thread: args.isChildThread,
       message_source: args.messageSource,
       provider: args.providerId,
+      ...(args.model ? { model: args.model } : {}),
+      ...(args.reasoningLevel ? { reasoning_level: args.reasoningLevel } : {}),
+      ...(args.serviceTier ? { service_tier: args.serviceTier } : {}),
+      ...(args.permissionMode ? { permission_mode: args.permissionMode } : {}),
+      ...(startedBy ? { started_by: startedBy } : {}),
       ...firstAgentTag(deps.db, args.threadId),
     },
   });
@@ -639,20 +651,6 @@ async function sendThreadMessageWithoutContextClear(
   // sent to it, directly or from the queue, starts its agent.
   const startsImport =
     input.length > 0 && !countedImports.has(thread.id) && pendingImport(deps.db, thread.id) !== null;
-  const captureSent = () => {
-    const isChildThread = thread.parentThreadId !== null;
-    if (startsImport && !countedImports.has(thread.id)) {
-      countedImports.add(thread.id);
-      if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution: "local", is_child_thread: isChildThread, provider: thread.providerId, imported: true } });
-    }
-    if (!shouldCaptureUserMessageSent) return;
-    captureUserMessageSentTelemetry(deps, {
-      isChildThread,
-      messageSource: "thread_send",
-      providerId: thread.providerId,
-      threadId: thread.id,
-    });
-  };
   const expectedSteerTurnId =
     mode === "auto" || mode === "steer"
       ? getActiveTurnId(deps, thread.id)
@@ -684,6 +682,24 @@ async function sendThreadMessageWithoutContextClear(
     (await buildExecutionOptions(deps, payload, {
       threadId: thread.id,
     }));
+  const captureSent = () => {
+    const isChildThread = thread.parentThreadId !== null;
+    if (startsImport && !countedImports.has(thread.id)) {
+      countedImports.add(thread.id);
+      if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution: "local", is_child_thread: isChildThread, provider: thread.providerId, imported: true } });
+    }
+    if (!shouldCaptureUserMessageSent) return;
+    captureUserMessageSentTelemetry(deps, {
+      isChildThread,
+      messageSource: "thread_send",
+      model: execution.model,
+      permissionMode: execution.permissionMode,
+      providerId: thread.providerId,
+      reasoningLevel: execution.reasoningLevel,
+      serviceTier: execution.serviceTier,
+      threadId: thread.id,
+    });
+  };
   // No hook pass here. User messages are decided ONCE, at the dispatch
   // checkpoint in `attemptDispatch`, before they reach this function. The two
   // other callers bypass the checkpoint deliberately: a manual compaction turn

@@ -215,10 +215,10 @@ describe("theme.css neutral ramp", () => {
   }
 
   it("defines the same ramp tokens in light and dark", () => {
-    // Light makes the chat input pure white; only dark lifts it with ink.
+    // Light makes the chat input pure white and menus near-white; only dark lifts them with ink.
     const light = [...rampSteps(modeBlock("light")).keys()].sort();
     const dark = [...rampSteps(modeBlock("dark")).keys()]
-      .filter((token) => token !== "composer")
+      .filter((token) => token !== "composer" && token !== "menu-surface")
       .sort();
     expect(light).toEqual(dark);
   });

@@ -98,7 +98,11 @@ describe("@cloudroom/templates", () => {
       "`/var/lib/cloudroom-setup/status` says `running`? Wait up to 10 minutes",
     );
     expect(local).not.toContain("cloudroom-setup");
-    expect(cloud).not.toMatch(/Local children share|ask before installing/u);
+    expect(cloud).not.toMatch(/Local children|ask before installing/u);
+    // #3427: a Git project's Local child gets a worktree; ROOM_ENVIRONMENT_ID shares the folder in the same project; Personal can't make worktrees.
+    expect(local).toContain(
+      "- Local children in a Git project usually get a fresh worktree from the default branch. To share this folder, pass `--environment` with your `ROOM_ENVIRONMENT_ID`. For your own worktree, pass `--new-environment worktree`. In the Personal project, children always share this folder. A child in another project can't share it.",
+    );
     // #1281: Cloud agents explain that a GH_TOKEN API key overrides the GitHub login.
     expect(cloud).toContain("a Cloud API key may be overriding the GitHub login.");
     expect(local).not.toContain("GH_TOKEN");

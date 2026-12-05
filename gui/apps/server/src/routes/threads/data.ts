@@ -69,6 +69,10 @@ import {
 } from "../../services/threads/thread-storage.js";
 import { toListedThreadQueuedMessages } from "../../services/threads/thread-queued-messages.js";
 import {
+  attachTimelineRowSenders,
+  loadOutlineSenderTitles,
+} from "../../services/threads/sender-threads.js";
+import {
   toThreadEventWithMeta,
   buildThreadConversationOutlineProjectionKey,
   buildThreadTimelineWithProfile,
@@ -489,7 +493,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
       includeDiagnosticOperations,
       completedTurnDisplay,
     };
-    const full = timelineCache.getOrBuild(
+    const cachedFull = timelineCache.getOrBuild(
       thread.id,
       buildThreadTimelineCacheKey({ ...keyArgs, maxSeq }),
       () => {
@@ -522,6 +526,11 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
           : previewTimelineResponseOutputs(truncated);
       },
     );
+    const hydratedRows = attachTimelineRowSenders(deps.db, cachedFull.rows);
+    const full =
+      hydratedRows === cachedFull.rows
+        ? cachedFull
+        : { ...cachedFull, rows: hydratedRows };
 
     const afterSequence = parseOptionalInteger(
       query.afterSequence,
@@ -579,7 +588,12 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     if (cached !== undefined) {
       conversationOutlineCache.delete(cacheKey);
       conversationOutlineCache.set(cacheKey, cached);
-      return context.json({ items: cached, maxSeq });
+      const senderTitles = loadOutlineSenderTitles(deps.db, cached);
+      return context.json({
+        items: cached,
+        maxSeq,
+        ...(senderTitles ? { senderTitles } : {}),
+      });
     }
     const response = loadThreadConversationOutline(deps.db, thread, {
       ...outlineOptions,
@@ -595,29 +609,35 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
       }
       conversationOutlineCache.delete(oldest);
     }
-    return context.json(response);
+    const senderTitles = loadOutlineSenderTitles(deps.db, response.items);
+    return context.json({
+      ...response,
+      ...(senderTitles ? { senderTitles } : {}),
+    });
   });
 
   get(routes.timelineTurnSummaryDetails, (context, query) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     const settings = getAppSettings(deps.db);
+    const details = buildTimelineTurnSummaryDetails(deps.db, thread, {
+      beforeCursor: query.beforeCursor,
+      completedTurnDisplay: resolveThreadCompletedTurnDisplay(
+        deps,
+        settings,
+        thread.providerId,
+      ),
+      includeDiagnosticOperations: settings.showDiagnosticEvents,
+      providerDisplayName: resolveThreadProviderDisplayName(
+        deps,
+        thread.providerId,
+      ),
+      turnId: query.turnId,
+      sourceSeqStart: parseInteger(query.sourceSeqStart, "sourceSeqStart"),
+      sourceSeqEnd: parseInteger(query.sourceSeqEnd, "sourceSeqEnd"),
+    });
+    const hydratedRows = attachTimelineRowSenders(deps.db, details.rows);
     return context.json(
-      buildTimelineTurnSummaryDetails(deps.db, thread, {
-        beforeCursor: query.beforeCursor,
-        completedTurnDisplay: resolveThreadCompletedTurnDisplay(
-          deps,
-          settings,
-          thread.providerId,
-        ),
-        includeDiagnosticOperations: settings.showDiagnosticEvents,
-        providerDisplayName: resolveThreadProviderDisplayName(
-          deps,
-          thread.providerId,
-        ),
-        turnId: query.turnId,
-        sourceSeqStart: parseInteger(query.sourceSeqStart, "sourceSeqStart"),
-        sourceSeqEnd: parseInteger(query.sourceSeqEnd, "sourceSeqEnd"),
-      }),
+      hydratedRows === details.rows ? details : { ...details, rows: hydratedRows },
     );
   });
 

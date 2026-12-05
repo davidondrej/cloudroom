@@ -29,6 +29,7 @@ import {
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import {
+  parkEmptiedWorktree,
   parkQuietWorktree,
   requestEnvironmentRemoval,
   restoreParkedWorktree,
@@ -353,6 +354,46 @@ it("finishes parking a worktree whose removal left its folder empty (#3333)", ()
 
     await restoreParkedWorktree(h.deps, thread.id, environment.id);
     expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
+  }));
+
+it("brings back an archived thread whose removal keeps failing on its empty folder (#3483)", () =>
+  withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
+    provider.busyNextRemove = true;
+    archive();
+    await sweepProviderLifecycles(h.deps);
+    expect(getEnvironment(h.db, environment.id)?.teardownStatus).toBe("failed");
+    const unarchive = () =>
+      h.app.request(`/api/v1/threads/${thread.id}/unarchive`, {
+        method: "POST",
+      });
+    const setTeardown = (teardownStatus: "running" | "failed") =>
+      h.db
+        .update(environments)
+        .set({ teardownStatus })
+        .where(eq(environments.id, environment.id))
+        .run();
+    // A folder with files left still waits for the removal's retry.
+    writeFileSync(join(tree, "late.txt"), "late");
+    expect((await unarchive()).status).toBe(409);
+    rmSync(join(tree, "late.txt"));
+    // A retry that starts meanwhile keeps it.
+    const parking = parkEmptiedWorktree(
+      h.deps,
+      getEnvironment(h.db, environment.id)!,
+    );
+    setTeardown("running");
+    expect(await parking).toBe(false);
+    setTeardown("failed");
+
+    // A second click meanwhile comes back too.
+    const both = await Promise.all([unarchive(), unarchive()]);
+    expect(both.map((response) => response.status)).toEqual([200, 200]);
+    await restoreParkedWorktree(h.deps, thread.id, environment.id);
+    expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
+    expect(getEnvironment(h.db, environment.id)).toMatchObject({
+      teardownStatus: null,
+      parkedAt: null,
+    });
   }));
 
 it("finishes deleting a parked worktree, and its thread can come back", () =>

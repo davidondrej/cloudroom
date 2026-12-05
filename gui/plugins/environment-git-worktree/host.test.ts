@@ -18,7 +18,7 @@ import { experimental_createHostEntryHarness } from "@cloudroom/plugin-sdk/testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWorktreeHostEntry } from "./host.js";
 import { withWorktreeMetadataLock } from "room-environment-provider-host/locks";
-import { allowLongPaths } from "./host/worktree.js";
+import { allowLongPaths, createWorktree } from "./host/worktree.js";
 
 const execFileAsync = promisify(execFile);
 const temporaryRoots: string[] = [];
@@ -456,6 +456,62 @@ describe("worktree host entry", () => {
     expect(
       await readFile(join(dirname(first.path), aside!, "late.txt"), "utf8"),
     ).toBe("late\n");
+
+    // An empty one Windows still holds open (EBUSY) is checked out into
+    // (#3483), never moved into: Git would put a spare inside it.
+    await git(sourcePath, "worktree", "remove", "--force", first.path);
+    await mkdir(first.path);
+    let late = false;
+    for (const name of ["rmdir", "rm"] as const) {
+      const real = fsPromises[name] as (...args: unknown[]) => Promise<void>;
+      vi.spyOn(fsPromises, name).mockImplementation((async (
+        ...args: unknown[]
+      ) => {
+        if (args[0] !== first.path) return real(...args);
+        // An editor holding the folder saves a file into it.
+        if (late) await writeFile(join(first.path, "late.txt"), "late\n");
+        // As on Windows, a recursive rm deletes what is inside first.
+        if (name === "rm")
+          for (const entry of await readdir(first.path))
+            await rm(join(first.path, entry), { recursive: true });
+        throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+      }) as never);
+    }
+    const held = await restartedHarness.experimental_call("create", {
+      ...input,
+      operationId: "held",
+    });
+    expect(held).toEqual(first);
+    await git(sourcePath, "worktree", "remove", "--force", first.path);
+    await mkdir(first.path);
+    const claimSpare = vi.fn(async () => null);
+    await createWorktree({
+      sourcePath,
+      targetPath: first.path,
+      completionPath: `${first.path}.completed`,
+      ownWorktreesRoot: dirname(dirname(first.path)),
+      branchName: input.branchName,
+      baseBranch: null,
+      branchMode: "reset",
+      refreshBase: async () => {},
+      claimSpare,
+    });
+    expect(claimSpare).not.toHaveBeenCalled();
+    expect(await git(first.path, "status", "--porcelain")).toBe("");
+    // A file saved into it meanwhile stays, and Git's own error is reported.
+    await git(sourcePath, "worktree", "remove", "--force", first.path);
+    await mkdir(first.path);
+    late = true;
+    const refused = await restartedHarness.experimental_call("create", {
+      ...input,
+      operationId: "refused",
+    });
+    vi.restoreAllMocks();
+    expect(refused).toMatchObject({
+      status: "failed",
+      message: expect.stringContaining("already exists"),
+    });
+    expect(await readFile(join(first.path, "late.txt"), "utf8")).toBe("late\n");
     await restartedHarness.experimental_dispose();
   });
 

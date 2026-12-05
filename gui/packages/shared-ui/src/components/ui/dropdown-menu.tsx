@@ -31,11 +31,11 @@ import {
 } from "./responsive-overlay.js";
 
 const SURFACE_CLASS =
-  "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-28 origin-(--radix-dropdown-menu-content-transform-origin) overflow-y-auto overflow-x-hidden rounded-md border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2";
+  "z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] min-w-28 origin-(--radix-dropdown-menu-content-transform-origin) overflow-y-auto overflow-x-hidden rounded-xl border border-menu-border bg-menu-surface p-[5px] text-popover-foreground shadow-menu data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2";
 const ROW_BASE_CLASS =
-  "relative flex cursor-default select-none items-center rounded-sm text-xs outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50";
-const DESKTOP_ROW_CLASS = `${ROW_BASE_CLASS} py-[0.3125rem] ${LIST_HOVER_TRANSITION}`;
-const COMPACT_ROW_CLASS = `${ROW_BASE_CLASS} w-full py-2 text-left transition-colors focus:bg-state-hover focus:text-foreground active:bg-state-active active:text-foreground`;
+  "relative flex cursor-default select-none items-center text-xs outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50";
+const DESKTOP_ROW_CLASS = `${ROW_BASE_CLASS} rounded-[7px] py-[0.3125rem] ${LIST_HOVER_TRANSITION}`;
+const COMPACT_ROW_CLASS = `${ROW_BASE_CLASS} w-full rounded-sm py-2 text-left transition-colors focus:bg-state-hover focus:text-foreground active:bg-state-active active:text-foreground`;
 const NEUTRAL_FOCUS_CLASS = `focus:bg-state-hover focus:text-foreground ${MENU_ITEM_LAST_HOVERED_CLASS}`;
 const DESTRUCTIVE_DESKTOP_CLASS =
   "text-destructive focus:bg-destructive/15 focus:text-destructive data-[last-hovered]:bg-destructive/15";
@@ -43,7 +43,7 @@ const DESTRUCTIVE_COMPACT_CLASS =
   "text-destructive focus:bg-destructive/15 focus:text-destructive active:bg-destructive/20 active:text-destructive";
 const ITEM_ICON_CLASS =
   "gap-2 px-2 [&>[data-icon-root]]:size-4 [&>[data-icon-root]]:shrink-0";
-const SUBTRIGGER_CLASS = `flex cursor-default gap-2 select-none items-center rounded-sm px-2 py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0 ${LIST_HOVER_TRANSITION} ${MENU_ITEM_LAST_HOVERED_CLASS}`;
+const SUBTRIGGER_CLASS = `flex cursor-default gap-2 select-none items-center rounded-[7px] px-2 py-[0.3125rem] text-xs outline-none focus:bg-state-hover focus:text-foreground data-[state=open]:bg-state-active data-[state=open]:text-foreground [&_[data-icon-root]]:pointer-events-none [&_[data-icon-root]]:size-4 [&_[data-icon-root]]:shrink-0 ${LIST_HOVER_TRANSITION} ${MENU_ITEM_LAST_HOVERED_CLASS}`;
 const CHECK_SLOT_CLASS = cn(
   "absolute right-2 flex items-center justify-center",
   COARSE_POINTER_CHECK_SLOT_CLASS,
@@ -498,7 +498,7 @@ const DropdownMenuSeparator = React.forwardRef<
   return (
     <DropdownMenuPrimitive.Separator
       ref={ref as React.Ref<HTMLDivElement>}
-      className={cn("-mx-1 my-1 h-px bg-muted", className)}
+      className={cn("mx-2 my-1 h-px bg-foreground/[0.09]", className)}
       {...props}
     />
   );

@@ -722,4 +722,82 @@ describe("Skill detail recipe", () => {
     }
     expect(chunks.join("\n")).toBe(fenced);
   });
+
+  it("resets chunk pagination and viewport state across content changes and restores", () => {
+    const intersectionCallbacks = new Set<IntersectionObserverCallback>();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class IntersectionObserverMock {
+        constructor(private readonly callback: IntersectionObserverCallback) {
+          intersectionCallbacks.add(this.callback);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {
+          intersectionCallbacks.delete(this.callback);
+        }
+      },
+    );
+    try {
+      const section = (marker: string) =>
+        `## ${marker}\n${Array.from({ length: 125 }, (_, i) => `${marker} line ${i}`).join("\n")}\n`;
+      const first = `${section("alpha")}\n${section("beta")}`;
+      const second = `${section("gamma")}\n${section("delta")}`;
+      const { container, rerender } = render(
+        <SkillDetailView
+          title="writing-voice"
+          path="/skills/writing-voice/SKILL.md"
+          files={["/skills/writing-voice/SKILL.md"]}
+          selectedPath="/skills/writing-voice/SKILL.md"
+          onSelectFile={() => {}}
+          contentState={{ kind: "ready", content: first }}
+        />,
+      );
+      const initialViewport = container.querySelector<HTMLElement>(
+        "[data-skill-content-viewport]",
+      )!;
+      initialViewport.scrollTop = 240;
+      act(() => {
+        for (const callback of intersectionCallbacks) {
+          callback(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            {} as IntersectionObserver,
+          );
+        }
+      });
+      expect(screen.getByText(/beta line 0/)).toBeTruthy();
+
+      rerender(
+        <SkillDetailView
+          title="writing-voice"
+          path="/skills/writing-voice/SKILL.md"
+          files={["/skills/writing-voice/SKILL.md"]}
+          selectedPath="/skills/writing-voice/SKILL.md"
+          onSelectFile={() => {}}
+          contentState={{ kind: "ready", content: second }}
+        />,
+      );
+      expect(screen.getByText(/gamma line 0/)).toBeTruthy();
+      expect(screen.queryByText(/delta line 0/)).toBeNull();
+      expect(
+        container.querySelector<HTMLElement>("[data-skill-content-viewport]")!
+          .scrollTop,
+      ).toBe(0);
+
+      rerender(
+        <SkillDetailView
+          title="writing-voice"
+          path="/skills/writing-voice/SKILL.md"
+          files={["/skills/writing-voice/SKILL.md"]}
+          selectedPath="/skills/writing-voice/SKILL.md"
+          onSelectFile={() => {}}
+          contentState={{ kind: "ready", content: first }}
+        />,
+      );
+      expect(screen.getByText(/alpha line 0/)).toBeTruthy();
+      expect(screen.queryByText(/beta line 0/)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

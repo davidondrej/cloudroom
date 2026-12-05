@@ -21,6 +21,7 @@ const MODULAR_FILES = [
   "messaging.ts",
   "stream.ts",
   "delivery.ts",
+  "session-controls.ts",
 ];
 
 const FORBIDDEN_IMPORT = /(?:from|import)\s*\(?\s*["']\.\.\/(?:threads|plugins|system|lib)\//g;

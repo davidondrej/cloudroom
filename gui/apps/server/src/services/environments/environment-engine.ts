@@ -787,8 +787,9 @@ async function runRemove(
   // teardown hook, right before the folder is deleted. While an archived Local
   // thread can still come back, the environment is parked instead of
   // destroyed: the row stays and the folder is rebuilt on demand. Unarchive
-  // waits for teardown to end and stays refused if it failed; the live-thread
-  // check is a last guard. A quiet worktree is parked under its open threads.
+  // waits for teardown to end and stays refused if it failed, unless only the
+  // empty folder is left (`parkEmptiedWorktree`); the live-thread check is a
+  // last guard. A quiet worktree is parked under its open threads.
   const local = isLocalWorktree(deps, row);
   const automatic =
     (quiet !== undefined || !explicitRemovals.has(environmentId)) && local;
@@ -866,7 +867,7 @@ async function runRemove(
       const resumed =
         automatic &&
         (await savedBeforeRemoval(row.path!, removing, notesDir));
-      let saved = false;
+      let saved: string | null = null;
       // A removal that a handle on the folder cut off (Windows) leaves it
       // empty: nothing is left to save, so it is removed below (#3333).
       const empty =
@@ -893,7 +894,7 @@ async function runRemove(
           keep(quiet === undefined ? Date.now() + WORK_RECHECK_MS : null);
           return;
         }
-        saved = true;
+        saved = branchName;
         // Recorded before the folder goes. A retry after a cut-off removal
         // reuses it above; the mass-deletion check keeps other half-deleted folders.
         writeEnvironment(deps, environmentId, { branchName });
@@ -901,7 +902,9 @@ async function runRemove(
       // The folder stays, so its work is uncommitted again, as it was.
       if (
         await refused(
-          saved ? () => undoWorktreeSave(row.path!, notesDir) : undefined,
+          saved === null
+            ? undefined
+            : () => undoWorktreeSave(row.path!, notesDir, saved),
         )
       )
         return;
@@ -1077,6 +1080,7 @@ async function sweepProviderEnvironmentInSlot(
       await undoWorktreeSave(
         row.path,
         worktreeNotesDir(deps, environmentId),
+        row.branchName,
       ).catch(() => undefined);
       writeEnvironment(deps, environmentId, {
         status: "ready",
@@ -1348,6 +1352,46 @@ async function quietParkUnsettled(
   const deadline = Date.now() + SETTLE_WAIT_MS;
   while (unsettled() && Date.now() < deadline) await delay(250);
   return unsettled();
+}
+
+/**
+ * Parks a Local worktree whose automatic removal failed with its folder
+ * already empty: nothing is left to save. Windows can hold an empty folder
+ * (EBUSY) for as long as Explorer or an indexer has it open, so its thread
+ * comes back now and the rebuild checks out into the folder (#3483).
+ * Takes the row the caller just read; true when it parked.
+ */
+export async function parkEmptiedWorktree(
+  deps: Pick<Deps, "config" | "db" | "hub">,
+  row: EnvironmentRow,
+): Promise<boolean> {
+  const environmentId = row.id;
+  const failed = (row: EnvironmentRow | null): row is EnvironmentRow =>
+    row?.teardownStatus === "failed" &&
+    isLocalWorktree(deps, row) &&
+    !explicitRemovals.has(environmentId);
+  if (
+    !failed(row) ||
+    !(await readdir(row.path!).then(
+      (names) => names.length === 0,
+      () => false,
+    ))
+  )
+    return false;
+  // As a finished park does: the saved HEAD would make the next removal skip saving.
+  await rm(`${worktreeNotesDir(deps, environmentId)}.removing`, {
+    force: true,
+  }).catch(() => {});
+  // A retry may have started meanwhile.
+  if (!failed(getEnvironment(deps.db, environmentId))) return false;
+  writeEnvironment(deps, environmentId, {
+    status: "ready",
+    teardownStatus: null,
+    teardownMessage: null,
+    retireAt: null,
+    parkedAt: Date.now(),
+  });
+  return true;
 }
 
 /** Rebuilds a parked worktree for this thread at its old path, on the branch that holds its saved work. Does nothing if it isn't parked. */

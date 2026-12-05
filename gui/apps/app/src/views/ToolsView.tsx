@@ -2,6 +2,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
@@ -54,6 +55,7 @@ import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
 import {
   REGISTRY_SKILLS_ROUTE_PATH,
+  SETTINGS_PLUGINS_ROUTE_PATH,
   SKILLS_ROUTE_PATH,
   getPluginConfigurationRoutePath,
   getPluginDetailRoutePath,
@@ -61,7 +63,7 @@ import {
   getRootComposeRoutePath,
   isPluginsRoutePath,
 } from "@/lib/route-paths";
-import { getToolsOwnedCollectionRoutePath } from "@/components/tools/tools-navigation";
+import { TOOLS_PAGE_BAND_CLASSES } from "@/components/tools/tools-navigation";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { SkillsLibrary } from "@/components/tools/SkillsLibrary";
 import { pluginToast } from "@/components/plugin/PluginNotificationDescription";
@@ -69,24 +71,22 @@ import { pluginToast } from "@/components/plugin/PluginNotificationDescription";
 function ResourceBodyFallback() {
   return (
     <div className="h-full overflow-y-auto">
-      <div className="mx-auto w-full max-w-5xl px-4 pb-4 pt-2 md:px-5">
-        <div className="space-y-2">
-          <Skeleton className="h-8 w-full" />
-          <Skeleton className="h-24 w-full rounded-md" />
-          <Skeleton className="h-24 w-full rounded-md" />
-        </div>
+      <div className={cn(TOOLS_PAGE_BAND_CLASSES, "space-y-2 pb-4 pt-2")}>
+        <Skeleton className="h-8 w-full" />
+        <Skeleton className="h-24 w-full rounded-md" />
+        <Skeleton className="h-24 w-full rounded-md" />
       </div>
     </div>
   );
 }
 
-function ResourceScrollPage({
-  children,
-  fillViewport = false,
-}: {
-  children: ReactNode;
-  fillViewport?: boolean;
-}) {
+function FillViewportPage({ children }: { children: ReactNode }) {
+  return (
+    <div className="box-border h-full w-full pb-4 pt-3 md:pt-4">{children}</div>
+  );
+}
+
+function ScrollableResourcePage({ children }: { children: ReactNode }) {
   const {
     scrollRef,
     topSentinelRef,
@@ -94,21 +94,14 @@ function ResourceScrollPage({
     aboveOverflow,
     belowOverflow,
   } = useScrollOverflowState<HTMLDivElement>({ measureOverflow: true });
-  if (fillViewport) {
-    return (
-      <div className="box-border h-full w-full pb-4 pt-3 md:pt-4">
-        {children}
-      </div>
-    );
-  }
   return (
     <div className="relative h-full overflow-hidden">
       <div ref={scrollRef} className="h-full overflow-y-auto">
         <div ref={topSentinelRef} aria-hidden className="h-0" />
         <div
           className={cn(
-            "mx-auto box-border min-h-full w-full space-y-4 px-4 pb-4 pt-3 md:px-5 md:pt-4",
-            "max-w-5xl",
+            TOOLS_PAGE_BAND_CLASSES,
+            "box-border min-h-full space-y-4 pb-4 pt-3 md:pt-4",
           )}
         >
           {children}
@@ -130,7 +123,7 @@ function ResourceScrollPage({
 }
 
 /** Opens a plugin: its one page in Settings when installed, else its listing. */
-export function useOpenPlugin(): (
+function useOpenPlugin(): (
   pluginId: string,
   marketplace?: string,
   query?: string,
@@ -202,6 +195,13 @@ export function PluginDetailPaneView({
   const navigate = useNavigate();
   const openPlugin = useOpenPlugin();
   const [deleteTarget, setDeleteTarget] = useState<PluginListItem | null>(null);
+  const activePluginIdRef = useRef<string | null>(pluginId);
+  useLayoutEffect(() => {
+    activePluginIdRef.current = pluginId;
+    return () => {
+      activePluginIdRef.current = null;
+    };
+  }, [pluginId]);
   const listQuery = usePluginList({ enabled: true });
   const catalogQuery = usePluginCatalogSearch("", { enabled: true });
   const plugin =
@@ -233,7 +233,9 @@ export function PluginDetailPaneView({
         "catalog",
       );
       setDeleteTarget(null);
-      navigate(getToolsOwnedCollectionRoutePath("plugins"));
+      if (activePluginIdRef.current === deleted.id) {
+        navigate(SETTINGS_PLUGINS_ROUTE_PATH);
+      }
       return listQuery.refetch();
     },
     onError: (error, target) => {
@@ -301,27 +303,32 @@ export function PluginDetailPaneView({
     content = <Navigate to={getPluginDetailRoutePath({ pluginId })} replace />;
   }
 
+  const activeDeleteTarget =
+    deleteTarget?.id === pluginId ? deleteTarget : null;
+  const closeDeleteDialog = () => {
+    if (!pluginDelete.isPending) setDeleteTarget(null);
+  };
   const banner =
     plugin === null ? null : <PluginDetailBanners plugin={plugin} />;
   const removeDialog = (
     <ConfirmDeleteDialog
-      open={deleteTarget !== null}
+      open={activeDeleteTarget !== null}
       onOpenChange={(open) => {
-        if (!open && !pluginDelete.isPending) setDeleteTarget(null);
+        if (!open) closeDeleteDialog();
       }}
     >
-      {deleteTarget ? (
+      {activeDeleteTarget ? (
         <ConfirmDeleteDialogContent
           title={
-            pluginIsLocalSource(deleteTarget)
+            pluginIsLocalSource(activeDeleteTarget)
               ? "Remove plugin from Cloudroom?"
               : "Uninstall plugin?"
           }
-          description={pluginRemovalDescription(deleteTarget)}
-          confirmLabel={pluginRemovalLabel(deleteTarget)}
+          description={pluginRemovalDescription(activeDeleteTarget)}
+          confirmLabel={pluginRemovalLabel(activeDeleteTarget)}
           pending={pluginDelete.isPending}
-          onConfirm={() => pluginDelete.mutate(deleteTarget)}
-          onCancel={() => setDeleteTarget(null)}
+          onConfirm={() => pluginDelete.mutate(activeDeleteTarget)}
+          onCancel={closeDeleteDialog}
         />
       ) : null}
     </ConfirmDeleteDialog>
@@ -339,10 +346,10 @@ export function PluginDetailPaneView({
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       {banner}
       <div className="min-h-0 flex-1">
-        <ResourceScrollPage>
+        <ScrollableResourcePage>
           {content}
           {removeDialog}
-        </ResourceScrollPage>
+        </ScrollableResourcePage>
       </div>
     </div>
   );
@@ -390,7 +397,7 @@ function PluginListing({ pluginId }: { pluginId: string }) {
     <div className="flex h-full min-h-0 flex-col">
       <CatalogPluginDetailBanner entry={entry} />
       <div className="min-h-0 flex-1">
-        <ResourceScrollPage>
+        <ScrollableResourcePage>
           <CatalogPluginDetail
             entry={entry}
             onInstall={() => setInstallOpen(true)}
@@ -403,7 +410,7 @@ function PluginListing({ pluginId }: { pluginId: string }) {
             initial={addPluginInitialFromEntry(entry)}
             onOpenChange={setInstallOpen}
           />
-        </ResourceScrollPage>
+        </ScrollableResourcePage>
       </div>
     </div>
   );
@@ -446,19 +453,19 @@ export function PluginsView({ pluginId }: { pluginId?: string } = {}) {
         )}
       >
         <Suspense fallback={<ResourceBodyFallback />}>
-          <ResourceScrollPage fillViewport>
+          <FillViewportPage>
             <PluginsOverview
               onOpenPlugin={(nextPluginId, trigger, marketplace, query) => {
                 focusReturnRef.current = trigger;
                 openPlugin(nextPluginId, marketplace, query);
               }}
             />
-          </ResourceScrollPage>
+          </FillViewportPage>
         </Suspense>
       </div>
       {pluginId === undefined ? null : (
         <div className="absolute inset-0 flex flex-col bg-background">
-          <div className="mx-auto w-full max-w-5xl shrink-0 px-4 pt-3 md:px-5 md:pt-4">
+          <div className={cn(TOOLS_PAGE_BAND_CLASSES, "shrink-0 pt-3 md:pt-4")}>
             <button
               type="button"
               className="-ml-1 inline-flex items-center gap-1 rounded-sm px-1 text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -490,18 +497,20 @@ export function PluginsView({ pluginId }: { pluginId?: string } = {}) {
 }
 
 export function SkillsView() {
-  const location = useLocation();
-  const isCollection =
-    matchPath(SKILLS_ROUTE_PATH, location.pathname) !== null ||
-    location.pathname === REGISTRY_SKILLS_ROUTE_PATH;
+  const { pathname } = useLocation();
+  const Page =
+    matchPath(SKILLS_ROUTE_PATH, pathname) !== null ||
+    pathname === REGISTRY_SKILLS_ROUTE_PATH
+      ? FillViewportPage
+      : ScrollableResourcePage;
 
   return (
     <div className="-mx-4 -mb-4 -mt-4 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:-mx-5 md:-mb-5 md:-mt-5">
       <div className="min-h-0 flex-1 overflow-hidden">
         <Suspense fallback={<ResourceBodyFallback />}>
-          <ResourceScrollPage fillViewport={isCollection}>
+          <Page>
             <SkillsLibrary />
-          </ResourceScrollPage>
+          </Page>
         </Suspense>
       </div>
     </div>

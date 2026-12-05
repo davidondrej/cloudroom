@@ -2141,9 +2141,15 @@ async function startAgentSession(
       void releaseCursorMcpApproval(session);
       const reportExit = (): void => {
         session.exitReportPending = false;
-        if (session.stopping || session.promptErrorEmitted) {
-          return;
+        if (session.stopping) return;
+        const backgroundDeltas = session.translator.closeBackgroundCommands(
+          session.bbThreadId,
+          "failed",
+        );
+        if (backgroundDeltas.length > 0) {
+          sendThreadDeltas(session.bbThreadId, backgroundDeltas);
         }
+        if (session.promptErrorEmitted) return;
         emitSessionError(
           session,
           `ACP agent "${agentLabel}" exited unexpectedly` +

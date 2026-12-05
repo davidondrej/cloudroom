@@ -2,7 +2,14 @@
 
 import type { Root, RootContent } from "mdast";
 import { StrictMode, type ReactNode } from "react";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router";
 import type { PromptTextMention } from "@cloudroom/domain";
@@ -872,6 +879,87 @@ describe("MarkdownPreview thread mentions", () => {
     expect(pill.querySelector("a")).toBeNull();
   });
 
+  it("does not wrap sibling images, line breaks, or prompt mentions in an outer link when lifting a raw id", () => {
+    const onOpenLink = vi.fn(() => true);
+    const { container } = renderMarkdown(
+      <MarkdownPreview
+        content={
+          "[![Icon](https://example.com/icon.png)\nthr_dcwivn5n8w](https://example.com/target)"
+        }
+        linkRouting={{ onOpenLink }}
+        threadMentions={{ mentions: [], preserveSoftBreaks: true }}
+      />,
+      [
+        threadResponse({
+          id: "thr_dcwivn5n8w",
+          projectId: "proj_target",
+          title: "Image-label target",
+          titleFallback: "Image-label target",
+        }),
+      ],
+    );
+
+    const image = screen.getByRole("img", { name: "Icon" });
+    expect(image.closest("a")).toBeNull();
+    expect(container.querySelector("br")?.closest("a")).toBeNull();
+    fireEvent.click(image);
+    expect(screen.getByRole("dialog")).not.toBeNull();
+    expect(onOpenLink).not.toHaveBeenCalled();
+
+    const pill = screen.getByRole("link", { name: "Image-label target" });
+    expect(pill.getAttribute("href")).toBe(
+      "/projects/proj_target/threads/thr_dcwivn5n8w",
+    );
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+  });
+
+  it("does not nest a prompt mention link inside the authored link when lifting a raw id", () => {
+    const content =
+      "[@thread:thr_child thr_dcwivn5n8w](https://example.com/target)";
+    const start = content.indexOf("@thread:thr_child");
+    const { container } = renderMarkdown(
+      <MarkdownPreview
+        content={content}
+        promptMentions={{
+          mentions: [
+            {
+              start,
+              end: start + "@thread:thr_child".length,
+              resource: THREAD_MENTION.resource,
+            },
+          ],
+          resolveLinkHref: resolveThreadLink,
+        }}
+        threadMentions={{
+          mentions: [],
+          preserveSoftBreaks: true,
+          resolveLinkHref: resolveThreadLink,
+        }}
+      />,
+      [
+        threadResponse({
+          id: "thr_dcwivn5n8w",
+          projectId: "proj_target",
+          title: "Sibling raw target",
+          titleFallback: "Sibling raw target",
+        }),
+      ],
+    );
+
+    expect(container.querySelector("a a, a button")).toBeNull();
+    expect(
+      screen
+        .getByRole("link", { name: "Rebuild comments" })
+        .getAttribute("href"),
+    ).toBe("/projects/proj_demo/threads/thr_child");
+    expect(
+      screen
+        .getByRole("link", { name: "Sibling raw target" })
+        .getAttribute("href"),
+    ).toBe("/projects/proj_target/threads/thr_dcwivn5n8w");
+    expect(screen.getAllByRole("link")).toHaveLength(2);
+  });
+
   it("keeps a raw id in an authored code-span link label untouched", () => {
     renderMarkdown(
       <MarkdownPreview
@@ -1114,5 +1202,47 @@ describe("MarkdownPreview thread mentions", () => {
 
     transform(tree, { value: "See thr_dcwivn5n8w now." });
     expect(readChildren).toHaveBeenCalled();
+  });
+
+  it("preserves a trailing text directive after a thread mention and matches leading/adjacent directive splits", () => {
+    const secondThread = threadResponse({
+      id: "thr_second",
+      projectId: "proj_demo",
+      title: "Second thread",
+      titleFallback: "Second thread",
+    });
+    const cachedThreads = [threadResponse(), secondThread];
+
+    const renderHtml = (
+      content: string,
+      messageDirectives: MarkdownMessageDirectives | undefined,
+    ) => {
+      const view = renderMarkdown(
+        <MarkdownPreview
+          content={content}
+          threadMentions={{
+            mentions: [THREAD_MENTION],
+            preserveSoftBreaks: true,
+            resolveLinkHref: resolveThreadLink,
+          }}
+          messageDirectives={messageDirectives}
+        />,
+        cachedThreads,
+      );
+      const html = view.container.innerHTML;
+      view.unmount();
+      return html;
+    };
+
+    for (const content of [
+      "@thread:thr_child",
+      "@thread:thr_child @thread:thr_second",
+      "@thread:thr_child:30",
+      "@thread:thr_child(:30)",
+    ]) {
+      expect(renderHtml(content, ACTIVE_MESSAGE_DIRECTIVES)).toBe(
+        renderHtml(content, undefined),
+      );
+    }
   });
 });

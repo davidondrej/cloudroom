@@ -41,16 +41,35 @@ type Row = z.infer<typeof rowSchema>;
 type Visibility = LeaderboardData["visibility"];
 
 export const LEADERBOARD_KEY = ["cloudroom-leaderboard"] as const;
-const storageKey = (id: string, range: LeaderboardRange) => `cloudroom.leaderboard.v1.${id}.${range}`;
+const CACHE_TTL_MS = 15 * 60_000;
+const storageKey = (id: string, range: LeaderboardRange) => `cloudroom.leaderboard.v2.${id}.${range}`;
 const readCached = (id: string, range: LeaderboardRange): LeaderboardData | undefined => {
   if (!id) return undefined;
   try {
-    const parsed = leaderboardSchema.safeParse(JSON.parse(getLocalStorage()?.getItem(storageKey(id, range)) ?? "null"));
+    const storage = getLocalStorage();
+    const raw = JSON.parse(storage?.getItem(storageKey(id, range)) ?? "null") as { at?: unknown; data?: unknown } | null;
+    if (!raw || typeof raw.at !== "number" || Date.now() - raw.at > CACHE_TTL_MS) {
+      storage?.removeItem(storageKey(id, range));
+      return undefined;
+    }
+    const parsed = leaderboardSchema.safeParse(raw.data);
     return parsed.success ? parsed.data : undefined;
   } catch { return undefined; }
 };
 const writeCached = (id: string, range: LeaderboardRange, data: LeaderboardData) => {
-  try { getLocalStorage()?.setItem(storageKey(id, range), JSON.stringify(data)); } catch { /* quota */ }
+  try {
+    // Never persist other users' handles to localStorage so opt-outs don't linger on disk.
+    const stripHandle = (s: Standing): Standing => (s.nextMilestone ? { ...s, nextMilestone: { ...s.nextMilestone, targetHandle: null } } : s);
+    const sanitized: LeaderboardData = {
+      ...data,
+      standing: { ...data.standing, today: stripHandle(data.standing.today), week: stripHandle(data.standing.week), month: stripHandle(data.standing.month) },
+      board: {
+        ...data.board,
+        rows: data.board.rows.map((r) => (r.self ? r : { ...r, handle: "Anonymous", isPublic: false })),
+      },
+    };
+    getLocalStorage()?.setItem(storageKey(id, range), JSON.stringify({ at: Date.now(), data: sanitized }));
+  } catch { /* quota */ }
 };
 
 function useLeaderboard(range: LeaderboardRange) {

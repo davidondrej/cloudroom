@@ -14,7 +14,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ThreadConversationOutlineItem,
   ThreadConversationOutlineResponse,
-  SidebarBootstrapResponse,
   TimelineConversationRow,
   TimelineRow,
 } from "@cloudroom/server-contract";
@@ -31,10 +30,6 @@ vi.mock("@/hooks/queries/thread-queries", () => ({
 import { useBottomAnchoredScroll } from "@/components/ui/bottom-anchored-scroll-body.js";
 import { useThreadConversationOutline } from "@/hooks/queries/thread-queries";
 import {
-  sidebarNavigationQueryKey,
-  threadListQueryKey,
-} from "@/hooks/queries/query-keys";
-import {
   findActiveItemIds,
   selectTocRailItems,
   ThreadTableOfContents,
@@ -43,10 +38,6 @@ import {
 import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
 import { makeThreadListEntry as makeThreadListEntryFixture } from "@cloudroom/test-helpers/domain-fixtures";
 import { makeThreadWithRuntime as makeThreadWithRuntimeFixture } from "@cloudroom/test-helpers/domain-fixtures";
-import {
-  makeProjectWithThreadsResponse,
-  makeSidebarBootstrapResponse,
-} from "@/test/fixtures/projects";
 
 class ResizeObserverMock implements ResizeObserver {
   constructor(private readonly callback: ResizeObserverCallback) {}
@@ -206,10 +197,17 @@ function outlineResponse(
 function setOutline(
   items: ThreadConversationOutlineItem[] | undefined,
   maxSeq = items?.length ?? 0,
+  senderTitles?: Record<string, string>,
 ): void {
   vi.mocked(useThreadConversationOutline).mockReturnValue({
     data:
-      items === undefined ? undefined : { ...outlineResponse(items), maxSeq },
+      items === undefined
+        ? undefined
+        : {
+            ...outlineResponse(items),
+            maxSeq,
+            ...(senderTitles ? { senderTitles } : {}),
+          },
   } as ReturnType<typeof useThreadConversationOutline>);
 }
 
@@ -249,22 +247,6 @@ function threadListEntry(
     environmentName: "ToC environment",
     environmentBranchName: "main",
     ...thread,
-  });
-}
-
-function sidebarNavigation(
-  threads: ThreadListEntry[],
-): SidebarBootstrapResponse {
-  return makeSidebarBootstrapResponse({
-    projects: [
-      makeProjectWithThreadsResponse({
-        id: "proj_toc",
-        name: "ToC project",
-        createdAt: 1,
-        updatedAt: 1,
-        threads,
-      }),
-    ],
   });
 }
 
@@ -762,18 +744,7 @@ describe("ThreadTableOfContents", () => {
       id: "thr_nested",
       title: "Calendar specialist",
     });
-    queryClient.setQueryData(
-      sidebarNavigationQueryKey(),
-      sidebarNavigation([
-        threadListEntry({ title: "Ask @thread:thr_nested" }),
-        nestedThread,
-      ]),
-    );
-    queryClient.setQueryData(threadListQueryKey({ archived: false }), [
-      threadListEntry({ title: "Ask @thread:thr_nested" }),
-      nestedThread,
-    ]);
-    setOutline([
+    const items: ThreadConversationOutlineItem[] = [
       {
         id: "u1",
         role: "user",
@@ -793,9 +764,10 @@ describe("ThreadTableOfContents", () => {
         preview: "Third question",
         attachmentSummary: null,
       },
-    ]);
+    ];
+    setOutline(items, items.length, { thr_worker: "Ask @thread:thr_nested" });
 
-    render(
+    const { rerender } = render(
       <QueryClientProvider client={queryClient}>
         <ThreadTitleMentionResourcesProvider
           sectionNamesById={new Map()}
@@ -811,12 +783,19 @@ describe("ThreadTableOfContents", () => {
     expect(await screen.findByText("Ask Calendar specialist")).not.toBeNull();
     expect(screen.queryByText("@thread:thr_nested")).toBeNull();
 
-    queryClient.setQueryData(
-      sidebarNavigationQueryKey(),
-      sidebarNavigation([
-        threadListEntry({ title: "Updated @thread:thr_nested" }),
-        nestedThread,
-      ]),
+    setOutline(items, items.length, {
+      thr_worker: "Updated @thread:thr_nested",
+    });
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <ThreadTitleMentionResourcesProvider
+          sectionNamesById={new Map()}
+          projectNamesById={new Map()}
+          threadById={new Map([[nestedThread.id, nestedThread]])}
+        >
+          <TocHost timelineRows={[]} />
+        </ThreadTitleMentionResourcesProvider>
+      </QueryClientProvider>,
     );
 
     expect(
