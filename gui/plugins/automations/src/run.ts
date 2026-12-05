@@ -327,6 +327,27 @@ export function memoryText(notes: string[], runs?: string): string {
   return `${past}${runs ? `${past ? "\n" : "\n\n"}Every past run, with its thread and status: \`${runs}\`` : ""}\n\n${NOTE_ASK}`;
 }
 
+/** The newest note in a thread's last 10 replies. A late message after the run's report, such as a background command's,
+ *  leaves the note in an earlier reply (#3563); Cloud loops read back the same way. */
+async function recentNote(
+  room: AgentRunApi,
+  threadId: string,
+): Promise<string | null> {
+  const rows = (await room.sdk.threads.events?.list({
+    threadId,
+    types: ["item/completed"],
+    experimental_itemKinds: ["agentMessage"],
+    order: "desc",
+    limit: "10",
+  })) as { data?: { item?: { text?: string } } }[] | undefined;
+  return lastNote(
+    (rows ?? [])
+      .map((row) => row.data?.item?.text ?? "")
+      .reverse()
+      .join("\n"),
+  );
+}
+
 /** The newest notes from the loop's earlier runs, dated. A run whose reply can't be read is skipped. Failed, skipped,
  *  or note-less runs don't push older notes out (#1777): up to 100 runs are scanned, their replies read in parallel
  *  batches sized to the notes still missing, until 20 notes are found. */
@@ -347,7 +368,9 @@ async function pastNotes(
           const reply = await room.sdk.threads.output?.({
             threadId: run.threadId!,
           });
-          const note = lastNote(reply?.output ?? "");
+          const note =
+            lastNote(reply?.output ?? "") ??
+            (await recentNote(room, run.threadId!));
           return (
             note &&
             `${new Date(run.startedAt).toISOString().slice(0, 10)}: ${note}`

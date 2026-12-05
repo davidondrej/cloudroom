@@ -1980,6 +1980,77 @@ describe("automation service", () => {
     }
   });
 
+  it("finds a past run's Loop note behind a later reply (#3563)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000);
+    for (const [threadId, now] of [
+      ["thr_a", 1],
+      ["thr_b", 2],
+    ] as const) {
+      const { run } = createManualRun(db, {
+        automationId: automation.id,
+        runMode: "agent",
+        now,
+      });
+      setAutomationRunThread(db, { runId: run.id, threadId });
+      closeAutomationRun(db, { runId: run.id, status: "succeeded", now });
+    }
+    const { run } = createManualRun(db, {
+      automationId: automation.id,
+      runMode: "agent",
+      now: 3,
+    });
+    const prompts: string[] = [];
+    const reads: unknown[] = [];
+    const reply = (text: string) => ({
+      data: { item: { type: "agentMessage", text } },
+    });
+    const base = createAutomationServiceRoom();
+    const threads = {
+      ...base.sdk.threads,
+      // Run A's note ends its last reply; a background command's late message followed run B's.
+      output: async ({ threadId }: { threadId: string }) => ({
+        output: threadId === "thr_a" ? "Loop note: covered A" : "Build done.",
+      }),
+      events: {
+        list: async (args: unknown) => (
+          reads.push(args),
+          [
+            reply("Build done."),
+            reply("Loop note: covered B"),
+            reply("Loop note: draft"),
+          ]
+        ),
+      },
+      spawn: async (input: { prompt?: string }) => (
+        prompts.push(input.prompt!),
+        {
+          id: "thr_run",
+          archivedAt: null,
+          deletedAt: null,
+          status: "active",
+        } as never
+      ),
+    };
+    const room = { ...base, sdk: { ...base.sdk, threads } };
+    await executeAgentRun(room, db, {
+      automation,
+      run,
+      execution: automation.execution as never,
+      onFailure: () => {},
+    });
+    expect(prompts[0]).toContain(
+      "- 1970-01-01: covered B\n- 1970-01-01: covered A\n",
+    );
+    expect(reads).toEqual([
+      expect.objectContaining({
+        threadId: "thr_b",
+        order: "desc",
+        limit: "10",
+      }),
+    ]);
+  });
+
   it("asks for loop reports only when they can be sent (#872)", async () => {
     // `identity` is the saved account reports are sent with. A slow account status no longer hides a sign-out (#3472).
     const slow = () =>
