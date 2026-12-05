@@ -329,6 +329,19 @@ describe("theme.css shimmer and scroll-anchor paint scope", () => {
     expect(ruleBody("  .animate-shine-icon")).toMatch(
       /will-change:\s*transform;/,
     );
+    expect(ruleBody("  .harness-tiles")).toMatch(/will-change:\s*transform;/);
+  });
+
+  it("keeps continuous working animations compositor-only (no additive or layout/mask-position keyframes)", () => {
+    const codeOnly = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(codeOnly).not.toMatch(/animation-composition:\s*add/);
+    expect(codeOnly).not.toMatch(/margin-inline-start:/);
+    const keyframesBlock = codeOnly.slice(
+      codeOnly.indexOf("@keyframes harness-spinner"),
+    );
+    expect(keyframesBlock).not.toMatch(
+      /\b(mask-position|mask-size|background-position)\s*:/,
+    );
   });
 
   it("pauses the sweep and releases the layer under inert or aria-hidden hosts", () => {

@@ -173,7 +173,6 @@ function createWindowOptions(
       : {}),
     ...(args.isMac
       ? {
-          frame: false,
           titleBarStyle: "hiddenInset" as const,
           trafficLightPosition: MACOS_TRAFFIC_LIGHT_POSITION,
         }
