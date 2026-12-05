@@ -5,7 +5,7 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { loopRun } from "@/components/thread/timeline/LoopRunMarker";
 import {
-  getTopVisibleTimelineRow,
+  getTopVisibleTimelineRowPosition,
   useBottomAnchoredScroll,
 } from "@/components/ui/bottom-anchored-scroll-body.js";
 
@@ -20,6 +20,7 @@ const HIDE_AFTER_DOWN_PX = 4;
 const NOISE_PX = 2;
 const BOTTOM_PX = 4;
 const MOUNT_WAIT_FRAMES = 10;
+const SCROLL_MEASURE_INTERVAL_MS = 100;
 
 /** Prompts the user typed (not system, agent, or loop messages), in timeline order. */
 function buildPrompts(rows: readonly TimelineRow[]): Prompt[] {
@@ -80,6 +81,7 @@ function findHiddenPrompt(
   scroll: HTMLElement,
   topRow: HTMLElement,
   prompts: readonly Prompt[],
+  scrollTop: number,
 ) {
   const seq = Number(topRow.dataset.timelineRowSeq);
   const prompt = Number.isFinite(seq) ? promptAtOrBefore(prompts, seq) : null;
@@ -87,7 +89,6 @@ function findHiddenPrompt(
   // Windowing unmounts far rows; an unmounted earlier prompt is above the viewport.
   const row = findRow(scroll, prompt.id);
   const bubble = row?.querySelector("[data-user-message-bubble]") ?? row;
-  const scrollTop = scroll.getBoundingClientRect().top;
   return bubble && bubble.getBoundingClientRect().bottom > scrollTop
     ? null
     : prompt;
@@ -172,20 +173,31 @@ export function ScrollToPromptButton({
     const track = trackRef.current;
     track.top = scroll.scrollTop;
     track.row = null;
-    const onScroll = () => {
-      const areaTop = scroll.getBoundingClientRect().top;
-      const row = getTopVisibleTimelineRow(scroll);
-      const rowTop = row ? row.getBoundingClientRect().top - areaTop : 0;
+    let scrollFrame: number | null = null;
+    let scrollTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastMeasuredAt = 0;
+    const measureScroll = () => {
+      scrollFrame = null;
+      lastMeasuredAt = performance.now();
+      if (track.jumping || promptsRef.current.length === 0) return;
+      const topPos = getTopVisibleTimelineRowPosition(scroll);
+      const areaTop = topPos ? topPos.areaTop : scroll.getBoundingClientRect().top;
+      const row = topPos?.element ?? null;
+      const rowTop = topPos?.rowTop ?? 0;
       // Windowing and scroll anchoring shift scrollTop without moving the
       // content, so measure how far the last top row moved on screen instead.
       const ref = track.row?.isConnected ? track.row : null;
-      const dy = ref
-        ? track.rowTop - (ref.getBoundingClientRect().top - areaTop)
-        : scroll.scrollTop - track.top;
+      const refTop =
+        ref === null
+          ? null
+          : ref === row
+            ? rowTop
+            : ref.getBoundingClientRect().top - areaTop;
+      const dy =
+        refTop !== null ? track.rowTop - refTop : scroll.scrollTop - track.top;
       track.top = scroll.scrollTop;
       track.row = row;
       track.rowTop = rowTop;
-      if (track.jumping) return;
       const atBottom =
         scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <=
         BOTTOM_PX;
@@ -200,15 +212,43 @@ export function ScrollToPromptButton({
       }
       const prompt =
         track.up && row
-          ? findHiddenPrompt(scroll, row, promptsRef.current)
+          ? findHiddenPrompt(scroll, row, promptsRef.current, areaTop)
           : null;
       if (prompt) {
         setShown((current) => (current?.id === prompt.id ? current : prompt));
       }
       setVisible(prompt !== null);
     };
+    const scheduleMeasureFrame = () => {
+      if (scrollFrame !== null) return;
+      scrollFrame = requestAnimationFrame(measureScroll);
+    };
+    const onScroll = () => {
+      if (track.jumping || promptsRef.current.length === 0) return;
+      const elapsed = performance.now() - lastMeasuredAt;
+      if (elapsed >= SCROLL_MEASURE_INTERVAL_MS) {
+        if (scrollTimer !== null) {
+          clearTimeout(scrollTimer);
+          scrollTimer = null;
+        }
+        scheduleMeasureFrame();
+      } else if (scrollTimer === null) {
+        scrollTimer = setTimeout(() => {
+          scrollTimer = null;
+          scheduleMeasureFrame();
+        }, SCROLL_MEASURE_INTERVAL_MS - elapsed);
+      }
+    };
     scroll.addEventListener("scroll", onScroll, { passive: true });
-    return () => scroll.removeEventListener("scroll", onScroll);
+    return () => {
+      scroll.removeEventListener("scroll", onScroll);
+      if (scrollFrame !== null) {
+        cancelAnimationFrame(scrollFrame);
+      }
+      if (scrollTimer !== null) {
+        clearTimeout(scrollTimer);
+      }
+    };
   }, [getScrollElement]);
 
   if (!bottomAnchor || prompts.length === 0) return null;

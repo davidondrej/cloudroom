@@ -125,10 +125,17 @@ export function TimelineWindowedItems({
     (
       element: HTMLDivElement,
       entry: ResizeObserverEntry | undefined,
+      instance: { itemSizeCache: Map<number | string, number> },
     ): number => {
       const index = Number(element.dataset.index);
-      const height = measureBorderBox(element, entry);
       const key = Number.isInteger(index) ? itemKeys[index] : undefined;
+      if (entry === undefined && key !== undefined) {
+        const cached = instance.itemSizeCache.get(key);
+        if (cached !== undefined && cached > 0) {
+          return cached;
+        }
+      }
+      const height = measureBorderBox(element, entry);
       if (key !== undefined && height > 0) {
         recordTimelineMeasurement(measurements, key, height);
       }
@@ -249,7 +256,10 @@ export function TimelineWindowedItems({
     };
   }, [configured, resolvedGetScrollElement, updateScrollGeometry, virtualizer]);
 
-  useLayoutEffect(updateScrollGeometry);
+  useLayoutEffect(updateScrollGeometry, [
+    updateScrollGeometry,
+    windowingEnabled,
+  ]);
 
   const retainInteractedItem = useCallback(
     (event: SyntheticEvent<HTMLDivElement>) => {

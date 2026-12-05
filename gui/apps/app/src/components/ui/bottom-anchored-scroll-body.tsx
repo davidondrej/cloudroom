@@ -132,8 +132,10 @@ function getScrollOffsetToRevealElement({
 }
 
 interface TopMostVisibleRow {
+  areaTop: number;
   element: HTMLElement;
   rowId: string;
+  rowTop: number;
   offsetWithinRow: number;
 }
 
@@ -188,9 +190,29 @@ function getTopMostVisibleRow(
   const rowId = visibleRow?.dataset.timelineRowId;
   if (!visibleRow || !rowId || !visibleRowRect) return null;
   return {
+    areaTop: scrollAreaTop,
     element: visibleRow,
     rowId,
+    rowTop: visibleRowRect.top - scrollAreaTop,
     offsetWithinRow: Math.max(0, scrollAreaTop - visibleRowRect.top),
+  };
+}
+
+/** The top-level timeline row at the top edge of the scroll area, with its measured coordinates. */
+export function getTopVisibleTimelineRowPosition(scrollArea: HTMLElement): {
+  areaTop: number;
+  element: HTMLElement;
+  rowTop: number;
+} | null {
+  const match = getTopMostVisibleRow(
+    scrollArea,
+    getScrollAnchorRows(scrollArea).rows,
+  );
+  if (!match) return null;
+  return {
+    areaTop: match.areaTop,
+    element: match.element,
+    rowTop: match.rowTop,
   };
 }
 
@@ -198,10 +220,7 @@ function getTopMostVisibleRow(
 export function getTopVisibleTimelineRow(
   scrollArea: HTMLElement,
 ): HTMLElement | null {
-  return (
-    getTopMostVisibleRow(scrollArea, getScrollAnchorRows(scrollArea).rows)
-      ?.element ?? null
-  );
+  return getTopVisibleTimelineRowPosition(scrollArea)?.element ?? null;
 }
 
 function findTimelineRowElement(
@@ -265,8 +284,16 @@ function ThreadScrollThumb({
     let grow = 0;
     let targetGrow = 0;
     let frame: number | null = null;
+    let pointerFrame: number | null = null;
     let lastFrameAt = 0;
     let pointer: { x: number; y: number } | null = null;
+    let scrollAreaRect: { right: number; top: number } | null = null;
+    let lastHidden: boolean | null = null;
+    let lastNear = false;
+    let lastTop = Number.NaN;
+    let lastHeight = Number.NaN;
+    let lastWidth = Number.NaN;
+    let lastGrowText = "";
     // A drag maps mouse movement from an origin. The origin is reset whenever
     // the content changes (older messages load, a reply streams in), so the
     // chat never jumps back to a stale position.
@@ -281,6 +308,12 @@ function ThreadScrollThumb({
     // Sizes come from ResizeObserver entries, never scrollHeight or
     // clientHeight, so scrolling never forces a layout read.
     const size = { client: 0, content: 0 };
+    const readScrollAreaRect = () => {
+      if (scrollAreaRect !== null) return scrollAreaRect;
+      const rect = scrollArea.getBoundingClientRect();
+      scrollAreaRect = { right: rect.right, top: rect.top };
+      return scrollAreaRect;
+    };
     // The thumb's place and size at a given growth (0 = rest, 1 = full). It
     // touches the track's ends exactly when the chat reaches its ends.
     const geometry = (growth: number) => {
@@ -304,11 +337,30 @@ function ThreadScrollThumb({
 
     const render = () => {
       const { max, height, top } = geometry(grow);
-      thumb.hidden = max <= 1;
-      thumb.style.top = `${top}px`;
-      thumb.style.height = `${height}px`;
-      thumb.style.width = `${THUMB_WIDTH_PX + THUMB_GROW_WIDTH_PX * grow}px`;
-      thumb.style.setProperty("--grow", grow.toFixed(3));
+      const hidden = max <= 1;
+      if (hidden !== lastHidden) {
+        lastHidden = hidden;
+        thumb.hidden = hidden;
+      }
+      if (hidden) return;
+      if (top !== lastTop) {
+        lastTop = top;
+        thumb.style.transform = `translate3d(0, ${top}px, 0)`;
+      }
+      if (height !== lastHeight) {
+        lastHeight = height;
+        thumb.style.height = `${height}px`;
+      }
+      const width = THUMB_WIDTH_PX + THUMB_GROW_WIDTH_PX * grow;
+      if (width !== lastWidth) {
+        lastWidth = width;
+        thumb.style.width = `${width}px`;
+      }
+      const growText = grow.toFixed(3);
+      if (growText !== lastGrowText) {
+        lastGrowText = growText;
+        thumb.style.setProperty("--grow", growText);
+      }
     };
 
     const animate = (time: number) => {
@@ -331,12 +383,26 @@ function ThreadScrollThumb({
     const updateProximity = () => {
       if (drag) return setGrow(1);
       if (!pointer) {
-        thumb.removeAttribute("data-near");
+        if (lastNear) {
+          lastNear = false;
+          thumb.removeAttribute("data-near");
+        }
         return setGrow(0);
       }
-      const rect = scrollArea.getBoundingClientRect();
-      const { height, top } = geometry(0);
+      const rect = readScrollAreaRect();
       const right = rect.right - THUMB_EDGE_PX;
+      const near = right - pointer.x < THUMB_REACH_PX;
+      if (!near && !lastNear && grow === 0 && targetGrow === 0) {
+        return;
+      }
+      if (near !== lastNear) {
+        lastNear = near;
+        thumb.toggleAttribute("data-near", near);
+      }
+      if (!near) {
+        return setGrow(0);
+      }
+      const { height, top } = geometry(0);
       const thumbTop = rect.top + top;
       const dx = Math.max(
         0,
@@ -348,8 +414,15 @@ function ThreadScrollThumb({
         thumbTop - pointer.y,
         pointer.y - thumbTop - height,
       );
-      thumb.toggleAttribute("data-near", right - pointer.x < THUMB_REACH_PX);
       setGrow(Math.max(0, 1 - Math.hypot(dx, dy) / THUMB_REACH_PX) ** 1.6);
+    };
+
+    const scheduleProximity = () => {
+      if (pointerFrame !== null) return;
+      pointerFrame = requestAnimationFrame(() => {
+        pointerFrame = null;
+        updateProximity();
+      });
     };
 
     const resetDragOrigin = () => {
@@ -372,11 +445,28 @@ function ThreadScrollThumb({
       }
       if (event.pointerType !== "mouse") return;
       pointer = { x: event.clientX, y: event.clientY };
-      updateProximity();
+      if (
+        scrollAreaRect !== null &&
+        !lastNear &&
+        grow === 0 &&
+        targetGrow === 0 &&
+        scrollAreaRect.right - THUMB_EDGE_PX - pointer.x >= THUMB_REACH_PX
+      ) {
+        return;
+      }
+      scheduleProximity();
+    };
+
+    const handlePointerEnter = () => {
+      scrollAreaRect = null;
     };
 
     const handlePointerLeave = () => {
       pointer = null;
+      if (pointerFrame !== null) {
+        cancelAnimationFrame(pointerFrame);
+        pointerFrame = null;
+      }
       updateProximity();
     };
 
@@ -420,6 +510,7 @@ function ThreadScrollThumb({
     const handleResize = (entries: ResizeObserverEntry[]) => {
       for (const entry of entries) {
         if (entry.target === scrollArea) {
+          scrollAreaRect = null;
           size.client =
             entry.contentBoxSize[0]?.blockSize ?? entry.contentRect.height;
         } else {
@@ -431,6 +522,10 @@ function ThreadScrollThumb({
       render();
     };
 
+    const handleWindowResize = () => {
+      scrollAreaRect = null;
+    };
+
     const resizeObserver =
       typeof ResizeObserver === "undefined"
         ? undefined
@@ -439,7 +534,9 @@ function ThreadScrollThumb({
     if (scrollArea.firstElementChild) {
       resizeObserver?.observe(scrollArea.firstElementChild);
     }
-    host.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("resize", handleWindowResize, { passive: true });
+    host.addEventListener("pointerenter", handlePointerEnter, { passive: true });
+    host.addEventListener("pointermove", handlePointerMove, { passive: true });
     host.addEventListener("pointerleave", handlePointerLeave);
     thumb.addEventListener("pointerdown", handlePointerDown);
     thumb.addEventListener("pointerup", endDrag);
@@ -451,6 +548,8 @@ function ThreadScrollThumb({
 
     return () => {
       resizeObserver?.disconnect();
+      window.removeEventListener("resize", handleWindowResize);
+      host.removeEventListener("pointerenter", handlePointerEnter);
       host.removeEventListener("pointermove", handlePointerMove);
       host.removeEventListener("pointerleave", handlePointerLeave);
       thumb.removeEventListener("pointerdown", handlePointerDown);
@@ -460,6 +559,7 @@ function ThreadScrollThumb({
       thumb.removeEventListener("wheel", handleWheel);
       scrollArea.removeEventListener("scroll", handleScroll);
       if (frame !== null) cancelAnimationFrame(frame);
+      if (pointerFrame !== null) cancelAnimationFrame(pointerFrame);
     };
   }, [scrollAreaRef, onDragStart, onWheel]);
 
@@ -468,7 +568,7 @@ function ThreadScrollThumb({
       ref={thumbRef}
       aria-hidden
       className="thread-scroll-thumb"
-      style={{ right: THUMB_EDGE_PX }}
+      style={{ right: THUMB_EDGE_PX, top: 0 }}
     />
   );
 }

@@ -307,20 +307,34 @@ const BUBBLE_ALIGN_INSET_PX = 13;
 const PROSE_ALIGN_INSET_PX = -4;
 const OVERFLOW_TRIGGER_TIGHTEN_PX = 4;
 
+const fullMessageTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "full",
+  timeStyle: "medium",
+});
+const sameDayMessageTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  hour: "numeric",
+  minute: "2-digit",
+});
+const otherDayMessageTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
+
 function formatFullMessageTime(date: Date): string {
-  return date.toLocaleString(undefined, {
-    dateStyle: "full",
-    timeStyle: "medium",
-  });
+  return fullMessageTimeFormatter.format(date);
 }
 
 function formatMessageTime(date: Date): string {
-  const isToday = date.toDateString() === new Date().toDateString();
-  return date.toLocaleString(undefined, {
-    ...(isToday ? {} : { month: "short", day: "numeric" }),
-    hour: "numeric",
-    minute: "2-digit",
-  });
+  const now = new Date();
+  const isToday =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  return isToday
+    ? sameDayMessageTimeFormatter.format(date)
+    : otherDayMessageTimeFormatter.format(date);
 }
 
 // Touch has no hover, so the send time sits in whichever action row or menu

@@ -610,4 +610,48 @@ describe("TimelineWindowedItems", () => {
       expect(screen.getAllByTestId(/^content-/)).toHaveLength(100),
     );
   });
+
+  it("batches initial ref height reads before writing item positions", () => {
+    for (let i = 0; i < 15; i += 1) {
+      itemHeights.set(i, 40 + i * 4);
+    }
+    const readStates: Array<{
+      index: number;
+      spacerHeight: string;
+      firstRowTop: string;
+    }> = [];
+    const rectSpy = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+    const prevImpl = rectSpy.getMockImplementation();
+    rectSpy.mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.index !== undefined) {
+        const spacer = scrollElement.querySelector<HTMLElement>(
+          "[data-timeline-virtual-spacer]",
+        );
+        const firstRow = scrollElement.querySelector<HTMLElement>(
+          '[data-index="0"]',
+        );
+        readStates.push({
+          index: Number(this.dataset.index),
+          spacerHeight: spacer?.style.height ?? "",
+          firstRowTop: firstRow?.style.top ?? "",
+        });
+      }
+      return prevImpl ? prevImpl.call(this) : rect(0, 32);
+    });
+
+    renderWindowedItems({ clientHeight: 200 });
+
+    expect(readStates.length).toBeGreaterThanOrEqual(10);
+    // Every item height read happens before applyDirectStyles writes row
+    // positions or updates the spacer height (no read->write layout thrash).
+    const initialSpacerHeights = new Set(readStates.map((s) => s.spacerHeight));
+    expect(initialSpacerHeights.size).toBe(1);
+    expect(readStates.every((s) => s.firstRowTop === "")).toBe(true);
+
+    // After commit, positions and final spacer height are written once.
+    const row1 = scrollElement.querySelector<HTMLElement>('[data-index="1"]');
+    expect(row1?.style.top).toBe("40px");
+    const row2 = scrollElement.querySelector<HTMLElement>('[data-index="2"]');
+    expect(row2?.style.top).toBe("84px");
+  });
 });

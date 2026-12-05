@@ -162,9 +162,30 @@ export function useHiddenLineCount({
         Math.round((element.scrollHeight * scale) / lineHeight) - visibleLines;
       setCount(Number.isFinite(lines) && lines > 0 ? lines : null);
     };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    return observeOverflow(element, measure);
+    if (typeof ResizeObserver === "undefined") {
+      measure();
+      return;
+    }
+    const alreadyObserved = overflowListenersByElement.has(element);
+    const unobserve = observeOverflow(element, measure);
+    // If another hook already observes this element, ResizeObserver will not
+    // deliver an initial callback for the new listener. Defer measurement to
+    // the next frame rather than forcing layout inside useLayoutEffect.
+    let frame: number | null = null;
+    if (alreadyObserved) {
+      if (typeof window.requestAnimationFrame === "function") {
+        frame = window.requestAnimationFrame(() => {
+          frame = null;
+          measure();
+        });
+      } else {
+        measure();
+      }
+    }
+    return () => {
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      unobserve();
+    };
   }, [elementRef, enabled, measurementKey, scale, visibleLines]);
 
   return count;
