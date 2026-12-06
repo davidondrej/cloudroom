@@ -79,6 +79,7 @@ import {
 } from "@/components/commands/AppCommandProvider";
 import { useRouteState } from "@/hooks/useRouteState";
 import { SidebarNavigationRegion } from "./SidebarNavigationRegion";
+import { SidebarNeedsYou } from "./SidebarNeedsYou";
 import {
   sidebarProjectRevealRequestAtom,
   sidebarProjectRevealStateAtom,
@@ -728,6 +729,9 @@ export function AppSidebar({
         )}
         data-testid="app-sidebar-navigation-divider"
       />
+      {isCompactCustomizeModeActive ? null : (
+        <SidebarNeedsYou onNavigate={closeOnMobile} />
+      )}
       <SidebarContent
         // The footer's Archived list shrinks before the threads do.
         className={cn("min-h-24", isCompactCustomizeModeActive && "hidden")}
