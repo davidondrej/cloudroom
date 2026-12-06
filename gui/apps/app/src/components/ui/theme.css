@@ -1109,64 +1109,27 @@
   }
 
   /*
-   * The sweep animates `background-position` / `mask-position`, which the
-   * compositor cannot run: every frame is a main-thread repaint. `will-change:
-   * transform` gives the shimmering element its own layer while the class is
-   * present (only while a row is active), so that repaint covers the small
-   * label or glyph instead of the tile of the scroller layer it sits in — on
-   * WebKit that tile otherwise re-rasterizes surrounding timeline text every
-   * frame of a streaming turn.
+   * Compositor-only opacity pulse to avoid main-thread
+   * `background-position`/`mask-position` repaints while keeping each active
+   * element on its own layer.
    */
   .animate-shine {
     display: inline-block;
-    background: linear-gradient(
-      90deg,
-      color-mix(in srgb, var(--foreground) 50%, transparent) 0%,
-      var(--foreground) 50%,
-      color-mix(in srgb, var(--foreground) 50%, transparent) 100%
-    );
-    background-size: 200% 100%;
-    background-clip: text;
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    animation: shine 2s steps(40) infinite;
+    animation: shine 2.2s ease-in-out infinite;
     will-change: transform;
   }
 
-  /*
-   * Icon counterpart to `.animate-shine`: `background-clip: text` only shimmers
-   * glyphs, so for an SVG icon we sweep the same bright band as a mask instead
-   * (the icon retains 45% opacity at the edges with a full-opacity band moving
-   * across). The longer cycle keeps this small status cue from pulling focus.
-   */
   .animate-shine-icon {
     --shine-icon-edge-opacity: 0.45;
-    -webkit-mask-image: linear-gradient(
-      90deg,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 0%,
-      rgba(0, 0, 0, 1) 50%,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 100%
-    );
-    mask-image: linear-gradient(
-      90deg,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 0%,
-      rgba(0, 0, 0, 1) 50%,
-      rgb(0 0 0 / var(--shine-icon-edge-opacity)) 100%
-    );
-    -webkit-mask-size: 200% 100%;
-    mask-size: 200% 100%;
-    animation: shine-mask 2.6s steps(52) infinite;
+    animation: shine-mask 2.4s ease-in-out infinite;
     will-change: transform;
   }
 
   /*
-   * Working indicator: a 3x3 pixel grid beside "Working..." and "Thinking…". A
-   * wave crosses it from a new direction each pass (diagonal, sideways, up,
-   * down), then ripples out of the center and back in. Every pass is the same
-   * pulse keyframe: a cell runs it six times, each with its own delay, and
-   * `animation-composition: add` sums them onto the resting pixel. Additive
-   * animations run on the main thread, so the grid gets its own layer for the
-   * same reason `.animate-shine` does.
+   * Working indicator: a 3x3 pixel grid beside "Working..." and "Thinking…".
+   * Each cell runs a single compositor-only opacity + scale wave instead of
+   * stacked `animation-composition: add` animations (which force Chromium onto
+   * main-thread style recalculation every frame).
    */
   .working-grid {
     display: inline-grid;
@@ -1202,47 +1165,53 @@
   .working-grid i::after {
     background: var(--primary);
     opacity: 0;
-    animation: working-grid-pulse 8s ease-in-out infinite;
-    animation-name:
-      working-grid-pulse, working-grid-pulse, working-grid-pulse,
-      working-grid-pulse, working-grid-pulse, working-grid-pulse;
-    animation-composition: add;
-    animation-delay:
-      calc((var(--r) + var(--c)) * 150ms), calc(1350ms + var(--c) * 230ms),
-      calc(2650ms + (2 - var(--r) + var(--c)) * 150ms),
-      calc(4000ms + var(--r) * 230ms), calc(5300ms + var(--k) * 230ms),
-      calc(6500ms + (1.7 - var(--k)) * 230ms);
+    animation: working-grid-pulse 2.4s ease-in-out infinite;
+    animation-delay: calc((var(--r) + var(--c)) * 120ms);
   }
 
-  /* Per-harness "Working..." icon: a strip of 28px frames, shown at 14px and stepped frame by frame. */
+  /* Per-harness "Working..." icon: clip to one frame and translate the full
+   * sprite strip on `::before` so stepping runs on the GPU compositor thread
+   * instead of repainting `mask-position` / `background-position` on CPU. */
   .harness-spinner {
+    position: relative;
+    display: inline-block;
     flex: none;
+    overflow: hidden;
     width: var(--spinner-width);
     height: 14px;
-    --spinner-size: calc(var(--spinner-width) * var(--spinner-frames)) 14px;
-    animation: harness-spinner var(--spinner-duration) steps(var(--spinner-frames)) infinite;
     will-change: transform;
   }
 
-  .harness-spinner[data-mode="mask"] {
-    /* Light brand colors fade on the light canvas; darken them there. */
-    background-color: color-mix(in oklab, var(--spinner-color), black 30%);
-    mask: var(--spinner-url) 0 0 / var(--spinner-size) no-repeat;
+  .harness-spinner::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: calc(var(--spinner-width) * var(--spinner-frames));
+    height: 14px;
+    animation: harness-spinner var(--spinner-duration)
+      steps(var(--spinner-frames)) infinite;
+    will-change: transform;
   }
 
-  .dark .harness-spinner[data-mode="mask"] {
+  .harness-spinner[data-mode="mask"]::before {
+    /* Light brand colors fade on the light canvas; darken them there. */
+    background-color: color-mix(in oklab, var(--spinner-color), black 30%);
+    mask: var(--spinner-url) 0 0 / 100% 100% no-repeat;
+  }
+
+  .dark .harness-spinner[data-mode="mask"]::before {
     background-color: var(--spinner-color);
   }
 
-  .harness-spinner[data-mode="color"] {
-    background: var(--spinner-url) 0 0 / var(--spinner-size) no-repeat;
+  .harness-spinner[data-mode="color"]::before {
+    background: var(--spinner-url) 0 0 / 100% 100% no-repeat;
   }
 
   /*
-   * Fusion: the harness icon and Cloudroom's grid take turns in one box. The
-   * strip plays once (40% of the cycle), its nine pieces shrink into the nine
-   * cubes, the lime wave crosses twice, and the cubes grow back into the icon.
-   * Still (reduced motion), it is the icon's first frame.
+   * Fusion: the harness icon and Cloudroom's grid take turns in one box.
+   * Uses compositor-only opacity + scale crossfade instead of animating 9
+   * stacked `mask-size`/`mask-position` layers on the main thread.
    */
   .harness-fusion {
     position: relative;
@@ -1262,48 +1231,25 @@
     animation: harness-fusion-grid var(--fusion-duration) ease-in-out infinite;
   }
 
-  /* Two passes, timed as fractions of the cycle: diagonal, then sideways. */
+  /* Single compositor-only animation with two waves inside the grid's visible half. */
   .harness-fusion .working-grid i::after {
     animation: harness-fusion-pulse var(--fusion-duration) ease-in-out infinite;
-    animation-name: harness-fusion-pulse, harness-fusion-pulse;
-    animation-composition: add;
-    animation-delay:
-      calc(var(--fusion-duration) * (0.4733 + (var(--r) + var(--c)) * 0.025)),
-      calc(var(--fusion-duration) * (0.6983 + var(--c) * 0.0383));
+    animation-delay: calc(
+      var(--fusion-duration) * (var(--r) + var(--c)) * 0.022
+    );
   }
 
-  /*
-   * Nine windows onto the icon, one mask layer each. Whole, they overlap by
-   * half a pixel so no seam shows; split, each sits exactly on a resting cube.
-   */
   .harness-tiles {
     position: absolute;
     inset: 0;
     display: flex;
-    --tile: linear-gradient(#000 0 0);
-    --x0: -0.5px;
-    --x1: calc(var(--spinner-width) / 3 - 0.5px);
-    --x2: calc(var(--spinner-width) * 2 / 3 - 0.5px);
-    --y0: -0.5px;
-    --y1: calc(14px / 3 - 0.5px);
-    --y2: calc(28px / 3 - 0.5px);
-    --cube0: calc(var(--grid-left) + 0.8px);
-    --cube1: calc(var(--grid-left) + 5.8px);
-    --cube2: calc(var(--grid-left) + 10.8px);
-    mask-image:
-      var(--tile), var(--tile), var(--tile), var(--tile), var(--tile),
-      var(--tile), var(--tile), var(--tile), var(--tile);
-    mask-repeat: no-repeat;
-    mask-size: calc(var(--spinner-width) / 3 + 1px) calc(14px / 3 + 1px);
-    mask-position:
-      var(--x0) var(--y0), var(--x1) var(--y0), var(--x2) var(--y0),
-      var(--x0) var(--y1), var(--x1) var(--y1), var(--x2) var(--y1),
-      var(--x0) var(--y2), var(--x1) var(--y2), var(--x2) var(--y2);
+    will-change: transform;
     animation: harness-fusion-tiles var(--fusion-duration) ease-in-out infinite;
   }
 
-  .harness-fusion .harness-spinner {
-    animation: harness-fusion-strip var(--fusion-duration) steps(var(--spinner-frames)) infinite;
+  .harness-fusion .harness-spinner::before {
+    animation: harness-fusion-strip var(--fusion-duration)
+      steps(var(--spinner-frames)) infinite;
   }
 
   /*
@@ -1374,6 +1320,7 @@
   [inert] .working-grid i::after,
   [inert] .subagent-grid i::after,
   [inert] .harness-spinner,
+  [inert] .harness-spinner::before,
   [inert] .harness-tiles,
   [inert] .harness-fusion .working-grid,
   [inert] .cloud-retry-cap[data-retrying="true"] .cloud-retry-icon,
@@ -1382,6 +1329,7 @@
   [aria-hidden="true"] .working-grid i::after,
   [aria-hidden="true"] .subagent-grid i::after,
   [aria-hidden="true"] .harness-spinner,
+  [aria-hidden="true"] .harness-spinner::before,
   [aria-hidden="true"] .harness-tiles,
   [aria-hidden="true"] .harness-fusion .working-grid {
     animation-play-state: paused;
@@ -1442,7 +1390,11 @@
 
   /* Cloud Reconnecting pill segmented Retry cap: hover sheen + icon tilt, click spin + pulse wave to the status dot. */
   .cloud-retry-cap {
-    background-color: color-mix(in oklab, var(--foreground) 6.5%, var(--background));
+    background-color: color-mix(
+      in oklab,
+      var(--foreground) 6.5%,
+      var(--background)
+    );
     color: color-mix(in oklab, var(--foreground) 90%, transparent);
     transition:
       background-color 200ms ease-out,
@@ -1450,18 +1402,30 @@
   }
 
   .cloud-retry-cap:hover {
-    background-color: color-mix(in oklab, var(--foreground) 15%, var(--background));
+    background-color: color-mix(
+      in oklab,
+      var(--foreground) 15%,
+      var(--background)
+    );
     color: var(--foreground);
   }
 
   .cloud-retry-cap:active {
-    background-color: color-mix(in oklab, var(--foreground) 23%, var(--background));
+    background-color: color-mix(
+      in oklab,
+      var(--foreground) 23%,
+      var(--background)
+    );
     color: var(--foreground);
     transition-duration: 60ms;
   }
 
   .cloud-retry-cap[data-retrying="true"] {
-    background-color: color-mix(in oklab, var(--foreground) 17%, var(--background));
+    background-color: color-mix(
+      in oklab,
+      var(--foreground) 17%,
+      var(--background)
+    );
     color: var(--foreground);
   }
 
@@ -1490,7 +1454,12 @@
   }
 
   .dark .cloud-retry-sheen {
-    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.2), transparent);
+    background: linear-gradient(
+      90deg,
+      transparent,
+      rgba(255, 255, 255, 0.2),
+      transparent
+    );
   }
 
   .cloud-retry-cap:hover .cloud-retry-sheen {
@@ -1506,7 +1475,8 @@
   }
 
   .cloud-retry-cap[data-retrying="true"] .cloud-retry-icon {
-    animation: cloud-retry-spin 580ms cubic-bezier(0.42, 0.08, 0.58, 0.92) infinite;
+    animation: cloud-retry-spin 580ms cubic-bezier(0.42, 0.08, 0.58, 0.92)
+      infinite;
   }
 
   .cloud-retry-wave {
@@ -1557,7 +1527,8 @@
       animation: none;
     }
 
-    .harness-spinner {
+    .harness-spinner,
+    .harness-spinner::before {
       animation: none;
       will-change: auto;
     }
@@ -1566,6 +1537,7 @@
     .harness-tiles,
     .harness-fusion .working-grid {
       animation: none;
+      will-change: auto;
     }
 
     .cloud-retry-cap:hover .cloud-retry-icon,
@@ -1585,25 +1557,21 @@
 
 @keyframes harness-spinner {
   to {
-    mask-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
-    background-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
+    transform: translate3d(-100%, 0, 0);
   }
 }
 
 /* The strip once through, then its first frame while the grid has its turn. */
 @keyframes harness-fusion-strip {
   0% {
-    mask-position: 0 0;
-    background-position: 0 0;
+    transform: translate3d(0, 0, 0);
   }
   40% {
-    mask-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
-    background-position: calc(var(--spinner-width) * var(--spinner-frames) * -1) 0;
+    transform: translate3d(-100%, 0, 0);
   }
   40.01%,
   100% {
-    mask-position: 0 0;
-    background-position: 0 0;
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -1612,20 +1580,12 @@
   40%,
   100% {
     opacity: 1;
-    mask-size: calc(var(--spinner-width) / 3 + 1px) calc(14px / 3 + 1px);
-    mask-position:
-      var(--x0) var(--y0), var(--x1) var(--y0), var(--x2) var(--y0),
-      var(--x0) var(--y1), var(--x1) var(--y1), var(--x2) var(--y1),
-      var(--x0) var(--y2), var(--x1) var(--y2), var(--x2) var(--y2);
+    transform: scale(1);
   }
   46.67%,
   93.33% {
     opacity: 0;
-    mask-size: 2.4px 2.4px;
-    mask-position:
-      var(--cube0) 0.8px, var(--cube1) 0.8px, var(--cube2) 0.8px,
-      var(--cube0) 5.8px, var(--cube1) 5.8px, var(--cube2) 5.8px,
-      var(--cube0) 10.8px, var(--cube1) 10.8px, var(--cube2) 10.8px;
+    transform: scale(0.68);
   }
 }
 
@@ -1641,18 +1601,23 @@
   }
 }
 
-/* working-grid-pulse, as fractions of a 6s cycle: 180ms in, 40ms hold, 560ms out. */
+/* Two non-overlapping waves inside the grid's visible half (46%–93%), compositor-only. */
 @keyframes harness-fusion-pulse {
   0%,
-  13%,
+  44%,
+  58%,
+  66%,
+  80%,
   100% {
     opacity: 0;
-    transform: scale(1);
+    transform: scale(0.8);
   }
-  3%,
-  3.667% {
+  49%,
+  51%,
+  71%,
+  73% {
     opacity: 1;
-    transform: scale(1.475);
+    transform: scale(1.18);
   }
 }
 
@@ -1670,36 +1635,37 @@
   }
 }
 
-/* Added on top of the resting scale(0.8): 180ms in, 40ms hold, 560ms out, then idle. */
+/* Compositor-only pulse on top of the resting ::before cell. */
 @keyframes working-grid-pulse {
   0%,
-  9.75%,
+  36%,
   100% {
     opacity: 0;
-    transform: scale(1);
+    transform: scale(0.8);
   }
-  2.25%,
-  2.75% {
+  12%,
+  16% {
     opacity: 1;
-    transform: scale(1.475);
+    transform: scale(1.18);
   }
 }
 
 @keyframes shine {
-  0% {
-    background-position: 200% 0%;
-  }
+  0%,
   100% {
-    background-position: -200% 0%;
+    opacity: 0.52;
+  }
+  50% {
+    opacity: 1;
   }
 }
 
 @keyframes indeterminate-progress {
   0% {
-    margin-inline-start: -35%;
+    transform: translateX(-100%);
   }
   100% {
-    margin-inline-start: 100%;
+    transform: translateX(300%);
   }
 }
 
@@ -1714,13 +1680,12 @@
 }
 
 @keyframes shine-mask {
-  0% {
-    -webkit-mask-position: 200% 0%;
-    mask-position: 200% 0%;
-  }
+  0%,
   100% {
-    -webkit-mask-position: -200% 0%;
-    mask-position: -200% 0%;
+    opacity: var(--shine-icon-edge-opacity, 0.45);
+  }
+  50% {
+    opacity: 1;
   }
 }
 
@@ -1776,20 +1741,14 @@
 }
 
 @keyframes cloud-retry-dot-flash {
-  0% {
-    filter: brightness(1);
+  0%,
+  100% {
+    opacity: 0.75;
     transform: scale(1);
-    box-shadow: 0 0 0 0 transparent;
   }
   32% {
-    filter: brightness(1.55);
+    opacity: 1;
     transform: scale(1.42);
-    box-shadow: 0 0 9px 2px color-mix(in oklab, var(--warning) 75%, transparent);
-  }
-  100% {
-    filter: brightness(1);
-    transform: scale(1);
-    box-shadow: 0 0 0 0 transparent;
   }
 }
 

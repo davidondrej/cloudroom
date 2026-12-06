@@ -907,8 +907,12 @@
   animation-timing-function: steps(10) !important;
 }
 /* 10 steps divide every strip's frame count (60, 80, 100), so each step lands on a whole frame. */
-[data-window-blurred] .harness-spinner {
+[data-window-blurred] .harness-spinner,
+[data-window-blurred] .harness-spinner::before {
   animation-timing-function: steps(10) !important;
+}
+[data-window-blurred] .harness-tiles {
+  animation-timing-function: steps(4) !important;
 }
 [data-window-blurred] .working-grid i::after,
 [data-window-blurred] .subagent-grid i::after {
@@ -967,15 +971,11 @@
 
 @keyframes loop-orbit-hit {
   0% {
-    stroke: var(--loop-orbit-lit-stroke);
-    stroke-opacity: var(--loop-orbit-lit);
-    stroke-width: 8.5;
+    opacity: 1;
   }
   28%,
   100% {
-    stroke: var(--loop-orbit-rest-stroke);
-    stroke-opacity: var(--loop-orbit-rest);
-    stroke-width: 6;
+    opacity: 0.35;
   }
 }
 

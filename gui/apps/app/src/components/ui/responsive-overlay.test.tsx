@@ -820,4 +820,37 @@ describe("drawer software keyboard inset", () => {
       viewport.restore();
     }
   });
+
+  it("clears backdropFilter on closed PersistentResponsiveDrawerShell backdrops", () => {
+    const { rerender } = render(
+      <PersistentResponsiveDrawerShell
+        open={false}
+        onOpenChange={() => {}}
+        srLabel="Hidden drawer"
+        backdropClassName="backdrop-blur-xs"
+      >
+        <div>Body</div>
+      </PersistentResponsiveDrawerShell>,
+    );
+
+    const backdrop = document.querySelector<HTMLElement>(
+      '[data-persistent-drawer-backdrop][data-state="closed"]',
+    );
+    expect(backdrop).not.toBeNull();
+    expect(backdrop?.style.backdropFilter).toBe("none");
+
+    rerender(
+      <PersistentResponsiveDrawerShell
+        open={true}
+        onOpenChange={() => {}}
+        srLabel="Hidden drawer"
+        backdropClassName="backdrop-blur-xs"
+      >
+        <div>Body</div>
+      </PersistentResponsiveDrawerShell>,
+    );
+
+    expect(backdrop?.getAttribute("data-state")).toBe("open");
+    expect(backdrop?.style.backdropFilter).toBe("");
+  });
 });
