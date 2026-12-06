@@ -49,17 +49,15 @@ export function ThreadDeleteDialogContent({
   onOpenChange,
   onDelete,
 }: ThreadDeleteDialogContentProps) {
-  const label = "thread";
-  const sentences = [
-    target.childThreadCount ? "Child threads will be deleted." : null,
-    "This action cannot be undone.",
-  ].filter((part): part is string => part !== null);
-
   return (
     <ConfirmDeleteDialogContent
-      title={`Delete ${label}?`}
-      description={sentences.join(" ")}
-      confirmLabel={`Delete ${label}`}
+      title="Delete thread?"
+      description={
+        target.childThreadCount
+          ? "Child threads will be deleted. This action cannot be undone."
+          : "This action cannot be undone."
+      }
+      confirmLabel="Delete thread"
       pending={pending}
       onConfirm={() => onDelete(target)}
       onCancel={() => onOpenChange(false)}

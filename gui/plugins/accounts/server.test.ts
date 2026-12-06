@@ -8,6 +8,7 @@ import {
   makeTurnFailedEvent,
 } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
+import { AntigravityLogin } from "./src/antigravity.js";
 
 const dirs: string[] = [];
 afterEach(() =>
@@ -466,6 +467,225 @@ it("Antigravity accounts.use syncs the selected account to Cloud", async () => {
     // Disconnect clears Antigravity's Cloud tracking state too.
     await harness.callRpc("accounts.clear", { provider: "acp-antigravity" });
     expect(await bb.storage.kv.get("antigravity-cloud:v1")).toBeNull();
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+// This computer's Antigravity login, also added as an account in another case, shows once (#3707): the copy takes over
+// from This Mac in use (not the next account), Cloud follows it, and removing it brings This Mac back.
+it("Antigravity hides This Mac while an added account has its email, and shows it again once that account is removed", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  vi.stubEnv("HOME", dataDir);
+  try {
+    const retried: string[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        system: {
+          usageLimits: async () => ({
+            "acp-antigravity": {
+              status: "ok",
+              accountEmail: "Mac@Example.com",
+              planLabel: null,
+              windows: [],
+            },
+          }),
+        },
+        cloudroom: { antigravityAccount: async () => ({ connected: true }) },
+        threads: {
+          retry: async ({ threadId }: { threadId: string }) =>
+            void retried.push(threadId),
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    // The same login takes over, so a thread limited on This Mac doesn't continue on it.
+    await bb.storage.kv.set("limited-threads:v1", {
+      t: { provider: "acp-antigravity", account: "local" },
+    });
+    const login = path.join(dataDir, "plugins", "accounts", "antigravity", "b");
+    await fs.mkdir(path.join(login, ".gemini", "antigravity-cli"), {
+      recursive: true,
+    });
+    await fs.writeFile(
+      path.join(login, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+      JSON.stringify({
+        token: { access_token: "a", refresh_token: "grant-b" },
+      }),
+    );
+    await bb.storage.kv.set("accounts:v1", [
+      { ...account("c"), provider: "acp-antigravity", email: "c@example.com" },
+      {
+        ...account("b"),
+        provider: "acp-antigravity",
+        email: "mac@example.com",
+        createdAt: 1,
+      },
+    ]);
+    await bb.storage.kv.set("order:v1", {
+      "claude-code": ["local"],
+      "acp-antigravity": ["local", "c", "b"],
+    });
+    await plugin(bb);
+    const list = () =>
+      harness.callRpc("accounts.list", { provider: "acp-antigravity" });
+    expect(await list()).toMatchObject([
+      { id: "c", inUse: false },
+      { id: "b", inUse: true },
+    ]);
+    await vi.waitFor(async () =>
+      expect(await bb.storage.kv.get("antigravity-cloud:v1")).toBe("b"),
+    );
+    // This Mac, hidden, can't be approved for Cloud first: its copy still goes, and This Mac asks for that approval.
+    for (const id of ["c", "b"])
+      await harness.callRpc("accounts.remove", {
+        provider: "acp-antigravity",
+        id,
+      });
+    expect(await list()).toMatchObject([
+      { id: "local", inUse: true, needsSignIn: true },
+    ]);
+    expect(retried).toEqual([]);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+// Adding this computer's own Antigravity login while This Mac is in use keeps the selection on the copy, not the next
+// account; the same email in another case is refused (#3707). Each fake sign-in's id is its email.
+it("Antigravity adding This Mac's own login moves the selection to the copy", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  vi.stubEnv("HOME", dataDir);
+  const emails = ["mac@example.com", "MAC@example.com"];
+  vi.spyOn(AntigravityLogin.prototype, "start").mockImplementation(
+    async () => ({ sessionId: emails.shift()!, authorizeUrl: "" }),
+  );
+  vi.spyOn(AntigravityLogin.prototype, "complete").mockImplementation(
+    async (email) => ({
+      home: "",
+      login: JSON.stringify({
+        token: { access_token: "a", refresh_token: email },
+        id_token_email: email,
+      }),
+    }),
+  );
+  try {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        system: {
+          usageLimits: async () => ({
+            "acp-antigravity": {
+              status: "ok",
+              accountEmail: "Mac@Example.com",
+              planLabel: null,
+              windows: [],
+            },
+          }),
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    await bb.storage.kv.set("accounts:v1", [
+      { ...account("c"), provider: "acp-antigravity", email: "c@example.com" },
+    ]);
+    await bb.storage.kv.set("order:v1", {
+      "claude-code": ["local"],
+      "acp-antigravity": ["local", "c"],
+    });
+    await plugin(bb);
+    const list = () =>
+      harness.callRpc("accounts.list", { provider: "acp-antigravity" });
+    const add = async () => {
+      const { sessionId } = (await harness.callRpc(
+        "antigravity.start",
+        null,
+      )) as {
+        sessionId: string;
+      };
+      await harness.callRpc("antigravity.complete", { sessionId, code: "c" });
+    };
+    expect(await list()).toMatchObject([
+      { id: "local", inUse: true },
+      { id: "c", inUse: false },
+    ]);
+    await add();
+    expect(await list()).toMatchObject([
+      { id: "c", inUse: false },
+      { email: "mac@example.com", inUse: true },
+    ]);
+    await expect(add()).rejects.toThrow("MAC@example.com is already added.");
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  }
+});
+
+// Without a Keychain, agy's status names whichever login sits in the shared file, so once an added account is placed
+// there it names that account. This Mac's own login (backed up) is still another one and stays selectable (#3707).
+it("Antigravity keeps This Mac while a file-backed status names the added account placed in its file", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  vi.stubEnv("HOME", dataDir);
+  const file = (home: string) =>
+    path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  const login = (email: string) =>
+    JSON.stringify({
+      token: { access_token: "a", refresh_token: `grant-${email}` },
+      id_token_email: email,
+    });
+  try {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        system: {
+          usageLimits: async () => ({
+            "acp-antigravity": {
+              status: "ok",
+              accountEmail: JSON.parse(await fs.readFile(file(dataDir), "utf8"))
+                .id_token_email,
+              planLabel: null,
+              windows: [],
+            },
+          }),
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    const added = file(
+      path.join(dataDir, "plugins", "accounts", "antigravity", "c"),
+    );
+    await fs.mkdir(path.dirname(added), { recursive: true });
+    await fs.writeFile(added, login("c@example.com"));
+    await fs.mkdir(path.dirname(file(dataDir)), { recursive: true });
+    await fs.writeFile(file(dataDir), login("mac@example.com"));
+    await bb.storage.kv.set("accounts:v1", [
+      { ...account("c"), provider: "acp-antigravity", email: "c@example.com" },
+    ]);
+    await bb.storage.kv.set("order:v1", {
+      "claude-code": ["local"],
+      "acp-antigravity": ["local", "c"],
+    });
+    await plugin(bb);
+    const use = (id: string) =>
+      harness.callRpc("accounts.use", { provider: "acp-antigravity", id });
+    await use("c");
+    expect(
+      await harness.callRpc("accounts.list", { provider: "acp-antigravity" }),
+    ).toMatchObject([
+      { id: "c", inUse: true },
+      { id: "local", inUse: false },
+    ]);
+    await use("local");
+    expect(JSON.parse(await fs.readFile(file(dataDir), "utf8"))).toMatchObject({
+      id_token_email: "mac@example.com",
+    });
   } finally {
     vi.unstubAllEnvs();
   }
@@ -1067,5 +1287,75 @@ it("a switch tells the usage box to read again", async () => {
   } finally {
     await harness.dispose();
     vi.unstubAllGlobals();
+  }
+});
+
+// Unnamed, a Codex usage read answers with the saved account in use, so This Mac's bars name this computer once its
+// host-id is known (#3759).
+it("This Mac's Codex bars read this computer's own login, never the saved account in use", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  vi.stubEnv("CODEX_HOME", dataDir);
+  const email = Buffer.from('{"email":"mac@example.com"}').toString(
+    "base64url",
+  );
+  await fs.writeFile(
+    path.join(dataDir, "auth.json"),
+    JSON.stringify({ tokens: { id_token: `x.${email}.x` } }),
+  );
+  const bars = (usedPercent: number) => [
+    { label: "Weekly limit", usedPercent, resetsAt: null },
+  ];
+  const usageLimits = vi.fn(async (query?: { hostId?: string }) => ({
+    codex: {
+      status: "ok",
+      accountEmail: null,
+      planLabel: null,
+      windows: bars(query?.hostId ? 5 : 80),
+    },
+  }));
+  const work = {
+    id: "w",
+    name: null,
+    email: "w@example.com",
+    plan: "Pro",
+    inUse: true,
+    error: null,
+    credits: null,
+  };
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: {
+      system: { usageLimits },
+      cloudroom: {
+        codexAccounts: async () => ({
+          signedIn: true,
+          accounts: [{ ...work, windows: bars(80) }],
+        }),
+      },
+      plugins: { callRpc: async () => null },
+    },
+  });
+  const thisMac = async () =>
+    (
+      (await harness.callRpc("accounts.list", { provider: "codex" })) as {
+        id: string;
+        windows: unknown;
+      }[]
+    ).find((entry) => entry.id === "local")?.windows;
+  try {
+    await plugin(bb);
+    await thisMac();
+    // Every read, before and after the host-id exists, shows in the calls checked below: none is ever unnamed.
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    await thisMac();
+    await vi.waitFor(async () => expect(await thisMac()).toEqual(bars(5)));
+    expect(usageLimits.mock.calls).toEqual([
+      [{ providerId: "codex", hostId: "h" }],
+    ]);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllEnvs();
   }
 });

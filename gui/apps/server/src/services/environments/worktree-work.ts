@@ -38,6 +38,9 @@ const UNDER_WAY = [
   "rebase-apply",
   "sequencer",
 ];
+// Of those, the refs a reftable repository keeps in its ref database, not as
+// files (#3739).
+const UNDER_WAY_REFS = ["MERGE_AUTOSTASH", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
 const STATUS = [
   "status",
   "--porcelain",
@@ -147,15 +150,15 @@ async function ownIgnoredFiles(folder: string): Promise<string[] | null> {
  * which must be unique to this worktree: rebuilding on a branch removes any
  * clean worktree holding it.
  * `onMassDeletion` hears how many tracked files are gone when that keeps it.
- * Own ignored files too big to keep are dropped, or keep the folder with
- * `mustKeepIgnored`.
+ * Own ignored files too big to keep are dropped, or, with `onIgnoredTooBig`,
+ * keep the folder and it hears that (#3706).
  */
 export async function saveWorktreeWork(
   folder: string,
   notesDir: string,
   detachedBranch: string,
   onMassDeletion?: (deletedFiles: number) => void,
-  mustKeepIgnored = false,
+  onIgnoredTooBig?: () => void,
 ): Promise<string | null> {
   let saved: { branch: string; commit: string; parent: string } | null = null;
   try {
@@ -172,8 +175,15 @@ export async function saveWorktreeWork(
     // Refuse to park a partial clone or sparse checkout whose HEAD or index
     // objects are missing locally, before touching notes, HEAD, or the index (#2189).
     await git(folder, CHECK_OBJECTS);
-    const own = await ownIgnoredFiles(folder).catch(() => null);
-    if (own === null && mustKeepIgnored) return null;
+    // A folder that must keep them stays too when they can't be listed.
+    const own = await ownIgnoredFiles(folder).catch((error: unknown) => {
+      if (onIgnoredTooBig !== undefined) throw error;
+      return null;
+    });
+    if (own === null && onIgnoredTooBig !== undefined) {
+      onIgnoredTooBig();
+      return null;
+    }
     const status = await git(folder, STATUS);
     const deleted = status
       .split("\n")
@@ -197,7 +207,7 @@ export async function saveWorktreeWork(
     }
     const on = `${tip}\nrefs/heads/${branch}`;
     if (status !== "") {
-      const busy = (
+      let busy = (
         await git(folder, [
           "rev-parse",
           ...UNDER_WAY.flatMap((name) => ["--git-path", name]),
@@ -205,6 +215,7 @@ export async function saveWorktreeWork(
       )
         .split("\n")
         .some((file) => file !== "" && existsSync(path.resolve(folder, file)));
+      for (const name of UNDER_WAY_REFS) busy ||= await hasRef(folder, name);
       await still(on);
       await git(folder, ["add", "-A"]);
       // `git commit` finishes an operation under way, as it always did.
@@ -258,6 +269,18 @@ export async function saveWorktreeWork(
         () => undefined,
       );
     return null;
+  }
+}
+
+/** Whether root ref `name` exists; never a branch or tag of that name. */
+async function hasRef(folder: string, name: string): Promise<boolean> {
+  try {
+    await git(folder, ["show-ref", "--verify", "--quiet", name]);
+    return true;
+  } catch (error) {
+    // Exit 1 is "no such ref". Any other failure keeps the folder.
+    if ((error as { code?: unknown }).code === 1) return false;
+    throw error;
   }
 }
 

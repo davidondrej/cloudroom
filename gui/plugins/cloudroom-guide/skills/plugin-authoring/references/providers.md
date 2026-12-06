@@ -239,10 +239,11 @@ also what lets your conformance test drive `handleLine` in-process.
 
 Everything a bridge compiles against is published at
 `@get-bb/plugin-sdk/provider-bridge` — protocol schemas including the
-`thread/delta` grammar, and the bridge kit — so add `@get-bb/plugin-sdk` to
-`dependencies` (not just `devDependencies`): the host builder bundles that
+`thread/delta` grammar, and the bridge kit — so move `@get-bb/plugin-sdk` from
+`devDependencies` to `dependencies` (never list it in both: npm lets the
+`devDependencies` entry win): the host builder bundles that
 subpath from the plugin's own SDK install, and managed Git installs run
-`npm install --omit=dev`, so a devDependency-only SDK is absent when the
+`npm install --omit=dev`, so a devDependency SDK is absent when the
 artifact is built. This is the exception to the devDependency rule under
 "bb.hosts"; the echo example's `package.json` shows the shape. A `bb.host`
 artifact cannot import Cloudroom's private `@cloudroom/*` workspace packages; an installed

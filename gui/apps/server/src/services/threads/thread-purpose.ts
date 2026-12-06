@@ -438,6 +438,7 @@ async function writePurpose(
     maxAttempts: INFERENCE_POLICY.threadPurpose.maxAttempts,
     primaryModel: models.primary,
     fallbackModel: models.fallback,
+    priority: "background",
     prompt,
     reasoningEffort: preferences["threadPurpose.reasoningEffort"].value,
     retryDelayMs: INFERENCE_POLICY.threadPurpose.retryDelayMs,

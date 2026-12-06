@@ -16,14 +16,14 @@ import { getSettingsSectionRoutePath } from "./settings-sections";
 export type LeaderboardRange = "day" | "week" | "month";
 
 const standingSchema = z.object({
-  rank: z.number().nullable(), topPercent: z.number().nullable(), activeCount: z.number().default(0),
-  hrs: z.number().default(0), localHrs: z.number().default(0), cloudHrs: z.number().default(0), delta: z.number().nullable(),
+  rank: z.number().nullable(), topPercent: z.number().nullable(),
+  hrs: z.number().default(0), localHrs: z.number().default(0), cloudHrs: z.number().default(0), delta: z.number().nullable(), isNew: z.boolean().optional(),
   nextMilestone: z.object({ label: z.string(), gapHrs: z.number(), targetHandle: z.string().nullable() }).nullable(),
   peakDay: z.object({ label: z.string(), hrs: z.number() }).nullable().optional(),
 });
 const rowSchema = z.object({
   rank: z.number(), handle: z.string(), isPublic: z.boolean(), plan: z.string().nullable(),
-  hrs: z.number(), localHrs: z.number(), cloudHrs: z.number(), delta: z.number().nullable(), rhythm: z.array(z.number()), self: z.boolean(),
+  hrs: z.number(), localHrs: z.number(), cloudHrs: z.number(), delta: z.number().nullable(), isNew: z.boolean().optional(), rhythm: z.array(z.number()), self: z.boolean(),
 });
 const leaderboardSchema = z.object({
   available: z.boolean(), range: z.enum(["day", "week", "month"]), updatedAt: z.string(),
@@ -42,7 +42,7 @@ type Visibility = LeaderboardData["visibility"];
 
 export const LEADERBOARD_KEY = ["cloudroom-leaderboard"] as const;
 const CACHE_TTL_MS = 15 * 60_000;
-const storageKey = (id: string, range: LeaderboardRange) => `cloudroom.leaderboard.v2.${id}.${range}`;
+const storageKey = (id: string, range: LeaderboardRange) => `cloudroom.leaderboard.v3.${id}.${range}`;
 const readCached = (id: string, range: LeaderboardRange): LeaderboardData | undefined => {
   if (!id) return undefined;
   try {
@@ -119,7 +119,8 @@ function useToggleVisibility() {
   });
 }
 
-const fmtDelta = (d: number | null) => (!d ? "—" : d > 0 ? `↑ ${d}` : `↓ ${Math.abs(d)}`);
+const fmtDelta = (d: number | null, isNew?: boolean) => (isNew ? "NEW" : !d ? "—" : d > 0 ? `↑ ${d}` : `↓ ${Math.abs(d)}`);
+const standingLabel = (s: Standing | null) => (!s ? "—" : s.rank ? `#${s.rank}` : s.topPercent !== null ? `Top ${s.topPercent}%` : s.hrs > 0 ? "Building" : "—");
 const fmtDate = (iso: string, todayIso: string) =>
   iso === todayIso ? "Today" : new Date(`${iso}T00:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 const visLabel = (v: Visibility) => (v.public && v.handle ? `Public · @${v.handle}` : "Anonymous");
@@ -185,11 +186,11 @@ export function AccountStandingBar() {
   const cell = (kind: "today" | "week", title: string, s: Standing) => (
     <button type="button" onClick={openBoard} onMouseEnter={() => setHovered(kind)} onMouseLeave={() => setHovered((c) => (c === kind ? null : c))}
       className={cn("relative px-4 py-3.5 text-left transition-colors duration-150 hover:bg-state-hover", kind === "today" && "rounded-l-xl")}>
-      {hovered === kind && s.rank !== null && (
+      {hovered === kind && s.hrs > 0 && (
         <div className="pointer-events-none absolute -top-2 left-3 z-20 w-56 -translate-y-full rounded-lg border border-border bg-popover px-3 py-2 text-left shadow-xl">
           <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
-            <span className="font-semibold text-foreground">#{s.rank} of {s.activeCount.toLocaleString("en-US")} active</span>
-            {s.topPercent !== null && <span className="text-primary">Top {s.topPercent}%</span>}
+            <span className="font-semibold text-foreground">{standingLabel(s)}</span>
+            <span className="text-primary">{s.hrs.toFixed(1)}h</span>
           </div>
           <p className="mt-1 font-mono text-[11px] text-muted-foreground tabular-nums">
             {kind === "week" && s.peakDay ? `Peak day: ${s.peakDay.label} · ${s.peakDay.hrs.toFixed(1)}h` : `${s.localHrs.toFixed(1)}h local · ${s.cloudHrs.toFixed(1)}h cloud`}
@@ -203,9 +204,8 @@ export function AccountStandingBar() {
       )}
       <p className="text-2xs font-medium tracking-[0.08em] text-subtle-foreground uppercase">{title}</p>
       <div className="mt-1.5 flex items-baseline gap-2 tabular-nums">
-        <span className="font-mono text-xl leading-none font-semibold text-foreground">{s.rank ? `#${s.rank}` : "—"}</span>
-        {s.topPercent !== null && <span className="text-xs text-muted-foreground">Top {s.topPercent}%</span>}
-        {s.delta !== null && s.delta !== 0 && <span className={cn("font-mono text-xs", s.delta > 0 ? "text-primary" : "text-muted-foreground")}>{fmtDelta(s.delta)}</span>}
+        <span className="font-mono text-xl leading-none font-semibold text-foreground">{standingLabel(s)}</span>
+        {(s.isNew || (s.delta !== null && s.delta !== 0)) && <span className={cn("font-mono text-xs", s.isNew || (s.delta ?? 0) > 0 ? "text-primary" : "text-muted-foreground")}>{fmtDelta(s.delta, s.isNew)}</span>}
       </div>
       <p className="mt-1 text-xs text-subtle-foreground/75 tabular-nums">{s.hrs > 0 ? `${s.hrs.toFixed(1)} agent hrs` : telemetryOff ? "Usage data is off" : "No turns yet"}</p>
     </button>
@@ -321,8 +321,8 @@ export function LeaderboardSettingsSection() {
       ) : (
         <>
           <div className="flex gap-3">
-            <Stat label={`Your rank · ${RANGE_LABEL[range]}`} value={s?.rank ? `#${s.rank}` : "—"}
-              sub={s?.topPercent !== null && s?.topPercent !== undefined ? `Top ${s.topPercent}%${s.delta ? ` · ${fmtDelta(s.delta)}` : ""}` : s?.activeCount ? `${s.activeCount.toLocaleString("en-US")} active` : undefined} />
+            <Stat label={`Your rank · ${RANGE_LABEL[range]}`} value={standingLabel(s)}
+              sub={s?.isNew ? "New in Top 100" : s?.delta ? fmtDelta(s.delta) : s?.rank ? "Top 100" : s?.hrs ? "Outside Top 100" : undefined} />
             <Stat label="Agent hours" value={`${(s?.hrs ?? 0).toFixed(1)}h`}
               sub={s && s.cloudHrs > 0 ? `${s.cloudHrs.toFixed(1)}h in cloud` : s?.localHrs ? "Local turns" : undefined} />
             <Stat label="Next milestone" value={s?.rank === 1 ? "#1" : s?.nextMilestone?.label ?? "—"}
@@ -367,7 +367,7 @@ export function LeaderboardSettingsSection() {
                       <path d={curve(pts)} fill="none" stroke="currentColor" strokeWidth={isHov || row.self ? 1.5 : 1.25} vectorEffect="non-scaling-stroke" />
                     </svg>
                     <span className={cn("text-right", row.self || isHov ? "font-semibold text-foreground" : "text-foreground/90")}>{row.hrs.toFixed(1)}h</span>
-                    <span className={cn("text-right", row.delta && row.delta > 0 ? "text-primary" : "text-muted-foreground")}>{fmtDelta(row.delta)}</span>
+                    <span className={cn("text-right", row.isNew || (row.delta && row.delta > 0) ? "text-primary" : "text-muted-foreground")}>{fmtDelta(row.delta, row.isNew)}</span>
                   </div>
                 );
               })}

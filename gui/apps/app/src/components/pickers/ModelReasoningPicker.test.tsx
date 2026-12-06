@@ -27,6 +27,10 @@ import {
   ModelReasoningPicker,
   type ModelReasoningPickerSelection,
 } from "./ModelReasoningPicker";
+import {
+  cloudroomStatusSchema,
+  resolveCloudFollowUpReasoningOptions,
+} from "@/hooks/queries/cloudroom-queries";
 import type { PickerOption } from "./OptionPicker";
 import type { ProviderPickerOption } from "./model-brand-prefix";
 import type { ModelPickerOption } from "./model-picker-option";
@@ -1157,5 +1161,77 @@ describe("buildModelNavRows", () => {
         row.kind === "model" ? row.option.value : row.kind,
       ),
     ).toEqual(["ollama/qwen", "ollama/gemma", "a", "b", "c"]);
+  });
+
+  it("keeps the reasoning effort control visible for Codex, Claude Code, and Antigravity Cloud threads even when capabilities are degraded", () => {
+    const local = [
+      { value: "low" as const },
+      { value: "medium" as const },
+      { value: "high" as const },
+      { value: "xhigh" as const },
+    ];
+    const degraded = cloudroomStatusSchema.parse({
+      ready: true,
+      projectId: null,
+      repository: "/code/test",
+      model: "gpt-6-astra",
+      error: null,
+      harnesses: [
+        { id: "codex", reasoning_levels: ["low", "medium", "high", "xhigh"], models: null },
+        { id: "claude-code", reasoning_levels: ["low", "medium", "high", "xhigh"], models: null },
+        { id: "antigravity", prompt_reasoning: true, reasoning_levels: ["none", "low", "medium", "high", "xhigh", "max"], models: null },
+      ],
+    });
+    const cases = [
+      { harness: "codex", model: "gpt-6-astra", label: "GPT-6 Astra" },
+      { harness: "claude-code", model: "claude-opus-5-5", label: "Claude Opus 5.5" },
+      { harness: "acp-antigravity", model: "gemini-4-neon", label: "Gemini 4 Neon" },
+    ] as const;
+
+    for (const { harness, model, label } of cases) {
+      for (const status of [degraded, undefined]) {
+        const options = resolveCloudFollowUpReasoningOptions({
+          status,
+          harness,
+          model,
+          current: "xhigh",
+          localOptions: local,
+        });
+        renderPicker({
+          pickerProviderOptions: [{ value: harness, label }],
+          modelOptions: [{ value: model, label }],
+          modelValue: model,
+          pickerReasoningOptions: options,
+          reasoningValue: "xhigh",
+        });
+        expect(screen.getByRole("button", { name: /^Reasoning effort:/u })).toBeTruthy();
+        cleanup();
+      }
+    }
+
+    const healthySingle = cloudroomStatusSchema.parse({
+      ready: true,
+      projectId: null,
+      repository: "/code/test",
+      model: "gpt-6-astra",
+      error: null,
+      harnesses: [
+        { id: "antigravity", prompt_reasoning: true, reasoning_levels: ["none", "low", "high"], models: [{ model: "gemini-pro-orchestrator", reasoning_levels: ["none"] }] },
+      ],
+    });
+    renderPicker({
+      pickerProviderOptions: [{ value: "acp-antigravity", label: "Antigravity" }],
+      modelOptions: [{ value: "gemini-pro-orchestrator", label: "Orchestrator" }],
+      modelValue: "gemini-pro-orchestrator",
+      pickerReasoningOptions: resolveCloudFollowUpReasoningOptions({
+        status: healthySingle,
+        harness: "acp-antigravity",
+        model: "gemini-pro-orchestrator",
+        current: "none",
+        localOptions: local,
+      }),
+      reasoningValue: "none",
+    });
+    expect(screen.queryByRole("button", { name: /^Reasoning effort:/u })).toBeNull();
   });
 });

@@ -12,7 +12,9 @@ type PerfMetric =
   | "sidebar_window_churn"
   | "sidebar_scroll_jank"
   | "panel_toggle_noop"
-  | "top_right_window_drag";
+  | "top_right_window_drag"
+  | "thread_scroll_jump"
+  | "thread_scroll_event";
 
 interface PerfEntry {
   metric: PerfMetric;
@@ -646,4 +648,68 @@ export function useSidebarScrollJankMonitor(
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
   }, [disabled, sidebarRef]);
+}
+
+interface ScrollWriteCrumb {
+  at: number;
+  source: string;
+  to: number;
+}
+
+const MAX_SCROLL_WRITE_CRUMBS = 4;
+const SCROLL_WRITE_BREADCRUMB_MAX_AGE_MS = 1_500;
+const scrollWritesByElement = new WeakMap<Element, ScrollWriteCrumb[]>();
+
+export function noteScrollWrite(
+  element: Element | null | undefined,
+  source: string,
+  to: number,
+): void {
+  if (!element) return;
+  const list = scrollWritesByElement.get(element) ?? [];
+  if (list.length >= MAX_SCROLL_WRITE_CRUMBS) list.shift();
+  list.push({ at: performance.now(), source, to: Math.round(to) });
+  scrollWritesByElement.set(element, list);
+}
+
+export function formatRecentScrollWrites(
+  element: Element | null | undefined,
+  now = performance.now(),
+): string {
+  const list = element ? scrollWritesByElement.get(element) : undefined;
+  if (!list || list.length === 0) return "none";
+  const recent = list.filter(
+    (entry) => now - entry.at <= SCROLL_WRITE_BREADCRUMB_MAX_AGE_MS,
+  );
+  if (recent.length === 0) return "none";
+  return recent
+    .map(
+      (entry) =>
+        `${entry.source}->${entry.to}@-${Math.round(now - entry.at)}ms`,
+    )
+    .join(",");
+}
+
+export function recordThreadScrollJump(args: {
+  threadId?: string;
+  detail: string;
+}): void {
+  recordPerf({
+    metric: "thread_scroll_jump",
+    ms: 0,
+    ...(args.threadId ? { threadId: args.threadId.slice(0, 64) } : {}),
+    detail: args.detail.slice(0, DETAIL_MAX_LEN),
+  });
+}
+
+export function recordThreadScrollEvent(args: {
+  threadId?: string;
+  detail: string;
+}): void {
+  recordPerf({
+    metric: "thread_scroll_event",
+    ms: 0,
+    ...(args.threadId ? { threadId: args.threadId.slice(0, 64) } : {}),
+    detail: args.detail.slice(0, DETAIL_MAX_LEN),
+  });
 }

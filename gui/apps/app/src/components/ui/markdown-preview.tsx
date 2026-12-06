@@ -971,7 +971,7 @@ const MarkdownBlockquote = ({ children }: TagProps<"blockquote">) => (
   </blockquote>
 );
 const MarkdownHr = (_props: TagProps<"hr">) => (
-  <hr className="my-4 border-t border-border" />
+  <hr className="my-6 border-t border-[color-mix(in_oklch,var(--ink)_22%,var(--canvas))]" />
 );
 const MarkdownUnorderedList = ({ children }: TagProps<"ul">) => (
   <ul className="mb-2 list-disc pl-5 text-foreground">{children}</ul>
@@ -1593,6 +1593,7 @@ function writeParseCache(key: string, entry: ParseCacheEntry): void {
 interface ParseCacheKeyInputs {
   allowHtml: boolean;
   body: string;
+  hasDirectiveSyntax: boolean;
   hasKatex: boolean;
   hasMessageDirectives: boolean;
   hasPromptMentions: boolean;
@@ -1632,7 +1633,8 @@ function buildParseCacheKey(opts: ParseCacheKeyInputs): string | null {
     (opts.hasKatex ? 2 : 0) |
     (opts.preserveSoftBreaks ? 4 : 0) |
     (opts.hasThreadMentions ? 8 : 0) |
-    (opts.hasPromptMentions ? 16 : 0);
+    (opts.hasPromptMentions ? 16 : 0) |
+    (opts.hasDirectiveSyntax ? 32 : 0);
   return `${opts.mode}:${flags}\u0000${fileKey}\u0000${imageKey}\u0000${opts.body}`;
 }
 
@@ -1656,6 +1658,7 @@ function resolveIncrementalMarkdown(
   if (
     !seeded &&
     cacheKey !== null &&
+    resolved.mounts.length === 0 &&
     cache.entries.length === 1 &&
     cache.entries[0]?.source === body
   ) {
@@ -1664,13 +1667,19 @@ function resolveIncrementalMarkdown(
   return resolved;
 }
 
-function UncachedMarkdown({
-  body,
-  config,
-}: {
-  body: string;
-  config: MarkdownPieceRenderConfig;
-}) {
+function renderRegularMarkdown(
+  config: MarkdownPieceRenderConfig,
+  body: string,
+  cacheKeyInputs: ParseCacheKeyInputs,
+): { children: ReactNode; mounts: readonly MountedMessageDirective[] } {
+  const cacheKey = buildParseCacheKey(cacheKeyInputs);
+  if (cacheKey !== null) {
+    const cached = readParseCache(cacheKey)?.element;
+    if (cached !== undefined) {
+      return { children: cached, mounts: EMPTY_MOUNTED_MESSAGE_DIRECTIVES };
+    }
+  }
+
   const mounts: MountedMessageDirective[] = [];
   const remarkPlugins: RemarkPlugins =
     config.messageDirectiveRegistry === null
@@ -1694,42 +1703,13 @@ function UncachedMarkdown({
     remarkPlugins,
     urlTransform: config.urlTransform,
   });
-  return (
-    <MessageDirectiveMountsContext.Provider
-      value={mounts.length === 0 ? EMPTY_MOUNTED_MESSAGE_DIRECTIVES : mounts}
-    >
-      {children}
-    </MessageDirectiveMountsContext.Provider>
-  );
-}
-
-function renderRegularMarkdown(
-  config: MarkdownPieceRenderConfig,
-  body: string,
-  cacheKeyInputs: ParseCacheKeyInputs,
-): { children: ReactNode; mounts: readonly MountedMessageDirective[] } {
-  const cacheKey = buildParseCacheKey(cacheKeyInputs);
-  if (config.messageDirectiveRegistry !== null || cacheKey === null) {
-    return {
-      children: <UncachedMarkdown body={body} config={config} />,
-      mounts: EMPTY_MOUNTED_MESSAGE_DIRECTIVES,
-    };
+  if (cacheKey !== null && mounts.length === 0) {
+    writeParseCache(cacheKey, { chars: body.length, element: children });
   }
-
-  const cached = readParseCache(cacheKey)?.element;
-  if (cached !== undefined) {
-    return { children: cached, mounts: EMPTY_MOUNTED_MESSAGE_DIRECTIVES };
-  }
-
-  const children = ReactMarkdown({
-    children: body,
-    components: config.components,
-    rehypePlugins: config.rehypePlugins,
-    remarkPlugins: config.remarkPlugins,
-    urlTransform: config.urlTransform,
-  });
-  writeParseCache(cacheKey, { chars: body.length, element: children });
-  return { children, mounts: EMPTY_MOUNTED_MESSAGE_DIRECTIVES };
+  return {
+    children,
+    mounts: mounts.length === 0 ? EMPTY_MOUNTED_MESSAGE_DIRECTIVES : mounts,
+  };
 }
 
 function resolveRehypePlugins(
@@ -1779,6 +1759,7 @@ function MarkdownPreviewComponent({
 
   const hasThreadMentions = threadMentions !== undefined;
   const hasPromptMentions = promptMentions !== undefined;
+  const hasMessageDirectives = messageDirectives !== undefined;
   const usesIncrementalBlocks =
     incrementalBlocks && !allowHtml && !hasPromptMentions;
   const localFile = linkRouting?.localFile;
@@ -1816,19 +1797,16 @@ function MarkdownPreviewComponent({
     [substitutedContent, normalizeLinks, hasPromptMentions],
   );
 
-  const rawDirectiveRegistry = messageDirectives?.registry ?? null;
-  const directiveRegistry = bodyMayContainRegisteredDirective(
+  const directiveRegistry = messageDirectives?.registry ?? null;
+  const mayContainRegisteredDirective = bodyMayContainRegisteredDirective(
     body,
-    rawDirectiveRegistry,
-  )
-    ? rawDirectiveRegistry
-    : null;
-  const effectiveHasMessageDirectives = directiveRegistry !== null;
+    directiveRegistry,
+  );
 
   const components = getMarkdownComponents(
     hasThreadMentions,
     promptState !== null,
-    effectiveHasMessageDirectives,
+    hasMessageDirectives,
   );
 
   const runtimeContextValue = useMemo<RuntimeContextValue>(
@@ -1866,13 +1844,13 @@ function MarkdownPreviewComponent({
     if (preserveSoftBreaks) plugins.push(remarkLineBreaks);
     if (hasThreadMentions) plugins.push(remarkThreadMentions);
     if (hasPromptMentions) plugins.push(remarkPromptMentions);
-    if (effectiveHasMessageDirectives) plugins.push(remarkDirective);
+    if (hasMessageDirectives) plugins.push(remarkDirective);
     return plugins;
   }, [
     preserveSoftBreaks,
     hasThreadMentions,
     hasPromptMentions,
-    effectiveHasMessageDirectives,
+    hasMessageDirectives,
   ]);
 
   const resolvedUrlTransform = useMemo(
@@ -1909,8 +1887,9 @@ function MarkdownPreviewComponent({
   const cacheKeyInputs: ParseCacheKeyInputs = {
     allowHtml,
     body,
+    hasDirectiveSyntax: hasMessageDirectives,
     hasKatex: rehypeKatex !== null,
-    hasMessageDirectives: effectiveHasMessageDirectives,
+    hasMessageDirectives: mayContainRegisteredDirective,
     hasPromptMentions,
     hasThreadMentions,
     localFile,

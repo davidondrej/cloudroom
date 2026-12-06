@@ -141,6 +141,8 @@ const canonicalPromptMentionResourceSchema = z.discriminatedUnion("kind", [
     origin: promptMentionCommandOriginSchema,
     label: z.string(),
     argumentHint: z.string().nullable(),
+    /** The harness's own command (Antigravity's `/swarm`): the provider ID that runs it. */
+    harness: z.string().min(1).optional(),
   }),
   z.object({
     kind: z.literal("plugin"),

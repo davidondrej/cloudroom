@@ -1342,6 +1342,24 @@ describe("resolveThreadExecutionPermissionMode", () => {
     ).toBe("auto");
   });
 
+  // ACP agents have no Auto, so a Manual or Auto parent's Antigravity child asks for approvals despite full (#3764).
+  it.each(["accept-edits", "auto"] as const)(
+    "clamps an ACP child's full request under a %s parent to accept-edits",
+    (parentMode) => {
+      expect(
+        resolveThreadExecutionPermissionMode(registry, {
+          requestedPermissionMode: "full",
+          parentThread: makeParentThread(),
+          parentThreadExecutionPermissionMode: parentMode,
+          thread: makeThread({
+            parentThreadId: "thr-parent-1",
+            providerId: "acp-antigravity",
+          }),
+        }),
+      ).toBe("accept-edits");
+    },
+  );
+
   it("clamps the child's recorded mode to the parent's current mode", () => {
     expect(
       resolveThreadExecutionPermissionMode(registry, {

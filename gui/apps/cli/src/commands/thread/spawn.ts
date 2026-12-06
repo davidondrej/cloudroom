@@ -41,6 +41,7 @@ import {
 } from "../machine.js";
 import {
   buildPromptInputs,
+  fetchLocalExecution,
   parsePermissionMode,
   parseServiceTier,
   PERMISSION_MODE_HELP,
@@ -1012,9 +1013,31 @@ export function registerSpawnCommand(
           }
         }
 
+        // One read, only when asked: --json shows what the thread runs with, and a parent's mode or
+        // the machine's limit can lower --permission-mode, which must not pass silently (#3764).
+        // A pending thread's first message (scheduled, or its machine offline) still holds the
+        // requested settings, so the server's answer would be a guess; Cloud threads have none.
+        const execution =
+          thread.executionTarget !== "cloud" &&
+          thread.status !== "pending" &&
+          (opts.json || permissionMode)
+            ? await fetchLocalExecution(
+                sdk,
+                thread.id,
+                AbortSignal.timeout(READBACK_TIMEOUT_MS),
+              ).catch(() => null)
+            : undefined;
+        const resolved = execution?.permissionMode;
+        if (permissionMode && resolved && resolved !== permissionMode) {
+          console.error(
+            `Warning: thread ${thread.id} runs in ${resolved} mode, not ${permissionMode}: its parent thread's mode or its machine's permission limit is lower.`,
+          );
+        }
+        const created =
+          execution === undefined ? thread : { ...thread, execution };
         const json = pinError
-          ? { ...spawnFailureJson(spawn, pinError), thread }
-          : thread;
+          ? { ...spawnFailureJson(spawn, pinError), thread: created }
+          : created;
         if (outputJson(opts, json)) return;
         console.log(`Thread spawned: ${thread.id}`);
         if (thread.cloudDestination)

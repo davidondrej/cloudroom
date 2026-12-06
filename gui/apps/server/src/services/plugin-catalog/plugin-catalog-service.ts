@@ -1,7 +1,12 @@
 import { mkdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { PLUGIN_CATALOG_CATEGORIES as BUILTIN_DISCOVERY_CATEGORIES } from "@cloudroom/domain";
+import {
+  CLOUDROOM_COMMUNITY_PUBLISHER,
+  PLUGIN_CATALOG_CATEGORIES as BUILTIN_DISCOVERY_CATEGORIES,
+  rankPluginSearch,
+  type PluginSearchTier,
+} from "@cloudroom/domain";
 import {
   deletePluginMarketplace,
   getPluginMarketplace,
@@ -80,7 +85,10 @@ import {
 } from "./marketplace-source.js";
 import { BUNDLED_CURATED_MARKETPLACE } from "./curated-marketplace.js";
 import { loadBundledMarketplace } from "./bundled-marketplace.js";
-import { marketplacePublisherLabel } from "./marketplace-publishers.js";
+import {
+  hostedPublisherLabel,
+  marketplacePublisherLabel,
+} from "./marketplace-publishers.js";
 import { createKeyedLock } from "../lib/async-deduper.js";
 
 const MARKETPLACE_REFRESH_INTERVAL_MS = 2 * 60 * 60 * 1_000;
@@ -975,7 +983,7 @@ export function createPluginCatalogService(deps: {
     },
 
     async search(rawQuery) {
-      const query = rawQuery.trim().toLowerCase();
+      const query = rawQuery.trim();
       const collectionIndex = reservedCollections;
       const curatedRow = getPluginMarketplace(
         deps.db,
@@ -1077,9 +1085,15 @@ export function createPluginCatalogService(deps: {
               source: entrySourceDisplay(entry),
               repositoryUrl: entryRepositoryUrl(entry),
               marketplace: row.name,
-              marketplaceDisplayName: publisherLabel,
+              marketplaceDisplayName: hostedPublisherLabel(
+                resolvedEntrySource(entry).npmRegistry,
+                publisherLabel,
+              ),
               publisherKey: row.name,
-              publisherLabel,
+              publisherLabel: hostedPublisherLabel(
+                resolvedEntrySource(entry).npmRegistry,
+                publisherLabel,
+              ),
               // Only plugins that ship inside Cloudroom count as reviewed, never a marketplace listing.
               official: bundled !== undefined,
               author: entryAuthor(entry),
@@ -1104,23 +1118,21 @@ export function createPluginCatalogService(deps: {
       const catalogEntries = (await Promise.all(catalogEntryPromises)).filter(
         (entry) => entry !== null,
       );
+      if (query.length > 0) {
+        return rankPluginSearch(catalogEntries, query, ({ result, tags }) => ({
+          title: result.displayName,
+          pluginId: result.pluginId,
+          entryId: result.entryId,
+          description: result.description,
+          tags,
+          category: result.category,
+          author: result.author?.name,
+          publisherLabel: result.publisherLabel,
+          tier: catalogResultTier(result),
+          installs: result.installs,
+        })).map(({ item }) => item.result);
+      }
       return catalogEntries
-        .filter(
-          (entry) =>
-            query.length === 0 ||
-            [
-              entry.result.entryId,
-              entry.pluginId,
-              entry.result.displayName,
-              entry.result.description,
-              entry.result.category ?? "",
-              entry.result.marketplaceDisplayName,
-              ...entry.tags,
-            ]
-              .join("\n")
-              .toLowerCase()
-              .includes(query),
-        )
         .sort((left, right) => {
           const marketplaceDifference =
             left.marketplaceRank - right.marketplaceRank;
@@ -1164,7 +1176,10 @@ export function createPluginCatalogService(deps: {
         pluginId: entry.id,
         displayName: entry.displayName,
         marketplace: row.name,
-        marketplaceDisplayName: catalogOf(row)?.displayName ?? row.name,
+        marketplaceDisplayName: hostedPublisherLabel(
+          resolvedEntrySource(entry).npmRegistry,
+          catalogOf(row)?.displayName ?? row.name,
+        ),
         // Always false: only bundled plugins are reviewed. Clients send confirmedSource when it is false.
         official: false,
         author: entryAuthor(entry),
@@ -1248,6 +1263,14 @@ function npmSourceView(
 
 function catalogEntryKey(marketplace: string, entryId: string): string {
   return `${marketplace}\u0000${entryId}`;
+}
+
+function catalogResultTier(
+  result: PluginCatalogSearchResult,
+): PluginSearchTier {
+  if (result.marketplace === BUNDLED_MARKETPLACE_NAME) return 0;
+  if (result.publisherLabel === CLOUDROOM_COMMUNITY_PUBLISHER) return 1;
+  return 2;
 }
 
 function isReservedMarketplace(name: string): boolean {

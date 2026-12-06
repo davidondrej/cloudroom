@@ -356,6 +356,7 @@ export function useArchivedThreads(
         ...(projectId ? { projectId } : {}),
         ...(hasParent !== undefined ? { hasParent } : {}),
         archived: true,
+        includeMentionableHidden: true,
         limit: ARCHIVED_THREADS_PAGE_SIZE,
         offset: pageParam,
         signal,
@@ -386,6 +387,7 @@ export function useArchivedThreadCounts(
     queryFn: ({ signal }) =>
       sdk.threads.count({
         archivedOnly: true,
+        includeMentionableHidden: true,
         groupBy: "project",
         ...(projectId ? { projectId } : {}),
         ...(kind === "all"

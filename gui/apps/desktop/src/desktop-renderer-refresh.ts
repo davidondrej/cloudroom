@@ -1,8 +1,8 @@
 import type { BrowserWindow, ProcessMetric } from "electron";
 
 const AGE_MS = 60 * 60_000;
-const RAM_MB = 700;
-const RAM_SAMPLES = 2;
+const RAM_MB = 1400;
+const RAM_SAMPLES = 3;
 const FREEZE_COUNT = 3;
 const HEALTH_COOLDOWN_MS = 30 * 60_000;
 const BLUR_IDLE_MS = 30_000;

@@ -14,11 +14,11 @@ import { CreditsBar } from "@/components/CloudQueue";
 import { useCloseMobileSidebar } from "@/components/ui/sidebar.js";
 import { useCloudroomAccount } from "@/hooks/queries/cloudroom-queries";
 import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/route-paths";
+import { openUpgrade } from "@/lib/upgrade-prompt";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { SignOutDialog } from "./CloudroomAccountSettings";
 import { getSettingsSectionRoutePath } from "./settings-sections";
 
-const BILLING_URL = "https://www.cloudroom.dev/billing";
 // The one booking page for paying customers, like Settings → Account. The website picks the calendar.
 const CALL_URL = "https://www.cloudroom.dev/call?from=app";
 const ROW_CLASS =
@@ -190,7 +190,7 @@ export function SettingsAccountMenu() {
                 <button
                   type="button"
                   className="shrink-0 border border-primary/60 px-1.5 leading-5 text-primary-text hover:bg-primary/10"
-                  onClick={() => openUrlInExternalBrowser(BILLING_URL)}
+                  onClick={() => openUpgrade("account_menu_buy")}
                 >
                   + buy more
                 </button>
@@ -248,7 +248,7 @@ export function SettingsAccountMenu() {
                 aria-hidden
               />
             }
-            onSelect={() => openUrlInExternalBrowser(BILLING_URL)}
+            onSelect={() => openUpgrade("account_menu")}
           />
           {/* Paid plans and $30+ credit buyers include a 1:1 call (docs/scopes/calls.md#one-booking-page). */}
           {((status?.plan && status.plan !== "free") || status?.planUsage?.callEligible) && (

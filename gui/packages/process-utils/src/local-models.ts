@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, readdirSync, statSync } from "node:fs";
+import { createWriteStream, existsSync, lstatSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { chmod, mkdir, readFile, readdir, realpath, rename, rm, statfs, writeFile } from "node:fs/promises";
 import { homedir, totalmem } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -130,30 +130,43 @@ const LLAMACPP_ASSETS: Readonly<Record<string, { file: string; sha256: string }>
 
 export const FALLBACK_STARTER_LOCAL_MODELS: readonly StarterLocalModel[] = [
   {
-    id: "qwen3.5-4b-uncensored",
-    displayName: "Qwen3.5 4B Uncensored",
-    description: "Fast uncensored model for any laptop (8 GB+ RAM)",
+    id: "gemma4-e4b-uncensored",
+    displayName: "Gemma 4 E4B Uncensored",
+    description: "Small uncensored model for any laptop (8 GB+ RAM)",
     minRamGb: 8,
-    sizeGb: 2.7,
+    sizeGb: 5.3,
     contextWindow: 32768,
     reasoning: true,
     uncensored: true,
-    ollamaTag: "hf.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive:Q4_K_M",
-    hfRepo: "HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive",
-    ggufFile: "Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+    ollamaTag: "hf.co/HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive:Q4_K_M",
+    hfRepo: "HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive",
+    ggufFile: "Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
   },
   {
-    id: "qwen3.5-9b-uncensored",
-    displayName: "Qwen3.5 9B Uncensored",
-    description: "Balanced uncensored model (16 GB+ RAM)",
-    minRamGb: 12,
-    sizeGb: 5.6,
+    id: "gemma4-12b-uncensored",
+    displayName: "Gemma 4 12B Uncensored",
+    description: "Balanced uncensored model for agents (16 GB+ RAM)",
+    minRamGb: 16,
+    sizeGb: 7.4,
     contextWindow: 32768,
     reasoning: true,
     uncensored: true,
-    ollamaTag: "hf.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q4_K_M",
-    hfRepo: "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive",
-    ggufFile: "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
+    ollamaTag: "hf.co/HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced:Q4_K_M",
+    hfRepo: "HauhauCS/Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced",
+    ggufFile: "Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf",
+  },
+  {
+    id: "qwen3.8-27b-abliterated-3bit",
+    displayName: "Qwen3.8 27B Abliterated 3-bit",
+    description: "The 27B model in a smaller 3-bit file (24 GB+ RAM)",
+    minRamGb: 24,
+    sizeGb: 13.5,
+    contextWindow: 32768,
+    reasoning: true,
+    uncensored: true,
+    ollamaTag: "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Huihui-Qwen3.8-27B-abliterated-Q3_K.gguf",
+    hfRepo: "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+    ggufFile: "Huihui-Qwen3.8-27B-abliterated-Q3_K.gguf",
   },
   {
     id: "qwen3.8-27b-abliterated",
@@ -217,12 +230,34 @@ function isEmbeddingModelName(id: string): boolean {
 }
 
 function cleanDisplayName(id: string): string {
-  const trimmed = id.replace(/\.gguf$/iu, "").replace(/^hf\.co\/[^/]+\//iu, "");
+  const trimmed = id
+    .replace(/\.gguf$/iu, "")
+    .replace(/^hf\.co\/[^/]+\//iu, "");
   return trimmed.split("/").pop() || trimmed;
 }
 
 function normalizeLocalModelKey(value: string): string {
   return value.toLowerCase().replace(/[\s_]+/gu, "-");
+}
+
+function matchesStarterModel(
+  starter: StarterLocalModel,
+  candidates: readonly string[],
+  mode: "any" | "exact" | "loose" = "any",
+): boolean {
+  const tag = normalizeLocalModelKey(starter.ollamaTag);
+  const file = normalizeLocalModelKey(starter.ggufFile.replace(/\.gguf$/iu, ""));
+  const repo = normalizeLocalModelKey(
+    (starter.hfRepo.split("/")[1] ?? "").replace(/-gguf$/iu, ""),
+  );
+  const lmstudioId = starter.lmstudioId ? normalizeLocalModelKey(starter.lmstudioId) : "";
+  return candidates.some(
+    (candidate) =>
+      (mode !== "loose" && (candidate === tag || candidate.includes(file))) ||
+      (mode !== "exact" &&
+        ((repo !== "" && candidate.includes(repo)) ||
+          (lmstudioId !== "" && candidate.includes(lmstudioId)))),
+  );
 }
 
 /** Matches a detected engine model id/name back to a starter catalog display name. */
@@ -235,21 +270,11 @@ export function resolveStarterLocalModelDisplayName(
     .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
     .map(normalizeLocalModelKey);
   if (candidates.length === 0) return undefined;
-  for (const starter of starters) {
-    const tag = normalizeLocalModelKey(starter.ollamaTag);
-    const file = normalizeLocalModelKey(starter.ggufFile.replace(/\.gguf$/iu, ""));
-    const repo = normalizeLocalModelKey(
-      (starter.hfRepo.split("/")[1] ?? "").replace(/-gguf$/iu, ""),
-    );
-    const lmstudioId = starter.lmstudioId ? normalizeLocalModelKey(starter.lmstudioId) : "";
-    const matched = candidates.some(
-      (candidate) =>
-        candidate === tag ||
-        candidate.includes(file) ||
-        (repo !== "" && candidate.includes(repo)) ||
-        (lmstudioId !== "" && candidate.includes(lmstudioId)),
-    );
-    if (matched) return starter.displayName;
+  // Exact tag or file first: two starters can share one repo (the 27B in 4-bit and 3-bit).
+  for (const mode of ["exact", "loose"] as const) {
+    for (const starter of starters) {
+      if (matchesStarterModel(starter, candidates, mode)) return starter.displayName;
+    }
   }
   return undefined;
 }
@@ -290,6 +315,332 @@ function findOnPath(command: string, env: NodeJS.ProcessEnv = process.env): stri
     }
   }
   return null;
+}
+
+export interface LmStudioRuntimeSupport {
+  gguf: boolean;
+  mlx: boolean;
+}
+
+export class LocalModelLoadError extends Error {
+  readonly definitive: boolean;
+  constructor(message: string, definitive: boolean) {
+    super(message);
+    this.name = "LocalModelLoadError";
+    this.definitive = definitive;
+  }
+}
+
+const LMSTUDIO_RUNTIME_CACHE_MS = 15_000;
+const UNUSABLE_LOCAL_TTL_MS = 10 * 60_000;
+
+let lmStudioRuntimeCache: {
+  lmsPath: string;
+  checkedAt: number;
+  support: LmStudioRuntimeSupport | null;
+} | null = null;
+let lmStudioRuntimeInFlight: Promise<LmStudioRuntimeSupport | null> | null = null;
+
+interface UnusableLocalRecord {
+  models: Record<string, number>;
+  lmStudioFormats: Record<string, number>;
+}
+
+function findLmsBinary(): string | null {
+  const onPath = findOnPath("lms");
+  if (onPath) return onPath;
+  const exe = process.platform === "win32" ? "lms.exe" : "lms";
+  const candidate = join(homedir(), ".lmstudio", "bin", exe);
+  try {
+    if (statSync(candidate).isFile()) return candidate;
+  } catch {}
+  return null;
+}
+
+/**
+ * Parses combined stdout+stderr of `lms runtime ls`.
+ * `lms` prints "No runtimes found." to stderr with empty stdout, so empty/unrecognized
+ * output returns null (unknown, fail-open) rather than hiding working LM Studio models.
+ */
+export function parseLmStudioRuntimes(output: string): LmStudioRuntimeSupport | null {
+  const cleaned = stripAnsi(output).trim();
+  if (!cleaned) return null;
+  if (/no runtimes found/iu.test(cleaned)) {
+    return { gguf: false, mlx: false };
+  }
+  const gguf = /llama\.cpp|gguf/iu.test(cleaned);
+  const mlx = /mlx/iu.test(cleaned);
+  if (!gguf && !mlx) return null;
+  return { gguf, mlx };
+}
+
+async function probeLmStudioRuntimes(
+  lmsPath: string | null,
+  timeoutMs = 1_500,
+): Promise<LmStudioRuntimeSupport | null> {
+  if (!lmsPath) return null;
+  if (
+    lmStudioRuntimeCache &&
+    lmStudioRuntimeCache.lmsPath === lmsPath &&
+    Date.now() - lmStudioRuntimeCache.checkedAt < LMSTUDIO_RUNTIME_CACHE_MS
+  ) {
+    return lmStudioRuntimeCache.support;
+  }
+  if (lmStudioRuntimeInFlight) return lmStudioRuntimeInFlight;
+  lmStudioRuntimeInFlight = (async () => {
+    let support: LmStudioRuntimeSupport | null = null;
+    try {
+      const { stdout, stderr } = await execFileAsync(lmsPath, ["runtime", "ls"], {
+        timeout: Math.max(timeoutMs, 1_500),
+        windowsHide: true,
+      });
+      support = parseLmStudioRuntimes(`${stdout}\n${stderr}`);
+    } catch {
+      support = null;
+    }
+    lmStudioRuntimeCache = { lmsPath, checkedAt: Date.now(), support };
+    return support;
+  })().finally(() => {
+    lmStudioRuntimeInFlight = null;
+  });
+  return lmStudioRuntimeInFlight;
+}
+
+function unusableLocalModelsPath(): string {
+  return join(localModelsRoot(), "unusable-models.json");
+}
+
+function unusableModelKey(engine: LocalEngineId, modelId: string): string {
+  return `${engine}:${modelId.toLowerCase()}`;
+}
+
+function readUnusableLocalRecord(now = Date.now()): UnusableLocalRecord {
+  const empty: UnusableLocalRecord = { models: {}, lmStudioFormats: {} };
+  const filePath = unusableLocalModelsPath();
+  if (!existsSync(filePath)) return empty;
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<UnusableLocalRecord>;
+    const models: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed.models ?? {})) {
+      if (typeof v === "number" && now - v < UNUSABLE_LOCAL_TTL_MS) models[k] = v;
+    }
+    const lmStudioFormats: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed.lmStudioFormats ?? {})) {
+      if (typeof v === "number" && now - v < UNUSABLE_LOCAL_TTL_MS) lmStudioFormats[k] = v;
+    }
+    return { models, lmStudioFormats };
+  } catch {
+    return empty;
+  }
+}
+
+async function writeUnusableLocalRecord(record: UnusableLocalRecord): Promise<void> {
+  const filePath = unusableLocalModelsPath();
+  try {
+    await mkdir(dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    await writeFile(tmp, JSON.stringify(record), "utf8");
+    await rename(tmp, filePath);
+  } catch {
+    // Best-effort cache; never block local inference on a write failure.
+  }
+}
+
+async function markLocalModelUnusable(
+  engine: LocalEngineId,
+  modelId: string,
+  lmStudioMissingFormat?: string,
+): Promise<void> {
+  const now = Date.now();
+  const record = readUnusableLocalRecord(now);
+  record.models[unusableModelKey(engine, modelId)] = now;
+  if (lmStudioMissingFormat) {
+    record.lmStudioFormats[lmStudioMissingFormat.toLowerCase()] = now;
+  }
+  await writeUnusableLocalRecord(record);
+}
+
+async function clearLmStudioUnusable(): Promise<void> {
+  lmStudioRuntimeCache = null;
+  const record = readUnusableLocalRecord();
+  let changed = Object.keys(record.lmStudioFormats).length > 0;
+  record.lmStudioFormats = {};
+  for (const key of Object.keys(record.models)) {
+    if (key.startsWith("lmstudio:")) {
+      delete record.models[key];
+      changed = true;
+    }
+  }
+  if (changed) await writeUnusableLocalRecord(record);
+}
+
+export function findDetectedStarterModel(
+  starter: StarterLocalModel,
+  detected: readonly DetectedLocalModel[],
+): DetectedLocalModel | undefined {
+  const matches = detected.filter((m) =>
+    matchesStarterModel(starter, [normalizeLocalModelKey(m.id)]),
+  );
+  return matches.find((m) => m.engine === "llamacpp") ?? matches[0];
+}
+
+function lmStudioModelsDir(): string {
+  return join(homedir(), ".lmstudio", "models");
+}
+
+function lmStudioFallbacksManifestPath(): string {
+  return join(localModelsRoot(), "lmstudio-fallbacks.json");
+}
+
+function readFallbackManifest(manifestPath: string): string[] {
+  if (!existsSync(manifestPath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string" && item.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+async function writeFallbackManifest(manifestPath: string, names: readonly string[]): Promise<void> {
+  try {
+    await mkdir(dirname(manifestPath), { recursive: true });
+    const tmp = `${manifestPath}.${process.pid}.tmp`;
+    await writeFile(tmp, JSON.stringify([...new Set(names)]), "utf8");
+    await rename(tmp, manifestPath);
+  } catch {}
+}
+
+function isHelperGgufName(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  if (!lower.endsWith(".gguf")) return true;
+  if (/(?:^|[-_.])(mmproj|imatrix|adapter|mtp|ple)(?:[-_.]|$)/iu.test(lower)) return true;
+  if (/lora(?:[-_.]|$)/iu.test(lower)) return true;
+  const shard = lower.match(/-(\d{5})-of-\d{5}\.gguf$/u);
+  if (shard && shard[1] !== "00001") return true;
+  return false;
+}
+
+function collectLmStudioGgufTargets(
+  dir: string,
+  depth: number,
+  out: Array<{ linkName: string; target: string; isDir: boolean }>,
+): void {
+  if (depth < 0 || !existsSync(dir)) return;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const allGgufs = entries
+    .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".gguf"))
+    .map((entry) => entry.name);
+  const ggufs = allGgufs.filter((name) => !isHelperGgufName(name));
+  const onlyModelAndMmproj = allGgufs.every(
+    (name) =>
+      !isHelperGgufName(name) ||
+      /(?:^|[-_.])mmproj(?:[-_.]|$)/iu.test(name) ||
+      /-\d{5}-of-\d{5}\.gguf$/iu.test(name),
+  );
+  if (ggufs.length === 1 && onlyModelAndMmproj) {
+    // Symlink the model directory so llama-server router pairs split shards and mmproj automatically.
+    const base = dir.split(/[\\/]/u).pop() || ggufs[0]!.replace(/\.gguf$/iu, "");
+    out.push({ linkName: base, target: dir, isDir: true });
+    return;
+  }
+  if (ggufs.length >= 1) {
+    for (const file of ggufs) {
+      out.push({ linkName: file, target: join(dir, file), isDir: false });
+    }
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      collectLmStudioGgufTargets(join(dir, entry.name), depth - 1, out);
+    }
+  }
+}
+
+let fallbackSyncInFlight: Promise<boolean> | null = null;
+
+/**
+ * When LM Studio has GGUF files on disk but no usable GGUF runtime, symlinks them into
+ * Cloudroom's managed llama.cpp models dir so existing local models keep showing up and
+ * actually run with zero re-downloading. Only removes symlinks recorded in its own manifest.
+ */
+export async function syncLmStudioGgufFallbacks(
+  shouldExpose: boolean,
+  paths?: { sourceDir?: string; modelsDir?: string; manifestPath?: string },
+): Promise<boolean> {
+  const run = async (): Promise<boolean> => {
+    const sourceDir = paths?.sourceDir ?? lmStudioModelsDir();
+    const modelsDir = paths?.modelsDir ?? managedLlamaModelsDir();
+    const manifestPath = paths?.manifestPath ?? lmStudioFallbacksManifestPath();
+    const desired = new Map<string, { target: string; isDir: boolean }>();
+    if (shouldExpose) {
+      const found: Array<{ linkName: string; target: string; isDir: boolean }> = [];
+      collectLmStudioGgufTargets(sourceDir, 3, found);
+      for (const item of found) {
+        if (!desired.has(item.linkName)) desired.set(item.linkName, { target: item.target, isDir: item.isDir });
+      }
+    }
+    const owned = new Set(readFallbackManifest(manifestPath));
+    if (desired.size === 0 && owned.size === 0) return false;
+    let changed = false;
+    let manifestChanged = false;
+    try {
+      if (desired.size > 0) await mkdir(modelsDir, { recursive: true });
+      for (const name of [...owned]) {
+        const full = join(modelsDir, name);
+        const wanted = desired.get(name);
+        if (wanted && existsSync(wanted.target) && existsSync(full)) continue;
+        try {
+          if (lstatSync(full).isSymbolicLink()) {
+            unlinkSync(full);
+            changed = true;
+          }
+        } catch {}
+        owned.delete(name);
+        manifestChanged = true;
+      }
+      for (const [linkName, { target, isDir }] of desired) {
+        const full = join(modelsDir, linkName);
+        if (existsSync(full)) continue;
+        try {
+          // Remove a dangling symlink only if we previously created it.
+          if (owned.has(linkName) && lstatSync(full).isSymbolicLink()) unlinkSync(full);
+        } catch {}
+        try {
+          symlinkSync(target, full, isDir ? (process.platform === "win32" ? "junction" : "dir") : "file");
+          owned.add(linkName);
+          changed = true;
+          manifestChanged = true;
+        } catch {
+          // Ignore symlink permission errors (e.g. Windows without Developer Mode).
+        }
+      }
+      if (manifestChanged) {
+        await writeFallbackManifest(manifestPath, [...owned]);
+      }
+    } catch {
+      return false;
+    }
+    return changed;
+  };
+  if (paths) return run();
+  if (!fallbackSyncInFlight) {
+    fallbackSyncInFlight = run().finally(() => {
+      fallbackSyncInFlight = null;
+    });
+  }
+  return fallbackSyncInFlight;
+}
+
+function findExistingLmStudioGguf(ggufFile: string): string | null {
+  return findFileRecursive(lmStudioModelsDir(), ggufFile, 3);
 }
 
 function localModelsRoot(): string {
@@ -359,7 +710,10 @@ async function fetchJson<T>(
   }
 }
 
-async function probeOllama(timeoutMs: number): Promise<{
+async function probeOllama(
+  timeoutMs: number,
+  unusable: UnusableLocalRecord = { models: {}, lmStudioFormats: {} },
+): Promise<{
   running: boolean;
   baseUrl: string;
   models: DetectedLocalModel[];
@@ -375,7 +729,12 @@ async function probeOllama(timeoutMs: number): Promise<{
   }
   const names = tags.models
     .map((m) => (typeof m.name === "string" ? m.name : typeof m.model === "string" ? m.model : ""))
-    .filter((name) => name.length > 0 && !isEmbeddingModelName(name))
+    .filter(
+      (name) =>
+        name.length > 0 &&
+        !isEmbeddingModelName(name) &&
+        !unusable.models[unusableModelKey("ollama", name)],
+    )
     .slice(0, 24);
 
   const ps = await fetchJson<{ models?: Array<{ name?: string; model?: string; context_length?: number }> }>(
@@ -440,10 +799,42 @@ async function probeOllama(timeoutMs: number): Promise<{
   };
 }
 
-async function probeLmStudio(timeoutMs: number): Promise<{
+interface ProbedLmStudioModel {
+  model: DetectedLocalModel;
+  format: string | null;
+  loaded: boolean;
+}
+
+function filterRunnableLmStudioModels(
+  entries: readonly ProbedLmStudioModel[],
+  runtimes: LmStudioRuntimeSupport | null,
+  unusable: UnusableLocalRecord,
+): DetectedLocalModel[] {
+  const out: DetectedLocalModel[] = [];
+  for (const entry of entries) {
+    // A model already loaded in LM Studio RAM is proven runnable regardless of runtime probes.
+    if (entry.loaded) {
+      out.push(entry.model);
+      continue;
+    }
+    if (unusable.models[unusableModelKey("lmstudio", entry.model.id)]) continue;
+    const format = entry.format?.toLowerCase() ?? null;
+    if (runtimes !== null) {
+      if (format === "gguf" && !runtimes.gguf) continue;
+      if (format === "mlx" && !runtimes.mlx) continue;
+      if (format === null && !runtimes.gguf && !runtimes.mlx) continue;
+    } else if (format && unusable.lmStudioFormats[format]) {
+      continue;
+    }
+    out.push(entry.model);
+  }
+  return out;
+}
+
+async function probeLmStudioRaw(timeoutMs: number): Promise<{
   running: boolean;
   baseUrl: string;
-  models: DetectedLocalModel[];
+  entries: ProbedLmStudioModel[];
 }> {
   const origin = "http://127.0.0.1:1234";
   const baseUrl = `${origin}/v1`;
@@ -452,6 +843,8 @@ async function probeLmStudio(timeoutMs: number): Promise<{
     id?: string;
     display_name?: string;
     type?: string;
+    format?: string;
+    loaded_instances?: unknown[];
     max_context_length?: number;
     capabilities?: { vision?: boolean; trained_for_tool_use?: boolean };
   }
@@ -462,7 +855,7 @@ async function probeLmStudio(timeoutMs: number): Promise<{
 
   const entries = native?.models ?? native?.data;
   if (Array.isArray(entries)) {
-    const models: DetectedLocalModel[] = [];
+    const probed: ProbedLmStudioModel[] = [];
     for (const item of entries) {
       const id = item.key ?? item.id ?? "";
       if (!id || item.type === "embedding" || item.type === "embeddings" || isEmbeddingModelName(id)) {
@@ -473,42 +866,63 @@ async function probeLmStudio(timeoutMs: number): Promise<{
           ? Math.min(item.max_context_length, 262144)
           : 32768;
       const caps = item.capabilities;
-      models.push({
-        id,
-        name: resolveLocalModelDisplayName(id, item.display_name),
-        engine: "lmstudio",
-        baseUrl,
-        apiKey: "lm-studio",
-        contextWindow,
-        maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
-        reasoning: REASONING_NAME_RE.test(id),
-        vision: Boolean(caps?.vision),
-        tools: caps?.trained_for_tool_use ?? true,
+      probed.push({
+        format: typeof item.format === "string" ? item.format : "gguf",
+        loaded: Array.isArray(item.loaded_instances) && item.loaded_instances.length > 0,
+        model: {
+          id,
+          name: resolveLocalModelDisplayName(id, item.display_name),
+          engine: "lmstudio",
+          baseUrl,
+          apiKey: "lm-studio",
+          contextWindow,
+          maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
+          reasoning: REASONING_NAME_RE.test(id),
+          vision: Boolean(caps?.vision),
+          tools: caps?.trained_for_tool_use ?? true,
+        },
       });
     }
-    return { running: true, baseUrl, models };
+    return { running: true, baseUrl, entries: probed };
   }
 
   const openai = await fetchJson<{ data?: Array<{ id?: string }> }>(`${baseUrl}/models`, { timeoutMs });
   if (!openai || !Array.isArray(openai.data)) {
-    return { running: false, baseUrl, models: [] };
+    return { running: false, baseUrl, entries: [] };
   }
-  const models: DetectedLocalModel[] = openai.data
+  const probed: ProbedLmStudioModel[] = openai.data
     .map((item) => item.id ?? "")
     .filter((id) => id.length > 0 && !isEmbeddingModelName(id))
     .map((id) => ({
-      id,
-      name: resolveLocalModelDisplayName(id),
-      engine: "lmstudio",
-      baseUrl,
-      apiKey: "lm-studio",
-      contextWindow: 32768,
-      maxTokens: 8192,
-      reasoning: REASONING_NAME_RE.test(id),
-      vision: false,
-      tools: true,
+      format: null,
+      loaded: false,
+      model: {
+        id,
+        name: resolveLocalModelDisplayName(id),
+        engine: "lmstudio",
+        baseUrl,
+        apiKey: "lm-studio",
+        contextWindow: 32768,
+        maxTokens: 8192,
+        reasoning: REASONING_NAME_RE.test(id),
+        vision: false,
+        tools: true,
+      },
     }));
-  return { running: true, baseUrl, models };
+  return { running: true, baseUrl, entries: probed };
+}
+
+async function probeLmStudio(timeoutMs: number): Promise<{
+  running: boolean;
+  baseUrl: string;
+  models: DetectedLocalModel[];
+}> {
+  const raw = await probeLmStudioRaw(timeoutMs);
+  return {
+    running: raw.running,
+    baseUrl: raw.baseUrl,
+    models: raw.entries.map((entry) => entry.model),
+  };
 }
 
 async function probeOpenAiLocal(
@@ -519,7 +933,13 @@ async function probeOpenAiLocal(
 ): Promise<{ running: boolean; baseUrl: string; models: DetectedLocalModel[] }> {
   const baseUrl = `${origin}/v1`;
   const payload = await fetchJson<{
-    data?: Array<{ id?: string; owned_by?: string; meta?: { n_ctx_train?: number } }>;
+    data?: Array<{
+      id?: string;
+      owned_by?: string;
+      context_length?: number;
+      meta?: { n_ctx_train?: number };
+      architecture?: { input_modalities?: string[] };
+    }>;
   }>(`${baseUrl}/models`, { timeoutMs });
   if (!payload || !Array.isArray(payload.data)) {
     return { running: false, baseUrl, models: [] };
@@ -532,13 +952,15 @@ async function probeOpenAiLocal(
       engine === "vllm" && typeof item.owned_by === "string" && /mlx/iu.test(item.owned_by)
         ? "mlx"
         : engine;
-    const rawCtx = item.meta?.n_ctx_train;
+    const rawCtx = item.meta?.n_ctx_train ?? item.context_length;
     const isManagedLlama = origin === `http://127.0.0.1:${LLAMACPP_PORT}`;
     const trainedCtx =
       typeof rawCtx === "number" && rawCtx >= 2048 ? Math.min(rawCtx, 262144) : MANAGED_LLAMACPP_CTX;
     const contextWindow = isManagedLlama
       ? Math.min(trainedCtx, MANAGED_LLAMACPP_CTX)
       : trainedCtx;
+    const modalities = item.architecture?.input_modalities;
+    const hasVisionModality = Array.isArray(modalities) && modalities.includes("image");
     models.push({
       id,
       name: resolveLocalModelDisplayName(id),
@@ -548,7 +970,7 @@ async function probeOpenAiLocal(
       contextWindow,
       maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
       reasoning: REASONING_NAME_RE.test(id),
-      vision: /vl|vision/iu.test(id),
+      vision: hasVisionModality || /vl|vision/iu.test(id),
       tools: true,
     });
   }
@@ -558,15 +980,57 @@ async function probeOpenAiLocal(
 export async function detectLocalInference(options?: {
   timeoutMs?: number;
   autoStartManaged?: boolean;
+  /** Only the server process should pass true, so bridges/plugins stay read-only. */
+  syncLmStudioFallbacks?: boolean;
 }): Promise<LocalInferenceState> {
   const timeoutMs = options?.timeoutMs ?? 450;
-  let [ollama, lmstudio, llamaManaged, llama8080, vllm8000] = await Promise.all([
-    probeOllama(timeoutMs),
-    probeLmStudio(timeoutMs),
+  const unusable = readUnusableLocalRecord();
+  const lmsCli = findLmsBinary();
+  let [ollama, lmstudioRaw, llamaManaged, llama8080, vllm8000] = await Promise.all([
+    probeOllama(timeoutMs, unusable),
+    probeLmStudioRaw(timeoutMs),
     probeOpenAiLocal(`http://127.0.0.1:${LLAMACPP_PORT}`, "llamacpp", "llamacpp", timeoutMs),
     probeOpenAiLocal("http://127.0.0.1:8080", "llamacpp", "llamacpp", timeoutMs),
     probeOpenAiLocal("http://127.0.0.1:8000", "vllm", "local", timeoutMs),
   ]);
+  // Only run `lms runtime ls` when LM Studio is already listening on 1234 — running `lms`
+  // while LM Studio is closed silently wakes up LM Studio's background service.
+  const lmStudioRuntimes = lmstudioRaw.running
+    ? await probeLmStudioRuntimes(lmsCli, timeoutMs)
+    : null;
+  const lmstudio = {
+    running: lmstudioRaw.running,
+    baseUrl: lmstudioRaw.baseUrl,
+    models: filterRunnableLmStudioModels(lmstudioRaw.entries, lmStudioRuntimes, unusable),
+  };
+  const lmStudioCanRunGguf =
+    lmStudioRuntimes !== null ? lmStudioRuntimes.gguf : !unusable.lmStudioFormats.gguf;
+  // Only mutate fallback symlinks when explicitly opted in (server process) AND we have a
+  // definitive answer from LM Studio (never delete fallbacks on a timeout/unknown probe).
+  if (options?.syncLmStudioFallbacks && findLlamaServerBinary() !== null) {
+    const definitiveMissingGguf =
+      lmStudioRuntimes?.gguf === false || Boolean(unusable.lmStudioFormats.gguf);
+    const definitiveHasGguf = lmStudioRuntimes?.gguf === true;
+    const fallbackLinksChanged = definitiveMissingGguf
+      ? await syncLmStudioGgufFallbacks(true)
+      : definitiveHasGguf
+        ? await syncLmStudioGgufFallbacks(false)
+        : false;
+    if (fallbackLinksChanged && llamaManaged.running) {
+      const origin = `http://127.0.0.1:${LLAMACPP_PORT}`;
+      await fetchJson(`${origin}/v1/models?reload=1`, { timeoutMs: 2_000 });
+      llamaManaged = await probeOpenAiLocal(origin, "llamacpp", "llamacpp", Math.max(timeoutMs, 1_000));
+      if (llamaManaged.models.length === 0 && hasManagedGgufFiles() && options?.autoStartManaged) {
+        await stopManagedLlamaServer();
+        for (let i = 0; i < 20 && (await fetchJson(`${origin}/v1/models`, { timeoutMs: 400 })); i++) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        if (await ensureManagedLlamaRunning().catch(() => false)) {
+          llamaManaged = await probeOpenAiLocal(origin, "llamacpp", "llamacpp", Math.max(timeoutMs, 1_000));
+        }
+      }
+    }
+  }
   if (
     options?.autoStartManaged &&
     !llamaManaged.running &&
@@ -590,12 +1054,14 @@ export async function detectLocalInference(options?: {
     ollamaCli !== null ||
     existsSync("/Applications/Ollama.app") ||
     existsSync(join(homedir(), ".ollama", "models"));
-  const lmsCli = findOnPath("lms");
+  const lmStudioHasAnyRuntime =
+    lmStudioRuntimes === null || lmStudioRuntimes.gguf || lmStudioRuntimes.mlx;
   const lmStudioInstalled =
     lmstudio.running ||
-    lmsCli !== null ||
-    existsSync("/Applications/LM Studio.app") ||
-    existsSync(join(homedir(), ".lmstudio", "models"));
+    (lmStudioHasAnyRuntime &&
+      (lmsCli !== null ||
+        existsSync("/Applications/LM Studio.app") ||
+        existsSync(join(homedir(), ".lmstudio", "models"))));
   const llamaInstalled =
     llamaManaged.running ||
     llama8080.running ||
@@ -661,7 +1127,7 @@ export async function detectLocalInference(options?: {
   const preferredDownloadEngine: DownloadableLocalEngineId =
     ollama.running || ollamaCli !== null
       ? "ollama"
-      : lmsCli !== null
+      : lmsCli !== null && lmStudioCanRunGguf
         ? "lmstudio"
         : "llamacpp";
 
@@ -677,7 +1143,16 @@ function hasManagedGgufFiles(): boolean {
   const dir = managedLlamaModelsDir();
   if (!existsSync(dir)) return false;
   try {
-    return readdirSync(dir).some((name) => name.toLowerCase().endsWith(".gguf"));
+    return readdirSync(dir).some((name) => {
+      if (name.startsWith(".") || name.endsWith(".part")) return false;
+      if (name.toLowerCase().endsWith(".gguf")) return true;
+      try {
+        const st = statSync(join(dir, name));
+        return st.isDirectory();
+      } catch {
+        return false;
+      }
+    });
   } catch {
     return false;
   }
@@ -776,8 +1251,9 @@ export async function startLocalEngine(
     return waitForUrlOk(`${origin}/api/tags`, 10_000, signal);
   }
   if (engine === "lmstudio") {
+    await clearLmStudioUnusable();
     if (await waitForUrlOk("http://127.0.0.1:1234/v1/models", 500, signal)) return true;
-    const lms = findOnPath("lms");
+    const lms = findLmsBinary();
     if (!lms) throw new Error("LM Studio CLI (lms) is not installed.");
     await execFileAsync(lms, ["server", "start"], { timeout: 15_000, windowsHide: true });
     return waitForUrlOk("http://127.0.0.1:1234/v1/models", 8_000, signal);
@@ -1098,12 +1574,23 @@ type DownloadLocalModelOptions = {
   onProgress?: (progress: LocalModelDownloadProgress) => void;
 };
 
+function isDefinitiveLmStudioLoadFailure(status: number, message: string): boolean {
+  if (status === 429 || status === 503) return false;
+  if (/out of memory|insufficient memory|busy|overloaded|try again/iu.test(message)) return false;
+  return /no lm runtime|failed to load|unknown.*architecture|unsupported|cannot load|invalid model|model.*not found|gguf/iu.test(
+    message,
+  );
+}
+
 /**
  * `lms get` succeeds even when LM Studio has no runtime for the model's format,
  * so the first chat fails with "No LM Runtime found". Load the model once here.
- * Throws only when LM Studio answers with an error; a timeout proves nothing.
+ * Throws LocalModelLoadError(definitive=true) only for real incompatibility/load failures.
  */
-async function assertLmStudioCanLoad(modelId: string, signal?: AbortSignal): Promise<void> {
+async function assertLmStudioCanLoad(
+  modelId: string,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<void> {
   let response: Response;
   try {
     response = await fetch("http://127.0.0.1:1234/v1/chat/completions", {
@@ -1114,11 +1601,17 @@ async function assertLmStudioCanLoad(modelId: string, signal?: AbortSignal): Pro
         messages: [{ role: "user", content: "hi" }],
         max_tokens: 1,
       }),
-      signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
+      signal: AbortSignal.any([
+        AbortSignal.timeout(options.timeoutMs ?? 120_000),
+        ...(options.signal ? [options.signal] : []),
+      ]),
     });
   } catch (error) {
-    if (signal?.aborted) throw error;
-    return;
+    if (options.signal?.aborted) throw error;
+    if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+      return;
+    }
+    throw new LocalModelLoadError("LM Studio is not reachable.", false);
   }
   if (response.ok) return;
   const text = await response.text().catch(() => "");
@@ -1130,7 +1623,59 @@ async function assertLmStudioCanLoad(modelId: string, signal?: AbortSignal): Pro
   } catch {
     // Not JSON: keep the raw text.
   }
-  throw new Error(`LM Studio cannot run this model: ${message.slice(0, 200) || `HTTP ${response.status}`}`);
+  const runtimeMatch = message.match(
+    /no lm runtime found(?: for model format ['"]?([a-z0-9._-]+)['"]?)?/iu,
+  );
+  const missingFormat = runtimeMatch ? (runtimeMatch[1]?.toLowerCase() ?? "gguf") : undefined;
+  const definitive = Boolean(missingFormat) || isDefinitiveLmStudioLoadFailure(response.status, message);
+  if (missingFormat) lmStudioRuntimeCache = null;
+  if (definitive) {
+    await markLocalModelUnusable("lmstudio", modelId, missingFormat);
+  }
+  throw new LocalModelLoadError(
+    `LM Studio cannot run this model: ${message.slice(0, 200) || `HTTP ${response.status}`}`,
+    definitive,
+  );
+}
+
+/** Verifies an already-downloaded external engine model can actually load before selecting it. */
+export async function verifyLocalModelLoadable(
+  engine: LocalEngineId,
+  modelId: string,
+  options: { starter?: StarterLocalModel; signal?: AbortSignal } = {},
+): Promise<void> {
+  if (engine === "lmstudio") {
+    const raw = await probeLmStudioRaw(1_500);
+    if (!raw.running) {
+      throw new LocalModelLoadError("LM Studio is not running.", false);
+    }
+    const entry = raw.entries.find((item) => item.model.id === modelId);
+    if (entry?.loaded) return;
+    const runtimes = await probeLmStudioRuntimes(findLmsBinary());
+    const format = (entry?.format ?? "gguf").toLowerCase();
+    if (runtimes && ((format === "gguf" && !runtimes.gguf) || (format === "mlx" && !runtimes.mlx))) {
+      await markLocalModelUnusable("lmstudio", modelId, format);
+      throw new LocalModelLoadError(
+        `LM Studio has no runtime installed for '${format}' models.`,
+        true,
+      );
+    }
+    await assertLmStudioCanLoad(modelId, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      timeoutMs: 20_000,
+    });
+    return;
+  }
+  if (engine === "ollama" && options.starter?.minOllamaVersion) {
+    const origin = ollamaOrigin();
+    const version = (await fetchJson<{ version?: string }>(`${origin}/api/version`, { timeoutMs: 1_500 }))?.version;
+    if (version && version.localeCompare(options.starter.minOllamaVersion, "en", { numeric: true }) < 0) {
+      throw new LocalModelLoadError(
+        `Ollama ${version} is too old for ${options.starter.displayName}.`,
+        true,
+      );
+    }
+  }
 }
 
 /** Downloads with the chosen engine; if Ollama or LM Studio fails, retries once on the built-in llama.cpp. */
@@ -1213,10 +1758,14 @@ async function downloadWithEngine(
   }
 
   if (engine === "lmstudio") {
-    const lms = findOnPath("lms");
+    const lms = findLmsBinary();
     if (!lms) throw new Error("LM Studio CLI (lms) is not installed.");
     report({ stage: "starting_engine", percent: null, detail: "Starting LM Studio…" });
     await startLocalEngine("lmstudio", options.signal);
+    const runtimes = await probeLmStudioRuntimes(lms);
+    if (runtimes && !runtimes.gguf) {
+      throw new LocalModelLoadError("LM Studio has no GGUF runtime installed.", true);
+    }
     const before = await probeLmStudio(1_000);
     const beforeIds = new Set(before.models.map((m) => m.id));
     report({ stage: "downloading", percent: 0, detail: `Downloading ${model.displayName}…` });
@@ -1238,7 +1787,7 @@ async function downloadWithEngine(
       );
     const modelId = matched?.id ?? model.id;
     report({ stage: "downloading", percent: 99, detail: `Checking LM Studio can run ${model.displayName}…` });
-    await assertLmStudioCanLoad(modelId, options.signal);
+    await assertLmStudioCanLoad(modelId, options.signal ? { signal: options.signal } : {});
     report({ stage: "downloading", percent: 100, detail: `${model.displayName} ready` });
     return { engine: "lmstudio", modelId };
   }
@@ -1252,19 +1801,29 @@ async function downloadWithEngine(
   await mkdir(modelsDir, { recursive: true });
   const destGguf = join(modelsDir, model.ggufFile);
   if (!existsSync(destGguf)) {
-    await assertFreeDiskSpace(modelsDir, Math.round(model.sizeGb * 1.1 * 1e9) + 500_000_000);
-    const url = `https://huggingface.co/${model.hfRepo}/resolve/main/${encodeURIComponent(model.ggufFile)}`;
-    report({ stage: "downloading", percent: 0, detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…` });
-    await streamToFile(url, destGguf, {
-      onPercent: (percent, done, total) =>
-        report({
-          stage: "downloading",
-          percent,
-          detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…`,
-          ...(total > 0 ? { bytes: { done, total } } : {}),
-        }),
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
+    const existingLmStudioGguf = findExistingLmStudioGguf(model.ggufFile);
+    let reused = false;
+    if (existingLmStudioGguf) {
+      try {
+        symlinkSync(existingLmStudioGguf, destGguf, "file");
+        reused = true;
+      } catch {}
+    }
+    if (!reused) {
+      await assertFreeDiskSpace(modelsDir, Math.round(model.sizeGb * 1.1 * 1e9) + 500_000_000);
+      const url = `https://huggingface.co/${model.hfRepo}/resolve/main/${encodeURIComponent(model.ggufFile)}`;
+      report({ stage: "downloading", percent: 0, detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…` });
+      await streamToFile(url, destGguf, {
+        onPercent: (percent, done, total) =>
+          report({
+            stage: "downloading",
+            percent,
+            detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…`,
+            ...(total > 0 ? { bytes: { done, total } } : {}),
+          }),
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    }
   }
   report({ stage: "starting_engine", percent: 100, detail: "Starting local model server…" });
   let started = await startManagedLlamaServer(options.signal);

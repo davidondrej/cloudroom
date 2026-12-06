@@ -321,4 +321,79 @@ describe("BrowsePluginsTab", () => {
       "",
     );
   });
+
+  it("ranks Cloudroom and built-ins at the top during search and folds third-party on strong matches", async () => {
+    const repoSync: PluginCatalogSearchEntry = {
+      ...MEMORY_ENTRY,
+      entryId: "repo-sync",
+      pluginId: "repo-sync",
+      displayName: "RepoSync",
+      description: "Sync repositories.",
+      categoryId: "cloud-and-remote",
+      category: "Cloud & Remote",
+    };
+    const builtInGpu: PluginCatalogSearchEntry = {
+      ...MEMORY_ENTRY,
+      entryId: "gpu",
+      pluginId: "gpu",
+      displayName: "GPU",
+      description: "Rent GPU boxes for repo training.",
+      installed: true,
+    };
+    const bbReports: PluginCatalogSearchEntry = {
+      ...MEMORY_ENTRY,
+      entryId: "notify-feed",
+      pluginId: "notify-feed",
+      displayName: "Notify Feed",
+      description: "Daily reports for agents.",
+      marketplace: "bb-community",
+      marketplaceDisplayName: "BB Community",
+      publisherLabel: "BB Community",
+      official: false,
+    };
+    const bbOnly: PluginCatalogSearchEntry = {
+      ...bbReports,
+      entryId: "zebra-widget",
+      pluginId: "zebra-widget",
+      displayName: "Zebra Widget",
+      description: "Unique third-party widget.",
+    };
+    renderBrowse({
+      data: {
+        entries: [bbReports, bbOnly, repoSync, builtInGpu],
+        collections: [],
+      },
+      plugins: [
+        makeInstalledPlugin({
+          id: "gpu",
+          name: "GPU",
+          alwaysEnabled: true,
+          provenance: "builtin",
+        }),
+      ],
+    });
+
+    await screen.findByRole("button", { name: "Open RepoSync details" });
+
+    // Strong Cloudroom match: RepoSync + built-in GPU on top, third-party folded shut.
+    const input = screen.getByRole("textbox", { name: "Search plugins" });
+    fireEvent.change(input, { target: { value: "repo" } });
+    expect(
+      screen
+        .getAllByRole("button", { name: /^Open .* details$/u })
+        .map((button) => button.textContent),
+    ).toEqual(["RepoSync", "GPU"]);
+    expect(screen.getByText("Built in")).toBeTruthy();
+    expect(screen.queryByText("Built into Cloudroom")).toBeNull();
+    const fold = screen.getByRole("button", {
+      name: /^Third-party compatible/u,
+    });
+    expect(fold.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(fold);
+    expect(screen.getByText("Notify Feed")).toBeTruthy();
+
+    // Third-party-only match auto-expands Third-party compatible.
+    fireEvent.change(input, { target: { value: "zebra" } });
+    expect(screen.getByText("Zebra Widget")).toBeTruthy();
+  });
 });

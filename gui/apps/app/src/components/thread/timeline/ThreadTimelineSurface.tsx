@@ -269,6 +269,8 @@ export function ThreadTimelineSurface({
           </MessageEditBlockedContext.Provider>
         ) : null}
         {isThreadTimelinePending || timelineError ? null : trailingContent}
+        {/* Plugins draw one quiet line under the last message here (the Director's "can handle this"). */}
+        <div className="contents" data-thread-timeline-end-slot={threadId} />
         {hostConnectionNotice ? (
           <TimelineStatusIndicator
             label={hostConnectionNotice.label}

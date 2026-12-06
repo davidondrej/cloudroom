@@ -381,6 +381,29 @@ def patch(pkg):
     cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
     time.sleep(_rng.uniform(0.035, 0.065))
     cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=clicks)''')], "Cloudroom (click approach)")
+    # #3763: no helper for a native <select>, so agents clicked it open; in a background Mac browser that menu stalled
+    # mouse input. select_option chooses through the DOM and never opens the menu.
+    anchor = '\n_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}\n'
+    swap(helpers, [(anchor, '''
+def select_option(target, value):
+    """Choose a <select> option by value, else by its visible text, and fire input and change as a user's choice does,
+    without opening the native menu: in a background Mac browser it ignored keys and stalled mouse input (#3763).
+    target is a CSS selector or a backendNodeId, as in upload_file. A multiple select adds the option."""
+    if isinstance(target, str):
+        nid = cdp("DOM.querySelector", nodeId=cdp("DOM.getDocument")["root"]["nodeId"], selector=target)["nodeId"]
+        if not nid: raise RuntimeError(f"no element for {target}")
+        node = {"nodeId": nid}
+    else:
+        node = {"backendNodeId": target}
+    fn = ("function(v){if(this.localName!=='select')return 'not a <select>: '+this.nodeName;if(this.matches(':disabled'))return 'the <select> is disabled';"
+          "const all=[...this.options],ok=all.filter(o=>!o.matches(':disabled')),o=ok.find(o=>o.value===v)||ok.find(o=>o.label.trim()===v.trim());"
+          "if(!o)return 'no enabled option has value or text '+JSON.stringify(v)+'; options (value = text): '+JSON.stringify(all.slice(0,30).map(o=>o.value+' = '+o.label));"
+          "if(!o.selected){o.selected=true;this.dispatchEvent(new Event('input',{bubbles:true,composed:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}}")
+    err = _runtime_value(cdp("Runtime.callFunctionOn", objectId=cdp("DOM.resolveNode", **node)["object"]["objectId"],
+                             functionDeclaration=fn, arguments=[{"value": str(value)}], returnByValue=True), fn)
+    if err: raise RuntimeError(f"select_option: {err}")
+
+''' + anchor)], "def select_option(")
     admin = pkg / "admin.py"
     # #1115: add a fixed hint for known daemon startup failures.
     early = '\n        raise RuntimeError(msg or f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}")\n'

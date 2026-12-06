@@ -5,6 +5,7 @@ import {
   filterPluginRows,
   groupPluginRows,
   pluginListRows,
+  searchPluginRows,
 } from "./plugin-browse-discovery";
 
 function entry(
@@ -92,5 +93,72 @@ describe("plugin list rows", () => {
     ]);
     expect(ids(filterPluginRows(rows, "updates", ""))).toEqual(["github"]);
     expect(ids(filterPluginRows(rows, "all", "THEMES"))).toEqual(["theme"]);
+  });
+
+  it("ranks Cloudroom and camelCase name matches above third-party description matches", () => {
+    const repoSync = entry("repo-sync", {
+      displayName: "RepoSync",
+      description: "Keep repositories in sync across machines.",
+      categoryId: "cloud-and-remote",
+      category: "Cloud & Remote",
+    });
+    const cloudroomCommunity = entry("repo-watch", {
+      displayName: "Repo Watch",
+      description: "Watch repository changes.",
+      marketplace: "bb-community",
+      marketplaceDisplayName: "Cloudroom Community",
+      publisherLabel: "Cloudroom Community",
+      official: false,
+    });
+    const bbNameMatch = entry("mono-repo", {
+      displayName: "MonoRepo",
+      description: "Monorepo helpers.",
+      marketplace: "bb-community",
+      marketplaceDisplayName: "BB Community",
+      publisherLabel: "BB Community",
+      official: false,
+    });
+    const bbReportsMatch = entry("notify-feed", {
+      displayName: "Notify Feed",
+      description: "Daily reports for agent runs.",
+      marketplace: "bb-community",
+      marketplaceDisplayName: "BB Community",
+      publisherLabel: "BB Community",
+      official: false,
+    });
+    const bbMidWord = entry("prepopulate", {
+      displayName: "Prepopulate",
+      description: "Prepopulate prompts automatically.",
+      marketplace: "bb-community",
+      marketplaceDisplayName: "BB Community",
+      publisherLabel: "BB Community",
+      official: false,
+    });
+    const searchRows = pluginListRows(
+      [bbMidWord, bbReportsMatch, bbNameMatch, cloudroomCommunity, repoSync],
+      [],
+    );
+
+    const byRepo = searchPluginRows(searchRows, "all", "repo");
+    expect(byRepo.hasStrongCloudroomMatch).toBe(true);
+    expect(byRepo.cloudroom.map((row) => row.pluginId)).toEqual([
+      "repo-sync",
+      "repo-watch",
+    ]);
+    expect(byRepo.thirdParty.map((row) => row.pluginId)).toEqual([
+      "mono-repo",
+      "notify-feed",
+    ]);
+
+    expect(
+      searchPluginRows(searchRows, "all", "repo sync").cloudroom.map(
+        (row) => row.pluginId,
+      ),
+    ).toEqual(["repo-sync"]);
+    expect(
+      searchPluginRows(searchRows, "all", "reposync").cloudroom.map(
+        (row) => row.pluginId,
+      ),
+    ).toEqual(["repo-sync"]);
   });
 });

@@ -73,7 +73,13 @@ const SECRET_FILES = ["**/.env*", "**/*.pem", "**/*.key", "**/*.p12", "**/*.pfx"
 /** One-shot structured inference through the signed-in `claude` CLI. */
 export function completeClaudeInference(
   input: ExperimentalAiInferenceCompleteInput,
+  signal?: AbortSignal,
 ): Promise<ExperimentalAiInferenceCompleteOutput> {
+  if (signal?.aborted) {
+    return Promise.resolve(
+      failure("request_failed", "Claude Code request was cancelled."),
+    );
+  }
   return new Promise((resolve) => {
     // `input.env` is the login the user's Claude threads run on; without it, this is the machine's own login.
     const env = withoutBlankAccountEnv({
@@ -132,24 +138,40 @@ export function completeClaudeInference(
     );
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const finish = (outcome: ExperimentalAiInferenceCompleteOutput) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const onAbort = () => {
+      clearTimeout(timer);
+      void experimental_killPortableProcess(child, "SIGKILL");
+      finish(failure("request_failed", "Claude Code request was cancelled."));
+    };
     const timer = setTimeout(() => {
       // On Windows this ends the whole tree, not just an npm shim's wrapper.
       void experimental_killPortableProcess(child, "SIGKILL");
-      resolve(
+      finish(
         failure(
           "timeout",
           `Claude Code did not answer within ${input.timeoutMs}ms.`,
         ),
       );
     }, input.timeoutMs);
+    timer.unref();
+    signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       stdout += chunk;
-      // The result line is the answer. Claude Code takes about 0.75 s more to exit, so answer now.
-      // Later resolve calls do nothing, and the timer still kills a process that never exits.
-      if (stdout.includes('"type":"result"')) {
+      // The result line is the answer. Claude Code takes ~0.75 s more to exit, so answer and end it now.
+      if (!settled && stdout.includes('"type":"result"')) {
         const result = parseResult(stdout, input.model);
-        if (result.ok) resolve(result);
+        if (result.ok) {
+          finish(result);
+          void experimental_killPortableProcess(child, "SIGTERM");
+        }
       }
     });
     child.stderr.setEncoding("utf8");
@@ -158,7 +180,7 @@ export function completeClaudeInference(
     });
     child.once("error", (error) => {
       clearTimeout(timer);
-      resolve(
+      finish(
         failure(
           "request_failed",
           `Could not run Claude Code: ${error.message}`,
@@ -179,7 +201,7 @@ export function completeClaudeInference(
                   : `Claude Code exited with code ${code}.`),
             )
           : result;
-      resolve(
+      finish(
         outcome.ok
           ? outcome
           : {

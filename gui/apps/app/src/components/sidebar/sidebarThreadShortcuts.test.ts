@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import {
+  flashSidebarSearchResult,
   getSidebarThreadNavigationTargets,
   getSidebarThreadShortcutTargets,
   revealSidebarThread,
@@ -279,5 +281,74 @@ describe("sidebar thread shortcuts", () => {
       cancelPending();
       expect(cancelSpy).toHaveBeenCalledWith(42);
     });
+  });
+});
+
+describe("flashSidebarSearchResult", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+  });
+
+  function animationEvent(type: string, animationName: string): Event {
+    const event = new Event(type, { bubbles: true });
+    Object.defineProperty(event, "animationName", { value: animationName });
+    return event;
+  }
+
+  it("flashes the open thread's row and clears it when the sweep ends", () => {
+    const row = document.createElement("div");
+    row.className = "group/thread-row";
+    const link = document.createElement("a");
+    link.setAttribute("data-sidebar-thread-shortcut-target", "");
+    link.dataset.sidebarThreadId = "thr_a";
+    link.setAttribute("aria-current", "page");
+    row.append(link);
+    document.body.append(row);
+
+    flashSidebarSearchResult({ threadId: "thr_a" });
+    expect(row.hasAttribute("data-sidebar-search-flash")).toBe(true);
+
+    row.dispatchEvent(animationEvent("animationend", "other-animation"));
+    expect(row.hasAttribute("data-sidebar-search-flash")).toBe(true);
+
+    row.dispatchEvent(animationEvent("animationcancel", "sidebar-search-flash"));
+    expect(row.hasAttribute("data-sidebar-search-flash")).toBe(false);
+  });
+
+  it("waits until the thread row is the open thread", () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    const row = document.createElement("div");
+    row.className = "group/thread-row";
+    const link = document.createElement("a");
+    link.setAttribute("data-sidebar-thread-shortcut-target", "");
+    link.dataset.sidebarThreadId = "thr_a";
+    row.append(link);
+    document.body.append(row);
+
+    flashSidebarSearchResult({ threadId: "thr_a" });
+    expect(row.hasAttribute("data-sidebar-search-flash")).toBe(false);
+
+    link.setAttribute("aria-current", "page");
+    frames.shift()?.(0);
+    expect(row.hasAttribute("data-sidebar-search-flash")).toBe(true);
+  });
+
+  it("flashes Personal's threads section itself", () => {
+    const section = document.createElement("div");
+    section.setAttribute("data-sidebar-section-id", "threads");
+    section.setAttribute("data-sidebar-sticky-group", "");
+    const inner = document.createElement("div");
+    inner.setAttribute("data-sidebar-sticky-group", "");
+    section.append(inner);
+    document.body.append(section);
+
+    flashSidebarSearchResult({ projectId: PERSONAL_PROJECT_ID });
+    expect(section.hasAttribute("data-sidebar-search-flash")).toBe(true);
+    expect(inner.hasAttribute("data-sidebar-search-flash")).toBe(false);
   });
 });

@@ -38,6 +38,21 @@ const BUILT_IN_PROVIDER_COMMANDS: ProviderCommand[] = [
   },
 ];
 
+// A harness's own commands, one at a time (docs/scopes/skills.md). The text goes to the harness as typed.
+const HARNESS_COMMANDS: Readonly<Record<string, readonly ProviderCommand[]>> = {
+  // agy 1.5.5+ (Cloudroom's minimum) runs `/swarm <task>` over ACP. `/swarm board` is terminal-only, so no hint.
+  "acp-antigravity": [
+    {
+      name: "swarm",
+      source: "command",
+      origin: "builtin",
+      description: "Run a team of agents on one task (quota heavy)",
+      argumentHint: "<task>",
+      harness: "acp-antigravity",
+    },
+  ],
+};
+
 function providerComposerHasSkillsAction(
   composerActions: readonly { kind: string }[],
 ): boolean {
@@ -113,6 +128,8 @@ interface BuildCommandListResponseArgs {
   skillCatalog: readonly ResolvedSkillCatalogEntry[];
   /** A Cloud thread's sandbox skills: they replace every same-named skill, the agent runs those (#2629). */
   sandboxCommands?: readonly HostProviderCommand[];
+  /** Adds this harness's own commands. */
+  providerId?: string;
 }
 
 export function buildCommandListResponse(
@@ -120,30 +137,32 @@ export function buildCommandListResponse(
 ): CommandListResponse {
   const sandbox = args.sandboxCommands ?? [];
   const inSandbox = new Set(sandbox.map((command) => command.name));
+  const listed = dedupeBySourceAndName([
+    ...BUILT_IN_PROVIDER_COMMANDS.filter(
+      (command) =>
+        (command.name !== "compact" || args.includeBuiltinCompact) &&
+        (command.name !== "teleport" || args.includeBuiltinTeleport === true) &&
+        (command.name !== "context" || args.includeBuiltinContext === true),
+    ),
+    ...sandbox.map(toProviderCommand),
+    ...args.skillCatalog
+      .map(toSkillCommand)
+      .filter((command) => !inSandbox.has(command.name)),
+    ...args.commands
+      .filter(
+        (command) => command.source !== "skill" || !inSandbox.has(command.name),
+      )
+      .map(toProviderCommand),
+  ]);
+  // Every skill, command and built-in keeps its name: a harness command never replaces one.
+  const taken = new Set(listed.map((command) => command.name));
+  const harness = (HARNESS_COMMANDS[args.providerId ?? ""] ?? []).filter(
+    (command) => !taken.has(command.name),
+  );
   return {
-    commands: dedupeBySourceAndName([
-      ...BUILT_IN_PROVIDER_COMMANDS.filter(
-        (command) =>
-          (command.name !== "compact" || args.includeBuiltinCompact) &&
-          (command.name !== "teleport" ||
-            args.includeBuiltinTeleport === true) &&
-          (command.name !== "context" || args.includeBuiltinContext === true),
-      ),
-      ...sandbox.map(toProviderCommand),
-      ...args.skillCatalog
-        .map(toSkillCommand)
-        .filter((command) => !inSandbox.has(command.name)),
-      ...args.commands
-        .filter(
-          (command) =>
-            command.source !== "skill" || !inSandbox.has(command.name),
-        )
-        .map(toProviderCommand),
-    ])
-      .sort(compareCommands)
-      .map((command) => {
-        const usage = args.commandUsage?.get(command.name);
-        return usage ? { ...command, usage } : command;
-      }),
+    commands: [...listed, ...harness].sort(compareCommands).map((command) => {
+      const usage = args.commandUsage?.get(command.name);
+      return usage ? { ...command, usage } : command;
+    }),
   };
 }

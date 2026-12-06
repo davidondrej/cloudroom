@@ -562,6 +562,7 @@ describe("room-cli thread show command output", () => {
       "v1.environments.:id.$get": environmentGet,
       "v1.environments.:id.pull-request.$get": pullRequestGet,
       "v1.threads.:id.$get": get,
+      "v1.threads.:id.default-execution-options.$get": vi.fn(async () => null),
       "v1.threads.:id.timeline.$get": timelineGet,
     });
 
@@ -674,6 +675,8 @@ describe("room-cli thread show command output", () => {
       ).toEqual({
         thread,
         execution: null,
+        // A failed lookup says why instead of passing for a thread with no model (#3764).
+        executionError: expect.stringContaining("timeout"),
         environment: null,
         pendingTodos: null,
       });
@@ -693,6 +696,13 @@ describe("room-cli thread show command output", () => {
     const timelineGet = fixtures.makeEmptyTimelineGetMock();
     stubServerApi({
       "v1.threads.:id.$get": get,
+      "v1.threads.:id.default-execution-options.$get": vi.fn(async () => ({
+        model: "gpt-5",
+        permissionMode: "accept-edits",
+        reasoningLevel: "high",
+        serviceTier: "fast",
+        source: "client/turn/requested",
+      })),
       "v1.threads.:id.timeline.$get": timelineGet,
     });
 
@@ -705,7 +715,13 @@ describe("room-cli thread show command output", () => {
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
     ).toEqual({
       thread,
-      execution: null,
+      // The permission mode a parent or machine limit may have lowered (#3764).
+      execution: {
+        model: "gpt-5",
+        reasoningLevel: "high",
+        permissionMode: "accept-edits",
+        serviceTier: "fast",
+      },
       environment: null,
       pendingTodos: null,
     });

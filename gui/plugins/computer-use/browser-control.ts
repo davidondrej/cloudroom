@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import type { BrowserControlStatus } from "./contract.js";
 import {
   detectWindowsDefaultBrowser,
+  findWindowsBrowserExe,
   matchWindowsBundleId,
   openWindowsBrowserInspectPage,
   windowsProfilePath,
@@ -145,6 +146,7 @@ export interface BrowserControlDeps {
   readFile?: (path: string) => Promise<string>;
   readdir?: (path: string) => Promise<string[]>;
   accessReadable?: (path: string) => Promise<void>;
+  env?: NodeJS.ProcessEnv;
 }
 
 function isPermError(error: unknown): boolean {
@@ -295,12 +297,20 @@ async function probeCdpHttpPort(port: number): Promise<boolean> {
   }
 }
 
+// On Windows a fallback must be installed: an uninstall's leftover profile folder never beats installed Edge, and an
+// installed browser never opened yet (no profile folder) still counts, after any installed one with a profile (#3736).
 async function findFallbackChromiumBrowser(
   platform: NodeJS.Platform,
   home: string,
   readDir: (path: string) => Promise<string[]>,
+  installedOnWindows: (browser: KnownBrowser) => Promise<boolean>,
 ): Promise<KnownBrowser | null> {
+  let unopened: KnownBrowser | null = null;
   for (const browser of KNOWN_BROWSERS) {
+    if (platform === "win32") {
+      if (!(await installedOnWindows(browser))) continue;
+      unopened ??= browser;
+    }
     for (const dir of profilePathsFor(browser, platform, home)) {
       try {
         await readDir(dir);
@@ -311,7 +321,7 @@ async function findFallbackChromiumBrowser(
       }
     }
   }
-  return null;
+  return unopened;
 }
 
 export async function inspectBrowserControl(
@@ -359,7 +369,16 @@ export async function inspectBrowserControl(
   let isDefault = browser !== null;
 
   if (!browser) {
-    browser = await findFallbackChromiumBrowser(platform, home, readDir);
+    // EPERM/EACCES proves the executable exists, as for profile folders.
+    const exists = (path: string) =>
+      checkReadable(path).then(() => true, isPermError);
+    browser = await findFallbackChromiumBrowser(
+      platform,
+      home,
+      readDir,
+      async (b) =>
+        (await findWindowsBrowserExe(b.bundleId, deps.env, exists)) !== null,
+    );
     isDefault = false;
   }
 

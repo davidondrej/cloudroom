@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useState } from "react";
 import {
   Dialog,
   DialogContent,
@@ -28,20 +28,17 @@ export function ProviderCliInstallLogDialog({
   state,
   onClose,
 }: ProviderCliInstallLogDialogProps) {
-  const renderedStateRef = useRef<ProviderCliInstallLogDialogState | null>(
-    state,
-  );
-  const isOpen = state !== null;
-
-  if (state !== null) {
-    renderedStateRef.current = state;
+  const [retainedState, setRetainedState] =
+    useState<ProviderCliInstallLogDialogState | null>(state);
+  if (state !== null && state !== retainedState) {
+    setRetainedState(state);
   }
 
-  const currentState = state ?? renderedStateRef.current;
+  const currentState = state ?? retainedState;
 
   return (
     <Dialog
-      open={isOpen}
+      open={state !== null}
       onOpenChange={(nextOpen) => {
         if (!nextOpen) {
           onClose();

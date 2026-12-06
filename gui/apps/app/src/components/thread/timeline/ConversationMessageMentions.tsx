@@ -8,7 +8,9 @@ import {
 } from "@/lib/route-paths";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
+  isHarnessCommand,
   isSkillMention,
+  PROMPT_HARNESS_COMMAND_CLASS,
   PROMPT_MENTION_PILL_CLASS,
   PROMPT_SKILL_MENTION_CLASS,
   promptMentionTooltipLabel,
@@ -114,6 +116,17 @@ export function PromptMentionPill({
     serializedText,
   });
   const isSkill = isSkillMention(resource);
+  if (isHarnessCommand(resource)) {
+    return (
+      <span
+        className={PROMPT_HARNESS_COMMAND_CLASS}
+        {...clipboardAttributes}
+        title={title}
+      >
+        /{resource.label}
+      </span>
+    );
+  }
   const iconClassName = "size-3.5 shrink-0 self-center text-muted-foreground";
   const labelNode = isSkill ? (
     `/${resource.label}`

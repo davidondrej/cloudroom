@@ -45,11 +45,15 @@ describe("local model download speed", () => {
     expect(downloadSpeed([], 5_000)).toEqual({ bytesPerSecond: null, secondsLeft: null });
   });
 
-  it("slows down when a download stalls", () => {
-    const samples = steady(10, 100 * MB, 2_700 * MB);
+  it("shows no speed during a stall, and the real speed once it resumes", () => {
+    const total = 2_700 * MB;
+    const samples = steady(10, 100 * MB, total);
 
-    const stalled = downloadSpeed(samples, 60_000);
-    expect(stalled.bytesPerSecond).toBeLessThan(10 * MB);
+    expect(downloadSpeed(samples, 15_000)).toEqual({ bytesPerSecond: null, secondsLeft: null });
+
+    recordDownloadSample(samples, { at: 60_000, done: 1_000 * MB, total });
+    recordDownloadSample(samples, { at: 61_000, done: 1_100 * MB, total });
+    expect(downloadSpeed(samples, 61_000).bytesPerSecond).toBe(100 * MB);
   });
 
   it("starts over when the next file begins", () => {

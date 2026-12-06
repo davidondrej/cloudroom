@@ -162,10 +162,22 @@ export function usePromptVoice(
     [promptBoxRef],
   );
 
+  const recordingMeta = useMemo(
+    () =>
+      target
+        ? {
+            draftScope: target.draftScope,
+            ...(target.label ? { label: target.label } : {}),
+          }
+        : undefined,
+    [target],
+  );
+
   const voiceInput = useVoiceInput({
     onTranscript,
     onTranscribe: transcribeAfterCompletionTransition,
     getPromptContext,
+    recordingMeta,
   });
 
   // The composer stays mounted when the user opens another thread. Hand the old recording off so

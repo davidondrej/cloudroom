@@ -1,4 +1,3 @@
-import type { RefObject } from "react";
 import { RenameDialog, RenameDialogContent } from "./RenameDialog";
 
 export const THREAD_RENAME_DIALOG_SHELL_CLASS =
@@ -32,17 +31,14 @@ export function ThreadRenameDialog({
       onOpenChange={onOpenChange}
       shellClassName={THREAD_RENAME_DIALOG_SHELL_CLASS}
     >
-      {(inputRef) =>
-        target ? (
-          <ThreadRenameDialogContent
-            key={target.id}
-            target={target}
-            pending={pending}
-            onRename={onRename}
-            inputRef={inputRef}
-          />
-        ) : null
-      }
+      {target ? (
+        <ThreadRenameDialogContent
+          key={target.id}
+          target={target}
+          pending={pending}
+          onRename={onRename}
+        />
+      ) : null}
     </RenameDialog>
   );
 }
@@ -51,14 +47,12 @@ interface ThreadRenameDialogContentProps {
   target: ThreadRenameDialogTarget;
   pending: boolean;
   onRename: (threadId: string, payload: ThreadRenameDialogPayload) => void;
-  inputRef: RefObject<HTMLInputElement | null>;
 }
 
 export function ThreadRenameDialogContent({
   target,
   pending,
   onRename,
-  inputRef,
 }: ThreadRenameDialogContentProps) {
   return (
     <RenameDialogContent
@@ -68,7 +62,6 @@ export function ThreadRenameDialogContent({
       autoCapitalize="sentences"
       compact
       onRename={(title) => onRename(target.id, { title })}
-      inputRef={inputRef}
     />
   );
 }

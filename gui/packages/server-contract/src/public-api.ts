@@ -8,6 +8,8 @@ import {
   systemUsageAnalyticsQuerySchema,
   type SystemUsageAnalyticsQuery,
   type SystemUsageAnalyticsResponse,
+  systemWorktreeStorageQuerySchema,
+  type SystemWorktreeStorageQuery,
   type SystemWorktreeStorageResponse,
 } from "./api/system.js";
 import {
@@ -1831,7 +1833,9 @@ export const publicApiRoutes = {
     worktreeStorage: defineRoute({
       path: "/system/worktree-storage",
       method: "get",
-      request: noRequest(),
+      request: optionalQueryRequest<EmptyInput, SystemWorktreeStorageQuery>(
+        systemWorktreeStorageQuerySchema,
+      ),
       response: jsonResponse<SystemWorktreeStorageResponse>(),
     }),
     executionOptions: defineRoute({

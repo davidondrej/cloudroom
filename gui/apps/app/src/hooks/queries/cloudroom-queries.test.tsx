@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { isCloudGithubLoginError } from "@cloudroom/domain";
 import { sdk } from "@/lib/sdk";
 import { isCloudGithubLoginMissing } from "@/components/thread/timeline/CloudLoginRow";
-import { clearCloudroomRequestId, cloudReasoningLevels, cloudroomStatusSchema, createCloudroomRequestId, useCloudroomThreadWorkspace } from "./cloudroom-queries";
+import { clearCloudroomRequestId, cloudReasoningLevels, cloudroomStatusSchema, createCloudroomRequestId, resolveCloudFollowUpReasoningOptions, useCloudroomThreadWorkspace } from "./cloudroom-queries";
 
 vi.mock("@/lib/sdk", () => ({ sdk: { cloudroom: { threadWorkspace: vi.fn() } } }));
 const clients: QueryClient[] = [];
@@ -27,6 +27,30 @@ it("uses the cloud model's reasoning levels rather than the local model catalog"
   expect(cloudReasoningLevels(status, "codex", "unknown")).toEqual([]);
   expect(cloudReasoningLevels(status, "pi", "openrouter/model")).toEqual(["none", "high"]);
   expect(cloudReasoningLevels(undefined, "codex", "sol")).toEqual([]);
+});
+
+it("keeps multiple reasoning levels for Codex, Claude Code, and Antigravity even when Cloud capabilities are missing or degraded", () => {
+  const local = [{ value: "low" as const }, { value: "medium" as const }, { value: "high" as const }, { value: "xhigh" as const }];
+  const base = { ready: true, projectId: null, repository: "/code/test", model: "gpt-6-astra", error: null };
+  const healthy = cloudroomStatusSchema.parse({ ...base, harnesses: [
+    { id: "codex", reasoning_levels: ["low", "medium", "high", "xhigh"], models: [{ model: "gpt-6-astra", reasoning_levels: ["low", "medium", "high", "xhigh"] }] },
+    { id: "claude-code", reasoning_levels: ["low", "medium", "high", "xhigh"], models: [{ model: "claude-opus-5-5", reasoning_levels: ["low", "medium", "high", "xhigh"] }] },
+    { id: "antigravity", prompt_reasoning: true, reasoning_levels: ["none", "low", "medium", "high", "xhigh", "max"], models: [{ model: "gemini-4-neon", reasoning_levels: ["low", "medium", "high", "xhigh"] }, { model: "gemini-pro-orchestrator", reasoning_levels: ["none"] }] },
+  ] });
+  const degraded = cloudroomStatusSchema.parse({ ...base, harnesses: [
+    { id: "codex", reasoning_levels: ["low", "medium", "high", "xhigh"], models: null },
+    { id: "claude-code", reasoning_levels: ["low", "medium", "high", "xhigh"], models: null },
+    { id: "antigravity", prompt_reasoning: true, reasoning_levels: ["none", "low", "medium", "high", "xhigh", "max"], models: null },
+  ] });
+  for (const [harness, model] of [["codex", "gpt-6-astra"], ["claude-code", "claude-opus-5-5"], ["acp-antigravity", "gemini-4-neon"]] as const) {
+    expect(resolveCloudFollowUpReasoningOptions({ status: healthy, harness, model, current: "xhigh", localOptions: local }).length).toBeGreaterThan(1);
+    expect(resolveCloudFollowUpReasoningOptions({ status: degraded, harness, model, current: "xhigh", localOptions: local }).map((o) => o.value)).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(resolveCloudFollowUpReasoningOptions({ status: degraded, harness, model, current: "xhigh" }).length).toBeGreaterThan(1);
+    expect(resolveCloudFollowUpReasoningOptions({ status: healthy, harness, model: `${model}-new`, current: "xhigh", localOptions: local }).length).toBeGreaterThan(1);
+    expect(resolveCloudFollowUpReasoningOptions({ status: undefined, harness, model, current: "xhigh", localOptions: local }).length).toBeGreaterThan(1);
+  }
+  // A genuine single-effort model still resolves to one level so the picker hides effort.
+  expect(resolveCloudFollowUpReasoningOptions({ status: healthy, harness: "acp-antigravity", model: "gemini-pro-orchestrator", current: "none", localOptions: local })).toEqual([{ value: "none", label: "None" }]);
 });
 
 it("reads an empty cloud folder and later Git metadata without preparing or copying it", async () => {

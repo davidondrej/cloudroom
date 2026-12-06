@@ -17,6 +17,14 @@ export const PROMPT_MENTION_PILL_CLASS = cn(
 export const PROMPT_SKILL_MENTION_CLASS =
   "prompt-skill-mention rounded-sm font-medium align-baseline";
 
+export const PROMPT_HARNESS_COMMAND_CLASS =
+  "prompt-harness-command rounded-sm font-medium align-baseline";
+
+/** A harness's own command (`/swarm`): teal text, apart from lime skills. */
+export function isHarnessCommand(resource: PromptMentionResource): boolean {
+  return resource.kind === "command" && Boolean(resource.harness);
+}
+
 export function isSkillMention(resource: PromptMentionResource): boolean {
   return resource.kind === "command" && resource.source === "skill";
 }

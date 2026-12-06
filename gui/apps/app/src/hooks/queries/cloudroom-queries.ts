@@ -12,6 +12,7 @@ import { sidebarNavigationQueryKey, threadReasoningSaveKey } from "@/hooks/queri
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { appToast } from "@/components/ui/app-toast";
 import { getMutationErrorMessage, showMutationErrorToast } from "@/lib/mutation-errors";
+import { reasoningLevelLabel } from "@/lib/reasoning-labels";
 
 export const cloudroomStatusSchema = z.object({
   ready: z.boolean(),
@@ -99,14 +100,60 @@ export function cloudUltraFastSupported(status: z.infer<typeof cloudroomStatusSc
   return profile?.service_tier === true && profile.models?.find((item) => item.model === model)?.service_tiers?.includes("ultrafast") === true;
 }
 
+// ACP harnesses whose Core runtime switches effort per turn even before `/api/v1/cloudroom` loads.
+const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-hermes-agent"]);
+
 export function cloudReasoningLevels(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined, model: string | undefined): string[] {
   const profile = cloudHarness(status, harness);
-  if (profile?.models === null) return [];
+  if (profile?.models === null) return harness === "acp-antigravity" ? (profile.reasoning_levels ?? []) : [];
   const remoteModel = harness === "pi" && model ? model.slice(model.indexOf("/") + 1) : model;
   if (!profile?.models || (harness === "acp-opencode" && remoteModel === "default")) return profile?.reasoning_levels ?? [];
   const levels = profile.models.find((item) => item.model === remoteModel)?.reasoning_levels;
+  if (levels) return levels;
+  if (harness === "acp-antigravity") return profile.reasoning_levels ?? [];
   // Claude runs exact models its catalog omits, such as claude-opus-5-5[1m]; core allows any VM level (ADR 0133).
-  return levels ?? (harness === "claude-code" && remoteModel ? [...new Set(profile.models.flatMap((item) => item.reasoning_levels))] : []);
+  return harness === "claude-code" && remoteModel ? [...new Set(profile.models.flatMap((item) => item.reasoning_levels))] : [];
+}
+
+/** Reasoning effort options for an existing Cloud thread; falls back to the local model catalog or harness levels when Cloud's model list is unavailable. */
+export function resolveCloudFollowUpReasoningOptions({
+  status,
+  harness,
+  model,
+  current,
+  sessionStarted = true,
+  localOptions = [],
+}: {
+  status: z.infer<typeof cloudroomStatusSchema> | undefined;
+  harness: string;
+  model: string | undefined;
+  current: ReasoningLevel;
+  sessionStarted?: boolean;
+  localOptions?: readonly { value: ReasoningLevel }[];
+}): { value: ReasoningLevel; label: string }[] {
+  const profile = cloudHarness(status, harness);
+  const fixed =
+    sessionStarted &&
+    harness.startsWith("acp-") &&
+    (profile ? !profile.prompt_reasoning : !CLOUD_PROMPT_REASONING_ACP.has(harness));
+  const remoteModel = harness === "pi" && model ? model.slice(model.indexOf("/") + 1) : model;
+  const exactModel = profile?.models?.find((item) => item.model === remoteModel)?.reasoning_levels;
+  const fallbackCloud = cloudReasoningLevels(status, harness, model);
+  const levels = fixed
+    ? [current]
+    : exactModel?.length
+      ? exactModel
+      : localOptions.length > 0
+        ? localOptions.map((option) => option.value)
+        : fallbackCloud.length > 0
+          ? fallbackCloud
+          : (profile?.reasoning_levels ?? []);
+  return [...new Set([current, ...levels])]
+    .flatMap((level) => {
+      const parsed = reasoningLevelSchema.safeParse(level);
+      return parsed.success ? [{ value: parsed.data, label: reasoningLevelLabel(parsed.data, undefined) }] : [];
+    })
+    .sort((a, b) => reasoningLevelSchema.options.indexOf(a.value) - reasoningLevelSchema.options.indexOf(b.value));
 }
 
 export function cloudOpenCodeCatalog(

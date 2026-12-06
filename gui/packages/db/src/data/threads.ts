@@ -28,6 +28,7 @@ import type {
   ThreadVisibility,
 } from "@cloudroom/domain";
 import {
+  DIRECTOR_PLUGIN_ID,
   evaluateThreadLifecycleEvent,
   threadSearchSourceKindSchema,
 } from "@cloudroom/domain";
@@ -309,6 +310,7 @@ export function createThread(
   const now = Date.now();
   const id = input.id ?? createThreadId();
   const originKind = input.originKind ?? null;
+  let kept = false;
   const thread = db.transaction(
     (tx) => {
       const pinSortKey = input.pinned
@@ -363,10 +365,27 @@ export function createThread(
           metadata: input.pluginMetadata.metadata,
         });
       }
+      // An open thread keeps a retiring environment: its removal time starts
+      // again once that thread is archived too (#3706).
+      kept =
+        createdThread.environmentId !== null &&
+        tx
+          .update(environments)
+          .set({ retireAt: null, updatedAt: now })
+          .where(
+            and(
+              eq(environments.id, createdThread.environmentId),
+              isNull(environments.teardownStatus),
+              isNotNull(environments.retireAt),
+            ),
+          )
+          .run().changes > 0;
       return createdThread;
     },
     { behavior: "immediate" },
   );
+  if (kept && thread.environmentId !== null)
+    notifier.notifyEnvironment(thread.environmentId, ["metadata-changed"]);
   notifier.notifyThread(id, ["thread-created"], {
     projectId: input.projectId,
   });
@@ -434,6 +453,7 @@ export interface ListThreadsOptions {
   limit?: number;
   offset?: number;
   includeHidden?: boolean;
+  includeMentionableHidden?: boolean;
 }
 
 type ThreadRow = typeof threads.$inferSelect;
@@ -697,6 +717,24 @@ export function statusTransitionNeedsAttention(args: StatusTransition): boolean 
   return args.currentStatus === "active" || args.currentStatus === "starting";
 }
 
+function buildThreadVisibilityFilter(options: {
+  includeHidden?: boolean;
+  includeMentionableHidden?: boolean;
+}) {
+  if (options.includeHidden === true) return undefined;
+  if (options.includeMentionableHidden === true) {
+    return or(
+      eq(threads.visibility, "visible"),
+      and(
+        eq(threads.visibility, "hidden"),
+        eq(threads.originPluginId, DIRECTOR_PLUGIN_ID),
+        isNull(threads.parentThreadId),
+      ),
+    );
+  }
+  return eq(threads.visibility, "visible");
+}
+
 function buildListThreadsFilters(options: ListThreadsOptions) {
   return [
     options.status ? eq(threads.status, options.status) : undefined,
@@ -716,7 +754,7 @@ function buildListThreadsFilters(options: ListThreadsOptions) {
     options.sectionId ? eq(threads.sectionId, options.sectionId) : undefined,
     options.unsectioned ? isNull(threads.sectionId) : undefined,
     nonDeletedThreads(),
-    options.includeHidden ? undefined : eq(threads.visibility, "visible"),
+    buildThreadVisibilityFilter(options),
     options.parentThreadId
       ? eq(threads.parentThreadId, options.parentThreadId)
       : undefined,
@@ -1246,6 +1284,8 @@ export interface CountThreadsOptions {
   archivedOnly?: boolean;
   /** Hidden rows are excluded unless this is true. */
   includeHidden?: boolean;
+  /** Also count mentionable hidden root threads (past Director chats) alongside visible ones. */
+  includeMentionableHidden?: boolean;
   /** Only threads created at or after this time (ms since epoch). */
   createdAfter?: number;
 }
@@ -1283,9 +1323,7 @@ export function countThreads(
       : options.includeArchived === true
         ? undefined
         : isNull(threads.archivedAt),
-    options.includeHidden === true
-      ? undefined
-      : eq(threads.visibility, "visible"),
+    buildThreadVisibilityFilter(options),
     options.status !== undefined
       ? eq(threads.status, options.status)
       : undefined,

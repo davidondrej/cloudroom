@@ -830,6 +830,45 @@ describe("bridge", () => {
     }
   });
 
+  it("asks Claude Code before 2.1.304 for no context usage: it would hold back hook answers (#3718)", async () => {
+    const bridge = createBridgeJsonRpcTestHarness(handleLine);
+    const queries: ControlledClaudeQuery[] = [];
+    queryMock.mockImplementation(() => {
+      const query = createControlledClaudeQuery();
+      queries.push(query);
+      return query;
+    });
+    const threadId = "thread-old-claude-context";
+    try {
+      await startBridgeThread({ bridge, threadId });
+      bridge.sendRequest(
+        3,
+        "turn/start",
+        canonicalTurnParams({
+          threadId,
+          input: [{ type: "text", text: "hi" }],
+        }),
+      );
+      await readNextPrompt(getLatestQueryCall());
+      await bridge.waitForResponse(3);
+      queries[0].emit({
+        type: "system",
+        subtype: "init",
+        claude_code_version: "2.1.303",
+        session_id: threadId,
+      } as unknown as SDKMessage);
+      queries[0].emit(createSuccessfulResultMessage(threadId));
+      // The same result starts the MCP check right after the capture would.
+      await vi.waitFor(() =>
+        expect(queries[0].mcpServerStatus).toHaveBeenCalled(),
+      );
+      expect(queries[0].getContextUsage).not.toHaveBeenCalled();
+    } finally {
+      await stopBridgeThread({ bridge, queries, threadId });
+      bridge.restore();
+    }
+  });
+
   it("sends a running tool's progress as an empty delta batch, never a subagent retry (#3600)", async () => {
     const bridge = createBridgeJsonRpcTestHarness(handleLine);
     const queries: ControlledClaudeQuery[] = [];

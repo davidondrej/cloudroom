@@ -696,6 +696,17 @@ describe("buildCodexConfig", () => {
     expect(JSON.stringify(config)).not.toContain("tools.web_search");
   });
 
+  it("turns off the Codex app's browser and computer-use plugins", () => {
+    expect(configFor(FULL_OPTIONS)).toMatchObject({
+      "plugins.browser@openai-bundled.enabled": false,
+      "plugins.chrome@openai-bundled.enabled": false,
+      "plugins.chrome-dev@openai-bundled.enabled": false,
+      "plugins.chrome-internal@openai-bundled.enabled": false,
+      "plugins.computer-use@openai-bundled.enabled": false,
+      "plugins.unified-computer-use@openai-bundled.enabled": false,
+    });
+  });
+
   it("disables Codex memory recall and generation", () => {
     expect(configFor({ ...FULL_OPTIONS, memoryEnabled: false })).toMatchObject({
       "memories.generate_memories": false,

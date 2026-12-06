@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAtomValue } from "jotai";
 import { Link } from "react-router";
+import { isMentionableHiddenThread } from "@cloudroom/domain";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   ThreadUnarchiveButton,
@@ -11,6 +12,55 @@ import { useArchivedThreads } from "@/hooks/queries/thread-queries";
 import { getThreadRoutePath } from "@/lib/route-paths";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { showSidebarArchivedAtom } from "./sidebarCollapsedAtoms";
+
+const DEFAULT_DIRECTOR_ICON_INK =
+  "color-mix(in oklab, #a78bfa 65%, var(--foreground))";
+
+/** Small Director icon for archived Director rows. The Director plugin overrides it when the user customizes icon or color. */
+export function ArchivedDirectorIcon() {
+  return (
+    <span
+      data-archived-director-icon=""
+      className="flex shrink-0 items-center"
+      style={{ color: DEFAULT_DIRECTOR_ICON_INK }}
+      aria-hidden="true"
+    >
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width={14}
+        height={14}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.5}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        className="shrink-0"
+      >
+        <path d="M12 2.5L13.23 5.8L16.76 5.95L14 8.15L14.94 11.55L12 9.6L9.06 11.55L10 8.15L7.24 5.95L10.77 5.8Z" />
+        <path d="m5 14.5 7 3.25 7-3.25" />
+        <path d="m5 18.25 7 3.25 7-3.25" />
+      </svg>
+    </span>
+  );
+}
+
+/** Local archive date and time for past Director chats, matching Director Logs ("Dec 5, 18:29"). */
+export function formatArchivedDirectorDateTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  const now = new Date();
+  const day = date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+  const time = date.toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  return `${day}, ${time}`;
+}
 
 function age(timestamp: number): string {
   const minutes = Math.max(1, Math.floor((Date.now() - timestamp) / 60_000));
@@ -113,35 +163,64 @@ export function SidebarArchived({
           onScroll={() => loadMore(true)}
           className="absolute inset-x-0 top-1.5 bottom-0 overflow-y-auto overscroll-contain pb-5"
         >
-          {threads.map((thread) => (
-            <div
-              key={thread.id}
-              className="room-sidebar-hover-actions-row relative flex h-[var(--room-sidebar-row-height)] w-full items-center gap-2 rounded-md pr-1 pl-2 text-sm text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground max-md:pointer-coarse:h-[var(--room-sidebar-row-height-coarse)]"
-            >
-              <Link
-                to={getThreadRoutePath({
-                  projectId: thread.projectId,
-                  threadId: thread.id,
-                })}
-                onClick={onNavigate}
-                aria-label={getThreadDisplayTitle(thread)}
-                className="absolute inset-0 rounded-md outline-none ring-sidebar-ring ring-inset focus-visible:ring-2"
-              />
-              <span className="min-w-0 flex-1 truncate">
-                {getThreadDisplayTitle(thread)}
-              </span>
-              {/* Hover swaps the age for Restore in place, so the row never changes size. Phones show both. */}
-              <span className="room-sidebar-hover-actions-fade min-w-7 shrink-0 text-right text-xs tabular-nums text-subtle-foreground max-md:pointer-coarse:mr-7">
-                {age(thread.archivedAt ?? 0)}
-              </span>
-              <span
-                data-sidebar-hover-actions-mobile="always"
-                className="room-sidebar-hover-actions absolute right-1"
+          {threads.map((thread) => {
+            const isDirector = isMentionableHiddenThread(thread);
+            const title = getThreadDisplayTitle(thread);
+            const archivedStamp =
+              isDirector && thread.archivedAt !== null
+                ? formatArchivedDirectorDateTime(thread.archivedAt)
+                : null;
+            return (
+              <div
+                key={thread.id}
+                className={cn(
+                  "relative flex h-[var(--room-sidebar-row-height)] w-full items-center gap-2 rounded-md pr-1 pl-2 text-sm text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground max-md:pointer-coarse:h-[var(--room-sidebar-row-height-coarse)]",
+                  !isDirector && "room-sidebar-hover-actions-row",
+                )}
               >
-                <ThreadUnarchiveButton onUnarchive={() => restore(thread)} />
-              </span>
-            </div>
-          ))}
+                <Link
+                  to={getThreadRoutePath({
+                    projectId: thread.projectId,
+                    threadId: thread.id,
+                  })}
+                  onClick={onNavigate}
+                  aria-label={archivedStamp ? `${title}, ${archivedStamp}` : title}
+                  className="absolute inset-0 rounded-md outline-none ring-sidebar-ring ring-inset focus-visible:ring-2"
+                />
+                {isDirector ? (
+                  <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <ArchivedDirectorIcon />
+                    <span className="shrink-0 truncate">{title}</span>
+                    {archivedStamp ? (
+                      <span className="min-w-0 truncate text-xs tabular-nums text-subtle-foreground">
+                        {archivedStamp}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : (
+                  <span className="min-w-0 flex-1 truncate">{title}</span>
+                )}
+                {/* Hover swaps the age for Restore in place, so the row never changes size. Phones show both. Past Director chats stay read-only. */}
+                <span
+                  className={cn(
+                    "min-w-7 shrink-0 text-right text-xs tabular-nums text-subtle-foreground",
+                    !isDirector &&
+                      "room-sidebar-hover-actions-fade max-md:pointer-coarse:mr-7",
+                  )}
+                >
+                  {age(thread.archivedAt ?? 0)}
+                </span>
+                {isDirector ? null : (
+                  <span
+                    data-sidebar-hover-actions-mobile="always"
+                    className="room-sidebar-hover-actions absolute right-1"
+                  >
+                    <ThreadUnarchiveButton onUnarchive={() => restore(thread)} />
+                  </span>
+                )}
+              </div>
+            );
+          })}
           {threads.length === 0 && !archived.isPending ? (
             <p className="px-2 py-1 text-xs text-subtle-foreground">
               {archived.isError

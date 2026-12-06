@@ -31,6 +31,9 @@ import {
   type RefObject,
 } from "react";
 import { ComposerActionsSlot } from "@/components/plugin/PluginComposerActions";
+import {
+  useDismissedVoiceRecordings,
+} from "@/hooks/useVoiceInput";
 import { voiceUnsupportedMessage } from "@/hooks/voice-input-support";
 import { PROMPT_STACK_EDGE_CARET_BUTTON_WIDTH_CLASS } from "./banner/PromptStackCard";
 import type { AttachmentFailure, PromptVoiceConfig } from "./prompt-box-types";
@@ -338,6 +341,47 @@ export function PromptDropOverlay({
 }
 
 // --- Attachments that failed ------------------------------------------------
+
+export function PromptVoiceRecoveryBar() {
+  const { recordings, transcribe, download, discard } =
+    useDismissedVoiceRecordings();
+  if (recordings.length === 0) return null;
+  const latest = recordings[recordings.length - 1]!;
+  return (
+    <div
+      data-promptbox-voice-recovery=""
+      className="mx-3 mb-1 mt-1 flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 py-1.5 text-xs"
+    >
+      <Icon name="Mic" className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className="min-w-0 flex-1 truncate text-foreground">
+        {recordings.length > 1
+          ? `${recordings.length} unsent voice recordings saved`
+          : "Unsent voice recording saved"}
+      </span>
+      <button
+        type="button"
+        onClick={() => transcribe(latest.id)}
+        className="rounded px-1.5 py-0.5 font-medium text-foreground hover:bg-state-hover"
+      >
+        Transcribe
+      </button>
+      <button
+        type="button"
+        onClick={() => download(latest.id)}
+        className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-state-hover hover:text-foreground"
+      >
+        Download
+      </button>
+      <button
+        type="button"
+        onClick={() => discard(latest.id)}
+        className="rounded px-1.5 py-0.5 text-muted-foreground hover:bg-state-hover hover:text-destructive"
+      >
+        Discard
+      </button>
+    </div>
+  );
+}
 
 export function PromptAttachmentFailures({
   failures,

@@ -332,4 +332,45 @@ describe("room-cli plugin types on a package-layout plugin", () => {
       `already pinned to ${LEGACY_BB_PLUGIN_SDK_NPM_VERSION}`,
     );
   });
+
+  it("--check accepts a provider-bridge plugin's SDK pin in dependencies", async () => {
+    await writeManifest({
+      name: "room-plugin-bridge",
+      room: { server: "./server.ts", host: "./host.ts" },
+      dependencies: { "@cloudroom-dev/plugin-sdk": PLUGIN_SDK_NPM_VERSION },
+    });
+    await writeFile(
+      join(rootDir, "host.ts"),
+      'import { x } from "@cloudroom-dev/plugin-sdk/provider-bridge";\n',
+    );
+    const before = await readFile(join(rootDir, "package.json"), "utf8");
+
+    await runCommand(["plugin", "types", rootDir, "--check"], register);
+
+    expect(await readFile(join(rootDir, "package.json"), "utf8")).toBe(before);
+  });
+
+  it("--check flags a provider-bridge plugin's SDK left in devDependencies too, and types removes it", async () => {
+    await writeManifest({
+      name: "room-plugin-bridge",
+      room: { server: "./server.ts", host: "./host.ts" },
+      dependencies: { "@cloudroom-dev/plugin-sdk": PLUGIN_SDK_NPM_VERSION },
+      devDependencies: { "@cloudroom-dev/plugin-sdk": PLUGIN_SDK_NPM_VERSION },
+    });
+    await writeFile(
+      join(rootDir, "host.ts"),
+      'import { x } from "@cloudroom-dev/plugin-sdk/provider-bridge";\n',
+    );
+
+    await expect(
+      runCommand(["plugin", "types", rootDir, "--check"], register),
+    ).rejects.toThrow("process.exit:1");
+    await runCommand(["plugin", "types", rootDir], register);
+
+    const manifest = await readManifest();
+    expect(manifest.dependencies).toEqual({
+      "@cloudroom-dev/plugin-sdk": PLUGIN_SDK_NPM_VERSION,
+    });
+    expect(manifest.devDependencies).toBeUndefined();
+  });
 });

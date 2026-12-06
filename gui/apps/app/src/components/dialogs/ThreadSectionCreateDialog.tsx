@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type RefObject } from "react";
+import { useState, type FormEvent } from "react";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   DialogDescription,
@@ -8,7 +8,6 @@ import {
 } from "@cloudroom/shared-ui/dialog";
 import { Input } from "@cloudroom/shared-ui/input";
 import { RenameDialog } from "./RenameDialog";
-import { useNameValidation } from "./useNameValidation.js";
 
 export interface ThreadSectionRenameDialogTarget {
   id: string;
@@ -23,15 +22,11 @@ interface ThreadSectionRenameDialogProps {
   onRename: (id: string, name: string) => void;
 }
 
-interface ThreadSectionDialogContentProps {
-  description: string;
+interface ThreadSectionRenameFormProps {
   errorMessage?: string | null;
   initialName: string;
   pending: boolean;
-  submitLabel: string;
-  title: string;
   onSubmit: (name: string) => void;
-  inputRef: RefObject<HTMLInputElement | null>;
 }
 
 export function ThreadSectionRenameDialog({
@@ -43,54 +38,47 @@ export function ThreadSectionRenameDialog({
 }: ThreadSectionRenameDialogProps) {
   return (
     <RenameDialog open={target !== null} onOpenChange={onOpenChange}>
-      {(inputRef) =>
-        target ? (
-          <ThreadSectionDialogContent
-            key={target.id}
-            description="Choose a new name for this section."
-            errorMessage={errorMessage}
-            initialName={target.name}
-            pending={pending}
-            submitLabel="Rename section"
-            title="Rename section"
-            onSubmit={(name) => onRename(target.id, name)}
-            inputRef={inputRef}
-          />
-        ) : null
-      }
+      {target ? (
+        <ThreadSectionRenameForm
+          key={target.id}
+          errorMessage={errorMessage}
+          initialName={target.name}
+          pending={pending}
+          onSubmit={(name) => onRename(target.id, name)}
+        />
+      ) : null}
     </RenameDialog>
   );
 }
 
-function ThreadSectionDialogContent({
-  description,
+function ThreadSectionRenameForm({
   errorMessage,
   initialName,
   pending,
-  submitLabel,
-  title,
   onSubmit,
-  inputRef,
-}: ThreadSectionDialogContentProps) {
-  const inputId = useId();
+}: ThreadSectionRenameFormProps) {
   const [name, setName] = useState(initialName);
+  const [validationMessage, setValidationMessage] = useState<string | null>(
+    null,
+  );
   const [hiddenErrorMessage, setHiddenErrorMessage] = useState<string | null>(
     null,
   );
-  const { validationMessage, validate, clearMessage } = useNameValidation({
-    emptyMessage: "Section name cannot be empty.",
-  });
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (pending) return;
 
-    const trimmedName = validate(name);
-    if (trimmedName === null) return;
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setValidationMessage("Section name cannot be empty.");
+      return;
+    }
 
     setHiddenErrorMessage(null);
     onSubmit(trimmedName);
   };
+
   const displayedServerMessage =
     errorMessage && hiddenErrorMessage !== errorMessage ? errorMessage : null;
   const displayedMessage = validationMessage ?? displayedServerMessage;
@@ -98,14 +86,14 @@ function ThreadSectionDialogContent({
   return (
     <>
       <DialogHeader>
-        <DialogTitle>{title}</DialogTitle>
-        <DialogDescription>{description}</DialogDescription>
+        <DialogTitle>Rename section</DialogTitle>
+        <DialogDescription>
+          Choose a new name for this section.
+        </DialogDescription>
       </DialogHeader>
       <form className="space-y-4" onSubmit={handleSubmit}>
         <div className="space-y-2">
           <Input
-            ref={inputRef}
-            id={inputId}
             aria-label="Section name"
             value={name}
             autoCapitalize="sentences"
@@ -115,7 +103,7 @@ function ThreadSectionDialogContent({
             onChange={(event) => {
               setName(event.target.value);
               setHiddenErrorMessage(errorMessage ?? null);
-              clearMessage();
+              setValidationMessage(null);
             }}
           />
           {displayedMessage ? (
@@ -124,7 +112,7 @@ function ThreadSectionDialogContent({
         </div>
         <DialogFooter>
           <Button type="submit" disabled={pending}>
-            {submitLabel}
+            Rename section
           </Button>
         </DialogFooter>
       </form>

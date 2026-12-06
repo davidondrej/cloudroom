@@ -10,7 +10,9 @@ import {
   createAutomationInputSchema,
   linkThreadInputSchema,
   listAutomationsInputSchema,
+  loopAgentSchema,
   loopPrioritySchema,
+  MAX_LOOP_AGENTS,
   projectAutomationInputSchema,
   reasoningLevelSchema,
   reviewMarkInputSchema,
@@ -28,6 +30,7 @@ import { cloudLoopUsage, localLoopUsage, templateUsage } from "./usage.js";
 import { enablePlanLoops, planLoops, planLoopsEnableInputSchema, planLoopsEnableOutputSchema, planLoopsEventInputSchema, planLoopsEvent, planLoopsInputSchema, planLoopsSchema, type PlanLoopsDeps } from "./plan-loops.js";
 import { agentSessions, agentSessionsSchema } from "./agent-sessions.js";
 import { cheapScanPlanSchema, readCheapScanPlan } from "./scan-plan.js";
+import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import {
   forgetCloud,
   loopThreads,
@@ -64,6 +67,63 @@ const cloudTemplateInputSchema = z
     reasoningLevel: reasoningLevelSchema,
     priority: loopPrioritySchema,
     secrets: z.array(z.string().min(1)).optional(),
+    agents: z.array(loopAgentSchema).min(2).max(MAX_LOOP_AGENTS).optional(),
+    ifChanged: z.union([z.literal(true), z.string().min(1).max(200)]).optional(),
+    backoff: z.literal(true).optional(),
+    maxInterval: z.string().min(1).max(40).optional(),
+  })
+  .strict();
+
+const templatesCatalogOutputSchema = z
+  .object({
+    catalog: z
+      .object({
+        version: z.literal(1),
+        categories: z
+          .array(
+            z.object({ id: z.string(), label: z.string(), icon: z.string(), color: z.string() }).strict(),
+          )
+          .readonly(),
+        collections: z
+          .object({
+            starter: z.array(z.string()).readonly(),
+            featured: z.array(z.string()).readonly(),
+            essential: z.array(z.string()).readonly(),
+            planPopup: z.array(z.string()).readonly(),
+          })
+          .strict(),
+        templates: z
+          .array(
+            z
+              .object({
+                id: z.string(),
+                name: z.string(),
+                description: z.string(),
+                category: z.string(),
+                priority: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+                icon: z.string(),
+                cron: z.string(),
+                providerId: z.string(),
+                model: z.string(),
+                reasoningLevel: reasoningLevelSchema,
+                prompt: z.string(),
+                badge: z.string().optional(),
+                previousNames: z.array(z.string()).readonly().optional(),
+                tokensPerRun: z.number().optional(),
+                localOnly: z.literal(true).optional(),
+                secrets: z.array(z.string()).readonly().optional(),
+                agents: z.array(loopAgentSchema).readonly().optional(),
+                ifChanged: z.union([z.literal(true), z.string()]).optional(),
+                backoff: z.literal(true).optional(),
+                maxInterval: z.string().optional(),
+                minAppVersion: z.string().optional(),
+              })
+              .strict(),
+          )
+          .readonly(),
+      })
+      .strict(),
+    refreshing: z.boolean(),
   })
   .strict();
 
@@ -172,6 +232,10 @@ export const automationRpcContract = defineRpcContract({
       .strict()
       .nullable(),
   },
+  templates_catalog: {
+    input: z.object({ refresh: z.boolean().optional() }).strict().nullable(),
+    output: templatesCatalogOutputSchema,
+  },
   templates_usage: {
     input: z.null(),
     output: z.record(z.string(), z.object({ limit: z.string(), percent: z.number() }).strict()),
@@ -203,6 +267,8 @@ export const automationRpcContract = defineRpcContract({
         workflow: scanStateSchema,
         cyber: scanStateSchema,
         cheapPlan: cheapScanPlanSchema.nullable().optional(),
+        /** Whether the Cyber scan checks this computer too: collect.py's computer checks run on macOS only (#3758). */
+        computerChecks: z.boolean().optional(),
       })
       .strict(),
   },
@@ -331,6 +397,7 @@ export function createRpcHandlers(
   trackScan: TrackScan = () => {},
   scans?: { kv: Kv; pluginId: string },
   plan?: PlanLoopsDeps,
+  catalog: TemplatesCatalogReader = bundledTemplatesCatalog,
 ) {
   return {
     async plan_loops(input: z.output<typeof planLoopsInputSchema>) {
@@ -350,8 +417,11 @@ export function createRpcHandlers(
         return localLoopUsage(sdk, db, input.automationId, input.crons);
       return null;
     },
+    async templates_catalog(input: { refresh?: boolean } | null) {
+      return catalog.get({ refresh: input?.refresh === true });
+    },
     async templates_usage() {
-      return sdk ? templateUsage(sdk) : {};
+      return sdk ? templateUsage(sdk, catalog) : {};
     },
     async cloud_automations(
       input: z.output<typeof cloudAutomationInputSchema>,
@@ -388,6 +458,19 @@ export function createRpcHandlers(
       input: z.output<typeof cloudTemplateInputSchema>,
     ) {
       if (!sdk) throw new Error("Cloud loops are unavailable.");
+      const agentFields = input.agents?.length
+        ? {
+            agents: input.agents.map((agent) => ({
+              harness: agent.providerId,
+              model: agent.model,
+              ...(agent.reasoningLevel ? { reasoning: agent.reasoningLevel } : {}),
+            })),
+          }
+        : {
+            harness: input.providerId,
+            model: input.model,
+            reasoning: input.reasoningLevel,
+          };
       return sdk.cloudroom.automations({
         action: "create",
         // A Cloud loop belongs to its project; no thread hosts it (ADR 20261101-004659).
@@ -396,11 +479,12 @@ export function createRpcHandlers(
         prompt: input.prompt,
         cron: input.cron,
         timezone: input.timezone,
-        harness: input.providerId,
-        model: input.model,
-        reasoning: input.reasoningLevel,
+        ...agentFields,
         priority: input.priority,
         ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
+        ...(input.ifChanged !== undefined ? { if_changed: input.ifChanged } : {}),
+        ...(input.backoff ? { backoff: true } : {}),
+        ...(input.backoff && input.maxInterval ? { max_interval: input.maxInterval } : {}),
       });
     },
     // The Scans tab asks for these once each time it opens.
@@ -419,10 +503,11 @@ export function createRpcHandlers(
     },
     async scans_state() {
       const none = { thread: null, running: false, used: false };
-      if (!sdk || !scans) return { workflow: none, cyber: none, cheapPlan: null };
+      const computerChecks = process.platform === "darwin";
+      if (!sdk || !scans) return { workflow: none, cyber: none, cheapPlan: null, computerChecks };
       const [workflow, cyber] = await Promise.all([scanState(sdk, scans.kv, "workflow"), scanState(sdk, scans.kv, "cyber")]);
       const cheapPlan = workflow.running && cyber.running ? null : await readCheapScanPlan(sdk).catch(() => null);
-      return { workflow, cyber, cheapPlan };
+      return { workflow, cyber, cheapPlan, computerChecks };
     },
     async scans_start(input: z.output<typeof scanStartInputSchema>) {
       if (!sdk) throw new Error("Scans are unavailable.");

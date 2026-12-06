@@ -265,6 +265,11 @@ vi.mock("@/hooks/queries/cloudroom-queries", () => ({
   cloudHarness: () => undefined,
   cloudOpenCodeCatalog: () => null,
   cloudReasoningLevels: () => ["low", "medium", "high"],
+  resolveCloudFollowUpReasoningOptions: () => [
+    { value: "low", label: "Low" },
+    { value: "medium", label: "Medium" },
+    { value: "high", label: "High" },
+  ],
   cloudServiceTierSupported: () => false,
   cloudUltraFastSupported: () => false,
   partitionCloudOpenCodeModelOptions: () => null,

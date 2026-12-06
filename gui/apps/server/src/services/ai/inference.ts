@@ -72,14 +72,92 @@ export const INFERENCE_POLICY = {
 
 type InferenceReasoningEffort =
   ExperimentalAiInferenceCompleteInput["reasoningEffort"];
+type InferencePriority = "interactive" | "background";
+
+const CLAUDE_HELPER_MAX_CONCURRENT = 2;
+const CLAUDE_HELPER_MAX_BACKGROUND = 1;
+
+const claudeHelperSlots = {
+  active: 0,
+  activeBackground: 0,
+  waiters: [] as { background: boolean; wake: () => void }[],
+};
+
+function createAbortError(): Error {
+  return Object.assign(new Error("Inference request was cancelled"), {
+    name: "AbortError",
+  });
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+function canAcquireClaudeSlot(background: boolean): boolean {
+  return (
+    claudeHelperSlots.active < CLAUDE_HELPER_MAX_CONCURRENT &&
+    (!background ||
+      claudeHelperSlots.activeBackground < CLAUDE_HELPER_MAX_BACKGROUND)
+  );
+}
+
+function wakeNextClaudeWaiter(): void {
+  const nextIndex = claudeHelperSlots.waiters.findIndex((waiter) =>
+    canAcquireClaudeSlot(waiter.background),
+  );
+  if (nextIndex !== -1) {
+    claudeHelperSlots.waiters.splice(nextIndex, 1)[0]?.wake();
+  }
+}
+
+async function withClaudeHelperSlot<T>(
+  background: boolean,
+  signal: AbortSignal | undefined,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (signal?.aborted) throw createAbortError();
+  while (!canAcquireClaudeSlot(background)) {
+    await new Promise<void>((resolve, reject) => {
+      const waiter = {
+        background,
+        wake: () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        const index = claudeHelperSlots.waiters.indexOf(waiter);
+        if (index !== -1) claudeHelperSlots.waiters.splice(index, 1);
+        reject(createAbortError());
+      };
+      claudeHelperSlots.waiters.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    if (signal?.aborted) {
+      wakeNextClaudeWaiter();
+      throw createAbortError();
+    }
+  }
+  claudeHelperSlots.active += 1;
+  if (background) claudeHelperSlots.activeBackground += 1;
+  try {
+    return await run();
+  } finally {
+    claudeHelperSlots.active -= 1;
+    if (background) claudeHelperSlots.activeBackground -= 1;
+    wakeNextClaudeWaiter();
+  }
+}
 
 interface InferenceCompleteArgs<T extends TSchema> {
   /** A folder the model may read with read-only tools, where the service supports it. */
   folder?: string;
   model?: string;
+  priority?: InferencePriority;
   prompt: string;
   reasoningEffort?: InferenceReasoningEffort;
   schema: T;
+  signal?: AbortSignal;
   timeoutMs?: number;
 }
 
@@ -145,10 +223,12 @@ interface InferenceCompleteWithFallbackArgs<T extends TSchema> {
   logContext?: JsonObject;
   maxAttempts: number;
   primaryModel?: string;
+  priority?: InferencePriority;
   prompt: string;
   reasoningEffort?: InferenceReasoningEffort;
   retryDelayMs: number;
   schema: T;
+  signal?: AbortSignal;
   timeoutMs: number;
 }
 
@@ -163,6 +243,7 @@ export async function inferenceCompleteWithFallback<T extends TSchema>(
     args.fallbackModel ?? deps.config.inferenceFallbackModel;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (args.signal?.aborted) throw createAbortError();
     // Attempts alternate, so a third attempt retries the primary after the fallback fails.
     const model = attempt % 2 === 1 ? primaryModel : fallbackModel;
     try {
@@ -171,11 +252,13 @@ export async function inferenceCompleteWithFallback<T extends TSchema>(
         : await inferenceComplete(deps, {
             ...(args.folder ? { folder: args.folder } : {}),
             model,
+            ...(args.priority ? { priority: args.priority } : {}),
             prompt: args.prompt,
             ...(args.reasoningEffort
               ? { reasoningEffort: args.reasoningEffort }
               : {}),
             schema: args.schema,
+            ...(args.signal ? { signal: args.signal } : {}),
             timeoutMs: args.timeoutMs,
           });
       if (
@@ -217,6 +300,9 @@ export async function inferenceCompleteWithFallback<T extends TSchema>(
       }
       return value;
     } catch (error) {
+      if (args.signal?.aborted || isAbortError(error)) {
+        throw isAbortError(error) ? error : createAbortError();
+      }
       const err =
         error instanceof Error
           ? error
@@ -303,42 +389,54 @@ async function completeWithAiService<T extends TSchema>(
   }
   const hostId = requireConnectedPrimaryHostId(deps);
   const timeoutMs = args.timeoutMs ?? DEFAULT_INFERENCE_TIMEOUT_MS;
-  // An AI service shares its provider's id, so helper calls run on the login that provider's threads use.
-  const login = await providerLoginEnvironment(deps, {
-    hostId,
-    providerId: service.id,
-  });
-  const env = Object.fromEntries(
-    login.flatMap((entry) =>
-      typeof entry.value === "string" ? [[entry.name, entry.value]] : [],
-    ),
-  );
-  const result = await service.completeInference(
-    {
-      serviceId: service.id,
-      model: modelInfo.modelId,
-      reasoningEffort: args.reasoningEffort ?? "none",
-      prompt: args.prompt,
-      // A JSON round trip drops TypeBox's hidden `~kind` keys, which Claude Code's strict schema check rejects.
-      outputSchema: jsonObjectSchema.parse(
-        JSON.parse(JSON.stringify(args.schema)),
+  const run = async (): Promise<Static<T> | null> => {
+    if (args.signal?.aborted) throw createAbortError();
+    // An AI service shares its provider's id, so helper calls run on the login that provider's threads use.
+    const login = await providerLoginEnvironment(deps, {
+      hostId,
+      providerId: service.id,
+    });
+    if (args.signal?.aborted) throw createAbortError();
+    const env = Object.fromEntries(
+      login.flatMap((entry) =>
+        typeof entry.value === "string" ? [[entry.name, entry.value]] : [],
       ),
-      timeoutMs,
-      ...(args.folder ? { folder: args.folder } : {}),
-      ...(Object.keys(env).length > 0 ? { env } : {}),
-    },
-    { hostId, timeoutMs: timeoutMs + INFERENCE_POLICY.hostRpcGraceMs },
-  );
-  if (!result.ok) {
-    if (result.code === "timeout") {
-      throw new InferenceTimeoutError({ timeoutMs });
+    );
+    const result = await service.completeInference(
+      {
+        serviceId: service.id,
+        model: modelInfo.modelId,
+        reasoningEffort: args.reasoningEffort ?? "none",
+        prompt: args.prompt,
+        // A JSON round trip drops TypeBox's hidden `~kind` keys, which Claude Code's strict schema check rejects.
+        outputSchema: jsonObjectSchema.parse(
+          JSON.parse(JSON.stringify(args.schema)),
+        ),
+        timeoutMs,
+        ...(args.folder ? { folder: args.folder } : {}),
+        ...(Object.keys(env).length > 0 ? { env } : {}),
+      },
+      {
+        hostId,
+        timeoutMs: timeoutMs + INFERENCE_POLICY.hostRpcGraceMs,
+        ...(args.signal ? { signal: args.signal } : {}),
+      },
+    );
+    if (!result.ok) {
+      if (args.signal?.aborted) throw createAbortError();
+      if (result.code === "timeout") {
+        throw new InferenceTimeoutError({ timeoutMs });
+      }
+      throw new AiServiceCallError(service.id, result.code, result.message);
     }
-    throw new AiServiceCallError(service.id, result.code, result.message);
-  }
-  return validateStructuredResult(
-    args.schema,
-    jsonObjectSchema.parse(result.value),
-  );
+    return validateStructuredResult(
+      args.schema,
+      jsonObjectSchema.parse(result.value),
+    );
+  };
+  return service.id === "claude-code"
+    ? withClaudeHelperSlot(args.priority === "background", args.signal, run)
+    : run();
 }
 
 export async function inferenceComplete<T extends TSchema>(
@@ -372,7 +470,10 @@ export async function inferenceComplete<T extends TSchema>(
   ];
 
   const timeoutMs = args.timeoutMs;
-  const abortController = timeoutMs ? new AbortController() : null;
+  const abortController = timeoutMs || args.signal ? new AbortController() : null;
+  const onCallerAbort = () => abortController?.abort();
+  if (args.signal?.aborted) throw createAbortError();
+  args.signal?.addEventListener("abort", onCallerAbort, { once: true });
   const context = {
     messages: [
       {
@@ -398,22 +499,24 @@ export async function inferenceComplete<T extends TSchema>(
     : getInferenceModels().complete(model, context, options);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
-  const response = timeoutMs
-    ? await Promise.race([
-        completionPromise,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            reject(new InferenceTimeoutError({ timeoutMs }));
-            abortController?.abort();
-          }, timeoutMs);
-          timer.unref();
-        }),
-      ]).finally(() => {
-        if (timer) {
-          clearTimeout(timer);
-        }
-      })
-    : await completionPromise;
+  let response;
+  try {
+    response = timeoutMs
+      ? await Promise.race([
+          completionPromise,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new InferenceTimeoutError({ timeoutMs }));
+              abortController?.abort();
+            }, timeoutMs);
+            timer.unref();
+          }),
+        ])
+      : await completionPromise;
+  } finally {
+    if (timer) clearTimeout(timer);
+    args.signal?.removeEventListener("abort", onCallerAbort);
+  }
 
   const toolCall = response.content.find(
     (item) => item.type === "toolCall" && item.name === RESULT_TOOL_NAME,

@@ -111,3 +111,8 @@ export function nextMilestone(reviewed: number, goal: number, offered: readonly 
 /** Appended to `room-cli director learn` stdout when crossing 10 or 20 learnings. */
 export const milestoneHint = (reviewed: number, goal: number) =>
   `\nMilestone reached (${reviewed} of ${goal}). Ask the user if they want you to start acting on your own now, and include this exact line on its own line (not in backticks):\n::director-mode{at="${reviewed}"}`;
+
+/** Sent when the user clicks Delegate on another thread (docs/scopes/director-discovery.md): very short, one message, and
+ *  it acts right away whether or not it is still learning (David, 2026-12-06). */
+export const delegateText = (threadId: string, title: string, { words, meaning }: Pick<Lesson, "words" | "meaning">) =>
+  `Unblock @thread:${threadId} (${JSON.stringify(title)}) with one message. I delegated it to you, so act right away: no dry run and no proposal, even in learning mode. My rule: ${JSON.stringify(words)}${meaning && meaning !== words ? ` You took it as: ${JSON.stringify(meaning)}` : ""}`;

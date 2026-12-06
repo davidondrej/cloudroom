@@ -36,6 +36,7 @@ import { usePluginFrontendBoot } from "./hooks/usePluginFrontendBoot";
 import { markRouteContentPainted } from "./lib/route-content-paint";
 import { useRememberPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import { useWebSocket } from "./hooks/useWebSocket";
+import { useGlobalVoiceRecordingRecovery } from "./hooks/useVoiceInput";
 import {
   AUTH_CALLBACK_ROUTE_PATH,
   CLOUD_CREDITS_SETTINGS_PATH,
@@ -422,6 +423,7 @@ function PluginsRoute() {
 
 export function App() {
   useWebSocket();
+  useGlobalVoiceRecordingRecovery();
   useDesktopThemeSync();
   useEffect(watchMacosDesktopZoom, []);
   useAppTheme();

@@ -92,7 +92,11 @@ export default async function keepAwakePlugin(room: RoomPluginApi): Promise<void
       const actual = await host.call("setState", { state: wanted }, { hostId: id, signal });
       if (actual.supported && actual.state === wanted) return true;
       if (actual.supported) room.log.warn(`Keep Awake did not reach its configured state on host ${id}; retrying`);
-      else if (wanted !== "off") room.log.warn(`Keep Awake is on but host ${id} is not supported`);
+      else if (wanted !== "off") {
+        room.log.warn(
+          `Keep Awake is on but host ${id} is not supported or its helper keeps failing`,
+        );
+      }
       return !actual.supported;
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);

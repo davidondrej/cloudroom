@@ -9,7 +9,8 @@ does not cover:
    syncs that plugin's SDK surface to the running Cloudroom — no server needed. For a
    plugin that depends on the npm package it repins the exact
    `@cloudroom-dev/plugin-sdk` (or legacy `@get-bb/plugin-sdk`) devDependency to this
-   Cloudroom's SDK version and brings the
+   Cloudroom's SDK version (a `dependencies` pin stays in `dependencies` when
+   server or host code imports an SDK subpath) and brings the
    runtime-shimmed packages' type-only devDependencies (sonner, vaul, the
    portal radix families, ...) to the versions this cloudroom ships — adding any an
    app plugin is missing and moving one out of `dependencies` (run
@@ -174,14 +175,18 @@ on — so keep your listed URL, subdirectory, and range honest.
 
 ### Publishing to the Cloudroom Plugins page
 
-Publishing a public GitHub plugin to Cloudroom's catalog is automatic — no PR needed:
+`room-cli plugin publish [path]` publishes a plugin for every Cloudroom user. Cloudroom
+hosts the package itself, so it needs no GitHub repository, npm account, or PR:
 
-1. Add the `cloudroom-plugin` GitHub topic to your public repository.
-2. Set `bbMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md` beside `package.json`.
-3. Tag a release `vX.Y.Z` (or `<plugin>/vX.Y.Z` for multi-plugin repos with `.bb/plugins.json`) whose `engines.bbPluginSdk` is compatible with Cloudroom.
+1. Name the package `room-plugin-<name>` in `package.json`. `<name>` is the plugin's ID on the Plugins page, and the first account to publish it owns it.
+2. Set `roomMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md` beside `package.json`.
+3. Sign in to Cloudroom in the app and run `room-cli plugin publish`. It builds `dist/`, packs the folder, and uploads it.
 
-Cloudroom crawls tagged repositories every 6 hours, checks SDK compatibility, mirrors
-icons/screenshots to `www.cloudroom.dev`, and lists compatible plugins automatically.
+Every publish needs a new `version`: a published version never changes. The package
+must be under 3 MB packed. Files that `.gitignore` or `.npmignore` exclude stay out
+of it, apart from the built `dist/`. Nobody reviews published plugins, and the install
+dialog says so. `room-cli plugin unpublish <id>` takes your plugin off the page, and
+publishing a new version brings it back.
 
 ### Store listing text
 

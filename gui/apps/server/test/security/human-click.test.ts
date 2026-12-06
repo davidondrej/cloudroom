@@ -178,7 +178,7 @@ describe("human clicks (ADR 0260)", () => {
             { label: "plugin", value: "Notes" },
             { label: "catalog entry", value: "notes" },
             { label: "marketplace", value: "BB Community (bb-community)" },
-            // Cloudroom's own catalog lists any GitHub repo tagged cloudroom-plugin, with no review.
+            // Anyone can publish to Cloudroom's own catalog (room-cli plugin publish), with no review.
             {
               label: "reviewed",
               value: "no: anyone can list a plugin in this catalog",

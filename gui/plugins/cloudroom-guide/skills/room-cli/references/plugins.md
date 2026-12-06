@@ -146,7 +146,7 @@
     types. Reload the plugin after configuring (`room-cli plugin reload <id>`).
   - `room-cli plugin token <id>` — print a short-lived bearer token for that plugin.
   - List, reload, enable, disable, config, and remove support `--json`.
-  - `room-cli plugin logs <id> [-n N] [-f]` — the plugin's `bb.log` output.
+  - `room-cli plugin logs <id> [-n N] [-f]` — the plugin's `bb.log` output and its handler failures (the same failure at most once a minute; `plugin status` keeps the full count).
   - `room-cli plugin run <id> [args...]` — explicit form; collisions log an activation
     warning and are annotated by `room-cli plugin list`.
   - `room-cli plugin new <name>` — scaffold a todo-list plugin (`server.ts`,

@@ -42,7 +42,8 @@ export default experimental_defineHostEntry({
         homeDir: os.homedir(),
         env: process.env,
       }),
-    "ai.inference.complete": (input) => completeClaudeInference(input),
+    "ai.inference.complete": (input, context) =>
+      completeClaudeInference(input, context.signal),
     "ai.voice.transcribe":
       async (): Promise<ExperimentalAiVoiceTranscribeOutput> => ({
         ok: false,

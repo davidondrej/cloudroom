@@ -582,10 +582,11 @@ export function useUsageAnalytics(
   });
 }
 
-export function useWorktreeStorage() {
+export function useWorktreeStorage(options?: { includeUsage?: boolean }) {
+  const includeUsage = options?.includeUsage ?? false;
   return useQuery<SystemWorktreeStorageResponse>({
-    queryKey: systemWorktreeStorageQueryKey(),
-    queryFn: ({ signal }) => sdk.system.worktreeStorage({ signal }),
+    queryKey: systemWorktreeStorageQueryKey(includeUsage),
+    queryFn: ({ signal }) => sdk.system.worktreeStorage({ includeUsage, signal }),
     // Recheck every minute while low so the banner clears soon after cleanup.
     refetchInterval: (query) => (query.state.data?.low ? 60_000 : 10 * 60_000),
     staleTime: 60_000,

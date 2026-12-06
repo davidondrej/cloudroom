@@ -6,6 +6,13 @@ import type {
 } from "@cloudroom/server-contract";
 import { apiClient, toRelativeUrl } from "./api-server";
 import { appSurfaceRequestInit } from "./app-surface";
+import { retryTransient } from "./retry-transient";
+import {
+  isPhoneRelay,
+  macIsOff,
+  tunnelOffline,
+  tunnelTimedOut,
+} from "@/cloud/cloud-mode";
 import {
   buildDirectMediaFilePreview,
   buildFilePreview,
@@ -33,6 +40,7 @@ export class HttpError extends Error {
   readonly code?: string;
   readonly body?: unknown;
   readonly retryable?: boolean;
+  readonly tunnelUnavailable?: boolean;
 
   constructor(args: {
     status: number;
@@ -40,6 +48,7 @@ export class HttpError extends Error {
     code?: string;
     body?: unknown;
     retryable?: boolean;
+    tunnelUnavailable?: boolean;
   }) {
     super(`HTTP ${args.status}: ${args.message}`);
     this.name = "HttpError";
@@ -47,6 +56,7 @@ export class HttpError extends Error {
     this.code = args.code;
     this.body = args.body;
     this.retryable = args.retryable;
+    this.tunnelUnavailable = args.tunnelUnavailable;
   }
 }
 
@@ -92,8 +102,13 @@ function extractErrorCode(value: unknown): string | undefined {
   if (!record) {
     return undefined;
   }
-  return typeof record.code === "string" && record.code.trim().length > 0
-    ? record.code
+  const direct = record.code;
+  if (typeof direct === "string" && direct.trim().length > 0) {
+    return direct;
+  }
+  const nested = toRecord(record.error)?.code;
+  return typeof nested === "string" && nested.trim().length > 0
+    ? nested
     : undefined;
 }
 
@@ -110,6 +125,7 @@ async function throwHttpError(res: Response): Promise<never> {
     message,
     code: extractErrorCode(body),
     body,
+    tunnelUnavailable: tunnelOffline(res) || tunnelTimedOut(res),
   });
 }
 
@@ -189,6 +205,80 @@ const VOICE_JOB_POLL_INTERVAL_MS = 1_500;
 // Covers the server's worst case on >4 MB clips: two 3-min tries plus ~3 min R2 backup.
 const VOICE_JOB_MAX_WAIT_MS = 10 * 60_000;
 const VOICE_JOB_MAX_CONSECUTIVE_POLL_ERRORS = 5;
+const CLOUD_TRANSCRIBE_DIRECT_MAX_BYTES = 4 * 1024 * 1024;
+const CLOUD_TRANSCRIBE_CHUNK_BYTES = 3 * 1024 * 1024;
+
+function shouldFallbackToCloudTranscribe(error: unknown): boolean {
+  return (
+    isPhoneRelay() &&
+    error instanceof HttpError &&
+    (error.tunnelUnavailable === true ||
+      (error.status === 422 && error.code === "needs_mac"))
+  );
+}
+
+async function transcribeViaCloud(
+  file: File,
+  signal?: AbortSignal,
+): Promise<SystemVoiceTranscriptionResponse> {
+  try {
+    let result: { text: string };
+    if (file.size <= CLOUD_TRANSCRIBE_DIRECT_MAX_BYTES) {
+      const formData = new FormData();
+      formData.set("file", file, file.name);
+      result = await request<{ text: string }>(
+        fetch(
+          "/__cloud/transcribe",
+          appSurfaceRequestInit({ method: "POST", body: formData, signal }),
+        ),
+      );
+    } else {
+      const key = crypto.randomUUID();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const parts = Math.ceil(bytes.byteLength / CLOUD_TRANSCRIBE_CHUNK_BYTES);
+      for (let part = 0; part < parts; part += 1) {
+        const start = part * CLOUD_TRANSCRIBE_CHUNK_BYTES;
+        const slice = bytes.subarray(
+          start,
+          Math.min(start + CLOUD_TRANSCRIBE_CHUNK_BYTES, bytes.byteLength),
+        );
+        await retryTransient(() =>
+          request<{ ok: true }>(
+            fetch(
+              `/__cloud/transcribe?key=${key}&part=${part}`,
+              appSurfaceRequestInit({
+                method: "POST",
+                headers: { "content-type": "application/octet-stream" },
+                body: slice as unknown as BodyInit,
+                signal,
+              }),
+            ),
+          ),
+        );
+      }
+      result = await request<{ text: string }>(
+        fetch(
+          "/__cloud/transcribe",
+          appSurfaceRequestInit({
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              action: "transcribe",
+              key,
+              parts,
+              filename: file.name || "recording.webm",
+              mimeType: file.type || "audio/webm",
+            }),
+            signal,
+          }),
+        ),
+      );
+    }
+    return { text: result.text, source: "backup" };
+  } catch (error) {
+    throw nonRetryableVoice504(error);
+  }
+}
 
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
@@ -232,6 +322,9 @@ export async function transcribeVoiceInput(
   signal?: AbortSignal,
   clientId?: string,
 ): Promise<SystemVoiceTranscriptionResponse> {
+  if (macIsOff() && isPhoneRelay()) {
+    return transcribeViaCloud(file, signal);
+  }
   const trimmedPrompt = prompt?.trim();
   const trimmedClientId = clientId?.trim();
   const fields: Record<string, string> = {};
@@ -249,6 +342,9 @@ export async function transcribeVoiceInput(
     );
     jobId = started.id;
   } catch (error) {
+    if (shouldFallbackToCloudTranscribe(error)) {
+      return transcribeViaCloud(file, signal);
+    }
     // Fall back to the legacy synchronous route when talking to an older desktop server.
     if (error instanceof HttpError && error.status === 404) {
       try {
@@ -259,6 +355,9 @@ export async function transcribeVoiceInput(
           trimmedPrompt ? { prompt: trimmedPrompt } : undefined,
         );
       } catch (legacyError) {
+        if (shouldFallbackToCloudTranscribe(legacyError)) {
+          return transcribeViaCloud(file, signal);
+        }
         throw nonRetryableVoice504(legacyError);
       }
     }
@@ -282,6 +381,9 @@ export async function transcribeVoiceInput(
       );
       consecutivePollErrors = 0;
     } catch (error) {
+      if (shouldFallbackToCloudTranscribe(error)) {
+        return transcribeViaCloud(file, signal);
+      }
       if (
         isTransientPollError(error) &&
         ++consecutivePollErrors <= VOICE_JOB_MAX_CONSECUTIVE_POLL_ERRORS

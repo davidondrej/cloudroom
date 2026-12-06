@@ -135,6 +135,7 @@ async function suggest(deps: AppDeps, threadId: string, seq: number, now = Date.
     maxAttempts: INFERENCE_POLICY.skillSuggestion.maxAttempts,
     primaryModel: models.primary,
     fallbackModel: models.fallback,
+    priority: "background",
     prompt: renderTemplate("detectRepeatWorkflow", {
       threads: threads.map((thread, index) => `${index + 1}. Title: ${clip(thread.title, 120)}\n   First message: ${clip(thread.prompt, 500)}`).join("\n"),
     }),

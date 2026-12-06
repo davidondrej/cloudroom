@@ -276,6 +276,20 @@ impl Previews {
     pub(crate) fn paired(&self, device: &str) -> bool {
         self.saved.lock().unwrap().devices.contains_key(device)
     }
+    pub(crate) fn paired_device(&self) -> Option<String> {
+        self.saved.lock().unwrap().devices.keys().next().cloned()
+    }
+    /// True when no computer is paired and neither a pin nor a reservation blocks `device` from pairing now.
+    pub(crate) fn can_pair_now(&self, device: &str) -> bool {
+        if !self.saved.lock().unwrap().devices.is_empty()
+            || self.pinned().is_some_and(|p| p != device)
+        {
+            return false;
+        }
+        !(self.reserved.lock().unwrap())
+            .as_ref()
+            .is_some_and(|(next, at)| next != device && at.elapsed() < Duration::from_secs(10))
+    }
     /// Frees a hosted sandbox's pairing for `next`, a Mac that asked for jobs (#608), if the paired device has no
     /// preview open and `may_free(device, when it last paired since Core started)` agrees. The registry stays locked
     /// from check to revoke, as in `while_paired` and `track`, so a reconnect or new tunnel can't slip in between.

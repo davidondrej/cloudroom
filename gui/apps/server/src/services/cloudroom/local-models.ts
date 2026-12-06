@@ -1,9 +1,12 @@
 import {
+  LocalModelLoadError,
   detectLocalInference,
   downloadLocalModel,
   fetchStarterLocalModels,
+  findDetectedStarterModel,
   startLocalEngine,
   syncHermesLocalProvidersConfig,
+  verifyLocalModelLoadable,
   type DetectedLocalModel,
   type DownloadableLocalEngineId,
   type LocalEngineId,
@@ -37,24 +40,31 @@ export interface DownloadSample {
 
 const SPEED_WINDOW_MS = 5_000;
 
-/** Keeps the last few seconds of samples. A new file (Ollama pulls several) starts over. */
+/** Keeps the last few seconds of samples. A new file (Ollama pulls several) or the end of a stall starts over. */
 export function recordDownloadSample(samples: DownloadSample[], sample: DownloadSample): void {
   const last = samples.at(-1);
-  if (last && (sample.done < last.done || sample.total !== last.total)) samples.length = 0;
+  const startsOver =
+    last &&
+    (sample.done < last.done ||
+      sample.total !== last.total ||
+      sample.at - last.at >= SPEED_WINDOW_MS);
+  if (startsOver) samples.length = 0;
   else if (last && sample.at - last.at < 250) return;
   samples.push(sample);
   // The first sample stays just outside the window, as the point to measure from.
   while (samples.length > 1 && sample.at - samples[1]!.at >= SPEED_WINDOW_MS) samples.shift();
 }
 
-/** Speed since the oldest kept sample, and the time left at that speed. A stalled download slows to zero. */
+/** Speed since the oldest kept sample, and the time left at that speed. Unknown in the first second and during a stall. */
 export function downloadSpeed(
   samples: readonly DownloadSample[],
   now: number,
 ): Pick<LocalModelDownloadSnapshot, "bytesPerSecond" | "secondsLeft"> {
   const first = samples[0];
   const last = samples.at(-1);
-  if (!first || !last || now - first.at < 1_000) return { bytesPerSecond: null, secondsLeft: null };
+  if (!first || !last || now - first.at < 1_000 || now - last.at >= SPEED_WINDOW_MS) {
+    return { bytesPerSecond: null, secondsLeft: null };
+  }
   const bytesPerSecond = Math.round(((last.done - first.done) * 1_000) / (now - first.at));
   return {
     bytesPerSecond,
@@ -113,7 +123,10 @@ function invalidateLocalModelCatalogs(deps: AppDeps): void {
 }
 
 export async function getLocalModelsSnapshot(deps: AppDeps): Promise<LocalModelsSnapshot> {
-  const detection = await detectLocalInference({ autoStartManaged: true });
+  const detection = await detectLocalInference({
+    autoStartManaged: true,
+    syncLmStudioFallbacks: true,
+  });
   const starterModels = await fetchStarterLocalModels(detection.totalRamGb);
   return {
     ...detection,
@@ -158,7 +171,7 @@ function runNextDownload(deps: AppDeps): void {
         },
       });
       if (abort.signal.aborted) return;
-      const updated = await detectLocalInference();
+      const updated = await detectLocalInference({ syncLmStudioFallbacks: true });
       await syncHermesLocalProvidersConfig(updated).catch(() => {});
       invalidateLocalModelCatalogs(deps);
       job.state = {
@@ -237,6 +250,66 @@ export function removeLocalModelDownloads(
   return downloadsFor(deps);
 }
 
+export type LocalModelUseResult =
+  | { ready: true; engine: LocalEngineId; modelId: string }
+  | { ready: false; downloads: LocalModelDownloadSnapshot[] };
+
+/**
+ * Verifies an already-downloaded starter model can actually load in its engine before
+ * selecting it. If an external engine (like LM Studio or an old Ollama) cannot load it,
+ * marks it unusable, refreshes local catalogs, and automatically falls back to built-in llama.cpp.
+ */
+export async function useDetectedLocalModel(
+  deps: AppDeps,
+  input: { modelId: string; detectedModelId: string; engine: LocalEngineId },
+): Promise<LocalModelUseResult> {
+  const starterModels = await fetchStarterLocalModels();
+  const starter = starterModels.find((item) => item.id === input.modelId);
+  try {
+    await verifyLocalModelLoadable(input.engine, input.detectedModelId, {
+      ...(starter ? { starter } : {}),
+    });
+    return { ready: true, engine: input.engine, modelId: input.detectedModelId };
+  } catch (error) {
+    // Only auto-fallback on definitive incompatibility/load errors — never start a multi-GB
+    // download on transient network/OOM errors; surface those cleanly instead.
+    if (!(error instanceof LocalModelLoadError) || !error.definitive) {
+      throw new ApiError(
+        502,
+        "local_model_load_failed",
+        error instanceof Error ? error.message : `${input.engine} failed to load "${input.detectedModelId}".`,
+      );
+    }
+    const updated = await detectLocalInference({
+      autoStartManaged: true,
+      syncLmStudioFallbacks: true,
+    });
+    await syncHermesLocalProvidersConfig(updated).catch(() => {});
+    invalidateLocalModelCatalogs(deps);
+    if (starter) {
+      const alternate = findDetectedStarterModel(
+        starter,
+        updated.models.filter(
+          (m) => !(m.engine === input.engine && m.id === input.detectedModelId),
+        ),
+      );
+      if (alternate) {
+        return { ready: true, engine: alternate.engine, modelId: alternate.id };
+      }
+      const downloads = await startLocalModelDownload(deps, {
+        modelId: starter.id,
+        engine: "llamacpp",
+      });
+      return { ready: false, downloads };
+    }
+    throw new ApiError(
+      502,
+      "local_model_unusable",
+      error.message || `${input.engine} cannot load "${input.detectedModelId}".`,
+    );
+  }
+}
+
 export async function startDetectedLocalEngine(
   deps: AppDeps,
   engine: DownloadableLocalEngineId,
@@ -245,7 +318,10 @@ export async function startDetectedLocalEngine(
   if (!ok) {
     throw new ApiError(502, "local_engine_start_failed", `Could not start ${engine}.`);
   }
-  const detection = await detectLocalInference({ timeoutMs: 1_000 });
+  const detection = await detectLocalInference({
+    timeoutMs: 1_000,
+    syncLmStudioFallbacks: true,
+  });
   await syncHermesLocalProvidersConfig(detection).catch(() => {});
   invalidateLocalModelCatalogs(deps);
   const starterModels = await fetchStarterLocalModels(detection.totalRamGb);

@@ -23,6 +23,7 @@ import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
 import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
 import { Link } from "react-router";
 import { AutoMatchCard, EnvironmentSwitcher, GithubAccountsRow } from "./CloudEnvironmentsBar";
+import { AgentTip } from "./AgentTip";
 
 const ENVIRONMENT_KEY = ["cloudroom-environment"];
 const environmentKey = (envId: string | null) => ["cloudroom-environment", envId ?? "default"] as const;
@@ -104,6 +105,7 @@ export function CloudEnvironmentSettingsSection() {
           </span>
         )}
       </header>
+      <AgentTip title="Your agent can set all of this up." prompt="Install Python, ffmpeg and Postgres in every Cloud sandbox" />
       {data && (
         <EnvironmentSwitcher
           selectedEnvId={selectedEnvId}

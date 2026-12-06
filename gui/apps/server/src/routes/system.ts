@@ -413,8 +413,12 @@ export function registerSystemRoutes(
   get(routes.usageAnalytics, async (context, query) =>
     context.json(await readUsageAnalytics(deps, query)),
   );
-  get(routes.worktreeStorage, (context) =>
-    context.json(worktreeDiskStatus(deps)),
+  get(routes.worktreeStorage, (context, query) =>
+    context.json(
+      worktreeDiskStatus(deps, {
+        includeUsage: query?.includeUsage !== undefined,
+      }),
+    ),
   );
   get(routes.cliSkillsStatus, async (context, query) =>
     context.json(

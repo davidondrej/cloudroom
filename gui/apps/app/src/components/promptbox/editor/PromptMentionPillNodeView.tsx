@@ -1,7 +1,9 @@
 import { useContext, type KeyboardEvent, type MouseEvent } from "react";
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
 import {
+  isHarnessCommand,
   isSkillMention,
+  PROMPT_HARNESS_COMMAND_CLASS,
   PROMPT_MENTION_PILL_CLASS,
   PROMPT_SKILL_MENTION_CLASS,
   promptMentionTooltipLabel,
@@ -55,6 +57,7 @@ export function PromptMentionPillNodeView({
       ? { ...attrs.resource, label: threadDisplayLabel }
       : attrs.resource;
   const isSkill = isSkillMention(resource);
+  const isHarness = isHarnessCommand(resource);
   const activate = resolveLink?.(resource) ?? null;
   const title = promptMentionTooltipLabel(resource);
   const activationLabel = activate ? `Open ${title}` : undefined;
@@ -93,7 +96,11 @@ export function PromptMentionPillNodeView({
     <NodeViewWrapper
       as="span"
       className={cn(
-        isSkill ? PROMPT_SKILL_MENTION_CLASS : PROMPT_MENTION_PILL_CLASS,
+        isHarness
+          ? PROMPT_HARNESS_COMMAND_CLASS
+          : isSkill
+            ? PROMPT_SKILL_MENTION_CLASS
+            : PROMPT_MENTION_PILL_CLASS,
         EDITOR_MENTION_CLASS,
         selectedClass,
         activate && "cursor-pointer",
@@ -106,7 +113,7 @@ export function PromptMentionPillNodeView({
       onClick={handleClick}
       onKeyDown={handleKeyDown}
     >
-      {isSkill ? (
+      {isSkill || isHarness ? (
         `/${resource.label}`
       ) : (
         <>

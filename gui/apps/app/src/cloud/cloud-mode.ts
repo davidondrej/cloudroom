@@ -1,4 +1,5 @@
 import { COMPUTER } from "@cloudroom/domain";
+import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
 import { wsManager } from "@/lib/ws";
 
 export { isPhoneRelay } from "./phone-relay";
@@ -225,7 +226,7 @@ export function reloadWhenMacGoesOffline(): void {
   let checking = false;
   let writes = 0;
   const reloadWhenIdle = (): void => {
-    if (writes === 0) {
+    if (writes === 0 && !isVoiceInputBusy()) {
       window.location.reload();
       return;
     }

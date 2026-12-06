@@ -743,8 +743,8 @@ export function systemUsageAnalyticsQueryKey(metric: string, days: string) {
   return [SYSTEM_USAGE_ANALYTICS_QUERY_KEY, metric, days] as const;
 }
 
-export function systemWorktreeStorageQueryKey() {
-  return [SYSTEM_WORKTREE_STORAGE_QUERY_KEY] as const;
+export function systemWorktreeStorageQueryKey(includeUsage = false) {
+  return [SYSTEM_WORKTREE_STORAGE_QUERY_KEY, includeUsage] as const;
 }
 
 export function systemConfigQueryKey() {

@@ -12,7 +12,10 @@ import { moveLegacyUserSkills, resolveUserSkillsRootPath } from "@cloudroom/conf
 import { toOptionalString } from "@cloudroom/config/strings";
 import { createLogger } from "@cloudroom/logger";
 import { getAppSettings } from "@cloudroom/db";
-import { ensureManagedLlamaRunning, stopManagedLlamaServer } from "@cloudroom/process-utils/local-models";
+import {
+  detectLocalInference,
+  stopManagedLlamaServer,
+} from "@cloudroom/process-utils/local-models";
 import { initDb } from "./db.js";
 import { createApp } from "./server.js";
 import { PendingInteractionLifecycle } from "./services/interactions/pending-interactions.js";
@@ -359,7 +362,8 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       nextProviderCheck = Date.now() + PROVIDER_AUTO_UPDATE_INTERVAL_MS;
       void runProviderAutoUpdates(sweepDeps);
   if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
-    void ensureManagedLlamaRunning().catch(() => {});
+    // Server owns LM Studio fallback symlink sync + managed llama.cpp startup so bridges stay read-only.
+    void detectLocalInference({ autoStartManaged: true, syncLmStudioFallbacks: true }).catch(() => {});
   }
     }
   }, 10_000);
@@ -371,7 +375,8 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   });
   void runProviderAutoUpdates(sweepDeps);
   if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
-    void ensureManagedLlamaRunning().catch(() => {});
+    // Server owns LM Studio fallback symlink sync + managed llama.cpp startup so bridges stay read-only.
+    void detectLocalInference({ autoStartManaged: true, syncLmStudioFallbacks: true }).catch(() => {});
   }
 
   let shutdownPromise: Promise<void> | null = null;

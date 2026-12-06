@@ -14,6 +14,7 @@ import {
 } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { sdk } from "@/lib/sdk";
+import { billingUrl } from "@/lib/upgrade-prompt";
 
 export type UncensoredGateState =
   | { kind: "signed_out" }
@@ -203,7 +204,7 @@ export function UncensoredGateDialog({
             <DialogFooter>
               <Button type="button" variant="outline" asChild>
                 <a
-                  href="https://www.cloudroom.dev/billing?buy=10000"
+                  href={billingUrl("uncensored_gate", 10000)}
                   target="_blank"
                   rel="noreferrer"
                   onClick={() => {
@@ -215,7 +216,7 @@ export function UncensoredGateDialog({
               </Button>
               <Button type="button" asChild>
                 <a
-                  href="https://www.cloudroom.dev/billing"
+                  href={billingUrl("uncensored_gate")}
                   target="_blank"
                   rel="noreferrer"
                   onClick={() => {

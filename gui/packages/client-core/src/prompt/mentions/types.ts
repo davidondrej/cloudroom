@@ -73,6 +73,8 @@ export interface ProviderCommandSuggestion {
   usage?: number;
   /** Named like a Cloudroom action (`/plan`), so it goes in as typed text the action can't claim. */
   insertAsText?: true;
+  /** The harness's own command: the provider ID that runs it. */
+  harness?: string;
 }
 
 export function toProviderCommandSuggestion(
@@ -87,6 +89,7 @@ export function toProviderCommandSuggestion(
     argumentHint: command.argumentHint,
     ...(command.pluginId !== undefined ? { pluginId: command.pluginId } : {}),
     ...(command.usage !== undefined ? { usage: command.usage } : {}),
+    ...(command.harness !== undefined ? { harness: command.harness } : {}),
   };
 }
 
@@ -103,6 +106,7 @@ interface IndexedCommand {
   usageRank: number;
   section: ProviderCommandSection;
   sectionRank: number;
+  harness: boolean;
 }
 
 export interface CommandSearchIndex {
@@ -127,7 +131,20 @@ function indexCommandSuggestion(
     usageRank: Math.floor((suggestion.usage ?? 0) / COMMAND_USAGE_STEP),
     section: providerCommandSection(suggestion),
     sectionRank: providerCommandSectionRank(suggestion),
+    harness: suggestion.harness !== undefined,
   };
+}
+
+// A harness's own command (`/swarm`) never changes what the menu showed before: it is hidden on a bare "/",
+// matches only the start of its name, and ranks below every other row (docs/scopes/skills.md).
+function harnessCommandShows(
+  entry: IndexedCommand,
+  normalizedQuery: string,
+): boolean {
+  return (
+    !entry.harness ||
+    (normalizedQuery.length > 0 && entry.lowerName.startsWith(normalizedQuery))
+  );
 }
 
 function matchingIndexedCommands(
@@ -198,16 +215,20 @@ function rankIndexedCommands(
 ): ProviderCommandSuggestion[] {
   if (entries.length === 0) return [];
   if (normalizedQuery.length === 0) {
-    const ordered = [...entries].sort(
-      (left, right) =>
-        right.usageRank - left.usageRank || left.sectionRank - right.sectionRank,
-    );
+    const ordered = entries
+      .filter((entry) => !entry.harness)
+      .sort(
+        (left, right) =>
+          right.usageRank - left.usageRank ||
+          left.sectionRank - right.sectionRank,
+      );
     return groupBySectionOrder(ordered);
   }
 
   const nameMatches = matchingIndexedCommands(entries, normalizedQuery);
   const scored: Array<{ entry: IndexedCommand; matchRank: number }> = [];
   for (const entry of entries) {
+    if (!harnessCommandShows(entry, normalizedQuery)) continue;
     const matchedName = nameMatches.has(entry);
     if (
       filterNonMatches &&
@@ -225,6 +246,7 @@ function rankIndexedCommands(
 
   scored.sort(
     (left, right) =>
+      Number(left.entry.harness) - Number(right.entry.harness) ||
       left.matchRank - right.matchRank ||
       right.entry.usageRank - left.entry.usageRank ||
       left.entry.sectionRank - right.entry.sectionRank,
@@ -251,16 +273,17 @@ export function filterCommandSuggestions(
 ): ProviderCommandSuggestion[] {
   const normalizedQuery = query.trim().toLowerCase();
   if (normalizedQuery.length === 0) {
-    return [...suggestions];
+    return suggestions.filter((suggestion) => suggestion.harness === undefined);
   }
   const entries = suggestions.map(indexCommandSuggestion);
   const nameMatches = matchingIndexedCommands(entries, normalizedQuery);
   return entries
     .filter(
       (entry) =>
-        nameMatches.has(entry) ||
-        entry.lowerDescription.includes(normalizedQuery) ||
-        entry.lowerArgumentHint.includes(normalizedQuery),
+        harnessCommandShows(entry, normalizedQuery) &&
+        (nameMatches.has(entry) ||
+          entry.lowerDescription.includes(normalizedQuery) ||
+          entry.lowerArgumentHint.includes(normalizedQuery)),
     )
     .map((entry) => entry.suggestion);
 }

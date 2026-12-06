@@ -262,13 +262,15 @@ function useDirectorThreadWarmup(
         ? target.closest<HTMLElement>("[data-sidebar-thread-id]")?.dataset
             .sidebarThreadId ?? null
         : null;
-    const prefetchRowData = (id: string, refresh: boolean) => {
-      void prefetchThreadDetailBootstrap(queryClient, id, {
-        gcTime: RECENT_THREAD_GC_TIME,
-      }).catch(() => {});
+    const prefetchRowData = (id: string, isDirector: boolean) => {
+      void prefetchThreadDetailBootstrap(
+        queryClient,
+        id,
+        isDirector ? { gcTime: RECENT_THREAD_GC_TIME } : undefined,
+      ).catch(() => {});
       void prefetchThreadTimeline(queryClient, id, {
         gcTime: RECENT_THREAD_GC_TIME,
-        ...(refresh ? { refresh: true } : {}),
+        ...(isDirector ? { refresh: true } : {}),
       }).catch(() => {});
     };
     const onPointerOver = (event: PointerEvent) => {

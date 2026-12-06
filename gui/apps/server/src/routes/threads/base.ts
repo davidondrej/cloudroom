@@ -261,6 +261,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       includeArchived: query.includeArchived === "true",
       archivedOnly: query.archivedOnly === "true",
       includeHidden: query.includeHidden === "true",
+      includeMentionableHidden: query.includeMentionableHidden === "true",
     });
     const response: ThreadCountResponse = {
       total: result.total,
@@ -328,6 +329,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...(query.originKind ? { originKind: query.originKind } : {}),
       ...(query.originPluginId ? { originPluginId: query.originPluginId } : {}),
       includeHidden: query.includeHidden === "true",
+      includeMentionableHidden: query.includeMentionableHidden === "true",
       archived:
         query.archived === undefined ? undefined : query.archived === "true",
       hasParent:

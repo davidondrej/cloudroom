@@ -14,8 +14,13 @@ import {
   loadVoiceRecordings,
   markVoiceRecordingKept,
   startVoiceRecording,
+  type SavedVoiceRecording,
 } from "@/lib/voice-recording-backup";
-import { useVoiceInput } from "./useVoiceInput";
+import {
+  useDismissedVoiceRecordings,
+  useGlobalVoiceRecordingRecovery,
+  useVoiceInput,
+} from "./useVoiceInput";
 
 vi.mock("@/lib/api", () => ({
   transcribeVoiceInput: vi.fn(),
@@ -37,17 +42,21 @@ vi.mock("@/lib/audio-input-device-preference", () => ({
 }));
 
 vi.mock("@/lib/voice-recording-backup", () => ({
+  acquireVoiceRecording: vi.fn(),
   createRecordingFile: vi.fn(
     (chunks: BlobPart[], mimeType: string) =>
       new File(chunks, "recording.webm", { type: mimeType }),
   ),
   deleteVoiceRecording: vi.fn(async () => {}),
   downloadVoiceRecording: vi.fn(),
+  isVoiceInputBusy: vi.fn(() => false),
+  loadVoiceRecording: vi.fn(async () => null),
   loadVoiceRecordings: vi.fn(async () => []),
   markVoiceRecordingActive: vi.fn(),
   markVoiceRecordingKept: vi.fn(async () => {}),
   releaseVoiceRecording: vi.fn(),
   saveVoiceChunk: vi.fn(async () => {}),
+  saveVoiceRecordingMeta: vi.fn(async () => {}),
   startVoiceRecording: vi.fn(() => 1_763_731_200_000),
 }));
 
@@ -374,6 +383,39 @@ describe("useVoiceInput", () => {
     expect(markVoiceRecordingKept).toHaveBeenCalledWith(42, "new text");
   });
 
+  it("reads saved audio once: composers mounting together share the read, and remounts never re-read an offered recording", async () => {
+    let finishLoad: (saved: SavedVoiceRecording[]) => void = () => {};
+    vi.mocked(loadVoiceRecordings).mockImplementationOnce(
+      () => new Promise((resolve) => (finishLoad = resolve)),
+    );
+    const mount = () =>
+      renderHook(() =>
+        useVoiceInput({ onTranscript: vi.fn(), onTranscribe: vi.fn() }),
+      );
+    mount();
+    mount();
+    await act(async () =>
+      finishLoad([{ id: 3_708, file: new File(["x"], "r.webm") }]),
+    );
+    expect(loadVoiceRecordings).toHaveBeenCalledOnce();
+    expect(appToast.warning).toHaveBeenCalledOnce();
+
+    // Its notice is still open: a new composer takes it over from memory and asks to read only new recordings.
+    vi.mocked(appToast.isOpen).mockImplementation(
+      (id) => id === "voice-recording-backup-3708",
+    );
+    mount();
+    expect(appToast.warning).toHaveBeenCalledTimes(2);
+    const wanted = vi.mocked(loadVoiceRecordings).mock.calls[1]?.[0];
+    expect(wanted?.(3_708)).toBe(false);
+    expect(wanted?.(9_999)).toBe(true);
+    // An open notice that let go of its audio reads it again; a closed one never does.
+    vi.mocked(appToast.warning).mock.calls[0]?.[1]?.onDismiss?.({} as never);
+    expect(wanted?.(3_708)).toBe(true);
+    vi.mocked(appToast.isOpen).mockImplementation(() => false);
+    expect(wanted?.(3_708)).toBe(false);
+  });
+
   it("finishes a recording in the background without touching the next thread's recording", async () => {
     vi.mocked(startVoiceRecording)
       .mockReturnValueOnce(1)
@@ -503,6 +545,53 @@ describe("useVoiceInput", () => {
     });
     expect(onTranscribe).toHaveBeenCalledOnce();
     expect(result.current.state).toBe("starting");
+  });
+
+  it("recovers saved recordings globally without a composer, delivers to saved draftScope, and surfaces dismissed toasts inline", async () => {
+    const scope = { kind: "thread", projectId: "p1", threadId: "t-offline" } as const;
+    getPromptDraftAccessor(scope).setDraft(emptyPromptDraftState());
+    vi.mocked(loadVoiceRecordings).mockResolvedValueOnce([
+      {
+        id: 9_001,
+        file: new File(["audio"], "recording.webm", { type: "audio/webm" }),
+        meta: { draftScope: scope, label: "Offline thread" },
+      },
+    ]);
+    vi.mocked(transcribeVoiceInput).mockResolvedValueOnce({
+      text: "saved from offline local thread",
+      source: "backup",
+    });
+
+    const dismissed = renderHook(() => useDismissedVoiceRecordings());
+    renderHook(() => useGlobalVoiceRecordingRecovery());
+    await act(() => Promise.resolve());
+
+    const toast = vi.mocked(appToast.warning).mock.calls.at(-1)?.[1];
+    expect(toast?.action?.label).toBe("Transcribe");
+
+    // Swiping the toast away surfaces the inline recovery bar without losing the recording.
+    act(() => {
+      toast?.onDismiss?.({} as never);
+    });
+    expect(dismissed.result.current.recordings.map((r) => r.id)).toContain(9_001);
+
+    // Transcribing from global recovery saves directly to the original thread's draft.
+    const { loadVoiceRecording } = await import("@/lib/voice-recording-backup");
+    vi.mocked(loadVoiceRecording).mockResolvedValueOnce({
+      id: 9_001,
+      file: new File(["audio"], "recording.webm", { type: "audio/webm" }),
+      meta: { draftScope: scope, label: "Offline thread" },
+    });
+    await act(async () => {
+      dismissed.result.current.transcribe(9_001);
+      await vi.runAllTimersAsync();
+    });
+
+    expect(getPromptDraftAccessor(scope).getCurrent().text).toBe(
+      "saved from offline local thread",
+    );
+    expect(dismissed.result.current.recordings.map((r) => r.id)).not.toContain(9_001);
+    expect(deleteVoiceRecording).toHaveBeenCalledWith(9_001);
   });
 });
 

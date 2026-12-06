@@ -43,11 +43,12 @@ export async function getProviderUsageLimits(
       const bridgeLaunch = resolveBridgeLaunchForProviderId(deps, provider.id);
       if (bridgeLaunch === null) return null;
       const saved =
-        provider.id === "claude-code" &&
+        (provider.id === "claude-code" ||
+          (provider.id === "codex" && query.hostId === undefined)) &&
         plugins !== undefined &&
         hostId ===
           readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir })
-          ? await savedClaudeAccountUsage(plugins).catch(() => null)
+          ? await savedAccountUsage(plugins, provider.id).catch(() => null)
           : null;
       if (saved !== null) return [provider.id, saved];
       try {
@@ -126,11 +127,14 @@ const savedAccountsSchema = z.array(
   }),
 );
 
-/** A saved Claude account in use (Accounts plugin) runs this computer's Claude turns, so its usage wins over the CLI's
- *  own login (#3558). Reads the plugin's cached usage: no extra /api/oauth/usage call. Other machines stay on their own
- *  login here, since the usage box reads it through this route as that machine's row. Same mapping as provider-usage. */
-async function savedClaudeAccountUsage(
+/** A saved Claude or Codex account in use (Accounts plugin) runs this computer's turns, so its usage wins over the
+ *  CLI's own login (#3558, #3759). Reads the plugin's cached usage: no extra provider call. Other machines stay on their
+ *  own login here, since the usage box reads it through this route as that machine's row. A Codex read that names this
+ *  computer stays on its own login too: the usage box and Accounts page show it as "This Mac". Same mapping as
+ *  provider-usage. */
+async function savedAccountUsage(
   plugins: PluginService,
+  provider: string,
 ): Promise<ProviderUsage | null> {
   const plugin = plugins
     .list()
@@ -143,7 +147,7 @@ async function savedClaudeAccountUsage(
     plugin.id,
     "accounts.list",
     handler.value,
-    { provider: "claude-code" },
+    { provider },
     { kind: "client" },
   );
   const accounts = result.ok

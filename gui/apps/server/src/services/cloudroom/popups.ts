@@ -12,7 +12,7 @@ export type StarAsk = { surface: StarSurface; at: number; answer: StarAnswer | n
 /** One showing of a card at the top right: when it started, and what the user did with it. */
 export type CornerEntry = { card: string; key: string; at: number; answer: string | null; answeredAt: number | null };
 /** Server-decided 1-click Loops pop-up offer (ADR 20261201-134030), or null when ineligible / in skip cooldown. */
-export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number };
+export type PlanLoopsOffer = { mode: "new-paid" | "existing-paid" | "free"; day: number; zeroOnly?: boolean };
 /** `cards`: when each budgeted card above the chat input showed (the star card and the Cloud cards).
  *  `corner`: the account's last 12 showings of the cards at the top right, oldest first. */
 export type PopupState = { closed: Popup[]; shownAt: number | null; credits: boolean; checklistHides: number; starAsks: StarAsk[]; cards: number[]; corner: CornerEntry[]; planLoops: PlanLoopsOffer | null };
@@ -38,7 +38,7 @@ const FINAL: ReadonlySet<StarAnswer | null> = new Set(["starred", "opened", "alr
 const asksSchema = z.array(z.object({ surface: z.enum(["popup", "card"]), at: z.string(), answer: z.enum(STAR_ANSWERS).nullable() })).catch([]);
 const cardsSchema = z.array(z.string()).catch([]);
 const cornerSchema = z.array(z.object({ card: z.string(), key: z.string(), at: z.string(), answer: z.string().nullable().catch(null), answered_at: z.string().nullable().catch(null) })).catch([]);
-const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1) }).nullable().catch(null);
+const planLoopsSchema = z.object({ mode: z.enum(["new-paid", "existing-paid", "free"]), day: z.number().int().min(1), zeroOnly: z.boolean().optional() }).nullable().catch(null);
 const stateSchema = z.object({ closed: z.array(z.string()), shown_at: z.string().nullable(), credits: z.boolean(), checklist_hides: z.number().int().catch(0), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema, plan_loops: planLoopsSchema });
 const savedSchema = z.object({ closed: z.record(z.string(), z.string()).catch({}), shown_at: z.string().nullable().catch(null), star_asks: asksSchema, cards: cardsSchema, corner: cornerSchema })
   .catch({ closed: {}, shown_at: null, star_asks: [], cards: [], corner: [] });

@@ -125,7 +125,8 @@ This blocks common catastrophic shell commands; it is not a sandbox.
 ## Worktree cleanup
 
 - There is no setting. Archiving a thread commits its worktree's unfinished
-  work to the branch and removes the folder.
+  work to the branch and removes the folder. A worktree with over 200 MB of
+  its own ignored files (not dependencies or caches) is kept instead.
 - Unarchiving the thread or sending it a message rebuilds the folder at the
   same path. Saved changes come back uncommitted; reinstall dependencies.
 

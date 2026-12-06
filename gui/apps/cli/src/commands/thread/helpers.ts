@@ -187,6 +187,31 @@ export function parsePermissionMode(raw?: string): PermissionMode | undefined {
   );
 }
 
+// Cloud status has no permission mode or service tier, so only Local threads carry them.
+export type ExecutionSummary = {
+  model: string;
+  reasoningLevel: string;
+  permissionMode?: PermissionMode;
+  serviceTier?: ServiceTier;
+} | null;
+
+// What a Local thread's next turn runs with, after parent and machine permission limits (#3764).
+export async function fetchLocalExecution(
+  sdk: RoomSdk,
+  threadId: string,
+  signal: AbortSignal,
+): Promise<ExecutionSummary> {
+  const opts = await sdk.threads.defaultExecutionOptions({ threadId, signal });
+  return opts
+    ? {
+        model: opts.model,
+        reasoningLevel: opts.reasoningLevel,
+        permissionMode: opts.permissionMode,
+        serviceTier: opts.serviceTier,
+      }
+    : null;
+}
+
 export interface CloudIssue {
   error: string | null;
   reconnecting: boolean;

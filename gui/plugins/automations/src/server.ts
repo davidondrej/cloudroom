@@ -29,6 +29,7 @@ import {
   createScriptRunScope,
 } from "./script-runner.js";
 import { createAutomationService } from "./service.js";
+import { createTemplatesCatalog } from "./templates-catalog.js";
 
 function resolveServerUrl(): string {
   return process.env.ROOM_SERVER_URL?.trim() || "http://127.0.0.1:39886";
@@ -74,6 +75,7 @@ export default async function plugin(room: RoomPluginApi) {
     onScheduleChange: () => scheduler.nudge(),
   });
 
+  const catalog = createTemplatesCatalog({ kv: room.storage.kv });
   const trackScan: TrackScan = (action, properties = {}) =>
     room.experimental_telemetry.capture("workflow_scan", {
       action,
@@ -90,15 +92,17 @@ export default async function plugin(room: RoomPluginApi) {
       {
         sdk: room.sdk,
         service,
+        catalog,
         track: (action, properties = {}) =>
           room.experimental_telemetry.capture("plan_loops", {
             action,
             ...properties,
           }),
       },
+      catalog,
     ),
   );
-  registerAutomationCli({ bb: room, service, trackScan });
+  registerAutomationCli({ bb: room, service, trackScan, catalog });
 
   const reviewChanged = (threadId: string) => {
     if (isReviewThread(db, threadId)) {

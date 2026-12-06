@@ -64,6 +64,7 @@ import { buildPluginProviderRegistration } from "../providers/plugin-provider-re
 import type { ProviderInstallRank } from "../providers/provider-registry.js";
 import { BUNDLED_PLUGINS } from "./builtin-registry.js";
 import { readPluginSettingsValuesSync } from "./plugin-settings.js";
+import { appendPluginLogLine } from "./plugin-log.js";
 import {
   nextCronRunAt,
   raceTimeout,
@@ -340,6 +341,8 @@ const DEFAULT_SERVICE_RESTART_BASE_MS = 1_000;
 const SERVICE_RESTART_MAX_MS = 60_000;
 const SERVICE_HEALTHY_RESET_MS = 5 * 60_000;
 const LOAD_RETRY_ATTEMPTS = 5;
+/** A plugin failing on every call writes each distinct failure to plugin.log at most this often; status keeps the full count. */
+const HANDLER_FAILURE_LOG_INTERVAL_MS = 60_000;
 
 interface ServiceInstance {
   id: string;
@@ -423,6 +426,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   const needsConfiguration = new Map<string, string>();
   const agentToolProblems = new Map<string, string>();
   const handlerStats = new Map<string, PluginHandlerStats>();
+  const handlerFailuresLoggedAt = new Map<string, Map<string, number>>();
   const loadRetries = new Map<
     string,
     { attempt: number; timer: NodeJS.Timeout }
@@ -486,6 +490,25 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     else devBuildProblems.set(id, problems);
     const base = baseStatuses.get(id);
     if (base !== undefined) setStatus(id, base.status, base.detail);
+  }
+
+  /** Writes a handler failure to the plugin's own log (#3745), each distinct line at most once a minute. */
+  function logHandlerFailure(id: string, line: string): void {
+    const now = performance.now();
+    let loggedAt = handlerFailuresLoggedAt.get(id);
+    if (!loggedAt) {
+      loggedAt = new Map();
+      handlerFailuresLoggedAt.set(id, loggedAt);
+    }
+    const last = loggedAt.get(line);
+    if (last !== undefined && now - last < HANDLER_FAILURE_LOG_INTERVAL_MS) {
+      return;
+    }
+    for (const [key, at] of loggedAt) {
+      if (now - at >= HANDLER_FAILURE_LOG_INTERVAL_MS) loggedAt.delete(key);
+    }
+    loggedAt.set(line, now);
+    appendPluginLogLine(deps.dataDir, id, "error", line);
   }
 
   function statsFor(id: string): PluginHandlerStats {
@@ -857,10 +880,12 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const failure = `${label} failed: ${message}`;
       stats.errorCount += 1;
-      logger.warn(`[plugin:${id}] ${label} failed: ${message}`);
+      logger.warn(`[plugin:${id}] ${failure}`);
+      logHandlerFailure(id, failure);
       if (statuses.get(id)?.status === "running") {
-        setStatus(id, "running", `${label} failed: ${message}`);
+        setStatus(id, "running", failure);
       }
       return { ok: false, error: message, cause: error };
     } finally {
@@ -1943,6 +1968,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     } finally {
       plugin.handle.invalidate();
       disposingPluginIds.delete(id);
+      handlerFailuresLoggedAt.delete(id);
     }
   }
 

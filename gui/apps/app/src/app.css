@@ -185,6 +185,11 @@
     color: var(--skill-mention-foreground);
   }
 
+  /* A harness's own command (`/swarm`): teal, apart from lime skills (David, 2026-12-06). */
+  .prompt-harness-command {
+    color: var(--harness-command-foreground);
+  }
+
   /*
    * The compact mobile composer is a single-line preview of a rich editor,
    * not a separate plain-text field. Flatten every Markdown block and hard

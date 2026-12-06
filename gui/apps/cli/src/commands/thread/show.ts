@@ -39,7 +39,13 @@ import {
   outputJson,
   requireThreadIdOrSelf,
 } from "../helpers.js";
-import { cloudIssue, cloudIssueText, type CloudIssue } from "./helpers.js";
+import {
+  cloudIssue,
+  cloudIssueText,
+  fetchLocalExecution,
+  type CloudIssue,
+  type ExecutionSummary,
+} from "./helpers.js";
 import { fetchThreadPendingTodos, printPendingTodos } from "./pending-todos.js";
 
 const DEFAULT_JSON_EVENT_LIMIT = 100;
@@ -73,8 +79,6 @@ interface LogFlags {
   self?: boolean;
 }
 
-type ExecutionSummary = { model: string; reasoningLevel: string } | null;
-
 interface PullRequestOutcome {
   message?: string;
   pullRequest: ThreadPullRequest | null;
@@ -99,7 +103,11 @@ async function loadExecutionInfo(
   sdk: RoomSdk,
   thread: Thread,
   signal: AbortSignal,
-): Promise<{ cloud: CloudIssue | null; execution: ExecutionSummary }> {
+): Promise<{
+  cloud: CloudIssue | null;
+  execution: ExecutionSummary;
+  executionError?: string;
+}> {
   try {
     if (thread.executionTarget === "cloud") {
       const st = await sdk.cloudroom.threadStatus(thread.id, signal);
@@ -108,19 +116,18 @@ async function loadExecutionInfo(
         cloud: cloudIssue(st),
       };
     }
-    const opts = await sdk.threads.defaultExecutionOptions({
-      threadId: thread.id,
-      signal,
-    });
     return {
-      execution: opts
-        ? { model: opts.model, reasoningLevel: opts.reasoningLevel }
-        : null,
+      execution: await fetchLocalExecution(sdk, thread.id, signal),
       cloud: null,
     };
   } catch (err) {
     if (err instanceof RoomRequestTimeoutError) throw err;
-    return { execution: null, cloud: null };
+    // Say why instead of a bare null, which reads like a thread with no model (#3764).
+    return {
+      execution: null,
+      cloud: null,
+      executionError: getErrorMessage(err),
+    };
   }
 }
 
@@ -263,6 +270,7 @@ function renderPullRequest(prState: PullRequestOutcome | null): void {
 function renderThreadHeader(
   thread: Thread,
   execution: ExecutionSummary,
+  executionError: string | undefined,
   envInfo: ThreadEnvironmentInfo | null,
   prState: PullRequestOutcome | null,
   cloudNote: string | null,
@@ -281,6 +289,11 @@ function renderThreadHeader(
     console.log(
       `  Model: ${execution.model} (effort: ${execution.reasoningLevel})`,
     );
+    if (execution.permissionMode) {
+      console.log(`  Permission mode: ${execution.permissionMode}`);
+    }
+  } else if (executionError) {
+    console.log(`  Model: unavailable (${executionError})`);
   }
   if (thread.parentThreadId) console.log(`  Parent: ${thread.parentThreadId}`);
   if (thread.archivedAt !== null) {
@@ -597,6 +610,9 @@ export function registerShowCommand(
           const payload: Record<string, unknown> = {
             thread,
             execution: execInfo.execution,
+            ...(execInfo.executionError
+              ? { executionError: execInfo.executionError }
+              : {}),
             ...(execInfo.cloud ? { cloud: execInfo.cloud } : {}),
             environment: jsonEnv
               ? {
@@ -631,6 +647,7 @@ export function registerShowCommand(
         renderThreadHeader(
           thread,
           execInfo.execution,
+          execInfo.executionError,
           envInfo,
           prOutcome,
           cloudIssueText(effectiveCloud),

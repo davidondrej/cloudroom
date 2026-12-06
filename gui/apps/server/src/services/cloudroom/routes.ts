@@ -13,6 +13,7 @@ import { cloudGitThreadId } from "@cloudroom/domain";
 import { cloudGitResponse } from "./git.js";
 import { cloudroom, isCloudThread } from "./commands.js";
 import { cloudroomAccount } from "./account.js";
+import { packPlugin } from "./plugin-publish.js";
 import { checkPreviewsNow, macAccess, macAccessLevels, setMacAccess } from "./previews.js";
 import { cloudSkills, copyLogins, markLogin, setCloudSkills, setCopyLogins, skillInCloud, withCloudSkillChange } from "./sync.js";
 import { secondsSinceFirstLaunch } from "./setup-telemetry.js";
@@ -58,7 +59,7 @@ import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
 import { threadCredits } from "./thread-credits.js";
 import { continueShare, setShareAutoUpdate, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
-import { downloadsFor as localModelDownloads, getLocalModelsSnapshot, removeLocalModelDownloads, startDetectedLocalEngine, startLocalModelDownload } from "./local-models.js";
+import { downloadsFor as localModelDownloads, getLocalModelsSnapshot, removeLocalModelDownloads, startDetectedLocalEngine, startLocalModelDownload, useDetectedLocalModel } from "./local-models.js";
 import { applySetupBundle, exportSetupBundle, setupApplyBodySchema, shareSetupBundle, summarizeSetupBundle } from "./setup-bundle.js";
 import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
@@ -581,6 +582,23 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_org", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
+  // Publishing a plugin for everyone (docs/scopes/plugins.md): the folder is packed here, and the website stores it as this account.
+  app.post("/api/v1/cloudroom/account/plugins", async (context) => {
+    if (getGateAuthKind(context) !== null) return context.json({ message: `Publish plugins from the ${COMPUTER}, not remotely.` }, 403);
+    const body = z.union([z.object({ action: z.literal("publish"), path: z.string().min(1) }), z.object({ action: z.literal("hide"), id: z.string().min(1).max(100) })]).parse(await context.req.json());
+    const sandboxes = cloudroom(deps).sandboxes;
+    if (!(await sandboxes.account())) throw new ApiError(401, "cloud_plugins", "Sign in to Cloudroom to publish plugins.");
+    let request: Record<string, unknown> = body;
+    if (body.action === "publish") {
+      const tarball = await packPlugin(body.path);
+      if (tarball.length > 3 * 1024 * 1024) throw new ApiError(400, "cloud_plugins", "A published plugin must be under 3 MB packed. Keep node_modules and other large files out of it with .gitignore.");
+      request = { action: "publish", tarball: tarball.toString("base64") };
+    }
+    return context.json(await sandboxes.plugins(request).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_plugins", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
+  });
   // Shared projects (docs/scopes/shared-projects.md): the Shared projects plugin's requests, passed to the website as this account.
   app.post("/api/v1/cloudroom/account/project-shares", async (context) => {
     const body = z.object({ action: z.string().min(1).max(40) }).passthrough().parse(await context.req.json());
@@ -592,7 +610,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passed to the website as this account.
   app.post("/api/v1/cloudroom/account/director", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Director plugin on this device." }, 403);
-    const body = z.object({ action: z.enum(["read", "teach", "sync", "claim_ping", "save_scan"]) }).passthrough().parse(await context.req.json());
+    const body = z.object({ action: z.enum(["read", "teach", "sync", "claim_ping", "save_scan", "match"]) }).passthrough().parse(await context.req.json());
     return context.json(await cloudroom(deps).sandboxes.director(body).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 403 ? status : status ? 400 : 503, "cloud_director", error instanceof Error ? error.message : String(error));
@@ -906,9 +924,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       z.object({ action: z.literal("cancel"), modelId: z.string().min(1).optional() }).strict(),
       z.object({ action: z.literal("ack"), modelId: z.string().min(1).optional() }).strict(),
       z.object({ action: z.literal("start"), engine: z.enum(["ollama", "lmstudio", "llamacpp"]) }).strict(),
+      z.object({ action: z.literal("use"), modelId: z.string().min(1), detectedModelId: z.string().min(1), engine: z.enum(["ollama", "lmstudio", "llamacpp", "vllm", "mlx"]) }).strict(),
     ]).parse(await context.req.json());
     if (body.action === "cancel" || body.action === "ack") return context.json(removeLocalModelDownloads(deps, body.modelId));
     if (body.action === "start") return context.json(await startDetectedLocalEngine(deps, body.engine));
+    if (body.action === "use") return context.json(await useDetectedLocalModel(deps, { modelId: body.modelId, detectedModelId: body.detectedModelId, engine: body.engine }));
     return context.json(await startLocalModelDownload(deps, { modelId: body.modelId, ...(body.engine ? { engine: body.engine } : {}) }), 202);
   });
   app.post("/api/v1/cloudroom/mac/logins", async context => { await cloudroom(deps).copyLoginsNow(); return context.json({ ok: true }); });
@@ -955,7 +975,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   app.post("/api/v1/cloudroom/account/prompt-suggestion", async context => {
     const { threadId } = z.object({ threadId: z.string().min(1).max(200) }).strict().parse(await context.req.json());
-    return context.json({ suggestion: await promptSuggestion(deps, threadId) });
+    return context.json({ suggestion: await promptSuggestion(deps, threadId, context.req.raw.signal) });
   });
   app.post("/api/v1/cloudroom/account/prompt-suggestion/event", async context => {
     const input = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["shown", "accepted"]) }).strict().parse(await context.req.json());

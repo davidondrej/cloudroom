@@ -174,7 +174,9 @@ worktree it made and removes the ones nothing is using:
   folder right away. First, uncommitted changes are committed to its branch
   (a new `cloudroom/saved-*` branch if HEAD is detached), and the ignored
   `private/` folder is set aside. If that save fails, the folder stays and is
-  checked again every hour.
+  checked again every hour. So does a worktree with more than 200 MB of its
+  own ignored files (below), rather than lose them; the server log says
+  "Worktree kept". Deleting the thread then removes it.
 - Unarchiving the thread or sending it a message rebuilds the worktree at the
   same path from that branch. Saved changes come back uncommitted, `private/`
   comes back, and `.worktreeinclude` files are copied again. Other ignored

@@ -30,7 +30,16 @@ Use this skill only inside the Director's own thread during an active scan.
    room-cli director scan-propose --items '<JSON array>'
    ```
 10. Reply with three short parts:
-    - If `First open: yes`, start with one short plain-English sentence introducing yourself (you unblock stopped threads, ask before acting for the first `Goal` turns, and just scanned `N` recent threads).
+    - If `First open: yes`, introduce yourself with these lines, word for word, with the real `Goal` and `N`:
+      ```
+      **I keep your agents moving.**
+
+      1. **A thread stops.** I read it.
+      2. **The next step is obvious?** I tell the agent. Real decisions stay with you.
+      3. **For my first Goal turns** I ask you first, so I learn how you work.
+
+      I read your last N threads. This is how I think you work. Untick anything I got wrong.
+      ```
     - Otherwise start with `I scanned N recent threads.`
     - Put the exact `::director-scan{id="..."}` line from `scan-propose` on its own line (no backticks or code block).
     - End with `Reply here anytime to tweak a rule or add one I missed.`

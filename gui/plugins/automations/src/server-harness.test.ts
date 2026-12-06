@@ -40,6 +40,7 @@ const rpcMethods = [
   "cloud_automations",
   "cloud_keys",
   "cloud_template_add",
+  "templates_catalog",
   "templates_usage",
   "account_plan",
   "paused_loops",

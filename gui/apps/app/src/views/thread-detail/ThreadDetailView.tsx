@@ -40,6 +40,7 @@ import {
   cloudGitEnvironmentId,
   defaultAppSettings,
   isBackgroundCommandTaskType,
+  isMentionableHiddenThread,
   isStopHeldReport,
   parkedEnvironmentMessage,
   resolveEnvironmentMergeBaseBranch,
@@ -2996,6 +2997,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       activeBackgroundCommands={activeBackgroundCommands}
       childPendingInteractions={childPendingInteractions}
       pullRequest={pullRequest}
+      promptSuggestionTurnKey={
+        timelineLoading && timelineRows.length === 0
+          ? null
+          : (timelineRows.at(-1)?.sourceSeqEnd ?? 0)
+      }
       thread={thread}
     />
   );
@@ -3441,8 +3447,14 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         <PluginThreadPanelNavigationProvider
           openThreadPanel={handleOpenTimelinePluginPanel}
         >
-          {/* Marks the thread so a plugin can style its own thread (the Director's messages). */}
-          <div className="contents" data-thread-view={thread.id}>
+          {/* Marks the thread so a plugin can style its own thread (the Director's messages, active or archived). */}
+          <div
+            className="contents"
+            data-thread-view={thread.id}
+            data-director-thread={
+              isMentionableHiddenThread(thread) ? "true" : undefined
+            }
+          >
             {threadDetailContent}
           </div>
         </PluginThreadPanelNavigationProvider>

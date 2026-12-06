@@ -1,6 +1,10 @@
 import {
+  CLOUDROOM_COMMUNITY_PUBLISHER,
   PLUGIN_CATALOG_CATEGORIES,
   pluginCatalogCategory,
+  rankPluginSearch,
+  type PluginSearchable,
+  type PluginSearchTier,
 } from "@cloudroom/domain";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
@@ -19,10 +23,15 @@ export interface PluginListRow {
   pluginId: string;
   title: string;
   description: string;
-  searchText: string;
   installed: boolean;
   entry: PluginCatalogSearchEntry | null;
   plugin: PluginListItem | null;
+}
+
+export interface PluginSearchSections {
+  cloudroom: PluginListRow[];
+  thirdParty: PluginListRow[];
+  hasStrongCloudroomMatch: boolean;
 }
 
 export interface PluginListGroup {
@@ -36,12 +45,6 @@ const NOT_IN_CATALOG_GROUP = { key: "not-in-catalog", label: "Your plugins" };
 
 export function catalogEntryKey(entry: PluginCatalogSearchEntry): string {
   return `${entry.marketplace}/${entry.entryId}`;
-}
-
-function buildSearchText(
-  parts: readonly (string | null | undefined)[],
-): string {
-  return parts.filter(Boolean).join(" ").toLowerCase();
 }
 
 export function pluginListRows(
@@ -79,17 +82,6 @@ export function pluginListRows(
       pluginId: entry.pluginId,
       title: entry.displayName,
       description: entry.description,
-      searchText: buildSearchText([
-        entry.displayName,
-        entry.description,
-        entry.pluginId,
-        entry.entryId,
-        entry.category,
-        entry.author?.name,
-        entry.publisherLabel,
-        entry.marketplaceDisplayName,
-        ...(entry.tags ?? []),
-      ]),
       installed: entry.installed,
       entry,
       plugin,
@@ -108,12 +100,6 @@ export function pluginListRows(
       pluginId: plugin.id,
       title,
       description,
-      searchText: buildSearchText([
-        title,
-        description,
-        plugin.id,
-        plugin.publisherLabel,
-      ]),
       installed: true,
       entry: null,
       plugin,
@@ -138,19 +124,66 @@ export function isAlwaysEnabledRow(row: PluginListRow): boolean {
   return row.plugin?.alwaysEnabled === true;
 }
 
+export function pluginRowTier(row: PluginListRow): PluginSearchTier {
+  if (isCloudroomRow(row) || row.entry === null) return 0;
+  if (row.entry.publisherLabel === CLOUDROOM_COMMUNITY_PUBLISHER) return 1;
+  return 2;
+}
+
+function toSearchable(row: PluginListRow): PluginSearchable {
+  return {
+    title: row.title,
+    pluginId: row.pluginId,
+    entryId: row.entry?.entryId,
+    description: row.description,
+    tags: row.entry?.tags,
+    category: row.entry?.category,
+    author: row.entry?.author?.name,
+    publisherLabel: row.entry?.publisherLabel ?? row.plugin?.publisherLabel,
+    tier: pluginRowTier(row),
+    installs: row.entry?.installs,
+  };
+}
+
+function matchesListFilter(
+  row: PluginListRow,
+  filter: PluginListFilter,
+): boolean {
+  if (filter === "installed") return row.installed;
+  if (filter === "updates") return pluginRowHasUpdate(row);
+  return true;
+}
+
 export function filterPluginRows(
   rows: readonly PluginListRow[],
   filter: PluginListFilter,
   query: string,
 ): PluginListRow[] {
-  const trimmed = query.trim().toLowerCase();
-  const tokens = trimmed === "" ? [] : trimmed.split(/\s+/u);
-  return rows.filter((row) => {
-    if (filter === "installed" && !row.installed) return false;
-    if (filter === "updates" && !pluginRowHasUpdate(row)) return false;
-    if (tokens.length === 0) return true;
-    return tokens.every((token) => row.searchText.includes(token));
-  });
+  const filtered = rows.filter((row) => matchesListFilter(row, filter));
+  if (query.trim() === "") return filtered;
+  return rankPluginSearch(filtered, query, toSearchable).map(
+    (match) => match.item,
+  );
+}
+
+export function searchPluginRows(
+  rows: readonly PluginListRow[],
+  filter: PluginListFilter,
+  query: string,
+): PluginSearchSections {
+  const filtered = rows.filter((row) => matchesListFilter(row, filter));
+  const cloudroom: PluginListRow[] = [];
+  const thirdParty: PluginListRow[] = [];
+  let hasStrongCloudroomMatch = false;
+  for (const match of rankPluginSearch(filtered, query, toSearchable)) {
+    if (match.tier < 2) {
+      cloudroom.push(match.item);
+      if (match.strong) hasStrongCloudroomMatch = true;
+    } else {
+      thirdParty.push(match.item);
+    }
+  }
+  return { cloudroom, thirdParty, hasStrongCloudroomMatch };
 }
 
 export function slicePluginGroups(

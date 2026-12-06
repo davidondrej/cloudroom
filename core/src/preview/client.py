@@ -1178,6 +1178,29 @@ def computer_name():
     return socket.gethostname()[:64]
 
 
+def clamshell_sleeping(ioreg):
+    """True when `ioreg -r -d1 -c IOPMrootDomain` shows a closed laptop lid that sleeps the Mac (not docked clamshell
+    mode with an external monitor, and not a desktop Mac)."""
+    closed = sleeps = False
+    for line in ioreg.splitlines():
+        line = line.strip()
+        if '"AppleClamshellState"' in line and line.endswith('= Yes'):
+            closed = True
+        elif '"AppleClamshellCausesSleep"' in line and line.endswith('= Yes'):
+            sleeps = True
+    return closed and sleeps
+
+
+def lid_asleep():
+    if sys.platform != 'darwin':
+        return False
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        done = subprocess.run(['/usr/sbin/ioreg', '-r', '-d1', '-c', 'IOPMrootDomain'],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
+        return done.returncode == 0 and clamshell_sleeping(done.stdout)
+    return False
+
+
 def mac_stdin(core, device, job):
     """A job's input, downloaded after confirming it, so a big push never holds up other jobs on the stream (#576).
     Older cores send it inside the job instead. None if it can't be downloaded or is over Core's 16 MiB limit."""
@@ -1749,12 +1772,17 @@ class MacJobs:
     def follow(self, core, device):
         delay = 2
         while core.key in self.wanted:
+            if lid_asleep():
+                with NUDGE:
+                    NUDGE.wait(5)
+                continue
+            opened = False
             try:
                 request = urllib.request.Request(core.url + '/v1/mac/jobs?device=' + device + '&boot=' + MAC_BOOT + '&fetch=true&name='
-                                                 + urllib.parse.quote(computer_name(), safe='') + '&os=' + MAC_OS,
+                                                 + urllib.parse.quote(computer_name(), safe='') + '&os=' + MAC_OS + '&standby=true',
                                                  headers={**core.headers, 'Accept': 'text/event-stream'})
                 with NET['opener'].open(request, timeout=60) as stream:
-                    delay, event = 2, None
+                    opened, delay, event = True, 2, None
                     while raw := stream.readline(MAC_LINE + 1):
                         if len(raw) > MAC_LINE:
                             raise ValueError('Mac job is too large')
@@ -1765,17 +1793,34 @@ class MacJobs:
                             self.take(core, device, json.loads(line[5:]))
                         elif line.startswith('data:') and event == 'cancel':
                             self.cancel(json.loads(line[5:])['id'])
-                        elif line.startswith(':') and (not self.enabled() or core.key not in self.wanted):
+                        elif line.startswith('data:') and event == 'ping':
+                            if lid_asleep():
+                                break
+                            self.pong(core, device, json.loads(line[5:]).get('id') or '')
+                        elif line.startswith('data:') and event == 'pair':
+                            raise ControlError(403)
+                        elif line.startswith(':') and (not self.enabled() or core.key not in self.wanted or lid_asleep()):
                             break
             except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as error:
                 delay = min(delay * 2, 30)
-                # A new sandbox refuses this Mac until it pairs; pair here instead of backing off until the preview loop does.
+                # A new sandbox or `event: pair` wake asks this Mac to pair before reconnecting.
                 if getattr(error, 'code', None) == 403:
                     with contextlib.suppress(OSError, ValueError):
                         core.request('/device', {'device': device, 'public_key': identity(self.folder)})
-                        delay = 1
-            with NUDGE:  # Check now wakes this wait.
-                NUDGE.wait(delay)
+                        delay = 0 if opened else 1
+            if delay:
+                with NUDGE:  # Check now wakes this wait.
+                    NUDGE.wait(delay)
+
+    def pong(self, core, device, job_id):
+        """Answers Core's liveness probe without running anything on this Mac."""
+        if not job_id:
+            return
+        url = core.url + '/v1/mac/results/' + urllib.parse.quote(job_id)
+        def send():
+            with contextlib.suppress(OSError, ValueError):
+                core.fetch(url, {'device': device, 'state': 'pong'}, None, core.headers, 5)
+        threading.Thread(target=send, daemon=True).start()
 
     def take(self, core, device, job):
         """Starts a job from the stream. Until it ends, a stop for it is kept (see cancel)."""

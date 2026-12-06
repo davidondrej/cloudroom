@@ -186,6 +186,7 @@ const parseRestoreProgress = (raw: unknown): CloudRestoreProgress | null => {
 };
 
 const WAIT_CODES = new Set(["sandbox_restarting", "sandbox_restoring", "sandbox_repairing", "sandbox_full", OUTAGE_CHOICE, CLOUD_PAUSED]);
+const TRANSIENT_WAITS = new Set(["sandbox_restarting", "sandbox_repairing", "sandbox_full"]);
 /** The website no longer has this sign-in's token: it was signed out there, or the password was reset. */
 const SIGNED_OUT = "desktop_signed_out";
 export const startRefused = (error: unknown): error is CloudroomError & { code: string } => error instanceof CloudroomError && [USAGE_LIMIT, AGENT_LIMIT, THREAD_LIMIT, CONCURRENT_LIMIT, CAPACITY_LIMIT, CLOUD_QUEUE, CLOUD_REGION].includes(error.code ?? "");
@@ -1879,9 +1880,9 @@ export class SandboxDirectory {
     this.restoreRetries.set(thread, slot);
   }
   coolingDown(thread: string | null): boolean { return Boolean(thread && (this.backoff.get(thread)?.until ?? 0) > Date.now()); }
-  private pruneStaleRestore(thread: string): void {
-    const waiting = this.backoff.get(thread);
-    if (waiting?.refusal?.code === "sandbox_restoring" && !this.wakes.has(thread) && Date.now() > waiting.until + 90_000) {
+  private pruneStaleWait(thread: string): void {
+    const waiting = this.backoff.get(thread), code = waiting?.refusal?.code ?? "";
+    if (waiting && (code === "sandbox_restoring" || TRANSIENT_WAITS.has(code)) && !this.wakes.has(thread) && Date.now() > waiting.until + 90_000) {
       this.backoff.delete(thread);
       this.restoreProgress.delete(thread);
       this.clearRestoreRetry(thread);
@@ -1890,14 +1891,16 @@ export class SandboxDirectory {
   /** The website's words for a wake that waits on its server ("The server running this thread is restarting…") or that
    *  it refused (credits, a plan cap, the queue, the region), until a wake gets through or the sandbox is seen awake. */
   waitNotice(thread: string): string | null {
-    this.pruneStaleRestore(thread);
+    this.pruneStaleWait(thread);
     const refusal = this.backoff.get(thread)?.refusal;
+    if (!refusal || this.isAwake(thread)) return null;
+    if (this.wakes.has(thread) && TRANSIENT_WAITS.has(refusal.code ?? "")) return null;
     // A refused start shows its reason, never "Reconnecting…" (F#6505); unlike WAIT_CODES it keeps its own retry.
-    return refusal && (WAIT_CODES.has(refusal.code ?? "") || startRefused(refusal) || refusal.code === BUDGET_LIMIT) && !this.isAwake(thread) ? refusal.message : null;
+    return WAIT_CODES.has(refusal.code ?? "") || startRefused(refusal) || refusal.code === BUDGET_LIMIT ? refusal.message : null;
   }
   /** Live restore progress while `sandbox_restoring` is active (falls back to 0% for generic restore waits). */
   restoreState(thread: string): CloudRestoreProgress | null {
-    this.pruneStaleRestore(thread);
+    this.pruneStaleWait(thread);
     const refusal = this.backoff.get(thread)?.refusal;
     if (refusal?.code !== "sandbox_restoring" || this.isAwake(thread)) return null;
     return this.restoreProgress.get(thread) ?? (/^Restoring this thread/i.test(refusal.message) ? { state: "running", doneMb: 0, totalMb: 0, pct: 0 } : null);
@@ -2087,6 +2090,11 @@ export class SandboxDirectory {
   /** Organizations live on the website (docs/scopes/organizations.md); the Organization plugin's requests pass through. */
   async org(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "org");
+  }
+
+  /** Published plugins live on the website (docs/scopes/plugins.md); `room-cli plugin publish` and `unpublish` pass through. */
+  async plugins(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "plugins");
   }
 
   /** Shared projects live on the website (docs/scopes/shared-projects.md); the Shared projects plugin's requests pass through. */

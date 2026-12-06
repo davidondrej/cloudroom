@@ -266,6 +266,69 @@ describe("GET /api/v1/system/usage-limits", () => {
     });
   });
 
+  it("reports the saved Codex account in use, and This Mac's own Codex login when a read names this computer (#3759)", async () => {
+    await withTestHarness(async (harness) => {
+      const primary = seedHostSession(harness.deps, { id: "host-primary" });
+      seedPrimaryHost(harness.deps, primary.host.id);
+      const responder = registerHostRpcResponder(harness, {
+        hostId: primary.host.id,
+        sessionId: primary.session.id,
+        handle: handleUsageRequest,
+      });
+      const weekly = { label: "Weekly limit", usedPercent: 30 };
+      let accounts = [
+        { id: "local", email: null, plan: null },
+        { id: "work", email: "work@example.com", plan: "Pro" },
+      ].map((account) => ({
+        ...account,
+        inUse: account.id === "work",
+        limitedUntil: null,
+        error: null,
+        credits: null,
+        localSignedOut: false,
+        windows: [{ ...weekly, resetsAt: Date.UTC(2026, 11, 7) }],
+      }));
+      vi.spyOn(harness.pluginService, "list").mockReturnValue([
+        { id: "accounts", source: "builtin:accounts" },
+      ] as ReturnType<typeof harness.pluginService.list>);
+      vi.spyOn(harness.pluginService, "getRpcHandler").mockReturnValue({
+        outcome: "found",
+        value: {} as never,
+      });
+      const list = vi
+        .spyOn(harness.pluginService, "invokeRpcHandler")
+        .mockImplementation(async () => ({ ok: true, result: accounts }));
+      const codex = async (query = "") =>
+        (
+          (await readJson(
+            await harness.app.request(
+              `/api/v1/system/usage-limits?providerId=codex${query}`,
+            ),
+          )) as ProviderUsageResponse
+        ).codex;
+
+      expect(await codex()).toEqual({
+        status: "ok",
+        accountEmail: "work@example.com",
+        planLabel: "Pro",
+        windows: [{ ...weekly, resetsAt: "2026-12-07T00:00:00.000Z" }],
+        credits: null,
+      });
+      expect(list.mock.calls[0]?.[3]).toEqual({ provider: "codex" });
+      expect(responder.requests).toHaveLength(0);
+      // The usage box and the Accounts page read This Mac's row by naming it, so it never asks the plugin back.
+      expect(await codex(`&hostId=${primary.host.id}`)).toEqual(
+        USAGE_RESPONSE.codex,
+      );
+      expect(list).toHaveBeenCalledTimes(1);
+      accounts = accounts.map((account) => ({
+        ...account,
+        inUse: account.id === "local",
+      }));
+      expect(await codex()).toEqual(USAGE_RESPONSE.codex);
+    });
+  });
+
   it("routes an explicit machine selection to that host daemon", async () => {
     await withTestHarness(async (harness) => {
       const primary = seedHost(harness.deps, { id: "host-primary" });

@@ -19,6 +19,7 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
+import { AgentTip } from "@/components/settings/AgentTip";
 import { ScopedInstructionRules } from "@/components/settings/ScopedInstructionRules";
 import {
   SettingsSection,
@@ -766,6 +767,10 @@ export function PluginSettingsDetail({ plugin }: { plugin: PluginListItem }) {
   if (plugin.id === "custom-instructions" && settingsAvailable) {
     return (
       <div className="space-y-6">
+        <AgentTip
+          title="Your agent can change these settings too."
+          prompt="Add to my custom instructions: use pnpm, never npm"
+        />
         <PluginSettingsForm pluginId={plugin.id} />
         <ScopedInstructionRules />
       </div>

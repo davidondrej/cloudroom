@@ -267,6 +267,41 @@ if src.count(old) == 1:
     os.replace(tmp, path)
 PY
 fi
+# 0.1.15 has no helper for a native <select>, so agents clicked it open and chose with keys. In a background Mac browser
+# that menu ignored the keys and stalled every later mouse event into 5 s timeouts (#3763). select_option chooses through
+# the DOM and never opens the menu. Swapped in by rename; skips itself once a release has its own.
+if [ -f "$helpers" ] && ! grep -qsF 'def select_option(' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+anchor = '_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}'
+helper = '''def select_option(target, value):
+    """Choose a <select> option by value, else by its visible text, and fire input and change as a user's choice does,
+    without opening the native menu: in a background Mac browser it ignored keys and stalled mouse input (#3763).
+    target is a CSS selector or a backendNodeId, as in upload_file. A multiple select adds the option."""
+    if isinstance(target, str):
+        nid = cdp("DOM.querySelector", nodeId=cdp("DOM.getDocument")["root"]["nodeId"], selector=target)["nodeId"]
+        if not nid: raise RuntimeError(f"no element for {target}")
+        node = {"nodeId": nid}
+    else:
+        node = {"backendNodeId": target}
+    fn = ("function(v){if(this.localName!=='select')return 'not a <select>: '+this.nodeName;if(this.matches(':disabled'))return 'the <select> is disabled';"
+          "const all=[...this.options],ok=all.filter(o=>!o.matches(':disabled')),o=ok.find(o=>o.value===v)||ok.find(o=>o.label.trim()===v.trim());"
+          "if(!o)return 'no enabled option has value or text '+JSON.stringify(v)+'; options (value = text): '+JSON.stringify(all.slice(0,30).map(o=>o.value+' = '+o.label));"
+          "if(!o.selected){o.selected=true;this.dispatchEvent(new Event('input',{bubbles:true,composed:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}}")
+    err = _runtime_value(cdp("Runtime.callFunctionOn", objectId=cdp("DOM.resolveNode", **node)["object"]["objectId"],
+                             functionDeclaration=fn, arguments=[{"value": str(value)}], returnByValue=True), fn)
+    if err: raise RuntimeError(f"select_option: {err}")
+
+
+'''
+if src.count(anchor) == 1:
+    tmp = f"{path}.tmp{os.getpid()}"
+    open(tmp, "w", encoding="utf-8").write(src.replace(anchor, helper + anchor, 1))
+    os.replace(tmp, path)
+PY
+fi
 
 # Add a fixed Cloudroom hint when a startup failure matches a known cause (such as macOS TCC blocking
 # DevToolsActivePort or remote debugging being off). Log text is never shown, so nothing in it can leak.

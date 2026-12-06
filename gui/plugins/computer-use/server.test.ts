@@ -1685,6 +1685,40 @@ describe("browser control detection and setup", () => {
       isDefault: true,
       ready: true,
     });
+
+    // 8. Windows with Opera default: a fallback must be installed. A leftover Chrome profile loses to Edge, even one
+    // never opened, and an opened install beats an unopened one (#3736).
+    const chromeExe = "/pf/Google/Chrome/Application/chrome.exe";
+    const edgeExe = "/pf86/Microsoft/Edge/Application/msedge.exe";
+    for (const [profiles, exes, browserName] of [
+      [["Google/Chrome"], [edgeExe], "Microsoft Edge"],
+      [["Microsoft/Edge"], [chromeExe, edgeExe], "Microsoft Edge"],
+      [["Google/Chrome"], [], "Opera"],
+    ] as [string[], string[], string][]) {
+      const windows = await inspectBrowserControl({
+        platform: "win32",
+        home: "/lad",
+        env: {
+          PROGRAMFILES: "/pf",
+          "PROGRAMFILES(X86)": "/pf86",
+          LOCALAPPDATA: "/lad",
+        },
+        detectDefault: async () => ({
+          bundleId: "OperaStable",
+          name: "Opera",
+          executablePath: null,
+        }),
+        readdir: async (p) =>
+          profiles.some((dir) => p === `/lad/${dir}/User Data`)
+            ? []
+            : Promise.reject(err("ENOENT")),
+        readFile: async () => Promise.reject(err("ENOENT")),
+        accessReadable: async (p) =>
+          exes.includes(p) ? undefined : Promise.reject(err("ENOENT")),
+        probeCdpHttp: async () => false,
+      });
+      expect(windows.browserName).toBe(browserName);
+    }
   });
 
   it("setup --browser fails fast on unsupported browser, aborts stale cards on ready, and handles dismiss", async () => {

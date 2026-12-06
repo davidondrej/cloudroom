@@ -10,7 +10,8 @@ import {
 import { looksLikePath, permissionModeRank } from "@cloudroom/domain";
 import { z } from "zod";
 import type { AutomationService } from "./service.js";
-import { LOOP_TEMPLATES } from "../templates.js";
+import { type LoopTemplate } from "../templates.js";
+import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import type {
   AgentEnvironment,
   AgentExecutionUpdate,
@@ -359,10 +360,12 @@ async function applyTemplate(
   room: Pick<RoomPluginApi, "sdk">,
   args: ParsedArgs,
   ceiling: PermissionMode | undefined,
+  catalog: TemplatesCatalogReader,
 ): Promise<void> {
   if (!args.flags.has("template")) return;
   const id = requireFlag(args, "template");
-  const template = LOOP_TEMPLATES.find((candidate) => candidate.id === id);
+  const { templates } = (await catalog.get({ refresh: true })).catalog;
+  const template = templates.find((candidate) => candidate.id === id);
   if (!template) {
     throw new Error(`Unknown template '${id}'. Run room-cli loop templates.`);
   }
@@ -385,25 +388,59 @@ async function applyTemplate(
     room.sdk.providers.list().catch(() => []),
     room.sdk.projects.defaultExecutionOptions({ projectId }).catch(() => null),
   ]);
+  const callerPickedAgent = ["agent", "provider", "model", "reasoning", "service-tier"].some((name) =>
+    args.flags.has(name),
+  );
+  const availableTurns = template.agents?.filter((candidate) =>
+    providers.some((provider) => provider.id === candidate.providerId && provider.available),
+  );
+  const turns =
+    availableTurns && availableTurns.length >= 2
+      ? availableTurns
+      : defaults === null && template.agents && template.agents.length >= 2
+        ? template.agents
+        : undefined;
   const ownAgent = providers.some(
     (provider) => provider.id === template.providerId && provider.available,
   );
-  const agent = ownAgent || defaults === null ? template : defaults;
+  const fallbackSingle = availableTurns?.length === 1 ? availableTurns[0]! : null;
+  const agent =
+    fallbackSingle
+      ? {
+          providerId: fallbackSingle.providerId,
+          model: fallbackSingle.model,
+          reasoningLevel: fallbackSingle.reasoningLevel ?? template.reasoningLevel,
+        }
+      : ownAgent || defaults === null
+        ? template
+        : defaults;
   const mode = defaults?.permissionMode ?? "full";
-  const scheduled = ["cron", "every", "at", "in", "webhook"].some((name) =>
+  const nonCron = ["every", "at", "in", "webhook"].some((name) =>
     args.flags.has(name),
   );
+  const scheduled = nonCron || args.flags.has("cron");
   const sameThread =
     boolFlag(args, "same-thread") ||
     (args.flags.has("thread") &&
       !boolFlag(args, "new-thread") &&
       (args.flags.has("at") || args.flags.has("in")));
-  const filled: Record<string, string> = {
+  if (!callerPickedAgent && turns) {
+    const specs = turns.map((a) =>
+      [a.providerId, a.model, a.reasoningLevel].filter(Boolean).join(","),
+    );
+    args.lists.set("agent", specs);
+    args.flags.set("agent", specs[specs.length - 1]!);
+  }
+  const filled: Record<string, string | true> = {
     name: template.name,
     prompt: template.prompt,
-    provider: agent.providerId,
-    model: agent.model,
-    reasoning: agent.reasoningLevel,
+    ...(args.flags.has("agent")
+      ? {}
+      : {
+          provider: agent.providerId,
+          model: agent.model,
+          reasoning: agent.reasoningLevel,
+        }),
     priority: String(template.priority),
     ...(!local && template.secrets !== undefined && !sameThread
       ? { secrets: template.secrets.length ? template.secrets.join(",") : "none" }
@@ -420,16 +457,25 @@ async function applyTemplate(
           cron: template.cron,
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         }),
+    ...(template.ifChanged !== undefined && !args.flags.has("no-if-changed") && !sameThread && !nonCron
+      ? { "if-changed": template.ifChanged }
+      : {}),
+    ...(template.backoff && !args.flags.has("no-backoff") && !sameThread && !nonCron
+      ? {
+          backoff: true,
+          ...(template.maxInterval ? { "max-interval": template.maxInterval } : {}),
+        }
+      : {}),
   };
   for (const [name, value] of Object.entries(filled)) {
     if (!args.flags.has(name)) args.flags.set(name, value);
   }
 }
 
-function printTemplates(): string {
+function printTemplates(templates: readonly LoopTemplate[]): string {
   return table(
     ["ID", "P", "Schedule", "Agent", "Name"],
-    LOOP_TEMPLATES.map((template) => [
+    templates.map((template) => [
       template.id,
       `P${template.priority}`,
       template.cron,
@@ -1920,8 +1966,9 @@ export function registerAutomationCli(args: {
   bb: Pick<RoomPluginApi, "cli" | "sdk">;
   service: AutomationService;
   trackScan?: TrackScan;
+  catalog?: TemplatesCatalogReader;
 }): void {
-  const { bb, service, trackScan = () => {} } = args;
+  const { bb, service, trackScan = () => {}, catalog = bundledTemplatesCatalog } = args;
   bb.cli.register({
     name: "loop",
     summary: "Create and manage loops: scheduled agent and script runs, Local and Cloud (`room-cli automation` works too)",
@@ -2029,7 +2076,8 @@ export function registerAutomationCli(args: {
           return { exitCode: 0, stdout: helpText() };
         }
         if (command === "templates") {
-          return { exitCode: 0, stdout: optionalJson(parsed, LOOP_TEMPLATES) ?? printTemplates() };
+          const { templates } = (await catalog.get({ refresh: true })).catalog;
+          return { exitCode: 0, stdout: optionalJson(parsed, templates) ?? printTemplates(templates) };
         }
         if (command === "settings") return await runSettingsCommand(bb, parsed);
         if (command === "create" || command === "update") {
@@ -2039,7 +2087,7 @@ export function registerAutomationCli(args: {
         const ceiling = limited.includes(command)
           ? await callerCeiling(bb, ctx)
           : undefined;
-        if (command === "create") await applyTemplate(bb, parsed, ceiling);
+        if (command === "create") await applyTemplate(bb, parsed, ceiling, catalog);
         // A loop made in a Workflow scan's thread is what the scan is for. Tracking never fails the command.
         const trackScanLoop = async (cloud: boolean) => {
           if (command !== "create" || !ctx.threadId) return;

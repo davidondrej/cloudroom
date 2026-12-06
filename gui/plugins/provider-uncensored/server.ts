@@ -60,7 +60,7 @@ export default function plugin(room: RoomPluginApi): void {
     strings: {
       signInHint: "Sign in to Cloudroom to use Uncensored.",
       expiredHint: "Sign in to Cloudroom again to use Uncensored.",
-      installUrl: "https://cloudroom.dev/billing",
+      installUrl: "https://cloudroom.dev/billing?from=uncensored_install",
     },
     experimental_modelDiscoveryRestart: true,
     maintenance: { health: true, usage: false, installation: true },

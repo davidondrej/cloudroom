@@ -295,7 +295,7 @@ async function describe(
     if (unresolved !== undefined) {
       throw new Error(`the listed source could not be resolved: ${unresolved}`);
     }
-    // Only bundled plugins are reviewed. Cloudroom's own catalog lists any GitHub repo tagged cloudroom-plugin.
+    // Only bundled plugins are reviewed. Anyone can publish to Cloudroom's own catalog (room-cli plugin publish).
     return {
       title: "Install this plugin?",
       verb: "Install",

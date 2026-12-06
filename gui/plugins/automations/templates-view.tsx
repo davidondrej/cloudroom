@@ -15,11 +15,13 @@ import type { TemplateUsage } from "./src/usage.js";
 import type { CloudAutomation } from "./cloud-view.js";
 import { cronCadence } from "./lib/format-schedule.js";
 import {
-  LOOP_TEMPLATES,
-  TEMPLATE_CATEGORIES,
+  BUNDLED_LOOP_TEMPLATES_CATALOG,
   TEMPLATE_PRIORITIES,
+  templateNames,
   type LoopTemplate,
+  type LoopTemplatesCatalog,
   type TemplateCategory,
+  type TemplateCategoryItem,
 } from "./templates.js";
 
 export interface TemplateProject {
@@ -33,6 +35,8 @@ export type LoopTarget = "cloud" | "local";
 
 export interface LoopTemplatesState {
   projects: readonly TemplateProject[] | null;
+  /** Live catalog fetched from www.cloudroom.dev/loops/templates.json (falls back to bundled snapshot). */
+  catalog?: LoopTemplatesCatalog;
   /** Creates one loop per project, Cloud or Local, at the template's priority. Resolves once every create has settled. */
   onAdd: (
     template: LoopTemplate,
@@ -343,8 +347,9 @@ function TemplateRepoPicker({
   );
 }
 
-// What a run does beyond reporting, read from the prompt so it can't drift from it.
+// Card badge: explicit website badge first, falling back to prompt detection for older entries.
 export function templateAction(template: LoopTemplate): string | null {
+  if (template.badge?.trim()) return template.badge.trim();
   if (template.prompt.includes("gh pr create")) return "Opens PR";
   if (template.prompt.includes("gh pr review")) return "Reviews PRs";
   return null;
@@ -465,6 +470,7 @@ function LoopMark({ on }: { on: boolean }) {
 
 function TemplateCard({
   template,
+  category,
   repos,
   activeIds,
   projects,
@@ -474,6 +480,7 @@ function TemplateCard({
   onAddProject,
 }: {
   template: LoopTemplate;
+  category: TemplateCategoryItem | undefined;
   repos: readonly { name: string; github: string | null }[];
   activeIds: ReadonlySet<string>;
   projects: readonly TemplateProject[] | null;
@@ -483,7 +490,6 @@ function TemplateCard({
   onAddProject: () => void;
 }) {
   const on = repos.length > 0;
-  const category = TEMPLATE_CATEGORIES.find((c) => c.id === template.category);
   const action = templateAction(template);
   const dot = (
     <span aria-hidden className="text-muted-foreground/40">
@@ -633,6 +639,7 @@ export function LoopSideMenu<T extends string>({
         >
           <Icon
             name={item.icon}
+            fallback="GridView"
             className={cn(
               "size-3.5 shrink-0",
               value === item.id && "text-primary",
@@ -658,8 +665,13 @@ export function LoopTemplatesView({
   cloudRows: readonly CloudAutomation[];
   templates: LoopTemplatesState;
 }) {
+  const catalog = templates.catalog ?? BUNDLED_LOOP_TEMPLATES_CATALOG;
   const [category, setCategory] = useState<TemplateCategory | "all">("all");
-  // Where each template runs: Local and Cloud loops that kept its name, per project.
+  const activeCategory =
+    category === "all" || catalog.categories.some((item) => item.id === category)
+      ? category
+      : "all";
+  // Where each template runs: Local and Cloud loops that kept its name (or a prior name), per project.
   const running = useMemo(() => {
     const byName = new Map<string, Map<string, string>>();
     const add = (name: string, projectId: string, projectName: string) => {
@@ -677,8 +689,12 @@ export function LoopTemplatesView({
     }
     return byName;
   }, [entries, cloudRows, templates.projects]);
-  const shown = LOOP_TEMPLATES.filter(
-    (t) => category === "all" || t.category === category,
+  const categoriesById = useMemo(
+    () => new Map(catalog.categories.map((item) => [item.id, item])),
+    [catalog.categories],
+  );
+  const shown = catalog.templates.filter(
+    (t) => activeCategory === "all" || t.category === activeCategory,
   );
 
   return (
@@ -686,18 +702,18 @@ export function LoopTemplatesView({
       <LoopSideMenu
         label="Template categories"
         heading="Categories"
-        value={category}
+        value={activeCategory}
         onChange={setCategory}
         items={[
           {
             id: "all" as const,
             label: "All",
             icon: "GridView",
-            count: LOOP_TEMPLATES.length,
+            count: catalog.templates.length,
           },
-          ...TEMPLATE_CATEGORIES.map((item) => ({
+          ...catalog.categories.map((item) => ({
             ...item,
-            count: LOOP_TEMPLATES.filter((t) => t.category === item.id).length,
+            count: catalog.templates.filter((t) => t.category === item.id).length,
           })),
         ]}
       />
@@ -716,12 +732,17 @@ export function LoopTemplatesView({
               />
               <div className="grid grid-cols-1 gap-4 @2xl:grid-cols-2">
                 {group.map((template) => {
-                  const active =
-                    running.get(template.name) ?? new Map<string, string>();
+                  const active = new Map<string, string>();
+                  for (const name of templateNames(template)) {
+                    for (const [id, projectName] of running.get(name) ?? []) {
+                      active.set(id, projectName);
+                    }
+                  }
                   return (
                     <TemplateCard
                       key={template.id}
                       template={template}
+                      category={categoriesById.get(template.category)}
                       repos={[...active].map(([id, name]) => ({
                         name,
                         github:

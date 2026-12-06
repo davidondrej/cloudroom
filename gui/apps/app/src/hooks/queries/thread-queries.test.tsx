@@ -352,6 +352,7 @@ describe("useArchivedThreads", () => {
     });
     expect(vi.mocked(sdk.threads.list).mock.calls[0]?.[0]).toEqual({
       archived: true,
+      includeMentionableHidden: true,
       limit: ARCHIVED_THREADS_PAGE_SIZE,
       offset: 0,
       signal: expect.any(AbortSignal),
@@ -369,6 +370,7 @@ describe("useArchivedThreads", () => {
     expect(vi.mocked(sdk.threads.list).mock.calls[0]?.[0]).toEqual({
       archived: true,
       hasParent: true,
+      includeMentionableHidden: true,
       limit: ARCHIVED_THREADS_PAGE_SIZE,
       offset: 0,
       signal: expect.any(AbortSignal),
@@ -387,6 +389,7 @@ describe("useArchivedThreads", () => {
     });
     expect(vi.mocked(sdk.threads.list).mock.calls[0]?.[0]).toEqual({
       archived: true,
+      includeMentionableHidden: true,
       limit: ARCHIVED_THREADS_PAGE_SIZE,
       offset: 0,
       projectId: "proj_1",

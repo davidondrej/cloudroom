@@ -915,6 +915,7 @@ export function registerProjectRoutes(app: Hono, deps: AppDeps): void {
         // Claude Code answers `/context` itself; the timeline renders its report as a card.
         includeBuiltinContext: query.provider === "claude-code",
         skillCatalog,
+        providerId: query.provider,
       }),
     );
   });

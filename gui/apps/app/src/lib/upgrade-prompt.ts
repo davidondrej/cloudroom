@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { fetchWithAppSurface } from "@/lib/app-surface";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 
-export type UpgradePrompt = "limit_notice" | "queue" | "queue_badge" | "capacity_card" | "capacity_badge" | "limit_link" | "plan_card" | "free_tip" | "auto_delete" | "try_cloud" | "new_thread_cloud" | "limit_notice_pack" | "mac_battery" | "mac_cpu" | "mac_memory" | "mac_heat" | "mac_disk" | "mac_network" | "moment_slept" | "moment_quit" | "moment_crowded" | "one_click_scan";
+export type UpgradePrompt = "limit_notice" | "queue" | "queue_badge" | "capacity_card" | "capacity_badge" | "limit_link" | "plan_card" | "free_tip" | "auto_delete" | "try_cloud" | "new_thread_cloud" | "limit_notice_pack" | "mac_battery" | "mac_cpu" | "mac_memory" | "mac_heat" | "mac_disk" | "mac_network" | "moment_slept" | "moment_quit" | "moment_crowded" | "one_click_scan" | "account_menu" | "account_menu_buy" | "settings_account" | "analytics_credits" | "uncensored_gate";
 
 export type CloudChoiceReason = "signed_out" | "agent_unsupported" | "agent_not_in_cloud" | "claude_not_connected" | "queue" | "region";
 export type CloudChoiceAction = "picked_local" | "cloud_blocked" | "forced_local" | "switched_agent";
@@ -42,7 +42,11 @@ export function splitUpgradeLink(message: string): { text: string; hasLink: bool
   return { text: message.replace(BILLING_URL, "").replace(/\s+([.,;:])/g, "$1").trim(), hasLink: true };
 }
 
-export function openUpgrade(where: UpgradePrompt, url = "https://www.cloudroom.dev/billing"): void {
+/** The website's billing page, tagged with where it was opened (`from`): no button may link to billing without it
+ *  (ADR 20261206-212135). `buy` opens the pay step for that many credits. */
+export const billingUrl = (where: UpgradePrompt, buy?: number) => `https://www.cloudroom.dev/billing?${buy ? `buy=${buy}&` : ""}from=${where}`;
+
+export function openUpgrade(where: UpgradePrompt, buy?: number): void {
   report(where, "clicked");
-  openUrlInExternalBrowser(url);
+  openUrlInExternalBrowser(billingUrl(where, buy));
 }

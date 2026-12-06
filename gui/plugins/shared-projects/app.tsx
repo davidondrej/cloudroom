@@ -7,7 +7,7 @@ import { STATE_CHANNEL, type Invite, type Person, type SharedMessage, type Share
 
 // Shared projects (docs/scopes/shared-projects.md): "Share project" in every project's menu, the page it opens, the
 // lock button on threads in shared projects, and the invite card in the sidebar.
-const PAGE = "share", BILLING_URL = "https://www.cloudroom.dev/billing";
+const PAGE = "share", BILLING_URL = "https://www.cloudroom.dev/billing?from=shared_projects";
 const button = "inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-xs disabled:opacity-50 enabled:hover:bg-muted";
 const primary = "inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50";
 const card = "overflow-hidden rounded-xl border border-border bg-surface-raised";

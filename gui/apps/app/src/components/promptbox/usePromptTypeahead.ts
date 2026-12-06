@@ -539,6 +539,11 @@ export function usePromptTypeahead({
 
   const kind = active?.kind ?? null;
   const commandQuery = active?.kind === "command" ? active.query : "";
+  // A harness reads its own command (`/swarm`) only at the very start of a message.
+  const commandStartsMessage =
+    active?.kind === "command" &&
+    (api.ref.current?.state.doc.textBetween(0, active.from, "\n", "x").trim() ??
+      "") === "";
 
   const shortcutEntries = useMemo(() => {
     const bySkill = new Map<
@@ -582,8 +587,10 @@ export function usePromptTypeahead({
       fastMode,
       locationCommands,
     });
+    const placed = (skill: ProviderCommandSuggestion) =>
+      commandStartsMessage || skill.harness === undefined;
     if (catalogSearchIndex !== null) {
-      const ranked = catalogSearchIndex.search(commandQuery);
+      const ranked = catalogSearchIndex.search(commandQuery).filter(placed);
       let hasShortcut = false;
       const mapped = ranked.map((skill) => {
         const shortcut = shortcutEntries.bySkill.get(skill);
@@ -605,7 +612,7 @@ export function usePromptTypeahead({
     const ranked = orderCommandSuggestions(
       [...command.suggestions, ...shortcutSkills],
       commandQuery,
-    );
+    ).filter(placed);
     return {
       all: [
         ...own,
@@ -617,6 +624,7 @@ export function usePromptTypeahead({
     catalogSearchIndex,
     command.suggestions,
     commandQuery,
+    commandStartsMessage,
     fastMode,
     kind,
     locationCommands,

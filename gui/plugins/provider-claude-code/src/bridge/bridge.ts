@@ -21,6 +21,7 @@ import {
   createBridgeLineHandler,
   createPendingToolCallTracker,
   decodeBridgeJsonRpcResponse,
+  experimental_compareVersions as compareVersions,
   runBridgeRequest,
   shouldAutoDenyInteractiveRequest,
   withoutBridgeRuntimeEnv,
@@ -200,6 +201,8 @@ interface ThreadSession {
   sessionSerial: number;
   /** Set when Claude's init reports a non-bypass mode even though we asked for bypassPermissions (e.g. disableBypassPermissionsMode). */
   bypassDisabledByClaude?: boolean;
+  /** From Claude's init: this Claude Code reads no other input, hook answers included, while a context-usage request runs (#3718). */
+  contextUsageBlocksInput?: boolean;
   closing: boolean;
   /** Why Cloudroom is ending this session: its remaining tool calls are denied with it. */
   closeReason?: string;
@@ -1594,6 +1597,17 @@ function getAuthenticationFailureRestartReason(
   }
 }
 
+/** Claude Code 2.1.304 answers context-usage requests beside its other input; older ones block it. Unknown: false. */
+function contextUsageBlocksInput(version: unknown): boolean {
+  try {
+    return (
+      typeof version === "string" && compareVersions(version, "2.1.304") < 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 function getCurrentThreadSession(
   args: CurrentThreadSessionArgs,
 ): ThreadSession | undefined {
@@ -1656,6 +1670,11 @@ function createOnSdkMessage(
     ) {
       threadSession.bypassDisabledByClaude = true;
     }
+    if (message.type === "system" && message.subtype === "init") {
+      threadSession.contextUsageBlocksInput = contextUsageBlocksInput(
+        message.claude_code_version,
+      );
+    }
     const providerThreadId = message.session_id?.trim() ?? "";
     if (
       providerThreadId.length > 0 &&
@@ -1703,7 +1722,11 @@ function createOnSdkMessage(
           },
         ]);
       }
-      if (providerThreadId) {
+      // A queued steer starts the next turn right after a result, and compaction runs mid-turn.
+      // Claude Code before 2.1.304 reads none of that turn's hook answers until this request's
+      // token counts return: on a hanging API, every tool call failed as "host client may be
+      // unreachable" (#3718).
+      if (providerThreadId && !threadSession.contextUsageBlocksInput) {
         void threadSession.contextUsageCollector.capture({
           read: () => threadSession.session.getContextUsage(),
           providerSessionId: providerThreadId,

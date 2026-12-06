@@ -1,4 +1,4 @@
-import { useRef, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import {
   THREAD_RENAME_DIALOG_SHELL_CLASS,
   ThreadRenameDialogContent,
@@ -43,7 +43,6 @@ function ThreadRenameDialogStage({ children }: { children: ReactNode }) {
 }
 
 export function Overview() {
-  const inputRef = useRef<HTMLInputElement | null>(null);
   return (
     <StoryCard>
       <StoryRow label="default" hint="thread, idle">
@@ -52,7 +51,6 @@ export function Overview() {
             target={defaultTarget}
             pending={false}
             onRename={noop}
-            inputRef={inputRef}
           />
         </ThreadRenameDialogStage>
       </StoryRow>
@@ -65,7 +63,6 @@ export function Overview() {
             target={parentTarget}
             pending={false}
             onRename={noop}
-            inputRef={inputRef}
           />
         </ThreadRenameDialogStage>
       </StoryRow>
@@ -75,7 +72,6 @@ export function Overview() {
             target={slashTitleTarget}
             pending={false}
             onRename={noop}
-            inputRef={inputRef}
           />
         </ThreadRenameDialogStage>
       </StoryRow>
@@ -88,7 +84,6 @@ export function Overview() {
             target={defaultTarget}
             pending
             onRename={noop}
-            inputRef={inputRef}
           />
         </ThreadRenameDialogStage>
       </StoryRow>
@@ -101,7 +96,6 @@ export function Overview() {
             target={longTitleTarget}
             pending={false}
             onRename={noop}
-            inputRef={inputRef}
           />
         </ThreadRenameDialogStage>
       </StoryRow>
@@ -114,7 +108,6 @@ export function Overview() {
             target={{ id: "thr_blank", currentTitle: "" }}
             pending={false}
             onRename={noop}
-            inputRef={inputRef}
           />
         </ThreadRenameDialogStage>
       </StoryRow>

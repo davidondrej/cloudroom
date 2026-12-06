@@ -483,6 +483,7 @@ interface ThreadLifecycleTransactionDeps extends ThreadLifecycleReadDeps {
 }
 
 interface FinalizeStoppedThreadTransactionDeps extends ThreadLifecycleTransactionDeps {
+  config: AppDeps["config"];
   pendingInteractions: AppDeps["pendingInteractions"];
 }
 

@@ -19,13 +19,13 @@ import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { getProviderIconInfo, getProviderIconTintStyle } from "@/lib/provider-icon";
 import { CLOUD_CREDITS_SETTINGS_PATH } from "@/lib/route-paths";
 import { sdk } from "@/lib/sdk";
+import { openUpgrade } from "@/lib/upgrade-prompt";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { getSettingsSectionRoutePath } from "./settings-sections";
 
 type PlanUsage = NonNullable<CloudroomStatus["planUsage"]>;
-const BILLING_URL = "https://www.cloudroom.dev/billing";
 const TILE_CLASS = "grid size-8 shrink-0 place-items-center rounded-lg bg-foreground/8";
-const openBilling = () => openUrlInExternalBrowser(BILLING_URL);
+const openBilling = () => openUpgrade("settings_account");
 /** The one booking page for paying customers (docs/scopes/calls.md#one-booking-page). The website picks the calendar. */
 const CALL_URL = "https://www.cloudroom.dev/call?from=app";
 /** The cheque's paper, like the invite tickets'. */

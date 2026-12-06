@@ -284,6 +284,10 @@ export interface LocalModelDownloadSnapshot {
   secondsLeft: number | null;
 }
 
+export type LocalModelUseResult =
+  | { ready: true; engine: LocalEngineId; modelId: string }
+  | { ready: false; downloads: LocalModelDownloadSnapshot[] };
+
 export interface LocalModelsSnapshot {
   totalRamGb: number;
   engines: LocalEngineStatus[];
@@ -556,7 +560,7 @@ export interface CloudroomArea {
   /** Shared projects (docs/scopes/shared-projects.md): passes one request to the website's `/api/desktop/project-shares`, signed in as this account. */
   projectShares(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passes one request to the website's `/api/desktop/director`, signed in as this account. */
-  director(input: { action: "read" | "teach" | "sync" | "claim_ping" | "save_scan" } & Record<string, unknown>): Promise<unknown>;
+  director(input: { action: "read" | "teach" | "sync" | "claim_ping" | "save_scan" | "match" } & Record<string, unknown>): Promise<unknown>;
   /** GPUs (docs/scopes/gpus.md): one `room-cli gpu` step for `/api/desktop/gpu`, signed in as this account. */
   gpu(input: { argv: string[]; thread?: string }): Promise<unknown>;
   /** Cloudroom Agent (docs/scopes/cloudroom-agent.md): a token from `/api/desktop/inference` that can only buy inference. */
@@ -575,6 +579,8 @@ export interface CloudroomArea {
   ackLocalModelDownload(modelId?: string): Promise<LocalModelDownloadSnapshot[]>;
   /** Starts an installed local inference engine (Ollama, LM Studio, or llama.cpp). */
   startLocalEngine(engine: DownloadableLocalEngineId): Promise<LocalModelsSnapshot>;
+  /** Verifies a detected starter model can load; falls back to downloading on built-in llama.cpp if not. */
+  useLocalModel(input: { modelId: string; detectedModelId: string; engine: LocalEngineId }): Promise<LocalModelUseResult>;
   setAutoDelete(days: AutoDeleteDays): Promise<AutoDeleteSetting>;
   threadAccess(signal?: AbortSignal): Promise<{ level: ThreadAccessLevel }>;
   setThreadAccess(level: ThreadAccessLevel): Promise<{ level: ThreadAccessLevel }>;
@@ -824,6 +830,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     cancelLocalModelDownload: (modelId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "cancel", ...(modelId ? { modelId } : {}) }) })) as Promise<LocalModelDownloadSnapshot[]>,
     ackLocalModelDownload: (modelId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "ack", ...(modelId ? { modelId } : {}) }) })) as Promise<LocalModelDownloadSnapshot[]>,
     startLocalEngine: (engine) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start", engine }) })) as Promise<LocalModelsSnapshot>,
+    useLocalModel: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "use", ...input }) })) as Promise<LocalModelUseResult>,
     setAutoDelete: (days) => transport.readJson(request("/auto-delete", { days })) as Promise<AutoDeleteSetting>,
     threadAccess: (signal) => transport.readJson(request("/thread-access", undefined, signal)) as Promise<{ level: ThreadAccessLevel }>,
     setThreadAccess: (level) => transport.readJson(request("/thread-access", { level })) as Promise<{ level: ThreadAccessLevel }>,

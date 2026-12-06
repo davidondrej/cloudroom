@@ -223,7 +223,9 @@ describe("migratePluginToPackageLayout", () => {
     expect(second).toEqual({
       changed: false,
       pin: null,
+      sdkField: "devDependencies",
       movedFromDependencies: false,
+      removedFromDevDependencies: [],
       enginesFloor: null,
       removedPathMaps: [],
       removedIncludes: [],
@@ -588,7 +590,9 @@ describe("setPluginSdkPin", () => {
 
     expect(result).toEqual({
       pin: { from: "0.2.0", to: SDK_VERSION },
+      sdkField: "devDependencies",
       movedFromDependencies: false,
+      removedFromDevDependencies: [],
       shimmedTypePins: [],
     });
     const manifest = await readJson(join(rootDir, "package.json"));
@@ -657,7 +661,9 @@ describe("setPluginSdkPin", () => {
 
     expect(result).toEqual({
       pin: null,
+      sdkField: "devDependencies",
       movedFromDependencies: true,
+      removedFromDevDependencies: [],
       shimmedTypePins: [],
     });
     const manifest = await readJson(join(rootDir, "package.json"));
@@ -668,6 +674,73 @@ describe("setPluginSdkPin", () => {
     expect(
       await setPluginSdkPin({ rootDir, sdkVersion: SDK_VERSION, app: false }),
     ).toBeNull();
+  });
+
+  it("keeps the SDK in dependencies when host or server code bundles one of its subpaths", async () => {
+    await writeFile(
+      join(rootDir, "package.json"),
+      `${JSON.stringify({
+        name: "room-plugin-bridge",
+        room: { server: "./server.ts", host: "./host.ts" },
+        dependencies: { "@cloudroom-dev/plugin-sdk": "0.2.0" },
+        devDependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION },
+      })}\n`,
+    );
+    await mkdir(join(rootDir, "src"));
+    await writeFile(
+      join(rootDir, "src", "bridge.ts"),
+      "import { x } from '@cloudroom-dev/plugin-sdk/provider-bridge';\n",
+    );
+
+    const result = await setPluginSdkPin({
+      rootDir,
+      sdkVersion: SDK_VERSION,
+      app: false,
+    });
+
+    expect(result).toEqual({
+      pin: { from: "0.2.0", to: SDK_VERSION },
+      sdkField: "dependencies",
+      movedFromDependencies: false,
+      removedFromDevDependencies: ["@cloudroom-dev/plugin-sdk"],
+      shimmedTypePins: [],
+    });
+    const manifest = await readJson(join(rootDir, "package.json"));
+    expect(manifest.dependencies).toEqual({
+      "@cloudroom-dev/plugin-sdk": SDK_VERSION,
+    });
+    expect(manifest.devDependencies).toBeUndefined();
+    expect(
+      await setPluginSdkPin({ rootDir, sdkVersion: SDK_VERSION, app: false }),
+    ).toBeNull();
+  });
+
+  it("still moves the SDK when only its /app and testing subpaths are imported", async () => {
+    await writeFile(
+      join(rootDir, "package.json"),
+      `${JSON.stringify({
+        name: "room-plugin-app",
+        room: { server: "./server.ts", app: "./app.tsx" },
+        dependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION },
+      })}\n`,
+    );
+    await writeFile(
+      join(rootDir, "app.tsx"),
+      'import { useX } from "@cloudroom-dev/plugin-sdk/app";\n',
+    );
+    await writeFile(
+      join(rootDir, "server.test.ts"),
+      'import { t } from "@cloudroom-dev/plugin-sdk/provider-bridge/testing";\n',
+    );
+
+    const result = await setPluginSdkPin({
+      rootDir,
+      sdkVersion: SDK_VERSION,
+      app: false,
+    });
+
+    expect(result?.movedFromDependencies).toBe(true);
+    expect(result?.sdkField).toBe("devDependencies");
   });
 
   it("brings an app plugin's shimmed packages to the host's versions in devDependencies", async () => {

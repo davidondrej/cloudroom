@@ -54,7 +54,13 @@ import { PERSONAL_PROJECT_ID } from "./lib/format-schedule";
 import { loopsChanged, PausedLoopsLabel, usePlanLoopsChanged } from "./paused-notice";
 import { ScanCard } from "./scan-card";
 import { buildFixLoopPrompt, failurePause } from "./lib/paused.js";
-import type { LoopTemplate } from "./templates";
+import {
+  BUNDLED_LOOP_TEMPLATES_CATALOG,
+  parseBackoffMaxMs,
+  templateIfChanged,
+  type LoopTemplate,
+  type LoopTemplatesCatalog,
+} from "./templates";
 import type {
   LoopTarget,
   LoopTemplatesState,
@@ -83,7 +89,15 @@ const lastLoaded: {
   plan: string | null | undefined;
   projects: TemplateProject[] | null;
   usage: TemplateUsage | undefined;
-} = { entries: null, review: null, plan: undefined, projects: null, usage: undefined };
+  catalog: LoopTemplatesCatalog;
+} = {
+  entries: null,
+  review: null,
+  plan: undefined,
+  projects: null,
+  usage: undefined,
+  catalog: BUNDLED_LOOP_TEMPLATES_CATALOG,
+};
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -474,8 +488,32 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
   const [projects, setProjects] = useState(lastLoaded.projects);
   const [plan, setPlan] = useState(lastLoaded.plan);
   const [usage, setUsage] = useState(lastLoaded.usage);
+  const [catalog, setCatalog] = useState(lastLoaded.catalog);
   const [planAsked, setPlanAsked] = useState(0);
   usePlanLoopsChanged(() => setPlanAsked((count) => count + 1));
+  useEffect(() => {
+    let cancelled = false;
+    rpc.call("templates_catalog", null).then(
+      (result) => {
+        if (cancelled) return;
+        lastLoaded.catalog = result.catalog;
+        setCatalog(result.catalog);
+        if (!result.refreshing) return;
+        rpc.call("templates_catalog", { refresh: true }).then(
+          (fresh) => {
+            if (cancelled) return;
+            lastLoaded.catalog = fresh.catalog;
+            setCatalog(fresh.catalog);
+          },
+          () => {},
+        );
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc]);
   useEffect(() => {
     let cancelled = false;
     rpc.call("templates_usage", null).then(
@@ -488,7 +526,7 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
     return () => {
       cancelled = true;
     };
-  }, [rpc]);
+  }, [rpc, catalog]);
   useEffect(() => {
     let cancelled = false;
     rpc.call("account_plan", null).then(
@@ -542,7 +580,35 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
       const defaults = await sdk.projects.defaultExecutionOptions({
         projectId,
       });
-      const agent = ownAgent || defaults === null ? template : defaults;
+      const availableTurns = template.agents?.filter((candidate) =>
+        providers.some(
+          (provider) => provider.id === candidate.providerId && provider.available,
+        ),
+      );
+      const turns =
+        availableTurns && availableTurns.length >= 2
+          ? availableTurns
+          : defaults === null && template.agents && template.agents.length >= 2
+            ? template.agents
+            : undefined;
+      const single =
+        availableTurns?.length === 1
+          ? {
+              providerId: availableTurns[0]!.providerId,
+              model: availableTurns[0]!.model,
+              reasoningLevel:
+                availableTurns[0]!.reasoningLevel ?? template.reasoningLevel,
+            }
+          : ownAgent || defaults === null
+            ? template
+            : defaults;
+      const agent = turns
+        ? {
+            providerId: turns[0]!.providerId,
+            model: turns[0]!.model,
+            reasoningLevel: turns[0]!.reasoningLevel ?? template.reasoningLevel,
+          }
+        : single;
       if (target === "cloud" && !template.localOnly) {
         await rpc.call("cloud_template_add", {
           projectId,
@@ -557,9 +623,18 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
           ...(template.secrets !== undefined
             ? { secrets: [...template.secrets] }
             : {}),
+          ...(turns ? { agents: [...turns] } : {}),
+          ...(template.ifChanged !== undefined
+            ? { ifChanged: template.ifChanged }
+            : {}),
+          ...(template.backoff ? { backoff: true as const } : {}),
+          ...(template.backoff && template.maxInterval
+            ? { maxInterval: template.maxInterval }
+            : {}),
         });
         return;
       }
+      const ifChanged = templateIfChanged(template);
       await rpc.call("automations_create", {
         projectId,
         name: template.name,
@@ -574,6 +649,11 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
           reasoningLevel: agent.reasoningLevel,
           permissionMode: defaults?.permissionMode ?? "full",
           environment: { type: "project-default" },
+          ...(turns ? { agents: [...turns] } : {}),
+          ...(ifChanged ? { ifChanged } : {}),
+          ...(template.backoff
+            ? { backoff: { maxMs: parseBackoffMaxMs(template.maxInterval) } }
+            : {}),
         },
       });
     },
@@ -600,7 +680,7 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
       if (failed[0]?.status === "rejected") {
         showLoopError(
           `Couldn't add ${template.name} to ${failed.length} repo${failed.length === 1 ? "" : "s"}: ${errorText(failed[0].reason)}`,
-          () => navigate.openUrl("https://www.cloudroom.dev/billing"),
+          () => navigate.openUrl("https://www.cloudroom.dev/billing?from=loops"),
         );
       }
       onAdded();
@@ -629,7 +709,7 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
       if (failed[0]?.status === "rejected") {
         showLoopError(
           `Couldn't add ${failed.length} ${failed.length === 1 ? "loop" : "loops"}: ${errorText(failed[0].reason)}`,
-          () => navigate.openUrl("https://www.cloudroom.dev/billing"),
+          () => navigate.openUrl("https://www.cloudroom.dev/billing?from=loops"),
         );
       }
       onAdded();
@@ -645,6 +725,7 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
   }, [navigate]);
   return {
     projects,
+    catalog,
     onAdd,
     onAddMany,
     freePlan: plan === "free",

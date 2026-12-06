@@ -108,8 +108,10 @@ export function usePromptDocument(
   const revealFrame = useRef<number | null>(null);
   useEffect(
     () => () => {
-      if (revealFrame.current !== null)
+      if (revealFrame.current !== null) {
         cancelAnimationFrame(revealFrame.current);
+        revealFrame.current = null;
+      }
     },
     [],
   );

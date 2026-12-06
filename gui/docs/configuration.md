@@ -983,8 +983,9 @@ Plugin state lives under the data dir:
 ```
 <dataDir>/plugins/<id>/data.db     Per-plugin SQLite database
 <dataDir>/plugins/<id>/secrets/    Secret settings and the plugin HTTP token
-<dataDir>/plugins/<id>/logs/       bb.log output (plugin.log, JSONL, rotated
-                                   at 5MB; read with `bb plugin logs <id>`)
+<dataDir>/plugins/<id>/logs/       bb.log output and handler failures (plugin.log,
+                                   JSONL, rotated at 5MB; the same failure at most
+                                   once a minute; read with `bb plugin logs <id>`)
 <dataDir>/plugins/git/, npm/       Managed installs for git:/npm: sources
 <dataDir>/marketplaces/staging/    Throwaway checkouts a git: marketplace
                                    refresh reads its manifest from, deleted

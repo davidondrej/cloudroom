@@ -482,6 +482,13 @@ export const systemUsageAnalyticsResponseSchema = z.object({
 });
 export type SystemUsageAnalyticsResponse = z.infer<typeof systemUsageAnalyticsResponseSchema>;
 
+export const systemWorktreeStorageQuerySchema = z.object({
+  includeUsage: z.enum(["1", "true"]).optional(),
+});
+export type SystemWorktreeStorageQuery = z.infer<
+  typeof systemWorktreeStorageQuerySchema
+>;
+
 export interface SystemWorktreeStorageResponse {
   /** The name of the computer whose disk was measured: the server's own. Missing on older servers. */
   computerName?: string | null;

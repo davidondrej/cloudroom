@@ -265,6 +265,8 @@ describe("plugin catalog service", () => {
     expect(
       (await catalog.search("tasks")).map((entry) => entry.entryId),
     ).toContain("tasks");
+    expect((await catalog.search("repo"))[0]?.entryId).toBe("repo-sync");
+    expect((await catalog.search("repo sync"))[0]?.entryId).toBe("repo-sync");
     expect(
       (await catalog.search("sidebar")).map((entry) => entry.entryId),
     ).toContain("thread-hover-cards");

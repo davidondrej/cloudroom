@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
-import type { ThreadListEntry } from "@cloudroom/domain";
+import { isMentionableHiddenThread, type ThreadListEntry } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   DropdownMenu,
@@ -30,6 +30,10 @@ import {
   threadSearchQueryKeyPrefix,
   type ArchivedThreadsKindFilter,
 } from "@/hooks/queries/query-keys";
+import {
+  ArchivedDirectorIcon,
+  formatArchivedDirectorDateTime,
+} from "@/components/sidebar/SidebarArchived";
 import { getThreadRoutePath } from "@/lib/route-paths";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
@@ -300,44 +304,55 @@ export function ArchivedThreadsSettingsSection() {
                 </span>
               </div>
               <div className="divide-y divide-border overflow-hidden rounded-lg bg-surface-recessed">
-                {threads.map((thread) => (
-                  <div
-                    key={thread.id}
-                    className="flex min-h-14 items-center gap-3 px-4 py-2.5"
-                  >
-                    <Link
-                      className="min-w-0 flex-1"
-                      to={getThreadRoutePath({
-                        projectId: thread.projectId,
-                        threadId: thread.id,
-                      })}
+                {threads.map((thread) => {
+                  const isDirector = isMentionableHiddenThread(thread);
+                  return (
+                    <div
+                      key={thread.id}
+                      className="flex min-h-14 items-center gap-3 px-4 py-2.5"
                     >
-                      <span className="flex min-w-0 items-center gap-2 text-sm">
-                        <span className="truncate">
-                          {getThreadDisplayTitle(thread)}
+                      <Link
+                        className="min-w-0 flex-1"
+                        to={getThreadRoutePath({
+                          projectId: thread.projectId,
+                          threadId: thread.id,
+                        })}
+                      >
+                        <span className="flex min-w-0 items-center gap-2 text-sm">
+                          {isDirector ? <ArchivedDirectorIcon /> : null}
+                          <span className="truncate">
+                            {getThreadDisplayTitle(thread)}
+                          </span>
+                          {isDirector && thread.archivedAt !== null ? (
+                            <span className="shrink-0 text-xs tabular-nums text-subtle-foreground">
+                              {formatArchivedDirectorDateTime(thread.archivedAt)}
+                            </span>
+                          ) : null}
+                          {thread.parentThreadId !== null ? (
+                            <Pill variant="outline" className="shrink-0">
+                              child
+                            </Pill>
+                          ) : null}
                         </span>
-                        {thread.parentThreadId !== null ? (
-                          <Pill variant="outline" className="shrink-0">
-                            child
-                          </Pill>
+                        {thread.archivedAt !== null ? (
+                          <span className="mt-0.5 block text-xs text-subtle-foreground">
+                            Archived{" "}
+                            {formatRelativeTime({
+                              timestamp: thread.archivedAt,
+                              now: Date.now(),
+                            })}
+                          </span>
                         ) : null}
-                      </span>
-                      {thread.archivedAt !== null ? (
-                        <span className="mt-0.5 block text-xs text-subtle-foreground">
-                          Archived{" "}
-                          {formatRelativeTime({
-                            timestamp: thread.archivedAt,
-                            now: Date.now(),
-                          })}
-                        </span>
-                      ) : null}
-                    </Link>
-                    <ThreadUnarchiveButton
-                      variant="secondary"
-                      onUnarchive={() => restoreThread(thread)}
-                    />
-                  </div>
-                ))}
+                      </Link>
+                      {isDirector ? null : (
+                        <ThreadUnarchiveButton
+                          variant="secondary"
+                          onUnarchive={() => restoreThread(thread)}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </section>
           ))}

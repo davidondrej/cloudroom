@@ -11,6 +11,7 @@ import {
   type DbTransaction,
 } from "@cloudroom/db";
 import {
+  HARNESS_SWITCH_CONTINUE_TEXT,
   THREAD_HARNESS_SWITCH_OPERATION,
   threadScope,
   type PromptInput,
@@ -70,8 +71,6 @@ export type HarnessSwitchResend =
 // within 20 s: the Connect relay gives phone and Mac-to-Mac requests 30 s.
 const RESEND_REPLY_WITHIN_MS = 20_000;
 
-const CONTINUE_TEXT =
-  "[Cloudroom] Continue the conversation: answer the user's last message if it has no reply yet, or finish the task that was in progress.";
 const HISTORY_FILE = "conversation-history.md";
 // The file stays far below the 100 MB attachment limit; the inline tail stays well inside Cloud's 256 KB message limit.
 const FILE_CHARS = 4_000_000;
@@ -326,7 +325,7 @@ async function resendAfterSwitch(
   if (!thread) throw new ApiError(404, "thread_not_found", "Thread not found");
   const nudge: PromptInput = {
     type: "text",
-    text: CONTINUE_TEXT,
+    text: HARNESS_SWITCH_CONTINUE_TEXT,
     mentions: [],
     visibility: "agent-only",
   };

@@ -74,23 +74,45 @@ export async function detectWindowsDefaultBrowser(): Promise<{
   return null;
 }
 
-export async function openWindowsBrowserInspectPage(status: BrowserControlStatus): Promise<void> {
-  const entry = status.supported && status.bundleId ? WINDOWS_BROWSERS[status.bundleId] : null;
-  if (!entry) return;
+// The browser's installed executable, or null. Reads process.env itself: on Windows only it matches the real
+// `ProgramFiles` / `ProgramFiles(x86)` names case-insensitively; a copy ({ ...process.env }) misses them.
+export async function findWindowsBrowserExe(
+  bundleId: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+  exists = (path: string) =>
+    access(path, constants.F_OK).then(
+      () => true,
+      () => false,
+    ),
+): Promise<string | null> {
+  const entry = bundleId ? WINDOWS_BROWSERS[bundleId] : undefined;
+  if (!entry) return null;
+  for (const root of [
+    env.PROGRAMFILES,
+    env["PROGRAMFILES(X86)"],
+    env.LOCALAPPDATA,
+  ]) {
+    if (root && (await exists(join(root, entry.exe))))
+      return join(root, entry.exe);
+  }
+  return null;
+}
+
+export async function openWindowsBrowserInspectPage(
+  status: BrowserControlStatus,
+): Promise<void> {
+  const exe = status.supported
+    ? await findWindowsBrowserExe(status.bundleId)
+    : null;
+  if (!exe) return;
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  for (const root of [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA]) {
-    if (!root) continue;
-    const exe = join(root, entry.exe);
-    if (!(await access(exe, constants.F_OK).then(() => true, () => false))) continue;
-    const child = spawn(exe, [status.inspectUrl], {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: true,
-      env,
-    });
-    child.on("error", () => {});
-    child.unref();
-    return;
-  }
+  const child = spawn(exe, [status.inspectUrl], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    env,
+  });
+  child.on("error", () => {});
+  child.unref();
 }

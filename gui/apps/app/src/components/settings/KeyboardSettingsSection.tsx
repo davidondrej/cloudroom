@@ -21,6 +21,7 @@ import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { AppCommandShortcutPill } from "@/components/commands/AppCommandShortcutHint";
+import { AgentTip } from "./AgentTip";
 import {
   SettingsBadge,
   SettingsSection,
@@ -38,7 +39,6 @@ import {
   formatAppShortcut,
   presentAppShortcut,
 } from "@/lib/app-keybindings";
-import { useClipboardCopy } from "@/lib/clipboard";
 import {
   areAppShortcutsEqual,
   appShortcutFromInput,
@@ -409,32 +409,7 @@ function AgentShortcutTip({ platform }: { platform: string }) {
   const keys = formatAppShortcut(AGENT_TIP_SHORTCUT, platform);
   // Mac symbols read better without gaps ("⇧⌘W"); keep "Ctrl + Shift + W" as is.
   const prompt = `Set Archive thread to ${keys.includes("+") ? keys : keys.replaceAll(" ", "")}`;
-  const { copied, copy } = useClipboardCopy({ text: prompt });
-
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 bg-primary px-4 py-3 text-primary-foreground">
-      <div className="flex min-w-0 items-center gap-3">
-        <Icon name="Zap" className="size-4 shrink-0" />
-        <span className="text-[10px] font-bold tracking-[0.2em] uppercase">
-          Pro tip
-        </span>
-        <span className="text-sm font-semibold">
-          Your agents can change these.
-        </span>
-      </div>
-      <div className="flex min-w-0 items-stretch bg-black text-xs text-white">
-        <span className="truncate px-3 py-1.5 font-mono">“{prompt}”</span>
-        <button
-          className="flex shrink-0 items-center gap-1.5 border-l border-white/15 px-3 py-1.5 font-semibold hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
-          onClick={() => void copy()}
-          type="button"
-        >
-          <Icon name={copied ? "Check" : "Copy"} className="size-3.5" />
-          {copied ? "Copied" : "Copy"}
-        </button>
-      </div>
-    </div>
-  );
+  return <AgentTip title="Your agents can change these." prompt={prompt} />;
 }
 
 export function KeyboardSettingsSection() {

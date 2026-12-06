@@ -14,6 +14,7 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
+import { HARNESS_SWITCH_CONTINUE_TEXT } from "@cloudroom/domain";
 import type { PluginCliRegistration } from "@cloudroom/plugin-sdk";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
@@ -2193,8 +2194,8 @@ describe("automation service", () => {
 
   it("a same-thread loop reports from the turn Core put its message in, after the turn before it settled (#1100)", async () => {
     // Core's rows, newest first: turn "t" accepted these requests, then the records of the requests ("q" = the queued row).
-    const turn = (t: string, took: string[], done = false) => [
-      ...(done ? [{ type: "turn/completed", scope: { turnId: t }, data: { status: "completed" } }] : []),
+    const turn = (t: string, took: string[], done: boolean | string = false) => [
+      ...(done ? [{ type: "turn/completed", scope: { turnId: t }, data: { status: done === true ? "completed" : done } }] : []),
       ...took.map((id) => ({ type: "turn/input/accepted", scope: { turnId: t }, data: { clientRequestId: id } })),
       { type: "turn/started", scope: { turnId: t }, data: {} },
     ];
@@ -2205,7 +2206,24 @@ describe("automation service", () => {
       ...req("req_r", "q_r"),
       data: { ...req("req_r", "q_r").data, retryOfRequestId: of },
     });
+    // A switch to another agent with resend sends a hidden nudge that resumes the newest request before the switch (#3682).
+    const switched = {
+      type: "system/operation",
+      scope: {},
+      data: { operation: "harness_switch", metadata: { resend: true } },
+    };
+    const nudge = (visibility = "agent-only") => ({
+      type: "client/turn/requested",
+      scope: {},
+      data: {
+        requestId: "req_s",
+        input: [
+          { type: "text", text: HARNESS_SWITCH_CONTINUE_TEXT, visibility },
+        ],
+      },
+    });
     const sent = { ok: true, delivery: "sent", requestId: "req_a" };
+    const old = { ok: true, delivery: "sent", requestId: "req_old" };
     const queued = { ok: true, delivery: "queued", queuedMessage: { id: "q_b", content: [{ type: "text", text: "loop b" }] } };
     const rows = [
       { name: "direct send", settled: "idle" as const, sends: [sent], events: [...turn("t1", ["req_a"]), req("req_a")], reported: true },
@@ -2219,6 +2237,11 @@ describe("automation service", () => {
       { name: "retry after a plan limit", settled: "limit" as const, sends: [sent, queued], events: [...turn("t2", ["req_r"]), retry("req_a"), ...turn("t1", ["req_a"], true), req("req_a")], reported: true },
       { name: "retry of a user turn", settled: "limit" as const, sends: [sent], events: [...turn("t2", ["req_r"]), retry("req_user"), req("req_user")], reported: false },
       { name: "turn after a retry", settled: "limit" as const, sends: [sent], events: [...turn("t3", ["req_user"]), req("req_user"), ...turn("t2", ["req_r"], true), retry("req_a"), req("req_a")], reported: false },
+      { name: "switch to another agent after a plan limit", settled: "limit" as const, sends: [sent], events: [...turn("t2", ["req_s"]), nudge(), switched, ...turn("t1", ["req_a"], "failed"), req("req_a")], reported: true },
+      { name: "visible copy of the switch nudge", settled: "limit" as const, sends: [sent], events: [...turn("t2", ["req_s"]), nudge("user"), switched, ...turn("t1", ["req_a"], "failed"), req("req_a")], reported: false },
+      { name: "switch after a limit refused the loop's message", settled: "limit" as const, sends: [old, sent], events: [...turn("t2", ["req_s"]), nudge(), switched, req("req_a"), ...turn("t1", ["req_old"], true), req("req_old")], reported: true, settles: "auto_b" },
+      { name: "retry of a failed switch message", settled: "limit" as const, sends: [sent], events: [...turn("t3", ["req_r"]), retry("req_s"), ...turn("t2", ["req_s"], "failed"), nudge(), switched, ...turn("t1", ["req_a"], "failed"), req("req_a")], reported: true },
+      { name: "switch after a completed turn", settled: "limit" as const, sends: [sent], events: [...turn("t2", ["req_s"]), nudge(), switched, ...turn("t1", ["req_a"], true), req("req_a")], reported: false },
     ];
     for (const row of rows) {
       const db = createTestDb();
@@ -2251,6 +2274,12 @@ describe("automation service", () => {
       const service = createAutomationService({ bb: room, db, pluginDataDir: "/tmp", serverUrl: "" });
       const report = service.report({ threadId: "thr_loop", outcome: "done", confidence: "high", reason: "ok", actions: [] });
       await (row.reported ? expect(report, row.name).resolves.toEqual({ reported: true }) : expect(report, row.name).rejects.toThrow("Nothing to report"));
+      if (row.settles)
+        expect(
+          listAutomationRuns(db, { automationId: row.settles, limit: 1 })[0]
+            ?.status,
+          row.name,
+        ).toBe("succeeded");
       // A skipped run shows in Review only once it resumed and reported.
       if (limit)
         expect((await buildReview(room, db, 2)).items, row.name).toHaveLength(
@@ -3869,6 +3898,24 @@ describe("scans_start on the Free plan (#2645)", () => {
     // A region answer over 10 minutes old keeps the usual Free cap.
     const stale = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 11 * 60_000);
     expect(stale.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", maxReaders: 3 } });
+  });
+
+  it("tells the Cyber card that computer checks run on macOS only (#3758)", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    onTestFinished(
+      () => void Object.defineProperty(process, "platform", platform),
+    );
+    for (const [os, computerChecks] of [
+      ["darwin", true],
+      ["win32", false],
+      ["linux", false],
+    ] as const) {
+      Object.defineProperty(process, "platform", { value: os });
+      expect(
+        (await createRpcHandlers({} as never, undefined).scans_state())
+          .computerChecks,
+      ).toBe(computerChecks);
+    }
   });
 });
 

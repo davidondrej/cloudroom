@@ -16,10 +16,10 @@ export function canQuitNow(serverUrl: string | null, retry: () => void): boolean
   if (allowed) return true;
   if (!checking) {
     checking = true;
-    // A slow or unproven server must never trap the user: after 3 s, just quit.
-    const giveUp = new Promise<number>((resolve) => setTimeout(() => resolve(0), 3_000));
+    // Never trap the user on a stalled server, but ask before quitting if we couldn't verify.
+    const giveUp = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_000));
     void Promise.race([countWorkingAgents(serverUrl), giveUp])
-      .catch(() => 0)
+      .catch(() => null)
       .then((count) => count === 0 || askToQuit(count))
       .catch(() => true)
       .then((quit) => {
@@ -32,18 +32,19 @@ export function canQuitNow(serverUrl: string | null, retry: () => void): boolean
   return false;
 }
 
-// Starting or active threads in every project, Local and Cloud.
-async function countWorkingAgents(serverUrl: string | null): Promise<number> {
+// Starting or active threads in every project, Local and Cloud; null when the server couldn't answer.
+async function countWorkingAgents(serverUrl: string | null): Promise<number | null> {
   if (serverUrl === null) return 0;
   const response = await localServerFetch(
     `${serverUrl.replace(/\/$/u, "")}/api/v1/threads/running`,
     { signal: AbortSignal.timeout(2_000) },
   );
-  const running: unknown = response.ok ? await response.json() : [];
-  return Array.isArray(running) ? running.length : 0;
+  if (!response.ok) return null;
+  const running: unknown = await response.json();
+  return Array.isArray(running) ? running.length : null;
 }
 
-async function askToQuit(count: number): Promise<boolean> {
+async function askToQuit(count: number | null): Promise<boolean> {
   // Quit from the Dock leaves another app in front; bring the box to the user.
   if (process.platform === "darwin") app.focus({ steal: true });
   const options: MessageBoxOptions = {
@@ -52,7 +53,11 @@ async function askToQuit(count: number): Promise<boolean> {
     defaultId: 1,
     detail: "Quitting stops Local agents. Cloud agents keep running.",
     message:
-      count === 1 ? "1 agent is still working." : `${count} agents are still working.`,
+      count === null
+        ? "Cloudroom couldn't check if agents are still working."
+        : count === 1
+          ? "1 agent is still working."
+          : `${count} agents are still working.`,
     noLink: true,
     type: "warning",
   };

@@ -63,7 +63,7 @@ export function CloudUsageLimitNotice({ launchCap = false, onRunLocal, className
           )}
           <span className="px-1 text-sm text-muted-foreground">{upgrade ? "or add" : "Add credits"}</span>
           {AMOUNTS.map((usd) => (
-            <Button key={usd} type="button" size="sm" variant="outline" aria-label={`Add $${usd} of credits`} onClick={() => openUpgrade("limit_notice_pack", `https://www.cloudroom.dev/billing?buy=${usd * 1000}`)}>${usd}</Button>
+            <Button key={usd} type="button" size="sm" variant="outline" aria-label={`Add $${usd} of credits`} onClick={() => openUpgrade("limit_notice_pack", usd * 1000)}>${usd}</Button>
           ))}
           <Button type="button" size="sm" variant="outline" onClick={() => openUpgrade("limit_notice_pack")}>Other</Button>
           {plan !== "free" && !upgrade && (ask.isSuccess

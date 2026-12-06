@@ -42,6 +42,10 @@ For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provid
 - Select a target with `--environment`, `--new-environment`, `--base-branch`,
   or `--machine`. Select execution with `--provider`, `--model`,
   `--reasoning-level`, `--service-tier`, and `--permission-mode`.
+  A parent's mode or the machine's limit can lower `--permission-mode`; a Local
+  spawn warns when it does, and its `--json` and `thread show --json` carry
+  `execution` (model, reasoningLevel, permissionMode, serviceTier). A scheduled
+  or held spawn (status `pending`) has no `execution` yet.
 - List plugin-provisioned environment choices with `room-cli environment providers`. Add `--project <id>` and optionally `--machine <id>` to omit providers whose declared requirements are unmet. Without a machine, the project listing includes providers structurally eligible on any persistent machine. Git inspection and plugin availability run only for the selected provider and machine during thread creation. `--json` includes each provider's `description` and `icon`, its `requires` facts and its `inputs` JSON Schema or null.
   Pass the selected ID to `--environment-provider`. Add
   `--environment-inputs <json>` only when the provider's schema does not accept

@@ -50,10 +50,12 @@ import {
   pluginListRows,
   pluginRowHasUpdate,
   popularPluginRows,
+  searchPluginRows,
   slicePluginGroups,
   type PluginListFilter,
   type PluginListGroup,
   type PluginListRow,
+  type PluginSearchSections,
 } from "./plugin-browse-discovery";
 import { pluginRowSignal } from "./plugin-status";
 import {
@@ -111,8 +113,9 @@ export function BrowsePluginsTab({
   } = usePluginSearchQuery();
   const filter = pluginListFilter(searchParams.get("view"));
   const category = searchParams.get("category");
+  const searching = deferredQuery.trim() !== "";
   // The front page: Cloudroom's own plugins on top, everyone else's folded shut below.
-  const front = filter === "all" && deferredQuery === "";
+  const front = filter === "all" && !searching;
   const catalogQuery = usePluginCatalogSearch("", { enabled: true });
   const listQuery = usePluginList({ enabled: true });
   const rows = useMemo(
@@ -137,14 +140,20 @@ export function BrowsePluginsTab({
     () => rows.filter(pluginRowHasUpdate).length,
     [rows],
   );
+  const searchResults = useMemo(
+    () => (searching ? searchPluginRows(rows, filter, deferredQuery) : null),
+    [rows, filter, deferredQuery, searching],
+  );
   const groups = useMemo(
     () =>
-      groupPluginRows(filterPluginRows(browsableRows, filter, deferredQuery)),
-    [browsableRows, deferredQuery, filter],
+      searching
+        ? []
+        : groupPluginRows(filterPluginRows(browsableRows, filter, "")),
+    [browsableRows, filter, searching],
   );
   const builtInRows = useMemo(
-    () => filterPluginRows(alwaysEnabledRows, filter, deferredQuery),
-    [alwaysEnabledRows, deferredQuery, filter],
+    () => (searching ? [] : filterPluginRows(alwaysEnabledRows, filter, "")),
+    [alwaysEnabledRows, filter, searching],
   );
   const { cloudroomRows, thirdPartyGroups } = useMemo(() => {
     const cloudroom: PluginListRow[] = [];
@@ -173,6 +182,19 @@ export function BrowsePluginsTab({
         onRetry={() => void catalogQuery.refetch()}
       />
     );
+  } else if (searchResults !== null) {
+    content =
+      searchResults.cloudroom.length === 0 &&
+      searchResults.thirdParty.length === 0 ? (
+        <ResourceListState state="empty" message={EMPTY_MESSAGES[filter]} />
+      ) : (
+        <PluginSearchResults
+          results={searchResults}
+          resetKey={`${filter}:${deferredQuery}`}
+          onInstall={onInstall}
+          onOpenPlugin={handleOpenPlugin}
+        />
+      );
   } else if (groups.length === 0 && builtInRows.length === 0) {
     content = (
       <ResourceListState state="empty" message={EMPTY_MESSAGES[filter]} />
@@ -206,7 +228,7 @@ export function BrowsePluginsTab({
     content = (
       <PluginRowGroups
         groups={groups}
-        resetKey={`${filter}:${deferredQuery}`}
+        resetKey={filter}
         onInstall={onInstall}
         onOpenPlugin={handleOpenPlugin}
       />
@@ -257,7 +279,6 @@ export function BrowsePluginsTab({
         {builtInRows.length > 0 ? (
           <BuiltInPluginsSection
             rows={builtInRows}
-            forceOpen={deferredQuery.trim() !== ""}
             onInstall={onInstall}
             onOpenPlugin={handleOpenPlugin}
           />
@@ -401,6 +422,99 @@ function PluginFilterToggle({
         </ToggleGroupItem>
       ))}
     </ToggleGroup>
+  );
+}
+
+function PluginSearchResults({
+  results,
+  resetKey,
+  onInstall,
+  onOpenPlugin,
+}: {
+  results: PluginSearchSections;
+  resetKey: string;
+  onInstall: (initial: AddPluginInitial) => void;
+  onOpenPlugin: OpenPlugin;
+}) {
+  const [thirdPartyToggle, setThirdPartyToggle] = useState<{
+    key: string;
+    open: boolean;
+  } | null>(null);
+  const thirdPartyOpen =
+    thirdPartyToggle?.key === resetKey
+      ? thirdPartyToggle.open
+      : !results.hasStrongCloudroomMatch;
+  const visibleThirdParty = useResourceInfiniteItems(results.thirdParty, {
+    pageSize: PLUGIN_LIST_PAGE_SIZE,
+    resetKey,
+  });
+  const allRows = useMemo(
+    () => [...results.cloudroom, ...results.thirdParty],
+    [results.cloudroom, results.thirdParty],
+  );
+  const [setUpdateTargetId, updateDialog] = useUpdateDialog(allRows);
+  return (
+    <>
+      <div className="space-y-5" data-testid="plugin-list">
+        {results.cloudroom.length > 0 ? (
+          <section aria-label="Cloudroom" className="space-y-1">
+            <h2 className="px-3 pb-1 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+              Cloudroom{" "}
+              <span className="font-normal text-subtle-foreground">
+                {results.cloudroom.length}
+              </span>
+            </h2>
+            <div className="space-y-0.5">
+              {results.cloudroom.map((row) => (
+                <PluginRow
+                  key={row.key}
+                  row={row}
+                  onInstall={onInstall}
+                  onOpenPlugin={onOpenPlugin}
+                  onUpdate={setUpdateTargetId}
+                />
+              ))}
+            </div>
+          </section>
+        ) : null}
+        {results.thirdParty.length > 0 ? (
+          <section
+            aria-label="Third-party compatible"
+            className={cn(
+              results.cloudroom.length > 0 && "border-t border-border/60 pt-4",
+            )}
+          >
+            <FoldButton
+              label="Third-party compatible"
+              count={results.thirdParty.length}
+              note="Not tested with Cloudroom"
+              open={thirdPartyOpen}
+              onToggle={() =>
+                setThirdPartyToggle({ key: resetKey, open: !thirdPartyOpen })
+              }
+            />
+            {thirdPartyOpen ? (
+              <div className="mt-2 space-y-0.5">
+                {visibleThirdParty.items.map((row) => (
+                  <PluginRow
+                    key={row.key}
+                    row={row}
+                    onInstall={onInstall}
+                    onOpenPlugin={onOpenPlugin}
+                    onUpdate={setUpdateTargetId}
+                  />
+                ))}
+                <ResourceInfiniteScrollSentinel
+                  hasMore={visibleThirdParty.hasMore}
+                  onLoadMore={visibleThirdParty.loadMore}
+                />
+              </div>
+            ) : null}
+          </section>
+        ) : null}
+      </div>
+      {updateDialog}
+    </>
   );
 }
 
@@ -858,17 +972,14 @@ function PluginRowIcon({
 /** Always-on built-in plugins: collapsed at the bottom with no toggles so users can inspect status without disabling them. */
 function BuiltInPluginsSection({
   rows,
-  forceOpen,
   onInstall,
   onOpenPlugin,
 }: {
   rows: readonly PluginListRow[];
-  forceOpen: boolean;
   onInstall: (initial: AddPluginInitial) => void;
   onOpenPlugin: OpenPlugin;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const open = forceOpen || expanded;
+  const [open, setOpen] = useState(false);
   const [setUpdateTargetId, updateDialog] = useUpdateDialog(rows);
   return (
     <section
@@ -880,7 +991,7 @@ function BuiltInPluginsSection({
         count={rows.length}
         note="Always on"
         open={open}
-        onToggle={() => setExpanded((current) => !current)}
+        onToggle={() => setOpen((current) => !current)}
       />
       {open ? (
         <div

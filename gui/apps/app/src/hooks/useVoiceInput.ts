@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { appToast, type AppToastOptions } from "@/components/ui/app-toast";
+import {
+  getPromptDraftAccessor,
+  type PromptDraftScope,
+} from "@/hooks/usePromptDraftStorage";
+import { transcribeVoiceInput } from "@/lib/api";
 import {
   buildAudioInputConstraints,
   useAudioInputDevicePreferenceValue,
@@ -20,12 +25,16 @@ import {
   createRecordingFile,
   deleteVoiceRecording,
   downloadVoiceRecording,
+  loadVoiceRecording,
   loadVoiceRecordings,
   markVoiceRecordingActive,
   markVoiceRecordingKept,
   releaseVoiceRecording,
   saveVoiceChunk,
+  saveVoiceRecordingMeta,
   startVoiceRecording,
+  type SavedVoiceRecording,
+  type VoiceRecordingMeta,
 } from "@/lib/voice-recording-backup";
 
 // "starting": the mic is opening, which can take seconds (Bluetooth, Windows).
@@ -61,6 +70,7 @@ interface UseVoiceInputOptions {
     isShown?: () => boolean;
   }) => Promise<{ text: string; source?: "primary" | "backup"; warn?: true }>;
   getPromptContext?: () => string | undefined;
+  recordingMeta?: VoiceRecordingMeta;
 }
 
 /** The recording this composer is capturing right now. */
@@ -87,17 +97,234 @@ const savedAudio = new Map<number, File>();
 const keptText = new Map<number, string>();
 // Recovered recordings whose first chunk (the audio header) was never saved, so they likely can't be decoded (#2444).
 const missingStartIds = new Set<number>();
+// The recovery read in flight. App-level recovery and composers that mount together share it.
+let recovery: Promise<SavedVoiceRecording[]> | null = null;
+// Where each recording started, so recovery after a reload still lands in its draft.
+const savedMeta = new Map<number, VoiceRecordingMeta>();
+// Recordings currently waiting in a recovery toast; closing that toast without acting surfaces the inline bar.
+const unsettledIds = new Set<number>();
+
+export interface DismissedVoiceRecording {
+  id: number;
+  missingStart: boolean;
+  label?: string;
+}
+
+const dismissedRecordings = new Map<number, DismissedVoiceRecording>();
+let dismissedSnapshot: readonly DismissedVoiceRecording[] = [];
+const dismissedListeners = new Set<() => void>();
+
+function emitDismissedRecordings(): void {
+  dismissedSnapshot = [...dismissedRecordings.values()];
+  for (const listener of dismissedListeners) listener();
+}
+
+function addDismissedRecording(id: number): void {
+  const next: DismissedVoiceRecording = {
+    id,
+    missingStart: missingStartIds.has(id),
+    ...(savedMeta.get(id)?.label ? { label: savedMeta.get(id)!.label } : {}),
+  };
+  dismissedRecordings.set(id, next);
+  emitDismissedRecordings();
+}
+
+function removeDismissedRecording(id: number): void {
+  if (!dismissedRecordings.delete(id)) return;
+  emitDismissedRecordings();
+}
+
+function subscribeDismissedRecordings(listener: () => void): () => void {
+  dismissedListeners.add(listener);
+  return () => {
+    dismissedListeners.delete(listener);
+  };
+}
 
 function forgetRecording(id: number): void {
+  unsettledIds.delete(id);
+  removeDismissedRecording(id);
   retryRecordingIds.delete(id);
   keptText.delete(id);
   savedAudio.delete(id);
+  savedMeta.delete(id);
   missingStartIds.delete(id);
   void deleteVoiceRecording(id);
 }
 
-// Closing a toast with X or a swipe lets go of its audio; IndexedDB keeps the copy a reload offers again.
-const releaseSavedAudio = (id: number) => () => savedAudio.delete(id);
+// Closing a toast with X or a swipe lets go of its audio; IndexedDB keeps it and the inline bar keeps it reachable.
+const releaseSavedAudio = (id: number) => () => {
+  savedAudio.delete(id);
+  if (unsettledIds.has(id)) addDismissedRecording(id);
+};
+
+async function resolveSavedFile(id: number): Promise<File | null> {
+  const live = savedAudio.get(id);
+  if (live) return live;
+  const loaded = await loadVoiceRecording(id);
+  if (!loaded) return null;
+  if (loaded.missingStart) missingStartIds.add(id);
+  if (loaded.keptText !== undefined && !keptText.has(id)) {
+    keptText.set(id, loaded.keptText);
+  }
+  if (loaded.meta && !savedMeta.has(id)) savedMeta.set(id, loaded.meta);
+  return loaded.file;
+}
+
+function appendTextToScope(scope: PromptDraftScope, text: string): void {
+  const draft = getPromptDraftAccessor(scope);
+  const current = draft.getCurrent();
+  const separator = current.text === "" || /\s$/.test(current.text) ? "" : " ";
+  draft.setDraft({ ...current, text: current.text + separator + text });
+}
+
+function copyTranscriptAction(text: string): AppToastOptions["action"] | undefined {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+    return undefined;
+  }
+  return {
+    label: "Copy",
+    onClick: () => {
+      void navigator.clipboard.writeText(text).catch(() => {});
+    },
+  };
+}
+
+function loadWantedVoiceRecordings(): Promise<SavedVoiceRecording[]> {
+  recovery ??= loadVoiceRecordings(
+    (id) =>
+      !retryRecordingIds.has(id) &&
+      (!offeredRecordingIds.has(id) ||
+        (!savedAudio.has(id) && appToast.isOpen(recordingToastId(id)))),
+  ).finally(() => {
+    recovery = null;
+  });
+  return recovery;
+}
+
+async function transcribeRecordingGlobally(id: number): Promise<void> {
+  const file = await resolveSavedFile(id);
+  if (!file) return;
+  markVoiceRecordingActive(id);
+  unsettledIds.delete(id);
+  removeDismissedRecording(id);
+  savedAudio.set(id, file);
+  const kept = keptText.has(id);
+  const clientId = id <= 0 ? undefined : kept ? `${id}-${Date.now()}` : String(id);
+  try {
+    const transcription = await retryTransient(() =>
+      transcribeVoiceInput(file, undefined, undefined, clientId),
+    );
+    const normalized = normalizeTranscript(transcription.text);
+    if (normalized.length === 0) {
+      throw new Error("Voice transcription returned an empty result.");
+    }
+    const meta = savedMeta.get(id);
+    if (meta?.draftScope) {
+      appendTextToScope(meta.draftScope, normalized);
+    }
+    if (
+      transcription.source === "primary" ||
+      (!kept && transcription.warn !== true)
+    ) {
+      forgetRecording(id);
+    } else {
+      keptText.set(id, normalized);
+      void markVoiceRecordingKept(id, normalized);
+      unsettledIds.add(id);
+    }
+    const copyAction = copyTranscriptAction(normalized);
+    appToast.success(
+      meta?.draftScope ? "Voice text saved to draft" : "Voice recording transcribed",
+      {
+        ...(meta?.label ? { description: meta.label } : {}),
+        ...(copyAction ? { action: copyAction } : {}),
+        duration: 10_000,
+      },
+    );
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") return;
+    savedAudio.set(id, file);
+    offeredRecordingIds.add(id);
+    retryRecordingIds.add(id);
+    unsettledIds.add(id);
+    removeDismissedRecording(id);
+    appToast.error("Voice input failed", {
+      description: resolveRecordingErrorMessage(error),
+      duration: Infinity,
+      ...recoveryToast(id, () => void transcribeRecordingGlobally(id)),
+    });
+  } finally {
+    releaseVoiceRecording(id);
+  }
+}
+
+function showGlobalUnsentRecordingToast(id: number): void {
+  offeredRecordingIds.add(id);
+  retryRecordingIds.delete(id);
+  unsettledIds.add(id);
+  removeDismissedRecording(id);
+  appToast.warning("Voice recording saved on this device", {
+    id: recordingToastId(id),
+    description: missingStartIds.has(id)
+      ? `Recorded ${new Date(id).toLocaleString()}, but its start was not saved, so it likely can't be played or transcribed.`
+      : id > 0
+        ? `Recorded ${new Date(id).toLocaleString()}.`
+        : "Your last recording.",
+    duration: Infinity,
+    action: {
+      label: "Transcribe",
+      onClick: () => void transcribeRecordingGlobally(id),
+    },
+    extraActions: [
+      {
+        label: "Download",
+        onClick: (event) => downloadSavedRecording(event, id),
+      },
+    ],
+    cancel: { label: "Discard", onClick: () => forgetRecording(id) },
+    onClose: releaseSavedAudio(id),
+    onDismiss: releaseSavedAudio(id),
+  });
+}
+
+/** Offers saved IndexedDB voice recordings at app level, even when no composer is mounted (e.g. offline Local thread). */
+export function useGlobalVoiceRecordingRecovery(): void {
+  useEffect(() => {
+    void loadWantedVoiceRecordings().then((saved) => {
+      for (const { id, file, keptText: text, missingStart, meta } of saved) {
+        if (retryRecordingIds.has(id)) continue;
+        const toastId = recordingToastId(id);
+        if (offeredRecordingIds.has(id) && !appToast.isOpen(toastId)) continue;
+        savedAudio.set(id, file);
+        if (missingStart) missingStartIds.add(id);
+        if (text !== undefined && !keptText.has(id)) keptText.set(id, text);
+        if (meta && !savedMeta.has(id)) savedMeta.set(id, meta);
+        showGlobalUnsentRecordingToast(id);
+      }
+    });
+  }, []);
+}
+
+export function useDismissedVoiceRecordings() {
+  const recordings = useSyncExternalStore(
+    subscribeDismissedRecordings,
+    () => dismissedSnapshot,
+    () => dismissedSnapshot,
+  );
+  const transcribe = useCallback((id: number) => {
+    void transcribeRecordingGlobally(id);
+  }, []);
+  const download = useCallback((id: number) => {
+    void resolveSavedFile(id).then((file) => {
+      if (file) downloadVoiceRecording(file, id);
+    });
+  }, []);
+  const discard = useCallback((id: number) => {
+    forgetRecording(id);
+  }, []);
+  return { recordings, transcribe, download, discard };
+}
 
 function downloadSavedRecording(
   event: { preventDefault: () => void },
@@ -248,6 +475,10 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       if (recordingId === undefined || shownIdRef.current === recordingId) {
         setState("error");
       }
+      if (retry && recordingId !== undefined) {
+        unsettledIds.add(recordingId);
+        removeDismissedRecording(recordingId);
+      }
       appToast.error("Voice input failed", {
         description: message,
         ...(retry && recordingId !== undefined
@@ -266,6 +497,8 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       attempt: TranscriptionAttempt,
     ): Promise<void> {
       const isShown = () => shownIdRef.current === recordingId;
+      unsettledIds.delete(recordingId);
+      removeDismissedRecording(recordingId);
       savedAudio.set(recordingId, file);
       const replace = keptText.get(recordingId);
       const kept = replace !== undefined;
@@ -323,6 +556,8 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
           void markVoiceRecordingKept(recordingId, normalized);
           offeredRecordingIds.add(recordingId);
           retryRecordingIds.add(recordingId);
+          unsettledIds.add(recordingId);
+          removeDismissedRecording(recordingId);
           appToast.warning("Check the voice text", {
             description:
               "The main transcription failed, so a backup wrote it. If it looks wrong, Retry or Download the audio.",
@@ -369,6 +604,8 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     (id: number) => {
       offeredRecordingIds.add(id);
       retryRecordingIds.delete(id);
+      unsettledIds.add(id);
+      removeDismissedRecording(id);
       appToast.warning("Voice recording saved on this device", {
         id: recordingToastId(id),
         description: missingStartIds.has(id)
@@ -413,14 +650,26 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   );
 
   useEffect(() => {
-    void loadVoiceRecordings().then((saved) => {
-      for (const { id, file, keptText: text, missingStart } of saved) {
+    // Open notices move to the newest composer, so Transcribe inserts there. Their audio is already in memory.
+    for (const id of offeredRecordingIds) {
+      if (
+        !retryRecordingIds.has(id) &&
+        savedAudio.has(id) &&
+        appToast.isOpen(recordingToastId(id))
+      ) {
+        showUnsentRecordingToast(id);
+      }
+    }
+    // Reads audio only for recordings not offered yet this session, never again on each mount (#3708).
+    void loadWantedVoiceRecordings().then((saved) => {
+      for (const { id, file, keptText: text, missingStart, meta } of saved) {
         if (retryRecordingIds.has(id)) continue;
         const toastId = recordingToastId(id);
         if (offeredRecordingIds.has(id) && !appToast.isOpen(toastId)) continue;
         savedAudio.set(id, file);
         if (missingStart) missingStartIds.add(id);
         if (text !== undefined && !keptText.has(id)) keptText.set(id, text);
+        if (meta && !savedMeta.has(id)) savedMeta.set(id, meta);
         showUnsentRecordingToast(id);
       }
     });
@@ -566,6 +815,10 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       });
       const id = startVoiceRecording();
       recordingId = id;
+      if (options.recordingMeta) {
+        savedMeta.set(id, options.recordingMeta);
+        void saveVoiceRecordingMeta(id, options.recordingMeta);
+      }
       const recording: ActiveRecording = {
         recorder,
         deliver: options.onTranscript,

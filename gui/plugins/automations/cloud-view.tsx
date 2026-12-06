@@ -194,7 +194,7 @@ export function useCloudAutomations(): {
   useEffect(() => stopRunThread, []);
   usePlanLoopsChanged(() => void load());
   const onUpgrade = useCallback(
-    () => navigate.openUrl("https://www.cloudroom.dev/billing"),
+    () => navigate.openUrl("https://www.cloudroom.dev/billing?from=loops"),
     [navigate],
   );
   const act = useCallback(

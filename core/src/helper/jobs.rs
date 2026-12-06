@@ -810,6 +810,40 @@ fn computer_name() -> String {
     name.chars().take(64).collect()
 }
 
+/// True when `ioreg -r -d1 -c IOPMrootDomain` shows a closed laptop lid that puts the Mac to sleep (so Dark Wake /
+/// Power Nap doesn't advertise a closed laptop as available, while desktop Macs and docked clamshell mode stay on).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn clamshell_sleeping(ioreg: &str) -> bool {
+    let (mut closed, mut sleeps) = (false, false);
+    for line in ioreg.lines() {
+        let line = line.trim();
+        if line.contains("\"AppleClamshellState\"") && line.ends_with("= Yes") {
+            closed = true;
+        } else if line.contains("\"AppleClamshellCausesSleep\"") && line.ends_with("= Yes") {
+            sleeps = true;
+        }
+    }
+    closed && sleeps
+}
+
+async fn lid_asleep() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("/usr/sbin/ioreg")
+            .args(["-r", "-d1", "-c", "IOPMrootDomain"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output(),
+    )
+    .await;
+    output.ok().and_then(|res| res.ok()).is_some_and(|out| {
+        out.status.success() && clamshell_sleeping(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
 /// This user's login shell, as `pwd.getpwuid(os.getuid()).pw_shell`.
 fn login_shell() -> Option<String> {
     unsafe extern "C" {
@@ -1269,6 +1303,13 @@ impl Jobs {
     async fn follow(self: Arc<Self>, core: Core, device: String) {
         let mut delay = 2;
         while self.wanted.lock().unwrap().contains(&core.key) {
+            if lid_asleep().await {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = self.shared.nudge.notified() => {}
+                }
+                continue;
+            }
             let mut opened = false;
             let result = self.stream(&core, &device, &mut opened).await;
             if opened {
@@ -1276,7 +1317,7 @@ impl Jobs {
             }
             if let Err(error) = result {
                 delay = (delay * 2).min(30);
-                // A new sandbox refuses this Mac until it pairs; pair here instead of backing off until the preview loop does.
+                // A new sandbox or `event: pair` wake asks this Mac to pair before reconnecting.
                 if matches!(error, Error::Http(403))
                     && let Ok(key) = net::identity(&self.folder)
                     && core
@@ -1289,12 +1330,14 @@ impl Jobs {
                         .await
                         .is_ok()
                 {
-                    delay = 1;
+                    delay = if opened { 0 } else { 1 };
                 }
             }
-            tokio::select! { // Check now wakes this wait.
-                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                _ = self.shared.nudge.notified() => {}
+            if delay > 0 {
+                tokio::select! { // Check now wakes this wait.
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    _ = self.shared.nudge.notified() => {}
+                }
             }
         }
     }
@@ -1305,8 +1348,13 @@ impl Jobs {
         device: &str,
         opened: &mut bool,
     ) -> Result<()> {
+        let os = if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        };
         let url = format!(
-            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}",
+            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}&os={os}&standby=true",
             core.url,
             self.shared.boot,
             quote_url(&self.name)
@@ -1356,11 +1404,19 @@ impl Jobs {
                     match event.as_deref() {
                         Some("job") => self.take(core, device, data),
                         Some("cancel") => self.cancel(data["id"].as_str().unwrap_or_default()),
+                        Some("ping") => {
+                            if lid_asleep().await {
+                                return Ok(());
+                            }
+                            self.pong(core, device, data["id"].as_str().unwrap_or_default());
+                        }
+                        Some("pair") => return Err(Error::Http(403)),
                         _ => {}
                     }
                 } else if line.starts_with(':')
                     && (self.enabled().is_none()
-                        || !self.wanted.lock().unwrap().contains(&core.key))
+                        || !self.wanted.lock().unwrap().contains(&core.key)
+                        || lid_asleep().await)
                 {
                     return Ok(());
                 }
@@ -1370,6 +1426,21 @@ impl Jobs {
             }
         }
         Ok(())
+    }
+
+    /// Answers Core's liveness probe without running anything on this Mac.
+    fn pong(&self, core: &Core, device: &str, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        let (shared, headers) = (self.shared.clone(), core.headers.clone());
+        let url = format!("{}/v1/mac/results/{}", core.url, quote_url(id));
+        let body = json!({"device": device, "state": "pong"});
+        tokio::spawn(async move {
+            let _ = shared
+                .control(&url, Some(&body), None, &headers, Duration::from_secs(5))
+                .await;
+        });
     }
 
     /// Starts a job from the stream. Until it ends, a stop for it is kept (see cancel).

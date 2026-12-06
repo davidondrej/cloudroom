@@ -1,9 +1,17 @@
 import { z } from "zod";
+import { gitlabRepository } from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { formatModelName, PERSONAL_PROJECT_ID } from "../lib/format-schedule.js";
-import { LOOP_TEMPLATES, type LoopTemplate } from "../templates.js";
+import {
+  parseBackoffMaxMs,
+  templateIfChanged,
+  templateNames,
+  type LoopTemplate,
+  type LoopTemplatesCatalog,
+} from "../templates.js";
 import { forgetCloud } from "./paused.js";
 import type { AutomationService } from "./service.js";
+import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 import { runsBetween } from "./usage.js";
 
 // The 1-click Loops pop-up (ADR 20261201-134030, docs/scopes/loops.md#after-buying-a-plan).
@@ -13,20 +21,26 @@ import { runsBetween } from "./usage.js";
 
 export type PlanLoopsDeps = {
   sdk: Pick<RoomPluginApi["sdk"], "cloudroom" | "projects" | "providers">;
-  service: Pick<AutomationService, "list" | "create">;
+  service: Pick<AutomationService, "list" | "create" | "run">;
   track: (action: "viewed" | "enabled" | "later" | "closed", properties?: Record<string, string | number>) => void;
+  catalog?: TemplatesCatalogReader;
 };
 
 const PLANS = new Set(["free", "pro", "super", "ultra"]);
 const DAY = 86_400_000;
 const MAX_EXISTING_LOOPS = 2;
-const TICKETS = ["security-sweep", "dependency-sweep", "side-effects-review"];
-const ESSENTIAL = TICKETS.flatMap((id) => LOOP_TEMPLATES.filter((template) => template.id === id && !template.localOnly));
 const GITHUB = /^(?:https:\/\/github\.com\/|git@github\.com:)[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+\/?$/u;
+
+function popupTemplates(catalog: LoopTemplatesCatalog): LoopTemplate[] {
+  return catalog.collections.planPopup.flatMap((id) => {
+    const match = catalog.templates.find((template) => template.id === id && !template.localOnly);
+    return match ? [match] : [];
+  });
+}
 
 export const planLoopsModeSchema = z.enum(["new-paid", "existing-paid", "free"]);
 export type PlanLoopsMode = z.output<typeof planLoopsModeSchema>;
-export const planLoopsInputSchema = z.object({ mode: planLoopsModeSchema, day: z.number().int().min(1) }).strict();
+export const planLoopsInputSchema = z.object({ mode: planLoopsModeSchema, day: z.number().int().min(1), zeroOnly: z.boolean().optional() }).strict();
 export type PlanLoopsOffer = z.output<typeof planLoopsInputSchema>;
 
 const agentSchema = z.object({ providerId: z.string(), model: z.string(), level: z.string() }).strict();
@@ -41,7 +55,7 @@ export const planLoopsSchema = z
     projects: z.array(z.object({
       id: z.string(),
       name: z.string(),
-      isGitHub: z.boolean(),
+      gitHost: z.enum(["github", "gitlab"]).nullable(),
       on: z.array(z.string()),
       agents: z.record(z.string(), agentSchema.nullable()),
     }).strict()),
@@ -102,15 +116,15 @@ export function agentFor(template: LoopTemplate, providers: Providers, defaults:
   return defaults;
 }
 
-function agentsMap(providers: Providers, defaults: Defaults, status: Status, cloud: boolean) {
-  return Object.fromEntries(ESSENTIAL.map((template) => {
+function agentsMap(essential: readonly LoopTemplate[], providers: Providers, defaults: Defaults, status: Status, cloud: boolean) {
+  return Object.fromEntries(essential.map((template) => {
     const agent = agentFor(template, providers, defaults, status, cloud);
     const levels = providers.find((provider) => provider.id === agent?.providerId)?.reasoningLevels;
     return [template.id, agent && { providerId: agent.providerId, model: formatModelName(agent.model), level: levels?.find((level) => level.id === agent.reasoningLevel)?.label ?? agent.reasoningLevel }];
   }));
 }
 
-/** Builds the pop-up payload for a server-approved offer, or null when the user already has >2 loops or all 3 are on. */
+/** Builds the pop-up payload for a server-approved offer, or null when the user already has >2 loops or all tickets are on. */
 export async function planLoops(deps: PlanLoopsDeps, offer: PlanLoopsOffer, now = Date.now()): Promise<PlanLoops | null> {
   const mine = await account(deps);
   if (!mine || (offer.mode === "free") !== (mine.plan === "free")) return null;
@@ -120,32 +134,40 @@ export async function planLoops(deps: PlanLoopsDeps, offer: PlanLoopsOffer, now 
   if (sorted.length === 0) return null;
   const localByProject = new Map(sorted.map((project) => [project.id, deps.service.list({ projectId: project.id })]));
   const localActiveCount = [...localByProject.values()].flat().filter(isRecurringLocal).length;
-  if (offer.mode !== "new-paid" && localActiveCount > MAX_EXISTING_LOOPS) return null;
+  const maxActiveLoops = offer.zeroOnly ? 0 : offer.mode === "new-paid" ? null : MAX_EXISTING_LOOPS;
+  if (maxActiveLoops !== null && localActiveCount > maxActiveLoops) return null;
 
-  const [cloud, providers] = await Promise.all([
+  const [cloud, providers, { catalog }] = await Promise.all([
     deps.sdk.cloudroom.automations({ action: "list" }),
     deps.sdk.providers.list().catch(() => []),
+    (deps.catalog ?? bundledTemplatesCatalog).get({ refresh: true }),
   ]);
+  const essential = popupTemplates(catalog);
+  if (essential.length === 0) return null;
   const cloudList = (cloud.automations ?? []) as CloudLoop[];
   const activeLoops = localActiveCount + cloudList.filter(isRecurringCloud).length;
-  if (offer.mode !== "new-paid" && activeLoops > MAX_EXISTING_LOOPS) return null;
+  if (maxActiveLoops !== null && activeLoops > maxActiveLoops) return null;
 
-  const ownAll = ESSENTIAL.every((template) => providers.some((provider) => provider.id === template.providerId && provider.available));
+  const ownAll = essential.every((template) => providers.some((provider) => provider.id === template.providerId && provider.available));
   const projects = await Promise.all(
     sorted.map(async (project) => {
-      const isGitHub = GITHUB.test(project.gitRemoteUrl ?? "");
+      const gitHost: "github" | "gitlab" | null = GITHUB.test(project.gitRemoteUrl ?? "")
+        ? "github"
+        : gitlabRepository(project.gitRemoteUrl ?? null)
+          ? "gitlab"
+          : null;
       const names = running(localByProject.get(project.id) ?? [], cloudList, project.id);
       const defaults = ownAll ? null : await deps.sdk.projects.defaultExecutionOptions({ projectId: project.id }).catch(() => null);
       return {
         id: project.id,
         name: project.name,
-        isGitHub,
-        on: ESSENTIAL.filter((template) => names.has(template.name)).map((template) => template.id),
-        agents: agentsMap(providers, defaults, mine.status, offer.mode !== "free" && isGitHub),
+        gitHost,
+        on: essential.filter((template) => templateNames(template).some((name) => names.has(name))).map((template) => template.id),
+        agents: agentsMap(essential, providers, defaults, mine.status, offer.mode !== "free" && gitHost !== null),
       };
     }),
   );
-  const open = projects.filter((project) => project.on.length < ESSENTIAL.length);
+  const open = projects.filter((project) => project.on.length < essential.length);
   if (open.length === 0) return null;
 
   return {
@@ -154,7 +176,7 @@ export async function planLoops(deps: PlanLoopsDeps, offer: PlanLoopsOffer, now 
     mode: offer.mode,
     day: offer.day,
     activeLoops,
-    loops: ESSENTIAL.map((template) => ({
+    loops: essential.map((template) => ({
       id: template.id,
       name: template.name,
       description: template.description.split(". ")[0]!.replace(/\.?$/u, "."),
@@ -165,29 +187,52 @@ export async function planLoops(deps: PlanLoopsDeps, offer: PlanLoopsOffer, now 
   };
 }
 
-/** Turns the picked loops on (Cloud or Local) for one project. Loops the project already runs are skipped. */
+function createdCloudId(response: unknown): string | null {
+  if (!response || typeof response !== "object") return null;
+  const automation = (response as { automation?: unknown }).automation;
+  const id = automation && typeof automation === "object" ? (automation as { id?: unknown }).id : null;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+/** Turns the picked loops on (Cloud or Local) for one project and fires Run #1 right away. */
 export async function enablePlanLoops(deps: PlanLoopsDeps, input: z.output<typeof planLoopsEnableInputSchema>): Promise<z.output<typeof planLoopsEnableOutputSchema>> {
   const mine = await account(deps);
   if (!mine) throw new Error("Sign in to enable loops.");
   const cloudMode = input.execution === "cloud";
-  const [cloud, providers, defaults] = await Promise.all([
+  const [cloud, providers, defaults, { catalog }] = await Promise.all([
     cloudMode ? deps.sdk.cloudroom.automations({ action: "list" }) : deps.sdk.cloudroom.automations({ action: "list" }).catch(() => ({ automations: [] })),
     deps.sdk.providers.list().catch(() => []),
     deps.sdk.projects.defaultExecutionOptions({ projectId: input.projectId }).catch(() => null),
+    (deps.catalog ?? bundledTemplatesCatalog).get(),
   ]);
+  const essential = popupTemplates(catalog);
   const names = running(deps.service.list({ projectId: input.projectId }), (cloud.automations ?? []) as CloudLoop[], input.projectId);
-  const todo = ESSENTIAL.filter((template) => input.templates.includes(template.id) && !names.has(template.name));
+  const todo = essential.filter((template) => input.templates.includes(template.id) && !templateNames(template).some((name) => names.has(name)));
   const results = await Promise.allSettled(
     todo.map(async (template) => {
       const agent = agentFor(template, providers, defaults, mine.status, cloudMode);
       if (!agent) throw new Error(`${template.name} needs an agent${cloudMode ? " that runs in the Cloud" : ""}.`);
+      const turns = template.agents?.filter((a) => providers.some((p) => p.id === a.providerId && p.available));
+      const useTurns = turns && turns.length >= 2 ? turns : undefined;
       if (cloudMode) {
-        return deps.sdk.cloudroom.automations({
+        const agentFields = useTurns
+          ? { agents: useTurns.map((a) => ({ harness: a.providerId, model: a.model, ...(a.reasoningLevel ? { reasoning: a.reasoningLevel } : {}) })) }
+          : { harness: agent.providerId, model: agent.model, reasoning: agent.reasoningLevel };
+        const created = await deps.sdk.cloudroom.automations({
           action: "create", project: input.projectId, name: template.name, prompt: template.prompt, cron: template.cron, timezone: input.timezone,
-          harness: agent.providerId, model: agent.model, reasoning: agent.reasoningLevel, priority: template.priority,
+          ...agentFields, priority: template.priority,
+          ...(template.secrets !== undefined ? { secrets: [...template.secrets] } : {}),
+          ...(template.ifChanged !== undefined ? { if_changed: template.ifChanged } : {}),
+          ...(template.backoff ? { backoff: true } : {}),
+          ...(template.backoff && template.maxInterval ? { max_interval: template.maxInterval } : {}),
         });
+        const id = createdCloudId(created);
+        if (id) await deps.sdk.cloudroom.automations({ action: "run", id }).catch(() => undefined);
+        return created;
       }
-      return deps.service.create({
+      const primary = useTurns?.[0] ?? agent;
+      const ifChanged = templateIfChanged(template);
+      const created = await deps.service.create({
         projectId: input.projectId,
         name: template.name,
         enabled: true,
@@ -197,13 +242,18 @@ export async function enablePlanLoops(deps: PlanLoopsDeps, input: z.output<typeo
         execution: {
           mode: "agent",
           prompt: template.prompt,
-          providerId: agent.providerId,
-          model: agent.model,
-          reasoningLevel: agent.reasoningLevel,
+          providerId: primary.providerId,
+          model: primary.model,
+          reasoningLevel: primary.reasoningLevel ?? template.reasoningLevel,
           permissionMode: defaults?.permissionMode ?? "full",
           environment: { type: "project-default" },
+          ...(useTurns ? { agents: [...useTurns] } : {}),
+          ...(ifChanged ? { ifChanged } : {}),
+          ...(template.backoff ? { backoff: { maxMs: parseBackoffMaxMs(template.maxInterval) } } : {}),
         },
       });
+      if (created?.id) await deps.service.run({ projectId: input.projectId, automationId: created.id }).catch(() => undefined);
+      return created;
     }),
   );
   if (cloudMode) forgetCloud();

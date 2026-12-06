@@ -253,6 +253,14 @@ added/updated/unchanged counts.
                                  major/version, artifactFormatVersion,
                                  pluginId, pluginVersion, and builtWith (Cloudroom +
                                  plugin SDK versions); no server required
+  room-cli plugin publish [path]       Publish a plugin (default: cwd) for every
+                                 Cloudroom user: build it, pack it, and upload it
+                                 to cloudroom.dev, which hosts it and lists it on
+                                 the Plugins page. Needs a Cloudroom sign-in, the
+                                 package name room-plugin-<name>, and a new
+                                 version each time
+  room-cli plugin unpublish <id>       Take a plugin you published off the Plugins
+                                 page; publishing a new version brings it back
   room-cli plugin dev [path]           Watch a plugin's sources (default: cwd) and
                                  on every change rebuild its declared frontend
                                  (unminified, for readable stack traces),
@@ -332,14 +340,14 @@ the app bundle. cloudroom requests the v2 manifest from
 https://www.cloudroom.dev/marketplace/v2/marketplace.json. Set ROOM_MARKETPLACE_URL to
 override the URL. cloudroom reads the manifest at startup and every two hours.
 
-Publishing a plugin to the Cloudroom catalog is automatic:
-1. Add the `cloudroom-plugin` GitHub topic to your public repository.
-2. Set `bbMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md`.
-3. Push a semver tag (`vX.Y.Z`, or `<plugin>/vX.Y.Z` for multi-plugin repos).
-Cloudroom crawls tagged repositories every 6 hours, checks declared SDK compatibility, and
-lists compatible plugins automatically. Nobody reviews them, so cloudroom treats every
-community catalog entry like a third-party listing (below): the install shows its author
-and exact source, and installs only the commit or version shown.
+Publish a plugin for every Cloudroom user with `room-cli plugin publish`. Cloudroom hosts
+the package itself:
+1. Name the package `room-plugin-<name>` in `package.json`. The first account to publish a name owns it.
+2. Set `roomMarketplace.category` in `package.json` and include `PLUGIN_OVERVIEW.md`.
+3. Sign in to Cloudroom in the app and run `room-cli plugin publish`. Every publish needs a new `version`.
+Nobody reviews published plugins, so cloudroom treats every community catalog entry like
+a third-party listing (below): the install shows its author and exact source, and
+installs only the commit or version shown.
 
 cloudroom stores the last catalog that it validated. An invalid manifest keeps that
 catalog. The app also includes a seed snapshot for the first offline start. A
@@ -716,7 +724,8 @@ works for existing entries. Run `room-cli plugin migrate` before adding `bb.host
 the `/host` and `/testing/host` declaration subpaths are available; migration
 shows every change and asks first.
 The SDK surface grows every release, so `room-cli plugin types` syncs a plugin to
-the running Cloudroom — repinning the SDK devDependency and the shimmed packages'
+the running Cloudroom — repinning the SDK devDependency (or its dependencies
+pin when server or host code imports an SDK subpath) and the shimmed packages'
 type-only devDependencies, or rewriting types/ for a plugin that still
 vendors them. Run it in a cloned or older plugin, and `room-cli
 plugin types --check` in CI. `room-cli plugin build` and `room-cli plugin dev` keep a

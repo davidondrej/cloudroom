@@ -253,4 +253,35 @@ describe("pi model list", () => {
       resolveContextWindow(assistant("openrouter", "deepseek-v4-flash")),
     ).toBeNull();
   });
+
+  it("deduplicates native llama.cpp alias models when canonical llamacpp has the same model", () => {
+    const { models, selectedOnlyModels } = buildPiAvailableModels({
+      models: [
+        {
+          id: "Qwen3.5-4B-Uncensored-HauhauCS-Aggressive",
+          name: "Qwen3.5-4B-Uncensored-HauhauCS-Aggressive",
+          provider: "llama.cpp",
+          reasoning: true,
+          input: ["text"],
+          supportedThinkingLevels: ["off", "low", "medium", "high"],
+        },
+        {
+          id: "Qwen3.5-4B-Uncensored-HauhauCS-Aggressive",
+          name: "Qwen3.5 4B Uncensored",
+          provider: "llamacpp",
+          reasoning: true,
+          input: ["text", "image"],
+          supportedThinkingLevels: ["off", "low", "medium", "high"],
+        },
+      ],
+    });
+
+    expect(models.map((m) => ({ id: m.id, displayName: m.displayName }))).toEqual([
+      {
+        id: "llamacpp/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive",
+        displayName: "Qwen3.5 4B Uncensored",
+      },
+    ]);
+    expect(selectedOnlyModels).toEqual([]);
+  });
 });

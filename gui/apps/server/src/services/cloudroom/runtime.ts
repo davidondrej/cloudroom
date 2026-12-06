@@ -27,6 +27,7 @@ import {
   connectionSchema,
   HOSTED_WEBSITE,
   keySourceOf,
+  mergeKnownHarnessModels,
   neverReached,
   publicError,
   retiredVmMessage,
@@ -417,9 +418,11 @@ export class CloudRuntime implements SyncHost {
   async rememberCapabilities(capabilities: Capabilities, sandbox: boolean): Promise<void> {
     this.lastCapabilities = capabilities;
     if (!sandbox) return;
-    const changed = JSON.stringify(this.sandboxCapabilities) !== JSON.stringify(capabilities);
-    this.sandboxCapabilities = capabilities;
-    if (changed) await writeFile(this.capabilitiesPath, JSON.stringify(capabilities), { mode: 0o600 }).catch(() => {});
+    const prev = this.sandboxCapabilities ?? await this.savedCapabilities();
+    const merged = prev ? mergeKnownHarnessModels(capabilities, prev, true) : capabilities;
+    const changed = JSON.stringify(this.sandboxCapabilities) !== JSON.stringify(merged);
+    this.sandboxCapabilities = merged;
+    if (changed) await writeFile(this.capabilitiesPath, JSON.stringify(merged), { mode: 0o600 }).catch(() => {});
   }
 
   /** Asks the website what the cloud offers, so a new account knows before its first sandbox runs. The saved copy is

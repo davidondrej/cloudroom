@@ -138,6 +138,9 @@ pub struct Device {
     name: Option<String>,
     /// The computer's system, `macos`, `linux`, or `windows`, for `mac status` (#958). Older helpers send none.
     os: Option<String>,
+    /// The helper keeps an idle standby stream when unpaired, and answers `ping` / `pair` events.
+    #[serde(default)]
+    standby: bool,
 }
 /// What the user's Mac app sees of Mac access (#109). The app reaches this sandbox even when the Mac's helper can't,
 /// so agents learn why the Mac is unavailable. `problem` is the short reason Settings shows, never technical detail.
@@ -162,41 +165,51 @@ struct Job {
     /// Raw stdin a fetching helper downloads after confirming; freed with the result.
     stdin: Bytes,
 }
-struct Helper {
+struct StreamConn {
     generation: u64,
-    device: String,
     boot: Option<String>,
     fetch: bool,
+    /// True when the helper understands `ping` / `pair` SSE events (`standby=true`).
+    ping: bool,
+    /// Only the paired stream may run `job` events; standby streams receive `ping` and `pair` only.
+    paired: bool,
     events: Events,
-    /// A job went unanswered: the Mac likely slept while a proxy kept its stream open.
+    /// A job or probe went unanswered: the Mac likely slept while a proxy kept its stream open.
     stale: bool,
+}
+struct DeviceState {
+    name: Option<String>,
+    os: Option<String>,
+    seen: Instant,
+    /// When this device last answered a job or probe, kept across reconnects: a short wake's new stream is no answer (#608).
+    answered: Option<Instant>,
+    /// True once this device opened a paired stream since Core started (`may_move`).
+    ever_paired: bool,
+    /// True when this helper uses standby SSE: only an open non-stale stream counts as online (no 90 s ghost window).
+    standby: bool,
+    stream: Option<StreamConn>,
 }
 
 pub struct Mac {
     jobs: Mutex<BTreeMap<String, Job>>,
-    helper: Mutex<Option<Helper>>,
+    /// Every computer that has asked for jobs (paired or standby), with its metadata, liveness, and SSE stream.
+    devices: Mutex<BTreeMap<String, DeviceState>>,
     changed: watch::Sender<u64>,
     next: AtomicU64,
     /// Random per Core run and the start of each job ID, so `mac result` can tell a job from before a restart (#1952).
     /// A process ID can repeat after a sandbox wakes.
     run: u32,
     since: Mutex<Instant>,
-    /// When the helper last disconnected; None if it hasn't connected since Core started.
+    /// When the paired helper last disconnected; None if it hasn't connected since Core started.
     left: Mutex<Option<Instant>>,
     report: Mutex<Option<(AppReport, Instant)>>,
     /// The last `mac run` refusal put in diagnostics. Agents retry fast, so at most one a minute per reason.
     refused: Mutex<Option<(&'static str, Instant)>>,
-    /// When the helper last really answered, kept across reconnects: a short wake's new stream is no answer (#608).
-    answered: Mutex<Option<Instant>>,
     /// An agent couldn't reach the Mac, so the Mac app's next report asks it to check now, like `room-cli cloud check`.
     check: AtomicBool,
     /// The helper device of the Mac app that last sent this sandbox a prompt: the only Mac a sleeping one's pairing
     /// moves to (#608).
     using: Mutex<Option<String>>,
-    /// The last helper that connected, and its computer name if it sent one.
-    named: Mutex<Option<(String, Option<String>)>>,
-    /// The device whose helper last streamed, and the system it said it runs (#958).
-    os: Mutex<Option<(String, String)>>,
     /// When a Mac with access on last asked for jobs but the pairing stayed with an away Mac, because that Mac's app
     /// isn't the one using this sandbox (no prompt from it: loops, phones, website wakes). Cleared on attach.
     kept_out: Mutex<Option<Instant>>,
@@ -208,14 +221,14 @@ pub struct Mac {
     waiting: AtomicUsize,
     /// When the last one ended: a big copy's next piece, or a retry, starts a moment later (`GRACE`).
     ended: Mutex<Option<Instant>>,
-    /// The user's computers that could run commands here, and their pick in the chat (#232).
+    /// Active computer-pick cards and streams (#232).
     pub(crate) pick: pick::Picks,
 }
 impl Default for Mac {
     fn default() -> Self {
         Self {
             jobs: Mutex::default(),
-            helper: Mutex::default(),
+            devices: Mutex::default(),
             changed: watch::channel(0).0,
             next: AtomicU64::new(0),
             run: RandomState::new().hash_one(std::process::id()) as u32,
@@ -223,11 +236,8 @@ impl Default for Mac {
             left: Mutex::default(),
             report: Mutex::default(),
             refused: Mutex::default(),
-            answered: Mutex::default(),
             check: AtomicBool::default(),
             using: Mutex::default(),
-            named: Mutex::default(),
-            os: Mutex::default(),
             kept_out: Mutex::default(),
             last_ran: Mutex::default(),
             waiting: AtomicUsize::default(),
@@ -269,21 +279,184 @@ impl Mac {
     fn touch(&self) {
         self.changed.send_modify(|n| *n += 1);
     }
+    /// Records a helper asking for jobs, keeping the per-device map bounded.
+    pub(super) fn record_seen(
+        &self,
+        device: &str,
+        name: Option<&str>,
+        os: Option<&str>,
+        standby: bool,
+    ) {
+        let mut devices = self.devices.lock().unwrap();
+        let os = os.filter(|os| matches!(*os, "macos" | "linux" | "windows"));
+        let now = Instant::now();
+        devices
+            .entry(device.to_owned())
+            .and_modify(|d| {
+                if let Some(n) = name {
+                    d.name = Some(n.to_owned());
+                }
+                if let Some(o) = os {
+                    d.os = Some(o.to_owned());
+                }
+                d.seen = now;
+                d.standby = standby;
+            })
+            .or_insert_with(|| DeviceState {
+                name: name.map(str::to_owned),
+                os: os.map(str::to_owned),
+                seen: now,
+                answered: None,
+                ever_paired: false,
+                standby,
+                stream: None,
+            });
+        while devices.len() > 32 {
+            let Some(oldest) = devices
+                .iter()
+                .filter(|(k, d)| *k != device && d.stream.is_none())
+                .min_by_key(|(_, d)| d.seen)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            devices.remove(&oldest);
+        }
+    }
+    /// The single paired helper's active job stream, if any.
+    fn paired_stream(&self) -> Option<(u64, String, Option<String>, bool, Events)> {
+        self.devices.lock().unwrap().iter().find_map(|(device, d)| {
+            d.stream.as_ref().filter(|s| s.paired).map(|s| {
+                (
+                    s.generation,
+                    device.clone(),
+                    s.boot.clone(),
+                    s.fetch,
+                    s.events.clone(),
+                )
+            })
+        })
+    }
+    /// Computers that appear online with Mac access on: any non-stale stream (paired or standby), plus older helpers
+    /// without standby SSE seen within `pick::ONLINE`.
+    pub(super) fn online_devices(&self) -> Vec<(String, Option<String>, Option<String>)> {
+        self.devices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, d)| {
+                d.stream.as_ref().is_some_and(|s| !s.stale)
+                    || (!d.standby && d.seen.elapsed() < pick::ONLINE)
+            })
+            .map(|(id, d)| (id.clone(), d.name.clone(), d.os.clone()))
+            .collect()
+    }
+    /// Whether `device` holds the paired job stream, even one that went quiet.
+    pub(super) fn streaming(&self, device: &str) -> bool {
+        self.devices
+            .lock()
+            .unwrap()
+            .get(device)
+            .is_some_and(|d| d.stream.as_ref().is_some_and(|s| s.paired))
+    }
+    /// Wakes an unpaired standby stream so its helper pairs and reconnects immediately instead of waiting 30 s.
+    pub(super) fn wake_standby(&self, device: &str) {
+        if let Some(d) = self.devices.lock().unwrap().get_mut(device)
+            && d.stream.as_ref().is_some_and(|s| !s.paired)
+            && let Some(s) = d.stream.take()
+        {
+            let _ = s
+                .events
+                .try_send(Ok(Event::default().event("pair").data("{}")));
+        }
+    }
+    /// Sends a zero-side-effect probe over `device`'s open SSE stream and waits up to `timeout` for a real answer.
+    /// Older helpers without standby SSE (no open stream) stay eligible while `seen` is fresh.
+    pub(super) async fn probe(&self, device: &str, timeout: Duration) -> bool {
+        let mut changed = self.changed.subscribe();
+        let (generation, events, ping, fetch, stale) = {
+            let devices = self.devices.lock().unwrap();
+            let Some(d) = devices.get(device) else {
+                return false;
+            };
+            match &d.stream {
+                Some(s) => (s.generation, s.events.clone(), s.ping, s.fetch, s.stale),
+                None => return !d.standby && d.seen.elapsed() < pick::ONLINE,
+            }
+        };
+        if !ping && !fetch {
+            return !stale;
+        }
+        let asked = Instant::now();
+        let id = self.job_id();
+        let event = if ping {
+            Event::default()
+                .event("ping")
+                .data(json!({"id": id}).to_string())
+        } else {
+            Event::default()
+                .event("job")
+                .data(json!({"id": id, "command": "true", "write": false}).to_string())
+        };
+        // try_send: a full stream means the helper stopped reading, which is no answer either.
+        let sent = events.try_send(Ok(event)).is_ok();
+        let deadline = asked + timeout;
+        loop {
+            {
+                let devices = self.devices.lock().unwrap();
+                let Some(d) = devices.get(device) else {
+                    return false;
+                };
+                if d.answered.is_some_and(|at| at >= asked) {
+                    return true;
+                }
+                let same = d
+                    .stream
+                    .as_ref()
+                    .is_some_and(|s| s.generation == generation);
+                if !sent || !same || Instant::now() >= deadline {
+                    drop(devices);
+                    // Fence by generation: only mark stale or drop if this exact connection is still active.
+                    if let Some(d) = self.devices.lock().unwrap().get_mut(device)
+                        && d.stream
+                            .as_ref()
+                            .is_some_and(|s| s.generation == generation)
+                    {
+                        if d.stream.as_ref().is_some_and(|s| s.paired) {
+                            d.stream.as_mut().unwrap().stale = true;
+                        } else {
+                            d.stream = None;
+                        }
+                    }
+                    return false;
+                }
+            }
+            tokio::select! {
+                _ = changed.changed() => {},
+                _ = tokio::time::sleep_until(deadline.into()) => {},
+            }
+        }
+    }
     /// Whether a hosted sandbox's pairing may move from `holder` to `next`, a Mac with access on that asks for jobs
     /// (#608). `checked_in` is when `holder` last paired since Core started: an awake helper does once a minute.
-    fn may_move(&self, holder: &str, next: &str, checked_in: Option<Instant>) -> bool {
+    pub(super) fn may_move(&self, holder: &str, next: &str, checked_in: Option<Instant>) -> bool {
         let using = self.using.lock().unwrap().clone();
         // The Mac whose app sends this sandbox prompts keeps it, even with Mac access off, so its previews stay there.
         if using.as_deref() == Some(holder) {
             return false;
         }
         let awake = checked_in.is_some_and(|at| at.elapsed() < CHECK_IN);
-        let stream = self
-            .helper
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|h| (h.device == holder, h.stale));
+        let (stream, streamed) = {
+            let devices = self.devices.lock().unwrap();
+            let stream = devices.iter().find_map(|(id, d)| {
+                d.stream
+                    .as_ref()
+                    .filter(|s| s.paired)
+                    .map(|s| (id == holder, s.stale))
+            });
+            let streamed = devices.get(holder).is_some_and(|d| d.ever_paired);
+            (stream, streamed)
+        };
         match stream {
             // A stream counts while its Mac answers and checks in: a proxy can hold a sleeping Mac's stream open.
             Some((true, false)) if awake || checked_in.is_none() => return false,
@@ -292,12 +465,6 @@ impl Mac {
             _ => {}
         }
         let streaming = stream.is_some_and(|(holds, _)| holds);
-        let streamed = self
-            .named
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|(d, _)| d == holder);
         // Takes no jobs (Mac access off): awake without a stream, or seen since Core started but never on one.
         if !streaming && (awake || checked_in.is_some() && !streamed) {
             return true;
@@ -314,19 +481,19 @@ impl Mac {
     }
     /// The pairing moved off `from`. Its stream, maybe a sleeping Mac's that a proxy holds open, takes no more jobs, and
     /// a `mac run` waits for the new Mac as after a drop.
-    fn moved(&self, from: String) {
-        let mut helper = self.helper.lock().unwrap();
-        if helper.as_ref().is_some_and(|h| h.device == from) {
-            *helper = None;
+    pub(super) fn moved(&self, from: String) {
+        if let Some(d) = self.devices.lock().unwrap().get_mut(&from)
+            && d.stream.as_ref().is_some_and(|s| s.paired)
+        {
+            d.stream = None;
             *self.left.lock().unwrap() = Some(Instant::now());
         }
-        drop(helper);
         self.expect();
         *self.last_ran.lock().unwrap() = Some(from);
         self.touch();
     }
     /// The Mac app sends its helper's device with each prompt (`mac_device` capability), so Core knows which Mac uses
-    /// this sandbox.
+    /// this sandbox. If the paired stream is missing or stale, wake this Mac's standby stream to claim the pairing.
     pub(crate) fn note_using(&self, headers: &axum::http::HeaderMap) {
         if let Some(device) = headers
             .get("x-cloudroom-mac-device")
@@ -334,6 +501,15 @@ impl Mac {
             .filter(|d| d.len() == 32 && d.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             *self.using.lock().unwrap() = Some(device.to_owned());
+            let healthy_paired = self
+                .devices
+                .lock()
+                .unwrap()
+                .values()
+                .any(|d| d.stream.as_ref().is_some_and(|s| s.paired && !s.stale));
+            if !healthy_paired {
+                self.wake_standby(device);
+            }
         }
     }
     /// `device`'s name if it isn't the Mac that ran the last command, so the first run after a move says where it ran.
@@ -344,19 +520,27 @@ impl Mac {
             .and_then(|_| self.name_of(device))
     }
     /// `device`'s computer name, if its helper sent one.
-    fn name_of(&self, device: &str) -> Option<String> {
-        let named = self.named.lock().unwrap();
-        named
-            .as_ref()
-            .filter(|(d, _)| d == device)
-            .and_then(|(_, name)| name.clone())
-    }
-    fn connected(&self, generation: u64) -> bool {
-        self.helper
+    pub(super) fn name_of(&self, device: &str) -> Option<String> {
+        self.devices
             .lock()
             .unwrap()
-            .as_ref()
-            .is_some_and(|h| h.generation == generation)
+            .get(device)
+            .and_then(|d| d.name.clone())
+    }
+    /// `device`'s OS (`macos`, `linux`, or `windows`), if its helper sent one.
+    pub(super) fn os_of(&self, device: &str) -> Option<String> {
+        self.devices
+            .lock()
+            .unwrap()
+            .get(device)
+            .and_then(|d| d.os.clone())
+    }
+    fn connected(&self, generation: u64) -> bool {
+        self.devices.lock().unwrap().values().any(|d| {
+            d.stream
+                .as_ref()
+                .is_some_and(|s| s.paired && s.generation == generation)
+        })
     }
     /// The app runs on Windows, so no helper will ever connect: refuse at once instead of waiting (#1334).
     fn unsupported(&self) -> bool {
@@ -380,14 +564,20 @@ impl Mac {
             .unwrap()
             .is_some_and(|at| at.elapsed() < REPORTED);
         self.check.store(!kept_out, Ordering::Relaxed);
-        match self.helper.lock().unwrap().as_ref().map(|h| h.stale) {
-            Some(true) => {
-                let last = self.answered.lock().unwrap().map_or(String::new(), |at| {
+        let paired_state = self.devices.lock().unwrap().values().find_map(|d| {
+            d.stream
+                .as_ref()
+                .filter(|s| s.paired)
+                .map(|s| (s.stale, d.answered))
+        });
+        match paired_state {
+            Some((true, answered)) => {
+                let last = answered.map_or(String::new(), |at| {
                     format!(" It last answered {} ago.", ago(at))
                 });
                 return ("stale", format!("{STALE}{last}"));
             }
-            Some(false) => return ("reconnected", RECONNECTED.into()),
+            Some((false, _)) => return ("reconnected", RECONNECTED.into()),
             None => {}
         }
         let left = *self.left.lock().unwrap();
@@ -548,7 +738,8 @@ async fn app_report(
     ))
 }
 
-/// The paired Mac's helper receives jobs here. The newest connection replaces older ones.
+/// The paired Mac's helper receives jobs here; unpaired standby helpers hold an idle stream for `ping` / `pair`.
+/// The newest connection per device replaces older ones.
 async fn stream(
     State(m): State<Arc<Manager>>,
     Query(input): Query<Device>,
@@ -560,29 +751,36 @@ async fn stream(
     });
     let device = input.device;
     // Only helpers with Mac access on ask for jobs, so this computer could run this sandbox's commands (#232).
-    m.mac.pick.seen(&device, name, input.os.as_deref());
+    m.mac
+        .record_seen(&device, name, input.os.as_deref(), input.standby);
+    let conn = |paired| StreamConn {
+        generation,
+        boot: input.boot.clone(),
+        fetch: input.fetch,
+        ping: input.standby,
+        paired,
+        events: events.clone(),
+        stale: false,
+    };
     // Attached with the registry locked, so `release_for` sees this stream or the stream sees the release (#608).
     let attached = m.previews.while_paired(&device, || {
         *m.mac.kept_out.lock().unwrap() = None;
-        *m.mac.named.lock().unwrap() = Some((device.clone(), name.map(str::to_owned)));
-        *m.mac.os.lock().unwrap() = input
-            .os
-            .as_deref()
-            .filter(|os| matches!(*os, "macos" | "linux" | "windows"))
-            .map(|os| (device.clone(), os.to_owned()));
-        *m.mac.helper.lock().unwrap() = Some(Helper {
-            generation,
-            device: device.clone(),
-            boot: input.boot.clone(),
-            fetch: input.fetch,
-            events: events.clone(),
-            stale: false,
-        });
+        let mut devices = m.mac.devices.lock().unwrap();
+        for (id, d) in devices.iter_mut() {
+            if id != &device && d.stream.as_ref().is_some_and(|s| s.paired) {
+                d.stream = None;
+            }
+        }
+        if let Some(d) = devices.get_mut(&device) {
+            d.ever_paired = true;
+            d.stream = Some(conn(true));
+        }
     });
-    if !attached {
+    if attached {
+        m.mac.end_lost(&device, input.boot.as_deref());
+    } else {
         // A sandbox keeps its one Mac for good, so a device that left or has Mac access off would lock this Mac out
-        // for hours (#608). Free its pairing; the helper pairs again right after this 403. The new holder gets the same
-        // minute's grace to open its stream, so a second Mac can't free it in between, back and forth.
+        // for hours (#608). Free its pairing; the helper pairs again right after this 403.
         let mut moved_from = None;
         let freed = m.previews.release_for(&device, |holder, checked_in| {
             moved_from = Some(holder.to_owned());
@@ -590,24 +788,39 @@ async fn stream(
         });
         if let Some(from) = moved_from.filter(|_| freed) {
             m.mac.moved(from);
+            return Err(Failure(
+                StatusCode::FORBIDDEN,
+                "This Mac is not paired with the VM".into(),
+            ));
         }
-        return Err(Failure(
-            StatusCode::FORBIDDEN,
-            "This Mac is not paired with the VM".into(),
-        ));
+        // Older helpers, or a sandbox ready for this computer to pair now, get 403 so they pair via `/device`.
+        if !input.standby || m.previews.can_pair_now(&device) {
+            return Err(Failure(
+                StatusCode::FORBIDDEN,
+                "This Mac is not paired with the VM".into(),
+            ));
+        }
+        if let Some(d) = m.mac.devices.lock().unwrap().get_mut(&device) {
+            d.stream = Some(conn(false));
+        }
     }
-    m.mac.end_lost(&device, input.boot.as_deref());
     m.mac.touch();
     let mac = m.clone();
     tokio::spawn(async move {
         events.closed().await;
-        let mut helper = mac.mac.helper.lock().unwrap();
-        if helper.as_ref().is_some_and(|h| h.generation == generation) {
-            *helper = None;
+        let mut dropped_paired = false;
+        if let Some(d) = mac.mac.devices.lock().unwrap().get_mut(&device)
+            && d.stream
+                .as_ref()
+                .is_some_and(|s| s.generation == generation)
+        {
+            dropped_paired = d.stream.as_ref().is_some_and(|s| s.paired);
+            d.stream = None;
+        }
+        if dropped_paired {
             mac.mac.expect();
             *mac.mac.left.lock().unwrap() = Some(Instant::now());
         }
-        drop(helper);
         mac.mac.touch();
     });
     Ok(Sse::new(ReceiverStream::new(receiver)).keep_alive(KeepAlive::default()))
@@ -620,17 +833,15 @@ async fn report(
 ) -> Result<Json<Value>> {
     // Any answer, even one too late for its job, shows the Mac is awake. A late answer must not leave
     // `mac status` offline until some other job succeeds: agents that wait on status would never send one.
-    if let Some(h) = m
-        .mac
-        .helper
-        .lock()
-        .unwrap()
-        .as_mut()
-        .filter(|h| h.device == input.device)
+    if let Some(d) = m.mac.devices.lock().unwrap().get_mut(&input.device)
+        && let Some(s) = d.stream.as_mut()
     {
-        h.stale = false;
-        *m.mac.answered.lock().unwrap() = Some(Instant::now());
+        s.stale = false;
+        d.answered = Some(Instant::now());
         m.mac.touch();
+    }
+    if input.state == "pong" {
+        return Ok(Json(json!({"accepted":true})));
     }
     let mut jobs = m.mac.jobs.lock().unwrap();
     let job = jobs
@@ -733,10 +944,7 @@ fn refused(m: &Manager, started: Instant) -> Failure {
 }
 /// The computer name of the Mac this sandbox is paired with, if its helper sent one.
 fn paired_name(m: &Manager) -> Option<String> {
-    let named = m.mac.named.lock().unwrap().clone();
-    named
-        .filter(|(device, _)| m.previews.paired(device))
-        .and_then(|(_, name)| name)
+    m.previews.paired_device().and_then(|d| m.mac.name_of(&d))
 }
 /// Names the Mac that runs this sandbox's commands, so agents and users see when the pairing moves (#608).
 fn naming(m: &Manager, message: String) -> String {
@@ -756,14 +964,8 @@ async fn attach(
     let fresh = mac.since.lock().unwrap().elapsed() < FRESH;
     let wait = Instant::now() + at_least.max(if fresh { ATTACH } else { Duration::ZERO });
     loop {
-        if let Some(h) = mac.helper.lock().unwrap().as_ref() {
-            return Some((
-                h.generation,
-                h.device.clone(),
-                h.boot.clone(),
-                h.fetch,
-                h.events.clone(),
-            ));
+        if let Some(paired) = mac.paired_stream() {
+            return Some(paired);
         }
         if Instant::now() >= wait || mac.unsupported() {
             return None;
@@ -858,15 +1060,14 @@ async fn local_run(
                 return Ok(Json(result));
             }
             if !job.acked && (!connected || Instant::now() >= deadline) {
+                let device = job.device.clone();
                 jobs.remove(&id);
-                if let Some(h) = mac
-                    .helper
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .filter(|h| h.generation == generation)
+                if let Some(s) = (mac.devices.lock().unwrap())
+                    .get_mut(&device)
+                    .and_then(|d| d.stream.as_mut())
+                    .filter(|s| s.paired && s.generation == generation)
                 {
-                    h.stale = true;
+                    s.stale = true;
                 }
                 return Err(if connected {
                     mac.check.store(true, Ordering::Relaxed);
@@ -931,54 +1132,16 @@ async fn local_forget(
     Ok(Json(json!({"forgotten":true})))
 }
 
-/// The same check as `mac run` (#608): wait for the helper as it does, then ask the helper for a real answer, so a
-/// stream left open by a sleeping Mac isn't "connected". The check is a job Core never keeps: the helper confirms it
-/// first, gets 404, and runs nothing. Helpers older than `fetch` might run it, so they get the old answer.
+/// The same check as `mac run` (#608): wait for the helper as it does, then probe it for a real answer, so a
+/// stream left open by a sleeping Mac isn't "connected".
 async fn local_status(
     State(m): State<Arc<Manager>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
 ) -> Result<Json<Value>> {
     local_auth(&m, peer)?;
     let mac = &m.mac;
-    let mut changed = mac.changed.subscribe();
     let connected = match attach(mac, Duration::ZERO).await {
-        Some((generation, _, _, true, events)) => {
-            let asked = Instant::now();
-            let id = mac.job_id();
-            let data = json!({"id":id,"command":"true","write":false}).to_string();
-            // try_send: a full stream means the helper stopped reading, which is no answer either.
-            let sent = events
-                .try_send(Ok(Event::default().event("job").data(data)))
-                .is_ok();
-            let deadline = asked + ACK;
-            loop {
-                if mac.answered.lock().unwrap().is_some_and(|at| at >= asked) {
-                    break true;
-                }
-                if !sent || Instant::now() >= deadline || !mac.connected(generation) {
-                    if let Some(h) = mac
-                        .helper
-                        .lock()
-                        .unwrap()
-                        .as_mut()
-                        .filter(|h| h.generation == generation)
-                    {
-                        h.stale = true;
-                    }
-                    break false;
-                }
-                tokio::select! {
-                    _ = changed.changed() => {},
-                    _ = tokio::time::sleep_until(deadline.into()) => {},
-                }
-            }
-        }
-        Some(_) => mac
-            .helper
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|h| !h.stale),
+        Some((_, device, ..)) => mac.probe(&device, ACK).await,
         None => false,
     };
     let name = paired_name(&m);
@@ -996,9 +1159,7 @@ async fn local_status(
 
 /// Which system the paired computer's helper said it runs. None while unknown, or for a computer no longer paired.
 fn paired_os(m: &Manager) -> Option<String> {
-    let os = m.mac.os.lock().unwrap().clone();
-    os.filter(|(device, _)| m.previews.paired(device))
-        .map(|(_, os)| os)
+    m.previews.paired_device().and_then(|d| m.mac.os_of(&d))
 }
 
 /// Every route on the agent socket. Two modules using the same method and path panic here, which a test catches.
@@ -1659,17 +1820,18 @@ mod tests {
         assert!(refused.starts_with("Mac unavailable") && m.previews.remembered() == remembered);
         // One whose stream is open but went quiet still gets the command, as any paired computer's does.
         let (events, _jobs) = tokio::sync::mpsc::channel(1);
-        let quiet = super::Helper {
+        m.mac.record_seen(&a, None, None, false);
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(super::StreamConn {
             generation: 0,
-            device: a.clone(),
             boot: None,
             fetch: false,
+            ping: false,
+            paired: true,
             events,
             stale: true,
-        };
-        *m.mac.helper.lock().unwrap() = Some(quiet);
+        });
         assert!(choose().await.unwrap().is_none());
-        *m.mac.helper.lock().unwrap() = None;
+        m.mac.devices.lock().unwrap().remove(&a);
         // A newer pick with Remember, from another command's card, ends a command's wait for the old one at once.
         let newer = async {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1685,7 +1847,7 @@ mod tests {
         // A command while only that one is online waits for the remembered one to come back and runs there, unasked.
         let back = async {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            m.mac.pick.seen(&a, None, None);
+            m.mac.record_seen(&a, None, None, false);
             m.mac.touch();
         };
         assert_eq!(tokio::join!(choose(), back).0.unwrap(), picked);

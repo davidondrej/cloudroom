@@ -46,7 +46,7 @@ import {
   usePromptSuggestion,
   type PromptSuggestionAction,
 } from "@/components/promptbox/usePromptSuggestion";
-import { PERSONAL_PROJECT_ID, cloudGitEnvironmentId, isBackgroundCommandTaskType } from "@cloudroom/domain";
+import { PERSONAL_PROJECT_ID, cloudGitEnvironmentId, isBackgroundCommandTaskType, isMentionableHiddenThread } from "@cloudroom/domain";
 import { invalidateEnvironmentWorkspaceStateQueries } from "@/hooks/cache-owners/environment-cache-effects";
 import type {
   ReasoningLevel,
@@ -239,6 +239,7 @@ interface ThreadDetailPromptAreaProps {
   sentMessageEdit?: ThreadDetailSentMessageEdit;
   steerActiveThreadOnEnter: boolean;
   composerFocusRequestNonce: number;
+  promptSuggestionTurnKey?: string | number | null;
   thread: ThreadWithRuntime;
 }
 
@@ -397,9 +398,8 @@ async function runWhileFollowUpShortcutSending(
 }
 
 import { showCloudSignIn, useCloudLocked } from "@/hooks/useCloudLocked";
-import { useCloudroomThread, useSetCloudReasoning, useCloudroomThreadWorkspace, useCloudroomConnection, useRetryCloudStart, useTeleportThread, useTeleportLocal, useTeleportDirection, createCloudroomRequestId, clearCloudroomRequestId, cloudReasoningLevels, cloudOpenCodeCatalog, partitionCloudOpenCodeModelOptions, cloudServiceTierSupported, cloudUltraFastSupported, cloudFeatureSupported, cloudCanRunHarness, cloudHarness } from "@/hooks/queries/cloudroom-queries";
+import { useCloudroomThread, useSetCloudReasoning, useCloudroomThreadWorkspace, useCloudroomConnection, useRetryCloudStart, useTeleportThread, useTeleportLocal, useTeleportDirection, createCloudroomRequestId, clearCloudroomRequestId, cloudReasoningLevels, resolveCloudFollowUpReasoningOptions, cloudOpenCodeCatalog, partitionCloudOpenCodeModelOptions, cloudServiceTierSupported, cloudUltraFastSupported, cloudFeatureSupported, cloudCanRunHarness, cloudHarness } from "@/hooks/queries/cloudroom-queries";
 import { reasoningLevelSchema, reconcileReasoningLevel } from "@cloudroom/domain";
-import { reasoningLevelLabel } from "@/lib/reasoning-labels";
 import { useCopyCommand } from "@/hooks/useCopyCommand";
 import { PromptDraftContextsContext } from "@/components/promptbox/editor/prompt-context-chip";
 
@@ -445,9 +445,12 @@ export function ThreadDetailPromptArea({
   sentMessageEdit,
   steerActiveThreadOnEnter,
   composerFocusRequestNonce,
+  promptSuggestionTurnKey,
   thread,
 }: ThreadDetailPromptAreaProps) {
-  const isPaneVisible = !(useOptionalPaneContext()?.isHidden ?? false);
+  const paneContext = useOptionalPaneContext();
+  const isPaneVisible = !(paneContext?.isHidden ?? false);
+  const isPaneFocused = paneContext?.isFocused ?? true;
   const isCloud = thread.executionTarget === "cloud";
   // Background commands show as bubbles in the chat; this card keeps only background agents.
   const backgroundAgents = useMemo(
@@ -776,15 +779,17 @@ export function ThreadDetailPromptArea({
     initialPermissionMode: defaultExecutionOptions?.permissionMode,
     initialEnvironmentSelectionValue: thread.environmentId ?? undefined,
   });
-  const cloudFollowUpReasoningOptions = useMemo(() => {
-    // ACP harnesses keep their launch level, unless Cloud can switch it per turn (fx, Antigravity).
-    const fixed = thread.providerId.startsWith("acp-") && !cloudHarness(cloudConnection.data, thread.providerId)?.prompt_reasoning;
-    const levels = fixed ? [cloudReasoning] : cloudReasoningLevels(cloudConnection.data, thread.providerId, cloudState.data?.model);
-    return [...new Set([cloudReasoning, ...levels])].flatMap((level) => {
-      const parsed = reasoningLevelSchema.safeParse(level);
-      return parsed.success ? [{ value: parsed.data, label: reasoningLevelLabel(parsed.data, undefined) }] : [];
-    }).sort((a, b) => reasoningLevelSchema.options.indexOf(a.value) - reasoningLevelSchema.options.indexOf(b.value));
-  }, [cloudConnection.data, cloudReasoning, cloudState.data?.model, thread.providerId]);
+  const cloudFollowUpReasoningOptions = useMemo(
+    () =>
+      resolveCloudFollowUpReasoningOptions({
+        status: cloudConnection.data,
+        harness: thread.providerId,
+        model: cloudState.data?.model,
+        current: cloudReasoning,
+        localOptions: activeModel?.model === cloudState.data?.model ? reasoningOptions : [],
+      }),
+    [activeModel?.model, cloudConnection.data, cloudReasoning, cloudState.data?.model, reasoningOptions, thread.providerId],
+  );
   const cloudFastSupported = isCloud && cloudServiceTierSupported(cloudConnection.data, pendingSwitch?.providerId ?? thread.providerId);
   // Cloud runs Ultra Fast only when its Core lists it for the model; otherwise the turn runs at standard speed.
   const ultraFast = supportsUltraFast && (!isCloud || cloudUltraFastSupported(cloudConnection.data, pendingSwitch?.providerId ?? thread.providerId, cloudModel));
@@ -1577,10 +1582,12 @@ export function ThreadDetailPromptArea({
   const promptSuggestion = usePromptSuggestion(
     thread.id,
     isPaneVisible &&
+      isPaneFocused &&
       runtimeDisplayStatus === "idle" &&
       !isStopRequested &&
+      promptSuggestionTurnKey !== null &&
       currentPromptDraft.text.trim() === "",
-    thread.updatedAt,
+    promptSuggestionTurnKey ?? thread.updatedAt,
   );
   const handlePromptSuggestionEvent = useCallback(
     (action: PromptSuggestionAction) => reportPromptSuggestion(thread.id, action),
@@ -2243,6 +2250,7 @@ export function ThreadDetailPromptArea({
       )),
     [childPendingInteractions],
   );
+  const isDirectorThread = isMentionableHiddenThread(thread);
   const promptStack = useMemo(
     () => (
       <>
@@ -2276,8 +2284,12 @@ export function ThreadDetailPromptArea({
             thread.archivedAt !== null
               ? {
                   archivedAt: thread.archivedAt,
-                  onUnarchive: handleUnarchiveCurrentThread,
-                  unarchivePending: isUnarchiveCurrentThreadPending,
+                  ...(isDirectorThread
+                    ? {}
+                    : {
+                        onUnarchive: handleUnarchiveCurrentThread,
+                        unarchivePending: isUnarchiveCurrentThreadPending,
+                      }),
                 }
               : null
           }
@@ -2363,6 +2375,7 @@ export function ThreadDetailPromptArea({
       handleToggleBannerSection,
       handleUnarchiveCurrentThread,
       environmentGoneStatus,
+      isDirectorThread,
       isUnarchiveCurrentThreadPending,
       isQueueMutationPending,
       moving,

@@ -357,6 +357,7 @@ export interface SystemUsageAnalyticsArgs extends SystemUsageAnalyticsQuery {
   signal?: AbortSignal;
 }
 export interface SystemWorktreeStorageArgs {
+  includeUsage?: boolean;
   signal?: AbortSignal;
 }
 export interface SystemCliSkillsStatusArgs {
@@ -460,7 +461,13 @@ export function createSystemArea({ transport }: CreateSdkAreaArgs): SystemArea {
       transport.readJson(sys()["skill-usage"].$get({ query }, ...withSignal(signal))),
     usageAnalytics: async ({ signal, ...query }) =>
       transport.readJson(sys()["usage-analytics"].$get({ query }, ...withSignal(signal))),
-    worktreeStorage: async ({ signal } = {}) => transport.readJson(sys()["worktree-storage"].$get({}, ...withSignal(signal))),
+    worktreeStorage: async ({ includeUsage, signal } = {}) =>
+      transport.readJson(
+        sys()["worktree-storage"].$get(
+          { query: includeUsage ? { includeUsage: "1" } : {} },
+          ...withSignal(signal),
+        ),
+      ),
     async transcribeVoice({ file, prompt, signal }) {
       if (file.size === 0) throw new Error("Audio file must not be empty");
       const form = new FormData();

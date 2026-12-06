@@ -1,12 +1,9 @@
-import { capitalize } from "@cloudroom/thread-view";
 import {
   useCallback,
-  useId,
   useRef,
   useState,
   type FormEvent,
   type ReactNode,
-  type RefObject,
 } from "react";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
@@ -16,21 +13,24 @@ import {
   DialogDescription,
   DialogTitle,
 } from "@cloudroom/shared-ui/dialog";
+import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { useNameValidation } from "./useNameValidation.js";
-import { useRenameDialogAutoFocus } from "./useRenameDialogAutoFocus.js";
 
 // Dark mode: a lighter neutral card with a black drop shadow instead of the
 // lime-tinted theme border, so the dialog's edge reads without an outline.
 const RENAME_DIALOG_DARK_SHELL_CLASS =
   "dark:border-transparent dark:bg-[color-mix(in_oklab,var(--ink)_10.5%,var(--canvas))] dark:shadow-[0_24px_60px_-12px_rgb(0_0_0/0.7)]";
 
+function capitalize(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
 interface RenameDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   shellClassName?: string;
-  children: (inputRef: RefObject<HTMLInputElement | null>) => ReactNode;
+  children: ReactNode;
 }
 
 export function RenameDialog({
@@ -39,10 +39,11 @@ export function RenameDialog({
   shellClassName,
   children,
 }: RenameDialogProps) {
-  const { inputRef, handleOpenAutoFocus: focusInputOnOpen } =
-    useRenameDialogAutoFocus();
+  const isPointerCoarse = usePointerCoarse();
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const capturedOpenFocusRef = useRef(false);
+
   const handleOpenAutoFocus = useCallback(
     (event: Event) => {
       if (!capturedOpenFocusRef.current) {
@@ -54,10 +55,20 @@ export function RenameDialog({
             : null;
         capturedOpenFocusRef.current = true;
       }
-      focusInputOnOpen(event);
+
+      event.preventDefault();
+      if (isPointerCoarse) return;
+
+      const input =
+        contentRef.current?.querySelector<HTMLInputElement>("input");
+      if (input) {
+        input.focus();
+        input.select();
+      }
     },
-    [focusInputOnOpen],
+    [isPointerCoarse],
   );
+
   const handleAfterCloseAutoFocus = useCallback(() => {
     const returnFocus = returnFocusRef.current;
     returnFocusRef.current = null;
@@ -69,15 +80,17 @@ export function RenameDialog({
       returnFocus.focus({ preventScroll: true });
     }
   }, []);
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
+        ref={contentRef}
         className={cn(RENAME_DIALOG_DARK_SHELL_CLASS, shellClassName)}
         hideCloseButton
         onOpenAutoFocus={handleOpenAutoFocus}
         onAfterCloseAutoFocus={handleAfterCloseAutoFocus}
       >
-        {children(inputRef)}
+        {children}
       </DialogContent>
     </Dialog>
   );
@@ -87,48 +100,37 @@ interface RenameDialogContentProps {
   entityLabel: string;
   initialName: string;
   pending: boolean;
-  errorMessage?: string | null;
-  placeholder?: string;
-  inputDetails?: ReactNode;
-  maxLength?: { limit: number; message: string };
   autoCapitalize: "words" | "sentences";
   compact?: boolean;
-  clearAction?: { label: string; onClear: () => void };
   onRename: (name: string) => void;
-  inputRef: RefObject<HTMLInputElement | null>;
 }
 
 export function RenameDialogContent({
   entityLabel,
   initialName,
   pending,
-  errorMessage,
-  placeholder,
-  inputDetails,
-  maxLength,
   autoCapitalize,
   compact = false,
-  clearAction,
   onRename,
-  inputRef,
 }: RenameDialogContentProps) {
-  const inputId = useId();
   const [nextName, setNextName] = useState(initialName);
-  const { validationMessage, validate, clearMessage } = useNameValidation({
-    emptyMessage: `${capitalize(entityLabel)} name cannot be empty.`,
-    maxLength,
-  });
+  const [validationMessage, setValidationMessage] = useState<string | null>(
+    null,
+  );
+  const capitalizedLabel = capitalize(entityLabel);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (pending) return;
 
-    const trimmedName = validate(nextName);
-    if (trimmedName === null) return;
+    const trimmedName = nextName.trim();
+    if (!trimmedName) {
+      setValidationMessage(`${capitalizedLabel} name cannot be empty.`);
+      return;
+    }
 
     onRename(trimmedName);
   };
-  const displayedErrorMessage = validationMessage ?? errorMessage;
 
   return (
     <>
@@ -144,25 +146,20 @@ export function RenameDialogContent({
       >
         <div className={compact ? "space-y-1.5" : "space-y-2"}>
           <Input
-            ref={inputRef}
-            id={inputId}
-            aria-label={`${capitalize(entityLabel)} name`}
+            aria-label={`${capitalizedLabel} name`}
             className="h-auto rounded-none border-0 border-b-2 px-0 pb-2 text-lg font-medium tracking-tight [border-image:linear-gradient(90deg,var(--primary)_60%,transparent)_1] focus-visible:ring-0"
             value={nextName}
-            placeholder={placeholder}
-            maxLength={maxLength?.limit}
             autoCapitalize={autoCapitalize}
             autoCorrect="off"
             spellCheck={false}
             disabled={pending}
             onChange={(event) => {
               setNextName(event.target.value);
-              clearMessage();
+              setValidationMessage(null);
             }}
           />
-          {inputDetails}
-          {displayedErrorMessage ? (
-            <p className="text-sm text-destructive">{displayedErrorMessage}</p>
+          {validationMessage ? (
+            <p className="text-sm text-destructive">{validationMessage}</p>
           ) : null}
         </div>
         <div className="flex items-center gap-2">
@@ -172,18 +169,6 @@ export function RenameDialogContent({
             </kbd>
             to save
           </span>
-          {clearAction ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="rounded-full px-4 text-[13px]"
-              disabled={pending}
-              onClick={clearAction.onClear}
-            >
-              {clearAction.label}
-            </Button>
-          ) : null}
           <DialogClose asChild>
             <Button
               type="button"

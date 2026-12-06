@@ -1,3 +1,4 @@
+import { AgentTip } from "@/components/settings/AgentTip";
 import { AutoDeleteSettingsSection } from "@/components/settings/AutoDeleteSettingsSection";
 import { ThreadAccessSettingsSection } from "@/components/settings/ThreadAccessSettingsSection";
 import { CloudEnvironmentSettingsSection } from "@/components/settings/CloudEnvironmentSettingsSection";
@@ -884,6 +885,10 @@ export function AppearanceSettingsSection({
   return (
     <SettingsSection title="Appearance">
       <div className="space-y-5">
+        <AgentTip
+          title="Your agent can change these too."
+          prompt="Switch Cloudroom to light mode"
+        />
         <SidebarThreadListSetting />
         <SidebarNavigationSetting />
         <CollapseSubagentsSetting />
@@ -1245,7 +1250,7 @@ export function PrivacySettingsSection({
           label="Share usage data and setup errors"
           description={
             telemetryAllowed
-              ? `Send app starts, visible thread, message (with public model, reasoning, fast/permission mode, and starter type), skill, and hourly composer/workspace feature category counts (slash/mention types, voice, attachments, command palette, panels, fork/rewind/stop — counts only, never names or text), reply times, Local token totals, daily Local and Cloud agent hours, active days and minutes, plugin installs, background browser control counts (browser name only, never URLs or page content), Computer Use driver setup, startup, crash, and call outcomes (bare app name, tool, route, fixed failure code, timing, and scrubbed setup errors — never screenshots, window titles, typed text, or private paths), agent/model switch and Local/Cloud teleport outcomes (with timing, conflict count, and scrubbed errors on failure), scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, or, when Cloudroom's background process dies during a Local turn, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs, setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, and short letters-only settings searches that find nothing. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy.`
+              ? `Send app starts, visible thread, message (with public model, reasoning, fast/permission mode, and starter type), skill, and hourly composer/workspace feature category counts (slash/mention types, voice, attachments, command palette, panels, fork/rewind/stop — counts only, never names or text), reply times, Local token totals, daily Local and Cloud agent hours, active days and minutes, plugin installs, background browser control counts (browser name only, never URLs or page content), Computer Use driver setup, startup, crash, and call outcomes (bare app name, tool, route, fixed failure code, timing, and scrubbed setup errors — never screenshots, window titles, typed text, or private paths), agent/model switch and Local/Cloud teleport outcomes (with timing, conflict count, and scrubbed errors on failure), scrubbed turn and Cloud command errors (with the Core command name, startup step times when a new Codex thread times out starting, or, when Cloudroom's background process dies during a Local turn, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs, setup summaries, fixed codes with the install ID and time since first launch (no error text) when the ${COMPUTER_TITLE} access helper can't start or connect, short letters-only settings searches that find nothing, and which upgrade offers and billing buttons you see and click. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy.`
               : "Turned off by environment variable (CLOUDROOM_TELEMETRY, ROOM_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server. Details: cloudroom.dev/privacy."
           }
         >

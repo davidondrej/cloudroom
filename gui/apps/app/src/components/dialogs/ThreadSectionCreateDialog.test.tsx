@@ -50,4 +50,29 @@ describe("ThreadSectionRenameDialog", () => {
     expect(onRename).toHaveBeenCalledTimes(2);
     expect(screen.getByText(DUPLICATE_NAME_MESSAGE)).not.toBeNull();
   });
+
+  it("validates blank section names, clears the error on edit, and trims submitted names", () => {
+    const onRename = vi.fn();
+    render(
+      <ThreadSectionRenameDialog
+        target={{ id: "sec_alpha", name: "Alpha" }}
+        pending={false}
+        onOpenChange={() => {}}
+        onRename={onRename}
+      />,
+    );
+
+    const input = screen.getByRole("textbox", { name: "Section name" });
+    fireEvent.change(input, { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: "Rename section" }));
+
+    expect(screen.getByText("Section name cannot be empty.")).not.toBeNull();
+    expect(onRename).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "  Beta  " } });
+    expect(screen.queryByText("Section name cannot be empty.")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Rename section" }));
+    expect(onRename).toHaveBeenCalledWith("sec_alpha", "Beta");
+  });
 });

@@ -1,7 +1,8 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { CronExpressionParser } from "cron-parser";
 import { getAutomation, type Db } from "./data.js";
-import { LOOP_TEMPLATES } from "../templates.js";
+import { templateNames } from "../templates.js";
+import { bundledTemplatesCatalog, type TemplatesCatalogReader } from "./templates-catalog.js";
 
 // Usage estimates (docs/scopes/loops.md): roughly what share of the weekly Claude or Codex limit a loop uses on each
 // schedule. The loop's runs in the last 7 days used a share of the provider's tokens since the limit reset; that share
@@ -116,23 +117,31 @@ export async function cloudLoopUsage(sdk: Sdk, id: string, crons: string[]): Pro
 
 // Below this the weekly % is too coarse to price a token: 1% could be half or twice the truth.
 const MIN_WEEK_PERCENT = 3;
-const templateUsages = { at: 0, usage: {} as TemplateUsage };
+const templateUsages = { at: 0, key: "", usage: {} as TemplateUsage };
 
 /** Each template's rough share of the weekly limit on its own schedule: the tokens a run of it usually uses, at what a
  *  token costs this account (the weekly % over the provider's tokens since the reset). A run's tokens come from every
  *  account's runs of the template, which the website averages, else from our own measured `tokensPerRun`. Templates it
  *  can't price are left out. */
-export async function templateUsage(sdk: Sdk): Promise<TemplateUsage> {
+export async function templateUsage(
+  sdk: Sdk,
+  catalog: TemplatesCatalogReader = bundledTemplatesCatalog,
+): Promise<TemplateUsage> {
   const now = Date.now();
-  if (now - templateUsages.at < 10 * 60_000) return templateUsages.usage;
+  const { templates } = (await catalog.get()).catalog;
+  const key = templates.map((template) => `${template.id}:${template.cron}`).join(",");
+  if (now - templateUsages.at < 10 * 60_000 && templateUsages.key === key) return templateUsages.usage;
   // A failed read isn't kept: the next look asks again, so an estimate from a website that came back is never 10 minutes late.
   const answer = await sdk.cloudroom.automations({ action: "averages" }).catch(() => null);
   const averages = answer?.averages ?? [];
   const percentPerToken = new Map<string, number | null>();
   const usage: TemplateUsage = {};
-  for (const template of LOOP_TEMPLATES) {
+  for (const template of templates) {
     const limit = LIMIT_NAMES[template.providerId];
-    const tokensPerRun = averages.find((average) => average.name === template.name && average.harness === template.providerId)?.tokens ?? template.tokensPerRun;
+    const names = templateNames(template);
+    const tokensPerRun =
+      averages.find((average) => names.includes(average.name) && average.harness === template.providerId)?.tokens ??
+      template.tokensPerRun;
     if (!limit || !tokensPerRun) continue;
     if (!percentPerToken.has(template.providerId)) {
       const week = await weeklyLimit(sdk, template.providerId);
@@ -146,7 +155,10 @@ export async function templateUsage(sdk: Sdk): Promise<TemplateUsage> {
     if (rate == null) continue;
     usage[template.id] = { limit, percent: tokensPerRun * runsBetween(template.cron, "UTC", now, now + WEEK_MS) * rate };
   }
-  if (answer) templateUsages.at = now;
+  if (answer) {
+    templateUsages.at = now;
+    templateUsages.key = key;
+  }
   templateUsages.usage = usage;
   return usage;
 }

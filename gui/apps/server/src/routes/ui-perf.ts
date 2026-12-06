@@ -24,6 +24,8 @@ const uiPerfBatchSchema = z
               "sidebar_scroll_jank",
               "panel_toggle_noop",
               "top_right_window_drag",
+              "thread_scroll_jump",
+              "thread_scroll_event",
             ]),
             ms: boundedInt(3_600_000),
             threadId: z.string().max(64).optional(),

@@ -615,11 +615,15 @@ export function hasCachedSwitchModels(known: Capabilities | null, providerId: Cl
   return profile.models.some((item) => item.model === resolved);
 }
 
-/** Fills missing `models` lists on live `models=false` capabilities from cache without overwriting any live capability flags. */
-export function mergeKnownHarnessModels(live: Capabilities, known: Capabilities): Capabilities {
+/** Fills missing `models` lists on live capabilities from cache without overwriting live capability flags. */
+export function mergeKnownHarnessModels(live: Capabilities, known: Capabilities, preserveNull = false): Capabilities {
   return {
     ...live,
-    harnesses: live.harnesses.map((h) => h.models !== undefined ? h : { ...h, ...(known.harnesses.find((k) => k.id === h.id)?.models !== undefined ? { models: known.harnesses.find((k) => k.id === h.id)!.models } : {}) }),
+    harnesses: live.harnesses.map((h) => {
+      if (h.models !== undefined && !(preserveNull && h.models === null)) return h;
+      const saved = known.harnesses.find((k) => k.id === h.id)?.models;
+      return Array.isArray(saved) ? { ...h, models: saved } : h;
+    }),
   };
 }
 

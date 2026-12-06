@@ -11,7 +11,11 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { AutomationAgentSummary } from "./src/rpc-types.js";
 import type { TemplateUsage } from "./src/usage.js";
 import { cronCadence } from "./lib/format-schedule.js";
-import { LOOP_TEMPLATES, type LoopTemplate } from "./templates.js";
+import {
+  BUNDLED_LOOP_TEMPLATES_CATALOG,
+  type LoopTemplate,
+  type LoopTemplatesCatalog,
+} from "./templates.js";
 import {
   LOOP_PRIORITY_STYLE,
   LoopGroupDivider,
@@ -22,26 +26,14 @@ import {
   type TemplateProject,
 } from "./templates-view.js";
 
-const STARTER_IDS = [
-  "side-effects-review",
-  "bug-hunt",
-  "simplify-sweep",
-] as const;
-
-const FEATURED_IDS = ["side-effects-review", "bug-hunt"] as const;
-
-const ESSENTIAL_IDS = [
-  "security-sweep",
-  "simplify-sweep",
-  "test-gap-hunt",
-  "performance-sweep",
-] as const;
-
 const DORMANT_DOTS = 8;
 
-function pickTemplates(ids: readonly string[]): LoopTemplate[] {
+function pickTemplates(
+  catalog: LoopTemplatesCatalog,
+  ids: readonly string[],
+): LoopTemplate[] {
   return ids.flatMap((id) => {
-    const match = LOOP_TEMPLATES.find((template) => template.id === id);
+    const match = catalog.templates.find((template) => template.id === id);
     return match ? [match] : [];
   });
 }
@@ -298,9 +290,10 @@ export function EmptyLoopsOverview({
   const target: LoopTarget =
     pickedTarget ?? (templates.freePlan ? "local" : "cloud");
 
-  const featured = pickTemplates(FEATURED_IDS);
-  const starter = pickTemplates(STARTER_IDS);
-  const essential = pickTemplates(ESSENTIAL_IDS);
+  const catalog = templates.catalog ?? BUNDLED_LOOP_TEMPLATES_CATALOG;
+  const featured = pickTemplates(catalog, catalog.collections.featured);
+  const starter = pickTemplates(catalog, catalog.collections.starter);
+  const essential = pickTemplates(catalog, catalog.collections.essential);
   const busy = busyKey !== null;
 
   const enableOne = (template: LoopTemplate) => {
@@ -365,7 +358,7 @@ export function EmptyLoopsOverview({
               >
                 Loading repos…
               </button>
-            ) : selectedProject ? (
+            ) : selectedProject && starter.length > 0 ? (
               <button
                 type="button"
                 disabled={busy}
@@ -377,7 +370,7 @@ export function EmptyLoopsOverview({
                   : `Enable ${starter.length} starter loops`}
                 <Icon name="ArrowRight" className="size-3.5" aria-hidden />
               </button>
-            ) : (
+            ) : !selectedProject ? (
               <button
                 type="button"
                 onClick={templates.onAddProject}
@@ -386,7 +379,7 @@ export function EmptyLoopsOverview({
                 Add a project
                 <Icon name="ArrowRight" className="size-3.5" aria-hidden />
               </button>
-            )}
+            ) : null}
             {projects && selectedProject ? (
               <RepoTargetBar
                 projects={projects}
@@ -414,69 +407,73 @@ export function EmptyLoopsOverview({
         </div>
       </section>
 
-      <section aria-label="Featured loops">
-        <LoopGroupDivider
-          label="FEATURED"
-          title="Best loops to start with"
-          count={featured.length}
-          hint="ready in 1 click"
-          className="text-primary-text"
-        />
-        <div className="grid grid-cols-1 gap-3 @xl:grid-cols-2">
-          {featured.map((template, index) => (
-            <StarterCard
-              key={template.id}
-              template={template}
-              target={target}
-              usage={templates.usage?.[template.id]}
-              highlight={index === 0}
-              badge={
-                index === 0
-                  ? { label: "Popular", tone: "lime" }
-                  : template.localOnly
-                    ? { label: "Local only", tone: "blue" }
-                    : null
-              }
-              pending={busyKey === template.id}
-              disabled={busy || projects === null}
-              renderAgent={renderAgent}
-              onTurnOn={() => enableOne(template)}
-            />
-          ))}
-        </div>
-      </section>
-
-      <section aria-label="Essential loops">
-        <LoopGroupDivider
-          label="ESSENTIAL"
-          title={
-            selectedProject
-              ? `For ${selectedProject.name}`
-              : "For any repo"
-          }
-          count={essential.length}
-          hint="1-click · quiet when clean"
-          className={LOOP_PRIORITY_STYLE[1].text}
-        />
-        <div className="grid grid-cols-1 gap-3 @xl:grid-cols-2">
-          {essential.map((template) => {
-            const action = templateAction(template);
-            return (
+      {featured.length > 0 ? (
+        <section aria-label="Featured loops">
+          <LoopGroupDivider
+            label="FEATURED"
+            title="Best loops to start with"
+            count={featured.length}
+            hint="ready in 1 click"
+            className="text-primary-text"
+          />
+          <div className="grid grid-cols-1 gap-3 @xl:grid-cols-2">
+            {featured.map((template, index) => (
               <StarterCard
                 key={template.id}
                 template={template}
                 target={target}
                 usage={templates.usage?.[template.id]}
-                badge={action ? { label: action, tone: "lime" } : null}
+                highlight={index === 0}
+                badge={
+                  index === 0
+                    ? { label: "Popular", tone: "lime" }
+                    : template.localOnly
+                      ? { label: "Local only", tone: "blue" }
+                      : null
+                }
                 pending={busyKey === template.id}
                 disabled={busy || projects === null}
                 renderAgent={renderAgent}
                 onTurnOn={() => enableOne(template)}
               />
-            );
-          })}
-        </div>
-      </section>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      {essential.length > 0 ? (
+        <section aria-label="Essential loops">
+          <LoopGroupDivider
+            label="ESSENTIAL"
+            title={
+              selectedProject
+                ? `For ${selectedProject.name}`
+                : "For any repo"
+            }
+            count={essential.length}
+            hint="1-click · quiet when clean"
+            className={LOOP_PRIORITY_STYLE[1].text}
+          />
+          <div className="grid grid-cols-1 gap-3 @xl:grid-cols-2">
+            {essential.map((template) => {
+              const action = templateAction(template);
+              return (
+                <StarterCard
+                  key={template.id}
+                  template={template}
+                  target={target}
+                  usage={templates.usage?.[template.id]}
+                  badge={action ? { label: action, tone: "lime" } : null}
+                  pending={busyKey === template.id}
+                  disabled={busy || projects === null}
+                  renderAgent={renderAgent}
+                  onTurnOn={() => enableOne(template)}
+                />
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
 
       <div className="mt-5 flex flex-wrap items-center justify-between gap-2 text-[12px] text-subtle-foreground">
         <button
@@ -484,7 +481,7 @@ export function EmptyLoopsOverview({
           onClick={onOpenTemplates}
           className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-muted-foreground transition-colors hover:text-foreground"
         >
-          Browse all {LOOP_TEMPLATES.length} templates
+          Browse all {catalog.templates.length} templates
           <Icon name="ArrowRight" className="size-3.5" aria-hidden />
         </button>
         <span>

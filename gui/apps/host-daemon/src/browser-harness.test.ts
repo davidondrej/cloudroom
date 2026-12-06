@@ -531,6 +531,98 @@ it.skipIf(!supported)(
   },
 );
 
+// #3763: clicking a native <select> open in a background Mac browser stalled later mouse input, so select_option
+// chooses through the DOM, with no Input.* event. Added once; a missing element or the page's refusal raises.
+it.skipIf(!supported)(
+  "adds select_option to helpers.py once (#3763)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
+    roots.push(root);
+    const bin = await installBrowserHarnessShim(root);
+    const venv = join(root, "browser-harness", "0.1.15");
+    const pkg = join(
+      venv,
+      "lib",
+      "python3.12",
+      "site-packages",
+      "browser_harness",
+    );
+    mkdirSync(join(venv, "bin"), { recursive: true });
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(venv, ".ready"), "");
+    writeFileSync(
+      join(venv, "bin", "python"),
+      '#!/bin/sh\nexec python3 "$@"\n',
+    );
+    writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
+    chmodSync(join(venv, "bin", "python"), 0o755);
+    chmodSync(join(venv, "bin", "browser-harness"), 0o755);
+    writeFileSync(
+      join(pkg, "helpers.py"),
+      '_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}\n',
+    );
+    for (const _ of [1, 2]) {
+      const run = spawnSync(join(bin ?? "", "browser-harness"), [], {
+        env: shimEnv({ BU_NAME: "test" }),
+      });
+      expect(run.status).toBe(0);
+    }
+    const src = readFileSync(join(pkg, "helpers.py"), "utf8");
+    expect(src.split("def select_option(")).toHaveLength(2);
+
+    // Each row: target, value, the node DOM.querySelector finds, the page's answer, and the outcome with each CDP call.
+    const rows = [
+      [
+        "#s",
+        2,
+        5,
+        null,
+        "ok DOM.getDocument DOM.querySelector DOM.resolveNode Runtime.callFunctionOn=2",
+      ],
+      [7, "Pro", 0, null, "ok DOM.resolveNode Runtime.callFunctionOn=Pro"],
+      [
+        "#s",
+        "x",
+        0,
+        null,
+        "no element for #s DOM.getDocument DOM.querySelector",
+      ],
+      [
+        7,
+        "x",
+        0,
+        "the <select> is disabled",
+        "select_option: the <select> is disabled DOM.resolveNode Runtime.callFunctionOn=x",
+      ],
+    ] as const;
+    const driver = [
+      "import json, sys",
+      "calls = []",
+      "def cdp(method, **p):",
+      '    calls.append(method + ("=" + p["arguments"][0]["value"] if "arguments" in p else ""))',
+      '    return {"DOM.getDocument": {"root": {"nodeId": 1}}, "DOM.querySelector": {"nodeId": nid}, "DOM.resolveNode": {"object": {"objectId": "o"}}, "Runtime.callFunctionOn": {"result": {"value": err}}}[method]',
+      'g = {"cdp": cdp, "_runtime_value": lambda r, fn: r["result"]["value"]}',
+      "exec(open(sys.argv[1]).read(), g)",
+      "for target, value, nid, err in json.loads(sys.argv[2]):",
+      "    calls.clear()",
+      "    try: g['select_option'](target, value); out = 'ok'",
+      "    except RuntimeError as e: out = str(e)",
+      "    print(out, *calls)",
+    ];
+    const result = spawnSync(
+      "python3",
+      [
+        "-c",
+        driver.join("\n"),
+        join(pkg, "helpers.py"),
+        JSON.stringify(rows.map((row) => row.slice(0, 4))),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(result.stdout.trim().split("\n")).toEqual(rows.map((row) => row[4]));
+  },
+);
+
 it.skipIf(!supported)(
   "Local daemon omits Runtime.enable and toggles focus emulation on active and previous sessions",
   async () => {

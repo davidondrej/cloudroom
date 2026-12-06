@@ -1,5 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -275,5 +281,31 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
       "install True 0",
       "install True 0",
     ]);
+  },
+);
+
+// #3763: the launcher adds select_option to helpers.py once, as the macOS and Linux shim does. Runs patch() on any OS.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "adds select_option to helpers.py once (#3763)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const helpers = join(root, "helpers.py");
+    writeFileSync(
+      helpers,
+      '\n_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}\n',
+    );
+    const code =
+      "import runpy, sys; from pathlib import Path; p = runpy.run_path(sys.argv[1])['patch']; p(Path(sys.argv[2])); p(Path(sys.argv[2]))";
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", code, join(bin, "browser-harness.py"), root],
+      { encoding: "utf8" },
+    );
+    expect(run.status).toBe(0);
+    const src = readFileSync(helpers, "utf8");
+    expect(src.split("def select_option(")).toHaveLength(2);
+    expect(src).toMatch(/def select_option\([\s\S]*\n_CREDENTIAL_HEADERS = /);
   },
 );

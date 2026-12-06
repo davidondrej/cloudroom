@@ -949,6 +949,7 @@ export const threadListQuerySchema = z.object({
   originKind: threadOriginKindSchema.optional(),
   originPluginId: z.string().min(1).optional(),
   includeHidden: z.enum(["true", "false"]).optional(),
+  includeMentionableHidden: z.enum(["true", "false"]).optional(),
   limit: z.string().regex(/^\d+$/).optional(),
   offset: z.string().regex(/^\d+$/).optional(),
 });
@@ -989,6 +990,8 @@ export const threadCountQuerySchema = z.object({
   archivedOnly: z.enum(["true", "false"]).optional(),
   /** Count hidden threads too; omitted/false counts visible threads only. */
   includeHidden: z.enum(["true", "false"]).optional(),
+  /** Also count mentionable hidden root threads (Director) alongside visible ones. */
+  includeMentionableHidden: z.enum(["true", "false"]).optional(),
 });
 export type ThreadCountQuery = z.infer<typeof threadCountQuerySchema>;
 

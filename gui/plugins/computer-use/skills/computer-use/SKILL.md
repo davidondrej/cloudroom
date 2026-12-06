@@ -47,6 +47,11 @@ room-cli computer-use setup [--screen-recording | --browser]   # macOS permissio
   - They may have just turned it on. Recheck with `status` first.
   - Still off while the toggle is on? The entry may be stale. They remove it with `-` and add Cloudroom again. Recheck before you retry.
 - Linux Wayland, no windows for a running app: follow `hint` in `status`.
+- `element_outside_target_window` with `escalation.recommended` `get_window_state` (seen in Tauri and WebKit windows):
+  - Take one fresh `get_window_state`. Retry with its new token.
+  - Refused again? Stop snapshotting. Click by `x`,`y` with `pid` and `window_id`, from a fresh screenshot of that window.
+  - For a field, click it, then `type_text`.
+  - Another `escalation`? Follow it instead.
 - Never `launch_app` a running app. It opens a second, empty copy.
 
 ## The loop: observe, act once, verify
@@ -61,7 +66,7 @@ room-cli computer-use setup [--screen-recording | --browser]   # macOS permissio
    - `click '{"pid":PID,"element_token":"…"}'`.
    - `set_value` for fields, sliders, and popups. If a dropdown stays open, `press_key` escape.
    - `type_text` for text. `press_key` and `hotkey` for keys. `invoke_menu` for menus. `scroll` for an element or `x,y`.
-   - Pixels (`x`, `y`) only for canvas, video, or custom UI. Take them from the latest screenshot of that window. Never guess.
+   - Pixels (`x`, `y`) only for canvas, video, custom UI, or a refused token (see Errors). Take them from the latest screenshot of that window. Never guess.
 4. **Verify** with a fresh `get_window_state`. A success reply proves nothing. `effect:"unverifiable"` means check the screenshot.
 5. **Observe again before the next action.** Snapshots go stale after every action. After an unclear error, look before retrying: it may have happened.
 

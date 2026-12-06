@@ -1,9 +1,17 @@
 import { COMPUTER, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import {
+  BUNDLED_LOOP_TEMPLATES_CATALOG,
+  parseLoopTemplatesCatalog,
+  type LoopTemplatesCatalog,
+} from "room-plugin-automations/templates";
 import { cloudApi, type CloudThreadSummary } from "./cloud-api";
 
 type Json = Record<string, unknown>;
 
 const REVIEW_STORAGE_KEY = "cloudroom:mac-off-review-v1";
+const TEMPLATES_STORAGE_KEY = "cloudroom:loop-templates-v1";
+const TEMPLATES_FEED_URL = "https://www.cloudroom.dev/loops/templates.json";
+const TEMPLATES_CACHE_MS = 60_000;
 const REVIEW_MAX_ENTRIES = 500;
 const LIST_CACHE_MS = 60_000;
 const QUIET_AFTER_MS = 7 * 86_400_000;
@@ -133,6 +141,69 @@ function toAgentSummary(
 export class CloudAutomations {
   private cachedList: { at: number; data: { automations: CloudLoopRow[] } } | null =
     null;
+  private cachedTemplates: { at: number; catalog: LoopTemplatesCatalog } | null =
+    null;
+  private templatesRefresh: Promise<LoopTemplatesCatalog> | null = null;
+
+  private loadStoredTemplates(): LoopTemplatesCatalog {
+    if (this.cachedTemplates) return this.cachedTemplates.catalog;
+    try {
+      const raw = window.localStorage.getItem(TEMPLATES_STORAGE_KEY);
+      const parsed = raw ? parseLoopTemplatesCatalog(JSON.parse(raw)) : null;
+      const catalog = parsed ?? BUNDLED_LOOP_TEMPLATES_CATALOG;
+      this.cachedTemplates = { at: 0, catalog };
+      return catalog;
+    } catch {
+      this.cachedTemplates = { at: 0, catalog: BUNDLED_LOOP_TEMPLATES_CATALOG };
+      return BUNDLED_LOOP_TEMPLATES_CATALOG;
+    }
+  }
+
+  private refreshTemplates(): Promise<LoopTemplatesCatalog> {
+    if (this.templatesRefresh) return this.templatesRefresh;
+    const run = (async () => {
+      let result = this.loadStoredTemplates();
+      try {
+        const res = await fetch(TEMPLATES_FEED_URL);
+        if (res.ok) {
+          const parsed = parseLoopTemplatesCatalog(await res.json());
+          if (parsed) {
+            result = parsed;
+            try {
+              window.localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(parsed));
+            } catch {
+              // Ignore storage errors (private mode / quota).
+            }
+          }
+        }
+      } catch {
+        // Keep stored/bundled catalog on network errors.
+      } finally {
+        this.cachedTemplates = { at: Date.now(), catalog: result };
+        this.templatesRefresh = null;
+      }
+      return result;
+    })();
+    this.templatesRefresh = run;
+    return run;
+  }
+
+  private async getTemplatesCatalog(refresh: boolean): Promise<{
+    catalog: LoopTemplatesCatalog;
+    refreshing: boolean;
+  }> {
+    const current = this.loadStoredTemplates();
+    const stale =
+      !this.cachedTemplates?.at ||
+      Date.now() - this.cachedTemplates.at >= TEMPLATES_CACHE_MS;
+    if (!stale && !this.templatesRefresh) {
+      return { catalog: current, refreshing: false };
+    }
+    const pending = this.refreshTemplates();
+    if (refresh) return { catalog: await pending, refreshing: false };
+    void pending;
+    return { catalog: current, refreshing: true };
+  }
 
   constructor(private readonly deps: CloudAutomationsDeps) {}
 
@@ -385,8 +456,30 @@ export class CloudAutomations {
         saveReviewedMap(map);
         return ok({ ok: true });
       }
+      if (method === "templates_catalog") {
+        return ok(await this.getTemplatesCatalog(input.refresh === true));
+      }
       if (method === "cloud_template_add") {
         this.invalidateList();
+        const rawAgents = Array.isArray(input.agents)
+          ? input.agents.filter(
+              (a): a is { providerId: string; model: string; reasoningLevel?: string } =>
+                Boolean(a && typeof a === "object" && "providerId" in a && "model" in a),
+            )
+          : [];
+        const agentFields = rawAgents.length
+          ? {
+              agents: rawAgents.map((agent) => ({
+                harness: agent.providerId,
+                model: agent.model,
+                ...(agent.reasoningLevel ? { reasoning: agent.reasoningLevel } : {}),
+              })),
+            }
+          : {
+              harness: input.providerId,
+              model: input.model,
+              reasoning: input.reasoningLevel,
+            };
         const result = await cloudApi.automations({
           action: "create",
           project: input.projectId,
@@ -394,11 +487,12 @@ export class CloudAutomations {
           prompt: input.prompt,
           cron: input.cron,
           timezone: input.timezone,
-          harness: input.providerId,
-          model: input.model,
-          reasoning: input.reasoningLevel,
+          ...agentFields,
           priority: input.priority,
           ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
+          ...(input.ifChanged !== undefined ? { if_changed: input.ifChanged } : {}),
+          ...(input.backoff ? { backoff: true } : {}),
+          ...(input.backoff && input.maxInterval ? { max_interval: input.maxInterval } : {}),
         });
         return ok(result);
       }

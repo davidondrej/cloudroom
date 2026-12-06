@@ -23,16 +23,23 @@ function world() {
     cloud: [] as { name: string; thread_id: string; project_id?: string | null; enabled?: boolean; cron?: string | null; run_at?: string | null }[],
     local: {} as Record<string, { name: string; enabled?: boolean; trigger?: { triggerType?: string } }[]>,
     failCreate: null as string | null, failList: false,
-    createdCloud: [] as Record<string, unknown>[], createdLocal: [] as Record<string, unknown>[], tracked: [] as Record<string, unknown>[], lists: 0,
+    createdCloud: [] as Record<string, unknown>[], createdLocal: [] as Record<string, unknown>[],
+    ranCloud: [] as string[], ranLocal: [] as { projectId: string; automationId: string }[],
+    tracked: [] as Record<string, unknown>[], lists: 0,
   };
   const deps = {
     service: {
       list: ({ projectId }: { projectId: string }) => state.local[projectId] ?? [],
       create: async (input: Record<string, unknown>) => {
         if (input.name === state.failCreate) throw new Error("boom");
+        const id = `loc_${state.createdLocal.length + 1}`;
         state.createdLocal.push(input);
         const pid = input.projectId as string;
         state.local[pid] = [...(state.local[pid] ?? []), { name: input.name as string, enabled: true, trigger: { triggerType: "schedule" } }];
+        return { id };
+      },
+      run: async (input: { projectId: string; automationId: string }) => {
+        state.ranLocal.push(input);
         return {};
       },
     },
@@ -41,15 +48,20 @@ function world() {
       cloudroom: {
         status: async () => ({ plan: state.plan, account: state.plan ? { id: state.user, email: "" } : null, ...(state.harnesses ? { harnesses: state.harnesses } : {}) }),
         automations: async (input: Record<string, unknown>) => {
+          if (input.action === "run") {
+            state.ranCloud.push(input.id as string);
+            return {};
+          }
           if (input.action !== "create") {
             state.lists += 1;
             if (state.failList) throw new Error("offline");
             return { automations: state.cloud };
           }
           if (input.name === state.failCreate) throw new Error("boom");
+          const id = `cld_${state.createdCloud.length + 1}`;
           state.createdCloud.push(input);
           state.cloud.push({ name: input.name as string, thread_id: input.project as string, enabled: true, cron: input.cron as string });
-          return {};
+          return { automation: { id } };
         },
       },
       projects: { list: async () => state.projects, defaultExecutionOptions: async () => state.defaults },
@@ -73,32 +85,35 @@ describe("planLoops and enablePlanLoops", () => {
     ];
     state.local = { p_local: [{ name: "Wake: local", enabled: true, trigger: { triggerType: "once" } }] };
     expect(planLoopsSchema.parse(await planLoops(deps, { mode: "new-paid", day: 3 }, T0))).toMatchObject({ mode: "new-paid", day: 3, activeLoops: 2 });
+    expect(await planLoops(deps, { mode: "new-paid", day: 3, zeroOnly: true }, T0)).toBeNull();
     expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toMatchObject({ mode: "existing-paid", activeLoops: 2 });
     state.local.p_local.push({ name: "Local 3", enabled: true, trigger: { triggerType: "schedule" } });
     expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toBeNull();
   });
 
-  it("ranks non-Personal projects by recency, includes local folders, and skips Personal-only accounts", async () => {
+  it("ranks non-Personal projects by recency, marks GitHub and GitLab repos, and skips Personal-only accounts", async () => {
     state.plan = "free";
     const shown = await planLoops(deps, { mode: "free", day: 1 }, T0);
-    expect(shown?.projects.map((project) => [project.id, project.isGitHub])).toEqual([
-      ["p_local", false], ["p_gitlab", false], ["p_new", true], ["p_old", true],
+    expect(shown?.projects.map((project) => [project.id, project.gitHost])).toEqual([
+      ["p_local", null], ["p_gitlab", "gitlab"], ["p_new", "github"], ["p_old", "github"],
     ]);
     state.projects = [PROJECTS[0]!];
     expect(await planLoops(deps, { mode: "free", day: 1 }, T0)).toBeNull();
   });
 
-  it("enables Cloud loops on GitHub repos and Local loops on Free / local-only projects", async () => {
+  it("enables Cloud/Local loops and fires Run #1 immediately", async () => {
     state.plan = "free";
     expect(await enablePlanLoops(deps, { projectId: "p_local", templates: ["security-sweep"], timezone: "Europe/Warsaw", execution: "local", mode: "free" }))
       .toEqual({ added: 1, failed: 0, error: null });
     expect(state.createdLocal[0]).toMatchObject({ projectId: "p_local", name: NAMES[0], enabled: true, origin: "human", priority: 1 });
+    expect(state.ranLocal).toEqual([{ projectId: "p_local", automationId: "loc_1" }]);
     expect(state.createdCloud).toHaveLength(0);
 
     state.plan = "pro";
-    expect(await enablePlanLoops(deps, { projectId: "p_new", templates: ALL, timezone: "UTC", execution: "cloud", mode: "existing-paid" }))
+    expect(await enablePlanLoops(deps, { projectId: "p_gitlab", templates: ALL, timezone: "UTC", execution: "cloud", mode: "existing-paid" }))
       .toEqual({ added: 3, failed: 0, error: null });
     expect(state.createdCloud).toHaveLength(3);
+    expect(state.ranCloud).toEqual(["cld_1", "cld_2", "cld_3"]);
     expect(state.tracked.at(-1)).toEqual({ action: "enabled", plan: "pro", execution: "cloud", mode: "existing-paid", added: 3, failed: 0 });
   });
 

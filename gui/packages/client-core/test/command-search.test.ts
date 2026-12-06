@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  createCommandSearchIndex,
   filterCommandSuggestions,
   orderCommandSuggestions,
   type ProviderCommandSuggestion,
@@ -120,5 +121,31 @@ describe("command search", () => {
     expect(search(catalog, "  ")).toEqual(catalog);
     expect(search(catalog, "alpha")).toEqual([catalog[1]]);
     expect(catalog.map((item) => item.name)).toEqual(["zebra", "alpha"]);
+  });
+
+  // A harness command (Antigravity's /swarm) must never change what any typed prefix showed before.
+  it("never moves a row for a harness command, and shows it only by name start, last", () => {
+    const builtin = (name: string): ProviderCommandSuggestion => ({
+      ...skill(name),
+      source: "command",
+      origin: "builtin",
+    });
+    const catalog = [
+      ...["clear", "compact", "teleport", "context"].map(builtin),
+      ...["rename", "release", "room-cli", "save-idea", "socratic-tutor", "simplify", "security-review", "swarm-notes", "web-scan", "designs"].map((name) => skill(name, `Use ${name} for sweeping work`)),
+    ];
+    const swarm = { ...builtin("swarm"), harness: "acp-antigravity" };
+    const before = createCommandSearchIndex(catalog);
+    const after = createCommandSearchIndex([...catalog, swarm]);
+    const prefixes = new Set(["", "w", "sw", "swarm", "arm"]);
+    for (const { name } of [...catalog, swarm]) {
+      for (let length = 1; length <= 3; length += 1) prefixes.add(name.slice(0, length));
+    }
+    for (const query of prefixes) {
+      const shown = after.search(query);
+      expect(shown.filter((row) => row !== swarm)).toEqual(before.search(query));
+      if (query !== "" && "swarm".startsWith(query)) expect(shown.at(-1)).toBe(swarm);
+      else expect(shown).not.toContain(swarm);
+    }
   });
 });

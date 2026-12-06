@@ -56,6 +56,7 @@ describe("marketplace publisher labels", () => {
     ).toBe("acme");
     for (const displayName of [
       "Cloudroom Official",
+      "Cloudroom Community",
       "BB Official",
       "BB Community",
     ]) {

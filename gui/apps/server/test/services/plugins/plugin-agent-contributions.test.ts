@@ -282,6 +282,15 @@ describe("plugin agent contributions reach thread runtime config", () => {
       await expect(
         service.resolveProviderEnv({ providerId: "claude-code", context }),
       ).resolves.toEqual({ entries: [] });
+      // A dropped env names its provider in the plugin's own log (#3745).
+      expect(
+        (await service.readLogTail("env-failures", 10))?.map(
+          (line) => (JSON.parse(line) as { message: string }).message,
+        ),
+      ).toEqual([
+        "provider environment for codex failed: resolver exploded",
+        "provider environment for claude-code failed: timed out after 10ms",
+      ]);
       await expect(
         service.resolveProviderEnv({ providerId: "acp-antigravity", context }),
       ).rejects.toMatchObject({

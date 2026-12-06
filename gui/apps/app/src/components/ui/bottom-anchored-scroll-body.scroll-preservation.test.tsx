@@ -474,6 +474,41 @@ describe("BottomAnchoredScrollBody scroll preservation", () => {
     expect(scrollArea.scrollTop).toBe(200);
   });
 
+  it("reattaches when a released scrollbar scroll reaches the bottom while older rows load", () => {
+    const { getByRole, rerenderRows, scrollArea } = renderTimeline({
+      threadId: "thread-a",
+      rowIds: ["row-a", "row-b", "row-c"],
+      showCapturePrependAnchorControl: true,
+    });
+    setScrollMetrics(scrollArea, {
+      scrollHeight: 400,
+      clientHeight: 100,
+      scrollTop: 300,
+    });
+    getLatestResizeObserver().trigger();
+
+    fireEvent.pointerDown(scrollArea);
+    scrollArea.scrollTop = 0;
+    fireEvent.scroll(scrollArea);
+    fireEvent.pointerUp(scrollArea);
+    fireEvent.click(getByRole("button", { name: "Capture prepend anchor" }));
+
+    fireEvent.pointerDown(scrollArea);
+    fireEvent.pointerUp(scrollArea);
+    scrollArea.scrollTop = 300;
+    fireEvent.scroll(scrollArea);
+
+    setScrollMetrics(scrollArea, {
+      scrollHeight: 500,
+      clientHeight: 100,
+      scrollTop: scrollArea.scrollTop,
+    });
+    rerenderRows(["older-row", "row-a", "row-b", "row-c"]);
+    getLatestResizeObserver().trigger();
+
+    expect(scrollArea.scrollTop).toBe(400);
+  });
+
   it("restores near the saved row when returning to a thread", () => {
     getDefaultStore().set(threadTimelineScrollAnchorAtomFamily("thread-a"), {
       rowId: "row-b",
@@ -645,6 +680,39 @@ describe("BottomAnchoredScrollBody scroll preservation", () => {
     getLatestResizeObserver().trigger();
 
     expect(scrollArea.scrollTop).toBe(350);
+  });
+
+  it("keeps scrollbar press intent for a scroll that lands after release", () => {
+    const { scrollArea, getRow } = renderTimeline({
+      threadId: "thread-a",
+      rowIds: ["row-a", "row-b", "row-c"],
+    });
+    mockScrollAreaRect(scrollArea);
+    setScrollMetrics(scrollArea, {
+      scrollHeight: 400,
+      clientHeight: 100,
+      scrollTop: 300,
+    });
+    for (const observer of ResizeObserverMock.instances) observer.trigger();
+    const thumb = requireHTMLElement(
+      scrollArea.parentElement!.querySelector(".thread-scroll-thumb"),
+    );
+    thumb.setPointerCapture = vi.fn();
+    // Track clicks and busy main threads deliver pointerup before the scroll.
+    const scrollTopAfterReleasedPress = (press: HTMLElement) => {
+      scrollArea.scrollTop = 300;
+      fireEvent.scroll(scrollArea);
+      fireEvent.pointerDown(press, { button: 0 });
+      fireEvent.pointerUp(press);
+      scrollArea.scrollTop = 150;
+      fireEvent.scroll(scrollArea);
+      getLatestResizeObserver().trigger();
+      return scrollArea.scrollTop;
+    };
+
+    expect(scrollTopAfterReleasedPress(getRow("row-a"))).toBe(300);
+    expect(scrollTopAfterReleasedPress(scrollArea)).toBe(150);
+    expect(scrollTopAfterReleasedPress(thumb)).toBe(150);
   });
 
   it("preserves bottom intent when unmounting during transient off-bottom layout", () => {

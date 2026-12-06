@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 192
+
+The Director shows you around (2026-12-06)
+
+### Changes
+
+- Turning on the Director starts a short tour, and it can offer to take over the thread you have open.
+- Cmd+K highlights the sidebar row of the thread it opens, and search covers Local threads on all your computers.
+- Dragging or clicking the chat scrollbar no longer snaps back to the bottom.
+- Cloud threads show the reasoning effort picker for every agent again.
+- Local models switch to the built-in engine when LM Studio cannot run them, and Gemma 4 is now one click away.
+- Chat separators are a calm gray, plugin search puts the best match first, and Antigravity's /swarm shows in the / menu.
+
 ## 191
 
 Watch model downloads live (2026-12-06)

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { definePluginApp, experimental_ProviderModelPicker as AgentPicker, useRoomContext, useRoomNavigate, useSidebarSplitLayout } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -7,11 +7,13 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, Meter, Minutes, Prompt, SLOT, Tile, USAGE_GUARDS, WeakModel, message, taught, timeLeft, usageGuardHint, useDirector, useSettings } from "./src/parts.js";
+import { Discovery } from "./src/discovery.js";
 import { LearningsDialog, lessonsCount } from "./src/learnings-view.js";
 import { DirectorLogsHost, type DirectorMode } from "./src/logs-view.js";
 import { DirectorModal } from "./src/modal.js";
 import { DirectorModeCard } from "./src/mode-card.js";
 import { DirectorScanCard } from "./src/scan-card.js";
+import { DirectorTour } from "./src/tour.js";
 
 /** Minutes the user was there while the Director waited, at which its icon nudges. Then it stays quiet (David, 2026-12-03). */
 const NUDGES = [1, 3, 10];
@@ -90,7 +92,7 @@ function digestHeader(acted: number, needsYou: number): string {
 }
 /** The sidebar row above Pinned. It opens the Director's thread. */
 function Row() {
-  const { rpc, view, refresh } = useDirector();
+  const { rpc, view, setView, refresh } = useDirector();
   const navigate = useRoomNavigate();
   const { threadId: activeThreadId } = useRoomContext();
   const splitLayout = useSidebarSplitLayout();
@@ -101,6 +103,14 @@ function Row() {
   const [mode, setMode] = useState<DirectorMode>("agent");
   const [digestRect, setDigestRect] = useState<DOMRect | null>(null);
   const rowRef = useRef<HTMLDivElement | null>(null);
+  // The tour points at the row, so it needs the element in state, not only in the ref.
+  const [rowEl, setRowEl] = useState<HTMLDivElement | null>(null);
+  // Turning it on already ends the tour on the server, so this keeps it up until its thread opens, or to show why it failed.
+  const [turningOn, setTurningOn] = useState(false);
+  const setRow = useCallback((el: HTMLDivElement | null) => {
+    rowRef.current = el;
+    setRowEl(el);
+  }, []);
   const hoverTimerRef = useRef<number | null>(null);
   const openingInBackground = useRef(false);
   const activeThreadIdRef = useRef(activeThreadId);
@@ -173,7 +183,7 @@ function Row() {
     };
   }, [digestRect]);
 
-  const byline = view?.threadId ? <Byline threadId={view.threadId} icon={view.config.icon} color={view.config.color} /> : null;
+  const byline = view ? <Byline threadId={view.threadId} icon={view.config.icon} color={view.config.color} /> : null;
   const logsHost = view?.threadId ? <DirectorLogsHost threadId={view.threadId} active={visible} color={view.config.color} mode={mode} onModeChange={setMode} /> : null;
   if (slot === null || view === null || learning === null) return <>{byline}{logsHost}</>;
   const { config } = view;
@@ -212,6 +222,27 @@ function Row() {
       .call("open", null)
       .then(({ threadId: id }) => navigate.toThread(id), (cause: unknown) => setError(message(cause)))
       .finally(() => setOpening(false));
+  };
+
+  // The tour's last step: turn it on, then into its thread, where it introduces itself (ADR 20261206-222158).
+  // Hidden at once, so a failed call can't leave the page dimmed.
+  const endTour = () => {
+    setTurningOn(false);
+    setView((prev) => prev && { ...prev, tour: false });
+    void rpc.call("endTour", null).then(setView, () => {});
+  };
+  const turnOn = async () => {
+    setTurningOn(true);
+    const was = view?.config.ping ?? false;
+    await rpc.call("save", { ping: true });
+    // A failed start puts the timer back, so "Later" leaves it as it was.
+    const { threadId: id } = await rpc.call("open", null).catch(async (cause: unknown) => {
+      await rpc.call("save", { ping: was }).catch(() => {});
+      throw cause;
+    });
+    setMode("agent");
+    navigate.toThread(id);
+    endTour();
   };
 
   // The row is lit from the left in the Director's color, and fades into the sidebar (David, 2026-11-27).
@@ -258,7 +289,7 @@ function Row() {
         // 10px below: the sticky label under it paints a 10px sidebar-colored strip above itself.
         <div className="mb-2.5" data-room-plugin="director">
           <div
-            ref={rowRef}
+            ref={setRow}
             onPointerEnter={onPointerEnter}
             onPointerLeave={closeDigest}
             className={`room-sidebar-hover-actions-row group/director relative flex h-[var(--room-sidebar-row-height)] items-center rounded-md text-sm text-sidebar-foreground max-md:pointer-coarse:h-[var(--room-sidebar-row-height-coarse)] ${glowTone}`}
@@ -387,6 +418,7 @@ function Row() {
           )
         : null}
       {settings ? <DirectorModal onClose={() => setSettings(false)} /> : null}
+      {(view.tour || turningOn) && rowEl && !settings ? <DirectorTour view={view} row={rowEl} onTurnOn={turnOn} onEnd={endTour} /> : null}
       {byline}
       {logsHost}
       <style>{NUDGE_CSS}</style>
@@ -398,7 +430,7 @@ function Row() {
  * Puts the Director's icon and name above each of its messages, in its color (David, 2026-11-28, option 2 of 8).
  * A message it sent to another thread is one row there, lit from the left like its sidebar row (David, 2026-12-03, design D of 4).
  */
-function Byline({ threadId, icon, color }: { threadId: string; icon: string; color: string }) {
+function Byline({ threadId, icon, color }: { threadId: string | null; icon: string; color: string }) {
   const glyph = useRef<HTMLSpanElement>(null);
   const [css, setCss] = useState("");
   useEffect(() => {
@@ -414,28 +446,31 @@ function Byline({ threadId, icon, color }: { threadId: string; icon: string; col
     const glow = (share: number) => `color-mix(in oklab,${tint} ${share}%,transparent)`;
     // The app marks a message the Director sent with `data-plugin-sender`, in any thread.
     const sent = '[data-plugin-sender="director"]';
-    // The app marks a row's unread dot with the thread that sent its latest message, `data-last-sender-thread-id`.
-    const answered = `[data-last-sender-thread-id="${threadId}"]`;
-    // The app marks a sidebar row with its parent thread, `data-parent-thread-id`.
-    const started = `[data-parent-thread-id="${threadId}"]`;
-    // The app marks thread mentions and @-menu labels with the thread id, so the Director keeps its own icon and tint when tagged in chat (David, 2026-12-05, option 1 of 4).
-    const mentionIcon = `[data-thread-mention-icon="${threadId}"]`;
-    const mentionLabel = `[data-thread-mention-label="${threadId}"]`;
+    // Match both the active Director thread and any archived Director chat opened from the archive.
+    const threadView = threadId
+      ? `:is([data-thread-view="${threadId}"],[data-director-thread="true"])`
+      : '[data-director-thread="true"]';
+    // Past Director rows in Archived use the user's configured Director icon and color (David, 2026-12-06, option 2 of 4).
+    const archivedIcon = "[data-archived-director-icon]";
+    // The app marks a row's unread dot with the thread that sent its latest message, `data-last-sender-thread-id`,
+    // a sidebar row with its parent thread, `data-parent-thread-id`, and @-mentions with the thread id.
+    const perThread = threadId
+      ? `[data-last-sender-thread-id="${threadId}"]{background:${tint}}` +
+        `[data-parent-thread-id="${threadId}"]{margin-right:3px}` +
+        `[data-parent-thread-id="${threadId}"]::before{content:"";position:absolute;inset:-3px;z-index:-1;border-radius:5px;background:color-mix(in oklab,var(--foreground) 12%,transparent);pointer-events:none}` +
+        `[data-parent-thread-id="${threadId}"]::after{${svg ? `content:"";width:12px;height:12px;background:${url(source.replaceAll('stroke-width="1.5"', 'stroke-width="2"'))} center / 12px 12px no-repeat` : `content:${JSON.stringify(glyph.current?.textContent ?? "")};font-size:10px;line-height:12px`};flex-shrink:0;pointer-events:none}` +
+        `[data-thread-mention-icon="${threadId}"]>*{display:none}` +
+        `[data-thread-mention-icon="${threadId}"]::before{${svg ? `content:"";width:14px;height:14px;background:${url(source.replaceAll('stroke-width="1.5"', 'stroke-width="1.65"'))} center / 14px 14px no-repeat` : `content:${JSON.stringify(glyph.current?.textContent ?? "")};font-size:12px;line-height:14px`};flex-shrink:0}` +
+        `[data-thread-mention-label="${threadId}"]{color:${name};font-weight:500}`
+      : "";
     setCss(
-      `[data-thread-view="${threadId}"] [data-message-column]:not(:has([data-user-message-bubble]))::before{content:${JSON.stringify(label)};display:flex;align-items:center;height:18px;margin-bottom:6px;padding-left:${svg ? 21 : 0}px;font-size:12.5px;font-weight:600;color:${name};background:${image}}` +
+      `${threadView} [data-message-column]:not(:has([data-user-message-bubble]))::before{content:${JSON.stringify(label)};display:flex;align-items:center;height:18px;margin-bottom:6px;padding-left:${svg ? 21 : 0}px;font-size:12.5px;font-weight:600;color:${name};background:${image}}` +
         `${sent}{background-image:linear-gradient(90deg,${glow(30)} 0%,${glow(10)} 55%,transparent 100%)}` +
         `${sent} [data-plugin-sender-name]{color:${name};padding-left:${svg ? 21 : 0}px;background:${image}}` +
         (svg ? "" : `${sent} [data-plugin-sender-name]::before{content:${JSON.stringify(`${glyph.current?.textContent ?? ""}  `)}}`) +
-        // A thread whose latest message it sent: its unread dot takes the Director's color (David, 2026-12-03).
-        `${answered}{background:${tint}}` +
-        // A thread it started: its icon beside the thread's own, sharing one soft tile like the loop mark (David, 2026-12-03, option B of 5).
-        // At 12px the strokes are thicker, as heavy as the loop mark's.
-        `${started}{margin-right:3px}` +
-        `${started}::before{content:"";position:absolute;inset:-3px;z-index:-1;border-radius:5px;background:color-mix(in oklab,var(--foreground) 12%,transparent);pointer-events:none}` +
-        `${started}::after{${svg ? `content:"";width:12px;height:12px;background:${url(source.replaceAll('stroke-width="1.5"', 'stroke-width="2"'))} center / 12px 12px no-repeat` : `content:${JSON.stringify(glyph.current?.textContent ?? "")};font-size:10px;line-height:12px`};flex-shrink:0;pointer-events:none}` +
-        `${mentionIcon}>*{display:none}` +
-        `${mentionIcon}::before{${svg ? `content:"";width:14px;height:14px;background:${url(source.replaceAll('stroke-width="1.5"', 'stroke-width="1.65"'))} center / 14px 14px no-repeat` : `content:${JSON.stringify(glyph.current?.textContent ?? "")};font-size:12px;line-height:14px`};flex-shrink:0}` +
-        `${mentionLabel}{color:${name};font-weight:500}`,
+        `${archivedIcon}>*{display:none}` +
+        `${archivedIcon}::before{${svg ? `content:"";width:14px;height:14px;background:${url(source)} center / 14px 14px no-repeat` : `content:${JSON.stringify(glyph.current?.textContent ?? "")};font-size:12px;line-height:14px`};flex-shrink:0}` +
+        perThread,
     );
   }, [threadId, icon, color]);
   return (
@@ -578,6 +613,13 @@ function Settings() {
           </Button>
         </div>
         <Meter view={view} onSkip={() => run("skip")} onAskFirst={() => save({ mode: "learning", autonomous: false })} />
+        <label className="mt-3 flex items-start gap-3 text-sm">
+          <Switch className="mt-0.5" checked={config.discovery} disabled={!config.learning} onCheckedChange={(discovery) => save({ discovery })} aria-label="Offer to handle the thread I have open" />
+          <span>
+            Offer to handle the thread I have open
+            <span className="block text-xs text-muted-foreground">When a lesson clearly covers what an agent asks, a quiet “Director can handle this” line shows under its message. Paid plans only. Each check uses about one Cloud Credit or less.</span>
+          </span>
+        </label>
         {config.learning && view.learned !== null ? (
           <div className="mt-3">
             <Button size="sm" variant="outline" onClick={() => setLearningsOpen(true)}>
@@ -658,6 +700,7 @@ function Settings() {
 
 export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({ id: "sidebar-row", component: Row });
+  app.slots.experimental_appOverlay({ id: "discovery", component: Discovery });
   app.slots.settingsSection({ id: "director", component: Settings });
   app.slots.messageDirective({ id: "director-scan", component: DirectorScanCard });
   app.slots.messageDirective({ id: "director-mode", component: DirectorModeCard });

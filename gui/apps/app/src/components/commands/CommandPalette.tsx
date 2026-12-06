@@ -50,6 +50,7 @@ import {
   useSetRootComposeProjectId,
 } from "@/lib/root-compose-selection";
 import { requestSidebarProjectRevealAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
+import { flashSidebarSearchResult } from "@/components/sidebar/sidebarThreadShortcuts";
 import { pluginListQueryOptions } from "@/hooks/queries/plugin-settings-queries";
 import {
   buildPluginSettingsEntries,
@@ -359,6 +360,7 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
           setRootComposeIntent();
           requestSidebarProjectReveal(item.projectId);
           void navigate(getRootComposeRoutePath());
+          flashSidebarSearchResult({ projectId: item.projectId });
           return;
         }
         void navigate(
@@ -375,6 +377,7 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
                 },
               },
         );
+        flashSidebarSearchResult({ threadId: item.threadId });
       };
       setOpen(false);
     },

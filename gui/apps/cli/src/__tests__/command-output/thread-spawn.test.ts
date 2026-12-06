@@ -489,7 +489,7 @@ describe("room-cli thread spawn command output", () => {
     });
   });
 
-  it("room-cli thread spawn --json prints the raw thread", async () => {
+  it("room-cli thread spawn --json adds the resolved execution and warns when --permission-mode was lowered (#3764)", async () => {
     vi.stubEnv("ROOM_PROJECT_ID", "proj-1");
     const thread: domain.Thread = fixtures.makeThread({
       id: "thread-json-spawn",
@@ -500,7 +500,17 @@ describe("room-cli thread spawn command output", () => {
       updatedAt: 1,
     });
     const post = vi.fn(async () => thread);
-    stubServerApi({ "v1.threads.$post": post });
+    stubServerApi({
+      "v1.threads.$post": post,
+      // A Manual parent caps its child's requested full mode.
+      "v1.threads.:id.default-execution-options.$get": vi.fn(async () => ({
+        model: "gpt-5",
+        permissionMode: "accept-edits",
+        reasoningLevel: "medium",
+        serviceTier: "default",
+        source: "client/turn/requested",
+      })),
+    });
 
     await runCommand(
       [
@@ -515,14 +525,76 @@ describe("room-cli thread spawn command output", () => {
         "codex",
         "--model",
         "gpt-5",
+        "--permission-mode",
+        "full",
       ],
       register,
     );
 
     expect(
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
-    ).toEqual(thread);
+    ).toEqual({
+      ...thread,
+      execution: {
+        model: "gpt-5",
+        reasoningLevel: "medium",
+        permissionMode: "accept-edits",
+        serviceTier: "default",
+      },
+    });
+    expect(collectLogLines(vi.mocked(console.error))).toContain(
+      "Warning: thread thread-json-spawn runs in accept-edits mode, not full: its parent thread's mode or its machine's permission limit is lower.",
+    );
   });
+
+  // A held first message still carries the requested mode, and a Cloud child (of a Cloud parent) has no Local execution.
+  it.each([
+    { status: "pending" as const },
+    { status: "starting" as const, executionTarget: "cloud" as const },
+  ])(
+    "room-cli thread spawn --json skips the execution read for a %j thread (#3764)",
+    async (fields) => {
+      vi.stubEnv("ROOM_PROJECT_ID", "proj-1");
+      const thread = fixtures.makeThread({
+        id: "thread-held-spawn",
+        projectId: "proj-1",
+        providerId: "codex",
+        ...fields,
+      });
+      const options = vi.fn(async () => ({
+        model: "gpt-5",
+        permissionMode: "full",
+        reasoningLevel: "medium",
+        serviceTier: "default",
+        source: "client/turn/requested",
+      }));
+      stubServerApi({
+        "v1.threads.$post": vi.fn(async () => thread),
+        "v1.threads.:id.default-execution-options.$get": options,
+      });
+
+      await runCommand(
+        [
+          "thread",
+          "spawn",
+          "--json",
+          "--project",
+          "proj-1",
+          "--prompt",
+          "hello",
+          "--permission-mode",
+          "accept-edits",
+        ],
+        register,
+      );
+
+      expect(options).not.toHaveBeenCalled();
+      expect(
+        JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+      ).toEqual(thread);
+      expect(console.error).not.toHaveBeenCalled();
+    },
+  );
 
   it("room-cli thread spawn prefixes model-catalog failures with context", async () => {
     vi.stubEnv("ROOM_PROJECT_ID", "proj-1");

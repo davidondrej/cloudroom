@@ -1,4 +1,11 @@
-import { createContext, type CSSProperties, type ReactNode } from "react";
+import {
+  createContext,
+  useEffect,
+  useRef,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
+import { recordThreadScrollEvent } from "@/lib/perf";
 import {
   DEFAULT_WINDOWING_MIN_ITEM_COUNT,
   NOOP_ITEM_REF,
@@ -33,6 +40,7 @@ export interface TimelineWindowedItemsProps {
   itemKeys: readonly string[];
   measurements: Map<string, number>;
   minItemCount?: number;
+  scrollLogThreadId?: string;
   renderItem: (
     index: number,
     state: TimelineWindowedItemRenderState,
@@ -61,6 +69,28 @@ export function TimelineWindowedItemsLoader(props: TimelineWindowedItemsProps) {
     props.getScrollElement !== null &&
     props.itemKeys.length >=
       (props.minItemCount ?? DEFAULT_WINDOWING_MIN_ITEM_COUNT);
+  const prevConfiguredRef = useRef<boolean | null>(null);
+  const { getScrollElement, itemKeys, measurements, scrollLogThreadId } = props;
+  useEffect(() => {
+    const prev = prevConfiguredRef.current;
+    prevConfiguredRef.current = configured;
+    if (prev === null || prev === configured || !scrollLogThreadId) return;
+    const el = getScrollElement?.() ?? null;
+    const top = el ? Math.round(el.scrollTop) : -1;
+    const max = el
+      ? Math.round(Math.max(0, el.scrollHeight - el.clientHeight))
+      : -1;
+    recordThreadScrollEvent({
+      threadId: scrollLogThreadId,
+      detail: `windowing_${configured ? "on" : "off"} items=${itemKeys.length} meas=${measurements.size} top=${top}/${max}`,
+    });
+  }, [
+    configured,
+    getScrollElement,
+    itemKeys.length,
+    measurements,
+    scrollLogThreadId,
+  ]);
   if (!configured) return <TimelineWindowedItemsControl {...props} />;
   return <TimelineWindowedItems {...props} />;
 }

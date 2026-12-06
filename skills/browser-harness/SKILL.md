@@ -17,6 +17,8 @@ PY
 
 Before your first browser task, read the full guide: `browser-harness skill`. It covers helpers, tabs, screenshots, dialogs, iframes, and uploads.
 
+Native `<select>` dropdowns: choose with `select_option(selector or backendNodeId, value or visible text)`. Don't click them open: in a background Mac browser the native menu ignores keys and stalls later clicks.
+
 ## Where it runs
 
 - **Local threads:** the user's own browser, with their logins. Cloudroom uses their default browser when it is Chromium-based (Chrome, Brave, Edge, Arc, Dia, Comet). Safari and Firefox can't be driven; say so if the user asks.

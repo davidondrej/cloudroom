@@ -1,7 +1,7 @@
 //! Which computer runs a Mac command when the user has several (#232). Every computer with Mac access on asks this
-//! sandbox for jobs, but only one is paired. When two or more ask, the user picks one in the chat: Core writes a
-//! `computer_pick` record, the app shows a card, and its answer pins the pairing to that computer.
-use super::{Failure, Mac, Result, conflict};
+//! sandbox for jobs (holding a standby stream when unpaired), and only one is paired. Before asking the user, Core
+//! probes each candidate so closed or unreachable computers drop out on their own.
+use super::{Failure, Result, conflict};
 use crate::{preview::Peer, session::Manager};
 use axum::{
     Json, Router,
@@ -13,17 +13,19 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::oneshot;
 
-/// Helpers that aren't paired ask for jobs about every 30 s, so one seen this recently is online with access on.
-const ONLINE: Duration = Duration::from_secs(90);
+/// Older unpaired helpers without standby SSE ask for jobs every 30 s, so one seen this recently counts as online.
+pub(super) const ONLINE: Duration = Duration::from_secs(90);
+/// How long `choose` waits for each candidate computer to answer a live probe before dropping it as unreachable.
+const PROBE: Duration = Duration::from_millis(if cfg!(test) { 250 } else { 2500 });
 /// How long an app has to take the record before the command runs as it would without the card.
 const UNSEEN: Duration = Duration::from_secs(10);
 /// How long the card waits for the user, like Ask first's pop-up.
@@ -38,11 +40,6 @@ const BACK: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// Record streams from apps that can show the card send this header. Older apps can't, so they never get asked.
 pub(crate) const HEADER: &str = "x-cloudroom-computer-pick";
 
-struct Seen {
-    name: Option<String>,
-    os: Option<String>,
-    at: Instant,
-}
 struct Pending {
     session: String,
     devices: Vec<String>,
@@ -51,7 +48,6 @@ struct Pending {
 }
 #[derive(Default)]
 pub struct Picks {
-    seen: Mutex<BTreeMap<String, Seen>>,
     pending: Mutex<HashMap<String, Pending>>,
     /// Open record streams per session from apps that show the card.
     streams: Mutex<HashMap<String, usize>>,
@@ -67,19 +63,6 @@ pub struct Answer {
 }
 
 impl Picks {
-    /// A helper asked for jobs, so its computer is online with Mac access on.
-    pub(super) fn seen(&self, device: &str, name: Option<&str>, os: Option<&str>) {
-        let mut seen = self.seen.lock().unwrap();
-        seen.retain(|_, s| s.at.elapsed() < ONLINE);
-        seen.insert(
-            device.to_owned(),
-            Seen {
-                name: name.map(str::to_owned),
-                os: os.map(str::to_owned),
-                at: Instant::now(),
-            },
-        );
-    }
     /// A record stream sent this `computer_pick` record to an app that shows the card.
     pub(crate) fn sent(&self, id: &str) {
         if let Some(sent) = (self.pending.lock().unwrap())
@@ -134,26 +117,24 @@ impl Drop for Open<'_> {
     }
 }
 
-/// Computers online with Mac access on: the connected helper, and every helper that asked for jobs recently.
-fn online(mac: &Mac) -> Vec<(String, Option<String>, Option<String>)> {
-    let mut list: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
-    if let Some(device) = (mac.helper.lock().unwrap())
-        .as_ref()
-        .filter(|h| !h.stale)
-        .map(|h| h.device.clone())
-    {
-        let os = (mac.os.lock().unwrap())
-            .clone()
-            .filter(|(d, _)| *d == device);
-        list.insert(device.clone(), (mac.name_of(&device), os.map(|(_, os)| os)));
+/// Probes every candidate in parallel so sleeping or proxy-held computers drop out before the card shows.
+async fn probe_online(
+    m: &Arc<Manager>,
+    candidates: Vec<(String, Option<String>, Option<String>)>,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    let mut checks = tokio::task::JoinSet::new();
+    for item in candidates {
+        let m = m.clone();
+        checks.spawn(async move { m.mac.probe(&item.0, PROBE).await.then_some(item) });
     }
-    for (device, seen) in mac.pick.seen.lock().unwrap().iter() {
-        if seen.at.elapsed() < ONLINE {
-            list.entry(device.clone())
-                .or_insert((seen.name.clone(), seen.os.clone()));
+    let mut live = Vec::new();
+    while let Some(res) = checks.join_next().await {
+        if let Ok(Some(item)) = res {
+            live.push(item);
         }
     }
-    list.into_iter().map(|(d, (n, o))| (d, n, o)).collect()
+    live.sort_by(|a, b| a.0.cmp(&b.0));
+    live
 }
 
 /// What the card says the agent wants to do.
@@ -176,12 +157,16 @@ fn summary(run: &super::Run) -> (&'static str, String) {
     )
 }
 
-/// Before a Mac command: when two or more computers could run it, asks the user which one and pins the pairing to it.
-/// Some(wait) when the pairing moved and the command should wait that long for the picked computer. None runs the
-/// command as before: one computer, a pick that still holds, or no app that can show the card.
-pub(super) async fn choose(m: &Manager, peer: Peer, run: &super::Run) -> Result<Option<Duration>> {
+/// Before a Mac command: when two or more computers could run it, probes each one and asks the user only if two or
+/// more actually answer. Some(wait) when the pairing moved and the command should wait that long for the computer.
+/// None runs the command as before: one live computer, a pick that still holds, or no app that can show the card.
+pub(super) async fn choose(
+    m: &Arc<Manager>,
+    peer: Peer,
+    run: &super::Run,
+) -> Result<Option<Duration>> {
     let mac = &m.mac;
-    let mut online = online(mac);
+    let mut online = mac.online_devices();
     let remembered = m.previews.remembered();
     if let Some(pinned) = m.previews.pinned() {
         if online.iter().any(|(d, _, _)| *d == pinned) {
@@ -212,21 +197,48 @@ pub(super) async fn choose(m: &Manager, peer: Peer, run: &super::Run) -> Result<
                 Ok(true) if movable(m, &device) => return Ok(pin(m, &device, false)),
                 _ => {}
             }
-            // Away, or back but taking the pairing would cut another computer's previews: the user picks a computer
-            // that is online, or this one to keep waiting. Listed too, as apps show only cards with two or more.
-            online = self::online(mac);
+            // Away, or back but taking the pairing would cut another computer's previews: probe the online ones first
+            // so unreachable computers aren't offered, then include the remembered one too.
+            online = probe_online(m, mac.online_devices()).await;
             if !online.iter().any(|(d, _, _)| *d == device) {
-                let os = (mac.os.lock().unwrap().clone()).filter(|(d, _)| *d == device);
-                online.push((device.clone(), mac.name_of(&device), os.map(|(_, os)| os)));
+                online.push((device.clone(), mac.name_of(&device), mac.os_of(&device)));
             }
             Some(device)
         }
-        None => None,
+        None => {
+            if online.len() >= 2 {
+                online = probe_online(m, online).await;
+                if online.len() < 2 {
+                    if let Some(pinned) = m.previews.pinned()
+                        && !online.iter().any(|(d, _, _)| *d == pinned)
+                    {
+                        m.previews.unpin(&pinned);
+                    }
+                    // If the paired computer failed the probe and only one live standby computer remains, move to it.
+                    if let [(only, _, _)] = online.as_slice()
+                        && !mac.streaming(only)
+                    {
+                        let mut moved_from = None;
+                        if m.previews.release_for(only, |holder, checked_in| {
+                            moved_from = Some(holder.to_owned());
+                            mac.may_move(holder, only, checked_in)
+                        }) {
+                            if let Some(from) = moved_from {
+                                mac.moved(from);
+                            }
+                            mac.wake_standby(only);
+                            return Ok(Some(PICKED));
+                        }
+                    }
+                }
+            }
+            None
+        }
     };
     // With no card to ask, a remembered computer's command fails as for any offline paired one, naming it. One whose
     // stream is open but went quiet still gets it, as any paired computer's does.
     let unasked = || match &away {
-        Some(device) if !streaming(m, device) => Err(unavailable(m, device)),
+        Some(device) if !mac.streaming(device) => Err(unavailable(m, device)),
         _ => Ok(None),
     };
     if online.len() < 2 {
@@ -316,14 +328,7 @@ async fn until(m: &Manager, device: &str, ready: impl Fn() -> bool) -> bool {
 }
 
 fn is_online(m: &Manager, device: &str) -> bool {
-    online(&m.mac).iter().any(|(d, _, _)| d == device)
-}
-
-/// Whether `device`'s helper holds the job stream, even one that went quiet.
-fn streaming(m: &Manager, device: &str) -> bool {
-    (m.mac.helper.lock().unwrap())
-        .as_ref()
-        .is_some_and(|h| h.device == device)
+    m.mac.online_devices().iter().any(|(d, _, _)| d == device)
 }
 
 /// Whether the pairing may move to `device` on its own, by #608's rules: the computer that holds it has no preview
@@ -357,9 +362,10 @@ fn pin(m: &Manager, device: &str, remember: bool) -> Option<Duration> {
     if let Some(from) = m.previews.pin(device, remember) {
         mac.moved(from);
     }
-    // The Mac app the user is on connects at once; another computer on its next try, within about 30 s.
+    // Wake a standby stream immediately; older helpers reconnect on their next check.
+    mac.wake_standby(device);
     mac.check.store(true, Ordering::Relaxed);
-    (!streaming(m, device)).then_some(PICKED)
+    (!mac.streaming(device)).then_some(PICKED)
 }
 
 /// The card names each computer by the start of its helper device ID, enough to tell one account's computers apart.

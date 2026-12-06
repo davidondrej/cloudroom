@@ -1,3 +1,4 @@
+import { CLOUDROOM_COMMUNITY_PUBLISHER } from "@cloudroom/domain";
 import { CURATED_PLUGIN_MARKETPLACE_NAME } from "@cloudroom/server-contract";
 import {
   BUNDLED_MARKETPLACE_NAME,
@@ -6,6 +7,7 @@ import {
 
 const RESERVED_PUBLISHER_LABELS: ReadonlySet<string> = new Set([
   BUILTIN_PUBLISHER_LABEL,
+  CLOUDROOM_COMMUNITY_PUBLISHER,
   "BB Official",
   "BB Community",
   "BB Marketplace",
@@ -24,10 +26,21 @@ export function marketplacePublisherLabel(args: {
     : args.displayName;
 }
 
+/** Plugins from `room-cli plugin publish` live on cloudroom.dev, listed in the same catalog as the BB community's. */
+export function hostedPublisherLabel(
+  npmRegistry: string | null | undefined,
+  fallback: string,
+): string {
+  return npmRegistry?.startsWith("https://www.cloudroom.dev/")
+    ? CLOUDROOM_COMMUNITY_PUBLISHER
+    : fallback;
+}
+
 export function pluginPublisherLabel(args: {
   sourceKind: "path" | "builtin" | "npm" | "git";
   provenance: "builtin" | "direct" | "catalog";
   catalogMarketplaceName: string | null;
+  npmRegistry?: string | null;
   labels: ReadonlyMap<string, string>;
   officialBuiltin?: boolean;
 }): string | null {
@@ -37,5 +50,5 @@ export function pluginPublisherLabel(args: {
   if (args.provenance !== "catalog") return null;
   const name = args.catalogMarketplaceName;
   if (name === null) return null;
-  return args.labels.get(name) ?? name;
+  return hostedPublisherLabel(args.npmRegistry, args.labels.get(name) ?? name);
 }

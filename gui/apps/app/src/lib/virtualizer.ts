@@ -37,6 +37,7 @@ import {
   useState,
 } from "react";
 import { flushSync } from "react-dom";
+import { noteScrollWrite } from "./perf";
 
 // The parts of TanStack Virtual the app's lists use: one vertical lane of
 // measured items in a scrolling element, scrollToIndex and scrollToOffset,
@@ -376,7 +377,7 @@ class Virtualizer<
       this.observeScroll(scrollElement),
       this.observeTouch(scrollElement),
     );
-    this.writeScrollOffset(this.getScrollOffset());
+    this.writeScrollOffset(this.getScrollOffset(), 0, undefined, "virt:attach");
   };
 
   private observeViewport(element: TScrollElement) {
@@ -470,7 +471,7 @@ class Virtualizer<
     };
   }
 
-  private applyScrollAdjustment(delta: number) {
+  private applyScrollAdjustment(delta: number, reason: string) {
     if (delta === 0) return;
     if (
       isIOSWebKit() &&
@@ -481,6 +482,8 @@ class Virtualizer<
       this.writeScrollOffset(
         this.getScrollOffset(),
         (this.scrollAdjustments += delta),
+        undefined,
+        reason,
       );
     }
   }
@@ -500,7 +503,12 @@ class Virtualizer<
     if (offset < 0 || offset > this.getMaxScrollOffset()) return;
     const delta = this.iosDeferredAdjustment;
     this.iosDeferredAdjustment = 0;
-    this.writeScrollOffset(offset, (this.scrollAdjustments += delta));
+    this.writeScrollOffset(
+      offset,
+      (this.scrollAdjustments += delta),
+      undefined,
+      `virt:iosFlush(${delta > 0 ? "+" : ""}${Math.round(delta)})`,
+    );
   }
 
   private scheduleScrollReconcile() {
@@ -535,14 +543,14 @@ class Virtualizer<
     ) {
       // Settled within a pixel: land exactly on the target.
       if (this.getScrollOffset() !== targetOffset) {
-        this.writeScrollOffset(targetOffset, 0, "auto");
+        this.writeScrollOffset(targetOffset, 0, "auto", "virt:reconcile");
       }
       this.scrollState = null;
       return;
     }
     if (targetChanged) {
       state.lastTargetOffset = targetOffset;
-      this.writeScrollOffset(targetOffset, 0, "auto");
+      this.writeScrollOffset(targetOffset, 0, "auto", "virt:reconcile");
     }
     this.scheduleScrollReconcile();
   }
@@ -730,7 +738,12 @@ class Virtualizer<
     }
     this.itemSizeCache.set(key, size);
     this.itemSizeCacheVersion++;
-    if (shouldAdjustScroll) this.applyScrollAdjustment(delta);
+    if (shouldAdjustScroll) {
+      this.applyScrollAdjustment(
+        delta,
+        `virt:resize#${index}(${delta > 0 ? "+" : ""}${Math.round(delta)})`,
+      );
+    }
     this.notify(false);
   }
 
@@ -785,7 +798,7 @@ class Virtualizer<
       startedAt: this.now(),
       lastTargetOffset: offset,
     };
-    this.writeScrollOffset(offset, 0, "auto");
+    this.writeScrollOffset(offset, 0, "auto", "virt:scrollTo");
     this.scheduleScrollReconcile();
   };
 
@@ -803,7 +816,7 @@ class Virtualizer<
       startedAt: this.now(),
       lastTargetOffset: offset,
     };
-    this.writeScrollOffset(offset, 0, "auto");
+    this.writeScrollOffset(offset, 0, "auto", "virt:scrollTo");
     this.scheduleScrollReconcile();
   };
 
@@ -820,8 +833,10 @@ class Virtualizer<
     offset: number,
     adjustments = 0,
     behavior?: ScrollBehavior,
+    reason = "virt:write",
   ) {
     this.intendedScrollOffset = offset + adjustments;
+    noteScrollWrite(this.scrollElement, reason, this.intendedScrollOffset);
     this.scrollElement?.scrollTo?.({ top: offset + adjustments, behavior });
   }
 }

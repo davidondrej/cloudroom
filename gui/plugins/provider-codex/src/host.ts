@@ -33,6 +33,7 @@ export default experimental_defineHostEntry({
       resolveCodexNativeRoots({ homeDir: os.homedir(), env: process.env }),
     "ai.inference.complete": async (
       input,
+      context,
     ): Promise<ExperimentalAiInferenceCompleteOutput> => {
       if (input.serviceId !== CODEX_AI_SERVICE_ID) {
         return {
@@ -42,7 +43,7 @@ export default experimental_defineHostEntry({
         };
       }
       try {
-        return await completeCodexInference(input);
+        return await completeCodexInference(input, context.signal);
       } catch (error) {
         return toAiServiceFailure(error);
       }

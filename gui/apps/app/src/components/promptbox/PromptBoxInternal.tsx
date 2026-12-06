@@ -55,6 +55,7 @@ import {
   PromptAttachmentFailures,
   PromptCollapseButton,
   PromptDropOverlay,
+  PromptVoiceRecoveryBar,
   usePromptFileDrop,
   usePromptHeightAnimation,
   usePromptVoiceAction,
@@ -546,6 +547,7 @@ export function PromptBoxInternal({
           direction={fileDrop.direction}
           isCompact={isCompact}
         />
+        {!isVoiceActive ? <PromptVoiceRecoveryBar /> : null}
         {modeHeader ? (
           <div inert={coveredByVoice} className="px-3 pt-1.5">
             {modeHeader}

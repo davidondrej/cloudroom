@@ -11,9 +11,8 @@ import { fetchWithAppSurface } from "@/lib/app-surface";
 import { createLastKnownCache } from "@/lib/last-known-cache";
 import { getThreadRoutePath } from "@/lib/route-paths";
 import { sdk } from "@/lib/sdk";
-import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
+import { openUpgrade } from "@/lib/upgrade-prompt";
 
-const BILLING_URL = "https://www.cloudroom.dev/billing";
 
 // Settings → Analytics: when Cloud Credits were used, the first tab (design A, David 2026-11-08). The same wave as the
 // website's Usage tab on Plan & billing; the website builds the data (web/lib/credits.ts creditWave). Split by thread:
@@ -273,7 +272,7 @@ export function CreditsUsageSection() {
               <span className="truncate font-mono text-xl text-foreground tabular-nums">{left === null ? "—" : n(left)}</span>
               <button
                 type="button"
-                onClick={() => openUrlInExternalBrowser(BILLING_URL)}
+                onClick={() => openUpgrade("analytics_credits")}
                 className="shrink-0 border border-primary/60 px-1.5 leading-5 text-xs text-primary-text hover:bg-primary/10"
               >
                 + buy more

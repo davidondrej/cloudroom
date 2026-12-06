@@ -278,6 +278,52 @@
     );
   }
 
+  /* Cmd+K search result: a short blue left bar and sweep on the sidebar row it
+     opened, then gone (2026-12-06, design C). Visual only; see
+     flashSidebarSearchResult. */
+  [data-sidebar-search-flash] {
+    --search-flash-color: oklch(0.66 0.17 252);
+    background-image:
+      linear-gradient(
+        100deg,
+        transparent calc(var(--search-flash-x) - 22%),
+        color-mix(in oklab, var(--search-flash-color) calc(var(--search-flash-alpha) * 32%), transparent) var(--search-flash-x),
+        transparent calc(var(--search-flash-x) + 22%)
+      ),
+      linear-gradient(
+        90deg,
+        color-mix(in oklab, var(--search-flash-color) calc(var(--search-flash-alpha) * 20%), transparent),
+        transparent 85%
+      ) !important;
+    box-shadow: inset 3px 0 0
+      color-mix(in oklab, var(--search-flash-color) calc(var(--search-flash-alpha) * 100%), transparent) !important;
+    animation: sidebar-search-flash 2s ease-out;
+  }
+
+  /* A project's sticky label is opaque; let the sweep show through it. */
+  [data-sidebar-search-flash] [data-sidebar="group-label"] {
+    background-color: transparent !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    [data-sidebar-search-flash] {
+      animation-name: sidebar-search-flash-still;
+    }
+  }
+
+  @keyframes sidebar-search-flash {
+    0% { --search-flash-alpha: 0; --search-flash-x: -30%; }
+    8% { --search-flash-alpha: 1; }
+    50% { --search-flash-x: 130%; }
+    60% { --search-flash-alpha: 1; }
+    100% { --search-flash-alpha: 0; --search-flash-x: 130%; }
+  }
+
+  @keyframes sidebar-search-flash-still {
+    0%, 60% { --search-flash-alpha: 1; }
+    100% { --search-flash-alpha: 0; }
+  }
+
   /* Ambient sky-blue glow for a thread actively using computer use (David, 2026-11-19, design 1C). */
   .bb-sidebar-computer-use-row {
     --room-computer-use-accent: #0284c7;
@@ -694,6 +740,7 @@
   --pill-shadow: none;
   /* Skill mentions: electric lime is unreadable on white, so light uses olive-lime. */
   --skill-mention-foreground: #4d7c0f;
+  --harness-command-foreground: #0f766e;
   --pill-surface-selected: linear-gradient(
     to bottom,
     color-mix(in oklch, var(--ink) 11.8%, var(--canvas)),
@@ -936,6 +983,7 @@
   --pill-icon: var(--ink);
   --pill-shadow: inset 0 1px 0 color-mix(in oklab, white 5%, transparent);
   --skill-mention-foreground: #ccff00;
+  --harness-command-foreground: #2dd4bf;
   --pill-surface-selected: linear-gradient(
     to bottom,
     color-mix(in oklch, var(--ink) 20.7%, var(--canvas)),
@@ -1066,6 +1114,18 @@
   .lucide {
     stroke-width: var(--icon-stroke-width);
   }
+}
+
+@property --search-flash-alpha {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --search-flash-x {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: -30%;
 }
 
 /*

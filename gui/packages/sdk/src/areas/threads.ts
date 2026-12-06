@@ -151,6 +151,7 @@ export interface ThreadListArgs {
   sectionId?: string;
   hasParent?: boolean;
   includeHidden?: boolean;
+  includeMentionableHidden?: boolean;
   limit?: number;
   offset?: number;
   originKind?: ThreadListQuery["originKind"];
@@ -172,6 +173,7 @@ export interface ThreadCountArgs {
   archivedOnly?: boolean;
   groupBy?: ThreadCountGroupBy;
   hostId?: string;
+  includeMentionableHidden?: boolean;
   parentThreadId?: string;
   projectId?: string;
   providerId?: string;
@@ -770,6 +772,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
         ...(input?.parentThreadId !== undefined ? { parentThreadId: input.parentThreadId } : {}),
         ...(input?.groupBy !== undefined ? { groupBy: input.groupBy } : {}),
         ...(input?.archivedOnly ? { archivedOnly: "true" } : {}),
+        ...(input?.includeMentionableHidden ? { includeMentionableHidden: "true" } : {}),
       };
       return transport.readJson(th().count.$get({ query }, ...withSignal(input?.signal)));
     },
@@ -827,6 +830,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
       const archived = boolStr(input?.archived);
       const unsectioned = boolStr(input?.unsectioned);
       const includeHidden = boolStr(input?.includeHidden);
+      const includeMentionableHidden = boolStr(input?.includeMentionableHidden);
       const hasParent = boolStr(input?.hasParent);
       const query: ThreadListQuery = {
         ...(input?.status ? { status: input.status } : {}),
@@ -844,6 +848,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
         ...(archived !== undefined ? { archived } : {}),
         ...(unsectioned !== undefined ? { unsectioned } : {}),
         ...(includeHidden !== undefined ? { includeHidden } : {}),
+        ...(includeMentionableHidden !== undefined ? { includeMentionableHidden } : {}),
         ...(input?.limit !== undefined ? { limit: String(input.limit) } : {}),
         ...(input?.offset !== undefined ? { offset: String(input.offset) } : {}),
         ...(hasParent !== undefined ? { hasParent } : {}),

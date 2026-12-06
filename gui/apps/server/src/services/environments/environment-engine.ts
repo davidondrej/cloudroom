@@ -944,7 +944,15 @@ async function runRemove(
               { environmentId, deletedFiles },
               "Worktree kept: its changes delete too many tracked files to save automatically",
             ),
-          quiet !== undefined,
+          // A thread that can come back keeps its folder rather than lose its
+          // own ignored files; a deleted thread's go with it (#3706).
+          park
+            ? () =>
+                deps.logger.warn(
+                  { environmentId },
+                  "Worktree kept: its own ignored files are over 200 MB, too big to save automatically",
+                )
+            : undefined,
         );
         if (branchName === null) {
           // Open threads clear a recheck time, so a quiet park sets none.
@@ -1088,6 +1096,21 @@ function isLocalWorktree(
   );
 }
 
+/** A Local worktree whose threads were all deleted: none can bring it back. */
+function threadsGone(
+  deps: { config: Deps["config"]; db: DbConnection | DbTransaction },
+  row: EnvironmentRow,
+): boolean {
+  return (
+    isLocalWorktree(deps, row) &&
+    deps.db
+      .select({ id: threads.id })
+      .from(threads)
+      .where(eq(threads.environmentId, row.id))
+      .get() === undefined
+  );
+}
+
 async function sweepProviderEnvironmentInSlot(
   deps: Deps,
   environmentId: string,
@@ -1184,14 +1207,7 @@ async function sweepProviderEnvironmentInSlot(
     writeEnvironment(deps, environmentId, { retireAt });
     row = { ...row, retireAt };
   }
-  const local = row.teardownStatus === null && isLocalWorktree(deps, row);
-  const deleted =
-    local &&
-    deps.db
-      .select({ id: threads.id })
-      .from(threads)
-      .where(eq(threads.environmentId, environmentId))
-      .get() === undefined;
+  const deleted = row.teardownStatus === null && threadsGone(deps, row);
   if (
     row.retireAt !== null &&
     row.retireAt > now &&
@@ -1266,11 +1282,20 @@ export async function parkQuietWorktree(
 
 export async function sweepProviderLifecycles(deps: Deps): Promise<void> {
   const pending: Promise<void>[] = [];
+  const now = Date.now();
   for (const record of listEnvironmentProviders()) {
     for (const row of listProviderLifecycleEnvironments(
       deps.db,
       record.provider.id,
     )) {
+      // Waiting for its time, like a kept worktree's hourly recheck, it costs
+      // no reads until then. Unarchive, attach and delete move that time (#3706).
+      if (
+        row.teardownStatus === null &&
+        row.retireAt !== null &&
+        row.retireAt > now
+      )
+        continue;
       pending.push(
         sweepProviderEnvironment(deps, row.id).catch((error) => {
           deps.logger.warn(
@@ -1296,6 +1321,7 @@ export function providerEnvironmentHasPendingWork(
 
 export function refreshProviderRetirement(
   deps: {
+    config: Deps["config"];
     db: DbConnection | DbTransaction;
     hub: Pick<Deps["hub"], "notifyEnvironment">;
   },
@@ -1311,11 +1337,16 @@ export function refreshProviderRetirement(
   const provider = getEnvironmentProvider(row.environmentProviderId);
   if (provider === undefined) return;
   const grace = provider.provider.policy.retireGraceMs;
-  // The sweep times worktree removal: only it knows if the worktree is local.
+  // The sweep times worktree removal, but one whose threads were all deleted
+  // is due now: the sweep skips it until its time (#3706).
   const retireAt = environmentHasLiveThreads(deps.db, environmentId)
     ? null
     : provider.provider.id === DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree
-      ? row.retireAt
+      ? row.retireAt !== null &&
+        row.retireAt > Date.now() &&
+        threadsGone(deps, row)
+        ? Date.now()
+        : row.retireAt
       : grace === null
         ? null
         : (row.retireAt ?? Date.now() + grace);
@@ -1607,6 +1638,7 @@ interface EnvironmentProvisionWriteDeps extends EnvironmentProvisionReadDeps {
 }
 
 interface EnvironmentProvisionTransactionDeps extends EnvironmentProvisionWriteDeps {
+  config: AppDeps["config"];
   db: DbTransaction;
   logger: AppDeps["logger"];
   pendingInteractions: AppDeps["pendingInteractions"];
@@ -2123,7 +2155,7 @@ export function settleEnvironmentProvisionCancelCommandResult(
 function interruptUnrecoverableEnvironmentProvisioning(
   deps: Pick<
     CommandResultSideEffectsDeps,
-    "db" | "hub" | "logger" | "pendingInteractions"
+    "config" | "db" | "hub" | "logger" | "pendingInteractions"
   >,
   args: InterruptUnrecoverableEnvironmentProvisioningArgs,
 ): void {
@@ -2162,7 +2194,7 @@ function interruptUnrecoverableEnvironmentProvisioning(
 export function interruptEnvironmentProvisioningForHost(
   deps: Pick<
     CommandResultSideEffectsDeps,
-    "db" | "hub" | "logger" | "pendingInteractions"
+    "config" | "db" | "hub" | "logger" | "pendingInteractions"
   >,
   args: InterruptEnvironmentProvisioningForHostArgs,
 ): void {

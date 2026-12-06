@@ -1630,7 +1630,7 @@ function MenuRowButton({
           <span className="ml-1.5 text-subtle-foreground">{tag}</span>
         ) : null}
         {local ? (
-          <span className="ml-1.5 text-success">Local</span>
+          <span className="ml-1.5 text-diff-added">Local</span>
         ) : qualifier ? (
           <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
         ) : null}

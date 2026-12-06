@@ -82,3 +82,31 @@ it("keeps one helper running, restarts it more slowly each time, swaps it on a n
   expect(helpers[3].kill).toHaveBeenCalledWith("SIGTERM");
   expect(harness.experimental_getRetainedWorkerLeaseCount()).toBe(0);
 });
+
+it("stops restarting a helper that keeps ending at once until the state changes", async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  spawn.mockReset().mockImplementation(() => {
+    const helper = Object.assign(new EventEmitter(), { kill: vi.fn() });
+    queueMicrotask(() => helper.emit("exit", 1, null)); // security software kills it at once
+    return helper;
+  });
+  const harness = experimental_createHostEntryHarness(hostEntry);
+  const setState = (state: "off" | "awake" | "display") =>
+    harness.experimental_call("setState", { state });
+
+  await setState("awake");
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(spawn).toHaveBeenCalledTimes(3);
+  expect(warn).toHaveBeenCalledOnce();
+  // The server's retries resend the same state; they must not restart it.
+  await expect(setState("awake")).resolves.toEqual({
+    state: "off",
+    supported: false,
+  });
+  expect(spawn).toHaveBeenCalledTimes(3);
+  await setState("display");
+  expect(spawn).toHaveBeenCalledTimes(4);
+  await setState("off");
+  warn.mockRestore();
+});

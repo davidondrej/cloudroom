@@ -40,6 +40,7 @@ interface TimeoutFetchArgs<T = Response> {
 
 interface CodexRequestDeadline {
   expiresAt: number;
+  signal?: AbortSignal;
   timeoutMs: number;
 }
 
@@ -187,16 +188,31 @@ function createOpenAiResponsesHeaders(
   return headers;
 }
 
-function createCodexRequestDeadline(timeoutMs: number): CodexRequestDeadline {
+function createCodexRequestDeadline(
+  timeoutMs: number,
+  signal?: AbortSignal,
+): CodexRequestDeadline {
   return {
     expiresAt: performance.now() + timeoutMs,
+    ...(signal ? { signal } : {}),
     timeoutMs,
   };
+}
+
+function codexRequestCancelledError(): AiServiceFailure {
+  return new AiServiceFailure(
+    "request_failed",
+    "codex_request_cancelled",
+    "Codex request was cancelled",
+  );
 }
 
 function remainingCodexRequestTimeoutMs(
   deadline: CodexRequestDeadline,
 ): number {
+  if (deadline.signal?.aborted) {
+    throw codexRequestCancelledError();
+  }
   const remainingMs = Math.ceil(deadline.expiresAt - performance.now());
   if (remainingMs <= 0) {
     throw codexRequestTimeoutError(deadline.timeoutMs);
@@ -209,6 +225,8 @@ async function runWithTimeout<T = Response>(
 ): Promise<T> {
   const abortController = new AbortController();
   const timeoutMs = remainingCodexRequestTimeoutMs(args.deadline);
+  const onAbort = () => abortController.abort();
+  args.deadline.signal?.addEventListener("abort", onAbort, { once: true });
   const timeout = setTimeout(() => {
     abortController.abort();
   }, timeoutMs);
@@ -216,12 +234,16 @@ async function runWithTimeout<T = Response>(
   try {
     return await args.work(abortController.signal);
   } catch (error) {
+    if (args.deadline.signal?.aborted) {
+      throw codexRequestCancelledError();
+    }
     if (abortController.signal.aborted) {
       throw codexRequestTimeoutError(args.deadline.timeoutMs);
     }
     throw error;
   } finally {
     clearTimeout(timeout);
+    args.deadline.signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -248,6 +270,7 @@ async function readChunkWithTimeout({
   ReadableStreamDefaultReader<Uint8Array>["read"]
 > {
   let timeout: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
   const timeoutMs = remainingCodexRequestTimeoutMs(deadline);
   try {
     return await Promise.race([
@@ -257,11 +280,18 @@ async function readChunkWithTimeout({
           reject(codexRequestTimeoutError(deadline.timeoutMs));
         }, timeoutMs);
         timeout.unref();
+        if (deadline.signal) {
+          onAbort = () => reject(codexRequestCancelledError());
+          deadline.signal.addEventListener("abort", onAbort, { once: true });
+        }
       }),
     ]);
   } finally {
     if (timeout) {
       clearTimeout(timeout);
+    }
+    if (onAbort) {
+      deadline.signal?.removeEventListener("abort", onAbort);
     }
   }
 }
@@ -826,8 +856,9 @@ function rejectsReasoningEffort(errorText: string): boolean {
 
 export async function completeCodexInference(
   command: InferenceCompleteCommand,
+  signal?: AbortSignal,
 ): Promise<Extract<ExperimentalAiInferenceCompleteOutput, { ok: true }>> {
-  const deadline = createCodexRequestDeadline(command.timeoutMs);
+  const deadline = createCodexRequestDeadline(command.timeoutMs, signal);
   const auth = await readCodexAuthCredentials();
   const request = buildCodexResponsesRequest(command);
   let response = await fetchResponses({ auth, command, deadline, request });

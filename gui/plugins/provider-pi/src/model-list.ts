@@ -66,6 +66,14 @@ function buildPiAvailableModel(model: PiCatalogModel): AvailableModel {
   };
 }
 
+function canonicalLocalProvider(provider: string): string | null {
+  if (!isLocalProviderId(provider)) return null;
+  const normalized = provider.trim().toLowerCase().replace(/^custom:/u, "");
+  if (normalized === "llama.cpp" || normalized === "llamacpp") return "llamacpp";
+  if (normalized === "lm-studio" || normalized === "lmstudio") return "lmstudio";
+  return normalized;
+}
+
 export function buildPiAvailableModels(
   args: BuildPiAvailableModelsArgs,
 ): BuildPiAvailableModelsResult {
@@ -83,9 +91,28 @@ export function buildPiAvailableModels(
       })
     : args.models;
 
+  // Pi's native "llama.cpp" / "lm-studio" providers can list the same local models as
+  // Cloudroom's injected "llamacpp" / "lmstudio" providers (which carry clean starter names).
+  // Omit duplicate alias entries from the catalog so they never appear twice in the picker
+  // (ModelReasoningPicker promotes all localOnly models from selectedOnlyModels too).
+  const canonicalLocalKeys = new Set<string>();
+  for (const model of sourceModels) {
+    const canonical = canonicalLocalProvider(model.provider);
+    if (canonical && model.provider.trim().toLowerCase() === canonical) {
+      canonicalLocalKeys.add(`${canonical}/${model.id.toLowerCase()}`);
+    }
+  }
+
   const models: AvailableModel[] = [];
   const selectedOnlyModels: AvailableModel[] = [];
   for (const model of sourceModels) {
+    const canonical = canonicalLocalProvider(model.provider);
+    const isDuplicateLocalAlias =
+      !scopedIds &&
+      canonical !== null &&
+      model.provider.trim().toLowerCase() !== canonical &&
+      canonicalLocalKeys.has(`${canonical}/${model.id.toLowerCase()}`);
+    if (isDuplicateLocalAlias) continue;
     const built = buildPiAvailableModel(model);
     if (isModelAlias(model.id) || scopedIds?.has(built.id)) {
       models.push(built);

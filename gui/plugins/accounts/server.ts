@@ -168,6 +168,17 @@ export default async function plugin(room: RoomPluginApi) {
   room.onDispose(() => agyLogin.stopAll());
   // A read said this computer's agy is signed out (or gone). Not set before the first read or by a failed one.
   let agyMacSignedOut = false;
+  // This Mac's Antigravity subscription, shown in Settings → Agents → Accounts only while connected (David, 2026-11-21).
+  let antigravityLocal: {
+    at: number;
+    connected: boolean;
+    email: string | null;
+    plan: string | null;
+    windows: UsageWindow[];
+  } = { at: 0, connected: false, email: null, plan: null, windows: [] };
+  // Without a Keychain, agy keeps this computer's own login in the shared file, where an added account's login is
+  // placed: then its status read names that account. The read is this computer's own only when it names that login.
+  let agyMacReadOwn = true;
   let cursorLocal: { signedIn: boolean; email: string | null; at: number } | null = null;
   const refreshCursorLocal = async () => {
     const read = await localCursorStatus();
@@ -457,6 +468,20 @@ export default async function plugin(room: RoomPluginApi) {
       )
     );
   };
+  // The added Antigravity account that is this computer's own login (emails in any case). It hides "This Mac", as above.
+  const agyMacAdded = () => {
+    const email =
+      antigravityLocal.connected &&
+      agyMacReadOwn &&
+      antigravityLocal.email?.toLowerCase();
+    return email
+      ? accounts.find(
+          (entry) =>
+            entry.provider === "acp-antigravity" &&
+            entry.email?.toLowerCase() === email,
+        )
+      : undefined;
+  };
   const ids = (provider: Ordered = "claude-code"): string[] => {
     const saved = accounts
       .filter((account) => account.provider === provider)
@@ -475,7 +500,7 @@ export default async function plugin(room: RoomPluginApi) {
       provider === "claude-code"
         ? !macShown()
         : provider === "acp-antigravity"
-          ? agyMacSignedOut
+          ? agyMacSignedOut || agyMacAdded() !== undefined
           : provider === "acp-cursor" && cursorLocal?.signedIn === false;
     if (saved.length > 0 && hidden)
       order[provider] = order[provider].filter((id) => id !== LOCAL);
@@ -694,8 +719,7 @@ export default async function plugin(room: RoomPluginApi) {
   // agy reads the account in use's login from one file; this computer's own login needs none (src/antigravity.ts).
   // Every folder on disk counts as ours, so a removed account's login still gets replaced. One at a time.
   let agyQueue: Promise<unknown> = Promise.resolve();
-  const syncAgyFile = async (clear = false) => {
-    const id = current("acp-antigravity");
+  const agyGrants = async () => {
     const grants = await Promise.all(
       (await fs.readdir(agyDir).catch(() => [])).map((entry) =>
         readAgy(entry).then(
@@ -704,9 +728,14 @@ export default async function plugin(room: RoomPluginApi) {
         ),
       ),
     );
+    return new Set(grants.filter((grant) => grant !== null));
+  };
+  const syncAgyFile = async (clear = false) => {
+    const id = current("acp-antigravity");
+    const grants = await agyGrants();
     await placeAgyLogin(
       clear || id === LOCAL ? null : await readAgy(id),
-      new Set(grants.filter((grant) => grant !== null)),
+      grants,
       undefined,
       agyBackup,
     );
@@ -1133,14 +1162,33 @@ export default async function plugin(room: RoomPluginApi) {
       await refreshCursorLocal();
     return rows("acp-cursor", cursorLocal?.email ?? null);
   };
-  // This Mac's Antigravity subscription, shown in Settings → Agents → Accounts only while connected (David, 2026-11-21).
-  let antigravityLocal: {
-    at: number;
-    connected: boolean;
-    email: string | null;
-    plan: string | null;
-    windows: UsageWindow[];
-  } = { at: 0, connected: false, email: null, plan: null, windows: [] };
+  // This computer's login in use is now also an added account, which hides "This Mac": the copy keeps the selection, as
+  // Claude's Add does. It is the same login, so no limited thread continues on it as after a switch.
+  const keepAgyMacOnCopy = (before: string) => {
+    const copy = before === LOCAL ? agyMacAdded() : undefined;
+    if (!copy) return;
+    move(copy.id, 0, "acp-antigravity");
+    inUse["acp-antigravity"] = copy.id;
+  };
+  // A status read naming `email` is this computer's own unless it keeps a file login with another email: the backup
+  // while an added account's login is placed, else the shared file unless it holds one of ours. Unsure counts as not.
+  const agyReadIsMac = async (email: string | null): Promise<boolean> => {
+    const read = (file: string) =>
+      fs
+        .readFile(file, "utf8")
+        .then((text) => readAgyLogin(text))
+        .catch(() => null);
+    try {
+      let own = await read(agyBackup);
+      if (!own) {
+        const placed = await read(path.join(os.homedir(), AGY_TOKEN));
+        own = placed && !(await agyGrants()).has(placed.grant) ? placed : null;
+      }
+      return own === null || own.email?.toLowerCase() === email?.toLowerCase();
+    } catch {
+      return false;
+    }
+  };
   let antigravityLocalReading: Promise<void> | null = null;
   const refreshAntigravityLocal = (force = false): Promise<void> => {
     if (antigravityLocalReading) return antigravityLocalReading;
@@ -1156,6 +1204,11 @@ export default async function plugin(room: RoomPluginApi) {
         return;
       }
       const usage = response["acp-antigravity"];
+      // Checked against the files now: agy keeps a status up to a minute, so one from before a switch names the old login.
+      const own =
+        usage?.status === "ok"
+          ? await agyReadIsMac(usage.accountEmail ?? null)
+          : agyMacReadOwn;
       const next =
         usage?.status === "ok"
           ? {
@@ -1179,16 +1232,20 @@ export default async function plugin(room: RoomPluginApi) {
             ? { ...antigravityLocal, at: now }
             : { at: now, connected: false, email: null, plan: null, windows: [] };
       const moved =
+        own !== agyMacReadOwn ||
         next.connected !== antigravityLocal.connected ||
         next.email !== antigravityLocal.email ||
         next.plan !== antigravityLocal.plan ||
         JSON.stringify(next.windows) !== JSON.stringify(antigravityLocal.windows);
-      antigravityLocal = next;
+      const before = current("acp-antigravity");
       const signedOut = usage?.status !== "ok" && usage?.status !== "error";
-      if (signedOut !== agyMacSignedOut) {
-        agyMacSignedOut = signedOut;
-        await changed();
-      } else if (moved) publishChanged();
+      const flipped = signedOut !== agyMacSignedOut;
+      antigravityLocal = next;
+      agyMacReadOwn = own;
+      agyMacSignedOut = signedOut;
+      keepAgyMacOnCopy(before);
+      if (flipped || current("acp-antigravity") !== before) await changed();
+      else if (moved) publishChanged();
     })().finally(() => {
       if (antigravityLocalReading === run) antigravityLocalReading = null;
     });
@@ -1262,9 +1319,13 @@ export default async function plugin(room: RoomPluginApi) {
       return;
     codexLocalReading = true;
     try {
+      // Named, this computer reads its own `~/.codex` login; unnamed, the saved account in use would answer (#3759).
+      // This reads the host-id; until one is read, the row keeps its last bars.
+      await onAnotherMachine(undefined);
+      if (!thisComputer) return;
       const usage = (
         await room.sdk.system
-          .usageLimits({ providerId: "codex" })
+          .usageLimits({ providerId: "codex", hostId: thisComputer })
           .catch(() => null)
       )?.codex;
       const windows =
@@ -1486,7 +1547,8 @@ export default async function plugin(room: RoomPluginApi) {
       throw error;
     }
   };
-  // Adding never switches accounts. The same Google account twice is refused: Remove it first to sign in again.
+  // Adding never switches accounts; adding this computer's own login in use moves it to the copy. The same Google account
+  // twice (in any case) is refused: Remove it first to sign in again.
   const completeAntigravity = async (sessionId: string, code: string) => {
     const id = agyAdds.get(sessionId)?.id;
     if (!id) throw new Error("This sign-in expired. Start again.");
@@ -1498,7 +1560,11 @@ export default async function plugin(room: RoomPluginApi) {
       const { email } = readAgyLogin(login);
       if (
         email !== null &&
-        accounts.some((entry) => entry.provider === "acp-antigravity" && entry.email === email)
+        accounts.some(
+          (entry) =>
+            entry.provider === "acp-antigravity" &&
+            entry.email?.toLowerCase() === email.toLowerCase(),
+        )
       )
         throw new Error(`${email} is already added.`);
       if (agyCount() >= MAX_ACCOUNTS)
@@ -1511,8 +1577,10 @@ export default async function plugin(room: RoomPluginApi) {
         accountKey: null,
         createdAt: Date.now(),
       };
+      const before = current("acp-antigravity");
       accounts = [...accounts, account];
       agyAdds.delete(sessionId);
+      keepAgyMacOnCopy(before);
       ids("acp-antigravity");
       await changed();
       background(refreshUsage(account, true));
@@ -1811,10 +1879,13 @@ export default async function plugin(room: RoomPluginApi) {
             "Cloud still runs on this account. Use your Mac's Claude login first (one approval), or Disconnect Claude Code.",
           );
         const othersAgy = ids("acp-antigravity").filter((entry) => entry !== id && entry !== LOCAL);
+        // This computer's own login added as an account hides "This Mac", so it can't be approved first. Removing the copy
+        // brings it back, asking for that approval, while Cloud keeps the same Google account.
         if (
           provider === "acp-antigravity" &&
           id === current(provider) &&
           othersAgy.length === 0 &&
+          agyMacAdded()?.id !== id &&
           !agyMacCloudReady() &&
           (agyCloudPending ?? agyInCloud) === id
         )

@@ -1694,13 +1694,17 @@ function buildPromptContentBlocks(
   const blocks: AcpContentBlock[] = [];
 
   const instructions = session.pendingInstructions;
-  if (instructions) {
-    session.pendingInstructions = undefined;
-    blocks.push({
-      type: "text",
-      text: `<system_instructions>\n${instructions}\n</system_instructions>`,
-    });
-  }
+  session.pendingInstructions = undefined;
+  const instructionBlock: AcpContentBlock | null = instructions
+    ? {
+        type: "text",
+        text: `<system_instructions>\n${instructions}\n</system_instructions>`,
+      }
+    : null;
+  // An agent runs a slash command (agy's `/swarm`) only when the prompt starts with it, so the rules go after it.
+  const startsWithCommand =
+    input[0]?.type === "text" && input[0].text.startsWith("/");
+  if (instructionBlock && !startsWithCommand) blocks.push(instructionBlock);
 
   for (const item of input) {
     switch (item.type) {
@@ -1743,6 +1747,7 @@ function buildPromptContentBlocks(
     }
   }
 
+  if (instructionBlock && startsWithCommand) blocks.push(instructionBlock);
   return blocks;
 }
 

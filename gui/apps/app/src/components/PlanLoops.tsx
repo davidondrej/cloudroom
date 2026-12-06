@@ -21,7 +21,7 @@ import { openUpgrade, splitUpgradeLink } from "@/lib/upgrade-prompt";
 // Memory lives per account in the database (`cloudroom_members.popups.plan_loops`). Desktop only.
 type Agent = { providerId: string; model: string; level: string };
 type Loop = { id: string; name: string; description: string; runsPerDay: number; needs: string };
-type Project = { id: string; name: string; isGitHub: boolean; on: string[]; agents: Record<string, Agent | null> };
+type Project = { id: string; name: string; gitHost: "github" | "gitlab" | null; on: string[]; agents: Record<string, Agent | null> };
 type Mode = "new-paid" | "existing-paid" | "free";
 type PlanLoops = { account: string; plan: string; mode: Mode; day: number; activeLoops: number; loops: Loop[]; projects: Project[] };
 type Enabled = { added: number; failed: number; error: string | null };
@@ -61,7 +61,7 @@ export function PlanLoops() {
   }, [user, plan, refresh]);
   const offerMatchesPlan = offer !== null && (offer.mode === "free") === (plan === "free");
   const { data } = useQuery<PlanLoops | null>({
-    queryKey: ["cloudroom-plan-loops", user, plan, offer?.mode, offer?.day],
+    queryKey: ["cloudroom-plan-loops", user, plan, offer?.mode, offer?.day, offer?.zeroOnly],
     enabled: getAppSurface() === "desktop" && user !== null && plan !== null && Boolean(NAMES[plan]) && offerMatchesPlan,
     retry: 3,
     staleTime: 10 * 60_000,
@@ -106,7 +106,7 @@ function Tickets({ data, save, done }: { data: PlanLoops; save: (event: "enabled
       const name = data.projects.find((project) => project.id === input.projectId)?.name;
       const place = input.execution === "cloud" ? "in the Cloud" : "on this computer";
       if (result.failed > 0) appToast.error(`${lost} could not be turned on. Add ${result.failed === 1 ? "it" : "them"} from Loops → Templates.`);
-      if (result.added > 0) appToast.success(`${result.added} loop${result.added === 1 ? " is" : "s are"} on${name ? ` for ${name}` : ""}, ${place}.`);
+      if (result.added > 0) appToast.success(`${result.added} loop${result.added === 1 ? " is" : "s are"} on${name ? ` for ${name}` : ""}, ${place} — first run starting now.`);
       void save("enabled");
       done();
       tellLoopsPage();
@@ -117,8 +117,8 @@ function Tickets({ data, save, done }: { data: PlanLoops; save: (event: "enabled
   const project = projects.find((candidate) => candidate.id === picked)
     ?? projects.find((candidate) => candidate.id === here && candidate.on.length < loops.length)
     ?? projects[0]!;
-  // Paid GitHub repos run Cloud; Free and local-only projects run Local.
-  const runsInCloud = !isFree && project.isGitHub;
+  // Paid GitHub and GitLab.com repos run Cloud; Free and local-only projects run Local.
+  const runsInCloud = !isFree && project.gitHost !== null;
   const todo = loops.filter((loop) => !project.on.includes(loop.id) && project.agents[loop.id] && !off.has(loop.id));
   const close = (event: "later" | "closed") => {
     if (busy) return;
@@ -206,7 +206,9 @@ function Tickets({ data, save, done }: { data: PlanLoops; save: (event: "enabled
             <button type="button" disabled={busy} onClick={() => close("later")} className="cursor-pointer text-[14px] text-[#7d735f] underline underline-offset-4 hover:text-[#29251e]">Maybe later</button>
           </div>
           <label className="relative flex items-center gap-1.5 text-[12.5px] text-[#8d8676]">
-            Runs on <Icon name={runsInCloud ? "GithubLogo" : "Laptop"} className="size-3.5" aria-hidden="true" />
+            Runs on {runsInCloud && project.gitHost === "gitlab"
+              ? <img className="size-3.5" src="/gitlab.svg" alt="" aria-hidden="true" />
+              : <Icon name={runsInCloud ? "GithubLogo" : "Laptop"} className="size-3.5" aria-hidden="true" />}
             <span className="font-semibold text-[#29251e]">{project.name}</span>
             {projects.length > 1 && (
               <>

@@ -30,8 +30,13 @@ const VENDORED_DTS_NAMES = [
 ] as const;
 const LEGACY_IMPORT_RE =
   /(["'])@(?:cloudroom|get-bb|bb)\/plugin-sdk((?:\/[^"'\n]*)?)\1/g;
+// SDK subpaths the server and host builds bundle from the plugin's own SDK
+// install: all but the runtime-shimmed /app and the dev-only testing ones.
+const BUNDLED_SDK_SUBPATH_RE =
+  /(["'`])@(?:cloudroom-dev|cloudroom|get-bb|bb)\/plugin-sdk\/(?!app\1)(?![^"'`\n]*testing)[^"'`\n]+\1/;
 const IGNORED_DIRS = new Set(["dist", "node_modules", ".git", "types"]);
 const SOURCE_EXTS = [".ts", ".tsx"] as const;
+const SCANNED_FILE_RE = /\.[cm]?[jt]sx?$/;
 const MAX_WALK_DEPTH = 12;
 
 export interface SyncedPluginTypeFile {
@@ -52,16 +57,22 @@ export interface ShimmedTypePinChange {
   movedFromDependencies: boolean;
 }
 
+type SdkField = "dependencies" | "devDependencies";
+
 export interface PluginSdkPinChange {
   pin: { from: string | null; to: string } | null;
+  sdkField: SdkField;
   movedFromDependencies: boolean;
+  removedFromDevDependencies: string[];
   shimmedTypePins: ShimmedTypePinChange[];
 }
 
 export interface PluginPackageLayoutMigration {
   changed: boolean;
   pin: { from: string | null; to: string } | null;
+  sdkField: SdkField;
   movedFromDependencies: boolean;
+  removedFromDevDependencies: string[];
   enginesFloor: { from: string | null; to: string } | null;
   removedPathMaps: string[];
   removedIncludes: string[];
@@ -297,7 +308,16 @@ async function computeManifestEdit(
     throw new Error("package.json is not valid JSON");
   }
 
-  const cur = readSdkPin(pkg);
+  const declared = readSdkPin(pkg);
+  // A plugin that already lists the SDK in dependencies and bundles one of its
+  // subpaths keeps it there: managed Git installs run `npm install --omit=dev`.
+  const keepInDeps =
+    declared.inDeps && (await importsBundledSdkSubpath(rootDir));
+  const cur = keepInDeps
+    ? readSdkPin({ dependencies: pkg.dependencies })
+    : declared;
+  const sdkField: SdkField = keepInDeps ? "dependencies" : "devDependencies";
+  const otherField: SdkField = keepInDeps ? "devDependencies" : "dependencies";
   const keepLegacyBb =
     opts.preserveLegacyPackage === true &&
     cur.packageName === "@get-bb/plugin-sdk";
@@ -314,34 +334,48 @@ async function computeManifestEdit(
     cur.version === nextVer && !hasWrongSdkKey
       ? null
       : { from: cur.version, to: nextVer };
-  const movedFromDependencies = cur.inDeps;
+  const movedFromDependencies = cur.inDeps && !keepInDeps;
+  // npm lets a devDependencies entry win over the dependencies one, so a kept
+  // pin must be the only SDK entry or `--omit=dev` installs no SDK at all.
+  const devDeps = asObj(pkg.devDependencies);
+  const removedFromDevDependencies = keepInDeps
+    ? [
+        PLUGIN_SDK_PACKAGE_NAME,
+        "@cloudroom/plugin-sdk",
+        "@get-bb/plugin-sdk",
+      ].filter((k) => k in devDeps)
+    : [];
 
-  if (pin !== null || movedFromDependencies) {
-    const deps = { ...asObj(pkg.dependencies) };
-    let depsTouched = false;
+  if (
+    pin !== null ||
+    movedFromDependencies ||
+    removedFromDevDependencies.length > 0
+  ) {
+    const other = { ...asObj(pkg[otherField]) };
+    let otherTouched = false;
     for (const k of [
       PLUGIN_SDK_PACKAGE_NAME,
       "@cloudroom/plugin-sdk",
       "@get-bb/plugin-sdk",
     ]) {
-      if (k in deps) {
-        delete deps[k];
-        depsTouched = true;
+      if (k in other) {
+        delete other[k];
+        otherTouched = true;
       }
     }
-    if (depsTouched) {
-      if (Object.keys(deps).length === 0) delete pkg.dependencies;
-      else pkg.dependencies = deps;
+    if (otherTouched) {
+      if (Object.keys(other).length === 0) delete pkg[otherField];
+      else pkg[otherField] = other;
     }
-    const devDeps = { ...asObj(pkg.devDependencies) };
+    const target = { ...asObj(pkg[sdkField]) };
     for (const k of [
       PLUGIN_SDK_PACKAGE_NAME,
       "@cloudroom/plugin-sdk",
       "@get-bb/plugin-sdk",
     ]) {
-      if (k !== targetPkg) delete devDeps[k];
+      if (k !== targetPkg) delete target[k];
     }
-    pkg.devDependencies = setDepSorted(devDeps, targetPkg, nextVer);
+    pkg[sdkField] = setDepSorted(target, targetPkg, nextVer);
   }
 
   const shimmedTypePins = rewriteShimmedPins(pkg, opts.shimmedPolicy);
@@ -361,12 +395,15 @@ async function computeManifestEdit(
   const changed =
     pin !== null ||
     movedFromDependencies ||
+    removedFromDevDependencies.length > 0 ||
     shimmedTypePins.length > 0 ||
     enginesFloor !== null;
 
   return {
     pin,
+    sdkField,
     movedFromDependencies,
+    removedFromDevDependencies,
     shimmedTypePins,
     enginesFloor,
     text: changed ? formatJsonLike(raw, pkg) : null,
@@ -436,10 +473,10 @@ function replaceLegacySpecifiers(src: string): { text: string; count: number } {
   return { text, count };
 }
 
-async function scanLegacyImports(
+async function walkSourceFiles(
   rootDir: string,
-): Promise<Array<{ path: string; imports: number }>> {
-  const hits: Array<{ path: string; imports: number }> = [];
+  visit: (rel: string, body: string) => void,
+): Promise<void> {
   const walk = async (
     dir: string,
     relPrefix: string,
@@ -459,18 +496,34 @@ async function scanLegacyImports(
         }
         continue;
       }
-      if (!ent.isFile() || !SOURCE_EXTS.some((ext) => ent.name.endsWith(ext)))
-        continue;
+      if (!ent.isFile() || !SCANNED_FILE_RE.test(ent.name)) continue;
       const body = await readFile(join(dir, ent.name), "utf8").catch(
         () => null,
       );
-      if (body === null) continue;
-      const { count } = replaceLegacySpecifiers(body);
-      if (count > 0) hits.push({ path: rel, imports: count });
+      if (body !== null) visit(rel, body);
     }
   };
   await walk(rootDir, "", 0);
+}
+
+async function scanLegacyImports(
+  rootDir: string,
+): Promise<Array<{ path: string; imports: number }>> {
+  const hits: Array<{ path: string; imports: number }> = [];
+  await walkSourceFiles(rootDir, (rel, body) => {
+    if (!SOURCE_EXTS.some((ext) => rel.endsWith(ext))) return;
+    const { count } = replaceLegacySpecifiers(body);
+    if (count > 0) hits.push({ path: rel, imports: count });
+  });
   return hits.sort((a, b) => (a.path < b.path ? -1 : 1));
+}
+
+async function importsBundledSdkSubpath(rootDir: string): Promise<boolean> {
+  let found = false;
+  await walkSourceFiles(rootDir, (_rel, body) => {
+    found ||= BUNDLED_SDK_SUBPATH_RE.test(body);
+  });
+  return found;
 }
 
 export async function syncPluginTypes(args: {
@@ -566,7 +619,9 @@ export async function setPluginSdkPin(args: {
     );
   return {
     pin: plan.pin,
+    sdkField: plan.sdkField,
     movedFromDependencies: plan.movedFromDependencies,
+    removedFromDevDependencies: plan.removedFromDevDependencies,
     shimmedTypePins: plan.shimmedTypePins,
   };
 }
@@ -613,7 +668,9 @@ export async function migratePluginToPackageLayout(args: {
       removeTypesDir ||
       rewrittenImports.length > 0,
     pin: manifestEdit.pin,
+    sdkField: manifestEdit.sdkField,
     movedFromDependencies: manifestEdit.movedFromDependencies,
+    removedFromDevDependencies: manifestEdit.removedFromDevDependencies,
     enginesFloor: manifestEdit.enginesFloor,
     removedPathMaps: tsconfigEdit.removedPathMaps,
     removedIncludes: tsconfigEdit.removedIncludes,

@@ -5,6 +5,7 @@ import type { SystemExecutionOptionsQuery } from "@cloudroom/server-contract";
 import type {
   DetectedLocalModel,
   DownloadableLocalEngineId,
+  LocalEngineId,
   LocalModelDownloadSnapshot,
   StarterLocalModel,
 } from "@cloudroom/sdk";
@@ -97,36 +98,66 @@ const ENGINE_LABELS: Record<string, string> = {
   mlx: "MLX",
 };
 
-/** The detected local model that is this starter model, if it is already downloaded. */
+/** The detected local model that is this starter model, if it is already downloaded. Prefers built-in llama.cpp. */
 function findInstalled(
   starter: StarterLocalModel,
   detected: DetectedLocalModel[],
+  starters: StarterLocalModel[],
 ): DetectedLocalModel | undefined {
-  const tag = starter.ollamaTag.toLowerCase();
-  const file = starter.ggufFile.replace(/\.gguf$/iu, "").toLowerCase();
+  const exact = (s: StarterLocalModel, id: string) =>
+    id === s.ollamaTag.toLowerCase() ||
+    id.includes(s.ggufFile.replace(/\.gguf$/iu, "").toLowerCase());
   const repo = (starter.hfRepo.split("/")[1] ?? "").replace(/-gguf$/iu, "").toLowerCase();
-  return detected.find((m) => {
-    const id = m.id.toLowerCase();
-    return id === tag || id.includes(file) || (repo !== "" && id.includes(repo));
-  });
+  const lmstudioId = starter.lmstudioId?.toLowerCase() ?? "";
+  const pick = (matches: DetectedLocalModel[]) =>
+    matches.find((m) => m.engine === "llamacpp") ?? matches[0];
+  // The loose match skips a file that is another starter's: two starters can share one repo.
+  return (
+    pick(detected.filter((m) => exact(starter, m.id.toLowerCase()))) ??
+    pick(
+      detected.filter((m) => {
+        const id = m.id.toLowerCase();
+        return (
+          ((repo !== "" && id.includes(repo)) || (lmstudioId !== "" && id.includes(lmstudioId))) &&
+          !starters.some((s) => s !== starter && exact(s, id))
+        );
+      }),
+    )
+  );
 }
 
-/** Reloads the provider's models and returns the one to select for a local model id. */
+/** Reloads the provider's models and returns the one to select for a local model id (preferring the matching engine). */
 async function findProviderModel(
   queryClient: QueryClient,
   providerId: string,
   routing: SystemExecutionOptionsQuery | undefined,
   localModelId: string,
+  engine?: LocalEngineId | null,
 ): Promise<string | undefined> {
   const result = await restartProviderModels(queryClient, providerId, routing);
   const target = localModelId.toLowerCase();
-  const matched = result.models.find(
-    (m) =>
-      m.model.toLowerCase() === target ||
-      m.model.toLowerCase().endsWith(`/${target}`) ||
-      m.model.toLowerCase().endsWith(`:${target}`) ||
-      m.model.toLowerCase().includes(target.replace(/\.gguf$/iu, "")),
-  );
+  const bareTarget = target.replace(/\.gguf$/iu, "");
+  const matchesTarget = (model: string) => {
+    const lower = model.toLowerCase();
+    return (
+      lower === target ||
+      lower.endsWith(`/${target}`) ||
+      lower.endsWith(`:${target}`) ||
+      lower.includes(bareTarget)
+    );
+  };
+  if (engine) {
+    const engineLower = engine.toLowerCase();
+    const engineScoped = result.models.filter(
+      (m) =>
+        m.routeProviderId?.toLowerCase() === engineLower ||
+        m.model.toLowerCase().startsWith(`${engineLower}/`) ||
+        m.model.toLowerCase().startsWith(`${engineLower}:`),
+    );
+    const engineMatch = engineScoped.find((m) => matchesTarget(m.model));
+    if (engineMatch) return engineMatch.model;
+  }
+  const matched = result.models.find((m) => matchesTarget(m.model));
   return (matched ?? result.models[0])?.model;
 }
 
@@ -196,7 +227,7 @@ export function LocalModelInstaller({
     );
     // Other downloads are still going: refresh the model list, but keep this screen open.
     const stayOpen = downloads.some(isPendingDownload);
-    void findProviderModel(queryClient, providerId, routing, last.completedModelId).then(
+    void findProviderModel(queryClient, providerId, routing, last.completedModelId, last.engine).then(
       (model) => {
         if (model && !stayOpen) onDownloaded?.(model);
       },
@@ -213,10 +244,42 @@ export function LocalModelInstaller({
   });
 
   const selectInstalled = useMutation({
-    mutationFn: (localModelId: string) =>
-      findProviderModel(queryClient, providerId, routing, localModelId),
-    onSuccess: (model) => {
-      if (model) onDownloaded?.(model);
+    mutationFn: async (input: { modelId: string; installed: DetectedLocalModel }) => {
+      if (typeof sdk.cloudroom?.useLocalModel === "function") {
+        const result = await sdk.cloudroom.useLocalModel({
+          modelId: input.modelId,
+          detectedModelId: input.installed.id,
+          engine: input.installed.engine,
+        });
+        if (!result.ready) {
+          return { kind: "fallback" as const, downloads: result.downloads };
+        }
+        const model = await findProviderModel(
+          queryClient,
+          providerId,
+          routing,
+          result.modelId,
+          result.engine,
+        );
+        return { kind: "selected" as const, model };
+      }
+      const model = await findProviderModel(
+        queryClient,
+        providerId,
+        routing,
+        input.installed.id,
+        input.installed.engine,
+      );
+      return { kind: "selected" as const, model };
+    },
+    onSuccess: (outcome, input) => {
+      if (outcome.kind === "fallback") {
+        handledCompletionsRef.current.delete(input.modelId);
+        setDownloads(outcome.downloads);
+        void queryClient.invalidateQueries({ queryKey: ["cloudroom-local-models"] });
+        return;
+      }
+      if (outcome.model) onDownloaded?.(outcome.model);
     },
   });
 
@@ -248,6 +311,7 @@ export function LocalModelInstaller({
   const errorMessage =
     (failedDownload ? `${failedDownload.modelName}: ${failedDownload.error}` : null) ??
     (startDownload.error instanceof Error ? startDownload.error.message : null) ??
+    (selectInstalled.error instanceof Error ? selectInstalled.error.message : null) ??
     (startEngine.error instanceof Error ? startEngine.error.message : null);
 
   return (
@@ -332,7 +396,7 @@ export function LocalModelInstaller({
               (item) => item.modelId === model.id && item.status !== "error",
             );
             const running = job != null && job.status !== "queued";
-            const installed = findInstalled(model, data?.models ?? []);
+            const installed = findInstalled(model, data?.models ?? [], data?.starterModels ?? []);
             return (
               <div
                 key={model.id}
@@ -386,15 +450,22 @@ export function LocalModelInstaller({
                       size="sm"
                       variant="outline"
                       className="h-6 shrink-0 gap-1 border-transparent bg-surface-recessed px-2 text-[11px] hover:bg-foreground/10"
-                      disabled={startDownload.isPending || selectInstalled.isPending}
+                      disabled={
+                        startDownload.isPending ||
+                        (selectInstalled.isPending && selectInstalled.variables?.modelId === model.id)
+                      }
                       onClick={() =>
                         installed
-                          ? selectInstalled.mutate(installed.id)
+                          ? selectInstalled.mutate({ modelId: model.id, installed })
                           : startDownload.mutate(model.id)
                       }
                     >
                       <Icon name={installed ? "Check" : "Download"} className="size-3" aria-hidden />
-                      {installed ? "Use" : "Download"}
+                      {installed
+                        ? selectInstalled.isPending && selectInstalled.variables?.modelId === model.id
+                          ? "Checking…"
+                          : "Use"
+                        : "Download"}
                     </Button>
                   )}
                 </div>

@@ -284,6 +284,8 @@ export const providerCommandSchema = z.object({
   pluginId: z.string().min(1).optional(),
   /** Recency-weighted uses in sent prompts; breaks ranking ties in the slash menu. */
   usage: z.number().nonnegative().optional(),
+  /** The harness's own command (Antigravity's `/swarm`): the provider ID that runs it. */
+  harness: z.string().min(1).optional(),
 });
 export type ProviderCommand = z.infer<typeof providerCommandSchema>;
 

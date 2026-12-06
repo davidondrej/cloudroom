@@ -244,6 +244,9 @@ export const THREAD_EDIT_MESSAGE_OPERATION = "edit_message";
 export const THREAD_MODEL_SELECTION_OPERATION = "model_selection";
 /** The thread moved to another harness or model (ADR 0211): the next turn starts a fresh native session. Hidden in the timeline. */
 export const THREAD_HARNESS_SWITCH_OPERATION = "harness_switch";
+/** The hidden message a switch with resend sends the new agent. Loops read its turn as continuing the one before (#3682). */
+export const HARNESS_SWITCH_CONTINUE_TEXT =
+  "[Cloudroom] Continue the conversation: answer the user's last message if it has no reply yet, or finish the task that was in progress.";
 /** Another account of the same agent continued a turn its plan limit stopped (ADR 20261107-082836). Hidden; the limit row shows it. */
 export const THREAD_ACCOUNT_SWITCH_OPERATION = "account_switch";
 export const THREAD_IMPORT_OPERATION = "import";

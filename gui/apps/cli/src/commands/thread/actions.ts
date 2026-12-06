@@ -513,6 +513,10 @@ export function registerActionsCommands(
   parent
     .command("archive [ids...]")
     .description("Archive a thread, or several at once")
+    .addHelpText(
+      "after",
+      "\nArchiving the last Local thread on a Cloudroom-managed worktree commits its unfinished work to its branch, then removes the folder; unarchive rebuilds it. Dependencies and caches (node_modules, .venv, tagged caches) are dropped. A worktree with over 200 MB of its own other ignored files is kept instead.",
+    )
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
     .option("--json", "Print machine-readable JSON output")
     .action(

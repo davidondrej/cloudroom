@@ -1,15 +1,18 @@
-import { lstatSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   FALLBACK_STARTER_LOCAL_MODELS,
   fetchStarterLocalModels,
+  findDetectedStarterModel,
   isLocalProviderId,
   isValidStarterLocalModel,
+  parseLmStudioRuntimes,
   streamToFile,
   stripLocalHermesConfigYaml,
   syncHermesLocalProvidersConfig,
+  syncLmStudioGgufFallbacks,
   type LocalInferenceState,
 } from "../src/local-models.js";
 
@@ -139,5 +142,83 @@ describe("local-models", () => {
     expect(isLocalProviderId("ollama")).toBe(true);
     expect(isLocalProviderId("custom:llamacpp")).toBe(true);
     expect(isLocalProviderId("anthropic")).toBe(false);
+  });
+
+  it("parses lms runtime ls output and fails open on empty or unknown text", () => {
+    expect(parseLmStudioRuntimes("\nNo runtimes found.\n")).toEqual({ gguf: false, mlx: false });
+    expect(parseLmStudioRuntimes("llama.cpp-mac-arm64 2.86.1")).toEqual({ gguf: true, mlx: false });
+    expect(parseLmStudioRuntimes("mlx-llm-mac-arm64 1.16.0")).toEqual({ gguf: false, mlx: true });
+    expect(parseLmStudioRuntimes("")).toBeNull();
+    expect(parseLmStudioRuntimes("unexpected warning output")).toBeNull();
+  });
+
+  it("prefers built-in llama.cpp when a starter model exists on multiple engines", () => {
+    const starter = FALLBACK_STARTER_LOCAL_MODELS[0]!;
+    const picked = findDetectedStarterModel(starter, [
+      {
+        id: "gemma-4-e4b-uncensored-hauhaucs-aggressive",
+        name: starter.displayName,
+        engine: "lmstudio",
+        baseUrl: "http://127.0.0.1:1234/v1",
+        apiKey: "lm-studio",
+        contextWindow: 32768,
+        maxTokens: 8192,
+        reasoning: true,
+        vision: false,
+        tools: true,
+      },
+      {
+        id: starter.ggufFile,
+        name: starter.displayName,
+        engine: "llamacpp",
+        baseUrl: "http://127.0.0.1:9931/v1",
+        apiKey: "llamacpp",
+        contextWindow: 32768,
+        maxTokens: 8192,
+        reasoning: true,
+        vision: false,
+        tools: true,
+      },
+    ]);
+    expect(picked?.engine).toBe("llamacpp");
+  });
+
+  it("syncs LM Studio GGUF fallback symlinks via manifest without deleting other symlinks", async () => {
+    const root = makeTmpDir();
+    const sourceDir = join(root, "lmstudio-models");
+    const modelsDir = join(root, "managed-models");
+    const manifestPath = join(root, "lmstudio-fallbacks.json");
+
+    // Clean single-model folder + mmproj -> directory symlink.
+    const cleanRepo = join(sourceDir, "pub", "Qwen-4B");
+    mkdirSync(cleanRepo, { recursive: true });
+    writeFileSync(join(cleanRepo, "Qwen-4B-Q4.gguf"), "gguf");
+    writeFileSync(join(cleanRepo, "mmproj-BF16.gguf"), "mmproj");
+
+    // Multi-file folder with helper GGUFs -> only runnable model file symlinked.
+    const mixedRepo = join(sourceDir, "custom", "Mixed");
+    mkdirSync(mixedRepo, { recursive: true });
+    writeFileSync(join(mixedRepo, "Main-Model.gguf"), "gguf");
+    writeFileSync(join(mixedRepo, "helper-lora.gguf"), "lora");
+    writeFileSync(join(mixedRepo, "extra-imatrix.gguf"), "imatrix");
+
+    // Pre-existing symlink created outside fallback sync (e.g. reused download) must never be deleted.
+    mkdirSync(modelsDir, { recursive: true });
+    const preservedLink = join(modelsDir, "reused-download.gguf");
+    symlinkSync(join(cleanRepo, "Qwen-4B-Q4.gguf"), preservedLink);
+
+    const added = await syncLmStudioGgufFallbacks(true, { sourceDir, modelsDir, manifestPath });
+    expect(added).toBe(true);
+    expect(lstatSync(join(modelsDir, "Qwen-4B")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(modelsDir, "Main-Model.gguf")).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(modelsDir, "helper-lora.gguf"))).toBe(false);
+    expect(existsSync(preservedLink)).toBe(true);
+
+    // Turning exposure off removes only manifest-owned symlinks and keeps reused-download.gguf.
+    const removed = await syncLmStudioGgufFallbacks(false, { sourceDir, modelsDir, manifestPath });
+    expect(removed).toBe(true);
+    expect(existsSync(join(modelsDir, "Qwen-4B"))).toBe(false);
+    expect(existsSync(join(modelsDir, "Main-Model.gguf"))).toBe(false);
+    expect(lstatSync(preservedLink).isSymbolicLink()).toBe(true);
   });
 });

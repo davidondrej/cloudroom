@@ -424,6 +424,47 @@ async function requestPluginsApi(
   return data;
 }
 
+/** `plugin build`: compiles the plugin into dist/ and prints what it wrote. `plugin publish` runs it first. */
+async function buildPluginDist(rootDir: string): Promise<void> {
+  const version = resolveRoomCliVersion();
+  const manifest = await readManifestFile(rootDir);
+  const section = manifestSection(manifest);
+  const hasApp = typeof section?.app === "string";
+  const hasHost = typeof section?.host === "string";
+  if (typeof section?.server === "string") {
+    await syncTypesIfVendored(rootDir, hasApp);
+  }
+  const tc = await loadBuildToolchain();
+  const serverOut = await buildPluginServer(rootDir, version, tc);
+  const outputs = [serverOut.jsPath, serverOut.mapPath, serverOut.metaPath];
+  if (hasApp) {
+    const appOut = await buildPluginApp(rootDir, version, tc);
+    outputs.push(appOut.jsPath, appOut.cssPath, appOut.metaPath);
+  }
+  if (hasHost) {
+    const hostOut = await buildPluginHost(rootDir, version, tc);
+    outputs.push(hostOut.jsPath, hostOut.mapPath, hostOut.metaPath);
+  }
+  for (const outPath of outputs) {
+    console.log(relative(process.cwd(), outPath));
+  }
+}
+
+/** Publishes or unpublishes on cloudroom.dev, through the app, as the signed-in Cloudroom account. */
+async function requestPublishedPlugin(
+  baseUrl: string,
+  body: { action: "publish"; path: string } | { action: "hide"; id: string },
+): Promise<{ id: string; version?: string }> {
+  const res = await cliFetch(`${baseUrl}/api/v1/cloudroom/account/plugins`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => ({}))) as { id?: string; version?: string; message?: string };
+  if (!res.ok || !data.id) failExit({ error: data.message ?? `Request failed: HTTP ${res.status}` });
+  return { id: data.id, version: data.version };
+}
+
 function failExit(res: { error?: string }): never {
   console.error(res.error ?? "Command failed");
   process.exit(1);
@@ -700,12 +741,17 @@ function describeInstallPlan(plan: PluginCatalogInstallPlan): string {
 function renderMigrationSteps(plan: PluginPackageLayoutMigration): void {
   if (plan.pin) {
     console.log(
-      `  package.json   devDependencies "${PLUGIN_SDK_PACKAGE_NAME}": ${plan.pin.from ?? "(none)"} → ${plan.pin.to}`,
+      `  package.json   ${plan.sdkField} "${PLUGIN_SDK_PACKAGE_NAME}": ${plan.pin.from ?? "(none)"} → ${plan.pin.to}`,
     );
   }
   if (plan.movedFromDependencies) {
     console.log(
       `  package.json   move "${PLUGIN_SDK_PACKAGE_NAME}" from dependencies to devDependencies`,
+    );
+  }
+  for (const name of plan.removedFromDevDependencies) {
+    console.log(
+      `  package.json   remove "${name}" from devDependencies (it stays in dependencies)`,
     );
   }
   if (plan.enginesFloor) {
@@ -854,7 +900,7 @@ function registerPluginCatalogSubcommands(
   plugin
     .command("search <query>")
     .description(
-      "Search every plugin the store lists: the plugins bundled with the app, the bb-community catalog (any public GitHub repo tagged cloudroom-plugin, plus compatible BB plugins), and any third-party marketplace added on this host. The Marketplace column names the source; only the bundled plugins are reviewed by Cloudroom",
+      "Search every plugin the store lists: the plugins bundled with the app, the bb-community catalog (plugins published with room-cli plugin publish, plus compatible BB plugins), and any third-party marketplace added on this host. The Marketplace column names the source; only the bundled plugins are reviewed by Cloudroom",
     )
     .option("--json", "Output JSON")
     .action(
@@ -1256,6 +1302,37 @@ function registerPluginAuthoringSubcommands(
     );
 
   plugin
+    .command("publish [path]")
+    .description(
+      "Publish a plugin (default: cwd) for every Cloudroom user: cloudroom.dev hosts it and lists it on the Plugins page. The package must be named room-plugin-<name>, and each publish needs a new version in package.json",
+    )
+    .action(
+      action(async (dirArg: string | undefined) => {
+        const rootDir = resolve(process.cwd(), dirArg ?? ".");
+        await buildPluginDist(rootDir);
+        const reply = await requestPublishedPlugin(getUrl(), {
+          action: "publish",
+          path: rootDir,
+        });
+        console.log(
+          `Published ${reply.id} ${reply.version}. It shows on the Plugins page within a few minutes.`,
+        );
+      }),
+    );
+
+  plugin
+    .command("unpublish <id>")
+    .description(
+      "Take a plugin you published off the Plugins page and stop new installs. Publishing a new version brings it back",
+    )
+    .action(
+      action(async (id: string) => {
+        await requestPublishedPlugin(getUrl(), { action: "hide", id });
+        console.log(`Unpublished ${id}.`);
+      }),
+    );
+
+  plugin
     .command("types [path]")
     .description(
       `Sync a plugin's ${PLUGIN_SDK_PACKAGE_NAME} surface to the running Cloudroom (default: cwd): repin the npm devDependency and the type-only devDependencies of the packages cloudroom shims at runtime (sonner, vaul, the portal radix families, ...) for plugins that depend on the package, or rewrite the vendored types/ declarations for plugins that still carry them`,
@@ -1294,7 +1371,12 @@ function registerPluginAuthoringSubcommands(
               console.error(
                 diff.pin === null
                   ? `Move "${target.packageName}" from dependencies to devDependencies — cloudroom provides its runtime (\`room-cli plugin types\` does it for you).`
-                  : `Set "${target.packageName}" to ${target.npmVersion} in devDependencies and re-run npm install (\`room-cli plugin types\` does it for you).`,
+                  : `Set "${target.packageName}" to ${target.npmVersion} in ${diff.sdkField} and re-run npm install (\`room-cli plugin types\` does it for you).`,
+              );
+            }
+            for (const name of diff.removedFromDevDependencies) {
+              console.error(
+                `Remove "${name}" from devDependencies — this plugin bundles SDK subpaths, so the SDK must be only in dependencies: npm lets the devDependencies entry win and managed installs skip it (\`room-cli plugin types\` does it for you).`,
               );
             }
             for (const shim of diff.shimmedTypePins) {
@@ -1324,12 +1406,17 @@ function registerPluginAuthoringSubcommands(
           }
           if (updated.pin) {
             console.log(
-              `${target.packageName}: ${updated.pin.from ?? "(not declared)"} → ${updated.pin.to} in devDependencies.`,
+              `${target.packageName}: ${updated.pin.from ?? "(not declared)"} → ${updated.pin.to} in ${updated.sdkField}.`,
             );
           }
           if (updated.movedFromDependencies) {
             console.log(
               `Moved ${target.packageName} from dependencies to devDependencies.`,
+            );
+          }
+          for (const name of updated.removedFromDevDependencies) {
+            console.log(
+              `Removed ${name} from devDependencies; the SDK stays in dependencies.`,
             );
           }
           for (const shim of updated.shimmedTypePins) {
@@ -1436,29 +1523,7 @@ function registerPluginAuthoringSubcommands(
     )
     .action(
       action(async (dirArg: string | undefined) => {
-        const rootDir = resolve(process.cwd(), dirArg ?? ".");
-        const version = resolveRoomCliVersion();
-        const manifest = await readManifestFile(rootDir);
-        const section = manifestSection(manifest);
-        const hasApp = typeof section?.app === "string";
-        const hasHost = typeof section?.host === "string";
-        if (typeof section?.server === "string") {
-          await syncTypesIfVendored(rootDir, hasApp);
-        }
-        const tc = await loadBuildToolchain();
-        const serverOut = await buildPluginServer(rootDir, version, tc);
-        const outputs = [serverOut.jsPath, serverOut.mapPath, serverOut.metaPath];
-        if (hasApp) {
-          const appOut = await buildPluginApp(rootDir, version, tc);
-          outputs.push(appOut.jsPath, appOut.cssPath, appOut.metaPath);
-        }
-        if (hasHost) {
-          const hostOut = await buildPluginHost(rootDir, version, tc);
-          outputs.push(hostOut.jsPath, hostOut.mapPath, hostOut.metaPath);
-        }
-        for (const outPath of outputs) {
-          console.log(relative(process.cwd(), outPath));
-        }
+        await buildPluginDist(resolve(process.cwd(), dirArg ?? "."));
       }),
     );
 

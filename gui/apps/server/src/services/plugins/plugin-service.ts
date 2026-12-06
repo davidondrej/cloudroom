@@ -1082,6 +1082,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
             sourceKind: row.sourceKind,
             provenance: row.provenance,
             catalogMarketplaceName: row.catalogMarketplaceName,
+            npmRegistry: row.sourceNpmRegistry,
             labels: catalogData.publisherLabels,
             officialBuiltin: isOfficialBuiltinPlugin(row),
           }),
