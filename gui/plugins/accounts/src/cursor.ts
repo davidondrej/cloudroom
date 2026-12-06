@@ -1,7 +1,6 @@
 import { execFile } from "node:child_process";
-import fs from "node:fs/promises";
 import { promisify } from "node:util";
-import { cursorAuthFile } from "@cloudroom/process-utils";
+import { cursorAuthFile, readCursorAuth } from "@cloudroom/process-utils";
 import { z } from "zod";
 import type { UsageWindow } from "./contract.js";
 import { SignInAgainError } from "./tokens.js";
@@ -142,16 +141,11 @@ export async function cursorUsage(apiKey: string): Promise<UsageWindow[]> {
 
 /** Whether this computer's Cursor CLI holds a local login, plus its email when Cursor answers. */
 export async function localCursorStatus(): Promise<{ signedIn: boolean; email: string | null }> {
-  const file = cursorAuthFile();
-  const token = file
-    ? await fs
-        .readFile(file, "utf8")
-        .then(
-          (text) =>
-            z.object({ accessToken: z.string() }).parse(JSON.parse(text))
-              .accessToken,
-        )
-        .catch(() => null)
+  // Linux and Windows: auth.json, or the OS secret store its marker points to (#3304, #3498).
+  const token = cursorAuthFile()
+    ? await readCursorAuth().then((saved) =>
+        typeof saved?.accessToken === "string" ? saved.accessToken : null,
+      )
     : process.platform === "darwin"
       ? await promisify(execFile)(
           "/usr/bin/security",

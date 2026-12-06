@@ -89,6 +89,8 @@ export interface AcpDialect {
   // output. When model discovery finds no list, the picker names that model instead of "Agent default".
   defaultModelArgs?(launchArgs: readonly string[]): string[] | undefined;
   defaultModelName?(stdout: string): string | undefined;
+  // What the picker says when listing its models runs out of time, e.g. how to keep its daemon running.
+  modelListTimeoutError?: string;
   emptyTurnError?: string;
   toolIdentity?(event: AcpToolCallUpdateEvent): AcpToolIdentity | undefined;
   classifyToolCall?(
@@ -734,6 +736,9 @@ export const HERMES_ACP_DIALECT: AcpDialect = {
       ? trimmed
       : undefined;
   },
+  // `hermes acp` starts Hermes's gateway when it isn't running, and a gateway it started stops once idle (#3605).
+  modelListTimeoutError:
+    "Hermes's gateway may still be starting. Retry in a moment, or run `hermes gateway install` to keep it running.",
   isBusySession: (message) =>
     /Session is busy|Gateway draining:\s*update_paused/i.test(message),
   startError: hermesStartError,

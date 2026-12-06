@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import type { CloudroomUncensoredStatus } from "@cloudroom/sdk";
 import { getSettingsRoutePath } from "@/lib/route-paths";
@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@cloudroom/shared-ui/dialog";
+import { Icon } from "@cloudroom/shared-ui/icon";
 import { sdk } from "@/lib/sdk";
 
 export type UncensoredGateState =
@@ -58,6 +59,7 @@ export function UncensoredGateDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastKind, setLastKind] = useState(gate?.kind);
+  const pendingBillingRef = useRef(false);
 
   if (gate?.kind !== lastKind) {
     setLastKind(gate?.kind);
@@ -66,6 +68,23 @@ export function UncensoredGateDialog({
     setBusy(false);
     setError(null);
   }
+
+  useEffect(() => {
+    if (gate?.kind !== "ineligible") {
+      pendingBillingRef.current = false;
+      return;
+    }
+    const onFocus = () => {
+      if (!pendingBillingRef.current) return;
+      pendingBillingRef.current = false;
+      void checkUncensoredGate(true).then((next) => {
+        if (next === "ready") onConfirmed();
+        else onGateChange(next);
+      });
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [gate?.kind, onConfirmed, onGateChange]);
 
   const handleRefresh = async () => {
     setBusy(true);
@@ -95,85 +114,116 @@ export function UncensoredGateDialog({
 
   return (
     <Dialog open={gate !== null} onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-[420px]">
         {gate?.kind === "confirm" ? (
           <>
-            <DialogHeader>
-              <DialogTitle>Enable Uncensored</DialogTitle>
-              <DialogDescription>
-                Unrestricted coding and research models on private zero-data-retention hosts.
-                Billed at 1,850 Cloud Credits per $1 of model usage.
+            <DialogHeader className="gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-destructive/15 text-destructive-text">
+                  <Icon name="AlertTriangle" className="size-4" aria-hidden />
+                </div>
+                <DialogTitle>Uncensored models</DialogTitle>
+              </div>
+              <DialogDescription className="sr-only">
+                No guardrails or content filters. You are responsible for every prompt and output.
               </DialogDescription>
+              <div className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs leading-relaxed text-destructive-text">
+                ⚠️ No guardrails or content filters. You are responsible for every prompt and output.
+              </div>
             </DialogHeader>
-            <div className="flex flex-col gap-3 py-1 text-sm">
-              <label className="flex cursor-pointer items-start gap-2.5 leading-snug">
+            <div className="flex flex-col gap-2 py-0.5 text-sm">
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-md bg-surface-recessed px-3 py-2.5">
                 <Checkbox
                   checked={over18}
                   onCheckedChange={(v) => setOver18(v === true)}
-                  className="mt-0.5"
                 />
-                <span>I confirm I am at least 18 years old.</span>
+                <span>I am 18 or older.</span>
               </label>
-              <label className="flex cursor-pointer items-start gap-2.5 leading-snug">
+              <label className="flex cursor-pointer items-center gap-2.5 rounded-md bg-surface-recessed px-3 py-2.5">
                 <Checkbox
                   checked={lawful}
                   onCheckedChange={(v) => setLawful(v === true)}
-                  className="mt-0.5"
                 />
                 <span>
-                  I will use Uncensored only for lawful coding, research, and authorized security
-                  testing (zero tolerance for CSAM), under Cloudroom&apos;s{" "}
+                  Lawful use only (
                   <a
                     href="https://www.cloudroom.dev/terms"
                     target="_blank"
                     rel="noreferrer"
                     className="underline underline-offset-2"
                   >
-                    Terms of Service
+                    Terms
                   </a>
-                  .
+                  ).
                 </span>
               </label>
               {error ? <p className="text-xs text-destructive-text">{error}</p> : null}
             </div>
-            <DialogFooter>
-              <Button type="button" variant="ghost" onClick={onClose} disabled={busy}>
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                onClick={() => void handleAccept()}
-                disabled={!over18 || !lawful || busy}
-              >
-                {busy ? "Enabling..." : "Continue"}
-              </Button>
+            <DialogFooter className="sm:items-center sm:justify-between">
+              <span className="text-xs text-muted-foreground">1,850 credits / $1</span>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="ghost" onClick={onClose} disabled={busy}>
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  onClick={() => void handleAccept()}
+                  disabled={!over18 || !lawful || busy}
+                >
+                  {busy ? "Enabling..." : "I understand, enable"}
+                </Button>
+              </div>
             </DialogFooter>
           </>
         ) : gate?.kind === "ineligible" ? (
           <>
-            <DialogHeader>
-              <DialogTitle>Paid plan or $10+ Cloud Credits required</DialogTitle>
-              <DialogDescription>
-                Uncensored is available on any paid Cloudroom plan, or on Free after purchasing at
-                least $10 in Cloud Credits (1,850 credits per $1 of model usage).
-              </DialogDescription>
+            <DialogHeader className="gap-1.5">
+              <div className="flex items-center gap-2.5">
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-surface-recessed text-foreground">
+                  <Icon name="Lock" className="size-4" aria-hidden />
+                </div>
+                <DialogTitle>Unlock Uncensored</DialogTitle>
+              </div>
+              <DialogDescription>Requires either of the following:</DialogDescription>
             </DialogHeader>
+            <div className="flex flex-col gap-2 py-0.5 text-sm">
+              <div className="flex items-center gap-2.5 rounded-md bg-surface-recessed px-3 py-2.5">
+                <Icon name="Zap" className="size-4 shrink-0 text-primary-text" aria-hidden />
+                <span className="font-medium text-foreground">Any paid Cloudroom plan</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 rounded-md bg-surface-recessed px-3 py-2.5">
+                <div className="flex items-center gap-2.5">
+                  <Icon name="CreditCard" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="text-foreground">$10+ in Cloud Credits</span>
+                </div>
+                <span className="text-xs text-muted-foreground">Free plan</span>
+              </div>
+            </div>
             <DialogFooter>
-              <Button
-                type="button"
-                variant="ghost"
-                onClick={() => void handleRefresh()}
-                disabled={busy}
-              >
-                {busy ? "Checking..." : "I upgraded"}
+              <Button type="button" variant="outline" asChild>
+                <a
+                  href="https://www.cloudroom.dev/billing?buy=10000"
+                  target="_blank"
+                  rel="noreferrer"
+                  onClick={() => {
+                    pendingBillingRef.current = true;
+                  }}
+                >
+                  Add credits
+                </a>
               </Button>
               <Button type="button" asChild>
                 <a
                   href="https://www.cloudroom.dev/billing"
                   target="_blank"
                   rel="noreferrer"
+                  onClick={() => {
+                    pendingBillingRef.current = true;
+                  }}
                 >
-                  Open Billing
+                  Upgrade plan
+                  <Icon name="ArrowUpRight" className="size-3.5" aria-hidden />
                 </a>
               </Button>
             </DialogFooter>

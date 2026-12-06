@@ -1,5 +1,5 @@
 //! `room-cli director` in Cloud threads (ADR 20261130-213144): passes the Director's CLI commands
-//! (`learn`, `scan-propose`, `lessons`, `status`) to the website along with its active session so
+//! (`learn`, `scan-data`, `scan-propose`, `lessons`, `status`) to the website along with its active session so
 //! learning counts stay once-per-turn and restricted to the Director's own Cloud thread.
 use super::{
     Manager,
@@ -18,6 +18,8 @@ use std::{
     io::{self, Write},
     sync::Arc,
 };
+
+pub const SKILL: &str = include_str!("director-scan/SKILL.md");
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

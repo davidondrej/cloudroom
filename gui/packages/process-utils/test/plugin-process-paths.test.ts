@@ -184,3 +184,39 @@ it("lists the data folder's secret files, including ones found by scanning", asy
   expect(privateDataPaths(undefined)).toEqual([]);
   expect(privateDataPaths("  ")).toEqual([]);
 });
+
+it("denies config.json, env.json, and Antigravity OAuth token storage (#3722)", async () => {
+  const dataDir = await makeRoot(tmpdir());
+  const emptyPaths = privateDataPaths(dataDir);
+  const expectedFixed = [
+    "config.json",
+    "env.json",
+    join("plugins", "accounts", "antigravity"),
+    join("plugins", "accounts", "antigravity-local-backup.json"),
+    join("plugins", "accounts", "antigravity-mac-cloud"),
+  ].map((name) => join(dataDir, name));
+
+  expect(emptyPaths).toEqual(expect.arrayContaining(expectedFixed));
+
+  // In-flight Antigravity Cloud sign-in temp folder beside fixed paths.
+  const tempCloudDir = join(
+    dataDir,
+    "plugins",
+    "accounts",
+    "antigravity-mac-cloud-pending-1",
+  );
+  await mkdir(tempCloudDir, { recursive: true });
+  await mkdir(
+    join(dataDir, "plugins", "accounts", "antigravity", "acct-1"),
+    { recursive: true },
+  );
+
+  const scannedPaths = privateDataPaths(dataDir);
+  expect(scannedPaths).toEqual(
+    expect.arrayContaining([...expectedFixed, tempCloudDir]),
+  );
+  expect(scannedPaths).not.toContain(
+    join(dataDir, "plugins", "accounts", "antigravity", "acct-1"),
+  );
+  expect(new Set(scannedPaths).size).toBe(scannedPaths.length);
+});

@@ -393,9 +393,19 @@ export type CloudAutomationRequest =
   | { action: "ack"; batches: string[] }
   // Stop loops at plan limits (ADR 0292): read the account's switch, or set it with `stop_at_limit`.
   | { action: "settings"; stop_at_limit?: boolean; fallback?: boolean }
+  // A Cloud loop run's `room-cli loop report` from its thread that Teleport to Local moved here (#3566); `next` is --next in ms.
+  | {
+      action: "report";
+      thread: string;
+      outcome: string;
+      confidence: string;
+      reason: string;
+      actions: string[];
+      next?: number;
+    }
   // Loop run records (ADR 0298): a Local loop run's `room-cli loop report`, saved with Cloud runs.
   | { action: "report"; local: string; run: string; thread: string; name: string; started_at: string; outcome: string; confidence: string; reason: string; actions: string[] };
-export type CloudAutomationResponse = { automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
+export type CloudAutomationResponse = { automations?: CloudAutomation[]; automation?: CloudAutomation; ok?: boolean; url?: string; batches?: CloudHookBatch[]; recheck_ms?: number; stop_at_limit?: boolean; fallback?: boolean; runs?: string[]; history?: CloudLoopRun[]; reported?: boolean; next_run_at?: string; reports?: { request: string; thread_id: string; outcome: string; reason: string | null }[]; averages?: { name: string; harness: string; runs: number; accounts: number; tokens: number }[] };
 /** Weighted tokens the listed threads used since `threadsSince`, and all of the provider's threads since `totalSince`. */
 export type TokenUsageRequest = { providerId: string; threadIds: string[]; threadsSince: number; totalSince: number };
 export type TokenUsageResponse = { total: number; threads: Record<string, number> };

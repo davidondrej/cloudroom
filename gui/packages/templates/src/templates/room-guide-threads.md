@@ -222,6 +222,8 @@ Inspecting:
   room-cli thread context [id]                   Show recorded context usage and available breakdown (--self, --json)
   room-cli thread show [id]                      Show thread details and pull request status
     --self                                 Target current thread
+    --request-id <id> --project <id>       Instead of a thread: what a spawn with this request ID made
+                                           (created, creating, deleted, or none), without spawning
     --work-status                          Include git working-tree status
     --git-diff                             Include git diff
     --no-pr                                Skip the GitHub pull request lookup
@@ -459,6 +461,7 @@ Lifecycle:
     --turn <requestId>                     Retry this turn request id specifically; fails when it is not the thread's failed turn
     --send-at <when>                       Dispatch at an ISO 8601 timestamp or a duration from now (30s, 10m, 2h, 7d)
     --reason <text>                        Why it is being retried, shown on the queued row
+    --fresh-session                        Run it in a new session that keeps the transcript but drops earlier tool output
 
   Retry re-submits the failed turn by reference: no duplicated user message in
   the timeline, and an attempt number that increments (2 is the first retry).
@@ -471,6 +474,11 @@ Lifecycle:
   (until the server restarts), as does retrying a thread that has not
   failed or a turn that already has a retry queued. Without --send-at the retry
   is attempted now, and may still queue behind a busy thread or a plugin.
+  --fresh-session recovers a Local Codex thread whose latest failure is a lost
+  session (`no rollout found for thread id`), like the app's "Start fresh with
+  the history": the new session gets the transcript, not earlier tool output.
+  The server refuses it for any other thread or failure. It runs now, so it
+  can't be combined with --send-at; its reason defaults to "Start fresh".
   Local threads only. On a Cloud thread, retry a rejected start with
   `room-cli cloud retry-start <id>`; otherwise check `thread show` and
   `thread output` first, and send a follow-up only if work is really unfinished.

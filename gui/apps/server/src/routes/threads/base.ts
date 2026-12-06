@@ -28,6 +28,7 @@ import {
   type ThreadIncludeOption,
   type ThreadChildSummaryResponse,
   type ThreadCountResponse,
+  type ThreadRequestLookupResponse,
   type ThreadRunningResponse,
   type ThreadSearchResponse,
   type ThreadWithIncludesResponse,
@@ -51,7 +52,10 @@ import { listRunningThreadsWithIntendedHosts } from "../../services/threads/disp
 import { dispatchThreadRenameCommand } from "../../services/threads/thread-commands.js";
 import { deleteThreadOnMac } from "../../services/threads/thread-lifecycle.js";
 import { listThreadWithDescendants } from "../../services/threads/thread-archive.js";
-import { createThreadOnce } from "../../services/threads/thread-create.js";
+import {
+  createThreadOnce,
+  findThreadByRequestId,
+} from "../../services/threads/thread-create.js";
 import { cancelThreadTitleRetry } from "../../services/threads/thread-metadata-inference.js";
 import { cancelTitleRecheck } from "../../services/threads/title-recheck.js";
 import { createThreadForkFromRequest } from "../../services/threads/thread-fork.js";
@@ -269,6 +273,24 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     return context.json(
       listRunningThreadsWithIntendedHosts(deps) satisfies ThreadRunningResponse,
     );
+  });
+
+  get(routes.byRequestId, (context, query) => {
+    requirePublicProject(deps.db, query.projectId);
+    const { state, thread } = findThreadByRequestId(
+      deps,
+      query.projectId,
+      query.requestId,
+    );
+    return context.json({
+      state,
+      threadId: thread?.id ?? null,
+      // A deleted thread is named, never shown, like GET /threads/:id.
+      thread:
+        thread && thread.deletedAt === null
+          ? toThreadResponseFromThread(deps, { thread })
+          : null,
+    } satisfies ThreadRequestLookupResponse);
   });
 
   get(routes.list, (context, query) => {

@@ -765,6 +765,32 @@ export async function createThreadOnce(
   return created;
 }
 
+/** What a spawn's request ID made in a project, read-only (#3556): where a retry finds its thread (a Local thread's
+ *  ID, a Cloud start's saved request ID), and whether a create with it still runs here. */
+export function findThreadByRequestId(
+  deps: Pick<ThreadCreateDeps, "db">,
+  projectId: string,
+  requestId: string,
+): {
+  state: "created" | "creating" | "deleted" | "none";
+  thread: Thread | null;
+} {
+  const cloud = deps.db
+    .select({ threadId: cloudroomThreads.threadId })
+    .from(cloudroomThreads)
+    .where(eq(cloudroomThreads.startRequestId, requestId))
+    .get();
+  const thread =
+    [
+      getThread(deps.db, requestThreadId(projectId, requestId)),
+      cloud ? getThread(deps.db, cloud.threadId) : null,
+    ].find((found) => found?.projectId === projectId) ?? null;
+  if (createsInFlight.has(`${projectId}:${requestId}`))
+    return { state: "creating", thread };
+  if (thread === null) return { state: "none", thread };
+  return { state: thread.deletedAt === null ? "created" : "deleted", thread };
+}
+
 export async function createThreadFromRequest(
   deps: ThreadCreateDeps,
   rawRequestInput: ThreadCreateServiceRequestInput,

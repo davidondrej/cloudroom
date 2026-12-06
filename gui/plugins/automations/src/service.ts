@@ -1110,10 +1110,37 @@ export function createAutomationService(args: {
           await currentTurnSentIds(bb, input.threadId),
         );
       const automation = run ? getAutomation(db, run.automationId) : null;
-      if (!run || !automation)
-        throw new Error(
-          "Nothing to report: no loop run is running in this thread, and it is not the thread of one finished loop run.",
-        );
+      if (!run || !automation) {
+        // A Cloud loop run's thread that Teleport to Local moved here (#3566): the website, which knows the move,
+        // saves its report and applies --next as from its Cloud agent. Any other thread still has nothing to report.
+        const moved =
+          bb.sdk.cloudroom && !(await signedOut(bb.sdk))
+            ? await bb.sdk.cloudroom
+                .automations({
+                  action: "report",
+                  thread: input.threadId,
+                  outcome: input.outcome,
+                  confidence: input.confidence,
+                  reason: input.reason,
+                  actions: input.actions,
+                  ...(input.nextMs !== undefined ? { next: input.nextMs } : {}),
+                })
+                .catch((error: unknown) => {
+                  if ((error as { status?: unknown } | null)?.status === 404)
+                    return null;
+                  throw error;
+                })
+            : null;
+        if (!moved?.reported)
+          throw new Error(
+            "Nothing to report: no loop run is running in this thread, and it is not the thread of one finished loop run.",
+          );
+        const nextRunAt = Date.parse(moved.next_run_at ?? "");
+        return {
+          reported: true,
+          ...(Number.isFinite(nextRunAt) ? { nextRunAt } : {}),
+        };
+      }
       if (!bb.sdk.cloudroom || (await signedOut(bb.sdk))) {
         throw new Error(
           "Loop reports need a Cloudroom sign-in; this run's local status is still recorded.",

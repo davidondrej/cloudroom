@@ -979,6 +979,11 @@ describe("private data deny profile", () => {
       ":workspace_roots": { ".": "write" },
       "/data/auth.json": "deny",
       "/data/cloudroom.json": "deny",
+      "/data/config.json": "deny",
+      "/data/env.json": "deny",
+      "/data/plugins/accounts/antigravity": "deny",
+      "/data/plugins/accounts/antigravity-local-backup.json": "deny",
+      "/data/plugins/accounts/antigravity-mac-cloud": "deny",
     });
   });
 

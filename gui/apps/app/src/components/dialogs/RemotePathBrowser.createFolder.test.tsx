@@ -246,6 +246,119 @@ describe("RemotePathBrowser new folder", () => {
     expect(await screen.findByText(/already exists/)).toBeTruthy();
     expect(onDirectoryChange).not.toHaveBeenCalledWith("/home/me/existing");
   });
+
+  it("validates folder names inline and clears the alert when editing", async () => {
+    directory.mockResolvedValue(listing("/home/me", ["existing"]));
+    const { wrapper: Wrapper } = createQueryClientTestHarness();
+
+    render(
+      <Wrapper>
+        <RemotePathBrowser
+          hostId="host_atum"
+          allowCreateFolder
+          onDirectoryChange={vi.fn()}
+        />
+      </Wrapper>,
+    );
+
+    await screen.findByText("existing");
+    fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+    const folderInput = screen.getByLabelText("New folder name");
+    expect(document.activeElement).toBe(folderInput);
+    fireEvent.change(folderInput, {
+      target: { value: "bad/name" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+
+    expect(screen.getByRole("alert").textContent).toContain("slashes");
+    expect(mkdir).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("New folder name"), {
+      target: { value: "good-name" },
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores Escape in the new-folder input while creation is pending", async () => {
+    let resolveMkdir: (value: { ok: true }) => void = () => {};
+    mkdir.mockReturnValue(
+      new Promise<{ ok: true }>((resolve) => {
+        resolveMkdir = resolve;
+      }),
+    );
+    directory.mockImplementation(async ({ path }) =>
+      path === "/home/me/repo"
+        ? listing("/home/me/repo", [])
+        : listing("/home/me", ["existing"]),
+    );
+    const { wrapper: Wrapper } = createQueryClientTestHarness();
+
+    render(
+      <Wrapper>
+        <RemotePathBrowser
+          hostId="host_atum"
+          allowCreateFolder
+          onDirectoryChange={vi.fn()}
+        />
+      </Wrapper>,
+    );
+
+    await screen.findByText("existing");
+    fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+    const input = screen.getByLabelText("New folder name");
+    fireEvent.change(input, { target: { value: "repo" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => expect(mkdir).toHaveBeenCalledOnce());
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(screen.getByLabelText("New folder name")).toBeTruthy();
+
+    resolveMkdir({ ok: true });
+    await screen.findByText("This folder is empty.");
+  });
+
+  it("supports inline path editing and does not re-fire onDirectoryChange on callback identity changes", async () => {
+    directory.mockImplementation(async ({ path }) =>
+      path === "/opt/repos"
+        ? listing("/opt/repos", ["app"])
+        : listing("/home/me", ["existing"]),
+    );
+    const calls: Array<string | null> = [];
+    const { wrapper: Wrapper } = createQueryClientTestHarness();
+
+    const { rerender } = render(
+      <Wrapper>
+        <RemotePathBrowser
+          hostId="host_atum"
+          allowCreateFolder={false}
+          onDirectoryChange={(dir) => calls.push(dir)}
+        />
+      </Wrapper>,
+    );
+
+    await screen.findByText("existing");
+    const countBeforeRerender = calls.length;
+
+    rerender(
+      <Wrapper>
+        <RemotePathBrowser
+          hostId="host_atum"
+          allowCreateFolder={false}
+          onDirectoryChange={(dir) => calls.push(dir)}
+        />
+      </Wrapper>,
+    );
+    expect(calls.length).toBe(countBeforeRerender);
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit path" }));
+    const pathInput = screen.getByLabelText("Project path");
+    expect(document.activeElement).toBe(pathInput);
+    fireEvent.change(pathInput, { target: { value: "/opt/repos/" } });
+    fireEvent.keyDown(pathInput, { key: "Enter" });
+
+    await screen.findByText("app");
+    expect(calls.at(-1)).toBe("/opt/repos");
+  });
 });
 
 describe("RemotePathBrowser entry list", () => {

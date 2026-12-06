@@ -33,8 +33,11 @@ import { isLoopbackHostname } from "./loopback.js";
 export const CALLER_TOKEN_HEADER = "x-cloudroom-caller";
 export const CALLER_PROOF_STATUS_HEADER = "x-cloudroom-caller-proof";
 export const CALLER_PROOF_REQUIRED_CODE = "caller_proof_required";
-export const CALLER_PROOF_REQUIRED_MESSAGE =
-  "Cloudroom refused this request because the caller could not prove it runs outside a sandbox. If a sandboxed agent sent it, run the command outside the sandbox (the user must approve it), or switch the thread to Full access.";
+const CALLER_PROOF_REFUSED =
+  "Cloudroom refused this request because the caller could not prove it runs outside a sandbox";
+const CALLER_PROOF_ADVICE =
+  "If a sandboxed agent sent it, run the command outside the sandbox (the user must approve it), or switch the thread to Full access.";
+export const CALLER_PROOF_REQUIRED_MESSAGE = `${CALLER_PROOF_REFUSED}. ${CALLER_PROOF_ADVICE}`;
 export const CALLER_PROOF_TIMED_OUT_MESSAGE =
   "Cloudroom's caller proof timed out while Cloudroom was busy or reconnecting, so this request was not run. Wait a moment and run it again; if it keeps happening in a sandboxed thread, the sandbox may be the cause.";
 export const CALLER_PROOF_DIRECTORY_NAME = "caller-proofs";
@@ -262,14 +265,39 @@ export function lsofListsCaller(peer: CallerPeer, listing: string): boolean {
   const ours = comparableAddress(localAddress);
   if (caller === null || ours === null) return false;
   return listing.split("\n").some((line) => {
-    const socket = /^n(.+):(\d+)->(.+):(\d+)$/u.exec(line);
-    return (
-      socket !== null &&
-      Number(socket[2]) === remotePort &&
-      Number(socket[4]) === localPort &&
-      comparableAddress(socket[1] ?? "") === caller &&
-      comparableAddress(socket[3] ?? "") === ours
-    );
+    if (!line.startsWith("n") || /[\r\u2028\u2029]/u.test(line)) return false;
+    const toColon = line.lastIndexOf(":");
+    const toPort = line.slice(toColon + 1);
+    if (!/^\d+$/u.test(toPort)) return false;
+    // The rightmost complete arrow wins, as it did with the greedy groups.
+    // Scanning backward keeps that behavior without regex backtracking.
+    let arrow = line.lastIndexOf("->");
+    while (arrow !== -1) {
+      let fromPortStart = arrow;
+      while (
+        fromPortStart > 0 &&
+        line.charCodeAt(fromPortStart - 1) >= 48 &&
+        line.charCodeAt(fromPortStart - 1) <= 57
+      ) {
+        fromPortStart--;
+      }
+      const fromColon = fromPortStart - 1;
+      if (
+        arrow + 2 < toColon &&
+        fromPortStart < arrow &&
+        fromColon > 1 &&
+        line[fromColon] === ":"
+      ) {
+        return (
+          Number(line.slice(fromPortStart, arrow)) === remotePort &&
+          Number(toPort) === localPort &&
+          comparableAddress(line.slice(1, fromColon)) === caller &&
+          comparableAddress(line.slice(arrow + 2, toColon)) === ours
+        );
+      }
+      arrow = line.lastIndexOf("->", arrow - 1);
+    }
+    return false;
   });
 }
 
@@ -663,10 +691,20 @@ export function isLocalCallerProofTarget(baseUrl: string): boolean {
   }
 }
 
-type ProofAttempt = { token: string } | { retry: string } | null;
+// `failed` names the step that failed, for the refusal's message (#3072).
+type ProofAttempt =
+  | { token: string }
+  | { retry: string }
+  | { failed: string }
+  | null;
+
+// A sandbox's answer to a write; a full disk is not one.
+const SANDBOX_WRITE_ERRORS = new Set(["EACCES", "EPERM", "EROFS"]);
 
 async function attemptProof(args: ProveLocalCallerArgs): Promise<ProofAttempt> {
-  if (!isLocalCallerProofTarget(args.baseUrl)) return null;
+  if (!isLocalCallerProofTarget(args.baseUrl)) {
+    return { failed: `${args.baseUrl} is not a loopback http address` };
+  }
   const fetchImpl = args.fetch ?? fetch;
   const post = (path: string, body: unknown) =>
     fetchImpl(new URL(path, args.baseUrl), {
@@ -678,16 +716,26 @@ async function attemptProof(args: ProveLocalCallerArgs): Promise<ProofAttempt> {
     });
   try {
     const startResponse = await post(args.proofPath, {});
-    if (!startResponse.ok) return null;
-    const started = parseStartedProof(await startResponse.json());
-    if (started === null || !(await isOwnedDirectory(started.directory))) {
-      return null;
+    const started = startResponse.ok
+      ? parseStartedProof(await startResponse.json())
+      : null;
+    if (started === null) {
+      return {
+        failed: `its proof request got no challenge (HTTP ${startResponse.status})`,
+      };
+    }
+    if (!(await isOwnedDirectory(started.directory))) {
+      return { failed: `it found no folder it owns at ${started.directory}` };
     }
     const filePath = join(started.directory, started.id);
     try {
       await writeFile(filePath, started.id, { flag: "wx", mode: 0o600 });
-    } catch {
-      return null;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
+      // The agent's own view of its access can be wrong; this write is not (#3072).
+      return {
+        failed: `it could not write in ${started.directory} (${code})${SANDBOX_WRITE_ERRORS.has(code) ? ", so it most likely runs in a sandbox, even if its thread shows Full access" : ""}`,
+      };
     }
     try {
       const finishResponse = await post(`${args.proofPath}/${started.id}`, {
@@ -725,6 +773,7 @@ const FIRST_PROOF_RETRY_DELAY_MS = 1_000;
 const FAILED_PROOF_RETRY_MS = 2_000;
 
 interface ProofResult {
+  failure?: string;
   timedOut?: boolean;
   token: string | null;
 }
@@ -753,6 +802,7 @@ async function proveWithRetries(
       ]),
     });
     if (attempt === null) return { token: null };
+    if ("failed" in attempt) return { failure: attempt.failed, token: null };
     if ("token" in attempt) {
       if (warned) console.warn("Cloudroom caller proof succeeded on retry");
       return { token: attempt.token };
@@ -769,7 +819,11 @@ async function proveWithRetries(
       const timedOut =
         attempt.retry === "timed out" ||
         deadline - Date.now() < Date.now() - startedAt;
-      return { timedOut, token: null };
+      return {
+        failure: `its proof file ${attempt.retry} on the last try`,
+        timedOut,
+        token: null,
+      };
     }
     await sleep(delay, undefined, { signal: stop }).catch(() => {});
     if (stop.aborted) return { token: null };
@@ -924,12 +978,9 @@ export function isCallerProofRequired(response: Response): boolean {
   );
 }
 
-function callerProofTimedOutResponse(): Response {
+function callerProofRefusal(message: string): Response {
   return new Response(
-    JSON.stringify({
-      code: CALLER_PROOF_REQUIRED_CODE,
-      message: CALLER_PROOF_TIMED_OUT_MESSAGE,
-    }),
+    JSON.stringify({ code: CALLER_PROOF_REQUIRED_CODE, message }),
     {
       headers: {
         "content-type": "application/json",
@@ -941,16 +992,29 @@ function callerProofTimedOutResponse(): Response {
 }
 
 // A refusal after this request's own proof timed out says Cloudroom was busy
-// or reconnecting, instead of the sandbox advice (#1285).
-async function explainTimedOutProof(
+// or reconnecting, instead of the sandbox advice (#1285). One whose proof
+// failed at a known step names it, so an agent learns its real access (#3072).
+async function explainFailedProof(
   proof: ProofResult | undefined,
   response: Response,
 ): Promise<Response> {
-  if (proof?.timedOut !== true || !isCallerProofRequired(response)) {
-    return response;
+  const message =
+    proof?.timedOut === true
+      ? CALLER_PROOF_TIMED_OUT_MESSAGE
+      : proof?.failure === undefined
+        ? null
+        : `${CALLER_PROOF_REFUSED}: ${proof.failure}. ${CALLER_PROOF_ADVICE}`;
+  if (message === null || !isCallerProofRequired(response)) return response;
+  // The server's own busy refusal of a read (#2435) stays: it says to retry.
+  if (message !== CALLER_PROOF_TIMED_OUT_MESSAGE) {
+    const said = (await response
+      .clone()
+      .json()
+      .catch(() => null)) as { message?: unknown } | null;
+    if (said?.message === CALLER_PROOF_TIMED_OUT_MESSAGE) return response;
   }
   await response.body?.cancel().catch(() => {});
-  return callerProofTimedOutResponse();
+  return callerProofRefusal(message);
 }
 
 export function createCallerProofFetch(fetchImpl: typeof fetch): typeof fetch {
@@ -982,7 +1046,7 @@ export function createCallerProofFetch(fetchImpl: typeof fetch): typeof fetch {
     // Sent without a token, it would only be refused, and a server too busy
     // to prove may never answer it, leaving the caller hanging (#1285).
     if (unsafe && proof?.timedOut === true) {
-      return callerProofTimedOutResponse();
+      return callerProofRefusal(CALLER_PROOF_TIMED_OUT_MESSAGE);
     }
     const response = await fetchImpl(
       input,
@@ -995,7 +1059,7 @@ export function createCallerProofFetch(fetchImpl: typeof fetch): typeof fetch {
       !isCallerProofRequired(response) ||
       !canReplay(input, init)
     ) {
-      return explainTimedOutProof(proof, response);
+      return explainFailedProof(proof, response);
     }
     const fresh = await provenProof(
       url.origin,
@@ -1007,7 +1071,7 @@ export function createCallerProofFetch(fetchImpl: typeof fetch): typeof fetch {
       throw error;
     });
     if (fresh.token === null || fresh.token === token) {
-      return explainTimedOutProof(fresh, response);
+      return explainFailedProof(fresh, response);
     }
     await response.body?.cancel().catch(() => {});
     return fetchImpl(input, withCallerToken(input, init, fresh.token));

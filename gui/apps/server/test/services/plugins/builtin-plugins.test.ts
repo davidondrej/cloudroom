@@ -181,6 +181,8 @@ function createService(args: {
   rootDir?: string;
   watchBuiltinPluginSources?: boolean;
   pluginHostArtifacts?: PluginHostArtifactRegistry;
+  restoreOnWindows?: boolean;
+  platform?: NodeJS.Platform;
 }): PluginService {
   return createPluginService({
     aiServices: createAiServiceRegistry(),
@@ -194,6 +196,7 @@ function createService(args: {
     logger,
     dataDir: args.dataDir,
     appVersion: "0.9.0",
+    ...(args.platform ? { platform: args.platform } : {}),
     bundledPlugins:
       args.includeBuiltin === false
         ? []
@@ -207,6 +210,7 @@ function createService(args: {
               ...(args.official === undefined
                 ? {}
                 : { official: args.official }),
+              ...(args.restoreOnWindows ? { restoreOnWindows: true } : {}),
             },
           ],
     watchBuiltinPluginSources: args.watchBuiltinPluginSources,
@@ -752,6 +756,39 @@ describe("builtin plugin reconciliation", () => {
 
     expect(service.list()).toEqual([]);
     expect(loadCount()).toBe(1);
+  });
+
+  it("restores a builtin that Windows once hid, only on Windows", async () => {
+    service = createService({ db, dataDir: join(workDir, "data") });
+    await service.start();
+    await expect(service.remove("builtin-fixture")).resolves.toBe(true);
+    await service.stop();
+
+    for (const platform of ["darwin", "linux"] as const) {
+      service = createService({
+        db,
+        dataDir: join(workDir, "data"),
+        restoreOnWindows: true,
+        platform,
+      });
+      await service.start();
+      expect(service.list()).toEqual([]);
+      await service.stop();
+    }
+
+    service = createService({
+      db,
+      dataDir: join(workDir, "data"),
+      restoreOnWindows: true,
+      platform: "win32",
+    });
+    await service.start();
+    expect(service.list()).toMatchObject([
+      { id: "builtin-fixture", enabled: true, status: "running" },
+    ]);
+    expect(
+      getInstalledPluginRegistration(db, "builtin-fixture")?.removedAt,
+    ).toBeNull();
   });
 
   it("refreshes the builtin row when the bundled package version changes", async () => {

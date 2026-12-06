@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as react from "react";
 import * as jsxRuntime from "react/jsx-runtime";
-import clsx from "clsx";
+import * as clsx from "@cloudroom/shared-ui/lib/clsx";
 import { cva, cx } from "@cloudroom/shared-ui/lib/cva";
 import * as radixAlertDialog from "@cloudroom/shared-ui/lib/alert-dialog-primitive";
+import * as radixTooltip from "@cloudroom/shared-ui/lib/tooltip-primitive";
 import * as sonner from "@cloudroom/shared-ui/lib/sonner";
 import * as tailwindMerge from "@cloudroom/shared-ui/lib/tailwind-merge";
 import * as vaul from "@cloudroom/shared-ui/lib/vaul";
@@ -185,10 +186,18 @@ describe("installPluginRuntime", () => {
       "tailwindMerge",
       "vaul",
     ]);
-    expect((runtime.clsx as { default: unknown }).default).toBe(clsx);
+    expect(runtime.clsx).toBe(clsx);
+    expect(Object.keys(runtime.clsx as Record<string, unknown>).sort()).toEqual(
+      ["clsx", "default"],
+    );
+    expect((runtime.clsx as { default: unknown }).default).toBe(clsx.clsx);
+    expect((runtime.clsx as { clsx: unknown }).clsx).toBe(clsx.clsx);
     expect(
       runtime.classVarianceAuthority as { cva: unknown; cx: unknown },
     ).toMatchObject({ cva, cx });
+    expect((runtime.classVarianceAuthority as { cx: unknown }).cx).toBe(
+      clsx.clsx,
+    );
     expect(runtime.radixAlertDialog).toBe(radixAlertDialog);
     expect(
       Object.keys(runtime.radixAlertDialog as Record<string, unknown>).sort(),
@@ -212,6 +221,24 @@ describe("installPluginRuntime", () => {
       "Title",
       "Trigger",
       "createAlertDialogScope",
+    ]);
+    expect(runtime.radixTooltip).toBe(radixTooltip);
+    expect(
+      Object.keys(runtime.radixTooltip as Record<string, unknown>).sort(),
+    ).toEqual([
+      "Arrow",
+      "Content",
+      "Portal",
+      "Provider",
+      "Root",
+      "Tooltip",
+      "TooltipArrow",
+      "TooltipContent",
+      "TooltipPortal",
+      "TooltipProvider",
+      "TooltipTrigger",
+      "Trigger",
+      "createTooltipScope",
     ]);
     expect(runtime.vaul).toBe(vaul);
     expect(Object.keys(runtime.vaul as Record<string, unknown>).sort()).toEqual(

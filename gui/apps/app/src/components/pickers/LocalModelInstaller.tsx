@@ -99,8 +99,12 @@ export function LocalModelInstaller({
 
   const startDownload = useMutation({
     mutationFn: (modelId: string) => sdk.cloudroom.downloadLocalModel({ modelId }),
-    onSuccess: () => {
+    onSuccess: (snapshot) => {
       handledCompletionRef.current = null;
+      queryClient.setQueryData(
+        ["cloudroom-local-models"],
+        (prev: typeof localQuery.data) => (prev ? { ...prev, download: snapshot } : prev),
+      );
       void queryClient.invalidateQueries({ queryKey: ["cloudroom-local-models"] });
     },
   });
@@ -131,6 +135,11 @@ export function LocalModelInstaller({
   );
   const engineLabel = ENGINE_LABELS[data?.preferredDownloadEngine ?? "llamacpp"] ?? "llama.cpp";
 
+  const errorMessage =
+    (download?.status === "error" ? download.error : null) ??
+    (startDownload.error instanceof Error ? startDownload.error.message : null) ??
+    (startEngine.error instanceof Error ? startEngine.error.message : null);
+
   return (
     <div className="flex min-h-40 flex-1 flex-col gap-2.5 px-2.5 py-2.5 text-xs text-muted-foreground">
       <div className="flex items-center justify-between gap-2 px-0.5">
@@ -155,6 +164,15 @@ export function LocalModelInstaller({
           </span>
         ) : null}
       </div>
+
+      {errorMessage && !activeDownload ? (
+        <div
+          role="alert"
+          className="rounded-lg bg-surface-recessed px-2.5 py-2 text-[11px] leading-snug text-warning-text break-words"
+        >
+          {errorMessage}
+        </div>
+      ) : null}
 
       {stoppedEngines.length > 0 && !activeDownload ? (
         <div className="flex items-center justify-between gap-2 rounded-lg bg-surface-recessed px-2.5 py-2">
@@ -245,12 +263,6 @@ export function LocalModelInstaller({
           ))}
         </div>
       )}
-
-      {download?.status === "error" && download.error ? (
-        <span role="alert" className="px-0.5 text-[11px] text-warning-text">
-          {download.error}
-        </span>
-      ) : null}
 
       {onSignIn && !onBack ? (
         <div className="mt-auto flex items-center justify-between border-t border-foreground/[0.07] pt-2 px-0.5">

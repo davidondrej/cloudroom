@@ -769,7 +769,7 @@ describe("setPluginSdkPin", () => {
     });
   });
 
-  it("still pins and checks host-emulated shims such as class-variance-authority, @radix-ui/react-alert-dialog, sonner, tailwind-merge, and vaul", async () => {
+  it("still pins and checks host-emulated shims such as class-variance-authority, clsx, @radix-ui/react-alert-dialog, @radix-ui/react-tooltip, sonner, tailwind-merge, and vaul", async () => {
     await writeFile(
       join(rootDir, "package.json"),
       `${JSON.stringify(
@@ -778,7 +778,9 @@ describe("setPluginSdkPin", () => {
           bb: { server: "./server.ts", app: "./app.tsx" },
           dependencies: {
             "class-variance-authority": "0.7.0",
+            clsx: "2.0.0",
             "@radix-ui/react-alert-dialog": "1.1.0",
+            "@radix-ui/react-tooltip": "1.2.0",
             sonner: "1.5.0",
             "tailwind-merge": "3.0.0",
             vaul: "1.0.0",
@@ -805,9 +807,21 @@ describe("setPluginSdkPin", () => {
       movedFromDependencies: true,
     });
     expect(check?.shimmedTypePins).toContainEqual({
+      name: "clsx",
+      from: "2.0.0",
+      to: "2.1.1",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
       name: "@radix-ui/react-alert-dialog",
       from: "1.1.0",
       to: "1.1.19",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "@radix-ui/react-tooltip",
+      from: "1.2.0",
+      to: "1.2.12",
       movedFromDependencies: true,
     });
     expect(check?.shimmedTypePins).toContainEqual({
@@ -841,9 +855,21 @@ describe("setPluginSdkPin", () => {
       movedFromDependencies: true,
     });
     expect(applied?.shimmedTypePins).toContainEqual({
+      name: "clsx",
+      from: "2.0.0",
+      to: "2.1.1",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
       name: "@radix-ui/react-alert-dialog",
       from: "1.1.0",
       to: "1.1.19",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "@radix-ui/react-tooltip",
+      from: "1.2.0",
+      to: "1.2.12",
       movedFromDependencies: true,
     });
     expect(applied?.shimmedTypePins).toContainEqual({
@@ -871,11 +897,19 @@ describe("setPluginSdkPin", () => {
         "class-variance-authority"
       ],
     ).toBe("0.7.1");
+    expect((manifest.devDependencies as Record<string, string>).clsx).toBe(
+      "2.1.1",
+    );
     expect(
       (manifest.devDependencies as Record<string, string>)[
         "@radix-ui/react-alert-dialog"
       ],
     ).toBe("1.1.19");
+    expect(
+      (manifest.devDependencies as Record<string, string>)[
+        "@radix-ui/react-tooltip"
+      ],
+    ).toBe("1.2.12");
     expect((manifest.devDependencies as Record<string, string>).sonner).toBe(
       "1.7.4",
     );

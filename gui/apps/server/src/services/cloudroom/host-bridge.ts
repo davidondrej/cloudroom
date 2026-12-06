@@ -330,7 +330,7 @@ export class CloudHostBridge {
 
   buildSystemPrompt(threadId: string, projectId: string, vps: boolean, projectNote?: string, ownCore = false, db: DbQueryConnection = this.deps.db): string | undefined {
     return [
-      cloudroomSystemPrompt(this.deps.db, "cloud", { vps, ownCore }),
+      cloudroomSystemPrompt(this.deps.db, "cloud", { vps, ownCore, uncensored: getThread(db, threadId)?.providerId === "uncensored" }),
       cloudPluginInstructions(db, { threadId, projectId }),
       projectNote,
     ].filter(Boolean).join("\n\n") || undefined;

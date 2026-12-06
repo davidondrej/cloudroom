@@ -9,6 +9,7 @@ import {
   ThreadStorageFilePreviewTabContent,
   WorkspaceFilePreviewTabContent,
 } from "@/components/right-panel/shell/file-preview-tabs";
+import { RoomHttpError } from "@/lib/sdk";
 import type { FilePreview } from "@cloudroom/client-core";
 
 function markdownPreview(path: string, url = `/content/${path}`): FilePreview {
@@ -42,7 +43,18 @@ vi.mock("@/hooks/queries/environment-queries", () => ({
   }),
   useEnvironmentDiffFiles: vi.fn(),
   useEnvironmentFilePreview: (_environmentId: string, path: string) =>
-    previewQuery(path),
+    path.startsWith("linked/")
+      ? {
+          ...previewQuery(path),
+          data: undefined,
+          error: new RoomHttpError({
+            body: null,
+            code: "invalid_path",
+            message: `Path "/workspace/${path}" escapes read root`,
+            status: 400,
+          }),
+        }
+      : previewQuery(path),
 }));
 
 vi.mock("@/hooks/queries/project-queries", () => ({
@@ -98,6 +110,31 @@ describe("secondary-panel Markdown image routing", () => {
       "/api/v1/threads/thr_preview/worktree/files/docs/images/chart.png",
     );
     expect(imageSrc("escape")).toBe("../../outside.png");
+  });
+
+  it("reads a Local checkout symlink escaping the root as a host file, but never a Git ref", () => {
+    const linked = (source: "working-tree" | "head") =>
+      render(
+        <WorkspaceFilePreviewTabContent
+          activePath="linked/readme.md"
+          environmentId="env_preview"
+          hostFallbackPath="/workspace/linked/readme.md"
+          isPanelOpen
+          lineRange={null}
+          source={{ kind: source }}
+          statusLabel={null}
+          threadId="thr_preview"
+        />,
+      );
+
+    linked("working-tree");
+    expect(imageSrc("relative")).toBe(
+      "/api/v1/threads/thr_preview/host-files/content?path=%2Fworkspace%2Flinked%2Fimages%2Fchart.png",
+    );
+    cleanup();
+    linked("head");
+    expect(screen.queryByRole("img", { name: "relative" })).toBeNull();
+    expect(screen.getByText(/escapes read root/)).toBeTruthy();
   });
 
   it("routes project images through the selected project source", () => {

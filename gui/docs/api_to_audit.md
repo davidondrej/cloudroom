@@ -2814,6 +2814,19 @@ unchanged. Hosts without it ignore both and return full rows (#3254).
 1. Confirm the body list stays complete when an item kind gains a large field.
 2. Decide whether `diffStats` belongs on stored file changes or only here.
 
+## `bb.sdk.threads.experimental_findByRequestId`
+
+**What it does.** `GET /threads/by-request-id?projectId&requestId` says what a
+spawn's request ID made in a project, without spawning: `created` (with the
+thread), `creating` (a create with it still runs), `deleted` (`threadId` only),
+or `none`. It reads a Local spawn's derived thread ID and a Cloud start's saved
+request ID. Backs `room-cli thread show --request-id` (#3556).
+
+**Audit before stabilizing.**
+
+1. A Cloud thread switched to another agent before it started gets a new start
+   ID, so its first request ID answers `none`; decide whether to keep it.
+
 ## `TimelineOutputPreview.experimental_fullOutputAvailability` (`@get-bb/plugin-sdk`)
 
 **What it does.** Distinguishes why a timeline row contains a preview instead

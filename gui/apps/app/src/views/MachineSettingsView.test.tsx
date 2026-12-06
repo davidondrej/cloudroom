@@ -15,7 +15,7 @@ import type {
   ProviderCliStatus,
   ProviderCliStatusResponse,
 } from "@cloudroom/host-daemon-contract";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
@@ -295,9 +295,7 @@ describe("MachineSettingsView", () => {
 
     renderView();
 
-    expect(
-      await screen.findByRole("button", { name: "Update" }),
-    ).toBeDefined();
+    expect(await screen.findByRole("button", { name: "Update" })).toBeDefined();
   });
 
   it("writes the selected limit to the owner-only route", async () => {
@@ -324,9 +322,7 @@ describe("MachineSettingsView", () => {
 
     renderView();
 
-    fireEvent.click(
-      await screen.findByRole("radio", { name: /Manual/u }),
-    );
+    fireEvent.click(await screen.findByRole("radio", { name: /Manual/u }));
 
     await waitFor(() => {
       expect(requests).toHaveLength(1);
@@ -433,5 +429,51 @@ describe("MachineSettingsView", () => {
     expect(
       await screen.findByText("Machine is no longer paired."),
     ).toBeDefined();
+  });
+
+  it("resets open rename dialog state when navigating to a different machine", async () => {
+    const secondHost = host({ id: "host_other", name: "other-vm" });
+    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
+    vi.mocked(sdk.hosts.list).mockResolvedValue([host(), secondHost]);
+    stubSupportingFetches();
+
+    function Switcher() {
+      const navigate = useNavigate();
+      return (
+        <button
+          type="button"
+          onClick={() => navigate("/settings/machines/host_other")}
+        >
+          Switch host
+        </button>
+      );
+    }
+
+    const { wrapper } = createQueryClientTestHarness();
+    render(
+      <MemoryRouter initialEntries={[`/settings/machines/${HOST_ID}`]}>
+        <Switcher />
+        <Routes>
+          <Route
+            path="/settings/machines/:hostId"
+            element={<MachineSettingsView />}
+          />
+        </Routes>
+      </MemoryRouter>,
+      { wrapper },
+    );
+
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "dev-vm actions" }),
+      { button: 0 },
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+    expect(await screen.findByLabelText("Machine name")).toBeDefined();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Switch host", hidden: true }),
+    );
+    await screen.findByRole("heading", { name: /other-vm/u });
+    expect(screen.queryByLabelText("Machine name")).toBeNull();
   });
 });

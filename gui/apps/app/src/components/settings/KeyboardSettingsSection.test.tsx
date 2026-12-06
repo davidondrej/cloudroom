@@ -136,7 +136,7 @@ const testState = vi.hoisted(() => {
       vi.fn<
         (
           overrides: AppKeybindingOverrides,
-          options: { onError(): void },
+          options: { onSuccess?(): void; onError(): void },
         ) => void
       >(),
   };
@@ -164,7 +164,8 @@ vi.mock("@/hooks/mutations/settings-mutations", () => ({
 }));
 
 vi.mock("@cloudroom/shared-ui/button", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@cloudroom/shared-ui/button")>();
+  const actual =
+    await importOriginal<typeof import("@cloudroom/shared-ui/button")>();
   return {
     ...actual,
     Button: (props: ComponentProps<typeof actual.Button>) => {
@@ -189,6 +190,7 @@ vi.mock("@/lib/room-desktop", () => ({
 
 afterEach(() => {
   removePluginSlotRegistrations("test-shortcuts");
+  removePluginSlotRegistrations("unrelated-plugin");
   cleanup();
   vi.clearAllMocks();
   vi.restoreAllMocks();
@@ -521,5 +523,250 @@ describe("KeyboardSettingsSection", () => {
     expect(within(defaults).getByText("1")).toBeDefined();
     expect(within(defaults).queryByText("Web")).toBeNull();
     expect(within(defaults).queryByText("Desktop")).toBeNull();
+  });
+
+  it("omits empty plugin group, clears conflict banner on reset, and ignores idle recorder blur", () => {
+    render(<KeyboardSettingsSection />);
+    expect(
+      screen.queryByRole("heading", { name: "Plugin commands" }),
+    ).toBeNull();
+
+    const newThreadRecorder = screen.getByRole("button", {
+      name: "Record shortcut for New thread, current shortcut Ctrl + Shift + O",
+    });
+    const jumpRecorder = screen.getByRole("button", {
+      name: "Record shortcut for Open thread 1, current shortcut Ctrl + Shift + 1",
+    });
+    fireEvent.click(newThreadRecorder);
+    fireEvent.blur(jumpRecorder);
+    expect(screen.getByText("Press keys")).toBeDefined();
+
+    fireEvent.keyDown(newThreadRecorder, {
+      key: "U",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    fireEvent.click(jumpRecorder);
+    fireEvent.keyDown(jumpRecorder, {
+      key: "U",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(screen.getByRole("alert").textContent).toContain("New thread");
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset all" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("skips rerendering unaffected rows while editing a shortcut", () => {
+    render(<KeyboardSettingsSection />);
+    const newThreadRecorder = screen.getByRole("button", {
+      name: "Record shortcut for New thread, current shortcut Ctrl + Shift + O",
+    });
+    fireEvent.click(newThreadRecorder);
+    testState.recorderButtonCalls.clear();
+    fireEvent.keyDown(newThreadRecorder, {
+      key: "U",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(
+      testState.recorderButtonCalls.get(
+        "Record shortcut for Search threads, current shortcut Ctrl + K",
+      ),
+    ).toBeUndefined();
+    expect(
+      [...testState.recorderButtonCalls.keys()].every((label) =>
+        label.startsWith("Record shortcut for New thread,"),
+      ),
+    ).toBe(true);
+  });
+
+  it("does not revive a local draft after a cross-window reset and re-prompts on new conflicts", () => {
+    const { rerender } = render(<KeyboardSettingsSection />);
+    const newThreadRecorder = screen.getByRole("button", {
+      name: "Record shortcut for New thread, current shortcut Ctrl + Shift + O",
+    });
+    fireEvent.click(newThreadRecorder);
+    fireEvent.keyDown(newThreadRecorder, {
+      key: "U",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    const assigned = testState.mutate.mock.lastCall?.[0];
+    if (!assigned) throw new Error("Expected shortcut mutation");
+
+    testState.keybindingOverrides = structuredClone(assigned);
+    rerender(<KeyboardSettingsSection />);
+
+    // Another window resets all overrides back to [].
+    testState.keybindingOverrides = [];
+    rerender(<KeyboardSettingsSection />);
+    expect(
+      screen.getByRole("button", {
+        name: "Record shortcut for New thread, current shortcut Ctrl + Shift + O",
+      }),
+    ).toBeDefined();
+
+    // Open a conflict prompt naming only New thread, then another window adds Archive thread on the same key.
+    testState.keybindingOverrides = structuredClone(assigned);
+    rerender(<KeyboardSettingsSection />);
+    const jumpRecorder = screen.getByRole("button", {
+      name: "Record shortcut for Open thread 1, current shortcut Ctrl + Shift + 1",
+    });
+    fireEvent.click(jumpRecorder);
+    fireEvent.keyDown(jumpRecorder, {
+      key: "U",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(screen.getByRole("alert").textContent).toContain("New thread");
+    expect(screen.getByRole("alert").textContent).not.toContain(
+      "Archive thread",
+    );
+
+    const mutateCallsBeforeReplace = testState.mutate.mock.calls.length;
+    testState.keybindingOverrides = [
+      ...structuredClone(assigned),
+      {
+        command: "thread.archive",
+        shortcut: {
+          key: "u",
+          mod: true,
+          meta: false,
+          control: false,
+          alt: false,
+          shift: true,
+        },
+      },
+    ];
+    rerender(<KeyboardSettingsSection />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Replace binding" }));
+    expect(testState.mutate.mock.calls.length).toBe(mutateCallsBeforeReplace);
+    expect(screen.getByRole("alert").textContent).toContain("Archive thread");
+
+    fireEvent.click(screen.getByRole("button", { name: "Replace binding" }));
+    expect(testState.mutate.mock.lastCall?.[0]).toEqual(
+      expect.arrayContaining([
+        { command: "thread.new", shortcut: null },
+        { command: "thread.archive", shortcut: null },
+        {
+          command: "thread.jump.1",
+          shortcut: expect.objectContaining({ key: "u" }),
+        },
+      ]),
+    );
+  });
+
+  it("clears draft on save success before a same-key remote reset and dismisses conflicts when a plugin unloads", () => {
+    setPluginSlotRegistrations(
+      "test-shortcuts",
+      collectPluginAppRegistrations({
+        __bbPluginApp: true,
+        setup(app) {
+          app.commands.register({
+            id: "open",
+            title: "Open plugin issue",
+            run() {},
+          });
+        },
+      }),
+    );
+    const { rerender } = render(<KeyboardSettingsSection />);
+
+    // Save succeeds while serverOverrides stays [] (simulating save + remote reset before next render).
+    const newThreadRecorder = screen.getByRole("button", {
+      name: "Record shortcut for New thread, current shortcut Ctrl + Shift + O",
+    });
+    fireEvent.click(newThreadRecorder);
+    fireEvent.keyDown(newThreadRecorder, {
+      key: "U",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    const onSuccess = testState.mutate.mock.lastCall?.[1].onSuccess;
+    if (onSuccess === undefined) throw new Error("Expected onSuccess handler");
+    act(() => onSuccess());
+
+    // Next unrelated edit must not write back the reset New thread binding.
+    const renameRecorder = screen.getByRole("button", {
+      name: "Record shortcut for Rename thread, current shortcut unassigned",
+    });
+    fireEvent.click(renameRecorder);
+    fireEvent.keyDown(renameRecorder, {
+      key: "R",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(testState.mutate.mock.lastCall?.[0]).toEqual([
+      {
+        command: "thread.rename",
+        shortcut: expect.objectContaining({ key: "r", mod: true, shift: true }),
+      },
+    ]);
+
+    // Registering an unrelated plugin must not cancel a built-in conflict prompt.
+    fireEvent.click(renameRecorder);
+    fireEvent.keyDown(renameRecorder, {
+      key: "O",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(screen.getByRole("alert").textContent).toContain("New thread");
+    act(() => {
+      setPluginSlotRegistrations(
+        "unrelated-plugin",
+        collectPluginAppRegistrations({
+          __bbPluginApp: true,
+          setup(app) {
+            app.commands.register({
+              id: "ping",
+              title: "Unrelated ping",
+              run() {},
+            });
+          },
+        }),
+      );
+    });
+    rerender(<KeyboardSettingsSection />);
+    expect(screen.getByRole("alert").textContent).toContain("New thread");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // Open a conflict prompt for a plugin command, then disable and reload the plugin; prompt must stay dismissed.
+    const pluginRecorder = screen.getByRole("button", {
+      name: "Record shortcut for Open plugin issue, current shortcut unassigned",
+    });
+    fireEvent.click(pluginRecorder);
+    fireEvent.keyDown(pluginRecorder, {
+      key: "O",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(screen.getByRole("alert").textContent).toContain("New thread");
+
+    act(() => {
+      removePluginSlotRegistrations("test-shortcuts");
+    });
+    rerender(<KeyboardSettingsSection />);
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    act(() => {
+      setPluginSlotRegistrations(
+        "test-shortcuts",
+        collectPluginAppRegistrations({
+          __bbPluginApp: true,
+          setup(app) {
+            app.commands.register({
+              id: "open",
+              title: "Open plugin issue",
+              run() {},
+            });
+          },
+        }),
+      );
+    });
+    rerender(<KeyboardSettingsSection />);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

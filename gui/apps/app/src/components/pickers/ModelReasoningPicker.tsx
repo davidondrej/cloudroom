@@ -457,7 +457,7 @@ export function ModelReasoningPicker({
     !switching &&
     hasSelectedModel &&
     !modelIsLoading &&
-    reasoningOptions.length > 0;
+    reasoningOptions.length > 1;
   if (open && effectiveDisabled) {
     setOpen(false);
   }

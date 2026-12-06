@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import { fetchWithAppSurface } from "./app-surface";
 import { getRoomDesktopInfo } from "./room-desktop";
 
@@ -8,6 +8,9 @@ type PerfMetric =
   | "new_thread_open"
   | "ui_freeze"
   | "ui_health"
+  | "sidebar_reveal"
+  | "sidebar_window_churn"
+  | "sidebar_scroll_jank"
   | "panel_toggle_noop"
   | "top_right_window_drag";
 
@@ -27,6 +30,9 @@ interface PerfEntry {
   uptimeMin?: number;
   freezeCount?: number;
   maxFreezeMs?: number;
+  forcedStyleMs?: number;
+  jankMs?: number;
+  pluginCss?: number;
 }
 
 interface PendingThreadOpen {
@@ -56,6 +62,10 @@ const INPUT_TO_OPEN_WINDOW_MS = 2_000;
 // Past React's 5 s transition limit; an older click (a focused pane that never mounted) is stale.
 const NAVIGATION_TO_OPEN_MAX_MS = 10_000;
 const PANEL_OPEN_CHECK_MS = 500;
+const SIDEBAR_REVEAL_SLOW_MS = 50;
+const SIDEBAR_WINDOW_CHURN_COOLDOWN_MS = 1_000;
+const SIDEBAR_SCROLL_JANK_FRAME_MS = 50;
+const SIDEBAR_SCROLL_SETTLE_MS = 250;
 
 const queue: PerfEntry[] = [];
 const slowSpans: SlowSpan[] = [];
@@ -64,6 +74,7 @@ const wsBucketSec = new Int32Array(WS_WINDOW_SECONDS).fill(-999);
 const uiState = { panes: 1, kept: 0, panel: "none" };
 let getQueryCount: (() => number) | null = null;
 let lastInputAt: number | null = null;
+let lastSidebarChurnAt = -SIDEBAR_WINDOW_CHURN_COOLDOWN_MS;
 let hasOpenedThread = false;
 let lastOpenedThreadId: string | null = null;
 let threadNavigation: { startedAt: number; threadId: string } | null = null;
@@ -72,6 +83,7 @@ let healthWsMsgs = 0;
 let healthFreezeCount = 0;
 let healthFreezeMsSum = 0;
 let healthMaxFreezeMs = 0;
+let healthJankMs = 0;
 
 export function setPerfUiState(next: Partial<typeof uiState>): void {
   if (next.panes !== undefined) uiState.panes = next.panes;
@@ -169,10 +181,12 @@ function recordHealth(): void {
   const freezeCount = healthFreezeCount;
   const freezeMsSum = healthFreezeMsSum;
   const maxFreezeMs = Math.round(healthMaxFreezeMs);
+  const jankMs = Math.round(healthJankMs);
   healthWsMsgs = 0;
   healthFreezeCount = 0;
   healthFreezeMsSum = 0;
   healthMaxFreezeMs = 0;
+  healthJankMs = 0;
   if (
     typeof document !== "undefined" &&
     document.visibilityState !== "visible" &&
@@ -180,11 +194,20 @@ function recordHealth(): void {
   ) {
     return;
   }
+  if (freezeCount > 0) {
+    getRoomDesktopInfo()?.reportRendererFreezes?.(freezeCount);
+  }
+  const pluginCss =
+    typeof document !== "undefined"
+      ? document.head.querySelectorAll("link[data-room-plugin-css]").length
+      : undefined;
   recordPerf({
     metric: "ui_health",
     ms: freezeMsSum,
     freezeCount,
     maxFreezeMs,
+    jankMs,
+    ...(pluginCss !== undefined ? { pluginCss } : {}),
     ...readPerfSnapshot({ includeDom: true, wsMsgs }),
   });
 }
@@ -264,6 +287,7 @@ function afterNextPaint(callback: () => void): void {
 // Long animation frame entries (Chromium 123+). Not in TypeScript's DOM lib yet.
 interface FrameScript {
   duration: number;
+  forcedStyleAndLayoutDuration?: number;
   invoker: string;
   sourceCharPosition: number;
   sourceFunctionName: string;
@@ -306,18 +330,29 @@ function describeFreeze(entry: PerformanceEntry): string {
         : "";
       return `${lastPathPart(s.invoker)}${where} ${Math.round(s.duration)}ms`;
     });
-  const layoutMs =
+  const styleLayoutMs =
     frame.styleAndLayoutStart > 0
       ? frame.startTime + frame.duration - frame.styleAndLayoutStart
       : 0;
   return [
     ...scripts,
     ...(spans ? [spans] : []),
-    `layout ${Math.round(layoutMs)}ms`,
+    `style+layout ${Math.round(styleLayoutMs)}ms`,
     route,
   ]
     .join(" | ")
     .slice(0, DETAIL_MAX_LEN);
+}
+
+function forcedStyleMsOf(entry: PerformanceEntry): number | undefined {
+  if (!("scripts" in entry)) return undefined;
+  let total = 0;
+  for (const s of (entry as LongFrame).scripts) {
+    if (typeof s.forcedStyleAndLayoutDuration === "number") {
+      total += s.forcedStyleAndLayoutDuration;
+    }
+  }
+  return Math.round(total);
 }
 
 // Prefer long animation frames: they name the script behind a freeze. Fall back to long tasks (Safari has neither).
@@ -331,16 +366,19 @@ function watchFreezes(): void {
   if (type === null) return;
   new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
+      healthJankMs += entry.duration;
       if (entry.duration < UI_FREEZE_THRESHOLD_MS) continue;
       healthFreezeCount += 1;
       healthFreezeMsSum += entry.duration;
       if (entry.duration > healthMaxFreezeMs) {
         healthMaxFreezeMs = entry.duration;
       }
+      const forcedStyleMs = forcedStyleMsOf(entry);
       recordPerf({
         metric: "ui_freeze",
         ms: entry.duration,
         detail: describeFreeze(entry),
+        ...(forcedStyleMs !== undefined ? { forcedStyleMs } : {}),
         ...readPerfSnapshot(),
       });
     }
@@ -468,4 +506,146 @@ export function useNewThreadOpenTiming(active: boolean): void {
       });
     });
   }, [active]);
+}
+
+export function recordSidebarReveal(args: {
+  threadId: string;
+  ms: number;
+  hitPlaceholder: boolean;
+  blankNeighbors: number;
+  frames: number;
+}): void {
+  if (
+    !args.hitPlaceholder &&
+    args.blankNeighbors === 0 &&
+    args.ms < SIDEBAR_REVEAL_SLOW_MS
+  ) {
+    return;
+  }
+  recordPerf({
+    metric: "sidebar_reveal",
+    ms: args.ms,
+    threadId: args.threadId,
+    detail: `placeholder=${args.hitPlaceholder ? 1 : 0} blank=${args.blankNeighbors} frames=${args.frames}`,
+  });
+}
+
+export function recordSidebarWindowChurn(args: {
+  ms: number;
+  mounted: number;
+  unmounted: number;
+  realized: number;
+  total: number;
+}): void {
+  if (args.ms < SLOW_SPAN_MS || args.ms > 60_000) return;
+  const now = performance.now();
+  if (now - lastSidebarChurnAt < SIDEBAR_WINDOW_CHURN_COOLDOWN_MS) return;
+  lastSidebarChurnAt = now;
+  recordPerf({
+    metric: "sidebar_window_churn",
+    ms: args.ms,
+    detail: `mounted=${args.mounted} unmounted=${args.unmounted} realized=${args.realized}/${args.total}`,
+  });
+}
+
+export function countVisibleSidebarBlanks(scroller: HTMLElement): number {
+  const placeholders = scroller.querySelectorAll<HTMLElement>(
+    "[data-sidebar-windowed-nav]",
+  );
+  if (placeholders.length === 0) return 0;
+  const viewport = scroller.getBoundingClientRect();
+  if (viewport.height <= 0) return 0;
+  let blanks = 0;
+  for (const el of placeholders) {
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0 && rect.bottom > viewport.top && rect.top < viewport.bottom) {
+      blanks += 1;
+    }
+  }
+  return blanks;
+}
+
+export function useSidebarScrollJankMonitor(
+  sidebarRef: RefObject<HTMLElement | null>,
+  disabled: boolean,
+): void {
+  useEffect(() => {
+    const root = sidebarRef.current;
+    if (!root || disabled) return;
+    let rafId: number | null = null;
+    let settleTimer: number | null = null;
+    let activeScroller: HTMLElement | null = null;
+    let startScrollTop = 0;
+    let lastFrameAt = 0;
+    let maxFrameMs = 0;
+    let frames = 0;
+    let dropped = 0;
+
+    const finishGesture = () => {
+      settleTimer = null;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      const scroller = activeScroller;
+      activeScroller = null;
+      if (!scroller) return;
+      const blanks = countVisibleSidebarBlanks(scroller);
+      const isJanky =
+        maxFrameMs > SIDEBAR_SCROLL_JANK_FRAME_MS && maxFrameMs <= 60_000;
+      if (!isJanky && blanks === 0) return;
+      const distPx = Math.round(Math.abs(scroller.scrollTop - startScrollTop));
+      recordPerf({
+        metric: "sidebar_scroll_jank",
+        ms: maxFrameMs <= 60_000 ? maxFrameMs : 0,
+        detail: `frames=${frames} dropped=${dropped} distPx=${distPx} blanks=${blanks}`,
+      });
+    };
+
+    const tick = (now: number) => {
+      if (!document.hidden && lastFrameAt > 0) {
+        const delta = now - lastFrameAt;
+        if (delta > 0) {
+          frames += 1;
+          if (delta > maxFrameMs) maxFrameMs = delta;
+          if (delta > SIDEBAR_SCROLL_JANK_FRAME_MS) dropped += 1;
+        }
+      }
+      lastFrameAt = document.hidden ? 0 : now;
+      if (settleTimer !== null) {
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        rafId = null;
+      }
+    };
+
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      if (
+        !(target instanceof HTMLElement) ||
+        target.dataset.sidebar !== "content"
+      ) {
+        return;
+      }
+      if (settleTimer === null) {
+        activeScroller = target;
+        startScrollTop = target.scrollTop;
+        lastFrameAt = performance.now();
+        maxFrameMs = 0;
+        frames = 0;
+        dropped = 0;
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        window.clearTimeout(settleTimer);
+      }
+      settleTimer = window.setTimeout(finishGesture, SIDEBAR_SCROLL_SETTLE_MS);
+    };
+
+    root.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    return () => {
+      root.removeEventListener("scroll", onScroll, { capture: true });
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [disabled, sidebarRef]);
 }

@@ -15,19 +15,24 @@ export const AGY_NO_AUTO_UPDATE = {
   AGY_CLI_DISABLE_AUTO_UPDATE: "true",
 } as const;
 
+// agy starts the user's MCP servers and leaves them running when it exits, so agy gets a session of its own and the
+// finally ends that whole group (#3564). execFile's timeout and the bridge's stop send SIGTERM: it only sets `stop`,
+// so it can't interrupt starting agy, and the finally still runs.
 const STATUSLINE_PTY_SCRIPT = `
-import json, os, pty, select, subprocess, sys, time
-cmd, out_file, cwd = sys.argv[1], sys.argv[2], sys.argv[3]
+import json, os, pty, select, signal, subprocess, sys, time
+cmd, out_file, cwd, quota_wait = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
 settings = json.dumps({"statusLine": {"type": "command", "command": f"cat > {json.dumps(out_file)}"}})
 master, slave = pty.openpty()
 env = dict(os.environ)
-p = subprocess.Popen([cmd, "--settings", settings], stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env, close_fds=True)
+stop = []
+signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+p = subprocess.Popen([cmd, "--settings", settings], stdin=slave, stdout=slave, stderr=slave, cwd=cwd, env=env, close_fds=True, start_new_session=True)
 os.close(slave)
 data = None
 email_seen_at = None
 deadline = time.time() + 10.0
 try:
-    while time.time() < deadline:
+    while not stop and time.time() < deadline:
         r, _, _ = select.select([master], [], [], 0.2)
         if r:
             try:
@@ -43,32 +48,42 @@ try:
                         break
                     if email_seen_at is None:
                         email_seen_at = time.time()
-                    elif time.time() - email_seen_at >= 2.0:
+                    elif time.time() - email_seen_at >= quota_wait:
                         break
             except Exception:
                 pass
         if p.poll() is not None:
             break
 finally:
-    p.terminate()
-    try:
-        p.wait(timeout=2)
-    except Exception:
-        p.kill()
+    # Until the group is empty: SIGTERM, then SIGKILL after 2 s. A group's ID stays reserved while any member lives.
+    for sig, grace in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 1.0)):
+        end = time.time() + grace
+        try:
+            os.killpg(p.pid, sig)
+            while time.time() < end:
+                p.poll()
+                time.sleep(0.05)
+                os.killpg(p.pid, 0)
+        except OSError:
+            break
     try:
         os.close(master)
     except OSError:
         pass
+if stop:
+    sys.exit(143)
 if data is not None:
     print(json.dumps(data))
 `.trim();
 
 /** Runs `agy` briefly in a PTY with a session-only `statusLine` hook to read email and live quota buckets without
  *  spending tokens. `env` picks the login: the Accounts plugin passes an added account's HOME (docs/scopes/
- *  multiple-subscriptions.md, 35). Null when agy printed nothing, such as when it is signed out. */
+ *  multiple-subscriptions.md, 35). Null when agy printed nothing, such as when it is signed out. Once agy printed the
+ *  email, the read waits `quotaWaitMs` more for the quota, never past its 10 s deadline. */
 export async function readAntigravityStatus(
   command: string,
   env: NodeJS.ProcessEnv = process.env,
+  quotaWaitMs = 2_000,
 ): Promise<unknown> {
   if (process.platform === "win32") return null;
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cloudroom-agy-usage-"));
@@ -76,7 +91,14 @@ export async function readAntigravityStatus(
   try {
     const { stdout } = await execFileAsync(
       "python3",
-      ["-c", STATUSLINE_PTY_SCRIPT, command, outFile, dir],
+      [
+        "-c",
+        STATUSLINE_PTY_SCRIPT,
+        command,
+        outFile,
+        dir,
+        String(quotaWaitMs / 1_000),
+      ],
       {
         timeout: TIMEOUT_MS + 4_000,
         env: { ...env, ...AGY_NO_AUTO_UPDATE },

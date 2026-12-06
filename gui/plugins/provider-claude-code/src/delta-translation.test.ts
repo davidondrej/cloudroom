@@ -591,6 +591,83 @@ describe("claude turn and checkpoint lifecycle", () => {
       ),
     ).toEqual([]);
   });
+
+  function failTurnWithFollowUp(threadId: string) {
+    const harness = createClaudeDeltaHarness();
+    const context = { threadId };
+    const assistant = (text: string, parentToolCallId?: string) =>
+      harness.translate(
+        {
+          type: "assistant",
+          message: {
+            id: text,
+            role: "assistant",
+            content: [{ type: "text", text }],
+          },
+          session_id: "claude-session-1",
+        },
+        { ...context, ...(parentToolCallId ? { parentToolCallId } : {}) },
+      );
+    harness.acceptInput("creq_23456789ca", threadId);
+    assistant("Working");
+    harness.acceptInput("creq_23456789cb", threadId);
+    expect(
+      harness.translate(
+        {
+          type: "result",
+          subtype: "success",
+          is_error: true,
+          api_error_status: 400,
+          result: "API Error: 400 [cyber] request blocked",
+          usage: {},
+          modelUsage: {},
+          session_id: "claude-session-1",
+        },
+        context,
+      ),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "turn/completed",
+        scope: turnScope(TURN_1),
+        status: "failed",
+      }),
+    );
+    return { harness, assistant };
+  }
+
+  it("opens the turn Claude runs for a follow-up sent before a failed result (#3518)", () => {
+    const { harness, assistant } = failTurnWithFollowUp("bb-thread-follow-up");
+    expect(assistant("Late subagent output", "toolu_subagent")).toEqual([]);
+    expect(assistant("On it")).toContainEqual(
+      expect.objectContaining({
+        type: "turn/started",
+        scope: turnScope(TURN_2),
+      }),
+    );
+    expect(
+      harness.translate(
+        {
+          type: "result",
+          subtype: "success",
+          result: "",
+          session_id: "claude-session-1",
+        },
+        { threadId: "bb-thread-follow-up" },
+      ),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "turn/completed",
+        scope: turnScope(TURN_2),
+        status: "completed",
+      }),
+    );
+  });
+
+  it("drops a follow-up Claude held past a failed result once the user stops (#3518)", () => {
+    const { harness, assistant } = failTurnWithFollowUp("bb-thread-stopped");
+    harness.translator.buildSessionSettlementDeltas("bb-thread-stopped", true);
+    expect(assistant("On it")).toEqual([]);
+  });
 });
 
 describe("claude synthetic no-response handling", () => {

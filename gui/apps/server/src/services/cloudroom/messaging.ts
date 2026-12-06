@@ -20,7 +20,7 @@ import type { CloudAccountAuth } from "./account-auth.js";
 import { authRequiredMessages, CloudroomError } from "./client.js";
 import type { CloudChildren } from "./children.js";
 import { appRequestId } from "./cloud-threads.js";
-import { appendStartProgress, isCloudProvider, projectFollowUp, projectInitialPrompt, retractStillQueuedPrompts, type StartStep } from "./events.js";
+import { appendStartProgress, isCloudProvider, isPi, projectFollowUp, projectInitialPrompt, retractStillQueuedPrompts, type StartStep } from "./events.js";
 import type { CloudLifecycle } from "./lifecycle.js";
 import { localProjectNote, workspaceId, workspaceName } from "./project-copy.js";
 import {
@@ -123,7 +123,7 @@ export class CloudMessaging {
     if (capabilities && !cloudOffersTier(profile ?? undefined, request.serviceTier, request.model)) throw new ApiError(400, "cloudroom_unsupported", "Cloud does not offer this speed for the model");
     const payload = promptPayload(request.input, request.providerId, capabilities?.attachments === false ? false : profile?.attachments ?? true, cloudPromptLimit(capabilities));
     const model = request.model;
-    const piDefault = request.providerId === "pi" && !request.reasoningLevel;
+    const piDefault = isPi(request.providerId) && !request.reasoningLevel;
     // A model whose own row takes no effort, such as Claude's Haiku, starts without one; others keep medium (#1059).
     const reasoning = request.reasoningLevel ?? (takesNoEffort(capabilities, request.providerId, model) ? "none" : defaultReasoningLevel(undefined));
     if (!model) throw new ApiError(400, "model_required", "Select a Codex model");

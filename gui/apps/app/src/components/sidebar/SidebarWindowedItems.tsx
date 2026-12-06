@@ -19,9 +19,26 @@ import {
   SIDEBAR_WINDOWED_NAV_ATTRIBUTE,
   type SidebarWindowedNavigationEntry,
 } from "./sidebarThreadShortcuts";
+import { recordSidebarWindowChurn } from "@/lib/perf";
 
-const WINDOW_VIEWPORT_MARGIN_PX = 240;
+const WINDOW_VIEWPORT_MARGIN_PX = 720;
+const WINDOW_UNMOUNT_MARGIN_PX = 1_440;
 const DEFAULT_ROW_HEIGHT_PX = 30;
+export const SELECTED_NEIGHBORHOOD_RADIUS = 15;
+
+export function addItemKeyRange(
+  keys: Set<string>,
+  itemKeys: readonly string[],
+  startIndex: number,
+  endIndexExclusive: number,
+): void {
+  const from = Math.max(0, startIndex);
+  const to = Math.min(itemKeys.length, endIndexExclusive);
+  for (let index = from; index < to; index += 1) {
+    const key = itemKeys[index];
+    if (key) keys.add(key);
+  }
+}
 
 interface MeasuredItemHeight {
   height: number;
@@ -63,9 +80,10 @@ export function SidebarWindowedItems({
   const wrapperRefCallbacksRef = useRef(
     new Map<string, (node: HTMLDivElement | null) => void>(),
   );
-  const observerRef = useRef<IntersectionObserver | null>(null);
-  const alwaysMountedKeysRef = useRef(alwaysMountedKeys);
-  alwaysMountedKeysRef.current = alwaysMountedKeys;
+  const enterObserverRef = useRef<IntersectionObserver | null>(null);
+  const leaveObserverRef = useRef<IntersectionObserver | null>(null);
+  const prevRealizedRef = useRef(realizedKeys);
+  const enterStartedAtRef = useRef<number | null>(null);
   const estimateRowsRef = useRef(estimateRows);
   estimateRowsRef.current = estimateRows;
   const rowsByKeyRef = useRef(new Map<string, number>());
@@ -94,12 +112,14 @@ export function SidebarWindowedItems({
         const previous = wrapperByKeyRef.current.get(key);
         if (previous && previous !== node) {
           keyByWrapperRef.current.delete(previous);
-          observerRef.current?.unobserve(previous);
+          enterObserverRef.current?.unobserve(previous);
+          leaveObserverRef.current?.unobserve(previous);
         }
         if (node) {
           wrapperByKeyRef.current.set(key, node);
           keyByWrapperRef.current.set(node, key);
-          observerRef.current?.observe(node);
+          enterObserverRef.current?.observe(node);
+          leaveObserverRef.current?.observe(node);
         } else {
           wrapperByKeyRef.current.delete(key);
         }
@@ -191,6 +211,7 @@ export function SidebarWindowedItems({
       next.size !== realizedKeys.size ||
       ![...next].every((key) => realizedKeys.has(key))
     ) {
+      enterStartedAtRef.current = null;
       setRealizedKeys(next);
     }
     // oxlint-disable-next-line react/exhaustive-deps
@@ -205,48 +226,92 @@ export function SidebarWindowedItems({
       return;
     }
 
-    const observer = new IntersectionObserver(
+    const enterObserver = new IntersectionObserver(
       (entries) => {
-        startTransition(() =>
-          setRealizedKeys((previous) => {
-            let next: Set<string> | null = null;
-            for (const entry of entries) {
-              const key = keyByWrapperRef.current.get(entry.target);
-              if (key === undefined) {
-                continue;
-              }
-              if (entry.isIntersecting) {
-                if (!previous.has(key) && !next?.has(key)) {
-                  next ??= new Set(previous);
-                  next.add(key);
-                }
-              } else if (
-                (next?.has(key) ?? previous.has(key)) &&
-                !alwaysMountedKeysRef.current.has(key)
-              ) {
-                recordMeasuredHeight(key, entry.boundingClientRect.height);
-                next ??= new Set(previous);
-                next.delete(key);
-              }
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        enterStartedAtRef.current = performance.now();
+        setRealizedKeys((previous) => {
+          let next: Set<string> | null = null;
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const key = keyByWrapperRef.current.get(entry.target);
+            if (key === undefined || previous.has(key) || next?.has(key)) {
+              continue;
             }
-            return next ?? previous;
-          }),
-        );
+            next ??= new Set(previous);
+            next.add(key);
+          }
+          return next ?? previous;
+        });
       },
       {
         root: scrollElement,
         rootMargin: `${WINDOW_VIEWPORT_MARGIN_PX}px 0px`,
       },
     );
-    observerRef.current = observer;
+    const leaveObserver = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => !entry.isIntersecting)) return;
+        startTransition(() => {
+          setRealizedKeys((previous) => {
+            let next: Set<string> | null = null;
+            for (const entry of entries) {
+              if (entry.isIntersecting) continue;
+              const key = keyByWrapperRef.current.get(entry.target);
+              if (key === undefined || !(next?.has(key) ?? previous.has(key))) {
+                continue;
+              }
+              recordMeasuredHeight(key, entry.boundingClientRect.height);
+              next ??= new Set(previous);
+              next.delete(key);
+            }
+            return next ?? previous;
+          });
+        });
+      },
+      {
+        root: scrollElement,
+        rootMargin: `${WINDOW_UNMOUNT_MARGIN_PX}px 0px`,
+      },
+    );
+    enterObserverRef.current = enterObserver;
+    leaveObserverRef.current = leaveObserver;
     for (const element of wrapperByKeyRef.current.values()) {
-      observer.observe(element);
+      enterObserver.observe(element);
+      leaveObserver.observe(element);
     }
     return () => {
-      observerRef.current = null;
-      observer.disconnect();
+      enterStartedAtRef.current = null;
+      enterObserverRef.current = null;
+      leaveObserverRef.current = null;
+      enterObserver.disconnect();
+      leaveObserver.disconnect();
     };
   }, [windowingEnabled, resolveScrollElement, recordMeasuredHeight]);
+
+  useLayoutEffect(() => {
+    const prev = prevRealizedRef.current;
+    prevRealizedRef.current = realizedKeys;
+    const startedAt = enterStartedAtRef.current;
+    enterStartedAtRef.current = null;
+    if (startedAt === null) return;
+    let mounted = 0;
+    let unmounted = 0;
+    for (const key of realizedKeys) {
+      if (!prev.has(key)) mounted += 1;
+    }
+    for (const key of prev) {
+      if (!realizedKeys.has(key)) unmounted += 1;
+    }
+    if (mounted === 0) return;
+    recordSidebarWindowChurn({
+      ms: performance.now() - startedAt,
+      mounted,
+      unmounted,
+      realized: realizedKeys.size,
+      total: itemKeys.length,
+    });
+  }, [itemKeys.length, realizedKeys]);
 
   return (
     <SidebarWindowedOrderContext.Provider value={order}>

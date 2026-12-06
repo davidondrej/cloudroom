@@ -238,6 +238,8 @@ import type {
   ThreadHostFileContentQuery,
   ThreadCountQuery,
   ThreadCountResponse,
+  ThreadRequestLookupQuery,
+  ThreadRequestLookupResponse,
   ThreadListQuery,
   ThreadListResponse,
   ThreadConversationOutlineResponse,
@@ -379,6 +381,7 @@ import {
   threadGetQuerySchema,
   threadHostFileContentQuerySchema,
   threadCountQuerySchema,
+  threadRequestLookupQuerySchema,
   threadListQuerySchema,
   threadOpenRequestSchema,
   threadGoalSetRequestSchema,
@@ -1187,6 +1190,15 @@ export const publicApiRoutes = {
       method: "get",
       request: noRequest(),
       response: jsonResponse<ThreadRunningResponse>(),
+    }),
+    /** Read-only: what a spawn's request ID made, so a lost spawn answer can be checked without spawning (#3556). */
+    byRequestId: defineRoute({
+      path: "/threads/by-request-id",
+      method: "get",
+      request: queryRequest<EmptyInput, ThreadRequestLookupQuery>(
+        threadRequestLookupQuerySchema,
+      ),
+      response: jsonResponse<ThreadRequestLookupResponse>(),
     }),
     search: defineRoute({
       path: "/threads/search",

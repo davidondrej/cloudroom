@@ -183,8 +183,7 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     expect(css.headers.get("content-type")).toContain("text/css");
     const cssText = await css.text();
     expect(cssText).toContain("line-clamp-2");
-    const scope =
-      ":where([data-room-plugin=appy],[data-room-plugin-root]:not([data-room-plugin]),[data-bb-plugin=appy],[data-bb-plugin-root]:not([data-bb-plugin]))";
+    const scope = ":where([data-room-plugin=appy])";
     expect(cssText).toContain(`${scope} .line-clamp-2`);
     expect(cssText).toContain(`${scope}.line-clamp-2`);
     expect(cssText).not.toMatch(/@layer utilities\{\./);

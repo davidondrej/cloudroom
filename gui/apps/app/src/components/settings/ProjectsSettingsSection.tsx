@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router";
-import { arrayMove } from "@/lib/sortable";
 import type { Host } from "@cloudroom/domain";
 import type { ProjectWithThreadsResponse } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -11,11 +11,11 @@ import {
   ResourceOverflowMenu,
   ResourceRowDetailChevron,
 } from "@cloudroom/shared-ui/resource-list";
-import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
 import {
   ProjectDeleteDialog,
   type ProjectDeleteDialogTarget,
 } from "@/components/dialogs/ProjectDeleteDialog";
+import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
 import {
   ProjectRenameDialog,
   type ProjectRenameDialogTarget,
@@ -34,32 +34,33 @@ import {
 } from "@/hooks/mutations/project-mutations";
 import { selectHosts, useHosts } from "@/hooks/queries/host-queries";
 import { useHiddenProjects } from "@/hooks/queries/project-queries";
+import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useQuickCreateProject } from "@/hooks/useQuickCreateProject";
 import { getSettingsProjectRoutePath } from "@/lib/route-paths";
+import { arrayMove } from "@/lib/sortable";
 import {
   SortableSettingsRowList,
   useSortableSettingsRow,
 } from "./sortable-settings-rows";
 
-const PROJECTS_SECTION_DESCRIPTION =
-  "Repositories Cloudroom can work in. Drag to change the order projects appear in the sidebar.";
+export interface ProjectReorderRequest {
+  order: string[];
+  previousProjectId: string | null;
+  nextProjectId: string | null;
+}
 
 export function formatGitRemote(url: string): string {
-  const sshMatch = /^[^@]+@([^:]+):(.+?)(?:\.git)?$/.exec(url);
-  if (sshMatch) return `${sshMatch[1]}/${sshMatch[2]}`;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) {
+    const scp = /^[^@]+@([^:]+):(.+?)(?:\.git)?$/.exec(url);
+    if (scp) return `${scp[1]}/${scp[2]}`;
+  }
   try {
     const parsed = new URL(url);
     return `${parsed.host}${parsed.pathname.replace(/\.git$/, "")}`;
   } catch {
     return url;
   }
-}
-
-export interface ProjectReorderRequest {
-  order: string[];
-  previousProjectId: string | null;
-  nextProjectId: string | null;
 }
 
 export function buildProjectReorderRequest(
@@ -83,67 +84,123 @@ export function pluralize(count: number, singular: string): string {
   return `${count} ${count === 1 ? singular : `${singular}s`}`;
 }
 
-interface ProjectSummary {
-  configuredMachineCount: number;
-  onlineMachineCount: number;
-  totalMachineCount: number;
-}
+export function useProjectActionDialogs(onDeleted?: () => void) {
+  const updateProject = useUpdateProject();
+  const deleteProject = useDeleteProject();
+  const [renameTarget, setRenameTarget] =
+    useState<ProjectRenameDialogTarget | null>(null);
+  const [deleteTarget, setDeleteTarget] =
+    useState<ProjectDeleteDialogTarget | null>(null);
 
-function summarizeMachines(
-  project: ProjectWithThreadsResponse,
-  hostById: ReadonlyMap<string, Host>,
-): ProjectSummary {
-  let configuredMachineCount = 0;
-  let onlineMachineCount = 0;
-  for (const hostId of new Set(
-    project.sources.map((source) => source.hostId),
-  )) {
-    const host = hostById.get(hostId);
-    if (!host) continue;
-    configuredMachineCount += 1;
-    if (host.status === "connected") onlineMachineCount += 1;
-  }
   return {
-    configuredMachineCount,
-    onlineMachineCount,
-    totalMachineCount: hostById.size,
+    openRename(project: { id: string; name: string }) {
+      updateProject.reset();
+      setRenameTarget({ id: project.id, currentName: project.name });
+    },
+    openDelete(project: { id: string; name: string }) {
+      deleteProject.reset();
+      setDeleteTarget({ id: project.id, name: project.name });
+    },
+    dialogs: (
+      <>
+        <ProjectRenameDialog
+          target={renameTarget}
+          pending={updateProject.isPending}
+          onOpenChange={(open) => {
+            if (!open && !updateProject.isPending) setRenameTarget(null);
+          }}
+          onRename={(id, name) =>
+            updateProject.mutate(
+              { id, name },
+              { onSuccess: () => setRenameTarget(null) },
+            )
+          }
+        />
+        <ProjectDeleteDialog
+          target={deleteTarget}
+          pending={deleteProject.isPending}
+          onOpenChange={(open) => {
+            if (!open && !deleteProject.isPending) setDeleteTarget(null);
+          }}
+          onDelete={(id) =>
+            deleteProject.mutate(id, {
+              onSuccess: () => {
+                setDeleteTarget(null);
+                onDeleted?.();
+              },
+            })
+          }
+        />
+      </>
+    ),
   };
 }
 
-function machineLabel(summary: ProjectSummary): string {
-  if (summary.configuredMachineCount === 0) return "Not set up on any machine";
-  if (summary.totalMachineCount <= 1) return "1 machine";
-  return `${summary.configuredMachineCount} of ${summary.totalMachineCount} machines`;
+function summarizeCoverage(
+  project: ProjectWithThreadsResponse,
+  hostsById: ReadonlyMap<string, Host>,
+) {
+  let configured = 0;
+  let online = 0;
+  for (const hostId of new Set(project.sources.map((s) => s.hostId))) {
+    const host = hostsById.get(hostId);
+    if (!host) continue;
+    configured += 1;
+    if (host.status === "connected") online += 1;
+  }
+  const total = hostsById.size;
+  const label =
+    configured === 0
+      ? "Not set up on any machine"
+      : total <= 1
+        ? "1 machine"
+        : `${configured} of ${total} machines`;
+  return {
+    label,
+    needsSetup: configured === 0,
+    allOffline: configured > 0 && online === 0,
+  };
 }
 
-interface SortableProjectRowProps {
-  project: ProjectWithThreadsResponse;
-  summary: ProjectSummary;
-  dragDisabled: boolean;
-  onRename: () => void;
-  onDelete: () => void;
+function orderProjects(
+  serverProjects: readonly ProjectWithThreadsResponse[] | undefined,
+  order: readonly string[] | null,
+) {
+  if (!serverProjects || !order) return serverProjects;
+  const remaining = new Map(serverProjects.map((entry) => [entry.id, entry]));
+  const result: ProjectWithThreadsResponse[] = [];
+  for (const id of order) {
+    const match = remaining.get(id);
+    if (!match) continue;
+    result.push(match);
+    remaining.delete(id);
+  }
+  return [...result, ...remaining.values()];
 }
 
-function SortableProjectRow({
-  project,
-  summary,
+function ProjectRow({
   dragDisabled,
-  onRename,
+  hostsById,
   onDelete,
-}: SortableProjectRowProps) {
+  onRename,
+  project,
+}: {
+  dragDisabled: boolean;
+  hostsById: ReadonlyMap<string, Host>;
+  onDelete: () => void;
+  onRename: () => void;
+  project: ProjectWithThreadsResponse;
+}) {
   const { setNodeRef, style, isDragging, handle } = useSortableSettingsRow({
     id: project.id,
     disabled: dragDisabled,
     label: project.name,
   });
-  const detailPath = getSettingsProjectRoutePath(project.id);
-  const remoteLabel =
+  const coverage = summarizeCoverage(project, hostsById);
+  const remote =
     project.gitRemoteUrl === null
       ? null
       : formatGitRemote(project.gitRemoteUrl);
-  const needsSetup = summary.configuredMachineCount === 0;
-  const allOffline =
-    summary.configuredMachineCount > 0 && summary.onlineMachineCount === 0;
 
   return (
     <SettingsRow
@@ -160,7 +217,7 @@ function SortableProjectRow({
         className="group -mx-2 flex min-w-0 flex-1 items-start gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-state-hover focus-within:bg-state-hover"
       >
         <Link
-          to={detailPath}
+          to={getSettingsProjectRoutePath(project.id)}
           aria-label={`Open ${project.name} settings`}
           className="min-w-0 flex-1 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
@@ -173,20 +230,25 @@ function SortableProjectRow({
               <span className="min-w-0 truncate text-sm font-medium text-foreground">
                 {project.name}
               </span>
-              {needsSetup ? <SettingsBadge>needs setup</SettingsBadge> : null}
-              {allOffline ? <SettingsBadge>offline</SettingsBadge> : null}
+              {coverage.needsSetup ? (
+                <SettingsBadge>needs setup</SettingsBadge>
+              ) : null}
+              {coverage.allOffline ? (
+                <SettingsBadge>offline</SettingsBadge>
+              ) : null}
             </div>
             <div className="min-w-0 space-y-0.5 text-xs text-subtle-foreground/75">
-              {remoteLabel === null ? (
-                <div className="italic">No git remote</div>
-              ) : (
-                <div className="truncate">{remoteLabel}</div>
-              )}
+              <div className={remote === null ? "italic" : "truncate"}>
+                {remote ?? "No git remote"}
+              </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
                 <span
-                  className={cn("shrink-0", needsSetup && "text-warning-text")}
+                  className={cn(
+                    "shrink-0",
+                    coverage.needsSetup && "text-warning-text",
+                  )}
                 >
-                  {machineLabel(summary)}
+                  {coverage.label}
                 </span>
                 <span className="shrink-0">
                   {pluralize(project.threads.length, "thread")}
@@ -256,67 +318,80 @@ function HiddenProjectsSection() {
 }
 
 export function ProjectsSettingsSection() {
+  const queryClient = useQueryClient();
   const sidebarNavigationQuery = useSidebarNavigation();
   const hostsQuery = useHosts();
-  const updateProject = useUpdateProject();
-  const deleteProject = useDeleteProject();
   const reorderProject = useReorderProject();
   const quickCreateProject = useQuickCreateProject();
-  const [renameTarget, setRenameTarget] =
-    useState<ProjectRenameDialogTarget | null>(null);
-  const [deleteTarget, setDeleteTarget] =
-    useState<ProjectDeleteDialogTarget | null>(null);
-  const [optimisticOrder, setOptimisticOrder] = useState<string[] | null>(null);
+  const projectDialogs = useProjectActionDialogs();
+
+  const [optimisticOrder, setOptimisticOrder] = useState<{
+    baseIdsKey: string;
+    order: string[];
+    settled: boolean;
+  } | null>(null);
 
   const serverProjects = sidebarNavigationQuery.data?.projects;
-  useEffect(() => {
+  const serverIdsKey =
+    serverProjects?.map((entry) => entry.id).join("\0") ?? "";
+  const shouldClearOptimisticOrder =
+    optimisticOrder !== null &&
+    !reorderProject.isPending &&
+    (optimisticOrder.baseIdsKey !== serverIdsKey ||
+      (optimisticOrder.settled && !sidebarNavigationQuery.isFetching));
+  if (shouldClearOptimisticOrder) {
     setOptimisticOrder(null);
-  }, [serverProjects]);
-  const projects = useMemo(() => {
-    if (!serverProjects) return undefined;
-    if (!optimisticOrder) return serverProjects;
-    const byId = new Map(serverProjects.map((entry) => [entry.id, entry]));
-    const ordered = optimisticOrder.flatMap((id) => byId.get(id) ?? []);
-    const seen = new Set(optimisticOrder);
-    return [
-      ...ordered,
-      ...serverProjects.filter((entry) => !seen.has(entry.id)),
-    ];
-  }, [optimisticOrder, serverProjects]);
-  const projectIds = useMemo(
-    () => projects?.map((project) => project.id) ?? [],
-    [projects],
+  }
+  const projects = orderProjects(
+    serverProjects,
+    optimisticOrder !== null && !shouldClearOptimisticOrder
+      ? optimisticOrder.order
+      : null,
   );
-  const hosts = useMemo(
-    () => selectHosts(hostsQuery.data, "persistent"),
-    [hostsQuery.data],
+  const projectIds = projects?.map((project) => project.id) ?? [];
+  const hostsById = new Map<string, Host>(
+    selectHosts(hostsQuery.data, "persistent").map((host) => [host.id, host]),
   );
-  const hostById = useMemo(
-    () => new Map<string, Host>(hosts.map((host) => [host.id, host])),
-    [hosts],
-  );
-
   const dragDisabled = reorderProject.isPending || projectIds.length < 2;
 
-  const handleReorder = (activeId: string, overId: string): void => {
+  function handleReorder(activeId: string, overId: string) {
     const request = buildProjectReorderRequest(projectIds, activeId, overId);
     if (request === null) return;
-    setOptimisticOrder(request.order);
+    const nextOrder = {
+      baseIdsKey: serverIdsKey,
+      order: request.order,
+      settled: false,
+    };
+    setOptimisticOrder(nextOrder);
     reorderProject.mutate(
       {
         id: activeId,
         previousProjectId: request.previousProjectId,
         nextProjectId: request.nextProjectId,
       },
-      { onError: () => setOptimisticOrder(null) },
+      {
+        onSuccess: () => {
+          const isRefetching =
+            queryClient.getQueryState(sidebarNavigationQueryKey())
+              ?.fetchStatus === "fetching";
+          setOptimisticOrder((current) => {
+            if (current !== nextOrder) return current;
+            return isRefetching ? { ...current, settled: true } : null;
+          });
+        },
+        onError: () =>
+          setOptimisticOrder((current) =>
+            current === nextOrder ? null : current,
+          ),
+      },
     );
-  };
+  }
 
   return (
     <>
       <SettingsSection
         title="Projects"
-        description={PROJECTS_SECTION_DESCRIPTION}
+        description="Repositories Cloudroom can work in. Drag to change the order projects appear in the sidebar."
         action={
           <Button
             variant="outline"
@@ -349,22 +424,13 @@ export function ProjectsSettingsSection() {
             onReorder={handleReorder}
           >
             {projects.map((project) => (
-              <SortableProjectRow
+              <ProjectRow
                 key={project.id}
                 project={project}
-                summary={summarizeMachines(project, hostById)}
+                hostsById={hostsById}
                 dragDisabled={dragDisabled}
-                onRename={() => {
-                  updateProject.reset();
-                  setRenameTarget({
-                    id: project.id,
-                    currentName: project.name,
-                  });
-                }}
-                onDelete={() => {
-                  deleteProject.reset();
-                  setDeleteTarget({ id: project.id, name: project.name });
-                }}
+                onRename={() => projectDialogs.openRename(project)}
+                onDelete={() => projectDialogs.openDelete(project)}
               />
             ))}
           </SortableSettingsRowList>
@@ -384,32 +450,7 @@ export function ProjectsSettingsSection() {
         onSubmit={quickCreateProject.submitProjectPath}
       />
 
-      <ProjectRenameDialog
-        target={renameTarget}
-        pending={updateProject.isPending}
-        onOpenChange={(open) => {
-          if (!open && !updateProject.isPending) setRenameTarget(null);
-        }}
-        onRename={(projectId, name) =>
-          updateProject.mutate(
-            { id: projectId, name },
-            { onSuccess: () => setRenameTarget(null) },
-          )
-        }
-      />
-
-      <ProjectDeleteDialog
-        target={deleteTarget}
-        pending={deleteProject.isPending}
-        onOpenChange={(open) => {
-          if (!open && !deleteProject.isPending) setDeleteTarget(null);
-        }}
-        onDelete={(projectId) =>
-          deleteProject.mutate(projectId, {
-            onSuccess: () => setDeleteTarget(null),
-          })
-        }
-      />
+      {projectDialogs.dialogs}
     </>
   );
 }

@@ -12,6 +12,11 @@ with `room-cli plugin config provider-claude-code set <key> <value>`.
   Claude in Chrome tools. The host needs the extension and a claude.ai login.
   A change restarts the thread's Claude process before its next turn, preserving
   context.
+- `subagentsDisabled` defaults to `true`. Claude Code then starts without its
+  native `Agent` tool, so the model sees neither it nor the custom subagents in
+  `~/.claude/agents`; delegate with `room-cli thread spawn`. Set it to `false` to
+  use them. A change restarts the thread's Claude process before its next turn,
+  preserving context.
 - `claudeAiConnectorsEnabled` defaults to `false`. Claude Code then skips the
   connectors from the user's claude.ai account (Gmail, Drive, and others). A
   change applies to new Claude sessions.

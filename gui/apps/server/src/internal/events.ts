@@ -1095,10 +1095,12 @@ export function registerInternalEventRoutes(app: Hono, deps: AppDeps): void {
           hostId: session.hostId,
           events,
         });
-      const { entries: unownedEntries, droppedLifecycleEvents } =
+      const { entries: daemonEntries, droppedLifecycleEvents } =
         dropInteractionLifecycleEvents(ownedEntries);
-      const entries = unownedEntries.filter((entry) =>
-        isWarningForChosenStop(deps.db, entry.envelope),
+      const entries = daemonEntries.filter(
+        ({ envelope }) =>
+          envelope.event.type !== "system/operation" &&
+          isWarningForChosenStop(deps.db, envelope),
       );
       if (droppedLifecycleEvents.length > 0) {
         deps.logger.warn(

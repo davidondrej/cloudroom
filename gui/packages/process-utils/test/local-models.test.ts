@@ -74,7 +74,7 @@ describe("local-models", () => {
 
     const for4Gb = await fetchStarterLocalModels(4);
     expect(for4Gb).toHaveLength(1);
-    expect(for4Gb[0]?.id).toBe("qwen3-4b");
+    expect(for4Gb[0]?.id).toBe("qwen3.5-4b-uncensored");
   });
 
   it("syncs Hermes providers into inline providers: {} and preserves symlinks", async () => {

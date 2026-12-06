@@ -21,7 +21,7 @@ use std::{io, sync::Arc};
 const USAGE: &str = "room-cli loop create --name NAME --prompt TEXT|--prompt-file PATH (--cron 'MIN HOUR DAY MONTH WEEKDAY' [--timezone ZONE] | --at ISO_TIME | --in 30m | --webhook) [--new-thread|--same-thread] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]] [--backoff [--max-interval 24h]] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--priority 1-4] [--secrets KEY,.env|none|all] [--allow-mac|--no-allow-mac] [--parent THREAD|none]
 room-cli wake WHEN \"PROMPT\"   A timer or reminder: wakes this thread once, in 5m/2h/1d or at an ISO time, within about a minute
 room-cli wait ci [--pr NUM|URL] [--sha SHA] [--repo OWNER/REPO] [--timeout 2h] [--no-ci-timeout 15m] [\"PROMPT\"]   Wait for GitHub CI while this sandbox sleeps; wakes this thread once CI settles, fails, times out, or never starts
-room-cli loop list
+room-cli loop list [--active]   --active leaves out paused and finished loops, like done wakes
 room-cli loop update ID [--name NAME] [--priority 1-4] [--prompt TEXT] [--cron EXPR [--timezone ZONE] | --at ISO_TIME | --in 30m] [--script TEXT|--script-file PATH] [--if-changed [BRANCH]|--no-if-changed] [--backoff [--max-interval 24h]|--no-backoff] [--provider P] [--model M] [--reasoning LEVEL] [--agent P,M[,LEVEL]]... [--secrets KEY,.env|none|all] [--allow-mac|--no-allow-mac] [--parent THREAD|none]
 room-cli loop pause|resume|run|delete|hook ID
 room-cli loop report --outcome done|acted|needs-you|failed --confidence high|medium|low --reason TEXT [--action TEXT]... [--next 15m|24h]
@@ -697,7 +697,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
     }
     let mut body = json!({"action": words[0]});
     match words.as_slice() {
-        ["list"] => {}
+        ["list"] | ["list", "--active"] => {}
         ["report", ..] => {
             for (name, key) in [
                 ("--outcome", "outcome"),
@@ -907,13 +907,37 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             return Ok(2);
         }
     }
-    let answer = crate::mac::request(crate::mac::SOCKET, "POST", "/automation", Some(body)).await?;
+    let mut answer =
+        crate::mac::request(crate::mac::SOCKET, "POST", "/automation", Some(body)).await?;
+    if words == ["list", "--active"] {
+        keep_active(&mut answer);
+    }
     println!("{answer}");
     Ok(0)
 }
 
+/// `list --active` (#3644): only the loops that are on, as the desktop's `loop list --active` keeps them, so finished
+/// wakes drop out. A one-time loop stays on until its run ends.
+fn keep_active(answer: &mut Value) {
+    if let Some(loops) = answer.get_mut("automations").and_then(Value::as_array_mut) {
+        loops.retain(|loop_| loop_["enabled"] == true);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn list_active_keeps_only_loops_that_are_on() {
+        let mut answer = serde_json::json!({"automations": [
+            {"id": "done", "enabled": false}, {"id": "live", "enabled": true}, {"id": "odd"}
+        ]});
+        super::keep_active(&mut answer);
+        assert_eq!(
+            answer,
+            serde_json::json!({"automations": [{"id": "live", "enabled": true}]})
+        );
+    }
+
     #[test]
     fn update_refuses_local_target_flags() {
         use super::target_flag;

@@ -291,6 +291,105 @@ it("Antigravity fails closed with ProviderLoginError when the selected account l
   }
 });
 
+// Reload reads the added Antigravity account in use again, keeping a quota agy prints after the email and buckets
+// under agy's own names. An account agy reports no limits for says so, even when not in use (#3647). The fake agy runs
+// the session's statusLine hook as agy does, with the quota in the account's HOME.
+it("Antigravity Reload reads the added account in use again, and every account shows a late quota or why it has none", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  const bin = path.join(dataDir, "bin");
+  const home = path.join(dataDir, "plugins", "accounts", "antigravity", "b");
+  await fs.mkdir(bin);
+  await fs.writeFile(
+    path.join(bin, "agy"),
+    [
+      "#!/usr/bin/env python3",
+      "import json, os, subprocess, sys, time",
+      'hook = json.loads(sys.argv[2])["statusLine"]["command"]',
+      'quota = os.path.join(os.environ["HOME"], "quota.json")',
+      "def say(status):",
+      '    subprocess.run(["/bin/sh", "-c", hook], input=json.dumps(status).encode())',
+      '    print("ok", flush=True)',
+      'say({"email": "b@example.com"})',
+      "if not os.path.exists(quota):",
+      "    time.sleep(0.5)",
+      "    sys.exit()",
+      "time.sleep(2.5)",
+      'say({"email": "b@example.com", "quota": json.load(open(quota))})',
+      "time.sleep(30)",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  const left = (fraction: number) =>
+    fs.writeFile(
+      path.join(home, "quota.json"),
+      JSON.stringify({ "gemini-3-pro": { remaining_fraction: fraction } }),
+    );
+  vi.stubEnv("HOME", dataDir);
+  vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH}`);
+  try {
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        system: {
+          usageLimits: async () => ({
+            "acp-antigravity": { status: "unauthenticated" },
+          }),
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h");
+    const login = path.join(
+      home,
+      ".gemini",
+      "antigravity-cli",
+      "antigravity-oauth-token",
+    );
+    await fs.mkdir(path.dirname(login), { recursive: true });
+    await fs.writeFile(
+      login,
+      JSON.stringify({
+        token: { access_token: "fake", refresh_token: "grant-b" },
+      }),
+    );
+    await left(0.75);
+    await bb.storage.kv.set("accounts:v1", [
+      { ...account("b"), provider: "acp-antigravity", email: "b@example.com" },
+      { ...account("c"), provider: "acp-antigravity", email: "c@example.com" },
+    ]);
+    await bb.storage.kv.set("order:v1", {
+      "claude-code": ["local"],
+      "acp-antigravity": ["b", "c", "local"],
+    });
+    await plugin(bb);
+    const reload = async () =>
+      (await harness.callRpc("accounts.list", {
+        provider: "acp-antigravity",
+        refresh: true,
+      })) as Array<{ id: string; error: string | null; windows: unknown[] }>;
+    expect(
+      (await reload()).find((entry) => entry.id === "b")?.windows,
+    ).toMatchObject([{ label: "gemini-3-pro", usedPercent: 25 }]);
+    await left(0.5);
+    expect(await reload()).toMatchObject([
+      {
+        id: "b",
+        error: null,
+        windows: [{ label: "gemini-3-pro", usedPercent: 50 }],
+      },
+      {
+        id: "c",
+        error:
+          "Antigravity didn't report this account's limits. Reload to try again.",
+        windows: [],
+      },
+    ]);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+}, 20_000);
+
 // Picking an added Antigravity account syncs its OAuth login to Cloud and reports failures when cloud: true.
 it("Antigravity accounts.use syncs the selected account to Cloud", async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));

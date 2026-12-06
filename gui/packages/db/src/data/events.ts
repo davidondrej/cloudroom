@@ -314,6 +314,8 @@ export type AppendStoredThreadEventArgs<
     data: StoredThreadEventDataForType<TEventType>;
     createdAt?: number;
     environmentId?: string | null;
+    /** A server-generated ID can bind an operation to this row. */
+    eventId?: string;
     providerThreadId?: string | null;
     scope: ThreadEventScope;
     threadId: string;
@@ -395,6 +397,7 @@ export interface ThreadTurnInterruptionEventState {
 
 interface InsertStoredEventRowArgs {
   conflict: "error" | "ignore";
+  eventId?: string;
   createdAt: number;
   data: string;
   environmentId: string | null;
@@ -418,7 +421,7 @@ function insertStoredEventRow(
   db: DbQueryConnection,
   args: InsertStoredEventRowArgs,
 ): InsertStoredEventRowResult {
-  const id = createEventId();
+  const id = args.eventId ?? createEventId();
   const prepared = prepareCompletedEventOutputData({
     createdAt: args.createdAt,
     data: args.data,
@@ -1013,6 +1016,7 @@ export function appendStoredThreadEventsInTransaction(
     insertStoredEventRow(db, {
       conflict: "error",
       createdAt: args.createdAt ?? now,
+      eventId: args.eventId,
       data: JSON.stringify(args.data),
       environmentId: args.environmentId ?? null,
       itemId: itemFields.itemId,

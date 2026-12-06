@@ -1017,21 +1017,24 @@ function RootComposeSurface({
     return () => window.cancelAnimationFrame(handle);
   }, [focusPromptBox, isHidden, isPointerCoarse, location.key, shouldFocusPrompt]);
 
+  const isCompactViewport = useIsCompactViewport();
   const mobileRecentThreads = useMemo(
-    () => buildMobileRecentThreads({ sidebarNavigation }),
-    [sidebarNavigation],
+    () =>
+      isCompactViewport ? buildMobileRecentThreads({ sidebarNavigation }) : [],
+    [isCompactViewport, sidebarNavigation],
   );
   const systemProviders = useSystemProviders().data;
   const mobileRecentProvidersById = useMemo(() => {
     const byId = new Map<string, ProviderInfo>();
+    if (!isCompactViewport) return byId;
     for (const provider of systemProviders ?? []) {
       byId.set(provider.id, provider);
     }
     return byId;
-  }, [systemProviders]);
+  }, [isCompactViewport, systemProviders]);
   const mobileRecentProjectNamesById = useMemo(() => {
     const namesById = new Map<string, string>();
-    if (!sidebarNavigation) return namesById;
+    if (!isCompactViewport || !sidebarNavigation) return namesById;
     namesById.set(
       sidebarNavigation.personalProject.id,
       sidebarNavigation.personalProject.name,
@@ -1040,7 +1043,7 @@ function RootComposeSurface({
       namesById.set(project.id, project.name);
     }
     return namesById;
-  }, [sidebarNavigation]);
+  }, [isCompactViewport, sidebarNavigation]);
 
   const providerCliStatus = useHostProviderCliStatus({
     hostId: rootProjectHostId,
@@ -1099,7 +1102,6 @@ function RootComposeSurface({
     [activeFixedSecondaryTab, isPersistedSecondaryPanelOpen],
   );
   const activeFixedSecondaryTabId = activeFixedSecondaryTab?.id ?? null;
-  const isCompactViewport = useIsCompactViewport();
   const secondaryPanelDrawerVisibility =
     useThreadSecondaryPanelDrawerVisibility({
       isCompactViewport,
@@ -2097,13 +2099,15 @@ function RootComposeSurface({
                 ROOT_COMPOSE_SIDEBAR_ACTION_ALIGNED_TOP_PADDING_CLASS
               }
               compactScrollContent={
-                <RootComposeMobileRecents
-                  highlightedThreadId={lastCreatedThreadId}
-                  projectNamesById={mobileRecentProjectNamesById}
-                  providersById={mobileRecentProvidersById}
-                  showCreatingRow={isSubmitting}
-                  threads={mobileRecentThreads}
-                />
+                isCompactViewport ? (
+                  <RootComposeMobileRecents
+                    highlightedThreadId={lastCreatedThreadId}
+                    projectNamesById={mobileRecentProjectNamesById}
+                    providersById={mobileRecentProvidersById}
+                    showCreatingRow={isSubmitting}
+                    threads={mobileRecentThreads}
+                  />
+                ) : null
               }
               isSecondaryPanelOpen={isSecondaryPanelOpen}
               onToggleSecondaryPanel={handleToggleSecondaryPanel}

@@ -53,14 +53,14 @@ const prefersReducedMotion = () => getMediaQuerySnapshot(REDUCED_MOTION_QUERY);
 
 // --- Voice bar transition -------------------------------------------------
 
-type VoicePhase = "recording" | "transcribing";
+type VoicePhase = "starting" | "recording" | "transcribing";
 /** "hidden" is unmounted. The other three are the bar's fade in, rest, and fade out. */
 type VoiceStage = "hidden" | "entering" | "active" | "exiting";
 
-/** Fades the voice bar over the action row while recording or transcribing. */
+/** Fades the voice bar over the action row from the click until transcription ends. */
 export function usePromptVoiceAction(voice: PromptVoiceConfig | undefined) {
   const phase: VoicePhase | null =
-    voice?.state === "recording" || voice?.state === "transcribing"
+    voice && voice.state !== "idle" && voice.state !== "error"
       ? voice.state
       : null;
   const isActive = phase !== null;

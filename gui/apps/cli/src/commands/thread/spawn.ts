@@ -463,6 +463,48 @@ async function parentNoticeReceipt(
   return `${parentVisible ? "No notice will come" : "You may not be notified"} when this thread is done: a hidden child of a visible Local thread finishes silently. Read its result with: room-cli thread output ${thread.id}`;
 }
 
+/** How far a spawn got, so a failure can say whether it left a thread (#3556). "refused": Cloudroom answered with a
+ *  refusal, which it gives before making the thread or after removing it (thread-create.ts), and no earlier attempt
+ *  was lost. "sent": the create went out and its answer was lost or unexpected, or its request ID already has a
+ *  thread, so a thread may exist. */
+interface SpawnState {
+  code?: string;
+  requestId: string;
+  stage: "unsent" | "sent" | "refused" | "created";
+  threadId?: string;
+}
+
+function spawnFailureJson(spawn: SpawnState, error: string) {
+  const unconfirmed = spawn.stage === "sent";
+  return {
+    ok: false,
+    unconfirmed,
+    ...(unconfirmed ? {} : { threadCreated: spawn.stage === "created" }),
+    ...(spawn.threadId ? { threadId: spawn.threadId } : {}),
+    requestId: spawn.requestId,
+    ...(spawn.code ? { code: spawn.code } : {}),
+    error,
+  };
+}
+
+/** `action` that also prints a failure as JSON on stdout with --json. */
+function spawnAction(
+  handler: (opts: SpawnFlags, spawn: SpawnState) => Promise<void>,
+) {
+  return action(async (opts: SpawnFlags) => {
+    const spawn: SpawnState = {
+      requestId: opts.requestId ?? randomUUID(),
+      stage: "unsent",
+    };
+    try {
+      await handler(opts, spawn);
+    } catch (err: unknown) {
+      outputJson(opts, spawnFailureJson(spawn, getErrorMessage(err)));
+      throw err;
+    }
+  });
+}
+
 function renderSpawnedThread(t: Thread): void {
   console.log("");
   console.log(`  ID:       ${t.id}`);
@@ -574,7 +616,7 @@ export function registerSpawnCommand(
       "Fork at a saved Claude message or a finished turn",
     )
     .action(
-      action(async (opts: SpawnFlags) => {
+      spawnAction(async (opts: SpawnFlags, spawn: SpawnState) => {
         if (opts.originKind === undefined) {
           requirePromptContent({
             message: opts.prompt,
@@ -769,7 +811,7 @@ export function registerSpawnCommand(
             ? { initiator: "agent" as const, senderThreadId: parentThreadId }
             : null;
 
-        const requestId = opts.requestId ?? randomUUID();
+        const { requestId } = spawn;
         const sdk = createCliRoomSdk(url, DEFAULT_ROOM_REQUEST_TIMEOUT_MS);
 
         let thread: ThreadResponse;
@@ -828,6 +870,7 @@ export function registerSpawnCommand(
           };
 
           let sawUnconfirmed = false;
+          spawn.stage = "sent";
           for (let attempt = 1; ; attempt += 1) {
             try {
               thread = await sdk.threads.spawn(spawnPayload);
@@ -839,10 +882,16 @@ export function registerSpawnCommand(
               const reason = timedOut
                 ? `no answer within ${DEFAULT_ROOM_REQUEST_TIMEOUT_MS / 1000} seconds; it may be busy`
                 : getErrorMessage(err);
+              spawn.code =
+                err instanceof RoomHttpError
+                  ? (err.code ?? undefined)
+                  : undefined;
 
               const expectedId = requestThreadId(projectId, requestId);
+              // Read-only: it can't make a thread on this provider when the caller wants another (#3556).
+              const lookup = `room-cli thread show --request-id ${requestId} --project ${projectId}`;
               const readback =
-                outcomeUnknown && !isCloud && opts.requestId === undefined
+                outcomeUnknown && !isCloud
                   ? await pollPendingReadback(sdk, projectId, expectedId, () =>
                       console.error(
                         `Cloudroom at ${url} has not confirmed the spawn (${reason}); its thread ${expectedId} is still pending, so it is read until it starts, not spawned again. If this command stops, check it with: room-cli thread show ${expectedId}`,
@@ -851,17 +900,23 @@ export function registerSpawnCommand(
                   : null;
 
               if (readback === "gone") {
+                // An earlier lost attempt may still make its thread: only removal after the first answer proves none.
+                if (!sawUnconfirmed) spawn.stage = "refused";
                 throw new Error(
                   `Cloudroom at ${url} did not answer the spawn in time (${reason}), then removed thread ${expectedId} before it started: a check refused it or its start stopped. It was not spawned again; re-run with --request-id ${requestId} to try again and see why, which can't make a duplicate.`,
                 );
               }
               if (readback === "pending") {
+                spawn.threadId = expectedId;
                 throw new CliExitError(
                   `Cloudroom at ${url} did not answer the spawn in time (${reason}), and thread ${expectedId} is still pending ${PENDING_POLL_BUDGET_MS / 1000} seconds later, so it was not spawned again. Check its start with: room-cli thread show ${expectedId}. If it never starts, re-run with --request-id ${requestId}: that gets this thread, never a duplicate.`,
                   1,
                 );
               }
-              if (readback) {
+              // A reused --request-id may name an older thread, which only the server's 409 can judge: ask it again (#2446).
+              if (readback && opts.requestId !== undefined) {
+                spawn.threadId = readback.id;
+              } else if (readback) {
                 console.error(
                   `Cloudroom at ${url} did not answer the spawn in time (${reason}), but thread ${readback.id} exists (${readback.status}), so it was not spawned again. Check its start with: room-cli thread show ${readback.id}`,
                 );
@@ -888,13 +943,46 @@ export function registerSpawnCommand(
                 );
               }
               sawUnconfirmed ||= outcomeUnknown;
-              if (!sawUnconfirmed) throw err;
+              // The request ID is already used, by a thread the 409 doesn't name: a re-run gets the same 409.
+              if (
+                err instanceof RoomHttpError &&
+                err.code === "request_conflict"
+              ) {
+                throw new Error(
+                  `${reason}. A re-run with request ID ${requestId} gets this error again; see what it made with: ${lookup}. Give a new spawn its own request ID.`,
+                );
+              }
+              if (!sawUnconfirmed) {
+                if (!(err instanceof RoomHttpError)) throw err;
+                // A coded refusal comes before the thread or after its removal; a crash (500) or a proxy's page may not.
+                if (
+                  err.status < 500 ||
+                  (err.code !== null && err.status !== 500)
+                ) {
+                  // A re-run of a Cloud spawn with its own request ID reaches the thread it made, and a failed
+                  // start of that thread is refused without removing it: only a Local spawn, which can't go to
+                  // Cloud through a parent or source thread, proves none.
+                  const mayReachCloud =
+                    isCloud ||
+                    parentThreadId !== undefined ||
+                    opts.sourceThread !== undefined;
+                  if (opts.requestId === undefined || !mayReachCloud)
+                    spawn.stage = "refused";
+                  throw err;
+                }
+                throw new Error(
+                  `${reason}. The thread may already exist: re-run with --request-id ${requestId} to get it instead of a duplicate, or check without spawning: ${lookup}`,
+                );
+              }
               if (outcomeUnknown && attempt < MAX_SPAWN_RETRIES) continue;
               throw new Error(
-                `Cloudroom at ${url} did not confirm the spawn (${reason}). The thread may already exist: re-run with --request-id ${requestId} to get it instead of a duplicate.`,
+                `Cloudroom at ${url} did not confirm the spawn (${reason}). The thread may already exist: re-run with --request-id ${requestId} to get it instead of a duplicate, or check without spawning: ${lookup}`,
               );
             }
           }
+          spawn.stage = "created";
+          spawn.threadId = thread.id;
+          spawn.code = undefined;
 
           const automationRunId = process.env.ROOM_AUTOMATION_RUN_ID?.trim();
           if (automationRunId) {
@@ -913,18 +1001,21 @@ export function registerSpawnCommand(
           throw prependErrorContext("Failed to create thread", err);
         }
 
+        let pinError: string | undefined;
         if (opts.pin) {
           try {
             thread = await sdk.threads.pin({ threadId: thread.id });
           } catch (err: unknown) {
-            console.error(
-              `Warning: thread ${thread.id} was created, but pinning failed: ${getErrorMessage(err)}`,
-            );
+            pinError = `thread ${thread.id} was created, but pinning failed: ${getErrorMessage(err)}`;
+            console.error(`Warning: ${pinError}`);
             process.exitCode = 1;
           }
         }
 
-        if (outputJson(opts, thread)) return;
+        const json = pinError
+          ? { ...spawnFailureJson(spawn, pinError), thread }
+          : thread;
+        if (outputJson(opts, json)) return;
         console.log(`Thread spawned: ${thread.id}`);
         if (thread.cloudDestination)
           console.log(CLOUD_DESTINATION[thread.cloudDestination]);

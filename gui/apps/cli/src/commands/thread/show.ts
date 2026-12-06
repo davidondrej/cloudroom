@@ -28,6 +28,7 @@ import {
 import { Command } from "commander";
 import { action } from "../../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
+import { resolveExplicitIdFlag } from "../../context-env.js";
 import {
   fetchEnvironmentInfo,
   printEnvironmentInfo,
@@ -57,6 +58,8 @@ interface ShowFlags {
   gitDiff?: boolean;
   json?: boolean;
   pr?: boolean;
+  project?: string;
+  requestId?: string;
   self?: boolean;
   workStatus?: boolean;
 }
@@ -361,6 +364,46 @@ function resolveLogFormat(opts: LogFlags): ThreadTimelineTextFormat {
   return "minimal";
 }
 
+/** A spawn's request ID, looked up without spawning, so a lost spawn answer can be checked before another provider is
+ *  tried (#3556). */
+async function showRequestLookup(
+  sdk: RoomSdk,
+  id: string | undefined,
+  opts: ShowFlags & { requestId: string },
+): Promise<void> {
+  if (id !== undefined || opts.self) {
+    throw new Error("Cannot combine --request-id with a thread ID or --self.");
+  }
+  const projectId = resolveExplicitIdFlag({
+    flagName: "--project flag",
+    value: opts.project,
+  });
+  if (!projectId) throw new Error("--request-id requires --project <id>.");
+  const { requestId } = opts;
+  const found = await sdk.threads.experimental_findByRequestId({
+    projectId,
+    requestId,
+  });
+  if (outputJson(opts, { requestId, projectId, ...found })) return;
+  if (found.state === "created") {
+    console.log(
+      `Request ID ${requestId} made thread @thread:${found.threadId} (${found.thread?.status}). Details: room-cli thread show ${found.threadId}`,
+    );
+  } else if (found.state === "creating") {
+    console.log(
+      `Cloudroom is still creating the thread for request ID ${requestId}${found.threadId ? ` (${found.threadId})` : ""}. Check again in a few seconds.`,
+    );
+  } else if (found.state === "deleted") {
+    console.log(
+      `Request ID ${requestId} made thread ${found.threadId}, which was deleted. A spawn with this request ID is refused; give the next one a new ID.`,
+    );
+  } else {
+    console.log(
+      `Request ID ${requestId} made no thread in project ${projectId}, and Cloudroom is not making one.`,
+    );
+  }
+}
+
 async function fetchEventChunk(
   sdk: RoomSdk,
   threadId: string,
@@ -424,6 +467,11 @@ export function registerShowCommand(
     .command("show [id]")
     .description("Show thread details and pull request status")
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
+    .option(
+      "--request-id <id>",
+      "Instead of a thread ID: say whether a spawn with this request ID made a thread, without spawning (needs --project)",
+    )
+    .option("--project <id>", "Project of the --request-id spawn")
     .option("--json", "Print machine-readable JSON output")
     .option("--work-status", "Include work status (git state) in output")
     .option("--git-diff", "Include git diff in output")
@@ -444,6 +492,16 @@ export function registerShowCommand(
     )
     .action(
       action(async (id: string | undefined, opts: ShowFlags) => {
+        if (opts.requestId !== undefined) {
+          return showRequestLookup(
+            createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS),
+            id,
+            { ...opts, requestId: opts.requestId },
+          );
+        }
+        if (opts.project !== undefined) {
+          throw new Error("--project is only used with --request-id.");
+        }
         const threadId = requireThreadIdOrSelf(id, opts);
         const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
         const thread = await sdk.threads.get({ threadId });

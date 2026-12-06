@@ -16,7 +16,10 @@ import {
 import { getAppSettings, getProjectSourceByHost } from "@cloudroom/db";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
-import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
+import {
+  callHostRetryableOnlineRpc,
+  hostUnavailableReason,
+} from "../hosts/online-rpc.js";
 import { getHostPermissionCeiling } from "../hosts/permission-ceiling.js";
 import {
   requireConnectedHostSession,
@@ -696,12 +699,17 @@ async function loadSystemProviderModels(
       providerId: args.provider.id,
       code: result.code,
       ...((result.code === "timeout" || result.code === "failed") &&
+      result.hostUnavailable === undefined &&
       deps.providerRegistry.get(args.provider.id)?.modelDiscoveryRestart
         ? { canRestart: true }
         : {}),
       ...(result.updateHint === undefined
         ? {}
         : { updateHint: result.updateHint }),
+      ...(result.detail === undefined ? {} : { detail: result.detail }),
+      ...(result.hostUnavailable === undefined
+        ? {}
+        : { hostUnavailable: result.hostUnavailable }),
     },
   };
 }
@@ -760,8 +768,11 @@ function buildModelLoadError({
   error,
   provider,
 }: BuildModelLoadErrorArgs): SystemExecutionOptionsModelLoadError {
+  // An offline or suspended machine says so, not that its CLI failed (#3519).
+  const hostUnavailable = hostUnavailableReason(error);
   return {
     providerId: provider.id,
     code: toProviderModelCatalogFailureCode(error),
+    ...(hostUnavailable === null ? {} : { hostUnavailable }),
   };
 }

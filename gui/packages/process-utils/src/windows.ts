@@ -36,15 +36,62 @@ export function cursorAuthFile(
   return null;
 }
 
-/** The Cursor CLI's saved login on Linux and Windows (auth.json), or null. Newer CLIs on a Linux desktop keep it in the
- *  Secret Service and leave only a `storedIn` marker in auth.json (#3304). Then one item is read with `secret-tool search`
- *  without --unlock, like the CLI's own check, so a locked keyring shows no prompt; several matches read as none. */
-export async function readCursorAuth(file = cursorAuthFile()): Promise<Record<string, unknown> | null> {
+/** Decrypts a base64 Windows DPAPI blob for the current user as the Cursor CLI does: Windows PowerShell's ProtectedData,
+ *  no entropy. The blob goes in on stdin, never on the command line, and the text comes back as base64. */
+async function unprotectForCurrentUser(blob: string): Promise<string> {
+  const pending = promisify(execFile)(
+    win32.join(
+      process.env.SystemRoot ?? "C:\\Windows",
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe",
+    ),
+    [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Add-Type -AssemblyName System.Security; [Console]::Out.Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)))",
+    ],
+    { timeout: 15_000, windowsHide: true },
+  );
+  pending.child.stdin?.on("error", () => {}).end(blob);
+  return Buffer.from((await pending).stdout, "base64").toString("utf8");
+}
+
+/** The Cursor CLI's saved login on Linux and Windows (auth.json), or null. Newer CLIs keep it in the OS secret store and
+ *  leave only a `storedIn` marker in auth.json. On a Linux desktop that is the Secret Service (#3304): one item is read
+ *  with `secret-tool search` without --unlock, like the CLI's own check, so a locked keyring shows no prompt; several
+ *  matches read as none. On Windows it is the DPAPI-encrypted auth.dpapi beside auth.json (#3498). */
+export async function readCursorAuth(
+  file = cursorAuthFile(),
+  platform = process.platform,
+  unprotect = unprotectForCurrentUser,
+): Promise<Record<string, unknown> | null> {
   const parse = (text: string | undefined) => {
     try { const value: unknown = JSON.parse(text ?? ""); return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null; } catch { return null; }
   };
   const saved = file ? parse(await readFile(file, "utf8").catch(() => undefined)) : null;
-  if (process.platform !== "linux" || saved?.storedIn !== "os-secret-store" || !Object.keys(saved).every(key => key === "storedIn" || key === "dpopKey")) return saved;
+  if (
+    !file ||
+    saved?.storedIn !== "os-secret-store" ||
+    !Object.keys(saved).every((key) => key === "storedIn" || key === "dpopKey")
+  )
+    return saved;
+  if (platform === "win32") {
+    const sealed = parse(
+      await readFile(join(dirname(file), "auth.dpapi"), "utf8").catch(
+        () => undefined,
+      ),
+    );
+    return sealed?.version === 1 &&
+      typeof sealed.dpapi === "string" &&
+      /^[A-Za-z0-9+/]+={0,2}$/.test(sealed.dpapi)
+      ? parse(await unprotect(sealed.dpapi).catch(() => undefined))
+      : null;
+  }
+  if (platform !== "linux") return saved;
   const out = await promisify(execFile)("secret-tool", ["search", "--all", "service", "cursor-credentials", "account", "cursor-user"], { timeout: 10_000 }).then(result => result.stdout, () => "");
   const secrets = [...out.matchAll(/^secret = (.*)$/gm)];
   return out.match(/^\[/gm)?.length === 1 && secrets.length === 1 ? parse(secrets[0]![1]) : null;

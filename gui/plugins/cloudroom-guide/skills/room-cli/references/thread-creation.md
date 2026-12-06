@@ -8,6 +8,28 @@ For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provid
   the configured Rust core and prepared repository. `--machine local` selects
   the local machine. Every spawn accepts `--request-id ID`; reuse it after an
   unanswered spawn (the error prints one) to get that thread, not a duplicate.
+  With `--json`, a failed spawn prints `{"ok": false, "requestId", "error", ...}`
+  on stdout and exits 1. `"unconfirmed": true`: a thread may exist (a lost
+  answer, even if a retry was then refused, a 500, or a proxy's error page),
+  with `threadId` when one was seen; before trying another provider, check it
+  with `room-cli thread show --request-id ID --project PROJECT [--json]`, which
+  never spawns (a re-run with the same ID also gets that thread, on this
+  provider). With `code` `request_conflict`, that request ID is already used (by
+  a thread with different content, one still being made, or a deleted one), so
+  a re-run gets the same 409: the lookup says which. Give each provider its own ID.
+  `"threadCreated": false`: this spawn left no thread, because Cloudroom refused
+  it before making one or removed the one it started (`code` says why), so
+  another provider is safe. A Cloud spawn re-run with your own `--request-id`
+  (or a child or fork of a Cloud thread) never says this: its refusal may come
+  from the thread it already made failing to start. `"threadCreated": true`: `threadId` was made and a
+  later step failed (`--pin`). After a lost answer a Local spawn reads its
+  pending thread back until it starts; with your own `--request-id` it then
+  asks Cloudroom again, which answers with that thread or a `request_conflict`.
+  The lookup's `state` (`--json` adds `requestId`, `projectId`, `threadId`,
+  `thread`): `created`, the thread it made; `creating`, a create with it still
+  runs, so check again; `deleted`, it made `threadId`, since deleted; `none`, no
+  thread in that project has it and none is being made, so once the spawn
+  command has exited another provider is safe. Local and Cloud spawns alike.
   Cloud uses full permissions, not native environment
   options or forks. Attachments and fast service tier require the corresponding
   connected-core/harness capability.

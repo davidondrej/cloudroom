@@ -29,7 +29,7 @@ A cloud `--script`/`--script-file` runs first, as the agent in the project folde
 ```bash
 room-cli loop create --cloud --project <id> --name "..." --prompt "..." --provider <id> --model <model> [--reasoning <level>] (--cron "<expr>" --timezone <tz> | --at <datetime> | --in <duration> | --webhook) [--script-file <path>] [--if-changed [branch]] [--backoff [--max-interval 24h]]
 room-cli loop create --cloud --thread <cloudThreadId> --same-thread --name "..." --prompt "..." (--cron ... | --at ... | --in ...)
-room-cli loop list --cloud [--thread <cloudThreadId>]
+room-cli loop list --cloud [--thread <cloudThreadId>] [--active]
 ```
 
 One loop can take turns between agents: repeat `--agent provider,model[,level]` (2-8 times) instead of `--provider`/`--model`/`--reasoning`, on `create` or `update`, Local or Cloud. Each run gets the next agent; one that can't run is skipped for the next.
@@ -79,7 +79,7 @@ injected variables, or diagnose retries, timeouts, restarts, and silent runs.
 Managing:
 
 ```bash
-room-cli loop list --project <id>
+room-cli loop list --project <id> [--active]   # --active: leave out paused and finished loops, like done wakes
 room-cli loop show <loopId> --project <id>
 room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [agent or script execution flags] (omitted settings are kept)
 room-cli loop pause <loopId> --project <id>

@@ -2,6 +2,19 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 190
+
+Lag-free sidebar and chats (2026-12-06)
+
+### Changes
+
+- Fixed the lag that built up over long sessions, and the app quietly refreshes itself while you are away.
+- Jumping through and scrolling long pinned lists in the sidebar no longer shows blank rows.
+- Uncensored now runs in Cloud threads, with a clearer upgrade screen.
+- One-click local models now include 4 uncensored Qwen models, and failed downloads show the error up top.
+- Background commands show their name and a pulsing icon in the sidebar.
+- Security fixes.
+
 ## 189
 
 Pi and Hermes run local models (2026-12-05)

@@ -666,6 +666,49 @@ describe("room-cli thread action command output", () => {
     );
   });
 
+  it("room-cli thread retry --fresh-session forwards it with the app's reason and refuses --send-at", async () => {
+    const retryPost = vi.fn(async () => ({
+      ok: true,
+      delivery: "sent",
+      turnRequestId: "creq_4444444444",
+      attempt: 2,
+    }));
+    stubServerApi({ "v1.threads.:id.retry.$post": retryPost });
+
+    await runCommand(
+      ["thread", "retry", "thread-retry-3", "--fresh-session"],
+      register,
+    );
+    expect(retryPost).toHaveBeenCalledWith({
+      param: { id: "thread-retry-3" },
+      json: {
+        turnRequestId: null,
+        sendAt: null,
+        reason: "Start fresh",
+        freshSession: true,
+      },
+    });
+
+    // The server replaces the session on accept, so a scheduled one would replace it early.
+    await expect(
+      runCommand(
+        [
+          "thread",
+          "retry",
+          "thread-retry-3",
+          "--fresh-session",
+          "--send-at",
+          "10m",
+        ],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    expect(retryPost).toHaveBeenCalledTimes(1);
+    expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
+      "--fresh-session can't be combined with --send-at",
+    );
+  });
+
   it("room-cli thread teleport auto-targets Cloud threads to Local and defers Local --self", async () => {
     const cloudThread = fixtures.makeThread({
       id: "thr_cloud_1",

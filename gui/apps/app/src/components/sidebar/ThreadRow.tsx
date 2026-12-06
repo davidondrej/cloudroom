@@ -3,6 +3,7 @@ import { SubagentGrid } from "@/views/thread-detail/SubagentBar";
 import {
   memo,
   useCallback,
+  useEffect,
   useState,
   type CSSProperties,
   type MouseEventHandler,
@@ -10,7 +11,7 @@ import {
   type ReactNode,
   useRef,
 } from "react";
-import { useAtomValue, useSetAtom } from "jotai";
+import { useAtomValue, useSetAtom, useStore } from "jotai";
 import {
   cloudGitEnvironmentId,
   isPluginPendingInteraction,
@@ -21,7 +22,6 @@ import type { PluginComposerThreadRowStatus } from "@cloudroom/plugin-sdk";
 import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
-import { HoverCardTrigger } from "@cloudroom/shared-ui/hover-card";
 import { SidebarStickyTier } from "@/components/ui/sidebar.js";
 import { Link } from "react-router";
 import {
@@ -40,10 +40,11 @@ import { REALTIME_OWNED_NO_FOCUS_QUERY_POLICY } from "@/hooks/queries/query-poli
 import { sdk } from "@/lib/sdk";
 import { useInlineThreadTitle } from "@/components/thread/InlineThreadTitle";
 import {
-  preventPurposeOpenOnFocus,
-  SidebarThreadPurposeHoverCard,
+  enterSidebarPurposeCard,
+  leaveSidebarPurposeCard,
   useSidebarPurposeCard,
 } from "@/components/thread/ThreadPurposeHoverCard";
+import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import {
   COARSE_POINTER_COMPACT_ROW_HEIGHT_CLASS,
   COARSE_POINTER_GLYPH_BOX_CLASS,
@@ -212,6 +213,9 @@ interface ThreadRowContainerArgs {
   nestTargetState: SidebarNestTargetState | null;
   reorderPlacement: SidebarReorderPlacement | null;
   onClickCapture?: ThreadRowClickCaptureHandler;
+  onFocus?: () => void;
+  onPointerEnter?: PointerEventHandler<HTMLElement>;
+  onPointerLeave?: PointerEventHandler<HTMLElement>;
   onSplitDragPointerDown?: PointerEventHandler<HTMLElement>;
   stickyLevel?: number;
   style: CSSProperties;
@@ -371,6 +375,9 @@ function renderThreadRowContainer({
   dragBindings,
   nestTargetState,
   onClickCapture,
+  onFocus,
+  onPointerEnter,
+  onPointerLeave,
   onSplitDragPointerDown,
   reorderPlacement,
   stickyLevel,
@@ -384,6 +391,9 @@ function renderThreadRowContainer({
     ...dragBindings?.attributes,
     ...(dragBindings?.listeners ?? {}),
     onClickCapture,
+    onFocus,
+    onPointerEnter,
+    onPointerLeave,
     onPointerDown: onSplitDragPointerDown,
   };
   if (stickyLevel !== undefined) {
@@ -489,6 +499,7 @@ export function ThreadStatusGlyph({
           name={WORKING_ACTIVITY_ICONS[kind]}
           className={cn(
             !BACKGROUND_ACTIVITY_KINDS.has(kind) && "animate-shine-icon",
+            kind === "background-command" && "motion-safe:animate-pulse",
             SIDEBAR_WORKING_STATUS_COLOR_CLASS,
             COARSE_POINTER_ICON_SIZE_CLASS,
           )}
@@ -828,7 +839,43 @@ function ThreadRowComponent({
       "bg-[color-mix(in_oklab,var(--attention)_10%,var(--sidebar))] hover:bg-[color-mix(in_oklab,var(--attention)_15%,var(--sidebar))]",
   );
   const rowStyle = getThreadRowStyle(options.depth);
+  const store = useStore();
+  const isPointerCoarse = usePointerCoarse();
+  const [hoverActionsMounted, setHoverActionsMounted] = useState(false);
+  const activePurposeCard = isEditing ? null : sidebarCard;
+  const activateHoverActions = useCallback(() => {
+    setHoverActionsMounted(true);
+  }, []);
+  const handleRowPointerEnter = useCallback<PointerEventHandler<HTMLElement>>(
+    (event) => {
+      setHoverActionsMounted(true);
+      if (activePurposeCard && event.pointerType !== "touch") {
+        enterSidebarPurposeCard(
+          store,
+          thread.id,
+          activePurposeCard,
+          event.currentTarget,
+        );
+      }
+    },
+    [activePurposeCard, store, thread.id],
+  );
+  const handleRowPointerLeave = useCallback<PointerEventHandler<HTMLElement>>(
+    (event) => {
+      if (event.pointerType !== "touch") {
+        leaveSidebarPurposeCard(store, thread.id);
+      }
+    },
+    [store, thread.id],
+  );
+  const hasPurposeCard = activePurposeCard !== null;
+  useEffect(() => {
+    if (!hasPurposeCard) leaveSidebarPurposeCard(store, thread.id);
+    return () => leaveSidebarPurposeCard(store, thread.id);
+  }, [hasPurposeCard, store, thread.id]);
   const isActionsOpen = isDropdownActionsOpen || isContextActionsOpen;
+  const showHoverActions =
+    hoverActionsMounted || isActionsOpen || isPointerCoarse;
   const handleRowClickCapture = useCallback<ThreadRowClickCaptureHandler>(
     (event) => {
       if (!options.consumeClickSuppression?.()) {
@@ -1136,27 +1183,29 @@ function ThreadRowComponent({
                   flagged && "hidden max-md:pointer-coarse:flex",
                 )}
               >
-                <SidebarRowControls
-                  primaryAction={
-                    <ThreadArchiveQuickAction
+                {showHoverActions ? (
+                  <SidebarRowControls
+                    primaryAction={
+                      <ThreadArchiveQuickAction
+                        thread={thread}
+                        className={cn(
+                          SIDEBAR_CONTROL_BUTTON_CLASS,
+                          "max-md:pointer-coarse:hidden",
+                        )}
+                      />
+                    }
+                  >
+                    <ThreadActionsMenu
                       thread={thread}
-                      className={cn(
+                      triggerClassName={cn(
                         SIDEBAR_CONTROL_BUTTON_CLASS,
-                        "max-md:pointer-coarse:hidden",
+                        "max-md:pointer-coarse:opacity-50 max-md:pointer-coarse:data-[state=open]:opacity-100",
                       )}
+                      onOpenInSplit={splitAvailable ? openInSplit : undefined}
+                      onOpenChange={setIsDropdownActionsOpen}
                     />
-                  }
-                >
-                  <ThreadActionsMenu
-                    thread={thread}
-                    triggerClassName={cn(
-                      SIDEBAR_CONTROL_BUTTON_CLASS,
-                      "max-md:pointer-coarse:opacity-50 max-md:pointer-coarse:data-[state=open]:opacity-100",
-                    )}
-                    onOpenInSplit={splitAvailable ? openInSplit : undefined}
-                    onOpenChange={setIsDropdownActionsOpen}
-                  />
-                </SidebarRowControls>
+                  </SidebarRowControls>
+                ) : null}
               </div>
             </span>
           </span>
@@ -1181,26 +1230,22 @@ function ThreadRowComponent({
     onClickCapture: options.consumeClickSuppression
       ? handleRowClickCapture
       : undefined,
+    onFocus: activateHoverActions,
+    onPointerEnter: handleRowPointerEnter,
+    onPointerLeave: handleRowPointerLeave,
     onSplitDragPointerDown,
     stickyLevel,
     style: rowStyle,
   });
 
   return (
-    <SidebarThreadPurposeHoverCard
-      card={isEditing ? null : sidebarCard}
-      threadId={thread.id}
+    <ThreadActionsContextMenu
+      thread={thread}
+      onOpenInSplit={splitAvailable ? openInSplit : undefined}
+      onOpenChange={setIsContextActionsOpen}
     >
-      <ThreadActionsContextMenu
-        thread={thread}
-        onOpenInSplit={splitAvailable ? openInSplit : undefined}
-        onOpenChange={setIsContextActionsOpen}
-      >
-        <HoverCardTrigger asChild onFocus={preventPurposeOpenOnFocus}>
-          {row}
-        </HoverCardTrigger>
-      </ThreadActionsContextMenu>
-    </SidebarThreadPurposeHoverCard>
+      {row}
+    </ThreadActionsContextMenu>
   );
 }
 

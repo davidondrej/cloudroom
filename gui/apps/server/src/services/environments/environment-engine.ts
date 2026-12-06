@@ -704,6 +704,25 @@ export async function cancelProviderEnvironmentCreation(
 ): Promise<void> {
   const row = getPreparingEnvironment(deps.db, threadId);
   if (row === null) return;
+  // A reused checkout other threads still need: hand it back, as an attach would, and never remove it (#3496).
+  if (
+    row.teardownStatus === null &&
+    (environmentHasLiveThreads(deps.db, row.id) ||
+      environmentHasRestorableThreads(deps.db, row.id))
+  ) {
+    deps.db
+      .update(environments)
+      .set({ ownerThreadId: null, claimPath: null, retireAt: null })
+      .where(
+        and(
+          eq(environments.id, row.id),
+          eq(environments.ownerThreadId, threadId),
+          eq(environments.attempt, row.attempt),
+        ),
+      )
+      .run();
+    return;
+  }
   if (row.teardownStatus === "removed") {
     if (row.status !== "destroyed")
       writeEnvironment(deps, row.id, { status: "destroyed" });
@@ -1083,7 +1102,11 @@ async function sweepProviderEnvironmentInSlot(
     return;
   const cancelled = row.ownerThreadId !== null && row.teardownStatus !== null;
   const shared = environmentHasLiveThreads(deps.db, environmentId);
-  if (cancelled && shared) {
+  // A cancelled hold on a reused checkout that archived chats still use is handed back, never removed (#3496).
+  if (
+    cancelled &&
+    (shared || environmentHasRestorableThreads(deps.db, environmentId))
+  ) {
     writeEnvironment(deps, environmentId, {
       ownerThreadId: null,
       claimPath: null,

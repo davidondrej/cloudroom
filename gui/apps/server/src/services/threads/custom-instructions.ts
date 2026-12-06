@@ -27,8 +27,9 @@ type Context = import("@cloudroom/plugin-sdk").PluginInstructionContext;
 /**
  * The system prompt for a Local or a Cloud thread: the shared lines plus that kind's own.
  * `vps`: the account has its own VPS connected (ADR 0319), so its Cloud threads may run there.
+ * `uncensored`: the thread runs the Uncensored harness, which bills Cloud Credits (docs/scopes/uncensored.md).
  */
-export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud", options: { vps?: boolean; ownCore?: boolean } = {}): string | undefined {
+export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud", options: { vps?: boolean; ownCore?: boolean; uncensored?: boolean } = {}): string | undefined {
   const settings = getAppSettings(db);
   return settings.systemPromptEnabled
     ? renderTemplate("standardAgentAppendInstructions", {
@@ -42,6 +43,7 @@ export function cloudroomSystemPrompt(db: DbConnection, kind: "local" | "cloud",
         windows: process.platform === "win32" ? "on" : "",
         vps: options.vps ? "on" : "",
         director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",
+        uncensored: options.uncensored ? "on" : "",
       })
     : undefined;
 }

@@ -47,6 +47,7 @@ import {
 } from "./rpc-types.js";
 import { interpreterForPath } from "./script-files.js";
 import { signedOut } from "./run.js";
+import { matchesAutomationStatusFilters } from "../lib/format-schedule.js";
 
 const DURATION_PATTERN =
   /^(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$/iu;
@@ -616,13 +617,8 @@ async function resolveScriptFileHostId(
     );
   }
   if (ctx.threadId === undefined) return undefined;
-  const hostId = await threadHostId(room, ctx.threadId);
-  if (hostId === undefined) {
-    throw new Error(
-      `Thread ${ctx.threadId} has no environment, so the --script-file host cannot be resolved; pass --host <name-or-id>.`,
-    );
-  }
-  return hostId;
+  // A Cloud thread running `room-cli mac run` has no machine here: read on this one, as outside a thread (#3504).
+  return threadHostId(room, ctx.threadId);
 }
 
 async function threadHostId(
@@ -1360,7 +1356,7 @@ function printRunTable(runs: AutomationRunResponse[]): string {
 function helpText(): string {
   return `Loop commands (room-cli automation is the same command)
 
-room-cli loop list --project <id> [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project
+room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>]   Also lists the Cloud loops whose thread is in that project; --active leaves out paused and finished ones, like done wakes
 room-cli loop create --project <id> --name <name> (--cron <expr> --timezone <tz> | --every <duration> | --at <datetime> | --in <duration> | --webhook) (--prompt <text> (--provider <id> --model <model> [--reasoning <level>] | --agent <provider,model[,level]>...) [--service-tier default|fast] [--permission-mode accept-edits|auto|full] | --script <inline> | --script-file <path> [--host <name-or-id>]) [--priority 1-4]
 room-cli wake <when> "<prompt>"            A timer or reminder: wakes this thread once, in 5m/2h/24h or at a time (same as loop wake)
 room-cli loop create --template <id> --project <id> [--cloud|--local] [any flag above]   Cloud on paid plans, Local by default on Free; the template fills in the rest
@@ -1407,7 +1403,7 @@ Mac access (room-cli mac) is separate: pass --allow-mac or --no-allow-mac (defau
 when all). Changing --secrets does not change Mac access. A Cloud thread without Mac access can't enable it on a loop.
 A Cloud loop belongs to its project: it saves the project's GitHub repo, .env files and agent, and needs no thread.
 Use --thread <cloudThreadId> --same-thread instead for a loop that re-prompts one Cloud thread.
-room-cli loop list --cloud [--thread <cloudThreadId>]   All Cloud loops, in every project
+room-cli loop list --cloud [--thread <cloudThreadId>] [--active]   All Cloud loops, in every project
 room-cli loop show|pause|resume|run|hook <cloudLoopId>
 room-cli loop runs <cloudLoopId> [--limit <count>]   What each run did, from its loop report
 room-cli loop update <cloudLoopId> [--name <name>] [--priority 1-4] [--prompt <text>] [schedule flags] [--script <inline> | --script-file <path> | --no-script] [--if-changed [branch] | --no-if-changed] [--backoff [--max-interval 24h] | --no-backoff] [--provider <id>] [--model <model>] [--reasoning <level>] [--agent <provider,model[,level]>...] [--secrets <KEY,.env|none|all>] [--allow-mac | --no-allow-mac]
@@ -1480,8 +1476,18 @@ function printCloudAutomation(a: CloudAutomation): string {
   return `${a.id}  ${a.name}  P${a.priority ?? DEFAULT_LOOP_PRIORITY}\n  ${a.thread_id.startsWith("proj_") ? "Project" : "Cloud thread"} ${a.thread_id} · ${mode} · ${schedule} · ${state} · ${a.runs} runs${agent}${secrets}${mac}${env}${controlLine}${a.last_error ? `\n  Last error: ${a.last_error}` : ""}\n${a.url ? webhookNote(a.url) : ""}`;
 }
 
-async function projectCloudAutomations(room: Pick<RoomPluginApi, "sdk">, projectId: string, strict = false): Promise<CloudAutomation[]> {
+// Slow but healthy website answers keep their loops, and with a page's 2 s sign-in check it stays well under Connect's 30 s.
+const CLOUD_LIST_TIMEOUT_MS = 20_000;
+
+async function projectCloudAutomations(
+  room: Pick<RoomPluginApi, "sdk">,
+  projectId: string,
+  strict = false,
+  signal?: AbortSignal,
+): Promise<CloudAutomation[]> {
   const { automations = [] } = await room.sdk.cloudroom.automations({ action: "list" });
+  // loop list already answered without Cloud loops, so a late answer starts no thread lookups.
+  signal?.throwIfAborted();
   const threadIds = [...new Set(automations.filter((a) => a.thread_id !== projectId).map((a) => a.thread_id))];
   const projects = new Map(await Promise.all(threadIds.map(async (threadId) => {
     const thread = await room.sdk.threads.get({ threadId }).catch((error: unknown) => {
@@ -1495,7 +1501,10 @@ async function projectCloudAutomations(room: Pick<RoomPluginApi, "sdk">, project
 }
 
 /** `loop list --project`: Local loops, newest first, then the project's Cloud loops. --limit and --offset page through
- *  them, and a page too big for one CLI reply fails with the biggest --limit that fits at that offset (#2857). */
+ *  them, and a page too big for one CLI reply fails with the biggest --limit that fits at that offset (#2857).
+ *  --active keeps, before paging, only the loops the Loops panel shows as active (#3644): on, or a one-time loop running
+ *  now (a Local one turns off as its run starts; a Cloud one stays on until it ends), or one that can't be read and
+ *  needs fixing. Finished wakes drop out. */
 async function runListCommand(
   room: Pick<RoomPluginApi, "sdk">,
   service: Pick<AutomationService, "list">,
@@ -1503,15 +1512,46 @@ async function runListCommand(
   jsonError: boolean,
 ): Promise<PluginCliResult> {
   const projectId = requireFlag(args, "project");
-  const result = service.list({ projectId });
+  const active = boolFlag(args, "active");
+  const result = service
+    .list({ projectId })
+    .filter(
+      (loop) =>
+        !active ||
+        "problem" in loop ||
+        matchesAutomationStatusFilters(loop, ["active"]),
+    );
   const paged = args.flags.has("limit") || args.flags.has("offset");
-  const cloud = await projectCloudAutomations(room, projectId, paged).then(
-    (automations) => ({ automations, error: "" }),
-    (error: unknown) => ({
-      automations: [],
-      error: `Cloud loops unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
-    }),
-  );
+  // Connect drops an answer after 30 s, so a stalled website must not hide the Local loops behind a 504 (#3506).
+  // A late lookup ends at the server's own website limit; its answer is dropped.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new AbortController();
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const error = new Error(
+        `the Cloud loop lookup took over ${CLOUD_LIST_TIMEOUT_MS / 1000} seconds`,
+      );
+      timeout.abort(error);
+      reject(error);
+    }, CLOUD_LIST_TIMEOUT_MS);
+  });
+  const cloud = await Promise.race([
+    projectCloudAutomations(room, projectId, paged, timeout.signal),
+    late,
+  ])
+    .then(
+      (automations) => ({
+        automations: active
+          ? automations.filter((a) => a.enabled)
+          : automations,
+        error: "",
+      }),
+      (error: unknown) => ({
+        automations: [],
+        error: `Cloud loops unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+      }),
+    )
+    .finally(() => clearTimeout(timer));
   const json = boolFlag(args, "json");
   const offset = Number(flag(args, "offset") ?? 0);
   if (!Number.isInteger(offset) || offset < 0) throw new Error("--offset must be 0 or a positive integer.");
@@ -1556,7 +1596,7 @@ async function runListCommand(
   const big = result[offset] ?? cloud.automations[offset - result.length]!;
   const next =
     fit > 0
-      ? `Page it: room-cli loop list --project ${projectId}${json ? " --json" : ""} --limit ${fit} --offset ${offset}, then go on from --offset ${offset + fit}.`
+      ? `Page it: room-cli loop list --project ${projectId}${active ? " --active" : ""}${json ? " --json" : ""} --limit ${fit} --offset ${offset}, then go on from --offset ${offset + fit}.`
       : `Loop ${big.id} alone is too big for one page. Read it with room-cli loop show ${big.id}${offset < result.length ? ` --project ${projectId}` : ""}, then go on from --offset ${offset + 1}.`;
   const error: PluginCliOutputLimitError = {
     code: "plugin_cli_output_too_large",
@@ -1644,7 +1684,13 @@ async function runCloudCommand(room: Pick<RoomPluginApi, "sdk">, args: ParsedArg
     return id;
   };
   if (args.command === "list") {
-    const { automations = [] } = await cloud.automations({ action: "list", ...(flag(args, "thread") ? { thread: flag(args, "thread")! } : {}) });
+    const { automations: all = [] } = await cloud.automations({
+      action: "list",
+      ...(flag(args, "thread") ? { thread: flag(args, "thread")! } : {}),
+    });
+    const automations = boolFlag(args, "active")
+      ? all.filter((a) => a.enabled)
+      : all;
     return { exitCode: 0, stdout: optionalJson(args, automations) ?? (automations.length ? automations.map(printCloudAutomation).join("") : "No cloud loops found\n") };
   }
   if (args.command === "show") {
@@ -1883,7 +1929,8 @@ export function registerAutomationCli(args: {
       {
         name: "list",
         summary: "List a project's Local and Cloud loops",
-        usage: "room-cli loop list --project <id> [--limit <count>] [--offset <n>] [--json]",
+        usage:
+          "room-cli loop list --project <id> [--active] [--limit <count>] [--offset <n>] [--json]",
       },
       {
         name: "create",
@@ -2003,6 +2050,9 @@ export function registerAutomationCli(args: {
             // No metadata, no event.
           }
         };
+        // A report finds its thread's run, Local or Cloud, so --cloud changes nothing (#3566).
+        if (command === "report")
+          return await runReportCommand(service, argv, parsed, ctx);
         if (isCloudCommand(parsed)) {
           const result = await runCloudCommand(bb, parsed, ctx);
           await trackScanLoop(true);
@@ -2013,7 +2063,6 @@ export function registerAutomationCli(args: {
           await refuseBroaderSavedLoop(bb, service, ceiling, parsed);
         }
         if (command === "review") return await runReviewCommand(service, parsed);
-        if (command === "report") return await runReportCommand(service, argv, parsed, ctx);
         if (command === "scan-progress") return await runScanProgressCommand(bb, parsed, ctx, trackScan);
         if (command === "list") return await runListCommand(bb, service, parsed, argv.includes("--json"));
         if (command === "create") {

@@ -37,7 +37,6 @@ const CMD_TO_PLUGIN_ID: Readonly<Record<string, string>> = {
   automation: "automations",
   loop: "automations",
   secret: "secrets",
-  team: "organization",
   instructions: "custom-instructions",
 };
 

@@ -80,6 +80,14 @@ export default defineConfig({
         __dirname,
         "./plugin-sdk-app.ts",
       ),
+      "@radix-ui/react-tooltip": path.resolve(
+        __dirname,
+        "../../../packages/shared-ui/src/lib/tooltip-primitive.tsx",
+      ),
+      clsx: path.resolve(
+        __dirname,
+        "../../../packages/shared-ui/src/lib/clsx.ts",
+      ),
       sonner: path.resolve(
         __dirname,
         "../../../packages/shared-ui/src/lib/sonner.tsx",

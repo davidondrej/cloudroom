@@ -3047,6 +3047,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             activePath={tab.path}
             copyPath={copyPath}
             environmentId={tab.environmentId}
+            hostFallbackPath={
+              !isCloudThread && tab.environmentId === thread.environmentId
+                ? copyPath
+                : null
+            }
             isPanelOpen={isSecondaryPanelOpen}
             lineRange={tab.lineRange}
             markdownLinkRouting={buildMarkdownPreviewLinkRouting({

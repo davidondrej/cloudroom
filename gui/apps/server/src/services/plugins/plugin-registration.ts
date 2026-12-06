@@ -702,7 +702,15 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
       }
       const existing = getInstalledPluginRegistration(deps.db, manifest.id);
       const provenance = bundledPluginProvenance(bundled, existing);
-      if (existing?.removedAt !== null && existing?.removedAt !== undefined) {
+      const removed =
+        existing?.removedAt !== null && existing?.removedAt !== undefined;
+      const restore =
+        removed &&
+        bundled.restoreOnWindows === true &&
+        (deps.platform ?? process.platform) === "win32" &&
+        existing?.sourceKind === "builtin" &&
+        existing.sourceBuiltinName === bundled.name;
+      if (removed && !restore) {
         continue;
       }
       if (!bundled.autoInstall && existing === undefined) {
@@ -732,7 +740,8 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
         }) ||
         existing.version !== manifest.version ||
         existing.rootDir !== bundled.rootDir ||
-        (bundled.alwaysEnabled === true && !existing.enabled)
+        (bundled.alwaysEnabled === true && !existing.enabled) ||
+        restore
       ) {
         upsertInstalledPlugin(deps.db, {
           id: manifest.id,
@@ -746,7 +755,9 @@ export function createPluginRegistration(context: PluginRegistrationContext) {
           version: manifest.version,
           enabled:
             bundled.alwaysEnabled === true ||
-            (existing?.enabled ?? bundled.defaultEnabled),
+            (restore
+              ? bundled.defaultEnabled
+              : (existing?.enabled ?? bundled.defaultEnabled)),
         });
       }
     }

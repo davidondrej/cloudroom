@@ -36,7 +36,7 @@ const [, SIDEBAR_CONTENT_ATTR, SIDEBAR_CONTENT_VALUE] = selectorMatch;
 
 const VIEWPORT_RECT = new DOMRect(0, 0, 300, 500);
 
-const OFFSCREEN_ROW_RECT = new DOMRect(0, 1_000, 300, 30);
+const OFFSCREEN_ROW_RECT = new DOMRect(0, 2_000, 300, 30);
 
 function mountSidebarContentContainer(clientHeight: number) {
   const container = document.createElement("div");

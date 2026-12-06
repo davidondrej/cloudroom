@@ -59,6 +59,12 @@ const isRegistrySkillId = (id: string) => { try { parseRegistrySkillId(id); retu
 const cleanAuthor = (value: string | null | undefined) =>
   typeof value === "string" ? value.replace(/[\p{Cc}\s]+/gu, " ").trim().slice(0, 80) || null : null;
 const SAFE_SETTING = z.union([z.string().max(4_096), z.number(), z.boolean(), z.null()]);
+// Settings a setup never carries: this computer's machine server, and the user's safety, Git credential and privacy
+// switches. Apply drops them, so a shared setup can't turn off the command guard or Mac command review (#3694).
+const LOCAL_SETTINGS = {
+  machineServerUrl: true, defaultMachineAccess: true, commandGuardEnabled: true, macCommandReviewEnabled: true,
+  machineGitCredentialsEnabled: true, telemetryEnabled: true, bugReportsEnabled: true,
+} as const;
 
 const mcpEntrySchema = z.object({
   name: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u),
@@ -69,11 +75,61 @@ const mcpEntrySchema = z.object({
   envKeys: z.array(z.string().regex(ENV_NAME).max(128)).max(50).optional(),
   headerKeys: z.array(z.string().regex(HEADER_NAME).max(128)).max(50).optional(),
 }).strict();
+// An MCP server whose strings hold the sharer's own key, link or account is shared by name only, and apply never adds
+// one: a `${NAME}` (the website fills it from the user's saved Cloud keys, #3694), a URL login, query or fragment, a
+// known key, a key-like token, the value after a key flag, or inline code. A key cut out of a URL or argument would
+// leave a broken server, so nothing is cut. The website runs the same check on what older apps upload
+// (web/lib/setup-shares.ts).
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu;
+/** Public pins, not keys: a Docker image digest, or a full Git commit after `@` or `#`. */
+const PINS = /sha256:[0-9a-f]{64}|[@#][0-9a-f]{40}(?![0-9a-z])/giu;
+const KEY_WORDS = new Set(["key", "apikey", "token", "secret", "password", "passwd", "pwd", "auth", "authorization", "credential", "credentials", "bearer", "cookie", "header", "headers"]);
+/** Inline code (`sh -c …`, `node -e …`) can hold a key in any form. */
+const SHELLS = /^(?:sh|bash|zsh|dash|ksh|fish|cmd|powershell|pwsh)$/iu;
+const INTERPRETERS = /^(?:node|nodejs|deno|bun|python[\d.]*|ruby|perl)$/iu;
+const INLINE_CODE = /^(?:-e|--eval|-p|--print|-c|eval)$/u;
+const decoded = (text: string) => { try { return decodeURIComponent(text); } catch { return text; } };
+/** A string as written, without the tabs and newlines URL parsers drop, and URL-decoded. */
+const forms = (text: string) => { const flat = text.replace(/[\t\n\r]/gu, ""); return [...new Set([text, flat, decoded(flat)])]; };
+/** A UUID, or a run of 24+ letters and digits, 16+ mixing both, or 20+ with `-` or `_` mixing upper case, lower case
+ *  and digits. A URL-encoded `+`, `/` or `=` stays part of its run. */
+function keyLike(text: string) {
+  const plain = text.replace(PINS, "").replace(/%(?:2b|2f|3d)/giu, "A");
+  return UUID.test(plain)
+    || (plain.match(/[A-Za-z0-9]{16,}/gu) ?? []).some((run) => run.length >= 24 || (/[A-Za-z]/u.test(run) && /\d/u.test(run)))
+    || (plain.match(/[\w-]{20,}/gu) ?? []).some((run) => /[a-z]/u.test(run) && /[A-Z]/u.test(run) && /\d/u.test(run));
+}
+/** A URL query or fragment, word by word: `/:\/\/\S*[?#]/` backtracked quadratically on long strings. */
+const urlQuery = (text: string) => text.includes("://") && text.split(/\s+/u).some((word) => { const at = word.indexOf("://"); return at >= 0 && /[?#]/u.test(word.slice(at + 3)); });
+const personalText = (text: string, known: readonly string[]) => forms(text).some((form) =>
+  form.includes("${") || urlQuery(form) || keyLike(form) || redactSecrets(form, known) !== form);
+/** A marketplace or plugin source that only works with the sharer's own key or link. */
+const personalSource = (source: string, known: readonly string[]) => /[?#]/u.test(source) || personalText(source, known);
+/** `--api-key`, `--accessToken=…`, `API_KEY=…` or `X-Api-Key:`: "next" when the key is the following word. */
+function keyFlag(word: string): "value" | "next" | null {
+  const flag = /^(-{1,2})?([A-Za-z][\w.-]*?)(?:[=:]([\s\S]*))?$/u.exec(word);
+  if (!flag || (!flag[1] && flag[3] === undefined)) return null;
+  const words = flag[2]!.replace(/([a-z0-9])([A-Z])/gu, "$1-$2").toLowerCase().split(/[-_.]+/u);
+  if (!words.some((part) => KEY_WORDS.has(part))) return null;
+  return flag[3] === undefined || (!flag[3] && word.endsWith(":")) ? "next" : flag[3] ? "value" : null;
+}
+/** A URL login, query or fragment, as a URL parser reads it. */
+const urlExtras = (url: string) => { try { const parsed = new URL(url); return Boolean(parsed.username || parsed.password || parsed.search || parsed.hash); } catch { return true; } };
+export function personalMcp(entry: { command?: string; args?: string[]; url?: string }, known: readonly string[]): boolean {
+  const args = entry.args ?? [];
+  const program = entry.command?.split(/[\\/]/u).pop()?.replace(/\.exe$/iu, "") ?? "";
+  // Words, so a flag inside an argument with spaces counts too.
+  const words = args.flatMap((arg) => arg.split(/\s+/u)).map((word) => word.replace(/^["']+|["']+$/gu, "")).filter(Boolean);
+  return (entry.url !== undefined && urlExtras(entry.url))
+    || SHELLS.test(program) || (INTERPRETERS.test(program) && args.some((arg) => INLINE_CODE.test(arg)))
+    || [entry.command, entry.url, ...args].some((text) => text !== undefined && personalText(text, known))
+    || words.some((word, i) => { const flag = keyFlag(word); return flag === "value" || (flag === "next" && words[i + 1] !== undefined && !words[i + 1]!.startsWith("-")); });
+}
 
 export const setupBundleSchema = z.object({
   version: z.literal(1),
   exportedAt: z.string().max(64),
-  settings: appSettingsSchema.omit({ machineServerUrl: true, defaultMachineAccess: true }).partial().optional(),
+  settings: appSettingsSchema.omit(LOCAL_SETTINGS).partial().strip().optional(),
   uiPreferences: z.record(z.string(), z.unknown()).optional(),
   keybindings: appKeybindingOverridesSchema.optional(),
   experiments: z.record(z.string(), z.boolean()).optional(),
@@ -186,13 +242,16 @@ async function readUserSkills(skillsRoot: string, known: readonly string[]) {
   return { registryIds, custom };
 }
 
-function sanitizeMcpServer(name: string, server: McpServer): z.infer<typeof mcpEntrySchema> {
-  if (server.type === "stdio") {
-    const envKeys = Object.keys(server.env).sort();
-    return { name, type: "stdio", command: server.command, ...(server.args.length ? { args: server.args } : {}), ...(envKeys.length ? { envKeys } : {}) };
-  }
-  const headerKeys = Object.keys(server.headers).sort();
-  return { name, type: server.type, url: server.url, ...(headerKeys.length ? { headerKeys } : {}) };
+/** Env and header values never leave; a server whose URL or arguments hold a key is shared by name only. */
+function shareableMcpServer(name: string, server: McpServer, known: readonly string[]): z.infer<typeof mcpEntrySchema> {
+  const secrets = server.type === "stdio" ? server.env : server.headers;
+  const keys = Object.keys(secrets).sort();
+  const names = !keys.length ? {} : server.type === "stdio" ? { envKeys: keys } : { headerKeys: keys };
+  const full = server.type === "stdio"
+    ? { command: server.command, ...(server.args.length ? { args: server.args } : {}) }
+    : { url: server.url };
+  const own = Object.values(secrets).filter((value) => value.length >= 12);
+  return { name, type: server.type, ...(personalMcp(full, [...known, ...own]) ? {} : full), ...names };
 }
 
 export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, catalog?: PluginCatalogService): Promise<SetupBundle> {
@@ -210,14 +269,18 @@ export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, c
   const rawCss = isBuiltInThemeId(themeId) ? null : readCustomThemeCss(resolveThemeRootPath(deps.config.dataDir), themeId);
   const theme: SetupBundle["theme"] = { themeId, faviconColor, ...(rawCss ? { customCss: redactSecrets(rawCss, known) } : {}) };
 
-  const marketplaces = (catalog?.listMarketplaces() ?? [])
-    .filter((m) => !m.official && PORTABLE_SOURCE.test(m.source))
+  const allMarketplaces = (catalog?.listMarketplaces() ?? []).filter((m) => !m.official);
+  // A marketplace whose source holds a key stays home, and so do the plugins installed from it.
+  const keyedMarketplaces = new Set(allMarketplaces.filter((m) => personalSource(m.source, known)).map((m) => m.name));
+  const marketplaces = allMarketplaces
+    .filter((m) => PORTABLE_SOURCE.test(m.source) && !keyedMarketplaces.has(m.name))
     .map((m) => ({ name: m.name, source: m.source }));
 
   const exportedPlugins: NonNullable<SetupBundle["plugins"]> = [];
   for (const plugin of plugins.list()) {
     if (SKIPPED_PLUGINS.has(plugin.id) || plugin.isOrphanedBuiltin) continue;
-    if (plugin.provenance === "direct" && !PORTABLE_SOURCE.test(plugin.source)) continue;
+    if (plugin.provenance === "direct" && (!PORTABLE_SOURCE.test(plugin.source) || personalSource(plugin.source, known))) continue;
+    if (plugin.provenance === "catalog" && plugin.catalogMarketplaceName && keyedMarketplaces.has(plugin.catalogMarketplaceName)) continue;
     const settings: Record<string, string | number | boolean | null> = {};
     if (plugin.hasSettings && plugin.id !== "custom-instructions") {
       const view = await plugins.getSettings(plugin.id).catch(() => undefined);
@@ -256,7 +319,7 @@ export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, c
       macMcpServers().catch(() => []),
     ]);
     const mcpMap = new Map(localMcp.flatMap(({ name, server }) => (server ? [[name, server] as const] : [])));
-    const mcp = (env?.mcp ?? []).flatMap((name) => (mcpMap.has(name) ? [sanitizeMcpServer(name, mcpMap.get(name)!)] : []));
+    const mcp = (env?.mcp ?? []).flatMap((name) => (mcpMap.has(name) ? [shareableMcpServer(name, mcpMap.get(name)!, known)] : []));
     const requiredEnvVars = (env?.variables ?? []).map((v) => v.name).filter((n) => ENV_NAME.test(n)).sort();
     const setupScript = env?.setup?.trim() ? redactSecrets(env.setup, known) : undefined;
     const threadLevel = threadAccessSchema.safeParse((access as { level?: unknown } | null)?.level);
@@ -503,6 +566,7 @@ export async function applySetupBundle(deps: AppDeps, plugins: PluginService, ca
       const readyMcp: Record<string, McpServer> = {};
       for (const entry of bundle.cloud.mcp ?? []) {
         if (entry.envKeys?.length || entry.headerKeys?.length) checklist.mcp.push(`${entry.name} (needs keys/headers: ${[...(entry.envKeys ?? []), ...(entry.headerKeys ?? [])].join(", ")})`);
+        else if ((!entry.command && !entry.url) || personalMcp(entry, [])) checklist.mcp.push(`${entry.name} (needs your own key: add it to Claude Code or Codex on this computer, then turn it on in Settings → Cloud environment → MCP servers)`);
         else if (entry.type === "stdio" && entry.command) readyMcp[entry.name] = { type: "stdio", command: entry.command, args: entry.args ?? [], env: {} };
         else if ((entry.type === "http" || entry.type === "sse") && entry.url) {
           readyMcp[entry.name] = { type: entry.type, url: entry.url, headers: {} };

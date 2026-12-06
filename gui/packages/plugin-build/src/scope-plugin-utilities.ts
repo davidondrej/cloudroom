@@ -13,12 +13,7 @@ interface CssNode {
 }
 
 export function pluginScopeRoots(pluginId: string): string {
-  return [
-    `[data-room-plugin="${pluginId}"]`,
-    `[data-room-plugin-root]:not([data-room-plugin])`,
-    `[data-bb-plugin="${pluginId}"]`,
-    `[data-bb-plugin-root]:not([data-bb-plugin])`,
-  ].join(", ");
+  return `[data-room-plugin="${pluginId}"]`;
 }
 
 function scanQuoted(css: string, start: number): number {

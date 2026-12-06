@@ -126,6 +126,8 @@ export interface RoomDesktopApi extends RoomDesktopInfo {
   onCloseWindowRequest?(
     listener: RoomDesktopCloseWindowRequestHandler,
   ): RoomDesktopInfoUnsubscribe;
+  onAutoReloadCheck?(listener: () => boolean): RoomDesktopInfoUnsubscribe;
+  reportRendererFreezes?(freezeCount: number): void;
   openExternalUrl(url: string): void;
   /** Opens one of your Macs in this window; null means this Mac. */
   openComputer?(handle: string | null): Promise<void>;

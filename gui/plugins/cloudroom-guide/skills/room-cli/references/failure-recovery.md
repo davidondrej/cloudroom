@@ -18,8 +18,12 @@
   queue the retry on the clock (same `<when>` grammar as `room-cli thread tell
 --send-at`); without it the retry is attempted now and may still queue behind
   a busy thread or a plugin's dispatch hook. `--reason <text>` labels the queued
-  row. The SDK equivalent is `sdk.threads.retry({ threadId, turnRequestId?,
-sendAt?, reason? })`.
+  row. `--fresh-session` recovers a Local Codex thread whose latest failure is
+  a lost session (`no rollout found for thread id`), like the app's "Start
+  fresh with the history": the new session keeps the transcript but not earlier
+  tool output. It runs now, so it can't be combined with `--send-at`. The SDK
+  equivalent is `sdk.threads.retry({ threadId, turnRequestId?, sendAt?,
+reason?, freshSession? })`.
 - Cloud threads have no `thread retry`: retry a rejected start with `room-cli cloud retry-start <id>`; otherwise check `thread show` and `thread output` first, and send a follow-up only if work is really unfinished.
 - A follow-up carries a thread's first prompt only if setup failed before the
   workspace was ready and the thread wasn't stopped. `room-cli thread retry`

@@ -17,7 +17,7 @@ import type { CreateThreadRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomError, type SessionRecord } from "./client.js";
 import { sharedChildId } from "./cloud-threads.js";
-import { CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectFollowUp, type CloudProvider } from "./events.js";
+import { appProvider, HARNESS_NAMES, isCloudProvider, isPi, projectFollowUp, type CloudProvider } from "./events.js";
 import { defuseInstructions } from "./host-bridge.js";
 import {
   AGENT_FORK_WAIT,
@@ -295,7 +295,7 @@ export class CloudChildren {
       parent_session: z.string().refine((id) => parentSessions.includes(id)),
       reasoning: z.string().nullable().optional(), title: z.string().optional(), prompt: z.string().optional(),
     }).parse(start?.input);
-    const providerId = (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === session.harness);
+    const providerId = appProvider(session.harness, start?.model ?? parent.model);
     if (!providerId || !start) throw new CloudroomError("Invalid Cloudroom child session");
     const id = sharedChildId(parent.coreUrl, childId), title = session.title ?? input.title ?? null;
     const child = this.rt.host.db.transaction((tx) => {
@@ -530,14 +530,14 @@ export class CloudChildren {
       if (!child) {
         const refusal = await this.rt.sandboxes.startRefusal();
         if (refusal) throw new ApiError(429, "cloud_start_refused", refusal.replace(/\.$/, ""));
-        const providerId = input.provider ? (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === input.provider) : parentThread.providerId;
+        const providerId = input.provider ? appProvider(input.provider, input.model) : parentThread.providerId;
         if (!providerId) throw new ApiError(400, "cloudroom_unsupported", `Cloud has no ${input.provider} agent.`);
         const same = providerId === parentThread.providerId;
         let loadedCaps: Capabilities | undefined;
         const caps = async () => loadedCaps ??= (await this.rt.savedCapabilities() ?? await this.rt.capabilities(client));
         const profile = input.model || same ? null : harnessProfile(await caps(), providerId);
-        const model = input.model ?? (same ? parent.model : profile && (providerId === "pi" && profile.provider ? `${profile.provider}/${profile.model}` : profile.model));
-        const piDefault = providerId === "pi" && (model !== parent.model || (JSON.parse(command(this.rt.host.db, `first_${parent.threadId}`)?.input ?? "{}").default_reasoning && !this.rt.host.getExecutionOverride(parent.threadId)?.reasoningLevelOverride));
+        const model = input.model ?? (same ? parent.model : profile && (isPi(providerId) && profile.provider ? `${profile.provider}/${profile.model}` : profile.model));
+        const piDefault = isPi(providerId) && (model !== parent.model || (JSON.parse(command(this.rt.host.db, `first_${parent.threadId}`)?.input ?? "{}").default_reasoning && !this.rt.host.getExecutionOverride(parent.threadId)?.reasoningLevelOverride));
         // With no effort given, a model without effort starts without one, never at the parent's level (#1059).
         const inherit = same && !piDefault && !input.reasoning && !takesNoEffort(await caps(), providerId, model);
         const reasoning = reasoningLevelSchema.safeParse(input.reasoning ?? (inherit ? binding(this.rt.host.db, parent.threadId)?.reasoning : undefined));
@@ -582,13 +582,13 @@ export class CloudChildren {
     let answer: { thread: string } | { error: string };
     try {
       if (!fork) {
-        const providerId = input.provider ? (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === input.provider) : parentThread.providerId;
+        const providerId = input.provider ? appProvider(input.provider, input.model) : parentThread.providerId;
         if (!providerId) throw new ApiError(400, "cloudroom_unsupported", `Cloud has no ${input.provider} agent.`);
         const same = providerId === parentThread.providerId;
         if (input.machine === "local") throw new ApiError(403, "cloudroom_unsupported", `Cloud agents fork only to Cloud. Omit --machine; only the user can fork to their ${COMPUTER}, from the Cloudroom app.`);
         if (!this.rt.host.hasCompletedRootTurn(parentThread.id)) throw new ApiError(409, "fork_source_session_unavailable", "This thread has no finished turn to fork yet: a fork starts at the last finished turn, and this is the first one. Fork in a later turn.");
         const profile = input.model || same ? null : harnessProfile(await this.rt.savedCapabilities() ?? await this.rt.capabilities(client), providerId);
-        const model = input.model ?? (same ? parent.model : profile && (providerId === "pi" && profile.provider ? `${profile.provider}/${profile.model}` : profile.model));
+        const model = input.model ?? (same ? parent.model : profile && (isPi(providerId) && profile.provider ? `${profile.provider}/${profile.model}` : profile.model));
         const reasoning = reasoningLevelSchema.safeParse(input.reasoning ?? (same ? this.hooks.currentReasoning(parent.threadId, parent) : undefined));
         if (input.reasoning && !reasoning.success) throw new ApiError(400, "cloudroom_reasoning", `Unknown effort level ${input.reasoning}.`);
         fork = (await this.rt.host.createAgentForkThread({
@@ -668,16 +668,16 @@ export class CloudChildren {
   }
 
   /** Why `caller` may not reach `target` (or search) through this computer, or null (`accessRefusal`): the account's
-   *  level, and the key list and Cloud environment of the sandbox it runs in, read together; a failed check is
-   *  unconfirmed. A thread in the caller's own sandbox, such as its shared child or sibling, is never outside: it has
+   *  level, and the key list, Mac access and Cloud environment of the sandbox it runs in, read together; a failed check
+   *  is unconfirmed. A thread in the caller's own sandbox, such as its shared child or sibling, is never outside: it has
    *  the same Core and keys. */
   private async outsideRefusal(caller: Binding, action: ThreadRequest["action"], target: Thread | null): Promise<string | null> {
     const sandbox = sandboxThread((binding(this.rt.host.db, caller.threadId) ?? caller).coreUrl);
     if (sandbox && target && sandboxThread(binding(this.rt.host.db, target.id)?.coreUrl ?? "") === sandbox) return null;
     // Up its own tree (its parent and the threads under it) needs no Thread access, as on the website. A tell to its
-    // parent always works; a read still needs every key, since that parent may hold them (ADR 0342).
+    // parent always works; a read still needs every key and the Mac, since that parent may hold them (ADR 0342).
     // The user's own Cloud Director thread is also allowed to read and unblock Local threads (ADR 20261201-155723),
-    // while still requiring full sandbox keys (`keys === null`).
+    // while still requiring every sandbox key and the Mac (`accessRefusal`).
     const callerThread = this.rt.host.getThread(caller.threadId);
     const isDirector = Boolean(callerThread && callerThread.originPluginId === DIRECTOR_PLUGIN_ID && callerThread.visibility === "hidden" && callerThread.parentThreadId === null);
     const up = callerThread?.parentThreadId;
@@ -703,7 +703,7 @@ export class CloudChildren {
       if (reach.environment !== home) return OTHER_ENVIRONMENT;
     }
     if (tree && action === "tell") return null;
-    return accessRefusal(level, action, reach?.keys);
+    return accessRefusal(level, action, reach);
   }
 
   /** A thread only this computer serves (ADR 0286): a Local one, or a subagent sharing its parent's sandbox under the

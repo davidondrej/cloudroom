@@ -394,6 +394,7 @@ type ExpectedThreadsKey =
   | "delete"
   | "editMessage"
   | "events"
+  | "experimental_findByRequestId"
   | "fork"
   | "get"
   | "interactions"

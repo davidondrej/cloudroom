@@ -95,7 +95,7 @@ export default function plugin(room: RoomPluginApi): void {
         },
         {
           id: "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
-          displayName: "DeepSeek V4.1 Flash Abliterated (TEE)",
+          displayName: "DeepSeek V4.1 Flash Abliterated",
           description: "Private TEE enclave on Venice, abliterated coding & reasoning",
           supportedReasoningEfforts: [{ reasoningEffort: "none", description: "Off" }],
           defaultReasoningEffort: "none",

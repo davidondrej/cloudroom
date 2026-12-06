@@ -61,7 +61,8 @@ export const cloudroomStatusSchema = z.object({
   })).nullable().default([]),
 });
 
-const CORE_HARNESS_IDS: Record<string, string> = { "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero" };
+// Uncensored runs on Core's Pi (ADR 20261206-131201).
+const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero" };
 
 export function cloudHarness(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined) {
   const id = harness === undefined ? undefined : (CORE_HARNESS_IDS[harness] ?? harness);
@@ -82,7 +83,7 @@ const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", co
 export function cloudHarnessOption(coreId: string) {
   const label = HARNESS_NAMES[coreId];
   if (!label) return null;
-  return { id: Object.keys(CORE_HARNESS_IDS).find(id => CORE_HARNESS_IDS[id] === coreId) ?? coreId, label };
+  return { id: Object.keys(CORE_HARNESS_IDS).find(id => id.startsWith("acp-") && CORE_HARNESS_IDS[id] === coreId) ?? coreId, label };
 }
 export function cloudHarnessNames(status: z.infer<typeof cloudroomStatusSchema> | undefined): string {
   return (status?.harnesses ?? []).map((item) => HARNESS_NAMES[item.id] ?? item.id).join(", ") || "none";

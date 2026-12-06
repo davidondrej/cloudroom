@@ -926,10 +926,15 @@ export default async function plugin(room: RoomPluginApi) {
         !accounts.includes(account)
       )
         continue;
+      // Antigravity's read has no modes; without one its errors are kept, so the row says why it has no bars.
       await refreshUsage(
         account,
         true,
-        fill && !usage.get(account.id)?.windows.length ? "reply" : "free",
+        account.provider === "acp-antigravity"
+          ? undefined
+          : fill && !usage.get(account.id)?.windows.length
+            ? "reply"
+            : "free",
       );
     }
   };
@@ -1192,7 +1197,19 @@ export default async function plugin(room: RoomPluginApi) {
   };
   // "This Mac" shows only while this computer's agy is signed in; added accounts always show.
   const antigravityView = async (refresh = false): Promise<AccountView[]> => {
-    if (refresh || antigravityLocal.at === 0) await refreshAntigravityLocal(refresh);
+    // Reload in the usage box also reads the added account in use again (#3647).
+    const active = refresh
+      ? accounts.find(
+          (entry) =>
+            entry.provider === "acp-antigravity" &&
+            entry.id === current("acp-antigravity"),
+        )
+      : undefined;
+    if (refresh || antigravityLocal.at === 0)
+      await Promise.all([
+        refreshAntigravityLocal(refresh),
+        active && refreshUsage(active, true),
+      ]);
     else background(refreshAntigravityLocal());
     const now = Date.now();
     return rows("acp-antigravity", antigravityLocal.email).flatMap((row) =>

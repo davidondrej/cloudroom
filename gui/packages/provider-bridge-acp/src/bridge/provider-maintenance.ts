@@ -1,9 +1,10 @@
 import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
-import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type {
   ProviderHealthResult,
@@ -18,6 +19,7 @@ import {
   clampPercent,
   compareVersions,
   downloadedInstallerCommand,
+  endGroupWithProcess,
   formatCommand,
   installationRunUnavailable,
   npmGlobalInstallCommand,
@@ -26,10 +28,16 @@ import {
   versionFrom,
 } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import {
+  readCursorAuth,
+  stopProcessGroupLeaderFirst,
+  supportsProcessGroups,
+} from "@cloudroom/process-utils";
+import {
   AGY_NO_AUTO_UPDATE,
   readAntigravityStatus,
 } from "@cloudroom/process-utils/antigravity-status";
 import { z } from "zod";
+import { killDescendants } from "./agent-connection.js";
 
 const execFileAsync = promisify(execFile);
 const USAGE_FETCH_TIMEOUT_MS = 15_000;
@@ -86,14 +94,11 @@ const cursorFileCredentialsSchema = z.object({
 async function readAccessToken(): Promise<string | null> {
   const keychain = await readKeychainAccessToken();
   if (keychain) return keychain;
-  try {
-    const parsed = cursorFileCredentialsSchema.safeParse(
-      JSON.parse(await fs.readFile(cursorAuthFilePath(), "utf8")),
-    );
-    return parsed.success ? (parsed.data.accessToken ?? null) : null;
-  } catch {
-    return null;
-  }
+  // auth.json, or the OS secret store its marker points to (#3304, #3498).
+  const parsed = cursorFileCredentialsSchema.safeParse(
+    await readCursorAuth(cursorAuthFilePath()),
+  );
+  return parsed.success ? (parsed.data.accessToken ?? null) : null;
 }
 
 function cursorStateDatabasePath(): string {
@@ -887,6 +892,14 @@ async function probeAntigravityTier(
           if (done) return;
           done = true;
           clearTimeout(timer);
+          // agy leaves the user's MCP servers it started running when it exits (#3564).
+          if (
+            process.platform !== "win32" &&
+            child.exitCode === null &&
+            child.signalCode === null &&
+            child.pid
+          )
+            killDescendants(child.pid);
           child.kill();
           resolve(value);
         };
@@ -937,6 +950,51 @@ async function probeAntigravityTier(
   return tier;
 }
 
+/** `agy models` as execFile runs it, but on Unix in a process group of its own, ended once agy is done: even this
+ *  starts the user's MCP servers and leaves them running (#3564). execFile can't start a group. */
+async function runAgyModels(command: string): Promise<void> {
+  const child = spawn(command, ["models"], {
+    detached: supportsProcessGroups(),
+    env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
+    timeout: USAGE_FETCH_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  const untrack =
+    supportsProcessGroups() && child.pid ? endGroupWithProcess(child) : null;
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  // Wait for agy's exit, not its pipes' close: an MCP server agy started may hold agy's stderr until its group ends.
+  const closed = once(child, "close").catch(() => undefined);
+  let stopped: Promise<unknown> | undefined;
+  const stopGroup = () =>
+    (stopped ??= untrack
+      ? stopProcessGroupLeaderFirst({
+          child,
+          timeoutMs: 2_000,
+          killGraceMs: 0,
+        }).finally(untrack)
+      : Promise.resolve());
+  try {
+    const [code] = await once(child, "exit");
+    // The rest of agy's output, read once the group is gone and its pipes close.
+    await Promise.race([closed, stopGroup().then(() => delay(500))]);
+    if (code !== 0) {
+      throw Object.assign(
+        new Error(`Command failed: ${command} models\n${stderr}`),
+        { stdout, stderr },
+      );
+    }
+  } finally {
+    void stopGroup();
+  }
+}
+
 /** agy keeps its sign-in in the OS keyring, so ask agy itself: signed out, `agy models` says "Please sign in" and
  *  exits 1. It asks Google for the list, so a signed-in answer is kept a minute. Signed out answers at once, so it
  *  is asked again: a sign-in that just ended shows (#2784). Any other failure is not a signed-out CLI. */
@@ -961,11 +1019,7 @@ async function readAntigravityAccount(
     ) {
       return { email: antigravityAccount.email };
     }
-    const signedIn = await execFileAsync(command, ["models"], {
-      timeout: USAGE_FETCH_TIMEOUT_MS,
-      env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
-      windowsHide: true,
-    }).then(
+    const signedIn = await runAgyModels(command).then(
       () => true,
       (error: { stdout?: string; stderr?: string }) => {
         if (/please sign in/iu.test(`${error.stdout ?? ""}${error.stderr ?? ""}`))

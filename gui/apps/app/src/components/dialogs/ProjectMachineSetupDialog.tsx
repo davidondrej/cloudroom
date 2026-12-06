@@ -1,9 +1,16 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import {
   getProjectPathValidationMessage,
   normalizeProjectPathInput,
   type ProjectSource,
 } from "@cloudroom/domain";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
   Dialog,
@@ -14,16 +21,17 @@ import {
   DialogTitle,
 } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { RemotePathBrowser } from "@/components/dialogs/RemotePathBrowser";
+import {
+  InlinePathEditor,
+  RemotePathBrowser,
+} from "@/components/dialogs/RemotePathBrowser";
 import { useAddProjectSource } from "@/hooks/mutations/project-mutations";
 import {
   isHostPathMissing,
   useHostPathExistence,
 } from "@/hooks/queries/host-path-queries";
 import { useHostCloneDefaultPath } from "@/hooks/queries/host-queries";
-import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
 
 export interface ProjectMachineSetupDialogTarget {
@@ -39,23 +47,24 @@ export interface ProjectMachineSetupCompletion {
   source: ProjectSource;
 }
 
-interface ProjectMachineSetupDialogProps {
-  target: ProjectMachineSetupDialogTarget | null;
-  onOpenChange: (open: boolean) => void;
-  onComplete: (completion: ProjectMachineSetupCompletion) => void;
-}
+type SetupOption = "clone" | "folder";
 
 export function ProjectMachineSetupDialog({
   target,
   onOpenChange,
   onComplete,
-}: ProjectMachineSetupDialogProps) {
+}: {
+  target: ProjectMachineSetupDialogTarget | null;
+  onOpenChange: (open: boolean) => void;
+  onComplete: (completion: ProjectMachineSetupCompletion) => void;
+}) {
   const addSource = useAddProjectSource();
   const targetKey = target ? `${target.projectId}:${target.hostId}` : null;
   const resetAddSource = addSource.reset;
   useEffect(() => {
     resetAddSource();
   }, [resetAddSource, targetKey]);
+
   return (
     <Dialog
       open={target !== null}
@@ -70,7 +79,7 @@ export function ProjectMachineSetupDialog({
             key={targetKey}
             target={target}
             addSource={addSource}
-            onOpenChange={onOpenChange}
+            onClose={() => onOpenChange(false)}
             onComplete={onComplete}
           />
         ) : null}
@@ -79,39 +88,37 @@ export function ProjectMachineSetupDialog({
   );
 }
 
-type SetupOption = "clone" | "folder";
-
-interface ProjectMachineSetupDialogContentProps {
-  target: ProjectMachineSetupDialogTarget;
-  addSource: ReturnType<typeof useAddProjectSource>;
-  onOpenChange: (open: boolean) => void;
-  onComplete: (completion: ProjectMachineSetupCompletion) => void;
-}
-
 function ProjectMachineSetupDialogContent({
   target,
   addSource,
-  onOpenChange,
+  onClose,
   onComplete,
-}: ProjectMachineSetupDialogContentProps) {
+}: {
+  target: ProjectMachineSetupDialogTarget;
+  addSource: ReturnType<typeof useAddProjectSource>;
+  onClose: () => void;
+  onComplete: (completion: ProjectMachineSetupCompletion) => void;
+}) {
   const hasRemote = target.gitRemoteUrl !== null;
   const [option, setOption] = useState<SetupOption>(
     hasRemote ? "clone" : "folder",
   );
   const [customClonePath, setCustomClonePath] = useState<string | null>(null);
-  const [isEditingClonePath, setIsEditingClonePath] = useState(false);
-  const [clonePathDraft, setClonePathDraft] = useState("");
+  const [cloneEdit, setCloneEdit] = useState<string | null>(null);
   const [folderPath, setFolderPath] = useState<string | null>(null);
   const [validationMessage, setValidationMessage] = useState<string | null>(
     null,
   );
 
-  const defaultClonePathQuery = useHostCloneDefaultPath(
+  const defaultClonePath = useHostCloneDefaultPath(
     target.hostId,
     target.projectId,
     { enabled: hasRemote },
-  );
-  const clonePath = customClonePath ?? defaultClonePathQuery.data ?? null;
+  ).data;
+  const clonePath = customClonePath ?? defaultClonePath ?? null;
+  const effectiveClonePath =
+    (cloneEdit !== null ? normalizeProjectPathInput(cloneEdit) : "") ||
+    clonePath;
 
   const folderExistence = useHostPathExistence(
     option === "folder" ? target.hostId : null,
@@ -120,17 +127,24 @@ function ProjectMachineSetupDialogContent({
 
   const pending = addSource.isPending;
 
-  const selectOption = (nextOption: SetupOption) => {
-    if (pending || option === nextOption) return;
-    setOption(nextOption);
+  const handleFolderChange = useCallback((directory: string | null) => {
+    setFolderPath(directory);
     setValidationMessage(null);
-    setIsEditingClonePath(false);
+  }, []);
+
+  const selectOption = (next: SetupOption) => {
+    if (pending || option === next) return;
+    setOption(next);
+    setCloneEdit(null);
+    if (next !== "folder") setFolderPath(null);
+    setValidationMessage(null);
     addSource.reset();
   };
 
-  const commitClonePathEdit = () => {
-    setIsEditingClonePath(false);
-    const normalized = normalizeProjectPathInput(clonePathDraft);
+  const commitCloneEdit = () => {
+    if (cloneEdit === null) return;
+    const normalized = normalizeProjectPathInput(cloneEdit);
+    setCloneEdit(null);
     if (!normalized) return;
     setCustomClonePath(normalized);
     setValidationMessage(null);
@@ -139,9 +153,7 @@ function ProjectMachineSetupDialogContent({
 
   const submit = (request: Parameters<typeof addSource.mutate>[0]) => {
     addSource.mutate(request, {
-      onSuccess: (source) => {
-        onComplete({ hostId: target.hostId, source });
-      },
+      onSuccess: (source) => onComplete({ hostId: target.hostId, source }),
     });
   };
 
@@ -151,20 +163,27 @@ function ProjectMachineSetupDialogContent({
     setValidationMessage(null);
 
     if (option === "clone") {
-      if (customClonePath !== null) {
-        const pathValidationMessage =
-          getProjectPathValidationMessage(customClonePath);
-        if (pathValidationMessage) {
-          setValidationMessage(pathValidationMessage);
-          return;
-        }
+      const draft =
+        cloneEdit !== null ? normalizeProjectPathInput(cloneEdit) : "";
+      const nextCustom = draft || customClonePath;
+      if (cloneEdit !== null) {
+        setCloneEdit(null);
+        if (draft) setCustomClonePath(draft);
+      }
+      const pathError =
+        nextCustom !== null
+          ? getProjectPathValidationMessage(nextCustom)
+          : null;
+      if (pathError) {
+        setValidationMessage(pathError);
+        return;
       }
       submit({
         projectId: target.projectId,
         request: {
           type: "clone",
           hostId: target.hostId,
-          ...(customClonePath !== null ? { targetPath: customClonePath } : {}),
+          ...(nextCustom !== null ? { targetPath: nextCustom } : {}),
         },
       });
       return;
@@ -192,61 +211,9 @@ function ProjectMachineSetupDialogContent({
         fallbackMessage: `Couldn't set up ${target.projectName} on ${target.hostName}.`,
       })
     : null;
-  const isTargetNotEmptyError =
+  const isTargetNotEmpty =
     addSource.error instanceof RoomHttpError &&
     addSource.error.code === "target_not_empty";
-
-  const submitDisabled =
-    pending || (option === "clone" ? clonePath === null : folderPath === null);
-
-  const cloneDestination: ReactNode = isEditingClonePath ? (
-    <div className="flex items-center gap-1">
-      <Input
-        aria-label="Clone destination"
-        className="h-7 flex-1 text-xs"
-        value={clonePathDraft}
-        disabled={pending}
-        autoFocus
-        placeholder={defaultClonePathQuery.data ?? "/path/to/checkout"}
-        onChange={(event) => setClonePathDraft(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") {
-            event.preventDefault();
-            commitClonePathEdit();
-          } else if (event.key === "Escape") {
-            event.preventDefault();
-            setIsEditingClonePath(false);
-          }
-        }}
-      />
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon"
-        className="size-7 shrink-0"
-        aria-label="Use this destination"
-        disabled={pending}
-        onClick={commitClonePathEdit}
-      >
-        <Icon name="Check" />
-      </Button>
-    </div>
-  ) : (
-    <p className="break-all text-xs text-muted-foreground">
-      into <span className="text-foreground">{clonePath ?? "…"}</span>{" "}
-      <button
-        type="button"
-        className="text-primary-text hover:underline disabled:opacity-50"
-        disabled={pending}
-        onClick={() => {
-          setClonePathDraft(clonePath ?? "");
-          setIsEditingClonePath(true);
-        }}
-      >
-        change
-      </button>
-    </p>
-  );
 
   return (
     <>
@@ -255,9 +222,11 @@ function ProjectMachineSetupDialogContent({
           Set up {target.projectName} on {target.hostName}
         </DialogTitle>
         <DialogDescription>
+          {target.hostName} doesn't have this project yet.{" "}
           {hasRemote
-            ? `${target.hostName} doesn't have this project yet. Pick how to get it there — this happens once.`
-            : `${target.hostName} doesn't have this project yet. Point at the project folder on ${target.hostName} — this happens once.`}
+            ? "Pick how to get it there"
+            : `Point at the project folder on ${target.hostName}`}{" "}
+          — this happens once.
         </DialogDescription>
       </DialogHeader>
       <form className="space-y-4" onSubmit={handleSubmit}>
@@ -276,7 +245,36 @@ function ProjectMachineSetupDialogContent({
               <p className="break-all text-xs text-muted-foreground">
                 {target.gitRemoteUrl}
               </p>
-              {option === "clone" ? cloneDestination : null}
+              {option === "clone" ? (
+                cloneEdit !== null ? (
+                  <div className="flex items-center gap-1">
+                    <InlinePathEditor
+                      ariaLabel="Clone destination"
+                      submitLabel="Use this destination"
+                      value={cloneEdit}
+                      placeholder={defaultClonePath ?? "/path/to/checkout"}
+                      disabled={pending}
+                      autoFocus
+                      onChange={setCloneEdit}
+                      onCommit={commitCloneEdit}
+                      onCancel={() => setCloneEdit(null)}
+                    />
+                  </div>
+                ) : (
+                  <p className="break-all text-xs text-muted-foreground">
+                    into{" "}
+                    <span className="text-foreground">{clonePath ?? "…"}</span>{" "}
+                    <button
+                      type="button"
+                      className="text-primary-text hover:underline disabled:opacity-50"
+                      disabled={pending}
+                      onClick={() => setCloneEdit(clonePath ?? "")}
+                    >
+                      change
+                    </button>
+                  </p>
+                )
+              ) : null}
             </SetupOptionCard>
             <SetupOptionCard
               selected={option === "folder"}
@@ -291,32 +289,33 @@ function ProjectMachineSetupDialogContent({
             </SetupOptionCard>
           </div>
         ) : null}
+
         {option === "folder" ? (
           <RemotePathBrowser
             hostId={target.hostId}
             allowCreateFolder={false}
-            onDirectoryChange={(directory) => {
-              setFolderPath(directory);
-              setValidationMessage(null);
-            }}
+            onDirectoryChange={handleFolderChange}
             disabled={pending}
           />
         ) : null}
+
         {pending && option === "clone" ? (
           <p className="flex items-center gap-2 text-sm text-muted-foreground">
             <Icon name="Spinner" className="size-4 shrink-0 animate-spin" />
             Cloning onto {target.hostName}… This can take a while.
           </p>
         ) : null}
+
         {validationMessage ? (
           <p className="text-sm text-destructive">{validationMessage}</p>
         ) : null}
+
         {errorMessage ? (
           <div className="space-y-1">
             <p className="whitespace-pre-wrap break-words text-sm text-destructive">
               {errorMessage}
             </p>
-            {isTargetNotEmptyError ? (
+            {isTargetNotEmpty ? (
               <p className="text-sm text-muted-foreground">
                 Pick a different destination, or use the existing-folder option
                 to point at what's already there.
@@ -324,16 +323,25 @@ function ProjectMachineSetupDialogContent({
             ) : null}
           </div>
         ) : null}
+
         <DialogFooter>
           <Button
             type="button"
             variant="ghost"
             disabled={pending}
-            onClick={() => onOpenChange(false)}
+            onClick={onClose}
           >
             Cancel
           </Button>
-          <Button type="submit" disabled={submitDisabled}>
+          <Button
+            type="submit"
+            disabled={
+              pending ||
+              (option === "clone"
+                ? effectiveClonePath === null
+                : folderPath === null)
+            }
+          >
             {option === "clone" ? "Clone & continue" : "Use folder & continue"}
           </Button>
         </DialogFooter>
@@ -342,21 +350,19 @@ function ProjectMachineSetupDialogContent({
   );
 }
 
-interface SetupOptionCardProps {
-  selected: boolean;
-  disabled: boolean;
-  onSelect: () => void;
-  title: string;
-  children: ReactNode;
-}
-
 function SetupOptionCard({
   selected,
   disabled,
   onSelect,
   title,
   children,
-}: SetupOptionCardProps) {
+}: {
+  selected: boolean;
+  disabled: boolean;
+  onSelect: () => void;
+  title: string;
+  children: ReactNode;
+}) {
   return (
     <div
       role="radio"
@@ -368,11 +374,9 @@ function SetupOptionCard({
         selected ? "border-primary" : "border-border",
         !disabled && "cursor-pointer",
       )}
-      onClick={() => {
-        if (!disabled) onSelect();
-      }}
+      onClick={() => !disabled && onSelect()}
       onKeyDown={(event) => {
-        if (disabled) return;
+        if (disabled || event.target !== event.currentTarget) return;
         if (event.key === " " || event.key === "Enter") {
           event.preventDefault();
           onSelect();

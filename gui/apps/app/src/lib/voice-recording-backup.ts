@@ -49,7 +49,13 @@ export function startVoiceRecording(): number {
   return id;
 }
 
+export const markVoiceRecordingActive = (id: number) => {
+  activeIds.add(id);
+};
+
 export const releaseVoiceRecording = (id: number) => activeIds.delete(id);
+
+export const hasActiveVoiceRecording = () => activeIds.size > 0;
 
 export const saveVoiceChunk = (id: number, seq: number, chunk: Blob) =>
   withStore("readwrite", (store) => store.put(chunk, [id, seq])).catch(() => {});

@@ -102,6 +102,13 @@ function endProbesWithProcess(): void {
   }
 }
 
+/** Ends a Unix child's own process group if this process ends first. Returns the call that stops tracking it. */
+export function endGroupWithProcess(child: ChildProcess): () => void {
+  endProbesWithProcess();
+  liveProbes.add(child);
+  return () => liveProbes.delete(child);
+}
+
 /**
  * Runs a short CLI check and returns its stdout and stderr. A timeout ends
  * everything the CLI started, and only that: on Unix the check gets its own

@@ -19,6 +19,9 @@ const uiPerfBatchSchema = z
               "new_thread_open",
               "ui_freeze",
               "ui_health",
+              "sidebar_reveal",
+              "sidebar_window_churn",
+              "sidebar_scroll_jank",
               "panel_toggle_noop",
               "top_right_window_drag",
             ]),
@@ -36,6 +39,9 @@ const uiPerfBatchSchema = z
             uptimeMin: boundedInt(1_000_000).optional(),
             freezeCount: boundedInt(100_000).optional(),
             maxFreezeMs: boundedInt(3_600_000).optional(),
+            forcedStyleMs: boundedInt(3_600_000).optional(),
+            jankMs: boundedInt(3_600_000).optional(),
+            pluginCss: boundedInt(256).optional(),
           })
           .strict(),
       )

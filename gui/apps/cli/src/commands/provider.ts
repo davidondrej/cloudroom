@@ -180,9 +180,17 @@ export function registerProviderCommands(
               `Unknown provider "${providerId}". Use one of: ${known}.`,
             );
           }
-          if (opts.restart && execOpts.modelLoadError) {
+          const err = execOpts.modelLoadError;
+          // An offline or suspended machine lists nothing: say how to bring it back, not that its CLI failed (#3519).
+          const offline =
+            err?.hostUnavailable === "suspended"
+              ? `the machine is suspended. Resume it with \`room-cli machine resume ${routing.hostId ?? "<machine>"}\`, then try again`
+              : err?.hostUnavailable === "disconnected"
+                ? "the machine is offline. Check that it is awake, online and running Cloudroom, then try again"
+                : undefined;
+          if (opts.restart && err) {
             throw new Error(
-              `Model discovery still failed for ${providerId}: ${execOpts.modelLoadError.updateHint ?? execOpts.modelLoadError.code}`,
+              `Model discovery still failed for ${providerId}: ${offline ?? err.updateHint ?? err.detail ?? err.code}`,
             );
           }
 
@@ -193,16 +201,27 @@ export function registerProviderCommands(
           );
           if (outputJson(opts, models)) return;
           if (models.length === 0) {
-            const err = execOpts.modelLoadError;
             const current = execOpts.providers.find((p) => p.id === providerId);
             const missing = execOpts.providers.find(
               (p) => p.id === err?.providerId,
             );
+            const name = missing?.displayName ?? err?.providerId;
+            const reason =
+              offline ??
+              (err?.code === "provider_unavailable"
+                ? "its plugin failed to load"
+                : err?.code === "timeout"
+                  ? "its CLI timed out"
+                  : "its CLI failed to start or answer");
             // Recommend reinstalling rather than signing in when the provider binary itself is missing (#907).
+            // Only a signed-out CLI, or an empty catalog, gets the sign-in hint; a broken or slow one says why (#3519).
             const hint =
               err?.code === "missing_executable"
-                ? `${missing?.displayName ?? err.providerId} can't start: its CLI, or a file it needs, is missing. Reinstall it${missing?.strings?.installUrl ? ` (${missing.strings.installUrl})` : ""}.`
-                : (err?.updateHint ?? current?.strings?.signInHint);
+                ? `${name} can't start: its CLI, or a file it needs, is missing. Reinstall it${missing?.strings?.installUrl ? ` (${missing.strings.installUrl})` : ""}.`
+                : (err?.updateHint ??
+                  (!err || err.code === "auth_required"
+                    ? current?.strings?.signInHint
+                    : `${name} can't list models: ${reason}.${err.detail ? ` Its error: ${err.detail}` : ""}`));
             console.log(
               hint ? `No models available. ${hint}` : "No models available",
             );

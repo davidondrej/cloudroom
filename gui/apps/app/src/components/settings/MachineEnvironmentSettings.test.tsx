@@ -96,3 +96,32 @@ it("retains a secret replacement when saving fails", async () => {
   await screen.findByText(/Some changes could not be saved/);
   expect(screen.getByDisplayValue("replacement")).toBeTruthy();
 });
+
+it("validates blank, duplicate, and NUL-byte rows and clears errors on removal", async () => {
+  await show();
+  fireEvent.click(screen.getByRole("button", { name: "Add variable" }));
+  fireEvent.click(screen.getByRole("button", { name: "Add variable" }));
+
+  const name2 = screen.getByLabelText("Variable name 2");
+  const name3 = screen.getByLabelText("Variable name 3");
+  fireEvent.blur(name2);
+  fireEvent.blur(name3);
+  expect(screen.getAllByText("Enter a variable name.")).toHaveLength(2);
+  expect(screen.queryByText("Variable name already exists.")).toBeNull();
+
+  fireEvent.change(name2, { target: { value: "API_KEY" } });
+  expect(screen.getByText("Variable name already exists.")).toBeTruthy();
+
+  fireEvent.change(name2, { target: { value: "VALID_ONE" } });
+  fireEvent.change(name3, { target: { value: "VALID_TWO" } });
+  fireEvent.change(screen.getByLabelText("Value for VALID_ONE"), {
+    target: { value: "bad\0value" },
+  });
+  expect(
+    screen.getByText("Environment values cannot contain NUL"),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Save variables" })
+      .disabled,
+  ).toBe(true);
+});

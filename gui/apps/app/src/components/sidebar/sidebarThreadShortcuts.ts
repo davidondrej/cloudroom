@@ -1,6 +1,7 @@
 import { createContext, useContext } from "react";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import type { AppShortcutPresentation } from "@/lib/app-keybindings";
+import { countVisibleSidebarBlanks, recordSidebarReveal } from "@/lib/perf";
 
 const SIDEBAR_THREAD_SHORTCUT_TARGET_SELECTOR =
   "[data-sidebar-thread-shortcut-target]";
@@ -295,9 +296,22 @@ export function revealSidebarThread(
   let cancelled = false;
   let frameId: number | null = null;
   let revealedPlaceholder = false;
+  let frames = 0;
+  const startedAt = performance.now();
+
+  const reportReveal = (scroller: HTMLElement | null) => {
+    recordSidebarReveal({
+      threadId,
+      ms: performance.now() - startedAt,
+      hitPlaceholder: revealedPlaceholder,
+      blankNeighbors: scroller ? countVisibleSidebarBlanks(scroller) : 0,
+      frames,
+    });
+  };
 
   const attempt = (remaining: number) => {
     if (cancelled) return;
+    frames += 1;
     const row = [
       ...root.querySelectorAll<HTMLAnchorElement>(
         SIDEBAR_THREAD_SHORTCUT_TARGET_SELECTOR,
@@ -305,6 +319,7 @@ export function revealSidebarThread(
     ].find((element) => element.dataset.sidebarThreadId === threadId);
     if (row) {
       centerSidebarRow(root, row, revealedPlaceholder);
+      reportReveal(row.closest<HTMLElement>('[data-sidebar="content"]'));
       return;
     }
     const placeholder = [
@@ -339,6 +354,8 @@ export function revealSidebarThread(
         frameId = null;
         attempt(remaining - 1);
       });
+    } else if (revealedPlaceholder) {
+      reportReveal(root.querySelector<HTMLElement>('[data-sidebar="content"]'));
     }
   };
 

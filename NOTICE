@@ -326,13 +326,15 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 packages/shared-ui/src/components/ui/slot.tsx is ported from @radix-ui/react-slot and @radix-ui/react-compose-refs,
-packages/shared-ui/src/components/ui/collapsible.tsx from @radix-ui/react-collapsible and @radix-ui/react-presence, and
-packages/shared-ui/src/lib/alert-dialog-primitive.tsx from @radix-ui/react-alert-dialog 1.1.19, @radix-ui/react-context 1.2.0, @radix-ui/react-compose-refs 1.1.3, and @radix-ui/primitive 1.1.5 (https://github.com/radix-ui/primitives).
-Radix Primitives is licensed under the MIT License below. Its copyright and license notice are retained.
+packages/shared-ui/src/components/ui/collapsible.tsx from @radix-ui/react-collapsible and @radix-ui/react-presence,
+packages/shared-ui/src/lib/alert-dialog-primitive.tsx from @radix-ui/react-alert-dialog 1.1.19, @radix-ui/react-context 1.2.0, @radix-ui/react-compose-refs 1.1.3, and @radix-ui/primitive 1.1.5, and
+packages/shared-ui/src/lib/tooltip-primitive.tsx from @radix-ui/react-tooltip 1.2.12 and its Radix Primitives helpers (@radix-ui/react-popper 1.3.3, @radix-ui/react-dismissable-layer 1.1.15, @radix-ui/react-presence 1.1.7, @radix-ui/react-portal 1.1.13, @radix-ui/react-visually-hidden 1.2.7, @radix-ui/react-arrow 1.1.11, @radix-ui/react-primitive 2.1.7, @radix-ui/react-slot 1.3.0, @radix-ui/react-context 1.2.0, @radix-ui/react-use-controllable-state 1.2.3, @radix-ui/react-id 1.1.2, @radix-ui/react-compose-refs 1.1.3, @radix-ui/react-use-size 1.1.2, @radix-ui/primitive 1.1.5; https://github.com/radix-ui/primitives), with its fixed-strategy positioning engine ported from Floating UI (@floating-ui/react-dom 2.1.8, @floating-ui/dom 1.7.6, @floating-ui/core 1.7.5, @floating-ui/utils 0.2.11; https://github.com/floating-ui/floating-ui).
+Radix Primitives and Floating UI are licensed under the MIT License below. Their copyright and license notices are retained.
 
 MIT License
 
 Copyright (c) 2022 WorkOS
+Copyright (c) 2021 Floating UI contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -702,7 +704,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 packages/shared-ui/src/lib/tailwind-merge.ts is ported from tailwind-merge 3.4.0 (https://github.com/dcastil/tailwind-merge),
-including its twJoin helper derived from clsx 1.2.1 (https://github.com/lukeed/clsx).
+including its twJoin helper derived from clsx 1.2.1, and packages/shared-ui/src/lib/clsx.ts is ported from clsx 2.1.1 (https://github.com/lukeed/clsx).
 Both are licensed under the MIT License below. Their copyright and license notices are retained.
 
 MIT License

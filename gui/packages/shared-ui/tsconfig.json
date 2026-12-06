@@ -14,6 +14,8 @@
     "moduleResolution": "bundler",
     "paths": {
       "@radix-ui/react-alert-dialog": ["./src/lib/alert-dialog-primitive.tsx"],
+      "@radix-ui/react-tooltip": ["./src/lib/tooltip-primitive.tsx"],
+      "clsx": ["./src/lib/clsx.ts"],
       "sonner": ["./src/lib/sonner.tsx"],
       "tailwind-merge": ["./src/lib/tailwind-merge.ts"],
       "vaul": ["./src/lib/vaul.tsx"]

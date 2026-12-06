@@ -102,6 +102,7 @@ pub const FEATURES: &[&str] = &[
     // the host daemon checks these before using them, so a stale build falls back to the old TypeScript.
     "fs",
     "local_terminal",
+    "director_scan",
 ];
 
 /// The harness binary Core starts, resolved once here. A wake can switch OpenCode 1 to 2, another package behind the

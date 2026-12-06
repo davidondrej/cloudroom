@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clsx } from "clsx";
+import { clsx } from "@cloudroom/shared-ui/lib/clsx";
 import { cva, cx, type VariantProps } from "@cloudroom/shared-ui/lib/cva";
 
 describe("@cloudroom/shared-ui/lib/cva", () => {

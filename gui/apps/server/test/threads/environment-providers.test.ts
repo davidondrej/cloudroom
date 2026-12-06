@@ -14,6 +14,7 @@ import {
   type TestProviderDecision,
 } from "../helpers/provider-decisions.js";
 import {
+  archiveThread,
   createEnvironment,
   createProjectSource,
   ensurePersonalProject,
@@ -65,6 +66,7 @@ import {
   scheduledEnvironmentProviderAskCount,
 } from "../../src/services/threads/thread-environment-providers.js";
 import { createThreadFromRequest } from "../../src/services/threads/thread-create.js";
+import { archiveThreadAndChildren } from "../../src/services/threads/thread-archive.js";
 import {
   clearAllThreadProvisionSchedules,
   getThreadProvisionContext,
@@ -2811,6 +2813,120 @@ describe("a provider-produced environment over its life", () => {
       expect(provisioningEvents(harness, created.id).at(-1)?.status).toBe(
         "cancelled",
       );
+    });
+  });
+
+  it("archives a thread still setting up and cancels its creation (#3496)", async () => {
+    await withTestHarness(async (harness) => {
+      const cancelled: string[] = [];
+      installTarget({
+        provision: () => ({ action: "wait", reason: "Starting container…" }),
+        remove: async ({ pathKey }) => {
+          cancelled.push(pathKey);
+          return { status: "removed" };
+        },
+      });
+      const { project } = seedTargetFixture(harness, "host-target-archive");
+      const created = await createTargetThread(harness, {
+        projectId: project.id,
+      });
+      await vi.waitFor(() =>
+        expect(scheduledEnvironmentProviderAskCount()).toBe(1),
+      );
+      const response = await harness.app.request(
+        `/api/v1/threads/${created.id}/archive-all`,
+        { method: "POST" },
+      );
+      expect(response.status).toBe(200);
+      await vi.waitFor(() => expect(cancelled).toEqual([created.id]));
+      expect(scheduledEnvironmentProviderAskCount()).toBe(0);
+      expect(getThread(harness.db, created.id)).toMatchObject({
+        archivedAt: expect.any(Number),
+        environmentId: null,
+      });
+    });
+  });
+
+  it("settles a thread archived mid-setup, so a restore does not restart its setup (#3496)", async () => {
+    await withTestHarness(async (harness) => {
+      const asks: string[] = [];
+      installTarget({
+        provision: (context) => {
+          asks.push(context.thread.id);
+          return { action: "wait", reason: "Starting container…" };
+        },
+      });
+      const { project } = seedTargetFixture(harness, "host-target-settle");
+      const created = await createTargetThread(harness, {
+        projectId: project.id,
+      });
+      await vi.waitFor(() => expect(asks).toEqual([created.id]));
+      for (const action of ["archive-all", "unarchive"]) {
+        const response = await harness.app.request(
+          `/api/v1/threads/${created.id}/${action}`,
+          { method: "POST" },
+        );
+        expect(response.status).toBe(200);
+      }
+      await advanceThreadProvisioning(harness.deps, { threadId: created.id });
+      expect(getThread(harness.db, created.id)?.status).toBe("idle");
+      expect(asks).toEqual([created.id]);
+    });
+  });
+
+  it("keeps a reused checkout's record when archive lands during its branch check (#3496)", async () => {
+    await withTestHarness(async (harness) => {
+      const path = "/tmp/environment-providers-archive-reused";
+      const { host, project, session } = seedTargetFixture(
+        harness,
+        "host-target-archive-reused",
+      );
+      const shared = seedEnvironment(harness.deps, {
+        environmentProviderId: PROVIDER_ID,
+        environmentProviderPluginId: PLUGIN_ID,
+        hostId: host.id,
+        path,
+        projectId: project.id,
+      });
+      // An older, archived chat on this checkout still needs its record.
+      const older = seedThread(harness.deps, {
+        environmentId: shared.id,
+        projectId: project.id,
+        status: "idle",
+      });
+      archiveThread(harness.db, harness.deps.hub, older.id);
+      let threadId = "";
+      let checked = false;
+      registerTestHostRpcCapture(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        // The archive lands while the host still checks the branch.
+        onInspectGitSource: () => {
+          const thread = getThread(harness.db, threadId);
+          if (thread !== null)
+            archiveThreadAndChildren(harness.deps, { parentThread: thread });
+          checked = true;
+        },
+      });
+      installTarget({
+        provision: () => ({
+          action: "ready",
+          environment: { type: "host", hostId: host.id, path },
+        }),
+      });
+      threadId = (await createTargetThread(harness, { projectId: project.id }))
+        .id;
+      await vi.waitFor(() => expect(checked).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(getThread(harness.db, threadId)).toMatchObject({
+        archivedAt: expect.any(Number),
+        environmentId: null,
+      });
+      expect(getEnvironment(harness.db, shared.id)).toMatchObject({
+        status: "ready",
+        teardownStatus: null,
+        ownerThreadId: null,
+      });
     });
   });
 

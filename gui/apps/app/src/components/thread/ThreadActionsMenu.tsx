@@ -683,13 +683,15 @@ function ThreadActionsDesktopContextMenu({
   return (
     <ContextMenu open={open} onOpenChange={handleOpenChange} modal={false}>
       <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-      <ContextMenuContent aria-label="Thread actions">
-        <ThreadActionsMenuItems
-          thread={thread}
-          onOpenInSplit={onOpenInSplit}
-          surface="context"
-        />
-      </ContextMenuContent>
+      {open ? (
+        <ContextMenuContent aria-label="Thread actions">
+          <ThreadActionsMenuItems
+            thread={thread}
+            onOpenInSplit={onOpenInSplit}
+            surface="context"
+          />
+        </ContextMenuContent>
+      ) : null}
     </ContextMenu>
   );
 }

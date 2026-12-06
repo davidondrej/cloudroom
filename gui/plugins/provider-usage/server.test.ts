@@ -772,6 +772,74 @@ it("keeps a host resource label that differs from its provider name", async () =
   }
 });
 
+it("shows an added Antigravity account's read error and reads it again on Reload (#3647)", async () => {
+  const callRpc = vi.fn(async ({ method, input }) =>
+    method !== "accounts.list" || input.provider !== "acp-antigravity"
+      ? []
+      : [
+          {
+            id: "added",
+            name: null,
+            email: "added@example.com",
+            plan: "Pro",
+            inUse: true,
+            limitedUntil: null,
+            error: input.refresh
+              ? null
+              : "Antigravity didn't report this account's limits.",
+            windows: input.refresh
+              ? [{ label: "Five-hour limit", usedPercent: 40, resetsAt: null }]
+              : [],
+          },
+        ],
+  );
+  const { bb, harness } = createFakePluginHost({
+    sdk: {
+      system: { config: async () => ({ primaryHostId: "here" }) },
+      hosts: {
+        list: async () => [
+          makeHostResponse({ id: "here", status: "connected" }),
+        ],
+      },
+      providers: {
+        list: async () => [
+          { id: "acp-antigravity", displayName: "Antigravity", logoUrl: null },
+        ],
+      },
+      plugins: {
+        experimental_discoverRpc: async ({ method } = {}) =>
+          method === "accounts.list"
+            ? [{ pluginId: "accounts", method, displayName: "Accounts" }]
+            : [],
+        callRpc,
+      },
+    },
+  });
+  plugin(bb);
+  const panel = async (force: boolean) =>
+    (
+      (await harness.callRpc("getUsage", {
+        force,
+        providerId: null,
+        machineIds: ["here"],
+        maxAgeMs: 0,
+      })) as UsageSnapshot
+    ).machines[0]!.providers.find((provider) => provider.accountId === "added")
+      ?.usage;
+  try {
+    expect(await panel(false)).toEqual({
+      status: "error",
+      message: "Antigravity didn't report this account's limits.",
+    });
+    expect(await panel(true)).toMatchObject({
+      status: "ok",
+      windows: [{ usedPercent: 40 }],
+    });
+  } finally {
+    await harness.dispose();
+  }
+});
+
 it("keeps remote machines on their own Claude/Antigravity logins while preserving token-only Claude, Codex, and Cursor accounts", async () => {
   type AccountRow = {
     id: string;

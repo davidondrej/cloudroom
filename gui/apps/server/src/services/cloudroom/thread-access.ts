@@ -24,17 +24,21 @@ const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 const clip = (text: string, limit: number) => Buffer.byteLength(text) <= limit ? text : `${Buffer.from(text).subarray(0, limit).toString("utf8").replace(/�+$/, "")}…`;
 export const threadTitle = (row: { title: string | null; titleFallback: string | null }) => row.title || row.titleFallback || "Untitled thread";
 
-/** Why a Cloud agent may not reach a thread outside its own tree, or null (ADR 0286): the account's level, then the key
- *  list of the sandbox it runs in (`keyList`). Only a sandbox confirmed to have none may: one with a list (a Cloud
- *  loop's run, its children and forks, ADR 0342) may be steered by the data it reads, and these threads may hold every
- *  key and the Mac (#1239). Like the Mac helper's (core/src/helper/jobs.rs `limited`) and the website's (web/lib/mobile.ts). */
-export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action"], keys: string[] | null | undefined): string | null {
+/** Why a Cloud agent may not reach a thread outside its own tree, or null (ADR 0286): the account's level, then the
+ *  sandbox it runs in (`CloudRuntime.sandboxReach`). Only one confirmed to have every key, and the Mac in Default, may:
+ *  one with a key list or with Mac access off (a Cloud loop's run, its children and forks, ADR 0342) may be steered by
+ *  the data it reads, and these threads may hold every key and the Mac (#1239). A named Cloud environment never has the
+ *  Mac, but reaches only its own environment's threads, which never have it either: only its keys count there. Like the
+ *  Mac helper's (core/src/helper/jobs.rs `scope`) and the website's (web/lib/mobile.ts `limitedReach`). */
+export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action"], reach: { keys: string[] | null; environment: string | null; allowMac: boolean } | undefined): string | null {
   if (level === "off") return "The user turned off thread access in Settings > Cloud: agents can't read or message their other threads.";
   if (level === "read" && action === "tell") return "The user allows reading other threads, not messaging them (Settings > Cloud > Thread access).";
-  if (keys === null) return null;
-  return keys
-    ? "This sandbox has only the API keys picked for its Cloud loop, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and `room-cli thread tell --parent` still work. If the loop needs other threads, the user can give it all secrets in its Secrets row. That applies from its next run."
-    : "Cloudroom couldn't confirm this sandbox's API keys, so it didn't reach the other thread. Try again.";
+  if (!reach) return "Cloudroom couldn't confirm this sandbox's API keys and Mac access, so it didn't reach the other thread. Try again.";
+  const keys = reach.keys !== null, mac = !reach.environment && !reach.allowMac;
+  if (!keys && !mac) return null;
+  const why = keys ? `This sandbox has only the API keys picked for its Cloud loop${mac ? " and no Mac access" : ""}` : "Mac access is turned off for this sandbox's Cloud loop";
+  const fix = [keys && "give it all secrets in its Secrets row", mac && "turn on its Mac access in its loop settings"].filter(Boolean).join(" and ");
+  return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and \`room-cli thread tell --parent\` still work. If the loop needs other threads, the user can ${fix}. That applies from its next run.`;
 }
 
 /** Why a Cloud agent may not reach a thread outside its own Cloud environment past its parent (ADR 20261201-163000).

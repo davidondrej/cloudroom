@@ -85,11 +85,12 @@ describe("plugin app runtime shim", () => {
           `import { twMerge } from "tailwind-merge";`,
           `import { cva } from "class-variance-authority";`,
           `import { Root as AlertDialogRoot, createAlertDialogScope } from "@radix-ui/react-alert-dialog";`,
+          `import { Provider as TooltipProvider, Root as TooltipRoot, createTooltipScope } from "@radix-ui/react-tooltip";`,
           `import { Toaster as SonnerToaster, toast as sonnerToast, useSonner } from "sonner";`,
           `import { Drawer, Root as VaulRoot } from "vaul";`,
           `import { Icon } from "@cloudroom/shared-ui/icon";`,
           `import { useQuestionFormHost } from "@cloudroom/shared-ui/question-form-host";`,
-          `export { clsx, twMerge, cva, AlertDialogRoot, createAlertDialogScope, SonnerToaster, sonnerToast, useSonner, Drawer, VaulRoot, Icon, useQuestionFormHost };`,
+          `export { clsx, twMerge, cva, AlertDialogRoot, createAlertDialogScope, TooltipProvider, TooltipRoot, createTooltipScope, SonnerToaster, sonnerToast, useSonner, Drawer, VaulRoot, Icon, useQuestionFormHost };`,
         ].join("\n"),
         loader: "js",
         resolveDir: dir,
@@ -107,6 +108,7 @@ describe("plugin app runtime shim", () => {
       "tailwindMerge",
       "classVarianceAuthority",
       "radixAlertDialog",
+      "radixTooltip",
       "sonner",
       "vaul",
       "sharedUiIcon",
@@ -120,6 +122,9 @@ describe("plugin app runtime shim", () => {
     const cvaFn = () => "cva";
     const alertDialogRootFn = () => null;
     const createAlertDialogScopeFn = () => () => ({});
+    const tooltipProviderFn = () => null;
+    const tooltipRootFn = () => null;
+    const createTooltipScopeFn = () => () => ({});
     const sonnerToasterFn = () => null;
     const sonnerToastFn = Object.assign(() => "t1", { success: () => "t2" });
     const useSonnerFn = () => ({ toasts: [] });
@@ -134,6 +139,11 @@ describe("plugin app runtime shim", () => {
       radixAlertDialog: {
         Root: alertDialogRootFn,
         createAlertDialogScope: createAlertDialogScopeFn,
+      },
+      radixTooltip: {
+        Provider: tooltipProviderFn,
+        Root: tooltipRootFn,
+        createTooltipScope: createTooltipScopeFn,
       },
       sonner: {
         Toaster: sonnerToasterFn,
@@ -159,6 +169,9 @@ describe("plugin app runtime shim", () => {
       expect(loaded.cva).toBe(cvaFn);
       expect(loaded.AlertDialogRoot).toBe(alertDialogRootFn);
       expect(loaded.createAlertDialogScope).toBe(createAlertDialogScopeFn);
+      expect(loaded.TooltipProvider).toBe(tooltipProviderFn);
+      expect(loaded.TooltipRoot).toBe(tooltipRootFn);
+      expect(loaded.createTooltipScope).toBe(createTooltipScopeFn);
       expect(loaded.SonnerToaster).toBe(sonnerToasterFn);
       expect(loaded.sonnerToast).toBe(sonnerToastFn);
       expect(loaded.useSonner).toBe(useSonnerFn);
@@ -171,7 +184,7 @@ describe("plugin app runtime shim", () => {
     }
   });
 
-  it("shims shared-ui's relative icon, dimming, and tailwind-merge imports but bundles a plugin's own modules", async () => {
+  it("shims shared-ui's relative icon, dimming, clsx, and tailwind-merge imports but bundles a plugin's own modules", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bb-plugin-icon-rel-"));
     tempDirs.push(dir);
     const sharedUiDir = join(dir, "node_modules", "@cloudroom", "shared-ui");
@@ -191,16 +204,20 @@ describe("plugin app runtime shim", () => {
         `import { Icon } from "./icon";\nimport { useBrowserDimmingModal } from "../../hooks/useBrowserDimmingModal";\nimport { cn } from "../../lib/utils";\nexport function EmptyState() { return [Icon, useBrowserDimmingModal, cn]; }\n`,
       [join(sharedUiDir, "src", "hooks", "useBrowserDimmingModal.ts")]:
         `export function useBrowserDimmingModal() { return "shared-ui-dimming-noop"; }\n`,
+      [join(sharedUiDir, "src", "lib", "clsx.ts")]:
+        `export function clsx() { return "shared-ui-clsx-body"; }\nexport default clsx;\n`,
       [join(sharedUiDir, "src", "lib", "tailwind-merge.ts")]:
         `export function twMerge() { return "shared-ui-twmerge-body"; }\n`,
       [join(sharedUiDir, "src", "lib", "utils.ts")]:
-        `import { twMerge } from "./tailwind-merge";\nexport function cn(...inputs) { return twMerge(...inputs); }\n`,
+        `import { clsx } from "./clsx";\nimport { twMerge } from "./tailwind-merge";\nexport function cn(...inputs) { return twMerge(clsx(inputs)); }\n`,
       [join(dir, "components", "ui", "icon.tsx")]:
         `export function Icon() { return "plugin-owned-icon-map"; }\n`,
+      [join(dir, "lib", "clsx.ts")]:
+        `export function clsx() { return "plugin-owned-clsx"; }\n`,
       [join(dir, "lib", "tailwind-merge.ts")]:
         `export function twMerge() { return "plugin-owned-twmerge"; }\n`,
       [join(dir, "components", "ui", "button.tsx")]:
-        `import { Icon } from "./icon";\nimport { twMerge } from "../../lib/tailwind-merge";\nexport function Button() { return [Icon, twMerge]; }\n`,
+        `import { Icon } from "./icon";\nimport { clsx } from "../../lib/clsx";\nimport { twMerge } from "../../lib/tailwind-merge";\nexport function Button() { return [Icon, clsx, twMerge]; }\n`,
       [join(dir, "app.tsx")]:
         `import { EmptyState } from "@cloudroom/shared-ui/empty-state";\nimport { Button } from "./components/ui/button";\nexport { EmptyState, Button };\n`,
     };
@@ -223,13 +240,16 @@ describe("plugin app runtime shim", () => {
     expect(js).toMatch(/runtime\d*\.sharedUiIcon\b/);
     expect(js).not.toContain("shared-ui-dimming-noop");
     expect(js).toMatch(/runtime\d*\.browserDimming\b/);
+    expect(js).not.toContain("shared-ui-clsx-body");
+    expect(js).toMatch(/runtime\d*\.clsx\b/);
     expect(js).not.toContain("shared-ui-twmerge-body");
     expect(js).toMatch(/runtime\d*\.tailwindMerge\b/);
     expect(js).toContain("plugin-owned-icon-map");
+    expect(js).toContain("plugin-owned-clsx");
     expect(js).toContain("plugin-owned-twmerge");
   });
 
-  it("routes only shared-ui's own icon, browser-dimming, and tailwind-merge modules", () => {
+  it("routes only shared-ui's own icon, browser-dimming, clsx, and tailwind-merge modules", () => {
     const sharedUiComponent =
       "/repo/packages/shared-ui/src/components/ui/empty-state.tsx";
     const icon = "@cloudroom/shared-ui/icon";
@@ -249,10 +269,34 @@ describe("plugin app runtime shim", () => {
     ).toBe("@cloudroom/shared-ui/browser-dimming");
     expect(
       sharedUiRelativeShim(
+        "./clsx",
+        "/repo/packages/shared-ui/src/lib/utils.ts",
+      ),
+    ).toBe("clsx");
+    expect(
+      sharedUiRelativeShim("./clsx", "/repo/packages/shared-ui/src/lib/cva.ts"),
+    ).toBe("clsx");
+    expect(sharedUiRelativeShim("./clsx", "/plugins/acme/lib/utils.ts")).toBe(
+      undefined,
+    );
+    expect(
+      sharedUiRelativeShim(
         "./tailwind-merge",
         "/repo/packages/shared-ui/src/lib/utils.ts",
       ),
     ).toBe("tailwind-merge");
+    expect(
+      sharedUiRelativeShim(
+        "../../lib/tooltip-primitive",
+        "/repo/packages/shared-ui/src/components/ui/tooltip.tsx",
+      ),
+    ).toBe("@radix-ui/react-tooltip");
+    expect(
+      sharedUiRelativeShim(
+        "../../lib/tooltip-primitive",
+        "/plugins/acme/components/ui/tooltip.tsx",
+      ),
+    ).toBe(undefined);
     expect(
       sharedUiRelativeShim("./tailwind-merge", "/plugins/acme/lib/utils.ts"),
     ).toBe(undefined);
@@ -301,8 +345,7 @@ describe("plugin app runtime shim", () => {
     );
     const css = await readFile(result.cssPath, "utf8");
 
-    const scope =
-      ":where([data-room-plugin=css-fixture],[data-room-plugin-root]:not([data-room-plugin]),[data-bb-plugin=css-fixture],[data-bb-plugin-root]:not([data-bb-plugin]))";
+    const scope = ":where([data-room-plugin=css-fixture])";
     expect(css).toContain(`${scope} .flex-col`);
     expect(css).toContain(`${scope}.flex-col`);
     const sibling = String.raw`.\[\&\~\*\]\:hidden`;

@@ -133,7 +133,7 @@ export interface HistoryConfig {
 }
 
 export interface PromptVoiceConfig {
-  state: "idle" | "recording" | "transcribing" | "error";
+  state: "idle" | "starting" | "recording" | "transcribing" | "error";
   isSupported: boolean;
   unsupportedReason?: VoiceUnsupportedReason | null;
   stream: MediaStream | null;

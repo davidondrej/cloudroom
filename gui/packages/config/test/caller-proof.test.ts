@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   chmod,
   mkdtemp,
@@ -16,6 +17,7 @@ import {
   callerTokenFor,
   createCallerProofFetch,
   createCallerProofIssuer,
+  lsofListsCaller,
   proveLocalCaller,
   SERVER_CALLER_PROOF_PATH,
   tcpConnectionOwner,
@@ -163,6 +165,35 @@ describe("caller proof", () => {
           proofPath: SERVER_CALLER_PROOF_PATH,
         }),
       ).toBeNull();
+
+      // The refusal names the write that failed, so a sandboxed agent that thinks it has Full access learns it doesn't (#3072).
+      const refused = await createCallerProofFetch(issuerFetch(issuer, origin))(
+        `${origin}/api/v1/threads`,
+        { body: "{}", method: "POST" },
+      );
+      expect(refused.status).toBe(401);
+      expect(((await refused.json()) as { message: string }).message).toBe(
+        `Cloudroom refused this request because the caller could not prove it runs outside a sandbox: it could not write in ${issuer.directory} (EACCES), so it most likely runs in a sandbox, even if its thread shows Full access. If a sandboxed agent sent it, run the command outside the sandbox (the user must approve it), or switch the thread to Full access.`,
+      );
+
+      // The server's own busy refusal of a read keeps its retry advice (#2435).
+      const busy = await createCallerProofFetch(((input, init) =>
+        new URL(String(input)).pathname === "/api/v1/threads"
+          ? Promise.resolve(
+              Response.json(
+                { message: CALLER_PROOF_TIMED_OUT_MESSAGE },
+                {
+                  headers: { [CALLER_PROOF_STATUS_HEADER]: "required" },
+                  status: 401,
+                },
+              ),
+            )
+          : issuerFetch(issuer, origin)(input, init)) as typeof fetch)(
+        `${origin}/api/v1/threads`,
+      );
+      expect(((await busy.json()) as { message: string }).message).toBe(
+        CALLER_PROOF_TIMED_OUT_MESSAGE,
+      );
     },
   );
 
@@ -395,6 +426,46 @@ describe("caller proof", () => {
     proofs[1]!.answer(new Response("{}", { status: 503 }));
     expect((await patient).status).toBe(401);
   });
+});
+
+describe("lsofListsCaller", () => {
+  const peer = {
+    localAddress: "127.0.0.1",
+    localPort: 46305,
+    remoteAddress: "127.0.0.1",
+    remotePort: 42044,
+  };
+
+  it("keeps the rightmost arrow when a zone suffix hides another", () => {
+    expect(lsofListsCaller(peer, "n127.0.0.1:42044->127.0.0.1:46305")).toBe(
+      true,
+    );
+    expect(
+      lsofListsCaller(peer, "n127.0.0.1:42044->127.0.0.1%:9->garbage:46305"),
+    ).toBe(false);
+    expect(lsofListsCaller(peer, "n127.0.0.1%\r:42044->127.0.0.1:46305")).toBe(
+      false,
+    );
+  });
+
+  it("rejects a malformed socket line before an external deadline", () => {
+    const source = new URL("../src/caller-proof.ts", import.meta.url).href;
+    const checked = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--input-type=module",
+        "--eval",
+        `import { lsofListsCaller } from ${JSON.stringify(source)};
+        const listing = \`n\${":1->".repeat(60_000)}:x\`;
+        if (lsofListsCaller(${JSON.stringify(peer)}, listing)) process.exit(1);`,
+      ],
+      { encoding: "utf8", timeout: 5_000 },
+    );
+    expect(checked.error?.message).toBeUndefined();
+    expect(checked.status).toBe(0);
+  }, 10_000);
 });
 
 // Rows as Linux writes them on little-endian machines (all our CI runners).

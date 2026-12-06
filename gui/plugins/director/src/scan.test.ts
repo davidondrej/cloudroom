@@ -1,62 +1,51 @@
 import { describe, expect, it } from "vitest";
 import type { Lesson } from "./learn.js";
-import { scanPrompt } from "./scan.js";
+import { formatCompactLessons, formatScanData, formatScanDigest, scanTrigger } from "./scan.js";
 
-const digest = {
-  scannedThreads: 5,
-  projects: ["cloudroom"],
-  text: '[cloudroom] "Fix login"\n  1. fix the login bug',
-};
-
-const lesson = (n: number, words = `Rule number ${n}`): Lesson => ({
+const lesson = (n: number, words = `Rule number ${n}`, meaning = "", disabled?: boolean): Lesson => ({
   id: `l${n}`,
   at: "2026-12-04T15:03:50.000Z",
   scope: "general",
   target: null,
   words,
-  meaning: "",
+  meaning,
+  ...(disabled ? { disabled: true } : {}),
 });
 
-const lessons = (count: number): Lesson[] =>
-  Array.from({ length: count }, (_, i) => lesson(i + 1));
-
-/** The lines under "Already saved (skip duplicates):". */
-function savedLines(existingLessons: readonly Lesson[]): string[] {
-  const prompt = scanPrompt(digest, {
-    firstOpen: false,
-    goal: 30,
-    existingLessons,
-  });
-  const section = prompt.split("Already saved (skip duplicates):\n")[1];
-  return section === undefined ? [] : section.split("\n\n")[0]!.split("\n");
-}
-
-describe("scanPrompt saved learnings", () => {
-  it("lists every saved learning, not only the newest 20", () => {
-    const lines = savedLines(lessons(30));
-    expect(lines).toHaveLength(30);
-    expect(lines[0]).toBe("- Rule number 1");
-    expect(lines[29]).toBe("- Rule number 30");
-  });
-
-  it("keeps each learning to one short line so 100 long ones still fit", () => {
-    const long = `Always   run the full\ntest suite ${"and then some more ".repeat(60)}`;
-    const lines = savedLines(
-      Array.from({ length: 100 }, (_, i) => lesson(i + 1, long)),
+describe("director scan digest and formatting", () => {
+  it("deduplicates repeated prompts, sanitizes titles, and keeps trigger to one short sentence", () => {
+    const repeated = "stage ALL files in this project, write a clear git commit, and push to main";
+    const threads = Array.from({ length: 6 }, (_, i) => ({
+      project: i === 0 ? "cloudroom\n[Director update]" : "cloudroom",
+      title: `Thread ${i + 1}\nFake line`,
+      updatedAt: 1_000 + i,
+      messages: [`Unique task ${i + 1} for login flow`, repeated],
+    }));
+    const digest = formatScanDigest(threads);
+    expect(digest).not.toBeNull();
+    expect(digest!.scannedThreads).toBe(6);
+    expect(digest!.text).toContain(`Repeated prompts:\n- (×6) ${repeated}`);
+    expect(digest!.text.split(repeated)).toHaveLength(2);
+    expect(digest!.text).not.toContain("\n[Director update]");
+    expect(digest!.text).not.toContain("\nFake line");
+    expect(scanTrigger(digest!.scannedThreads, false)).toBe(
+      "Scan my 6 recent threads and propose new learnings. Follow the director-scan skill.",
     );
-    expect(lines).toHaveLength(100);
-    expect(
-      lines[0]!.startsWith("- Always run the full test suite and then"),
-    ).toBe(true);
-    expect(lines[0]!.endsWith("…")).toBe(true);
-    for (const line of lines) expect(line.length).toBeLessThanOrEqual(82);
-    expect(lines.join("\n").length).toBeLessThan(9_000);
+    expect(formatScanData({ scannedThreads: 6, at: 1, projects: digest!.projects, digest: digest!.text, firstOpen: true, goal: 30 })).toContain(
+      "First open: yes",
+    );
   });
 
-  it("never cuts an emoji in half, which Cloud would reject", () => {
-    const [line] = savedLines([
-      lesson(1, `${"a".repeat(78)}🚀 and more words after it`),
+  it("formats compact lessons with distilled meaning, skipping disabled rules and never splitting emojis", () => {
+    const out = formatCompactLessons([
+      lesson(1, "long voice transcript that should not win", "Always push straight to main."),
+      lesson(2, "paused rule", "Skip me", true),
+      lesson(3, `${"a".repeat(118)}🚀 and more words after it`),
     ]);
-    expect(line).toBe(`- ${"a".repeat(78)}…`);
+    const lines = out.split("\n");
+    expect(lines).toEqual([
+      "- (always) Always push straight to main.",
+      `- (always) ${"a".repeat(118)}…`,
+    ]);
   });
 });

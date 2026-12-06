@@ -1,13 +1,7 @@
 import Database from "better-sqlite3";
 import { join } from "node:path";
-import {
-  cancelProviderEnvironmentCreation,
-  sweepProviderEnvironment,
-} from "../environments/environment-engine.js";
-import {
-  removeCreatingMachine,
-  sweepProviderMachine,
-} from "../machines/provider-orchestration.js";
+import { sweepProviderEnvironment } from "../environments/environment-engine.js";
+import { sweepProviderMachine } from "../machines/provider-orchestration.js";
 import {
   getThread,
   isThreadQueueAutoSendPaused,
@@ -21,10 +15,6 @@ import type { EnvironmentRow } from "@cloudroom/db";
 import type { Thread } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import {
-  threadEnvironmentUnavailableDetails,
-  throwThreadEnvironmentUnavailable,
-} from "../lib/lifecycle-api-errors.js";
-import {
   pruneThreadEventHistoryBestEffort,
   resetActiveThreadEventPruningState,
 } from "../system/event-pruning.js";
@@ -34,14 +24,14 @@ import {
   dispatchSettledArchivedThreadProviderArchiveCommand,
   releaseFailedThreadRuntimeThenArchive,
   requestActiveRuntimeThreadStopIfNeeded,
+  requestThreadStopForCurrentState,
 } from "./thread-lifecycle.js";
 import { unconfirmedThreadStops } from "./lifecycle-outcome.js";
 import { tellSendersOfArchivedThreadQueue } from "./queue-drain-failure.js";
 import { archiveThreadAndReleaseChildren } from "./thread-ownership.js";
-import { requireThreadHostCommandEnvironment } from "./thread-command-environment.js";
+import { resolveThreadHostCommandEnvironment } from "./thread-command-environment.js";
+import { cancelAbandonedProviderCreations } from "./thread-environment-providers.js";
 import { scheduleArchivedThreadProcessStop } from "./thread-commands.js";
-import { getThreadProvisionContext } from "./thread-startup-store.js";
-import { isPreStartThreadStatus } from "./thread-status.js";
 import { cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { teleports } from "../cloudroom/teleport.js";
 import { binding, commands, queuedPrompts } from "../cloudroom/store.js";
@@ -93,22 +83,12 @@ export function resolveArchiveThreadEnvironment(
   args: ResolveArchiveThreadEnvironmentArgs,
 ): ArchiveThreadEnvironment | null {
   if (isCloudThread(args.thread)) return null;
-  if (args.thread.environmentId !== null) {
-    return requireThreadHostCommandEnvironment({
-      db: deps.db,
-      thread: args.thread,
-    });
-  }
-  if (
-    isPreStartThreadStatus(args.thread.status) ||
-    args.thread.status === "stopping" ||
-    getThreadProvisionContext(deps.db, args.thread.id) !== null
-  ) {
-    throwThreadEnvironmentUnavailable(
-      threadEnvironmentUnavailableDetails("never_attached", null),
-    );
-  }
-  return null;
+  // A thread still setting up has no environment yet. Archive overrides its setup (ADR 0112, #3496): the
+  // creation is cancelled below, and an archived thread never starts.
+  return resolveThreadHostCommandEnvironment({
+    db: deps.db,
+    thread: args.thread,
+  });
 }
 
 function archiveThreadWithLifecycleEffects(
@@ -169,13 +149,7 @@ function archiveThreadWithLifecycleEffects(
     mode: "archived",
     threadId: archivedThread.id,
   });
-  void cancelProviderEnvironmentCreation(deps, archivedThread.id).catch(
-    (error) =>
-      deps.logger.warn({ error }, "Environment launch cancellation failed"),
-  );
-  void removeCreatingMachine(deps, archivedThread.id).catch((error) =>
-    deps.logger.warn({ error }, "Machine launch cancellation failed"),
-  );
+  cancelAbandonedProviderCreations(deps, archivedThread.id);
   if (archivedThread.environmentId !== null)
     void sweepProviderEnvironment(deps, archivedThread.environmentId).catch(
       (error) => deps.logger.warn({ error }, "Environment retirement failed"),
@@ -199,6 +173,9 @@ function stopArchivedRuntime(
 ): void {
   if (environment !== null) {
     requestActiveRuntimeThreadStopIfNeeded(deps, thread, environment);
+  } else {
+    // A setup with no environment yet ends as Stop ends it, so the thread leaves `starting` (#3496).
+    requestThreadStopForCurrentState(deps, thread, null);
   }
   dispatchSettledArchivedThreadProviderArchiveCommand(deps, {
     threadId: thread.id,

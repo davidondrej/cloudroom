@@ -44,7 +44,6 @@ const EXTERNAL_DEPENDENCIES = [
   "@types/react",
   "@types/react-dom",
   "better-sqlite3",
-  "clsx",
   "cron-parser",
   "hono",
   "jsdom",
@@ -244,19 +243,22 @@ async function linkExternalDependencies(targetDir: string): Promise<void> {
     await rm(target, { recursive: true, force: true });
     await symlink(packageRoot(name), target, "dir");
   }
-  const twMergeTarget = join(targetDir, "node_modules", "tailwind-merge");
-  await rm(twMergeTarget, { recursive: true, force: true });
-  await mkdir(twMergeTarget, { recursive: true });
+  const localShimStage = join(targetDir, ".local-shim-stage");
+  await rm(localShimStage, { recursive: true, force: true });
+  await mkdir(localShimStage, { recursive: true });
   const tsc = join(packageRoot("typescript"), "lib", "tsc.js");
   await execFileAsync(
     process.execPath,
     [
       tsc,
       "--ignoreConfig",
+      join(sharedUiRoot, "src", "lib", "clsx.ts"),
       join(sharedUiRoot, "src", "lib", "tailwind-merge.ts"),
       "--declaration",
+      "--rootDir",
+      join(sharedUiRoot, "src", "lib"),
       "--outDir",
-      twMergeTarget,
+      localShimStage,
       "--moduleResolution",
       "bundler",
       "--module",
@@ -268,23 +270,40 @@ async function linkExternalDependencies(targetDir: string): Promise<void> {
     ],
     { cwd: sharedUiRoot },
   );
-  await writeFile(
-    join(twMergeTarget, "package.json"),
-    JSON.stringify({
-      name: "tailwind-merge",
-      version: "3.4.0",
-      type: "module",
-      main: "./tailwind-merge.js",
-      types: "./tailwind-merge.d.ts",
-      exports: {
-        ".": {
-          types: "./tailwind-merge.d.ts",
-          import: "./tailwind-merge.js",
-          default: "./tailwind-merge.js",
+  for (const shim of [
+    { name: "clsx", version: "2.1.1", base: "clsx" },
+    { name: "tailwind-merge", version: "3.4.0", base: "tailwind-merge" },
+  ]) {
+    const shimTarget = join(targetDir, "node_modules", shim.name);
+    await rm(shimTarget, { recursive: true, force: true });
+    await mkdir(shimTarget, { recursive: true });
+    await writeFile(
+      join(shimTarget, `${shim.base}.js`),
+      await readFile(join(localShimStage, `${shim.base}.js`), "utf8"),
+    );
+    await writeFile(
+      join(shimTarget, `${shim.base}.d.ts`),
+      await readFile(join(localShimStage, `${shim.base}.d.ts`), "utf8"),
+    );
+    await writeFile(
+      join(shimTarget, "package.json"),
+      JSON.stringify({
+        name: shim.name,
+        version: shim.version,
+        type: "module",
+        main: `./${shim.base}.js`,
+        types: `./${shim.base}.d.ts`,
+        exports: {
+          ".": {
+            types: `./${shim.base}.d.ts`,
+            import: `./${shim.base}.js`,
+            default: `./${shim.base}.js`,
+          },
         },
-      },
-    }),
-  );
+      }),
+    );
+  }
+  await rm(localShimStage, { recursive: true, force: true });
 }
 
 async function packPluginSdk(packDir: string): Promise<string> {

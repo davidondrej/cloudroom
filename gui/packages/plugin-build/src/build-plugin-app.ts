@@ -51,7 +51,9 @@ const RELATIVE_SHIMS: Readonly<Record<string, string>> = {
   "/shared-ui/src/components/ui/icon": SHARED_UI_ICON_SPECIFIER,
   "/shared-ui/src/hooks/useBrowserDimmingModal":
     SHARED_UI_BROWSER_DIMMING_SPECIFIER,
+  "/shared-ui/src/lib/clsx": "clsx",
   "/shared-ui/src/lib/tailwind-merge": "tailwind-merge",
+  "/shared-ui/src/lib/tooltip-primitive": "@radix-ui/react-tooltip",
 };
 
 const SHIM_SPEC_RE = new RegExp(
@@ -142,7 +144,7 @@ export function runtimeShimPlugin(pluginSdkAppModuleUrl?: string): Plugin {
       build.onResolve(
         {
           filter:
-            /(^|\/)(icon|useBrowserDimmingModal|tailwind-merge)(\.[jt]sx?)?$/,
+            /(^|\/)(icon|useBrowserDimmingModal|clsx|tailwind-merge|tooltip-primitive)(\.[jt]sx?)?$/,
         },
         (args) => {
           if (args.namespace !== "file" || !args.path.startsWith("."))

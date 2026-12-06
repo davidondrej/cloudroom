@@ -1,4 +1,10 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import "@cloudroom/shared-ui/icon-extended";
 import {
@@ -11,19 +17,11 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Pill } from "@cloudroom/shared-ui/pill";
 import { ResourceOverflowMenu } from "@cloudroom/shared-ui/resource-list";
-import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
-import {
-  ProjectDeleteDialog,
-  type ProjectDeleteDialogTarget,
-} from "@/components/dialogs/ProjectDeleteDialog";
 import {
   ProjectMachineSetupDialog,
   type ProjectMachineSetupDialogTarget,
 } from "@/components/dialogs/ProjectMachineSetupDialog";
-import {
-  ProjectRenameDialog,
-  type ProjectRenameDialogTarget,
-} from "@/components/dialogs/ProjectRenameDialog";
+import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
 import {
   ProjectSourceDeleteDialog,
   type ProjectSourceDeleteDialogTarget,
@@ -32,6 +30,7 @@ import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
 import {
   formatGitRemote,
   pluralize,
+  useProjectActionDialogs,
 } from "@/components/settings/ProjectsSettingsSection";
 import { PageShell } from "@/components/ui/page-shell.js";
 import {
@@ -44,9 +43,7 @@ import {
 import {
   useAddLocalProjectSource,
   useDeleteLocalProjectSource,
-  useDeleteProject,
   useUpdateLocalProjectSource,
-  useUpdateProject,
 } from "@/hooks/mutations/project-mutations";
 import {
   isHostPathMissing,
@@ -67,37 +64,94 @@ import {
   getSettingsRoutePath,
 } from "@/lib/route-paths";
 
-const CHECKOUTS_DESCRIPTION =
-  "Where this project lives on each machine. A machine needs a checkout before it can run threads for this project.";
+const EMPTY_SOURCES: readonly LocalPathProjectSource[] = [];
+const RELATIVE_TIME_TICK_MS = 60_000;
 
-const DEFAULTS_DESCRIPTION =
-  "What new threads in this project start with. Cloudroom remembers the last options you used here.";
+function useRelativeTimeNow(dataUpdatedAt: number): number {
+  const [tickNow, setTickNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(
+      () => setTickNow(Date.now()),
+      RELATIVE_TIME_TICK_MS,
+    );
+    return () => clearInterval(timer);
+  }, []);
+  return Math.max(tickNow, dataUpdatedAt);
+}
 
-interface CheckoutRowProps {
-  host: Host;
-  isPrimary: boolean;
-  source: LocalPathProjectSource | null;
-  isPathInvalid: boolean;
-  canEditPath: boolean;
-  isOnlySource: boolean;
-  pending: boolean;
-  onSetUp: () => void;
-  onChangePath: () => void;
-  onRemove: () => void;
+function DetailList({ rows }: { rows: readonly [string, ReactNode][] }) {
+  return (
+    <SettingsRowList>
+      {rows.map(([label, content]) => (
+        <SettingsDetailRow key={label} label={label}>
+          {content}
+        </SettingsDetailRow>
+      ))}
+    </SettingsRowList>
+  );
+}
+
+function ProjectShell({
+  children,
+  header,
+}: {
+  children: ReactNode;
+  header?: ReactNode;
+}) {
+  const backLink = (
+    <Link
+      to={getSettingsRoutePath("projects")}
+      className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
+    >
+      <Icon name="ChevronLeft" className="size-3.5" />
+      Projects
+    </Link>
+  );
+  return (
+    <PageShell contentClassName="pt-4 md:pt-5">
+      <div
+        className={cn(
+          "mx-auto w-full max-w-3xl",
+          header ? "space-y-6 pb-10" : "space-y-3",
+        )}
+      >
+        {header ? (
+          <div className="space-y-3">
+            {backLink}
+            {header}
+          </div>
+        ) : (
+          backLink
+        )}
+        {children}
+      </div>
+    </PageShell>
+  );
 }
 
 function CheckoutRow({
-  host,
-  isPrimary,
-  source,
-  isPathInvalid,
   canEditPath,
+  host,
   isOnlySource,
-  pending,
-  onSetUp,
+  isPathInvalid,
+  isPrimary,
   onChangePath,
   onRemove,
-}: CheckoutRowProps) {
+  onSetUp,
+  pending,
+  source,
+}: {
+  canEditPath: boolean;
+  host: Host;
+  isOnlySource: boolean;
+  isPathInvalid: boolean;
+  isPrimary: boolean;
+  onChangePath: () => void;
+  onRemove: () => void;
+  onSetUp: () => void;
+  pending: boolean;
+  source: LocalPathProjectSource | null;
+}) {
   const connected = host.status === "connected";
   return (
     <SettingsRow className="items-start">
@@ -172,40 +226,39 @@ function CheckoutRow({
   );
 }
 
-function LoadingShell({ children }: { children: ReactNode }) {
+export function ProjectDetailSettingsView() {
+  const { projectId } = useParams<{ projectId: string }>();
   return (
-    <PageShell contentClassName="pt-4 md:pt-5">
-      <div className="mx-auto w-full max-w-3xl space-y-3">
-        <Link
-          to={getSettingsRoutePath("projects")}
-          className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
-        >
-          <Icon name="ChevronLeft" className="size-3.5" />
-          Projects
-        </Link>
-        {children}
-      </div>
-    </PageShell>
+    <ProjectDetailSettingsContent key={projectId ?? ""} projectId={projectId} />
   );
 }
 
-export function ProjectDetailSettingsView() {
-  const { projectId } = useParams<{ projectId: string }>();
+function ProjectDetailSettingsContent({
+  projectId,
+}: {
+  projectId: string | undefined;
+}) {
   const navigate = useNavigate();
   const sidebarNavigationQuery = useSidebarNavigation();
   const hostsQuery = useHosts();
   const systemConfig = useSystemConfig();
   const defaultsQuery = useProjectDefaultExecutionOptions({ projectId });
-  const updateProject = useUpdateProject();
-  const deleteProject = useDeleteProject();
   const addLocalSource = useAddLocalProjectSource();
   const updateLocalSource = useUpdateLocalProjectSource();
   const deleteSource = useDeleteLocalProjectSource();
+  const projectDialogs = useProjectActionDialogs(() => {
+    void navigate(getSettingsRoutePath("projects"), { replace: true });
+  });
 
-  const [renameTarget, setRenameTarget] =
-    useState<ProjectRenameDialogTarget | null>(null);
-  const [deleteTarget, setDeleteTarget] =
-    useState<ProjectDeleteDialogTarget | null>(null);
+  const now = useRelativeTimeNow(sidebarNavigationQuery.dataUpdatedAt);
+  const mountedRef = useRef(true);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const [showAllMachines, setShowAllMachines] = useState(false);
   const [sourceDeleteTarget, setSourceDeleteTarget] =
     useState<ProjectSourceDeleteDialogTarget | null>(null);
   const [machineSetupTarget, setMachineSetupTarget] =
@@ -213,109 +266,86 @@ export function ProjectDetailSettingsView() {
 
   const projects = sidebarNavigationQuery.data?.projects;
   const project = projects?.find((entry) => entry.id === projectId) ?? null;
-  const projectSources = project?.sources;
-  const sources = useMemo(() => projectSources ?? [], [projectSources]);
-  const projectName = project?.name ?? "";
-  const everyHost = useMemo(
-    () => selectHosts(hostsQuery.data, "all"),
-    [hostsQuery.data],
-  );
-  const persistentHosts = useMemo(
-    () => selectHosts(hostsQuery.data, "persistent"),
-    [hostsQuery.data],
-  );
-  const [showAllMachines, setShowAllMachines] = useState(false);
+  const sources = project?.sources ?? EMPTY_SOURCES;
+
+  const everyHost = selectHosts(hostsQuery.data, "all");
+  const persistentHosts = selectHosts(hostsQuery.data, "persistent");
   const hosts = showAllMachines ? everyHost : persistentHosts;
   const hiddenMachineCount = everyHost.length - persistentHosts.length;
   const primaryHostId = systemConfig.data?.primaryHostId ?? null;
-
   const localSourcePending =
     addLocalSource.isPending || updateLocalSource.isPending;
-  const localSourceSubmit = useCallback(
-    ({ path, hostId, target, closeDialog }: LocalPathSubmitParams) => {
-      if (!projectId) return;
-      if (target.kind === "add-source") {
-        addLocalSource.mutate(
-          { projectId, path, hostId },
-          { onSuccess: closeDialog },
-        );
-      } else if (target.kind === "update") {
-        const source = sources.find((candidate) => candidate.hostId === hostId);
-        if (!source) return;
-        updateLocalSource.mutate(
-          { projectId, sourceId: source.id, path },
-          { onSuccess: closeDialog },
-        );
-      }
-    },
-    [addLocalSource, projectId, sources, updateLocalSource],
-  );
+
+  function handleLocalSourceSubmit({
+    path,
+    hostId,
+    target,
+    closeDialog,
+  }: LocalPathSubmitParams) {
+    if (!mountedRef.current) return;
+    if (target.kind === "add-source") {
+      if (target.projectId !== projectId) return;
+      addLocalSource.mutate(
+        { projectId: target.projectId, path, hostId },
+        { onSuccess: closeDialog },
+      );
+      return;
+    }
+    if (target.kind === "update") {
+      if (target.projectId !== projectId) return;
+      const targetProject = projects?.find(
+        (entry) => entry.id === target.projectId,
+      );
+      if (!targetProject) return;
+      const source = findLocalPathProjectSourceForHost(
+        targetProject.sources,
+        hostId,
+      );
+      if (!source) return;
+      updateLocalSource.mutate(
+        { projectId: target.projectId, sourceId: source.id, path },
+        { onSuccess: closeDialog },
+      );
+    }
+  }
+
   const localSourcePicker = useLocalPathPicker({
     isPending: localSourcePending,
-    submit: localSourceSubmit,
+    submit: handleLocalSourceSubmit,
   });
   const pickerHostId = localSourcePicker.hostId;
-  const pickerHostSourcePaths = useMemo(
-    () =>
-      pickerHostId
-        ? sources
-            .filter((source) => source.hostId === pickerHostId)
-            .map((source) => source.path)
-        : [],
-    [pickerHostId, sources],
-  );
   const pathExistence = useHostPathExistence(
     pickerHostId,
-    pickerHostSourcePaths,
-  );
-
-  const openSetUp = useCallback(
-    (host: Host) => {
-      if (!project) return;
-      if (host.id === pickerHostId) {
-        localSourcePicker.openPicker({
-          kind: "add-source",
-          projectId: project.id,
-          projectName: project.name,
-        });
-        return;
-      }
-      setMachineSetupTarget({
-        projectId: project.id,
-        projectName: project.name,
-        gitRemoteUrl: project.gitRemoteUrl,
-        hostId: host.id,
-        hostName: host.name,
-      });
-    },
-    [localSourcePicker, pickerHostId, project],
+    pickerHostId
+      ? sources
+          .filter((source) => source.hostId === pickerHostId)
+          .map((source) => source.path)
+      : [],
   );
 
   if (sidebarNavigationQuery.isError || hostsQuery.isError) {
     return (
-      <LoadingShell>
+      <ProjectShell>
         <p className="text-sm text-destructive" role="alert">
           Couldn't load this project.
         </p>
-      </LoadingShell>
+      </ProjectShell>
     );
   }
-
   if (projects === undefined || hostsQuery.data === undefined) {
     return (
-      <LoadingShell>
+      <ProjectShell>
         <p className="text-sm text-muted-foreground">Loading…</p>
-      </LoadingShell>
+      </ProjectShell>
     );
   }
-
   if (project === null) {
     return (
-      <LoadingShell>
+      <ProjectShell>
         <p className="text-sm text-muted-foreground">
           This project no longer exists.
         </p>
-      </LoadingShell>
+      </ProjectShell>
     );
   }
 
@@ -334,19 +364,30 @@ export function ProjectDetailSettingsView() {
       : (PERMISSION_MODE_OPTIONS.find(
           (option) => option.value === defaults.permissionMode,
         )?.label ?? defaults.permissionMode);
-  const now = Date.now();
+
+  function openMachineSetUp(host: Host) {
+    if (project === null) return;
+    if (host.id === pickerHostId) {
+      localSourcePicker.openPicker({
+        kind: "add-source",
+        projectId: project.id,
+        projectName: project.name,
+      });
+      return;
+    }
+    setMachineSetupTarget({
+      projectId: project.id,
+      projectName: project.name,
+      gitRemoteUrl: project.gitRemoteUrl,
+      hostId: host.id,
+      hostName: host.name,
+    });
+  }
 
   return (
-    <PageShell contentClassName="pt-4 md:pt-5">
-      <div className="mx-auto w-full max-w-3xl space-y-6 pb-10">
-        <div className="space-y-3">
-          <Link
-            to={getSettingsRoutePath("projects")}
-            className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
-          >
-            <Icon name="ChevronLeft" className="size-3.5" />
-            Projects
-          </Link>
+    <>
+      <ProjectShell
+        header={
           <div className="flex min-w-0 items-start justify-between gap-3">
             <div className="min-w-0">
               <div className="flex min-w-0 items-center gap-2">
@@ -377,20 +418,17 @@ export function ProjectDetailSettingsView() {
                 {
                   label: "Rename",
                   icon: "Edit",
-                  onSelect: () => {
-                    updateProject.reset();
-                    setRenameTarget({
-                      id: project.id,
-                      currentName: project.name,
-                    });
-                  },
+                  onSelect: () => projectDialogs.openRename(project),
                 },
               ]}
             />
           </div>
-        </div>
-
-        <SettingsSection title="Checkouts" description={CHECKOUTS_DESCRIPTION}>
+        }
+      >
+        <SettingsSection
+          title="Checkouts"
+          description="Where this project lives on each machine. A machine needs a checkout before it can run threads for this project."
+        >
           {hosts.length === 0 ? (
             <p className="text-sm text-muted-foreground">
               No machines are paired yet.
@@ -417,18 +455,19 @@ export function ProjectDetailSettingsView() {
                     canEditPath={isPickerHost}
                     isOnlySource={sources.length <= 1}
                     pending={localSourcePending || deleteSource.isPending}
-                    onSetUp={() => openSetUp(host)}
+                    onSetUp={() => openMachineSetUp(host)}
                     onChangePath={() => {
                       if (!source) return;
                       localSourcePicker.openPicker({
                         kind: "update",
                         projectId: project.id,
-                        projectName,
+                        projectName: project.name,
                         currentPath: source.path,
                       });
                     }}
                     onRemove={() => {
                       if (!source) return;
+                      deleteSource.reset();
                       setSourceDeleteTarget({
                         id: source.id,
                         label: `${host.name} · ${source.path}`,
@@ -463,7 +502,7 @@ export function ProjectDetailSettingsView() {
 
         <SettingsSection
           title="Thread defaults"
-          description={DEFAULTS_DESCRIPTION}
+          description="What new threads in this project start with. Cloudroom remembers the last options you used here."
         >
           {defaultsQuery.isError ? (
             <p className="text-sm text-destructive" role="alert">
@@ -477,43 +516,45 @@ export function ProjectDetailSettingsView() {
               the defaults.
             </p>
           ) : (
-            <SettingsRowList>
-              <SettingsDetailRow label="Provider">
-                <span>{defaults.providerId}</span>
-              </SettingsDetailRow>
-              <SettingsDetailRow label="Model">
-                <span className="font-mono text-xs">{defaults.model}</span>
-              </SettingsDetailRow>
-              <SettingsDetailRow label="Permission mode">
-                <span>{permissionLabel}</span>
-              </SettingsDetailRow>
-              <SettingsDetailRow label="Reasoning">
-                <span>{defaults.reasoningLevel}</span>
-              </SettingsDetailRow>
-            </SettingsRowList>
+            <DetailList
+              rows={[
+                ["Provider", <span>{defaults.providerId}</span>],
+                [
+                  "Model",
+                  <span className="font-mono text-xs">{defaults.model}</span>,
+                ],
+                ["Permission mode", <span>{permissionLabel}</span>],
+                ["Reasoning", <span>{defaults.reasoningLevel}</span>],
+              ]}
+            />
           )}
         </SettingsSection>
 
         <SettingsSection title="Project information">
-          <SettingsRowList>
-            <SettingsDetailRow label="Git remote">
-              {project.gitRemoteUrl === null ? (
-                <span>None detected</span>
-              ) : (
-                <span className="min-w-0 truncate font-mono text-xs">
-                  {project.gitRemoteUrl}
-                </span>
-              )}
-            </SettingsDetailRow>
-            <SettingsDetailRow label="Project ID">
-              <span className="font-mono text-xs">{project.id}</span>
-            </SettingsDetailRow>
-            <SettingsDetailRow label="Created">
-              <span>
-                {formatRelativeTime({ timestamp: project.createdAt, now })}
-              </span>
-            </SettingsDetailRow>
-          </SettingsRowList>
+          <DetailList
+            rows={[
+              [
+                "Git remote",
+                project.gitRemoteUrl === null ? (
+                  <span>None detected</span>
+                ) : (
+                  <span className="min-w-0 truncate font-mono text-xs">
+                    {project.gitRemoteUrl}
+                  </span>
+                ),
+              ],
+              [
+                "Project ID",
+                <span className="font-mono text-xs">{project.id}</span>,
+              ],
+              [
+                "Created",
+                <span>
+                  {formatRelativeTime({ timestamp: project.createdAt, now })}
+                </span>,
+              ],
+            ]}
+          />
         </SettingsSection>
 
         <SettingsSection
@@ -526,17 +567,14 @@ export function ProjectDetailSettingsView() {
                 type="button"
                 variant="destructive"
                 size="sm"
-                onClick={() => {
-                  deleteProject.reset();
-                  setDeleteTarget({ id: project.id, name: project.name });
-                }}
+                onClick={() => projectDialogs.openDelete(project)}
               >
                 Delete project
               </Button>
             </SettingsRow>
           </SettingsRowList>
         </SettingsSection>
-      </div>
+      </ProjectShell>
 
       <ProjectPathDialog
         target={localSourcePicker.projectPathDialog.target}
@@ -560,7 +598,7 @@ export function ProjectDetailSettingsView() {
         target={sourceDeleteTarget}
         pending={deleteSource.isPending}
         onOpenChange={(open) => {
-          if (!open) setSourceDeleteTarget(null);
+          if (!open && !deleteSource.isPending) setSourceDeleteTarget(null);
         }}
         onDelete={(sourceId) =>
           deleteSource.mutate(
@@ -570,35 +608,7 @@ export function ProjectDetailSettingsView() {
         }
       />
 
-      <ProjectRenameDialog
-        target={renameTarget}
-        pending={updateProject.isPending}
-        onOpenChange={(open) => {
-          if (!open && !updateProject.isPending) setRenameTarget(null);
-        }}
-        onRename={(id, name) =>
-          updateProject.mutate(
-            { id, name },
-            { onSuccess: () => setRenameTarget(null) },
-          )
-        }
-      />
-
-      <ProjectDeleteDialog
-        target={deleteTarget}
-        pending={deleteProject.isPending}
-        onOpenChange={(open) => {
-          if (!open && !deleteProject.isPending) setDeleteTarget(null);
-        }}
-        onDelete={(id) =>
-          deleteProject.mutate(id, {
-            onSuccess: () => {
-              setDeleteTarget(null);
-              navigate(getSettingsRoutePath("projects"), { replace: true });
-            },
-          })
-        }
-      />
-    </PageShell>
+      {projectDialogs.dialogs}
+    </>
   );
 }

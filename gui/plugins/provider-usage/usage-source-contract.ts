@@ -146,6 +146,8 @@ export const accountViewsSchema = z.array(
     needsSignIn: z.boolean().optional(),
     limitedLogin: z.boolean().optional(),
     limitedUntil: z.number().nullish(),
+    // Why the last usage read failed; its bars, if any, stay from before.
+    error: z.string().nullish(),
     email: z.string().nullable(),
     plan: z.string().nullable(),
     inUse: z.boolean(),

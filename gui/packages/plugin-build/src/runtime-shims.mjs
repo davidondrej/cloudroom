@@ -72,7 +72,9 @@ const WORKSPACE_SCOPES = new Set([
 // without Cloudroom depending on the npm packages.
 export const LOCAL_SHIM_VERSIONS = Object.freeze({
   "@radix-ui/react-alert-dialog": "1.1.19",
+  "@radix-ui/react-tooltip": "1.2.12",
   "class-variance-authority": "0.7.1",
+  clsx: "2.1.1",
   sonner: "1.7.4",
   "tailwind-merge": "3.4.0",
   vaul: "1.1.2",

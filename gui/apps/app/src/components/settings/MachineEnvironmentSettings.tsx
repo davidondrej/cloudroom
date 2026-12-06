@@ -11,6 +11,7 @@ import {
 } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Input } from "@cloudroom/shared-ui/input";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { sdk } from "@/lib/sdk";
 import {
   SettingsBadge,
@@ -19,11 +20,58 @@ import {
 import { invalidateSystemConfig } from "@/hooks/cache-owners/system-cache-effects";
 import { machineEnvironmentQueryKey } from "@/hooks/queries/query-keys";
 
+const ROW_GRID_CLASS =
+  "grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]";
+const INVALID_NAME_MESSAGE =
+  "Use uppercase letters, numbers, and underscores; start with a letter or underscore.";
+
 type DraftRow = Omit<MachineEnvironmentVariable, "value"> & {
   id: string;
   existing: boolean;
   value: string | null;
 };
+
+function validateRows(rows: readonly DraftRow[]) {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.name) counts.set(row.name, (counts.get(row.name) ?? 0) + 1);
+  }
+  return rows.map((row) => {
+    if (!row.name) return { isName: true, message: "Enter a variable name." };
+    if ((counts.get(row.name) ?? 0) > 1) {
+      return { isName: true, message: "Variable name already exists." };
+    }
+    const result = machineEnvironmentSetSchema.safeParse({
+      name: row.name,
+      value: row.value ?? "",
+      note: row.note,
+    });
+    if (result.success) return null;
+    const issue = result.error.issues[0];
+    if (issue?.path[0] === "name") {
+      return { isName: true, message: INVALID_NAME_MESSAGE };
+    }
+    return {
+      isName: false,
+      message:
+        issue?.code === "too_big"
+          ? "Value must be 65,536 characters or fewer."
+          : (issue?.message ?? INVALID_NAME_MESSAGE),
+    };
+  });
+}
+
+function updateIdSet(
+  current: ReadonlySet<string>,
+  id: string,
+  action: "add" | "delete" | "toggle",
+) {
+  const next = new Set(current);
+  if (action === "add") next.add(id);
+  else if (action === "delete" || next.has(id)) next.delete(id);
+  else next.add(id);
+  return next;
+}
 
 export function MachineEnvironmentSettings() {
   const queryClient = useQueryClient();
@@ -33,22 +81,21 @@ export function MachineEnvironmentSettings() {
     queryKey: machineEnvironmentQueryKey(),
     queryFn: () => sdk.system.machineEnvironment(),
   });
-  const save = async (rows: readonly DraftRow[]) => {
-    await sdk.system.replaceMachineEnvironment({
-      variables: rows.map((row) => ({
-        name: row.name,
-        value: row.value,
-        note: row.note,
-      })),
-    });
-  };
   return (
     <MachineEnvironmentSettingsContent
       environment={query.data ?? null}
       loadFailed={query.isError}
       gitCredentialsEnabled={settings?.machineGitCredentialsEnabled ?? true}
       gitSwitchDisabled={!settings || updateSettings.isPending}
-      onSave={save}
+      onSave={async (rows) => {
+        await sdk.system.replaceMachineEnvironment({
+          variables: rows.map(({ name, value, note }) => ({
+            name,
+            value,
+            note,
+          })),
+        });
+      }}
       onSaved={async () => {
         await query.refetch();
         invalidateSystemConfig({ queryClient });
@@ -85,38 +132,30 @@ export function MachineEnvironmentSettingsContent({
   onSetGitCredentials: (enabled: boolean) => void;
 }) {
   const [draft, setDraft] = useState<DraftRow[] | null>(null);
-  const [visible, setVisible] = useState<Set<string>>(new Set());
-  const [touched, setTouched] = useState<Set<string>>(new Set());
+  const [visible, setVisible] = useState<Set<string>>(() => new Set());
+  const [touched, setTouched] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
-  const rows =
+  const rows: DraftRow[] =
     draft ??
     (environment?.variables ?? []).map((row) => ({
       ...row,
       id: row.name,
       existing: true,
     }));
-  const issues = rows.map((row) => {
-    if (rows.filter((other) => other.name === row.name).length > 1)
-      return "Variable name already exists.";
-    const result = machineEnvironmentSetSchema.safeParse({
-      name: row.name,
-      value: row.value ?? "",
-      note: row.note,
-    });
-    return result.success
-      ? null
-      : !row.name
-        ? "Enter a variable name."
-        : "Use uppercase letters, numbers, and underscores; start with a letter or underscore.";
-  });
+  const issues = validateRows(rows);
+  const hasIssues = issues.some(Boolean);
+  const resetEdits = () => {
+    setDraft(null);
+    setVisible(new Set());
+    setTouched(new Set());
+    setError(null);
+  };
   const mutation = useMutation({
-    mutationFn: () => onSave(rows),
-    onSuccess: async () => {
-      await onSaved?.();
-      setDraft(null);
-      setVisible(new Set());
-      setError(null);
+    mutationFn: async (snapshot: readonly DraftRow[]) => {
+      await onSave(snapshot);
+      await Promise.resolve(onSaved?.()).catch(() => undefined);
     },
+    onSuccess: resetEdits,
     onError: () => {
       onSaveFailed?.();
       setError(
@@ -129,10 +168,10 @@ export function MachineEnvironmentSettingsContent({
     setDraft(rows.map((row) => (row.id === id ? { ...row, ...patch } : row)));
     setError(null);
   };
-  const hasOverride = rows.some((row) => row.name === "GH_TOKEN");
-  const git = environment?.builtInGit;
+  const gitStatus = environment?.builtInGit?.status;
   const gitDisabled = !gitCredentialsEnabled;
-  const gitMissing = git?.status === "not logged in";
+  const gitMissing = gitStatus === "not logged in";
+
   return (
     <SettingsSection
       title="Machine environment"
@@ -143,7 +182,7 @@ export function MachineEnvironmentSettingsContent({
           size="sm"
           variant="outline"
           disabled={disabled}
-          onClick={() =>
+          onClick={() => {
             setDraft([
               ...rows,
               {
@@ -154,29 +193,33 @@ export function MachineEnvironmentSettingsContent({
                 secret: true,
                 note: null,
               },
-            ])
-          }
+            ]);
+            setError(null);
+          }}
         >
           Add variable
         </Button>
       }
     >
       <div className="space-y-5">
-        {!hasOverride && (
+        {!rows.some((row) => row.name === "GH_TOKEN") && (
           <div className="space-y-2">
-            <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+            <div className={ROW_GRID_CLASS}>
               <Input
-                className={`col-span-2 font-mono sm:col-span-1 ${gitDisabled ? "opacity-50" : ""}`}
+                className={cn(
+                  "col-span-2 font-mono sm:col-span-1",
+                  gitDisabled && "opacity-50",
+                )}
                 aria-label="Automatic variable name"
                 value="GH_TOKEN"
                 readOnly
               />
               <Input
-                className={`font-mono ${gitDisabled ? "opacity-50" : ""}`}
+                className={cn("font-mono", gitDisabled && "opacity-50")}
                 aria-label="Automatic GH_TOKEN value"
-                value={git?.status === "logged in" ? "••••••••" : ""}
+                value={gitStatus === "logged in" ? "••••••••" : ""}
                 placeholder={
-                  git?.status === "disabled"
+                  gitStatus === "disabled"
                     ? "Disabled"
                     : gitMissing
                       ? "Not available"
@@ -194,27 +237,31 @@ export function MachineEnvironmentSettingsContent({
               </div>
             </div>
             <p
-              className={`flex min-w-0 items-center gap-1.5 text-xs ${gitDisabled ? "opacity-50" : ""}`}
+              className={cn(
+                "flex min-w-0 items-center gap-1.5 text-xs",
+                gitDisabled && "opacity-50",
+              )}
             >
               <SettingsBadge>Automatic</SettingsBadge>
               <span
                 role={gitMissing ? "alert" : "status"}
-                className={`min-w-0 truncate ${
+                className={cn(
+                  "min-w-0 truncate",
                   gitMissing
                     ? "text-destructive-text"
-                    : "text-subtle-foreground"
-                }`}
+                    : "text-subtle-foreground",
+                )}
               >
                 {gitMissing ? (
                   "GitHub is not logged in. Run gh auth login on the server, or add your own GH_TOKEN."
-                ) : git?.status === "logged in" ? (
+                ) : gitStatus === "logged in" ? (
                   <>
                     Generated using{" "}
                     <code>gh auth token --hostname github.com</code>.
                   </>
-                ) : git?.status === "disabled" ? (
+                ) : gitStatus === "disabled" ? (
                   "Disabled — no automatic GitHub credentials are sent to machines."
-                ) : git?.status === "overridden" ? (
+                ) : gitStatus === "overridden" ? (
                   "The server’s GitHub login will be used after saving."
                 ) : (
                   "Checking the server’s GitHub login…"
@@ -223,92 +270,100 @@ export function MachineEnvironmentSettingsContent({
             </p>
           </div>
         )}
-        {rows.map((row, index) => (
-          <div key={row.id} className="space-y-2">
-            <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-              <Input
-                className="col-span-2 font-mono sm:col-span-1"
-                aria-label={`Variable name ${index + 1}`}
-                placeholder="KEY"
-                value={row.name}
-                disabled={disabled}
-                readOnly={row.existing}
-                aria-invalid={touched.has(row.id) && issues[index] !== null}
-                onBlur={() =>
-                  setTouched((current) => new Set(current).add(row.id))
-                }
-                onChange={(event) =>
-                  change(row.id, {
-                    name: event.target.value,
-                  })
-                }
-              />
-              <div className="relative min-w-0">
+        {rows.map((row, index) => {
+          const issue = issues[index] ?? null;
+          const isTouched = touched.has(row.id);
+          const revealed = visible.has(row.id);
+          return (
+            <div key={row.id} className="space-y-2">
+              <div className={ROW_GRID_CLASS}>
                 <Input
-                  className="min-w-0 pr-9 font-mono"
-                  aria-label={`Value for ${row.name || `variable ${index + 1}`}`}
-                  type={visible.has(row.id) ? "text" : "password"}
-                  placeholder={
-                    row.value === null
-                      ? "Saved secret · enter to replace"
-                      : "VALUE"
-                  }
-                  value={row.value ?? ""}
-                  autoComplete="off"
+                  className="col-span-2 font-mono sm:col-span-1"
+                  aria-label={`Variable name ${index + 1}`}
+                  placeholder="KEY"
+                  value={row.name}
                   disabled={disabled}
+                  readOnly={row.existing}
+                  aria-invalid={Boolean(issue?.isName && isTouched)}
+                  onBlur={() =>
+                    setTouched((current) => updateIdSet(current, row.id, "add"))
+                  }
                   onChange={(event) =>
-                    change(row.id, { value: event.target.value })
+                    change(row.id, { name: event.target.value })
                   }
                 />
+                <div className="relative min-w-0">
+                  <Input
+                    className="min-w-0 pr-9 font-mono"
+                    aria-label={`Value for ${row.name || `variable ${index + 1}`}`}
+                    aria-invalid={issue !== null && !issue.isName}
+                    type={revealed ? "text" : "password"}
+                    placeholder={
+                      row.value === null
+                        ? "Saved secret · enter to replace"
+                        : "VALUE"
+                    }
+                    value={row.value ?? ""}
+                    autoComplete="off"
+                    disabled={disabled}
+                    onChange={(event) =>
+                      change(row.id, { value: event.target.value })
+                    }
+                  />
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="absolute inset-y-0 right-0 my-auto size-8 text-subtle-foreground"
+                    aria-label={`${revealed ? "Hide" : "Show"} ${row.name || "value"}`}
+                    disabled={disabled || row.value === null}
+                    onClick={() =>
+                      setVisible((current) =>
+                        updateIdSet(current, row.id, "toggle"),
+                      )
+                    }
+                  >
+                    <Icon
+                      name={revealed ? "EyeOff" : "Eye"}
+                      className="size-4"
+                    />
+                  </Button>
+                </div>
                 <Button
                   size="icon"
+                  className="size-8 text-subtle-foreground hover:text-destructive-text"
                   variant="ghost"
-                  className="absolute inset-y-0 right-0 my-auto size-8 text-subtle-foreground"
-                  aria-label={`${visible.has(row.id) ? "Hide" : "Show"} ${row.name || "value"}`}
-                  disabled={disabled || row.value === null}
-                  onClick={() =>
-                    setVisible((current) => {
-                      const next = new Set(current);
-                      if (next.has(row.id)) next.delete(row.id);
-                      else next.add(row.id);
-                      return next;
-                    })
-                  }
+                  aria-label={`Remove ${row.name || "variable"}`}
+                  disabled={disabled}
+                  onClick={() => {
+                    setDraft(rows.filter((entry) => entry.id !== row.id));
+                    setVisible((current) =>
+                      updateIdSet(current, row.id, "delete"),
+                    );
+                    setTouched((current) =>
+                      updateIdSet(current, row.id, "delete"),
+                    );
+                    setError(null);
+                  }}
                 >
-                  <Icon
-                    name={visible.has(row.id) ? "EyeOff" : "Eye"}
-                    className="size-4"
-                  />
+                  <Icon name="X" className="size-4" />
                 </Button>
               </div>
-              <Button
-                size="icon"
-                className="size-8 text-subtle-foreground hover:text-destructive-text"
-                variant="ghost"
-                aria-label={`Remove ${row.name || "variable"}`}
-                disabled={disabled}
-                onClick={() =>
-                  setDraft(rows.filter((entry) => entry.id !== row.id))
-                }
-              >
-                <Icon name="X" className="size-4" />
-              </Button>
+              {row.name === "GH_TOKEN" && (
+                <p className="text-xs text-subtle-foreground">
+                  Overrides the automatic token from the server’s GitHub login.
+                </p>
+              )}
+              {row.note && (
+                <p className="text-xs text-subtle-foreground">{row.note}</p>
+              )}
+              {issue !== null && (!issue.isName || isTouched) && (
+                <p role="alert" className="text-xs text-destructive-text">
+                  {issue.message}
+                </p>
+              )}
             </div>
-            {row.name === "GH_TOKEN" && (
-              <p className="text-xs text-subtle-foreground">
-                Overrides the automatic token from the server’s GitHub login.
-              </p>
-            )}
-            {row.note && (
-              <p className="text-xs text-subtle-foreground">{row.note}</p>
-            )}
-            {touched.has(row.id) && issues[index] && (
-              <p role="alert" className="text-xs text-destructive-text">
-                {issues[index]}
-              </p>
-            )}
-          </div>
-        ))}
+          );
+        })}
       </div>
       {loadFailed && (
         <p role="alert" className="text-xs text-destructive-text">
@@ -326,19 +381,19 @@ export function MachineEnvironmentSettingsContent({
             size="sm"
             variant="ghost"
             disabled={mutation.isPending}
-            onClick={() => {
-              setDraft(null);
-              setError(null);
-              setVisible(new Set());
-            }}
+            onClick={resetEdits}
           >
             Discard changes
           </Button>
         )}
         <Button
           size="sm"
-          disabled={disabled || draft === null || issues.some(Boolean)}
-          onClick={() => mutation.mutate()}
+          disabled={disabled || draft === null || hasIssues}
+          onClick={() => {
+            if (!disabled && draft !== null && !hasIssues) {
+              mutation.mutate(rows);
+            }
+          }}
         >
           {mutation.isPending ? "Saving…" : "Save variables"}
         </Button>

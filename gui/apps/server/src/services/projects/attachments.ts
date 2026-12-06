@@ -1,5 +1,5 @@
 // oxlint-disable-next-line no-restricted-imports
-import { copyFile, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { constants, copyFile, lstat, mkdir, open, rm, stat, writeFile } from "node:fs/promises";
 import {
   basename,
   dirname,
@@ -7,25 +7,33 @@ import {
   isAbsolute,
   join,
   normalize,
+  relative,
   resolve,
+  sep,
   win32,
 } from "node:path";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import {
   cloudroomCommands,
+  environments,
   events,
+  projects,
   queuedThreadMessages,
+  threadPluginMetadata,
+  threads,
   type DbQueryConnection,
 } from "@cloudroom/db";
 import { resolveContainedPath } from "@cloudroom/process-utils";
 import {
   PROMPT_FILE_ATTACHMENT_LIMIT_BYTES,
   PROMPT_IMAGE_ATTACHMENT_LIMIT_BYTES,
+  THREAD_HARNESS_SWITCH_OPERATION,
   type PromptInput,
 } from "@cloudroom/domain";
 import type { UploadedPromptAttachment } from "@cloudroom/server-contract";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
 import { ApiError } from "../../errors.js";
+import { isFsErrorWithCode } from "../lib/fs-errors.js";
 import { heicToJpeg } from "./heic-to-jpeg.js";
 
 type PromptAttachmentInput = Extract<
@@ -58,15 +66,40 @@ export function uploadedAttachmentName(path: string): string {
 }
 
 function projectAttachmentDir(dataDir: string, projectId: string): string {
+  if (typeof projectId !== "string" || !/^[\w-]+$/u.test(projectId)) {
+    throw new ApiError(400, "invalid_request", "Invalid attachment project ID");
+  }
   return join(dataDir, "attachments", projectId);
 }
 
-function resolveAttachmentPath(
-  attachmentDir: string,
+// The owner can relocate attachment storage. Reject links below its root, including the project directory.
+async function checkAttachmentPath(dataDir: string, path: string): Promise<string> {
+  const root = join(dataDir, "attachments");
+  let current = root;
+  for (const component of relative(root, path).split(sep)) {
+    current = join(current, component);
+    try {
+      if ((await lstat(current)).isSymbolicLink()) {
+        throw new ApiError(404, "invalid_request", "Attachment not found");
+      }
+    } catch (error) {
+      if (error instanceof Error && isFsErrorWithCode(error, "ENOENT")) break;
+      if (error instanceof Error && isFsErrorWithCode(error, "ENOTDIR")) {
+        throw new ApiError(404, "invalid_request", "Attachment not found");
+      }
+      throw error;
+    }
+  }
+  return path;
+}
+
+async function resolveAttachmentPath(
+  dataDir: string,
+  projectId: string,
   relativePath: string,
-): string {
+): Promise<string> {
   const normalizedRelativePath = normalize(relativePath.replaceAll("\\", "/"));
-  const resolvedAttachmentDir = resolve(attachmentDir);
+  const resolvedAttachmentDir = resolve(projectAttachmentDir(dataDir, projectId));
   const resolvedCandidatePath = resolve(
     resolvedAttachmentDir,
     normalizedRelativePath,
@@ -86,7 +119,7 @@ function resolveAttachmentPath(
   });
 
   if (resolvedPath) {
-    return resolvedPath;
+    return checkAttachmentPath(dataDir, resolvedPath);
   }
 
   throw new ApiError(
@@ -126,8 +159,7 @@ async function ensureAttachmentReferenceExists(
   projectId: string,
   attachmentPath: string,
 ): Promise<void> {
-  const dir = projectAttachmentDir(dataDir, projectId);
-  const resolved = resolveAttachmentPath(dir, attachmentPath);
+  const resolved = await resolveAttachmentPath(dataDir, projectId, attachmentPath);
   const fileStat = await stat(resolved).catch(() => null);
   if (!fileStat || !fileStat.isFile()) {
     throw missingAttachmentReferenceError(attachmentPath);
@@ -157,37 +189,55 @@ export async function adoptMovedThreadAttachments(
   deps: { config: { dataDir: string }; db: DbQueryConnection },
   args: { threadId: string; projectId: string; input: readonly PromptInput[] },
 ): Promise<void> {
-  const dir = projectAttachmentDir(deps.config.dataDir, args.projectId);
   const missing: string[] = [];
   for (const input of args.input) {
     if (!shouldValidateProjectAttachmentReference(input)) continue;
-    const fileStat = await stat(resolveAttachmentPath(dir, input.path)).catch(
-      () => null,
+    const path = await resolveAttachmentPath(
+      deps.config.dataDir, args.projectId, input.path,
     );
+    const fileStat = await stat(path).catch(() => null);
     if (!fileStat?.isFile()) missing.push(input.path);
   }
   if (missing.length === 0) return;
-  const earlierProjects = new Set<string>();
-  for (const row of deps.db
-    .select({ data: events.data })
-    .from(events)
-    .where(
-      and(eq(events.threadId, args.threadId), eq(events.type, "system/operation")),
+  // Old Local moves need both environment assignments. A thread created in Cloud loses its first
+  // command on transfer to Local. Transferred histories can contain earlier daemon events.
+  const earlierProjects = deps.db.all<{ id: string }>(sql`
+    WITH moves AS (
+      SELECT id, environment_id, sequence, created_at, CASE WHEN json_valid(data) THEN data END AS data
+      FROM ${events} WHERE thread_id = ${args.threadId} AND type = 'system/operation'
+    ), cloud_start AS (
+      SELECT first.created_at FROM ${cloudroomCommands} AS first
+      JOIN ${threads} AS thread ON thread.id = first.thread_id
+      WHERE thread.id = ${args.threadId} AND thread.execution_target = 'cloud' AND thread.environment_id IS NULL
+        AND first.id = ${`first_${args.threadId}`} AND first.command IN ('prompt', 'side_chat')
+        AND NOT EXISTS (SELECT 1 FROM ${cloudroomCommands} WHERE thread_id = thread.id AND command = 'teleport')
+        AND NOT EXISTS (SELECT 1 FROM ${threadPluginMetadata} WHERE thread_id = thread.id AND plugin_id = 'cloudroom.teleport')
     )
-    .orderBy(desc(events.sequence))
-    .all()) {
-    const metadata = (safeParseJson(row.data) as {
-      metadata?: { fromProject?: unknown; toProject?: unknown };
-    } | null)?.metadata;
-    if (
-      typeof metadata?.fromProject === "string" &&
-      typeof metadata.toProject === "string" &&
-      metadata.fromProject !== args.projectId
-    )
-      earlierProjects.add(metadata.fromProject);
-  }
+    SELECT source.id FROM moves
+    JOIN ${projects} AS source ON source.id = json_extract(moves.data, '$.metadata.fromProject')
+    LEFT JOIN ${environments} AS destination ON destination.id = moves.environment_id
+    WHERE source.id <> ${args.projectId}
+      AND json_extract(moves.data, '$.operation') = ${THREAD_HARNESS_SWITCH_OPERATION}
+      AND json_extract(moves.data, '$.status') = 'completed'
+      AND json_type(moves.data, '$.metadata.toProject') = 'text'
+      AND (
+        json_extract(moves.data, '$.operationId') = moves.id
+        OR (moves.environment_id IS NULL AND moves.created_at > (SELECT created_at FROM cloud_start))
+        OR (
+          destination.project_id = json_extract(moves.data, '$.metadata.toProject')
+          AND source.id <> destination.project_id
+          AND source.id = (
+            SELECT env.project_id FROM ${events} AS earlier
+            JOIN ${environments} AS env ON env.id = earlier.environment_id
+            WHERE earlier.thread_id = ${args.threadId} AND earlier.sequence < moves.sequence
+            ORDER BY earlier.sequence DESC LIMIT 1
+          )
+        )
+      )
+    GROUP BY source.id ORDER BY max(moves.sequence) DESC
+  `);
   for (const path of new Set(missing)) {
-    for (const projectId of earlierProjects) {
+    for (const { id: projectId } of earlierProjects) {
       const copied = await copyProjectAttachments(
         deps.config.dataDir,
         projectId,
@@ -220,11 +270,9 @@ export async function storeAttachment(
     );
   }
 
-  const dir = projectAttachmentDir(dataDir, projectId);
-  await mkdir(dir, { recursive: true });
-
   const storedName = buildStoredFilename(file.name);
-  const outputPath = join(dir, storedName);
+  const outputPath = await resolveAttachmentPath(dataDir, projectId, storedName);
+  await mkdir(dirname(outputPath), { recursive: true });
   const bytes = Buffer.from(await file.arrayBuffer());
   await writeFile(outputPath, bytes);
 
@@ -248,19 +296,28 @@ export async function readAttachment(
   projectId: string,
   relativePath: string,
 ): Promise<StoredAttachmentContent> {
-  const dir = projectAttachmentDir(dataDir, projectId);
-  const resolved = resolveAttachmentPath(dir, relativePath);
+  const resolved = await resolveAttachmentPath(dataDir, projectId, relativePath);
 
-  const fileStat = await stat(resolved).catch(() => null);
-  if (!fileStat || !fileStat.isFile()) {
+  const file = await open(
+    resolved,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch(() => null);
+  if (!file) {
     throw new ApiError(404, "invalid_request", "Attachment not found");
   }
-
-  return {
-    content: await readFile(resolved),
-    etag: `"${fileStat.size.toString(16)}-${Math.floor(fileStat.mtimeMs).toString(16)}"`,
-    mimeType: lookupMimeType(resolved) || undefined,
-  };
+  try {
+    const fileStat = await file.stat();
+    if (!fileStat.isFile()) {
+      throw new ApiError(404, "invalid_request", "Attachment not found");
+    }
+    return {
+      content: await file.readFile(),
+      etag: `"${fileStat.size.toString(16)}-${Math.floor(fileStat.mtimeMs).toString(16)}"`,
+      mimeType: lookupMimeType(resolved) || undefined,
+    };
+  } finally {
+    await file.close();
+  }
 }
 
 export async function copyProjectAttachments(
@@ -274,12 +331,11 @@ export async function copyProjectAttachments(
   }
 
   const uniquePaths = [...new Set(attachmentPaths)];
-  const targetDir = projectAttachmentDir(dataDir, targetProjectId);
   const attachments = await Promise.all(
     uniquePaths.map(async (attachmentPath) => ({
       content: (await readAttachment(dataDir, sourceProjectId, attachmentPath))
         .content,
-      targetPath: resolveAttachmentPath(targetDir, attachmentPath),
+      targetPath: await resolveAttachmentPath(dataDir, targetProjectId, attachmentPath),
     })),
   );
 
@@ -437,22 +493,15 @@ export async function copyThreadAttachmentsToProject(
     return;
   }
 
-  const sourceDir = projectAttachmentDir(
-    deps.config.dataDir,
-    args.sourceProjectId,
-  );
-  const targetDir = projectAttachmentDir(
-    deps.config.dataDir,
-    args.targetProjectId,
-  );
-
   await Promise.all(
     paths.map(async (attachmentPath) => {
       let sourcePath: string;
       let targetPath: string;
       try {
-        sourcePath = resolveAttachmentPath(sourceDir, attachmentPath);
-        targetPath = resolveAttachmentPath(targetDir, attachmentPath);
+        [sourcePath, targetPath] = await Promise.all([
+          resolveAttachmentPath(deps.config.dataDir, args.sourceProjectId, attachmentPath),
+          resolveAttachmentPath(deps.config.dataDir, args.targetProjectId, attachmentPath),
+        ]);
       } catch {
         return;
       }

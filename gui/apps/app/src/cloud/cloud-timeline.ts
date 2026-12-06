@@ -166,6 +166,10 @@ export class CloudThreadEvents {
     return WORKING.includes(this.state);
   }
 
+  get activeBackgroundCommandCount() {
+    return this.commands.size;
+  }
+
   private project(record: CloudRecord): unknown[] {
     if (record.kind === "secret_request" || record.kind === "gpu_request") {
       return [];

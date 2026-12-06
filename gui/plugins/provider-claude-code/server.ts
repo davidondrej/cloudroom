@@ -52,7 +52,7 @@ export default function plugin(room: RoomPluginApi) {
       type: "boolean",
       label: "Disable provider subagents",
       description:
-        "Hide Claude Code's native Task tool so agents use Cloudroom for delegation.",
+        "Hide Claude Code's native Agent tool and ~/.claude/agents subagents so agents use Cloudroom for delegation. Turn off to use them.",
       default: true,
     },
     workflowsDisabled: {

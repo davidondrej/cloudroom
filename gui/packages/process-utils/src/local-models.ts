@@ -124,79 +124,56 @@ const LLAMACPP_ASSETS: Readonly<Record<string, { file: string; sha256: string }>
 
 export const FALLBACK_STARTER_LOCAL_MODELS: readonly StarterLocalModel[] = [
   {
-    id: "qwen3-4b",
-    displayName: "Qwen3 4B",
-    description: "Fast lightweight coding & reasoning (8 GB+ RAM)",
+    id: "qwen3.5-4b-uncensored",
+    displayName: "Qwen3.5 4B Uncensored",
+    description: "Fast uncensored model for any laptop (8 GB+ RAM)",
     minRamGb: 8,
-    sizeGb: 2.5,
+    sizeGb: 2.7,
     contextWindow: 32768,
     reasoning: true,
-    ollamaTag: "qwen3:4b",
-    hfRepo: "Qwen/Qwen3-4B-GGUF",
-    ggufFile: "Qwen3-4B-Q4_K_M.gguf",
-  },
-  {
-    id: "qwen3-8b",
-    displayName: "Qwen3 8B",
-    description: "Balanced local coding & agent work (16 GB+ RAM)",
-    minRamGb: 12,
-    sizeGb: 5.0,
-    contextWindow: 32768,
-    reasoning: true,
-    ollamaTag: "qwen3:8b",
-    hfRepo: "Qwen/Qwen3-8B-GGUF",
-    ggufFile: "Qwen3-8B-Q4_K_M.gguf",
-  },
-  {
-    id: "llama-3.1-8b-abliterated",
-    displayName: "Llama 3.1 8B Uncensored",
-    description: "Fast uncensored local model (16 GB+ RAM)",
-    minRamGb: 12,
-    sizeGb: 4.9,
-    contextWindow: 32768,
     uncensored: true,
-    ollamaTag: "hf.co/mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF:Q4_K_M",
-    hfRepo: "mlabonne/Meta-Llama-3.1-8B-Instruct-abliterated-GGUF",
-    ggufFile: "meta-llama-3.1-8b-instruct-abliterated.Q4_K_M.gguf",
+    ollamaTag: "hf.co/HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive:Q4_K_M",
+    hfRepo: "HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive",
+    ggufFile: "Qwen3.5-4B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
   },
   {
-    id: "qwen3-14b",
-    displayName: "Qwen3 14B",
-    description: "Strong local coding & tool calling (24 GB+ RAM)",
-    minRamGb: 16,
-    sizeGb: 9.0,
+    id: "qwen3.5-9b-uncensored",
+    displayName: "Qwen3.5 9B Uncensored",
+    description: "Balanced uncensored model (16 GB+ RAM)",
+    minRamGb: 12,
+    sizeGb: 5.6,
     contextWindow: 32768,
     reasoning: true,
-    ollamaTag: "qwen3:14b",
-    hfRepo: "Qwen/Qwen3-14B-GGUF",
-    ggufFile: "Qwen3-14B-Q4_K_M.gguf",
-  },
-  {
-    id: "dolphin-mistral-24b-venice",
-    displayName: "Dolphin Mistral 24B Uncensored",
-    description: "Uncensored Venice-edition 24B model (32 GB+ RAM)",
-    minRamGb: 24,
-    sizeGb: 14.3,
-    contextWindow: 32768,
     uncensored: true,
-    ollamaTag:
-      "hf.co/bartowski/cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-GGUF:Q4_K_M",
-    hfRepo:
-      "bartowski/cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-GGUF",
-    ggufFile:
-      "cognitivecomputations_Dolphin-Mistral-24B-Venice-Edition-Q4_K_M.gguf",
+    ollamaTag: "hf.co/HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive:Q4_K_M",
+    hfRepo: "HauhauCS/Qwen3.5-9B-Uncensored-HauhauCS-Aggressive",
+    ggufFile: "Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf",
   },
   {
-    id: "qwen3-coder-30b",
-    displayName: "Qwen3 Coder 30B (MoE)",
-    description: "Fast MoE coding model, 3B active params (32 GB+ RAM)",
+    id: "qwen3.8-27b-abliterated",
+    displayName: "Qwen3.8 27B Abliterated",
+    description: "Strong uncensored model for coding & agents (32 GB+ RAM)",
     minRamGb: 28,
-    sizeGb: 18.6,
+    sizeGb: 16.6,
+    contextWindow: 32768,
+    reasoning: true,
+    uncensored: true,
+    ollamaTag: "hf.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Q4_K_M",
+    hfRepo: "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+    ggufFile: "Huihui-Qwen3.8-27B-abliterated-UD-DW-Q4_K_M.gguf",
+  },
+  {
+    id: "qwen4-35b-a3b-uncensored",
+    displayName: "Qwen4 35B-A3B Uncensored",
+    description: "Newest Qwen, fast uncensored MoE (48 GB+ RAM)",
+    minRamGb: 44,
+    sizeGb: 36.0,
     contextWindow: 65536,
-    reasoning: false,
-    ollamaTag: "qwen3-coder:30b",
-    hfRepo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
-    ggufFile: "Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf",
+    reasoning: true,
+    uncensored: true,
+    ollamaTag: "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+    hfRepo: "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF",
+    ggufFile: "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
   },
 ];
 
@@ -963,6 +940,102 @@ async function ensureManagedLlamaBinary(
   return installLlamaAsset(candidates[0]!, onProgress, signal);
 }
 
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-Za-z]|\x1b[78]/gu, "");
+}
+
+function lmStudioDownloadTarget(model: StarterLocalModel): string {
+  if (model.lmstudioId) return model.lmstudioId;
+  return `https://huggingface.co/${model.hfRepo}/blob/main/${encodeURIComponent(model.ggufFile)}`;
+}
+
+async function runLmsGet(
+  lms: string,
+  target: string,
+  options: {
+    signal?: AbortSignal;
+    onPercent?: (percent: number) => void;
+  } = {},
+): Promise<void> {
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const child = spawn(lms, ["get", target, "--yes"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let settled = false;
+    let lastReport = 0;
+    let recentLines: string[] = [];
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGTERM");
+      rejectPromise(new Error("LM Studio download timed out."));
+    }, 30 * 60_000);
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill("SIGTERM");
+      rejectPromise(new Error("Download canceled."));
+    };
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+        return;
+      }
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const handleChunk = (chunk: Buffer) => {
+      const cleaned = stripAnsi(chunk.toString("utf8"));
+      const pctMatch = cleaned.match(/(\d{1,3}(?:\.\d+)?)%/u);
+      if (pctMatch && options.onPercent) {
+        const now = Date.now();
+        if (now - lastReport >= 150) {
+          const pct = Math.min(99, Math.max(0, Math.round(Number(pctMatch[1]))));
+          if (Number.isFinite(pct)) {
+            lastReport = now;
+            options.onPercent(pct);
+          }
+        }
+      }
+      for (const line of cleaned.split(/[\r\n]+/u)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.includes("█") || trimmed.includes("▏")) continue;
+        recentLines.push(trimmed);
+        if (recentLines.length > 8) recentLines = recentLines.slice(-8);
+      }
+    };
+    child.stdout?.on("data", handleChunk);
+    child.stderr?.on("data", handleChunk);
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      rejectPromise(err);
+    });
+    child.on("close", (code, sig) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      if (code === 0) {
+        resolvePromise();
+        return;
+      }
+      const errLine =
+        [...recentLines].reverse().find((l) => /error|failed|cannot|not found|denied/iu.test(l)) ??
+        recentLines.at(-1);
+      rejectPromise(
+        new Error(
+          errLine ||
+            `LM Studio download failed (${sig ? `signal ${sig}` : `exit ${code ?? "unknown"}`}).`,
+        ),
+      );
+    });
+  });
+}
+
 export async function downloadLocalModel(
   model: StarterLocalModel,
   options: {
@@ -1023,15 +1096,27 @@ export async function downloadLocalModel(
     if (!lms) throw new Error("LM Studio CLI (lms) is not installed.");
     report({ stage: "starting_engine", percent: null, detail: "Starting LM Studio…" });
     await startLocalEngine("lmstudio", options.signal);
-    report({ stage: "downloading", percent: null, detail: `Downloading ${model.displayName}…` });
-    const target = model.lmstudioId ?? model.hfRepo;
-    await execFileAsync(lms, ["get", target, "--yes"], {
-      timeout: 30 * 60_000,
+    const before = await probeLmStudio(1_000);
+    const beforeIds = new Set(before.models.map((m) => m.id));
+    report({ stage: "downloading", percent: 0, detail: `Downloading ${model.displayName}…` });
+    const target = lmStudioDownloadTarget(model);
+    await runLmsGet(lms, target, {
       ...(options.signal ? { signal: options.signal } : {}),
-      windowsHide: true,
+      onPercent: (percent) =>
+        report({ stage: "downloading", percent, detail: `Downloading ${model.displayName}…` }),
     });
     report({ stage: "downloading", percent: 100, detail: `${model.displayName} ready` });
-    return { engine: "lmstudio", modelId: target };
+    const after = await probeLmStudio(1_500);
+    const added = after.models.find((m) => !beforeIds.has(m.id));
+    const baseName = model.ggufFile.replace(/\.gguf$/iu, "").toLowerCase();
+    const matched =
+      added ??
+      after.models.find(
+        (m) =>
+          m.id.toLowerCase().includes(model.id.toLowerCase()) ||
+          m.id.toLowerCase().includes(baseName),
+      );
+    return { engine: "lmstudio", modelId: matched?.id ?? model.id };
   }
 
   // Default zero-dependency path: llama.cpp binary + direct Hugging Face GGUF stream.

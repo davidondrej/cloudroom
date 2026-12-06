@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   resolveSystemExecutionOptions,
   resolveSystemProviderModels,
+  restartSystemModelDiscovery,
 } from "../../src/services/system/execution-options.js";
 import { resolveBridgeLaunchForProviderId } from "../../src/services/system/provider-bridge-launch.js";
 import { applyThreadExecutionOverride } from "../../src/services/threads/thread-execution-override.js";
@@ -223,6 +224,7 @@ describe("provider model catalog store", () => {
       expect(response.modelLoadError).toEqual({
         providerId: "claude-code",
         code: "failed",
+        detail: "model list command_failed",
       });
       expect(modelIds(response)).toEqual(
         fallbackModelIds(harness, "claude-code"),
@@ -413,6 +415,26 @@ describe("provider model catalog store", () => {
     });
   });
 
+  it("keeps the host's scrubbed error on a failed listing, so a broken CLI isn't read as signed out (#3519)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = setupCatalogHost(harness, { id: "host-catalog-broken-cli" });
+      host.setAnswer(() => ({
+        ok: false,
+        errorCode: "command_failed",
+        errorMessage:
+          "codex app-server exited (code 1, signal null): write EPIPE\nmise ERROR No version is set for shim: /home/alice/.local/share/mise/shims/codex\napi_key=abc123secret",
+      }));
+
+      expect((await host.read("codex")).modelLoadError).toEqual({
+        providerId: "codex",
+        code: "failed",
+        canRestart: true,
+        detail:
+          "codex app-server exited (code 1, signal null): write EPIPE mise ERROR No version is set for shim: ~/.local/share/mise/shims/codex api_key=***",
+      });
+    });
+  });
+
   it("waits through recorded failures for validation and refreshes a catalog at least a minute old that lacks the override's model", async () => {
     await withTestHarness(async (harness) => {
       const host = setupCatalogHost(harness, { id: "host-catalog-validation" });
@@ -537,7 +559,7 @@ describe("provider model catalog store", () => {
     });
   });
 
-  it("records no failure and sends no push when a refresh fails after its daemon session changed or because the host is not active", async () => {
+  it("records no failure and sends no push when a refresh fails after its daemon session changed or because the host is not active, and tells only that reader the machine is offline (#3519)", async () => {
     await withTestHarness(async (harness) => {
       const logLines = captureLogLines(harness);
       const host = setupCatalogHost(harness, {
@@ -577,15 +599,33 @@ describe("provider model catalog store", () => {
       );
       lateFailure.resolve();
       const failed = await pending;
-      expect(failed.modelLoadError?.code).toBe("failed");
+      // The old session's own error isn't the machine going offline.
+      expect(failed.modelLoadError).toEqual({
+        providerId: "claude-code",
+        code: "failed",
+      });
       expect(modelIds(failed)).toEqual(
         fallbackModelIds(harness, "claude-code"),
       );
 
       updateHost(harness.db, harness.hub, host.hostId, { phase: "creating" });
-      expect((await host.read("claude-code")).modelLoadError?.code).toBe(
-        "failed",
-      );
+      expect((await host.read("claude-code")).modelLoadError).toEqual({
+        providerId: "claude-code",
+        code: "failed",
+        hostUnavailable: "disconnected",
+      });
+      expect(
+        (
+          await restartSystemModelDiscovery(harness.deps, {
+            hostId: host.hostId,
+            providerId: "codex",
+          })
+        ).modelLoadError,
+      ).toEqual({
+        providerId: "codex",
+        code: "failed",
+        hostUnavailable: "disconnected",
+      });
       updateHost(harness.db, harness.hub, host.hostId, { phase: "active" });
       expect(modelIds(await host.read("claude-code"))).toEqual([
         "claude-code-model",
@@ -597,6 +637,7 @@ describe("provider model catalog store", () => {
         logLines(SETTLED).map(({ outcome, errorCode }) => [outcome, errorCode]),
       ).toEqual([
         ["host_unavailable", "command_failed"],
+        ["host_unavailable", "host_unavailable"],
         ["host_unavailable", "host_unavailable"],
         ["success", undefined],
       ]);

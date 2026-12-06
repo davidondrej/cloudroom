@@ -279,7 +279,7 @@ const BUILTIN_MODELS = new Set([
   "Cloudroom Agent",
   "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
   "e2ee-deepseek-v4-1-flash-1017-abliterated",
-  "DeepSeek V4.1 Flash Abliterated (TEE)",
+  "DeepSeek V4.1 Flash Abliterated",
 ]);
 const KILO_AUTO_MODES = new Set(["free", "frontier", "balanced", "efficient"]);
 const PUBLIC_MODEL_SUFFIX = /:(?:free|thinking|beta|exacto|nitro|floor|online|extended|high|medium|low|max|fast)$/i;

@@ -70,7 +70,11 @@ import {
   type SidebarSectionGroup,
   type ThreadComparator,
 } from "@cloudroom/client-core";
-import { SidebarWindowedItems } from "./SidebarWindowedItems";
+import {
+  addItemKeyRange,
+  SELECTED_NEIGHBORHOOD_RADIUS,
+  SidebarWindowedItems,
+} from "./SidebarWindowedItems";
 import { SidebarSectionRow } from "./SidebarSectionRow";
 import { TopLevelSidebarSection } from "./TopLevelSidebarSection";
 import {
@@ -1124,11 +1128,21 @@ function useWindowedThreadItems({
     if (!selectedThreadId) {
       return undefined;
     }
-    const activeItem = items.find((item) =>
+    const selectedIndex = items.findIndex((item) =>
       projectThreadItemContainsThread(item, selectedThreadId),
     );
-    return activeItem ? new Set([getSidebarItemKey(activeItem)]) : undefined;
-  }, [items, selectedThreadId]);
+    if (selectedIndex === -1) {
+      return undefined;
+    }
+    const keys = new Set<string>();
+    addItemKeyRange(
+      keys,
+      itemKeys,
+      selectedIndex - SELECTED_NEIGHBORHOOD_RADIUS,
+      selectedIndex + SELECTED_NEIGHBORHOOD_RADIUS + 1,
+    );
+    return keys;
+  }, [itemKeys, items, selectedThreadId]);
   return { itemKeys, estimateRows, getNavigationEntries, alwaysMountedKeys };
 }
 

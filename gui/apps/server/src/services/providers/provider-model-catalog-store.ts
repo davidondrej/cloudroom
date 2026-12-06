@@ -17,9 +17,11 @@ import type { SystemExecutionOptionsModelLoadErrorCode } from "@cloudroom/server
 import { z } from "zod";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
+import { scrub } from "../cloudroom/setup-telemetry.js";
 import type { WorkSessionDeps } from "../../types.js";
 import {
   callHostOnlineRpc,
+  hostUnavailableReason,
   isHostUnavailableApiError,
 } from "../hosts/online-rpc.js";
 import {
@@ -44,6 +46,7 @@ type ProviderModelCatalogFailureCode = Exclude<
   SystemExecutionOptionsModelLoadErrorCode,
   "provider_unavailable"
 >;
+type HostUnavailable = NonNullable<ReturnType<typeof hostUnavailableReason>>;
 
 export type ProviderModelCatalogAccess =
   | { kind: "picker" }
@@ -60,6 +63,8 @@ type ProviderModelCatalogReadResult =
       kind: "error";
       code: ProviderModelCatalogFailureCode;
       updateHint?: string;
+      detail?: string;
+      hostUnavailable?: HostUnavailable;
     };
 
 export interface ProviderModelCatalogStore {
@@ -115,6 +120,8 @@ interface CatalogFailure {
   code: ProviderModelCatalogFailureCode;
   /** The agent's own update steps when it says its CLI is out of date (`cli_outdated`, #3177). */
   updateHint?: string;
+  /** The host's scrubbed error for `failed` or `timeout`, so a broken CLI isn't read as signed out (#3519). */
+  detail?: string;
   failedAt: number;
 }
 
@@ -124,7 +131,8 @@ interface CatalogRefresh {
   startedAt: number;
   markedStale: boolean;
   restart: boolean;
-  promise: Promise<void>;
+  /** Resolves to the machine's state when it was offline or suspended: told to those waiting, never cached (#3519). */
+  promise: Promise<HostUnavailable | null>;
 }
 
 interface CatalogEntry {
@@ -165,13 +173,18 @@ export function toProviderModelCatalogFailureCode(
 
 function errorResult(
   failure: CatalogFailure | null,
+  hostUnavailable: HostUnavailable | null = null,
 ): ProviderModelCatalogReadResult {
+  if (hostUnavailable !== null) {
+    return { kind: "error", code: "failed", hostUnavailable };
+  }
   return {
     kind: "error",
     code: failure?.code ?? "failed",
     ...(failure?.updateHint === undefined
       ? {}
       : { updateHint: failure.updateHint }),
+    ...(failure?.detail === undefined ? {} : { detail: failure.detail }),
   };
 }
 
@@ -237,7 +250,7 @@ function pickerView(entry: CatalogEntry, fingerprint: string): string {
   }
   return failure === null
     ? "none"
-    : `error:${failure.code}\0${failure.updateHint ?? ""}`;
+    : `error:${failure.code}\0${failure.updateHint ?? ""}\0${failure.detail ?? ""}`;
 }
 
 function lacksRequiredModel(
@@ -464,7 +477,7 @@ export function createProviderModelCatalogStore(options: {
     entry: CatalogEntry,
     refresh: CatalogRefresh,
     settlement: RefreshSettlement,
-  ): void {
+  ): HostUnavailable | null {
     const { hostId, providerId, scopeKey } = entry.key;
     const now = options.now();
     const log = (
@@ -484,7 +497,7 @@ export function createProviderModelCatalogStore(options: {
     };
     if (entry.refresh !== refresh) {
       log("info", { outcome: "superseded", changed: false });
-      return;
+      return null;
     }
     entry.refresh = null;
     const before = pickerView(entry, refresh.fingerprint);
@@ -521,12 +534,19 @@ export function createProviderModelCatalogStore(options: {
           changed: false,
           ...errorFields,
         });
-        return;
+        return hostUnavailableReason(error);
       }
       const code =
         error instanceof ApiError &&
         (error.status === 502 || error.status === 504)
           ? toProviderModelCatalogFailureCode(error)
+          : null;
+      // The host's own error (502) says what failed, e.g. a broken shim, not a sign-out (#3519); a 504 is our timeout text.
+      const detail =
+        error instanceof ApiError &&
+        error.status === 502 &&
+        (code === "failed" || code === "timeout")
+          ? scrub(error.body.message)
           : null;
       entry.failure = {
         fingerprint: refresh.fingerprint,
@@ -536,7 +556,9 @@ export function createProviderModelCatalogStore(options: {
         error.body.code === "cli_outdated" &&
         error.body.message !== ""
           ? { updateHint: error.body.message }
-          : {}),
+          : detail === null
+            ? {}
+            : { detail }),
         failedAt: now,
       };
       level = code === null ? "error" : "warn";
@@ -547,6 +569,7 @@ export function createProviderModelCatalogStore(options: {
       schedulePush(deps, hostId);
     }
     log(level, { ...fields, changed });
+    return null;
   }
 
   function startRefresh(
@@ -555,7 +578,7 @@ export function createProviderModelCatalogStore(options: {
     fingerprint: string,
     bridgeLaunch: HostDaemonBridgeLaunch,
     restart = false,
-  ): Promise<void> {
+  ): Promise<HostUnavailable | null> {
     const { hostId, providerId, scopeKey } = entry.key;
     const refresh: CatalogRefresh = {
       fingerprint,
@@ -563,7 +586,7 @@ export function createProviderModelCatalogStore(options: {
       startedAt: options.now(),
       markedStale: false,
       restart,
-      promise: Promise.resolve(),
+      promise: Promise.resolve(null),
     };
     entry.refresh = refresh;
     refresh.promise = callHostOnlineRpc(deps, {
@@ -593,7 +616,7 @@ export function createProviderModelCatalogStore(options: {
     entry: CatalogEntry,
     fingerprint: string,
     bridgeLaunch: HostDaemonBridgeLaunch,
-  ): Promise<void> {
+  ): Promise<HostUnavailable | null> {
     return entry.refresh?.fingerprint === fingerprint
       ? entry.refresh.promise
       : startRefresh(deps, entry, fingerprint, bridgeLaunch);
@@ -609,7 +632,7 @@ export function createProviderModelCatalogStore(options: {
       const entry = loadEntry(deps, catalogKey(args));
       if (args.access.kind === "restart") {
         const previousGood = entry.good;
-        await (entry.refresh?.restart &&
+        const hostUnavailable = await (entry.refresh?.restart &&
         entry.refresh.fingerprint === fingerprint
           ? entry.refresh.promise
           : startRefresh(deps, entry, fingerprint, bridgeLaunch, true));
@@ -619,7 +642,7 @@ export function createProviderModelCatalogStore(options: {
           entry.good === previousGood ||
           entry.good.fingerprint !== fingerprint
         ) {
-          return errorResult(entry.failure);
+          return errorResult(entry.failure, hostUnavailable);
         }
         if (
           markProviderEntriesStale(
@@ -636,6 +659,7 @@ export function createProviderModelCatalogStore(options: {
           selectedOnlyModels: entry.good.selectedOnlyModels,
         };
       }
+      let hostUnavailable: HostUnavailable | null = null;
       for (let refreshed = false; ; refreshed = true) {
         const decision = evaluate(
           entry,
@@ -648,9 +672,17 @@ export function createProviderModelCatalogStore(options: {
           if (decision.backgroundRefresh) {
             void joinOrStartRefresh(deps, entry, fingerprint, bridgeLaunch);
           }
-          return decision.result;
+          // A machine that went offline while listing says so, not that its CLI failed (#3519).
+          return decision.result.kind === "error" && hostUnavailable !== null
+            ? errorResult(null, hostUnavailable)
+            : decision.result;
         }
-        await joinOrStartRefresh(deps, entry, fingerprint, bridgeLaunch);
+        hostUnavailable = await joinOrStartRefresh(
+          deps,
+          entry,
+          fingerprint,
+          bridgeLaunch,
+        );
       }
     },
 

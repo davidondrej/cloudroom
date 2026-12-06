@@ -67,6 +67,8 @@ import {
   type ThreadPluginMetadataResponse,
   type ThreadQueuedMessageListResponse,
   type ThreadResponse,
+  type ThreadRequestLookupQuery,
+  type ThreadRequestLookupResponse,
   type ThreadRunningResponse,
   type ThreadSearchQuery,
   type ThreadSearchResponse,
@@ -188,6 +190,9 @@ export interface ThreadGetArgs {
 export type ThreadGetResult = ThreadResponse | ThreadWithIncludesResponse;
 export type ThreadCountResult = ThreadCountResponse;
 export type ThreadRunningResult = ThreadRunningResponse;
+export interface ThreadRequestLookupArgs extends ThreadRequestLookupQuery {
+  signal?: AbortSignal;
+}
 export type ThreadListResult = ThreadListResponse;
 export type ThreadSearchResult = ThreadSearchResponse;
 export type ThreadResolveMentionsResult = ResolveThreadMentionsResponse;
@@ -518,6 +523,10 @@ export interface ThreadsArea {
   messageForkPoint(args: ThreadStatusArgs & { sequence: number }): Promise<{ exact: boolean; sequence: number | null }>;
   defaultExecutionOptions(args: ThreadStatusArgs): Promise<ThreadDefaultExecutionOptionsResult>;
   delete(args: ThreadDeleteArgs): Promise<ThreadDeleteResult>;
+  /** What a spawn's request ID made in a project, without spawning (#3556). */
+  experimental_findByRequestId(
+    args: ThreadRequestLookupArgs,
+  ): Promise<ThreadRequestLookupResponse>;
   editMessage(args: ThreadEditMessageArgs): Promise<ThreadEditMessageResult>;
   events: ThreadEventsArea;
   fork(args: ThreadForkArgs): Promise<ThreadForkResult>;
@@ -765,6 +774,13 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
       return transport.readJson(th().count.$get({ query }, ...withSignal(input?.signal)));
     },
     listRunning: async (input) => transport.readJson(th().running.$get({}, ...withSignal(input?.signal))),
+    experimental_findByRequestId: async ({ projectId, requestId, signal }) =>
+      transport.readJson(
+        th()["by-request-id"].$get(
+          { query: { projectId, requestId } },
+          ...withSignal(signal),
+        ),
+      ),
     messageForkPoint: async ({ threadId, sequence, signal }) =>
       transport.readJson(
         th()[":id"]["fork-point"][":sequence"].$get({ param: { id: threadId, sequence: String(sequence) } }, ...withSignal(signal)),

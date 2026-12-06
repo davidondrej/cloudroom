@@ -281,6 +281,12 @@ function ThreadScrollThumb({
     // Sizes come from ResizeObserver entries, never scrollHeight or
     // clientHeight, so scrolling never forces a layout read.
     const size = { client: 0, content: 0 };
+    // Cached container position so pointermove/scroll never call getBoundingClientRect().
+    let cachedRect: { right: number; top: number } | null = null;
+    const refreshRect = () => {
+      const r = scrollArea.getBoundingClientRect();
+      cachedRect = { right: r.right, top: r.top };
+    };
     // The thumb's place and size at a given growth (0 = rest, 1 = full). It
     // touches the track's ends exactly when the chat reaches its ends.
     const geometry = (growth: number) => {
@@ -334,7 +340,8 @@ function ThreadScrollThumb({
         thumb.removeAttribute("data-near");
         return setGrow(0);
       }
-      const rect = scrollArea.getBoundingClientRect();
+      if (!cachedRect) refreshRect();
+      const rect = cachedRect!;
       const { height, top } = geometry(0);
       const right = rect.right - THUMB_EDGE_PX;
       const thumbTop = rect.top + top;
@@ -422,6 +429,7 @@ function ThreadScrollThumb({
         if (entry.target === scrollArea) {
           size.client =
             entry.contentBoxSize[0]?.blockSize ?? entry.contentRect.height;
+          cachedRect = null;
         } else {
           size.content =
             entry.borderBoxSize[0]?.blockSize ?? entry.contentRect.height;
@@ -429,6 +437,9 @@ function ThreadScrollThumb({
       }
       resetDragOrigin();
       render();
+    };
+    const invalidateRect = () => {
+      cachedRect = null;
     };
 
     const resizeObserver =
@@ -439,8 +450,10 @@ function ThreadScrollThumb({
     if (scrollArea.firstElementChild) {
       resizeObserver?.observe(scrollArea.firstElementChild);
     }
+    host.addEventListener("pointerenter", refreshRect);
     host.addEventListener("pointermove", handlePointerMove);
     host.addEventListener("pointerleave", handlePointerLeave);
+    window.addEventListener("resize", invalidateRect, { passive: true });
     thumb.addEventListener("pointerdown", handlePointerDown);
     thumb.addEventListener("pointerup", endDrag);
     thumb.addEventListener("pointercancel", endDrag);
@@ -451,8 +464,10 @@ function ThreadScrollThumb({
 
     return () => {
       resizeObserver?.disconnect();
+      host.removeEventListener("pointerenter", refreshRect);
       host.removeEventListener("pointermove", handlePointerMove);
       host.removeEventListener("pointerleave", handlePointerLeave);
+      window.removeEventListener("resize", invalidateRect);
       thumb.removeEventListener("pointerdown", handlePointerDown);
       thumb.removeEventListener("pointerup", endDrag);
       thumb.removeEventListener("pointercancel", endDrag);

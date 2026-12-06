@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -19,6 +20,24 @@ import {
   formatGitRemote,
   ProjectsSettingsSection,
 } from "./ProjectsSettingsSection";
+
+const reorderCapture = vi.hoisted(() => ({
+  onReorder: null as ((activeId: string, overId: string) => void) | null,
+}));
+
+vi.mock("./sortable-settings-rows", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./sortable-settings-rows")>();
+  return {
+    ...actual,
+    SortableSettingsRowList: (
+      props: Parameters<typeof actual.SortableSettingsRowList>[0],
+    ) => {
+      reorderCapture.onReorder = props.onReorder;
+      return actual.SortableSettingsRowList(props);
+    },
+  };
+});
 
 vi.mock("@/lib/sdk", () => ({
   sdk: {
@@ -173,6 +192,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  reorderCapture.onReorder = null;
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -257,6 +277,9 @@ describe("formatGitRemote", () => {
     );
     expect(formatGitRemote("https://github.com/get-bb/pierre.git")).toBe(
       "github.com/get-bb/pierre",
+    );
+    expect(formatGitRemote("ssh://git@github.com:22/get-bb/bb.git")).toBe(
+      "github.com:22/get-bb/bb",
     );
   });
 
@@ -392,6 +415,183 @@ describe("ProjectsSettingsSection", () => {
     renderSection();
 
     expect(await screen.findByText(/^No projects yet/u)).toBeDefined();
+  });
+
+  it("keeps a pending reorder during sidebar refetches and does not revive it after another window reverts", async () => {
+    let currentProjects = projects;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sections: [],
+              projects: currentProjects.map((project) => ({
+                id: project.id,
+                kind: "standard",
+                name: project.name,
+                gitRemoteUrl: project.gitRemoteUrl,
+                createdAt: NOW,
+                updatedAt: NOW,
+                sources: project.hostIds.map((hostId, index) => ({
+                  id: `src_${project.id}_${index}`,
+                  projectId: project.id,
+                  type: "local_path",
+                  hostId,
+                  path: `/repos/${project.name}`,
+                  isDefault: index === 0,
+                  createdAt: NOW,
+                  updatedAt: NOW,
+                })),
+                defaultExecutionOptions: null,
+                threads: [],
+              })),
+              personalProject: {
+                id: "proj_personal",
+                kind: "personal",
+                name: "Personal",
+                gitRemoteUrl: null,
+                createdAt: NOW,
+                updatedAt: NOW,
+                sources: [],
+                defaultExecutionOptions: null,
+                threads: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        ),
+      ),
+    );
+    const pendingReorder = Promise.withResolvers<unknown>();
+    vi.mocked(sdk.projects.reorder).mockImplementation(
+      () => pendingReorder.promise as ReturnType<typeof sdk.projects.reorder>,
+    );
+
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    render(
+      <MemoryRouter>
+        <ProjectsSettingsSection />
+      </MemoryRouter>,
+      { wrapper },
+    );
+
+    await screen.findByText("bb");
+    const rowOrder = () =>
+      screen
+        .getAllByRole("link", { name: /^Open .* settings$/ })
+        .map((link) => link.getAttribute("aria-label"));
+    expect(rowOrder()).toEqual([
+      "Open bb settings",
+      "Open pierre settings",
+      "Open ingest settings",
+    ]);
+
+    act(() => {
+      reorderCapture.onReorder?.("proj_bb", "proj_pierre");
+    });
+    expect(rowOrder()).toEqual([
+      "Open pierre settings",
+      "Open bb settings",
+      "Open ingest settings",
+    ]);
+    await waitFor(() =>
+      expect(
+        (
+          screen.getByRole("button", {
+            name: "Reorder bb",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(true),
+    );
+
+    // Sidebar cache refetches (advancing dataUpdatedAt) while save is still pending.
+    const beforeUpdatedAt =
+      queryClient.getQueryState(["sidebarNavigation"])?.dataUpdatedAt ?? 0;
+    await act(async () => {
+      await queryClient.refetchQueries();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(
+      queryClient.getQueryState(["sidebarNavigation"])?.dataUpdatedAt ?? 0,
+    ).toBeGreaterThanOrEqual(beforeUpdatedAt);
+    expect(rowOrder()).toEqual([
+      "Open pierre settings",
+      "Open bb settings",
+      "Open ingest settings",
+    ]);
+
+    // Save settles and server returns the new order.
+    currentProjects = [projects[1]!, projects[0]!, projects[2]!];
+    await act(async () => {
+      pendingReorder.resolve({ ok: true });
+    });
+    await waitFor(() =>
+      expect(
+        (
+          screen.getByRole("button", {
+            name: "Reorder bb",
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    );
+    await act(async () => {
+      await queryClient.refetchQueries();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(
+      (
+        queryClient.getQueryData(["sidebarNavigation"]) as {
+          projects: Array<{ id: string }>;
+        }
+      )?.projects.map((p) => p.id),
+    ).toEqual(["proj_pierre", "proj_bb", "proj_ingest"]);
+    expect(rowOrder()).toEqual([
+      "Open pierre settings",
+      "Open bb settings",
+      "Open ingest settings",
+    ]);
+
+    // Another window restores the original order; stale optimistic order must not revive.
+    currentProjects = projects;
+    await act(async () => {
+      await queryClient.refetchQueries();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() =>
+      expect(rowOrder()).toEqual([
+        "Open bb settings",
+        "Open pierre settings",
+        "Open ingest settings",
+      ]),
+    );
+
+    // If another window reverts to the original order before this view ever sees the reordered list,
+    // the post-save refetch returning the original order must clear the optimistic order.
+    const secondReorder = Promise.withResolvers<unknown>();
+    vi.mocked(sdk.projects.reorder).mockImplementation(
+      () => secondReorder.promise as ReturnType<typeof sdk.projects.reorder>,
+    );
+    act(() => {
+      reorderCapture.onReorder?.("proj_bb", "proj_pierre");
+    });
+    expect(rowOrder()).toEqual([
+      "Open pierre settings",
+      "Open bb settings",
+      "Open ingest settings",
+    ]);
+    // Server still responds with the original order (simulating immediate remote revert).
+    currentProjects = projects;
+    await act(async () => {
+      secondReorder.resolve({ ok: true });
+    });
+    await waitFor(() =>
+      expect(rowOrder()).toEqual([
+        "Open bb settings",
+        "Open pierre settings",
+        "Open ingest settings",
+      ]),
+    );
   });
 
   it("surfaces a failed project load instead of staying on the loader", async () => {

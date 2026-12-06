@@ -19,6 +19,7 @@ import { toOptionalString } from "@cloudroom/config/strings";
 import {
   assertArtifacts,
   createDaemonEnv,
+  resolveContext,
   resolveRuntime,
   type AppContext,
   type LauncherOptions,
@@ -230,15 +231,19 @@ export async function runRoomCli(
   if (env.ROOM_DATA_DIR !== undefined) env.ROOM_DATA_DIR = env.ROOM_DATA_DIR;
   if (env.ROOM_HOST_DAEMON_PORT !== undefined) env.ROOM_HOST_DAEMON_PORT = env.ROOM_HOST_DAEMON_PORT;
   // A thread's own server, its machine's agent proxy, beats the join URL saved in config.json: that URL answers only
-  // with the machine's key, which the CLI never sends (#3417). resolveRuntime keeps config.json first for the daemon.
+  // with the machine's key, which the CLI never sends (#3417). Skip reading config.json and env.json when the caller
+  // already supplies ROOM_SERVER_URL: both files are denied inside agent sandboxes (#3722).
   const ownServerUrl = toOptionalString(env.ROOM_SERVER_URL);
-  const runtime = await resolveRuntime({
-    entrypointUrl,
-    env,
-    homeDir: homedir(),
-    options: {},
-    mode: "remote",
-  });
+  const runtime =
+    ownServerUrl !== undefined
+      ? { context: resolveContext(entrypointUrl, env, homedir()), env }
+      : await resolveRuntime({
+          entrypointUrl,
+          env,
+          homeDir: homedir(),
+          options: {},
+          mode: "remote",
+        });
   const { context } = runtime;
   assertArtifacts(context, "host");
   let serverUrl =

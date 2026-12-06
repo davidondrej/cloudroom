@@ -375,15 +375,18 @@ async function moveRecord(
     `[Cloudroom] This thread moved from the ${from} project to the ${project.name} project. ${folder} The old project's folder is unchanged.`,
     project.id,
   );
-  return (tx) =>
+  return (tx) => {
+    // Only the server can choose the stored row ID. Bind the move to that row for draft recovery.
+    const eventId = createEventId();
     appendThreadEventInTransaction(tx, {
+      eventId,
       threadId: thread.id,
       environmentId,
       type: "system/operation",
       scope: threadScope(),
       data: {
         operation: THREAD_HARNESS_SWITCH_OPERATION,
-        operationId: createEventId(),
+        operationId: eventId,
         status: "completed",
         message: `Moved from ${from} to ${project.name}.`,
         metadata: {
@@ -395,4 +398,5 @@ async function moveRecord(
         },
       },
     });
+  };
 }

@@ -21,6 +21,7 @@ import {
   isClosedPipeError,
   killPortableProcess,
   normalizeWindowsEnv,
+  readCursorAuth,
   resolvePortableCommand,
   spawnPortableProcess,
   stopProcessGroupLeaderFirst,
@@ -130,6 +131,58 @@ describe("Portable output limits and paths", () => {
       "/home/a/.config/cursor/auth.json",
     );
     expect(cursorAuthFile("darwin", {}, "/Users/a")).toBeNull();
+  });
+
+  it("reads a Windows Cursor login kept in auth.dpapi when auth.json holds only the marker (#3498)", async () => {
+    // Cursor CLI 2026.12 on Windows: the marker in auth.json, the login DPAPI-sealed beside it. Fake tokens, fake DPAPI.
+    const dir = tempDirectory();
+    const file = join(dir, "auth.json");
+    const login = { accessToken: "fake-a", refreshToken: "fake-r" };
+    const blob = Buffer.from(JSON.stringify(login)).toString("base64");
+    const unprotect = vi.fn(async (sealed: string) =>
+      Buffer.from(sealed, "base64").toString("utf8"),
+    );
+    const read = async (
+      auth: string,
+      dpapi?: string,
+      decode: (sealed: string) => Promise<string> = unprotect,
+    ) => {
+      writeFileSync(file, auth);
+      rmSync(join(dir, "auth.dpapi"), { force: true });
+      if (dpapi !== undefined) writeFileSync(join(dir, "auth.dpapi"), dpapi);
+      return readCursorAuth(file, "win32", decode);
+    };
+    const sealed = JSON.stringify({ version: 1, dpapi: blob });
+    expect(await read('{"storedIn":"os-secret-store"}', sealed)).toEqual(login);
+    expect(unprotect).toHaveBeenLastCalledWith(blob);
+    unprotect.mockClear();
+    // A plaintext login, or a file with any sign-in field, is the CLI's own answer.
+    expect(await read(JSON.stringify(login), sealed)).toEqual(login);
+    expect(
+      await read('{"storedIn":"os-secret-store","signedOut":true}', sealed),
+    ).toEqual({ storedIn: "os-secret-store", signedOut: true });
+    // A missing or corrupt auth.dpapi reads as signed out without running DPAPI.
+    for (const dpapi of [
+      undefined,
+      "{not json",
+      JSON.stringify({ version: 2, dpapi: blob }),
+      JSON.stringify({ version: 1, dpapi: "a b" }),
+    ])
+      expect(await read('{"storedIn":"os-secret-store"}', dpapi)).toBeNull();
+    expect(unprotect).not.toHaveBeenCalled();
+    // DPAPI refusing the blob, or decrypting to something that isn't a login object, also reads as signed out.
+    expect(
+      await read('{"storedIn":"os-secret-store"}', sealed, () =>
+        Promise.reject(new Error("refused")),
+      ),
+    ).toBeNull();
+    expect(
+      await read(
+        '{"storedIn":"os-secret-store"}',
+        sealed,
+        async () => "not json",
+      ),
+    ).toBeNull();
   });
 });
 

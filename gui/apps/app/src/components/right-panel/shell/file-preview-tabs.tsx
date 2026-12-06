@@ -29,6 +29,7 @@ import {
   useThreadStorageFilePreview,
 } from "@/hooks/queries/thread-queries";
 import { getAbsoluteDirname } from "@/lib/absolute-file-path";
+import { RoomHttpError } from "@/lib/sdk";
 import {
   buildProjectFileContentUrl,
   buildRawFilesystemHtmlContentUrl,
@@ -36,6 +37,16 @@ import {
   buildThreadStorageRawContentUrl,
   buildThreadWorktreeRawContentUrl,
 } from "@/lib/file-content-urls";
+
+// The daemon's root check refuses a checkout symlink that points outside it (#3509).
+function isReadRootEscapeError(error: unknown): boolean {
+  return (
+    error instanceof RoomHttpError &&
+    error.status === 400 &&
+    error.code === "invalid_path" &&
+    error.message.endsWith("escapes read root")
+  );
+}
 
 function toPreviewBinding(q: UseQueryResult<FilePreview>) {
   return {
@@ -51,6 +62,7 @@ export function WorkspaceFilePreviewTabContent({
   activePath,
   copyPath = null,
   environmentId,
+  hostFallbackPath = null,
   isPanelOpen,
   lineRange,
   markdownLinkRouting,
@@ -65,6 +77,7 @@ export function WorkspaceFilePreviewTabContent({
   isPanelOpen: boolean;
   copyPath?: string | null;
   environmentId?: string | null;
+  hostFallbackPath?: string | null;
   lineRange: FilePreviewLineRange | null;
   markdownLinkRouting?: MarkdownLinkRouting;
   onSelectionAddToChat?: (text: string) => void;
@@ -173,6 +186,31 @@ export function WorkspaceFilePreviewTabContent({
     source,
     threadId,
   ]);
+
+  // A Local thread reads the same path as a host file, like a link to its real path. Git refs stay jailed.
+  if (
+    hostFallbackPath !== null &&
+    threadId &&
+    source?.kind === "working-tree" &&
+    isReadRootEscapeError(fileQuery.error)
+  ) {
+    return (
+      <HostFilePreviewTabContent
+        activePath={hostFallbackPath}
+        copyPath={hostFallbackPath}
+        environmentId={environmentId}
+        isPanelOpen={isPanelOpen}
+        lineRange={lineRange}
+        markdownLinkRouting={markdownLinkRouting}
+        onSelectionAddToChat={onSelectionAddToChat}
+        onOpenInEditor={
+          onOpenInEditor ? () => onOpenInEditor(activePath) : undefined
+        }
+        onRevealInFinder={onRevealInFinder}
+        threadId={threadId}
+      />
+    );
+  }
 
   return (
     <AgentFileEditContext.Provider value={activeEdit}>

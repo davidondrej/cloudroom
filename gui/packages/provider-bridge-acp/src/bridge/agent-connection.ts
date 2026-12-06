@@ -415,7 +415,7 @@ export function createAcpAgentConnection(
 
 /** Kills every process `pid` started, found through `ps` before any dies: an agent's shells may run in process
  *  groups of their own (Agent Zero's), which a signal to the agent never reaches. */
-function killDescendants(pid: number): void {
+export function killDescendants(pid: number): void {
   let table: string;
   try {
     table = execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 2_000 });

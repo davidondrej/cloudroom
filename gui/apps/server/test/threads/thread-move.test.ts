@@ -1,10 +1,11 @@
 import { once } from "node:events";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import {
+  cloudroomCommands,
   cloudroomThreads,
   createThread,
   environments,
@@ -16,6 +17,7 @@ import {
 } from "@cloudroom/db";
 import {
   encodeClientTurnRequestIdNumber,
+  THREAD_HARNESS_SWITCH_OPERATION,
   threadScope,
   type PromptInput,
 } from "@cloudroom/domain";
@@ -24,7 +26,10 @@ import { describe, expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import type { CloudRuntime } from "../../src/services/cloudroom/runtime.js";
 import { setMacAccess } from "../../src/services/cloudroom/previews.js";
-import { validatePromptAttachmentReferences } from "../../src/services/projects/attachments.js";
+import {
+  adoptMovedThreadAttachments,
+  validatePromptAttachmentReferences,
+} from "../../src/services/projects/attachments.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
 import { handleUpdateEnvironmentDirectoryToolCall } from "../../src/services/threads/thread-environment-directory.js";
@@ -35,6 +40,7 @@ import {
   requestThreadWorktreeMove,
 } from "../../src/services/threads/thread-worktree-move.js";
 import {
+  listQueuedCommands,
   registerTestHostRpcCapture,
   reportQueuedCommandSuccess,
   waitForQueuedCommand,
@@ -315,6 +321,98 @@ describe("thread move", () => {
     });
   });
 
+  it.each([
+    { sourceHistory: "unrelated", wasAssigned: false, status: 400 },
+    { sourceHistory: "previously assigned", wasAssigned: true, status: 201 },
+  ])("checks old move records when the source is $sourceHistory", async ({ wasAssigned, status }) => {
+    await withTestHarness(async (harness) => {
+      const { thread, to: source, newEnvironment: sourceEnvironment } =
+        seedTwoProjects(harness, "idle");
+      const attachments = join(harness.config.dataDir, "attachments");
+      const name = "draft-note.txt";
+      mkdirSync(join(attachments, source.id), { recursive: true });
+      writeFileSync(join(attachments, source.id, name), "fixture");
+      if (wasAssigned) {
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          sequence: 2,
+          environmentId: sourceEnvironment.id,
+          type: "system/error",
+          scope: threadScope(),
+          data: { message: "Earlier diagnostic" },
+        });
+      }
+      seedStoredEvent(harness.deps, {
+        threadId: thread.id,
+        sequence: 3,
+        environmentId: thread.environmentId,
+        scope: threadScope(),
+        type: "system/operation",
+        data: {
+          operation: THREAD_HARNESS_SWITCH_OPERATION,
+          operationId: "old-operation",
+          status: "completed",
+          message: "Move",
+          metadata: { fromProject: source.id, toProject: thread.projectId },
+        },
+      });
+
+      const response = await harness.app.request(
+        `/api/v1/threads/${thread.id}/queued-messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ input: [{ type: "localFile", path: name }], hardQueue: true }),
+        },
+      );
+      expect(response.status).toBe(status);
+      expect(existsSync(join(attachments, thread.projectId, name))).toBe(wasAssigned);
+    });
+  });
+
+  it.each([
+    { history: "after the Cloud start", offset: 1, teleported: false, recovered: true },
+    { history: "before the Cloud start", offset: -1, teleported: false, recovered: false },
+    { history: "copied from Local", offset: 1, teleported: true, recovered: false },
+  ])("checks a legacy Cloud move $history", async ({ offset, teleported, recovered }) => {
+    await withTestHarness(async (harness) => {
+      const { thread, to: source } = seedCloudThread(harness, "idle");
+      const start = thread.createdAt;
+      harness.db.insert(cloudroomThreads).values({
+        threadId: thread.id, coreUrl: `sandbox://${thread.id}`,
+        startRequestId: "cloud-start", model: "test", reasoning: "default",
+      }).run();
+      harness.db.insert(cloudroomCommands).values({
+        id: `first_${thread.id}`, threadId: thread.id, command: "prompt",
+        input: "{}", createdAt: start,
+      }).run();
+      if (teleported) {
+        harness.db.insert(cloudroomCommands).values({
+          id: "local-transfer", threadId: thread.id, command: "teleport",
+          input: "{}", createdAt: start,
+        }).run();
+      }
+      seedStoredEvent(harness.deps, {
+        threadId: thread.id, sequence: 1, createdAt: start + offset,
+        type: "system/operation", scope: threadScope(), environmentId: null,
+        data: {
+          operation: THREAD_HARNESS_SWITCH_OPERATION, operationId: "legacy-cloud-move",
+          status: "completed", message: "Move",
+          metadata: { fromProject: source.id, toProject: thread.projectId },
+        },
+      });
+      const attachments = join(harness.config.dataDir, "attachments");
+      const name = "cloud-draft.txt";
+      mkdirSync(join(attachments, source.id), { recursive: true });
+      writeFileSync(join(attachments, source.id, name), "fixture");
+
+      await adoptMovedThreadAttachments(harness.deps, {
+        threadId: thread.id, projectId: thread.projectId, input: [{ type: "localFile", path: name }],
+      });
+      expect(existsSync(join(attachments, thread.projectId, name))).toBe(recovered);
+    });
+  });
+
   it("tells a Local send during a move that the thread is moving (#3547)", async () => {
     await withTestHarness(async (harness) => {
       const { thread, to } = seedTwoProjects(harness, "idle");
@@ -482,7 +580,7 @@ describe("thread move", () => {
         service.moveRequest!(thread.id, to.id);
         await vi.waitFor(() => expect(moveProject).toHaveBeenCalledTimes(1));
         expect(asked).toEqual(
-          Array(6).fill({ action: "secrets", thread: "thr_lead" }),
+          Array(6).fill({ action: "secrets", thread: "thr_lead", v: 2 }),
         );
       });
     } finally {
@@ -599,19 +697,6 @@ describe("thread worktree", () => {
           })
         ).status,
       ).toBe(200);
-      const status = await waitForQueuedCommand(
-        harness,
-        ({ command }) => command.type === "workspace.status" && command.environmentId === folder.id,
-      );
-      await reportQueuedCommandSuccess(harness, status, {
-        outcome: "available",
-        workspaceStatus: {
-          workingTree: { insertions: 0, deletions: 0, lineStatsComplete: true, files: [], hasUncommittedChanges: false, state: "clean" },
-          branch: { currentBranch: "room/t", defaultBranch: "main" },
-          checkout: { kind: "branch", branchName: "room/t", headSha: "abc123" },
-          mergeBase: null,
-        },
-      });
       const attach = await waitForQueuedCommand(
         harness,
         ({ command }) => command.type === "environment.attach" && command.path === "/tmp/move-hooks-worktree",
@@ -644,11 +729,17 @@ describe("thread worktree", () => {
     });
   });
 
-  it("moves a thread on another computer only without --carry, reading HEAD on that computer (#1572)", async () => {
+  it("moves a thread on another computer only without --carry, reading HEAD there with plain Git (#1572, #3625)", async () => {
     await withTestHarness(async (harness) => {
       const worktrees = installFakeGitWorktreeProvider(() => ({ action: "reject", message: "stop here" }));
       seedPrimaryHost(harness.deps, seedHostSession(harness.deps, { id: "host-primary" }).host.id);
-      const { host } = seedHostSession(harness.deps, { id: "host-enrolled" });
+      const { host, session } = seedHostSession(harness.deps, { id: "host-enrolled" });
+      const inspected: string[] = [];
+      registerTestHostRpcCapture(harness.deps, {
+        hostId: host.id,
+        sessionId: session.id,
+        onInspectGitSource: ({ path }) => inspected.push(path),
+      });
       const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: "/tmp/enrolled-checkout" });
       // The thread switched to a second checkout on that computer, whose host picks the repo with the commit (#2893).
       const folder = seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id, path: "/tmp/enrolled-second" });
@@ -662,21 +753,11 @@ describe("thread worktree", () => {
 
       expect((await request(["notes.md"])).status).toBe(409);
       expect((await request([])).status).toBe(200);
-      const status = await waitForQueuedCommand(
-        harness,
-        ({ row, command }) => row.hostId === host.id && command.type === "workspace.status" && command.environmentId === folder.id,
-      );
-      await reportQueuedCommandSuccess(harness, status, {
-        outcome: "available",
-        workspaceStatus: {
-          workingTree: { insertions: 0, deletions: 0, lineStatsComplete: true, files: [], hasUncommittedChanges: false, state: "clean" },
-          branch: { currentBranch: "main", defaultBranch: "main" },
-          checkout: { kind: "branch", branchName: "main", headSha: "abc123" },
-          mergeBase: null,
-        },
-      });
-      // The worktree starts from the enrolled host's HEAD; the move then fails and the thread stays put.
+      // The worktree starts from the enrolled host's HEAD; the move then fails and the thread stays put. A joined
+      // computer on another OS has no Git panel reader, so `workspace.status` must not be asked (#3625).
       expect((await worktrees.waitForProvision()).inputs).toEqual({ branch: { kind: "named", name: "abc123" }, threadCheckout: "/tmp/enrolled-second" });
+      expect(inspected).toEqual(["/tmp/enrolled-second"]);
+      expect(listQueuedCommands(harness, "workspace.status")).toEqual([]);
       await vi.waitFor(() =>
         expect(listEvents(harness.db, { threadId: thread.id }).map((event) => JSON.parse(event.data))).toContainEqual(
           expect.objectContaining({ operation: "thread_worktree_move", status: "failed" }),
@@ -685,36 +766,75 @@ describe("thread worktree", () => {
     });
   });
 
+  it("says why Git could not read HEAD on another computer, not that it has no commits (#3625)", async () => {
+    await withTestHarness(async (harness) => {
+      installFakeGitWorktreeProvider(() => ({
+        action: "reject",
+        message: "stop here",
+      }));
+      seedPrimaryHost(
+        harness.deps,
+        seedHostSession(harness.deps, { id: "host-primary" }).host.id,
+      );
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-wsl",
+      });
+      registerTestHostRpcCapture(harness.deps, {
+        hostId: host.id,
+        sessionId: session.id,
+        gitSourceInspectionResult: {
+          checkout: { kind: "unknown", reason: "Permission denied" },
+          defaultBranch: null,
+          defaultBranchRelation: null,
+          isWorktree: false,
+          hasUncommittedChanges: false,
+          operation: { kind: "none" },
+          originDefaultBranch: null,
+        },
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/wsl-checkout",
+      });
+      const folder = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/tmp/wsl-checkout",
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: folder.id,
+      });
+      await harness.app.request(`/api/v1/threads/${thread.id}/worktree`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ carry: [] }),
+      });
+      await vi.waitFor(
+        () =>
+          expect(
+            listEvents(harness.db, { threadId: thread.id }).map((event) =>
+              JSON.parse(event.data),
+            ),
+          ).toContainEqual(
+            expect.objectContaining({
+              operation: "thread_worktree_move",
+              status: "failed",
+              message:
+                "Could not move to a new worktree: Git could not read HEAD in /tmp/wsl-checkout: Permission denied",
+            }),
+          ),
+        { timeout: 5000 },
+      );
+    });
+  });
+
   async function answerRemoteWorktreeMove(
     harness: TestAppHarness,
     hostId: string,
     threadId: string,
-    folderId: string,
     worktreePath: string,
   ): Promise<void> {
-    const status = await waitForQueuedCommand(
-      harness,
-      ({ row, command }) =>
-        row.hostId === hostId &&
-        command.type === "workspace.status" &&
-        command.environmentId === folderId,
-    );
-    await reportQueuedCommandSuccess(harness, status, {
-      outcome: "available",
-      workspaceStatus: {
-        workingTree: {
-          insertions: 0,
-          deletions: 0,
-          lineStatsComplete: true,
-          files: [],
-          hasUncommittedChanges: false,
-          state: "clean",
-        },
-        branch: { currentBranch: "main", defaultBranch: "main" },
-        checkout: { kind: "branch", branchName: "main", headSha: "abc123" },
-        mergeBase: null,
-      },
-    });
     const attach = await waitForQueuedCommand(
       harness,
       ({ row, command }) =>
@@ -840,7 +960,6 @@ describe("thread worktree", () => {
         harness,
         host.id,
         thread.id,
-        folder.id,
         "/tmp/move-resume-worktree",
       );
       // The Goal goes on in the new worktree, after the hidden turn below.
@@ -938,7 +1057,7 @@ describe("thread worktree", () => {
         kind: "thread-ready",
         threadId: piThread.id,
       });
-      await answerRemoteWorktreeMove(harness, host.id, piThread.id, folder.id, worktreePath);
+      await answerRemoteWorktreeMove(harness, host.id, piThread.id, worktreePath);
       await piDispatch;
       const piRequests = turnRequests(harness, piThread.id);
       expect(piRequests).toHaveLength(2);
@@ -963,7 +1082,7 @@ describe("thread worktree", () => {
         kind: "thread-ready",
         threadId: failedResumeThread.id,
       });
-      await answerRemoteWorktreeMove(harness, host.id, failedResumeThread.id, folder.id, worktreePath);
+      await answerRemoteWorktreeMove(harness, host.id, failedResumeThread.id, worktreePath);
       await failedDispatch;
       expect(turnRequests(harness, failedResumeThread.id)).toHaveLength(0);
       expect(resolveDeferredFirstTurnContext(harness.db, failedResumeThread)?.input[0]).toMatchObject({
@@ -1014,7 +1133,6 @@ describe("thread worktree", () => {
         harness,
         host.id,
         idleThread.id,
-        folder.id,
         worktreePath,
       );
       await vi.waitFor(() =>
@@ -1050,7 +1168,7 @@ describe("thread worktree", () => {
         kind: "thread-ready",
         threadId: externalThread.id,
       });
-      await answerRemoteWorktreeMove(harness, host.id, externalThread.id, folder.id, worktreePath);
+      await answerRemoteWorktreeMove(harness, host.id, externalThread.id, worktreePath);
       await externalDispatch;
       expect(turnRequests(harness, externalThread.id)).toHaveLength(0);
       expect(resolveDeferredFirstTurnContext(harness.db, externalThread)?.input[0]).toMatchObject({
@@ -1087,7 +1205,6 @@ describe("thread worktree", () => {
         harness,
         host.id,
         stoppedThread.id,
-        folder.id,
         worktreePath,
       );
       await stoppedDispatch;
@@ -1119,7 +1236,6 @@ describe("thread worktree", () => {
         harness,
         host.id,
         queuedThread.id,
-        folder.id,
         worktreePath,
       );
       await queuedDispatch;

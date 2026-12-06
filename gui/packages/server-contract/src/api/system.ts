@@ -17,6 +17,7 @@ import {
 import { providerHealthSchema as providerHealthSchema } from "@cloudroom/provider-bridge-protocol/provider-maintenance";
 import { hostPlatformSchema } from "@cloudroom/host-daemon-contract/local";
 import { machineEnvironmentSetSchema } from "./machine-environment.js";
+import { hostUnavailableReasonSchema } from "../errors.js";
 
 const machineEnvironmentReplacementVariableSchema =
   machineEnvironmentSetSchema.extend({
@@ -62,6 +63,12 @@ export const systemExecutionOptionsModelLoadErrorSchema = z.object({
   canRestart: z.boolean().optional(),
   /** The agent's own update steps when its CLI looks out of date, e.g. Cursor listing no models (#3177). */
   updateHint: z.string().min(1).optional(),
+  /** The host's scrubbed error when the CLI failed to start or list, e.g. a broken `mise` shim (#3519). */
+  detail: z.string().min(1).optional(),
+  /** The machine was offline or suspended, so nothing listed; say to reconnect or resume it, not that the CLI failed (#3519). */
+  hostUnavailable: hostUnavailableReasonSchema
+    .exclude(["destroyed"])
+    .optional(),
 });
 export type SystemExecutionOptionsModelLoadError = z.infer<
   typeof systemExecutionOptionsModelLoadErrorSchema

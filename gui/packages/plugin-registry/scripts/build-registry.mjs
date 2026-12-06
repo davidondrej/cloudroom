@@ -16,7 +16,9 @@ const RUNTIME_EXTERNALS = new Set(["react", "react-dom"]);
 // rather than vendoring inline. Keep emitted registry items importing the shimmed package
 // specifier so older and newer Cloudroom hosts share the single runtime slot.
 const HOST_SHIMMED_LOCAL_MODULES = {
+  "lib/clsx.ts": "clsx",
   "lib/tailwind-merge.ts": "tailwind-merge",
+  "lib/tooltip-primitive.tsx": "@radix-ui/react-tooltip",
 };
 const IMPORT_RE =
   /(?:^|\n)\s*(?:import|export)[^;]*?from\s+["']([^"']+)["']|(?:^|\n)\s*import\s+["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/g;

@@ -1,7 +1,7 @@
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { cpus } from "node:os";
 import { join } from "node:path";
-import { app, type BrowserWindow } from "electron";
+import { app, type BrowserWindow, type ProcessMetric } from "electron";
 
 export const CRASH_FILE_NAME = "last-crash.json";
 
@@ -108,7 +108,10 @@ function readHostCpuTimes() {
 }
 
 /** Samples Electron process CPU/RAM every 30s; logs spikes immediately and a baseline every 5 min. */
-export function startProcessMetricsLog(log: (message: string) => void): () => void {
+export function startProcessMetricsLog(
+  log: (message: string) => void,
+  onMetrics?: (metrics: readonly ProcessMetric[]) => void,
+): () => void {
   let lastCpu = readHostCpuTimes();
   let ticks = 0;
   // Prime Chromium's per-process CPU counters so the first interval reads real usage.
@@ -120,10 +123,12 @@ export function startProcessMetricsLog(log: (message: string) => void): () => vo
       ? Math.round((1 - (nowCpu.idle - lastCpu.idle) / (nowCpu.total - lastCpu.total)) * 100)
       : 0;
     lastCpu = nowCpu;
+    const metrics = app.getAppMetrics();
+    onMetrics?.(metrics);
     let rendererCpu = 0, rendererMb = 0, rendererCount = 0;
     let gpuCpu = 0, gpuMb = 0;
     let browserCpu = 0, browserMb = 0;
-    for (const m of app.getAppMetrics()) {
+    for (const m of metrics) {
       const cpu = m.cpu.percentCPUUsage;
       const mb = m.memory.workingSetSize / 1024;
       if (m.type === "Tab") {

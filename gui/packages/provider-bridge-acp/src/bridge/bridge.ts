@@ -698,11 +698,13 @@ const AUTH_REQUIRED_MODEL_LIST_ERROR_MESSAGE =
 // ACP side then advertises only the interactive `grok.com` login.
 const SIGNED_OUT_MODEL_LIST_LINE = "You are not authenticated.";
 
-// The server's own code: the picker shows "Timed out" with Retry, not a made-up "Agent default" (#3605).
-function acpModelListTimeoutError(): Error {
+// The server's own code: the picker shows "Timed out" with Retry, not a made-up "Agent default" (#3605). The server
+// keeps the message as the error's detail, and the picker shows it, e.g. Hermes's hint to keep its gateway running.
+function acpModelListTimeoutError(dialect: AcpDialect | undefined): Error {
   return Object.assign(
     new Error(
-      `ACP-native model discovery timed out after ${ACP_NATIVE_MODEL_LIST_BUDGET_MS}ms`,
+      dialect?.modelListTimeoutError ??
+        `The agent did not list its models within ${ACP_NATIVE_MODEL_LIST_BUDGET_MS / 1000} s.`,
     ),
     { code: "command_timeout" },
   );
@@ -1065,7 +1067,7 @@ async function loadSessionDiscoveredModels(
   agent: AcpAgentCommandParam,
   reasoningProbePriorityModelIds: readonly string[],
   parameterizedModelPicker: boolean,
-  deleteSessionArgs: AcpDialect["deleteSessionArgs"],
+  dialect: AcpDialect | undefined,
   probeReasoning: boolean,
   deadline: number,
 ): Promise<{ models: AvailableModel[] | null; currentModelId?: string }> {
@@ -1102,10 +1104,10 @@ async function loadSessionDiscoveredModels(
 
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let probeSessionId: string | undefined;
-  const timedOut = acpModelListTimeoutError();
+  const timedOut = acpModelListTimeoutError(dialect);
   const timeoutReached = new Promise<never>((_, reject) => {
     timeout = setTimeout(() => {
-      connection.kill();
+      void connection.kill({ descendants: true });
       reject(timedOut);
     }, deadline - Date.now());
   });
@@ -1212,11 +1214,12 @@ async function loadSessionDiscoveredModels(
     if (timeout !== undefined) {
       clearTimeout(timeout);
     }
-    const exited = connection.kill();
+    // Also what the agent started: agy leaves the user's MCP servers running when it exits (#3564).
+    const exited = connection.kill({ descendants: true });
     const deleteArgs =
       probeSessionId === undefined
         ? undefined
-        : deleteSessionArgs?.(agent.args, probeSessionId);
+        : dialect?.deleteSessionArgs?.(agent.args, probeSessionId);
     if (deleteArgs !== undefined) {
       // Best effort, in the background once the agent is gone: a delete never fails or slows the list.
       void exited
@@ -3454,7 +3457,7 @@ async function handleModelList(
           params.agent,
           params.reasoningProbePriorityModelIds,
           params.parameterizedModelPicker,
-          agentDialect?.deleteSessionArgs,
+          agentDialect,
           params.nativeReasoning === undefined,
           deadline,
         )
@@ -3479,7 +3482,7 @@ async function handleModelList(
       : undefined);
   // Past the budget the server has given up, and a placeholder would stand as the list for 10 min (#3605).
   if (Date.now() >= deadline) {
-    throw acpModelListTimeoutError();
+    throw acpModelListTimeoutError(agentDialect);
   }
   sendResult(id, {
     models: [

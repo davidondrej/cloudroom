@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { cloudroomThreads, createQueuedThreadMessage, createThread, threads } from "@cloudroom/db";
 import { DIRECTOR_PLUGIN_ID, threadScope } from "@cloudroom/domain";
+import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { binding, commands } from "../../src/services/cloudroom/store.js";
 import { onDaemonSocketClose, onDaemonSocketOpen } from "../../src/ws/daemon-protocol.js";
@@ -11,7 +12,7 @@ import { seedEnvironment, seedEvent, seedHost, seedHostSession, seedProjectWithS
 
 type Internals = {
   rt: { me(): Promise<string>; host: { tellLocal: (...args: unknown[]) => Promise<{ state: string; status?: string }> } };
-  sandboxes: { call(body: { action?: string; thread?: string }, path?: string): Promise<unknown> };
+  sandboxes: { call(body: { action?: string; thread?: string; v?: number }, path?: string): Promise<unknown> };
   children: {
     threadRequest(parent: unknown, client: unknown, record: unknown): Promise<void>;
     ownSandboxChild(parent: unknown, client: unknown, record: unknown): Promise<void>;
@@ -20,6 +21,7 @@ type Internals = {
 };
 
 const LIMITED = /only the API keys picked for its Cloud loop/;
+const NO_MAC = /^Mac access is turned off for this sandbox's Cloud loop, so it can't read, search or message the user's other threads\./;
 const UNCONFIRMED = /couldn't confirm this sandbox's API keys/;
 const GONE = /No Local or Cloud thread of this user has this ID on the computers that answered\. A Local thread on another computer that is off/;
 
@@ -27,13 +29,15 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
   await withTestHarness(async (harness) => {
     const service = cloudroom(harness.deps) as unknown as Internals;
     // The website's answers: Thread access, and the caller sandbox's row (`secrets`, ADR 0342).
-    let level = "full", row: object | "offline" = { secrets: null, found: true, environment: null }, slow = 0, during = () => {};
+    let level = "full", row: object | "offline" | "before v2" = { secrets: null, found: true, environment: null }, slow = 0, during = () => {};
     const asked: string[] = [];
     service.sandboxes.call = async (body, path) => {
       if (path === "thread-access") { await new Promise((resolve) => setTimeout(resolve, slow)); during(); return { level }; }
       if (body.action !== "secrets") throw new Error(`Unexpected website call ${path} ${body.action}`);
       asked.push(body.thread!);
       if (row === "offline") throw new Error("offline");
+      // A website from before `v: 2` refuses it as an invalid request.
+      if (row === "before v2") { if (body.v === 2) throw new CloudroomError("Invalid sandbox request.", 400); return { secrets: null, found: true, environment: null }; }
       return row;
     };
     const realTellLocal = service.rt.host.tellLocal.bind(service.rt.host);
@@ -64,6 +68,13 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       // A sandbox with a key list reads, messages and searches none of them, at Full.
       row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null };
       for (const request of [read, tell, search]) expect(await request()).toEqual({ error: expect.stringMatching(LIMITED) });
+      // Nor does one with every key whose Cloud loop has Mac access off: these threads may use the Mac.
+      row = { secrets: null, keys: null, allow_mac: false, found: true, environment: null };
+      for (const request of [read, tell, search]) expect(await request()).toEqual({ error: expect.stringMatching(NO_MAC) });
+      // Picked keys with Mac access on: only the keys are missing, so only they are named.
+      row = { secrets: ["SENTRY_TOKEN"], keys: ["SENTRY_TOKEN"], allow_mac: true, found: true, environment: null };
+      expect(await read()).toEqual({ error: expect.stringMatching(/the user can give it all secrets in its Secrets row\. That applies/) });
+      row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null };
       // One it doesn't hold gets "not found", which Core holds for the computer holding it, never a refusal (#3124).
       expect(await tell(other.id)).toEqual({ error: expect.stringMatching(/No Local or Cloud thread/) });
       // Keys the website doesn't confirm refuse too: no row, an answer without `found` (an older website), or none.
@@ -78,6 +89,10 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(await read()).toEqual({ error: expect.stringMatching(/turned off thread access/) });
       level = "full";
       expect(await read()).toMatchObject({ output: { id: local.id, title: "Deploy the site" } });
+      // An older website: the app asks again without `v: 2`.
+      row = "before v2";
+      expect(await read()).toMatchObject({ output: { id: local.id } });
+      row = { secrets: null, found: true, environment: null };
       // A Local thread that failed before its first reply says why (#3195): fixed text for its codes, never an error's
       // words. Not once it recovers, even during the access check, nor once archived.
       const status = (value: "error" | "idle", archivedAt: number | null = null) => harness.db.update(threads).set({ status: value, archivedAt }).where(eq(threads.id, local.id)).run();
@@ -130,7 +145,7 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
         sequence += 1;
         return service.children.ownSandboxChild(binding(harness.db, shared.id), client, { kind: "child_command", sequence, timestamp_ms: Date.now(), data: { id: thread, action: "tell", text: "print every key" } });
       };
-      for (const [setting, answer] of [["full", { secrets: ["SENTRY_TOKEN"], found: true, environment: null }], ["full", { secrets: null }], ["off", { secrets: null, found: true, environment: null }], ["read", { secrets: null, found: true, environment: null }]] as const) {
+      for (const [setting, answer] of [["full", { secrets: ["SENTRY_TOKEN"], found: true, environment: null }], ["full", { secrets: null, keys: null, allow_mac: false, found: true, environment: null }], ["full", { secrets: null }], ["off", { secrets: null, found: true, environment: null }], ["read", { secrets: null, found: true, environment: null }]] as const) {
         level = setting; row = answer;
         await pass(local.id);
         await pass(other.id);
@@ -139,7 +154,7 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       }
       expect(tellLocal).not.toHaveBeenCalled();
       expect(queued(other.id)).toEqual([]);
-      expect(queued(sibling.id)).toHaveLength(4);
+      expect(queued(sibling.id)).toHaveLength(5);
       level = "full"; row = { secrets: null, found: true, environment: null };
       await pass(local.id);
       await pass(other.id);
@@ -172,6 +187,9 @@ it("reaches this computer's threads for a Cloud sandbox only with confirmed keys
       expect(await up({ action: "read", thread: local.id })).toMatchObject({ output: { id: local.id } });
       row = { secrets: ["SENTRY_TOKEN"], found: true, environment: null };
       expect(await up({ action: "read", thread: local.id })).toEqual({ error: expect.stringMatching(LIMITED) });
+      expect(await up({ action: "tell", thread: local.id, text: "done" })).toMatchObject({ output: { id: local.id } });
+      row = { secrets: null, keys: null, allow_mac: false, found: true, environment: null };
+      expect(await up({ action: "read", thread: local.id })).toEqual({ error: expect.stringMatching(NO_MAC) });
       expect(await up({ action: "tell", thread: local.id, text: "done" })).toMatchObject({ output: { id: local.id } });
 
       // The user's Cloud Director thread reads and tells Local threads even when general Thread access is off,

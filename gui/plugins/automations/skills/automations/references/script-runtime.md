@@ -8,8 +8,8 @@ Read this file before you use a script file or depend on the script runtime.
 at the current directory.
 
 Inside a thread, the command reads from the thread environment host. Outside a
-thread, it reads from the server host. Use `--host <name-or-id>` for another
-machine.
+thread, or in a Cloud thread through `room-cli mac run`, it reads from the
+server host. Use `--host <name-or-id>` for another machine.
 
 The plugin stores a snapshot of the script directly in its SQLite database and
 materializes a temporary file only while a run executes. Source edits do not

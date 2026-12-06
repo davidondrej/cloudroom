@@ -368,7 +368,7 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli setup export [-o FILE] [--json]`
 - `room-cli setup apply <url-or-file> [--dry-run] [--json]`
 
-`setup share` uploads a secret-free snapshot of settings, theme, instructions, snippets, plugins, skills, and Cloud environment (no logins or API key values) and returns a 30-day `cloudroom.dev/setup/<code>` link. `setup apply` fetches that link or a local file, asks for one approval click in the Cloudroom app, applies the setup, and prints a checklist of personal logins and API keys to finish.
+`setup share` uploads a secret-free snapshot of settings, theme, instructions, snippets, plugins, skills, and Cloud environment (no logins or API key values; an MCP server whose URL or arguments hold a key is shared by name only, and apply lists it to add with your own key) and returns a 30-day `cloudroom.dev/setup/<code>` link. `setup apply` fetches that link or a local file, asks for one approval click in the Cloudroom app, applies the setup, and prints a checklist of personal logins and API keys to finish.
 
 ## guide
 

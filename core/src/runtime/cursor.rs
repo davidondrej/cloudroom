@@ -448,6 +448,21 @@ fn usage_update(update: &Value) -> Option<Value> {
     Some(json!({"contextUsage":{"tokens":used,"contextWindow":size}}))
 }
 
+fn background_description(tool: &Value) -> Option<String> {
+    let raw = [
+        tool["rawInput"]["toolSummary"].as_str(),
+        tool["rawInput"]["Description"].as_str(),
+        tool["rawInput"]["description"].as_str(),
+        tool["title"].as_str(),
+        tool["rawInput"]["CommandLine"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|s| s.lines().map(str::trim).find(|line| !line.is_empty()))?;
+    let trimmed: String = raw.chars().take(120).collect();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 pub(super) struct Protocol {
     flavor: Flavor,
     home: PathBuf,
@@ -577,10 +592,11 @@ impl Protocol {
             {
                 continue;
             }
-            events.push(self.record(
-                "background_task",
-                json!({"harness":self.flavor.harness,"id":id,"status":"running"}),
-            ));
+            let mut payload = json!({"harness":self.flavor.harness,"id":id,"status":"running"});
+            if let Some(description) = background_description(&tool) {
+                payload["description"] = json!(description);
+            }
+            events.push(self.record("background_task", payload));
             promoted = true;
         }
         if promoted {

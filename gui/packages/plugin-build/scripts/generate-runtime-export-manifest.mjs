@@ -35,6 +35,14 @@ const WORKSPACE_SLOTS = {
     "lib",
     "alert-dialog-primitive.tsx",
   ),
+  "@radix-ui/react-tooltip": path.join(
+    guiRoot,
+    "packages",
+    "shared-ui",
+    "src",
+    "lib",
+    "tooltip-primitive.tsx",
+  ),
   "class-variance-authority": path.join(
     guiRoot,
     "packages",
@@ -43,6 +51,7 @@ const WORKSPACE_SLOTS = {
     "lib",
     "cva.ts",
   ),
+  clsx: path.join(guiRoot, "packages", "shared-ui", "src", "lib", "clsx.ts"),
   sonner: path.join(
     guiRoot,
     "packages",

@@ -180,13 +180,17 @@ export function existingDataPrivateDir(dataDir: string, name: string): string {
 export const CHAT_FILE_COPIES_DIR_NAME = "chat-file-copies";
 
 // Files in the data folder that hold credentials or every thread's data: the
-// host key, the cloud account token, the auth secret, the browser broker token,
-// Codex account tokens, share tokens, plugin state backups, the app database,
-// and chat image copies. Not the whole folder: managed worktrees, attachments,
-// and thread storage live there too, and agents need them.
+// host key, Connect machine credentials and custom ACP env (`config.json`),
+// user-managed API keys (`env.json`), the cloud account token, the auth secret,
+// the browser broker token, Codex and Antigravity account tokens, share tokens,
+// plugin state backups, the app database, and chat image copies. Not the whole
+// folder: managed worktrees, attachments, and thread storage live there too,
+// and agents need them.
 const PRIVATE_DATA_FILES = [
   "auth.json",
   "auth-secret",
+  "config.json",
+  "env.json",
   "machine-environment-key",
   "cloudroom.json",
   "desktop-browser-broker.json",
@@ -201,6 +205,9 @@ const PRIVATE_DATA_FILES = [
   "bb.db-shm",
   "bb.db-journal",
   join("plugins", "accounts", "secrets"),
+  join("plugins", "accounts", "antigravity"),
+  join("plugins", "accounts", "antigravity-local-backup.json"),
+  join("plugins", "accounts", "antigravity-mac-cloud"),
   join("plugins", "snapshots"),
   CHAT_FILE_COPIES_DIR_NAME,
 ];
@@ -231,6 +238,11 @@ export function privateDataPaths(dataDir: string | undefined): string[] {
       // Claude logins of added accounts (Linux and Windows keep them in a file).
       ...childPaths(join(plugins, "accounts", "profiles"), (name) =>
         join(name, ".credentials.json"),
+      ),
+      // In-flight Antigravity Cloud sign-in folders (antigravity-mac-cloud-<uuid>)
+      // and atomic backup temp files beside the fixed paths above.
+      ...childPaths(join(plugins, "accounts"), (name) =>
+        name.startsWith("antigravity-") ? name : null,
       ),
       // The preview helper's SSH key, including parked account folders.
       ...childPaths(root, (name) =>

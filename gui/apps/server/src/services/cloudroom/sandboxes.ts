@@ -1587,7 +1587,7 @@ export class SandboxDirectory {
    *  thread. `confirmed`, for checks that allow on null: undefined too unless the website says it found the row, as the
    *  Mac helper requires (core/src/helper/jobs.rs `limited`). */
   async loopSecrets(thread: string, confirmed = false): Promise<string[] | null | undefined> {
-    const { secrets, found } = secretsAnswerSchema.parse(await this.call({ action: "secrets", thread }));
+    const { secrets, found } = await this.secretsAnswer(thread);
     return found === false || (confirmed && found !== true) ? undefined : secrets;
   }
   /** A thread's sandbox's key list (as `loopSecrets` confirms it) and its Cloud environment (null: Default, ADR
@@ -1595,9 +1595,19 @@ export class SandboxDirectory {
    *  environment, which an older website doesn't. A named environment's `secrets` is always empty, so `keys`, its row's
    *  real list, decides its Thread access when the website sends it. */
   async sandboxReach(thread: string): Promise<{ keys: string[] | null; environment: string | null; allowMac: boolean } | undefined> {
-    const { secrets, keys, allow_mac, found, environment } = secretsAnswerSchema.parse(await this.call({ action: "secrets", thread }));
+    const { secrets, keys, allow_mac, found, environment } = await this.secretsAnswer(thread);
     const resolvedKeys = keys === undefined ? secrets : keys;
     return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null) } : undefined;
+  }
+  /** The website's `secrets` answer for a thread's sandbox. `v: 2`: this app keeps a sandbox without Mac access to its
+   *  own tree too (`accessRefusal`), so it gets the real lists, never the empty ones older apps get for such a sandbox.
+   *  A website before `v: 2` refuses it with a 400, and then answers the plain request with the real lists. */
+  private async secretsAnswer(thread: string) {
+    const ask = (v2: boolean) => this.call({ action: "secrets", thread, ...(v2 ? { v: 2 } : {}) });
+    return secretsAnswerSchema.parse(await ask(true).catch((error: unknown) => {
+      if (error instanceof CloudroomError && error.status === 400) return ask(false);
+      throw error;
+    }));
   }
   /** Whether this run last saw the sandbox awake, without asking the website. */
   isAwake(thread: string): boolean { return this.views.get(thread)?.state === "awake" || this.awake.has(thread); }

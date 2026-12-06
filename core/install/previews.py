@@ -102,7 +102,7 @@ Match all
             atomic(lookup, previous_lookup, mode=0o755)
         raise ValueError('SSH validation/reload failed; previous configuration restored') from None
     # Mac access (ADR 0113) and secret requests share the preview pairing's agent socket, so their skills install here too.
-    for name, flag in [('cloud-preview', '--preview-skill'), ('user-computer', '--mac-skill'), ('cloud-mac', '--mac-skill-stub'), ('cloud-secrets', '--secrets-skill'), ('room-cli', '--room-cli-skill')]:
+    for name, flag in [('cloud-preview', '--preview-skill'), ('user-computer', '--mac-skill'), ('cloud-mac', '--mac-skill-stub'), ('cloud-secrets', '--secrets-skill'), ('room-cli', '--room-cli-skill'), ('director-scan', '--director-scan-skill')]:
         skill = subprocess.check_output([str(binary), flag], text=True)
         for base in ['.agents', '.codex', '.pi/agent', '.claude']:
             command = ['sudo', '-u', agent.pw_name, 'python3', '-c',
@@ -143,7 +143,7 @@ def self_hosted(state, binary, tunnel):
         runtime.mkdir(mode=0o711, exist_ok=True)
         os.chown(runtime, service.pw_uid, service.pw_gid); runtime.chmod(0o711)
     # The agent tools from configure(), through runuser: an older server may have no sudo.
-    for name, flag in [('cloud-preview', '--preview-skill'), ('user-computer', '--mac-skill'), ('cloud-mac', '--mac-skill-stub'), ('cloud-secrets', '--secrets-skill'), ('room-cli', '--room-cli-skill')]:
+    for name, flag in [('cloud-preview', '--preview-skill'), ('user-computer', '--mac-skill'), ('cloud-mac', '--mac-skill-stub'), ('cloud-secrets', '--secrets-skill'), ('room-cli', '--room-cli-skill'), ('director-scan', '--director-scan-skill')]:
         skill = subprocess.check_output([str(binary), flag], text=True)
         for base in ['.agents', '.codex', '.pi/agent', '.claude']:
             command = ['runuser', '-u', agent.pw_name, '--', 'python3', '-c',

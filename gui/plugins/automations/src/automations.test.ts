@@ -2094,6 +2094,81 @@ describe("automation service", () => {
     }
   });
 
+  it("a Cloud loop run's thread that Teleport to Local moved here reports through the website, with --next or --cloud (#3566)", async () => {
+    const sent: unknown[] = [];
+    let answer: () => unknown = () => ({
+      reported: true,
+      next_run_at: "2026-12-05T12:00:00.000Z",
+    });
+    let identity: string | null = "u";
+    const automations = async (input: unknown) => (sent.push(input), answer());
+    const refuse = (status: number, message: string) => () => {
+      throw Object.assign(new Error(message), { status });
+    };
+    const base = createAutomationServiceRoom();
+    const sdk = {
+      ...base.sdk,
+      threads: { ...base.sdk.threads, events: { list: async () => [] } },
+      cloudroom: { automations, snippets: async () => identity },
+    };
+    const service = createAutomationService({
+      bb: { ...base, sdk } as never,
+      db: createTestDb(),
+      pluginDataDir: "/tmp",
+      serverUrl: "",
+    });
+    let cli: PluginCliRegistration | undefined;
+    registerAutomationCli({
+      bb: { sdk: sdk as never, cli: { register: (r) => void (cli = r) } },
+      service,
+    });
+    const report = (...more: string[]) =>
+      cli!.run(
+        [
+          "report",
+          "--outcome",
+          "done",
+          "--confidence",
+          "high",
+          "--reason",
+          "ok",
+          ...more,
+        ],
+        { threadId: "thr_moved" },
+      );
+    expect(await report("--next", "2h")).toMatchObject({
+      exitCode: 0,
+      stdout: expect.stringContaining("next run"),
+    });
+    expect(await report("--cloud")).toMatchObject({ exitCode: 0 });
+    const body = {
+      action: "report",
+      thread: "thr_moved",
+      outcome: "done",
+      confidence: "high",
+      reason: "ok",
+      actions: [],
+    };
+    expect(sent).toEqual([{ ...body, next: 7_200_000 }, body]);
+    // The website's own refusal (a bad --next) shows as it is; a thread that never moved, or a signed-out Mac, has nothing to report.
+    answer = refuse(400, "Use --next between 15m and 30d.");
+    expect(await report("--next", "1m")).toMatchObject({
+      exitCode: 1,
+      stderr: expect.stringContaining("Use --next between 15m"),
+    });
+    answer = refuse(404, "This thread is not a Cloud loop run.");
+    expect(await report()).toMatchObject({
+      exitCode: 1,
+      stderr: expect.stringContaining("Nothing to report"),
+    });
+    identity = null;
+    expect(await report()).toMatchObject({
+      exitCode: 1,
+      stderr: expect.stringContaining("Nothing to report"),
+    });
+    expect(sent).toHaveLength(4);
+  });
+
   it("a loop aimed at a busy ACP thread waits for it to go idle instead of cancelling its turn (#2877)", async () => {
     for (const [providerId, waits] of [["acp-antigravity", true], ["acp-fx", false], ["acp-agent-zero", false], ["codex", false]] as const) {
       const db = createTestDb();
@@ -2211,6 +2286,66 @@ it("room-cli wake says it made a loop, shows it in loop list, and how to cancel 
   expect(await list()).toBe("No Local loops found\n");
 });
 
+it("loop list shows the Local loops when the Cloud lookup stalls, before Connect's 30 s 504 (#3506)", async () => {
+  const room = createAutomationServiceRoom();
+  const answers: ((value: unknown) => void)[] = [];
+  let lookups = 0;
+  const threads = {
+    ...room.sdk.threads,
+    get: async () => {
+      lookups++;
+      return { projectId: "proj_test", providerId: "codex" };
+    },
+    defaultExecutionOptions: async () => ({
+      model: "gpt-5",
+      permissionMode: "full",
+    }),
+  };
+  const sdk = {
+    ...room.sdk,
+    threads,
+    cloudroom: {
+      automations: () => new Promise((resolve) => answers.push(resolve)),
+      snippets: async () => "user_1",
+    },
+  } as never;
+  let cli: PluginCliRegistration | undefined;
+  const service = createAutomationService({
+    bb: { ...room, sdk },
+    db: createTestDb(),
+    pluginDataDir: "/tmp",
+    serverUrl: "",
+  });
+  registerAutomationCli({
+    bb: { sdk, cli: { register: (r) => void (cli = r) } },
+    service,
+  });
+  await cli!.run(["wake", "5m", "check the deploy"], { threadId: "thr_me" });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => void vi.useRealTimers());
+  const list = async (...extra: string[]) => {
+    const listing = cli!.run(["list", "--project", "proj_test", ...extra], {});
+    await vi.advanceTimersByTimeAsync(20_000);
+    return listing;
+  };
+  expect(await list()).toMatchObject({
+    exitCode: 0,
+    stdout: expect.stringContaining("Wake: check the deploy"),
+    stderr:
+      "Cloud loops unavailable: the Cloud loop lookup took over 20 seconds\n",
+  });
+  // A page stays strict: an empty page would look like the end of the list.
+  expect(await list("--limit", "5")).toMatchObject({
+    exitCode: 1,
+    stderr: expect.stringContaining("took over 20 seconds. Retry this page."),
+  });
+  // The list already went out, so a late website answer starts no thread lookups.
+  lookups = 0;
+  answers[0]!({ automations: [{ id: "cloud_1", thread_id: "thr_cloud" }] });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(lookups).toBe(0);
+});
+
 it("loop list --json pages with --limit and --offset when it is too big for one reply (#2857)", async () => {
   const room = createAutomationServiceRoom();
   let cloudDown = false, lookupDown = false, isSignedOut = false;
@@ -2236,6 +2371,10 @@ it("loop list --json pages with --limit and --offset when it is too big for one 
     return { exitCode: result.exitCode, body: JSON.parse(result.stdout ?? "") };
   };
   expect((await list()).body.error).toMatchObject({ code: "plugin_cli_output_too_large", message: expect.stringMatching(/--limit \d+ --offset 0,/) });
+  // #3644: the next-page hint keeps --active, so it pages the same filtered list.
+  expect((await list("--active")).body.error.message).toMatch(
+    /--project proj_test --active --json --limit \d+ --offset 0,/,
+  );
   const ids: string[] = [];
   for (let offset = 0, limit = "100"; ; ) {
     const { body } = await list("--limit", limit, "--offset", String(offset));
@@ -2256,6 +2395,64 @@ it("loop list --json pages with --limit and --offset when it is too big for one 
   [cloudDown, lookupDown, isSignedOut] = [true, false, true];
   expect(await list("--limit", "5", "--offset", "238")).toMatchObject({ exitCode: 0, body: [{}, {}] });
   expect(await list("--limit", "5", "--offset", "240")).toMatchObject({ exitCode: 0, body: [] });
+});
+
+it("loop list --active leaves out finished wakes, Local and Cloud, before paging (#3644)", async () => {
+  const room = createAutomationServiceRoom();
+  const threads = {
+    ...room.sdk.threads,
+    get: async () => ({ projectId: "proj_test", providerId: "codex" }),
+    defaultExecutionOptions: async () => ({
+      model: "gpt-5",
+      permissionMode: "full",
+    }),
+  };
+  const cloud = (name: string, enabled: boolean) => ({
+    id: name,
+    name,
+    thread_id: "thr_cloud",
+    enabled,
+  });
+  const automations = async () => ({
+    automations: [cloud("cloud off", false), cloud("cloud on", true)],
+  });
+  const sdk = {
+    ...room.sdk,
+    threads,
+    cloudroom: { automations, snippets: async () => "user_1" },
+  } as never;
+  const db = createTestDb();
+  const service = createAutomationService({
+    bb: { ...room, sdk },
+    db,
+    pluginDataDir: "/tmp",
+    serverUrl: "",
+  });
+  let cli: PluginCliRegistration | undefined;
+  registerAutomationCli({
+    bb: { sdk, cli: { register: (r) => void (cli = r) } },
+    service,
+  });
+  for (const name of ["done", "running", "waiting", "broken"])
+    await cli!.run(["wake", "5m", name], { threadId: "thr_me" });
+  // As the scheduler leaves them: a one-time loop turns off as its run starts.
+  // One that can't be read stays, as the Loops panel keeps it with the active ones.
+  db.exec(`UPDATE automations SET enabled = 0, run_count = 1,
+    last_run_status = IIF(name = 'Wake: running', 'running', 'succeeded'),
+    trigger_config = IIF(name = 'Wake: broken', '{bad', trigger_config)
+    WHERE name != 'Wake: waiting'`);
+  const names = async (...args: string[]) => {
+    const { stdout = "" } = await cli!.run([...args, "--json"], {});
+    return (JSON.parse(stdout) as { name: string }[]).map((loop) => loop.name);
+  };
+  const list = ["list", "--project", "proj_test"];
+  expect(await names(...list)).toHaveLength(6);
+  expect((await names(...list, "--active")).sort()).toEqual(
+    ["cloud on", "Wake: broken", "Wake: running", "Wake: waiting"].sort(),
+  );
+  const page = ["--active", "--limit", "1", "--offset", "3"];
+  expect(await names(...list, ...page)).toEqual(["cloud on"]);
+  expect(await names("list", "--cloud", "--active")).toEqual(["cloud on"]);
 });
 
 it("a bare number, PowerShell's unquoted 1d, says to use 24h instead of making a 2001 date (#3207)", async () => {
@@ -2517,8 +2714,8 @@ describe("automation CLI --script-file", () => {
         ],
         { threadId: "thr_bare" },
       );
-      expect(noEnv.exitCode).toBe(1);
-      expect(noEnv.stderr).toContain("pass --host <name-or-id>");
+      expect(noEnv.exitCode).toBe(0);
+      expect(t.reads.at(-1)).toEqual({ hostId: undefined, path: sourcePath });
 
       const hostOnly = await t.cli.run(
         [
@@ -2551,6 +2748,31 @@ describe("automation CLI --script-file", () => {
       expect((await t.cli.run(agentPath, {})).stderr).toContain(
         "More than one machine is connected",
       );
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  it("a thread with no machine here, like a Cloud thread through room-cli mac run, reads files on this machine (#3504)", async () => {
+    const t = await setup();
+    const file = join(t.srcDir, "p.md");
+    await writeFile(file, "hi");
+    const create = `create --project proj_test --name p --in 30m --prompt-file ${file} --provider codex --model gpt-5 --json`;
+    const run = (argv: string, threadId = "thr_bare") =>
+      t.cli.run(argv.split(" "), { threadId });
+    try {
+      // Two machines are connected, yet it needs no --host, as outside a thread.
+      const { id } = JSON.parse((await run(create)).stdout!);
+      const update = `update ${id} --project proj_test --prompt-file ${file}`;
+      expect((await run(update)).exitCode).toBe(0);
+      const here = { hostId: undefined, path: file };
+      expect(t.reads).toEqual([here, here]);
+      // A Manual or Auto thread with no machine is still refused (#2096).
+      const manual = `${create} --permission-mode accept-edits`;
+      expect((await run(manual, "thr_manual")).stderr).toContain(
+        "must be a file in its own folder on its own machine",
+      );
+      expect(t.reads).toHaveLength(2);
     } finally {
       await t.cleanup();
     }

@@ -306,7 +306,7 @@ async function readThreadRuntimeCommandConfig(
   const dynamicTools = dynamicToolContributions.map(
     (contribution) => contribution.tool,
   );
-  const systemPrompt = cloudroomSystemPrompt(deps.db, "local");
+  const systemPrompt = cloudroomSystemPrompt(deps.db, "local", { uncensored: args.thread.providerId === "uncensored" });
   const instructionSections: string[] = systemPrompt ? [systemPrompt] : [];
   for (const contribution of dynamicToolContributions) {
     if (!contribution.instructions) continue;

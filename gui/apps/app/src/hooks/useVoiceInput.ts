@@ -21,13 +21,20 @@ import {
   deleteVoiceRecording,
   downloadVoiceRecording,
   loadVoiceRecordings,
+  markVoiceRecordingActive,
   markVoiceRecordingKept,
   releaseVoiceRecording,
   saveVoiceChunk,
   startVoiceRecording,
 } from "@/lib/voice-recording-backup";
 
-type VoiceInputState = "idle" | "recording" | "transcribing" | "error";
+// "starting": the mic is opening, which can take seconds (Bluetooth, Windows).
+type VoiceInputState =
+  | "idle"
+  | "starting"
+  | "recording"
+  | "transcribing"
+  | "error";
 
 /**
  * Puts one recording's text where it belongs. `submit`: the user tapped send.
@@ -223,8 +230,8 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   } | null>(null);
   // The recording whose progress this composer shows. Detaching clears it; the recording itself keeps going.
   const shownIdRef = useRef<number | null>(null);
-  // Counts hand-offs, so a mic that finishes opening after the composer let go is closed again.
-  const detachCountRef = useRef(0);
+  // The mic open in flight. Detach and Cancel clear it, so a mic that opens after that is closed again.
+  const openingRef = useRef<object | null>(null);
   const wakeLockSentinelRef = useRef<WakeLockSentinel | null>(null);
   const wakeLockRequestRef = useRef<Promise<void> | null>(null);
   const shouldHoldWakeLockRef = useRef(false);
@@ -273,6 +280,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
         if (isShown()) setState(next);
       };
       const abortController = new AbortController();
+      markVoiceRecordingActive(recordingId);
       if (isShown()) {
         transcriptionRef.current = {
           id: recordingId,
@@ -373,7 +381,11 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
           label: "Transcribe",
           onClick: () => {
             // Show progress here only if this composer is free; otherwise transcribe in the background.
-            if (!recordingRef.current && !transcriptionRef.current) {
+            if (
+              !openingRef.current &&
+              !recordingRef.current &&
+              !transcriptionRef.current
+            ) {
               shownIdRef.current = id;
             }
             const file = savedAudio.get(id);
@@ -487,7 +499,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
    * Only the user's Cancel throws a recording away.
    */
   const detach = useCallback(() => {
-    detachCountRef.current += 1;
+    openingRef.current = null;
     shownIdRef.current = null;
     transcriptionRef.current = null;
     const recording = recordingRef.current;
@@ -522,12 +534,15 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       showError(voiceUnsupportedMessage(unsupportedReason));
       return;
     }
-    if (state === "recording" || state === "transcribing") {
+    // A second click while the mic opens must not open another one.
+    if (openingRef.current || (state !== "idle" && state !== "error")) {
       return;
     }
 
     const promptContext = options.getPromptContext?.();
-    const detachCount = detachCountRef.current;
+    const opening = {};
+    openingRef.current = opening;
+    setState("starting");
     let mediaStream: MediaStream | null = null;
     let recordingId: number | null = null;
     try {
@@ -535,7 +550,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
         buildAudioInputConstraints(preferredAudioInputDeviceId),
       );
       const stream = mediaStream;
-      if (detachCountRef.current !== detachCount) {
+      if (openingRef.current !== opening) {
         stopMediaStream(stream);
         return;
       }
@@ -614,7 +629,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
 
       recorder.start(CHUNK_TIMESLICE_MS);
     } catch (error) {
-      if (detachCountRef.current !== detachCount) return;
+      if (openingRef.current !== opening) return;
       if (recordingId !== null) releaseVoiceRecording(recordingId);
       stopMediaStream(mediaStream);
       recordingRef.current = null;
@@ -626,6 +641,8 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
           preferredAudioInputDeviceId !== null,
         ),
       );
+    } finally {
+      if (openingRef.current === opening) openingRef.current = null;
     }
   }, [
     isSupported,
@@ -660,8 +677,14 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   );
 
   const cancel = useCallback(() => {
-    if (state === "recording") {
+    if (state === "starting" || state === "recording") {
       const recording = recordingRef.current;
+      if (state === "starting" && !recording) {
+        // The mic is still opening: start() closes it once it opens.
+        openingRef.current = null;
+        setState("idle");
+        return;
+      }
       if (recording?.recorder.state === "recording") {
         recording.transcribe = false;
         try {

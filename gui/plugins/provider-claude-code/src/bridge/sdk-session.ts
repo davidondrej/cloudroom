@@ -102,6 +102,8 @@ interface AppendBoundedTextArgs {
 
 interface BuildSdkDoneErrorMessageArgs {
   error: unknown;
+  /** A short line on what ended Claude, first so a cut notice keeps it. */
+  lead: string | null;
   limitHits: string | null;
   stderrTail: string;
 }
@@ -172,10 +174,23 @@ function diedBySignal(error: unknown): boolean {
   );
 }
 
+/** Claude exits 143 on SIGTERM; the SDK tags a bare SIGTERM death by name. */
+function diedBySigterm(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { exitCode, signal } = error as Record<string, unknown>;
+  return exitCode === 143 || signal === "SIGTERM";
+}
+
+// This session's own stops abort first, so its SIGTERM never reads as an exit
+// error. Who sent another one is unknown (#3071). It leads the error: a
+// parent's notice for several children keeps only the first 300 characters.
+const UNSENT_SIGTERM_NOTE =
+  "Claude Code was ended by a SIGTERM signal that this thread didn't send (another program or a command on this computer may have sent it). Send a message to continue.";
+
 function buildSdkDoneErrorMessage(args: BuildSdkDoneErrorMessageArgs): string {
-  const errorMessage = args.limitHits
-    ? `${getErrorMessage(args.error)}\n\n${args.limitHits}`
-    : getErrorMessage(args.error);
+  const errorMessage = [args.lead, getErrorMessage(args.error), args.limitHits]
+    .filter((part) => part)
+    .join("\n\n");
   const stderrTail = args.stderrTail.trim();
   if (stderrTail.length === 0 || errorMessage.includes(stderrTail)) {
     return errorMessage;
@@ -936,6 +951,12 @@ export class SdkSession {
         new Error(
           buildSdkDoneErrorMessage({
             error,
+            lead:
+              diedBySigterm(error) &&
+              !this.stopping &&
+              !this.abortController.signal.aborted
+                ? UNSENT_SIGTERM_NOTE
+                : null,
             limitHits: diedBySignal(error)
               ? experimental_describeProcessLimitHits(
                   this.limitsAtStart,

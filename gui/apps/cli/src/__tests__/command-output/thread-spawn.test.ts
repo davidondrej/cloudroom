@@ -677,7 +677,7 @@ describe("room-cli thread spawn command output", () => {
     );
   });
 
-  it("room-cli thread spawn with --request-id retries a relay 504 instead of reading an older thread (#2446)", async () => {
+  it("room-cli thread spawn with --request-id asks the server again instead of taking a thread it reads back (#2446)", async () => {
     const post = vi
       .fn()
       .mockResolvedValueOnce(
@@ -688,13 +688,22 @@ describe("room-cli thread spawn command output", () => {
       .mockResolvedValueOnce(
         fixtures.makeThread({ id: "thread-1", projectId: "proj-1", providerId: "codex" }),
       );
-    const get = vi.fn();
+    // An older thread under the reused ID: only the server's 409 may judge it.
+    const get = vi.fn(async ({ param }: { param: { id: string } }) =>
+      fixtures.makeThread({
+        id: param.id,
+        projectId: "proj-1",
+        providerId: "codex",
+        status: "idle",
+      }),
+    );
     stubServerApi({ "v1.threads.$post": post, "v1.threads.:id.$get": get });
 
     await runCommand(
       [
         "thread",
         "spawn",
+        "--json",
         "--project",
         "proj-1",
         "--prompt",
@@ -705,8 +714,370 @@ describe("room-cli thread spawn command output", () => {
       register,
     );
 
-    expect(get).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledTimes(1);
     expect(post).toHaveBeenCalledTimes(2);
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])).id,
+    ).toBe("thread-1");
+  });
+
+  it.each([
+    [
+      "still pending",
+      "pending",
+      { unconfirmed: true, threadId: requestThreadId("proj-1", "req-1") },
+    ],
+    ["removed", "missing", { unconfirmed: false, threadCreated: false }],
+  ] as const)(
+    "room-cli thread spawn --json with --request-id reads back a lost answer's thread, here %s (#3556)",
+    async (_, later, outcome) => {
+      const post = vi.fn(
+        async () =>
+          new Response("cloudroom: timed out waiting for the tunnel client\n", {
+            status: 504,
+          }),
+      );
+      let reads = 0;
+      const get = vi.fn(async ({ param }: { param: { id: string } }) =>
+        reads++ === 0 || later === "pending"
+          ? fixtures.makeThread({
+              id: param.id,
+              projectId: "proj-1",
+              providerId: "codex",
+              status: "pending",
+            })
+          : new Response(
+              JSON.stringify({
+                code: "thread_not_found",
+                message: "Thread not found",
+              }),
+              {
+                status: 404,
+                headers: { "content-type": "application/json" },
+              },
+            ),
+      );
+      stubServerApi({ "v1.threads.$post": post, "v1.threads.:id.$get": get });
+      const noticed = new Promise<void>((resolve) =>
+        vi.mocked(console.error).mockImplementation(() => resolve()),
+      );
+      vi.useFakeTimers();
+
+      const command = expect(
+        runCommand(
+          [
+            "thread",
+            "spawn",
+            "--json",
+            "--project",
+            "proj-1",
+            "--prompt",
+            "hello",
+            "--request-id",
+            "req-1",
+          ],
+          register,
+        ),
+      ).rejects.toThrow("process.exit:1");
+      await noticed;
+      await vi.advanceTimersByTimeAsync(60_000);
+      await command;
+      vi.useRealTimers();
+
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(
+        JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+      ).toEqual({
+        ok: false,
+        requestId: "req-1",
+        error: expect.any(String),
+        ...outcome,
+      });
+    },
+  );
+
+  it.each([
+    [
+      "a refusal",
+      400,
+      "invalid_request",
+      {
+        unconfirmed: false,
+        threadCreated: false,
+        error: "Failed to create thread: HTTP 400: No",
+      },
+    ],
+    [
+      "a crash",
+      500,
+      "internal_error",
+      {
+        unconfirmed: true,
+        error:
+          "Failed to create thread: HTTP 500: No. The thread may already exist: re-run with --request-id req-1 to get it instead of a duplicate, or check without spawning: room-cli thread show --request-id req-1 --project proj-1",
+      },
+    ],
+    // The request ID already has a thread, which the 409 doesn't name.
+    [
+      "a used request ID",
+      409,
+      "request_conflict",
+      {
+        unconfirmed: true,
+        error:
+          "Failed to create thread: HTTP 409: No. A re-run with request ID req-1 gets this error again; see what it made with: room-cli thread show --request-id req-1 --project proj-1. Give a new spawn its own request ID.",
+      },
+    ],
+  ] as const)(
+    "room-cli thread spawn --json says whether %s left a thread (#3556)",
+    async (_, status, code, outcome) => {
+      stubServerApi({
+        "v1.threads.$post": vi.fn(
+          async () =>
+            new Response(JSON.stringify({ code, message: "No" }), {
+              status,
+              headers: { "content-type": "application/json" },
+            }),
+        ),
+      });
+
+      await expect(
+        runCommand(
+          [
+            "thread",
+            "spawn",
+            "--json",
+            "--project",
+            "proj-1",
+            "--prompt",
+            "hello",
+            "--request-id",
+            "req-1",
+          ],
+          register,
+        ),
+      ).rejects.toThrow("process.exit:1");
+
+      expect(
+        JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+      ).toEqual({
+        ok: false,
+        requestId: "req-1",
+        code,
+        ...outcome,
+      });
+    },
+  );
+
+  it.each([
+    ["with its own request ID", ["--request-id", "req-1"], { unconfirmed: true }],
+    ["with a new request ID", [], { unconfirmed: false, threadCreated: false }],
+  ] as const)(
+    "room-cli thread spawn --json says whether a refused Cloud spawn %s left a thread (#3556)",
+    async (_, extra, outcome) => {
+      // A Cloud re-run that reaches an existing thread whose start fails is refused without removing it.
+      stubServerApi({
+        "v1.threads.$post": vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({ code: "cloudroom_unavailable", message: "No" }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            ),
+        ),
+      });
+
+      await expect(
+        runCommand(
+          [
+            "thread",
+            "spawn",
+            "--json",
+            "--machine",
+            "cloud",
+            "--provider",
+            "codex",
+            "--model",
+            "gpt-5",
+            "--project",
+            "proj-1",
+            "--prompt",
+            "hello",
+            ...extra,
+          ],
+          register,
+        ),
+      ).rejects.toThrow("process.exit:1");
+
+      const json = JSON.parse(
+        String(vi.mocked(console.log).mock.calls[0]?.[0]),
+      );
+      expect(json).toMatchObject({ code: "cloudroom_unavailable", ...outcome });
+      if (outcome.unconfirmed) expect(json).not.toHaveProperty("threadCreated");
+    },
+  );
+
+  it.each([
+    [503, "cloudroom_unavailable", "The thread may already exist"],
+    // A used request ID gets the same 409 on a re-run: point at the lookup.
+    [
+      409,
+      "request_conflict",
+      "A re-run with request ID req-1 gets this error again",
+    ],
+  ] as const)(
+    "room-cli thread spawn --json keeps a %s refusal after a lost answer unconfirmed (#3556)",
+    async (status, code, text) => {
+      const post = vi
+        .fn()
+        .mockResolvedValueOnce(
+          new Response("cloudroom: timed out waiting for the tunnel client\n", {
+            status: 504,
+          }),
+        )
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ code, message: "No" }), {
+            status,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      stubServerApi({ "v1.threads.$post": post });
+
+      await expect(
+        runCommand(
+          [
+            "thread",
+            "spawn",
+            "--json",
+            "--machine",
+            "cloud",
+            "--provider",
+            "codex",
+            "--model",
+            "gpt-5",
+            "--project",
+            "proj-1",
+            "--prompt",
+            "hello",
+            "--request-id",
+            "req-1",
+          ],
+          register,
+        ),
+      ).rejects.toThrow("process.exit:1");
+
+      expect(post).toHaveBeenCalledTimes(2);
+      const json = JSON.parse(
+        String(vi.mocked(console.log).mock.calls[0]?.[0]),
+      );
+      expect(json).toMatchObject({ unconfirmed: true, code });
+      expect(json.error).toContain(text);
+      expect(json).not.toHaveProperty("threadCreated");
+    },
+  );
+
+  it("room-cli thread spawn --json keeps a thread removed on a retry unconfirmed (#3556)", async () => {
+    const post = vi.fn(
+      async () =>
+        new Response("cloudroom: timed out waiting for the tunnel client\n", {
+          status: 504,
+        }),
+    );
+    const notFound = () =>
+      new Response(
+        JSON.stringify({
+          code: "thread_not_found",
+          message: "Thread not found",
+        }),
+        { status: 404, headers: { "content-type": "application/json" } },
+      );
+    // Not made yet after the first lost answer; pending, then removed, after the second.
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce(notFound())
+      .mockImplementationOnce(async ({ param }: { param: { id: string } }) =>
+        fixtures.makeThread({
+          id: param.id,
+          projectId: "proj-1",
+          providerId: "codex",
+          status: "pending",
+        }),
+      )
+      .mockResolvedValueOnce(notFound());
+    stubServerApi({ "v1.threads.$post": post, "v1.threads.:id.$get": get });
+    const noticed = new Promise<void>((resolve) =>
+      vi.mocked(console.error).mockImplementation((line: unknown) => {
+        if (String(line).includes("still pending")) resolve();
+      }),
+    );
+    vi.useFakeTimers();
+
+    const command = expect(
+      runCommand(
+        [
+          "thread",
+          "spawn",
+          "--json",
+          "--project",
+          "proj-1",
+          "--prompt",
+          "hello",
+        ],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    await noticed;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await command;
+    vi.useRealTimers();
+
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledTimes(3);
+    const json = JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0]));
+    expect(json).toMatchObject({ unconfirmed: true });
+    expect(json).not.toHaveProperty("threadCreated");
+  });
+
+  it("room-cli thread spawn --json names the thread it made when --pin then fails (#3556)", async () => {
+    const thread = fixtures.makeThread({
+      id: "thread-pin",
+      projectId: "proj-1",
+      providerId: "codex",
+    });
+    stubServerApi({
+      "v1.threads.$post": vi.fn(async () => thread),
+      "v1.threads.:id.pin.$post": vi.fn(
+        async () =>
+          new Response("cloudroom: this Mac is offline\n", { status: 503 }),
+      ),
+    });
+
+    try {
+      await runCommand(
+        [
+          "thread",
+          "spawn",
+          "--json",
+          "--pin",
+          "--project",
+          "proj-1",
+          "--prompt",
+          "hello",
+        ],
+        register,
+      );
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = undefined;
+    }
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+    ).toMatchObject({
+      ok: false,
+      unconfirmed: false,
+      threadCreated: true,
+      threadId: "thread-pin",
+      thread: { id: "thread-pin" },
+    });
   });
 
   it("room-cli thread spawn with --parent-thread forwards parent thread id", async () => {

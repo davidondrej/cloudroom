@@ -2151,6 +2151,52 @@ it("keeps a shared workspace ready when its preparing owner cancels before attac
   });
 });
 
+it("hands back a cancelled hold on a checkout only archived threads still use (#3496)", async () => {
+  await withTestHarness(async (harness) => {
+    const remove = vi.fn(async () => ({ status: "removed" as const }));
+    const fixture = setup(harness, { remove });
+    const shared = createEnvironment(harness.db, harness.hub, {
+      projectId: fixture.context.project.id,
+      hostId: fixture.host.id,
+      path: "/tmp/shared-archived",
+      status: "ready",
+      providerOwnsPath: false,
+    });
+    const archived = seedThread(harness.deps, {
+      projectId: fixture.context.project.id,
+      environmentId: shared.id,
+      status: "idle",
+    });
+    harness.db
+      .update(threads)
+      .set({ archivedAt: Date.now() })
+      .where(eq(threads.id, archived.id))
+      .run();
+    // A late "created" reply bound the cancelled setup onto the shared checkout.
+    harness.db
+      .update(environments)
+      .set({
+        environmentProviderId: fixture.record.provider.id,
+        environmentProviderPluginId: fixture.record.pluginId,
+        ownerThreadId: fixture.thread.id,
+        claimPath: "/tmp/shared-archived",
+        teardownStatus: "running",
+        retireAt: Date.now(),
+      })
+      .where(eq(environments.id, shared.id))
+      .run();
+    await sweepProviderEnvironment(harness.deps, shared.id);
+    expect(getEnvironment(harness.db, shared.id)).toMatchObject({
+      status: "ready",
+      ownerThreadId: null,
+      claimPath: null,
+      teardownStatus: null,
+      retireAt: null,
+    });
+    expect(remove).not.toHaveBeenCalled();
+  });
+});
+
 it("serializes concurrent branchless checkout attaches until the first thread is bound", async () =>
   withTestHarness(async (harness) => {
     const fake = createFakePluginHost({

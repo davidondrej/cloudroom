@@ -1420,10 +1420,21 @@ class CloudServer {
       (summary?.turn_state !== undefined
         ? summary.turn_state === "waiting" && status !== "active"
         : Boolean(entry.hasPendingInteraction));
+    const activeBackgroundCommandCount =
+      this.threads.get(entry.id)?.events.activeBackgroundCommandCount ?? 0;
+    const activity =
+      entry.activity && typeof entry.activity === "object"
+        ? {
+            ...(entry.activity as Json),
+            activeBackgroundCommandCount,
+          }
+        : undefined;
     return {
       ...entry,
       ...(summary?.title ? { title: summary.title } : {}),
       ...(summary?.harness ? { providerId: summary.harness } : {}),
+      ...(activity ? { activity } : {}),
+      activeBackgroundCommandCount,
       pinnedAt,
       status,
       hasPendingInteraction,

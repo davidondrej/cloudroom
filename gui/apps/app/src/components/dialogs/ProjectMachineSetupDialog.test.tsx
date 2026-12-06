@@ -232,4 +232,85 @@ describe("ProjectMachineSetupDialog", () => {
       screen.getByRole("button", { name: "Use folder & continue" }),
     ).toBeTruthy();
   });
+
+  it("keeps the missing-folder validation error visible after submit", async () => {
+    vi.mocked(sdk.hosts.cloneDefaultPath).mockResolvedValue({
+      path: DEFAULT_CLONE_PATH,
+    });
+    vi.mocked(sdk.hosts.directory).mockResolvedValue({
+      directory: "/Users/me/code/gone",
+      parent: "/Users/me/code",
+      entries: [],
+      roots: ["/"],
+    });
+    vi.mocked(sdk.hosts.pathsExist).mockResolvedValue({
+      existence: { "/Users/me/code/gone": false },
+    });
+    renderDialog(gitTarget);
+
+    fireEvent.click(screen.getByText("Use an existing folder on Mac Studio"));
+    await screen.findByText("This folder is empty.");
+    await waitFor(() =>
+      expect(sdk.hosts.pathsExist).toHaveBeenCalledWith(
+        expect.objectContaining({ paths: ["/Users/me/code/gone"] }),
+      ),
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Use folder & continue" }),
+    );
+    expect(
+      await screen.findByText("That folder no longer exists on Mac Studio."),
+    ).toBeTruthy();
+    expect(sdk.projects.sources.add).not.toHaveBeenCalled();
+  });
+
+  it("allows spaces inside the clone destination input and applies an uncommitted draft on submit", async () => {
+    vi.mocked(sdk.hosts.cloneDefaultPath).mockResolvedValue({
+      path: DEFAULT_CLONE_PATH,
+    });
+    vi.mocked(sdk.projects.sources.add).mockResolvedValue(createdSource);
+    renderDialog(gitTarget);
+    await screen.findByText(DEFAULT_CLONE_PATH);
+
+    fireEvent.click(screen.getByRole("button", { name: "change" }));
+    const input = screen.getByLabelText("Clone destination");
+    const spaceEvent = new KeyboardEvent("keydown", {
+      key: " ",
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(spaceEvent);
+    expect(spaceEvent.defaultPrevented).toBe(false);
+
+    fireEvent.change(input, {
+      target: { value: "/Users/me/My Projects/bb" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Clone & continue" }));
+
+    await waitFor(() => expect(sdk.projects.sources.add).toHaveBeenCalled());
+    expect(sdk.projects.sources.add).toHaveBeenCalledWith({
+      projectId: "proj_test",
+      type: "clone",
+      hostId: "host_studio",
+      targetPath: "/Users/me/My Projects/bb",
+    });
+  });
+
+  it("blocks Escape dismissal while a clone mutation is in flight", async () => {
+    vi.mocked(sdk.hosts.cloneDefaultPath).mockResolvedValue({
+      path: DEFAULT_CLONE_PATH,
+    });
+    vi.mocked(sdk.projects.sources.add).mockImplementation(
+      () => new Promise(() => {}),
+    );
+    const { onOpenChange } = renderDialog(gitTarget);
+    await screen.findByText(DEFAULT_CLONE_PATH);
+
+    fireEvent.click(screen.getByRole("button", { name: "Clone & continue" }));
+    await screen.findByText(/Cloning onto Mac Studio/u);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
+  });
 });

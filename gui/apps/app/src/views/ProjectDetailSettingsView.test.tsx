@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
+import { startTransition, useEffect, useLayoutEffect, useState } from "react";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -9,7 +11,7 @@ import {
 } from "@testing-library/react";
 import type { Host, ProjectExecutionDefaults } from "@cloudroom/domain";
 import { makeHost } from "@cloudroom/test-helpers/domain-fixtures";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { MemoryRouter, Route, Router, Routes } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
@@ -21,6 +23,7 @@ vi.mock("@/lib/sdk", () => ({
   sdk: {
     hosts: {
       cloneDefaultPath: vi.fn(),
+      directory: vi.fn(),
       list: vi.fn(),
       pathsExist: vi.fn(),
       pickFolder: vi.fn(),
@@ -39,12 +42,16 @@ vi.mock("@/lib/ws", () => ({
   wsManager: { subscribe: vi.fn(), unsubscribe: vi.fn() },
 }));
 
+const hostDaemonState = vi.hoisted(() => ({
+  supportsNativeFolderPicker: false,
+}));
+
 vi.mock("@/hooks/useHostDaemon", () => ({
   useHostDaemon: () => ({
     localDaemonHostId: "host_primary",
     localHostId: "host_primary",
     hasDaemon: true,
-    supportsNativeFolderPicker: false,
+    supportsNativeFolderPicker: hostDaemonState.supportsNativeFolderPicker,
     platform: "darwin",
     isLocalDaemonHost: (hostId: string | null) => hostId === "host_primary",
   }),
@@ -160,6 +167,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  hostDaemonState.supportsNativeFolderPicker = false;
   vi.unstubAllGlobals();
   vi.clearAllMocks();
 });
@@ -348,6 +356,288 @@ describe("ProjectDetailSettingsView", () => {
     expect(
       await screen.findByText("This project no longer exists."),
     ).toBeDefined();
+  });
+
+  it("updates the local checkout folder through the path dialog", async () => {
+    stubSidebarBootstrapFetch([
+      { hostId: "host_primary", path: "/Users/me/bb" },
+    ]);
+    vi.mocked(sdk.hosts.directory).mockResolvedValue({
+      directory: "/Users/me/bb-next",
+      parent: "/Users/me",
+      entries: [],
+      roots: ["/"],
+    });
+    vi.mocked(sdk.projects.sources.update).mockResolvedValue({
+      id: "src_0",
+      projectId: "proj_bb",
+      type: "local_path",
+      hostId: "host_primary",
+      path: "/Users/me/bb-next",
+      isDefault: true,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+
+    renderView();
+    fireEvent.pointerDown(
+      await screen.findByRole("button", {
+        name: "MacBook Pro checkout actions",
+      }),
+      { button: 0 },
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Change folder" }),
+    );
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: "Save path" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save path" }));
+
+    await waitFor(() =>
+      expect(sdk.projects.sources.update).toHaveBeenCalledWith({
+        projectId: "proj_bb",
+        sourceId: "src_0",
+        type: "local_path",
+        path: "/Users/me/bb-next",
+      }),
+    );
+  });
+
+  it("resets open checkout and action dialogs when switching projects", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              sections: [],
+              projects: [
+                {
+                  id: "proj_a",
+                  kind: "standard",
+                  name: "alpha",
+                  gitRemoteUrl: "git@github.com:org/alpha.git",
+                  createdAt: NOW - 86_400_000,
+                  updatedAt: NOW,
+                  sources: [
+                    {
+                      id: "src_a",
+                      projectId: "proj_a",
+                      type: "local_path",
+                      hostId: "host_primary",
+                      path: "/Users/me/alpha",
+                      isDefault: true,
+                      createdAt: NOW,
+                      updatedAt: NOW,
+                    },
+                  ],
+                  defaultExecutionOptions: null,
+                  threads: [],
+                },
+                {
+                  id: "proj_b",
+                  kind: "standard",
+                  name: "beta",
+                  gitRemoteUrl: "git@github.com:org/beta.git",
+                  createdAt: NOW - 86_400_000,
+                  updatedAt: NOW,
+                  sources: [
+                    {
+                      id: "src_b",
+                      projectId: "proj_b",
+                      type: "local_path",
+                      hostId: "host_primary",
+                      path: "/Users/me/beta",
+                      isDefault: true,
+                      createdAt: NOW,
+                      updatedAt: NOW,
+                    },
+                  ],
+                  defaultExecutionOptions: null,
+                  threads: [],
+                },
+              ],
+              personalProject: {
+                id: "proj_personal",
+                kind: "personal",
+                name: "Personal",
+                gitRemoteUrl: null,
+                createdAt: NOW,
+                updatedAt: NOW,
+                sources: [],
+                defaultExecutionOptions: null,
+                threads: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        ),
+      ),
+    );
+    hostDaemonState.supportsNativeFolderPicker = true;
+    const leaveCommitHook: { current: (() => void) | null } = {
+      current: null,
+    };
+    function ProjectRouteHarness() {
+      const [pathname, setPathname] = useState("/settings/projects/proj_a");
+      useEffect(() => {
+        const handleLeave = () =>
+          startTransition(() => setPathname("/settings/projects"));
+        window.addEventListener("test:leave-project", handleLeave);
+        return () =>
+          window.removeEventListener("test:leave-project", handleLeave);
+      }, []);
+      useLayoutEffect(() => {
+        if (pathname === "/settings/projects") {
+          leaveCommitHook.current?.();
+        }
+      }, [pathname]);
+      const navigator = {
+        createHref: (to: string | { pathname?: string }) =>
+          typeof to === "string" ? to : (to.pathname ?? "/"),
+        go: () => {},
+        push: (to: string | { pathname?: string }) =>
+          setPathname(typeof to === "string" ? to : (to.pathname ?? "/")),
+        replace: (to: string | { pathname?: string }) =>
+          setPathname(typeof to === "string" ? to : (to.pathname ?? "/")),
+      };
+      return (
+        <Router location={pathname} navigator={navigator}>
+          <div>
+            <button
+              type="button"
+              onClick={() => setPathname("/settings/projects/proj_a")}
+            >
+              Go A
+            </button>
+            <button
+              type="button"
+              onClick={() => setPathname("/settings/projects/proj_b")}
+            >
+              Go B
+            </button>
+          </div>
+          <Routes>
+            <Route path="/settings/projects" element={<h1>Projects list</h1>} />
+            <Route
+              path={SETTINGS_PROJECT_ROUTE_PATH}
+              element={<ProjectDetailSettingsView />}
+            />
+          </Routes>
+        </Router>
+      );
+    }
+    const { wrapper } = createQueryClientTestHarness();
+    render(<ProjectRouteHarness />, { wrapper });
+
+    await screen.findByRole("heading", { name: "alpha" });
+    fireEvent.click(screen.getByRole("button", { name: "Set up" }));
+    expect(await screen.findByText("Set up alpha on dev-vm")).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Go B", hidden: true }));
+    expect(await screen.findByRole("heading", { name: "beta" })).toBeDefined();
+    expect(screen.queryByText("Set up alpha on dev-vm")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Go A", hidden: true }));
+    expect(await screen.findByRole("heading", { name: "alpha" })).toBeDefined();
+    expect(screen.queryByText("Set up alpha on dev-vm")).toBeNull();
+
+    // A delayed native folder pick from project A must not mutate project A even if it
+    // resolves as soon as the user navigates away (after layout commit, before passive
+    // useEffect cleanups flush on the next task).
+    const pendingPick = Promise.withResolvers<{ path: string | null }>();
+    vi.mocked(sdk.hosts.pickFolder).mockImplementation(
+      () => pendingPick.promise,
+    );
+    fireEvent.pointerDown(
+      screen.getByRole("button", { name: "MacBook Pro checkout actions" }),
+      { button: 0 },
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Change folder" }),
+    );
+    expect(sdk.hosts.pickFolder).toHaveBeenCalledTimes(1);
+
+    const leftCommitted = Promise.withResolvers<void>();
+    leaveCommitHook.current = () => {
+      leaveCommitHook.current = null;
+      const until = Date.now() + 10;
+      while (Date.now() < until) {
+        // Exceed React scheduler's 5ms frame interval so passive effects yield to the next task.
+      }
+      pendingPick.resolve({ path: "/Users/me/alpha-moved" });
+      leftCommitted.resolve();
+    };
+    window.dispatchEvent(new Event("test:leave-project"));
+    await leftCommitted.promise;
+    expect(
+      screen.getByRole("heading", { name: "Projects list" }),
+    ).toBeDefined();
+    await Promise.resolve();
+    await Promise.resolve();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(sdk.projects.sources.update).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the project creation relative time as minutes pass", async () => {
+    vi.useFakeTimers();
+    try {
+      const createdAt = Date.now();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          new Response(
+            JSON.stringify({
+              sections: [],
+              projects: [
+                {
+                  id: "proj_bb",
+                  kind: "standard",
+                  name: "bb",
+                  gitRemoteUrl: null,
+                  createdAt,
+                  updatedAt: createdAt,
+                  sources: [],
+                  defaultExecutionOptions: null,
+                  threads: [],
+                },
+              ],
+              personalProject: {
+                id: "proj_personal",
+                kind: "personal",
+                name: "Personal",
+                gitRemoteUrl: null,
+                createdAt,
+                updatedAt: createdAt,
+                sources: [],
+                defaultExecutionOptions: null,
+                threads: [],
+              },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        ),
+      );
+
+      renderView();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(screen.getByText("just now")).toBeDefined();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3 * 60_000);
+      });
+      expect(screen.getByText("3m ago")).toBeDefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("surfaces a failed load instead of staying on the loader", async () => {

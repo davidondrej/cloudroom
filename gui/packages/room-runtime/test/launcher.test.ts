@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import {
   appendFileSync,
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -1197,6 +1198,86 @@ describe("bb-app launcher", () => {
       );
     } finally {
       process.exitCode = undefined;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("runs room-cli inside a thread without reading sandbox-denied config.json or env.json (#3722)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "room-cli-sandbox-denied-"));
+    const configPath = join(root, "config.json");
+    const envPath = join(root, "env.json");
+    try {
+      const entry = pathToFileURL(join(root, "dist", "room-cli.js")).href;
+      const { daemonBundleDir, daemonEntry } = resolveContext(entry, {}, root);
+      const seen = join(root, "seen");
+      for (const artifact of [
+        daemonEntry,
+        join(daemonBundleDir, "room-cli-chunks", "chunk.js"),
+        ...[
+          "room-provider-bridge-worker",
+          "room-parcel-watcher-child",
+          "room-plugin-host-worker",
+        ].map((name) => join(daemonBundleDir, `${name}.mjs`)),
+      ]) {
+        mkdirSync(dirname(artifact), { recursive: true });
+        writeFileSync(artifact, "");
+      }
+      writeFileSync(
+        join(daemonBundleDir, "room-cli"),
+        `#!/bin/sh\necho "$ROOM_SERVER_URL|$SECRET_API_KEY" >> '${seen}'\n`,
+        { mode: 0o755 },
+      );
+
+      let runs = 0;
+
+      // Linux bwrap hides denied files by bind-mounting /dev/null (0-byte empty read).
+      writeFileSync(configPath, "");
+      writeFileSync(envPath, "");
+      await runRoomCli(
+        ["status"],
+        { ROOM_DATA_DIR: root, ROOM_SERVER_URL: "http://127.0.0.1:43123" },
+        entry,
+      );
+      runs += 1;
+
+      // macOS Seatbelt / Linux Landlock fail reads with EPERM / EACCES.
+      writeFileSync(
+        configPath,
+        JSON.stringify({ serverUrl: "https://joined.example.test" }),
+      );
+      writeFileSync(
+        envPath,
+        JSON.stringify({ env: { SECRET_API_KEY: "top-secret-key" } }),
+      );
+      if (process.platform !== "win32" && process.getuid?.() !== 0) {
+        chmodSync(configPath, 0o000);
+        chmodSync(envPath, 0o000);
+        await runRoomCli(
+          ["status"],
+          { ROOM_DATA_DIR: root, ROOM_SERVER_URL: "http://127.0.0.1:43123" },
+          entry,
+        );
+        runs += 1;
+        chmodSync(configPath, 0o600);
+        chmodSync(envPath, 0o600);
+      }
+
+      // Even when readable, a thread's own ROOM_SERVER_URL never pulls secrets from env.json.
+      await runRoomCli(
+        ["status"],
+        { ROOM_DATA_DIR: root, ROOM_SERVER_URL: "http://127.0.0.1:43123" },
+        entry,
+      );
+      runs += 1;
+
+      const lines = readFileSync(seen, "utf8").trim().split("\n");
+      expect(lines).toEqual(Array(runs).fill("http://127.0.0.1:43123|"));
+    } finally {
+      process.exitCode = undefined;
+      try {
+        chmodSync(configPath, 0o600);
+        chmodSync(envPath, 0o600);
+      } catch {}
       rmSync(root, { recursive: true, force: true });
     }
   });

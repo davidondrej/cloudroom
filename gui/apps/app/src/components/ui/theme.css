@@ -6,7 +6,9 @@
    Without this, utility classes used only by moved components — row-height,
    overlay, icon sizing — get purged from the app's CSS. */
 @source "../../../../../packages/shared-ui/src";
+@source not "../../../../../packages/shared-ui/src/lib/clsx.ts";
 @source not "../../../../../packages/shared-ui/src/lib/tailwind-merge.ts";
+@source not "../../../../../packages/shared-ui/src/lib/tooltip-primitive.tsx";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -1160,13 +1162,9 @@
   }
 
   /*
-   * Working indicator: a 3x3 pixel grid beside "Working..." and "Thinking…". A
-   * wave crosses it from a new direction each pass (diagonal, sideways, up,
-   * down), then ripples out of the center and back in. Every pass is the same
-   * pulse keyframe: a cell runs it six times, each with its own delay, and
-   * `animation-composition: add` sums them onto the resting pixel. Additive
-   * animations run on the main thread, so the grid gets its own layer for the
-   * same reason `.animate-shine` does.
+   * Working indicator: a 3x3 pixel grid beside "Working..." and "Thinking…".
+   * Runs one non-additive opacity+transform wave per cell so Chromium keeps it
+   * on the GPU compositor instead of ticking style recalc on the main thread.
    */
   .working-grid {
     display: inline-grid;
@@ -1202,16 +1200,8 @@
   .working-grid i::after {
     background: var(--primary);
     opacity: 0;
-    animation: working-grid-pulse 8s ease-in-out infinite;
-    animation-name:
-      working-grid-pulse, working-grid-pulse, working-grid-pulse,
-      working-grid-pulse, working-grid-pulse, working-grid-pulse;
-    animation-composition: add;
-    animation-delay:
-      calc((var(--r) + var(--c)) * 150ms), calc(1350ms + var(--c) * 230ms),
-      calc(2650ms + (2 - var(--r) + var(--c)) * 150ms),
-      calc(4000ms + var(--r) * 230ms), calc(5300ms + var(--k) * 230ms),
-      calc(6500ms + (1.7 - var(--k)) * 230ms);
+    animation: working-grid-pulse 1.6s ease-in-out infinite;
+    animation-delay: calc((var(--r) + var(--c)) * 150ms);
   }
 
   /* Per-harness "Working..." icon: a strip of 28px frames, shown at 14px and stepped frame by frame. */
@@ -1262,14 +1252,12 @@
     animation: harness-fusion-grid var(--fusion-duration) ease-in-out infinite;
   }
 
-  /* Two passes, timed as fractions of the cycle: diagonal, then sideways. */
+  /* Two GPU-composited pulses baked into one keyframe cycle (no additive main-thread ticks). */
   .harness-fusion .working-grid i::after {
     animation: harness-fusion-pulse var(--fusion-duration) ease-in-out infinite;
-    animation-name: harness-fusion-pulse, harness-fusion-pulse;
-    animation-composition: add;
-    animation-delay:
-      calc(var(--fusion-duration) * (0.4733 + (var(--r) + var(--c)) * 0.025)),
-      calc(var(--fusion-duration) * (0.6983 + var(--c) * 0.0383));
+    animation-delay: calc(
+      var(--fusion-duration) * (0.4733 + (var(--r) + var(--c)) * 0.025)
+    );
   }
 
   /*
@@ -1641,18 +1629,22 @@
   }
 }
 
-/* working-grid-pulse, as fractions of a 6s cycle: 180ms in, 40ms hold, 560ms out. */
+/* Two pulses baked into one 6s cycle, non-additive so Chromium composites on GPU. */
 @keyframes harness-fusion-pulse {
   0%,
   13%,
+  22.5%,
+  35.5%,
   100% {
     opacity: 0;
-    transform: scale(1);
+    transform: scale(0.8);
   }
   3%,
-  3.667% {
+  3.667%,
+  25.5%,
+  26.167% {
     opacity: 1;
-    transform: scale(1.475);
+    transform: scale(1.18);
   }
 }
 
@@ -1670,18 +1662,18 @@
   }
 }
 
-/* Added on top of the resting scale(0.8): 180ms in, 40ms hold, 560ms out, then idle. */
+/* Non-additive 1.6s pulse (180ms in, 40ms hold, 560ms out) so Chromium composites on GPU. */
 @keyframes working-grid-pulse {
   0%,
-  9.75%,
+  49%,
   100% {
     opacity: 0;
-    transform: scale(1);
+    transform: scale(0.8);
   }
-  2.25%,
-  2.75% {
+  11.25%,
+  13.75% {
     opacity: 1;
-    transform: scale(1.475);
+    transform: scale(1.18);
   }
 }
 

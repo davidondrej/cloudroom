@@ -173,7 +173,7 @@ function schedulePromptDraftPersist(storageKey: string): void {
   promptDraftPersistTimers.set(storageKey, timerId);
 }
 
-function flushPendingPromptDraftPersists(): void {
+export function flushPendingPromptDraftPersists(): void {
   for (const storageKey of Array.from(pendingPromptDraftStorageKeys)) {
     persistPromptDraftCache(storageKey);
   }

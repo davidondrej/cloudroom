@@ -252,7 +252,12 @@ function accountUsage(
     });
   }
   const credits = account.windows.length ? account.credits : (account.credits ?? native?.credits);
-  if (!windows.length && !credits) return native;
+  // An added account's failed read says why instead of "Usage not reported." (#3647).
+  if (!windows.length && !credits)
+    return (
+      native ??
+      (account.error ? { status: "error", message: account.error } : null)
+    );
   return {
     status: "ok",
     accountEmail: account.email ?? native?.accountEmail ?? null,
@@ -279,25 +284,22 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
   const fetchAccountProvider = async (
     pluginId: string,
     providerId: (typeof ACCOUNT_PROVIDERS)[number],
-    refreshClaude: boolean,
+    refresh: boolean,
     skipLocalClaude: boolean,
   ): Promise<AccountListEntry> => {
     try {
       const raw: unknown = await room.sdk.plugins.callRpc({
         pluginId,
         method: ACCOUNTS_LIST_METHOD,
-        input:
-          providerId === CLAUDE_PROVIDER_ID && refreshClaude
-            ? {
-                provider: providerId,
-                refresh: true,
-                ...(skipLocalClaude ? { skipLocal: true } : {}),
-              }
-            : { provider: providerId },
+        input: refresh
+          ? {
+              provider: providerId,
+              refresh: true,
+              ...(skipLocalClaude ? { skipLocal: true } : {}),
+            }
+          : { provider: providerId },
         outputSchema: accountViewsSchema,
-        signal: AbortSignal.timeout(
-          providerId === CLAUDE_PROVIDER_ID && refreshClaude ? 40_000 : 10_000,
-        ),
+        signal: AbortSignal.timeout(refresh ? 40_000 : 10_000),
       });
       const parsed = accountViewsSchema.safeParse(raw);
       if (!parsed.success) return { providerId, accounts: [], ok: false };
@@ -840,20 +842,32 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
         (host) =>
           request.machineIds === null || request.machineIds.includes(host.id),
       );
+    const refreshAccounts = (providerId: (typeof ACCOUNT_PROVIDERS)[number]) =>
+      Promise.all(
+        initialAccounts.sources.map(async (source) => ({
+          pluginId: source.pluginId,
+          entry: await fetchAccountProvider(
+            source.pluginId,
+            providerId,
+            true,
+            false,
+          ),
+        })),
+      );
     // When an added Claude account is active, refresh it in parallel with the other providers.
     const parallelClaudeAccountsPromise =
       refreshClaude && addedClaudeActive
-        ? Promise.all(
-            initialAccounts.sources.map(async (source) => ({
-              pluginId: source.pluginId,
-              entry: await fetchAccountProvider(
-                source.pluginId,
-                CLAUDE_PROVIDER_ID,
-                true,
-                false,
-              ),
-            })),
-          )
+        ? refreshAccounts(CLAUDE_PROVIDER_ID)
+        : null;
+    // Reload reads an active added Antigravity account again too; it shows on the primary machine only (#3647).
+    const agyAccountsPromise =
+      request.force &&
+      addedAgyActive &&
+      (request.providerId === null ||
+        request.providerId === ANTIGRAVITY_PROVIDER_ID) &&
+      (request.machineIds === null ||
+        request.machineIds.includes(config?.primaryHostId ?? ""))
+        ? refreshAccounts(ANTIGRAVITY_PROVIDER_ID)
         : null;
     let primaryClaudeRefreshed = false;
     const now = Date.now();
@@ -914,27 +928,29 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
       }),
     );
     const accountsBySource = initialAccounts.bySource;
-    let claudeAccountsRefreshFailed = false;
-    const applyRefreshedClaudeAccounts = (
+    let accountsRefreshFailed = false;
+    const applyRefreshedAccounts = (
       pluginId: string,
       entry: AccountListEntry,
     ) => {
       if (!entry.ok) {
-        claudeAccountsRefreshFailed = true;
+        accountsRefreshFailed = true;
         return;
       }
       const current = accountsBySource.get(pluginId) ?? [];
       accountsBySource.set(
         pluginId,
         current.map((item) =>
-          item.providerId === CLAUDE_PROVIDER_ID ? entry : item,
+          item.providerId === entry.providerId ? entry : item,
         ),
       );
     };
+    for (const { pluginId, entry } of (await agyAccountsPromise) ?? [])
+      applyRefreshedAccounts(pluginId, entry);
     if (parallelClaudeAccountsPromise !== null) {
       const refreshed = await parallelClaudeAccountsPromise;
       for (const { pluginId, entry } of refreshed) {
-        applyRefreshedClaudeAccounts(pluginId, entry);
+        applyRefreshedAccounts(pluginId, entry);
       }
     } else if (refreshClaude) {
       await Promise.all(
@@ -945,7 +961,7 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
             true,
             primaryClaudeRefreshed,
           );
-          applyRefreshedClaudeAccounts(source.pluginId, entry);
+          applyRefreshedAccounts(source.pluginId, entry);
         }),
       );
     }
@@ -1020,7 +1036,7 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
           machine.error = "Some usage could not be refreshed.";
       }
       if (
-        claudeAccountsRefreshFailed &&
+        accountsRefreshFailed &&
         !machine.id.startsWith("source:") &&
         (request.machineIds === null || request.machineIds.includes(machine.id))
       ) {

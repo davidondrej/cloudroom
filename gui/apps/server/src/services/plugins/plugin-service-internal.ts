@@ -58,6 +58,8 @@ export interface PluginHostArtifactSnapshot {
 }
 
 export interface PluginServiceDeps {
+  /** Tests only: the OS that bundled-plugin reconciliation acts for (default process.platform). */
+  platform?: NodeJS.Platform;
   machineEnrollments?: MachineEnrollmentService;
   db: DbConnection;
   sharedPorts?: Pick<

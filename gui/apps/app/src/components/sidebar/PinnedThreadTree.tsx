@@ -37,10 +37,15 @@ import {
   PINNED_THREAD_PARENT_KEY,
   type SectionThreadDndState,
 } from "./useSectionThreadDnd";
-import { SidebarWindowedItems } from "./SidebarWindowedItems";
+import {
+  addItemKeyRange,
+  SELECTED_NEIGHBORHOOD_RADIUS,
+  SidebarWindowedItems,
+} from "./SidebarWindowedItems";
 import { sidebarCollapsedThreadSectionsAtom } from "./sidebarCollapsedAtoms";
 
 const PINNED_ALWAYS_MOUNTED_HEAD_COUNT = 9;
+const PINNED_ALWAYS_MOUNTED_TAIL_COUNT = 15;
 
 interface PinnedThreadRootReorderCallbacks {
   onSettled: () => void;
@@ -260,20 +265,24 @@ export const PinnedThreadTree = memo(function PinnedThreadTree({
   const activeDragId = chronologicalDnd?.activeThread?.id ?? standaloneDragId;
   const alwaysMountedKeys = useMemo(() => {
     const keys = new Set<string>();
-    const headCount = Math.min(
-      PINNED_ALWAYS_MOUNTED_HEAD_COUNT,
+    addItemKeyRange(keys, displayedItemKeys, 0, PINNED_ALWAYS_MOUNTED_HEAD_COUNT);
+    addItemKeyRange(
+      keys,
+      displayedItemKeys,
+      displayedItemKeys.length - PINNED_ALWAYS_MOUNTED_TAIL_COUNT,
       displayedItemKeys.length,
     );
-    for (let index = 0; index < headCount; index += 1) {
-      const key = displayedItemKeys[index];
-      if (key) keys.add(key);
-    }
     if (selectedThreadId) {
-      const selectedItem = displayedItems.find((item) =>
+      const selectedIndex = displayedItems.findIndex((item) =>
         projectThreadItemContainsThread(item, selectedThreadId),
       );
-      if (selectedItem && selectedItem.kind === "thread") {
-        keys.add(selectedItem.node.thread.id);
+      if (selectedIndex !== -1) {
+        addItemKeyRange(
+          keys,
+          displayedItemKeys,
+          selectedIndex - SELECTED_NEIGHBORHOOD_RADIUS,
+          selectedIndex + SELECTED_NEIGHBORHOOD_RADIUS + 1,
+        );
       }
     }
     if (activeDragId) {

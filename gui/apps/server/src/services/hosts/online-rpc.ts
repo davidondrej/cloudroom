@@ -20,7 +20,10 @@ import {
   HostOnlineRpcUnavailableError,
 } from "../../ws/hub.js";
 import { ensureHostSessionReadyForWork } from "./host-lifecycle.js";
-import { inactiveHostUnavailableDetails } from "../lib/lifecycle-api-errors.js";
+import {
+  inactiveHostUnavailableDetails,
+  isSuspendedHostUnavailableError,
+} from "../lib/lifecycle-api-errors.js";
 import { DAEMON_SETUP_DISCONNECT_GRACE_MS } from "../../constants.js";
 
 const HOST_DAEMON_REGISTRATION_WAIT_MS = 1_000;
@@ -389,6 +392,14 @@ export function isHostUnavailableApiError(error: unknown): boolean {
     error.status === 502 &&
     error.body.code === "host_unavailable"
   );
+}
+
+/** The machine's state when a host_unavailable stopped a call: suspended if its details say so, else offline (#3519). */
+export function hostUnavailableReason(
+  error: unknown,
+): "disconnected" | "suspended" | null {
+  if (!isHostUnavailableApiError(error)) return null;
+  return isSuspendedHostUnavailableError(error) ? "suspended" : "disconnected";
 }
 
 export function isHostOnlineRpcCancelledError(error: unknown): boolean {

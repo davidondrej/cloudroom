@@ -14,7 +14,7 @@ import {
 import type { SendMessageRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { CloudroomConnectionError, CloudroomError, type CloudroomClient, type SessionRecord } from "./client.js";
-import { CLOUD_HARNESSES, HARNESS_NAMES, isAcpProvider, isCloudProvider, type CloudProvider, type StartStep } from "./events.js";
+import { CLOUD_HARNESSES, HARNESS_NAMES, isAcpProvider, isCloudProvider, isPi, type CloudProvider, type StartStep } from "./events.js";
 import { cloudPausedError, type SandboxAccount } from "./sandboxes.js";
 import { hedge } from "./hedge.js";
 import { binding, commands, isDead, statusOf, type Binding, type Command } from "./store.js";
@@ -348,9 +348,9 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
   }
   const texts = [...chunks];
   const skill = skills.length === 1 ? skills[0] : undefined;
-  if (harness === "pi" && skill) texts[skill.chunk] = texts[skill.chunk]!.slice(0, skill.start) + texts[skill.chunk]!.slice(skill.end);
+  if (isPi(harness) && skill) texts[skill.chunk] = texts[skill.chunk]!.slice(0, skill.start) + texts[skill.chunk]!.slice(skill.end);
   let text = texts.join("\n");
-  if (harness === "pi" && skill) text = `/skill:${skill.name}${text ? `${text.startsWith(" ") ? "" : " "}${text}` : ""}`;
+  if (isPi(harness) && skill) text = `/skill:${skill.name}${text ? `${text.startsWith(" ") ? "" : " "}${text}` : ""}`;
   if (!text.trim() && attachments.length === 0) throw new ApiError(400, "invalid_request", "Message is empty.");
   const bytes = Buffer.byteLength(text);
   if (bytes > limit) throw new ApiError(400, "invalid_request", `Message is too long (${Math.ceil(bytes / 1024)} KB). ${cloudLimitText(limit)} Shorten it or remove quoted messages.`);
@@ -361,7 +361,7 @@ export function coreModel(harness: CloudProvider, model: string, capabilities: C
   const profile = harnessProfile(capabilities, harness);
   if (!profile) throw new ApiError(400, "cloudroom_harness", `Configure ${harness} on the cloud VM first.`);
   // GUI ACP threads use "acp-default" for the agent's default model; Core expects "default".
-  if (harness !== "pi") return { model: isAcpProvider(harness) && model === "acp-default" ? "default" : model };
+  if (!isPi(harness)) return { model: isAcpProvider(harness) && model === "acp-default" ? "default" : model };
   const separator = model.indexOf("/");
   const provider = model.slice(0, separator);
   if (separator <= 0 || separator === model.length - 1) throw new ApiError(400, "cloudroom_model", "Select a Pi provider and model.");
@@ -427,7 +427,7 @@ export function validateFollowUpReasoning(harness: string, saved: Binding, reaso
     if (!harnessProfile(capabilities, harness)?.prompt_reasoning) {
       throw new ApiError(409, "cloudroom_launch_settings", `${HARNESS_NAMES[harness]} reasoning is fixed for this cloud session. Start a new thread to change it.`);
     }
-  } else if (harness !== "codex" && harness !== "pi" && harness !== "claude-code") {
+  } else if (harness !== "codex" && !isPi(harness) && harness !== "claude-code") {
     throw new ApiError(400, "cloudroom_harness", "Unsupported cloud harness.");
   }
   if (!capabilities.prompt_reasoning) throw new ApiError(409, "cloudroom_update", "Update the cloud core before changing reasoning on a follow-up.");
@@ -609,7 +609,7 @@ export function hasCachedSwitchModels(known: Capabilities | null, providerId: Cl
   if (profile.models === undefined) return true;
   if (profile.models === null) return providerId === "acp-opencode" || providerId === "acp-antigravity";
   if (providerId === "claude-code" || providerId === "acp-antigravity") return true;
-  const resolved = providerId === "pi"
+  const resolved = isPi(providerId)
     ? targetModel.slice(targetModel.indexOf("/") + 1)
     : (isAcpProvider(providerId) && targetModel === "acp-default" ? "default" : targetModel);
   return profile.models.some((item) => item.model === resolved);

@@ -50,6 +50,7 @@ export interface BuildSessionOptionsArgs {
   chromeEnabled: boolean;
   claudeAiConnectorsEnabled?: boolean;
   memoryEnabled?: boolean;
+  providerSubagentsEnabled?: boolean;
 }
 
 export interface PermissionEscalationWorkContext {
@@ -76,6 +77,22 @@ const CLAUDE_TIMER_TOOLS = [
   "CronList",
   "RemoteTrigger",
 ];
+// Claude's native subagent tool (`Agent`, once `Task`). Hiding it also hides the `~/.claude/agents` types it lists, as
+// Cloud does, so the model never plans around a tool the PreToolUse hook would deny.
+export const CLAUDE_SUBAGENT_TOOLS = ["Agent", "Task"];
+
+export function buildDisallowedTools(
+  params: Pick<
+    BuildSessionOptionsArgs,
+    "disallowedTools" | "providerSubagentsEnabled"
+  >,
+): string[] {
+  return [
+    ...(params.disallowedTools ?? []),
+    ...CLAUDE_TIMER_TOOLS,
+    ...(params.providerSubagentsEnabled === false ? CLAUDE_SUBAGENT_TOOLS : []),
+  ];
+}
 
 export function toSdkEffort(
   reasoningLevel: ReasoningLevel,
@@ -669,6 +686,6 @@ export function buildSessionOptions(
     ...(extraArgs ? { extraArgs } : {}),
     ...(pathToClaudeCodeExecutable ? { pathToClaudeCodeExecutable } : {}),
     ...(params.plugins ? { plugins: params.plugins } : {}),
-    disallowedTools: [...(params.disallowedTools ?? []), ...CLAUDE_TIMER_TOOLS],
+    disallowedTools: buildDisallowedTools(params),
   };
 }

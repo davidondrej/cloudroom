@@ -1210,7 +1210,9 @@ describe("acp bridge", () => {
       const response = await waitForResponse(modelListId);
       expect(performance.now() - started).toBeLessThan(4_000);
       if (modelId === null) {
+        // Hermes's own hint reaches the picker instead of a bare "Timed out".
         expect(response.error).toMatchObject({
+          message: expect.stringContaining("`hermes gateway install`"),
           data: { reason: "command_timeout" },
         });
       } else {
@@ -1246,6 +1248,7 @@ describe("acp bridge", () => {
 
     // The server's code, so the picker shows "Timed out" with Retry instead of a fake default model.
     expect((await waitForResponse(modelListId!)).error).toMatchObject({
+      message: "The agent did not list its models within 29.5 s.",
       data: { reason: "command_timeout" },
     });
     await waitFor(
@@ -1254,6 +1257,40 @@ describe("acp bridge", () => {
       5_000,
     );
   });
+
+  // #3564: agy starts the user's MCP servers and leaves them running when it exits.
+  it.skipIf(process.platform === "win32")(
+    "ends what the ACP-native discovery agent started",
+    async () => {
+      const pidFile = join(workspaceDir, "discovery-mcp.pid");
+      const modelListId = sendModelList({
+        agent: {
+          command: "/bin/sh",
+          args: [
+            "-c",
+            `sleep 30 & echo $! > '${pidFile}'; exec '${process.execPath}' '${FAKE_AGENT_PATH}'`,
+          ],
+        },
+        envVars: { FAKE_ACP_MODEL_CONFIG: "1" },
+      });
+      expect((await waitForResponse(modelListId)).result).toMatchObject({
+        models: [{ id: "fake/default" }, { id: "fake/strong" }],
+      });
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      await waitFor(
+        () => {
+          try {
+            process.kill(pid, 0);
+            return undefined;
+          } catch {
+            return true;
+          }
+        },
+        "the discovery agent's child to end",
+        5_000,
+      );
+    },
+  );
 
   it("serves ACP-native discovered models from cache within the TTL and re-discovers after it", async () => {
     const launchLog = join(workspaceDir, "discovery-launches.txt");

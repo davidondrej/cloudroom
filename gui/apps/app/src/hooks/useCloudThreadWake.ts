@@ -87,7 +87,11 @@ export function useCloudThreadRowWake(threadId: string, enabled: boolean, skipHo
   );
 }
 
-export function useSidebarPreload(sidebarRef: RefObject<HTMLElement | null>): void {
+export function useSidebarPreload(
+  sidebarRef: RefObject<HTMLElement | null>,
+  revision?: string,
+): void {
+  const scheduleRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     const root = sidebarRef.current;
     if (!root) return;
@@ -140,16 +144,18 @@ export function useSidebarPreload(sidebarRef: RefObject<HTMLElement | null>): vo
       scrolledAt = Date.now();
       schedule();
     };
-    const observer = new MutationObserver(schedule);
-    observer.observe(root, { childList: true, subtree: true });
+    scheduleRef.current = schedule;
     root.addEventListener("scroll", scroll, { capture: true, passive: true });
     const unsubscribe = subscribeToDocumentVisibility(refocus);
     schedule();
     return () => {
+      scheduleRef.current = null;
       clearTimeout(timer);
-      observer.disconnect();
       root.removeEventListener("scroll", scroll, { capture: true });
       unsubscribe();
     };
   }, [sidebarRef]);
+  useEffect(() => {
+    scheduleRef.current?.();
+  }, [revision]);
 }

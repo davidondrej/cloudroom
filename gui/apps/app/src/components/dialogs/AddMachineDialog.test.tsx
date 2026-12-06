@@ -1,13 +1,19 @@
 // @vitest-environment jsdom
 
 import { createDeferredPromise } from "@cloudroom/test-helpers";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router";
 import { sdk } from "@/lib/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { Dialog, DialogContent } from "@cloudroom/shared-ui/dialog";
-import { ManualMachineSetup } from "./AddMachineDialog";
+import { ManualMachineSetup, SshMachineSetup } from "./AddMachineDialog";
 
 vi.mock("@/lib/sdk", () => ({
   sdk: {
@@ -136,4 +142,79 @@ it("cancels the reserved host while enrollment command preparation is pending", 
   );
   pending.resolve(null);
   expect(sdk.hosts.experimental_create).toHaveBeenCalledOnce();
+});
+
+it("deletes the previous host and mints a fresh key when regenerating an expired command", async () => {
+  const secondHost = { ...reservedHost, id: "host-regenerated" };
+  const rendered = setup(() => {
+    vi.mocked(sdk.hosts.experimental_create)
+      .mockResolvedValueOnce(reservedHost)
+      .mockResolvedValueOnce(secondHost);
+    vi.mocked(sdk.hosts.experimental_getEnrollmentCommand)
+      .mockResolvedValueOnce({
+        command: "expired enroll cmd",
+        expiresAt: Date.now() - 1_000,
+      })
+      .mockResolvedValueOnce({
+        command: "fresh enroll cmd",
+        expiresAt: Date.now() + 60_000,
+      });
+    vi.mocked(sdk.hosts.delete).mockRejectedValueOnce(new Error("gone"));
+  });
+
+  await screen.findByText("Command expired");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Generate a new command" }),
+  );
+
+  await screen.findByText("fresh enroll cmd");
+  expect(sdk.hosts.delete).toHaveBeenCalledWith({ hostId: "host-reserved" });
+  const calls = vi.mocked(sdk.hosts.experimental_create).mock.calls;
+  expect(calls).toHaveLength(2);
+  expect(calls[0]![0].key).not.toBe(calls[1]![0].key);
+  rendered.unmount();
+});
+
+it("connects an SSH machine and deletes a pending SSH host on unmount", async () => {
+  const sshHost = {
+    ...reservedHost,
+    id: "host-ssh",
+    name: "prod-box",
+    machineProviderId: "ssh",
+    lifecycle: { ...reservedHost.lifecycle, message: "Installing daemon…" },
+  };
+  vi.mocked(sdk.hosts.experimental_create).mockResolvedValue(sshHost);
+  vi.mocked(sdk.hosts.get).mockImplementation(() => new Promise(() => {}));
+  vi.mocked(sdk.hosts.delete).mockResolvedValue({ ok: true });
+  const { wrapper } = createQueryClientTestHarness();
+
+  const rendered = render(
+    <MemoryRouter>
+      <Dialog open modal={false}>
+        <DialogContent>
+          <SshMachineSetup onOpenChange={() => {}} />
+        </DialogContent>
+      </Dialog>
+    </MemoryRouter>,
+    { wrapper },
+  );
+
+  fireEvent.change(screen.getByLabelText("SSH target"), {
+    target: { value: "  deploy@prod-box  " },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+
+  await screen.findByText("Installing daemon…");
+  expect(sdk.hosts.experimental_create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      machineProviderId: "ssh",
+      inputs: { target: "deploy@prod-box" },
+      wait: false,
+    }),
+  );
+
+  rendered.unmount();
+  await waitFor(() =>
+    expect(sdk.hosts.delete).toHaveBeenCalledWith({ hostId: "host-ssh" }),
+  );
 });

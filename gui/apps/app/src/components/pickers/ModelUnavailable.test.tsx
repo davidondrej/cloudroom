@@ -86,6 +86,88 @@ describe("ModelUnavailable", () => {
     });
   });
 
+  it("shows a broken CLI's own error, not the sign-in steps (#3519)", () => {
+    const { wrapper: Wrapper } = createQueryClientTestHarness();
+    render(
+      <Wrapper>
+        <ModelUnavailable
+          providerId="codex"
+          providerLabel="Codex"
+          error={{
+            providerId: "codex",
+            code: "failed",
+            canRestart: true,
+            detail: "mise ERROR No version is set for shim: codex",
+          }}
+          failed
+          signInCommand="codex login"
+        />
+      </Wrapper>,
+    );
+
+    expect(
+      screen.getByText(
+        "Could not load models for Codex. Its error: mise ERROR No version is set for shim: codex",
+      ),
+    ).toBeTruthy();
+    // A raw error stays in the tooltip.
+    expect(
+      screen.queryByText("mise ERROR No version is set for shim: codex"),
+    ).toBeNull();
+    expect(screen.queryByText("Sign in")).toBeNull();
+  });
+
+  it("says an offline or suspended machine needs reconnecting or resuming, not that the CLI failed (#3519)", () => {
+    const { wrapper: Wrapper } = createQueryClientTestHarness();
+    for (const [hostUnavailable, text] of [
+      [
+        "disconnected",
+        "the machine is offline. Check that it is awake, online and running Cloudroom, then try again.",
+      ],
+      [
+        "suspended",
+        "the machine is suspended. Resume it in Settings → Machines, then try again.",
+      ],
+    ] as const) {
+      render(
+        <Wrapper>
+          <ModelUnavailable
+            providerId="codex"
+            providerLabel="Codex"
+            error={{ providerId: "codex", code: "failed", hostUnavailable }}
+            failed
+          />
+        </Wrapper>,
+      );
+      expect(
+        screen.getByText(`Could not load models for Codex: ${text}`),
+      ).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  it("shows the agent's own hint under Timed out (#3605)", () => {
+    const { wrapper: Wrapper } = createQueryClientTestHarness();
+    render(
+      <Wrapper>
+        <ModelUnavailable
+          providerId="acp-hermes-agent"
+          providerLabel="Hermes Agent"
+          error={{
+            providerId: "acp-hermes-agent",
+            code: "timeout",
+            detail:
+              "Hermes's gateway may still be starting. Retry in a moment, or run `hermes gateway install` to keep it running.",
+          }}
+          failed
+        />
+      </Wrapper>,
+    );
+
+    expect(screen.getByText("Timed out")).toBeTruthy();
+    expect(screen.getByText("hermes gateway install").tagName).toBe("CODE");
+  });
+
   it("shows the agent's update steps and its known update when the CLI looks out of date (#3177)", async () => {
     vi.mocked(sdk.system.config).mockResolvedValue({
       primaryHostId: "host_mac",

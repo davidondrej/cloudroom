@@ -1,12 +1,9 @@
 import {
-  useEffect,
-  useMemo,
   useState,
-  type FocusEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import { atom, useAtom, useAtomValue, useStore } from "jotai";
+import { atom, useAtomValue, useSetAtom, type useStore } from "jotai";
 import { useQuery } from "@tanstack/react-query";
 import { z } from "zod";
 import { durationToCompactString } from "@cloudroom/thread-view";
@@ -287,90 +284,126 @@ export function ThreadPurposeHoverCard({
   );
 }
 
+interface OpenSidebarPurposeState {
+  threadId: string;
+  card: SidebarPurposeCard;
+  anchorRect: { top: number; left: number; width: number; height: number };
+  openedWarm: boolean;
+}
+
 const SIDEBAR_PURPOSE_OPEN_DELAY_MS = 1500;
 const SIDEBAR_PURPOSE_WARM_MS = 400;
-const sidebarPurposeWarmAtom = atom(false);
-// One shared open id, so only one sidebar card is ever open.
-const openSidebarPurposeThreadIdAtom = atom<string | null>(null);
+// One shared card for the whole sidebar, so rows mount zero HoverCard/Popper trees.
+const openSidebarPurposeAtom = atom<OpenSidebarPurposeState | null>(null);
+let sidebarPurposeWarm = false;
+let pendingSidebarPurposeThreadId: string | null = null;
+let openSidebarPurposeTimer: number | undefined;
 let coolSidebarPurposeTimer: number | undefined;
+
+type JotaiStore = ReturnType<typeof useStore>;
 
 // Leaving or scrolling the thread list closes the card and restores the 1.5s delay.
 export const closeSidebarPurposeCardAtom = atom(null, (_get, set) => {
-  set(openSidebarPurposeThreadIdAtom, null);
-  set(sidebarPurposeWarmAtom, false);
+  window.clearTimeout(openSidebarPurposeTimer);
+  window.clearTimeout(coolSidebarPurposeTimer);
+  pendingSidebarPurposeThreadId = null;
+  sidebarPurposeWarm = false;
+  set(openSidebarPurposeAtom, null);
 });
 
-export const preventPurposeOpenOnFocus = (event: FocusEvent) =>
-  event.preventDefault();
-
-export function SidebarThreadPurposeHoverCard({
-  children,
-  card,
-  threadId,
-}: {
-  children: ReactNode;
-  card: SidebarPurposeCard | null;
-  threadId: string;
-}) {
-  const store = useStore();
-  const [isWarm, setIsWarm] = useAtom(sidebarPurposeWarmAtom);
-  const isOpenThread = useAtomValue(
-    useMemo(
-      () => atom((get) => get(openSidebarPurposeThreadIdAtom) === threadId),
-      [threadId],
-    ),
-  );
-  // A freshly mounted row never shows a card without its own new hover.
-  const [openedHere, setOpenedHere] = useState(false);
-  const open = openedHere && isOpenThread;
-  const [openedWarm, setOpenedWarm] = useState(false);
-  // An unmounting card gives up the shared open id, so it can't come back.
-  useEffect(
-    () => () => {
-      if (store.get(openSidebarPurposeThreadIdAtom) === threadId) {
-        store.set(closeSidebarPurposeCardAtom);
-      }
-    },
-    [store, threadId],
-  );
-  const handleOpenChange = (next: boolean) => {
-    if (next && !card) return;
-    setOpenedHere(next);
-    window.clearTimeout(coolSidebarPurposeTimer);
-    if (next) {
-      setOpenedWarm(isWarm);
-      store.set(openSidebarPurposeThreadIdAtom, threadId);
-      setIsWarm(true);
+export function enterSidebarPurposeCard(
+  store: JotaiStore,
+  threadId: string,
+  card: SidebarPurposeCard,
+  anchor: HTMLElement,
+): void {
+  window.clearTimeout(openSidebarPurposeTimer);
+  window.clearTimeout(coolSidebarPurposeTimer);
+  pendingSidebarPurposeThreadId = threadId;
+  const show = (openedWarm: boolean) => {
+    if (pendingSidebarPurposeThreadId !== threadId || !anchor.isConnected) {
       return;
     }
-    if (store.get(openSidebarPurposeThreadIdAtom) === threadId) {
-      store.set(openSidebarPurposeThreadIdAtom, null);
-    }
-    coolSidebarPurposeTimer = window.setTimeout(() => {
-      if (store.get(openSidebarPurposeThreadIdAtom) === null) setIsWarm(false);
-    }, SIDEBAR_PURPOSE_WARM_MS);
+    const rect = anchor.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    sidebarPurposeWarm = true;
+    store.set(openSidebarPurposeAtom, {
+      threadId,
+      card,
+      anchorRect: {
+        top: rect.top,
+        left: rect.left,
+        width: rect.width,
+        height: rect.height,
+      },
+      openedWarm,
+    });
   };
+  if (sidebarPurposeWarm) {
+    show(true);
+    return;
+  }
+  openSidebarPurposeTimer = window.setTimeout(
+    () => show(false),
+    SIDEBAR_PURPOSE_OPEN_DELAY_MS,
+  );
+}
+
+export function leaveSidebarPurposeCard(
+  store: JotaiStore,
+  threadId: string,
+): void {
+  if (pendingSidebarPurposeThreadId === threadId) {
+    window.clearTimeout(openSidebarPurposeTimer);
+    pendingSidebarPurposeThreadId = null;
+  }
+  if (store.get(openSidebarPurposeAtom)?.threadId !== threadId) return;
+  store.set(openSidebarPurposeAtom, null);
+  window.clearTimeout(coolSidebarPurposeTimer);
+  coolSidebarPurposeTimer = window.setTimeout(() => {
+    if (store.get(openSidebarPurposeAtom) === null) {
+      sidebarPurposeWarm = false;
+    }
+  }, SIDEBAR_PURPOSE_WARM_MS);
+}
+
+export function SidebarPurposeHoverCardHost() {
+  const active = useAtomValue(openSidebarPurposeAtom);
+  const closeCard = useSetAtom(closeSidebarPurposeCardAtom);
+  if (!active) return null;
   return (
     <HoverCard
-      open={open && card !== null}
-      onOpenChange={handleOpenChange}
-      openDelay={isWarm ? 0 : SIDEBAR_PURPOSE_OPEN_DELAY_MS}
+      key={active.threadId}
+      open
       closeDelay={0}
+      onOpenChange={(next) => {
+        if (!next) closeCard();
+      }}
     >
-      {children}
-      {card ? (
-        <HoverCardContent
-          side="bottom"
-          align="start"
-          sideOffset={6}
-          className={cn(
-            "group pointer-events-none relative w-[var(--radix-hover-card-trigger-width)] max-w-[calc(100vw-2rem)] space-y-2.5 px-3.5 py-3 data-[state=closed]:animate-none!",
-            openedWarm && "data-[state=open]:animate-none!",
-          )}
-        >
-          <ThreadPurposeCardBody {...card} />
-        </HoverCardContent>
-      ) : null}
+      <HoverCardTrigger asChild>
+        <span
+          aria-hidden
+          style={{
+            position: "fixed",
+            top: active.anchorRect.top,
+            left: active.anchorRect.left,
+            width: active.anchorRect.width,
+            height: active.anchorRect.height,
+            pointerEvents: "none",
+          }}
+        />
+      </HoverCardTrigger>
+      <HoverCardContent
+        side="bottom"
+        align="start"
+        sideOffset={6}
+        className={cn(
+          "group pointer-events-none relative w-[var(--radix-hover-card-trigger-width)] max-w-[calc(100vw-2rem)] space-y-2.5 px-3.5 py-3 data-[state=closed]:animate-none!",
+          active.openedWarm && "data-[state=open]:animate-none!",
+        )}
+      >
+        <ThreadPurposeCardBody {...active.card} />
+      </HoverCardContent>
     </HoverCard>
   );
 }

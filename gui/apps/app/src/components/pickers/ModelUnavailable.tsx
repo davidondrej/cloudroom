@@ -301,6 +301,10 @@ export function ModelUnavailable({
       : failed
         ? `Could not load ${providerLabel} models.`
         : `${providerLabel} has no models.`;
+  // A timeout's detail is the agent's own text, e.g. Hermes's `hermes gateway install` (#3605); a failure's is a raw
+  // error and stays in the tooltip.
+  const hint =
+    error?.updateHint ?? (error?.code === "timeout" ? error.detail : undefined);
 
   return (
     <div
@@ -335,10 +339,8 @@ export function ModelUnavailable({
       ) : (
         <span>{label}</span>
       )}
-      {error?.updateHint ? (
-        <span className="max-w-72 text-center">
-          {withInlineCode(error.updateHint)}
-        </span>
+      {hint ? (
+        <span className="max-w-72 text-center">{withInlineCode(hint)}</span>
       ) : null}
       <span className="sr-only" role={retry.isError ? "alert" : undefined}>
         {detail}

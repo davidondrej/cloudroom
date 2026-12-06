@@ -151,12 +151,22 @@ export async function agyUsage(
 ): Promise<{ plan: string | null; windows: UsageWindow[] }> {
   const agy = findCliExecutable("agy");
   if (!agy) throw new Error("Install Antigravity on this computer to read this account's limits.");
-  const raw = await readAntigravityStatus(agy, { ...process.env, HOME: home, ...AGY_FILE_LOGIN });
+  // In the account's own HOME agy can print the email seconds before the quota (#3647).
+  const raw = await readAntigravityStatus(
+    agy,
+    { ...process.env, HOME: home, ...AGY_FILE_LOGIN },
+    8_000,
+  );
   if (raw === null) throw new Error("This account's Antigravity login stopped working. Remove it and add it again.");
   const status = statusSchema.parse(raw);
+  const quota = status.quota ?? {};
+  if (!Object.keys(quota).length)
+    throw new Error(
+      "Antigravity didn't report this account's limits. Reload to try again.",
+    );
   const now = Date.now();
-  const windows = BUCKETS.flatMap(([key, label]): UsageWindow[] => {
-    const bucket = status.quota?.[key];
+  const window = (key: string, label: string): UsageWindow[] => {
+    const bucket = quota[key];
     if (!bucket || bucket.disabled || bucket.remaining_fraction == null) return [];
     const usedPercent = Math.round((1 - bucket.remaining_fraction) * 100);
     if (key.startsWith("3p") && usedPercent === 0) return [];
@@ -171,7 +181,21 @@ export async function agyUsage(
           : null,
       checkedAt: now,
     }];
-  });
+  };
+  const gemini = BUCKETS.slice(0, 2).flatMap(([key, label]) =>
+    window(key, label),
+  );
+  const windows = [
+    ...gemini,
+    ...BUCKETS.slice(2).flatMap(([key, label]) => window(key, label)),
+    // Without agy's two Gemini buckets, every other bucket shows under its own name, as for this computer's login
+    // (normalizeAntigravityUsage in provider-maintenance.ts).
+    ...(gemini.length
+      ? []
+      : Object.keys(quota)
+          .filter((key) => !BUCKETS.some(([known]) => known === key))
+          .flatMap((key) => window(key, key))),
+  ];
   return { plan: status.plan_tier?.trim() || null, windows };
 }
 

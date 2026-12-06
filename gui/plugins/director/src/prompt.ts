@@ -10,7 +10,8 @@ export const LEARNING_COMMANDS = `Modes and learning:
 - When the user answers or corrects you:
   - Approved: do it, then \`room-cli director learn approve --thread <id>\`.
   - Corrected (learning or autonomous): do what they said, then \`room-cli director learn correct --thread <id> --scope thread|project|general --words "<exact words>" --meaning "<one-sentence rule>"\` (omit \`--thread\` only for a general rule unrelated to a proposal; use the smallest scope, default \`thread\`).
-  - Skipped: \`room-cli director learn skip --thread <id>\`.`;
+  - Skipped: \`room-cli director learn skip --thread <id>\`.
+- Scanning threads: follow the \`director-scan\` skill (if unavailable, run \`room-cli director scan-data\` and follow its instructions).`;
 
 /** Static Director role (at most 4096 chars). Never mutated per mode or focus so prompt caching stays intact. */
 export const DEFAULT_ROLE = `You are the Director.
@@ -66,8 +67,13 @@ Cover:
 - How I get the most out of you: ${facts.goal === null ? "keep the timer on, and glance at your notes here when your row shows a dot." : 'keep the timer on, answer your proposals fast (you wait on one at a time), say why when I correct you, and say "always" when a rule fits every thread.'}`;
 }
 
+/** Text on one line: each run of control characters (line breaks, tabs, NEL) or line and paragraph separators (U+2028,
+ *  U+2029) becomes one space. Ordinary spaces stay. Any agent can write a thread's title, so in a ping no title or
+ *  project name starts a line of its own, like a `[Director update]` (mirrors `oneLine` in web/lib/model.ts). */
+export const oneLine = (text: string | null | undefined) => (text ?? "").replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim();
+
 export const titleOf = (row: Pick<Row, "title" | "titleFallback">) =>
-  (row.title ?? row.titleFallback ?? "Untitled").slice(0, 80);
+  Array.from(oneLine(row.title) || oneLine(row.titleFallback)).slice(0, 80).join("") || "Untitled";
 
 export const syncedStateSchema = z.object({
   threadId: z.string(),
@@ -97,9 +103,10 @@ export const LIGHT_PINGS_PER_SWEEP = 4;
 /** Refresh the full baseline every 4th sweep (~every 20 pings) as a safety net against silent harness compaction. */
 const SWEEPS_PER_BASELINE = 4;
 
+// The title is JSON-quoted, so its own quote or a last backslash never ends it early.
 const candidateLine = (c: PingCandidate) => {
-  const tags = [c.project, c.target, ...(c.pinned ? ["pinned"] : []), ...(c.failed ? ["failed"] : [])].join(", ");
-  return `- @thread:${c.id} "${c.title}" (${tags})`;
+  const tags = [oneLine(c.project) || "a project", c.target, ...(c.pinned ? ["pinned"] : []), ...(c.failed ? ["failed"] : [])].join(", ");
+  return `- @thread:${c.id} ${JSON.stringify(oneLine(c.title) || "Untitled")} (${tags})`;
 };
 
 const capSweepThreads = (entries: readonly [string, number][]): Record<string, number> =>

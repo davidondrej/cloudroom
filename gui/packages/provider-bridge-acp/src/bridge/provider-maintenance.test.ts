@@ -1,8 +1,15 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ANTIGRAVITY_ACP_MAINTENANCE,
   CURSOR_ACP_MAINTENANCE,
@@ -289,6 +296,116 @@ exit 0
           .split("\n");
         expect(modelsCalls).toHaveLength(1);
       } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // #3564: agy starts the user's MCP servers and leaves them running when it exits.
+  it.skipIf(process.platform === "win32")(
+    "ends the MCP servers agy's usage and tier probes started",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-mcp-"));
+      try {
+        const command = path.join(dir, "agy");
+        await writeFile(
+          command,
+          `#!/bin/sh
+sleep 30 >/dev/null 2>&1 & echo $! >> "${dir}/mcp.pid"
+[ "$1" = models ] && { echo gemini-x; exit 0; }
+[ "$1" = acp ] || exit 0
+read _; read _
+echo '{"jsonrpc":"2.0","id":2,"result":{"_meta":{"antigravity":{"tier":{"name":"Google AI Ultra"}}}}}'
+read _
+`,
+        );
+        await chmod(command, 0o755);
+        expect(
+          await ANTIGRAVITY_ACP_MAINTENANCE.readUsage(command),
+        ).toMatchObject({ usage: { planLabel: "Google AI Ultra" } });
+        // From `agy models` and the status line run, where agy exits on its own, and from `agy acp`.
+        const pids = (await readFile(path.join(dir, "mcp.pid"), "utf8"))
+          .trim()
+          .split("\n")
+          .map(Number);
+        expect(pids).toHaveLength(3);
+        await expect
+          .poll(() =>
+            pids.filter((pid) => {
+              try {
+                return process.kill(pid, 0);
+              } catch {
+                return false;
+              }
+            }),
+          )
+          .toEqual([]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // #3564: an MCP server agy started may keep agy's stderr open until its group ends.
+  it.skipIf(process.platform === "win32")(
+    "answers the sign-in check while an MCP server holds agy's stderr",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-stderr-"));
+      try {
+        const command = path.join(dir, "agy");
+        await writeFile(
+          command,
+          `#!/bin/sh
+sleep 30 >/dev/null & echo $! > "${dir}/mcp.pid"
+echo "Please sign in" >&2
+exit 1
+`,
+        );
+        await chmod(command, 0o755);
+        const started = Date.now();
+        await expect(
+          ANTIGRAVITY_ACP_MAINTENANCE.readAccount!(command),
+        ).resolves.toBeNull();
+        expect(Date.now() - started).toBeLessThan(5_000);
+        const pid = Number(await readFile(path.join(dir, "mcp.pid"), "utf8"));
+        await expect
+          .poll(() => {
+            try {
+              return process.kill(pid, 0);
+            } catch {
+              return false;
+            }
+          })
+          .toBe(false);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform === "linux")(
+    "reads Cursor's usage login from the OS secret store auth.json points to (#3304, #3498)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-cursor-store-"));
+      try {
+        // Cursor CLI 2026.12 on a Linux desktop: the marker in auth.json, the login in the Secret Service (fake token).
+        await mkdir(path.join(dir, "cursor"));
+        await writeFile(
+          path.join(dir, "cursor", "auth.json"),
+          '{"storedIn":"os-secret-store"}',
+        );
+        await writeFile(
+          path.join(dir, "secret-tool"),
+          '#!/bin/sh\nprintf \'[/1]\\nsecret = {"accessToken":"fake-a"}\\n\'\n',
+          { mode: 0o755 },
+        );
+        vi.stubEnv("XDG_CONFIG_HOME", dir);
+        vi.stubEnv("PATH", `${dir}:${process.env.PATH}`);
+        await expect(
+          CURSOR_ACP_MAINTENANCE.readAccount("cursor-agent"),
+        ).resolves.toEqual({ email: null });
+      } finally {
+        vi.unstubAllEnvs();
         await rm(dir, { recursive: true, force: true });
       }
     },

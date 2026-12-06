@@ -226,6 +226,10 @@ async fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         print!("{}", cloudroom::gpu::SKILL);
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("--director-scan-skill") {
+        print!("{}", cloudroom::session::director::SKILL);
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("--computer-use-skill") {
         print!("{}", cloudroom::computer_use::SKILL);
         return Ok(());

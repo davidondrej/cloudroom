@@ -31,6 +31,7 @@ import {
   type Thread,
 } from "@cloudroom/domain";
 import { extractThreadTimelineGoal } from "@cloudroom/thread-view";
+import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
 import { prepareLocalForkWorktree } from "../cloudroom/fork.js";
@@ -42,8 +43,8 @@ import {
 import { ENVIRONMENT_HOOK_TIMEOUT_MS } from "../environments/environment-hooks.js";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../environments/environment-provider-ids.js";
 import { requireWorkspaceCommandTarget } from "../environments/workspace-command-target.js";
-import { callEnvironmentWorkspaceStatusForWork } from "../environments/workspace-status.js";
 import { runLiveHostCommand } from "../hosts/live-command.js";
+import { callHostRetryableOnlineRpcForWork } from "../hosts/online-rpc.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
 import { getEnvironmentProvider } from "../plugins/plugin-environment-provider-registry.js";
 import type { DeferredFirstTurnContext } from "./deferred-first-turn-context.js";
@@ -632,14 +633,28 @@ const localHead = (path: string) =>
     throw new ApiError(409, "not_a_git_checkout", `Git could not read HEAD in ${path}: ${error.message.trim()}`);
   });
 
-/** Another computer's HEAD comes from its own host daemon; this process can't read its folders. */
-async function remoteHead(deps: AppDeps, folder: EnvironmentRow): Promise<string | null> {
-  const result = await callEnvironmentWorkspaceStatusForWork(deps, {
-    environment: folder,
-    target: requireWorkspaceCommandTarget(folder),
+/** Another computer's HEAD comes from its own host daemon; this process can't read its folders. Plain Git there, not
+ *  the Git panel's reader: a joined computer on another OS or CPU has none (#3625). */
+async function remoteHead(
+  deps: AppDeps,
+  folder: EnvironmentRow & { path: string },
+): Promise<string | null> {
+  const { checkout } = await callHostRetryableOnlineRpcForWork(deps, {
+    hostId: requireWorkspaceCommandTarget(folder).hostId,
+    timeoutMs: COMMAND_TIMEOUT_MS,
+    command: {
+      type: "host.inspect_git_source",
+      path: folder.path,
+      remoteRefresh: "background",
+    },
   });
-  const checkout = result.outcome === "available" ? result.workspaceStatus.checkout : null;
-  return checkout && "headSha" in checkout ? checkout.headSha : null;
+  if (checkout.kind === "unknown")
+    throw new ApiError(
+      409,
+      "not_a_git_checkout",
+      `Git could not read HEAD in ${folder.path}: ${checkout.reason}`,
+    );
+  return checkout.kind === "unborn" ? null : checkout.headSha;
 }
 
 function movable(

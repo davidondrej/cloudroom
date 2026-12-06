@@ -199,6 +199,65 @@ describe("room-cli provider command output", () => {
     );
   });
 
+  it("room-cli provider models says why a broken, slow, unloaded or offline agent has no models, and asks to sign in only when it is signed out (#3519)", async () => {
+    const broken = {
+      code: "failed",
+      canRestart: true,
+      detail: "mise ERROR No version is set for shim: codex",
+    };
+    let modelLoadError: Record<string, unknown> = broken;
+    const result = vi.fn(async () => ({
+      providers: [
+        {
+          id: "codex",
+          displayName: "Codex",
+          strings: { signInHint: "Run `codex` on the machine to sign in." },
+        },
+      ],
+      models: [],
+      selectedOnlyModels: [],
+      modelLoadError: { providerId: "codex", ...modelLoadError },
+    }));
+    stubServerApi({
+      "v1.system.execution-options.$get": result,
+      "v1.system.execution-options.restart.$post": result,
+    });
+    await expect(
+      runCommand(["provider", "models", "codex", "--restart"], register),
+    ).rejects.toThrow("process.exit:1");
+    expect(console.error).toHaveBeenCalledWith(
+      `Error: Model discovery still failed for codex: ${broken.detail}`,
+    );
+    modelLoadError = { code: "failed", hostUnavailable: "suspended" };
+    await expect(
+      runCommand(["provider", "models", "codex", "--restart"], register),
+    ).rejects.toThrow("process.exit:1");
+    expect(console.error).toHaveBeenCalledWith(
+      "Error: Model discovery still failed for codex: the machine is suspended. Resume it with `room-cli machine resume <machine>`, then try again",
+    );
+    for (const error of [
+      broken,
+      { code: "timeout" },
+      { code: "provider_unavailable" },
+      { code: "auth_required" },
+      { code: "failed", hostUnavailable: "disconnected" },
+      { code: "failed", hostUnavailable: "suspended" },
+    ]) {
+      modelLoadError = error;
+      await runCommand(["provider", "models", "codex"], register);
+    }
+
+    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
+      "No models available. Codex can't list models: its CLI failed to start or answer. Its error: mise ERROR No version is set for shim: codex",
+      "No models available. Codex can't list models: its CLI timed out.",
+      "No models available. Codex can't list models: its plugin failed to load.",
+      "No models available. Run `codex` on the machine to sign in.",
+      // An offline or suspended machine says how to bring it back (#3519).
+      "No models available. Codex can't list models: the machine is offline. Check that it is awake, online and running Cloudroom, then try again.",
+      "No models available. Codex can't list models: the machine is suspended. Resume it with `room-cli machine resume <machine>`, then try again.",
+    ]);
+  });
+
   it("room-cli provider models routes through an environment", async () => {
     const get = vi.fn(async () => ({
       providers: [],

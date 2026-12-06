@@ -7,8 +7,8 @@ import { DEFAULT_GOAL, formatLearnings, isAutonomous, learnedSchema, milestoneHi
 import { EMPTY_UNREAD_ACTIVITY, initLogStore, listDirectorLogs, logEntrySchema, summarizeUnreadDirectorActivity, syncAllDirectorLogs, syncDirectorThreadLogs, unreadActivitySchema, type LogMode } from "./src/logs.js";
 import { HOMES, checkModel, modelCheckSchema, pickDefaultAgent, type Listed } from "./src/models.js";
 import { focusThreads, pruneSeen } from "./src/pick.js";
-import { DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, WELCOME_ONLY, WELCOME_THEN, buildPing, roleChange, syncedStateSchema, titleOf, welcome } from "./src/prompt.js";
-import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, buildScanDigest, parseScanProposal, scanPrompt, scansMapSchema, type ScanRecord } from "./src/scan.js";
+import { DEFAULT_PING, DEFAULT_ROLE, INTRO, LEARNING_COMMANDS, WELCOME_ONLY, WELCOME_THEN, buildPing, oneLine, roleChange, syncedStateSchema, titleOf, welcome } from "./src/prompt.js";
+import { MAX_SCAN_LESSONS, MAX_STORED_SCANS, buildScanDigest, formatCompactLessons, formatScanData, parseScanProposal, scanTrigger, scansMapSchema, type ScanRecord } from "./src/scan.js";
 import { GUARDED_PROVIDERS, formatGuardPause, readBlockedProviders, usageGuardModeSchema, type UsageGuardMap } from "./src/usage-guard.js";
 
 /** The app refetches when this fires. */
@@ -130,8 +130,15 @@ const stateSchema = z.object({
   migratingFromThreadId: z.string().nullable().default(null),
   /** No new Cloud migration before this time: the last one failed. Saved, since pings outlive the in-memory cooldown. */
   migrateRetryAt: z.number().default(0),
-  /** Open scan window: allows the Director's own thread to save one draft scan card via `scan-propose`. */
-  scanPending: z.object({ scannedThreads: z.number().int().nonnegative(), at: z.number() }).nullable().default(null),
+  /** Open scan window: holds the ephemeral digest for `scan-data` and allows one draft card via `scan-propose`. */
+  scanPending: z.object({
+    scannedThreads: z.number().int().nonnegative(),
+    at: z.number(),
+    projects: z.array(z.string()).optional(),
+    digest: z.string().optional(),
+    firstOpen: z.boolean().optional(),
+    goal: z.number().int().positive().nullable().optional(),
+  }).nullable().default(null),
   /** Tracks auto-compaction checks, in-flight compactions, and failures so compaction never loops or wedges. */
   compact: compactStateSchema.nullable().default(null),
   /** True when an agent switch in settings is waiting for a busy Director turn to finish. */
@@ -490,6 +497,10 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   room.agents.contributeInstructions(({ pluginMetadata }) =>
     pluginMetadata?.role === "director" ? roleInstructions() : null,
   );
+  room.agents.configure(({ pluginMetadata }) => ({
+    tools: [],
+    skills: pluginMetadata.role === "director" ? ["director-scan"] : [],
+  }));
   // Know the account and its meter before the first Director turn.
   void learned();
 
@@ -1011,7 +1022,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   /** Human-readable label for the Director's focus (used in pings and the first-use welcome). */
   function describeFocus(projectList: readonly { id: string; name: string }[]): string {
     const ids = config.projectIds;
-    const names = ids === null ? null : projectList.filter(({ id }) => ids.includes(id)).map(({ name }) => name).join(", ") || "no projects";
+    const names = ids === null ? null : projectList.filter(({ id }) => ids.includes(id)).map(({ name }) => oneLine(name)).join(", ") || "no projects";
     if (config.pinnedOnly) return names === null ? "pinned threads" : `pinned threads in ${names}`;
     return names ?? "all projects";
   }
@@ -1355,12 +1366,18 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     const known = await learned();
     const digest = await buildScanDigest(room, { projectIds: config.projectIds, watchLoops: config.watchLoops, excludeThreadId: live?.id ?? null });
     if (digest === null) return null;
-    const prompt = scanPrompt(digest, { firstOpen, goal: known?.goal ?? null, existingLessons: known?.lessons ?? [] });
-    const pending = { scannedThreads: digest.scannedThreads, at: Date.now() };
+    const pending = {
+      scannedThreads: digest.scannedThreads,
+      at: Date.now(),
+      projects: digest.projects,
+      digest: digest.text,
+      firstOpen,
+      goal: known?.goal ?? null,
+    };
     await setState({ scanPending: pending });
-    await pushToCloud({ state: { scanPending: { ...pending, projects: digest.projects } } });
+    await pushToCloud({ state: { scanPending: pending } });
     try {
-      const threadId = await say(prompt);
+      const threadId = await say(scanTrigger(digest.scannedThreads, firstOpen));
       return { threadId, scannedThreads: digest.scannedThreads };
     } catch (error) {
       await setState({ scanPending: null });
@@ -1448,8 +1465,19 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
         savedMeter: null,
       };
       await saveScans({ ...scans, [id]: record });
-      if (pending !== null) await setState({ scanPending: null });
+      if (pending !== null) {
+        await setState({ scanPending: null });
+        void pushToCloud({ state: { scanPending: null } });
+      }
       return `::director-scan{id="${id}"}`;
+    });
+  const readScanData = () =>
+    inTurn(async () => {
+      const pending = state.scanPending;
+      if (pending === null || Date.now() - pending.at > SCAN_WINDOW_MS) {
+        throw new Error("No active scan. Start a scan first.");
+      }
+      return formatScanData(pending);
     });
   const OPEN_MIGRATE_COOLDOWN_MS = 60_000;
   let lastOpenMigrateAt = 0;
@@ -1781,7 +1809,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   room-cli director scan                       Scan recent threads and propose learnings
   room-cli director open                       Print the Director's thread ID, starting it if needed
   room-cli director new                        Archive its thread; the next ping starts a new one
-  room-cli director lessons [--json]           Show what it learned from you
+  room-cli director lessons [--compact] [--json] Show what it learned from you
   room-cli director logs [--json] [--limit N]  Show the history of what the Director did and why
   room-cli director learn approve|skip [--thread <id>]   Answer its proposal (the Director runs these for you)
   room-cli director learn correct --thread <id> --scope thread|project|general --words <your words> [--meaning <its reading>]
@@ -1799,19 +1827,22 @@ Settings:
       { name: "set", summary: "Change one setting", usage: "room-cli director set <setting> <value>" },
       { name: "ping", summary: "Ping now", usage: "room-cli director ping" },
       { name: "scan", summary: "Scan recent threads and propose learnings", usage: "room-cli director scan" },
+      { name: "scan-data", summary: "Read the active scan digest (used by the Director)", usage: "room-cli director scan-data" },
       { name: "scan-propose", summary: "Save a draft scan checklist card (used by the Director)", usage: "room-cli director scan-propose --items <json>" },
       { name: "open", summary: "Print the Director's thread ID, starting it if needed", usage: "room-cli director open" },
       { name: "new", summary: "Archive the Director's thread", usage: "room-cli director new" },
-      { name: "lessons", summary: "Show what the Director learned from you", usage: "room-cli director lessons [--json]" },
+      { name: "lessons", summary: "Show what the Director learned from you", usage: "room-cli director lessons [--compact] [--json]" },
       { name: "logs", summary: "Show what the Director did and why", usage: "room-cli director logs [--json] [--limit N]" },
       { name: "learn", summary: "Answer a proposal, save a correction, or forget a lesson", usage: "room-cli director learn approve|correct|skip|forget" },
     ],
     async run(argv, context) {
-      const [command = "status", key = "", ...rest] = argv.filter((arg) => arg !== "--json");
+      const asJson = argv.includes("--json");
+      const compact = argv.includes("--compact");
+      const [command = "status", key = "", ...rest] = argv.filter((arg) => arg !== "--json" && arg !== "--compact");
       const status = async () => {
         await ensureAgent(true);
         const { config: settings, threadId, nextAt, last, learned: known } = await view();
-        if (argv.includes("--json")) return { exitCode: 0, stdout: `${JSON.stringify({ ...settings, threadId, nextAt, last, learned: known }, null, 2)}\n` };
+        if (asJson) return { exitCode: 0, stdout: `${JSON.stringify({ ...settings, threadId, nextAt, last, learned: known }, null, 2)}\n` };
         const { agent, role, prompt, mode: _, ...plain } = settings;
         const lines = Object.entries({ ...plain, threads: plain.maxThreads, provider: agent.providerId, model: agent.model, effort: agent.reasoningLevel, tier: agent.serviceTier ?? "default", pinned: plain.pinnedOnly, projects: plain.projectIds?.join(",") ?? "all", loops: plain.watchLoops, compact: plain.autoCompact ? `${plain.autoCompactPercent}%` : "off", guard: plain.usageGuard }).filter(([name]) => name !== "maxThreads" && name !== "pinnedOnly" && name !== "projectIds" && name !== "watchLoops" && name !== "autoCompact" && name !== "autoCompactPercent" && name !== "usageGuard");
         const actingAlone = isAutonomous(settings, known);
@@ -1822,8 +1853,9 @@ Settings:
       if (command === "status") return status();
       if (command === "lessons") {
         const known = await learned();
-        if (argv.includes("--json")) return { exitCode: 0, stdout: `${JSON.stringify(known, null, 2)}\n` };
+        if (asJson) return { exitCode: 0, stdout: `${JSON.stringify(known, null, 2)}\n` };
         if (known === null) return { exitCode: 0, stdout: config.learning ? "Sign in to Cloudroom to teach the Director.\n" : "Learning is off.\n" };
+        if (compact) return { exitCode: 0, stdout: `${formatCompactLessons(known.lessons)}\n` };
         const lines = known.lessons.map((lesson) => `${lesson.id}  ${lesson.disabled ? "[off] " : ""}${lesson.scope}${lesson.target ? ` ${lesson.target}` : ""}  "${lesson.words}"`);
         return { exitCode: 0, stdout: `${formatLearnings(config, known)}\n${lines.join("\n") || "No lessons yet."}\n` };
       }
@@ -1847,6 +1879,13 @@ Settings:
         // Another agent's thread never teaches the Director: only its own thread, or the user in a terminal.
         if (context.threadId && !isDirectorThread(context.threadId)) return { exitCode: 1, stderr: "Only the Director's own thread can teach it.\n" };
         return learn(key, rest, Boolean(context.threadId)).then((stdout) => ({ exitCode: 0, stdout: `${stdout}\n` }), (error: unknown) => ({ exitCode: 1, stderr: `${message(error)}\n` }));
+      }
+      if (command === "scan-data") {
+        if (context.threadId && !isDirectorThread(context.threadId)) return { exitCode: 1, stderr: "Only the Director's own thread can read scan data.\n" };
+        return readScanData().then(
+          (stdout) => ({ exitCode: 0, stdout: `${stdout}\n` }),
+          (error: unknown) => ({ exitCode: 1, stderr: `${message(error)}\n` }),
+        );
       }
       if (command === "scan-propose") {
         if (context.threadId && !isDirectorThread(context.threadId)) return { exitCode: 1, stderr: "Only the Director's own thread can propose scan learnings.\n" };

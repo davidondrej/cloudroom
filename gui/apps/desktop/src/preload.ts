@@ -86,6 +86,9 @@ import {
   ROOM_DESKTOP_APP_COMMAND_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL,
+  ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
   ROOM_DESKTOP_TOP_RIGHT_DRAG_CHANNEL,
@@ -209,6 +212,7 @@ const browserSnapshotListeners = new Set<RoomDesktopBrowserSnapshotHandler>();
 const browserFindResultListeners = new Set<RoomDesktopBrowserFindResultHandler>();
 const closeWindowRequestListeners =
   new Set<RoomDesktopCloseWindowRequestHandler>();
+const autoReloadCheckListeners = new Set<() => boolean>();
 const openNewTabListeners = new Set<RoomDesktopOpenNewTabHandler>();
 const addImageToChatListeners = new Set<(imageUrl: string) => void>();
 const openLinkListeners = new Set<RoomDesktopOpenLinkHandler>();
@@ -462,6 +466,12 @@ const roomDesktopApi: RoomDesktopApi = {
   onCloseWindowRequest(listener): RoomDesktopInfoUnsubscribe {
     return addListener(closeWindowRequestListeners, listener);
   },
+  onAutoReloadCheck(listener): RoomDesktopInfoUnsubscribe {
+    return addListener(autoReloadCheckListeners, listener);
+  },
+  reportRendererFreezes(freezeCount: number): void {
+    ipcRenderer.send(ROOM_DESKTOP_REPORT_FREEZES_CHANNEL, freezeCount);
+  },
   openExternalUrl(url: string): void {
     ipcRenderer.send(ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL, url);
   },
@@ -530,6 +540,18 @@ ipcRenderer.on(ROOM_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL, () => {
     handled = listener() || handled;
   }
   ipcRenderer.send(ROOM_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL, handled);
+});
+
+ipcRenderer.on(ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL, () => {
+  let allowed = autoReloadCheckListeners.size > 0;
+  for (const listener of autoReloadCheckListeners) {
+    try {
+      if (!listener()) allowed = false;
+    } catch {
+      allowed = false;
+    }
+  }
+  ipcRenderer.send(ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL, allowed);
 });
 
 forwardParsed(

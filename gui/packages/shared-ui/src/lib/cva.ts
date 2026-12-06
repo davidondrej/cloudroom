@@ -197,7 +197,7 @@
  *
  *    END OF TERMS AND CONDITIONS
  */
-import { clsx, type ClassValue as ClsxClassValue } from "clsx";
+import { clsx, type ClassValue as ClsxClassValue } from "./clsx";
 
 export type ClassPropKey = "class" | "className";
 export type ClassValue = ClsxClassValue;

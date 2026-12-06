@@ -1,6 +1,6 @@
 import type { ServerAccessStatus } from "@cloudroom/server-contract";
 import { isLocalOnlyUrl } from "@/lib/loopback-hostname";
-import { useEffect, useState, type ReactNode } from "react";
+import { useState } from "react";
 import { Link } from "react-router";
 import { Button } from "@cloudroom/shared-ui/button";
 import { getPluginConfigurationRoutePath } from "@/lib/route-paths";
@@ -11,11 +11,7 @@ import { OptionPicker } from "@/components/pickers/OptionPicker";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import {
-  SETTINGS_CARD_CLASS,
-  SETTINGS_CARD_ROW_CLASS,
-  SettingsWithControl,
-} from "@/components/ui/settings-section";
+import { SettingsWithControl } from "@/components/ui/settings-section";
 import { machineServerAccessBlockedReason } from "@/components/machines/machine-server-access";
 
 function parseUrl(value: string): URL | null {
@@ -24,6 +20,22 @@ function parseUrl(value: string): URL | null {
   } catch {
     return null;
   }
+}
+
+function validateDirectUrl(url: string): string | null {
+  const parsed = parseUrl(url);
+  if (
+    parsed === null ||
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.username ||
+    parsed.password
+  ) {
+    return "Enter a valid HTTP or HTTPS URL without credentials";
+  }
+  if (isLocalOnlyUrl(url)) {
+    return "Other machines cannot reach localhost. Use a domain or shared-network address.";
+  }
+  return null;
 }
 
 export interface MachineAccessState {
@@ -47,20 +59,28 @@ function useMachineAccess(): MachineAccessState {
   const settings = config.data?.generalSettings;
   const access = config.data?.serverAccess;
   const value = settings?.machineServerUrl ?? "";
+  const savedProviderId = access?.defaultProviderId ?? "direct";
   const [draft, setDraft] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const disabled = !settings || update.isPending;
-  const savedProviderId = access?.defaultProviderId ?? "direct";
-  const [selectedProviderId, setSelectedProviderId] = useState<string | null>(
-    null,
-  );
-  useEffect(() => {
-    if (selectedProviderId === savedProviderId) setSelectedProviderId(null);
-  }, [savedProviderId, selectedProviderId]);
-  const selected = selectedProviderId ?? savedProviderId;
+  const [committingUrl, setCommittingUrl] = useState(false);
+  const [optimistic, setOptimistic] = useState<{
+    token: symbol;
+    providerId: string;
+    fromProviderId: string;
+  } | null>(null);
+
+  const saving = update.isPending || committingUrl;
+  const disabled = !settings || saving;
+  const selected =
+    optimistic !== null && optimistic.fromProviderId === savedProviderId
+      ? optimistic.providerId
+      : savedProviderId;
   const effective = access?.providers.find(
     (provider) => provider.id === selected,
   );
+  const clearOptimistic = (token: symbol) =>
+    setOptimistic((current) => (current?.token === token ? null : current));
+
   return {
     access,
     disabled,
@@ -68,7 +88,7 @@ function useMachineAccess(): MachineAccessState {
     error,
     effective,
     configurationMessage: machineServerAccessBlockedReason(access, selected),
-    saving: update.isPending,
+    saving,
     selected,
     value,
     editDraft: (next: string) => {
@@ -76,39 +96,49 @@ function useMachineAccess(): MachineAccessState {
       setError(null);
     },
     selectProvider: (providerId: string) => {
-      if (!settings || providerId === selected) return;
-      setSelectedProviderId(providerId);
+      if (!settings || saving || providerId === selected) return;
+      const token = Symbol();
+      setOptimistic({
+        token,
+        providerId,
+        fromProviderId: savedProviderId,
+      });
       update.mutate(
         { ...settings, defaultMachineAccess: providerId },
-        { onError: () => setSelectedProviderId(null) },
+        {
+          onSuccess: () => {
+            void config.refetch({ cancelRefetch: false }).then(
+              (result) => {
+                // Keep the optimistic choice if the reload failed, so the picker does not snap back.
+                if (!result.isError) clearOptimistic(token);
+              },
+              () => undefined,
+            );
+          },
+          onError: () => clearOptimistic(token),
+        },
       );
     },
     commitUrl: async () => {
-      if (!settings || draft === null) return;
+      if (!settings || draft === null || saving) return;
       const url = draft.trim();
-      if (url) {
-        const parsed = parseUrl(url);
-        if (
-          parsed === null ||
-          !["http:", "https:"].includes(parsed.protocol) ||
-          parsed.username ||
-          parsed.password
-        ) {
-          setError("Enter a valid HTTP or HTTPS URL without credentials");
-          return;
-        }
-        if (isLocalOnlyUrl(url)) {
-          setError(
-            "Other machines cannot reach localhost. Use a domain or shared-network address.",
-          );
-          return;
-        }
+      if (url === value) {
+        setDraft(null);
+        setError(null);
+        return;
       }
+      const validationError = url ? validateDirectUrl(url) : null;
+      if (validationError !== null) {
+        setError(validationError);
+        return;
+      }
+      const nextSettings = {
+        ...settings,
+        machineServerUrl: url || null,
+      };
+      setCommittingUrl(true);
       try {
-        await update.mutateAsync({
-          ...settings,
-          machineServerUrl: url || null,
-        });
+        await update.mutateAsync(nextSettings);
       } catch (saveError) {
         setError(
           getMutationErrorMessage({
@@ -116,48 +146,19 @@ function useMachineAccess(): MachineAccessState {
             fallbackMessage: "Couldn't save the address.",
           }),
         );
+        setCommittingUrl(false);
         return;
       }
-      setDraft(null);
       setError(null);
+      try {
+        await config.refetch({ cancelRefetch: false });
+      } catch {
+        // Mutation succeeded; system config will sync on the next query update.
+      }
+      setDraft(null);
+      setCommittingUrl(false);
     },
   };
-}
-
-export function MachineAccessSettings({ children }: { children?: ReactNode }) {
-  const machineAccess = useMachineAccess();
-  return (
-    <MachineAccessSettingsContent machineAccess={machineAccess}>
-      {children}
-    </MachineAccessSettingsContent>
-  );
-}
-
-// "Connection method" card; extra rows (Advanced settings) go in children.
-export function MachineAccessSettingsContent({
-  machineAccess,
-  children,
-}: {
-  machineAccess: MachineAccessState;
-  children?: ReactNode;
-}) {
-  return (
-    <div className={SETTINGS_CARD_CLASS}>
-      <div className={SETTINGS_CARD_ROW_CLASS}>
-        <div className="min-w-0 flex-1">
-          <p className="text-foreground">Connection method</p>
-          <p className="text-xs text-subtle-foreground/75">
-            How new machines reach this Cloudroom server.
-          </p>
-        </div>
-        <MachineAccessMethodPicker machineAccess={machineAccess} />
-      </div>
-      <div className="space-y-3 px-4 py-3">
-        <MachineAccessDetails machineAccess={machineAccess} />
-      </div>
-      {children}
-    </div>
-  );
 }
 
 export function MachineAccessControls({
@@ -181,53 +182,6 @@ export function MachineAccessControlsContent({
   machineAccess: MachineAccessState;
   onNavigate?: () => void;
 }) {
-  return (
-    <div className="space-y-3">
-      <div className="flex items-center justify-between gap-3">
-        <span className="text-sm font-normal text-foreground">
-          Connection method
-        </span>
-        <MachineAccessMethodPicker machineAccess={machineAccess} />
-      </div>
-      <MachineAccessDetails
-        machineAccess={machineAccess}
-        onNavigate={onNavigate}
-      />
-    </div>
-  );
-}
-
-function MachineAccessMethodPicker({
-  machineAccess,
-}: {
-  machineAccess: MachineAccessState;
-}) {
-  const { access, disabled, selected } = machineAccess;
-  return (
-    <OptionPicker
-      modal={false}
-      label="Connection method"
-      value={selected}
-      disabled={disabled}
-      showChevronWhenDisabled
-      align="end"
-      options={(access?.providers ?? []).map((provider) => ({
-        value: provider.id,
-        label: provider.displayName,
-        description: provider.description,
-      }))}
-      onChange={machineAccess.selectProvider}
-    />
-  );
-}
-
-function MachineAccessDetails({
-  machineAccess,
-  onNavigate,
-}: {
-  machineAccess: MachineAccessState;
-  onNavigate?: () => void;
-}) {
   const {
     access,
     configurationMessage,
@@ -240,9 +194,81 @@ function MachineAccessDetails({
     value,
   } = machineAccess;
   const ready = configurationMessage === null;
+  const displayed = draft ?? value;
+
   return (
-    <>
-      {selected !== "direct" && effective !== undefined && (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-sm font-normal text-foreground">
+          Connection method
+        </span>
+        <OptionPicker
+          modal={false}
+          label="Connection method"
+          value={selected}
+          disabled={disabled}
+          showChevronWhenDisabled
+          align="end"
+          options={(access?.providers ?? []).map((provider) => ({
+            value: provider.id,
+            label: provider.displayName,
+            description: provider.description,
+          }))}
+          onChange={machineAccess.selectProvider}
+        />
+      </div>
+      {selected === "direct" ? (
+        <SettingsWithControl
+          label="Server address"
+          description={
+            error !== null ? (
+              <span role="alert" className="text-destructive-text">
+                {error}
+              </span>
+            ) : parseUrl(displayed.trim())?.protocol === "http:" ? (
+              <span className="text-warning-text">
+                Plain HTTP sends machine keys unencrypted, so adding machines
+                fails unless this server sets ROOM_ALLOW_INSECURE_SERVER_URL=1.
+                Use an https:// address.
+              </span>
+            ) : (
+              "Use your own domain or an address on a shared network. Every machine you add must be able to reach this address; localhost won’t work."
+            )
+          }
+          controlPlacement="below"
+        >
+          <div className="flex max-w-xl flex-wrap items-center gap-2">
+            <Input
+              className="min-w-0 flex-1 basis-48"
+              aria-label="Server address"
+              aria-invalid={error !== null}
+              value={displayed}
+              placeholder={
+                access?.effectiveUrl ?? "https://cloudroom.example.com"
+              }
+              disabled={disabled}
+              onChange={(event) => machineAccess.editDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  void machineAccess.commitUrl();
+                }
+              }}
+            />
+            <Button
+              variant="outline"
+              className={COARSE_POINTER_INPUT_HEIGHT_CLASS}
+              disabled={disabled || draft === null || draft.trim() === value}
+              onClick={() => void machineAccess.commitUrl()}
+            >
+              {saving ? "Saving…" : "Save"}
+            </Button>
+          </div>
+        </SettingsWithControl>
+      ) : effective === undefined ? (
+        <p className="text-xs text-subtle-foreground">
+          This connection method is not installed.
+        </p>
+      ) : (
         <div className="@container">
           <div className="flex flex-col gap-4 @lg:flex-row @lg:items-center @lg:justify-between @lg:gap-3">
             <div className="min-w-0 space-y-1 @lg:flex-1">
@@ -288,55 +314,6 @@ function MachineAccessDetails({
           </div>
         </div>
       )}
-      {selected !== "direct" && effective === undefined && (
-        <p className="text-xs text-subtle-foreground">
-          This connection method is not installed.
-        </p>
-      )}
-      {selected === "direct" && (
-        <SettingsWithControl
-          label="Server address"
-          description={
-            error !== null ? (
-              <span role="alert" className="text-destructive-text">
-                {error}
-              </span>
-            ) : parseUrl((draft ?? value).trim())?.protocol === "http:" ? (
-              <span className="text-warning-text">
-                Plain HTTP sends machine keys unencrypted, so adding machines
-                fails unless this server sets ROOM_ALLOW_INSECURE_SERVER_URL=1.
-                Use an https:// address.
-              </span>
-            ) : (
-              "Use your own domain or an address on a shared network. Every machine you add must be able to reach this address; localhost won’t work."
-            )
-          }
-          controlPlacement="below"
-        >
-          <div className="flex max-w-xl flex-wrap items-center gap-2">
-            <Input
-              className="min-w-0 flex-1 basis-48"
-              aria-label="Server address"
-              aria-invalid={error !== null}
-              value={draft ?? value}
-              placeholder={access?.effectiveUrl ?? "https://cloudroom.example.com"}
-              disabled={disabled}
-              onChange={(event) => machineAccess.editDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") void machineAccess.commitUrl();
-              }}
-            />
-            <Button
-              variant="outline"
-              className={COARSE_POINTER_INPUT_HEIGHT_CLASS}
-              disabled={disabled || draft === null || draft.trim() === value}
-              onClick={() => void machineAccess.commitUrl()}
-            >
-              {saving ? "Saving…" : "Save"}
-            </Button>
-          </div>
-        </SettingsWithControl>
-      )}
-    </>
+    </div>
   );
 }

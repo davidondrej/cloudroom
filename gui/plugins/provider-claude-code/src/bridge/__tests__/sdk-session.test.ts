@@ -48,7 +48,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SdkSession, type SdkSessionOptions } from "../sdk-session.js";
-import { readProjectInstructions } from "../session-options.js";
+import {
+  privateDataReadDenyRules,
+  readProjectInstructions,
+} from "../session-options.js";
 
 const defaultOptions: SdkSessionOptions = {
   cwd: "/tmp/test",
@@ -522,6 +525,51 @@ describe("SdkSession", () => {
         ).not.toContain(relaySecret);
         rmSync(join(root, "CLAUDE.local.md"));
 
+        // 3b. config.json, env.json, and Antigravity OAuth tokens are denied in
+        //     Read rules and project instructions (#3722).
+        const connectSecret = "SECRET_CONNECT_MACHINE_HEADER";
+        const apiKeySecret = "SECRET_ENV_API_KEY";
+        const agyTokenSecret = "SECRET_AGY_REFRESH_TOKEN";
+        const agyTokenPath = join(
+          dataDir,
+          "plugins",
+          "accounts",
+          "antigravity",
+          "acct-1",
+          ".gemini",
+          "antigravity-cli",
+          "antigravity-oauth-token",
+        );
+        mkdirSync(join(dataDir, "plugins", "accounts", "antigravity", "acct-1", ".gemini", "antigravity-cli"), {
+          recursive: true,
+        });
+        writeFileSync(join(dataDir, "config.json"), connectSecret);
+        writeFileSync(join(dataDir, "env.json"), apiKeySecret);
+        writeFileSync(agyTokenPath, agyTokenSecret);
+
+        const denyRules = privateDataReadDenyRules({ ROOM_DATA_DIR: dataDir });
+        expect(denyRules).toEqual(
+          expect.arrayContaining([
+            `Read(/${join(dataDir, "config.json")})`,
+            `Read(/${join(dataDir, "env.json")})`,
+            `Read(/${join(dataDir, "plugins", "accounts", "antigravity")})`,
+            `Read(/${join(dataDir, "plugins", "accounts", "antigravity-local-backup.json")})`,
+            `Read(/${join(dataDir, "plugins", "accounts", "antigravity-mac-cloud")})`,
+          ]),
+        );
+
+        for (const [target, secret] of [
+          [join(dataDir, "config.json"), connectSecret],
+          [join(dataDir, "env.json"), apiKeySecret],
+          [agyTokenPath, agyTokenSecret],
+        ] as const) {
+          symlinkSync(target, join(root, "CLAUDE.local.md"));
+          expect(
+            readProjectInstructions(root, { ROOM_DATA_DIR: dataDir, HOME: root }),
+          ).not.toContain(secret);
+          rmSync(join(root, "CLAUDE.local.md"));
+        }
+
         // 4. Legitimate intra-folder symlinks and symlinked workspace roots still work.
         const realRepo = join(root, "real-repo");
         const linkedWorkspace = join(root, "linked-workspace");
@@ -732,6 +780,56 @@ describe("SdkSession", () => {
       await failWith({ errorClass: "process_exited_nonzero", exitCode: 1 }),
     ).not.toContain("process limit");
     readLimitsMock.mockReset();
+  });
+
+  it("leads with a SIGTERM this session didn't send (#3071)", async () => {
+    const endWith = async (
+      tags: Record<string, unknown>,
+      stopFirst = false,
+    ) => {
+      let fail = (_error: Error): void => {};
+      mockQueryInstance[Symbol.asyncIterator].mockReturnValue({
+        next: vi.fn(
+          () =>
+            new Promise<IteratorResult<SDKMessage>>((_, reject) => {
+              fail = reject;
+            }),
+        ),
+        return: vi.fn().mockResolvedValue({ value: undefined, done: true }),
+      });
+      const onDone = vi.fn();
+      const session = new SdkSession(defaultOptions, vi.fn(), onDone);
+      session.start();
+      await waitForAsyncWork();
+      if (stopFirst) void session.stop();
+      // The SDK's error carries Claude's stderr, up to 2048 characters.
+      const stderr = "Warning: a long line Claude printed. ".repeat(60);
+      fail(
+        Object.assign(
+          new Error(`Claude Code process ended. stderr: ${stderr}`),
+          tags,
+        ),
+      );
+      await waitForAsyncWork();
+      return String(onDone.mock.calls[0]?.[0]);
+    };
+    const note = "SIGTERM signal that this thread didn't send";
+    const exit = (exitCode: number) => ({
+      errorClass: "process_exited_nonzero",
+      exitCode,
+    });
+    // A parent's notice for several children keeps the first 300 characters.
+    expect((await endWith(exit(143))).slice(0, 300)).toContain(
+      "Send a message to continue.",
+    );
+    expect(
+      await endWith({
+        errorClass: "process_killed_by_signal",
+        signal: "SIGTERM",
+      }),
+    ).toContain(note);
+    expect(await endWith(exit(143), true)).not.toContain(note);
+    expect(await endWith(exit(1))).not.toContain(note);
   });
 
   it("forwards sandbox and hooks to the SDK when configured", () => {

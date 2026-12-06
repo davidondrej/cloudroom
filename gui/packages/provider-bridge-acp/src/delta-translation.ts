@@ -211,17 +211,31 @@ interface AcpOpenToolCall {
   delegation?: AcpDelegationReport;
 }
 
-const BACKGROUND_COMMAND_PRESENTATION = {
-  label: {
-    pending: "Running background command",
-    completed: "Background command finished",
-  },
-  icon: { glyph: "Terminal" },
-  title: "background command",
-};
+function backgroundCommandDescription(open: AcpOpenToolCall): string {
+  const raw =
+    open.event.rawInput && typeof open.event.rawInput === "object"
+      ? (open.event.rawInput as Record<string, unknown>)
+      : null;
+  for (const candidate of [
+    raw?.["toolSummary"],
+    raw?.["Description"],
+    raw?.["description"],
+    open.event.title,
+    raw?.["CommandLine"],
+  ]) {
+    if (typeof candidate !== "string") continue;
+    const line = candidate
+      .split(/\r?\n/)
+      .map((part) => part.trim())
+      .find((part) => part.length > 0);
+    if (line) return line.slice(0, 120);
+  }
+  return "background command";
+}
 
 function backgroundCommandDelta(
   toolCallId: string,
+  description: string,
   taskStatus: "running" | "completed" | "failed" | "stopped",
   open: boolean,
 ): ThreadDelta {
@@ -230,14 +244,22 @@ function backgroundCommandDelta(
     type: "backgroundTask" as const,
     familyId: toolCallId,
     taskType: LOCAL_BASH_TASK_TYPE,
-    description: "background command",
+    description,
     status: backgroundTaskItemStatus(taskStatus),
     taskStatus,
     skipTranscript: false,
   };
+  const presentation = {
+    label: {
+      pending: "Running background command",
+      completed: "Background command finished",
+    },
+    icon: { glyph: "Terminal" },
+    title: description,
+  };
   return open
-    ? { kind: "item.open", key, item, presentation: BACKGROUND_COMMAND_PRESENTATION }
-    : { kind: "item.close", key, status: item.status, item, presentation: BACKGROUND_COMMAND_PRESENTATION };
+    ? { kind: "item.open", key, item, presentation }
+    : { kind: "item.close", key, status: item.status, item, presentation };
 }
 
 export function createAcpDeltaTranslator(
@@ -246,7 +268,10 @@ export function createAcpDeltaTranslator(
   const dialect = options.dialect ?? GENERIC_ACP_DIALECT;
   const pathOptions = { cwd: options.cwd };
   const mergedToolCalls = new Map<string, AcpOpenToolCall>();
-  const backgroundCommands = new Map<string, string>();
+  const backgroundCommands = new Map<
+    string,
+    { toolCallId: string; description: string }
+  >();
 
   let injectedToolsByName = new Map<string, AcpInjectedTool>();
   const injectedToolBindings = new Map<string, AcpInjectedTool>();
@@ -824,12 +849,19 @@ export function createAcpDeltaTranslator(
         }
         const event = withDialectIdentity(parsed.data);
         const key = callKey(context, event.toolCallId);
-        const backgroundId = backgroundCommands.get(key);
-        if (backgroundId !== undefined) {
+        const background = backgroundCommands.get(key);
+        if (background !== undefined) {
           if (!isTerminalAcpStatus(event.status)) return [];
           backgroundCommands.delete(key);
           const taskStatus = event.status === "completed" ? "completed" : event.status === "cancelled" ? "stopped" : "failed";
-          return [backgroundCommandDelta(backgroundId, taskStatus, false)];
+          return [
+            backgroundCommandDelta(
+              background.toolCallId,
+              background.description,
+              taskStatus,
+              false,
+            ),
+          ];
         }
         const open = mergedToolCalls.get(key);
         const merged = withClientFileWrites(
@@ -972,10 +1004,17 @@ export function createAcpDeltaTranslator(
   ): ThreadDelta[] {
     const prefix = `${threadId ?? ""} `;
     const deltas: ThreadDelta[] = [];
-    for (const [key, toolCallId] of [...backgroundCommands.entries()]) {
+    for (const [key, background] of [...backgroundCommands.entries()]) {
       if (!key.startsWith(prefix)) continue;
       backgroundCommands.delete(key);
-      deltas.push(backgroundCommandDelta(toolCallId, taskStatus, false));
+      deltas.push(
+        backgroundCommandDelta(
+          background.toolCallId,
+          background.description,
+          taskStatus,
+          false,
+        ),
+      );
     }
     return deltas;
   }
@@ -994,8 +1033,14 @@ export function createAcpDeltaTranslator(
         const raw = open.event.rawInput && typeof open.event.rawInput === "object" ? (open.event.rawInput as Record<string, unknown>) : null;
         const isCmd = open.openedType === "command" || open.event.kind === "execute" || typeof raw?.["CommandLine"] === "string";
         if (!isCmd || raw?.["IsDaemon"] === true || backgroundCommands.has(key)) continue;
-        backgroundCommands.set(key, open.event.toolCallId);
-        backgroundOpens.push(backgroundCommandDelta(open.event.toolCallId, "running", true));
+        const description = backgroundCommandDescription(open);
+        backgroundCommands.set(key, {
+          toolCallId: open.event.toolCallId,
+          description,
+        });
+        backgroundOpens.push(
+          backgroundCommandDelta(open.event.toolCallId, description, "running", true),
+        );
       }
     }
     return [

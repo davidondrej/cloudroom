@@ -103,6 +103,43 @@ function setupEventRoute(args: SeedEventRouteArgs = {}) {
 }
 
 describe("internal event append ownership", () => {
+  it("keeps server operations out of daemon batches and accepts the next event", async () => {
+    const { harness, session, thread } = await setupEventRoute();
+    try {
+      const base = { threadId: thread.id, scope: threadScope() };
+      const response = await postEventBatch({
+        harness,
+        sessionId: session.id,
+        events: [
+          {
+            threadId: thread.id,
+            event: {
+              ...base,
+              type: "system/operation",
+              operation: "fixture",
+              operationId: "test-operation",
+              status: "completed",
+              message: "Fixture operation",
+            },
+          },
+          {
+            threadId: thread.id,
+            event: { ...base, type: "system/error", message: "Daemon diagnostic" },
+          },
+        ],
+      });
+      expect(response.status).toBe(200);
+      await expect(readJson(response)).resolves.toMatchObject({
+        acceptedEvents: [{ eventIndex: 1, sequence: 1, threadId: thread.id }],
+      });
+      expect(
+        listEvents(harness.db, { threadId: thread.id }).map((row) => row.type),
+      ).toEqual(["system/error"]);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
   it("keeps late provisioning output terminal after setup has failed", async () => {
     const { environment, harness, session, thread } = await setupEventRoute();
     try {

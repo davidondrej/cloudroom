@@ -17,7 +17,7 @@ import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
 import { useSidebarNavigationThreadSelection } from "@/hooks/queries/sidebar-navigation-query";
 import { warmDirectorThreadAtom } from "@/lib/split-layout/atoms";
 import { isDocumentVisible } from "@/lib/document-visibility";
-import { useSlowRenderSpan } from "@/lib/perf";
+import { useSidebarScrollJankMonitor, useSlowRenderSpan } from "@/lib/perf";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { setSidebarCards } from "@cloudroom/shared-ui/lib/sidebar-cards";
@@ -83,13 +83,28 @@ import {
   sidebarProjectRevealRequestAtom,
   sidebarProjectRevealStateAtom,
 } from "./sidebarCollapsedAtoms";
-import { closeSidebarPurposeCardAtom } from "@/components/thread/ThreadPurposeHoverCard";
+import {
+  closeSidebarPurposeCardAtom,
+  SidebarPurposeHoverCardHost,
+} from "@/components/thread/ThreadPurposeHoverCard";
 
 const NEW_THREAD_PANE_CONTENT = { kind: "new-thread" } as const;
 const SHORTCUT_PRELOAD_DELAY_MS = 400;
 const SHORTCUT_PRELOAD_CONCURRENCY = 2;
 const DIRECTOR_HOVER_PREFETCH_DELAY_MS = 60;
 const DIRECTOR_HOVER_WAKE_DELAY_MS = 200;
+
+const selectSidebarRevision = (threads: ThreadListEntry[]) => {
+  let pinned = 0;
+  const topPinned: string[] = [];
+  for (const thread of threads) {
+    if (thread.pinnedAt !== null) {
+      pinned += 1;
+      if (topPinned.length < 9) topPinned.push(`${thread.id}@${thread.pinnedAt}`);
+    }
+  }
+  return `${threads.length}:${pinned}:${topPinned.join(",")}:${threads[0]?.id ?? ""}:${threads.at(-1)?.id ?? ""}`;
+};
 
 const selectPrimaryDirectorThread = (threads: ThreadListEntry[]) =>
   threads.reduce<ThreadListEntry | null>(
@@ -107,6 +122,7 @@ function useDirectorThreadWarmup(
   sidebarRef: RefObject<HTMLElement | null>,
   activeThreadId: string | undefined,
   disabled: boolean,
+  hasThreadListReplacement: boolean,
 ): void {
   const queryClient = useQueryClient();
   const setWarmDirectorThread = useSetAtom(warmDirectorThreadAtom);
@@ -115,25 +131,36 @@ function useDirectorThreadWarmup(
   useEffect(() => {
     const root = sidebarRef.current;
     if (!root || disabled) return;
+    let observedTarget: Element | null = null;
+    const observeTopSlotOrRoot = (observer: MutationObserver) => {
+      const target =
+        root.querySelector<HTMLElement>("[data-sidebar-top-slot]") ?? root;
+      if (target === observedTarget && observedTarget.isConnected) return;
+      observer.disconnect();
+      observedTarget = target;
+      observer.observe(target, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-director-thread-id"],
+      });
+    };
     const sync = () => {
+      observeTopSlotOrRoot(observer);
+      const scope = observedTarget ?? root;
       const id =
-        root.querySelector<HTMLElement>("[data-director-thread-id]")?.dataset
+        scope.querySelector<HTMLElement>("[data-director-thread-id]")?.dataset
           .directorThreadId ?? null;
       setRowDirectorId((prev) => (prev === id ? prev : id));
     };
-    const raf = window.requestAnimationFrame(sync);
     const observer = new MutationObserver(sync);
-    observer.observe(root, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["data-director-thread-id"],
-    });
+    observeTopSlotOrRoot(observer);
+    const raf = window.requestAnimationFrame(sync);
     return () => {
       window.cancelAnimationFrame(raf);
       observer.disconnect();
     };
-  }, [disabled, sidebarRef]);
+  }, [disabled, hasThreadListReplacement, sidebarRef]);
 
   const selectDirector = useCallback(
     (threads: ThreadListEntry[]) =>
@@ -333,16 +360,14 @@ function useShortcutTargetPreload(
   sidebarRef: RefObject<HTMLElement | null>,
   activeProjectId: string | undefined,
   activeThreadId: string | undefined,
+  sidebarRevision: string | undefined,
   disabled: boolean,
 ): void {
   const queryClient = useQueryClient();
   const preloadedIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (disabled) return;
-    const root = sidebarRef.current;
-    if (!root) return;
+    if (disabled || !sidebarRef.current) return;
     let cancelled = false;
-    let timerId: number | null = null;
     let idleId: number | null = null;
 
     const runPreload = () => {
@@ -368,38 +393,32 @@ function useShortcutTargetPreload(
       }
     };
 
-    const schedule = () => {
-      if (cancelled) return;
-      if (timerId !== null) window.clearTimeout(timerId);
-      if (idleId !== null && typeof window.cancelIdleCallback === "function") {
-        window.cancelIdleCallback(idleId);
-        idleId = null;
-      }
-      timerId = window.setTimeout(() => {
-        timerId = null;
-        if (typeof window.requestIdleCallback === "function") {
-          idleId = window.requestIdleCallback(() => {
-            idleId = null;
-            runPreload();
-          });
-        } else {
+    const timerId = window.setTimeout(() => {
+      if (typeof window.requestIdleCallback === "function") {
+        idleId = window.requestIdleCallback(() => {
+          idleId = null;
           runPreload();
-        }
-      }, SHORTCUT_PRELOAD_DELAY_MS);
-    };
+        });
+      } else {
+        runPreload();
+      }
+    }, SHORTCUT_PRELOAD_DELAY_MS);
 
-    const observer = new MutationObserver(schedule);
-    observer.observe(root, { childList: true, subtree: true });
-    schedule();
     return () => {
       cancelled = true;
-      observer.disconnect();
-      if (timerId !== null) window.clearTimeout(timerId);
+      window.clearTimeout(timerId);
       if (idleId !== null && typeof window.cancelIdleCallback === "function") {
         window.cancelIdleCallback(idleId);
       }
     };
-  }, [activeProjectId, activeThreadId, disabled, queryClient, sidebarRef]);
+  }, [
+    activeProjectId,
+    activeThreadId,
+    disabled,
+    queryClient,
+    sidebarRef,
+    sidebarRevision,
+  ]);
 }
 
 interface AppSidebarProps {
@@ -441,16 +460,26 @@ export function AppSidebar({
     ReadonlyMap<string, SidebarThreadShortcutPresentation>
   >(EMPTY_SIDEBAR_THREAD_SHORTCUT_KEYS);
   const sidebarRef = useRef<HTMLDivElement | null>(null);
-  useSidebarPreload(sidebarRef);
+  const { data: sidebarRevision } = useSidebarNavigationThreadSelection(
+    selectSidebarRevision,
+  );
+  useSidebarPreload(sidebarRef, sidebarRevision);
   const preloadDisabled =
     mobileHosted?.hidden === true || isCompactViewport || isPointerCoarse;
+  useSidebarScrollJankMonitor(sidebarRef, mobileHosted?.hidden === true);
   useShortcutTargetPreload(
     sidebarRef,
     activeProjectId,
     activeThreadId,
+    sidebarRevision,
     preloadDisabled,
   );
-  useDirectorThreadWarmup(sidebarRef, activeThreadId, preloadDisabled);
+  useDirectorThreadWarmup(
+    sidebarRef,
+    activeThreadId,
+    preloadDisabled,
+    threadListReplacement !== null,
+  );
   const threadShortcutTargetsRef = useRef<
     readonly SidebarThreadShortcutTarget[]
   >([]);
@@ -714,6 +743,7 @@ export function AppSidebar({
           onNavigate={closeOnMobile}
         />
       </SidebarContent>
+      {isHiddenHostedBody ? null : <SidebarPurposeHoverCardHost />}
       <SidebarFooter className="relative min-h-0">
         <OverflowFade placement="above" tone="sidebar" size="sm" />
         <PluginSidebarFooterDisclosure

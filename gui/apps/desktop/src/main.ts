@@ -227,8 +227,11 @@ import {
 import { allowQuitWithoutAsking, canQuitNow } from "./desktop-quit-prompt.js";
 import {
   ROOM_DESKTOP_APP_COMMAND_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
+  ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
   ROOM_DESKTOP_OPEN_NEW_TAB_CHANNEL,
@@ -272,6 +275,10 @@ import {
   reloadWhenRendererGone,
   resolveDesktopReloadShortcut,
 } from "./desktop-reload-shortcut.js";
+import {
+  createRendererAutoRefresh,
+  type RendererAutoRefreshController,
+} from "./desktop-renderer-refresh.js";
 import { registerAltChordMenuGuard } from "./desktop-alt-chord-menu-guard.js";
 import {
   createLogTailer,
@@ -488,6 +495,7 @@ let computerList: ComputerList | null = null;
 let computersSkipReason: ComputersFailure | null = null;
 let relayCredentialCache: ConnectCredentialCache | null = null;
 let relayCredential: ConnectCredential | null = null;
+let rendererAutoRefresh: RendererAutoRefreshController | null = null;
 // Set while this Mac stands in for the chosen Mac: it didn't answer, or the user picked "Use this Mac" (`chosen`).
 // Once that Mac is online again, the app goes back to it by itself (ADR 20261113-210101). After "Use this Mac",
 // `back` turns true instead, so the app only offers to switch.
@@ -2560,6 +2568,14 @@ function registerDesktopUpdateIpc(): void {
       resolveApplicationWindow(event.sender)?.close();
     }
   });
+  ipcMain.on(ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "boolean") return;
+    rendererAutoRefresh?.handleCheckResponse(event.sender.id, payload);
+  });
+  ipcMain.on(ROOM_DESKTOP_REPORT_FREEZES_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "number" || !Number.isFinite(payload)) return;
+    rendererAutoRefresh?.reportFreezes(event.sender.id, payload);
+  });
   ipcMain.on(
     ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
     (event, payload: unknown) => {
@@ -3620,7 +3636,21 @@ async function runDesktopApp(): Promise<void> {
     getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
     () => quitting,
   );
-  startProcessMetricsLog(writeDesktopLog);
+  if (!hideWindowsForTests && process.env.ROOM_DISABLE_AUTO_REFRESH !== "1") {
+    rendererAutoRefresh = createRendererAutoRefresh({
+      beforeReload: (win) => desktopBrowserViewManager?.prepareWindowReload(win),
+      isQuitting: () => quitting || isSessionEnding(),
+      log: writeDesktopLog,
+      sendCheck: (win) =>
+        sendToApplicationRenderer(win, ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL, null),
+      systemIdleSeconds: () => powerMonitor.getSystemIdleTime(),
+    });
+    powerMonitor.on("lock-screen", () => rendererAutoRefresh?.onPowerEvent("lock-screen"));
+    powerMonitor.on("resume", () => rendererAutoRefresh?.onPowerEvent("resume"));
+  }
+  startProcessMetricsLog(writeDesktopLog, (metrics) =>
+    rendererAutoRefresh?.onMetrics(metrics),
+  );
   const browserWindowCreator: DesktopBrowserWindowCreator = {
     create(options) {
       const window = new BrowserWindow(options);
@@ -3633,6 +3663,7 @@ async function runDesktopApp(): Promise<void> {
         beforeReload: () =>
           desktopBrowserViewManager?.prepareWindowReload(window),
       });
+      rendererAutoRefresh?.watch(window);
       return window;
     },
   };

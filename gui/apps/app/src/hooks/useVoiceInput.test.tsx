@@ -44,6 +44,7 @@ vi.mock("@/lib/voice-recording-backup", () => ({
   deleteVoiceRecording: vi.fn(async () => {}),
   downloadVoiceRecording: vi.fn(),
   loadVoiceRecordings: vi.fn(async () => []),
+  markVoiceRecordingActive: vi.fn(),
   markVoiceRecordingKept: vi.fn(async () => {}),
   releaseVoiceRecording: vi.fn(),
   saveVoiceChunk: vi.fn(async () => {}),
@@ -420,6 +421,88 @@ describe("useVoiceInput", () => {
     expect(stopTrack).toHaveBeenCalledOnce();
     expect(startVoiceRecording).not.toHaveBeenCalled();
     expect(voice.result.current.state).toBe("idle");
+  });
+
+  it("shows starting at once, ignores a double click, and Cancel closes the mic once it opens", async () => {
+    let openMic: (stream: MediaStream) => void = () => {};
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockImplementationOnce(
+      () => new Promise((resolve) => (openMic = resolve)),
+    );
+    const stopTrack = vi.fn();
+    const { result } = renderHook(() =>
+      useVoiceInput({ onTranscript: vi.fn(), onTranscribe: vi.fn() }),
+    );
+    let starting: Promise<void> | undefined;
+    act(() => {
+      starting = result.current.start();
+      void result.current.start();
+    });
+    expect(result.current.state).toBe("starting");
+    expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+
+    act(() => result.current.cancel());
+    expect(result.current.state).toBe("idle");
+    await act(async () => {
+      openMic({
+        getTracks: () => [{ stop: stopTrack }],
+      } as unknown as MediaStream);
+      await starting;
+    });
+    expect(stopTrack).toHaveBeenCalledOnce();
+    expect(startVoiceRecording).not.toHaveBeenCalled();
+    expect(result.current.state).toBe("idle");
+  });
+
+  it("Cancel after the mic opens but before recording starts throws the recording away", async () => {
+    // A real recorder fires its start event a task after start().
+    vi.stubGlobal(
+      "MediaRecorder",
+      class extends FakeMediaRecorder {
+        start() {
+          this.state = "recording";
+        }
+      },
+    );
+    const stopTrack = vi.fn();
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockResolvedValueOnce({
+      getTracks: () => [{ stop: stopTrack }],
+    } as unknown as MediaStream);
+    const { result } = renderHook(() =>
+      useVoiceInput({ onTranscript: vi.fn(), onTranscribe: vi.fn() }),
+    );
+    await act(() => result.current.start());
+    expect(result.current.state).toBe("starting");
+
+    act(() => result.current.cancel());
+    expect(result.current.state).toBe("idle");
+    expect(stopTrack).toHaveBeenCalledOnce();
+    expect(deleteVoiceRecording).toHaveBeenCalledWith(1_763_731_200_000);
+    expect(appToast.error).not.toHaveBeenCalled();
+  });
+
+  it("transcribes a saved recording in the background while the mic opens", async () => {
+    vi.mocked(loadVoiceRecordings).mockResolvedValueOnce([
+      { id: 5, file: new File(["x"], "r.webm") },
+    ]);
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockImplementationOnce(
+      () => new Promise(() => {}),
+    );
+    const onTranscribe = vi.fn(() => new Promise<{ text: string }>(() => {}));
+    const { result } = renderHook(() =>
+      useVoiceInput({ onTranscript: vi.fn(), onTranscribe }),
+    );
+    await act(() => Promise.resolve());
+    act(() => {
+      void result.current.start();
+    });
+    await act(async () => {
+      vi.mocked(appToast.warning).mock.calls[0]?.[1]?.action?.onClick(
+        {} as React.MouseEvent<HTMLButtonElement>,
+      );
+      await Promise.resolve();
+    });
+    expect(onTranscribe).toHaveBeenCalledOnce();
+    expect(result.current.state).toBe("starting");
   });
 });
 

@@ -84,6 +84,7 @@ import {
 } from "./provider-maintenance.js";
 import {
   buildChromeExtraArgs,
+  buildDisallowedTools,
   buildReadonlyDenialMessage,
   buildMutableFlagSettings,
   buildPermissionSessionOptions,
@@ -91,6 +92,7 @@ import {
   claudeTempDir,
   buildSessionOptions,
   buildWorkspaceWriteDenialMessage,
+  CLAUDE_SUBAGENT_TOOLS,
   toSdkEffort,
   type BuildSessionOptionsArgs,
   type PermissionEscalationWorkContext,
@@ -143,7 +145,7 @@ const promptInputItemSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-const CLAUDE_PROVIDER_SUBAGENT_TOOL_NAMES = new Set(["Agent", "Task"]);
+const CLAUDE_PROVIDER_SUBAGENT_TOOL_NAMES = new Set(CLAUDE_SUBAGENT_TOOLS);
 const CLAUDE_WORKFLOW_TOOL_NAME = "Workflow";
 
 interface BridgeEventNotification {
@@ -428,6 +430,34 @@ function applyChromeSetting(
   if (attachment.residentSession) {
     attachment.residentSession.restartBeforeNextTurn = {
       reason: CLAUDE_CHROME_SETTING_RESTART_REASON,
+      showRuntimeNote: false,
+    };
+  }
+}
+
+// Claude fixes its tool list when it starts, so turning native subagents on or
+// off rebuilds the session before the next turn (#3499).
+function applySubagentSetting(
+  attachment: ThreadAttachment,
+  enabled: boolean | undefined,
+): void {
+  const sessionOptions = attachment.sessionConstructionConfig.sessionOptions;
+  if (
+    enabled === undefined ||
+    sessionOptions.providerSubagentsEnabled === enabled
+  ) {
+    return;
+  }
+  sessionOptions.providerSubagentsEnabled = enabled;
+  attachment.sessionOptions.disallowedTools =
+    buildDisallowedTools(sessionOptions);
+  attachment.sessionOptions.env = buildSessionEnv(
+    readConfigEnvOverrides(attachment.sessionConstructionConfig.config),
+    enabled,
+  );
+  if (attachment.residentSession) {
+    attachment.residentSession.restartBeforeNextTurn ??= {
+      reason: "Claude Code subagent setting changed",
       showRuntimeNote: false,
     };
   }
@@ -1020,6 +1050,7 @@ function toSessionConstructionConfig(
       permissionMode: params.permissionMode,
       permissionScope: params.permissionScope,
       plugins: params.plugins,
+      providerSubagentsEnabled: params.providerSubagentsEnabled ?? true,
     },
   };
 }
@@ -1322,7 +1353,7 @@ function buildSessionTrackingHooks(
             hookEventName: "PreToolUse",
             permissionDecision: "deny",
             permissionDecisionReason:
-              "Cloudroom has disabled Claude Code native subagents; use room-cli thread spawn instead.",
+              'Cloudroom has disabled Claude Code native subagents; use room-cli thread spawn instead. The user can allow them by turning off "Disable provider subagents" (subagentsDisabled) in the Claude Code provider settings.',
           },
         };
       }
@@ -1903,7 +1934,8 @@ function applyTurnEnvironment(
   };
   attachment.sessionOptions.env = buildSessionEnv(
     envOverrides,
-    attachment.liveSettings.providerSubagentsEnabled,
+    attachment.sessionConstructionConfig.sessionOptions
+      .providerSubagentsEnabled !== false,
   );
   if (attachment.residentSession) {
     attachment.residentSession.restartBeforeNextTurn = {
@@ -2761,6 +2793,7 @@ async function runTurnInput(
       applyTurnEnvironment(attachment, params.config);
     }
     applyChromeSetting(attachment, params.chromeEnabled);
+    applySubagentSetting(attachment, params.providerSubagentsEnabled);
     if (intent === "new-turn") {
       applyPermissionSetting(attachment, params);
       applyTrustdSetting(attachment);
