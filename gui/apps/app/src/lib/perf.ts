@@ -63,7 +63,6 @@ const INPUT_TO_OPEN_WINDOW_MS = 2_000;
 const NAVIGATION_TO_OPEN_MAX_MS = 10_000;
 const PANEL_OPEN_CHECK_MS = 500;
 const SIDEBAR_REVEAL_SLOW_MS = 50;
-const SIDEBAR_WINDOW_CHURN_COOLDOWN_MS = 1_000;
 const SIDEBAR_SCROLL_JANK_FRAME_MS = 50;
 const SIDEBAR_SCROLL_SETTLE_MS = 250;
 
@@ -74,7 +73,6 @@ const wsBucketSec = new Int32Array(WS_WINDOW_SECONDS).fill(-999);
 const uiState = { panes: 1, kept: 0, panel: "none" };
 let getQueryCount: (() => number) | null = null;
 let lastInputAt: number | null = null;
-let lastSidebarChurnAt = -SIDEBAR_WINDOW_CHURN_COOLDOWN_MS;
 let hasOpenedThread = false;
 let lastOpenedThreadId: string | null = null;
 let threadNavigation: { startedAt: number; threadId: string } | null = null;
@@ -538,9 +536,6 @@ export function recordSidebarWindowChurn(args: {
   total: number;
 }): void {
   if (args.ms < SLOW_SPAN_MS || args.ms > 60_000) return;
-  const now = performance.now();
-  if (now - lastSidebarChurnAt < SIDEBAR_WINDOW_CHURN_COOLDOWN_MS) return;
-  lastSidebarChurnAt = now;
   recordPerf({
     metric: "sidebar_window_churn",
     ms: args.ms,
@@ -589,15 +584,18 @@ export function useSidebarScrollJankMonitor(
       }
       const scroller = activeScroller;
       activeScroller = null;
-      if (!scroller) return;
-      const blanks = countVisibleSidebarBlanks(scroller);
-      const isJanky =
-        maxFrameMs > SIDEBAR_SCROLL_JANK_FRAME_MS && maxFrameMs <= 60_000;
-      if (!isJanky && blanks === 0) return;
+      if (
+        !scroller ||
+        maxFrameMs <= SIDEBAR_SCROLL_JANK_FRAME_MS ||
+        maxFrameMs > 60_000
+      ) {
+        return;
+      }
       const distPx = Math.round(Math.abs(scroller.scrollTop - startScrollTop));
+      const blanks = countVisibleSidebarBlanks(scroller);
       recordPerf({
         metric: "sidebar_scroll_jank",
-        ms: maxFrameMs <= 60_000 ? maxFrameMs : 0,
+        ms: maxFrameMs,
         detail: `frames=${frames} dropped=${dropped} distPx=${distPx} blanks=${blanks}`,
       });
     };

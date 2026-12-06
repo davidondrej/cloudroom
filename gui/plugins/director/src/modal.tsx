@@ -9,7 +9,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@cloudroom/shared-ui/po
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import { DirectorLearningsView, FULLSCREEN_DIALOG, lessonsCount } from "./learnings-view.js";
-import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, MaxThreads, Meter, Tile, USAGE_GUARDS, WeakModel, taught, timeLeft, usageGuardHint, useSettings, type Config } from "./parts.js";
+import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, ICONS, INTERVALS, Meter, Tile, USAGE_GUARDS, WeakModel, taught, timeLeft, usageGuardHint, useSettings, type Config } from "./parts.js";
 import { RECENT_MS } from "./pick.js";
 
 type Settings = ReturnType<typeof useSettings>;
@@ -667,17 +667,7 @@ export function DirectorModal({ onClose }: { onClose(): void }) {
                   className={`grid grid-cols-1 content-start gap-x-11 gap-y-6 px-9 pb-3 pt-6 max-md:px-4 max-md:pt-2 lg:grid-cols-2 ${faint(config.ping)}`}
                 >
                   <div className="space-y-6">
-                    {section(
-                      "Ping every",
-                      <>
-                        <Interval {...props} />
-                        <div className="mt-2.5 flex items-center gap-2 text-[13px] text-muted-foreground">
-                          <span>Unblock up to</span>
-                          <MaxThreads value={config.maxThreads} onSave={(maxThreads) => props.save({ maxThreads })} />
-                          <span>{config.maxThreads === 1 ? "thread" : "threads"}</span>
-                        </div>
-                      </>,
-                    )}
+                    {section("Ping every", <Interval {...props} />)}
                     {section("Agent", <Agent {...props} />)}
                     <Where {...props} />
                   </div>

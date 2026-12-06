@@ -868,11 +868,10 @@ function ThreadRowComponent({
     },
     [store, thread.id],
   );
-  const hasPurposeCard = activePurposeCard !== null;
   useEffect(() => {
-    if (!hasPurposeCard) leaveSidebarPurposeCard(store, thread.id);
+    if (!activePurposeCard) leaveSidebarPurposeCard(store, thread.id);
     return () => leaveSidebarPurposeCard(store, thread.id);
-  }, [hasPurposeCard, store, thread.id]);
+  }, [activePurposeCard, store, thread.id]);
   const isActionsOpen = isDropdownActionsOpen || isContextActionsOpen;
   const showHoverActions =
     hoverActionsMounted || isActionsOpen || isPointerCoarse;

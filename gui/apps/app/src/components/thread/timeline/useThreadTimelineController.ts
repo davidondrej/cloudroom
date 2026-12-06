@@ -121,7 +121,7 @@ export function useThreadTimelineController({
   const latestTimelineQuery = useThreadTimeline(threadId, {
     enabled,
     notifyOnChangeProps,
-    refetchOnMount: "always",
+    refetchOnMount: true,
   });
   const latestTimeline = latestTimelineQuery.data;
   const surfaceKey = resolveLoadedTimelineSurfaceKey(

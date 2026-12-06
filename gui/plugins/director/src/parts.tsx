@@ -132,8 +132,6 @@ export function Minutes({ value, className = "", onSave }: { value: number; clas
   );
 }
 
-export const MAX_THREADS_MIN = 1;
-export const MAX_THREADS_MAX = 20;
 export const COMPACT_MIN = 30;
 export const COMPACT_MAX = 95;
 export const COMPACT_PRESETS: ReadonlyArray<number> = [30, 50, 70, 85];
@@ -174,37 +172,6 @@ export function CompactPercent({ value, disabled = false, className = "", onSave
         if (event.key === "Enter") commit();
       }}
     />
-  );
-}
-
-/** Compact − N + stepper for how many stopped threads a ping can check and unblock at once. */
-export function MaxThreads({ value, onSave }: { value: number; onSave(next: number): void }) {
-  const step = (delta: number) => {
-    const next = Math.min(MAX_THREADS_MAX, Math.max(MAX_THREADS_MIN, value + delta));
-    if (next !== value) onSave(next);
-  };
-  return (
-    <span className="inline-flex h-7 items-center rounded-full bg-state-hover px-1">
-      <button
-        type="button"
-        aria-label="Decrease max threads per ping"
-        disabled={value <= MAX_THREADS_MIN}
-        onClick={() => step(-1)}
-        className="flex size-5 cursor-pointer items-center justify-center rounded-full text-sm leading-none text-muted-foreground hover:bg-state-active hover:text-foreground disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
-      >
-        −
-      </button>
-      <span className="min-w-6 text-center font-medium tabular-nums text-foreground">{value}</span>
-      <button
-        type="button"
-        aria-label="Increase max threads per ping"
-        disabled={value >= MAX_THREADS_MAX}
-        onClick={() => step(1)}
-        className="flex size-5 cursor-pointer items-center justify-center rounded-full text-sm leading-none text-muted-foreground hover:bg-state-active hover:text-foreground disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
-      >
-        +
-      </button>
-    </span>
   );
 }
 

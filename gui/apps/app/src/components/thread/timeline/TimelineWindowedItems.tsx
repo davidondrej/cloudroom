@@ -37,7 +37,7 @@ function recordTimelineMeasurement(
   }
 }
 
-const TIMELINE_WINDOW_OVERSCAN_ITEMS = 8;
+const TIMELINE_WINDOW_OVERSCAN_ITEMS = 4;
 const TIMELINE_WINDOW_MAX_INTERACTION_PINS = 24;
 
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();

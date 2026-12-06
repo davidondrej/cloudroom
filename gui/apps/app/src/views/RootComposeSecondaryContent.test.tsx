@@ -143,6 +143,9 @@ vi.mock("@/components/right-panel/shell/panel-shell", async () => {
   return { ThreadSecondaryPanel };
 });
 
+// The logo reads local model download state through React Query; not under test here.
+vi.mock("@/components/layout/BrandMark", () => ({ TopRowBrandMark: () => null }));
+
 vi.mock("@/components/plugin/PluginHomepageSections", async () => {
   const React = await import("react");
   return {

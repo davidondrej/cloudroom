@@ -96,14 +96,10 @@ const DIRECTOR_HOVER_WAKE_DELAY_MS = 200;
 
 const selectSidebarRevision = (threads: ThreadListEntry[]) => {
   let pinned = 0;
-  const topPinned: string[] = [];
   for (const thread of threads) {
-    if (thread.pinnedAt !== null) {
-      pinned += 1;
-      if (topPinned.length < 9) topPinned.push(`${thread.id}@${thread.pinnedAt}`);
-    }
+    if (thread.pinnedAt !== null) pinned += 1;
   }
-  return `${threads.length}:${pinned}:${topPinned.join(",")}:${threads[0]?.id ?? ""}:${threads.at(-1)?.id ?? ""}`;
+  return `${threads.length}:${pinned}:${threads[0]?.id ?? ""}:${threads.at(-1)?.id ?? ""}`;
 };
 
 const selectPrimaryDirectorThread = (threads: ThreadListEntry[]) =>
@@ -122,7 +118,6 @@ function useDirectorThreadWarmup(
   sidebarRef: RefObject<HTMLElement | null>,
   activeThreadId: string | undefined,
   disabled: boolean,
-  hasThreadListReplacement: boolean,
 ): void {
   const queryClient = useQueryClient();
   const setWarmDirectorThread = useSetAtom(warmDirectorThreadAtom);
@@ -135,7 +130,7 @@ function useDirectorThreadWarmup(
     const observeTopSlotOrRoot = (observer: MutationObserver) => {
       const target =
         root.querySelector<HTMLElement>("[data-sidebar-top-slot]") ?? root;
-      if (target === observedTarget && observedTarget.isConnected) return;
+      if (target === observedTarget) return;
       observer.disconnect();
       observedTarget = target;
       observer.observe(target, {
@@ -160,7 +155,7 @@ function useDirectorThreadWarmup(
       window.cancelAnimationFrame(raf);
       observer.disconnect();
     };
-  }, [disabled, hasThreadListReplacement, sidebarRef]);
+  }, [disabled, sidebarRef]);
 
   const selectDirector = useCallback(
     (threads: ThreadListEntry[]) =>
@@ -262,13 +257,18 @@ function useDirectorThreadWarmup(
         ? target.closest<HTMLElement>("[data-director-thread-id]")?.dataset
             .directorThreadId ?? null
         : null;
-    const prefetchRowData = (id: string) => {
+    const sidebarThreadIdOf = (target: EventTarget | null) =>
+      target instanceof Element
+        ? target.closest<HTMLElement>("[data-sidebar-thread-id]")?.dataset
+            .sidebarThreadId ?? null
+        : null;
+    const prefetchRowData = (id: string, refresh: boolean) => {
       void prefetchThreadDetailBootstrap(queryClient, id, {
         gcTime: RECENT_THREAD_GC_TIME,
       }).catch(() => {});
       void prefetchThreadTimeline(queryClient, id, {
         gcTime: RECENT_THREAD_GC_TIME,
-        refresh: true,
+        ...(refresh ? { refresh: true } : {}),
       }).catch(() => {});
     };
     const onPointerOver = (event: PointerEvent) => {
@@ -279,7 +279,7 @@ function useDirectorThreadWarmup(
       hoveredId = id;
       prefetchTimer = window.setTimeout(() => {
         prefetchTimer = null;
-        prefetchRowData(id);
+        prefetchRowData(id, true);
       }, DIRECTOR_HOVER_PREFETCH_DELAY_MS);
       if (directorMayBeCloud) {
         wakeTimer = window.setTimeout(() => {
@@ -294,11 +294,18 @@ function useDirectorThreadWarmup(
       }
     };
     const onPointerDown = (event: PointerEvent) => {
-      const id = event.button === 0 ? directorIdOf(event.target) : null;
-      if (!id) return;
-      cancelHover();
-      prefetchRowData(id);
-      if (directorMayBeCloud) requestCloudThreadWake(id, "view");
+      if (event.button !== 0) return;
+      const directorRowId = directorIdOf(event.target);
+      if (directorRowId) {
+        cancelHover();
+        prefetchRowData(directorRowId, true);
+        if (directorMayBeCloud) requestCloudThreadWake(directorRowId, "view");
+        return;
+      }
+      const rowThreadId = sidebarThreadIdOf(event.target);
+      if (rowThreadId && rowThreadId !== activeThreadIdRef.current) {
+        prefetchRowData(rowThreadId, false);
+      }
     };
     root.addEventListener("pointerover", onPointerOver);
     root.addEventListener("pointerout", onPointerOut);
@@ -474,12 +481,7 @@ export function AppSidebar({
     sidebarRevision,
     preloadDisabled,
   );
-  useDirectorThreadWarmup(
-    sidebarRef,
-    activeThreadId,
-    preloadDisabled,
-    threadListReplacement !== null,
-  );
+  useDirectorThreadWarmup(sidebarRef, activeThreadId, preloadDisabled);
   const threadShortcutTargetsRef = useRef<
     readonly SidebarThreadShortcutTarget[]
   >([]);

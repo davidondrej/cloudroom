@@ -13,7 +13,6 @@ const ping = (candidates: PingCandidate[]) =>
     turn: 1,
     goal: 30,
     focusLabel: "all projects",
-    limit: 1,
     prompt: "",
     lessons: [],
     candidates,

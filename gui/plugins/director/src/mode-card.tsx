@@ -37,7 +37,6 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
   const goal = learned?.goal ?? DEFAULT_GOAL;
   const done = learned?.reviewed ?? 0;
   const lessonCount = learned?.lessons.filter((l) => !l.disabled).length ?? 0;
-  const maxThreads = view.config.maxThreads;
   const alreadyAutonomous = isAutonomous(view.config, learned);
   const progressText = done < goal ? `${done} / ${goal}` : `${lessonCount} learning${lessonCount === 1 ? "" : "s"}`;
   const dismissed = localDismissed || view.modeDismissed.includes(cardKey);
@@ -82,7 +81,7 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
   const rows = [
     {
       title: "Act on its own",
-      detail: `Checks up to ${maxThreads} stopped ${maxThreads === 1 ? "thread" : "threads"} per ping and sends messages without asking first.`,
+      detail: "Checks one stopped thread per ping and sends messages without asking first.",
     },
     {
       title: lessonCount > 0 ? `Keep all ${lessonCount} ${lessonCount === 1 ? "lesson" : "lessons"}` : "Keep learning from you",

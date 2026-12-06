@@ -15,14 +15,51 @@ import { ApiError } from "../../errors.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 
 export interface LocalModelDownloadSnapshot {
-  status: "idle" | "starting_engine" | "downloading" | "done" | "error";
-  modelId: string | null;
-  modelName: string | null;
+  status: "queued" | "starting_engine" | "downloading" | "done" | "error";
+  modelId: string;
+  modelName: string;
   engine: LocalEngineId | null;
   percent: number | null;
   detail: string | null;
   error: string | null;
   completedModelId: string | null;
+  /** Download speed over the last few seconds. Null when the engine reports no byte counts. */
+  bytesPerSecond: number | null;
+  secondsLeft: number | null;
+}
+
+/** How many bytes of a file were downloaded at one moment. */
+export interface DownloadSample {
+  at: number;
+  done: number;
+  total: number;
+}
+
+const SPEED_WINDOW_MS = 5_000;
+
+/** Keeps the last few seconds of samples. A new file (Ollama pulls several) starts over. */
+export function recordDownloadSample(samples: DownloadSample[], sample: DownloadSample): void {
+  const last = samples.at(-1);
+  if (last && (sample.done < last.done || sample.total !== last.total)) samples.length = 0;
+  else if (last && sample.at - last.at < 250) return;
+  samples.push(sample);
+  // The first sample stays just outside the window, as the point to measure from.
+  while (samples.length > 1 && sample.at - samples[1]!.at >= SPEED_WINDOW_MS) samples.shift();
+}
+
+/** Speed since the oldest kept sample, and the time left at that speed. A stalled download slows to zero. */
+export function downloadSpeed(
+  samples: readonly DownloadSample[],
+  now: number,
+): Pick<LocalModelDownloadSnapshot, "bytesPerSecond" | "secondsLeft"> {
+  const first = samples[0];
+  const last = samples.at(-1);
+  if (!first || !last || now - first.at < 1_000) return { bytesPerSecond: null, secondsLeft: null };
+  const bytesPerSecond = Math.round(((last.done - first.done) * 1_000) / (now - first.at));
+  return {
+    bytesPerSecond,
+    secondsLeft: bytesPerSecond > 0 ? Math.ceil((last.total - last.done) / bytesPerSecond) : null,
+  };
 }
 
 export interface LocalModelsSnapshot {
@@ -31,37 +68,40 @@ export interface LocalModelsSnapshot {
   models: DetectedLocalModel[];
   preferredDownloadEngine: DownloadableLocalEngineId;
   starterModels: StarterLocalModel[];
-  download: LocalModelDownloadSnapshot;
+  /** One entry per starter model the user asked for. One runs at a time; the rest wait as "queued". */
+  downloads: LocalModelDownloadSnapshot[];
 }
 
-interface DownloadController {
-  generation: number;
-  abort: AbortController | null;
+interface DownloadJob {
+  model: StarterLocalModel;
+  engine: DownloadableLocalEngineId;
+  abort: AbortController;
   state: LocalModelDownloadSnapshot;
+  samples: DownloadSample[];
 }
 
-const controllers = new WeakMap<AppDeps["db"], DownloadController>();
+const jobLists = new WeakMap<AppDeps["db"], DownloadJob[]>();
 
-function idleDownloadState(): LocalModelDownloadSnapshot {
-  return {
-    status: "idle",
-    modelId: null,
-    modelName: null,
-    engine: null,
-    percent: null,
-    detail: null,
-    error: null,
-    completedModelId: null,
-  };
-}
-
-function controllerFor(deps: AppDeps): DownloadController {
-  let controller = controllers.get(deps.db);
-  if (!controller) {
-    controller = { generation: 0, abort: null, state: idleDownloadState() };
-    controllers.set(deps.db, controller);
+function jobsFor(deps: AppDeps): DownloadJob[] {
+  let jobs = jobLists.get(deps.db);
+  if (!jobs) {
+    jobs = [];
+    jobLists.set(deps.db, jobs);
   }
-  return controller;
+  return jobs;
+}
+
+/** The download queue alone: cheap, so the app's top bar can poll it while a download runs. */
+export function downloadsFor(deps: AppDeps): LocalModelDownloadSnapshot[] {
+  const now = Date.now();
+  return jobsFor(deps).map((job) => ({
+    ...job.state,
+    ...(job.state.status === "downloading" ? downloadSpeed(job.samples, now) : {}),
+  }));
+}
+
+function isRunning(job: DownloadJob): boolean {
+  return job.state.status === "starting_engine" || job.state.status === "downloading";
 }
 
 function invalidateLocalModelCatalogs(deps: AppDeps): void {
@@ -78,108 +118,123 @@ export async function getLocalModelsSnapshot(deps: AppDeps): Promise<LocalModels
   return {
     ...detection,
     starterModels,
-    download: { ...controllerFor(deps).state },
+    downloads: downloadsFor(deps),
   };
 }
 
-export async function startLocalModelDownload(
-  deps: AppDeps,
-  input: { modelId: string; engine?: DownloadableLocalEngineId },
-): Promise<LocalModelDownloadSnapshot> {
-  const controller = controllerFor(deps);
-  if (
-    controller.state.status === "starting_engine" ||
-    controller.state.status === "downloading"
-  ) {
-    throw new ApiError(409, "local_model_download_busy", "Another local model download is already running.");
-  }
-  const detection = await detectLocalInference();
-  const starterModels = await fetchStarterLocalModels(detection.totalRamGb);
-  const model = starterModels.find((item) => item.id === input.modelId);
-  if (!model) {
-    throw new ApiError(404, "local_model_not_found", `Unknown starter model "${input.modelId}".`);
-  }
-  const engine = input.engine ?? detection.preferredDownloadEngine;
-  const generation = ++controller.generation;
-  const abort = new AbortController();
-  controller.abort = abort;
-  controller.state = {
+/** Starts the next queued download, unless one is already running. Engines install and restart, so only one runs at a time. */
+function runNextDownload(deps: AppDeps): void {
+  const jobs = jobsFor(deps);
+  if (jobs.some(isRunning)) return;
+  const job = jobs.find((item) => item.state.status === "queued");
+  if (!job) return;
+  const { model, abort } = job;
+  job.state = {
+    ...job.state,
     status: "starting_engine",
-    modelId: model.id,
-    modelName: model.displayName,
-    engine,
     percent: 0,
     detail: `Preparing ${model.displayName}…`,
-    error: null,
-    completedModelId: null,
   };
 
   void (async () => {
     try {
       const result = await downloadLocalModel(model, {
-        engine,
+        engine: job.engine,
         signal: abort.signal,
         onProgress: (progress) => {
-          if (controller.generation !== generation) return;
-          controller.state = {
-            ...controller.state,
+          if (abort.signal.aborted) return;
+          // A step without byte counts (starting, verifying) shows its text, not a stale speed.
+          if (progress.bytes) {
+            recordDownloadSample(job.samples, { at: Date.now(), ...progress.bytes });
+          } else {
+            job.samples.length = 0;
+          }
+          job.state = {
+            ...job.state,
             status: progress.stage,
             percent: progress.percent,
             detail: progress.detail,
           };
         },
       });
-      if (controller.generation !== generation) return;
+      if (abort.signal.aborted) return;
       const updated = await detectLocalInference();
       await syncHermesLocalProvidersConfig(updated).catch(() => {});
       invalidateLocalModelCatalogs(deps);
-      controller.state = {
+      job.state = {
+        ...job.state,
         status: "done",
-        modelId: model.id,
-        modelName: model.displayName,
         engine: result.engine,
         percent: 100,
         detail: `${model.displayName} ready`,
-        error: null,
         completedModelId: result.modelId,
       };
     } catch (error) {
-      if (controller.generation !== generation) return;
-      if (abort.signal.aborted) {
-        controller.state = idleDownloadState();
-        return;
-      }
-      controller.state = {
-        ...controller.state,
+      if (abort.signal.aborted) return;
+      job.state = {
+        ...job.state,
         status: "error",
         error: error instanceof Error ? error.message : String(error),
         detail: null,
       };
     } finally {
-      if (controller.generation === generation) {
-        controller.abort = null;
-      }
+      runNextDownload(deps);
     }
   })();
-
-  return { ...controller.state };
 }
 
-export function cancelLocalModelDownload(deps: AppDeps): LocalModelDownloadSnapshot {
-  const controller = controllerFor(deps);
-  controller.generation += 1;
-  controller.abort?.abort();
-  controller.abort = null;
-  controller.state = idleDownloadState();
-  return { ...controller.state };
-}
-
-export function ackLocalModelDownload(deps: AppDeps): LocalModelDownloadSnapshot {
-  const controller = controllerFor(deps);
-  if (controller.state.status === "done" || controller.state.status === "error") {
-    controller.state = idleDownloadState();
+export async function startLocalModelDownload(
+  deps: AppDeps,
+  input: { modelId: string; engine?: DownloadableLocalEngineId },
+): Promise<LocalModelDownloadSnapshot[]> {
+  const detection = await detectLocalInference();
+  const starterModels = await fetchStarterLocalModels(detection.totalRamGb);
+  const model = starterModels.find((item) => item.id === input.modelId);
+  if (!model) {
+    throw new ApiError(404, "local_model_not_found", `Unknown starter model "${input.modelId}".`);
   }
-  return { ...controller.state };
+  const jobs = jobsFor(deps);
+  const existing = jobs.find((job) => job.model.id === model.id);
+  if (existing && existing.state.status !== "error") return downloadsFor(deps);
+  // A new download clears old failures, this model's included: the user has seen them.
+  for (const job of jobs.filter((item) => item.state.status === "error")) {
+    jobs.splice(jobs.indexOf(job), 1);
+  }
+  const engine = input.engine ?? detection.preferredDownloadEngine;
+  jobs.push({
+    model,
+    engine,
+    abort: new AbortController(),
+    state: {
+      status: "queued",
+      modelId: model.id,
+      modelName: model.displayName,
+      engine,
+      percent: null,
+      detail: null,
+      error: null,
+      completedModelId: null,
+      bytesPerSecond: null,
+      secondsLeft: null,
+    },
+    samples: [],
+  });
+  runNextDownload(deps);
+  return downloadsFor(deps);
+}
+
+/** Cancels and forgets one model's download (queued, running, finished, or failed), or all of them. */
+export function removeLocalModelDownloads(
+  deps: AppDeps,
+  modelId?: string,
+): LocalModelDownloadSnapshot[] {
+  const jobs = jobsFor(deps);
+  for (const job of jobs.filter((item) => !modelId || item.model.id === modelId)) {
+    job.abort.abort();
+    jobs.splice(jobs.indexOf(job), 1);
+  }
+  runNextDownload(deps);
+  return downloadsFor(deps);
 }
 
 export async function startDetectedLocalEngine(
@@ -197,6 +252,6 @@ export async function startDetectedLocalEngine(
   return {
     ...detection,
     starterModels,
-    download: { ...controllerFor(deps).state },
+    downloads: downloadsFor(deps),
   };
 }

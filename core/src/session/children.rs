@@ -804,6 +804,33 @@ fn this_thread(local: &Local, id: &str, parent: Option<Value>, missing: bool) ->
     Some(thread)
 }
 
+/// This thread's counts of renames and pins, and whether a rename or pin of its own is still owed to the website.
+pub(crate) type Labels = (u64, u64, bool, bool);
+
+pub(crate) fn labels(session: &Session) -> Labels {
+    let owed = |kind: &str| session.thread_reports.iter().any(|r| r["kind"] == kind);
+    (session.titles, session.pins, owed("title"), owed("pinned"))
+}
+
+/// The title and pin the apps show, which the website saves (#3452): the app names a thread and the user pins it
+/// there, so Core alone can't tell. A rename or pin of this thread's own wins when it was still owed to the website
+/// when Core asked (`before`), made since, or still owed now: the answer may be older. `pinned` is null when the
+/// website didn't say, so a check before archiving can keep the thread.
+fn labelled(thread: &mut Value, session: &Session, own: Option<&Value>, before: &Labels) {
+    let now = labels(session);
+    let renamed = before.0 != now.0 || before.2 || now.2;
+    let pinned = before.1 != now.1 || before.3 || now.3;
+    let own = own.unwrap_or(&Value::Null);
+    if let Some(title) = own["title"].as_str().filter(|t| !t.is_empty() && !renamed) {
+        thread["title"] = json!(title);
+    }
+    thread["pinned"] = if pinned {
+        json!(true)
+    } else {
+        json!(own["pinned"].as_bool())
+    };
+}
+
 /// The Local CLI's word for a Cloud `state`, so one filter reads both (ADR 20261110-235800).
 pub(super) fn status(state: &str, busy: bool) -> &'static str {
     match state {
@@ -1532,9 +1559,28 @@ impl Manager {
             .collect()
     }
 
-    /// The calling thread itself, for `room-cli status` and `thread show`.
-    pub(crate) fn thread(&self, id: &str, parent: Option<Value>, missing: bool) -> Option<Value> {
-        this_thread(&self.local.lock().unwrap(), id, parent, missing)
+    /// This thread's own rename and pin as Core has them, taken before asking the website (#3452).
+    pub(crate) fn labels(&self, id: &str) -> Labels {
+        let local = self.local.lock().unwrap();
+        local.sessions.get(id).map(labels).unwrap_or_default()
+    }
+
+    /// The calling thread itself, for `room-cli status` and `thread show`, with what the website saves for it (`own`),
+    /// asked for after `before`.
+    pub(crate) fn thread(
+        &self,
+        id: &str,
+        own: Option<&Value>,
+        missing: bool,
+        before: &Labels,
+    ) -> Option<Value> {
+        let local = self.local.lock().unwrap();
+        let parent = own
+            .and_then(|o| o.get("parent"))
+            .filter(|p| p.is_string() || p.is_null());
+        let mut thread = this_thread(&local, id, parent.cloned(), missing)?;
+        labelled(&mut thread, local.sessions.get(id)?, own, before);
+        Some(thread)
     }
 
     /// The caller's children, or one child with its latest reply: live when idle, else its last completed one.
@@ -1783,9 +1829,61 @@ mod tests {
             .unwrap()
             .remove("title");
         std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
-        let local = Local::open(&dir).unwrap();
+        let mut local = Local::open(&dir).unwrap();
         assert_eq!(local.snapshot_at, snapshot["sequence"].as_u64().unwrap());
         assert_eq!(title(&local.sessions["cr_kid"]).as_deref(), Some("A"));
+        // #3452: the title and pin the website saves show, a pin it didn't say is null, and an own rename or pin wins
+        // while owed to it, and when owed or made after Core asked it, since the answer may be older.
+        let shown = |local: &Local, own: Option<Value>, before: &Labels| {
+            let mut t = this_thread(local, "cr_kid", None, false).unwrap();
+            labelled(&mut t, &local.sessions["cr_kid"], own.as_ref(), before);
+            (t["title"].clone(), t["pinned"].clone())
+        };
+        let web = Some(json!({"title":"Web","pinned":false}));
+        let before = labels(&local.sessions["cr_kid"]);
+        assert_eq!(shown(&local, None, &before), (json!("A"), json!(null)));
+        assert_eq!(
+            shown(&local, web.clone(), &before),
+            (json!("Web"), json!(false))
+        );
+        for (kind, data) in [
+            ("title", json!({"title":"C","wake":"w"})),
+            ("pin", json!({"pinned":true,"wake":"w"})),
+        ] {
+            local.append("cr_kid", kind, data, None).unwrap();
+        }
+        let owed = labels(&local.sessions["cr_kid"]);
+        assert_eq!(shown(&local, web.clone(), &owed), (json!("C"), json!(true)));
+        // The website took both while its answer was on its way.
+        for report in local.sessions["cr_kid"].thread_reports.clone() {
+            let seq = json!({"seq":report["seq"]});
+            local.append("cr_kid", "thread_report", seq, None).unwrap();
+        }
+        assert_eq!(shown(&local, web.clone(), &owed), (json!("C"), json!(true)));
+        // Asked afterwards, the website's answer is newer.
+        let after = labels(&local.sessions["cr_kid"]);
+        assert_eq!(
+            shown(&local, web.clone(), &after),
+            (json!("Web"), json!(false))
+        );
+        // A pin made and taken while its answer was on its way.
+        let pin = json!({"pinned":true,"wake":"w"});
+        local.append("cr_kid", "pin", pin, None).unwrap();
+        let seq = json!({"seq":local.sessions["cr_kid"].thread_reports[0]["seq"]});
+        local.append("cr_kid", "thread_report", seq, None).unwrap();
+        assert_eq!(
+            shown(&local, web.clone(), &after),
+            (json!("Web"), json!(true))
+        );
+        // Renamed to Web and back while its answer, read in between, was on its way: Core's own title, as on main.
+        let again = labels(&local.sessions["cr_kid"]);
+        for title in ["Web", "C"] {
+            let rename = json!({"title":title,"wake":"w"});
+            local.append("cr_kid", "title", rename, None).unwrap();
+            let seq = json!({"seq":local.sessions["cr_kid"].thread_reports[0]["seq"]});
+            local.append("cr_kid", "thread_report", seq, None).unwrap();
+        }
+        assert_eq!(shown(&local, web, &again), (json!("C"), json!(false)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

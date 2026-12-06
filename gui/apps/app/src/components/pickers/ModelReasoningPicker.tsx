@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useId,
@@ -187,23 +188,23 @@ export function buildModelNavRows({
   isSearching: boolean;
   showMoreModels: boolean;
 }): ModelNavRow[] {
-  const rows: ModelNavRow[] = modelOptions.map((option): ModelNavRow => ({
+  const toRow = (option: ModelPickerOption): ModelNavRow => ({
     kind: "model",
     option,
-  }));
-  if (moreModelOptions.length === 0) return rows;
-
-  if (isSearching) {
-    for (const option of moreModelOptions) rows.push({ kind: "model", option });
-    return rows;
-  }
+  });
+  // Local models come first: among hundreds of models they are otherwise hard to find.
+  const isLocal = (option: ModelPickerOption) => option.localOnly === true;
+  const rows = [
+    ...modelOptions.filter(isLocal),
+    ...moreModelOptions.filter(isLocal),
+    ...modelOptions.filter((option) => !isLocal(option)),
+  ].map(toRow);
+  const more = moreModelOptions.filter((option) => !isLocal(option));
+  if (isSearching) return [...rows, ...more.map(toRow)];
+  if (more.length === 0) return rows;
 
   rows.push({ kind: "more-toggle" });
-  if (showMoreModels) {
-    for (const option of moreModelOptions) {
-      rows.push({ kind: "model", option });
-    }
-  }
+  if (showMoreModels) rows.push(...more.map(toRow));
   return rows;
 }
 
@@ -1346,23 +1347,36 @@ export function ModelReasoningPicker({
                             );
                           }
                           const option = row.option;
+                          const next = navRows[index + 1];
+                          const endsLocalModels =
+                            option.localOnly === true &&
+                            next !== undefined &&
+                            !(next.kind === "model" && next.option.localOnly);
                           return (
-                            <MenuRowButton
-                              key={option.value}
-                              id={domId}
-                              role={showSearchInput ? "option" : undefined}
-                              isActive={active}
-                              label={stripModelBrandPrefix(
-                                option.label,
-                                activeBrandPrefix,
-                              )}
-                              qualifier={option.routeProviderId}
-                              selected={
-                                !isPreviewing && option.value === modelValue
-                              }
-                              disabled={previewSelectionBlocked}
-                              onClick={() => handleModelSelect(option.value)}
-                            />
+                            <Fragment key={option.value}>
+                              <MenuRowButton
+                                id={domId}
+                                role={showSearchInput ? "option" : undefined}
+                                isActive={active}
+                                label={stripModelBrandPrefix(
+                                  option.label,
+                                  activeBrandPrefix,
+                                )}
+                                qualifier={option.routeProviderId}
+                                local={option.localOnly === true}
+                                selected={
+                                  !isPreviewing && option.value === modelValue
+                                }
+                                disabled={previewSelectionBlocked}
+                                onClick={() => handleModelSelect(option.value)}
+                              />
+                              {endsLocalModels ? (
+                                <div
+                                  aria-hidden
+                                  className="mx-2 my-1 h-px shrink-0 bg-foreground/[0.08]"
+                                />
+                              ) : null}
+                            </Fragment>
                           );
                         })}
                         {isSearching && navRows.length === 0 ? (
@@ -1565,9 +1579,12 @@ function MenuRowButton({
   isActive,
   id,
   role,
+  local = false,
 }: {
   label: string;
   qualifier?: string;
+  /** A model on this computer: marked green so it stands out. */
+  local?: boolean;
   selected: boolean;
   disabled?: boolean;
   onClick: () => void;
@@ -1602,11 +1619,19 @@ function MenuRowButton({
         className="truncate"
         title={qualifier ? `${label} · ${qualifier}` : label}
       >
+        {local ? (
+          <span
+            aria-hidden
+            className="mr-2 inline-block size-1.5 rounded-full bg-success align-middle"
+          />
+        ) : null}
         {base}
         {tag ? (
           <span className="ml-1.5 text-subtle-foreground">{tag}</span>
         ) : null}
-        {qualifier ? (
+        {local ? (
+          <span className="ml-1.5 text-success">Local</span>
+        ) : qualifier ? (
           <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
         ) : null}
       </span>

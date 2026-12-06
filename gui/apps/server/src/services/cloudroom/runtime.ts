@@ -545,7 +545,7 @@ export class CloudRuntime implements SyncHost {
     try { health = await client.health(AbortSignal.timeout(5000)); }
     catch (error) {
       if (error instanceof CloudroomError && error.status === 404) return null;
-      if (error instanceof DOMException && error.name === "AbortError") throw new CloudroomConnectionError("Cloud storage health request timed out. Available disk space is unknown.", error);
+      if (error instanceof DOMException && error.name === "AbortError") throw new CloudroomConnectionError("Could not reach the cloud sandbox (health check timed out).", error);
       throw error;
     }
     if (health.storage === undefined) return null;
@@ -560,10 +560,10 @@ export class CloudRuntime implements SyncHost {
     return storage;
   }
 
-  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean; harness?: string }): Promise<Capabilities> {
+  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean; harness?: string; signal?: AbortSignal }): Promise<Capabilities> {
     const message = storageMessage(storage === undefined ? await this.storage(client) : storage);
     if (message) throw new ApiError(503, "storage_blocked", message, { retryable: true });
-    return capabilitiesSchema.parse(await client.capabilities(undefined, options));
+    return capabilitiesSchema.parse(await client.capabilities(options?.signal, options));
   }
 
   async liveCapabilities(saved: Binding): Promise<Capabilities> {

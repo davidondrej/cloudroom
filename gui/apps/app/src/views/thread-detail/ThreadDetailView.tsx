@@ -579,6 +579,16 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     paneId,
   } = usePaneContext();
   const isPaneVisible = !isHidden;
+  const [postPaintSettled, setPostPaintSettled] = useState(false);
+  useEffect(() => {
+    if (!isPaneVisible || postPaintSettled) return;
+    if (typeof window.requestAnimationFrame !== "function") {
+      setPostPaintSettled(true);
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => setPostPaintSettled(true));
+    return () => window.cancelAnimationFrame(frame);
+  }, [isPaneVisible, postPaintSettled]);
   const navigate = useNavigate();
   const setSplitLayout = useSetAtom(splitLayoutAtom);
   useFixedPanelTabsStorageMaintenance();
@@ -654,6 +664,8 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const isSecondaryPanelOpen = renderSecondaryPanelAsDrawer
     ? secondaryPanelDrawerVisibility.isDrawerVisible
     : isPersistedSecondaryPanelOpen;
+  const shouldRunDeferredPaneQueries =
+    isPaneVisible && (postPaintSettled || isSecondaryPanelOpen);
   const touchFixedPanelTabsState = useTouchFixedPanelTabsState(
     threadId,
     threadId,
@@ -1977,7 +1989,9 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     isCloudGit ? selectedMergeBaseBranch : requestedMergeBaseBranch,
     {
       enabled:
-        canUseGitUi && (environment !== undefined || isCloudGit) && isPaneVisible,
+        canUseGitUi &&
+        (environment !== undefined || isCloudGit) &&
+        shouldRunDeferredPaneQueries,
       refetchInterval:
         isPaneVisible && isCloudGit && cloudAwake && cloudTurnRunning
           ? 10_000
@@ -1997,7 +2011,8 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       ? workStatusResponse.failure
       : undefined;
   const pullRequestQuery = useEnvironmentPullRequest(thread?.environmentId, {
-    enabled: canUseGitUi && environment !== undefined && isPaneVisible,
+    enabled:
+      canUseGitUi && environment !== undefined && shouldRunDeferredPaneQueries,
   });
   const queryClient = useQueryClient();
   const activeGitEnvironmentId =

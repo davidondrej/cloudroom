@@ -7,6 +7,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
+import { hermesHome } from "./windows.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -46,6 +47,8 @@ export interface StarterLocalModel {
   vision?: boolean;
   uncensored?: boolean;
   ollamaTag: string;
+  /** Oldest Ollama that can load this model; older installs use the built-in engine. */
+  minOllamaVersion?: string;
   lmstudioId?: string;
   hfRepo: string;
   ggufFile: string;
@@ -63,6 +66,8 @@ export interface LocalModelDownloadProgress {
   stage: "starting_engine" | "downloading";
   percent: number | null;
   detail: string;
+  /** Bytes of the file being downloaded, when the engine reports them. */
+  bytes?: { done: number; total: number };
 }
 
 const LOCAL_PROVIDER_IDS = new Set([
@@ -94,6 +99,7 @@ const SAFE_ID_RE = /^[A-Za-z0-9._-]+$/u;
 const SAFE_GGUF_RE = /^[A-Za-z0-9._-]+\.gguf$/iu;
 const SAFE_HF_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u;
 const SAFE_OLLAMA_TAG_RE = /^[A-Za-z0-9._:/-]+$/u;
+const REASONING_NAME_RE = /r1|qwq|qwen[34]|think|reasoning/iu;
 
 const LLAMACPP_ASSETS: Readonly<Record<string, { file: string; sha256: string }>> = {
   "darwin-arm64": {
@@ -165,13 +171,14 @@ export const FALLBACK_STARTER_LOCAL_MODELS: readonly StarterLocalModel[] = [
   {
     id: "qwen4-35b-a3b-uncensored",
     displayName: "Qwen4 35B-A3B Uncensored",
-    description: "Newest Qwen, fast uncensored MoE (48 GB+ RAM)",
-    minRamGb: 44,
+    description: "Newest Qwen, fast uncensored MoE (64 GB+ RAM)",
+    minRamGb: 56,
     sizeGb: 36.0,
     contextWindow: 65536,
     reasoning: true,
     uncensored: true,
     ollamaTag: "hf.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+    minOllamaVersion: "0.40.21",
     hfRepo: "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF",
     ggufFile: "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
   },
@@ -212,6 +219,51 @@ function isEmbeddingModelName(id: string): boolean {
 function cleanDisplayName(id: string): string {
   const trimmed = id.replace(/\.gguf$/iu, "").replace(/^hf\.co\/[^/]+\//iu, "");
   return trimmed.split("/").pop() || trimmed;
+}
+
+function normalizeLocalModelKey(value: string): string {
+  return value.toLowerCase().replace(/[\s_]+/gu, "-");
+}
+
+/** Matches a detected engine model id/name back to a starter catalog display name. */
+export function resolveStarterLocalModelDisplayName(
+  id: string,
+  fallbackName?: string,
+  starters: readonly StarterLocalModel[] = cachedCatalog?.models ?? FALLBACK_STARTER_LOCAL_MODELS,
+): string | undefined {
+  const candidates = [id, fallbackName]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map(normalizeLocalModelKey);
+  if (candidates.length === 0) return undefined;
+  for (const starter of starters) {
+    const tag = normalizeLocalModelKey(starter.ollamaTag);
+    const file = normalizeLocalModelKey(starter.ggufFile.replace(/\.gguf$/iu, ""));
+    const repo = normalizeLocalModelKey(
+      (starter.hfRepo.split("/")[1] ?? "").replace(/-gguf$/iu, ""),
+    );
+    const lmstudioId = starter.lmstudioId ? normalizeLocalModelKey(starter.lmstudioId) : "";
+    const matched = candidates.some(
+      (candidate) =>
+        candidate === tag ||
+        candidate.includes(file) ||
+        (repo !== "" && candidate.includes(repo)) ||
+        (lmstudioId !== "" && candidate.includes(lmstudioId)),
+    );
+    if (matched) return starter.displayName;
+  }
+  return undefined;
+}
+
+export function resolveLocalModelDisplayName(
+  id: string,
+  fallbackName?: string,
+  starters?: readonly StarterLocalModel[],
+): string {
+  const starterName = resolveStarterLocalModelDisplayName(id, fallbackName, starters);
+  if (starterName) return starterName;
+  const trimmedFallback = fallbackName?.trim();
+  if (trimmedFallback) return trimmedFallback;
+  return cleanDisplayName(id);
 }
 
 function findOnPath(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
@@ -369,13 +421,13 @@ async function probeOllama(timeoutMs: number): Promise<{
       const contextWindow = liveCtxByName.get(name) ?? Math.min(trainedCtx, defaultOllamaCap);
       return {
         id: name,
-        name: cleanDisplayName(name),
+        name: resolveLocalModelDisplayName(name),
         engine: "ollama",
         baseUrl,
         apiKey: "ollama",
         contextWindow,
         maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
-        reasoning: caps.includes("thinking") || /r1|qwq|qwen3|reasoning/iu.test(name),
+        reasoning: caps.includes("thinking") || REASONING_NAME_RE.test(name),
         vision: caps.includes("vision"),
         tools: caps.length === 0 || caps.includes("tools"),
       };
@@ -423,13 +475,13 @@ async function probeLmStudio(timeoutMs: number): Promise<{
       const caps = item.capabilities;
       models.push({
         id,
-        name: item.display_name || cleanDisplayName(id),
+        name: resolveLocalModelDisplayName(id, item.display_name),
         engine: "lmstudio",
         baseUrl,
         apiKey: "lm-studio",
         contextWindow,
         maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
-        reasoning: /r1|qwq|qwen3|think/iu.test(id),
+        reasoning: REASONING_NAME_RE.test(id),
         vision: Boolean(caps?.vision),
         tools: caps?.trained_for_tool_use ?? true,
       });
@@ -446,13 +498,13 @@ async function probeLmStudio(timeoutMs: number): Promise<{
     .filter((id) => id.length > 0 && !isEmbeddingModelName(id))
     .map((id) => ({
       id,
-      name: cleanDisplayName(id),
+      name: resolveLocalModelDisplayName(id),
       engine: "lmstudio",
       baseUrl,
       apiKey: "lm-studio",
       contextWindow: 32768,
       maxTokens: 8192,
-      reasoning: /r1|qwq|qwen3|think/iu.test(id),
+      reasoning: REASONING_NAME_RE.test(id),
       vision: false,
       tools: true,
     }));
@@ -489,13 +541,13 @@ async function probeOpenAiLocal(
       : trainedCtx;
     models.push({
       id,
-      name: cleanDisplayName(id),
+      name: resolveLocalModelDisplayName(id),
       engine: detectedEngine,
       baseUrl,
       apiKey,
       contextWindow,
       maxTokens: Math.min(16384, Math.max(4096, Math.floor(contextWindow / 4))),
-      reasoning: /r1|qwq|qwen3|think/iu.test(id),
+      reasoning: REASONING_NAME_RE.test(id),
       vision: /vl|vision/iu.test(id),
       tools: true,
     });
@@ -653,6 +705,7 @@ export function isValidStarterLocalModel(entry: unknown): entry is StarterLocalM
     m.contextWindow >= 2048 &&
     typeof m.ollamaTag === "string" &&
     SAFE_OLLAMA_TAG_RE.test(m.ollamaTag) &&
+    (m.minOllamaVersion === undefined || typeof m.minOllamaVersion === "string") &&
     typeof m.hfRepo === "string" &&
     SAFE_HF_REPO_RE.test(m.hfRepo) &&
     typeof m.ggufFile === "string" &&
@@ -676,13 +729,10 @@ export async function fetchStarterLocalModels(
       }
     }
   }
-  const list = (raw ?? [...FALLBACK_STARTER_LOCAL_MODELS]).map((item) => ({
+  return (raw ?? [...FALLBACK_STARTER_LOCAL_MODELS]).map((item) => ({
     ...item,
     recommended: item.minRamGb <= totalRamGb,
   }));
-  const fitting = list.filter((m) => m.recommended);
-  if (fitting.length > 0) return fitting.slice(-5);
-  return list.length > 0 ? [list[0]!] : [];
 }
 
 async function waitForUrlOk(url: string, timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
@@ -789,6 +839,8 @@ async function startManagedLlamaServer(signal?: AbortSignal): Promise<boolean> {
     String(LLAMACPP_PORT),
     "--ctx-size",
     String(MANAGED_LLAMACPP_CTX),
+    "--models-max",
+    "1",
     "--jinja",
   ]);
   if (await waitForUrlOk(modelsUrl, 10_000, signal)) return true;
@@ -850,7 +902,7 @@ export async function streamToFile(
   url: string,
   destPath: string,
   options: {
-    onPercent?: (percent: number | null) => void;
+    onPercent?: (percent: number | null, received: number, total: number) => void;
     signal?: AbortSignal;
     expectedSha256?: string;
   } = {},
@@ -875,7 +927,11 @@ export async function streamToFile(
       const now = Date.now();
       if (options.onPercent && now - lastReport >= 150) {
         lastReport = now;
-        options.onPercent(total > 0 ? Math.min(99, Math.round((received / total) * 100)) : null);
+        options.onPercent(
+          total > 0 ? Math.min(99, Math.round((received / total) * 100)) : null,
+          received,
+          total,
+        );
       }
       callback(null, chunk);
     },
@@ -894,7 +950,7 @@ export async function streamToFile(
       }
     }
     await rename(partPath, destPath);
-    options.onPercent?.(100);
+    options.onPercent?.(100, received, total);
   } catch (error) {
     await rm(partPath, { force: true }).catch(() => {});
     throw error;
@@ -1036,23 +1092,87 @@ async function runLmsGet(
   });
 }
 
+type DownloadLocalModelOptions = {
+  engine?: DownloadableLocalEngineId;
+  signal?: AbortSignal;
+  onProgress?: (progress: LocalModelDownloadProgress) => void;
+};
+
+/**
+ * `lms get` succeeds even when LM Studio has no runtime for the model's format,
+ * so the first chat fails with "No LM Runtime found". Load the model once here.
+ * Throws only when LM Studio answers with an error; a timeout proves nothing.
+ */
+async function assertLmStudioCanLoad(modelId: string, signal?: AbortSignal): Promise<void> {
+  let response: Response;
+  try {
+    response = await fetch("http://127.0.0.1:1234/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: modelId,
+        messages: [{ role: "user", content: "hi" }],
+        max_tokens: 1,
+      }),
+      signal: AbortSignal.any([AbortSignal.timeout(120_000), ...(signal ? [signal] : [])]),
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return;
+  }
+  if (response.ok) return;
+  const text = await response.text().catch(() => "");
+  let message = text;
+  try {
+    const parsed = JSON.parse(text) as { message?: string; error?: { message?: string } | string };
+    const nested = typeof parsed.error === "string" ? parsed.error : parsed.error?.message;
+    message = parsed.message ?? nested ?? text;
+  } catch {
+    // Not JSON: keep the raw text.
+  }
+  throw new Error(`LM Studio cannot run this model: ${message.slice(0, 200) || `HTTP ${response.status}`}`);
+}
+
+/** Downloads with the chosen engine; if Ollama or LM Studio fails, retries once on the built-in llama.cpp. */
 export async function downloadLocalModel(
   model: StarterLocalModel,
-  options: {
-    engine?: DownloadableLocalEngineId;
-    signal?: AbortSignal;
-    onProgress?: (progress: LocalModelDownloadProgress) => void;
-  } = {},
+  options: DownloadLocalModelOptions = {},
+): Promise<{ engine: DownloadableLocalEngineId; modelId: string }> {
+  const engine = options.engine ?? (await detectLocalInference()).preferredDownloadEngine;
+  try {
+    return await downloadWithEngine(model, engine, options);
+  } catch (error) {
+    if (engine === "llamacpp" || options.signal?.aborted) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    options.onProgress?.({
+      stage: "downloading",
+      percent: 0,
+      detail: `${reason.slice(0, 120)} Switching to the built-in engine…`,
+    });
+    return downloadWithEngine(model, "llamacpp", options);
+  }
+}
+
+async function downloadWithEngine(
+  model: StarterLocalModel,
+  engine: DownloadableLocalEngineId,
+  options: DownloadLocalModelOptions,
 ): Promise<{ engine: DownloadableLocalEngineId; modelId: string }> {
   const report = options.onProgress ?? (() => {});
-  const detected = await detectLocalInference();
-  const engine = options.engine ?? detected.preferredDownloadEngine;
 
   if (engine === "ollama") {
     report({ stage: "starting_engine", percent: null, detail: "Starting Ollama…" });
     const started = await startLocalEngine("ollama", options.signal);
     if (!started) throw new Error("Could not start Ollama.");
     const origin = ollamaOrigin();
+    const version = (await fetchJson<{ version?: string }>(`${origin}/api/version`, { timeoutMs: 1_500 }))?.version;
+    if (
+      model.minOllamaVersion &&
+      version &&
+      version.localeCompare(model.minOllamaVersion, "en", { numeric: true }) < 0
+    ) {
+      throw new Error(`Ollama ${version} is too old for ${model.displayName}.`);
+    }
     report({ stage: "downloading", percent: 0, detail: `Pulling ${model.ollamaTag}…` });
     const res = await fetch(`${origin}/api/pull`, {
       method: "POST",
@@ -1084,6 +1204,7 @@ export async function downloadLocalModel(
           stage: "downloading",
           percent,
           detail: evt.status ? `${model.displayName}: ${evt.status}` : `Pulling ${model.displayName}…`,
+          ...(percent !== null ? { bytes: { done: evt.completed!, total: evt.total! } } : {}),
         });
       }
     }
@@ -1105,7 +1226,6 @@ export async function downloadLocalModel(
       onPercent: (percent) =>
         report({ stage: "downloading", percent, detail: `Downloading ${model.displayName}…` }),
     });
-    report({ stage: "downloading", percent: 100, detail: `${model.displayName} ready` });
     const after = await probeLmStudio(1_500);
     const added = after.models.find((m) => !beforeIds.has(m.id));
     const baseName = model.ggufFile.replace(/\.gguf$/iu, "").toLowerCase();
@@ -1116,7 +1236,11 @@ export async function downloadLocalModel(
           m.id.toLowerCase().includes(model.id.toLowerCase()) ||
           m.id.toLowerCase().includes(baseName),
       );
-    return { engine: "lmstudio", modelId: matched?.id ?? model.id };
+    const modelId = matched?.id ?? model.id;
+    report({ stage: "downloading", percent: 99, detail: `Checking LM Studio can run ${model.displayName}…` });
+    await assertLmStudioCanLoad(modelId, options.signal);
+    report({ stage: "downloading", percent: 100, detail: `${model.displayName} ready` });
+    return { engine: "lmstudio", modelId };
   }
 
   // Default zero-dependency path: llama.cpp binary + direct Hugging Face GGUF stream.
@@ -1132,11 +1256,12 @@ export async function downloadLocalModel(
     const url = `https://huggingface.co/${model.hfRepo}/resolve/main/${encodeURIComponent(model.ggufFile)}`;
     report({ stage: "downloading", percent: 0, detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…` });
     await streamToFile(url, destGguf, {
-      onPercent: (percent) =>
+      onPercent: (percent, done, total) =>
         report({
           stage: "downloading",
           percent,
           detail: `Downloading ${model.displayName} (${model.sizeGb} GB)…`,
+          ...(total > 0 ? { bytes: { done, total } } : {}),
         }),
       ...(options.signal ? { signal: options.signal } : {}),
     });
@@ -1152,11 +1277,27 @@ export async function downloadLocalModel(
     }
   }
   if (!started) throw new Error("Could not start local llama.cpp server.");
-  const after = await probeOpenAiLocal(`http://127.0.0.1:${LLAMACPP_PORT}`, "llamacpp", "llamacpp", 1_500);
-  const matched = after.models.find((m) =>
-    m.id.toLowerCase().includes(model.ggufFile.replace(/\.gguf$/iu, "").toLowerCase()),
-  );
-  return { engine: "llamacpp", modelId: matched?.id ?? model.ggufFile };
+  // A running server only lists a new file after a rescan; a restart always rescans.
+  const origin = `http://127.0.0.1:${LLAMACPP_PORT}`;
+  const baseName = model.ggufFile.replace(/\.gguf$/iu, "").toLowerCase();
+  const findModel = async () => {
+    await fetchJson(`${origin}/v1/models?reload=1`, { timeoutMs: 5_000 });
+    const listed = await probeOpenAiLocal(origin, "llamacpp", "llamacpp", 1_500);
+    return listed.models.find((m) => m.id.toLowerCase().includes(baseName));
+  };
+  let matched = await findModel();
+  if (!matched) {
+    await stopManagedLlamaServer();
+    for (let i = 0; i < 25 && (await fetchJson(`${origin}/v1/models`, { timeoutMs: 500 })); i++) {
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    await startManagedLlamaServer(options.signal);
+    matched = await findModel();
+  }
+  if (!matched) {
+    throw new Error(`${model.displayName} downloaded, but the local server does not list it. Restart Cloudroom and try again.`);
+  }
+  return { engine: "llamacpp", modelId: matched.id };
 }
 
 // ---- Hermes ~/.hermes/config.yaml local provider sync & Cloud stripping ----
@@ -1238,7 +1379,7 @@ function findExistingProviderKeys(yaml: string): Set<string> {
  */
 export async function syncHermesLocalProvidersConfig(
   detection: LocalInferenceState,
-  configPath = join(homedir(), ".hermes", "config.yaml"),
+  configPath = join(hermesHome(), "config.yaml"),
 ): Promise<boolean> {
   const dir = dirname(configPath);
   if (!existsSync(dir)) {

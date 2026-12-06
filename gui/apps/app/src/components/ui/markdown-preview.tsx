@@ -123,6 +123,7 @@ import {
   remarkMessageDirectives,
   type MarkdownMessageDirectives,
   type MessageDirectiveElementProps,
+  type MessageDirectiveRegistry,
   type MountedMessageDirective,
 } from "./markdown-message-directives.js";
 import { normalizePromptBlockquoteBoundaries } from "./markdown-prompt-blockquote-boundaries.js";
@@ -1743,6 +1744,19 @@ function resolveRehypePlugins(
 // Main component
 // ---------------------------------------------------------------------------
 
+function bodyMayContainRegisteredDirective(
+  body: string,
+  registry: MessageDirectiveRegistry | null,
+): boolean {
+  if (registry === null || registry.size === 0 || !body.includes(":")) {
+    return false;
+  }
+  for (const name of registry.keys()) {
+    if (body.includes(`:${name}`)) return true;
+  }
+  return false;
+}
+
 function MarkdownPreviewComponent({
   allowHtml = false,
   className,
@@ -1765,7 +1779,6 @@ function MarkdownPreviewComponent({
 
   const hasThreadMentions = threadMentions !== undefined;
   const hasPromptMentions = promptMentions !== undefined;
-  const hasMessageDirectives = messageDirectives !== undefined;
   const usesIncrementalBlocks =
     incrementalBlocks && !allowHtml && !hasPromptMentions;
   const localFile = linkRouting?.localFile;
@@ -1803,10 +1816,19 @@ function MarkdownPreviewComponent({
     [substitutedContent, normalizeLinks, hasPromptMentions],
   );
 
+  const rawDirectiveRegistry = messageDirectives?.registry ?? null;
+  const directiveRegistry = bodyMayContainRegisteredDirective(
+    body,
+    rawDirectiveRegistry,
+  )
+    ? rawDirectiveRegistry
+    : null;
+  const effectiveHasMessageDirectives = directiveRegistry !== null;
+
   const components = getMarkdownComponents(
     hasThreadMentions,
     promptState !== null,
-    hasMessageDirectives,
+    effectiveHasMessageDirectives,
   );
 
   const runtimeContextValue = useMemo<RuntimeContextValue>(
@@ -1844,13 +1866,13 @@ function MarkdownPreviewComponent({
     if (preserveSoftBreaks) plugins.push(remarkLineBreaks);
     if (hasThreadMentions) plugins.push(remarkThreadMentions);
     if (hasPromptMentions) plugins.push(remarkPromptMentions);
-    if (hasMessageDirectives) plugins.push(remarkDirective);
+    if (effectiveHasMessageDirectives) plugins.push(remarkDirective);
     return plugins;
   }, [
     preserveSoftBreaks,
     hasThreadMentions,
     hasPromptMentions,
-    hasMessageDirectives,
+    effectiveHasMessageDirectives,
   ]);
 
   const resolvedUrlTransform = useMemo(
@@ -1867,7 +1889,6 @@ function MarkdownPreviewComponent({
     [allowHtml, rehypeKatex],
   );
 
-  const directiveRegistry = messageDirectives?.registry ?? null;
   const renderConfig = useMemo<MarkdownPieceRenderConfig>(
     () => ({
       components,
@@ -1889,7 +1910,7 @@ function MarkdownPreviewComponent({
     allowHtml,
     body,
     hasKatex: rehypeKatex !== null,
-    hasMessageDirectives,
+    hasMessageDirectives: effectiveHasMessageDirectives,
     hasPromptMentions,
     hasThreadMentions,
     localFile,

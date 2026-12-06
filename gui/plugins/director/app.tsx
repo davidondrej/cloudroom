@@ -6,7 +6,7 @@ import { Checkbox } from "@cloudroom/shared-ui/checkbox";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Switch } from "@cloudroom/shared-ui/switch";
-import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, MaxThreads, Meter, Minutes, Prompt, SLOT, Tile, USAGE_GUARDS, WeakModel, message, taught, timeLeft, usageGuardHint, useDirector, useSettings } from "./src/parts.js";
+import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, Meter, Minutes, Prompt, SLOT, Tile, USAGE_GUARDS, WeakModel, message, taught, timeLeft, usageGuardHint, useDirector, useSettings } from "./src/parts.js";
 import { LearningsDialog, lessonsCount } from "./src/learnings-view.js";
 import { DirectorLogsHost, type DirectorMode } from "./src/logs-view.js";
 import { DirectorModal } from "./src/modal.js";
@@ -488,11 +488,6 @@ function Settings() {
           <Button size="sm" variant="outline" className="ml-auto" disabled={busy} onClick={() => run("pingNow")}>
             Ping now
           </Button>
-        </div>
-        <div className="mt-3 flex items-center gap-2 text-sm text-muted-foreground">
-          <span>Unblock up to</span>
-          <MaxThreads value={config.maxThreads} onSave={(maxThreads) => save({ maxThreads })} />
-          <span>{config.maxThreads === 1 ? "thread" : "threads"} per ping</span>
         </div>
         <p className="mt-2 text-xs text-muted-foreground" role="status">
           {view.last ? `Last ping ${new Date(view.last.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${view.last.text}. ` : "No ping yet. "}

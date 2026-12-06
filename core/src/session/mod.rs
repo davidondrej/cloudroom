@@ -187,6 +187,12 @@ pub struct Session {
     // Pinned by `room-cli thread pin` or `thread spawn --pin`; lets late-joining apps pin a shared child once.
     #[serde(default)]
     pub pinned: bool,
+    // `title` and `pin` records this Core read, so a website answer asked for meanwhile reads as older (children.rs
+    // `labelled`).
+    #[serde(skip)]
+    pub titles: u64,
+    #[serde(skip)]
+    pub pins: u64,
     // The turn this thread archived itself in: archived, it still reports that one (relay.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archive_turn: Option<String>,

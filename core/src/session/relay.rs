@@ -723,8 +723,9 @@ fn next_due(local: &Local) -> Option<u64> {
 /// `thread list` also shows children in sandboxes of their own, at any depth, from the website's links (ADR 0256):
 /// what this thread last heard of each, or else its sandbox's state. Ones started in the last few minutes show as
 /// `starting` until their sandbox wakes, linked or not. `wait` caps the website's answer: `status` must not hang on it.
-/// Returns the parent the website saves now for this sandbox's thread (null: top-level), when it names one and the
-/// caller is that thread: the user may have moved it since its start (#2785). A side chat has another thread ID.
+/// Returns what the website saves now for this sandbox's thread, when the caller is that thread: its `parent` (null:
+/// top-level), as the user may have moved it since its start (#2785), and its `title` and `pinned` (#3452). A side
+/// chat has another thread ID.
 pub(super) async fn own_children(
     m: &Manager,
     caller: &str,
@@ -772,12 +773,20 @@ pub(super) async fn own_children(
             Value::Null
         }
     };
-    let parent = found.get("parent").filter(|p| p.is_string() || p.is_null());
-    let parent =
-        parent.filter(|_| thread.is_some() && found["thread"].as_str() == thread.as_deref());
-    let parent = parent.cloned();
+    let own = (thread.is_some() && found["thread"].as_str() == thread.as_deref()).then(|| {
+        let keep = |(k, _): &(&String, &Value)| ["parent", "title", "pinned"].contains(&k.as_str());
+        Value::Object(
+            found
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(keep)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    });
     let Some(list) = answer["children"].as_array_mut() else {
-        return parent;
+        return own;
     };
     let recent = starting(m, caller, false);
     for child in found["children"].as_array().into_iter().flatten() {
@@ -803,6 +812,7 @@ pub(super) async fn own_children(
         }
         let status = super::children::status(state, false);
         let mut item = json!({"id":id,"threadId":id,"title":child["title"],"state":state,"status":status,"parent":child["parent"],"sandbox":"own"});
+        agent(child, &mut item);
         // Its sandbox didn't start yet, say after a failed wake, or its start was refused (#1058).
         let refused = start_error(m, caller, id).filter(|_| state == "error");
         let why = waiting_start(m, caller, id).filter(|_| state == "starting");
@@ -828,7 +838,23 @@ pub(super) async fn own_children(
             list.push(item);
         }
     }
-    parent
+    own
+}
+
+/// The agent the website's label names for a child in a sandbox of its own, under Core's harness name, as `thread list`
+/// names a shared child's (#3557). The app's Uncensored is Core's Pi. An older website sends neither, and none is added.
+fn agent(child: &Value, item: &mut Value) {
+    if let Some(name) = child["harness"].as_str() {
+        let kind = if name == "uncensored" {
+            Some(crate::runtime::Kind::Pi)
+        } else {
+            crate::runtime::Kind::named(name)
+        };
+        item["harness"] = kind.map_or_else(|| json!(name), |kind| json!(kind));
+    }
+    if child["model"].is_string() {
+        item["model"] = child["model"].clone();
+    }
 }
 
 /// A child's state in `thread list`: its sandbox's, or what this thread last heard of it. `archiving`: this thread
@@ -905,10 +931,12 @@ fn next_thread_report(local: &Local) -> Option<(String, Value)> {
 
 /// Next live turn state (`working`, `waiting`, `error`, `idle`) to report to the website for the primary session.
 /// Only reports real transitions and skips initial `idle` before any prompt has run so new sandboxes stay silent.
+/// With its time, taken while `local` is still locked: a turn that starts after this read records a later time, so
+/// the website never takes the turn before's end for its own (#3456).
 fn next_turn_state(
     local: &Local,
     secrets: &crate::secrets::Secrets,
-) -> Option<(String, &'static str)> {
+) -> Option<(String, &'static str, u64)> {
     local.sessions.values().find_map(|s| {
         if s.archived || s.parent_session.is_some() || s.close_request.is_some() {
             return None;
@@ -927,7 +955,7 @@ fn next_turn_state(
         if s.reported_turn_state.is_none() && state == "idle" && !s.has_dispatched {
             return None;
         }
-        Some((s.session_id.clone(), state))
+        Some((s.session_id.clone(), state, crate::observability::now_ms()))
     })
 }
 
@@ -1300,8 +1328,7 @@ impl Manager {
                     };
                     (due, turn)
                 };
-                if let Some((session, turn_state)) = turn_due {
-                    let now = crate::observability::now_ms();
+                if let Some((session, turn_state, now)) = turn_due {
                     let body = json!({
                         "request_id": format!("turn_{now}_{turn_state}"),
                         "session": session,
@@ -1465,6 +1492,48 @@ mod tests {
             local.append("a", "child_start_state", slow, None).unwrap();
         }
         assert!(slow_starts(&local, "a", old + 3 * SLOW_START_MS).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #3557: a child in a sandbox of its own names its agent as a shared child does; an older website's names none.
+    #[test]
+    fn a_child_of_its_own_names_its_harness_and_model() {
+        let cases = [
+            (
+                json!({"harness":"acp-hermes-agent","model":"x"}),
+                json!({"harness":"hermes","model":"x"}),
+            ),
+            (json!({"harness":"uncensored"}), json!({"harness":"pi"})),
+            (
+                json!({"harness":"new-agent"}),
+                json!({"harness":"new-agent"}),
+            ),
+            (json!({"harness":null,"model":null}), json!({})),
+        ];
+        for (child, named) in cases {
+            let mut item = json!({});
+            agent(&child, &mut item);
+            assert_eq!(item, named);
+        }
+    }
+
+    /// #3456: a turn state's time comes with it, from under the lock, so a turn started after it was read is never
+    /// recorded as older than the turn before's end.
+    #[test]
+    fn a_turn_state_is_timed_before_the_next_turn_starts() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-turn-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        local
+            .append("a", "state", json!({"state":"idle"}), None)
+            .unwrap();
+        local.sessions.get_mut("a").unwrap().has_dispatched = true;
+        let secrets = crate::secrets::Secrets::default();
+        let (session, state, at) = next_turn_state(&local, &secrets).unwrap();
+        assert_eq!((session.as_str(), state), ("a", "idle"));
+        let start = json!({"state":"starting_turn"});
+        let record = local.append("a", "state", start, None).unwrap();
+        assert!(record.timestamp_ms.unwrap() >= at);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

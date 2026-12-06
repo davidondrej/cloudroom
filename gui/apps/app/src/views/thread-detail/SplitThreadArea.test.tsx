@@ -2297,13 +2297,13 @@ describe("SplitThreadArea", () => {
     });
   });
 
-  it("keeps up to 4 single-pane threads alive via Activity and evicts the LRU thread on the 5th switch", async () => {
+  it("keeps up to 2 single-pane threads alive via Activity and evicts the LRU thread when idle", async () => {
     function NavHarness() {
       const navigate = useNavigate();
       return (
         <>
           <SplitThreadArea />
-          {["thr-2", "thr-3", "thr-4", "thr-5"].map((id) => (
+          {["thr-2", "thr-3"].map((id) => (
             <button
               key={id}
               type="button"
@@ -2331,28 +2331,28 @@ describe("SplitThreadArea", () => {
 
     expect(await screen.findByTestId("pane-thr-1")).toBeTruthy();
 
-    for (const id of ["thr-2", "thr-3", "thr-4"]) {
-      fireEvent.click(screen.getByTestId(`go-${id}`));
-      expect(await screen.findByTestId(`pane-${id}`)).toBeTruthy();
-    }
+    fireEvent.click(screen.getByTestId("go-thr-2"));
+    expect(await screen.findByTestId("pane-thr-2")).toBeTruthy();
 
     expect(screen.getByTestId("pane-thr-1").style.display).toBe("none");
-    expect(screen.getByTestId("pane-thr-4").style.display).toBe("");
+    expect(screen.getByTestId("pane-thr-2").style.display).toBe("");
 
-    fireEvent.click(screen.getByTestId("go-thr-5"));
-    expect(await screen.findByTestId("pane-thr-5")).toBeTruthy();
-    expect(screen.queryByTestId("pane-thr-1")).toBeNull();
+    fireEvent.click(screen.getByTestId("go-thr-3"));
+    expect(await screen.findByTestId("pane-thr-3")).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.queryByTestId("pane-thr-1")).toBeNull();
+    });
     expect(screen.getByTestId("pane-thr-2").style.display).toBe("none");
-    expect(screen.getByTestId("pane-thr-5").style.display).toBe("");
+    expect(screen.getByTestId("pane-thr-3").style.display).toBe("");
   });
 
-  it("pins the warmed Director thread outside the 4-thread LRU and drops it cleanly when unpinned", async () => {
+  it("pins the warmed Director thread outside the 2-thread LRU and drops it cleanly when unpinned", async () => {
     function NavHarness() {
       const navigate = useNavigate();
       return (
         <>
           <SplitThreadArea />
-          {["thr-2", "thr-3", "thr-4", "thr-5", "thr-dir"].map((id) => (
+          {["thr-2", "thr-3", "thr-dir"].map((id) => (
             <button
               key={id}
               type="button"
@@ -2385,30 +2385,30 @@ describe("SplitThreadArea", () => {
     expect(await screen.findByTestId("pane-thr-1")).toBeTruthy();
     expect(screen.getByTestId("pane-thr-dir").style.display).toBe("none");
 
-    for (const id of ["thr-2", "thr-3", "thr-4", "thr-5"]) {
+    for (const id of ["thr-2", "thr-3"]) {
       fireEvent.click(screen.getByTestId(`go-${id}`));
       expect(await screen.findByTestId(`pane-${id}`)).toBeTruthy();
     }
 
-    expect(screen.queryByTestId("pane-thr-1")).toBeNull();
+    await waitFor(() => {
+      expect(screen.queryByTestId("pane-thr-1")).toBeNull();
+    });
     expect(screen.getByTestId("pane-thr-dir").style.display).toBe("none");
 
     fireEvent.click(screen.getByTestId("go-thr-dir"));
     expect((await screen.findByTestId("pane-thr-dir")).style.display).toBe("");
-    for (const id of ["thr-2", "thr-3", "thr-4", "thr-5"]) {
+    for (const id of ["thr-2", "thr-3"]) {
       expect(screen.getByTestId(`pane-${id}`).style.display).toBe("none");
     }
 
-    fireEvent.click(screen.getByTestId("go-thr-5"));
-    expect((await screen.findByTestId("pane-thr-5")).style.display).toBe("");
+    fireEvent.click(screen.getByTestId("go-thr-3"));
+    expect((await screen.findByTestId("pane-thr-3")).style.display).toBe("");
     act(() => {
       store.set(warmDirectorThreadAtom, null);
     });
     await waitFor(() => {
       expect(screen.queryByTestId("pane-thr-dir")).toBeNull();
     });
-    for (const id of ["thr-2", "thr-3", "thr-4"]) {
-      expect(screen.getByTestId(`pane-${id}`).style.display).toBe("none");
-    }
+    expect(screen.getByTestId("pane-thr-2").style.display).toBe("none");
   });
 });

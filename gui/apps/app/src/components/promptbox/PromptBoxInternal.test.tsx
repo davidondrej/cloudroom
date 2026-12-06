@@ -611,8 +611,9 @@ describe("PromptBoxInternal controlled value sync", () => {
     ).toBe(false);
   });
 
-  it("keeps recent edits when a hidden thread's editor is rebuilt", async () => {
-    // Switching threads hides the old one in <Activity>, which destroys its editor.
+  it("keeps recent edits and the same editor alive across Activity hide/show", async () => {
+    // Switching threads hides the old one in <Activity>; the editor stays alive
+    // instead of being destroyed and rebuilt on every switch.
     const promptBoxRef = createRef<PromptBoxHandle>();
     function Harness({ hidden }: { hidden: boolean }) {
       const [value, setValue] = useState("older draft");
@@ -626,6 +627,7 @@ describe("PromptBoxInternal controlled value sync", () => {
       );
     }
     const view = render(<Harness hidden={false} />);
+    const initialEditorEl = getPromptEditorElement();
     await focusPromptEnd(promptBoxRef);
     await act(async () =>
       promptBoxRef.current?.insertTextAtCursor(" plus edits"),
@@ -635,8 +637,7 @@ describe("PromptBoxInternal controlled value sync", () => {
     view.rerender(<Harness hidden={false} />);
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
 
-    expect(getPromptEditorElement().textContent).toBe("older draft plus edits");
-    fireEvent.keyDown(getPromptEditorElement(), { key: "z", ctrlKey: true });
+    expect(getPromptEditorElement()).toBe(initialEditorEl);
     expect(getPromptEditorElement().textContent).toBe("older draft plus edits");
   });
 

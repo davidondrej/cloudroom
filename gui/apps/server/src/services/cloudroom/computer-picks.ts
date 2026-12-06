@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { AppDeps } from "../../types.js";
 import type { CloudroomClient, SessionRecord } from "./client.js";
+import { HARNESS_NAMES, isCloudProvider } from "./events.js";
 import { checkPreviewsNow, helperDevice } from "./previews.js";
 
 // When two or more of the user's computers could run a Cloud agent's Mac command, Core asks which one
@@ -8,7 +9,6 @@ import { checkPreviewsNow, helperDevice } from "./previews.js";
 const PLUGIN_ID = "connect";
 const RENDERER_ID = "computer-pick"; // COMPUTER_PICK_RENDERER_ID in plugins/connect/computer-pick.tsx
 const CARD_MS = 5 * 60_000; // Core waits as long.
-const AGENTS: Record<string, string> = { "claude-code": "Claude", codex: "Codex", pi: "Pi", "acp-cursor": "Cursor" };
 
 const requestSchema = z.discriminatedUnion("state", [
   z.object({
@@ -39,7 +39,9 @@ export class ComputerPicks {
         const interactions = this.deps.pendingInteractions;
         if (!interactions) return;
         const here = await helperDevice(this.deps).catch(() => null);
-        const agent = AGENTS[this.agentOf(threadId) ?? ""] ?? "The agent";
+        // Every Cloud agent by name (#3539), with the card's shorter "Claude". Looked up here, not at load, as events.js is in an import cycle with this file.
+        const provider = this.agentOf(threadId);
+        const agent = provider === "claude-code" ? "Claude" : isCloudProvider(provider) ? HARNESS_NAMES[provider] : "The agent";
         const computers = request.computers.map((c) => ({ ...c, here: Boolean(here?.startsWith(c.id)) }));
         const result = await interactions.requestPluginInteraction({
           pluginId: PLUGIN_ID, rendererId: RENDERER_ID, threadId, title: `Which computer should ${agent} use?`,

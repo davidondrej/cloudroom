@@ -66,15 +66,16 @@ describe("local-models", () => {
     ).toBe(false);
   });
 
-  it("filters starter models by RAM instead of padding oversized ones", async () => {
+  it("returns all starter models and marks oversized ones as not recommended", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
-    const for8Gb = await fetchStarterLocalModels(8);
-    expect(for8Gb.every((m) => m.minRamGb <= 8)).toBe(true);
-    expect(for8Gb.length).toBeGreaterThan(0);
+    const for16Gb = await fetchStarterLocalModels(16);
+    expect(for16Gb).toHaveLength(FALLBACK_STARTER_LOCAL_MODELS.length);
+    expect(for16Gb.filter((m) => m.recommended).every((m) => m.minRamGb <= 16)).toBe(true);
+    expect(for16Gb.filter((m) => !m.recommended).every((m) => m.minRamGb > 16)).toBe(true);
 
     const for4Gb = await fetchStarterLocalModels(4);
-    expect(for4Gb).toHaveLength(1);
-    expect(for4Gb[0]?.id).toBe("qwen3.5-4b-uncensored");
+    expect(for4Gb).toHaveLength(FALLBACK_STARTER_LOCAL_MODELS.length);
+    expect(for4Gb.every((m) => m.recommended === false)).toBe(true);
   });
 
   it("syncs Hermes providers into inline providers: {} and preserves symlinks", async () => {

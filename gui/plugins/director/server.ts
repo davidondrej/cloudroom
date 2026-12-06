@@ -28,8 +28,6 @@ const ANSWER_WAIT_MS = 24 * 60 * 60_000;
 export const configSchema = z.object({
   ping: z.boolean(),
   minutes: z.number().int().min(1).max(24 * 60),
-  /** Max stopped threads the Director can check and unblock in one ping (learning mode stays at 1). */
-  maxThreads: z.number().int().min(1).max(20),
   /** The Director's role, added to its system prompt. */
   role: z.string().min(1).max(4096),
   /** What each ping asks. */
@@ -68,7 +66,6 @@ export const DEFAULTS: Config = {
   // Off until the user turns the timer on (David, 2026-11-22).
   ping: false,
   minutes: 60,
-  maxThreads: 5,
   role: DEFAULT_ROLE,
   prompt: DEFAULT_PING,
   agent: { providerId: "claude-code", model: "claude-opus-5-5", reasoningLevel: "high" },
@@ -1038,7 +1035,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
       return null;
     }
     const watching = describeFocus(config.projectIds === null ? [] : await projects());
-    return welcome({ ping: config.ping, minutes: config.minutes, maxThreads: config.maxThreads, watching, goal: known?.goal ?? null });
+    return welcome({ ping: config.ping, minutes: config.minutes, watching, goal: known?.goal ?? null });
   }
   async function markWelcomed(threadId: string): Promise<void> {
     welcomed = threadId;
@@ -1047,7 +1044,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
 
   let pinging = false;
   /** One ping: cheap gate checks if anything in focus stopped or changed, then wakes the Director with its
-   *  focus list so the Director itself picks what matters (1 proposal while learning, up to maxThreads otherwise).
+   *  focus list so the Director itself picks the one thread that matters most.
    *  Claims the ping window on the website when in Cloud mode so cron never double-pings. */
   async function ping(force = false): Promise<void> {
     if (pinging) return;
@@ -1183,7 +1180,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
           row,
           project: projectById.get(row.projectId) ?? "a project",
         }));
-        const limit = teaching ? 1 : config.maxThreads;
         const mode: "learning" | "auto" | "off" = known === null ? "off" : teaching ? "learning" : "auto";
         const pingCandidates = targets.map(({ row, project }) => ({
           id: row.id,
@@ -1204,7 +1200,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
             turn: (known?.reviewed ?? 0) + 1,
             goal: known?.goal ?? DEFAULT_GOAL,
             focusLabel,
-            limit,
             prompt: config.prompt,
             lessons: known?.lessons ?? [],
             candidates: pingCandidates,
@@ -1779,7 +1774,6 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   const SETTINGS: Record<string, (value: string) => Partial<Config>> = {
     ping: (value) => ({ ping: onOff(value) as boolean }),
     minutes: (value) => ({ minutes: Number(value) }),
-    threads: (value) => ({ maxThreads: Number(value) }),
     // A model belongs to one harness, so a new harness needs its model too.
     provider: (value) => {
       const [providerId = "", model = ""] = value.split(/\s+/);
@@ -1815,7 +1809,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   room-cli director learn correct --thread <id> --scope thread|project|general --words <your words> [--meaning <its reading>]
   room-cli director learn forget <lesson-id>   Delete one lesson
 Settings:
-  ping on|off · minutes 1-1440 · threads 1-20 · provider <id> <model> · model <id> · effort <level> · tier default|fast|ultrafast
+  ping on|off · minutes 1-1440 · provider <id> <model> · model <id> · effort <level> · tier default|fast|ultrafast
   pinned on|off · projects all|<id,id> · loops on|off · learning on|off · autonomous on|off · compact on|off|30-95 · guard auto|80|90|off · icon <name or emoji> · color <CSS color|default>
   role <text|default> · prompt <text|default>
 `;
@@ -1844,7 +1838,7 @@ Settings:
         const { config: settings, threadId, nextAt, last, learned: known } = await view();
         if (asJson) return { exitCode: 0, stdout: `${JSON.stringify({ ...settings, threadId, nextAt, last, learned: known }, null, 2)}\n` };
         const { agent, role, prompt, mode: _, ...plain } = settings;
-        const lines = Object.entries({ ...plain, threads: plain.maxThreads, provider: agent.providerId, model: agent.model, effort: agent.reasoningLevel, tier: agent.serviceTier ?? "default", pinned: plain.pinnedOnly, projects: plain.projectIds?.join(",") ?? "all", loops: plain.watchLoops, compact: plain.autoCompact ? `${plain.autoCompactPercent}%` : "off", guard: plain.usageGuard }).filter(([name]) => name !== "maxThreads" && name !== "pinnedOnly" && name !== "projectIds" && name !== "watchLoops" && name !== "autoCompact" && name !== "autoCompactPercent" && name !== "usageGuard");
+        const lines = Object.entries({ ...plain, provider: agent.providerId, model: agent.model, effort: agent.reasoningLevel, tier: agent.serviceTier ?? "default", pinned: plain.pinnedOnly, projects: plain.projectIds?.join(",") ?? "all", loops: plain.watchLoops, compact: plain.autoCompact ? `${plain.autoCompactPercent}%` : "off", guard: plain.usageGuard }).filter(([name]) => name !== "pinnedOnly" && name !== "projectIds" && name !== "watchLoops" && name !== "autoCompact" && name !== "autoCompactPercent" && name !== "usageGuard");
         const actingAlone = isAutonomous(settings, known);
         const text = [...lines.map(([name, value]) => `${name}: ${typeof value === "boolean" ? (value ? "on" : "off") : value || "default"}`), `role: ${role === DEFAULT_ROLE ? "default" : "custom"}`, `prompt: ${prompt === DEFAULT_PING ? "default" : prompt}`, `thread: ${threadId ?? "none"}`, `last ping: ${last?.text ?? "none"}`, `taught: ${known ? `${formatLearnings(settings, known)} (${actingAlone ? "acting on its own" : "asking first"})` : settings.learning ? "sign in to Cloudroom to teach it" : "off"}`];
         return { exitCode: 0, stdout: `${text.join("\n")}\n` };

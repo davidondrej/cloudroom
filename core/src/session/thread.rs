@@ -85,8 +85,8 @@ const SPAWN_NOTE: &str = "Started in this sandbox and folder. Keep working: Clou
 const STARTING_NOTE: &str = "Still starting: Cloudroom keeps starting it, and `thread archive --self` waits up to 75 s for it to start.";
 const CANCELLED_NOTE: &str = "The children in cancelled_starts were still starting after 75 s. This archive stopped waiting, so they may not get their prompt.";
 // The copy is async; Git history usually arrives only when the folder has commits and a GitHub.com or GitLab.com origin
-// (web/lib/cloud-start.ts, #198).
-const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code, which may still be landing after this answer; the child's `room-cli files wait` waits for it. It gets your commits and uncommitted changes usually only when your folder has commits and its `origin` is on GitHub.com or GitLab.com (without dependencies or gitignored files except your allowed `.env` files; nested Git repos arrive empty or without history); otherwise it usually gets only your files. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
+// (web/lib/cloud-start.ts, #198). A plain-file copy leaves out its SKIPPED folders, `.cloudroom` too (#3451).
+const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code, which may still be landing after this answer; the child's `room-cli files wait` waits for it. It gets your commits and uncommitted changes usually only when your folder has commits and its `origin` is on GitHub.com or GitLab.com (without dependencies or gitignored files except your allowed `.env` files; nested Git repos arrive empty or without history); otherwise it usually gets only your files, without dependencies, build output or the `.cloudroom` folder, so put handoff files in a regular folder. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
 /// What `thread tell` answers once its message is steered, unconfirmed or queued: for a subagent, which reports back,
 /// or for another thread, which doesn't (#177). The website words its own relayed tells the same.
 const CHILD_NOTES: [&str; 3] = [
@@ -1087,10 +1087,11 @@ async fn list(
 /// it, from the same website answer, so it names the parent the list does (#2785).
 pub(super) async fn listed(m: &Manager, caller: &str, archived: bool, wait: Duration) -> Value {
     let mut answer = m.children(caller, None, archived).await;
-    let parent = relay::own_children(m, caller, archived, &mut answer, wait).await;
+    let before = m.labels(caller);
+    let own = relay::own_children(m, caller, archived, &mut answer, wait).await;
     // Without the website's answer, its children are missing, and so is the parent it saves.
     let missing = answer["note"].is_string();
-    answer["thread"] = json!(m.thread(caller, parent, missing));
+    answer["thread"] = json!(m.thread(caller, own.as_ref(), missing, &before));
     answer
 }
 

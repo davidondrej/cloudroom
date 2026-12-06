@@ -271,14 +271,17 @@ export interface StarterLocalModel {
 }
 
 export interface LocalModelDownloadSnapshot {
-  status: "idle" | "starting_engine" | "downloading" | "done" | "error";
-  modelId: string | null;
-  modelName: string | null;
+  status: "queued" | "starting_engine" | "downloading" | "done" | "error";
+  modelId: string;
+  modelName: string;
   engine: LocalEngineId | null;
   percent: number | null;
   detail: string | null;
   error: string | null;
   completedModelId: string | null;
+  /** Download speed over the last few seconds. Null when the engine reports no byte counts. */
+  bytesPerSecond: number | null;
+  secondsLeft: number | null;
 }
 
 export interface LocalModelsSnapshot {
@@ -287,7 +290,8 @@ export interface LocalModelsSnapshot {
   models: DetectedLocalModel[];
   preferredDownloadEngine: DownloadableLocalEngineId;
   starterModels: StarterLocalModel[];
-  download: LocalModelDownloadSnapshot;
+  /** One entry per starter model the user asked for. One runs at a time; the rest wait as "queued". */
+  downloads: LocalModelDownloadSnapshot[];
 }
 
 export type CloudVps = {
@@ -559,14 +563,16 @@ export interface CloudroomArea {
   inference(): Promise<unknown>;
   /** Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time confirmation, and scoped token from `/api/desktop/uncensored`. */
   uncensored(input?: { action?: "status" | "accept" | "refresh" }): Promise<CloudroomUncensoredStatus>;
-  /** Local inference engines, installed models, RAM-matched starter catalog, and active download state. */
+  /** Local inference engines, installed models, starter catalog, and the download queue. */
   localModels(signal?: AbortSignal): Promise<LocalModelsSnapshot>;
-  /** Starts downloading a starter model (via Ollama, LM Studio, or managed llama.cpp). */
-  downloadLocalModel(input: { modelId: string; engine?: DownloadableLocalEngineId }): Promise<LocalModelDownloadSnapshot>;
-  /** Cancels any active local model download. */
-  cancelLocalModelDownload(): Promise<LocalModelDownloadSnapshot>;
-  /** Clears a finished or failed download state back to idle. */
-  ackLocalModelDownload(): Promise<LocalModelDownloadSnapshot>;
+  /** The download queue alone, without probing engines. For showing progress outside the picker. */
+  localModelDownloads(signal?: AbortSignal): Promise<LocalModelDownloadSnapshot[]>;
+  /** Queues a starter model download (via Ollama, LM Studio, or managed llama.cpp). One runs at a time. Returns all downloads. */
+  downloadLocalModel(input: { modelId: string; engine?: DownloadableLocalEngineId }): Promise<LocalModelDownloadSnapshot[]>;
+  /** Cancels one model's download, or all of them. Returns the downloads left. */
+  cancelLocalModelDownload(modelId?: string): Promise<LocalModelDownloadSnapshot[]>;
+  /** Forgets one model's finished or failed download, or all of them. Returns the downloads left. */
+  ackLocalModelDownload(modelId?: string): Promise<LocalModelDownloadSnapshot[]>;
   /** Starts an installed local inference engine (Ollama, LM Studio, or llama.cpp). */
   startLocalEngine(engine: DownloadableLocalEngineId): Promise<LocalModelsSnapshot>;
   setAutoDelete(days: AutoDeleteDays): Promise<AutoDeleteSetting>;
@@ -813,9 +819,10 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     inference: () => transport.readJson(request("/inference", {})),
     uncensored: (input = {}) => transport.readJson(request("/uncensored", input)) as Promise<CloudroomUncensoredStatus>,
     localModels: (signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models`, { signal })) as Promise<LocalModelsSnapshot>,
-    downloadLocalModel: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "download", ...input }) })) as Promise<LocalModelDownloadSnapshot>,
-    cancelLocalModelDownload: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "cancel" }) })) as Promise<LocalModelDownloadSnapshot>,
-    ackLocalModelDownload: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "ack" }) })) as Promise<LocalModelDownloadSnapshot>,
+    localModelDownloads: (signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/downloads`, { signal })) as Promise<LocalModelDownloadSnapshot[]>,
+    downloadLocalModel: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "download", ...input }) })) as Promise<LocalModelDownloadSnapshot[]>,
+    cancelLocalModelDownload: (modelId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "cancel", ...(modelId ? { modelId } : {}) }) })) as Promise<LocalModelDownloadSnapshot[]>,
+    ackLocalModelDownload: (modelId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "ack", ...(modelId ? { modelId } : {}) }) })) as Promise<LocalModelDownloadSnapshot[]>,
     startLocalEngine: (engine) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/local-models/download`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "start", engine }) })) as Promise<LocalModelsSnapshot>,
     setAutoDelete: (days) => transport.readJson(request("/auto-delete", { days })) as Promise<AutoDeleteSetting>,
     threadAccess: (signal) => transport.readJson(request("/thread-access", undefined, signal)) as Promise<{ level: ThreadAccessLevel }>,

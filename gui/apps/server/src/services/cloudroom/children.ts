@@ -295,7 +295,9 @@ export class CloudChildren {
       parent_session: z.string().refine((id) => parentSessions.includes(id)),
       reasoning: z.string().nullable().optional(), title: z.string().optional(), prompt: z.string().optional(),
     }).parse(start?.input);
-    const providerId = appProvider(session.harness, start?.model ?? parent.model);
+    // Core keeps Pi's provider apart from its model; the app saves them as `provider/model`.
+    const model = start?.model ? (session.harness === "pi" && start.provider ? `${start.provider}/${start.model}` : start.model) : parent.model;
+    const providerId = appProvider(session.harness, model);
     if (!providerId || !start) throw new CloudroomError("Invalid Cloudroom child session");
     const id = sharedChildId(parent.coreUrl, childId), title = session.title ?? input.title ?? null;
     const child = this.rt.host.db.transaction((tx) => {
@@ -309,7 +311,7 @@ export class CloudChildren {
       if (!title && this.rt.isHome(parent.threadId)) this.rt.host.queueTitle(tx, thread.id, prompt);
       tx.insert(cloudroomThreads).values({
         threadId: thread.id, coreUrl: parent.coreUrl, sessionId: childId, startRequestId: start.request_id,
-        model: start.model ?? parent.model, reasoning: input.reasoning ?? parent.reasoning,
+        model, reasoning: input.reasoning ?? parent.reasoning,
       }).run();
       for (const receipt of Object.values(session.receipts).filter((receipt) => receipt.command === "prompt")) {
         tx.insert(cloudroomCommands).values({ id: receipt.request_id, threadId: thread.id, command: "prompt", input: JSON.stringify(receipt.input), state: "accepted", createdAt: Date.now() }).run();

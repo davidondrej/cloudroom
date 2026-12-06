@@ -78,19 +78,23 @@ export class CloudTransfers {
    *  until it lands or lets go. `check` renews it and fails when Core queued a message this computer hasn't seen, which
    *  the move would lose. Older Cores have no freeze: null. */
   async freezeForTeleport(threadId: string, client: CloudroomClient, session: string): Promise<{ id: string; check: () => Promise<void>; end: (release: boolean) => void } | null> {
-    if (!feature(await this.rt.capabilities(client), "cloud_threads")) return null;
+    const failTimeout = (error: unknown): never => {
+      if (error instanceof DOMException && error.name === "AbortError") throw new ApiError(504, "teleport_timeout", "Cloud took too long to respond. The thread stays in Cloud.");
+      throw error;
+    };
+    if (!feature(await this.rt.capabilities(client, null, { models: false, signal: AbortSignal.timeout(12_000) }).catch(failTimeout), "cloud_threads")) return null;
     const id = randomUUID();
     await client.freeze(session, id).catch((error: unknown) => {
       // Core may have applied it before the reply failed: let go now, or every try is `moving` for 5 minutes (#1554).
       void client.freeze(session, id, true).catch(() => {});
-      throw error;
+      return failTimeout(error);
     });
     const renew = setInterval(() => void client.freeze(session, id).catch((error: unknown) => this.rt.host.warn("Teleport's freeze could not be renewed", error, { threadId })), 120_000);
     renew.unref();
     const check = async () => {
-      await client.freeze(session, id);
+      await client.freeze(session, id).catch(failTimeout);
       // Only another computer's message would be lost; a loop's or Core's own prompt queued there is Core's.
-      const queued = (await client.session(session)).queue;
+      const queued = (await client.session(session).catch(failTimeout)).queue;
       const here = new Set(commands(this.rt.host.db, threadId).map((item) => item.id));
       if (queued.some((request) => !here.has(request) && !CORE_OWN.test(request))) {
         throw new ApiError(409, "teleport_unavailable", "A message for this thread is still waiting in Cloud (sent from another computer, the phone or another agent). Teleport again once it has run. The thread stays in Cloud.");

@@ -13,7 +13,7 @@ import {
 } from "@cloudroom/db";
 import { ROOT_PLUGIN_SOURCE_SELECTION } from "@cloudroom/server-contract";
 import { PLUGIN_CATALOG_CATEGORIES } from "@cloudroom/domain";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPluginCatalogService } from "../../../src/services/plugin-catalog/plugin-catalog-service.js";
 import { refreshCuratedMarketplace } from "../../helpers/plugin-catalog.js";
 import type { MarketplaceFetch } from "../../../src/services/plugin-catalog/marketplace-http.js";
@@ -296,6 +296,73 @@ describe("plugin catalog service", () => {
     await expect(
       catalog.install({ entryId: "does-not-exist" }),
     ).rejects.toThrow('unknown plugin catalog entry "does-not-exist"');
+  });
+
+  it("refuses confirmedSource when installing a bundled plugin", async () => {
+    const catalog = service();
+    await expect(
+      catalog.install({
+        entryId: "tasks",
+        confirmedSource: {
+          kind: "git",
+          url: "https://github.com/acme/plugins.git",
+          ref: "v1.0.0",
+          resolvedCommit: LISTED_COMMIT,
+        },
+      }),
+    ).rejects.toThrow(/applies only to marketplace listings/u);
+    expect(installedNames).toEqual([]);
+  });
+
+  it("runs periodic refresh on start, stops rescheduling after stop, and ignores stale in-flight cycles", async () => {
+    vi.useFakeTimers();
+    try {
+      let fetchCalls = 0;
+      const deferred = () => {
+        let resolve = (): void => {};
+        const promise = new Promise<void>((r) => {
+          resolve = r;
+        });
+        return { promise, resolve };
+      };
+      const firstFetch = deferred();
+      const secondFetch = deferred();
+      const catalog = service({
+        fetch: async (url) => {
+          if (url === MANIFEST_URL) {
+            fetchCalls += 1;
+            if (fetchCalls === 1) await firstFetch.promise;
+            if (fetchCalls === 2) await secondFetch.promise;
+            return jsonResponse(manifest([remoteEntry({ icon: "Zap" })]));
+          }
+          return new Response(null, { status: 404 });
+        },
+      });
+      catalog.startPeriodicRefresh();
+      catalog.startPeriodicRefresh();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchCalls).toBe(1);
+
+      // Advance past the 2-hour window while run #1 is still in flight, then stop and restart.
+      // Without epoch tracking, run #1's stale finally block would see delay=0 and fire a third run.
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1_000);
+      catalog.stopPeriodicRefresh();
+      catalog.startPeriodicRefresh();
+      firstFetch.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchCalls).toBe(2);
+
+      secondFetch.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1_000);
+      expect(fetchCalls).toBe(3);
+
+      catalog.stopPeriodicRefresh();
+      await vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1_000);
+      expect(fetchCalls).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drops entries whose bundled manifest is unreadable", async () => {

@@ -3,7 +3,10 @@ import {
   reasoningLevelValues,
 } from "@cloudroom/domain";
 import type { AvailableModel, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
-import { isLocalProviderId } from "@cloudroom/process-utils/local-models";
+import {
+  isLocalProviderId,
+  resolveLocalModelDisplayName,
+} from "@cloudroom/process-utils/local-models";
 import type { AcpConfigOption, AcpSessionModels } from "../wire.js";
 
 interface RawAgentModel {
@@ -276,15 +279,41 @@ export function buildModelCatalogFromConfigOptions(
       );
 }
 
+function stripLocalProviderPrefix(modelId: string): string {
+  const parts = modelId.split(":");
+  if (
+    parts[0]?.toLowerCase() === "custom" &&
+    parts[1] &&
+    isLocalProviderId(parts[1]) &&
+    parts.length >= 3
+  ) {
+    return parts.slice(2).join(":");
+  }
+  if (parts.length >= 2 && isLocalProviderId(parts[0])) {
+    return parts.slice(1).join(":");
+  }
+  return modelId;
+}
+
 function sessionModelDisplayName(
   model: NonNullable<AcpSessionModels["availableModels"]>[number],
+  localOnly: boolean,
 ): string {
   const name = model.name ?? model.modelId;
   const split = name.indexOf(" · ");
   const provider = name.slice(0, split);
-  return split > 0 && model.description?.startsWith(`Provider: ${provider}`)
-    ? `${name.slice(split + 3)} (${provider})`
-    : name;
+  const hasProviderPrefix =
+    split > 0 && model.description?.startsWith(`Provider: ${provider}`);
+  const baseName = hasProviderPrefix ? name.slice(split + 3) : name;
+  if (localOnly) {
+    const strippedId = stripLocalProviderPrefix(model.modelId);
+    const rawName = hasProviderPrefix
+      ? baseName
+      : stripLocalProviderPrefix(baseName);
+    const fallbackName = rawName !== strippedId ? rawName : undefined;
+    return resolveLocalModelDisplayName(strippedId, fallbackName);
+  }
+  return hasProviderPrefix ? `${baseName} (${provider})` : name;
 }
 
 function sessionModelRouteProvider(
@@ -317,7 +346,7 @@ export function buildModelCatalogFromSessionModels(
     return {
       id: model.modelId,
       model: model.modelId,
-      displayName: sessionModelDisplayName(model),
+      displayName: sessionModelDisplayName(model, localOnly),
       ...(routeProviderId ? { routeProviderId } : {}),
       description: model.description ?? "",
       supportedReasoningEfforts: ACP_NATIVE_REASONING_EFFORTS,

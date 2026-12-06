@@ -50,9 +50,8 @@ export const INTRO =
 const every = (minutes: number) => (minutes % 60 === 0 ? `${minutes / 60} hour${minutes === 60 ? "" : "s"}` : `${minutes} min`);
 
 /** Sent once, the first time an untaught Director is opened or pinged: it explains itself and how to work with it. */
-export function welcome(facts: { ping: boolean; minutes: number; maxThreads: number; watching: string; goal: number | null }): string {
+export function welcome(facts: { ping: boolean; minutes: number; watching: string; goal: number | null }): string {
   const timer = facts.ping ? `on, every ${every(facts.minutes)}` : "off, so nothing happens until I turn it on or click Ping now";
-  const count = `up to ${facts.maxThreads} stopped ${facts.maxThreads === 1 ? "thread" : "threads"} at a time${facts.goal === null || facts.maxThreads === 1 ? "" : " (one at a time while learning)"}`;
   const teach =
     facts.goal === null
       ? "You are not learning from me (learning is off, or I'm signed out of Cloudroom), so you act on your own from the start."
@@ -61,7 +60,7 @@ export function welcome(facts: { ping: boolean; minutes: number; maxThreads: num
 
 Cover:
 - Your job: my other agents keep stopping to wait for me. You read a stopped one, predict what I would tell it to get it moving, and tell it for me. You direct my agents, so I don't have to babysit them.
-- How: a timer wakes you with stopped threads in my focus (${facts.watching}), and you choose ${count}. Timer: ${timer}. I change these with the three dots on your row in the sidebar.
+- How: a timer wakes you with stopped threads in my focus (${facts.watching}), and you choose one per ping. Timer: ${timer}. I change these with the three dots on your row in the sidebar.
 - ${teach}
 - What you leave to me: real product or design choices, anything risky or costly (deploying, deleting, money, secrets), and permission prompts.
 - How I get the most out of you: ${facts.goal === null ? "keep the timer on, and glance at your notes here when your row shows a dot." : 'keep the timer on, answer your proposals fast (you wait on one at a time), say why when I correct you, and say "always" when a rule fits every thread.'}`;
@@ -125,14 +124,13 @@ export function buildPing(input: {
   turn: number;
   goal: number;
   focusLabel: string;
-  limit: number;
   prompt: string;
   lessons: readonly Lesson[];
   candidates: readonly PingCandidate[];
   prev: SyncedState | null;
   forceDeep?: boolean;
 }): { text: string; nextSynced: SyncedState; isDeep: boolean; markSeen: boolean; listedIds: string[] } {
-  const { threadId, now, mode, turn, goal, focusLabel, limit, candidates } = input;
+  const { threadId, now, mode, turn, goal, focusLabel, candidates } = input;
   const prev = input.prev !== null && input.prev.threadId === threadId ? input.prev : null;
   const isDeep = prev === null || input.forceDeep === true || prev.pingsSinceSweep >= LIGHT_PINGS_PER_SWEEP;
   const periodicBaseline = prev !== null && isDeep && prev.sweepsSinceBaseline + 1 >= SWEEPS_PER_BASELINE;
@@ -141,7 +139,6 @@ export function buildPing(input: {
   const trimmedPrompt = input.prompt.trim();
   const customPrompt = trimmedPrompt && trimmedPrompt !== DEFAULT_PING && trimmedPrompt !== LEGACY_DEFAULT_PING ? trimmedPrompt : "";
   const promptHash = customPrompt ? shortHash(customPrompt) : "";
-  const focus = `${focusLabel} | max ${limit}`;
   const lessons = mode === "off" ? {} : lessonHashesOf(input.lessons);
 
   const updates: string[] = [];
@@ -155,8 +152,8 @@ export function buildPing(input: {
           : "Mode: autonomous (learning off).",
     );
   }
-  if (isFresh || prev.focus !== focus) {
-    updates.push(`Focus: ${focusLabel} (up to ${limit} ${limit === 1 ? "thread" : "threads"} per ping).`);
+  if (isFresh || prev.focus !== focusLabel) {
+    updates.push(`Focus: ${focusLabel} (1 thread per ping).`);
   }
   if (customPrompt && (isFresh || prev.promptHash !== promptHash)) {
     updates.push(`Criteria: ${customPrompt}`);
@@ -177,7 +174,7 @@ export function buildPing(input: {
     const lead =
       mode === "learning"
         ? `[Director ping] Fresh sweep${turnTag}: pick 1 new stopped thread to propose.`
-        : `[Director ping] Fresh sweep: analyze stopped threads below and unblock up to ${limit}.`;
+        : "[Director ping] Fresh sweep: pick 1 stopped thread below and unblock it if the next move is obvious.";
     body = `${lead}\n${candidates.map(candidateLine).join("\n")}`;
     pingsSinceSweep = 0;
     sweepsSinceBaseline = isFresh ? 0 : prev.sweepsSinceBaseline + 1;
@@ -197,12 +194,12 @@ export function buildPing(input: {
   }
 
   const updateBlock = updates.length > 0 ? `[Director update]\n${updates.join("\n")}\n\n` : "";
-  const maxFollowups = Math.min(LIGHT_PINGS_PER_SWEEP, Math.max(0, Math.ceil(candidates.length / Math.max(1, limit)) - 1));
-  const markSeen = mode !== "learning" && (candidates.length <= limit || pingsSinceSweep >= maxFollowups);
+  // One thread per ping: the list counts as checked after one ping per thread, or when the sweep ends.
+  const markSeen = mode !== "learning" && pingsSinceSweep >= Math.min(LIGHT_PINGS_PER_SWEEP, candidates.length - 1);
 
   return {
     text: updateBlock + body,
-    nextSynced: { threadId, at: now, mode, focus, promptHash, lessons, pingsSinceSweep, sweepsSinceBaseline, sweepThreads },
+    nextSynced: { threadId, at: now, mode, focus: focusLabel, promptHash, lessons, pingsSinceSweep, sweepsSinceBaseline, sweepThreads },
     isDeep,
     markSeen,
     listedIds,

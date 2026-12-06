@@ -854,10 +854,12 @@ impl Local {
             "detach" => session.parent_session = None,
             "title" => {
                 session.title = record.data["title"].as_str().map(str::to_owned);
+                session.titles += 1;
                 session.owe("title", &record.data, record.sequence);
             }
             "pin" => {
                 session.pinned = true;
+                session.pins += 1;
                 session.owe("pinned", &record.data, record.sequence);
             }
             "thread_report" => session

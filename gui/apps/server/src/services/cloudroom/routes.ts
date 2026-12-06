@@ -58,7 +58,7 @@ import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
 import { threadCredits } from "./thread-credits.js";
 import { continueShare, setShareAutoUpdate, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
-import { ackLocalModelDownload, cancelLocalModelDownload, getLocalModelsSnapshot, startDetectedLocalEngine, startLocalModelDownload } from "./local-models.js";
+import { downloadsFor as localModelDownloads, getLocalModelsSnapshot, removeLocalModelDownloads, startDetectedLocalEngine, startLocalModelDownload } from "./local-models.js";
 import { applySetupBundle, exportSetupBundle, setupApplyBodySchema, shareSetupBundle, summarizeSetupBundle } from "./setup-bundle.js";
 import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
@@ -899,15 +899,15 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json({ agents, installed: macInstalledAgents(), warnings });
   });
   app.get("/api/v1/cloudroom/local-models", async context => context.json(await getLocalModelsSnapshot(deps)));
+  app.get("/api/v1/cloudroom/local-models/downloads", context => context.json(localModelDownloads(deps)));
   app.post("/api/v1/cloudroom/local-models/download", async context => {
     const body = z.union([
       z.object({ action: z.literal("download"), modelId: z.string().min(1), engine: z.enum(["ollama", "lmstudio", "llamacpp"]).optional() }).strict(),
-      z.object({ action: z.literal("cancel") }).strict(),
-      z.object({ action: z.literal("ack") }).strict(),
+      z.object({ action: z.literal("cancel"), modelId: z.string().min(1).optional() }).strict(),
+      z.object({ action: z.literal("ack"), modelId: z.string().min(1).optional() }).strict(),
       z.object({ action: z.literal("start"), engine: z.enum(["ollama", "lmstudio", "llamacpp"]) }).strict(),
     ]).parse(await context.req.json());
-    if (body.action === "cancel") return context.json(cancelLocalModelDownload(deps));
-    if (body.action === "ack") return context.json(ackLocalModelDownload(deps));
+    if (body.action === "cancel" || body.action === "ack") return context.json(removeLocalModelDownloads(deps, body.modelId));
     if (body.action === "start") return context.json(await startDetectedLocalEngine(deps, body.engine));
     return context.json(await startLocalModelDownload(deps, { modelId: body.modelId, ...(body.engine ? { engine: body.engine } : {}) }), 202);
   });

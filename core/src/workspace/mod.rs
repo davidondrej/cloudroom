@@ -69,7 +69,7 @@ impl Workspaces {
         };
         // New workspaces may not exist yet; their nearest existing ancestor owns the allocation.
         for ancestor in path.ancestors() {
-            match fs::symlink_metadata(ancestor) {
+            match fs::symlink_metadata(self.renamed(ancestor).as_deref().unwrap_or(ancestor)) {
                 Ok(info) if !info.file_type().is_symlink() && info.dev() == expected => {
                     return Ok(());
                 }
@@ -83,6 +83,26 @@ impl Workspaces {
             }
         }
         Err(io::Error::other("workspace filesystem unavailable"))
+    }
+
+    /// Where a workspace path leads after an agent renamed its top-level folder and linked the old name back (#3755):
+    /// `mv /code/a /code/b && ln -s b /code/a` makes `/code/a/sub` read as `/code/b/sub`. Only a link straight to another
+    /// real folder in the root, on the monitored filesystem, counts. Other links stay refused, here and by every no-follow
+    /// open. Callers open the returned real path with no-follow opens; attachments never use it (see `attach`).
+    fn renamed(&self, path: &Path) -> Option<PathBuf> {
+        let mut rest = path.strip_prefix(&self.root).ok()?.components();
+        let top = self.root.join(rest.next()?);
+        if !fs::symlink_metadata(&top).ok()?.file_type().is_symlink() {
+            return None;
+        }
+        let target = top.canonicalize().ok()?;
+        let info = fs::symlink_metadata(&target).ok()?;
+        (target.parent() == Some(self.root.as_path())
+            && info.is_dir()
+            && self
+                .filesystem
+                .is_none_or(|expected| info.dev() == expected))
+        .then(|| target.join(rest.as_path()))
     }
 
     pub(crate) fn check_filesystems(&self) -> io::Result<()> {
@@ -221,7 +241,8 @@ impl Workspaces {
         let path = if unregistered_legacy {
             workspace.path.canonicalize()?
         } else {
-            workspace.path.clone()
+            self.renamed(&workspace.path)
+                .unwrap_or_else(|| workspace.path.clone())
         };
         let mut command = Command::new("python3");
         command
@@ -357,6 +378,7 @@ impl Workspaces {
                 profile.home.join("sessions"),
                 format!("teleport/{id}/{}", entry.path),
             ),
+            // The registered path, like `attach`: teleport refuses a renamed folder's link before writing (#3755).
             None => (
                 workspace.path.clone(),
                 format!(".cloudroom/teleport/{id}/{}/{}", entry.kind, entry.path),
@@ -465,6 +487,8 @@ impl Workspaces {
             .kill_on_drop(true);
         let (mut child, _workload) = guard.spawn_writer(&mut command)?;
         let mut input = child.stdin.take().unwrap();
+        // The registered path, never a renamed folder's link: the agent can retarget a link between a check and the
+        // write, so no-follow opens refuse it here (#3755).
         let request = serde_json::json!({"op":"attach", "tree":{"root":workspace.path},
             "path":relative, "limit":limit, "size":bytes.len()});
         let transfer = async {
@@ -577,4 +601,117 @@ pub fn valid_id(id: &str) -> io::Result<()> {
         return Err(io::Error::other("Invalid workspace ID"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> (PathBuf, Workspaces) {
+        let base = std::env::temp_dir().join(format!("cloudroom-{name}-{}", std::process::id()));
+        let (root, registry) = (base.join("code"), base.join("workspaces"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&registry).unwrap();
+        let workspaces = Workspaces {
+            filesystem: Some(fs::metadata(&root).unwrap().dev()),
+            root: root.canonicalize().unwrap(),
+            registry,
+            policy: None,
+            allocation: Mutex::new(()),
+        };
+        (base, workspaces)
+    }
+
+    fn rename_and_link_back(workspace: &Workspace) -> PathBuf {
+        let renamed = workspace.path.with_file_name("renamed");
+        fs::rename(&workspace.path, &renamed).unwrap();
+        std::os::unix::fs::symlink("renamed", &workspace.path).unwrap();
+        renamed
+    }
+
+    /// An agent renamed its project folder and linked the old name back (#3755). The disk guard refused the link, so
+    /// Core paused all work, and stop and move failed with it, until the sandbox looped between sleep and wake.
+    #[tokio::test]
+    async fn a_renamed_workspace_linked_back_keeps_working() {
+        let (base, workspaces) = fixture("renamed");
+        let workspace = workspaces.resolve("bb_proj", Some("project")).unwrap();
+        workspaces.ensure_directory(&workspace).await.unwrap();
+        fs::write(workspace.path.join("note.txt"), "kept").unwrap();
+
+        rename_and_link_back(&workspace);
+        workspaces.check_filesystems().unwrap();
+        workspaces.ensure_directory(&workspace).await.unwrap();
+        workspaces.resolve("bb_other", Some("other")).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace.path.join("note.txt")).unwrap(),
+            "kept"
+        );
+
+        // A link anywhere else still fails closed.
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::remove_file(&workspace.path).unwrap();
+        std::os::unix::fs::symlink(&outside, &workspace.path).unwrap();
+        assert!(workspaces.check_filesystems().is_err());
+        assert!(workspaces.ensure_directory(&workspace).await.is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// The agent can retarget the link between a check and the write, so attachments never follow it.
+    #[tokio::test]
+    async fn attachments_never_write_through_a_renamed_link() {
+        let (base, workspaces) = fixture("attach");
+        let workspace = workspaces.resolve("bb_proj", Some("project")).unwrap();
+        workspaces.ensure_directory(&workspace).await.unwrap();
+        let renamed = rename_and_link_back(&workspace);
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: base.clone(),
+            repository: base.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: base.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: std::time::Duration::from_secs(30),
+            diagnostic_upload: std::time::Duration::from_secs(1),
+            previous_exit_wait: std::time::Duration::ZERO,
+        };
+        let guard = storage::Guard::new(&config).unwrap();
+        let body = Body::from("attachment");
+        let result = workspaces.attach(&workspace, "upload", "note.txt", "file", body, &guard);
+        assert!(result.await.is_err());
+        assert!(
+            !renamed
+                .join(".cloudroom/attachments/upload/note.txt")
+                .exists()
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_nested_workspace_keeps_working_after_its_folder_is_renamed() {
+        let (base, workspaces) = fixture("nested");
+        let parent = workspaces.resolve("bb_proj", Some("project")).unwrap();
+        workspaces.ensure_directory(&parent).await.unwrap();
+        let child = Workspace {
+            id: "bb_child".into(),
+            path: parent.path.join("app"),
+            parent: Some(parent.id.clone()),
+        };
+        fs::write(
+            workspaces.registry.join("bb_child.json"),
+            serde_json::to_vec(&child).unwrap(),
+        )
+        .unwrap();
+
+        let renamed = rename_and_link_back(&parent);
+        workspaces.check_filesystems().unwrap();
+        workspaces.ensure_directory(&child).await.unwrap();
+        assert!(renamed.join("app").is_dir());
+        fs::remove_dir_all(base).unwrap();
+    }
 }

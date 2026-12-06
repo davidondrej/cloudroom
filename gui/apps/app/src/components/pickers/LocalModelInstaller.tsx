@@ -1,7 +1,13 @@
 import { useEffect, useRef } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { SYSTEM_EXECUTION_OPTIONS_QUERY_KEY } from "@/hooks/queries/query-keys";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { SystemExecutionOptionsQuery } from "@cloudroom/server-contract";
-import type { DownloadableLocalEngineId } from "@cloudroom/sdk";
+import type {
+  DetectedLocalModel,
+  DownloadableLocalEngineId,
+  LocalModelDownloadSnapshot,
+  StarterLocalModel,
+} from "@cloudroom/sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { sdk } from "@/lib/sdk";
@@ -13,6 +19,76 @@ export function isLocalCapableProvider(providerId: string): boolean {
   return LOCAL_CAPABLE_PROVIDER_IDS.has(providerId);
 }
 
+const NO_DOWNLOADS: LocalModelDownloadSnapshot[] = [];
+
+function isPendingDownload(item: LocalModelDownloadSnapshot): boolean {
+  return item.status !== "done" && item.status !== "error";
+}
+
+function formatSpeed(bytesPerSecond: number): string {
+  const mb = bytesPerSecond / 1e6;
+  if (mb >= 10) return `${Math.round(mb)} MB/s`;
+  if (mb >= 1) return `${mb.toFixed(1)} MB/s`;
+  return `${Math.max(1, Math.round(bytesPerSecond / 1e3))} KB/s`;
+}
+
+function formatTimeLeft(seconds: number): string {
+  if (seconds < 60) return `${Math.max(1, seconds)}s left`;
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return `${minutes} min left`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m left`;
+}
+
+/** "112 MB/s · 24s left", or null when the speed is not known (older server, LM Studio, a stall). */
+export function describeDownloadSpeed(job: LocalModelDownloadSnapshot): string | null {
+  if (!job.bytesPerSecond) return null;
+  const speed = formatSpeed(job.bytesPerSecond);
+  return job.secondsLeft == null ? speed : `${speed} · ${formatTimeLeft(job.secondsLeft)}`;
+}
+
+const LOCAL_MODEL_DOWNLOADS_QUERY_KEY = ["cloudroom-local-model-downloads"] as const;
+
+/**
+ * The download to show outside the picker (the top bar): the running one, else a
+ * failed one, else one that just finished. Polls only while a download is pending.
+ */
+export function useBackgroundLocalDownload(): LocalModelDownloadSnapshot | undefined {
+  const queryClient = useQueryClient();
+  const { data = NO_DOWNLOADS } = useQuery({
+    queryKey: LOCAL_MODEL_DOWNLOADS_QUERY_KEY,
+    queryFn: ({ signal }) =>
+      typeof sdk.cloudroom?.localModelDownloads === "function"
+        ? sdk.cloudroom.localModelDownloads(signal)
+        : NO_DOWNLOADS,
+    refetchInterval: (query) => (query.state.data?.some(isPendingDownload) ? 1_000 : false),
+  });
+  const finishedId = data.find((item) => item.status === "done")?.modelId;
+
+  // With the picker closed nobody else picks up a finished download: reload the
+  // local harnesses' model lists, show "ready" for a moment, then forget it.
+  useEffect(() => {
+    if (!finishedId) return;
+    void queryClient.invalidateQueries({
+      predicate: ({ queryKey }) =>
+        queryKey[0] === SYSTEM_EXECUTION_OPTIONS_QUERY_KEY &&
+        LOCAL_CAPABLE_PROVIDER_IDS.has(String(queryKey[3])),
+    });
+    const timer = setTimeout(() => {
+      void sdk.cloudroom
+        .ackLocalModelDownload(finishedId)
+        .then((next) => queryClient.setQueryData(LOCAL_MODEL_DOWNLOADS_QUERY_KEY, next))
+        .catch(() => {});
+    }, 4_000);
+    return () => clearTimeout(timer);
+  }, [finishedId, queryClient]);
+
+  return (
+    data.find((item) => item.status === "starting_engine" || item.status === "downloading") ??
+    data.find((item) => item.status === "error") ??
+    data.find((item) => item.status === "done")
+  );
+}
+
 const ENGINE_LABELS: Record<string, string> = {
   ollama: "Ollama",
   lmstudio: "LM Studio",
@@ -20,6 +96,39 @@ const ENGINE_LABELS: Record<string, string> = {
   vllm: "vLLM",
   mlx: "MLX",
 };
+
+/** The detected local model that is this starter model, if it is already downloaded. */
+function findInstalled(
+  starter: StarterLocalModel,
+  detected: DetectedLocalModel[],
+): DetectedLocalModel | undefined {
+  const tag = starter.ollamaTag.toLowerCase();
+  const file = starter.ggufFile.replace(/\.gguf$/iu, "").toLowerCase();
+  const repo = (starter.hfRepo.split("/")[1] ?? "").replace(/-gguf$/iu, "").toLowerCase();
+  return detected.find((m) => {
+    const id = m.id.toLowerCase();
+    return id === tag || id.includes(file) || (repo !== "" && id.includes(repo));
+  });
+}
+
+/** Reloads the provider's models and returns the one to select for a local model id. */
+async function findProviderModel(
+  queryClient: QueryClient,
+  providerId: string,
+  routing: SystemExecutionOptionsQuery | undefined,
+  localModelId: string,
+): Promise<string | undefined> {
+  const result = await restartProviderModels(queryClient, providerId, routing);
+  const target = localModelId.toLowerCase();
+  const matched = result.models.find(
+    (m) =>
+      m.model.toLowerCase() === target ||
+      m.model.toLowerCase().endsWith(`/${target}`) ||
+      m.model.toLowerCase().endsWith(`:${target}`) ||
+      m.model.toLowerCase().includes(target.replace(/\.gguf$/iu, "")),
+  );
+  return (matched ?? result.models[0])?.model;
+}
 
 export function LocalModelInstaller({
   providerId,
@@ -37,7 +146,7 @@ export function LocalModelInstaller({
   onSignIn?: () => void;
 }) {
   const queryClient = useQueryClient();
-  const handledCompletionRef = useRef<string | null>(null);
+  const handledCompletionsRef = useRef(new Set<string>());
 
   const localQuery = useQuery({
     queryKey: ["cloudroom-local-models"],
@@ -45,75 +154,75 @@ export function LocalModelInstaller({
       typeof sdk.cloudroom?.localModels === "function"
         ? sdk.cloudroom.localModels(signal)
         : Promise.resolve(null),
-    refetchInterval: (query) => {
-      const status = query.state.data?.download.status;
-      return status === "starting_engine" || status === "downloading" ? 1_000 : false;
-    },
+    refetchInterval: (query) =>
+      query.state.data?.downloads.some(isPendingDownload) ? 1_000 : false,
   });
 
-  const download = localQuery.data?.download;
-  const activeDownload =
-    download?.status === "starting_engine" || download?.status === "downloading";
+  const downloads = localQuery.data?.downloads ?? NO_DOWNLOADS;
+  const activeDownload = downloads.some(isPendingDownload);
+  const setDownloads = (next: LocalModelDownloadSnapshot[]) => {
+    // The top bar reads this key, so it shows the download as soon as it starts.
+    queryClient.setQueryData(LOCAL_MODEL_DOWNLOADS_QUERY_KEY, next);
+    queryClient.setQueryData(
+      ["cloudroom-local-models"],
+      (prev: typeof localQuery.data) => (prev ? { ...prev, downloads: next } : prev),
+    );
+  };
 
   useEffect(() => {
-    if (download?.status !== "done" || !download.completedModelId) return;
-    const key = `${download.engine ?? ""}:${download.completedModelId}`;
-    if (handledCompletionRef.current === key) return;
-    handledCompletionRef.current = key;
-    const completedId = download.completedModelId;
-    if (typeof sdk.cloudroom?.ackLocalModelDownload === "function") {
-      void sdk.cloudroom.ackLocalModelDownload().catch(() => {});
-    }
+    const finished = downloads.filter(
+      (item) =>
+        item.status === "done" &&
+        item.completedModelId &&
+        !handledCompletionsRef.current.has(item.modelId),
+    );
+    const last = finished.at(-1);
+    if (!last?.completedModelId) return;
+    for (const item of finished) handledCompletionsRef.current.add(item.modelId);
+    // Refetch after the acks, so the new models show as downloaded.
+    void Promise.all(
+      finished.map((item) =>
+        typeof sdk.cloudroom?.ackLocalModelDownload === "function"
+          ? sdk.cloudroom.ackLocalModelDownload(item.modelId).catch(() => {})
+          : null,
+      ),
+    ).then(() => queryClient.invalidateQueries({ queryKey: ["cloudroom-local-models"] }));
     queryClient.setQueryData(
       ["cloudroom-local-models"],
       (prev: typeof localQuery.data) =>
         prev
-          ? {
-              ...prev,
-              download: {
-                status: "idle" as const,
-                modelId: null,
-                modelName: null,
-                engine: null,
-                percent: null,
-                detail: null,
-                error: null,
-                completedModelId: null,
-              },
-            }
+          ? { ...prev, downloads: prev.downloads.filter((item) => item.status !== "done") }
           : prev,
     );
-    void restartProviderModels(queryClient, providerId, routing).then((result) => {
-      const target = completedId.toLowerCase();
-      const matched = result.models.find(
-        (m) =>
-          m.model.toLowerCase() === target ||
-          m.model.toLowerCase().endsWith(`/${target}`) ||
-          m.model.toLowerCase().endsWith(`:${target}`) ||
-          m.model.toLowerCase().includes(target.replace(/\.gguf$/iu, "")),
-      );
-      if (matched) onDownloaded?.(matched.model);
-      else if (result.models[0]) onDownloaded?.(result.models[0].model);
-    });
-  }, [download, onDownloaded, providerId, queryClient, routing]);
+    // Other downloads are still going: refresh the model list, but keep this screen open.
+    const stayOpen = downloads.some(isPendingDownload);
+    void findProviderModel(queryClient, providerId, routing, last.completedModelId).then(
+      (model) => {
+        if (model && !stayOpen) onDownloaded?.(model);
+      },
+    );
+  }, [downloads, onDownloaded, providerId, queryClient, routing]);
 
   const startDownload = useMutation({
     mutationFn: (modelId: string) => sdk.cloudroom.downloadLocalModel({ modelId }),
-    onSuccess: (snapshot) => {
-      handledCompletionRef.current = null;
-      queryClient.setQueryData(
-        ["cloudroom-local-models"],
-        (prev: typeof localQuery.data) => (prev ? { ...prev, download: snapshot } : prev),
-      );
+    onSuccess: (next, modelId) => {
+      handledCompletionsRef.current.delete(modelId);
+      setDownloads(next);
       void queryClient.invalidateQueries({ queryKey: ["cloudroom-local-models"] });
     },
   });
 
-  const cancelDownload = useMutation({
-    mutationFn: () => sdk.cloudroom.cancelLocalModelDownload(),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["cloudroom-local-models"] });
+  const selectInstalled = useMutation({
+    mutationFn: (localModelId: string) =>
+      findProviderModel(queryClient, providerId, routing, localModelId),
+    onSuccess: (model) => {
+      if (model) onDownloaded?.(model);
     },
+  });
+
+  const cancelDownload = useMutation({
+    mutationFn: (modelId: string) => sdk.cloudroom.cancelLocalModelDownload(modelId),
+    onSuccess: setDownloads,
   });
 
   const startEngine = useMutation({
@@ -135,8 +244,9 @@ export function LocalModelInstaller({
   );
   const engineLabel = ENGINE_LABELS[data?.preferredDownloadEngine ?? "llamacpp"] ?? "llama.cpp";
 
+  const failedDownload = downloads.find((item) => item.status === "error");
   const errorMessage =
-    (download?.status === "error" ? download.error : null) ??
+    (failedDownload ? `${failedDownload.modelName}: ${failedDownload.error}` : null) ??
     (startDownload.error instanceof Error ? startDownload.error.message : null) ??
     (startEngine.error instanceof Error ? startEngine.error.message : null);
 
@@ -165,12 +275,28 @@ export function LocalModelInstaller({
         ) : null}
       </div>
 
-      {errorMessage && !activeDownload ? (
+      {activeDownload ? (
+        <p className="px-0.5 text-[11px] leading-snug text-subtle-foreground">
+          Downloading in the background. You can close this.
+        </p>
+      ) : null}
+
+      {errorMessage ? (
         <div
           role="alert"
-          className="rounded-lg bg-surface-recessed px-2.5 py-2 text-[11px] leading-snug text-warning-text break-words"
+          className="flex items-start justify-between gap-2 rounded-lg bg-surface-recessed px-2.5 py-2 text-[11px] leading-snug text-warning-text break-words"
         >
-          {errorMessage}
+          <span className="min-w-0">{errorMessage}</span>
+          {failedDownload ? (
+            <button
+              type="button"
+              aria-label="Dismiss"
+              onClick={() => cancelDownload.mutate(failedDownload.modelId)}
+              className="shrink-0 font-medium underline underline-offset-2 hover:opacity-80"
+            >
+              Dismiss
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -191,76 +317,98 @@ export function LocalModelInstaller({
         </div>
       ) : null}
 
-      {activeDownload && download ? (
-        <div className="flex flex-col gap-2 rounded-lg bg-surface-recessed p-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="truncate font-medium text-foreground">
-              {download.modelName ?? "Downloading model"}
-            </span>
-            <span className="shrink-0 tabular-nums text-[11px]">
-              {download.percent !== null ? `${download.percent}%` : "Working…"}
-            </span>
-          </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-foreground/10">
-            <div
-              className="h-full rounded-full bg-foreground/75 transition-all duration-200"
-              style={{ width: `${download.percent ?? 15}%` }}
-            />
-          </div>
-          <div className="flex items-center justify-between gap-2">
-            <span className="truncate text-[11px]">
-              {download.detail ?? `Downloading via ${ENGINE_LABELS[download.engine ?? ""] ?? "local runtime"}…`}
-            </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="h-6 px-2 text-[11px]"
-              disabled={cancelDownload.isPending}
-              onClick={() => cancelDownload.mutate()}
-            >
-              Cancel
-            </Button>
-          </div>
-        </div>
-      ) : localQuery.isLoading ? (
+      {localQuery.isLoading ? (
         <div className="flex items-center gap-2 px-1 py-4 text-subtle-foreground">
           <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />
           Checking local models…
         </div>
       ) : (
         <div className="flex flex-col gap-1">
-          {(data?.starterModels ?? []).map((model) => (
-            <div
-              key={model.id}
-              className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 hover:bg-state-hover"
-            >
-              <div className="flex min-w-0 flex-1 flex-col">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="truncate font-medium text-foreground">
-                    {model.displayName}
-                  </span>
-                  {model.uncensored ? (
-                    <span className="shrink-0 rounded bg-foreground/10 px-1 py-0.5 text-[10px] leading-none text-foreground">
-                      Uncensored
-                    </span>
-                  ) : null}
-                </div>
-                <span className="truncate text-[11px] text-subtle-foreground">
-                  {model.sizeGb} GB · {model.minRamGb} GB+ RAM
-                </span>
-              </div>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-6 shrink-0 gap-1 border-transparent bg-surface-recessed px-2 text-[11px] hover:bg-foreground/10"
-                disabled={startDownload.isPending || activeDownload}
-                onClick={() => startDownload.mutate(model.id)}
+          {(data?.starterModels ?? []).map((model) => {
+            const lowRam =
+              model.recommended === false ||
+              (data != null && model.minRamGb > data.totalRamGb);
+            const job = downloads.find(
+              (item) => item.modelId === model.id && item.status !== "error",
+            );
+            const running = job != null && job.status !== "queued";
+            const installed = findInstalled(model, data?.models ?? []);
+            return (
+              <div
+                key={model.id}
+                className="flex flex-col gap-1.5 rounded-lg px-2 py-1.5 hover:bg-state-hover"
               >
-                <Icon name="Download" className="size-3" aria-hidden />
-                Download
-              </Button>
-            </div>
-          ))}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="truncate font-medium text-foreground">
+                        {model.displayName}
+                      </span>
+                      {lowRam ? (
+                        <span
+                          title={`Needs ${model.minRamGb} GB+ RAM (this computer has ${data?.totalRamGb ?? "?"} GB)`}
+                          className="inline-flex shrink-0 items-center gap-1 rounded bg-warning-text/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-warning-text"
+                        >
+                          <Icon name="AlertTriangle" className="size-2.5" aria-hidden />
+                          Low RAM
+                        </span>
+                      ) : null}
+                    </div>
+                    <span className="truncate text-[11px] tabular-nums text-subtle-foreground">
+                      {running
+                        ? (describeDownloadSpeed(job) ??
+                          job.detail ??
+                          `Downloading via ${ENGINE_LABELS[job.engine ?? ""] ?? "local runtime"}…`)
+                        : `${model.sizeGb} GB · ${model.minRamGb} GB+ RAM`}
+                    </span>
+                  </div>
+                  {job ? (
+                    <div className="flex shrink-0 items-center gap-1">
+                      <span className="tabular-nums text-[11px]">
+                        {!running
+                          ? "Queued"
+                          : job.percent !== null
+                            ? `${job.percent}%`
+                            : "Working…"}
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={cancelDownload.isPending}
+                        onClick={() => cancelDownload.mutate(model.id)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-6 shrink-0 gap-1 border-transparent bg-surface-recessed px-2 text-[11px] hover:bg-foreground/10"
+                      disabled={startDownload.isPending || selectInstalled.isPending}
+                      onClick={() =>
+                        installed
+                          ? selectInstalled.mutate(installed.id)
+                          : startDownload.mutate(model.id)
+                      }
+                    >
+                      <Icon name={installed ? "Check" : "Download"} className="size-3" aria-hidden />
+                      {installed ? "Use" : "Download"}
+                    </Button>
+                  )}
+                </div>
+                {running ? (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-foreground/10">
+                    <div
+                      className="h-full rounded-full bg-foreground/75 transition-all duration-200"
+                      style={{ width: `${job.percent ?? 15}%` }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       )}
 

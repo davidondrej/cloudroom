@@ -1135,4 +1135,27 @@ describe("buildModelNavRows", () => {
       { kind: "model", option: primary[1] },
     ]);
   });
+
+  it("lists local models first, even ones hidden behind the toggle", () => {
+    const local = { value: "ollama/qwen", label: "Qwen", localOnly: true };
+    const hiddenLocal = { value: "ollama/gemma", label: "Gemma", localOnly: true };
+    const input = {
+      modelOptions: [primary[0]!, local, primary[1]!],
+      moreModelOptions: [more[0]!, hiddenLocal],
+      showMoreModels: false,
+    };
+
+    expect(buildModelNavRows({ ...input, isSearching: false })).toEqual([
+      { kind: "model", option: local },
+      { kind: "model", option: hiddenLocal },
+      { kind: "model", option: primary[0] },
+      { kind: "model", option: primary[1] },
+      { kind: "more-toggle" },
+    ]);
+    expect(
+      buildModelNavRows({ ...input, isSearching: true }).map((row) =>
+        row.kind === "model" ? row.option.value : row.kind,
+      ),
+    ).toEqual(["ollama/qwen", "ollama/gemma", "a", "b", "c"]);
+  });
 });

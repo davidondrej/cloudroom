@@ -2,6 +2,18 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 191
+
+Watch model downloads live (2026-12-06)
+
+### Changes
+
+- Local model downloads show speed and time left, and you can queue several at once.
+- Close the model picker mid-download and follow its progress in the top bar.
+- Downloaded local models sit first in the model picker, marked green, with clean names.
+- If LM Studio cannot run a downloaded model, the app switches to its built-in engine.
+- Switching between threads is faster, and Teleport to Local no longer fails with a false disk-space error.
+
 ## 190
 
 Lag-free sidebar and chats (2026-12-06)

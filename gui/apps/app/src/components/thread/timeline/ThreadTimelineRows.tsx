@@ -1,6 +1,7 @@
 import {
   createContext,
   memo,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
@@ -654,6 +655,43 @@ function useTimelineSearchExpansionRowIds(
     }
     return combinedRowIds;
   }, [inheritedRowIds, location.state, rows, threadId]);
+}
+
+function TopLevelTimelineSearchEffects({
+  hasOlderTimelineRows,
+  isLoadingOlderTimelineRows,
+  onLoadOlderRows,
+  rows,
+  threadId,
+}: {
+  hasOlderTimelineRows?: boolean;
+  isLoadingOlderTimelineRows?: boolean;
+  onLoadOlderRows: (() => Promise<void> | void) | undefined;
+  rows: readonly ThreadTimelineViewRow[];
+  threadId: string | undefined;
+}) {
+  useScrollToSearchedMessage(rows, threadId, {
+    hasOlderRows: hasOlderTimelineRows,
+    isLoadingOlderRows: isLoadingOlderTimelineRows,
+    onLoadOlderRows,
+  });
+  return null;
+}
+
+function TimelineSearchExpansionBridge({
+  rows,
+  children,
+}: {
+  rows: readonly ThreadTimelineViewRow[];
+  children: (searchExpandedRowIds: ReadonlySet<string>) => ReactNode;
+}) {
+  const searchExpandedRowIds = useTimelineSearchExpansionRowIds(rows);
+  const stableSearchExpandedRowIds = useStableReadonlySet(searchExpandedRowIds);
+  return (
+    <TimelineSearchExpansionContext.Provider value={stableSearchExpandedRowIds}>
+      {children(stableSearchExpandedRowIds)}
+    </TimelineSearchExpansionContext.Provider>
+  );
 }
 
 function timelineHeightSnapRevision(rows: readonly TimelineRow[]): string {
@@ -2197,7 +2235,26 @@ function estimateTimelineWindowedRowHeight(
   return 20 + lineCount * 23;
 }
 
-function TimelineRowsList({
+function TimelineRowsList(props: TimelineRowsListProps) {
+  const inheritedRowIds = useContext(TimelineSearchExpansionContext);
+  if (props.spacing === "top-level") {
+    return (
+      <TimelineSearchExpansionBridge rows={props.rows}>
+        {(searchExpandedRowIds) => (
+          <TimelineRowsListBody
+            {...props}
+            searchExpandedRowIds={searchExpandedRowIds}
+          />
+        )}
+      </TimelineSearchExpansionBridge>
+    );
+  }
+  return (
+    <TimelineRowsListBody {...props} searchExpandedRowIds={inheritedRowIds} />
+  );
+}
+
+function TimelineRowsListBody({
   compactActivityIntents,
   hasOlderTimelineRows,
   isLoadingOlderTimelineRows,
@@ -2205,12 +2262,15 @@ function TimelineRowsList({
   onLoadOlderRows,
   rows,
   scopeActive,
+  searchExpandedRowIds: stableSearchExpandedRowIds,
   showAssistantMessageActions,
   spacing,
   className,
   unreadDividerAutoScroll,
   unreadDividerPlacement,
-}: TimelineRowsListProps) {
+}: TimelineRowsListProps & {
+  searchExpandedRowIds: ReadonlySet<string>;
+}) {
   const { threadId } = useTimelineRendererStaticContext();
   const bottomAnchor = useBottomAnchoredScroll();
   const scrollRestoreRowId = useContext(TimelineScrollRestoreRowIdContext);
@@ -2221,13 +2281,6 @@ function TimelineRowsList({
   );
   const [standaloneMeasurements] = useState(() => new Map<string, number>());
   const measurements = inheritedMeasurements ?? standaloneMeasurements;
-  const searchExpandedRowIds = useTimelineSearchExpansionRowIds(rows);
-  const stableSearchExpandedRowIds = useStableReadonlySet(searchExpandedRowIds);
-  useScrollToSearchedMessage(rows, threadId, {
-    hasOlderRows: hasOlderTimelineRows,
-    isLoadingOlderRows: isLoadingOlderTimelineRows,
-    onLoadOlderRows,
-  });
   const activeLatestBundleId = useMemo(
     () => findActiveLatestBundleId(rows),
     [rows],
@@ -2236,10 +2289,43 @@ function TimelineRowsList({
     () => findActiveComputerUseChapterId(rows),
     [rows],
   );
-  const items = useMemo(
+  const allItems = useMemo(
     () =>
       buildTimelineRowsListItems({ rows, scopeActive, unreadDividerPlacement }),
     [rows, scopeActive, unreadDividerPlacement],
+  );
+  const getWindowingScrollElement =
+    detailScrollRoot?.getScrollElement ??
+    bottomAnchor?.getScrollElement ??
+    null;
+  const isTopLevelList = spacing === "top-level";
+  const initialPaintScopeKey = threadId ?? "__timeline__";
+  const [fullMountScopeKey, setFullMountScopeKey] = useState<string | null>(
+    null,
+  );
+  const canDeferOlderItems =
+    isTopLevelList &&
+    timelineWindowingEnabled &&
+    getWindowingScrollElement !== null &&
+    scrollRestoreRowId === null &&
+    navigationTargetRowId == null &&
+    stableSearchExpandedRowIds.size === 0 &&
+    allItems.length > 8 &&
+    fullMountScopeKey !== initialPaintScopeKey;
+  useEffect(() => {
+    if (!canDeferOlderItems) return;
+    if (typeof window.requestAnimationFrame !== "function") {
+      setFullMountScopeKey(initialPaintScopeKey);
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      startTransition(() => setFullMountScopeKey(initialPaintScopeKey));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [canDeferOlderItems, initialPaintScopeKey]);
+  const items = useMemo(
+    () => (canDeferOlderItems ? allItems.slice(-6) : allItems),
+    [allItems, canDeferOlderItems],
   );
   const itemKeys = useMemo(() => items.map(timelineRowsListItemKey), [items]);
   const alwaysMountedKeys = useMemo(() => {
@@ -2279,11 +2365,6 @@ function TimelineRowsList({
     navigationTargetRowId,
     timelineWindowingEnabled,
   ]);
-  const getWindowingScrollElement =
-    detailScrollRoot?.getScrollElement ??
-    bottomAnchor?.getScrollElement ??
-    null;
-  const isTopLevelList = spacing === "top-level";
   const { measureRef: messageColumnWidthSourceRef, width: messageColumnWidth } =
     useMeasuredWidth({ enabled: isTopLevelList });
   const messageColumnWidthValue = useMemo(
@@ -2291,11 +2372,19 @@ function TimelineRowsList({
     [messageColumnWidth],
   );
   return (
-    <TimelineSearchExpansionContext.Provider value={stableSearchExpandedRowIds}>
-      <MessageColumnWidthContext.Provider
-        value={isTopLevelList ? messageColumnWidthValue : null}
-      >
-        <div
+    <MessageColumnWidthContext.Provider
+      value={isTopLevelList ? messageColumnWidthValue : null}
+    >
+      {isTopLevelList ? (
+        <TopLevelTimelineSearchEffects
+          hasOlderTimelineRows={hasOlderTimelineRows}
+          isLoadingOlderTimelineRows={isLoadingOlderTimelineRows}
+          onLoadOlderRows={onLoadOlderRows}
+          rows={rows}
+          threadId={threadId}
+        />
+      ) : null}
+      <div
           ref={isTopLevelList ? messageColumnWidthSourceRef : undefined}
           className={cn(
             "flex min-w-0 flex-col [&_button:not(:disabled)]:cursor-pointer",
@@ -2317,7 +2406,7 @@ function TimelineRowsList({
             getScrollElement={getWindowingScrollElement}
             itemKeys={itemKeys}
             measurements={measurements}
-            minItemCount={spacing === "top-level" ? 25 : 20}
+            minItemCount={spacing === "top-level" ? 10 : 20}
             renderItem={(index, windowedState) => {
               const item = items[index];
               if (item === undefined) {
@@ -2381,8 +2470,7 @@ function TimelineRowsList({
             }}
           />
         </div>
-      </MessageColumnWidthContext.Provider>
-    </TimelineSearchExpansionContext.Provider>
+    </MessageColumnWidthContext.Provider>
   );
 }
 

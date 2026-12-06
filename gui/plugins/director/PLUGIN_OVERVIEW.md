@@ -7,10 +7,10 @@ The Director keeps your other agents moving. It is a normal thread that wakes on
 - When the Director sent the latest message in a thread, that thread's unread dot is in the Director's color, not gray.
 - A thread the Director started shows the Director's icon, in its color, beside the thread's own icon in the sidebar, like the loop mark.
 - A quiet **Agent / Logs** switch in the Director's header to view a persistent structured log of every thread the Director checked, unblocked, retried, or left for you—and why (`room-cli director logs`).
-- An automatic ping you turn on yourself, once an hour by default. Each ping wakes the Director with stopped threads in your focus so it picks up to 5 to act on (configurable, 1–20; 1 at a time while learning).
+- An automatic ping you turn on yourself, once an hour by default. Each ping wakes the Director with stopped threads in your focus so it picks one to act on.
 - No model turn when nothing in focus has changed.
 - A learning mode. For its first 30 turns the Director asks before it acts, and it remembers each correction you give it. At 10 and 20 learnings (or whenever you ask in chat) it offers a one-click card to start acting on its own early while keeping your lessons. Lessons are saved with your Cloudroom account, so they follow you to every computer.
-- Settings for the interval, max threads per ping, auto-compact threshold (default 50%, 30%–95%), both prompts, the harness, model and effort, its focus (pinned threads only, chosen projects, loop threads), and its icon and color.
+- Settings for the interval, auto-compact threshold (default 50%, 30%–95%), both prompts, the harness, model and effort, its focus (pinned threads only, chosen projects, loop threads), and its icon and color.
 - The same settings from the terminal: `room-cli director`, `room-cli director set <setting> <value>`.
 
 ## How it works
